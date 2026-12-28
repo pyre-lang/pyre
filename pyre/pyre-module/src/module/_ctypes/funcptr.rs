@@ -1870,9 +1870,8 @@ fn cfuncptr_call_args(
     args: &pyre_interpreter::argument::Arguments,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_);
-    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(args)?;
+    let (self_slot, args) = pyre_interpreter::root_arguments!(self_, args);
+    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(&args)?;
     cfuncptr_call_from(
         pyre_object::gc_roots::shadow_stack_get(self_slot),
         &pos,

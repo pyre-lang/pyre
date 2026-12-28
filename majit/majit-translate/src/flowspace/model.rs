@@ -2672,6 +2672,9 @@ impl HostEnv {
         let box_ty = HostObject::new_module("Box");
         box_ty.module_set("new", HostObject::new_builtin_callable("Box.new"));
         box_ty.module_set("into_raw", HostObject::new_builtin_callable("Box.into_raw"));
+        box_ty.module_set("from_raw", HostObject::new_builtin_callable("Box.from_raw"));
+        let box_clone_impl = HostObject::new_module(THIN_BOX_CLONE_IMPL);
+        box_clone_impl.module_set("clone", HostObject::new_builtin_callable("Box.clone"));
         let vec_ty = HostObject::new_module("Vec");
         vec_ty.module_set("new", HostObject::new_builtin_callable("Vec.new"));
         let string_ty = HostObject::new_module("String");
@@ -2879,6 +2882,12 @@ impl HostEnv {
             box_ty
                 .module_get("into_raw")
                 .expect("Box.into_raw bound above"),
+        );
+        boxed_crate.module_set(
+            "from_raw",
+            box_ty
+                .module_get("from_raw")
+                .expect("Box.from_raw bound above"),
         );
         boxed_crate.module_set(
             "new_uninit",
@@ -3128,6 +3137,7 @@ impl HostEnv {
         mods.insert("vec.Vec".into(), vec_crate);
         mods.insert("bigint.BigInt".into(), bigint_crate);
         mods.insert("boxed.Box".into(), boxed_crate);
+        mods.insert(format!("boxed.Box.{THIN_BOX_CLONE_IMPL}"), box_clone_impl);
         mods.insert("alloc.boxed".into(), alloc_boxed);
         mods.insert("string.String".into(), string_crate);
         mods.insert("Wtf8Buf".into(), wtf8buf_ty);
@@ -3298,6 +3308,11 @@ pub fn builtin_int_class() -> HostObject {
 /// Process-global host namespace singleton. Bootstrap fills it with
 /// placeholders for upstream `__builtin__` plus known stdlib modules.
 pub static HOST_ENV: LazyLock<HostEnv> = LazyLock::new(HostEnv::bootstrap);
+
+/// Charon's path segment of `impl<T: Clone, A> Clone for Box<T, A>`. The
+/// `Box<[T]>` and `Box<str>` impls are other declarations with their own
+/// spelling: those boxes are fat pointers, not the word this one copies.
+pub(crate) const THIN_BOX_CLONE_IMPL: &str = "<impl core::clone::Clone<Box<v0,v1>>>";
 
 /// `FunctionPath` resolution through `HOST_ENV`: one segment is
 /// `lookup_builtin(leaf)`, and two or more are

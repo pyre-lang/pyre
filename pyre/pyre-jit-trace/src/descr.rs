@@ -18755,10 +18755,6 @@ pub fn pyerror_application_traceback_descr() -> DescrRef {
     field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "application_traceback")
 }
 
-pub fn pyerror_context_recorded_descr() -> DescrRef {
-    field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "context_recorded")
-}
-
 static S_APPLICATION_EXCEPTION_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     use pyre_interpreter::pyopcode::SApplicationException;
     let ptr = |key, offset| (key, offset, WORD, Type::Ref, false, true, false);

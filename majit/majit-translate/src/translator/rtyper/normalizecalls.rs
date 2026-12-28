@@ -756,7 +756,8 @@ pub fn normalize_calltable_row_signature(
     row: &CallTableRow,
 ) -> Result<bool, AnnotatorError> {
     let _ = annotator;
-    // upstream line 79: `graphs = row.values(); assert graphs, "no graph??"`.
+    // `normalizecalls.py` `normalize_calltable_row_signature`:
+    // `graphs = row.values(); assert graphs, "no graph??"`.
     let graphs: Vec<&Rc<PyGraph>> = row.values().collect();
     assert!(!graphs.is_empty(), "no graph??");
 
@@ -1438,6 +1439,46 @@ mod tests {
         let ret_int = graph_int.graph.borrow().getreturnvar();
         assert!(matches!(ann.binding(&ret_raising), SomeValue::Integer(_)));
         assert!(matches!(ann.binding(&ret_int), SomeValue::Integer(_)));
+    }
+
+    /// A row whose lists the annotator never unioned is an error in the
+    /// caller: a frozen annotator cannot reflow the readers.
+    #[test]
+    #[should_panic(expected = "reflowpendingblock: annotator is frozen")]
+    fn row_annotation_list_union_while_frozen_panics() {
+        use crate::annotator::listdef::ListDef;
+        use crate::annotator::model::SomeList;
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let graph1 = make_pygraph("g1", &["x"], None);
+        let graph2 = make_pygraph("g2", &["x"], None);
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        let list1 = SomeValue::List(SomeList::new(ListDef::new(
+            Some(ann.bookkeeper.clone()),
+            s_int.clone(),
+            false,
+            false,
+        )));
+        let list2 = SomeValue::List(SomeList::new(ListDef::new(
+            Some(ann.bookkeeper.clone()),
+            crate::annotator::model::s_bool(),
+            false,
+            false,
+        )));
+        bind_graph_inputs(&ann, &graph1, &[s_int.clone()], list1);
+        bind_graph_inputs(&ann, &graph2, &[s_int], list2);
+        // The union widens the `bool` item, so its reader has to reflow.
+        let startblock = graph2.graph.borrow().startblock.clone();
+        ann.annotated
+            .borrow_mut()
+            .insert(BlockKey::of(&startblock), Some(graph2.graph.clone()));
+        let pk =
+            crate::annotator::bookkeeper::PositionKey::from_refs(&graph2.graph, &startblock, 0);
+        let SomeValue::List(l) = ann.binding(&graph2.graph.borrow().getreturnvar()) else {
+            panic!("graph2 returns a list");
+        };
+        let _ = l.listdef.read_item(Some(pk));
+        *ann.frozen.borrow_mut() = true;
+        let _ = normalize_calltable_row_annotation(&ann, &[graph1, graph2]);
     }
 
     fn register_classdef(

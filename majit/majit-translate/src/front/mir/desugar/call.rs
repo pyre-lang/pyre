@@ -3919,6 +3919,21 @@ impl<'a> Lowering<'a> {
                 {
                     return Ok(());
                 }
+                // `Option<String>::as_deref` → nullable `Ptr(STR)`: the
+                // Some header is `Repr.rtype_str`, as for `String::as_str`.
+                if args.len() == 1
+                    && self.try_lower_option_of_heap_string_as_deref(
+                        mir_bb,
+                        &reg,
+                        first_arg_ty.as_ref(),
+                        &call.dest.ty,
+                        dest_local,
+                        args[0].clone(),
+                        target,
+                    )?
+                {
+                    return Ok(());
+                }
                 // `Option<Vec<PyObjectRef>>::as_deref` → nullable object
                 // GcArray. The Option word is the header address (0 =
                 // None); dest is `FixedSizeListRepr` (`rlist.py`).
@@ -5828,6 +5843,27 @@ impl<'a> Lowering<'a> {
                             self.emit_array_tail_item_ptr(bb_id, base, offset, &root, &call.dest.ty)
                         };
                         self.local_var[dest_local] = Some(LocalValue::One(res));
+                    } else if matches!(src_kind, Some(ValueType::Int | ValueType::Unsigned))
+                        && src_root
+                            != tyref_class_root_with(
+                                &call.dest.ty,
+                                self.llbc,
+                                self.tombstoned_leaves,
+                            )
+                        && let Some(raw) = self.emit_dest_overlay_cast(
+                            bb_id,
+                            src_kind.as_ref(),
+                            first_arg_ty.as_ref(),
+                            args[0].clone(),
+                            &call.dest.ty,
+                        )
+                    {
+                        // A declared-raw struct dest is the same
+                        // `SomePtr(PTRTYPE)` the `as` form gives. Aliasing
+                        // would keep the source pointer's own type. A cast
+                        // that keeps the pointee (`cast_mut` /
+                        // `cast_const`) stays the alias.
+                        self.local_var[dest_local] = Some(LocalValue::One(raw));
                     } else if dest_is_ref
                         && let Some(kind) = self.instance_narrow_for_type(
                             &call.dest.ty,
@@ -14382,27 +14418,15 @@ impl<'a> Lowering<'a> {
     /// `collect_foreign_opaque_method_externals` registers, or a
     /// specialized caller keeps the unregistered trait path. A method
     /// with a receiver is left on that trait path: retargeting it would
-    /// resolve graphs the prepass does not annotate.
+    /// resolve graphs the prepass does not annotate. Primitive Self
+    /// (no TypeDecl) is still this path: `opaque_nullary_impl_segments`
+    /// names the impl identity `spec_segments` already uses.
     pub(in crate::front::mir) fn opaque_nullary_impl_target(
         &self,
         fd: &FunDecl,
     ) -> Option<(Vec<String>, Option<(String, String, Option<String>)>)> {
-        if !fd.signature.inputs.is_empty() {
-            return None;
-        }
-        let owner_def_id = impl_owner_adt_def_id_for_fundecl(self.llbc, fd)?;
-        let owner_td = self.llbc.type_by_id(owner_def_id)?;
-        if !matches!(owner_td.kind, TypeDeclKind::Opaque) && !owner_td.published_struct_copy {
-            return None;
-        }
-        foreign_opaque_method_result_valuetype(
-            &fd.signature.output,
-            self.llbc,
-            self.struct_fields,
-        )?;
-        let path = fd.item_meta.name_path_str();
-        let leaf = path.rsplit("::").next().unwrap_or("fn");
-        Some((spec_segments(self.llbc, fd, leaf), None))
+        let segments = opaque_nullary_impl_segments(self.llbc, fd, self.struct_fields)?;
+        Some((segments, None))
     }
 
     /// Residual families `enqueue_spec` refuses before

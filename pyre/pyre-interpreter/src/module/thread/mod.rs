@@ -1087,7 +1087,7 @@ fn acquire_timed(lock: &ThreadLock, mut microseconds: i64) -> Result<i64, crate:
     }
 }
 
-mod lock_class {
+pub mod lock_class {
     use super::*;
 
     // CPython 3.14 Modules/_threadmodule.c builds lock_type_spec as an
@@ -1173,7 +1173,7 @@ mod lock_class {
 }
 pub use lock_class::W_Lock;
 
-mod rlock_class {
+pub mod rlock_class {
     use super::*;
 
     /// `rlock_new`: the exact type, or a subtype that inherits RLock's
@@ -1216,7 +1216,7 @@ mod rlock_class {
         rlock_new(cls, args.len() > 1, false)
     }
 
-    fn rlock_descr_new_args(
+    pub fn rlock_descr_new_args(
         w_type: PyObjectRef,
         args: &crate::argument::Arguments,
     ) -> Result<PyObjectRef, crate::PyError> {
@@ -1402,7 +1402,7 @@ mod rlock_class {
 }
 pub use rlock_class::W_RLock;
 
-mod handle_class {
+pub mod handle_class {
     use super::*;
     // Same OS-backed pair as `W_Lock` / `GcSync`.  parking_lot's
     // process-global waiter queue deadlocks in a fork child (`gc_sync`
@@ -1887,15 +1887,11 @@ mod local_class {
             kwargs: Option<PyObjectRef>,
         ) -> Result<PyObjectRef, crate::PyError> {
             let roots = pyre_object::gc_roots::push_roots();
-            let cls_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(cls);
             let n_extra = extra_pos.len();
-            let extra_base = pyre_object::gc_roots::pin_roots(extra_pos);
-            let initkwargs_slot = kwargs.map(|dict| {
-                let slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(dict);
-                slot
-            });
+            let cls_slot = roots.publish(&[cls, kwargs.unwrap_or(PY_NULL)]);
+            let extra_base = roots.publish(extra_pos);
+            roots.normalize(cls_slot, 2 + n_extra);
+            let initkwargs_slot = kwargs.map(|_| cls_slot + 1);
             crate::typedef::check_user_subclass(
                 type_object(),
                 pyre_object::gc_roots::shadow_stack_get(cls_slot),
@@ -1967,23 +1963,12 @@ mod local_class {
         args: &crate::argument::Arguments,
     ) -> Result<PyObjectRef, crate::PyError> {
         let roots = pyre_object::gc_roots::push_roots();
-        let type_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_type);
-        let (extra, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
-        let n_extra = extra.len();
-        let extra_base = pyre_object::gc_roots::pin_roots(&extra);
-        let kwargs_slot = kwargs.map(|dict| {
-            let slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(dict);
-            slot
-        });
-        let extra_now: Vec<PyObjectRef> = (0..n_extra)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(extra_base + i))
-            .collect();
+        let (type_slot, args) = crate::root_arguments!(w_type, args);
+        let (extra, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
         let result = W_Local::descr_new(
             pyre_object::gc_roots::shadow_stack_get(type_slot),
-            &extra_now,
-            kwargs_slot.map(pyre_object::gc_roots::shadow_stack_get),
+            &extra,
+            kwargs,
         );
         drop(roots);
         result

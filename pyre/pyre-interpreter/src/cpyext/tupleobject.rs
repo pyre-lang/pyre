@@ -447,3 +447,11 @@ pub(super) fn ensure_linked() {
     std::hint::black_box(PyTuple_Check as *const ());
     std::hint::black_box(PyTuple_CheckExact as *const ());
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__cpyext__tupleobject.rs"
+    ));
+}

@@ -23,6 +23,26 @@ static PROXY_TYPE: pyre_object::gc_roots::RootedOnceRef =
 static CALLABLE_PROXY_TYPE: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
+/// Host identity of the root cells caching this module's types. A
+/// translated read of the static is this prebuilt address
+/// (`bookkeeper.py` `immutablevalue`), not a nullary Call on its path.
+pub(crate) fn type_cell_addrs() -> [(&'static str, i64); 3] {
+    [
+        (
+            "module::_weakref::interp__weakref::WEAKREF_TYPE",
+            &WEAKREF_TYPE as *const _ as i64,
+        ),
+        (
+            "module::_weakref::interp__weakref::PROXY_TYPE",
+            &PROXY_TYPE as *const _ as i64,
+        ),
+        (
+            "module::_weakref::interp__weakref::CALLABLE_PROXY_TYPE",
+            &CALLABLE_PROXY_TYPE as *const _ as i64,
+        ),
+    ]
+}
+
 // ── Instance attribute names ──────────────────────────────────────────
 //
 // W_Weakref / W_AbstractProxy still carry these fields as private instance
@@ -1414,7 +1434,7 @@ fn descr__new__weakref_typecall(args: &[PyObjectRef]) -> Result<PyObjectRef, PyE
     descr__new__weakref(args[0], &args[1..])
 }
 
-fn descr__new__weakref_typecall_args(
+pub fn descr__new__weakref_typecall_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
@@ -1507,26 +1527,10 @@ fn callable_proxy_descr__call_args(
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_base = _roots.pin_roots(&[self_]);
-    let pos = args.args_slice();
-    let names = args.keyword_names_slice();
-    let values = args.keywords_slice();
-    let pos_base = _roots.pin_roots(pos);
-    let names_base = _roots.pin_roots(names);
-    let values_base = _roots.pin_roots(values);
-    let npos = pos.len();
-    let nnames = names.len();
-    let w_obj = force(_roots.get(self_base))?;
-    let obj_slot = _roots.pin_roots(&[w_obj]);
-    let pos_now: Vec<PyObjectRef> = (0..npos).map(|i| _roots.get(pos_base + i)).collect();
-    let names_now: Vec<PyObjectRef> = (0..nnames).map(|i| _roots.get(names_base + i)).collect();
-    let values_now: Vec<PyObjectRef> = (0..nnames).map(|i| _roots.get(values_base + i)).collect();
-    let forwarded = crate::rooted_arguments!(crate::argument::Arguments::with_kw(
-        &pos_now,
-        &names_now,
-        &values_now
-    )?);
-    crate::call::call_args(_roots.get(obj_slot), &forwarded)
+    let (base, mut args) = crate::root_arguments!(self_, args);
+    let w_obj = force(_roots.get(base))?;
+    crate::reload_arguments!(args, base);
+    crate::call::call_args(w_obj, &args)
 }
 
 /// pypy/module/_weakref/interp__weakref.py proxy

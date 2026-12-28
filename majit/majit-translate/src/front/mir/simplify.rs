@@ -135,6 +135,12 @@ pub(in crate::front::mir) fn simplify_lowered_graph_expanding(
     dirty |= crate::model::lower_inlined_struct_field_writes(graph, expand_inline_struct)
         .map_err(LowerError::Unsupported)?
         > 0;
+    // `InstanceRepr.convert_const(None)` / `lltype.nullptr(FIELDTYPE.TO)`:
+    // Pass 1 ctor FieldWrites cannot walk incoming links (Pass 2 writes
+    // them). Intern dest-typed null now that the producer walk can see
+    // the constant, then the leftover recast is dead for prune below.
+    dirty |= intern_constant_null_field_stores(graph) > 0;
+    dirty |= intern_constant_null_returns(graph) > 0;
     // Reclaim boxing-cluster remnants (fused header ctors/casts, and a
     // `vec![…]` box whose consumer became a `newlist`) using dependency-flow
     // liveness (`transform_dead_op_vars`, simplify.py) with the

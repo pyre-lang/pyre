@@ -146,6 +146,90 @@ assert format(10 ** 3, "e") == "1.000000e+03"
     );
 }
 
+/// `argument.py` `Arguments._combine_wrapped` expands `*args` first, which
+/// runs Python, and then reads the `**kwargs` mapping and the callable. The
+/// exception initializers likewise read `self`, the positional list and the
+/// keyword dict after their first safepoint.
+#[test]
+fn star_expansion_and_exception_init_keep_every_argument_across_a_collection() {
+    const CHILD: &str = "PYRE_STAR_ARGS_GC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "star_expansion_and_exception_init_keep_every_argument_across_a_collection",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PYRE_GC_STRESS_CHILD", "1")
+            .env("PYPY_GC_NURSERY", "1")
+            .env("PYPY_GC_NURSERY_DEBUG", "1")
+            .output()
+            .expect("run isolated star-argument GC-root regression");
+        assert!(
+            output.status.success(),
+            "a call argument was lost across a collection ({}):\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    run_on_worker(
+        r#"
+import gc
+
+class Mapping:
+    def __init__(self, n):
+        self.n = n
+    def keys(self):
+        gc.collect()
+        return ["a" + str(self.n), "b"]
+    def __getitem__(self, key):
+        return [key, self.n]
+
+def star(n):
+    i = 0
+    while i < 3:
+        gc.collect()
+        junk = [[i, n] for _ in range(20)]
+        yield [i, n]
+        i += 1
+
+def check_star(n):
+    got = (lambda *args, **kwargs: (args, kwargs))(*star(n), **Mapping(n))
+    assert got[0] == ([0, n], [1, n], [2, n]), got
+    assert got[1] == {"a" + str(n): ["a" + str(n), n], "b": ["b", n]}, got
+
+def check_exceptions(n):
+    e = ImportError("m" + str(n), name="x" + str(n), path="p" + str(n))
+    assert (e.args, e.name, e.path, e.msg) == (
+        ("m" + str(n),), "x" + str(n), "p" + str(n), "m" + str(n))
+    e = NameError("m" + str(n), name="x" + str(n))
+    assert (e.args, e.name) == (("m" + str(n),), "x" + str(n))
+    e = AttributeError("m" + str(n), name="x" + str(n), obj=[n])
+    assert (e.args, e.name, e.obj) == (("m" + str(n),), "x" + str(n), [n])
+    e = SyntaxError("m" + str(n), ("f" + str(n), n, n + 1, "t" + str(n)))
+    assert (e.msg, e.filename, e.lineno, e.offset, e.text) == (
+        "m" + str(n), "f" + str(n), n, n + 1, "t" + str(n))
+    e = SystemExit("c" + str(n), n, [n])
+    assert e.code == e.args == ("c" + str(n), n, [n])
+    e = UnicodeDecodeError("utf" + str(n), b"x" * 9, n % 4, n % 4 + 1, "r" + str(n))
+    assert (e.encoding, e.object, e.start, e.end, e.reason) == (
+        "utf" + str(n), b"x" * 9, n % 4, n % 4 + 1, "r" + str(n))
+
+n = 0
+while n < 60:
+    check_star(n)
+    check_exceptions(n)
+    n += 1
+"#,
+        "star_args_gc.py",
+        "star expansion and exception initializers",
+        "every argument must stay rooted across the collection",
+    );
+}
+
 /// `ResumeGuardForcedDescr.handle_async_forcing` runs before the residual
 /// returns. Its virtualizable image must not read the pending return value
 /// from a register home that compiled code has not written yet.

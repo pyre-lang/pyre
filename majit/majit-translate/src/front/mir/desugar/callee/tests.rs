@@ -1639,6 +1639,218 @@ fn fnptr_field_family_follows_tuple_payload_into_closure_env() {
     );
 }
 
+/// A closure body that calls a constructor with an env capture of the
+/// enclosing function's Option<fn-ptr> parameter. `FlowContext.init_closure`
+/// / `LOAD_DEREF` cells; `FunctionDesc.pycall` unions the enclosing sites.
+/// `None` does not Unknown-poison (`of_option_const` ClosedCopy).
+#[test]
+fn fnptr_field_family_unions_closure_env_capture_of_enclosing_param() {
+    let env = adt_ty(2);
+    let fn_ty = fnptr_ty();
+    let option_ty = option_adt_node(0, fn_ty.clone());
+    let env_field = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Local": 1}, "ty": env.clone()},
+            {"Field": [null, 0]}
+        ]},
+        "ty": option_ty.clone()
+    });
+    let payload_place = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Local": 2}, "ty": option_ty.clone()},
+            {"Field": [1, 0]}
+        ]},
+        "ty": fn_ty.clone()
+    });
+    let closure_body = serde_json::json!({
+        "def_id": 30,
+        "item_meta": item_meta_json(&["c", "mod", "closure_body"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [env.clone()],
+            "output": unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &env),
+                local_ty(2, &option_ty),
+                local_ty(3, &fn_ty),
+                local_ty(4, &adt_ty(1))
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        assign_local(
+                            2,
+                            &option_ty,
+                            serde_json::json!({"Use": [{"Read": env_field}, "No"]}),
+                        ),
+                        assign_local(
+                            3,
+                            &fn_ty,
+                            serde_json::json!({"Use": [{"Read": payload_place}, "No"]}),
+                        )
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 21},
+                                "generics": empty_generics()
+                            }},
+                            "args": [move_local(3, &fn_ty)]
+                        },
+                        "dest": typed_local(4, &adt_ty(1)),
+                        "target": 1,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let enclosing = serde_json::json!({
+        "def_id": 31,
+        "item_meta": item_meta_json(&["c", "mod", "build"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [option_ty.clone()],
+            "output": unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &option_ty),
+                local_ty(2, &env)
+            ]},
+            "body": [{
+                "statements": [assign_local(
+                    2,
+                    &env,
+                    serde_json::json!({"Aggregate": [{"Adt": [2, null]}, [
+                        move_local(1, &option_ty)
+                    ]]}),
+                )],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = fnptr_family_llbc(
+        vec![
+            option_enum(0),
+            table_type(1, &["c", "mod", "Table"], &["slot"]),
+            closure_env_type(2, &["c", "mod", "Env"], 30, &option_ty),
+        ],
+        vec![
+            unit_fun(1, &["c", "mod", "f"]),
+            unit_fun(2, &["c", "mod", "g"]),
+            table_param_constructor(21, &["c", "mod", "make"], 1),
+            call_ctor_with_fn(22, &["c", "mod", "call_g"], 21, 2, 1),
+            closure_body,
+            enclosing,
+            call_option_fn_arg(32, &["c", "mod", "call_f"], 31, Some(1), 0),
+            call_option_fn_arg(33, &["c", "mod", "call_none"], 31, None, 0),
+        ],
+        vec![],
+    );
+    let rows = discover_fnptr_field_families(&llbc);
+    assert_eq!(
+        family_members(&rows, "mod::Table", "slot"),
+        ["c::mod::f", "c::mod::g"],
+        "closure capture of enclosing Option param unions f; direct make unions g; None does not poison: {rows:?}"
+    );
+}
+
+fn call_option_fn_arg(
+    def_id: u64,
+    path: &[&str],
+    callee_id: u64,
+    stored_fun: Option<u64>,
+    option_id: u64,
+) -> serde_json::Value {
+    let fn_ty = fnptr_ty();
+    let option_ty = option_adt_node(option_id, fn_ty.clone());
+    let (prep, arg, extra_local) = match stored_fun {
+        Some(fun) => (
+            vec![
+                assign_local(1, &fn_ty, fn_def_to_fn_ptr(fn_def_const(fun))),
+                assign_local(
+                    2,
+                    &option_ty,
+                    serde_json::json!({"Aggregate": [{"Adt": [option_id, 1]}, [
+                        move_local(1, &fn_ty)
+                    ]]}),
+                ),
+            ],
+            move_local(2, &option_ty),
+            Some(local_ty(2, &option_ty)),
+        ),
+        None => (
+            vec![assign_local(
+                1,
+                &option_ty,
+                serde_json::json!({"Aggregate": [{"Adt": [option_id, 0]}, []]}),
+            )],
+            move_local(1, &option_ty),
+            None,
+        ),
+    };
+    let mut locals = vec![local_ty(0, &unit_ty()), local_ty(1, &fn_ty)];
+    if stored_fun.is_none() {
+        locals[1] = local_ty(1, &option_ty);
+    }
+    if let Some(extra) = extra_local {
+        locals.push(extra);
+    }
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": locals},
+            "body": [
+                {
+                    "statements": prep,
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": callee_id},
+                                "generics": empty_generics()
+                            }},
+                            "args": [arg]
+                        },
+                        "dest": typed_local(0, &unit_ty()),
+                        "target": 1,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    })
+}
+
 fn opaque_fun(
     def_id: u64,
     path: &[&str],

@@ -24,7 +24,7 @@
 //! `Rc::as_ptr` per variant.
 
 use indexmap::IndexMap;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -39,7 +39,7 @@ use super::model::{
 use super::policy::Specializer;
 use super::signature::ParamType;
 use crate::flowspace::argument::{CallShape, Signature};
-use crate::flowspace::model::{ConstValue, Constant, HostObject, host_getattr};
+use crate::flowspace::model::{BlockKey, ConstValue, Constant, HostObject, host_getattr};
 use crate::flowspace::pygraph::PyGraph;
 use crate::parse::CallPath;
 use crate::tool::algo::unionfind::SharedUnionFindInfo;
@@ -251,13 +251,36 @@ impl CallFamily {
 
     /// RPython `CallFamily.calltable_add_row(callshape, row)`
     /// (description.py).
-    pub(crate) fn calltable_add_row(&mut self, callshape: CallShape, row: CallTableRow) {
-        if self.calltable_lookup_row(&callshape, &row).is_none() {
-            self.modified = true;
-            let table = self.calltables.entry(callshape).or_default();
-            table.push(row);
-            self.total_calltable_size += 1;
+    /// Returns whether the row was new; [`CallTableJournal`] removes only
+    /// rows its own scope added.
+    pub(crate) fn calltable_add_row(&mut self, callshape: CallShape, row: CallTableRow) -> bool {
+        if self.calltable_lookup_row(&callshape, &row).is_some() {
+            return false;
         }
+        self.modified = true;
+        let table = self.calltables.entry(callshape).or_default();
+        table.push(row);
+        self.total_calltable_size += 1;
+        true
+    }
+
+    /// Undo of [`Self::calltable_add_row`]. Returns whether the row was
+    /// present.
+    fn calltable_remove_row(&mut self, callshape: &CallShape, row: &CallTableRow) -> bool {
+        let Some(index) = self.calltable_lookup_row(callshape, row) else {
+            return false;
+        };
+        let table = self
+            .calltables
+            .get_mut(callshape)
+            .expect("calltable_lookup_row found the shape");
+        table.remove(index);
+        if table.is_empty() {
+            self.calltables.shift_remove(callshape);
+        }
+        self.modified = true;
+        self.total_calltable_size -= 1;
+        true
     }
 
     /// RPython `CallFamily.find_row(bookkeeper, descs, args, op)`
@@ -276,6 +299,101 @@ impl CallFamily {
             AnnotatorError::new("LookupError: calltable row not found in CallFamily")
         })?;
         Ok((shape, index))
+    }
+}
+
+/// One row a `consider_call_site` recorded.
+struct ConsideredRow {
+    /// `descs[0].rowkey()`; its union-find representative is the family
+    /// that holds the row, also after later merges.
+    head: DescKey,
+    shape: CallShape,
+    row: CallTableRow,
+    /// `calltable_add_row` found no equal row.
+    added: bool,
+}
+
+/// Calltable rows recorded while an added-blocks scope is active.
+///
+/// `Bookkeeper.compute_at_fixpoint` records a row after `pbc_call` has
+/// unioned the row's graphs. When the scope is dropped uncommitted,
+/// `ListItemJournal` splits the lists that union had merged, so the row
+/// must go too: `normalize_calltable_row_annotation` would otherwise repeat
+/// the union on the frozen annotator, where the readers of the widened list
+/// cannot reflow. A family merge stays; a larger family is conservative.
+///
+/// A substitution mark cleared inside the scope is recorded for the same
+/// reason: the drop takes the member's annotation back, and an unmarked
+/// member without one would be named in every later row.
+pub(crate) struct CallTableJournal {
+    rows: Vec<ConsideredRow>,
+    cleared_marks: Vec<Rc<RefCell<FunctionDesc>>>,
+}
+
+impl CallTableJournal {
+    pub(crate) fn new() -> Self {
+        CallTableJournal {
+            rows: Vec::new(),
+            cleared_marks: Vec::new(),
+        }
+    }
+
+    fn note(&mut self, considered: ConsideredRow) {
+        self.rows.push(considered);
+    }
+
+    /// `func` is about to lose [`FunctionDesc::fnptr_member_substituted`].
+    pub(crate) fn note_cleared_mark(&mut self, func: &Rc<RefCell<FunctionDesc>>) {
+        self.cleared_marks.push(Rc::clone(func));
+    }
+
+    /// A row a committed inner scope recorded stays when this scope rolls
+    /// back. The blocks that scope annotated do not, so its cleared marks
+    /// come back with this scope's own.
+    pub(crate) fn keep_committed_helper(&mut self, helper: &CallTableJournal) {
+        self.rows.retain(|outer| {
+            !helper
+                .rows
+                .iter()
+                .any(|inner| inner.shape == outer.shape && row_eq(&inner.row, &outer.row))
+        });
+        self.cleared_marks
+            .extend(helper.cleared_marks.iter().cloned());
+    }
+
+    /// Take over the record of an inner scope that is part of this one.
+    pub(crate) fn absorb(&mut self, inner: CallTableJournal) {
+        self.rows.extend(inner.rows);
+        self.cleared_marks.extend(inner.cleared_marks);
+    }
+
+    /// Set the cleared marks again and remove the rows this scope added.
+    /// Returns the families that lost a row, so the caller drops their
+    /// concrete calltables.
+    pub(crate) fn rollback(&mut self, bookkeeper: &Bookkeeper) -> Vec<Rc<RefCell<CallFamily>>> {
+        for func in std::mem::take(&mut self.cleared_marks) {
+            if let Ok(func) = func.try_borrow() {
+                func.mark_fnptr_member_substituted();
+            }
+        }
+        let rows = std::mem::take(&mut self.rows);
+        let mut shrunk: Vec<Rc<RefCell<CallFamily>>> = Vec::new();
+        let Ok(mut families) = bookkeeper.pbc_maximal_call_families.try_borrow_mut() else {
+            return shrunk;
+        };
+        for considered in rows.into_iter().rev().filter(|row| row.added) {
+            let rep = families.find_rep(considered.head);
+            let Some(family) = families.get(&rep).cloned() else {
+                continue;
+            };
+            let removed = family.try_borrow_mut().is_ok_and(|mut family| {
+                family.calltable_remove_row(&considered.shape, &considered.row)
+            });
+            if removed && !shrunk.iter().any(|seen| Rc::ptr_eq(seen, &family)) {
+                shrunk.push(family);
+            }
+        }
+        shrunk
     }
 }
 
@@ -523,6 +641,40 @@ impl Desc {
             rep = new_rep;
         }
         Ok(changed)
+    }
+
+    /// The tail the three `consider_call_site`s share (description.py):
+    /// `family.calltable_add_row(shape, row)`, then
+    /// `descs[0].mergecallfamilies(*descs[1:])`.
+    ///
+    /// `row` is empty when every member is
+    /// [`FunctionDesc::fnptr_member_substituted`]; `normalize_calltable_row_*`
+    /// needs a graph, so no row is recorded then. The merge does not depend
+    /// on the row.
+    fn record_call_site(
+        &self,
+        others: &[&Desc],
+        shape: CallShape,
+        row: CallTableRow,
+    ) -> Result<(), AnnotatorError> {
+        if !row.is_empty() {
+            let family = self.getcallfamily()?;
+            let added = family
+                .borrow_mut()
+                .calltable_add_row(shape.clone(), row.clone());
+            if let Some(annotator) = self.bookkeeper.try_annotator()
+                && let Some(journal) = annotator.calltable_journal.borrow_mut().as_mut()
+            {
+                journal.note(ConsideredRow {
+                    head: self.identity,
+                    shape,
+                    row,
+                    added,
+                });
+            }
+        }
+        self.mergecallfamilies(others)?;
+        Ok(())
     }
 
     /// RPython `Desc.queryattrfamily()` (description.py).
@@ -954,6 +1106,41 @@ impl DescEntry {
         }
     }
 
+    /// Family-path leftover substituted this function member from the
+    /// fn-pointer signature. Direct calls do not set the flag.
+    /// A MethodDesc / MethodOfFrozenDesc follows its `funcdesc`.
+    pub(crate) fn fnptr_member_substituted(&self) -> bool {
+        match self {
+            DescEntry::Func(fe) => fe.func().borrow().fnptr_member_substituted(),
+            DescEntry::Method(rc) => {
+                let fd = rc.borrow().funcdesc.func();
+                fd.borrow().fnptr_member_substituted()
+            }
+            DescEntry::MethodOfFrozen(rc) => {
+                let fd = rc.borrow().funcdesc.func();
+                fd.borrow().fnptr_member_substituted()
+            }
+            DescEntry::Frozen(_) | DescEntry::Class(_) => false,
+        }
+    }
+
+    /// The function, or a method's `funcdesc`, has a graph the annotator
+    /// holds.
+    fn has_annotated_graph(&self) -> bool {
+        match self {
+            DescEntry::Func(fe) => fe.func().borrow().has_annotated_graph(),
+            DescEntry::Method(rc) => {
+                let fd = rc.borrow().funcdesc.func();
+                fd.borrow().has_annotated_graph()
+            }
+            DescEntry::MethodOfFrozen(rc) => {
+                let fd = rc.borrow().funcdesc.func();
+                fd.borrow().has_annotated_graph()
+            }
+            DescEntry::Frozen(_) | DescEntry::Class(_) => false,
+        }
+    }
+
     /// Upstream `desc.get_graph(args, op)` polymorphic dispatch used by
     /// `build_calltable_row` (description.py).
     pub(crate) fn get_graph(
@@ -1202,6 +1389,17 @@ pub struct FunctionDesc {
     /// desc was built without a FunDecl (`FunctionDesc::new` fixtures,
     /// pure host-name stubs).
     pub(crate) funcobj_keys: Vec<FuncobjKey>,
+    /// This desc was a harvested fn-pointer family member whose graph
+    /// failed to lift or Phase-A annotate. A call through the family
+    /// VALUE substitutes [`Self::fnptr_type_result`] and does not raise
+    /// into the caller. Direct calls still fail (`cachedgraph`).
+    fnptr_member_substituted: Cell<bool>,
+    /// Declared result of the fn-pointer TYPE (`FuncType.RESULT` →
+    /// `lltype_to_annotation`). Stamped from `FunctionEntry.declared_funcptr_type`
+    /// when the family is harvested.
+    fnptr_type_result: RefCell<Option<SomeValue>>,
+    /// The member's own declared `FuncType`, from the same source.
+    fnptr_declared_type: RefCell<Option<crate::translator::rtyper::lltypesystem::lltype::FuncType>>,
 }
 
 /// Upstream `_signature_` tuple (params_s, result_s) attached to
@@ -1231,6 +1429,15 @@ pub fn build_calltable_row(
 ) -> Result<CallTableRow, AnnotatorError> {
     let mut row = CallTableRow::new();
     for desc in descs {
+        // A substituted member has no graph. The row keeps the others:
+        // a family member without a row entry is a hole `LLCallTable.lookup`
+        // and `FunctionsPBCRepr.convert_desc` (`rpbc.py`) already accept.
+        // The mark dates from the first family call that could not annotate
+        // the member; when another subject annotated it since, a call whose
+        // only callee it is has that graph as its row.
+        if desc.fnptr_member_substituted() && !(descs.len() == 1 && desc.has_annotated_graph()) {
+            continue;
+        }
         let graph = desc.get_graph(args, op_key.clone())?;
         row.insert(desc.rowkey()?, graph);
     }
@@ -1261,6 +1468,9 @@ impl FunctionDesc {
             annsignature: None,
             enforceargs: std::cell::OnceCell::new(),
             funcobj_keys: Vec::new(),
+            fnptr_member_substituted: Cell::new(false),
+            fnptr_type_result: RefCell::new(None),
+            fnptr_declared_type: RefCell::new(None),
         }
     }
 
@@ -1462,6 +1672,67 @@ impl FunctionDesc {
 
     pub(crate) fn lift_error_message(&self) -> Option<String> {
         self.lift_error.borrow().clone()
+    }
+
+    /// A call through the fn-pointer family VALUE typed this member from
+    /// the pointer signature, as `SomePtr.call` types a call on
+    /// `Ptr(FuncType)` (`llannotation.py`). Upstream decides that per
+    /// pointer value, `SomePBC` or `SomePtr`; a mark on one member of a
+    /// `SomePBC` has no upstream counterpart. The target is that same
+    /// family-level choice.
+    pub(crate) fn fnptr_member_substituted(&self) -> bool {
+        self.fnptr_member_substituted.get()
+    }
+
+    /// Some specialization's start block is in `RPythonAnnotator.annotated`.
+    /// A failed subject takes its blocks out again.
+    pub(crate) fn has_annotated_graph(&self) -> bool {
+        let Some(annotator) = self.base.bookkeeper.try_annotator() else {
+            return false;
+        };
+        let annotated = annotator.annotated.borrow();
+        self.cache.borrow().values().any(|pygraph| {
+            let start = BlockKey::of(&pygraph.graph.borrow().startblock);
+            matches!(annotated.get(&start), Some(Some(_)))
+        })
+    }
+
+    pub(crate) fn mark_fnptr_member_substituted(&self) {
+        self.fnptr_member_substituted.set(true);
+    }
+
+    pub(crate) fn clear_fnptr_member_substituted(&self) {
+        self.fnptr_member_substituted.set(false);
+    }
+
+    /// `lltype_to_annotation(FuncType.RESULT)` of the harvested fn-pointer
+    /// type (`llannotation.py` `SomePtr.call`).
+    pub(crate) fn set_fnptr_type_result(&self, s_result: SomeValue) {
+        *self.fnptr_type_result.borrow_mut() = Some(s_result);
+    }
+
+    pub(crate) fn fnptr_signature_result(&self) -> SomeValue {
+        self.fnptr_type_result
+            .borrow()
+            .clone()
+            .unwrap_or_else(s_impossible_value)
+    }
+
+    pub(crate) fn has_fnptr_type_result(&self) -> bool {
+        self.fnptr_type_result.borrow().is_some()
+    }
+
+    pub(crate) fn set_fnptr_declared_type(
+        &self,
+        functype: crate::translator::rtyper::lltypesystem::lltype::FuncType,
+    ) {
+        *self.fnptr_declared_type.borrow_mut() = Some(functype);
+    }
+
+    pub(crate) fn fnptr_declared_type(
+        &self,
+    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::FuncType> {
+        self.fnptr_declared_type.borrow().clone()
     }
 
     /// RPython `FunctionDesc.rowkey()` (description.py).
@@ -2602,15 +2873,12 @@ impl FunctionDesc {
         if descs.is_empty() {
             return Ok(());
         }
-        let family = descs[0].borrow().base.getcallfamily()?;
         let shape = args.rawshape();
         let desc_entries: Vec<DescEntry> = descs.iter().cloned().map(DescEntry::function).collect();
         let row = build_calltable_row(&desc_entries, args, op_key)?;
-        family.borrow_mut().calltable_add_row(shape, row);
         let borrowed: Vec<_> = descs.iter().skip(1).map(|d| d.borrow()).collect();
         let others: Vec<&Desc> = borrowed.iter().map(|d| &d.base).collect();
-        descs[0].borrow().base.mergecallfamilies(&others)?;
-        Ok(())
+        descs[0].borrow().base.record_call_site(&others, shape, row)
     }
 
     /// RPython `FunctionDesc.get_s_signatures(shape)`
@@ -2988,12 +3256,10 @@ impl MethodDesc {
         // calltable rows (`build_calltable_row` keys by `desc.rowkey()`)
         // and the rtyper-side retrieval (`funcdesc.getcallfamily()`).
         let head_funcdesc = descs[0].borrow().funcdesc.func();
-        let family = head_funcdesc.borrow().base.getcallfamily()?;
         let mut shape = args.rawshape();
         shape.shape_cnt += 1;
         let desc_entries: Vec<DescEntry> = descs.iter().cloned().map(DescEntry::Method).collect();
         let row = build_calltable_row(&desc_entries, args, op_key)?;
-        family.borrow_mut().calltable_add_row(shape, row);
         let other_funcdescs: Vec<Rc<RefCell<FunctionDesc>>> = descs
             .iter()
             .skip(1)
@@ -3001,8 +3267,10 @@ impl MethodDesc {
             .collect();
         let borrowed: Vec<_> = other_funcdescs.iter().map(|d| d.borrow()).collect();
         let others: Vec<&Desc> = borrowed.iter().map(|d| &d.base).collect();
-        head_funcdesc.borrow().base.mergecallfamilies(&others)?;
-        Ok(())
+        head_funcdesc
+            .borrow()
+            .base
+            .record_call_site(&others, shape, row)
     }
 
     /// RPython `MethodDesc.simplify_desc_set(descs)` (description.py).
@@ -3486,7 +3754,6 @@ impl MethodOfFrozenDesc {
         // identity — see `MethodDesc::consider_call_site` for the
         // rationale (description.py, :636-637).
         let head_funcdesc = descs[0].borrow().funcdesc.func();
-        let family = head_funcdesc.borrow().base.getcallfamily()?;
         let mut shape = args.rawshape();
         shape.shape_cnt += 1;
         let desc_entries: Vec<DescEntry> = descs
@@ -3495,7 +3762,6 @@ impl MethodOfFrozenDesc {
             .map(DescEntry::MethodOfFrozen)
             .collect();
         let row = build_calltable_row(&desc_entries, args, op_key)?;
-        family.borrow_mut().calltable_add_row(shape, row);
         let other_funcdescs: Vec<Rc<RefCell<FunctionDesc>>> = descs
             .iter()
             .skip(1)
@@ -3503,8 +3769,10 @@ impl MethodOfFrozenDesc {
             .collect();
         let borrowed: Vec<_> = other_funcdescs.iter().map(|d| d.borrow()).collect();
         let others: Vec<&Desc> = borrowed.iter().map(|d| &d.base).collect();
-        head_funcdesc.borrow().base.mergecallfamilies(&others)?;
-        Ok(())
+        head_funcdesc
+            .borrow()
+            .base
+            .record_call_site(&others, shape, row)
     }
 }
 
@@ -5727,6 +5995,169 @@ mod tests {
             }
             other => panic!("expected SomeInstance, got {other:?}"),
         }
+    }
+
+    /// A failed subject that finished a memo table takes the dispatch
+    /// graph's annotations with it. The next call reads the table's values
+    /// and schedules the graph again.
+    #[test]
+    fn memo_table_finished_by_a_failed_subject_is_finished_again() {
+        use crate::flowspace::model::HostCall;
+        use std::sync::Arc;
+
+        let (ann, bk) = ann_bk();
+        let mut func = compiled_graph_func("def f(x):\n    return 0\n", Vec::new());
+        func.annspecialcase = Some("specialize:memo".to_string());
+        func.host_call = Some(HostCall(Arc::new(|_args: &[ConstValue]| {
+            Ok(ConstValue::Int(7))
+        })));
+        let entry = bk
+            .getdesc(&HostObject::new_user_function(func))
+            .expect("getdesc");
+        let memo = entry
+            .as_func_entry()
+            .and_then(|fe| fe.as_memo())
+            .expect("memo");
+        let mut s_true = super::super::model::SomeBool::new();
+        s_true.base.const_box = Some(Constant::new(ConstValue::Bool(true)));
+        let args = ArgumentsForTranslation::new(vec![Some(SomeValue::Bool(s_true))], None, None);
+        let call_and_complete = || {
+            let s = memo
+                .borrow()
+                .pycall(None, &args, &SomeValue::Impossible, None)
+                .expect("memo pycall");
+            ann.complete_pending_blocks_and_specializations()
+                .expect("finish and annotate the dispatch graph");
+            assert!(matches!(s, SomeValue::Integer(_)), "got {s:?}");
+        };
+
+        let failed = ann.enter_subject_scope();
+        call_and_complete();
+        drop(failed);
+        call_and_complete();
+        // The table is finished; the call reads the graph's return variable.
+        call_and_complete();
+    }
+
+    /// Two plain functions whose standard graphs are already built.
+    fn two_graph_descs(bk: &Rc<Bookkeeper>) -> [Rc<RefCell<FunctionDesc>>; 2] {
+        ["first", "second"].map(|name| {
+            let fd = Rc::new(RefCell::new(FunctionDesc::new(
+                bk.clone(),
+                None,
+                name,
+                Signature::new(vec!["x".to_string()], None, None),
+                None,
+                None,
+            )));
+            fd.borrow().cache.borrow_mut().insert(
+                GraphCacheKey::None,
+                crate::translator::rtyper::rpbc::tests::make_pygraph(name),
+            );
+            fd
+        })
+    }
+
+    fn calltable_size(fd: &Rc<RefCell<FunctionDesc>>) -> usize {
+        let family = fd.borrow().base.getcallfamily().expect("call family");
+        let family = family.borrow();
+        let rows: usize = family.calltables.values().map(Vec::len).sum();
+        assert_eq!(rows, family.total_calltable_size);
+        rows
+    }
+
+    fn one_int_arg() -> ArgumentsForTranslation {
+        ArgumentsForTranslation::new(
+            vec![Some(SomeValue::Integer(SomeInteger::default()))],
+            None,
+            None,
+        )
+    }
+
+    /// The list unions behind a row are undone with a failed subject, so
+    /// the row is undone too. The families stay merged.
+    #[test]
+    fn uncommitted_scope_removes_the_calltable_rows_it_added() {
+        let (ann, bk) = ann_bk();
+        let descs = two_graph_descs(&bk);
+        let args = one_int_arg();
+        FunctionDesc::consider_call_site(&descs[..1], &args, &SomeValue::Impossible, None)
+            .expect("row outside a scope");
+        {
+            let _failed = ann.enter_added_blocks_scope();
+            // An equal row is already recorded; the scope did not add it.
+            FunctionDesc::consider_call_site(&descs[..1], &args, &SomeValue::Impossible, None)
+                .expect("known row");
+            FunctionDesc::consider_call_site(&descs, &args, &SomeValue::Impossible, None)
+                .expect("new row");
+            assert_eq!(calltable_size(&descs[1]), 2);
+        }
+        assert_eq!(calltable_size(&descs[0]), 1);
+        let family = descs[1].borrow().base.getcallfamily().expect("call family");
+        assert!(
+            family
+                .borrow()
+                .descs
+                .contains_key(&descs[0].borrow().base.identity)
+        );
+    }
+
+    /// The mark of a failed family call does not take a later annotated
+    /// graph out of the row of a call that has no other callee.
+    #[test]
+    fn a_sole_callee_annotated_after_its_substitution_has_a_row() {
+        let (ann, bk) = ann_bk();
+        let descs = two_graph_descs(&bk);
+        let args = one_int_arg();
+        let consider = |callees: &[Rc<RefCell<FunctionDesc>>]| {
+            FunctionDesc::consider_call_site(callees, &args, &SomeValue::Impossible, None)
+                .expect("consider_call_site")
+        };
+        descs[1].borrow().mark_fnptr_member_substituted();
+        consider(&descs[1..]);
+        assert_eq!(calltable_size(&descs[1]), 0, "no annotated graph yet");
+
+        let graph = descs[1].borrow().cache.borrow()[&GraphCacheKey::None]
+            .graph
+            .clone();
+        let start = BlockKey::of(&graph.borrow().startblock);
+        ann.annotated.borrow_mut().insert(start, Some(graph));
+        consider(&descs[1..]);
+        assert_eq!(calltable_size(&descs[1]), 1);
+
+        consider(&descs);
+        let family = descs[0].borrow().base.getcallfamily().expect("call family");
+        let family = family.borrow();
+        let rows: Vec<_> = family.calltables.values().flatten().collect();
+        let second = descs[1].borrow().base.identity;
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().all(|row| row.len() == 1),
+            "the shared call keeps the member as a hole"
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row.contains_key(&second)).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn committed_scope_keeps_its_calltable_rows_when_the_outer_scope_fails() {
+        let (ann, bk) = ann_bk();
+        let descs = two_graph_descs(&bk);
+        let args = one_int_arg();
+        {
+            let _failed = ann.enter_added_blocks_scope();
+            FunctionDesc::consider_call_site(&descs, &args, &SomeValue::Impossible, None)
+                .expect("outer row");
+            let helper = ann.enter_added_blocks_scope();
+            FunctionDesc::consider_call_site(&descs, &args, &SomeValue::Impossible, None)
+                .expect("the helper depends on the same row");
+            FunctionDesc::consider_call_site(&descs[1..], &args, &SomeValue::Impossible, None)
+                .expect("helper row");
+            helper.commit();
+        }
+        assert_eq!(calltable_size(&descs[0]), 2);
     }
 
     /// `build_calltable_row` asserts `isinstance(graph, FunctionGraph)`

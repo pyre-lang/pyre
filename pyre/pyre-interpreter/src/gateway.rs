@@ -506,54 +506,6 @@ pub struct BuiltinCodePassThroughArguments0 {
     pub code: PyObjectRef,
 }
 
-#[derive(Debug, Clone)]
-pub struct BuiltinCodePassThroughArguments1 {
-    pub code: PyObjectRef,
-}
-
-impl BuiltinCodePassThroughArguments1 {
-    /// gateway.py `BuiltinCodePassThroughArguments1.funcrun_obj`: call the
-    /// builtin with `[w_obj] + args.arguments_w`.
-    ///
-    /// Publish `[code]`, `[w_obj]`, and the three argument arrays before any
-    /// collecting call, then one `normalize` of the whole run
-    /// (`RootScope::publish` / `normalize`). Rebuild the flat
-    /// `[w_obj, ...args]` from the rooted args array.
-    ///
-    /// Not inlined into `funccall_valuestack`: a rest-copy loop in that
-    /// graph is `loop-without-unroll_safe` under `access_directly`.
-    #[inline(never)]
-    pub fn funcrun_obj(
-        code: PyObjectRef,
-        w_obj: PyObjectRef,
-        args: &crate::argument::Arguments,
-    ) -> PyObjectRef {
-        let n_rest = unsafe { (*args.arguments_w).len() };
-        let roots = pyre_object::gc_roots::push_roots();
-        let root_base = roots.base();
-        let _ = roots.publish(&[code]);
-        let _ = roots.publish(&[w_obj]);
-        let arr_base = roots.publish(&[
-            args.arguments_w as PyObjectRef,
-            args.keyword_names_w as PyObjectRef,
-            args.keywords_w as PyObjectRef,
-        ]);
-        roots.normalize(root_base, 5);
-        let arr = roots.get(arr_base) as *mut pyre_object::FixedObjectArray;
-        let rest = unsafe { (*arr).as_slice() };
-        let mut live = vec![pyre_object::PY_NULL; 1 + n_rest];
-        live[0] = roots.get(root_base + 1);
-        live[1..].copy_from_slice(rest);
-        match unsafe { crate::builtin_code_call(roots.get(root_base), &live) } {
-            Ok(v) => v,
-            Err(e) => {
-                crate::call::set_call_error(e);
-                pyre_object::PY_NULL
-            }
-        }
-    }
-}
-
 /// `gateway.py` `BuiltinCode0.fastfunc_0` — `make_fastfunc` body taking no
 /// wrapped arguments. Pyre omits `space`; unwraps are free functions.
 pub type BuiltinFastFn0 = fn() -> Result<PyObjectRef, crate::PyError>;
@@ -1338,25 +1290,6 @@ pub fn builtin_code_new_with_doc(
     builtin_code_new_full(name, func, docstring, HOPELESS, std::ptr::null())
 }
 
-/// Allocate a new `BuiltinCode` with `fast_natural_arity = PASSTHROUGHARGS1`.
-///
-/// PyPy gateway.py — picks `BuiltinCodePassThroughArguments1` when the
-/// `unwrap_spec` is `[W_Root, Arguments]`. `funcrun_obj` then receives the
-/// first positional unwrapped (`w_obj`) and the rest as an `Arguments`
-/// object. Pyre's single `BuiltinCodeFn` signature already takes a flat
-/// slice, so the same closure shape works — the dispatch path in
-/// `function.rs:funccall_valuestack` peeks `args[0]` separately to mirror
-/// `function.py:194-199`, but the closure still receives `[w_obj, ...rest]`.
-pub fn builtin_code_new_passthrough_args1(name: &'static str, func: BuiltinCodeFn) -> PyObjectRef {
-    builtin_code_new_full(
-        name,
-        func,
-        None,
-        BuiltinCodeFlags::PASSTHROUGHARGS1.bits(),
-        std::ptr::null(),
-    )
-}
-
 /// `BuiltinCodePassThroughArguments0`: keyword calls invoke `func_args`
 /// with an `Arguments` object (`gateway.py` `funcrun` → `func__args__`).
 /// Positional calls keep `func` so a no-keyword `dict()` / `min(a, b)`
@@ -1373,16 +1306,22 @@ pub fn builtin_code_new_passthrough0(
     code
 }
 
-/// `BuiltinCodePassThroughArguments1`: keyword calls invoke `func_args`
-/// as `func__args__(space, w_obj, args)`.  `fast_natural_arity` stays
-/// `PASSTHROUGHARGS1` so `funccall` still peels the receiver for a
-/// positional call and hands `func` the flat slice.
+/// `BuiltinCodePassThroughArguments1`: `func_args` is
+/// `func__args__(space, w_obj, args)`, called by
+/// [`builtin_code_passthrough1_funcrun_obj`] and by keyword calls. `func` takes the flat
+/// slice of a call that arrives without an `Arguments`.
 pub fn builtin_code_new_passthrough1(
     name: &'static str,
     func: BuiltinCodeFn,
     func_args: BuiltinCodePassThroughFn1,
 ) -> PyObjectRef {
-    let code = builtin_code_new_passthrough_args1(name, func);
+    let code = builtin_code_new_full(
+        name,
+        func,
+        None,
+        BuiltinCodeFlags::PASSTHROUGHARGS1.bits(),
+        std::ptr::null(),
+    );
     unsafe {
         (*(code as *mut BuiltinCode)).func_args1 = Some(func_args);
     }
@@ -1635,7 +1574,10 @@ pub unsafe fn builtin_code_fastcall_0(
     let bc = code as *const BuiltinCode;
     // pyre-only fallback: PyPy `BuiltinCode0` always has `fastfunc_0`.
     match unsafe { ((*bc).fastfunc_0, (*bc).wrapper.is_null()) } {
-        (Some(fastfunc), true) => crate::host_seam::catch_sandbox_stub(fastfunc),
+        // The closure calls the slot's value; passing the pointer itself
+        // leaves the call inside the generic helper, away from the slot.
+        #[allow(clippy::redundant_closure)]
+        (Some(fastfunc), true) => crate::host_seam::catch_sandbox_stub(|| fastfunc()),
         _ => unsafe { builtin_code_call(code, &[]) },
     }
 }
@@ -1974,10 +1916,17 @@ pub(crate) unsafe fn builtin_code_check_receiver(
     }
     let receiver = positional.first().copied().filter(|r| !r.is_null());
     let owner = unsafe { &*owner };
-    let accepted = matches!(receiver, Some(receiver)
-        if owner.is_instance.is_none_or(|is_instance| unsafe { is_instance(receiver) }));
-    if accepted {
-        return Ok(());
+    if let Some(receiver) = receiver {
+        // The call reads its function from the `is_instance` field, so the
+        // call family is that field's value set (`rpbc.py
+        // FunctionReprBase.call`).
+        let accepted = match owner.is_instance {
+            Some(is_instance) => unsafe { is_instance(receiver) },
+            None => true,
+        };
+        if accepted {
+            return Ok(());
+        }
     }
     receiver_mismatch(owner.type_name, unsafe { (*code).name }, receiver)?;
     Ok(())
@@ -2645,6 +2594,28 @@ pub unsafe fn builtin_code_passthrough0(obj: PyObjectRef) -> Option<BuiltinCodeP
 #[inline]
 pub unsafe fn builtin_code_passthrough1(obj: PyObjectRef) -> Option<BuiltinCodePassThroughFn1> {
     unsafe { (*(obj as *const BuiltinCode)).func_args1 }
+}
+
+/// `gateway.py BuiltinCodePassThroughArguments1.funcrun_obj`:
+/// `self.func__args__(space, w_obj, args)`. The receiver is checked here, as
+/// the `except DescrMismatch` arm does upstream: a body reads the layout of
+/// `w_obj` without testing it.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode` whose `func_args1` is set.
+#[pyre_macros::gc_roots]
+pub unsafe fn builtin_code_passthrough1_funcrun_obj(
+    code: PyObjectRef,
+    w_obj: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> Result<PyObjectRef, crate::PyError> {
+    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w_obj]) }?;
+    match unsafe { (*(code as *const BuiltinCode)).func_args1 } {
+        Some(func_args) => func_args(w_obj, args),
+        None => {
+            unreachable!("builtin_code_passthrough1_funcrun_obj on a non-passthrough BuiltinCode")
+        }
+    }
 }
 
 /// `W_PyCWrapperObject.func` plus `descr_call(..., __args__)`, when this
@@ -3325,16 +3296,6 @@ pub fn make_method_descriptor_passthrough1_with_doc(
         (*(code as *mut BuiltinCode)).docstring = Some(docstring);
     }
     crate::function_new_method_descriptor(code as *const (), name.to_string())
-}
-
-/// `make_builtin_function` with `fast_natural_arity = PASSTHROUGHARGS1` —
-/// PyPy `BuiltinCodePassThroughArguments1` registration shape.
-pub fn make_builtin_function_passthrough_args1(
-    name: &'static str,
-    func: BuiltinCodeFn,
-) -> PyObjectRef {
-    let code = builtin_code_new_passthrough_args1(name, func);
-    crate::function_new_with_fixed_code(code as *const (), name.to_string(), pyre_object::PY_NULL)
 }
 
 /// Module-level `BuiltinCodePassThroughArguments0` (`funcrun` → `func__args__`).

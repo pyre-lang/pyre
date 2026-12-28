@@ -302,31 +302,12 @@ pub fn call_published(which: usize, args: &[PyObjectRef]) -> PyResult {
 }
 
 fn call_published_args(which: usize, args: &crate::argument::Arguments) -> PyResult {
-    let roots = pyre_object::gc_roots::push_roots();
-    let pos = args.args_slice();
-    let names = args.keyword_names_slice();
-    let values = args.keywords_slice();
-    let pos_base = roots.pin_roots(pos);
-    let names_base = roots.pin_roots(names);
-    let values_base = roots.pin_roots(values);
-    let npos = pos.len();
-    let nnames = names.len();
+    let _roots = pyre_object::gc_roots::push_roots();
+    let (base, mut args) = crate::root_arguments!(pyre_object::PY_NULL, args);
     install_applevel_builtins();
     let w_func = app_handle(which)?;
-    let func_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_func);
-    let pos_now: Vec<PyObjectRef> = (0..npos).map(|i| roots.get(pos_base + i)).collect();
-    let names_now: Vec<PyObjectRef> = (0..nnames).map(|i| roots.get(names_base + i)).collect();
-    let values_now: Vec<PyObjectRef> = (0..nnames).map(|i| roots.get(values_base + i)).collect();
-    let forwarded = crate::rooted_arguments!(crate::argument::Arguments::with_kw(
-        &pos_now,
-        &names_now,
-        &values_now
-    )?);
-    crate::call::call_args(
-        pyre_object::gc_roots::shadow_stack_get(func_slot),
-        &forwarded,
-    )
+    crate::reload_arguments!(args, base);
+    crate::call::call_args(w_func, &args)
 }
 
 /// Trampoline occupying `builtins.sorted` until

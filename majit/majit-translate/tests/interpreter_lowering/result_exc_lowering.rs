@@ -21,8 +21,8 @@ use majit_translate::front::mir::{
     LowerContext, RootStackState, erased_root_bracket_guards, lower_fun_decl_with_static_addrs,
 };
 use majit_translate::model::{
-    CallTarget, ExitCase, ExitSwitch, LinkArg, OpKind, SpaceOperation, ValueType,
-    cast_instance_root,
+    CallTarget, ConcreteType, ExitCase, ExitSwitch, FunctionGraph, LinkArg, OpKind, SpaceOperation,
+    ValueType, cast_instance_root, is_core_ptr_null_call,
 };
 use majit_translate::{CallPath, ErrorCarrierSpec, GraphTransformConfig, HostStaticAddrs};
 use std::collections::{HashMap, HashSet};
@@ -82,13 +82,9 @@ fn lower_function_to_runtime_edges(
     function_name: &str,
 ) -> Result<majit_translate::model::FunctionGraph, majit_translate::front::mir::LowerError> {
     let mut graph = lower_function(llbc, function_name)?;
-    let hints = majit_translate::front::llbc_hints::harvest_exception_class_hints_from_llbcs(
-        std::slice::from_ref(llbc),
-    );
     majit_translate::codewriter::error_carrier_edges::lower_error_carrier_edges(
         &mut graph,
         &majit_translate::OwnedErrorCarrierSpec::own(ERROR_CARRIER),
-        &|name| majit_translate::front::llbc_hints::exception_class_name_belongs(&hints, name),
     );
     Ok(graph)
 }
@@ -624,6 +620,175 @@ fn check_len_result_returns_the_tail_call_payload() {
     assert!(returns >= 1, "_check_len_result returns");
 }
 
+/// `classmethod_def` returns `Result<*mut CPyMethodDef, PyError>`. A
+/// `match is_null()` true arm is a literal `Err` via `PyError::new`; the
+/// false arm is `Ok(raw ptr)`. Recasting that pointer onto the pointee
+/// class painted GcRef on the CFG return against `FUNC.RESULT=i`
+/// (`call.py` `get_jitcode_calldescr`). The Err arm must raise; the Ok
+/// payload keeps the raw-pointer int kind.
+#[test]
+fn literal_err_arm_does_not_join_the_raw_pointer_return() {
+    use majit_translate::model::{ConcreteType, FunctionGraph, LinkArg};
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::cpyext::typeobject::classmethod_def",
+    )
+    .unwrap_or_else(|e| panic!("lower classmethod_def: {e}"));
+    let mut except_links = 0usize;
+    let mut return_links = 0usize;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            if let Some(root) = cast_instance_root(&op.kind) {
+                assert!(
+                    !root.contains("CPyMethodDef"),
+                    "raw *mut CPyMethodDef recast onto {root}"
+                );
+            }
+        }
+        for link in &block.exits {
+            if link.target == graph.exceptblock {
+                except_links += 1;
+            }
+            if link.target != graph.returnblock {
+                continue;
+            }
+            return_links += 1;
+            assert_eq!(link.args.len(), 1, "raw-pointer return has one arg");
+            let LinkArg::Value(var) = &link.args[0] else {
+                panic!("return arg is a value");
+            };
+            assert_ne!(
+                FunctionGraph::concretetype_of(var),
+                ConcreteType::GcRef,
+                "CFG return kind must be the raw-pointer payload (`i`), not a GC ref"
+            );
+            let producer = graph.blocks.iter().find_map(|src| {
+                src.operations
+                    .iter()
+                    .find(|op| op.result.as_ref() == Some(var))
+            });
+            if let Some(OpKind::FieldRead { field, .. }) = producer.map(|op| &op.kind) {
+                let owner = field.owner_root.as_deref().unwrap_or("");
+                assert!(
+                    !(field.name == "__pos_0" && owner.ends_with("::Err")),
+                    "Err payload reaches returnblock via {owner}"
+                );
+            }
+            if let Some(kind) = producer.map(|op| &op.kind)
+                && let Some(root) = cast_instance_root(kind)
+            {
+                panic!("raw-pointer return is recast onto {root}");
+            }
+        }
+    }
+    for var in &graph.block(graph.returnblock).inputargs {
+        let ty = FunctionGraph::concretetype_of(var);
+        assert_ne!(
+            ty,
+            ConcreteType::GcRef,
+            "returnblock inputarg must not be a GC ref"
+        );
+        assert_eq!(
+            ty,
+            ConcreteType::Signed,
+            "raw-pointer payload is int (`history.getkind` of a raw Ptr)"
+        );
+    }
+    assert!(
+        except_links >= 1,
+        "literal Err arm must raise towards exceptblock"
+    );
+    assert!(
+        return_links >= 1,
+        "Ok arm must reach returnblock with the raw pointer"
+    );
+}
+
+/// `alloc_pyerror_object` stores `null_mut()` into GCREF fields
+/// (`message`, `fmt_x0`) as `lltype.nullptr(FIELDTYPE.TO)` and
+/// `&PYERROR_TYPE` into `PyObject.ob_type` (`jtransform.py`
+/// `is_typeptr_getset`: CLASSTYPE int, write dropped).
+#[test]
+fn alloc_pyerror_object_null_gcref_fields_recast() {
+    let graph = lower_function(interp(), "pyre_interpreter::error::alloc_pyerror_object")
+        .unwrap_or_else(|e| panic!("lower alloc_pyerror_object: {e}"));
+    let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
+    // The one narrow onto `PyType` is the class constant itself
+    // (`emit_const_ref_addr_maybe_instance`), read by `get_instantiate`.
+    let recasts_a_constant = |kind: &OpKind| {
+        let OpKind::Call { args, .. } = kind else {
+            return false;
+        };
+        let Some(LinkArg::Value(operand)) = args.first() else {
+            return false;
+        };
+        ops().any(|op| {
+            op.result.as_ref() == Some(operand) && matches!(op.kind, OpKind::ConstRefAddr(_))
+        })
+    };
+    assert!(
+        ops()
+            .filter(|op| {
+                cast_instance_root(&op.kind)
+                    .is_some_and(|root| majit_ir::descr::class_root_leaf(root) == "PyType")
+            })
+            .all(|op| recasts_a_constant(&op.kind)),
+        "typeptr is not recast onto PyType; graph={}",
+        graph.dump()
+    );
+    let mut dest_typed_nulls = 0usize;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::FieldWrite { field, value, .. } = &op.kind else {
+                continue;
+            };
+            if field.name != "message" && field.name != "fmt_x0" {
+                continue;
+            }
+            let LinkArg::Value(var) = value else {
+                continue;
+            };
+            let producer = graph.blocks.iter().find_map(|src| {
+                src.operations
+                    .iter()
+                    .find(|o| o.result.as_ref() == Some(var))
+            });
+            let is_null = producer.is_some_and(|o| {
+                matches!(o.kind, OpKind::ConstRefNull) || is_core_ptr_null_call(&o.kind)
+            });
+            let dest_typed = FunctionGraph::concretetype_of(var) == ConcreteType::GcRef;
+            if is_null && dest_typed {
+                dest_typed_nulls += 1;
+            }
+        }
+    }
+    assert!(
+        dest_typed_nulls >= 2,
+        "GCREF fields store dest-typed nullptr; graph={}",
+        graph.dump()
+    );
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::FieldWrite { field, ty, .. } = &op.kind else {
+                continue;
+            };
+            if field.name == "ob_type"
+                && field
+                    .owner_root
+                    .as_deref()
+                    .is_some_and(|owner| majit_ir::descr::class_root_leaf(owner) == "PyObject")
+            {
+                assert_eq!(
+                    ty,
+                    &ValueType::Int,
+                    "typeptr store is CLASSTYPE int; graph={}",
+                    graph.dump()
+                );
+            }
+        }
+    }
+}
+
 /// The catch-and-rewrap fallback rebuilds the shell from the call's result,
 /// which means that result IS the payload — so the call has to be retyped
 /// like the diamond and tail-forward arms do.
@@ -765,11 +930,16 @@ fn payload_less_intermediate_result_does_not_decline_the_callee() {
             }
         }
     }
-    // Its literal-message `IndexError` must fuse: a `PyError` aggregate left
-    // in the graph hands the materialiser a `STR` word read as a `Wtf8Buf`.
-    let (fused, _materialise, _ctors) =
+    // Its literal-message `IndexError` stays the carrier: a raise edge
+    // does not convert through `to_exc_object`.
+    let (fused, materialise, ctors) =
         raise_path_calls("pyre_interpreter::baseobjspace::getitem_str");
-    assert!(fused > 0, "getitem_str's literal IndexError must fuse");
+    assert_eq!(
+        fused, 0,
+        "getitem_str's literal IndexError stays the carrier"
+    );
+    assert_eq!(materialise, 0, "getitem_str raise has no to_exc_object");
+    assert!(ctors > 0, "getitem_str keeps the IndexError constructor");
 }
 
 #[test]
@@ -1471,103 +1641,31 @@ fn raise_path_calls_in(llbc: &'static Llbc, name: &str) -> (usize, usize, usize)
     (fused, materialise, ctors)
 }
 
-fn is_check_not_none(kind: &OpKind) -> bool {
-    match kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            ..
-        } if segments.last().map(String::as_str) == Some("ll_assert_not_none") => true,
-        OpKind::LoweredBlackholeOp { opname, .. }
-            if opname == "assert_not_none" || opname == "debug_assert_not_none" =>
-        {
-            true
-        }
-        _ => false,
-    }
-}
-
-fn is_fused_zero_division(kind: &OpKind) -> bool {
-    matches!(
-        kind,
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            ..
-        } if segments.last().map(String::as_str) == Some("pyerror_zero_division_to_exc_object")
-    )
-}
-
-/// `exc_from_raise` `check_not_none` count on each fused raise site: the
-/// raise block plus leftover of the forwarded ctor in its unique predecessor.
-fn fused_raise_path_check_counts(graph: &majit_translate::model::FunctionGraph) -> Vec<usize> {
-    graph
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, block)| {
-            block
-                .exits
-                .iter()
-                .any(|link| link.target == graph.exceptblock)
-        })
-        .filter(|(si, succ)| {
-            succ.operations
-                .iter()
-                .any(|op| is_fused_zero_division(&op.kind))
-                || matches!(
-                    graph.predecessors(majit_translate::model::BlockId(*si))[..],
-                    [pred] if graph.blocks[pred.0]
-                        .operations
-                        .iter()
-                        .any(|op| is_fused_zero_division(&op.kind))
-                )
-        })
-        .map(|(si, succ)| {
-            let mut n = succ
-                .operations
-                .iter()
-                .filter(|op| is_check_not_none(&op.kind))
-                .count();
-            if let [pred] = graph.predecessors(majit_translate::model::BlockId(si))[..] {
-                n += graph.blocks[pred.0]
-                    .operations
-                    .iter()
-                    .filter(|op| is_check_not_none(&op.kind))
-                    .count();
-            }
-            n
-        })
-        .collect()
-}
-
 #[test]
 fn constant_message_raise_sites_fuse_their_constructor() {
     // `list_to_tuple_value` refuses a non-list with a literal message, which
-    // is the whole of its raise path. That site must reach the published
-    // `pyerror_type_error_to_exc_object`, leaving no `PyError` constructor
-    // behind: the constructor is transparent, has no host symbol, and one of
-    // them anywhere in the body refuses the whole descent.
+    // is the whole of its raise path. The raise stays in the carrier
+    // domain: the `PyError` constructor remains and there is no
+    // `to_exc_object` conversion to fuse.
     let (fused, materialise, ctors) =
         raise_path_calls("pyre_interpreter::opcode_ops::list_to_tuple_value");
-    assert!(fused > 0, "the fusion must fire on a literal-message raise");
-    assert_eq!(ctors, 0, "no PyError constructor may survive");
-    assert_eq!(materialise, 0, "no unfused materialisation may survive");
+    assert_eq!(fused, 0, "a raise stays in the carrier domain");
+    assert!(ctors > 0, "the literal-message constructor remains");
+    assert_eq!(materialise, 0, "no to_exc_object on a raise edge");
 }
 
 #[test]
 fn negative_shift_value_error_fuses_its_constructor() {
     // `descr_lshift` / `descr_rshift` raise `PyError::value_error` with the
     // literal "negative shift count" before `rbigint.lshift` / `rbigint.rshift`.
-    // That constructor must become `pyerror_value_error_to_exc_object`. Leaving
-    // the `PyError` aggregate in the graph makes the native materialiser read
-    // the message word as a `Wtf8Buf` niche (empty message, or the shift count
-    // as a huge length).
+    // The raise stays that carrier constructor; there is no `to_exc_object`.
     for name in [
         "pyre_interpreter::objspace::descroperation::long_lshift",
         "pyre_interpreter::objspace::descroperation::long_rshift",
         "pyre_interpreter::objspace::descroperation::int_lshift",
         "pyre_interpreter::objspace::descroperation::int_rshift",
     ] {
-        let (fused, _materialise, _ctors) = raise_path_calls(name);
+        let (fused, materialise, ctors) = raise_path_calls(name);
         let graph = lower_function_to_runtime_edges(interp(), name).expect("lower");
         let leftover: Vec<String> = graph
             .blocks
@@ -1577,19 +1675,21 @@ fn negative_shift_value_error_fuses_its_constructor() {
                 OpKind::Call {
                     target: CallTarget::FunctionPath { segments, .. },
                     ..
-                } if segments.last().map(String::as_str) == Some("value_error") => {
+                } if segments.last().map(String::as_str) == Some("pyerror_to_exc_object") => {
                     Some(segments.join("::"))
                 }
                 _ => None,
             })
             .collect();
-        assert!(
-            fused > 0,
-            "{name}: literal ValueError must fuse (fused={fused})"
+        assert_eq!(
+            fused, 0,
+            "{name}: literal ValueError stays the carrier (fused={fused})"
         );
+        assert_eq!(materialise, 0, "{name}: no to_exc_object on a raise edge");
+        assert!(ctors > 0, "{name}: PyError::value_error remains");
         assert!(
             leftover.is_empty(),
-            "{name}: PyError::value_error must not survive: {leftover:?}"
+            "{name}: raise stays the carrier: {leftover:?}"
         );
     }
 }
@@ -1642,32 +1742,28 @@ fn gateway_wrapper_refusals_all_residualize() {
 #[test]
 fn truediv_zero_division_fuses_its_constructor() {
     // `_truediv` / `_float_truediv` raise `PyError::zero_division` with a
-    // literal message. `exc_from_raise` `check_not_none` wraps that
-    // instance; fusion must still rewrite the pair into
-    // `pyerror_zero_division_to_exc_object` so the JitCode has no
-    // `inline_call` of the transparent constructor or materialiser.
+    // literal message. The raise stays that carrier; there is no
+    // `to_exc_object` conversion to fuse.
     for name in [
         "pyre_interpreter::objspace::descroperation::_truediv",
         "pyre_interpreter::objspace::descroperation::_float_truediv",
     ] {
         let (fused, materialise, ctors) = raise_path_calls(name);
-        assert!(
-            fused > 0,
-            "{name}: literal ZeroDivisionError must fuse (fused={fused}, materialise={materialise}, ctors={ctors})"
-        );
-        assert_eq!(ctors, 0, "{name}: PyError constructor must not survive");
         assert_eq!(
-            materialise, 0,
-            "{name}: unfused materialisation must not survive"
+            fused, 0,
+            "{name}: literal ZeroDivisionError stays the carrier (fused={fused}, materialise={materialise}, ctors={ctors})"
         );
+        assert!(ctors > 0, "{name}: PyError constructor remains");
+        assert_eq!(materialise, 0, "{name}: no to_exc_object on a raise edge");
         let graph = lower_function_to_runtime_edges(interp(), name)
             .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
-        let checks = fused_raise_path_check_counts(&graph);
-        assert!(!checks.is_empty(), "{name}: fused raise path must exist");
-        assert!(
-            checks.iter().all(|&n| n == 1),
-            "{name}: one exc_from_raise check_not_none per fused raise (counts={checks:?})"
-        );
+        let raise_exists = graph.blocks.iter().any(|block| {
+            block
+                .exits
+                .iter()
+                .any(|link| link.target == graph.exceptblock)
+        });
+        assert!(raise_exists, "{name}: raise path must exist");
     }
 }
 
@@ -1705,24 +1801,17 @@ fn exact_int_zero_division_raise_sites_raise_a_lazy_noargs_carrier() {
 
 #[test]
 fn formatted_message_raise_sites_keep_the_two_call_form() {
-    // `list_extend_value` words its non-iterable refusal with `format!`,
-    // whose result is not the `box_str_constant` object the helper reads.
-    // Fusion declines; the `PyError::type_error` kind-ctor still converts
-    // so the fallback pair remains. Other OperationError constructors
+    // `list_extend_value` words its non-iterable refusal with `format!`.
+    // The raise stays the `PyError::type_error` constructor; there is no
+    // `to_exc_object` conversion. Other OperationError constructors
     // (`error.py OperationError.setup`) stay the carrier.
     let (fused, materialise, ctors) = raise_path_calls("list_extend_value");
-    assert_eq!(fused, 0, "a formatted message must not fuse");
+    assert_eq!(fused, 0, "a formatted message stays the carrier");
     assert!(
         ctors > 0,
         "the fixture must still raise through a constructor"
     );
-    // The formatted `type_error` site is constructor + `pyerror_to_exc_object`.
-    // `list_extend_value` also re-raises `list_method_extend`'s `Err`, which
-    // is a second materialise without a constructor in this body.
-    assert!(
-        materialise >= ctors,
-        "every declined site keeps both halves of the pair"
-    );
+    assert_eq!(materialise, 0, "no to_exc_object on a raise edge");
 }
 
 /// `list_extend_value` is `Ok(_) / Err(e) if pred(x) / Err(_)`. Drain fuse
@@ -1904,12 +1993,40 @@ fn jit_publish_residual_error_ref_raises_the_carrier() {
         !calls_publisher,
         "publisher call must become a raise: {graph:#?}"
     );
+    let to_exc = graph.blocks.iter().flat_map(|block| &block.operations).any(
+        |op| matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. } if segments.last().map(String::as_str) == Some("pyerror_to_exc_object")),
+    );
+    assert!(!to_exc, "a raise stays in the carrier domain: {graph:#?}");
+    let to_exc_results: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("pyerror_to_exc_object") => {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .collect();
+    let raise_evalues: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.exits)
+        .filter(|link| link.target == graph.exceptblock)
+        .filter_map(|link| link.args.get(1).and_then(LinkArg::as_variable).cloned())
+        .collect();
     assert!(
-        graph.blocks.iter().any(|block| block
-            .exits
-            .iter()
-            .any(|link| link.target == graph.exceptblock)),
+        !raise_evalues.is_empty(),
         "the carrier must raise to exceptblock: {graph:#?}"
+    );
+    assert!(
+        raise_evalues
+            .iter()
+            .all(|evalue| !to_exc_results.contains(evalue)),
+        "exceptblock evalue stays the carrier: {graph:#?}"
     );
 }
 
@@ -1931,12 +2048,57 @@ fn jit_publish_residual_error_ref_raises_the_runtime_exception() {
         !to_exc,
         "carrier raise stays the OperationError: {graph:#?}"
     );
+    let to_exc_results: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("pyerror_to_exc_object") => {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .collect();
+    let raise_evalues: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.exits)
+        .filter(|link| link.target == graph.exceptblock)
+        .filter_map(|link| link.args.get(1).and_then(LinkArg::as_variable).cloned())
+        .collect();
     assert!(
-        graph.blocks.iter().any(|block| block
-            .exits
-            .iter()
-            .any(|link| link.target == graph.exceptblock)),
+        !raise_evalues.is_empty(),
         "the carrier must raise to exceptblock: {graph:#?}"
+    );
+    assert!(
+        raise_evalues
+            .iter()
+            .all(|evalue| !to_exc_results.contains(evalue)),
+        "exceptblock evalue stays the carrier: {graph:#?}"
+    );
+    let from_exc = graph.blocks.iter().flat_map(|block| &block.operations).any(
+        |op| matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. } if segments.last().map(String::as_str) == Some("from_exc_object")),
+    );
+    let binds_caught_carrier = graph.blocks.iter().any(|block| {
+        block.exits.iter().any(|link| {
+            link.catches_all_exceptions()
+                && link
+                    .last_exc_value
+                    .as_ref()
+                    .and_then(LinkArg::as_variable)
+                    .is_some_and(|caught| {
+                        link.args
+                            .iter()
+                            .any(|arg| arg.as_variable() == Some(caught))
+                    })
+        })
+    });
+    assert!(
+        from_exc || !binds_caught_carrier,
+        "catch reconstruction still calls from_exc_object: {graph:#?}"
     );
 }
 
@@ -2143,14 +2305,285 @@ fn pyerror_reload_does_not_setattr_pos0() {
     assert_no_pyerror_pos0_write(&graph, name);
 }
 
+/// `PyError::normalize_exception` reloads the `&mut self` handle after
+/// the GCREF-ABI body. After `shadow_stack_erase` identity-forwards the
+/// reload, the leftover MutRef cell store is the erased
+/// `shadowstack.py` `expand_pop_roots` restore of a cell-held handle
+/// and is replayed on the Err edge so the wrapper lowers.
+#[test]
+fn pyerror_normalize_exception_lowers_across_handle_reload_cleanup() {
+    let name = "pyre_interpreter::error::<Impl>::normalize_exception";
+    let graph = lower_function(interp(), name).expect("lower PyError::normalize_exception");
+    assert!(
+        graph_is_look_inside(&graph),
+        "{name}: expected a real look-inside graph, jit_look_inside={:?} hints={:?}",
+        graph.func.jit_look_inside,
+        graph.hints
+    );
+    assert!(
+        graph.blocks.iter().any(|block| block
+            .exits
+            .iter()
+            .any(|link| link.target == graph.exceptblock)),
+        "{name}: expected an exceptional edge"
+    );
+    assert!(
+        graph.blocks.iter().any(|block| block
+            .exits
+            .iter()
+            .any(|link| link.target == graph.returnblock)),
+        "{name}: expected a normal return edge"
+    );
+    let shells: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if name == "Ok" || name == "Err" => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        shells.is_empty(),
+        "{name}: Result Ok/Err shells must be rewritten, got {shells:?}"
+    );
+    assert_no_pyerror_pos0_write(&graph, name);
+    let cell_args: Vec<bool> = graph
+        .block(graph.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input {
+                ty,
+                class_root,
+                param: Some(_),
+                ..
+            } if !matches!(ty, ValueType::Void) => Some(
+                class_root
+                    .as_deref()
+                    .is_some_and(|root| root.starts_with("MutRef<")),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cell_args,
+        vec![true, false],
+        "{name}: MutRef self then space, got {cell_args:?}"
+    );
+}
+
+fn graph_is_look_inside(graph: &majit_translate::model::FunctionGraph) -> bool {
+    graph.func.jit_look_inside != Some(false)
+        && !graph.hints.iter().any(|hint| hint == "dont_look_inside")
+        && !graph.blocks.is_empty()
+}
+
+fn is_lookup_exceptiontable_leaf(leaf: &str) -> bool {
+    leaf == "w_code_lookup_exceptiontable"
+}
+
+fn is_normalize_exception_leaf(leaf: &str) -> bool {
+    matches!(
+        leaf,
+        "normalize_exception"
+            | "pyerror_normalize_exception"
+            | "operation_error_normalize_exception"
+    )
+}
+
+fn block_succs(graph: &majit_translate::model::FunctionGraph) -> Vec<Vec<usize>> {
+    let mut succs = vec![Vec::new(); graph.blocks.len()];
+    for (src, block) in graph.blocks.iter().enumerate() {
+        for link in &block.exits {
+            succs[src].push(link.target.0);
+        }
+    }
+    succs
+}
+
+fn first_block_with_leaf(
+    graph: &majit_translate::model::FunctionGraph,
+    pred: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    graph.blocks.iter().position(|block| {
+        block.operations.iter().any(
+            |op| matches!(&op.kind, OpKind::Call { target, .. } if pred(&call_target_leaf(target))),
+        )
+    })
+}
+
+fn graph_reachable(graph: &majit_translate::model::FunctionGraph, from: usize, to: usize) -> bool {
+    if from == to {
+        return true;
+    }
+    let succs = block_succs(graph);
+    let mut stack = vec![from];
+    let mut visited = HashSet::new();
+    while let Some(bi) = stack.pop() {
+        if !visited.insert(bi) {
+            continue;
+        }
+        if bi == to {
+            return true;
+        }
+        stack.extend(succs.get(bi).into_iter().flatten().copied());
+    }
+    false
+}
+
+fn path_reaches_return_without_normalize(graph: &majit_translate::model::FunctionGraph) -> bool {
+    let start = graph.startblock.0;
+    let returnblock = graph.returnblock.0;
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); graph.blocks.len()];
+    for (src, block) in graph.blocks.iter().enumerate() {
+        for link in &block.exits {
+            succs[src].push(link.target.0);
+        }
+    }
+    let mut stack = vec![(start, false)];
+    let mut visited: HashSet<(usize, bool)> = HashSet::new();
+    while let Some((bi, mut normalize_seen)) = stack.pop() {
+        if !visited.insert((bi, normalize_seen)) {
+            continue;
+        }
+        let Some(block) = graph.blocks.get(bi) else {
+            continue;
+        };
+        for op in &block.operations {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            if is_normalize_exception_leaf(&call_target_leaf(target)) {
+                normalize_seen = true;
+            }
+        }
+        if bi == returnblock && !normalize_seen {
+            return true;
+        }
+        for &succ in &succs[bi] {
+            stack.push((succ, normalize_seen));
+        }
+    }
+    false
+}
+
+fn graph_has_call_leaf(graph: &majit_translate::model::FunctionGraph, want: &str) -> bool {
+    graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            matches!(&op.kind, OpKind::Call { target, .. } if call_target_leaf(target) == want)
+        })
+    })
+}
+
+fn count_call_leaves(graph: &majit_translate::model::FunctionGraph, want: &str) -> usize {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| {
+            matches!(&op.kind, OpKind::Call { target, .. } if call_target_leaf(target) == want)
+        })
+        .count()
+}
+
 /// Inlined `reload` / `pin` in `handle_exception_with_context` used to
 /// `SetfieldGc` `error::PyError.__pos_0` onto the carrier after
 /// `new_with_vtable` stamped `PYERROR_TYPE`.
 #[test]
 fn handle_exception_with_context_does_not_setattr_pyerror_pos0() {
-    let name = "pyre_interpreter::eval::handle_exception_with_context";
-    let graph = lower_function(interp(), name).expect("lower handle_exception_with_context");
-    assert_no_pyerror_pos0_write(&graph, name);
+    for name in [
+        "pyre_interpreter::eval::handle_exception_with_context",
+        "pyre_interpreter::eval::handle_bytecode_record_context",
+        "pyre_interpreter::eval::handle_operation_error_unwind",
+    ] {
+        let graph = lower_function(interp(), name).expect("lower handler");
+        assert_no_pyerror_pos0_write(&graph, name);
+        assert!(
+            graph_is_look_inside(&graph),
+            "{name}: expected a real look-inside graph, jit_look_inside={:?} hints={:?}",
+            graph.func.jit_look_inside,
+            graph.hints
+        );
+    }
+}
+
+#[test]
+fn operation_error_unwind_is_look_inside_and_looks_up_before_normalize() {
+    let name = "pyre_interpreter::eval::handle_operation_error_unwind";
+    let graph = lower_function(interp(), name).expect("lower handle_operation_error_unwind");
+    assert!(
+        graph_is_look_inside(&graph),
+        "{name}: expected a real look-inside graph, jit_look_inside={:?} hints={:?}",
+        graph.func.jit_look_inside,
+        graph.hints
+    );
+    assert!(
+        graph_has_call_leaf(&graph, "w_code_lookup_exceptiontable"),
+        "{name}: expected a w_code_lookup_exceptiontable call"
+    );
+    assert!(
+        graph.blocks.iter().any(|block| {
+            block.operations.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call { target, .. }
+                        if is_normalize_exception_leaf(&call_target_leaf(target))
+                )
+            })
+        }),
+        "{name}: expected a normalize_exception call in the found-handler arm"
+    );
+    // `last_instr < 0` and the lookup call merge before the `if let Some`
+    // switch, so a CFG walk from start over-approximates a path to normalize
+    // that never called lookup. Closest checkable form: lookup reaches the
+    // found-handler `dropvaluesuntil`, that reaches normalize, and the
+    // no-handler `set_frame_finished_execution` arm never reaches normalize.
+    let lookup_bi =
+        first_block_with_leaf(&graph, is_lookup_exceptiontable_leaf).expect("lookup block");
+    let drop_bi = first_block_with_leaf(&graph, |leaf| leaf == "dropvaluesuntil")
+        .expect("found-handler dropvaluesuntil");
+    let norm_bi =
+        first_block_with_leaf(&graph, is_normalize_exception_leaf).expect("normalize block");
+    let finished_bi = first_block_with_leaf(&graph, |leaf| leaf == "set_frame_finished_execution")
+        .expect("no-handler set_frame_finished_execution");
+    assert!(
+        graph_reachable(&graph, lookup_bi, drop_bi),
+        "{name}: w_code_lookup_exceptiontable must reach dropvaluesuntil"
+    );
+    assert!(
+        graph_reachable(&graph, drop_bi, norm_bi),
+        "{name}: dropvaluesuntil (Some handler arm) must reach normalize_exception"
+    );
+    assert!(
+        !graph_reachable(&graph, finished_bi, norm_bi),
+        "{name}: no-handler set_frame_finished_execution must not reach normalize_exception"
+    );
+    assert!(
+        path_reaches_return_without_normalize(&graph),
+        "{name}: the no-handler-to-return path must not call normalize_exception"
+    );
+}
+
+#[test]
+fn handle_bytecode_record_context_calls_operationerror_without_materialising() {
+    let name = "pyre_interpreter::eval::handle_bytecode_record_context";
+    let graph = lower_function(interp(), name).expect("lower handle_bytecode_record_context");
+    assert_eq!(
+        count_call_leaves(&graph, "record_context"),
+        1,
+        "{name}: expected exactly one record_context call leaf"
+    );
+    for forbidden in ["to_exc_object", "pyerror_to_exc_object", "exc_cell_w_value"] {
+        assert_eq!(
+            count_call_leaves(&graph, forbidden),
+            0,
+            "{name}: must not call {forbidden}"
+        );
+    }
 }
 
 /// `Option<PyError>` is the handle word with a null niche, so `Some.0` of it
@@ -2229,10 +2662,8 @@ fn pyerror_attribute_error_delegates_without_handle_ctor() {
 }
 
 /// `ll_math.py ll_math_sqrt` raises `ValueError("math domain error")` in
-/// the raising block. After `lower_carrier_raises` that is constructor +
-/// `pyerror_to_exc_object` in the same block; fusion must rewrite it to
-/// the published helper so `make_pyerror` is not a symbolic descent
-/// blocker (`fuse_kind_ctor_raise`).
+/// the raising block. The raise stays that carrier constructor; there is
+/// no `to_exc_object` conversion to fuse.
 #[test]
 fn ll_math_sqrt_fuses_literal_domain_error() {
     let name = "pyre_interpreter::objspace::descroperation::ll_math_sqrt";
@@ -2246,28 +2677,21 @@ fn ll_math_sqrt_fuses_literal_domain_error() {
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } if matches!(
-                segments.last().map(String::as_str),
-                Some("value_error") | Some("make_pyerror") | Some("pyerror_to_exc_object")
-            ) =>
-            {
+            } if segments.last().map(String::as_str) == Some("pyerror_to_exc_object") => {
                 Some(segments.join("::"))
             }
             _ => None,
         })
         .collect();
-    assert!(
-        fused > 0,
-        "{name}: literal domain error must fuse (fused={fused})"
-    );
-    assert_eq!(ctors, 0, "{name}: no PyError constructor may survive");
     assert_eq!(
-        materialise, 0,
-        "{name}: no unfused materialisation may survive"
+        fused, 0,
+        "{name}: literal domain error stays the carrier (fused={fused})"
     );
+    assert!(ctors > 0, "{name}: the domain-error constructor remains");
+    assert_eq!(materialise, 0, "{name}: no to_exc_object on a raise edge");
     assert!(
         leftover.is_empty(),
-        "{name}: domain-error constructor must not survive: {leftover:?}"
+        "{name}: raise stays the carrier: {leftover:?}"
     );
 }
 
@@ -3494,13 +3918,9 @@ fn int_pow_trampoline_residual_is_canraise_with_catch_to_ovf2long() {
     }
 
     let mut int_pow_runtime = int_pow.clone();
-    let hints = majit_translate::front::llbc_hints::harvest_exception_class_hints_from_llbcs(
-        std::slice::from_ref(llbc),
-    );
     majit_translate::codewriter::error_carrier_edges::lower_error_carrier_edges(
         &mut int_pow_runtime,
         &majit_translate::OwnedErrorCarrierSpec::own(ERROR_CARRIER),
-        &|name| majit_translate::front::llbc_hints::exception_class_name_belongs(&hints, name),
     );
     let mut dump_cc = CallControl::new();
     dump_cc.set_struct_fields(with_shared_lowering(llbc, |ctx| {
@@ -5249,7 +5669,7 @@ fn gateway_fastcall_bodies() -> Vec<(
 #[test]
 fn gateway_fastcall_closure_calls_its_captured_fastfunc() {
     let bodies = gateway_fastcall_bodies();
-    assert_eq!(bodies.len(), 4, "fastcall_1..4 each own one closure body");
+    assert_eq!(bodies.len(), 5, "fastcall_0..4 each own one closure body");
     for (name, lowered) in bodies {
         let graph = lowered.unwrap_or_else(|err| panic!("{name}: {err}"));
         let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
@@ -5310,4 +5730,132 @@ fn a_string_builder_attribute_is_one_field() {
         })
         .collect();
     assert_eq!(fields, ["_s", "_lgt"], "the builder is stored whole");
+}
+
+/// `Result<Option<Wtf8Buf>, PyError>` after exceptiontransform is a
+/// nullable STR. `Ok(None)` is `lltype.nullptr(STR)`
+/// (`StringRepr.convert_const(None)`), not classdef-less `ConstRefNull`.
+/// CodeWriter `dual_gate_publish_concretetypes` annotates with the
+/// carrier-named bookkeeper (`set_exception_carrier`).
+#[test]
+fn exception_kind_str_wtf8_annotates_dest_typed_str_null() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::display::exception_kind_str_wtf8",
+    )
+    .expect("lower exception_kind_str_wtf8");
+    assert!(
+        graph.return_is_str,
+        "exceptiontransform leaves a nullable STR return"
+    );
+    let strptr = &*majit_translate::translator::rtyper::lltypesystem::rstr::STRPTR;
+    let dest_typed_nulls = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| {
+            let is_null =
+                matches!(op.kind, OpKind::ConstRefNull) || is_core_ptr_null_call(&op.kind);
+            is_null
+                && op.result.as_ref().is_some_and(|v| {
+                    FunctionGraph::concretetype_of(v) == ConcreteType::GcRef
+                        && v.concretetype().as_ref() == Some(strptr)
+                })
+        })
+        .count();
+    assert!(
+        dest_typed_nulls >= 1,
+        "Ok(None) interned as nullptr(STR); dest_typed_nulls={dest_typed_nulls}"
+    );
+    let fields = with_shared_lowering(interp(), |ctx| ctx.struct_field_registry());
+    let bk = Rc::new(Bookkeeper::new());
+    bk.set_struct_fields(Rc::new(fields));
+    bk.set_exception_carrier(ERROR_CARRIER.carrier_path);
+    majit_translate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(
+        &graph,
+        Some(&bk),
+    );
+}
+
+/// `rtuple.py` `TUPLE_TYPE` is a `GcStruct`: a closure's argument tuple that
+/// holds an rstr `STR` pointer is a GC owner, so reading its item is
+/// `getfield_gc_r`. A raw owner would make it `getfield_raw_r`, which
+/// `jtransform.py` `rewrite_op_getfield` refuses.
+#[test]
+fn closure_argument_tuple_of_a_str_pointer_is_a_gc_owner() {
+    let llbc = load_llbc(OBJECT_LLBC);
+    let graph = lower_function(
+        llbc,
+        "pyre_object::celldict::<Impl>::setitem_str_cell_known_inner::<Impl>::call_once",
+    )
+    .expect("lower the key_block closure");
+    let mut cc = CallControl::new();
+    cc.set_struct_fields(with_shared_lowering(llbc, |ctx| {
+        ctx.struct_field_registry()
+    }));
+    let transformed =
+        majit_translate::jtransform::Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+    let ops: Vec<_> = transformed
+        .graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        ops.iter().any(
+            |op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "__pos_0")
+        ),
+        "the closure reads its argument\n{}",
+        transformed.graph.dump()
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(op.kind, OpKind::Abort { .. })),
+        "the argument tuple is a GC owner\n{}",
+        transformed.graph.dump()
+    );
+}
+
+/// `interp_iobase.py` `with self.lock:` around a body that raises.
+/// `with_lock` returns the body's `Result` unchanged and drops its
+/// `BufferedLockGuard` on the way out (`flowcontext.py`
+/// `FinallyBlock.handle`). The body call stays the last operation of its
+/// block (`Block.raising_op`), and the edge it raises on drops the guard.
+#[test]
+fn buffered_with_lock_releases_the_lock_on_the_raise_edge() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::module::_io::buffered_writer::<Impl>::with_lock",
+    )
+    .expect("with_lock lowers");
+    let leaf = |op: &SpaceOperation| match &op.kind {
+        OpKind::Call { target, .. } => call_target_leaf(target),
+        _ => String::new(),
+    };
+    let body_block = graph
+        .blocks
+        .iter()
+        .find(|block| block.operations.iter().any(|op| leaf(op) == "call_once"))
+        .expect("with_lock calls its body");
+    assert_eq!(
+        body_block.operations.last().map(leaf).as_deref(),
+        Some("call_once"),
+        "the raising call is not the last operation: {:#?}",
+        body_block.operations
+    );
+    let raise_link = body_block
+        .exits
+        .iter()
+        .find(|link| link.last_exc_value.is_some())
+        .expect("the body call has an exception link");
+    let raise = &graph.blocks[raise_link.target.0];
+    assert!(
+        raise
+            .operations
+            .iter()
+            .any(|op| matches!(leaf(op).as_str(), "drop" | "drop_in_place")),
+        "the raise edge leaves the lock held: {:#?}",
+        raise.operations
+    );
 }

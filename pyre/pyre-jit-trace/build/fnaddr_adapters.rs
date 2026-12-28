@@ -628,6 +628,38 @@ impl<T> JitWordRet for *mut T {
         self as usize as i64
     }
 }
+impl<T: Sized> JitWordArg for Option<*const T> {
+    type Reg = i64;
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
+        let p = reg as usize as *const T;
+        if p.is_null() { None } else { Some(p) }
+    }
+}
+impl<T: Sized> JitWordRet for Option<*const T> {
+    type Reg = i64;
+    fn into_reg(self) -> Self::Reg {
+        self.map_or(0, |p| {
+            debug_assert!(!p.is_null(), "Some(null) has no residual word");
+            p as usize as i64
+        })
+    }
+}
+impl<T: Sized> JitWordArg for Option<*mut T> {
+    type Reg = i64;
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
+        let p = reg as usize as *mut T;
+        if p.is_null() { None } else { Some(p) }
+    }
+}
+impl<T: Sized> JitWordRet for Option<*mut T> {
+    type Reg = i64;
+    fn into_reg(self) -> Self::Reg {
+        self.map_or(0, |p| {
+            debug_assert!(!p.is_null(), "Some(null) has no residual word");
+            p as usize as i64
+        })
+    }
+}
 impl<T> JitWordArg for NonNull<T> {
     type Reg = i64;
     unsafe fn from_reg(reg: Self::Reg) -> Self {
@@ -662,6 +694,26 @@ impl<'a, T: Sized> JitWordArg for &'a mut T {
     type Reg = i64;
     unsafe fn from_reg(reg: Self::Reg) -> Self {
         unsafe { &mut *(reg as usize as *mut T) }
+    }
+}
+impl<'a, T: Sized> JitWordArg for Option<&'a T> {
+    type Reg = i64;
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
+        if reg == 0 {
+            None
+        } else {
+            Some(unsafe { &*(reg as usize as *const T) })
+        }
+    }
+}
+impl<'a, T: Sized> JitWordArg for Option<&'a mut T> {
+    type Reg = i64;
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
+        if reg == 0 {
+            None
+        } else {
+            Some(unsafe { &mut *(reg as usize as *mut T) })
+        }
     }
 }
 impl<'a, T: Sized> JitWordRet for &'a T {
@@ -3827,7 +3879,12 @@ fn emit_fnaddr_newtype(out: &mut String) {
 
 fn emit_rows_static(out: &mut String, adapters: &[&SelectedAdapter<'_>]) {
     emit_fnaddr_newtype(out);
-    out.push_str("pub(crate) static ROWS: &[(&str, FnAddr)] = &[\n");
+    // `(path, entry, function)`: `rtyper.py` `getfunctionptr(graph)` is the
+    // entry; interpreter data such as `BuiltinCode.func__args__` stores the
+    // function itself. `helper_fnaddr.word_entry` maps the second to the
+    // first, and `pyjitpl.py` `setup_indirectcalltargets` keys both onto the
+    // same jitcode.
+    out.push_str("pub(crate) static ROWS: &[(&str, FnAddr, FnAddr)] = &[\n");
     for adapter in adapters {
         out.push_str("    (\"");
         out.push_str(&escape_rust_string(adapter.path));
@@ -3836,19 +3893,29 @@ fn emit_rows_static(out: &mut String, adapters: &[&SelectedAdapter<'_>]) {
         } else {
             ("", format!("__gen_fnaddr_adapter_{}", adapter.index))
         };
-        let _ = write!(out, "{suffix}\", FnAddr({entry} as *const ())),\n");
+        // A call stub (`descr.py CallDescr.create_call_stub`) enters the
+        // pointer it is given. No stored function maps to it.
+        let function = if adapter.calls_fn_ptr {
+            entry.as_str()
+        } else {
+            adapter.rust_path.as_str()
+        };
+        let _ = write!(
+            out,
+            "{suffix}\", FnAddr({entry} as *const ()), FnAddr({function} as *const ())),\n",
+        );
     }
     out.push_str("];\n\n");
 }
 
 fn emit_rows_to_vec(out: &mut String) {
-    out.push_str("    for &(path, FnAddr(ptr)) in ROWS {\n");
-    out.push_str("        out.push((path, ptr as usize as i64));\n");
+    out.push_str("    for &(path, FnAddr(entry), FnAddr(real)) in ROWS {\n");
+    out.push_str("        out.push((path, entry as usize as i64, real as usize as i64));\n");
     out.push_str("    }\n");
 }
 
 fn emit_collected_rows(out: &mut String, children: &[(String, Vec<String>)]) {
-    out.push_str("pub(crate) fn collected_rows() -> Vec<(&'static str, i64)> {\n");
+    out.push_str("pub(crate) fn collected_rows() -> Vec<(&'static str, i64, i64)> {\n");
     out.push_str("    let mut out = Vec::new();\n");
     emit_rows_to_vec(out);
     for (child, cfgs) in children {
@@ -4313,7 +4380,7 @@ impl<'a> FnaddrPublicationWriter<'a> {
                 emit_adapter(&mut index, adapter);
             }
             emit_rows_static(&mut index, &crate_root_adapters);
-            index.push_str("pub fn generated_fnaddr_rows() -> Vec<(&'static str, i64)> {\n");
+            index.push_str("pub fn generated_fnaddr_rows() -> Vec<(&'static str, i64, i64)> {\n");
             index.push_str("    let mut out = Vec::new();\n");
             emit_rows_to_vec(&mut index);
             let mut file_level_keys: BTreeSet<(Vec<String>, String, String)> = BTreeSet::new();
@@ -5432,41 +5499,7 @@ mod tests {
     }
 
     #[test]
-    fn rtyped_option_raw_ptr_arg_spells_pointee() {
-        let intern = "option::Option<*mut PyObject>";
-        let layouts = vec![
-            size_spec(
-                0x1111111111111112,
-                8,
-                vec![field_spec(
-                    &format!("{intern}.__discriminant"),
-                    0,
-                    8,
-                    ArrayFlag::Signed,
-                    true,
-                )],
-            ),
-            size_spec(
-                0x1111111111111113,
-                16,
-                vec![
-                    field_spec(
-                        &format!("{intern}::Some.__discriminant"),
-                        0,
-                        8,
-                        ArrayFlag::Signed,
-                        true,
-                    ),
-                    field_spec(
-                        &format!("{intern}::Some.__pos_0"),
-                        8,
-                        8,
-                        ArrayFlag::Pointer,
-                        false,
-                    ),
-                ],
-            ),
-        ];
+    fn option_raw_ptr_arg_is_gcref_from_reg() {
         let target = SymbolicFnaddrTarget {
             path: "pyre_object::rordereddict::RDict::take_ptr".to_string(),
             abi: Some("w>v".to_string()),
@@ -5502,12 +5535,14 @@ mod tests {
             ..Default::default()
         };
         let plan = plan_adapter(&target).expect("plan");
-        assert_eq!(attach_rtyped_arg_layouts(&plan.args, &layouts), Ok(()));
-        let src = emit_plan(&target, "super::take_ptr", "pyre_object", &layouts);
-        assert!(
-            src.contains("rtyped_rebuild_copy::<*mut crate::pyobject::PyObject>"),
-            "{src}"
-        );
+        match &plan.args[0].conversion {
+            ArgConversion::GcRef { rooted: true } => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(attach_rtyped_arg_layouts(&plan.args, &[]), Ok(()));
+        let src = emit_plan(&target, "super::take_ptr", "pyre_object", &[]);
+        assert!(src.contains("JitWordArg::from_reg(a0)"), "{src}");
+        assert!(!src.contains("rtyped_rebuild_copy"), "{src}");
         assert!(!src.contains("*mut _"), "{src}");
     }
 
@@ -5667,7 +5702,7 @@ mod tests {
     }
 
     #[test]
-    fn unspellable_pointee_arg_summary_is_arg_adt() {
+    fn option_raw_ptr_to_unnamed_pointee_arg_is_skipped() {
         let directory = std::env::temp_dir().join(format!(
             "fnaddr-unspellable-ptr-{}-{}",
             std::process::id(),
@@ -5695,7 +5730,7 @@ mod tests {
             std::fs::read_to_string(directory.join("generated_fnaddr_adapters.summary.txt"))
                 .unwrap();
         assert!(
-            summary.contains("unspellable_ptr_arg arg-shape arg-adt"),
+            summary.contains("unspellable_ptr_arg arg-shape arg-enum-by-value"),
             "{summary}"
         );
         std::fs::remove_dir_all(&directory).unwrap();
@@ -7555,6 +7590,52 @@ mod tests {
     }
 
     #[test]
+    fn emit_rows_static_records_adapter_and_real_fn() {
+        let target = public_target("pyre_object::portable", ">w", Vec::new(), TyShape::Bool);
+        let plan = plan_adapter(&target).expect("plan");
+        let mut adapter = SelectedAdapter {
+            index: 0,
+            path: &target.path,
+            native_entry: false,
+            rust_path: "::pyre_object::portable".to_string(),
+            plan,
+            crate_head: "pyre_object",
+            cargo_dir: "pyre-object",
+            owner_source_file: std::borrow::Cow::Borrowed("pyre/pyre-object/src/bytesobject.rs"),
+            owner_module: Vec::new(),
+            file_module: Vec::new(),
+            instance_args: &[],
+            interior_args: &[],
+            layouts: &[],
+            cells: Vec::new(),
+            leaves_caller_roots: false,
+            calls_fn_ptr: false,
+        };
+        let mut out = String::new();
+        emit_rows_static(&mut out, &[&adapter]);
+        assert!(
+            out.contains("FnAddr(__gen_fnaddr_adapter_0 as *const ())"),
+            "{out}"
+        );
+        assert!(
+            out.contains("FnAddr(::pyre_object::portable as *const ())"),
+            "{out}"
+        );
+        adapter.index = 1;
+        adapter.calls_fn_ptr = true;
+        adapter.rust_path = "(::core::mem::transmute::<usize, fn(i64)>(func as usize))".to_string();
+        let mut stub_out = String::new();
+        emit_rows_static(&mut stub_out, &[&adapter]);
+        assert!(
+            stub_out.contains(
+                "FnAddr(__gen_fnaddr_adapter_1 as *const ()), FnAddr(__gen_fnaddr_adapter_1 as *const ())"
+            ),
+            "{stub_out}"
+        );
+        assert!(!stub_out.contains("func as usize"), "{stub_out}");
+    }
+
+    #[test]
     fn cell_adapter_publishes_every_root_before_unpacking_handles() {
         let pyerror = adt_ty("pyre_interpreter::error::PyError");
         let cell_ref = || TyShape::Ref {
@@ -8237,8 +8318,7 @@ pub mod cpyext;
         emit_rows_static(&mut src, &[&selected]);
         assert!(
             src.contains(
-                "(\"rustpython_unicode::classify::is_decimal$native\", \
-                 FnAddr(::rustpython_unicode::classify::is_decimal as *const ())),"
+                "(\"rustpython_unicode::classify::is_decimal$native\", FnAddr(::rustpython_unicode::classify::is_decimal as *const ()), FnAddr(::rustpython_unicode::classify::is_decimal as *const ())),"
             ),
             "{src}"
         );

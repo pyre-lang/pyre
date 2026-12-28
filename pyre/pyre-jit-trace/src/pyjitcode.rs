@@ -406,6 +406,10 @@ pub(crate) struct BlackholeResumeFacts {
     pub(crate) may_raise: bool,
     /// Some reachable start can `reject_unresolved_call`.
     pub(crate) may_stop: bool,
+    /// Some reachable `residual_call_*` takes its funcptr from a working
+    /// register the body never writes. `level_may_stop_blackhole` then
+    /// reads the live word.
+    pub(crate) param_fed_residual: bool,
 }
 
 impl MemoByte for BlackholeResumeFacts {
@@ -413,6 +417,7 @@ impl MemoByte for BlackholeResumeFacts {
         1 | u8::from(self.switch_or_undecodable) << 1
             | u8::from(self.may_raise) << 2
             | u8::from(self.may_stop) << 3
+            | u8::from(self.param_fed_residual) << 4
     }
 
     fn decode(byte: u8) -> Self {
@@ -420,6 +425,7 @@ impl MemoByte for BlackholeResumeFacts {
             switch_or_undecodable: byte & 1 << 1 != 0,
             may_raise: byte & 1 << 2 != 0,
             may_stop: byte & 1 << 3 != 0,
+            param_fed_residual: byte & 1 << 4 != 0,
         }
     }
 }
@@ -540,11 +546,22 @@ pub(crate) fn compute_blackhole_resume_facts(
         in_flight_callee_may_raise,
         Some(jitcode),
     ) {
-        None => BlackholeResumeFacts {
-            switch_or_undecodable: true,
-            may_raise: true,
-            may_stop: jitcode.blackhole_may_reject_unresolved_call(),
-        },
+        None => {
+            let all = jitcode
+                .startpoints
+                .as_ref()
+                .map(|starts| starts.iter().copied().collect::<Vec<_>>())
+                .unwrap_or_default();
+            BlackholeResumeFacts {
+                switch_or_undecodable: true,
+                may_raise: true,
+                may_stop: jitcode.blackhole_may_reject_unresolved_call(),
+                param_fed_residual: !crate::jitcode_dispatch::param_fed_residual_regs(
+                    jitcode, &all,
+                )
+                .is_empty(),
+            }
+        }
         Some(starts) => {
             let may_raise =
                 starts.iter().any(|&start| {
@@ -561,6 +578,10 @@ pub(crate) fn compute_blackhole_resume_facts(
                 switch_or_undecodable: false,
                 may_raise,
                 may_stop: jitcode.blackhole_may_reject_unresolved_call_at(&starts),
+                param_fed_residual: !crate::jitcode_dispatch::param_fed_residual_regs(
+                    jitcode, &starts,
+                )
+                .is_empty(),
             }
         }
     }

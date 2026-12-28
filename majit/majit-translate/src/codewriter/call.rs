@@ -3842,6 +3842,7 @@ enum StorePass {
         fnptr_field_impls: std::rc::Rc<FnPtrFieldImpls>,
         builtin_wrappers: Vec<CallPath>,
         builtin_fastfunc_2: Vec<CallPath>,
+        open_fnptr_fields: std::rc::Rc<std::collections::HashSet<(String, String)>>,
     },
     /// [`CallControl::replace_force_virtualizable_with_call`].
     ReplaceForceVirtualizable,
@@ -4255,6 +4256,7 @@ impl StoreCore {
                 fnptr_field_impls,
                 builtin_wrappers,
                 builtin_fastfunc_2,
+                open_fnptr_fields,
             } => {
                 let families = StoreIndirectFamilies {
                     store: self,
@@ -4262,6 +4264,7 @@ impl StoreCore {
                     fnptr_field_impls,
                     builtin_wrappers,
                     builtin_fastfunc_2,
+                    open_fnptr_fields,
                 };
                 crate::translator::rtyper::rpbc::lower_indirect_calls_with(graph, &families, false);
             }
@@ -5747,6 +5750,7 @@ struct StoreIndirectFamilies<'a> {
     fnptr_field_impls: &'a FnPtrFieldImpls,
     builtin_wrappers: &'a [CallPath],
     builtin_fastfunc_2: &'a [CallPath],
+    open_fnptr_fields: &'a std::collections::HashSet<(String, String)>,
 }
 
 impl crate::translator::rtyper::rpbc::IndirectCallFamilies for StoreIndirectFamilies<'_> {
@@ -5766,6 +5770,18 @@ impl crate::translator::rtyper::rpbc::IndirectCallFamilies for StoreIndirectFami
         let (owner, name) = family_key_labels(key);
         let family = self.all_impls_for_family(key);
         declared_result_type(owner, name, &family, |path| self.store.get(path))
+    }
+
+    fn fnptr_field_family_is_open(&self, key: &IndirectFamilyKey) -> bool {
+        match key {
+            IndirectFamilyKey::FnPtrField {
+                struct_path,
+                field_name,
+            } => self
+                .open_fnptr_fields
+                .contains(&(struct_path.clone(), field_name.clone())),
+            IndirectFamilyKey::DynTrait { .. } => false,
+        }
     }
 }
 
@@ -9020,7 +9036,10 @@ impl CallControl {
             } else {
                 crate::front::mir::positional_shape_rows(name)?
                     .iter()
-                    .map(|row| (row.name.clone(), row.ty.clone()))
+                    .map(|row| {
+                        let ty = self.struct_fields.erase_raw_struct_pointer(&row.ty);
+                        (row.name.clone(), ty.to_string())
+                    })
                     .collect()
             };
             // `rtuple.py TUPLE_TYPE`: every rtyper tuple `tuple{n}<...>` is a
@@ -9229,6 +9248,20 @@ impl CallControl {
             optional,
             declared: row.native_vec.is_some(),
         })
+    }
+
+    /// `descr.py` `get_type_flag` of a declared field or item type, with
+    /// the pointee's `_gckind` read from the harvested registry.
+    pub(crate) fn type_flag(
+        &self,
+        type_str: &str,
+        layout_size: Option<usize>,
+    ) -> (majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize) {
+        get_type_flag_with_size(
+            self.struct_fields.erase_raw_struct_pointer(type_str),
+            &self.raw_alloc_flavor_structs,
+            layout_size,
+        )
     }
 
     /// RPython: ordered `STRUCT._names` + field types for descriptor layout
@@ -9625,7 +9658,7 @@ impl CallControl {
                 majit_ir::value::Type::Ref,
             )
         } else if let Some(elem) = elem_ref {
-            let (f, t, s) = get_type_flag(elem, &self.raw_alloc_flavor_structs);
+            let (f, t, s) = self.type_flag(elem, None);
             (f, s, t)
         } else {
             (
@@ -10242,10 +10275,8 @@ impl CallControl {
                         self, owner_root,
                     )
                     .and_then(|_| enum_variant_word_int_option_seat(fty));
-                let (flag, ir_type, field_size) =
-                    variant_word_int_option_seat.unwrap_or_else(|| {
-                        get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size)
-                    });
+                let (flag, ir_type, field_size) = variant_word_int_option_seat
+                    .unwrap_or_else(|| self.type_flag(fty, layout_size));
                 // `heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`
                 // open with `if FIELD is lltype.Void: continue`, so a zero-sized
                 // field is in neither the descr list nor the positional census.
@@ -10650,8 +10681,7 @@ impl CallControl {
                 .struct_layout_for(fty)
                 .map(|layout| layout.size)
                 .filter(|&s| s > 0);
-            let (flag, ir_type, field_size) =
-                get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size);
+            let (flag, ir_type, field_size) = self.type_flag(fty, layout_size);
             if ir_type == majit_ir::value::Type::Void || fname == "typeptr" {
                 continue;
             }
@@ -10923,8 +10953,7 @@ impl CallControl {
             for row in fields {
                 let fname = &row.name;
                 let fty = &row.ty;
-                let (flag, ir_type, field_size) =
-                    get_type_flag(fty, &self.raw_alloc_flavor_structs);
+                let (flag, ir_type, field_size) = self.type_flag(fty, None);
                 // Same skip, same reason as `fielddescrof_concrete`: this walk
                 // hands its match to `field_pos_in`, and `heaptracker.py
                 // all_interiorfielddescrs` / `get_fielddescr_index_in` both drop
@@ -11444,7 +11473,14 @@ impl CallControl {
     /// `CallControl` and the effect analyzers read the same graphs. Runs
     /// after the flowspace prepass (which still needs `family_key`) and
     /// before `transform_graph_to_jitcode`.
-    pub(crate) fn lower_registered_indirect_calls(&mut self) {
+    ///
+    /// `open_fnptr_fields` names the fn-pointer families whose failed
+    /// members were typed from the pointer signature; their leftover calls
+    /// stay `graphs: None` (`FnPtrFamily::Unknown`).
+    pub(crate) fn lower_registered_indirect_calls(
+        &mut self,
+        open_fnptr_fields: std::collections::HashSet<(String, String)>,
+    ) {
         let builtin_wrappers = self.builtin_wrapper_indirect_graphs().to_vec();
         let builtin_fastfunc_2 = self.builtin_fastfunc_2_indirect_graphs().to_vec();
         let trait_method_impls = std::rc::Rc::new(self.trait_method_impls.clone());
@@ -11455,6 +11491,7 @@ impl CallControl {
                 fnptr_field_impls,
                 builtin_wrappers,
                 builtin_fastfunc_2,
+                open_fnptr_fields: std::rc::Rc::new(open_fnptr_fields),
             });
     }
 
@@ -15094,6 +15131,9 @@ impl CallControl {
             .get(&resolved_path)
             .cloned()
             .unwrap_or_else(|| resolved_path.canonical_key());
+        if symbolic {
+            record_symbolic_fnaddr(fnaddr, reloc_path.clone());
+        }
         shell.fnaddr = fnaddr;
         shell.fnaddr_reloc = Some(crate::jitcode::ConstIRelocKind::FnAddr {
             path: reloc_path.clone(),
@@ -15815,7 +15855,9 @@ fn graph_arg_types(graph: &FunctionGraph) -> Vec<crate::model::ValueType> {
                 match matching {
                     Some(op) => {
                         let declared = match &op.kind {
-                            crate::model::OpKind::Input { ty, .. } => ty.clone(),
+                            crate::model::OpKind::Input { ty, class_root, .. } => {
+                                crate::model::input_func_arg_type(ty, class_root.as_deref())
+                            }
                             _ => unreachable!(),
                         };
                         leftover_func_arg_ty(declared, arg)
@@ -15830,8 +15872,8 @@ fn graph_arg_types(graph: &FunctionGraph) -> Vec<crate::model::ValueType> {
         .iter()
         .take_while(|op| matches!(op.kind, crate::model::OpKind::Input { .. }))
         .filter_map(|op| match &op.kind {
-            crate::model::OpKind::Input { ty, .. } => {
-                let declared = ty.clone();
+            crate::model::OpKind::Input { ty, class_root, .. } => {
+                let declared = crate::model::input_func_arg_type(ty, class_root.as_deref());
                 Some(match op.result.as_ref() {
                     Some(var) => leftover_func_arg_ty(declared, var),
                     None => declared,
@@ -17259,12 +17301,16 @@ impl CallControl {
     }
 
     fn bind_fnaddr(&self, path: CallPath, addr: i64, symbolic: bool) -> FnAddrBinding {
+        let reloc = self
+            .fnaddr_registry_keys
+            .get(&path)
+            .cloned()
+            .unwrap_or_else(|| path.canonical_key());
+        if symbolic {
+            record_symbolic_fnaddr(addr, reloc.clone());
+        }
         FnAddrBinding {
-            path: self
-                .fnaddr_registry_keys
-                .get(&path)
-                .cloned()
-                .unwrap_or_else(|| path.canonical_key()),
+            path: reloc,
             addr,
             symbolic,
         }
@@ -22786,8 +22832,7 @@ fn all_interiorfielddescrs(
     for row in fields.iter() {
         let field_name = &row.name;
         let field_type_str = &row.ty;
-        let (flag, field_type, field_size) =
-            get_type_flag(field_type_str, &cc.raw_alloc_flavor_structs);
+        let (flag, field_type, field_size) = cc.type_flag(field_type_str, None);
         if field_type == majit_ir::value::Type::Void {
             continue;
         }
@@ -23296,9 +23341,11 @@ pub(crate) fn get_type_flag_known(
             )
         }
         // descr.py get_type_flag: `Ptr(FuncType)`, whose `_gckind` is
-        // 'raw'. `Option<fn(..)>` is the same word, null for `None`.
+        // 'raw'. `Option<fn(..)>` is the same word, null for `None`, and a
+        // `type` alias of either names it too.
         s if majit_ir::descr::is_fn_ptr_spelling(s)
-            || majit_ir::descr::is_option_of_fn_ptr_spelling(s) =>
+            || majit_ir::descr::is_option_of_fn_ptr_spelling(s)
+            || majit_ir::descr::spelling_is_fn_ptr_alias(s) =>
         {
             (
                 ArrayFlag::Unsigned,
@@ -28348,6 +28395,37 @@ mod tests {
         assert_eq!(layout.size, 248);
     }
 
+    /// `Ptr(FuncType)` is FLAG_UNSIGNED (`descr.py get_type_flag` of a
+    /// non-gc Ptr; `history.getkind` int). Bare `fn`, `unsafe fn`, and
+    /// `Option<fn>` (including a qualified Option / `::Some` leaf) are
+    /// that word, before the `Option<` FLAG_POINTER arm.
+    #[test]
+    fn fn_ptr_and_option_of_fn_ptr_are_unsigned_int() {
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let fn_word = (ArrayFlag::Unsigned, majit_ir::value::Type::Int, word);
+        for spelling in [
+            "fn(usize) -> usize",
+            "unsafe fn()",
+            "fn(*mut u8, *mut u8) -> Result<*mut u8, E>",
+            "Option<fn(usize) -> usize>",
+            "core::option::Option<fn(*mut PyObject) -> Result<*mut PyObject,PyError>>",
+            "option::Option<fn(*mut PyObject) -> Result<*mut PyObject,PyError>>::Some",
+        ] {
+            assert_eq!(
+                get_type_flag_known(spelling, &empty),
+                Some(fn_word),
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            get_type_flag_known("Option<Vec<ObjectRef>>", &empty),
+            Some((ArrayFlag::Pointer, majit_ir::value::Type::Ref, word)),
+        );
+    }
+
     /// Classified pointers keep the `get_type_flag` width when the next
     /// field sits further out. A thin raw pointer is one word
     /// (`lltype.Ptr`; `descr.py` `get_type_flag` FLAG_POINTER for a gc
@@ -30354,6 +30432,52 @@ mod tests {
         let borrowed = field_metadata("&String", &empty_known, &empty_sizes, &empty_raw);
         assert_eq!(borrowed.0, majit_ir::descr::ArrayFlag::Pointer);
         assert_eq!(borrowed.2, word);
+    }
+
+    /// `descr.py get_type_flag` of a Ptr to FuncType is FLAG_UNSIGNED.
+    /// A leftover intern spelling of `type T = fn(...)` is not `fn(`/`fn `,
+    /// so the harvested alias table classifies it the same way the
+    /// resolved TypeDecl already does.
+    #[test]
+    fn get_type_flag_of_a_fn_ptr_alias_spelling_is_unsigned() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+        let empty = HashSet::new();
+        let word = crate::layout::target_word_size();
+        let unsigned = (ArrayFlag::Unsigned, Type::Int, word);
+        let pointer = (ArrayFlag::Pointer, Type::Ref, word);
+        assert_eq!(get_type_flag("fn() -> ()", &empty), unsigned);
+        assert_eq!(get_type_flag("Option<fn() -> ()>", &empty), unsigned);
+        assert_eq!(get_type_flag("Option<&PyObject>", &empty), pointer);
+        let aliases = ["HookFn", "fixture::HookFn"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<std::collections::HashSet<_>>();
+        assert!(majit_ir::descr::spelling_is_fn_ptr_alias_in(
+            "HookFn", &aliases
+        ));
+        assert!(majit_ir::descr::spelling_is_fn_ptr_alias_in(
+            "Option<HookFn>",
+            &aliases
+        ));
+        assert!(majit_ir::descr::spelling_is_fn_ptr_alias_in(
+            "option::Option<fixture::HookFn>",
+            &aliases
+        ));
+        struct Restore(std::collections::HashSet<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                majit_ir::descr::register_fn_ptr_alias_spellings(std::mem::take(&mut self.0));
+            }
+        }
+        let _restore = Restore(std::collections::HashSet::new());
+        majit_ir::descr::register_fn_ptr_alias_spellings(aliases);
+        assert_eq!(get_type_flag("HookFn", &empty), unsigned);
+        assert_eq!(get_type_flag("Option<HookFn>", &empty), unsigned);
+        assert_eq!(
+            get_type_flag("option::Option<fixture::HookFn>", &empty),
+            unsigned
+        );
     }
     /// `BuildHasherDefault<H>` is `PhantomData` (`hash.rs`); RPython's
     /// `RDict` has no hasher field (`rordereddict.py`).
@@ -38212,6 +38336,67 @@ mod tests {
         assert!(descr.result_signed);
     }
 
+    /// `descr.py` `get_type_flag` tests `TYPE.TO._gckind == 'gc'`. A
+    /// pointer to declared raw storage is FLAG_UNSIGNED, so a struct of
+    /// scalars and such pointers is itself raw storage. A pointer to any
+    /// other struct stays FLAG_POINTER and makes its owner a GcStruct.
+    #[test]
+    fn pointer_to_declared_raw_struct_is_an_unsigned_word() {
+        use crate::layout::{HeuristicLayoutProvider, LayoutProvider, provider_pair_fields};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let raw = (ArrayFlag::Unsigned, Type::Int, word);
+        let gc = (ArrayFlag::Pointer, Type::Ref, word);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "raw_flag::Cell".to_string(),
+            vec![
+                ("count".into(), "isize".into()),
+                ("kind".into(), "*mut raw_flag::Kind".into()),
+            ],
+        );
+        fields.fields.insert(
+            "raw_flag::Holder".to_string(),
+            vec![
+                ("cell".into(), "*const raw_flag::Cell".into()),
+                ("node".into(), "*mut raw_flag::Node".into()),
+            ],
+        );
+        for owner in ["raw_flag::Cell", "raw_flag::Kind"] {
+            fields.raw_word_owners.insert(owner.to_string());
+        }
+        let provider = HeuristicLayoutProvider::from_struct_fields(
+            &provider_pair_fields(&fields),
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let mut cc = CallControl::new();
+        cc.set_struct_fields(fields);
+        assert_eq!(cc.type_flag("*mut raw_flag::Kind", None), raw);
+        assert_eq!(cc.type_flag("*const raw_flag::Cell", None), raw);
+        assert_eq!(cc.type_flag("*mut raw_flag::Node", None), gc);
+        assert_eq!(cc.type_flag("&raw_flag::Cell", None), gc);
+        assert_eq!(cc.type_flag("&*mut raw_flag::Kind", None), raw);
+        assert_eq!(cc.type_flag("&*mut raw_flag::Node", None), gc);
+
+        let cell = provider.get_struct_layout("raw_flag::Cell").unwrap();
+        assert_eq!(cell.fields[1].flag, ArrayFlag::Unsigned);
+        assert_eq!(cell.effective_gckind(), GcKind::Raw);
+        let holder = provider.get_struct_layout("raw_flag::Holder").unwrap();
+        assert_eq!(holder.fields[0].flag, ArrayFlag::Unsigned);
+        assert_eq!(holder.fields[1].flag, ArrayFlag::Pointer);
+        assert_eq!(holder.effective_gckind(), GcKind::Gc);
+
+        let pair = cc
+            .struct_layout_for("Tuple<*mut raw_flag::Cell,*mut raw_flag::Node>")
+            .expect("a positional shape is laid out on demand");
+        let flags: Vec<ArrayFlag> = pair.fields.iter().map(|field| field.flag).collect();
+        assert_eq!(flags, [ArrayFlag::Unsigned, ArrayFlag::Pointer]);
+    }
+
     #[test]
     fn getcalldescr_raw_class_result_uses_the_declared_pointee_gckind() {
         let owner = "raw_call_result::Scope";
@@ -39903,6 +40088,25 @@ mod tests {
                 .as_deref(),
             None,
             "same-named methods of distinct impls keep separate func metadata",
+        );
+    }
+
+    #[test]
+    fn wrap_prefix_symbolic_binding_records_reloc_registry_key() {
+        let mut cc = CallControl::new();
+        let wrap_leaf = format!("{}{}", crate::runtime_names::shims::WRAP_PREFIX, "f");
+        let path = CallPath::from_segments(["helpers", wrap_leaf.as_str()]);
+        cc.register_function_graph(path.clone(), FunctionGraph::new(&wrap_leaf));
+        let reloc = format!("pyre_interpreter::helpers::{wrap_leaf}");
+        cc.register_macro_helper_trace_fnaddr(&reloc, 0x1000);
+        let binding = cc
+            .fnaddr_binding_for_target(&CallTarget::function_path(["helpers", wrap_leaf.as_str()]));
+        assert!(binding.symbolic, "WRAP_PREFIX always mints a symbolic hash");
+        assert_eq!(binding.path, reloc);
+        let snap = symbolic_fnaddr_paths_snapshot();
+        assert!(
+            snap.contains(&(binding.addr, reloc.clone())),
+            "snapshot missing reloc key {reloc}: {snap:?}"
         );
     }
 
@@ -46175,7 +46379,7 @@ mod tests {
         );
         for cc in [&mut cc, &mut lazy] {
             cc.materialize_deferred_indirect_families();
-            cc.lower_registered_indirect_calls();
+            cc.lower_registered_indirect_calls(std::collections::HashSet::new());
             cc.replace_force_virtualizable_with_call();
         }
         assert!(
@@ -46925,7 +47129,7 @@ mod tests {
         dispatcher.set_return(dispatcher.startblock, None);
         cc.register_function_graph(CallPath::from_segments(["builtin_code_call"]), dispatcher);
         cc.find_all_graphs_for_tests();
-        cc.lower_registered_indirect_calls();
+        cc.lower_registered_indirect_calls(std::collections::HashSet::new());
 
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(

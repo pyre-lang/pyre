@@ -18,7 +18,8 @@ use majit_charon_reader::ullbc::{FunDecl, TyRef, TypeDeclKind};
 use serde::{Deserialize, Serialize};
 
 use crate::codewriter::call::{BoundFnAddr, CallDescriptor};
-use crate::front::clause_spec::decl_is_generic;
+use crate::codewriter::fnaddr_publication::{self, type_to_turbofish_expr};
+use crate::front::clause_spec::{decl_is_generic, fnaddr_impl_meta};
 use crate::parse::CallPath;
 
 /// One residual callee the pipeline may emit a shim for.
@@ -92,6 +93,8 @@ pub struct LlbcFnCatalogEntry {
     pub lookup_path: String,
     /// Rust item the generated shim calls: UFCS for a trait-impl method,
     /// `Owner::method` for an inherent impl, `name_path` for a free function.
+    /// The owner of a generic impl keeps the impl's type variables
+    /// (`Owner::<v0, v1>::method`); [`instantiated_callable_path`] fills them.
     pub callable_path: String,
     pub crate_name: String,
     pub public: bool,
@@ -531,14 +534,18 @@ pub(crate) fn collect_residual_shim_targets(
     bound_fnaddrs: &HashMap<CallPath, BoundFnAddr>,
     catalog: &[LlbcFnCatalogEntry],
 ) -> Vec<ResidualShimTarget> {
+    let callable_templates: Vec<String> = catalog
+        .iter()
+        .map(|entry| strip_turbofish(&entry.callable_path))
+        .collect();
     let mut by_path: HashMap<&str, &LlbcFnCatalogEntry> = HashMap::new();
-    for entry in catalog {
+    for (entry, callable) in catalog.iter().zip(&callable_templates) {
         by_path.entry(entry.path.as_str()).or_insert(entry);
         if entry.lookup_path != entry.path {
             by_path.entry(entry.lookup_path.as_str()).or_insert(entry);
         }
-        if entry.callable_path != entry.path && entry.callable_path != entry.lookup_path {
-            by_path.entry(entry.callable_path.as_str()).or_insert(entry);
+        if *callable != entry.path && *callable != entry.lookup_path {
+            by_path.entry(callable.as_str()).or_insert(entry);
         }
     }
     let mut targets = Vec::new();
@@ -770,7 +777,8 @@ fn split_ufcs_self_and_rest(path: &str) -> Option<(&str, &str)> {
 }
 
 /// UFCS `<Self as Trait>::method` for a trait-impl FunDecl, `Owner::method`
-/// for an inherent impl, otherwise `name_path`. The bool is whether that
+/// for an inherent impl (`Owner::<v0, v1>::method` when the impl is
+/// generic), otherwise `name_path`. The bool is whether that
 /// spelling is a Rust path the shim crate can name: an `Impl` path element
 /// that was not rewritten is not. The returned path is the Rust-source
 /// spelling ([`rust_source_callable_path`]); lookup keys stay on
@@ -780,7 +788,17 @@ fn callable_rust_path(fd: &FunDecl, llbc: &Llbc) -> (String, bool) {
         return (rust_source_callable_path(&ufcs), true);
     }
     if let Some(inherent) = crate::front::mir::inherent_callable_rust_path(llbc, fd) {
-        return (rust_source_callable_path(&inherent), true);
+        let impl_meta = fnaddr_impl_meta(fd, llbc);
+        let generic_owner = impl_meta
+            .impl_self_ty
+            .filter(|_| impl_meta.impl_type_argc > 0);
+        let callable = match (generic_owner, inherent.rsplit_once("::")) {
+            (Some(owner), Some((_, method))) => {
+                format!("{}::{method}", type_to_turbofish_expr(&owner))
+            }
+            _ => inherent,
+        };
+        return (rust_source_callable_path(&callable), true);
     }
     (
         rust_source_callable_path(&fd.item_meta.name_path()),
@@ -918,9 +936,13 @@ fn residual_template_leaf(last: &str) -> String {
     }
 }
 
-/// The Rust item an instance names. The first `trait_type_argc` arguments of
-/// a provided trait method are `Self` and the trait's own, which UFCS spells
-/// as `<Self as Trait<..>>::method`; the rest instantiate the function.
+/// Spell the instance `generic_rust_args` selects.
+///
+/// The first `trait_type_argc` arguments of a provided trait method are `Self`
+/// and the trait's own, which UFCS spells as `<Self as Trait<..>>::method`.
+/// Otherwise Charon numbers an impl's type parameters before the method's own,
+/// so the leading arguments replace the type variables the owner in `callable`
+/// names. The rest is the item's turbofish.
 fn instantiated_callable_path(
     callable: &str,
     trait_type_argc: usize,
@@ -929,7 +951,6 @@ fn instantiated_callable_path(
     if generic_rust_args.is_empty() {
         return rust_source_callable_path(callable);
     }
-    let template = rust_source_callable_path(&split_instance_path(callable).0);
     let args: Vec<String> = generic_rust_args
         .iter()
         .map(|ty| rust_source_callable_path(ty))
@@ -942,14 +963,34 @@ fn instantiated_callable_path(
         }
     };
     let (trait_args, fn_args) = args.split_at(trait_type_argc.min(args.len()));
-    let item = match (trait_args.split_first(), template.rsplit_once("::")) {
-        (Some((self_ty, trait_args)), Some((trait_path, method))) => format!(
-            "<{self_ty} as {}>::{method}",
-            with_args(trait_path, "", trait_args)
-        ),
-        _ => template,
-    };
-    with_args(&item, "::", fn_args)
+    if let Some((self_ty, trait_args)) = trait_args.split_first() {
+        let template = rust_source_callable_path(&split_instance_path(callable).0);
+        if let Some((trait_path, method)) = template.rsplit_once("::") {
+            let item = format!(
+                "<{self_ty} as {}>::{method}",
+                with_args(trait_path, "", trait_args)
+            );
+            return with_args(&item, "::", fn_args);
+        }
+    }
+    let owner_argc = fnaddr_publication::type_var_token_argc(callable).min(args.len());
+    let item =
+        rust_source_callable_path(&fnaddr_publication::substitute_type_vars(callable, &args));
+    with_args(&item, "::", &args[owner_argc..])
+}
+
+/// `path` without the generic arguments of any of its segments. A UFCS head
+/// and the impl path markers are not generic arguments.
+fn strip_turbofish(path: &str) -> String {
+    crate::model::split_qualified_path(path)
+        .into_iter()
+        .enumerate()
+        .filter(|(index, seg)| {
+            *index == 0 || !seg.starts_with('<') || seg.starts_with("<impl ") || seg == "<Impl>"
+        })
+        .map(|(_, seg)| seg)
+        .collect::<Vec<_>>()
+        .join("::")
 }
 
 /// Spell `path` as compilable Rust source. Each `::` segment that is a
@@ -1070,7 +1111,7 @@ impl Nameability {
         if !fn_public {
             return false;
         }
-        let template = split_instance_path(rust_path).0;
+        let template = strip_turbofish(rust_path);
         if let Some((self_ty, trait_ty)) = parse_ufcs_item(&template) {
             return self.can_name_item_path(self_ty)
                 && self.can_name_item_path(trait_ty)
@@ -3977,6 +4018,40 @@ mod tests {
             "pyre_interpreter::shared_opcode::pop_n::<pyre_interpreter::pyframe::PyFrame>"
         );
         assert!(targets[0].is_generic);
+    }
+
+    /// Charon lists the impl's type parameters before the method's own.
+    #[test]
+    fn impl_type_args_instantiate_the_owner_not_the_method() {
+        let args: Vec<String> = ["a::Key", "*mut a::Object", "u8"].map(String::from).into();
+        assert_eq!(
+            instantiated_callable_path("a::Dict::<v0, v1>::clone", 0, &args[..2]),
+            "a::Dict::<a::Key, *mut a::Object>::clone"
+        );
+        assert_eq!(
+            instantiated_callable_path("a::Dict::<v0, v1>::map", 0, &args),
+            "a::Dict::<a::Key, *mut a::Object>::map::<u8>"
+        );
+        assert_eq!(
+            instantiated_callable_path("<a::Dict<v0, v1> as a::Copy>::copy", 0, &args[..2]),
+            "<a::Dict<a::Key, *mut a::Object> as a::Copy>::copy"
+        );
+        assert_eq!(
+            instantiated_callable_path("a::Plain::map", 0, &args[2..]),
+            "a::Plain::map::<u8>"
+        );
+    }
+
+    #[test]
+    fn can_name_ignores_the_owner_type_arguments() {
+        let nameability = Nameability {
+            reachable_crates: ["a".to_string()].into(),
+            public_modules: ["a".to_string(), "a::dict".to_string()].into(),
+            public_types: BTreeSet::new(),
+        };
+        assert!(nameability.can_name("a::dict::Dict::<a::Key, *mut a::Object>::clone", true));
+        assert!(nameability.can_name("a::dict::Dict::<a::Key>::map::<u8>", true));
+        assert!(!nameability.can_name("a::hidden::Dict::<a::Key>::clone", true));
     }
 
     fn tempfile_dir() -> std::path::PathBuf {

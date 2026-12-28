@@ -726,7 +726,8 @@ pub(crate) fn collect_fnptr_family_inputs(llbc: &Llbc) -> FnPtrFamilyInputs {
     let mut inputs = FnPtrFamilyInputs::default();
     let mut callpaths: std::collections::HashMap<u64, Option<String>> =
         std::collections::HashMap::new();
-    collect_path_call_args(llbc, &mut inputs, &mut callpaths);
+    let env_ctors = collect_closure_env_ctors(llbc);
+    collect_path_call_args(llbc, &mut inputs, &mut callpaths, &env_ctors);
     let structs = fnptr_struct_tables(llbc);
     for (_, (path, slots)) in &structs {
         inputs
@@ -746,6 +747,7 @@ pub(crate) fn collect_fnptr_family_inputs(llbc: &Llbc) -> FnPtrFamilyInputs {
             fd.def_id,
             body,
             &structs,
+            &env_ctors,
             &mut inputs.stores,
             &mut callpaths,
         );
@@ -805,6 +807,52 @@ fn named_stores_from_inputs(inputs: &FnPtrFamilyInputs) -> Vec<FieldStore> {
     }
     named
 }
+
+/// Enclosing-body Aggregates of each `TypeDeclSrc::Closure` env.
+/// `FlowContext.init_closure` / `LOAD_DEREF` read `cell_contents`; the
+/// harvest follows a capture slot to these operands, then
+/// `FunctionDesc.pycall` / `Bookkeeper.consider_call_site`.
+fn collect_closure_env_ctors(llbc: &Llbc) -> ClosureEnvCtors {
+    let mut ctors = ClosureEnvCtors::new();
+    for fd in llbc.iter_fun_decls() {
+        if !fd.has_unstructured_body() {
+            continue;
+        }
+        let Some(body) = fd.unstructured_transient() else {
+            continue;
+        };
+        let forward_blocks = forward_reachable_mask(llbc, &body);
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward_blocks[bb_idx] {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(_, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let Rvalue::Aggregate(kind, operands) = rvalue else {
+                    continue;
+                };
+                let Some(struct_id) = aggregate_struct_decl_id(llbc, kind) else {
+                    continue;
+                };
+                let Some(td) = llbc.type_by_id(struct_id) else {
+                    continue;
+                };
+                if !matches!(&td.src, TypeDeclSrc::Closure(_)) {
+                    continue;
+                }
+                ctors
+                    .entry(struct_id)
+                    .or_default()
+                    .push((fd.def_id, operands.clone()));
+            }
+        }
+    }
+    ctors
+}
+
+type ClosureEnvCtors = std::collections::HashMap<u64, Vec<(u64, Vec<Operand>)>>;
 
 /// `FunctionDesc.pycall` unions over every call site of a path
 /// (`Bookkeeper.consider_call_site`, including a `SomePBC` of the
@@ -1002,6 +1050,7 @@ fn collect_path_call_args(
     llbc: &Llbc,
     inputs: &mut FnPtrFamilyInputs,
     callpaths: &mut std::collections::HashMap<u64, Option<String>>,
+    env_ctors: &ClosureEnvCtors,
 ) {
     for fd in llbc.iter_fun_decls() {
         if !fd.has_unstructured_body() {
@@ -1052,6 +1101,7 @@ fn collect_path_call_args(
                         &assigns,
                         op,
                         Arc::clone(&body),
+                        env_ctors,
                     ) {
                         StoreSource::Sources(sources)
                             if sources.params.is_empty() && sources.fields.is_empty() =>
@@ -1079,6 +1129,7 @@ fn collect_path_call_args(
                     &assigns,
                     Arc::clone(&body),
                     callpaths,
+                    env_ctors,
                 );
             }
         }
@@ -1106,6 +1157,7 @@ fn record_path_call_args(
     assigns: &LocalAssigns<'_>,
     body: Arc<Unstructured>,
     callpaths: &mut std::collections::HashMap<u64, Option<String>>,
+    env_ctors: &ClosureEnvCtors,
 ) {
     let Some(callee_path) = fun_decl_callpath_cached(llbc, callee_id, callpaths) else {
         return;
@@ -1122,6 +1174,7 @@ fn record_path_call_args(
                     assigns,
                     operand,
                     Arc::clone(&body),
+                    env_ctors,
                 ),
                 callpaths,
             )
@@ -1137,9 +1190,11 @@ fn operand_store_source(
     assigns: &LocalAssigns<'_>,
     operand: &Operand,
     body: Arc<Unstructured>,
+    env_ctors: &ClosureEnvCtors,
 ) -> StoreSource {
     FnPtrStoreCx::new(llbc, u64::MAX, "")
         .with_body(body)
+        .with_env_ctors(env_ctors)
         .of_operand(fun_id, arg_count, assigns, operand)
 }
 
@@ -1459,6 +1514,7 @@ fn enroll_fnptr_field_stores(
     fun_id: u64,
     body: Arc<Unstructured>,
     structs: &std::collections::HashMap<u64, (String, Vec<Option<String>>)>,
+    env_ctors: &ClosureEnvCtors,
     stores: &mut Vec<FieldStore>,
     callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) {
@@ -1483,6 +1539,7 @@ fn enroll_fnptr_field_stores(
                         };
                         let source = FnPtrStoreCx::new(llbc, struct_id, field)
                             .with_body(Arc::clone(&body))
+                            .with_env_ctors(env_ctors)
                             .of_operand(fun_id, arg_count, &assigns, operand);
                         record_fnptr_store(llbc, struct_path, field, source, stores, callpaths);
                     }
@@ -1498,6 +1555,7 @@ fn enroll_fnptr_field_stores(
                             majit_charon_reader::ullbc::positional_field_name(field_idx);
                         let source = FnPtrStoreCx::new(llbc, struct_id, &placeholder)
                             .with_body(Arc::clone(&body))
+                            .with_env_ctors(env_ctors)
                             .of_operand(fun_id, arg_count, &assigns, operand);
                         record_indexed_store(
                             llbc,
@@ -1518,6 +1576,7 @@ fn enroll_fnptr_field_stores(
             {
                 let source = FnPtrStoreCx::new(llbc, struct_id, &field)
                     .with_body(Arc::clone(&body))
+                    .with_env_ctors(env_ctors)
                     .of_rvalue(fun_id, arg_count, &assigns, rvalue);
                 record_fnptr_store(llbc, &struct_path, &field, source, stores, callpaths);
             } else if let Some((struct_id, struct_path, field_idx)) =
@@ -1526,6 +1585,7 @@ fn enroll_fnptr_field_stores(
                 let placeholder = majit_charon_reader::ullbc::positional_field_name(field_idx);
                 let source = FnPtrStoreCx::new(llbc, struct_id, &placeholder)
                     .with_body(Arc::clone(&body))
+                    .with_env_ctors(env_ctors)
                     .of_rvalue(fun_id, arg_count, &assigns, rvalue);
                 record_indexed_store(llbc, &struct_path, field_idx, source, stores, callpaths);
             }
@@ -1725,6 +1785,7 @@ struct FnPtrStoreCx<'a> {
     dest_struct: u64,
     dest_field: &'a str,
     visiting: Vec<(u64, usize)>,
+    env_ctors: Option<&'a ClosureEnvCtors>,
 }
 
 impl<'a> FnPtrStoreCx<'a> {
@@ -1735,11 +1796,17 @@ impl<'a> FnPtrStoreCx<'a> {
             dest_struct,
             dest_field,
             visiting: Vec::new(),
+            env_ctors: None,
         }
     }
 
     fn with_body(mut self, body: Arc<Unstructured>) -> Self {
         self.body = Some(body);
+        self
+    }
+
+    fn with_env_ctors(mut self, env_ctors: &'a ClosureEnvCtors) -> Self {
+        self.env_ctors = Some(env_ctors);
         self
     }
 
@@ -1826,6 +1893,15 @@ impl<'a> FnPtrStoreCx<'a> {
                 {
                     cur = next;
                     continue;
+                }
+                // Closure-body read of an env capture: the Aggregate that
+                // filled the cell lives in the enclosing function.
+                // `FlowContext.init_closure` / `LOAD_DEREF` push
+                // `const(cell.cell_contents)`; `FunctionDesc.pycall` /
+                // `Bookkeeper.consider_call_site` union that value over
+                // the enclosing call sites.
+                if let Some(src) = self.of_enclosing_capture(fun_id, place) {
+                    return src;
                 }
                 return StoreSource::Sources(StoreSources::field(src_struct_path, field));
             }
@@ -2021,6 +2097,51 @@ impl<'a> FnPtrStoreCx<'a> {
         let src = self.of_local(callee_id, arg_count, &assigns, 0);
         self.body = saved;
         src
+    }
+
+    /// Capture slot with no Aggregate in this body: resolve the enclosing
+    /// env ctor operand (`FlowContext.init_closure` cell, then
+    /// `FunctionDesc.pycall`).
+    fn of_enclosing_capture(&mut self, current_fun_id: u64, place: &Place) -> Option<StoreSource> {
+        let (struct_id, _, _) = fnptr_field_slot(self.llbc, place)?;
+        let td = self.llbc.type_by_id(struct_id)?;
+        if !matches!(&td.src, TypeDeclSrc::Closure(_)) {
+            return None;
+        }
+        let field_idx = capture_slot_field_index(self.llbc, place)?;
+        let ctors = self.env_ctors?;
+        let sites = ctors.get(&struct_id)?;
+        let jobs: Vec<(u64, Operand)> = sites
+            .iter()
+            .filter(|(fun_id, _)| *fun_id != current_fun_id)
+            .filter_map(|(fun_id, ops)| ops.get(field_idx).cloned().map(|op| (*fun_id, op)))
+            .collect();
+        if jobs.is_empty() {
+            return None;
+        }
+        let mut acc: Option<StoreSource> = None;
+        for (fun_id, operand) in jobs {
+            let Some(fd) = self.llbc.fn_by_id(fun_id) else {
+                continue;
+            };
+            let Some(body) = fd.unstructured_transient() else {
+                continue;
+            };
+            let assigns = collect_local_assigns(self.llbc, &body);
+            let arg_count = body.locals.arg_count;
+            let saved = self.body.clone();
+            self.body = Some(Arc::clone(&body));
+            let next = self.of_operand(fun_id, arg_count, &assigns, &operand);
+            self.body = saved;
+            acc = Some(match acc {
+                None => next,
+                Some(prev) => merge_store_source(prev, next),
+            });
+            if matches!(acc, Some(StoreSource::Unknown)) {
+                return Some(StoreSource::Unknown);
+            }
+        }
+        acc
     }
 }
 
@@ -6107,6 +6228,16 @@ fn operand_is_fnptr_or_capture(llbc: &Llbc, operand: &Operand) -> bool {
         return false;
     };
     tyref_is_fnptr(&place.ty, llbc) || fnptr_field_is_capture_slot(llbc, place)
+}
+
+fn capture_slot_field_index(llbc: &Llbc, place: &Place) -> Option<usize> {
+    let place = peel_option_payload_projections(llbc, place);
+    let PlaceKind::Projection(_, elem) = &place.kind else {
+        return None;
+    };
+    let payload = elem.field_payload()?;
+    let (_, field_idx) = indexed_field_parts(payload)?;
+    Some(field_idx)
 }
 
 /// Tuple / closure-env / positional (`__pos_N`) slot: a capture of

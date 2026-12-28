@@ -667,16 +667,22 @@ fn nearly_every_dropped_bracket_closes() {
                     scope.spawn(move || {
                         let mut closed = 0usize;
                         let mut short = Vec::new();
+                        let mut unlowered = Vec::new();
                         for &(llbc, context, fd, want) in slice {
                             let state = RootStackState::new(llbc);
                             let addrs = HostStaticAddrs {
                                 error_carrier: ERROR_CARRIER,
                                 ..Default::default()
                             };
-                            let Ok(graph) = lower_fun_decl_with_static_addrs_and_root_stack(
+                            let graph = match lower_fun_decl_with_static_addrs_and_root_stack(
                                 context, fd, addrs, &state,
-                            ) else {
-                                continue;
+                            ) {
+                                Ok(graph) => graph,
+                                Err(error) => {
+                                    unlowered
+                                        .push(format!("{}: {error}", fd.item_meta.name_path()));
+                                    continue;
+                                }
                             };
                             if reachable_closes(&graph) >= want {
                                 closed += 1;
@@ -684,7 +690,7 @@ fn nearly_every_dropped_bracket_closes() {
                                 short.push(fd.item_meta.name_path().to_string());
                             }
                         }
-                        (closed, short)
+                        (closed, short, unlowered)
                     })
                 })
                 .collect();
@@ -693,8 +699,10 @@ fn nearly_every_dropped_bracket_closes() {
                 .map(|h| h.join().expect("census worker"))
                 .collect::<Vec<_>>()
         });
-        let closed: usize = results.iter().map(|(c, _)| *c).sum();
-        let short: Vec<String> = results.into_iter().flat_map(|(_, s)| s).collect();
+        let closed: usize = results.iter().map(|(c, ..)| *c).sum();
+        let (short, unlowered): (Vec<_>, Vec<_>) =
+            results.into_iter().map(|(_, s, u)| (s, u)).unzip();
+        let (short, unlowered) = (short.concat(), unlowered.concat());
         assert!(
             bodies > 100,
             "only {bodies} bodies drop a surviving guard; the artefact looks wrong, so \
@@ -703,7 +711,7 @@ fn nearly_every_dropped_bracket_closes() {
         assert!(
             closed * 100 >= bodies * 95,
             "only {closed} of {bodies} guard-dropping bodies close every bracket they \
-         drop; short: {short:?}"
+         drop; short: {short:?}; not lowered: {unlowered:#?}"
         );
     });
 }
@@ -2493,20 +2501,22 @@ fn a_bracket_is_erased_with_the_object_effects_published() {
         ] {
             assert_no_root_bracket(&lower_fun(interpreter, context, name), name, &[]);
         }
-        for name in [
-            "error::pyerror_from_exc_object",
-            "eval::handle_bytecode_except_operation_error",
-            "eval::handle_operation_error_attach_tb",
-            "pytraceback::w_pytraceback_for_frame",
-            "pytraceback::record_application_traceback",
+        // `handle_bytecode_except_operation_error` passes the carrier straight
+        // to `operation_error_record_context`, so it has no bracket of its own.
+        for (name, expected) in [
+            ("error::pyerror_from_exc_object", "erased"),
+            ("eval::handle_bytecode_except_operation_error", "no-bracket"),
+            ("eval::handle_operation_error_attach_tb", "erased"),
+            ("pytraceback::w_pytraceback_for_frame", "erased"),
+            ("pytraceback::record_application_traceback", "erased"),
             // Reads the pinned arguments back through closures.
-            "importing::dunder_import_inner",
+            ("importing::dunder_import_inner", "erased"),
         ] {
             let outcome = majit_translate::front::mir::shadow_stack_erase_named(
                 interpreter,
                 &format!("::{name}"),
             );
-            assert_eq!(outcome, "erased", "{name}");
+            assert_eq!(outcome, expected, "{name}");
             assert_no_root_bracket(&lower_fun(interpreter, context, name), name, &[]);
         }
     });

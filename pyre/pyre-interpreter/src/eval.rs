@@ -2141,75 +2141,25 @@ fn operation_error_last_instr(frame: &PyFrame, err: &PyError, passed: i64) -> i6
 /// searches no handler: for the internal `BytecodeCorruption` marker, and for
 /// a MemoryError raised by the materialisation, which replaces `err`.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn handle_bytecode_record_context(err: &mut PyError, context_source: ContextSource) -> bool {
     // An internal corruption marker is not a real Python exception and must
     // never be dispatched via bytecode handlers.
     if err.kind == crate::PyErrorKind::BytecodeCorruption {
         return false;
     }
-    let exc_obj = err.to_exc_object();
-    if exc_obj.is_null() {
-        // The materialisation raised MemoryError. In `pyopcode.py
+    // `error.py OperationError.record_context`, called by
+    // `pyopcode.py PyFrame.handle_bytecode`.
+    if err.attach_tb {
+        // `chain_exceptions` normalizes both errors. In `pyopcode.py
         // PyFrame.handle_bytecode` the `except MemoryError` clause is a
-        // sibling of `except OperationError`, so it does not catch an
-        // exception raised inside that handler: MemoryError leaves this
-        // frame without a handler search, and the caller's
+        // sibling of `except OperationError`, so an exception raised there
+        // leaves this frame without a handler search, and the caller's
         // `handle_bytecode` catches it.
-        *err = crate::runtime_ops::fetch_memory_error();
-        return false;
+        if let Err(raised) = err.record_context(context_source) {
+            *err = raised;
+            return false;
+        }
     }
-    if err.exc_object.is_null() {
-        err.set_exc_object(exc_obj);
-    }
-    // Nursery exception: the trace hooks, `record_application_traceback` and
-    // `w_int_new` can move both the instance and the carrier. Pin the carrier
-    // first — `pin_root` is a safepoint — and reload it the way
-    // `expand_pop_roots` reloads every live variable. The instance word is
-    // pinned too, because later calls take that word.
-    let _exc_roots = pyre_object::gc_roots::push_roots();
-    let err_slot = err.pin(&_exc_roots);
-    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(err.exc_object);
-    err.reload(&_exc_roots, err_slot);
-    // `PyFrame.handle_bytecode` calls `OperationError.record_context`
-    // only on the ordinary OperationError arm. `RaiseWithExplicitTraceback`
-    // (RERAISE) goes straight to `handle_operation_error(attach_tb=False)`:
-    // the same exception is still propagating and must not acquire the
-    // exception handled by an intervening finally block as a new context.
-    //
-    // `error.py record_context` records it once and then marks the
-    // OperationError, so the frames the SAME error merely unwinds through
-    // never re-derive it. `PyError::context_recorded` is that mark.
-    //
-    // # TODO: call `PyError::record_context`
-    //
-    // **Deviation.** The body is spelled here rather than going through the
-    // method that holds it, so this reads as three steps where upstream reads
-    // as one call.
-    //
-    // **Why.** `record_context`'s only callee is `chain_context`, which no
-    // annotated graph reaches, so it is absent from the CallRegistry and the
-    // method cannot be typed: Phase-A ends with `chain_context ... not
-    // registered in CallRegistry`, and the method joins the rtyper
-    // skip-subject census. Inlining it here does not cost an annotated graph
-    // — `handle_exception` is already a census entry for reasons of its own.
-    //
-    // **How to fix.** Make `chain_context` reachable from a graph the
-    // minting closure already walks, so the registry carries it; then this
-    // becomes `err.record_context(context_source)` and the method annotates
-    // wherever it is called.
-    if err.attach_tb && !err.context_recorded {
-        let last = match context_source {
-            ContextSource::GeneratorChain => get_sys_exception(),
-            ContextSource::ResumedFrameOnly => get_current_exception(),
-        };
-        crate::error::chain_context(pyre_object::gc_roots::shadow_stack_get(exc_slot), last);
-        err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
-        err.set_context_recorded(true);
-    }
-    err.reload(&_exc_roots, err_slot);
-    err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
     true
 }
 
@@ -2238,16 +2188,20 @@ pub fn handle_bytecode_except_operation_error(
     value: PyObjectRef,
     ec: *const crate::PyExecutionContext,
 ) -> Result<PyObjectRef, PyError> {
-    // The wrap allocates and `record_context` normalizes the exception, so
-    // both the frame and the carrier are re-read after each. The anchor
+    // The wrap allocates and `record_context` normalizes the exception when
+    // it chains one, so the frame is re-read after both.
+    // `operation_error_record_context` returns the live carrier. The anchor
     // closes before the call below, which roots its own arguments.
-    let mut cell;
+    let recorded;
     let frame = {
         let frame_anchor = FrameAnchor::new(frame);
-        cell = unsafe { crate::error::pyerror_from_rpyexc_value_cell(value) } as PyObjectRef;
-        pyre_object::with_roots!(cell => crate::error::record_context_on_exception(cell, ec));
+        recorded = unsafe {
+            let operr = crate::error::pyerror_from_rpyexc_value_cell(value);
+            crate::error::operation_error_record_context(operr, ec)
+        };
         frame_anchor.live()
     };
+    let cell = recorded?;
     handle_operation_error_attach_tb(unsafe { &mut *frame }, cell)
 }
 
@@ -2306,20 +2260,12 @@ pub fn handle_operation_error_attach_tb(
     // safepoint and `getorcreatedebug` may allocate, so neither keeps `frame`
     // valid either.
     let frame_anchor = FrameAnchor::new(frame);
-    let instance = if crate::error::is_pyerror_object(cell) {
-        unsafe { (*(cell as *const crate::error::PyErrorObject)).exc_object }
-    } else {
-        cell
-    };
-    // Pin the carrier first — `pin_root` is a safepoint — and the instance
-    // word too, because later calls take that word.
+    // Pin the carrier first — `pin_root` is a safepoint.
     let _exc_roots = pyre_object::gc_roots::push_roots();
     // `RootScope` primitives rather than `PyError::pin` / `reload`, so the
     // translator's root-bracket erasure can scalar-replace every slot.
     let err_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = _exc_roots.pin_root(cell);
-    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(instance);
     let frame = unsafe { &mut *frame_anchor.live() };
     // `bytecode_trace_after_exception` does work only when `bytecode_only_trace`
     // will call the trace function (which needs `gettrace()`) or when
@@ -2332,12 +2278,11 @@ pub fn handle_operation_error_attach_tb(
     if !ec.is_null()
         && unsafe { !(*ec).gettrace().is_null() || crate::executioncontext::space_get_ticker() < 0 }
     {
-        // The materialized exception is a nursery object and lives only in
-        // the carrier field plus the pin above. Publish the forwarded
+        // The carrier is a nursery object. Publish the forwarded
         // address as the in-flight root before the trace hook runs
         // arbitrary Python. `record_application_traceback` re-publishes
         // the possibly-replaced operr below.
-        set_in_flight_exception(pyre_object::gc_roots::shadow_stack_get(exc_slot));
+        set_in_flight_exception(pyre_object::gc_roots::shadow_stack_get(err_slot));
         let saved_trace = frame.get_w_f_trace();
         let _trace_roots = pyre_object::gc_roots::push_roots();
         let saved_trace_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -2375,16 +2320,6 @@ pub fn handle_operation_error_attach_tb(
             Ok(_) => {}
         }
     }
-    // Record the (possibly tracer-replaced) cell. A replaced carrier's
-    // instance word is its `exc_object` field; an unreplaced cell keeps
-    // the pin from entry.
-    let cell = pyre_object::gc_roots::shadow_stack_get(err_slot);
-    let instance = if crate::error::is_pyerror_object(cell) {
-        unsafe { (*(cell as *const crate::error::PyErrorObject)).exc_object }
-    } else {
-        cell
-    };
-    pyre_object::gc_roots::shadow_stack_set(exc_slot, instance);
     // `pytraceback.record_application_traceback` prepends a `PyTraceback`
     // wrapping the current frame onto `OperationError._application_traceback`.
     // `w_pytraceback_new` copies this pointer into the node it allocates,
@@ -2433,28 +2368,24 @@ pub fn handle_operation_error_attach_tb(
 /// block: `lookup_exceptiontable(self.last_instr)`, then the unwind to the
 /// handler, or `frame_finished_execution = True` and propagation.
 #[inline(never)]
-#[majit_macros::dont_look_inside_cannot_raise]
 pub fn handle_operation_error_unwind(
     frame: &mut PyFrame,
     err: &mut PyError,
     last_instr: i64,
 ) -> i64 {
-    // Everything below allocates before it touches the frame again:
-    // `to_exc_object` materialises the exception, `chain_context` builds the
-    // `__context__` link, the trace hooks run arbitrary Python and
-    // `record_application_traceback` allocates a `PyTraceback`.  A frame the
-    // JIT built is a nursery object (`emit_new_pyframe_inline_with_params`),
-    // so `frame` names the abandoned copy after any of them collect.  Anchor it
+    // Lookup and the found-handler `normalize_exception` allocate. A frame
+    // the JIT built is a nursery object (`emit_new_pyframe_inline_with_params`),
+    // so `frame` names the abandoned copy after any of them collect. Anchor it
     // once and re-read at each point the frame is next used.
     //
     // The carrier is a young `PyErrorObject`. `pin_root` is a safepoint
-    // (`gc_roots.rs pin_root`), and so is `to_exc_object`'s
-    // `normalize_exception` / `space.call_function(w_type)`. `shadowstack.py`
-    // `ShadowStackFrameworkGCTransformer.push_roots` writes the complete
-    // live-variable set before that collecting operation, and
+    // (`gc_roots.rs pin_root`), and so is `normalize_exception` /
+    // `space.call_function(w_type)` in the found-handler arm.
+    // `shadowstack.py` `ShadowStackFrameworkGCTransformer.push_roots` writes
+    // the complete live-variable set before that collecting operation, and
     // `shadowcolor.py` `expand_pop_roots` reloads every one after it. Pin
     // the carrier and the frame together so neither is still a raw copy
-    // when the first normalize runs; then reload both.
+    // when lookup or normalize runs; then reload both.
     let _exc_roots = pyre_object::gc_roots::push_roots();
     let err_slot = _exc_roots.pin_roots(&[
         err.as_gc_ref(),
@@ -2462,18 +2393,6 @@ pub fn handle_operation_error_unwind(
     ]);
     // Slot 0 is the carrier, slot 1 the frame.
     let frame_anchor = FrameAnchor::from_published_slot(err_slot + 1);
-    err.reload(&_exc_roots, err_slot);
-    let exc_obj = err.to_exc_object();
-    err.reload(&_exc_roots, err_slot);
-    if err.exc_object.is_null() {
-        err.set_exc_object(exc_obj);
-    }
-    // Nursery exception: the trace hooks, `record_application_traceback` and
-    // `w_int_new` can move both the instance and the carrier. The carrier
-    // is already pinned above; pin the instance word too, because later
-    // calls take that word.
-    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(err.exc_object);
     err.reload(&_exc_roots, err_slot);
     // `attach_tb=False` (RaiseWithExplicitTraceback) suppresses the traceback
     // record for the frame that performed the re-raise only. Once that frame's
@@ -2541,19 +2460,20 @@ pub fn handle_operation_error_unwind(
             let lasti_box = pyre_object::w_int_new(lasti_value);
             unsafe { &mut *frame_anchor.live() }.push(lasti_box);
             err.reload(&_exc_roots, err_slot);
-            err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
         }
         // pyopcode.py: reraise_lasti is a local of handle_operation_error;
         // OperationError raised from this function carries no lasti.  Clear
         // here so a re-thrown PyError does not double-consume.
         err.set_reraise_lasti(-1);
-        err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
-        let exc_obj = crate::error::exc_cell_w_value(err.as_raw() as pyre_object::PyObjectRef);
-        // Same shape as `opcode_build_list`: materialise, then push. The push
-        // has to land on the frame the materialisation left live.
+        let w_exc = match err.normalize_exception(pyre_object::PY_NULL) {
+            Ok(w_exc) => w_exc,
+            Err(normalize_err) => {
+                *err = normalize_err;
+                return -1;
+            }
+        };
         let frame = unsafe { &mut *frame_anchor.live() };
-        pyre_object::gc_roots::shadow_stack_set(exc_slot, exc_obj);
-        frame.push(pyre_object::gc_roots::shadow_stack_get(exc_slot));
+        frame.push(w_exc);
         // The exception is now on this frame's handler. Drop the backend
         // exception cells so a later compiled `GUARD_NO_EXCEPTION` does not
         // re-deliver the value this except already consumed.
@@ -2580,7 +2500,6 @@ pub fn handle_operation_error_unwind(
     }
     err.set_reraise_lasti(-1);
     frame.set_frame_finished_execution(true);
-    err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
 
     -1
 }
@@ -2592,7 +2511,6 @@ pub fn handle_operation_error_unwind(
 /// then searches the exception table (`handle_operation_error_unwind`).
 /// Returns the handler code-unit index, or `-1` if the exception propagates.
 #[inline(never)]
-#[majit_macros::dont_look_inside_cannot_raise]
 pub fn handle_operation_error(
     frame: &mut PyFrame,
     err: &mut PyError,
@@ -2637,7 +2555,6 @@ pub fn handle_exception(frame: &mut PyFrame, err: &mut PyError) -> i64 {
 /// (`pyframe.py PyFrame.resume_execute_frame` records the context of a thrown-in
 /// `SApplicationException` before the handler search).
 #[inline(never)]
-#[majit_macros::dont_look_inside_cannot_raise]
 pub fn handle_exception_with_context(
     frame: &mut PyFrame,
     err: &mut PyError,
@@ -7252,6 +7169,54 @@ mod tests {
         let mut frame = PyFrame::new(code).expect("frame allocation");
         let result = frame.execute_frame(None);
         (result, frame)
+    }
+
+    /// `error.py OperationError.record_context` on a stored-message carrier
+    /// with no active handled exception keeps `_w_value` null.
+    #[test]
+    fn record_context_without_active_exception_keeps_carrier_lazy() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let mut err = PyError::new(PyErrorKind::ZeroDivisionError, "division by zero");
+        assert!(err.exc_object.is_null());
+        assert!(handle_bytecode_record_context(
+            &mut err,
+            ContextSource::GeneratorChain,
+        ));
+        assert!(err.context_recorded);
+        assert!(err.exc_object.is_null());
+    }
+
+    /// `pyopcode.py PyFrame.handle_operation_error`: an empty exception table
+    /// is the `depth < 0` arm — no `normalize_exception`, carrier stays lazy.
+    #[test]
+    fn no_handler_unwind_keeps_carrier_lazy() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let mut code = compile_exec("x = 1\n").expect("compile");
+        code.exceptiontable = Vec::new().into_boxed_slice();
+        let mut frame = PyFrame::new(code).expect("frame allocation");
+        frame.last_instr = 0;
+        let mut err = PyError::new(PyErrorKind::ZeroDivisionError, "division by zero");
+        let tb = crate::pytraceback::w_pytraceback_new(
+            std::ptr::null_mut(),
+            0,
+            pyre_object::PY_NULL,
+            crate::pytraceback::LINENO_NOT_COMPUTED,
+        );
+        err.set_application_traceback(tb);
+        assert!(err.exc_object.is_null());
+        let identity = err.as_raw();
+        let tb_before = err.application_traceback();
+        assert_eq!(
+            handle_operation_error_unwind(&mut frame, &mut err, -1),
+            -1,
+            "no handler"
+        );
+        assert!(frame.frame_finished_execution());
+        assert_eq!(err.as_raw(), identity);
+        assert!(err.exc_object.is_null());
+        assert_eq!(err.application_traceback(), tb_before);
     }
 
     /// `pyopcode.py getconstant_w`: two LOAD_CONST of the same index return

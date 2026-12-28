@@ -3613,6 +3613,14 @@ impl ClassAttrJournal {
         }
     }
 
+    /// Take over the records of an inner scope that is part of this one.
+    /// The first touch wins.
+    pub(crate) fn absorb(&mut self, inner: ClassAttrJournal) {
+        for (key, slot) in inner.slots {
+            self.slots.entry(key).or_insert(slot);
+        }
+    }
+
     /// Put subclass slots back. `mem::take` first so a write during
     /// restore cannot re-note the restored state. Direct map writes:
     /// `ClassDef.generalize_attr` and `Bookkeeper.update_attr` would

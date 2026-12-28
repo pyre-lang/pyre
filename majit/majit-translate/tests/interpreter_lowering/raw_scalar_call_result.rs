@@ -1190,6 +1190,40 @@ fn cast_into_ccharp_to_voidp_stays_int() {
     );
 }
 
+/// `gateway.py` `BuiltinCodePassThroughArguments1.funcrun_obj` calls
+/// `self.func__args__`. The annotator PBC of that field is the FunDecl
+/// set stored by `make_builtin_function_passthrough1`. The body emits
+/// `indirect_call` with that family (`FunctionReprBase.call`
+/// `vfn = hop.inputarg`, `CallControl.graphs_from`).
+#[test]
+fn builtin_code_passthrough1_funcrun_obj_indirect_call_has_func_args1_family() {
+    let llbc = load_llbc(INTERPRETER_LLBC);
+    let rows = discover_fnptr_field_families(&llbc);
+    let family: Vec<&str> = rows
+        .iter()
+        .filter(|(path, field, _)| field == "func_args1" && path.ends_with("BuiltinCode"))
+        .map(|(_, _, path)| path.as_str())
+        .collect();
+    assert!(
+        !family.is_empty(),
+        "func_args1 family is the stored FunDecl set: {rows:?}"
+    );
+    assert!(
+        family
+            .iter()
+            .any(|path| path.contains("type_descr_call_args")),
+        "func_args1 family contains type_descr_call_args: {family:?}"
+    );
+    let graph = lower_named(llbc, "builtin_code_passthrough1_funcrun_obj")
+        .unwrap_or_else(|err| panic!("lower builtin_code_passthrough1_funcrun_obj: {err}"));
+    assert!(
+        graph_has_fnptr_field_indirect(&graph, "func_args1")
+            || graph_indirect_shares_fnptr_family(&graph, &rows, &family),
+        "builtin_code_passthrough1_funcrun_obj must IndirectCall the func_args1 family\n{}",
+        graph_ops_dump(&graph)
+    );
+}
+
 fn i64_ty() -> Value {
     json!({"Scalar": {"Integer": {"Signed": "I64"}}})
 }

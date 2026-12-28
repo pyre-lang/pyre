@@ -559,6 +559,14 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "starargs_newtuple",
         "argument.py _match_signature starargs / space.newtuple",
     ),
+    // `baseobjspace.py call_function` `list(args_w)` and `pyframe.py
+    // popvalues` (`@jit.unroll_safe`): copy n items into a
+    // `make_sure_not_resized` list. n is the call site's argument count.
+    // `list_from_slice` and the `Arguments` constructors call it.
+    (
+        "copy_args_list",
+        "baseobjspace.py call_function list(args_w) / pyframe.py popvalues",
+    ),
     // `pycode.py PyCode.funcrun` stores `parse_into_scope` into
     // `fresh_frame.locals_cells_stack_w`. `_match_signature` takes a list;
     // passing the virtualizable array type-unions that list with a vable

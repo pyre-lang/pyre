@@ -142,7 +142,9 @@ pub(crate) fn try_walker_newbool_from_truth_int<Sym: WalkSym>(
 /// The tuple `descr_getargs` would build from an exception's `args_w` list.
 /// Built only to read the representation `newtuple` picks off it, so the caller
 /// keeps the shape and drops the tuple.
-unsafe fn args_tuple_shape_probe(stored: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
+unsafe fn args_tuple_shape_probe(
+    stored: *mut pyre_object::FixedObjectArray,
+) -> pyre_object::PyObjectRef {
     let len = unsafe { pyre_object::interp_exceptions::rlist_len(stored) };
     let items = (0..len)
         .map(|index| unsafe { pyre_object::interp_exceptions::rlist_getitem(stored, index) })
@@ -1904,7 +1906,9 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         let stored_pin = residual_call::owner_root_if_gc(stored as usize);
         let args_specialised_oo = if slot == pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args
         {
-            let ob_type = unsafe { (*args_tuple_shape_probe(stored)).ob_type };
+            let ob_type = unsafe {
+                (*args_tuple_shape_probe(stored as *mut pyre_object::FixedObjectArray)).ob_type
+            };
             if std::ptr::eq(
                 ob_type,
                 &pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_OO_TYPE,
@@ -1995,7 +1999,9 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         }
         let value = if slot == pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args {
             let len = unsafe {
-                pyre_object::interp_exceptions::rlist_len(pinned_obj(&stored_pin, stored))
+                pyre_object::interp_exceptions::rlist_len(
+                    pinned_obj(&stored_pin, stored) as *mut pyre_object::FixedObjectArray
+                )
             };
             let length = crate::state::opimpl_arraylen_gc(
                 ctx.trace_ctx,
@@ -2017,7 +2023,10 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             let stored = pinned_obj(&stored_pin, stored);
             let concrete_items = (0..len)
                 .map(|index| unsafe {
-                    pyre_object::interp_exceptions::rlist_getitem(stored, index)
+                    pyre_object::interp_exceptions::rlist_getitem(
+                        stored as *mut pyre_object::FixedObjectArray,
+                        index,
+                    )
                 })
                 .collect();
             let concrete_tuple = pyre_object::w_tuple_new(concrete_items);
@@ -4591,63 +4600,65 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
         walker_guard_exception_attr_slot(ctx, op_pc, obj, concrete_obj, w_type)?;
         let concrete_obj = live_box_ref(ctx, obj, pinned_obj(&obj_pin, concrete_obj));
         let concrete_value = live_box_ref(ctx, value, pinned_obj(&value_pin, concrete_value));
-        let (stored_value, stored_pin, concrete_stored) =
-            if slot == pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args {
-                let tuple_type = &pyre_object::TUPLE_TYPE as *const pyre_object::PyType;
-                let canonical_tuple_class = pyre_object::get_instantiate(&pyre_object::TUPLE_TYPE);
-                if !unsafe { std::ptr::eq((*concrete_value).ob_type, tuple_type) } {
-                    return Ok(None);
-                }
-                let tuple_type_addr = tuple_type as i64;
-                walker_guard_stamped_class(ctx, op_pc, value, tuple_type_addr)?;
-                walker_guard_exact_w_class(ctx, op_pc, value, canonical_tuple_class)?;
-                let block = crate::state::opimpl_getfield_gc_r(
-                    ctx.trace_ctx,
-                    value,
-                    crate::descr::tuple_wrappeditems_descr(),
-                );
-                let concrete_value = pinned_obj(&value_pin, concrete_value);
-                let len = unsafe { pyre_object::w_tuple_len(concrete_value) };
-                let length = crate::state::opimpl_arraylen_gc(
+        let (stored_value, stored_pin, concrete_stored) = if slot
+            == pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args
+        {
+            let tuple_type = &pyre_object::TUPLE_TYPE as *const pyre_object::PyType;
+            let canonical_tuple_class = pyre_object::get_instantiate(&pyre_object::TUPLE_TYPE);
+            if !unsafe { std::ptr::eq((*concrete_value).ob_type, tuple_type) } {
+                return Ok(None);
+            }
+            let tuple_type_addr = tuple_type as i64;
+            walker_guard_stamped_class(ctx, op_pc, value, tuple_type_addr)?;
+            walker_guard_exact_w_class(ctx, op_pc, value, canonical_tuple_class)?;
+            let block = crate::state::opimpl_getfield_gc_r(
+                ctx.trace_ctx,
+                value,
+                crate::descr::tuple_wrappeditems_descr(),
+            );
+            let concrete_value = pinned_obj(&value_pin, concrete_value);
+            let len = unsafe { pyre_object::w_tuple_len(concrete_value) };
+            let length = crate::state::opimpl_arraylen_gc(
+                ctx.trace_ctx,
+                block,
+                crate::state::pyobject_gcarray_descr(),
+            );
+            walker_guard_stamped_len(ctx, op_pc, length, len as i64)?;
+            let mut items = Vec::with_capacity(len);
+            for index in 0..len {
+                let index_op = ctx.trace_ctx.const_int(index as i64);
+                items.push(crate::state::trace_items_block_getitem_value(
                     ctx.trace_ctx,
                     block,
-                    crate::state::pyobject_gcarray_descr(),
-                );
-                walker_guard_stamped_len(ctx, op_pc, length, len as i64)?;
-                let mut items = Vec::with_capacity(len);
-                for index in 0..len {
-                    let index_op = ctx.trace_ctx.const_int(index as i64);
-                    items.push(crate::state::trace_items_block_getitem_value(
-                        ctx.trace_ctx,
-                        block,
-                        index_op,
-                    ));
-                }
-                // Build the concrete copy before the list emit below records,
-                // and pin it across that emit.
-                let concrete_value = pinned_obj(&value_pin, concrete_value);
-                let concrete_items = (0..len)
-                    .map(|index| {
-                        unsafe { pyre_object::w_tuple_getitem(concrete_value, index as i64) }
-                            .unwrap_or(pyre_object::PY_NULL)
-                    })
-                    .collect();
-                let concrete_list = pyre_object::interp_exceptions::rlist_new(concrete_items);
-                let list_pin = residual_call::owner_root_if_gc(concrete_list as usize);
-                let list = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &items);
-                ctx.trace_ctx.set_opref_concrete(
-                    list,
-                    majit_ir::Value::Ref(majit_ir::GcRef(
-                        pinned_obj(&list_pin, concrete_list) as usize
-                    )),
-                );
-                let concrete_list = pinned_obj(&list_pin, concrete_list);
-                (list, list_pin, concrete_list)
-            } else {
-                let concrete_value = pinned_obj(&value_pin, concrete_value);
-                let stored_pin = residual_call::owner_root_if_gc(concrete_value as usize);
-                (value, stored_pin, concrete_value)
-            };
+                    index_op,
+                ));
+            }
+            // Build the concrete copy before the list emit below records,
+            // and pin it across that emit.
+            let concrete_value = pinned_obj(&value_pin, concrete_value);
+            let concrete_items = (0..len)
+                .map(|index| {
+                    unsafe { pyre_object::w_tuple_getitem(concrete_value, index as i64) }
+                        .unwrap_or(pyre_object::PY_NULL)
+                })
+                .collect();
+            let concrete_list = pyre_object::interp_exceptions::rlist_new(concrete_items);
+            let list_pin = residual_call::owner_root_if_gc(concrete_list as usize);
+            let list = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &items);
+            ctx.trace_ctx.set_opref_concrete(
+                list,
+                majit_ir::Value::Ref(majit_ir::GcRef(pinned_obj(
+                    &list_pin,
+                    concrete_list as pyre_object::PyObjectRef,
+                ) as usize)),
+            );
+            let concrete_list = pinned_obj(&list_pin, concrete_list as pyre_object::PyObjectRef);
+            (list, list_pin, concrete_list)
+        } else {
+            let concrete_value = pinned_obj(&value_pin, concrete_value);
+            let stored_pin = residual_call::owner_root_if_gc(concrete_value as usize);
+            (value, stored_pin, concrete_value)
+        };
         let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
         let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(concrete_obj) };
         let field_descr = crate::descr::w_exception_attr_slot_descr_for(kind, slot, user);
@@ -4674,7 +4685,7 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
                 pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args => {
                     pyre_object::interp_exceptions::w_exception_set_args(
                         concrete_obj,
-                        concrete_stored,
+                        concrete_stored as *mut pyre_object::FixedObjectArray,
                     )
                 }
                 pyre_interpreter::baseobjspace::ExceptionAttrSlot::Context
@@ -9704,7 +9715,7 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
     let concrete_args = pyre_object::interp_exceptions::rlist_new(item_objs);
     let args_pin = residual_call::owner_root_if_gc(concrete_args as usize);
     let args_op = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &item_ops);
-    let concrete_args = pinned_obj(&args_pin, concrete_args);
+    let concrete_args = pinned_obj(&args_pin, concrete_args as pyre_object::PyObjectRef);
     ctx.trace_ctx.set_opref_concrete(
         args_op,
         majit_ir::Value::Ref(majit_ir::GcRef(concrete_args as usize)),
@@ -16879,7 +16890,7 @@ pub(crate) fn try_walker_trace_readonly_descr_attr_raise<Sym: WalkSym>(
 /// cannot be recovered or the operand shape does not match (SAFE).
 ///
 /// "No intervening read" is a precondition this lowering cannot check.
-/// Walked `record_context_on_exception` GETFIELDs intern through
+/// Walked `operation_error_record_context` GETFIELDs intern through
 /// `flatten_descr_by_ptr`'s `ExecutionContext` bridge onto
 /// [`ec_sys_exc_value_descr`], the same Arc PUSH/POP stores use, so heap
 /// DSE / field CSE see one identity (`descr.py get_field_descr`).

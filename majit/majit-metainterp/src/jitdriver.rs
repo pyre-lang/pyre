@@ -107,6 +107,9 @@ pub struct SingleFrameBlackholeResult {
     /// alone cannot tell a bail that stamped a resume coordinate from one that
     /// stopped mid-instruction.
     pub abort_permanent_bail: bool,
+    /// Residual named by the frame that bailed, as
+    /// [`crate::blackhole::BlackholeTerminalImage::bail_residual`].
+    pub bail_residual: Option<String>,
 }
 
 /// The blackhole's view of `metainterp_sd.jitdrivers_sd`, cast once and shared.
@@ -437,6 +440,7 @@ pub fn drive_single_frame_blackhole(
         last_opcode_position: bh.last_opcode_position,
         virtualizable_ptr,
         abort_permanent_bail: bh.abort_permanent_bail,
+        bail_residual: bh.bail_residual.take(),
     };
     metainterp_sd
         .blackholeinterpbuilder

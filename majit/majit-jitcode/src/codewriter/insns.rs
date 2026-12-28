@@ -804,6 +804,33 @@ pub fn insn_byte_opt(key: &str) -> Option<u8> {
     table.get(key).copied()
 }
 
+/// Inverse of [`insn_byte`]: opcode byte → `opname/argcodes` key.
+///
+/// Built from `wellknown_bh_insns()` then `extension_insns()`, first key
+/// wins. `assembler.py` `setdefault(key, len(self.insns))` never reuses a
+/// byte, and `opcode_bytes_are_one_to_one` checks the same of these tables.
+/// A translator-dynamic byte is `None`; only instruction starts are decoded
+/// against this map, so an operand byte is never treated as a key.
+pub fn insn_key_for_byte(byte: u8) -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<[Option<&'static str>; 256]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = [None; 256];
+        for (key, value) in wellknown_bh_insns() {
+            if table[value as usize].is_none() {
+                table[value as usize] = Some(key);
+            }
+        }
+        for (key, value) in extension_insns() {
+            if table[value as usize].is_none() {
+                table[value as usize] = Some(key);
+            }
+        }
+        table
+    });
+    table[byte as usize]
+}
+
 /// Highest byte value reserved across `wellknown_bh_insns()` ∪
 /// `extension_insns()`.  This is a diagnostic for pyre's fixed
 /// `BC_*` range; translator-only opcode allocation must not use this

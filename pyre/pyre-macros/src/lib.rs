@@ -273,7 +273,7 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
         });
         let unwrap_fn = quote! {
             #[allow(non_snake_case)]
-            fn #unwrap_fn_name(
+            pub fn #unwrap_fn_name(
                 #(#fast_params),*
             ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
                 #fast_roots_open
@@ -4360,7 +4360,7 @@ fn expand_pyre_methods(
             });
             wrappers.push(quote! {
                 #[allow(non_snake_case)]
-                fn #unwrap_fn_name(
+                pub fn #unwrap_fn_name(
                     #(#fast_params),*
                 ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
                     #fast_recv_check

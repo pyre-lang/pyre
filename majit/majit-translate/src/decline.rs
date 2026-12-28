@@ -184,6 +184,11 @@ pub mod gate {
     /// through `handler_abort_marker`, and the interpreter then repeats the
     /// effects since the start of the opcode.
     pub const ABORT_MARKER: &str = "codewriter::assembled_abort_marker";
+    /// A harvested fn-pointer family member whose graph failed to lift
+    /// or Phase-A annotate. The family call is typed from the pointer
+    /// signature (`llannotation.py` `SomePtr.call` on `Ptr(FuncType)`);
+    /// the member does not raise into the caller.
+    pub const FNPTR_MEMBER_ANNOTATE: &str = "annotator::fnptr_family_member";
 }
 
 /// [`FunctionGraph::notes`] token for a body that still contains an

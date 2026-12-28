@@ -107,8 +107,11 @@ impl JitCallTarget {
 
     /// Pair both pointers with the full funcaddr word. The pointer
     /// narrowing drops bits above `usize` on wasm32; `fnaddr_word`
-    /// keeps the symbolic-hash tag for `is_symbolic_fnaddr`.
+    /// keeps the symbolic-hash tag for `is_symbolic_fnaddr`. A word read
+    /// from a function-pointer field names its call entry here
+    /// (`majit_ir::helper_fnaddr::word_entry`).
     pub fn from_fnaddr(funcptr: i64) -> Self {
+        let funcptr = majit_ir::helper_fnaddr::word_entry(funcptr);
         let ptr = funcptr as *const ();
         Self {
             trace_ptr: ptr,
@@ -888,9 +891,13 @@ impl JitCode {
     /// `inline_call*` edges. Unlike [`Self::reachable_symbolic_residuals`] it
     /// also reads a funcptr held in a working register, through the constants
     /// the body moves into that register
-    /// (`int_register_constant_sources`). That read is flow-insensitive, so
-    /// the answer may be `true` for a body that cannot stop, never `false` for
-    /// one that can through a constant funcptr.
+    /// (`int_register_constant_sources`). A scanned `residual_call_*` or
+    /// `inline_call_*` that passes a symbolic fnaddr as an int argument
+    /// (not the residual funcptr) is the same kind of stop: the callee
+    /// receives that word in a parameter register
+    /// (`pyjitpl.py` `setup_call` / `fill_registers`). That read is
+    /// flow-insensitive, so the answer may be `true` for a body that cannot
+    /// stop, never `false` for one that can through a constant funcptr.
     pub fn blackhole_may_reject_unresolved_call(&self) -> bool {
         *self
             .blackhole_may_reject_unresolved_call
@@ -1140,10 +1147,28 @@ pub fn compute_blackhole_may_reject_unresolved_call(
                 {
                     return true;
                 }
+                if call_int_args_are_symbolic(
+                    &jitcode.code,
+                    pc,
+                    num_regs_i,
+                    &register_sources,
+                    &jitcode.constants_i,
+                ) {
+                    return true;
+                }
                 continue;
             }
             if !is_inline_call(opcode) {
                 continue;
+            }
+            if call_int_args_are_symbolic(
+                &jitcode.code,
+                pc,
+                num_regs_i,
+                &register_sources,
+                &jitcode.constants_i,
+            ) {
+                return true;
             }
             let Some((&lo, &hi)) = jitcode.code.get(pc + 1).zip(jitcode.code.get(pc + 2)) else {
                 continue;
@@ -1165,6 +1190,38 @@ pub fn compute_blackhole_may_reject_unresolved_call(
             }
         }
     }
+}
+
+/// Whether an int argument of the call at `pc` is a recorded symbolic
+/// fnaddr (a function pointer the callee would branch to).
+///
+/// An argument is an ordinary integer as often as it is an address, so only
+/// membership in the recorded paths counts. The bit test of
+/// `is_symbolic_fnaddr` also holds for plain values such as `i64::MAX`.
+fn call_int_args_are_symbolic(
+    code: &[u8],
+    pc: usize,
+    num_regs_i: usize,
+    register_sources: &[Vec<i64>],
+    constants_i: &[i64],
+) -> bool {
+    use majit_jitcode::codewriter::call::call_int_argument_regs;
+    let Some(args) = call_int_argument_regs(code, pc) else {
+        return false;
+    };
+    let is_symbolic_fnaddr =
+        |target: i64| crate::pyjitpl::resolve_symbolic_fnaddr_path(target).is_some();
+    args.iter().any(|&reg| {
+        if reg < num_regs_i {
+            register_sources[reg]
+                .iter()
+                .any(|&target| is_symbolic_fnaddr(target))
+        } else {
+            constants_i
+                .get(reg - num_regs_i)
+                .is_some_and(|&target| is_symbolic_fnaddr(target))
+        }
+    })
 }
 
 /// Green register bytes of `BC_JIT_MERGE_POINT(_C)`, in declaration order.
@@ -2104,6 +2161,85 @@ mod tests {
         assert!(
             body_from(0, vec![symbolic], Some(&[3])),
             "a partial read still sees moves outside the starts read"
+        );
+    }
+
+    /// A residual whose funcptr is a host address still blocks when an int
+    /// argument is a recorded symbolic fnaddr (constant operand or a register
+    /// the body copies that hash into). An integer that only looks like one
+    /// does not block.
+    #[test]
+    fn blackhole_unresolved_call_int_arg_symbolic_is_a_blocker() {
+        let _test_gil = crate::test_gil();
+        use majit_jitcode::insns::{BC_MOVE_I, BC_RESIDUAL_CALL_IR_V, BC_RESIDUAL_CALL_R_V};
+        fn target() -> i64 {
+            majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
+                "blackhole_unresolved_call_int_arg_test_target",
+            ])
+        }
+        let hooks = crate::HostHooks {
+            symbolic_fnaddr_path_resolver: Some(|fnaddr| (fnaddr == target()).then_some("target")),
+            ..crate::HostHooks::default()
+        };
+        let symbolic = target();
+        let real = 0x1234_5678i64;
+        let reject = |code: Vec<u8>, constants_i: Vec<i64>, starts: Vec<usize>| {
+            let core = BuildJitCode::new("helper");
+            core.set_body(BuildJitCodeBody {
+                c_num_regs_i: 1,
+                code,
+                constants_i,
+                startpoints: Some(starts.into_iter().collect()),
+                ..BuildJitCodeBody::default()
+            });
+            let jitcode = JitCode::from_canonical(core);
+            crate::pyjitpl::with_host_hooks(hooks, || {
+                compute_blackhole_may_reject_unresolved_call(&jitcode, None)
+            })
+        };
+        // residual_call_ir_v/iIRd: funcptr = constants_i[0] (real), I = [constants_i[1]]
+        assert!(
+            reject(
+                vec![BC_RESIDUAL_CALL_IR_V, 1, 1, 2, 0, 0, 0],
+                vec![real, symbolic],
+                vec![0],
+            ),
+            "constant int argument holding a symbolic hash"
+        );
+        assert!(
+            !reject(
+                vec![BC_RESIDUAL_CALL_IR_V, 1, 1, 2, 0, 0, 0],
+                vec![real, real],
+                vec![0],
+            ),
+            "constant int argument holding a host address"
+        );
+        for plain in [
+            i64::MAX,
+            majit_jitcode::codewriter::call::SYMBOLIC_FNADDR_BASE as i64 | 1,
+        ] {
+            assert!(majit_jitcode::codewriter::call::is_symbolic_fnaddr(plain));
+            assert!(
+                !reject(
+                    vec![BC_RESIDUAL_CALL_IR_V, 1, 1, 2, 0, 0, 0],
+                    vec![real, plain],
+                    vec![0],
+                ),
+                "plain integer {plain:#x}"
+            );
+        }
+        // r0 <- symbolic; residual funcptr = real constant; I = [r0]
+        assert!(
+            reject(
+                vec![BC_MOVE_I, 1, 0, BC_RESIDUAL_CALL_IR_V, 2, 1, 0, 0, 0, 0],
+                vec![symbolic, real],
+                vec![0, 3],
+            ),
+            "register int argument holding a symbolic hash"
+        );
+        assert!(
+            !reject(vec![BC_RESIDUAL_CALL_R_V, 1, 0, 0, 0], vec![real], vec![0],),
+            "no int arguments, real funcptr"
         );
     }
 

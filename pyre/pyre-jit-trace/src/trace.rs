@@ -4173,19 +4173,18 @@ fn cash_single_frame_blackhole(
         //
         // `abort_permanent` is the abort that stamps such a coordinate, and
         // `abort` itself never reaches dispatch (`PyJitCode::has_abort_opcode`
-        // gates the jitcode out at resolution).  `reject_unresolved_call` is
-        // the third producer and it stops wherever the declined call sat,
-        // which is a jitcode position inside an instruction, not at its
-        // boundary: whatever this run applied between the last stamped
-        // boundary and the reject — an earlier residual in the same span, or
-        // residuals inside an inlined callee subtree — is applied a second
-        // time when the interpreter re-runs from the stamped pc.  That is the
-        // cost #326 removed the rollback snapshot to stop paying.
+        // gates the jitcode out at resolution).  `reject_unresolved_call` no
+        // longer marks its bail permanent: it stops wherever the declined
+        // call sat, a jitcode position inside an instruction, not at its
+        // boundary.  This assert is where a preflight hole surfaces.
+        // Adopting the reject would replay whatever this run applied between
+        // the last stamped boundary and the reject — an earlier residual in
+        // the same span, or residuals inside an inlined callee subtree.
+        // That is the cost #326 removed the rollback snapshot to stop paying.
         //
-        // `call_jit.rs` already refuses this state on the guard-failure resume
+        // `call_jit.rs` panics on the same reject on the guard-failure resume
         // path.  Asserting it here puts both consumers of `aborted` on one
-        // contract; before this, the consumer that absorbed the abort cited
-        // the consumer that panics on it as its authority.
+        // contract.
         majit_metainterp::jitexc::JitException::BailToInterpreter => {
             // Reported on the way through, alongside the multi-frame arm's
             // report of the same handoff: a census that speaks only when the
@@ -4195,13 +4194,22 @@ fn cash_single_frame_blackhole(
             if majit_metainterp::majit_log_enabled() {
                 eprintln!("[blackhole-resume] single-frame bail");
             }
+            let jitcode_name = staged.miframe.jitcode.name();
             assert!(
                 terminal.abort_permanent_bail,
                 "single-frame blackhole bailed without an abort_permanent \
-                 marker at position {} (last opcode {}); the stamped resume \
-                 coordinate names an earlier boundary, so adopting it replays \
-                 whatever this run already applied past it",
-                terminal.position, terminal.last_opcode_position,
+                 marker at position {} (last opcode {}); residual={:?} \
+                 jitcode_index={} name={:?}; the stamped resume coordinate \
+                 names an earlier boundary, so adopting it replays whatever \
+                 this run already applied past it; preflight \
+                 (`multi_frame_blackhole_preflight` / \
+                 `compute_blackhole_may_reject_unresolved_call`) admitted a \
+                 body that rejects an unresolved call",
+                terminal.position,
+                terminal.last_opcode_position,
+                terminal.bail_residual,
+                staged.jitcode_index,
+                jitcode_name,
             );
             let resume_py_pc = frame_resume_py_pc(forwarded_root_addr);
             apply_blackhole_crn_outcome(cf_addr, forwarded_root_addr, resume_py_pc);
@@ -4526,19 +4534,18 @@ fn cash_multi_frame_blackhole(
         //
         // `abort_permanent` is the abort that stamps such a coordinate, and
         // `abort` itself never reaches dispatch (`PyJitCode::has_abort_opcode`
-        // gates the jitcode out at resolution).  `reject_unresolved_call` is
-        // the third producer and it stops wherever the declined call sat,
-        // which is a jitcode position inside an instruction, not at its
-        // boundary: whatever this run applied between the last stamped
-        // boundary and the reject — an earlier residual in the same span, or
-        // residuals inside an inlined callee subtree — is applied a second
-        // time when the interpreter re-runs from the stamped pc.  That is the
-        // cost #326 removed the rollback snapshot to stop paying.
+        // gates the jitcode out at resolution).  `reject_unresolved_call` no
+        // longer marks its bail permanent: it stops wherever the declined
+        // call sat, a jitcode position inside an instruction, not at its
+        // boundary.  This assert is where a preflight hole surfaces.
+        // Adopting the reject would replay whatever this run applied between
+        // the last stamped boundary and the reject — an earlier residual in
+        // the same span, or residuals inside an inlined callee subtree.
+        // That is the cost #326 removed the rollback snapshot to stop paying.
         //
-        // `call_jit.rs` already refuses this state on the guard-failure resume
+        // `call_jit.rs` panics on the same reject on the guard-failure resume
         // path.  Asserting it here puts both consumers of `aborted` on one
-        // contract; before this, the consumer that absorbed the abort cited
-        // the consumer that panics on it as its authority.
+        // contract.
         //
         // The coordinate is the ROOT's.  Unlike the raise arm below, a bail
         // does not walk the chain to the portal before taking its terminal
@@ -4547,9 +4554,8 @@ fn cash_multi_frame_blackhole(
         // below the root leaves the root stamped at its own CALL.  Resuming
         // there re-enters a callee that has already run part of its body.
         // Handing the chain back instead of the root alone is a handoff pyre
-        // does not have, so the mismatch is reported rather than repaired:
-        // the same shape, and the same reporting, as the portal CRN/frame
-        // identity mismatch `eval.rs pyre_portal_runner` logs.
+        // does not have, so the mismatch is fatal: resuming the root at its
+        // CALL re-runs a callee that already ran part of its body.
         majit_metainterp::jitexc::JitException::BailToInterpreter => {
             // The arrival, ahead of the mismatch report below, so a run that
             // never mismatches still says whether it ever got here.
@@ -4559,20 +4565,33 @@ fn cash_multi_frame_blackhole(
             // An absent image is the chain reporting no terminal at all, which
             // the arm below already treats as "nothing to check against the
             // root"; there is no flag to read and nothing this assert can say.
+            let level_count = staged.framestack.len();
             if let Some(image) = mf_terminal.as_ref() {
+                let jitcode = i32::try_from(image.jitcode_index)
+                    .ok()
+                    .and_then(crate::state::pyjitcode_for_jitcode_index);
+                let jitcode_name = jitcode.as_ref().map(|pjc| pjc.jitcode.name());
                 assert!(
                     image.abort_permanent_bail,
                     "multi-frame blackhole bailed without an abort_permanent \
-                     marker: terminal jitcode={} position={} (last opcode {})",
-                    image.jitcode_index, image.position, image.last_opcode_position,
+                     marker: terminal jitcode={} name={:?} position={} \
+                     (last opcode {}) residual={:?} levels={}; preflight \
+                     (`multi_frame_blackhole_preflight` / \
+                     `compute_blackhole_may_reject_unresolved_call`) admitted a \
+                     body that rejects an unresolved call",
+                    image.jitcode_index,
+                    jitcode_name,
+                    image.position,
+                    image.last_opcode_position,
+                    image.bail_residual,
+                    level_count,
                 );
             }
             // Preflight must have refused a non-root remaining body that can
             // `reject_unresolved_call`. A terminal whose pycode is not the
             // root's is that hole surviving into the drive: the root stays
-            // stamped at its CALL. Compute the mismatch even when the majit
-            // log is off; `jit_strict_mode` panics, otherwise the existing
-            // log line and the existing root-coordinate resume stay.
+            // stamped at its CALL. Fatal because resuming the root at its
+            // CALL re-runs a callee that already ran part of its body.
             let terminal_mismatch = mf_terminal.as_ref().and_then(|image| {
                 let index = i32::try_from(image.jitcode_index).ok()?;
                 let terminal = crate::state::pyjitcode_for_jitcode_index(index)?;
@@ -4588,22 +4607,13 @@ fn cash_multi_frame_blackhole(
                 }
             });
             if let Some((jitcode_index, terminal_code, root_code)) = terminal_mismatch {
-                if majit_metainterp::jit_strict_mode() {
-                    panic!(
-                        "[blackhole-resume] bail terminal is not the root frame: \
-                         terminal jitcode={jitcode_index} code={terminal_code:p} \
-                         root code={root_code:p} — the root's stamped coordinate \
-                         names its own CALL, not where the chain stopped"
-                    );
-                }
-                if majit_metainterp::majit_log_enabled() {
-                    eprintln!(
-                        "[blackhole-resume] bail terminal is not the root frame: \
-                         terminal jitcode={jitcode_index} code={terminal_code:p} \
-                         root code={root_code:p} — the root's stamped coordinate \
-                         names its own CALL, not where the chain stopped"
-                    );
-                }
+                panic!(
+                    "[blackhole-resume] bail terminal is not the root frame: \
+                     terminal jitcode={jitcode_index} code={terminal_code:p} \
+                     root code={root_code:p} levels={level_count} — the root's \
+                     stamped coordinate names its own CALL, not where the chain \
+                     stopped"
+                );
             }
             let resume_py_pc = frame_resume_py_pc(root_addr);
             apply_blackhole_crn_outcome(cf_addr, root_addr, resume_py_pc);

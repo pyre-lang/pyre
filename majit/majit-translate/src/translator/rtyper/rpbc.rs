@@ -337,6 +337,12 @@ pub(crate) trait IndirectCallFamilies {
         &self,
         key: &crate::model::IndirectFamilyKey,
     ) -> Option<majit_ir::value::Type>;
+    /// A leftover family-path call substituted a failed member from the
+    /// fn-pointer signature. Analyzers must see `FnPtrFamily::Unknown`
+    /// (`graphs: None` → `graphs_from` None → `top_result()`).
+    fn fnptr_field_family_is_open(&self, _key: &crate::model::IndirectFamilyKey) -> bool {
+        false
+    }
 }
 
 impl IndirectCallFamilies for CallControl {
@@ -387,11 +393,8 @@ pub(crate) fn lower_indirect_calls_with(
             } = kind
             {
                 if let Some(key) = family_key.clone() {
-                    let family = if family_key_is_fastfunc_2(&key) {
-                        call_control.builtin_fastfunc_2_indirect_graphs().to_vec()
-                    } else {
-                        call_control.all_impls_for_family(&key)
-                    };
+                    let family_open =
+                        key.is_fnptr_field() && call_control.fnptr_field_family_is_open(&key);
                     // `rpbc.py FunctionReprBase.call` assigns the call result's
                     // concretetype from the selected call-family row.  Use that family
                     // result here as well: a dependency LLBC can expose a transparent
@@ -412,6 +415,20 @@ pub(crate) fn lower_indirect_calls_with(
                             );
                         }
                     }
+                    if family_open {
+                        // `FnPtrFamily::Unknown`: `graphs: None` so
+                        // `graphs_from` answers None and analyzers take
+                        // `top_result()`. Leave `family_key` so BFS can
+                        // still discover successfully jitcoded members;
+                        // `bytecode_for_address` lists that subset.
+                        *graphs = None;
+                        continue;
+                    }
+                    let family = if family_key_is_fastfunc_2(&key) {
+                        call_control.builtin_fastfunc_2_indirect_graphs().to_vec()
+                    } else {
+                        call_control.all_impls_for_family(&key)
+                    };
                     if !family.is_empty() {
                         *graphs = Some(family);
                         *family_key = None;
@@ -903,6 +920,104 @@ pub(crate) mod tests {
         assert_eq!(indirect.0, &funcptr);
         assert_eq!(indirect.1.as_ref().map(|g| g.len()), Some(2));
         assert!(indirect.2.is_none(), "rtyper must consume the family key");
+    }
+
+    #[test]
+    fn fnptr_field_open_family_leaves_graphs_none() {
+        use crate::call::CallControl;
+        use crate::parse::CallPath;
+        use std::collections::HashSet;
+
+        let mut cc = CallControl::new();
+        cc.register_fnptr_field_family_path(
+            "FamilyOwner",
+            "slot",
+            CallPath::from_segments(["ok_member"]),
+        );
+        cc.register_fnptr_field_family_path(
+            "FamilyOwner",
+            "slot",
+            CallPath::from_segments(["bad_member"]),
+        );
+
+        struct OpenFamilies {
+            inner: CallControl,
+            open: HashSet<(String, String)>,
+        }
+        impl IndirectCallFamilies for OpenFamilies {
+            fn all_impls_for_family(&self, key: &crate::model::IndirectFamilyKey) -> Vec<CallPath> {
+                self.inner.all_impls_for_family(key)
+            }
+            fn builtin_wrapper_indirect_graphs(&self) -> &[CallPath] {
+                self.inner.builtin_wrapper_indirect_graphs()
+            }
+            fn builtin_fastfunc_2_indirect_graphs(&self) -> &[CallPath] {
+                self.inner.builtin_fastfunc_2_indirect_graphs()
+            }
+            fn declared_result_type_for_indirect(
+                &self,
+                key: &crate::model::IndirectFamilyKey,
+            ) -> Option<majit_ir::value::Type> {
+                self.inner.declared_result_type_for_indirect(key)
+            }
+            fn fnptr_field_family_is_open(&self, key: &crate::model::IndirectFamilyKey) -> bool {
+                match key {
+                    crate::model::IndirectFamilyKey::FnPtrField {
+                        struct_path,
+                        field_name,
+                    } => self
+                        .open
+                        .contains(&(struct_path.clone(), field_name.clone())),
+                    crate::model::IndirectFamilyKey::DynTrait { .. } => false,
+                }
+            }
+        }
+
+        let families = OpenFamilies {
+            inner: cc,
+            open: HashSet::from([("FamilyOwner".to_string(), "slot".to_string())]),
+        };
+
+        let mut graph = crate::model::FunctionGraph::new("caller");
+        let funcptr = graph.alloc_value_var();
+        graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::IndirectCall {
+                    funcptr: funcptr.clone(),
+                    args: Vec::new(),
+                    graphs: None,
+                    family_key: Some(crate::model::IndirectFamilyKey::fnptr_field(
+                        "FamilyOwner",
+                        "slot",
+                    )),
+                    signature: None,
+                    result_ty: ValueType::Void,
+                },
+                true,
+            )
+            .unwrap();
+
+        lower_indirect_calls_with(&mut graph, &families, true);
+
+        let indirect = graph.blocks[graph.startblock.0]
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::IndirectCall {
+                    graphs, family_key, ..
+                } => Some((graphs, family_key)),
+                _ => None,
+            })
+            .expect("indirect call survives");
+        assert!(
+            indirect.0.is_none(),
+            "open family is FnPtrFamily::Unknown (graphs: None)"
+        );
+        assert!(
+            indirect.1.is_some(),
+            "family_key stays so BFS can still list jitcoded members"
+        );
     }
 
     /// `FunctionReprBase.call` assigns the call result from the selected
@@ -1810,16 +1925,35 @@ where
         // (`lower_indirect_calls` in this file still recovers the
         // graphs from `OpKind::IndirectCall.family_key`,
         // which is the authoritative channel).
-        let mut graph_ids: Vec<usize> = row
-            .row_of_graphs
-            .values()
-            .map(|g| GraphKey::of(&g.graph).as_usize())
-            .collect();
-        graph_ids.sort_unstable();
+        //
+        // A member without a graph makes the graph list incomplete, so it
+        // is `inputconst(Void, None)` (`rptr.py`
+        // `PtrRepr.rtype_simple_call`) and `graphanalyze.py` `analyze`
+        // answers `top_result()`. The call still passes this row's
+        // argument reprs to that member, so its `FuncType` must be the
+        // row's.
+        let mut family_open = false;
+        for desc in s_pbc.descriptions.values() {
+            if desc.fnptr_member_substituted() {
+                family_open = true;
+                check_substituted_member_type(desc, &vlist[0])?;
+            }
+        }
+        let graphs_const = if family_open {
+            ConstValue::None
+        } else {
+            let mut graph_ids: Vec<usize> = row
+                .row_of_graphs
+                .values()
+                .map(|g| GraphKey::of(&g.graph).as_usize())
+                .collect();
+            graph_ids.sort_unstable();
+            ConstValue::Graphs(graph_ids)
+        };
         vlist.push(Hlvalue::Constant(
             crate::translator::rtyper::rtyper::HighLevelOp::inputconst(
                 &LowLevelType::Void,
-                &ConstValue::Graphs(graph_ids),
+                &graphs_const,
             )?,
         ));
         hop.genop("indirect_call", vlist, resulttype)
@@ -1863,6 +1997,94 @@ where
             .borrow_mut()
             .convertvar(v_h, rresult_repr.as_ref(), r_result.as_ref())?;
     Ok(Some(converted))
+}
+
+/// Whether a call through `called` may enter a substituted member declared as
+/// `declared`. `normalize_calltable_row_annotation` (`normalizecalls.py`)
+/// generalizes the graphs of a row to one signature; a member without a graph
+/// keeps its own, so each pointer it takes or returns has to be an upcast
+/// (`lltype.castable`) of the row's.
+fn substituted_member_accepts(
+    declared: &crate::translator::rtyper::lltypesystem::lltype::FuncType,
+    called: &crate::translator::rtyper::lltypesystem::lltype::FuncType,
+) -> bool {
+    let upcast = |to: &LowLevelType, from: &LowLevelType| {
+        to == from
+            || matches!(
+                (to, from),
+                (LowLevelType::Ptr(to), LowLevelType::Ptr(from))
+                    if crate::translator::rtyper::lltypesystem::lltype::castable(to, from)
+                        .is_ok_and(|depth| depth >= 0)
+            )
+    };
+    declared.args.len() == called.args.len()
+        && declared
+            .args
+            .iter()
+            .zip(&called.args)
+            .all(|(to, from)| upcast(to, from))
+        && upcast(&called.result, &declared.result)
+}
+
+/// `row[funcdesc]` of a substituted member. `FunctionDesc::consider_call_site`
+/// leaves it out of the row because it has no graph, but it is a function the
+/// call can reach, not the never-called hole `FunctionsPBCRepr.convert_desc`
+/// (`rpbc.py`) fills with a sentinel. Its pointer is the one a function
+/// without a graph has: `lltype.functionptr(TYPE, name)`.
+fn substituted_member_llfn(
+    desc: &DescEntry,
+    fntype: &crate::translator::rtyper::lltypesystem::lltype::FuncType,
+) -> Option<_ptr> {
+    let func = desc.as_function()?;
+    let func = func.borrow();
+    if !func.fnptr_member_substituted()
+        || !substituted_member_accepts(&func.fnptr_declared_type()?, fntype)
+    {
+        return None;
+    }
+    let name = func.funcobj_keys.first()?.as_slice().join("::");
+    Some(
+        crate::translator::rtyper::lltypesystem::lltype::functionptr(
+            fntype.clone(),
+            &name,
+            None,
+            None::<String>,
+        ),
+    )
+}
+
+/// `ConcreteCallTableRow.from_row` (`rpbc.py`): "'typeOf(llfn)' should be
+/// the same for all graphs". A substituted member has no graph to compare,
+/// only the `FuncType` it was declared with.
+fn check_substituted_member_type(
+    desc: &crate::annotator::description::DescEntry,
+    v_callee: &crate::flowspace::model::Hlvalue,
+) -> Result<(), TyperError> {
+    let Some(func) = desc.as_function() else {
+        return Ok(());
+    };
+    let func = func.borrow();
+    let declared = func.fnptr_declared_type();
+    let concretetype = match v_callee {
+        crate::flowspace::model::Hlvalue::Variable(v) => v.concretetype(),
+        crate::flowspace::model::Hlvalue::Constant(c) => c.concretetype.clone(),
+    };
+    let called = match concretetype {
+        Some(LowLevelType::Ptr(ptr)) => match ptr.TO {
+            PtrTarget::Func(functype) => Some(functype),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let (Some(declared), Some(called)) = (&declared, &called)
+        && substituted_member_accepts(declared, called)
+    {
+        return Ok(());
+    }
+    Err(TyperError::message(format!(
+        "indirect_call through {called:?} reaches {}, declared {declared:?}",
+        func.name
+    )))
 }
 
 /// Build an `inputconst(typeOf(llfn), llfn)` Constant from an
@@ -2330,8 +2552,14 @@ impl Repr for FunctionsPBCRepr {
                     found_anything = true;
                     ptr.clone()
                 }
-                None => ll_nullptr(LowLevelType::Func(Box::new(row.fntype.clone())))
-                    .map_err(TyperError::message)?,
+                None => match substituted_member_llfn(desc, &row.fntype) {
+                    Some(llfn) => {
+                        found_anything = true;
+                        llfn
+                    }
+                    None => ll_nullptr(LowLevelType::Func(Box::new(row.fntype.clone())))
+                        .map_err(TyperError::message)?,
+                },
             };
             last_llfn = Some(llfn.clone());
             llfns.push((row.attrname.clone(), llfn));
@@ -2389,6 +2617,20 @@ impl Repr for FunctionsPBCRepr {
                 // sites stand on their own). Test coverage to add at
                 // that point: a port of `test_bug_callfamily`
                 // (rpython/rtyper/test/test_rpbc.py).
+                //
+                // "Never called" does not hold for a substituted member:
+                // the row misses it because it has no graph.
+                if let Some(func) = desc.as_function()
+                    && func.borrow().fnptr_member_substituted()
+                {
+                    return Err(TyperError::message(format!(
+                        "FunctionsPBCRepr.convert_desc: {} has no graph and its declared \
+                         type {:?} does not accept {:?}",
+                        func.borrow().name,
+                        func.borrow().fnptr_declared_type(),
+                        self.lltype
+                    )));
+                }
                 let LowLevelType::Ptr(boxed) = &self.lltype else {
                     return Err(TyperError::message(
                         "FunctionsPBCRepr.convert_desc: single-row lltype is not Ptr",
@@ -8187,6 +8429,127 @@ mod pbc_repr_tests {
         assert!(matches!(
             r.lowleveltype(),
             LowLevelType::Ptr(box_ptr) if matches!(box_ptr.TO, PtrTarget::Func(_))
+        ));
+    }
+
+    /// A substituted member is left out of the calltable row, but its value
+    /// is still the address of a real function.
+    #[test]
+    fn functions_pbc_repr_convert_desc_names_a_substituted_member() {
+        use crate::annotator::argument::ArgumentsForTranslation;
+        use crate::annotator::description::GraphCacheKey;
+        use crate::annotator::model::{SomeInteger, SomeValue};
+        use crate::flowspace::model::ConstValue;
+        use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
+
+        let (ann, rtyper) = initialized_rtyper();
+        let sig = Signature::new(vec!["x".to_string()], None, None);
+        let [fd_ok, fd_bad, fd_other_type] = ["ok", "bad", "other_type"].map(|name| {
+            Rc::new(StdRefCell::new(FunctionDesc::new(
+                ann.bookkeeper.clone(),
+                None,
+                name,
+                sig.clone(),
+                None,
+                None,
+            )))
+        });
+        fd_ok
+            .borrow()
+            .cache
+            .borrow_mut()
+            .insert(GraphCacheKey::None, super::tests::make_pygraph("ok_graph"));
+        for (fd, leaf) in [(&fd_bad, "bad"), (&fd_other_type, "other_type")] {
+            fd.borrow().mark_fnptr_member_substituted();
+            fd.borrow_mut()
+                .record_funcobj_key(&Rc::new(crate::parse::CallPath::from_segments([
+                    "pkg", leaf,
+                ])));
+        }
+        let args = ArgumentsForTranslation::new(
+            vec![Some(SomeValue::Integer(SomeInteger::default()))],
+            None,
+            None,
+        );
+        FunctionDesc::consider_call_site(
+            &[fd_ok.clone(), fd_bad.clone(), fd_other_type.clone()],
+            &args,
+            &SomeValue::Impossible,
+            None,
+        )
+        .unwrap();
+        let s_pbc = SomePBC::new(
+            vec![
+                DescEntry::function(fd_ok.clone()),
+                DescEntry::function(fd_bad.clone()),
+                DescEntry::function(fd_other_type.clone()),
+            ],
+            false,
+        );
+        let r = FunctionsPBCRepr::new(&rtyper, s_pbc).unwrap();
+        assert_eq!(r.uniquerows.len(), 1);
+        let fntype = r.uniquerows[0].borrow().fntype.clone();
+        fd_bad.borrow().set_fnptr_declared_type(fntype.clone());
+        let mut other = fntype;
+        other.args.push(LowLevelType::Signed);
+        fd_other_type.borrow().set_fnptr_declared_type(other);
+
+        let c = r.convert_desc(&DescEntry::function(fd_bad)).unwrap();
+        assert_eq!(c.concretetype.as_ref(), Some(r.lowleveltype()));
+        let ConstValue::LLPtr(ptr) = &c.value else {
+            panic!("expected a function pointer, got {:?}", c.value);
+        };
+        let Ok(Some(_ptr_obj::Func(func))) = ptr._obj0_value() else {
+            panic!("the pointer must reach a function object");
+        };
+        assert_eq!(func._name, "pkg::bad");
+        assert!(func.graph_ref().is_none(), "analyzers must see no graph");
+
+        assert!(
+            r.convert_desc(&DescEntry::function(fd_other_type)).is_err(),
+            "a member of another type is not callable through this repr"
+        );
+    }
+
+    /// The row's pointer arguments may be subclasses of the declared ones and
+    /// the declared result a subclass of the row's, not the reverse.
+    #[test]
+    fn substituted_member_accepts_upcasts_only() {
+        use crate::translator::rtyper::lltypesystem::lltype::{FuncType, Ptr, Struct};
+
+        let ptr = |st: &Struct| {
+            LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::Struct(st.clone()),
+            }))
+        };
+        let base = Struct::gc("object", vec![("typeptr".into(), LowLevelType::Signed)]);
+        let sub = Struct::gc(
+            "sub",
+            vec![
+                ("super".into(), LowLevelType::Struct(Box::new(base.clone()))),
+                ("x".into(), LowLevelType::Signed),
+            ],
+        );
+        let functype = |arg: &LowLevelType, result: &LowLevelType| FuncType {
+            args: vec![arg.clone()],
+            result: result.clone(),
+            _id: Default::default(),
+        };
+        let (base, sub, int) = (ptr(&base), ptr(&sub), LowLevelType::Signed);
+        let accepts = super::substituted_member_accepts;
+        assert!(accepts(&functype(&base, &int), &functype(&base, &int)));
+        assert!(accepts(&functype(&base, &int), &functype(&sub, &int)));
+        assert!(!accepts(&functype(&sub, &int), &functype(&base, &int)));
+        assert!(accepts(&functype(&int, &sub), &functype(&int, &base)));
+        assert!(!accepts(&functype(&int, &base), &functype(&int, &sub)));
+        assert!(!accepts(&functype(&base, &int), &functype(&int, &int)));
+        assert!(!accepts(
+            &functype(&base, &int),
+            &FuncType {
+                args: Vec::new(),
+                result: int.clone(),
+                _id: Default::default(),
+            }
         ));
     }
 

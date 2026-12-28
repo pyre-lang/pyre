@@ -270,14 +270,16 @@ impl ExcKind {
 /// The stored list is fixed-size. `Arguments.__init__` calls
 /// `make_sure_not_resized` on `arguments_w`, `descr_new` assigns that
 /// list, and `descr_setargs` assigns `space.fixedview`. `FixedSizeListRepr`
-/// lowers to the item `GcArray` (`ll_fixed_newlist`), so the slot points
-/// at an [`crate::object_array::ItemsBlock`], not the resizable LIST
-/// header. `w_exception_get_args` is `descr_getargs`
+/// lowers to the item `GcArray` (`ll_fixed_newlist`), so the slot is the
+/// same pointer type as `Arguments.arguments_w`
+/// (`*mut crate::object_array::FixedObjectArray`). The array shares
+/// layout with [`crate::object_array::ItemsBlock`] (`FIXED_OBJECT_ARRAY_TOKEN`
+/// / `ITEMS_BLOCK_TOKEN`). `w_exception_get_args` is `descr_getargs`
 /// (`return space.newtuple(self.args_w)`): a new tuple header each read.
 /// Length 2 uses `makespecialisedtuple`. Every other length stores this
 /// array as `W_TupleObject.wrappeditems`.
 ///
-/// `PY_NULL` means "not yet set" — the `args` getattr arm surfaces an
+/// Null means "not yet set" — the `args` getattr arm surfaces an
 /// empty tuple in that case, matching the path where the constructor
 /// is bypassed (e.g. internal `w_exception_new` callers in
 /// `gateway.rs`).
@@ -285,7 +287,7 @@ impl ExcKind {
 pub struct W_BaseException {
     pub ob_header: PyObject,
     pub kind: ExcKind,
-    pub args_w: PyObjectRef,
+    pub args_w: *mut crate::object_array::FixedObjectArray,
     /// `interp_exceptions.py W_BaseException.w_cause = None` —
     /// `raise X from Y` cause set by `descr_setcause`.
     /// `PY_NULL` mirrors PyPy's "internal None" (raises AttributeError
@@ -1254,7 +1256,7 @@ fn w_exception_base_defaults(
     W_BaseException {
         ob_header: PyObject { ob_type, w_class },
         kind,
-        args_w: PY_NULL,
+        args_w: std::ptr::null_mut(),
         w_cause: PY_NULL,
         w_context: PY_NULL,
         w_traceback: PY_NULL,
@@ -1455,7 +1457,7 @@ pub fn w_exception_new_empty_builtin_user(kind: ExcKind, w_class: PyObjectRef) -
                 w_class: roots.get(header_slot),
             },
             kind,
-            args_w: PY_NULL,
+            args_w: std::ptr::null_mut(),
             w_cause: PY_NULL,
             w_context: PY_NULL,
             w_traceback: PY_NULL,
@@ -1749,7 +1751,10 @@ pub fn w_exception_new_empty_for_class(kind: ExcKind, cls: PyObjectRef) -> PyObj
 macro_rules! unicode_error_allocator {
     ($(#[$doc:meta])* $name:ident, $pytype:ident, $kind:ident) => {
         $(#[$doc])*
-        pub fn $name(w_class: PyObjectRef, args_w: PyObjectRef) -> PyObjectRef {
+        pub fn $name(
+            w_class: PyObjectRef,
+            args_w: *mut crate::object_array::FixedObjectArray,
+        ) -> PyObjectRef {
             crate::lltype::malloc_typed_managed(W_ExceptionExtended {
                 base: W_BaseException {
                     ob_header: PyObject {
@@ -1838,7 +1843,7 @@ macro_rules! exception_setup_empty_extended {
                         w_class,
                     },
                     kind: ExcKind::$kind,
-                    args_w: PY_NULL,
+                    args_w: std::ptr::null_mut(),
                     w_cause: PY_NULL,
                     w_context: PY_NULL,
                     w_traceback: PY_NULL,
@@ -1892,7 +1897,7 @@ macro_rules! exception_setup_empty_extended_kind {
                         w_class,
                     },
                     kind,
-                    args_w: PY_NULL,
+                    args_w: std::ptr::null_mut(),
                     w_cause: PY_NULL,
                     w_context: PY_NULL,
                     w_traceback: PY_NULL,
@@ -2009,7 +2014,7 @@ pub fn w_base_exception_setup_empty(kind: ExcKind, w_class: PyObjectRef) -> PyOb
             w_class,
         },
         kind,
-        args_w: PY_NULL,
+        args_w: std::ptr::null_mut(),
         w_cause: PY_NULL,
         w_context: PY_NULL,
         w_traceback: PY_NULL,
@@ -2117,7 +2122,7 @@ pub unsafe fn w_exception_get_args(obj: PyObjectRef) -> PyObjectRef {
 /// Build the `args_w` storage for an exception.
 ///
 /// `FixedSizeListRepr`: one `GcArray` of `W_Root` (`ll_fixed_newlist`).
-pub fn w_exception_args_new(items: Vec<PyObjectRef>) -> PyObjectRef {
+pub fn w_exception_args_new(items: Vec<PyObjectRef>) -> *mut crate::object_array::FixedObjectArray {
     rlist_new(items)
 }
 
@@ -2126,27 +2131,28 @@ pub fn w_exception_args_new(items: Vec<PyObjectRef>) -> PyObjectRef {
 /// Looked inside so `fuse_boxing_alloc` records the empty item array
 /// instead of residualising [`rlist_new`].
 #[inline(never)]
-pub fn w_exception_args_new0() -> PyObjectRef {
+pub fn w_exception_args_new0() -> *mut crate::object_array::FixedObjectArray {
     unsafe {
-        crate::lltype::malloc_varsize_clear::<crate::object_array::ItemsBlock>(0) as PyObjectRef
+        crate::lltype::malloc_varsize_clear::<crate::object_array::ItemsBlock>(0)
+            as *mut crate::object_array::FixedObjectArray
     }
 }
 
 /// `interp_exceptions.py W_BaseException.descr_init` with one argument:
 /// `rlist.py ll_fixed_newlist` followed by one item store.
 #[inline(never)]
-pub fn w_exception_args_new1(msg: PyObjectRef) -> PyObjectRef {
+pub fn w_exception_args_new1(msg: PyObjectRef) -> *mut crate::object_array::FixedObjectArray {
     let roots = crate::gc_roots::push_roots();
     let msg_slot = roots.pin_roots(&[msg]);
     let args = unsafe { crate::lltype::malloc_varsize_clear::<crate::object_array::ItemsBlock>(1) };
     if args.is_null() {
-        return PY_NULL;
+        return std::ptr::null_mut();
     }
     let args_slot = roots.pin_roots(&[args as PyObjectRef]);
     let args = roots.get(args_slot) as *mut crate::object_array::ItemsBlock;
     // The varsize malloc collects; fill from the restored message root.
     unsafe { crate::object_array::items_block_set_ref(args, 0, roots.get(msg_slot)) };
-    roots.get(args_slot)
+    roots.get(args_slot) as *mut crate::object_array::FixedObjectArray
 }
 
 /// `ll_fixed_newlist` — `malloc` the item array, including length 0.
@@ -2156,7 +2162,7 @@ pub fn w_exception_args_new1(msg: PyObjectRef) -> PyObjectRef {
 /// stores `space.fixedview`. The resizable LIST header is a different
 /// repr and is not allocated here.
 #[majit_macros::dont_look_inside]
-pub fn rlist_new(items: Vec<PyObjectRef>) -> PyObjectRef {
+pub fn rlist_new(items: Vec<PyObjectRef>) -> *mut crate::object_array::FixedObjectArray {
     let _roots = crate::gc_roots::push_roots();
     let items_base = crate::gc_roots::shadow_stack_len();
     for &item in &items {
@@ -2167,26 +2173,29 @@ pub fn rlist_new(items: Vec<PyObjectRef>) -> PyObjectRef {
     // `alloc_list_items_block_gc` would clamp empty to `cap.max(1)`.
     // Fill from the pinned slots, not a Vec snapshot — the block malloc
     // can collect.
-    unsafe { crate::object_array::alloc_tuple_items_block_gc(items_base, n) as PyObjectRef }
+    unsafe {
+        crate::object_array::alloc_tuple_items_block_gc(items_base, n)
+            as *mut crate::object_array::FixedObjectArray
+    }
 }
 
 /// `ll_fixed_length` — `len` of the item array.
 #[inline]
-pub unsafe fn rlist_len(list: PyObjectRef) -> usize {
+pub unsafe fn rlist_len(list: *mut crate::object_array::FixedObjectArray) -> usize {
     if list.is_null() {
         return 0;
     }
-    unsafe { (*(list as *const crate::object_array::ItemsBlock)).capacity }
+    unsafe { (*list).len() }
 }
 
 /// `ll_fixed_getitem_fast` for a known-in-bounds index.
 #[inline]
-pub unsafe fn rlist_getitem(list: PyObjectRef, index: usize) -> PyObjectRef {
+pub unsafe fn rlist_getitem(
+    list: *mut crate::object_array::FixedObjectArray,
+    index: usize,
+) -> PyObjectRef {
     debug_assert!(index < unsafe { rlist_len(list) });
-    let base = unsafe {
-        crate::object_array::items_block_items_base(list as *mut crate::object_array::ItemsBlock)
-    };
-    unsafe { *base.add(index) }
+    unsafe { (*list).as_slice()[index] }
 }
 
 /// Raw `args_w` storage for JIT field mirrors.  Unlike
@@ -2195,7 +2204,9 @@ pub unsafe fn rlist_getitem(list: PyObjectRef, index: usize) -> PyObjectRef {
 /// # Safety
 /// `obj` must point to a valid `W_BaseException`.
 #[inline]
-pub unsafe fn w_exception_get_args_storage(obj: PyObjectRef) -> PyObjectRef {
+pub unsafe fn w_exception_get_args_storage(
+    obj: PyObjectRef,
+) -> *mut crate::object_array::FixedObjectArray {
     unsafe { (*(obj as *const W_BaseException)).args_w }
 }
 
@@ -2215,7 +2226,10 @@ pub unsafe fn w_exception_get_args_storage(obj: PyObjectRef) -> PyObjectRef {
 /// # Safety
 /// `obj` must point to a valid `W_BaseException`.
 #[inline]
-pub unsafe fn w_exception_set_args(obj: PyObjectRef, args_list: PyObjectRef) {
+pub unsafe fn w_exception_set_args(
+    obj: PyObjectRef,
+    args_list: *mut crate::object_array::FixedObjectArray,
+) {
     unsafe {
         // The barrier precedes the store it guards, spelled as the
         // `gc_hook` call: `handle_write_barrier_setfield` then owns it in
@@ -3480,8 +3494,10 @@ pub fn prebuilt_exception_with_message(kind: ExcKind, message: &str) -> PyObject
     }
     let exc = w_exception_new_prebuilt_immortal(kind);
     let text = crate::unicodeobject::w_str_from_wtf8_immortal(Wtf8Buf::from(message));
-    let args =
-        unsafe { crate::object_array::alloc_tuple_items_block_immortal(&[text]) as PyObjectRef };
+    let args = unsafe {
+        crate::object_array::alloc_tuple_items_block_immortal(&[text])
+            as *mut crate::object_array::FixedObjectArray
+    };
     unsafe { w_exception_set_args(exc, args) };
     PREBUILT_EXC_WITH_MESSAGE
         .lock()
@@ -4181,11 +4197,13 @@ mod tests {
         assert!(!std::ptr::eq(first, second));
         assert_eq!(unsafe { crate::tupleobject::w_tuple_len(first) }, 3);
         let adopted = unsafe {
-            (*(first as *const crate::tupleobject::W_TupleObject)).wrappeditems as PyObjectRef
+            (*(first as *const crate::tupleobject::W_TupleObject)).wrappeditems
+                as *mut crate::object_array::FixedObjectArray
         };
         assert!(std::ptr::eq(adopted, stored));
         let adopted_again = unsafe {
-            (*(second as *const crate::tupleobject::W_TupleObject)).wrappeditems as PyObjectRef
+            (*(second as *const crate::tupleobject::W_TupleObject)).wrappeditems
+                as *mut crate::object_array::FixedObjectArray
         };
         assert!(std::ptr::eq(adopted_again, stored));
 
@@ -4377,10 +4395,9 @@ mod tests {
         let msg_slot = roots.pin_roots(&[msg]);
         let args = w_exception_args_new1(roots.get(msg_slot));
         assert!(!args.is_null());
-        let args_slot = roots.pin_roots(&[args]);
         unsafe {
-            assert_eq!(rlist_len(roots.get(args_slot)), 1);
-            assert_eq!(rlist_getitem(roots.get(args_slot), 0), roots.get(msg_slot));
+            assert_eq!(rlist_len(args), 1);
+            assert_eq!(rlist_getitem(args, 0), roots.get(msg_slot));
         }
     }
 

@@ -347,3 +347,11 @@ pub unsafe extern "C" fn PyTraceBack_Here(frame: *mut CPyFrameObject) -> c_int {
     }
     0
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__cpyext__frameobject.rs"
+    ));
+}

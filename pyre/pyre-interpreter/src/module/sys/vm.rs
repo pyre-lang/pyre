@@ -239,7 +239,7 @@ fn sys_namespace_init(args: &[PyObjectRef]) -> crate::PyResult {
     namespace_apply_kwargs(self_obj, None)
 }
 
-fn sys_namespace_init_args(
+pub fn sys_namespace_init_args(
     self_obj: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -249,9 +249,8 @@ fn sys_namespace_init_args(
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_obj);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
+    let (self_slot, args) = crate::root_arguments!(self_obj, args);
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
     namespace_apply_kwargs(pyre_object::gc_roots::shadow_stack_get(self_slot), kwargs)
 }
 
@@ -385,7 +384,7 @@ fn simple_namespace_new(args: &[PyObjectRef]) -> crate::PyResult {
 
 /// `namespace_new` ignores constructor arguments after the subtype; they
 /// belong to `namespace_init`. Keywords stay on `Arguments`.
-fn simple_namespace_new_args(
+pub fn simple_namespace_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -444,7 +443,7 @@ fn simple_namespace_init(args: &[PyObjectRef]) -> crate::PyResult {
     namespace_apply_kwargs(pyre_object::gc_roots::shadow_stack_get(operands_sp), None)
 }
 
-fn simple_namespace_init_args(
+pub fn simple_namespace_init_args(
     self_obj: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -455,13 +454,14 @@ fn simple_namespace_init_args(
         )));
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = _roots.pin_roots(&[self_obj]);
+    let (self_slot, args) = crate::root_arguments!(self_obj, args);
     let (nrest, had_kwargs, rest_slot, kwargs_slot) = {
-        let (rest, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
+        let (rest, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
         let nrest = rest.len();
         let had_kwargs = kwargs.is_some();
-        let rest_slot = _roots.pin_roots(&rest);
-        let kwargs_slot = _roots.pin_roots(&[kwargs.unwrap_or(pyre_object::PY_NULL)]);
+        let rest_slot = _roots.publish(&rest);
+        let kwargs_slot = _roots.publish(&[kwargs.unwrap_or(pyre_object::PY_NULL)]);
+        _roots.normalize(rest_slot, nrest + 1);
         (nrest, had_kwargs, rest_slot, kwargs_slot)
     };
     if nrest == 1 {
@@ -908,7 +908,7 @@ fn simple_namespace_reduce(args: &[PyObjectRef]) -> crate::PyResult {
 /// CPython 3.14 `namespace_replace`: construct `type(self)()` first, require
 /// that its actual type remains a SimpleNamespace subtype, copy the source
 /// dict, then overlay keyword changes.
-fn simple_namespace_replace_args(
+pub fn simple_namespace_replace_args(
     self_obj: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -918,9 +918,8 @@ fn simple_namespace_replace_args(
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_obj);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
+    let (self_slot, args) = crate::root_arguments!(self_obj, args);
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
     simple_namespace_replace_from(pyre_object::gc_roots::shadow_stack_get(self_slot), kwargs)
 }
 
@@ -1415,14 +1414,7 @@ fn sys_breakpointhook(args: &[PyObjectRef]) -> crate::PyResult {
 /// Keyword path: `space.call_args(hook, __args__)`.
 fn sys_breakpointhook_args(args: &crate::argument::Arguments) -> crate::PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let pos = args.args_slice();
-    let names = args.keyword_names_slice();
-    let values = args.keywords_slice();
-    let pos_base = _roots.pin_roots(pos);
-    let names_base = _roots.pin_roots(names);
-    let values_base = _roots.pin_roots(values);
-    let npos = pos.len();
-    let nnames = names.len();
+    let (base, mut args) = crate::root_arguments!(pyre_object::PY_NULL, args);
     let hookname = match crate::importing::host::os::var("PYTHONBREAKPOINT") {
         Ok(name) if name == "0" => return Ok(w_none()),
         Ok(name) if !name.is_empty() => name,
@@ -1451,12 +1443,8 @@ fn sys_breakpointhook_args(args: &crate::argument::Arguments) -> crate::PyResult
         )?;
         return Ok(w_none());
     };
-    let hook_slot = _roots.pin_roots(&[hook]);
-    let pos_now: Vec<PyObjectRef> = (0..npos).map(|i| _roots.get(pos_base + i)).collect();
-    let names_now: Vec<PyObjectRef> = (0..nnames).map(|i| _roots.get(names_base + i)).collect();
-    let values_now: Vec<PyObjectRef> = (0..nnames).map(|i| _roots.get(values_base + i)).collect();
-    let forwarded = crate::rooted_arguments!(crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?);
-    crate::call::call_args(_roots.get(hook_slot), &forwarded)
+    crate::reload_arguments!(args, base);
+    crate::call::call_args(hook, &args)
 }
 
 /// `sys._baserepl` — `PyRun_AnyFileExFlags(stdin, "<stdin>", 0, &cf)`: read
@@ -4629,13 +4617,7 @@ fn sys_addaudithook(args: &[pyre_object::PyObjectRef]) -> crate::PyResult {
     let hook_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_hook);
     if let Err(err) = audit("sys.addaudithook", &[]) {
-        // `error_is_exception` runs `isinstance` when the carrier holds an
-        // object. The handle returned to the caller is the slot word.
-        let mut err = err;
-        let err_slot = err.pin(&_roots);
-        let is_exception = error_is_exception(&err);
-        err.reload(&_roots, err_slot);
-        if !is_exception {
+        if !error_is_exception(&err) {
             return Err(err);
         }
         return Ok(w_none());
@@ -4663,8 +4645,9 @@ fn sys_addaudithook(args: &[pyre_object::PyObjectRef]) -> crate::PyResult {
     Ok(w_none())
 }
 
-/// `e.match(space, space.w_Exception)` for a `PyError` that may carry either an
-/// interpreter-level kind or a materialised exception object.
+/// `e.match(space, space.w_Exception)` (`error.py OperationError.match`): the
+/// class word answers, so an error that was not normalized to an instance yet
+/// still matches by its class.
 ///
 /// The C-level `PySys_AddAuditHook` reads a refusal as `RuntimeError`, but the
 /// `sys.addaudithook` a Python caller reaches widens it to `Exception`
@@ -4673,24 +4656,13 @@ fn sys_addaudithook(args: &[pyre_object::PyObjectRef]) -> crate::PyResult {
 /// `BaseException` outside `Exception` — `KeyboardInterrupt`, bare
 /// `BaseException` — comes back out.
 fn error_is_exception(err: &crate::PyError) -> bool {
-    // A hook raises a real exception object, so the class test is the live one;
-    // the interpreter-level kind is the fallback for an error that never
-    // materialised an object.
+    let w_type = err.resolved_w_type();
     let w_exception = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
         pyre_object::interp_exceptions::ExcKind::Exception,
     );
-    if !err.exc_object.is_null() && !w_exception.is_null() {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let exc_object = pyre_object::gc_roots::pin_root(err.exc_object);
-        let w_exception = pyre_object::gc_roots::pin_root(w_exception);
-        return crate::baseobjspace::isinstance(exc_object, w_exception).unwrap_or(false);
-    }
-    // `exc_kind_matches(kind, "Exception")` spelled over `PyErrorKind`: every
-    // variant descends from `Exception` except the two `BaseException` ones.
-    !matches!(
-        err.kind,
-        crate::PyErrorKind::GeneratorExit | crate::PyErrorKind::SystemExit
-    )
+    !w_type.is_null()
+        && !w_exception.is_null()
+        && unsafe { crate::baseobjspace::exception_issubclass_w(w_type, w_exception) }
 }
 
 /// `sysmodule.c sys._clear_type_descriptors`: remove the instance-dict and weakref
@@ -5456,5 +5428,8 @@ mod tests {
 
 #[cfg(majit_fnaddr_fragments)]
 pub(crate) mod __majit_fnaddr {
-    include!(concat!(env!("MAJIT_FNADDR_PUBLICATION_DIR"), "/pyre_interpreter__module__sys__vm.rs"));
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module__sys__vm.rs"
+    ));
 }

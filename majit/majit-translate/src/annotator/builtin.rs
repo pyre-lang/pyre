@@ -432,6 +432,8 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     // `malloc` flavor='raw' of a classed T is the payload instance).
     analyzer_for(&mut reg, "Box.into_raw", box_into_raw);
     analyzer_for(&mut reg, "boxed.Box.into_raw", box_into_raw);
+    analyzer_for(&mut reg, "Box.from_raw", box_into_raw);
+    analyzer_for(&mut reg, "Box.clone", box_into_raw);
     // Residual `is_possibly_shadowing` (`importing.py`). Looking inside
     // lifts `SYS_PATH_0` as a FunctionPath with no CallRegistry entry.
     analyzer_for(
@@ -2180,6 +2182,17 @@ fn ptr_null_constant(
                     "ptr::null()/ptr::null_mut() take no arguments",
                 ));
             };
+            // `llannotation.py` `lltype_to_annotation` of `Ptr(GcArray)`
+            // is the SomeList `project_struct_field_type` already
+            // builds. `getuniqueclassdef_for_struct_root` refuses that
+            // wrapper (`struct_root_is_gcarray_ptr_wrapper`) and would
+            // yield a classdef-less SomeInstance. `SomeList.can_be_none`
+            // is True (`model.py`); `unionof(s_None, SomeList)` is the
+            // list (`annmodel.SomeList.noneify`, `rlist.py`
+            // `AbstractBaseListRepr.convert_const(None)`).
+            if let Some(s_list) = bk.gcarray_wrapper_ptr_annotation(spelling) {
+                return Ok(s_list);
+            }
             match bk.getuniqueclassdef_for_struct_root(spelling) {
                 Ok(classdef) => Ok(SomeValue::Instance(super::model::SomeInstance::new(
                     Some(classdef),
@@ -4384,11 +4397,10 @@ fn pyerror_pin_slot(
 
 /// Analyzer for `Box::new(value: T) -> Box<T>`.
 ///
-/// `lltype.malloc(T, flavor='raw')` of a classed payload: the box is a
-/// non-null pointer to that payload, so it keeps the payload's class, as
-/// [`box_into_raw`] and [`malloc_raw_alloc`] do.  A payload without a class
-/// (an integer, a list, a foreign value) has no instance to name and stays
-/// the opaque shell of [`foreign_container_ctor`].
+/// `lltype.malloc(T, flavor='raw')`: the pointer names `T`, so a classed
+/// payload keeps its class and the `_alloc_flavor_` that class declares
+/// (`rmodel.py getgcflavor`). A payload without a class is behind the
+/// opaque shell [`foreign_container_ctor`] types.
 fn box_new(
     bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
@@ -4407,7 +4419,9 @@ fn box_new(
     }
 }
 
-/// Analyzer for `Box::into_raw(b: Box<T>) -> *mut T`.
+/// Analyzer for `Box::into_raw(b: Box<T>) -> *mut T`, its inverse
+/// `Box::from_raw` and `<Box<T> as Clone>::clone(&self) -> Box<T>`: one
+/// non-null word naming the same `T` on both sides.
 ///
 /// `malloc_raw` residualises this call. A looked-inside constructor
 /// (`FrameBox::new_boxed`) still reaches the HOST_ENV stub
@@ -4421,10 +4435,10 @@ fn box_into_raw(
 ) -> Result<SomeValue, AnnotatorError> {
     if !kwds.is_empty() || args_s.len() != 1 {
         return Err(AnnotatorError::new(
-            "Box.into_raw() expects a single (box) positional argument",
+            "Box.into_raw() / from_raw() / clone() expect a single positional argument",
         ));
     }
-    match arg_at(args_s, 0, "Box.into_raw") {
+    match arg_at(args_s, 0, "Box.into_raw / from_raw / clone") {
         SomeValue::Instance(inst) => Ok(SomeValue::Instance(SomeInstance::new(
             inst.classdef.clone(),
             false,
@@ -5002,6 +5016,62 @@ mod tests {
             "SomeInstance(cd) ∪ s_None stays SomeInstance(cd)"
         );
         assert!(merged_i.can_be_none, "union is nullable");
+    }
+
+    /// Spelled `null_mut` of a declared-Gc `{integer, [T; 0]}` wrapper
+    /// is the SomeList `project_struct_field_type` already builds
+    /// (`llannotation.py` `lltype_to_annotation` of `Ptr(GcArray)`).
+    /// `unionof` with that projection is the same list
+    /// (`annmodel.SomeList.noneify`).
+    #[test]
+    fn spelled_gcarray_wrapper_null_is_somelist() {
+        use crate::annotator::model::{SomeObjectTrait, SomeValue, unionof};
+        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::front::StructFieldRegistry;
+
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "storage::ObjBlock".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                ("items".to_string(), "[PyObjectRef; 0]".to_string()),
+            ],
+        );
+        reg.fields.insert(
+            "pyobject::PyObject".to_string(),
+            vec![("type_ptr".to_string(), "usize".to_string())],
+        );
+        reg.note_declared_gc_name("storage::ObjBlock");
+        bk.set_struct_fields(Rc::new(reg));
+
+        let mut s_ty = crate::annotator::model::s_str0();
+        s_ty.set_const_box(Constant::new(ConstValue::byte_str("storage::ObjBlock")));
+        let s_null = ptr_null_constant(&bk, &[Some(s_ty)], &std::collections::HashMap::new())
+            .expect("spelled gcarray-wrapper null_mut");
+        let SomeValue::List(null_list) = &s_null else {
+            panic!("spelled wrapper null_mut must be SomeList, got {s_null:?}");
+        };
+        assert!(
+            s_null.can_be_none(),
+            "SomeList.can_be_none is True, got {s_null:?}"
+        );
+        let projected = bk.project_struct_field_type("*mut storage::ObjBlock");
+        let SomeValue::List(projected_list) = &projected else {
+            panic!("*mut wrapper must project SomeList, got {projected:?}");
+        };
+        assert!(
+            null_list.listdef.same_as(&projected_list.listdef),
+            "null and field projection must share the wrapper ListDef"
+        );
+        let merged = unionof([&s_null, &projected]).expect("null ∪ projected SomeList");
+        let SomeValue::List(merged_list) = &merged else {
+            panic!("union must stay SomeList, got {merged:?}");
+        };
+        assert!(
+            merged_list.listdef.same_as(&projected_list.listdef),
+            "unionof(null, projected) must be that SomeList"
+        );
     }
 
     /// Spelled `null_fn` is `s_None`; it noneifies a function-PBC
@@ -9697,22 +9767,29 @@ mod tests {
     }
 
     #[test]
-    fn box_new_keeps_the_payload_class() {
+    fn box_round_trip_keeps_the_payload_class() {
         let bk = bk();
-        let classdef = ClassDef::new_standalone("bufferview::BufferView", None);
-        let payload = SomeValue::Instance(SomeInstance::new(
+        let host = bk.intern_class_by_qualname("corpus::RawView");
+        let classdef = bk.getuniqueclassdef(&host).expect("RawView classdef");
+        let mut s = SomeValue::Instance(SomeInstance::new(
             Some(classdef.clone()),
             true,
             Default::default(),
         ));
-        let result = call_builtin(&bk, "Box.new", &[Some(payload)], &no_kwds())
-            .expect("Box.new annotates a classed payload");
-        let SomeValue::Instance(got) = result else {
-            panic!("Box.new of an Instance is an Instance, got {result:?}");
-        };
-        let got_classdef = got.classdef.expect("the box keeps the payload's class");
-        assert!(Rc::ptr_eq(&got_classdef, &classdef));
-        assert!(!got.can_be_none, "a Box is non-null");
+        for name in ["Box.new", "Box.into_raw", "Box.from_raw", "Box.clone"] {
+            s = call_builtin(&bk, name, &[Some(s)], &no_kwds())
+                .unwrap_or_else(|e| panic!("{name} annotates: {e:?}"));
+            let SomeValue::Instance(got) = &s else {
+                panic!("{name} of Instance is Instance, got {s:?}");
+            };
+            assert!(
+                got.classdef
+                    .as_ref()
+                    .is_some_and(|c| Rc::ptr_eq(c, &classdef)),
+                "{name} keeps the payload class"
+            );
+            assert!(!got.can_be_none, "{name} result is non-null");
+        }
     }
 
     #[test]

@@ -5302,17 +5302,59 @@ impl<'a> Lowering<'a> {
 
     /// Rust field type-check is the proof needed to narrow that producer
     /// before `setattr`; this is an identity cast for non-null values and a
-    /// typed null for null values.
+    /// typed null for null values (`inputconst(FIELDTYPE, None)` /
+    /// `InstanceRepr.convert_const(None)` → `lltype.nullptr(FIELDTYPE.TO)`).
     pub(in crate::front::mir) fn narrow_typed_ref_field_value(
         &mut self,
         bb_id: BlockId,
         value: LinkArg,
         declared_ty: Option<&TyRef>,
     ) -> LinkArg {
-        let Some(root) = self.typed_ref_field_narrow_root(declared_ty) else {
-            return value;
-        };
-        self.narrow_value_to_instance_root(bb_id, value, &root)
+        if let Some(root) = self.typed_ref_field_narrow_root(declared_ty) {
+            if nullptr_root_is_the_word_type(&root) && self.link_arg_is_constant_null(&value) {
+                return LinkArg::Value(intern_dest_typed_nullptr(&mut self.graph, bb_id, &root));
+            }
+            return self.narrow_value_to_instance_root(bb_id, value, &root);
+        }
+        // `Option<Wtf8Buf>` paints `Str` while `ptr_pointee_is_declared_gc`
+        // of that Option is false. A constant null is still
+        // `lltype.nullptr(STR)` (`StringRepr.convert_const(None)`).
+        if declared_ty.is_some_and(|ty| str_dest_nullptr_root(&self.value_type_of(ty)).is_some())
+            && self.link_arg_is_constant_null(&value)
+        {
+            return LinkArg::Value(intern_dest_typed_nullptr(&mut self.graph, bb_id, "str"));
+        }
+        value
+    }
+
+    fn link_arg_is_constant_null(&self, value: &LinkArg) -> bool {
+        match value {
+            LinkArg::Const(c) => {
+                matches!(c.value, crate::flowspace::model::ConstValue::None)
+            }
+            LinkArg::Value(var) => graph_var_is_constant_null(&self.graph, var),
+        }
+    }
+
+    /// [`Self::typed_ref_field_narrow_root`] of one field of an aggregate of
+    /// type `owner_ty`. `FieldDecl.ty` spells the owner's type variables;
+    /// `lltype.nullptr(FIELDTYPE.TO)` names the FIELDTYPE of the instantiated
+    /// STRUCT (`rordereddict.py` `get_ll_dict` builds one `DICT` per key and
+    /// value), so the variables are replaced by the owner's arguments. A
+    /// field whose arguments are still open names no class.
+    fn instantiated_field_narrow_root(
+        &self,
+        declared_ty: Option<&TyRef>,
+        owner_ty: &TyRef,
+    ) -> Option<String> {
+        let root = self.typed_ref_field_narrow_root(declared_ty)?;
+        let declared_ty = declared_ty?;
+        if !super::tyref_mentions_typevar(declared_ty, self.llbc) {
+            return Some(root);
+        }
+        let owner = strip_ty_indirections(tyref_node(owner_ty, self.llbc)?, self.llbc)?;
+        let instantiated = substitute_spill_typevars(declared_ty, owner, self.llbc)?;
+        self.typed_ref_field_narrow_root(Some(&instantiated))
     }
 
     /// The instance root a value stored into a field declared `declared_ty`
@@ -5354,6 +5396,13 @@ impl<'a> Lowering<'a> {
             return None;
         }
         let node = strip_ty_indirections(tyref_node(ty, self.llbc)?, self.llbc)?;
+        // `history.py getkind` of `Ptr(T)`: a raw pointee never yields
+        // `__cast_instance_intrinsic` (`jtransform.py rewrite_op_setfield`).
+        // A typeptr field (`is_typeptr_getset`) is decided by that rule,
+        // not by this predicate.
+        if !self.ptr_pointee_is_declared_gc(Some(ty)) {
+            return None;
+        }
         // Thin `Box<T>` is one pointer word to `T` (`type_node_is_thin_box`).
         // FieldWrite of `Buffer::Sub.parent` must intern the Buffer
         // pointee (`bookkeeper.py` `getuniqueclassdef`), not a
@@ -5373,8 +5422,18 @@ impl<'a> Lowering<'a> {
                 self.tombstoned_leaves,
             )
         } else {
-            raw_ptr_pointee_class_root_with(node, self.llbc, self.tombstoned_leaves)
-                .or_else(|| raw_ptr_pointee_container_root(node, self.llbc))
+            // Declared-GC raw pointer: registered instance, STR / GCREF
+            // intern, or a list / `GcArray` wrapper. Flavor-raw and
+            // `OBJECT_VTABLE` (`PyType`) stay out (`getkind` `'int'`).
+            // A `GcArray` wrapper is named by its declaration, whose row
+            // carries the ITEM the field annotates with. The codewriter's
+            // ARRAY identity (`GcArray<i64>`) stands for both signs.
+            if tyref_is_gcref_spelling(ty, self.llbc) {
+                Some("GCREF".to_string())
+            } else {
+                raw_ptr_pointee_class_root_with(node, self.llbc, self.tombstoned_leaves)
+                    .or_else(|| raw_ptr_pointee_container_root(node, self.llbc))
+            }
         };
         root.filter(|r| {
             !self.struct_fields.is_some_and(|reg| {
@@ -6836,6 +6895,40 @@ impl<'a> Lowering<'a> {
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                         return Ok((Some(rffi_cast_kind(restype, arg, result_ty)), res));
+                    }
+                    // `rbigint.py` `_mask_digit` / `_store_digit` narrow the wide
+                    // digit with `UDIGIT_MASK(x & MASK)` / `rffi.cast(STORE_TYPE, x)`.
+                    // `longlongmask` / `ulonglongmask` annotate as the 64-bit
+                    // integer and coerce through `convert_from_to`
+                    // (`cast_primitive`), so the wide type stops here. A
+                    // narrower dest then takes `_int_to_int_cast` from that
+                    // 64-bit value. Aliasing would hand the 128-bit annotation
+                    // to every reader of the narrowed value.
+                    if let Some((128, _)) = src_width
+                        && let Some(dst_w @ (dst_bits, dst_unsigned)) =
+                            self.literal_int_width(dest_ty)
+                        && dst_bits <= 64
+                    {
+                        let (mask, result_ty) = if dst_unsigned {
+                            ("ulonglongmask", ValueType::Unsigned)
+                        } else {
+                            ("longlongmask", ValueType::Int)
+                        };
+                        let word = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        let kind = rarithmetic_mask(mask, arg, result_ty);
+                        if dst_bits == 64 {
+                            return Ok((Some(kind), word));
+                        }
+                        let bb_id = self.emit_bb(mir_bb);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(word.clone()),
+                            kind,
+                        });
+                        return Ok(self
+                            .materialize_int_cast(mir_bb, (64, dst_unsigned), dst_w, word)
+                            .expect("int_cast_action covers every width up to 64 bits"));
                     }
                     // Signedness-flipping int cast (`w_tuple_len(obj) as i64`)
                     // — aliasing keeps the source `r_uint` annotation on the
@@ -14768,7 +14861,17 @@ impl<'a> Lowering<'a> {
                         kind,
                     )?;
                 } else if item_word.is_none() {
-                    if let Some(root) = self.list_row_typed_items_store_root(
+                    if crate::codewriter::heaptracker::is_object_header_typeptr(
+                        &owner_root,
+                        &field_name,
+                    ) {
+                        // `jtransform.py is_typeptr_getset`: CLASSTYPE word,
+                        // kind int. The setfield is dropped regardless of
+                        // producer (`rewrite_op_setfield`).
+                        if let LinkArg::Value(v) = value {
+                            value = LinkArg::Value(push_cast_ptr_to_int(&mut self.graph, bb_id, v));
+                        }
+                    } else if let Some(root) = self.list_row_typed_items_store_root(
                         &owner_root,
                         &field_name,
                         Some(dest_ty),
@@ -14848,6 +14951,11 @@ impl<'a> Lowering<'a> {
                     )
                     .expect("raw-owned exception attr has a pointer row");
                     ValueType::Unsigned
+                } else if crate::codewriter::heaptracker::is_object_header_typeptr(
+                    &owner_root,
+                    &field_name,
+                ) {
+                    ValueType::Int
                 } else {
                     overlaid
                 };
@@ -17794,7 +17902,8 @@ impl<'a> Lowering<'a> {
                 // `lltype.nullptr(T)` held in a const: the same value the inline
                 // `null_mut()` spelling lowers to.
                 if let Some(ptr_ty) = self.named_const_null_ptr_ty(id)
-                    && self.raw_adt_ptr_null_spelling(&ptr_ty).is_some()
+                    && (self.raw_adt_ptr_null_spelling(&ptr_ty).is_some()
+                        || self.gcarray_wrapper_ptr_null_root(&ptr_ty).is_some())
                     && let Some((_bb, res)) =
                         self.raw_adt_ptr_null_value(mir_bb, &ptr_ty, "core::ptr::null_mut")
                 {
@@ -19121,7 +19230,7 @@ impl<'a> Lowering<'a> {
                         list_store_root
                             .or_else(|| handle_store_root.clone())
                             .or_else(|| self.error_carrier_inner_class_root(dest_ty))
-                            .or_else(|| self.typed_ref_field_narrow_root(declared_ty))
+                            .or_else(|| self.instantiated_field_narrow_root(declared_ty, dest_ty))
                     },
                     window,
                     dyn_fat: declared_ty.is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc))
@@ -19659,6 +19768,7 @@ impl<'a> Lowering<'a> {
                     self.gc_struct_ids,
                     &self.raw_alloc_flavor_structs,
                     &self.struct_layouts,
+                    self.struct_fields,
                 )?;
                 Ok(Some((
                     variant_owner,
@@ -19944,6 +20054,66 @@ impl<'a> Lowering<'a> {
         self.tyref_scalar_flexible_gcarray_item(ty).is_some()
     }
 
+    /// Declared-Gc `{integer, [T; 0]}` wrapper whose ITEM is not a
+    /// primitive (`FixedSizeListRepr` / `lltype.py` `GcArray(OBJECTPTR)`).
+    /// Same TypeDecl walk as [`Self::tyref_scalar_flexible_gcarray_item`];
+    /// declared-Gc membership is this artefact or the absorbed registry
+    /// (`absorb_struct_field_registry`). Harvest rows are the fallback
+    /// when this artefact's TypeDecl is Opaque.
+    pub(in crate::front::mir) fn tyref_is_object_item_flexible_gcarray(&self, ty: &TyRef) -> bool {
+        if self.tyref_is_scalar_flexible_gcarray(ty) {
+            return false;
+        }
+        let from_type_decl = (|| {
+            let adt = self.flexible_gcarray_field_base_adt(ty)?;
+            let type_id = type_decl_ref_adt_id(adt)?;
+            let td = self.llbc.type_by_id(type_id)?;
+            let root = tyref_class_root_with(ty, self.llbc, self.tombstoned_leaves)?;
+            let declared_gc = self.type_decl_is_declared_gc(td)
+                || self.struct_fields.is_some_and(|reg| {
+                    spelling_is_declared_gc(&reg.gc_struct_ids, &root)
+                        || spelling_is_declared_gc(
+                            &reg.gc_struct_ids,
+                            td.item_meta.name_path_stripped(),
+                        )
+                });
+            if !declared_gc {
+                return None;
+            }
+            let fields = type_decl_struct_fields(td, self.llbc)?;
+            if fields.len() != 2 {
+                return None;
+            }
+            if !tyref_is_integer_scalar(&fields[0].ty, self.llbc) {
+                return None;
+            }
+            let last = fields.last()?;
+            let last_spelling = tyref_to_field_layout_string(
+                &last.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            );
+            let (_, 0) = shaped_array_parts(&last_spelling)? else {
+                return None;
+            };
+            crate::annotator::bookkeeper::flexible_gcarray_primitive_item(&last_spelling)
+                .is_none()
+                .then_some(())
+        })();
+        if from_type_decl.is_some() {
+            return true;
+        }
+        let Some(root) = tyref_class_root_with(ty, self.llbc, self.tombstoned_leaves) else {
+            return false;
+        };
+        crate::annotator::bookkeeper::gcarray_wrapper_items_field(&root, self.struct_fields)
+            .is_some_and(|(_, items_ty)| {
+                crate::annotator::bookkeeper::flexible_gcarray_primitive_item(&items_ty).is_none()
+            })
+    }
+
     /// Resolve a `Field` projection `[variant, index]` off the place whose
     /// type is `base_ty`.  The projection names only the variant and the
     /// field index; the owning ADT, with the generic arguments of this use,
@@ -20110,6 +20280,7 @@ impl<'a> Lowering<'a> {
                     self.gc_struct_ids,
                     &self.raw_alloc_flavor_structs,
                     &self.struct_layouts,
+                    self.struct_fields,
                 )?;
                 Ok(Some((variant_owner, name, ty, Some(owner_id), host_index)))
             }
@@ -22786,6 +22957,249 @@ fn cast_ptr_to_int_kind(arg: Variable) -> OpKind {
     }
 }
 
+/// Producer of `var` is a constant null (`ConstRefNull` /
+/// `core::ptr::null[_mut]()`). `InstanceRepr.convert_const(None)` only
+/// applies to a constant. Dest-GCREF recast of that null
+/// (`rerased.py` `_some_erased` / `push_niche_null`) is still a
+/// constant: the store intern's `lltype.nullptr(FIELDTYPE.TO)`. A phi
+/// whose every incoming is that constant is still a constant, a loop's
+/// own back edge included.
+pub(in crate::front::mir) fn graph_var_is_constant_null(
+    graph: &FunctionGraph,
+    var: &Variable,
+) -> bool {
+    graph_var_is_constant_null_seen(graph, var, &mut Vec::new())
+}
+
+/// One incoming that is not the constant fails the whole query, so a
+/// variable met again, where two arms join or on a back edge, adds no
+/// condition of its own.
+fn graph_var_is_constant_null_seen(
+    graph: &FunctionGraph,
+    var: &Variable,
+    seen: &mut Vec<u64>,
+) -> bool {
+    if seen.contains(&var.id()) {
+        return true;
+    }
+    seen.push(var.id());
+    if let Some(op) = graph.blocks.iter().find_map(|block| {
+        block
+            .operations
+            .iter()
+            .find(|op| op.result.as_ref().is_some_and(|r| r.id() == var.id()))
+    }) {
+        if matches!(op.kind, OpKind::ConstRefNull) || crate::model::is_core_ptr_null_call(&op.kind)
+        {
+            return true;
+        }
+        if let OpKind::UnaryOp {
+            op: name, operand, ..
+        } = &op.kind
+            && name == "same_as"
+        {
+            return graph_var_is_constant_null_seen(graph, operand, seen);
+        }
+        if crate::model::cast_instance_root(&op.kind).is_none() {
+            return false;
+        }
+        let OpKind::Call { args, .. } = &op.kind else {
+            return false;
+        };
+        return match args.first() {
+            Some(LinkArg::Value(inner)) => graph_var_is_constant_null_seen(graph, inner, seen),
+            Some(LinkArg::Const(c)) => {
+                matches!(c.value, crate::flowspace::model::ConstValue::None)
+            }
+            _ => false,
+        };
+    }
+    let Some((owner, pos)) = graph.blocks.iter().find_map(|block| {
+        block
+            .inputargs
+            .iter()
+            .position(|a| a.id() == var.id())
+            .map(|pos| (block.id, pos))
+    }) else {
+        return false;
+    };
+    let incoming: Vec<&crate::model::Link> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.exits.iter())
+        .filter(|link| link.target == owner)
+        .collect();
+    if incoming.is_empty() {
+        return false;
+    }
+    incoming.iter().all(|link| match link.args.get(pos) {
+        Some(LinkArg::Value(src)) => graph_var_is_constant_null_seen(graph, src, seen),
+        Some(LinkArg::Const(c)) => {
+            matches!(c.value, crate::flowspace::model::ConstValue::None)
+        }
+        _ => false,
+    })
+}
+
+/// `StringRepr.convert_const(None)` → `lltype.nullptr(STR)`.
+///
+/// `ValueType::Str` is FIELDTYPE.TO of a STR pointer, including
+/// `Option<Wtf8Buf>` (`tyref_is_option_of_string_value`). That Option is
+/// not `Ptr(T)`, so [`ptr_pointee_is_declared_gc`] is false and the
+/// store recast gate does not intern it.
+pub(in crate::front::mir) fn str_dest_nullptr_root(ty: &ValueType) -> Option<&'static str> {
+    matches!(ty, ValueType::Str).then_some("str")
+}
+
+/// Whether `lltype.nullptr(T.TO)` of a dest with this root is typed by the
+/// word alone: `llmemory.GCREF` and `Ptr(STR)`. A null of an instance, list
+/// or tuple root is typed by its class, so it stays the
+/// `__cast_instance_intrinsic` of a null (`InstanceRepr.convert_const(None)`):
+/// a bare `ConstRefNull` annotates `SomePtr(GCREF)`, which has no union with
+/// `SomeInstance` or `SomeList` (`binaryop.py`).
+pub(in crate::front::mir) fn nullptr_root_is_the_word_type(root: &str) -> bool {
+    crate::annotator::bookkeeper::is_gcref_type_spelling(root) || is_str_family_class_root(root)
+}
+
+/// `lltype.nullptr(FIELDTYPE.TO)` interned as dest-typed `ConstRefNull`.
+/// `root` is one [`nullptr_root_is_the_word_type`] accepts.
+pub(in crate::front::mir) fn intern_dest_typed_nullptr(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    root: &str,
+) -> Variable {
+    intern_dest_typed_nullptr_before(graph, block, None, root)
+}
+
+/// Intern dest-typed `ConstRefNull` at `before`, or append when `None`.
+/// A post-pass rewrite inserts before the FieldWrite so the store is
+/// not a use-before-def (`InstanceRepr.convert_const(None)`).
+fn intern_dest_typed_nullptr_before(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    before: Option<usize>,
+    root: &str,
+) -> Variable {
+    let res = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+    stamp_nullptr_of_field_root(&res, root);
+    let op = SpaceOperation {
+        result: Some(res.clone()),
+        kind: OpKind::ConstRefNull,
+    };
+    let ops = &mut graph.block_mut(block).operations;
+    match before {
+        Some(i) => ops.insert(i, op),
+        None => ops.push(op),
+    }
+    res
+}
+
+/// After `Link.exits` exist: intern `lltype.nullptr(FIELDTYPE.TO)` for a
+/// FieldWrite of a constant null into a GC dest. Pass 1 ctor emit cannot
+/// walk incoming links (`flowcontext` `getoutputargs` writes them in
+/// Pass 2), so a store of a dest-GCREF recast of `null_mut` threaded as
+/// a block inputarg still recasts at emit. The leftover recast is then
+/// dead and `prune_dead_boxing_remnants` drops it. Dest-GCREF of a
+/// local `null_mut` that is not a field store is left as the recast
+/// (`rerased.py` `_some_erased` / `push_niche_null`).
+pub(in crate::front::mir) fn intern_constant_null_field_stores(graph: &mut FunctionGraph) -> usize {
+    let mut rewrites: Vec<(usize, usize, String)> = Vec::new();
+    for (bi, block) in graph.blocks.iter().enumerate() {
+        for (op_i, op) in block.operations.iter().enumerate() {
+            let OpKind::FieldWrite {
+                field, value, ty, ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if crate::codewriter::heaptracker::is_object_header_typeptr(
+                field.owner_root.as_deref().unwrap_or(""),
+                &field.name,
+            ) {
+                continue;
+            }
+            let Some(var) = value.as_variable() else {
+                continue;
+            };
+            let producer = graph.blocks.iter().find_map(|src| {
+                src.operations
+                    .iter()
+                    .find(|o| o.result.as_ref().is_some_and(|r| r.id() == var.id()))
+            });
+            if producer.is_some_and(|o| {
+                matches!(o.kind, OpKind::ConstRefNull)
+                    && FunctionGraph::concretetype_of(var) == crate::model::ConcreteType::GcRef
+            }) {
+                continue;
+            }
+            if !graph_var_is_constant_null(graph, var) {
+                continue;
+            }
+            let Some(root) = producer
+                .and_then(|o| crate::model::cast_instance_root(&o.kind).map(str::to_string))
+                .or_else(|| str_dest_nullptr_root(ty).map(str::to_string))
+                .filter(|root| nullptr_root_is_the_word_type(root))
+            else {
+                continue;
+            };
+            rewrites.push((bi, op_i, root));
+        }
+    }
+    let n = rewrites.len();
+    rewrites.sort_by_key(|&(bi, op_i, _)| (bi, op_i));
+    for (bi, op_i, root) in rewrites.into_iter().rev() {
+        let block_id = graph.blocks[bi].id;
+        let interned = intern_dest_typed_nullptr_before(graph, block_id, Some(op_i), &root);
+        if let OpKind::FieldWrite { value, .. } = &mut graph.blocks[bi].operations[op_i + 1].kind {
+            *value = LinkArg::Value(interned);
+        }
+    }
+    n
+}
+
+/// `StringRepr.convert_const(None)` on a `return_is_str` graph: a
+/// constant-null return is `lltype.nullptr(STR)`, not classdef-less
+/// `null_mut`. FieldWrite intern does not see a return link. Any other
+/// value keeps its own conversion (`rtyper.py` `LowLevelOpList.convertvar`),
+/// also behind a null test.
+pub(in crate::front::mir) fn intern_constant_null_returns(graph: &mut FunctionGraph) -> usize {
+    if !graph.return_is_str {
+        return 0;
+    }
+    let returnblock = graph.returnblock;
+    let strptr = &*crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+    let mut rewrites: Vec<(usize, usize)> = Vec::new();
+    for (bi, block) in graph.blocks.iter().enumerate() {
+        for (ei, link) in block.exits.iter().enumerate() {
+            if link.target != returnblock {
+                continue;
+            }
+            let Some(arg) = link.args.first() else {
+                continue;
+            };
+            let is_null = match arg {
+                LinkArg::Value(var) => {
+                    var.concretetype().as_ref() != Some(strptr)
+                        && graph_var_is_constant_null(graph, var)
+                }
+                LinkArg::Const(c) => {
+                    matches!(c.value, crate::flowspace::model::ConstValue::None)
+                }
+            };
+            if is_null {
+                rewrites.push((bi, ei));
+            }
+        }
+    }
+    let n = rewrites.len();
+    for (bi, ei) in rewrites {
+        let block_id = graph.blocks[bi].id;
+        let interned = intern_dest_typed_nullptr(graph, block_id, "str");
+        graph.blocks[bi].exits[ei].args[0] = LinkArg::Value(interned);
+    }
+    n
+}
+
 /// The FunctionPath still names this FunDecl: the path's resolved
 /// `fun_decl_id` is that declaration. A rewritten helper (`ll_vec_*`,
 /// a blanket-`Into` `from`) has a different id, or none.
@@ -22907,7 +23321,7 @@ pub(in crate::front::mir) fn type_decl_is_declared_gc(td: &TypeDecl, llbc: &Llbc
     false
 }
 
-pub(in crate::front::mir) fn push_cast_ptr_to_int(
+pub(crate) fn push_cast_ptr_to_int(
     graph: &mut FunctionGraph,
     bb_id: BlockId,
     arg: Variable,

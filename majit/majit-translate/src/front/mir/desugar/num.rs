@@ -491,6 +491,18 @@ impl<'a> Lowering<'a> {
             let res = self.graph.push_niche_null(bb_id, Some(&cast));
             return Some((bb_id, res));
         }
+        // A declared-Gc `{integer, [T; 0]}` wrapper whose ITEM is not a
+        // scalar is `lltype.nullptr(GcArray(ITEM))`. The wrapper is not a
+        // class, so a spelled `ptr_null_constant` of it is a classdef-less
+        // Instance, which absorbs the live array's pointer at a join. The
+        // recast takes the annotation `project_cast_root` gives this root.
+        // Scalar wrappers stay on [`Self::try_lower_gcarray_ptr_null`].
+        if let Some(root) = self.gcarray_wrapper_ptr_null_root(dest_ty) {
+            let bb_id = self.emit_bb(mir_bb);
+            let cast = (root.clone(), ValueType::Ref(Some(root)));
+            let res = self.graph.push_niche_null(bb_id, Some(&cast));
+            return Some((bb_id, res));
+        }
         if let Some(spelling) = self.raw_adt_ptr_null_spelling(dest_ty) {
             let bb_id = self.emit_bb(mir_bb);
             let res = self
@@ -796,6 +808,46 @@ impl<'a> Lowering<'a> {
             return None;
         }
         gcarray_item_struct_ptr_lltype(reg, &identity)
+    }
+
+    /// Class root of a declared-Gc `{integer, [T; 0]}` wrapper pointer
+    /// whose ITEM is not a scalar: the root
+    /// `null_mut()` of it is recast onto. Scalar wrappers stay
+    /// on [`Self::try_lower_gcarray_ptr_null`]. Object `ItemsBlock`
+    /// stays on [`Self::object_items_list_ptr_null_cast`].
+    ///
+    /// `tyref_to_value_type` paints `*mut Wrapper` as `Ref(None)`, so the
+    /// classed-ADT tail (`dest_vt == Ref(Some(root))`) never fires.
+    /// Harvest rows may live only on the defining crate
+    /// (`absorb_struct_field_registry`); the TypeDecl of this dest is
+    /// the same two-field walk [`Self::tyref_scalar_flexible_gcarray_item`]
+    /// already uses, and declared-Gc membership is this artefact or the
+    /// absorbed registry (`lltype.py` `GcArray._gckind`).
+    pub(in crate::front::mir) fn gcarray_wrapper_ptr_null_root(
+        &self,
+        dest_ty: &TyRef,
+    ) -> Option<String> {
+        if self.tyref_is_scalar_flexible_gcarray(dest_ty) {
+            return None;
+        }
+        if !tyref_is_raw_pointer(dest_ty, self.llbc) {
+            return None;
+        }
+        let root = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves)?;
+        if !self.tyref_is_object_item_flexible_gcarray(dest_ty) {
+            return None;
+        }
+        // `rordereddict.py` `get_ll_dict` builds one `DICTENTRYARRAY` per
+        // key/value pair, so an instantiated root keeps its arguments.
+        // `resolved_owner_key` answers for the declaration, without them.
+        if root.contains('<') {
+            return Some(root);
+        }
+        Some(
+            self.struct_fields
+                .and_then(|reg| reg.resolved_owner_key(&root))
+                .unwrap_or(root),
+        )
     }
 
     /// Class-root argument of `null_raw` (`lltype.nullptr(T)`), or `None`
@@ -1904,22 +1956,33 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// `core::convert::num::ptr_try_from_impls::<Impl>::try_from` or
-    /// `core::convert::num::<Impl>::try_from`. The FunDecl is Opaque;
-    /// the source and destination integer atoms on the callee signature
-    /// (falling back to the call-site operand when that signature is a
-    /// TypeVar) pick the arm.
+    /// `core::convert::num::ptr_try_from_impls::<Impl>::try_from`,
+    /// `core::convert::num::<Impl>::try_from`, or any other Opaque
+    /// `…::convert::<Impl>::try_from` shell. The FunDecl is Opaque; the
+    /// source and destination atoms on the callee signature (falling back
+    /// to the call-site operand when that signature is a TypeVar) pick
+    /// the arm.
     fn int_try_from_callee_path(segments: &[String]) -> bool {
         if crate::front::mir::num_impl_method_leaf(segments) == Some("try_from") {
             return true;
         }
-        let [first, .., module, impl_seg, leaf] = segments else {
-            return false;
-        };
-        first.as_str() == "core"
-            && module.as_str() == "ptr_try_from_impls"
-            && impl_seg.as_str() == "<Impl>"
-            && crate::front::clause_spec::template_callable_leaf(leaf) == "try_from"
+        let segs = crate::front::mir::path_without_impl_identity(segments);
+        match segs.as_slice() {
+            [first, .., module, impl_seg, leaf]
+                if *first == "core"
+                    && *module == "ptr_try_from_impls"
+                    && *impl_seg == "<Impl>"
+                    && crate::front::clause_spec::template_callable_leaf(leaf) == "try_from" =>
+            {
+                true
+            }
+            [.., "convert", "<Impl>", leaf]
+                if crate::front::clause_spec::template_callable_leaf(leaf) == "try_from" =>
+            {
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `I64`/`U64` share the pointer word when Charon's target metadata
@@ -2038,9 +2101,10 @@ impl<'a> Lowering<'a> {
     /// destination atoms the callee signature names.
     ///
     /// Infallible same-word pairs (`isize::try_from(i64)`,
-    /// `usize::try_from(u64)`, and the reverse, plus the small-uint
-    /// widen `usize::try_from(<u8|u16|u32>)`) become always-`Ok`:
-    /// `__discriminant = 0` and `__pos_0 = arg`. Upstream
+    /// `usize::try_from(u64)`, and the reverse, plus unsigned widening
+    /// whose dest max is at least the source max
+    /// (`usize::try_from(<u8|u16|u32>)`, `u32::try_from(u8)`)) become
+    /// always-`Ok`: `__discriminant = 0` and `__pos_0 = arg`. Upstream
     /// `rarithmetic.py widen` is the same no-op on the word carrier.
     ///
     /// Same-width signed↔unsigned pairs, and `usize::try_from(<i8|i16|i32>)`
@@ -2048,6 +2112,15 @@ impl<'a> Lowering<'a> {
     /// `value < 0` is the complete overflow predicate, `rarithmetic.py`
     /// `r_uint`), keep Rust's observable `Result` as a runtime tag via
     /// [`Self::emit_sign_bit_try_from_result`].
+    ///
+    /// Unsigned narrowing (`u8::try_from(u32)`) is `uint_gt(src, DST_MAX)`
+    /// (`checked_arith_uint` overflow predicate); the Ok payload aliases
+    /// the source on the proven-in-range arm.
+    ///
+    /// Dest `char` (`from_u32`): a unicode scalar is `src <= 0x10FFFF`
+    /// and outside `0xD800..=0xDFFF`. The Ok payload is `unichr`
+    /// (`rtype_unichr`). A source whose unsigned max is below `0xD800`
+    /// is always `Ok`.
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
@@ -2104,14 +2177,25 @@ impl<'a> Lowering<'a> {
         };
         let dst_signed = self.tyref_literal_int_atom(&success_ty);
         let dst_unsigned = self.tyref_literal_uint_atom(&success_ty);
+        let dst_char = tyref_is_char(&success_ty, self.llbc);
+        let word_bytes = self.llbc.target_pointer_size().unwrap_or(8) as usize;
+        let src_umax = src_unsigned.and_then(|atom| {
+            crate::front::saturating_intrinsic::unsigned_atom_max(atom, word_bytes)
+        });
+        let dst_umax = dst_unsigned.and_then(|atom| {
+            crate::front::saturating_intrinsic::unsigned_atom_max(atom, word_bytes)
+        });
+        let unsigned_fits = matches!((src_umax, dst_umax), (Some(src), Some(dst)) if src <= dst);
+        let unsigned_narrow = matches!((src_umax, dst_umax), (Some(src), Some(dst)) if src > dst);
         let src_is_small_uint = matches!(src_unsigned, Some("U8" | "U16" | "U32"));
         let infallible_same_word = match (src_signed, dst_signed, src_unsigned, dst_unsigned) {
             (Some(src), Some(dst), _, _) => self.try_from_same_word_signed(src, dst),
             (_, _, Some(src), Some(dst)) => self.try_from_same_word_unsigned(src, dst),
             _ => false,
         };
-        let infallible =
-            infallible_same_word || (src_is_small_uint && dst_unsigned == Some("Usize"));
+        let infallible = infallible_same_word
+            || unsigned_fits
+            || (src_is_small_uint && dst_unsigned == Some("Usize"));
         let sign_bit = match (src_signed, dst_unsigned, src_unsigned, dst_signed) {
             (Some(src), Some(dst), _, _) => {
                 self.try_from_same_width_sign_pair(src, dst)
@@ -2120,7 +2204,7 @@ impl<'a> Lowering<'a> {
             (_, _, Some(src), Some(dst)) => self.try_from_same_width_sign_pair(dst, src),
             _ => false,
         };
-        if !infallible && !sign_bit {
+        if !infallible && !sign_bit && !unsigned_narrow && !dst_char {
             return Ok(false);
         }
         let Some(def_id) = self.tyref_adt_def_id(result_ty) else {
@@ -2194,6 +2278,124 @@ impl<'a> Lowering<'a> {
                 dest_local,
                 target,
             );
+        }
+        if unsigned_narrow {
+            let Some(dst_max) = dst_umax else {
+                return Ok(false);
+            };
+            let bb_id = self.emit_bb(mir_bb);
+            let push_op = |graph: &mut FunctionGraph, kind: OpKind| {
+                let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(result.clone()),
+                    kind,
+                });
+                result
+            };
+            let max = push_op(&mut self.graph, OpKind::ConstUInt(dst_max));
+            let disc = push_op(
+                &mut self.graph,
+                OpKind::BinOp {
+                    op: "uint_gt".to_string(),
+                    lhs: arg.clone(),
+                    rhs: max,
+                    result_ty: ValueType::Int,
+                },
+            );
+            let payload_owner =
+                Self::tagged_pair_payload_owner(td, &owner, 0).unwrap_or_else(|| owner.clone());
+            self.emit_tagged_pair_aggregate_typed(
+                mir_bb,
+                &owner,
+                &payload_owner,
+                disc,
+                arg,
+                ValueType::Unsigned,
+                dest_local,
+                target,
+            )?;
+            return Ok(true);
+        }
+        if dst_char {
+            if src_unsigned.is_none() {
+                return Ok(false);
+            }
+            let bb_id = self.emit_bb(mir_bb);
+            let push_op = |graph: &mut FunctionGraph, kind: OpKind| {
+                let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(result.clone()),
+                    kind,
+                });
+                result
+            };
+            // `from_u32`: below U+D800 every unsigned value is a scalar.
+            let disc = if src_umax.is_some_and(|m| m < 0xD800) {
+                push_op(&mut self.graph, OpKind::ConstInt(0))
+            } else {
+                let max = push_op(&mut self.graph, OpKind::ConstUInt(0x10FFFF));
+                let too_big = push_op(
+                    &mut self.graph,
+                    OpKind::BinOp {
+                        op: "uint_gt".to_string(),
+                        lhs: arg.clone(),
+                        rhs: max,
+                        result_ty: ValueType::Int,
+                    },
+                );
+                let smin = push_op(&mut self.graph, OpKind::ConstUInt(0xD800));
+                let ge_surr = push_op(
+                    &mut self.graph,
+                    OpKind::BinOp {
+                        op: "uint_ge".to_string(),
+                        lhs: arg.clone(),
+                        rhs: smin,
+                        result_ty: ValueType::Int,
+                    },
+                );
+                let smax = push_op(&mut self.graph, OpKind::ConstUInt(0xDFFF));
+                let le_surr = push_op(
+                    &mut self.graph,
+                    OpKind::BinOp {
+                        op: "uint_le".to_string(),
+                        lhs: arg.clone(),
+                        rhs: smax,
+                        result_ty: ValueType::Int,
+                    },
+                );
+                let surr = push_op(
+                    &mut self.graph,
+                    OpKind::BinOp {
+                        op: "and".to_string(),
+                        lhs: ge_surr,
+                        rhs: le_surr,
+                        result_ty: ValueType::Int,
+                    },
+                );
+                push_op(
+                    &mut self.graph,
+                    OpKind::BinOp {
+                        op: "or".to_string(),
+                        lhs: too_big,
+                        rhs: surr,
+                        result_ty: ValueType::Int,
+                    },
+                )
+            };
+            let payload = push_unichr(&mut self.graph, bb_id, arg);
+            let payload_owner =
+                Self::tagged_pair_payload_owner(td, &owner, 0).unwrap_or_else(|| owner.clone());
+            self.emit_tagged_pair_aggregate_typed(
+                mir_bb,
+                &owner,
+                &payload_owner,
+                disc,
+                payload,
+                ValueType::Int,
+                dest_local,
+                target,
+            )?;
+            return Ok(true);
         }
         // Dest is a declared Result. Materialize the tagged-pair
         // instance so field reads (`__discriminant` / variant payload)

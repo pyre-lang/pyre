@@ -1274,15 +1274,41 @@ impl CallRegistry {
         let rows = self.fnptr_field_families.borrow().clone();
         for (struct_path, field, members) in rows {
             let mut hosts: Vec<HostObject> = Vec::new();
+            let mut family_result: Option<crate::annotator::model::SomeValue> = None;
+            let mut entries: Vec<Rc<FunctionEntry>> = Vec::new();
             for path in &members {
                 let key = FunctionPathKey::from(path);
                 let Some(entry) = self.lookup_existing(&key).or_else(|| self.lookup(&key)) else {
                     continue;
                 };
                 hosts.push(entry.host_object.clone());
+                if let Some(ft) = entry.declared_funcptr_type() {
+                    let s_result = crate::translator::rtyper::llannotation::lltype_to_annotation(
+                        ft.result.clone(),
+                    );
+                    entry
+                        .function_desc
+                        .borrow()
+                        .set_fnptr_type_result(s_result.clone());
+                    entry.function_desc.borrow().set_fnptr_declared_type(ft);
+                    if family_result.is_none() {
+                        family_result = Some(s_result);
+                    }
+                }
+                entries.push(entry);
             }
             if hosts.is_empty() {
                 continue;
+            }
+            if let Some(s_result) = family_result {
+                for entry in &entries {
+                    if !entry.function_desc.borrow().has_fnptr_type_result() {
+                        entry
+                            .function_desc
+                            .borrow()
+                            .set_fnptr_type_result(s_result.clone());
+                    }
+                }
             }
             self.bookkeeper
                 .register_fnptr_family_field(&struct_path, &field, hosts.clone());
@@ -1318,6 +1344,27 @@ impl CallRegistry {
                 let _ = ClassDef::add_source_for_attribute(&cd, &field, source);
             }
         }
+    }
+
+    /// FnPtr-field families that leftover `pbc_call` substituted a failed
+    /// member into. Not a parallel family table: the keys are the same
+    /// `(struct, field)` pairs `fnptr_field_families` already stores, and
+    /// the flag lives on each member `FunctionDesc`.
+    pub fn open_fnptr_field_families(&self) -> HashSet<(String, String)> {
+        let rows = self.fnptr_field_families.borrow();
+        rows.iter()
+            .filter(|(_, _, members)| {
+                members.iter().any(|path| {
+                    let key = FunctionPathKey::from(path);
+                    self.lookup_existing(&key)
+                        .or_else(|| self.lookup(&key))
+                        .is_some_and(|entry| {
+                            entry.function_desc.borrow().fnptr_member_substituted()
+                        })
+                })
+            })
+            .map(|(struct_path, field, _)| (struct_path.clone(), field.clone()))
+            .collect()
     }
 
     /// Get-or-construct the shared `(annotator, rtyper)` pair.

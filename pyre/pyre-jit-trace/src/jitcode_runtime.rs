@@ -378,6 +378,8 @@ static INDIRECTCALLTARGET_BY_FNADDR: LazyLock<indexmap::IndexMap<usize, usize>> 
         let impls = pyre_interpreter::dyn_impl_vtables();
         let slot_offsets = vtable_method_slot_offsets();
         let inherited = JITCODE_INHERITED_TRAIT_DEFAULTS;
+        let adapter_rows = crate::runtime_fnaddr_patch::generated_fnaddr_rows();
+        let adapter_by_path = ict_adapter_addrs_by_path(&adapter_rows);
         for &(index, build_fnaddr) in &entries {
             let path = paths.get(index).copied().unwrap_or("");
             let method = path.rsplit_once("::").map(|(_, m)| m).unwrap_or("");
@@ -415,6 +417,20 @@ static INDIRECTCALLTARGET_BY_FNADDR: LazyLock<indexmap::IndexMap<usize, usize>> 
                     build_fnaddr,
                 );
             }
+            // `setup_indirectcalltargets` / `bytecode_for_address` key
+            // `getfunctionptr(graph)`. The generated adapter is that
+            // word-ABI pointer; the interpreter stores the real Rust fn
+            // (`BuiltinCode.func__args__`). Bind both to this jitcode.
+            ict_insert_generated_adapter_addrs(
+                &mut by_fnaddr,
+                &mut declined,
+                path,
+                &adapter_by_path,
+                index,
+                method,
+                paths,
+                build_fnaddr,
+            );
             // GraphStore aliases of this jitcode (`JitCodeIndex.alias_groups`)
             // share the one body. Host `jit_trace_fnaddrs` publishes some
             // wrappers only under the identity spelling while `paths[i]` is
@@ -435,6 +451,16 @@ static INDIRECTCALLTARGET_BY_FNADDR: LazyLock<indexmap::IndexMap<usize, usize>> 
                             build_fnaddr,
                         );
                     }
+                    ict_insert_generated_adapter_addrs(
+                        &mut by_fnaddr,
+                        &mut declined,
+                        &asked,
+                        &adapter_by_path,
+                        index,
+                        method,
+                        paths,
+                        build_fnaddr,
+                    );
                 }
             }
             // Bind the rustc vtable slot the tracer loads (`FieldDescr.offset`
@@ -587,6 +613,115 @@ fn jitcode_alias_display_names_at(index: usize) -> Option<&'static [&'static str
     let start = *JITCODE_ALIAS_OFFSETS.get(index)? as usize;
     let end = *JITCODE_ALIAS_OFFSETS.get(index + 1)? as usize;
     JITCODE_ALIAS_DISPLAY_NAMES.get(start..end)
+}
+
+/// Crate-prefix / crate-stripped spellings of one function
+/// (`dyn_impl_key_matches`). The `::` boundary is checked on the
+/// bytes so ICT setup does not allocate per (jitcode, adapter) pair.
+#[cfg(test)]
+fn ict_fnaddr_path_matches(published: &str, asked: &str) -> bool {
+    published == asked
+        || ict_path_is_crate_prefixed(published, asked)
+        || ict_path_is_crate_prefixed(asked, published)
+}
+
+#[cfg(test)]
+fn ict_path_is_crate_prefixed(longer: &str, shorter: &str) -> bool {
+    match longer.len().checked_sub(shorter.len()) {
+        Some(prefix_len) if prefix_len >= 2 => {
+            longer.ends_with(shorter)
+                && longer.as_bytes()[prefix_len - 1] == b':'
+                && longer.as_bytes()[prefix_len - 2] == b':'
+        }
+        _ => false,
+    }
+}
+
+/// Adapter row keyed by the published path and, when the first
+/// segment is a crate prefix, by the remainder (`dyn_impl_key_matches`).
+/// A remainder with no `::` is a leaf; indexing it would bind every
+/// same-named leaf across modules. Two published functions that share a
+/// remainder leave it unindexed: only the full path names one of them.
+/// Each row carries the path it was published under.
+fn ict_adapter_addrs_by_path(
+    adapter_rows: &[(&'static str, i64, i64)],
+) -> indexmap::IndexMap<&'static str, (&'static str, i64, i64)> {
+    let mut by_path = indexmap::IndexMap::with_capacity(adapter_rows.len() * 2);
+    for &(published, adapter, real) in adapter_rows {
+        by_path
+            .entry(published)
+            .or_insert(Some((published, adapter, real)));
+    }
+    let full_paths = by_path.len();
+    for &(published, adapter, real) in adapter_rows {
+        let Some((_, stripped)) = published.split_once("::") else {
+            continue;
+        };
+        if !stripped.contains("::") {
+            continue;
+        }
+        let entry = by_path.entry(stripped);
+        let is_full_path = entry.index() < full_paths;
+        let row = entry.or_insert(Some((published, adapter, real)));
+        if !is_full_path && row.is_some_and(|(_, a, r)| (a, r) != (adapter, real)) {
+            *row = None;
+        }
+    }
+    by_path
+        .into_iter()
+        .filter_map(|(path, row)| Some((path, row?)))
+        .collect()
+}
+
+/// The adapter row `asked` names. Its first segment may be a crate prefix the
+/// published path lacks; a row published under another prefix is a different
+/// function, so the remainder has to match a published path in full.
+fn ict_lookup_generated_adapter_addrs(
+    asked: &str,
+    adapter_by_path: &indexmap::IndexMap<&str, (&str, i64, i64)>,
+) -> Option<(i64, i64)> {
+    if let Some(&(_, adapter, real)) = adapter_by_path.get(asked) {
+        return Some((adapter, real));
+    }
+    let (_, stripped) = asked.split_once("::")?;
+    if !stripped.contains("::") {
+        return None;
+    }
+    let &(published, adapter, real) = adapter_by_path.get(stripped)?;
+    (published == stripped).then_some((adapter, real))
+}
+
+fn ict_insert_generated_adapter_addrs(
+    by_fnaddr: &mut indexmap::IndexMap<usize, usize>,
+    declined: &mut Vec<usize>,
+    asked: &str,
+    adapter_by_path: &indexmap::IndexMap<&str, (&str, i64, i64)>,
+    index: usize,
+    method: &str,
+    paths: &[&str],
+    build_fnaddr: i64,
+) {
+    let Some((adapter, real)) = ict_lookup_generated_adapter_addrs(asked, adapter_by_path) else {
+        return;
+    };
+    ict_insert_fnaddr(
+        by_fnaddr,
+        declined,
+        adapter as usize,
+        index,
+        method,
+        paths,
+        build_fnaddr,
+    );
+    ict_insert_fnaddr(
+        by_fnaddr,
+        declined,
+        real as usize,
+        index,
+        method,
+        paths,
+        build_fnaddr,
+    );
 }
 
 fn ict_insert_fnaddr(
@@ -6196,39 +6331,32 @@ mod tests {
         );
     }
 
-    /// `Arguments::new` tuple of boxed `Option<Vec>` items is `setfield_gc_r`
-    /// (`rtuple.py` `TUPLE_TYPE`), not `abort/` from a raw-owner Ref store.
+    /// `Arguments::from_lists` allocates the struct and stores its three
+    /// lists with `setfield_gc_r` (`argument.py` `Arguments.__init__`);
+    /// `Arguments::new` calls it. Neither holds an `abort/`.
     #[test]
     fn arguments_new_built_jitcode_has_no_abort_instruction() {
-        let mut found = 0;
-        for (i, path) in jitcode_index().paths.iter().enumerate() {
-            let Some(path) = path.as_ref().map(|path| path.canonical_key()) else {
-                continue;
-            };
-            if !path.ends_with("argument::Arguments::new")
-                && !path.contains("argument::<Impl>::new")
-                && !path.ends_with("::argument::new")
-            {
-                continue;
-            }
-            found += 1;
-            let jc = get_jitcode_by_index(i).expect("index resolves");
+        for (name, builds) in [("new", false), ("from_lists", true)] {
+            let index = compute_pathed_jitcode_index(&format!("argument::Arguments::{name}"))
+                .unwrap_or_else(|| panic!("expected JitCode for argument::Arguments::{name}"));
+            let jc = get_jitcode_by_index(index).expect("index resolves");
             let ops: Vec<_> = decoded_ops(&jc.code).collect();
             let keys: Vec<&str> = ops.iter().map(|op| op.key).collect();
             let starts = jc.startpoints.as_ref().expect("assembled JitCode");
-            assert_eq!(ops.len(), starts.len(), "{path} decodes to its end");
-            // A tagged two-word `Option<*mut T>` ahead of the items is two
-            // `setfield_gc_i`, so look for the boxed pair anywhere.
+            assert_eq!(ops.len(), starts.len(), "{name} decodes to its end");
             assert!(
-                ops.iter().all(|op| op.opname != "abort")
-                    && ops.iter().any(|op| op.key.starts_with("new/d>r"))
-                    && ops
-                        .windows(2)
-                        .any(|w| w.iter().all(|op| op.opname == "setfield_gc_r")),
-                "{path} ops={keys:?}"
+                ops.iter().all(|op| op.opname != "abort"),
+                "{name} ops={keys:?}"
             );
+            if builds {
+                assert!(
+                    ops.iter().any(|op| op.key.starts_with("new/d>r")),
+                    "{name} ops={keys:?}"
+                );
+                let ref_stores = ops.iter().filter(|op| op.opname == "setfield_gc_r").count();
+                assert_eq!(ref_stores, 3, "{name} ops={keys:?}");
+            }
         }
-        assert!(found > 0, "expected JitCode for argument::Arguments::new");
     }
 
     /// Binder `setarrayitem` of `scope_w` must rehydrate to the portal
@@ -6414,6 +6542,84 @@ mod tests {
             saw_canonical,
             "INDIRECTCALLTARGET_BY_FNADDR has no canonical jitcode.fnaddr key"
         );
+    }
+
+    #[test]
+    fn ict_fnaddr_path_matches_crate_prefix() {
+        assert!(ict_fnaddr_path_matches("mod::f", "mod::f"));
+        assert!(ict_fnaddr_path_matches("crate::mod::f", "mod::f"));
+        assert!(ict_fnaddr_path_matches("mod::f", "crate::mod::f"));
+        assert!(!ict_fnaddr_path_matches("mod::f", "mod::g"));
+        assert!(!ict_fnaddr_path_matches("call::f", "other_call::f"));
+        assert!(!ict_fnaddr_path_matches("mod::f", "mod::fg"));
+    }
+
+    #[test]
+    fn ict_insert_generated_adapter_addrs_keys_adapter_and_real_fn() {
+        let paths = ["mod::f"];
+        let rows = [("mod::f", 0xA000i64, 0xB000i64)];
+        let adapter_by_path = ict_adapter_addrs_by_path(&rows);
+        let mut by_fnaddr = indexmap::IndexMap::new();
+        let mut declined = Vec::new();
+        ict_insert_generated_adapter_addrs(
+            &mut by_fnaddr,
+            &mut declined,
+            "mod::f",
+            &adapter_by_path,
+            0,
+            "f",
+            &paths,
+            0x10,
+        );
+        assert_eq!(by_fnaddr.get(&0xA000), Some(&0));
+        assert_eq!(by_fnaddr.get(&0xB000), Some(&0));
+        assert!(declined.is_empty());
+
+        let paths = ["mod::f"];
+        let rows = [("crate::mod::f", 0xC000i64, 0xD000i64)];
+        let adapter_by_path = ict_adapter_addrs_by_path(&rows);
+        let mut by_fnaddr = indexmap::IndexMap::new();
+        let mut declined = Vec::new();
+        ict_insert_generated_adapter_addrs(
+            &mut by_fnaddr,
+            &mut declined,
+            "mod::f",
+            &adapter_by_path,
+            0,
+            "f",
+            &paths,
+            0x10,
+        );
+        assert_eq!(by_fnaddr.get(&0xC000), Some(&0));
+        assert_eq!(by_fnaddr.get(&0xD000), Some(&0));
+    }
+
+    #[test]
+    fn ict_adapter_addrs_leaves_a_shared_remainder_unindexed() {
+        let rows = [
+            ("a::m::f", 0xA0i64, 0xA1i64),
+            ("b::m::f", 0xB0i64, 0xB1i64),
+            ("m::g", 0xC0i64, 0xC1i64),
+            ("a::m::g", 0xD0i64, 0xD1i64),
+        ];
+        let by_path = ict_adapter_addrs_by_path(&rows);
+        assert_eq!(by_path.get("a::m::f"), Some(&("a::m::f", 0xA0, 0xA1)));
+        assert_eq!(by_path.get("b::m::f"), Some(&("b::m::f", 0xB0, 0xB1)));
+        assert_eq!(by_path.get("m::f"), None);
+        assert_eq!(by_path.get("m::g"), Some(&("m::g", 0xC0, 0xC1)));
+    }
+
+    /// Only a crate prefix the published path lacks may be dropped from the
+    /// asked path; another crate's function with the same remainder is not it.
+    #[test]
+    fn ict_lookup_generated_adapter_addrs_keeps_the_crate() {
+        let rows = [("b::m::f", 0xB0i64, 0xB1i64), ("m::g", 0xC0i64, 0xC1i64)];
+        let by_path = ict_adapter_addrs_by_path(&rows);
+        let lookup = |asked| ict_lookup_generated_adapter_addrs(asked, &by_path);
+        assert_eq!(lookup("b::m::f"), Some((0xB0, 0xB1)));
+        assert_eq!(lookup("m::f"), Some((0xB0, 0xB1)));
+        assert_eq!(lookup("a::m::f"), None);
+        assert_eq!(lookup("a::m::g"), Some((0xC0, 0xC1)));
     }
 
     #[test]

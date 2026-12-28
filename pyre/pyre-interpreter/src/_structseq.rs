@@ -94,7 +94,7 @@ fn match_args_names(cls: PyObjectRef) -> Result<Vec<String>, PyError> {
 /// named-only fields, overlay keyword changes, and return the same structseq
 /// type.  Types with unnamed positional fields cannot map every tuple slot
 /// back to a keyword and therefore reject replacement altogether.
-fn structseq_replace_args(
+pub fn structseq_replace_args(
     inst: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
@@ -104,9 +104,8 @@ fn structseq_replace_args(
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let inst_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(inst);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
+    let (inst_slot, args) = crate::root_arguments!(inst, args);
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
     structseq_replace_from(pyre_object::gc_roots::shadow_stack_get(inst_slot), kwargs)
 }
 
@@ -674,4 +673,12 @@ mod tests {
         assert!(unsafe { pyre_object::pyobject::is_int(mode) });
         assert_eq!(unsafe { pyre_object::intobject::w_int_get_value(mode) }, 7);
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter___structseq.rs"
+    ));
 }

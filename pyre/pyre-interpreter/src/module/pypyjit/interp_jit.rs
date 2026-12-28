@@ -170,34 +170,21 @@ pub(super) fn residual_call(
 
 /// `residual_call` passthrough preserving keyword arguments (including a
 /// forwarded `callable=` keyword when a positional callable was already given).
+#[pyre_macros::gc_roots]
 #[majit_macros::dont_look_inside]
 pub(super) fn residual_call_args(
     args: &pyre_interpreter::argument::Arguments,
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
-    if let Some((&callable, pos_rest)) = args.args_slice().split_first() {
-        let roots = pyre_object::gc_roots::push_roots();
-        let callable_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(callable);
-        let n_rest = pos_rest.len();
-        let rest_base = pyre_object::gc_roots::publish_roots(pos_rest);
-        let kw_base = pyre_object::gc_roots::publish_roots(&[
-            args.keyword_names_w as pyre_object::PyObjectRef,
-            args.keywords_w as pyre_object::PyObjectRef,
-        ]);
-        pyre_object::gc_roots::normalize_roots(callable_slot, 1 + n_rest + 2);
-        let rest_arr = pyre_interpreter::argument::array_from_roots(rest_base, n_rest)?;
-        let rest = pyre_interpreter::argument::Arguments::new(
-            rest_arr,
-            pyre_object::gc_roots::shadow_stack_get(kw_base) as *mut pyre_object::FixedObjectArray,
-            pyre_object::gc_roots::shadow_stack_get(kw_base + 1)
-                as *mut pyre_object::FixedObjectArray,
-            None,
-            None,
+    if let Some((first, pos_rest)) = args.args_slice().split_first() {
+        let callable = *first;
+        // `call_args` roots what it is given.
+        let has_keywords = !args.keyword_names_w.is_null();
+        let rest = pyre_interpreter::argument::Arguments::full(
+            pos_rest,
+            has_keywords.then(|| args.keyword_names_slice()),
+            has_keywords.then(|| args.keywords_slice()),
             false,
-            None,
         )?;
-        let rest = pyre_interpreter::rooted_arguments!(rest);
-        let callable = pyre_object::gc_roots::shadow_stack_get(callable_slot);
         return pyre_interpreter::baseobjspace::call_args(callable, &rest);
     }
 
@@ -213,7 +200,7 @@ pub(super) fn residual_call_args(
             "residual_call() missing 1 required positional argument: 'callable'".to_string(),
         ));
     };
-    let callable = values[idx];
+    let w_callable = values[idx];
     let mut rem_names = Vec::with_capacity(names.len().saturating_sub(1));
     let mut rem_vals = Vec::with_capacity(values.len().saturating_sub(1));
     for (i, (&k, &v)) in names.iter().zip(values.iter()).enumerate() {
@@ -222,17 +209,14 @@ pub(super) fn residual_call_args(
             rem_vals.push(v);
         }
     }
-    let roots = pyre_object::gc_roots::push_roots();
-    let callable_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(callable);
-    let rest = if rem_names.is_empty() {
-        pyre_interpreter::argument::Arguments::positional_only(&[])?
-    } else {
-        pyre_interpreter::argument::Arguments::with_kw(&[], &rem_names, &rem_vals)?
-    };
-    let rest = pyre_interpreter::rooted_arguments!(rest);
-    let callable = pyre_object::gc_roots::shadow_stack_get(callable_slot);
-    pyre_interpreter::baseobjspace::call_args(callable, &rest)
+    let has_keywords = !rem_names.is_empty();
+    let rest = pyre_interpreter::argument::Arguments::full(
+        &[],
+        has_keywords.then_some(rem_names.as_slice()),
+        has_keywords.then_some(rem_vals.as_slice()),
+        false,
+    )?;
+    pyre_interpreter::baseobjspace::call_args(w_callable, &rest)
 }
 
 fn unwrap_pycode(

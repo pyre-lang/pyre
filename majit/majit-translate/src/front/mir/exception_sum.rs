@@ -924,12 +924,10 @@ fn lower_named(llbc: &Llbc, name: &str) -> FunctionGraph {
     }
 }
 
-fn apply_runtime_edges(graph: &mut FunctionGraph, llbc: &Llbc) {
-    let hints = super::lltype::llbc_exception_class_hints(llbc).clone();
+fn apply_runtime_edges(graph: &mut FunctionGraph) {
     crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
         graph,
         &crate::OwnedErrorCarrierSpec::own(carrier_spec()),
-        &|name| crate::front::llbc_hints::exception_class_name_belongs(&hints, name),
     );
 }
 
@@ -1667,7 +1665,7 @@ fn exception_sum_own_raise_skips_exc_conversion() {
         other => panic!("own raise {other:?}\n{}", graph.dump()),
     }
     assert_no_forbidden_leafs(&graph);
-    apply_runtime_edges(&mut graph, &llbc);
+    apply_runtime_edges(&mut graph);
     let after = fresh_raises(&graph);
     assert_eq!(
         after.len(),
@@ -1722,25 +1720,24 @@ fn exception_sum_unclassed_from_and_carrier_convert() {
     let ctor = ctor.expect("own ctor raise");
     let from_result = from_result.expect("From::from raise");
     let carrier = carrier.expect("carrier raise");
-    apply_runtime_edges(&mut graph, &llbc);
+    apply_runtime_edges(&mut graph);
     let after = fresh_raises(&graph);
     assert!(
         after.iter().any(|var| var == &ctor),
-        "ctor raise converted\n{}",
+        "ctor raise stays the carrier\n{}",
         graph.dump()
     );
     assert!(
-        !after.iter().any(|var| var == &from_result),
-        "unclassed From result stayed a fresh raise\n{}",
+        after.iter().any(|var| var == &from_result),
+        "unclassed From result stays a fresh raise\n{}",
         graph.dump()
     );
     // `error.py OperationError` is raised as itself (`exc_from_raise`).
-    // A carrier parameter with `class_root` PyError is that object; only
-    // an unclassed From::from still materialises (`fuse_kind_ctor_raise`
-    // needs the converted instance).
+    // A raise stays in the carrier domain: catch-only lowering does not
+    // insert `to_exc_object`.
     assert!(
         after.iter().any(|var| var == &carrier),
-        "carrier raise was converted\n{}",
+        "carrier raise stays the carrier\n{}",
         graph.dump()
     );
     assert_eq!(
@@ -1755,8 +1752,8 @@ fn exception_sum_unclassed_from_and_carrier_convert() {
             .iter()
             .filter(|leaf| leaf.as_str() == "to_exc_object")
             .count(),
-        1,
-        "only the unclassed From result materialises\n{}",
+        0,
+        "a raise stays in the carrier domain\n{}",
         graph.dump()
     );
 }
@@ -1803,7 +1800,7 @@ fn exception_sum_handler_reraise_skips_exc_conversion() {
         describe_raises(&graph),
         graph.dump()
     );
-    apply_runtime_edges(&mut graph, &llbc);
+    apply_runtime_edges(&mut graph);
     let after = fresh_raises(&graph);
     assert_eq!(
         after.len(),

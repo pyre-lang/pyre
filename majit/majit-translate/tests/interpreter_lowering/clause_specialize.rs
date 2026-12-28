@@ -550,6 +550,58 @@ fn check_identitykey_get_slot_does_not_cast_objectkey_entry(program: &SemanticPr
     }
 }
 
+/// `ll_dict_copy` returns a new `DICT` whose `entries` is null or the copied
+/// array. Both name the `DICTENTRYARRAY` of this key and value
+/// (`get_ll_dict`), so the construction must not recast either onto the
+/// entry template without its arguments.
+#[test]
+fn clone_rooted_names_the_instantiated_entry_array() {
+    use majit_translate::model::cast_instance_root;
+
+    let llbc = load_llbc(OBJECT_LLBC);
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(llbc),
+        HostStaticAddrs::default(),
+        &["dictmultiobject", "rordereddict", "rordereddict_entries"],
+        &["w_dict_copy_object_strategy"],
+    )
+    .expect("lower w_dict_copy_object_strategy");
+
+    let specs: Vec<_> = program
+        .functions
+        .iter()
+        .filter(|f| f.name.contains("clone_rooted__spec_ObjectKey"))
+        .collect();
+    assert!(
+        !specs.is_empty(),
+        "expected ObjectKey clone_rooted spec, got {:?}",
+        program
+            .functions
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    for spec in &specs {
+        let template_casts: Vec<_> = spec
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| {
+                let root = cast_instance_root(&op.kind)?;
+                let (_, tail) = root.split_once("rordereddict_entries::Entry")?;
+                (!tail.starts_with('<')).then(|| root.to_string())
+            })
+            .collect();
+        assert!(
+            template_casts.is_empty(),
+            "{} recasts onto the entry template, casts {template_casts:?}, ops {:?}",
+            spec.name,
+            op_kinds(spec.graph())
+        );
+    }
+}
+
 /// `rordereddict.py` `_ll_dict_setitem_lookup_done` binds
 /// `entry = d.entries[i]` as InteriorPtr of `DICTENTRY` (`lltype.py`
 /// `Struct` in `GcArray`). A classdef recast onto `Entry<K, V>` is

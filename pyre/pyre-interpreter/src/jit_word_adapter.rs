@@ -150,6 +150,50 @@ impl<T> JitWordRet for Option<NonNull<T>> {
     }
 }
 
+/// The translated graph carries `Option<*const T>` as the payload pointer, so
+/// the null word is `None` and `Some(null)` has no word of its own.
+impl<T: Sized> JitWordArg for Option<*const T> {
+    type Reg = i64;
+    /// # Safety
+    /// A zero register is `None`; any other bit pattern is `Some`.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
+        let p = reg as usize as *const T;
+        if p.is_null() { None } else { Some(p) }
+    }
+}
+
+impl<T: Sized> JitWordRet for Option<*const T> {
+    type Reg = i64;
+    fn into_reg(self) -> Self::Reg {
+        self.map_or(0, |p| {
+            debug_assert!(!p.is_null(), "Some(null) has no residual word");
+            p as usize as i64
+        })
+    }
+}
+
+/// The translated graph carries `Option<*mut T>` as the payload pointer, so
+/// the null word is `None` and `Some(null)` has no word of its own.
+impl<T: Sized> JitWordArg for Option<*mut T> {
+    type Reg = i64;
+    /// # Safety
+    /// A zero register is `None`; any other bit pattern is `Some`.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
+        let p = reg as usize as *mut T;
+        if p.is_null() { None } else { Some(p) }
+    }
+}
+
+impl<T: Sized> JitWordRet for Option<*mut T> {
+    type Reg = i64;
+    fn into_reg(self) -> Self::Reg {
+        self.map_or(0, |p| {
+            debug_assert!(!p.is_null(), "Some(null) has no residual word");
+            p as usize as i64
+        })
+    }
+}
+
 /// `RustVecRepr` represents an owned vector by the address of its native
 /// three-word header. Transfer ownership to that raw header; generated
 /// field transfers and `ll_vec_free_*` use the same native layout.
@@ -178,6 +222,37 @@ impl<'a, T: Sized> JitWordArg for &'a mut T {
     /// caller must hold exclusive access for `'a`.
     unsafe fn from_reg(reg: Self::Reg) -> Self {
         unsafe { &mut *(reg as usize as *mut T) }
+    }
+}
+
+/// rustc niches `Option<&T>` as the pointer; null is `None`.
+impl<'a, T: Sized> JitWordArg for Option<&'a T> {
+    type Reg = i64;
+    /// # Safety
+    /// A zero register is `None`. A nonzero `reg` must be a valid, aligned
+    /// pointer to `T` for `'a`.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
+        if reg == 0 {
+            None
+        } else {
+            Some(unsafe { &*(reg as usize as *const T) })
+        }
+    }
+}
+
+/// rustc niches `Option<&mut T>` as the pointer; null is `None`.
+impl<'a, T: Sized> JitWordArg for Option<&'a mut T> {
+    type Reg = i64;
+    /// # Safety
+    /// A zero register is `None`. A nonzero `reg` must be a valid, aligned
+    /// pointer to `T` for `'a`, and the caller must hold exclusive access
+    /// for `'a`.
+    unsafe fn from_reg(reg: Self::Reg) -> Self {
+        if reg == 0 {
+            None
+        } else {
+            Some(unsafe { &mut *(reg as usize as *mut T) })
+        }
     }
 }
 
@@ -293,6 +368,8 @@ impl JitWordHandle for crate::PyError {
     }
 }
 
+impl majit_ir::helper_fnaddr::ResidualHandleWord for crate::PyError {}
+
 /// The calldescr marks the call can-raise; `GUARD_NO_EXCEPTION` tells a
 /// published error from a zero result — same contract as
 /// `is_true_lookup_jit_abi`.
@@ -385,6 +462,25 @@ mod tests {
         assert_eq!(Some(ptr).into_reg(), ptr.as_ptr() as usize as i64);
         assert_eq!(unsafe { Option::<NonNull<u8>>::from_reg(0) }, None);
         assert_eq!((None::<NonNull<u8>>).into_reg(), 0);
+    }
+
+    #[test]
+    fn option_raw_ptr_some_and_none() {
+        let p = 0x1000 as *mut u8;
+        assert_eq!(
+            unsafe { Option::<*mut u8>::from_reg(p as usize as i64) },
+            Some(p)
+        );
+        assert_eq!(Some(p).into_reg(), p as usize as i64);
+        assert_eq!(unsafe { Option::<*mut u8>::from_reg(0) }, None);
+        assert_eq!((None::<*mut u8>).into_reg(), 0);
+        let c = 0x1000 as *const u8;
+        assert_eq!(
+            unsafe { Option::<*const u8>::from_reg(c as usize as i64) },
+            Some(c)
+        );
+        assert_eq!(Some(c).into_reg(), c as usize as i64);
+        assert_eq!(unsafe { Option::<*const u8>::from_reg(0) }, None);
     }
 
     /// Reconstructing `&u8` requires `unsafe`; `reg` must be a valid

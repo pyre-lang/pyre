@@ -22,6 +22,7 @@ use super::super::flowspace::model::{
 };
 use super::bookkeeper::{Bookkeeper, EmulatedPbcCallKey, ImmutableCacheKey, PositionKey};
 use super::classdesc::{ClassAttrJournal, ClassDef};
+use super::description::CallTableJournal;
 use super::listdef::{ItemOwner, ListItem, ListItemJournal};
 use super::model::{SomePBC, SomeValue, TLS, UnionError, unionof};
 use super::policy::{AnnotatorPolicy, PolicyHandle};
@@ -146,6 +147,9 @@ pub struct RPythonAnnotator {
     /// subject's `ListDef`. `setbinding` then sees two lists that do
     /// not `contains` each other. `None` outside a scope.
     class_attr_journal: RefCell<Option<ClassAttrJournal>>,
+    /// Calltable rows recorded while an added-blocks scope is active.
+    /// `None` outside a scope.
+    pub(super) calltable_journal: RefCell<Option<CallTableJournal>>,
     /// RPython `self.links_followed = {}` (annrpython.py).
     /// Retains each link because the key is its address: a link removed from a
     /// block's `exits` would otherwise be freed, and a later link allocated at
@@ -471,6 +475,7 @@ pub(crate) struct AddedBlocksGuard<'a> {
     saved_annotation_snapshots: Option<Option<IndexMap<BlockKey, BlockAnnotationSnapshot>>>,
     saved_listitem_journal: Option<Option<ListItemJournal>>,
     saved_class_attr_journal: Option<Option<ClassAttrJournal>>,
+    saved_calltable_journal: Option<Option<CallTableJournal>>,
     saved_immutable_cache_journal: Option<Option<Vec<ImmutableCacheKey>>>,
     annotated_at_entry: rustc_hash::FxHashSet<BlockKey>,
     /// Length of the append-only `links_followed` `IndexMap` at scope entry.
@@ -497,11 +502,66 @@ impl<'a> AddedBlocksGuard<'a> {
     pub(crate) fn commit(&self) {
         self.committed.set(true);
     }
+
+    /// Commit of a subject scope opened inside another scope: a member of a
+    /// call family is annotated as part of the subject that calls it. What it
+    /// changed becomes the enclosing scope's own record, as if no scope had
+    /// been opened, so a failure of the enclosing subject undoes it as well.
+    ///
+    /// Nothing may be left out. The enclosing drop restores
+    /// `links_followed`; a block that kept the wider annotation of this scope
+    /// would then have an exit no annotation pass followed, and
+    /// `transform_dead_code` removes such an exit.
+    fn join_enclosing_scope(&mut self) {
+        fn hand_over<T>(
+            inner: &RefCell<Option<T>>,
+            outer: &mut Option<Option<T>>,
+            absorb: impl FnOnce(&mut T, T),
+        ) {
+            if let Some(Some(outer)) = outer.as_mut()
+                && let Ok(mut inner) = inner.try_borrow_mut()
+                && let Some(inner) = inner.take()
+            {
+                absorb(outer, inner);
+            }
+        }
+        hand_over(
+            &self.ann.listitem_journal,
+            &mut self.saved_listitem_journal,
+            ListItemJournal::absorb,
+        );
+        hand_over(
+            &self.ann.class_attr_journal,
+            &mut self.saved_class_attr_journal,
+            ClassAttrJournal::absorb,
+        );
+        hand_over(
+            &self.ann.calltable_journal,
+            &mut self.saved_calltable_journal,
+            CallTableJournal::absorb,
+        );
+        hand_over(
+            &self.ann.bookkeeper.immutable_cache_journal,
+            &mut self.saved_immutable_cache_journal,
+            |outer, inner| outer.extend(inner),
+        );
+        hand_over(
+            &self.ann.subject_annotation_snapshots,
+            &mut self.saved_annotation_snapshots,
+            |outer, inner| {
+                for (key, snapshot) in inner {
+                    outer.entry(key).or_insert(snapshot);
+                }
+            },
+        );
+    }
 }
 
 impl<'a> Drop for AddedBlocksGuard<'a> {
     fn drop(&mut self) {
-        if self.committed.get() {
+        if self.committed.get() && self.parked_pending.is_some() {
+            self.join_enclosing_scope();
+        } else if self.committed.get() {
             // The inner journal is about to be discarded. Fold the writes
             // it committed into the outer checkpoint first, or the outer
             // scope's uncommitted drop restores the pre-helper item while
@@ -520,6 +580,15 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
             {
                 outer.keep_committed_helper(inner);
             }
+            if let Some(outer_slot) = self.saved_calltable_journal.as_mut()
+                && let Some(outer) = outer_slot.as_mut()
+                && let Ok(inner_slot) = self.ann.calltable_journal.try_borrow()
+                && let Some(inner) = inner_slot.as_ref()
+            {
+                outer.keep_committed_helper(inner);
+            }
+        }
+        if self.committed.get() {
             // Subject leftovers stay; parked foreign work is re-inserted
             // if absent (`complete_helpers` / `MixLevelHelperAnnotator.finish_annotate`).
             if let Some(parked) = self.parked_pending.take() {
@@ -562,6 +631,21 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                 && let Some(journal) = journal.as_mut()
             {
                 journal.rollback();
+            }
+            // The rows whose graphs those lists connected. A concrete
+            // calltable built inside the scope counted them
+            // (`rpbc.py` `get_concrete_calltable` `oldsize`).
+            if let Ok(mut journal) = self.ann.calltable_journal.try_borrow_mut()
+                && let Some(journal) = journal.as_mut()
+            {
+                let shrunk = journal.rollback(&self.ann.bookkeeper);
+                if let Some(rtyper) = self.ann.translator.rtyper()
+                    && let Ok(mut concrete) = rtyper.concrete_calltables.try_borrow_mut()
+                {
+                    for family in &shrunk {
+                        concrete.remove(&(Rc::as_ptr(family) as usize));
+                    }
+                }
             }
             // `immutablevalue` cached prebuilt lists this scope populated; the
             // rollback above emptied their items. Drop the entries so the next
@@ -707,6 +791,11 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
         }
         if let Some(saved) = self.saved_class_attr_journal.take()
             && let Ok(mut journal) = self.ann.class_attr_journal.try_borrow_mut()
+        {
+            *journal = saved;
+        }
+        if let Some(saved) = self.saved_calltable_journal.take()
+            && let Ok(mut journal) = self.ann.calltable_journal.try_borrow_mut()
         {
             *journal = saved;
         }
@@ -863,6 +952,7 @@ impl RPythonAnnotator {
                 subject_annotation_snapshots: RefCell::new(None),
                 listitem_journal: RefCell::new(None),
                 class_attr_journal: RefCell::new(None),
+                calltable_journal: RefCell::new(None),
                 links_followed: RefCell::new(IndexMap::new()),
                 notify: RefCell::new(IndexMap::new()),
                 fixed_graphs: RefCell::new(IndexMap::new()),
@@ -1228,6 +1318,10 @@ impl RPythonAnnotator {
             .class_attr_journal
             .borrow_mut()
             .replace(ClassAttrJournal::new());
+        let saved_calltable_journal = self
+            .calltable_journal
+            .borrow_mut()
+            .replace(CallTableJournal::new());
         let saved_immutable_cache_journal = self
             .bookkeeper
             .immutable_cache_journal
@@ -1244,6 +1338,7 @@ impl RPythonAnnotator {
             saved_annotation_snapshots: Some(saved_annotation_snapshots),
             saved_listitem_journal: Some(saved_listitem_journal),
             saved_class_attr_journal: Some(saved_class_attr_journal),
+            saved_calltable_journal: Some(saved_calltable_journal),
             saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
             annotated_at_entry: rustc_hash::FxHashSet::default(),
             links_followed_len_at_entry: 0,
@@ -1856,6 +1951,10 @@ impl RPythonAnnotator {
             .class_attr_journal
             .borrow_mut()
             .replace(ClassAttrJournal::new());
+        let saved_calltable_journal = self
+            .calltable_journal
+            .borrow_mut()
+            .replace(CallTableJournal::new());
         let saved_immutable_cache_journal = self
             .bookkeeper
             .immutable_cache_journal
@@ -1877,6 +1976,7 @@ impl RPythonAnnotator {
             saved_annotation_snapshots: Some(saved_annotation_snapshots),
             saved_listitem_journal: Some(saved_listitem_journal),
             saved_class_attr_journal: Some(saved_class_attr_journal),
+            saved_calltable_journal: Some(saved_calltable_journal),
             saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
             annotated_at_entry,
             links_followed_len_at_entry,
@@ -5293,6 +5393,41 @@ mod tests {
             !nonneg,
             "outer rollback must not undo a committed inner widen"
         );
+    }
+
+    /// A subject scope opened inside another one is part of it: the
+    /// enclosing failure undoes a committed member's annotations together
+    /// with the links it followed.
+    #[test]
+    fn failed_subject_undoes_a_committed_member_and_its_links() {
+        use super::super::super::flowspace::model::Link;
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let (listdef, block) = annotate_nonneg_list_getitem(&ann, "list_member_commit");
+        let args = block.borrow().inputargs.clone();
+        let link = Rc::new(RefCell::new(Link::new(args, Some(block.clone()), None)));
+        let outer = ann.enter_subject_scope();
+        {
+            let member = ann.enter_subject_scope();
+            listdef
+                .generalize(&signed_integer())
+                .expect("generalize signed");
+            ann.complete_pending_blocks().expect("member reflow");
+            ann.links_followed
+                .borrow_mut()
+                .insert(LinkKey::of(&link), link.clone());
+            assert!(!getitem_result_nonneg(&block));
+            member.commit();
+        }
+        assert!(!getitem_result_nonneg(&block));
+        drop(outer);
+        assert!(
+            !ann.links_followed
+                .borrow()
+                .contains_key(&LinkKey::of(&link))
+        );
+        assert!(getitem_result_nonneg(&block));
+        let (nonneg, _, _) = list_item_state(&listdef);
+        assert!(nonneg);
     }
 
     #[test]

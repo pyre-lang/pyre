@@ -216,7 +216,7 @@ fn struct_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
     struct_new_impl(cls, args.get(1..).unwrap_or(&[]), &[], &[])
 }
 
-fn struct_descr_new_args(
+pub fn struct_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -236,7 +236,7 @@ fn struct_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     Ok(w_none())
 }
 
-fn struct_descr_init_args(
+pub fn struct_descr_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {

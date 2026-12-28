@@ -22,8 +22,8 @@ use super::model::{AnnotatorError, SomeInstance, SomeObjectTrait, SomeValue, not
 use crate::flowspace::argument::Signature;
 use crate::flowspace::bytecode::HostCode;
 use crate::flowspace::model::{
-    Block, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue, HostObject, Link,
-    SpaceOperation, Variable, checkgraph,
+    Block, BlockKey, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue,
+    HostObject, Link, SpaceOperation, Variable, checkgraph,
 };
 use crate::flowspace::pygraph::PyGraph;
 use crate::tool::algo::unionfind::{SharedUnionFindInfo, UnionFind};
@@ -1789,6 +1789,21 @@ pub fn memo(
     // `getuniqueclassdef` / `getuniqueclassdef_for_enum_variant` may run
     // (`bookkeeper.py` `immutablevalue` / `getuniqueclassdef`).
     rebind_memo_table(&bookkeeper, &memotable)?;
+
+    // A failed subject takes the blocks it annotated out of
+    // `RPythonAnnotator.annotated`. When `finish` ran inside that subject,
+    // the dispatch graph went with them and nothing schedules it again, so
+    // the table is unfinished once more.
+    let evicted = memotable.borrow().graph.as_ref().is_some_and(|pygraph| {
+        let start = BlockKey::of(&pygraph.graph.borrow().startblock);
+        bookkeeper
+            .try_annotator()
+            .is_some_and(|annotator| !annotator.annotated.borrow().contains_key(&start))
+    });
+    if evicted {
+        memotable.borrow_mut().graph = None;
+        MemoTable::register_finish(&memotable);
+    }
 
     let m = memotable.borrow();
     // upstream: `if memotable.graph is not None: return memotable.graph`.

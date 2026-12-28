@@ -655,6 +655,18 @@ impl ListItemJournal {
         }
     }
 
+    /// Take over the records of an inner scope that is part of this one.
+    /// The first touch wins, so a write this scope recorded earlier keeps
+    /// its own checkpoint.
+    pub(crate) fn absorb(&mut self, inner: ListItemJournal) {
+        for (key, item) in inner.items {
+            self.items.entry(key).or_insert(item);
+        }
+        for (key, owner) in inner.owners {
+            self.owners.entry(key).or_insert(owner);
+        }
+    }
+
     /// Put owner slots back, then item fields. `mem::take` first so a
     /// write during restore cannot re-journal the restored state.
     pub(crate) fn rollback(&mut self) {

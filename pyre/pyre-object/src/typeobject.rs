@@ -221,6 +221,7 @@ impl Layout {
     "mro_w?[*]",
     "flag_patma_collection?",
     "flag_map_or_seq",
+    "flag_disallow_instantiation",
     "flag_method_descriptor",
     "flag_abstract?",
     "compares_by_identity_status?",
@@ -400,7 +401,7 @@ pub struct W_TypeObject {
     /// `reduce_newobj` raises `cannot pickle 'X' object` when set.  Set
     /// once after construction via `w_type_set_disallow_instantiation`;
     /// never inherited by heap subclasses (the default is `false`).
-    pub flag_disallow_instantiation: std::sync::atomic::AtomicBool,
+    pub flag_disallow_instantiation: bool,
     /// `tp_vectorcall` — whether calling this type runs a function of its
     /// own instead of `__new__`/`__init__`.
     ///
@@ -774,7 +775,7 @@ pub fn w_type_new(name: &str, bases: PyObjectRef, dict_ptr: crate::gc_hook::GCRE
         flag_method_descriptor: false,
         // Heap subclasses are always instantiable (their `tp_new` is the
         // slot wrapper); only builtin disallow-types flip this.
-        flag_disallow_instantiation: std::sync::atomic::AtomicBool::new(false),
+        flag_disallow_instantiation: false,
         flag_has_vectorcall: std::sync::atomic::AtomicBool::new(false),
         flag_dispatch_own_getattribute: std::sync::atomic::AtomicBool::new(false),
         flag_abstract: std::sync::atomic::AtomicBool::new(false),
@@ -924,7 +925,7 @@ pub fn w_type_alloc_builtin() -> PyObjectRef {
         // `Py_TPFLAGS_DISALLOW_INSTANTIATION` off by default; the
         // generator / coroutine / frame typedefs flip it via
         // `w_type_set_disallow_instantiation`.
-        flag_disallow_instantiation: std::sync::atomic::AtomicBool::new(false),
+        flag_disallow_instantiation: false,
         flag_has_vectorcall: std::sync::atomic::AtomicBool::new(false),
         flag_dispatch_own_getattribute: std::sync::atomic::AtomicBool::new(false),
         flag_abstract: std::sync::atomic::AtomicBool::new(false),
@@ -1092,14 +1093,13 @@ pub unsafe fn w_type_disallows_instantiation(w_type: PyObjectRef) -> bool {
     if w_type.is_null() || !is_type(w_type) {
         return false;
     }
-    let t = &*(w_type as *const W_TypeObject);
-    t.flag_disallow_instantiation
-        .load(std::sync::atomic::Ordering::Acquire)
+    (*(w_type as *const W_TypeObject)).flag_disallow_instantiation
 }
 
 /// `Py_TPFLAGS_DISALLOW_INSTANTIATION` setter — flips a builtin type to
 /// refuse instantiation.  Called once at typedef registration for
-/// generator / coroutine / frame-shaped types.
+/// generator / coroutine / frame-shaped types, before the type object is
+/// published.
 ///
 /// # Safety
 /// `w_type` must be a valid PyObjectRef pointing at a `W_TypeObject`.
@@ -1107,9 +1107,7 @@ pub unsafe fn w_type_set_disallow_instantiation(w_type: PyObjectRef) {
     if w_type.is_null() || !is_type(w_type) {
         return;
     }
-    let t = &*(w_type as *const W_TypeObject);
-    t.flag_disallow_instantiation
-        .store(true, std::sync::atomic::Ordering::Release);
+    (*(w_type as *mut W_TypeObject)).flag_disallow_instantiation = true;
 }
 
 /// `tp_vectorcall` reader — `True` when calling `w_type` runs the type's own
@@ -2278,9 +2276,7 @@ pub unsafe fn w_type_get_flags(obj: PyObjectRef) -> i64 {
     } else {
         flags |= TpFlags::PY_TPFLAGS_READY;
     }
-    if t.flag_disallow_instantiation
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
+    if t.flag_disallow_instantiation {
         // [3.14-spec] CPython v3.14.6 `Include/object.h:540` assigns bit 7
         // to `Py_TPFLAGS_DISALLOW_INSTANTIATION`, and
         // `Objects/typeobject.c:1407` exposes the complete `tp_flags` word.

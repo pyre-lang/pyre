@@ -2964,6 +2964,44 @@ pub(crate) fn funcrun_obj(
     }
 }
 
+/// `function.py Function.call_obj_args` — `code.funcrun_obj(self, w_obj, args)`.
+///
+/// User `PyCode` goes through [`funcrun_obj`]. `BuiltinCodePassThroughArguments1`
+/// is `gateway.py BuiltinCodePassThroughArguments1.funcrun_obj` →
+/// `func__args__(space, w_obj, args)`
+/// ([`crate::gateway::builtin_code_passthrough1_funcrun_obj`]);
+/// this is an interpreter-level forward and carries no C-profile arm (see
+/// [`call_args_in_frame`]). Other builtin code prepends `w_obj` and uses
+/// the residual `call_args` tail.
+#[pyre_macros::gc_roots]
+pub(crate) fn call_obj_args_arguments(
+    func: PyObjectRef,
+    w_obj: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> PyResult {
+    if is_user_pycode_function(func) {
+        return funcrun_obj(func, w_obj, args);
+    }
+    // `baseobjspace.py call_obj_args`: `isinstance(w_callable, Function)`.
+    // `__new__` and `__init__` may be any object.
+    if !func.is_null() && unsafe { crate::is_function_carrier(func) } {
+        let code = unsafe { crate::getcode(func) };
+        if !code.is_null()
+            && unsafe { crate::gateway::is_builtin_code(code) }
+            && unsafe { crate::gateway::builtin_code_passthrough1(code) }.is_some()
+        {
+            return unsafe {
+                crate::gateway::builtin_code_passthrough1_funcrun_obj(code, w_obj, args)
+            };
+        }
+    }
+    // `alloc_args_array` does not collect, so `func` and `args` are not
+    // live across a safepoint here (the Method arm of
+    // `baseobjspace::call_args` is the same).
+    let prepended = args.prepend(w_obj)?;
+    crate::baseobjspace::call_args_residual(func, &prepended)
+}
+
 /// [`call_kw_in_ctx`] reached from a frame — `pyopcode.py CALL_FUNCTION_KW`.
 /// Packs the 3.14 names-tuple layout into `Arguments`, then
 /// `call_args_and_c_profile` for a profiled builtin or `space.call_args`.
@@ -3059,13 +3097,15 @@ fn metaclass_is_type(callable: PyObjectRef) -> bool {
         .is_some_and(|m| std::ptr::eq(m.as_ptr(), crate::typedef::w_type()))
 }
 
-/// `typeobject.c type_call` is the metaclass's `tp_call`; calling a class
-/// dispatches through `type(cls).__call__`.  The base `type` has no
-/// `__call__` dict entry — the implicit `__new__`/`__init__` path below is
-/// its `tp_call` — so any `__call__` resolved on a *non-`type`* metaclass
-/// is a genuine override (enum.EnumType, custom metaclasses with
-/// `__call__`).  Returns the override bound to `callable`, `None` when
-/// the default class-instantiation path should run, or the error raised while binding it.
+/// Calling a class dispatches through `type(cls).__call__`.  `type`'s
+/// typedef installs `__call__` as a passthrough gateway
+/// (`make_builtin_function_passthrough1("__call__", ...)`); this override
+/// check skips `type.__call__` by defining class, so a metaclass that
+/// merely inherits it keeps the default instantiation path.  A `__call__`
+/// resolved on a *non-`type`* defining class is a genuine override
+/// (enum.EnumType, custom metaclasses with `__call__`).  Returns the
+/// override bound to `callable`, `None` when the default
+/// class-instantiation path should run, or the error raised while binding it.
 ///
 /// A class whose metaclass is `type` itself has no override to look up, and
 /// that test is looked inside; [`metaclass_call_override_lookup`] is the rest.
@@ -4057,23 +4097,6 @@ fn first_unexpected_keyword_name(
     None
 }
 
-/// `BuiltinCodePassThroughArguments0.funcrun` (`gateway.py`).
-fn call_passthrough0(
-    func_args: crate::gateway::BuiltinCodePassThroughFn0,
-    arguments: &crate::argument::Arguments,
-) -> PyResult {
-    func_args(arguments)
-}
-
-/// `BuiltinCodePassThroughArguments1.funcrun_obj` (`gateway.py`).
-fn call_passthrough1(
-    func_args: crate::gateway::BuiltinCodePassThroughFn1,
-    w_obj: PyObjectRef,
-    arguments: &crate::argument::Arguments,
-) -> PyResult {
-    func_args(w_obj, arguments)
-}
-
 /// `W_PyCWrapperObject.descr_call(..., w_self, __args__)`
 /// (`cpyext/methodobject.py`).
 fn call_passthrough_wrapper(
@@ -4504,7 +4527,7 @@ pub fn call_with_kwargs_in_ctx_impl(
                         let values_now = rooted_values();
                         crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)
                     },
-                    |arguments| call_passthrough0(func_args, arguments),
+                    |arguments| func_args(arguments),
                 );
             }
             if let Some(func_args) = unsafe { crate::gateway::builtin_code_passthrough1(code_obj) }
@@ -4518,7 +4541,7 @@ pub fn call_with_kwargs_in_ctx_impl(
                         let values_now = rooted_values();
                         crate::argument::Arguments::with_kw(&rest, &names_now, &values_now)
                     },
-                    |arguments| call_passthrough1(func_args, current_pos_arg(0), arguments),
+                    |arguments| func_args(current_pos_arg(0), arguments),
                 );
             }
             // Signature-bearing builtins bind keywords into positional
@@ -5051,7 +5074,8 @@ pub fn call_with_kwargs_in_ctx_impl(
         let pos = rooted_pos();
         let names = rooted_names();
         let values = rooted_values();
-        return type_descr_call_impl(current_callable(), &pos, &names, &values);
+        let args = crate::argument::Arguments::with_kw(&pos, &names, &values)?;
+        return type_descr_call_impl(current_callable(), &args);
     }
 
     // For methods: unwrap and retry — same `_Method` unwrap as above.
@@ -5329,7 +5353,8 @@ pub fn call_function_impl_result(
             // The override lookup can collect: dispatch from the roots.
             let current_callable = _roots.get(root_base);
             live_slice!(args @ args_base);
-            return type_descr_call_impl(current_callable, args, &[], &[]);
+            let args = crate::argument::Arguments::positional_only(args)?;
+            return type_descr_call_impl(current_callable, &args);
         }
         // staticmethod → unwrap and call the wrapped function
         // PyPy: function.py StaticMethod.descr_staticmethod__call__
@@ -5400,8 +5425,8 @@ pub fn call_function_impl_result(
 /// graph.
 ///
 /// Speedhack arms match `call_function` at `nargs < 5`: `_Method` then
-/// `Function.funccall`. Everything else falls through to the residual
-/// unspecialised dispatcher.
+/// `Function.funccall`. Everything else builds `Arguments` and
+/// `space.call_args` (`baseobjspace.py ObjSpace.call_function`).
 ///
 /// `unroll_safe`: RPython's specialised graph stores the two incoming
 /// refs as unrolled `gc_push_roots` writes. rustc may inline
@@ -5413,8 +5438,8 @@ pub fn call_function_1(w_func: PyObjectRef, w_arg: PyObjectRef) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = _roots.pin_roots(&[w_func, w_arg]);
     crate::stack_check::drain_jit_pending_exception()?;
-    let w_func = _roots.get(root_base);
-    let w_arg = _roots.get(root_base + 1);
+    let mut w_func = _roots.get(root_base);
+    let mut w_arg = _roots.get(root_base + 1);
     unsafe {
         if pyre_object::is_method(w_func) {
             let func = pyre_object::w_method_get_func(w_func);
@@ -5435,7 +5460,13 @@ pub fn call_function_1(w_func: PyObjectRef, w_arg: PyObjectRef) -> PyResult {
             return crate::function::funccall_result(w_func, &[w_arg]);
         }
     }
-    call_function_impl_result(w_func, &[w_arg])
+    // baseobjspace.py ObjSpace.call_function after the Function/Method
+    // speedhacks: `args = Arguments(self, list(args_w)); return
+    // self.call_args(w_func, args)`.
+    let args = pyre_object::with_roots!(w_func, w_arg =>
+        crate::argument::Arguments::positional_only(std::slice::from_ref(&w_arg))
+    )?;
+    crate::baseobjspace::call_args(w_func, &args)
 }
 
 /// CPython: typeobject.c calculate_metaclass
@@ -5518,8 +5549,9 @@ pub(crate) fn check_type_instantiable(w_type: PyObjectRef) -> Result<(), PyError
 /// is not inherited, so a class derived from one that carries it takes the
 /// ordinary route.
 ///
-/// Only `PyType_Ready` arms the flag, so every type this runtime defines and
-/// every class written in Python answers `None` on the first test.
+/// Only `PyType_Ready` arms the flag, so no type this runtime defines and no
+/// class written in Python reaches this: the caller tests
+/// [`type_declares_vectorcall`] first.
 #[cfg(all(
     feature = "cpyext",
     not(feature = "sandbox"),
@@ -5527,22 +5559,15 @@ pub(crate) fn check_type_instantiable(w_type: PyObjectRef) -> Result<(), PyError
 ))]
 #[inline(never)]
 #[majit_macros::dont_look_inside]
-fn type_call_vectorcall(
-    w_type: PyObjectRef,
-    args: &[PyObjectRef],
-    keyword_names_w: &[PyObjectRef],
-    keywords_w: &[PyObjectRef],
-) -> Result<Option<PyObjectRef>, PyError> {
-    if !unsafe { pyre_object::typeobject::w_type_has_vectorcall(w_type) } {
-        return Ok(None);
-    }
+fn type_call_vectorcall(w_type: PyObjectRef, args: &crate::argument::Arguments) -> PyResult {
     // `w_kwargs_from_args` keeps the original wrapped names.
-    let keywords: Vec<(PyObjectRef, PyObjectRef)> = keyword_names_w
+    let keywords: Vec<(PyObjectRef, PyObjectRef)> = args
+        .keyword_names_slice()
         .iter()
-        .zip(keywords_w.iter())
+        .zip(args.keywords_slice().iter())
         .map(|(&name, &value)| (name, value))
         .collect();
-    crate::cpyext::typeobject::type_vectorcall(w_type, args, &keywords).map(Some)
+    crate::cpyext::typeobject::type_vectorcall(w_type, args.args_slice(), &keywords)
 }
 
 /// Whether `w_type` declares a vectorcall (`w_type_has_vectorcall`).
@@ -5563,13 +5588,8 @@ fn type_declares_vectorcall(w_type: PyObjectRef) -> bool {
 )))]
 #[inline(never)]
 #[majit_macros::dont_look_inside]
-fn type_call_vectorcall(
-    _w_type: PyObjectRef,
-    _args: &[PyObjectRef],
-    _keyword_names_w: &[PyObjectRef],
-    _keywords_w: &[PyObjectRef],
-) -> Result<Option<PyObjectRef>, PyError> {
-    Ok(None)
+fn type_call_vectorcall(_w_type: PyObjectRef, _args: &crate::argument::Arguments) -> PyResult {
+    unreachable!("a type declares a vectorcall in a build without the C layer")
 }
 
 /// Whether `w_type` declares a vectorcall (`w_type_has_vectorcall`).
@@ -5622,24 +5642,28 @@ fn type_new_accepts_keywords(w_type: PyObjectRef) -> bool {
 /// `type.__call__(cls, *args)` — `W_TypeObject.descr_call` without keywords.
 /// A custom metaclass whose `__call__` delegates via `super().__call__` lands
 /// here and must not consult that override a second time.
+#[pyre_macros::gc_roots]
 pub fn type_call_instantiate(
     w_type: PyObjectRef,
     args: &[PyObjectRef],
 ) -> Result<PyObjectRef, PyError> {
-    type_descr_call_impl(w_type, args, &[], &[])
+    let args = crate::argument::Arguments::positional_only(args)?;
+    type_descr_call_impl(w_type, &args)
 }
 
 /// Keyword-preserving `type.__call__` entry.
 ///
 /// typeobject.py `W_TypeObject.descr_call(self, __args__)`: the same
 /// `Arguments` object is passed to both `__new__` and `__init__`.
+#[pyre_macros::gc_roots]
 pub fn type_call_instantiate_with_kwargs(
     w_type: PyObjectRef,
     args: &[PyObjectRef],
     keyword_names_w: &[PyObjectRef],
     keywords_w: &[PyObjectRef],
 ) -> Result<PyObjectRef, PyError> {
-    type_descr_call_impl(w_type, args, keyword_names_w, keywords_w)
+    let args = crate::argument::Arguments::with_kw(args, keyword_names_w, keywords_w)?;
+    type_descr_call_impl(w_type, &args)
 }
 
 /// typeobject.py `W_TypeObject.descr_call(self, space, __args__)`.
@@ -5649,36 +5673,51 @@ pub fn type_call_instantiate_with_kwargs(
 /// for one-argument `type(x)`, `space.lookup('__init__')`,
 /// `get_and_call_args`, `check_init_returned_none`, return the instance.
 ///
-/// Incoming slices are not a traced `Arguments` (`descr_call` forwards
-/// `__args__`). Pin with `RootScope::publish` then `RootScope::normalize`
-/// (`gc_roots::pin_roots`), and take them back through `live_slice!` after
-/// collecting calls. Convergence is carrying `__args__` as that traced object.
-fn type_descr_call_impl(
-    w_type: PyObjectRef,
-    args: &[PyObjectRef],
-    keyword_names_w: &[PyObjectRef],
-    keywords_w: &[PyObjectRef],
-) -> PyResult {
+/// `__args__` is the traced `Arguments`. Pin the three array-pointer fields
+/// (`call_kw`) and reload them after each collecting call
+/// (`shadowstack.py` `pop_roots` / `reload_gc_twins`).
+fn type_descr_call_impl(w_type: PyObjectRef, args: &crate::argument::Arguments) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    debug_assert_eq!(keyword_names_w.len(), keywords_w.len());
     let type_slot = _roots.publish(&[w_type]);
-    let args_len = args.len();
-    let nkw = keyword_names_w.len();
-    let args_base = _roots.publish(args);
-    let names_base = _roots.publish(keyword_names_w);
-    let values_base = _roots.publish(keywords_w);
-    _roots.normalize(type_slot, 1 + args_len + nkw + nkw);
+    let mut args = crate::argument::Arguments {
+        arguments_w: args.arguments_w,
+        keyword_names_w: args.keyword_names_w,
+        keywords_w: args.keywords_w,
+        jit_few_keywords: args.jit_few_keywords,
+        methodcall: args.methodcall,
+    };
+    let args_gc_base = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::publish_roots(&[
+        args.arguments_w as PyObjectRef,
+        args.keyword_names_w as PyObjectRef,
+        args.keywords_w as PyObjectRef,
+    ]);
+    pyre_object::gc_roots::normalize_roots(type_slot, 4);
+    macro_rules! reload_args {
+        () => {{
+            let (a, n, k) =
+                crate::argument::reload_gc_twins!(args_gc_base, args_gc_base + 1, args_gc_base + 2);
+            args.arguments_w = a;
+            args.keyword_names_w = n;
+            args.keywords_w = k;
+        }};
+    }
+    reload_args!();
 
     // typeobject.py `W_TypeObject.descr_call`: `promote(self)`.
     let _ = majit_metainterp::jit::promote(_roots.get(type_slot));
+
+    let nkw = args.keyword_names_slice().len();
+    let args_len = args.args_slice().len();
 
     // One-argument `type(x)` is `type_call` / `type_vectorcall`, not
     // `type.__new__` (`type_descr_new` requires three arguments). Moving
     // the shortcut past `__new__` would raise `type.__new__() takes exactly
     // 3 arguments`.
     if std::ptr::eq(_roots.get(type_slot), crate::typedef::w_type()) {
-        live_slice!(args @ args_base);
-        if let Some(result) = type_call_special_case(_roots.get(type_slot), args, nkw > 0) {
+        if let Some(result) =
+            type_call_special_case(_roots.get(type_slot), args.args_slice(), nkw > 0)
+        {
             return result;
         }
     }
@@ -5687,12 +5726,7 @@ fn type_descr_call_impl(
     // `__new__` / `__init__`. `descr_call` has no equivalent; dropping this
     // would change those types.
     if type_declares_vectorcall(_roots.get(type_slot)) {
-        live_slice!(args @ args_base, keyword_names_w @ names_base, keywords_w @ values_base);
-        if let Some(result) =
-            type_call_vectorcall(_roots.get(type_slot), args, keyword_names_w, keywords_w)?
-        {
-            return Ok(result);
-        }
+        return type_call_vectorcall(_roots.get(type_slot), &args);
     }
 
     if nkw > 0 && type_constructor_rejects_keywords(_roots.get(type_slot)) {
@@ -5723,16 +5757,18 @@ fn type_descr_call_impl(
     };
 
     // typeobject.py: `w_newobject = space.call_obj_args(w_newfunc, self, __args__)`.
-    live_slice!(args @ args_base, keyword_names_w @ names_base, keywords_w @ values_base);
-    let instance = descr_call_call_obj_args(
-        new_fn,
+    let new_fn_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(new_fn);
+    // `pin_root` can wait for another thread's collection.
+    reload_args!();
+    let instance = call_obj_args_arguments(
+        pyre_object::gc_roots::shadow_stack_get(new_fn_slot),
         _roots.get(type_slot),
-        args,
-        keyword_names_w,
-        keywords_w,
+        &args,
     )?;
     let instance_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(instance);
+    reload_args!();
 
     // typeobject.py: `call_init = space.isinstance_w(w_newobject, self)`.
     let call_init = unsafe {
@@ -5741,6 +5777,7 @@ fn type_descr_call_impl(
             _roots.get(type_slot),
         )
     };
+    reload_args!();
 
     // Skip `__init__` only for one-argument `type(x)` with no keywords.
     if call_init
@@ -5754,13 +5791,11 @@ fn type_descr_call_impl(
             )
         }
     {
-        live_slice!(args @ args_base, keyword_names_w @ names_base, keywords_w @ values_base);
+        reload_args!();
         let init_result = descr_call_get_and_call_args(
             init_descr,
             pyre_object::gc_roots::shadow_stack_get(instance_slot),
-            args,
-            keyword_names_w,
-            keywords_w,
+            &args,
         )?;
         check_init_returned_none(init_result)?;
     }
@@ -5926,8 +5961,7 @@ fn cannot_create_instances_error(w_type: PyObjectRef) -> PyError {
 /// typeobject.py `space.get(w_newdescr, space.w_None, w_type=self)`.
 ///
 /// `baseobjspace.py get` carries no JIT hint, so neither does this.
-/// `#[inline(never)]` keeps it a Charon graph boundary like
-/// `descr_call_call_obj_args`.
+/// `#[inline(never)]` keeps it a Charon graph boundary.
 #[inline(never)]
 fn descr_call_get(
     descr: PyObjectRef,
@@ -5937,109 +5971,49 @@ fn descr_call_get(
     unsafe { crate::baseobjspace::get(descr, obj, w_type) }
 }
 
-/// `space.call_obj_args(w_func, w_obj, __args__)`: `Arguments.prepend`, then
-/// `call_args`. `[w_firstarg] + self.arguments_w` is `rlist.py ll_concat`: one
-/// allocation, then `ll_arraycopy` of the old list.
-#[inline(never)]
-fn descr_call_call_obj_args(
-    callable: PyObjectRef,
-    w_obj: PyObjectRef,
-    args: &[PyObjectRef],
-    keyword_names_w: &[PyObjectRef],
-    keywords_w: &[PyObjectRef],
-) -> PyResult {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let callable_slot = _roots.publish(&[callable, w_obj]);
-    let args_len = args.len();
-    let nkw = keyword_names_w.len();
-    let args_base = _roots.publish(args);
-    let names_base = _roots.publish(keyword_names_w);
-    let values_base = _roots.publish(keywords_w);
-    _roots.normalize(callable_slot, 2 + args_len + nkw + nkw);
-    let pos = crate::argument::alloc_args_array(1 + args_len)?;
-    let pos_slot = _roots.publish(&[pos as PyObjectRef]);
-    _roots.normalize(pos_slot, 1);
-    let pos = _roots.get(pos_slot) as *mut pyre_object::FixedObjectArray;
-    live_slice!(args @ args_base, keyword_names_w @ names_base, keywords_w @ values_base);
-    unsafe {
-        (*pos).set_ref(0, _roots.get(callable_slot + 1));
-        pyre_object::object_array::ll_arraycopy_fixed_array(args, pos, 0, 1, args_len as i64);
-    }
-    descr_call_invoke(
-        _roots.get(callable_slot),
-        unsafe { (*pos).as_slice() },
-        keyword_names_w,
-        keywords_w,
-    )
-}
-
-/// `space.call_args(w_impl, args)` half of `get_and_call_args`.
-/// `Arguments.with_kw` is `argument.py Arguments.__init__` and copies the
-/// lists; pin the callable and the slices so `call_args` never sees a
-/// pre-collection pointer. Like `ObjSpace.call_args`, this call remains
-/// look-inside; its `PyResult` and argument slices have no native word ABI.
-fn descr_call_invoke(
-    callable: PyObjectRef,
-    pos: &[PyObjectRef],
-    keyword_names_w: &[PyObjectRef],
-    keywords_w: &[PyObjectRef],
-) -> PyResult {
-    if keyword_names_w.is_empty() {
-        call_function_impl_result(callable, pos)
-    } else {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let callable_slot = pyre_object::gc_roots::publish_roots(&[callable]);
-        let npos = pos.len();
-        let nkw = keyword_names_w.len();
-        let pos_base = pyre_object::gc_roots::publish_roots(pos);
-        let names_base = pyre_object::gc_roots::publish_roots(keyword_names_w);
-        let values_base = pyre_object::gc_roots::publish_roots(keywords_w);
-        pyre_object::gc_roots::normalize_roots(callable_slot, 1 + npos + nkw + nkw);
-        live_slice!(pos @ pos_base, keyword_names_w @ names_base, keywords_w @ values_base);
-        let forwarded = crate::rooted_arguments!(crate::argument::Arguments::with_kw(
-            pos,
-            keyword_names_w,
-            keywords_w
-        )?);
-        call_args(
-            pyre_object::gc_roots::shadow_stack_get(callable_slot),
-            &forwarded,
-        )
-    }
-}
-
 /// descroperation.py `get_and_call_args`: a Function (and a slot wrapper,
 /// which is an interp2app Function there) takes the instance explicitly;
 /// every other descriptor binds through `space.get` and is called with the
 /// original `__args__`. No JIT hint: `get_and_call_args` has none.
 ///
 /// `space.get` runs an arbitrary `__get__` and can collect. Upstream keeps
-/// a GC-traced `Arguments` (`get_and_call_args` / `descr_call`) so the same
-/// lists are forwarded in place; here the slices are copies, so they are
-/// pinned and re-read after the bind the way `descr_call` reloaded
-/// `__args__` after descriptor binding.
+/// a GC-traced `Arguments`; pin the three array fields across the bind
+/// (`call_kw`) and reload them after (`shadowstack.py` `pop_roots`).
 #[inline(never)]
 fn descr_call_get_and_call_args(
     init_descr: PyObjectRef,
     instance: PyObjectRef,
-    args: &[PyObjectRef],
-    keyword_names_w: &[PyObjectRef],
-    keywords_w: &[PyObjectRef],
+    args: &crate::argument::Arguments,
 ) -> PyResult {
     if unsafe { crate::is_function(init_descr) || crate::is_slot_wrapper(init_descr) } {
-        return descr_call_call_obj_args(init_descr, instance, args, keyword_names_w, keywords_w);
+        return call_obj_args_arguments(init_descr, instance, args);
     }
     let w_insttype = crate::typedef::r#type(instance)
         .map(|t| t.as_ptr())
         .unwrap_or(pyre_object::PY_NULL);
     let _roots = pyre_object::gc_roots::push_roots();
     let init_slot = pyre_object::gc_roots::publish_roots(&[init_descr, instance, w_insttype]);
-    let args_len = args.len();
-    let nkw = keyword_names_w.len();
-    let args_base = pyre_object::gc_roots::publish_roots(args);
-    let names_base = pyre_object::gc_roots::publish_roots(keyword_names_w);
-    let values_base = pyre_object::gc_roots::publish_roots(keywords_w);
-    pyre_object::gc_roots::normalize_roots(init_slot, 3 + args_len + nkw + nkw);
+    let mut args = crate::argument::Arguments {
+        arguments_w: args.arguments_w,
+        keyword_names_w: args.keyword_names_w,
+        keywords_w: args.keywords_w,
+        jit_few_keywords: args.jit_few_keywords,
+        methodcall: args.methodcall,
+    };
+    let args_gc_base = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::publish_roots(&[
+        args.arguments_w as PyObjectRef,
+        args.keyword_names_w as PyObjectRef,
+        args.keywords_w as PyObjectRef,
+    ]);
+    pyre_object::gc_roots::normalize_roots(init_slot, 6);
+    {
+        let (a, n, k) =
+            crate::argument::reload_gc_twins!(args_gc_base, args_gc_base + 1, args_gc_base + 2);
+        args.arguments_w = a;
+        args.keyword_names_w = n;
+        args.keywords_w = k;
+    }
     let init_fn = match descr_call_get(
         pyre_object::gc_roots::shadow_stack_get(init_slot),
         pyre_object::gc_roots::shadow_stack_get(init_slot + 1),
@@ -6048,8 +6022,14 @@ fn descr_call_get_and_call_args(
         Some(init_fn) => init_fn,
         None => pyre_object::gc_roots::shadow_stack_get(init_slot),
     };
-    live_slice!(args @ args_base, keyword_names_w @ names_base, keywords_w @ values_base);
-    descr_call_invoke(init_fn, args, keyword_names_w, keywords_w)
+    {
+        let (a, n, k) =
+            crate::argument::reload_gc_twins!(args_gc_base, args_gc_base + 1, args_gc_base + 2);
+        args.arguments_w = a;
+        args.keyword_names_w = n;
+        args.keywords_w = k;
+    }
+    call_args(init_fn, &args)
 }
 
 /// Non-base types whose `__new__`/`__init__` have no keyword Signature
@@ -6098,13 +6078,16 @@ fn type_constructor_keyword_error(w_type: PyObjectRef) -> PyError {
 ///
 /// typeobject.py `W_TypeObject.descr_call(self, __args__)`. Positional
 /// `BuiltinCodePassThroughArguments1.funcrun_obj` hands `[self, *arguments_w]`.
+#[pyre_macros::gc_roots]
 pub fn __majit_wrap_type_descr_call(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     if args.is_empty() {
         return Err(PyError::type_error(
             "type.__call__() takes at least 1 argument (0 given)",
         ));
     }
-    type_descr_call_impl(args[0], &args[1..], &[], &[])
+    let w_type = args[0];
+    let call_args = crate::argument::Arguments::positional_only(&args[1..])?;
+    type_descr_call_impl(w_type, &call_args)
 }
 
 /// Keyword `func__args__` twin of [`__majit_wrap_type_descr_call`].
@@ -6116,37 +6099,7 @@ pub fn type_descr_call_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::publish_roots(&[w_type]);
-    let arr_base = pyre_object::gc_roots::publish_roots(&[
-        args.arguments_w as PyObjectRef,
-        args.keyword_names_w as PyObjectRef,
-        args.keywords_w as PyObjectRef,
-    ]);
-    pyre_object::gc_roots::normalize_roots(type_slot, 4);
-    let arguments_w =
-        pyre_object::gc_roots::shadow_stack_get(arr_base) as *mut pyre_object::FixedObjectArray;
-    let keyword_names_w =
-        pyre_object::gc_roots::shadow_stack_get(arr_base + 1) as *mut pyre_object::FixedObjectArray;
-    let keywords_w =
-        pyre_object::gc_roots::shadow_stack_get(arr_base + 2) as *mut pyre_object::FixedObjectArray;
-    let pos = unsafe { (*arguments_w).as_slice() };
-    let names = if keyword_names_w.is_null() {
-        &[][..]
-    } else {
-        unsafe { (*keyword_names_w).as_slice() }
-    };
-    let values = if keywords_w.is_null() {
-        &[][..]
-    } else {
-        unsafe { (*keywords_w).as_slice() }
-    };
-    type_descr_call_impl(
-        pyre_object::gc_roots::shadow_stack_get(type_slot),
-        pos,
-        names,
-        values,
-    )
+    type_descr_call_impl(w_type, args)
 }
 
 crate::builtin_wrapper_descriptor!(
@@ -8082,6 +8035,7 @@ pub(crate) fn call_init_subclass_on_bases(
 // ── Type calling (instance creation) ─────────────────────────────────
 // PyPy equivalent: typeobject.py descr_call → __new__ + __init__
 
+#[pyre_macros::gc_roots]
 fn type_descr_call_with_mode(
     _execution_context: *const crate::PyExecutionContext,
     w_type: PyObjectRef,
@@ -8089,7 +8043,8 @@ fn type_descr_call_with_mode(
     _mode: CallMode,
 ) -> PyResult {
     // `descr_call` is frameless `space.call_args` / `get_and_call_args`.
-    type_descr_call_impl(w_type, args, &[], &[])
+    let args = crate::argument::Arguments::positional_only(args)?;
+    type_descr_call_impl(w_type, &args)
 }
 
 /// typeobject.py:1157-1176 — unpack __slots__ to slot name strings.

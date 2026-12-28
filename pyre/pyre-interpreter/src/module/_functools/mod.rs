@@ -244,7 +244,7 @@ fn partial_call(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::P
     partial_call_impl(args[0], &args[1..], &[], &[])
 }
 
-fn partial_call_args(
+pub fn partial_call_args(
     w_self: PyObjectRef,
     args: &pyre_interpreter::argument::Arguments,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
@@ -782,4 +782,12 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
         },
         destructor: None,
     });
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module___functools.rs"
+    ));
 }

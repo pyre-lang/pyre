@@ -625,6 +625,36 @@ pub fn module_dict_storage_gc_type_id() -> u32 {
     MODULE_DICT_STORAGE_GC_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `rordereddict.py` `ll_newdict` — malloc + field stores; str-keyed `{}`.
+/// A refused malloc leaves MemoryError pending and returns null. The stores
+/// sit on each malloc arm like [`crate::lltype::malloc_young_nonmoving_storage`],
+/// which aborts on a refused malloc instead.
+pub fn new_module_dict_storage() -> *mut ModuleDictStorage {
+    let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
+        module_dict_storage_gc_type_id(),
+        MODULE_DICT_STORAGE_SIZE,
+    );
+    if raw.is_null() {
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return std::ptr::null_mut();
+        }
+        let d = crate::gc_storage::malloc_zeroed_unless_gc_failed_bytes(
+            MODULE_DICT_STORAGE_SIZE,
+            MODULE_DICT_STORAGE_ALIGN,
+        ) as *mut ModuleDictStorage;
+        unsafe {
+            crate::rordereddict::rdict_ll_newdict_fields!(d);
+        }
+        d
+    } else {
+        let d = raw as *mut ModuleDictStorage;
+        unsafe {
+            crate::rordereddict::rdict_ll_newdict_fields!(d);
+        }
+        d
+    }
+}
+
 /// The single `IndexMap` probe for a module-dict get —
 /// `celldict.py getitem_str`'s
 /// `self.unerase(w_dict.dstorage).get(key)`.
