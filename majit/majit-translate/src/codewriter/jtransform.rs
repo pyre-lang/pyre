@@ -1468,7 +1468,32 @@ fn identity_cast_operand(
     None
 }
 
-/// Follow `resolve_alias` then identity-cast Calls to the source pointer.
+/// The value an inputarg takes when a single Link enters its block: the
+/// inputarg is then another name of that value. A MIR call ends its block, so
+/// a graph that `join_blocks` has not joined renames a pointer this way
+/// between a barrier and the store after it.
+fn sole_incoming_value(
+    graph: &FunctionGraph,
+    var: &crate::flowspace::model::Variable,
+) -> Option<crate::flowspace::model::Variable> {
+    let (block, slot) = graph.blocks.iter().find_map(|block| {
+        let slot = block.inputargs.iter().position(|arg| arg == var)?;
+        Some((block.id, slot))
+    })?;
+    let mut incoming = graph
+        .blocks
+        .iter()
+        .flat_map(|source| &source.exits)
+        .filter(|link| link.target == block);
+    let link = incoming.next()?;
+    if incoming.next().is_some() {
+        return None;
+    }
+    link.args.get(slot)?.as_variable().cloned()
+}
+
+/// Follow `resolve_alias`, identity-cast Calls and [`sole_incoming_value`] to
+/// the source pointer.
 fn canonical_gc_base(
     graph: &FunctionGraph,
     aliases: &std::collections::HashMap<
@@ -1479,7 +1504,9 @@ fn canonical_gc_base(
 ) -> crate::flowspace::model::Variable {
     let mut cur = resolve_alias(var, aliases);
     for _ in 0..32 {
-        let Some(src) = identity_cast_operand(graph, &cur) else {
+        let Some(src) =
+            identity_cast_operand(graph, &cur).or_else(|| sole_incoming_value(graph, &cur))
+        else {
             break;
         };
         let next = resolve_alias(&src, aliases);
@@ -1746,7 +1773,7 @@ fn gc_write_barrier_guards_store(
 ///
 /// The result becomes `true`: the hook is installed before any compiled
 /// code runs.
-fn drop_guarded_gc_write_barriers(graph: &mut FunctionGraph) {
+pub(crate) fn drop_guarded_gc_write_barriers(graph: &mut FunctionGraph) {
     let aliases = std::collections::HashMap::new();
     let mut drops: Vec<(usize, usize)> = Vec::new();
     for (bi, block) in graph.blocks.iter().enumerate() {
@@ -50563,6 +50590,30 @@ mod tests {
             &graph,
             vec![],
             other,
+    /// Before `join_blocks` the store's block names the pointer by its own
+    /// inputarg. One incoming Link makes the two names one pointer; with a
+    /// second one the inputarg can be another object and the barrier stays.
+    #[test]
+    fn gc_write_barrier_before_store_through_a_link_renamed_base() {
+        for joined in [false, true] {
+            let mut graph = FunctionGraph::new("wb_link_renamed");
+            let obj = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let other = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let stored = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let entry = graph.startblock;
+            let side = graph.create_block();
+            let (next, inputs) = graph.create_block_with_arg_vars(1);
+            graph.push_op_var(entry, wb_call(&obj, "try_gc_write_barrier_prebuilt"), false);
+            graph.push_op_var(next, wb_store(&inputs[0], &stored), false);
+            graph.set_goto(entry, next, vec![obj]);
+            if joined {
+                graph.set_goto(side, next, vec![other]);
+            }
+            drop_guarded_gc_write_barriers(&mut graph);
+            assert_eq!(graph.blocks[entry.0].operations.len(), usize::from(joined));
+        }
+    }
+
             Some(crate::model::ExitCase::Bool(false)),
         );
         let true_link = crate::model::Link::from_variables(
