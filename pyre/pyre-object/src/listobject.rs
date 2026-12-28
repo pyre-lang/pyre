@@ -699,26 +699,8 @@ pub unsafe fn getitems_range_int(obj: PyObjectRef) -> *mut TypedItemsBlock {
 /// # Safety
 /// `w_list` is a live `RangeListStrategy` list.
 pub unsafe fn w_list_range_as_integer(w_list: PyObjectRef) -> PyObjectRef {
-    let list = &*(w_list as *const W_ListObject);
-    let length = range_list_length(list);
-    let mut items = Vec::with_capacity(length);
-    let mut index = 0;
-    while index < length {
-        items.push(range_list_item_unchecked(list, index));
-        index += 1;
-    }
-    let int_items = IntArray::from_vec(items);
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        return crate::PY_NULL;
-    }
-    w_list_from_storage_and_strategy(
-        ListStrategy::Integer,
-        Vec::new(),
-        int_items,
-        FloatArray::empty(),
-        BytesArray::empty(),
-        UnicodeArray::empty(),
-    )
+    let length = range_list_length(&*(w_list as *const W_ListObject));
+    w_list_adopt_int_items(getitems_range_int(w_list), length, ListStrategy::Integer)
 }
 
 impl W_ListObject {
