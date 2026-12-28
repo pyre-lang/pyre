@@ -5372,14 +5372,11 @@ pub fn call_function_impl_result(
     // rebuilding it would allocate a list per call to copy them.
     // `pop_roots` is a no-op when nothing moved: the incoming slice is still
     // the root. Rebuild only after a forwarding stub.
-    let rooted_args = if roots_moved {
-        Some(rooted_object_slice(args_base, arg_len))
+    let mut rooted_args: Option<Vec<PyObjectRef>> = None;
+    let args: &[PyObjectRef] = if roots_moved {
+        rooted_args.insert(rooted_object_slice(args_base, arg_len))
     } else {
-        None
-    };
-    let args = match &rooted_args {
-        Some(v) => v.as_slice(),
-        None => args,
+        args
     };
 
     // Binding an override descriptor below runs `baseobjspace::get`, whose
@@ -5409,11 +5406,11 @@ pub fn call_function_impl_result(
                 if prepend {
                     (*arr).set_ref(0, receiver);
                     for i in 0..arg_len {
-                        (*arr).set_ref(i + 1, _roots.get(root_base + 1 + i));
+                        (*arr).set_ref(i + 1, _roots.get(args_base + i));
                     }
                 } else {
                     for i in 0..arg_len {
-                        (*arr).set_ref(i, _roots.get(root_base + 1 + i));
+                        (*arr).set_ref(i, _roots.get(args_base + i));
                     }
                 }
             }
