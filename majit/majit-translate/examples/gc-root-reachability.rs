@@ -107,6 +107,33 @@ fn host_malloc_annotated(llbc: &majit_charon_reader::Llbc, f: &liveness::Finding
         .is_some_and(|fd| fd.item_meta.attr_info.has_doc_comment(" gc_roots"))
 }
 
+/// [`liveness::fn_place`] of the fn that makes the call. `names` holds the
+/// [`liveness::fn_names`] of each file read so far. `None` when no fn of that
+/// name is written where the item is, as for one a macro names.
+fn finding_fn_place(
+    llbc: &majit_charon_reader::Llbc,
+    f: &liveness::Finding,
+    names: &mut std::collections::BTreeMap<String, Vec<(String, proc_macro2::LineColumn)>>,
+) -> std::io::Result<Option<(usize, usize)>> {
+    let Some(span) = llbc
+        .fn_by_id(f.func)
+        .and_then(|fd| llbc.span_data(&fd.item_meta.span))
+        .filter(|span| llbc.file_path(span.file_id) == Some(f.file.as_str()))
+    else {
+        return Ok(None);
+    };
+    if !names.contains_key(&f.file) {
+        let read = liveness::fn_names(&std::fs::read_to_string(&f.file)?)
+            .ok_or_else(|| std::io::Error::other(format!("{} does not lex", f.file)))?;
+        names.insert(f.file.clone(), read);
+    }
+    Ok(liveness::fn_place(
+        &names[&f.file],
+        last_path_segment(&f.func_name),
+        span,
+    ))
+}
+
 /// Last path segment of the `impl` self type for a method, else `None`.
 ///
 /// `ItemMeta::name_path` renders the impl as `<Impl>` and drops the
@@ -1030,11 +1057,17 @@ fn main() {
         if let Ok(path) = std::env::var("GC_HOST_MALLOC_JSON") {
             let subject = llbc.crate_name();
             let mut out = String::new();
+            let mut names = std::collections::BTreeMap::new();
             for ((f, inserted), annotated) in found_host_malloc
                 .iter()
                 .zip(inserted_flags.iter())
                 .zip(annotated_flags.iter())
             {
+                let place = finding_fn_place(&llbc, f, &mut names).unwrap_or_else(|e| {
+                    println!("       FAILED to read {}: {e}", f.file);
+                    write_failed = true;
+                    None
+                });
                 let row = serde_json::json!({
                     "subject": subject,
                     "file": f.file,
@@ -1056,6 +1089,8 @@ fn main() {
                     "shadowed_live": f.shadowed_live,
                     "nameable": live_names_nameable(&f.live_non_arg, &f.live_arg),
                     "impl_self": impl_self_leaf(&llbc, f.func),
+                    "fn_index": place.map(|(index, _)| index),
+                    "fn_count": place.map(|(_, count)| count),
                     "inserted": inserted,
                     "annotated": annotated,
                 });

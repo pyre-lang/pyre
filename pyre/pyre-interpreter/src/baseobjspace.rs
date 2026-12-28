@@ -18094,7 +18094,7 @@ pub fn call_args(
 }
 
 /// Residual: `call_callable_in_ctx` walks `make_user_call_frame` →
-/// `finish_for_call_with_globals_obj`, where `alloc_frame_locals_array`'s
+/// `createframe_obj`, where the locals array allocation's
 /// residual `*mut FixedObjectArray` annotates as List and
 /// `__cast_instance_intrinsic` to `PyObject` fails. User-function CALL_KW
 /// already took `funcrun` above; this arm is the non-Function dispatcher.
@@ -20004,20 +20004,6 @@ pub fn frame_builtin_default(exec_ctx: *const crate::PyExecutionContext) -> PyOb
 /// Resolve the frame builtin for an object globals.  Default
 /// (`HONOR_BUILTINS=false`) returns `PY_NULL`: `pyframe.py __init__`
 /// assigns `self.builtin` only when honoring; `get_builtin` answers
-/// `space.builtin`. The `true` path delegates to [`pick_builtin_obj`].
-pub fn frame_builtin_obj(
-    w_globals: PyObjectRef,
-    exec_ctx: *const crate::PyExecutionContext,
-) -> PyObjectRef {
-    if HONOR_BUILTINS {
-        return pick_builtin_obj(w_globals, exec_ctx);
-    }
-    pyre_object::PY_NULL
-}
-
-/// Fallible variant of [`frame_builtin_obj`].  Default
-/// (`HONOR_BUILTINS=false`) returns `PY_NULL`: `pyframe.py __init__`
-/// assigns `self.builtin` only when honoring; `get_builtin` answers
 /// `space.builtin`. The `true` path delegates to [`pick_builtin_obj_checked`].
 pub fn frame_builtin_obj_checked(
     w_globals: PyObjectRef,
@@ -20110,22 +20096,6 @@ pub fn pick_builtin_obj_checked(
         }
     }
     Ok(build_default_pick_builtin_module())
-}
-
-/// Infallible adapter over [`pick_builtin_obj_checked`] for the frame
-/// builders that have not yet been made fallible (`pyframe.rs
-/// new_for_call_*`, JIT `call_jit.rs`, `trace_opcode.rs`).  A non-KeyError
-/// `__builtins__` lookup is dropped here, reproducing the pre-existing
-/// behavior; the case only arises for a dict-subclass globals with a
-/// raising `__getitem__` and is unreachable for a real module-dict
-/// `__globals__`.  CONVERGENCE (R3.4 frame-build fallibility): migrate
-/// callers to `pick_builtin_obj_checked` and retire this wrapper.
-pub fn pick_builtin_obj(
-    w_globals: PyObjectRef,
-    exec_ctx: *const crate::PyExecutionContext,
-) -> PyObjectRef {
-    pick_builtin_obj_checked(w_globals, exec_ctx)
-        .unwrap_or_else(|_| build_default_pick_builtin_module())
 }
 
 /// Allocate the `moduledef.py Module.pick_builtin` default Module — empty

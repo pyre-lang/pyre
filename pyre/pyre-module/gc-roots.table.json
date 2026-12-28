@@ -2010,7 +2010,7 @@
     {
       "file": "pyre/pyre-module/src/module/_lsprof/mod.rs",
       "func": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__@1040",
+      "func_key": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__@1072",
       "fn_ident": "__new__",
       "impl_self": "W_Profiler",
       "segment": "check_user_subclass",
@@ -2020,7 +2020,7 @@
         "cls",
         "w_callable"
       ],
-      "line": 1047,
+      "line": 1079,
       "col": 12
     },
     {
@@ -2103,7 +2103,7 @@
     {
       "file": "pyre/pyre-module/src/module/_queue/mod.rs",
       "func": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@260",
+      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@246",
       "fn_ident": "__new__",
       "impl_self": "W_SimpleQueue",
       "segment": "check_user_subclass",
@@ -2112,13 +2112,13 @@
       "live": [
         "cls"
       ],
-      "line": 269,
+      "line": 255,
       "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/_queue/mod.rs",
       "func": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@260",
+      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@246",
       "fn_ident": "__new__",
       "impl_self": "W_SimpleQueue",
       "segment": "allocate_stable",
@@ -2127,7 +2127,7 @@
       "live": [
         "cls"
       ],
-      "line": 270,
+      "line": 256,
       "col": 22
     },
     {
@@ -2312,7 +2312,7 @@
       "live": [
         "cls"
       ],
-      "line": 5462,
+      "line": 5425,
       "col": 4
     },
     {
@@ -2334,7 +2334,7 @@
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@743",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@767",
       "fn_ident": "__new__",
       "impl_self": "W_SSLContext",
       "segment": "map_err",
@@ -2343,7 +2343,7 @@
       "live": [
         "cls"
       ],
-      "line": 750,
+      "line": 774,
       "col": 27,
       "fn_index": 0,
       "fn_count": 5
@@ -2351,7 +2351,7 @@
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename@915",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename@939",
       "fn_ident": "set_keylog_filename",
       "impl_self": "W_SSLContext",
       "segment": "isinstance_str_w",
@@ -2360,13 +2360,13 @@
       "live": [
         "value"
       ],
-      "line": 932,
+      "line": 956,
       "col": 25
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1681",
+      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1717",
       "fn_ident": "__new__",
       "impl_self": "W_MemoryBIO",
       "segment": "check_user_subclass",
@@ -2375,7 +2375,7 @@
       "live": [
         "cls"
       ],
-      "line": 1682,
+      "line": 1718,
       "col": 12,
       "fn_index": 1,
       "fn_count": 5
@@ -2383,7 +2383,7 @@
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1681",
+      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1717",
       "fn_ident": "__new__",
       "impl_self": "W_MemoryBIO",
       "segment": "allocate_stable",
@@ -2392,41 +2392,10 @@
       "live": [
         "cls"
       ],
-      "line": 1683,
+      "line": 1719,
       "col": 22,
       "fn_index": 1,
       "fn_count": 5
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
-      "func": "pyre_module::module::_ssl::ssl_socket_methods::run_message_callbacks",
-      "func_key": "pyre_module::module::_ssl::ssl_socket_methods::run_message_callbacks",
-      "fn_ident": "run_message_callbacks",
-      "impl_self": null,
-      "segment": "callback_connection",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "msg_callback"
-      ],
-      "line": 1874,
-      "col": 33
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
-      "func": "pyre_module::module::_ssl::ssl_socket_methods::configure_accepted_server",
-      "func_key": "pyre_module::module::_ssl::ssl_socket_methods::configure_accepted_server",
-      "fn_ident": "configure_accepted_server",
-      "impl_self": null,
-      "segment": "callback_connection",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "callback",
-        "initial_context"
-      ],
-      "line": 2347,
-      "col": 24
     },
     {
       "file": "pyre/pyre-module/src/module/array/mod.rs",
@@ -2490,8 +2459,8 @@
     },
     {
       "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::a2b_hex",
-      "func_key": "pyre_module::module::binascii::init::a2b_hex",
+      "func": "pyre_module::module::binascii::a2b_hex",
+      "func_key": "pyre_module::module::binascii::a2b_hex",
       "fn_ident": "a2b_hex",
       "impl_self": null,
       "segment": "w_bytes_from_bytes",
@@ -2505,8 +2474,8 @@
     },
     {
       "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::unhexlify",
-      "func_key": "pyre_module::module::binascii::init::unhexlify",
+      "func": "pyre_module::module::binascii::unhexlify",
+      "func_key": "pyre_module::module::binascii::unhexlify",
       "fn_ident": "unhexlify",
       "impl_self": null,
       "segment": "w_bytes_from_bytes",
@@ -2520,8 +2489,8 @@
     },
     {
       "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::b2a_base64",
-      "func_key": "pyre_module::module::binascii::init::b2a_base64",
+      "func": "pyre_module::module::binascii::b2a_base64",
+      "func_key": "pyre_module::module::binascii::b2a_base64",
       "fn_ident": "b2a_base64",
       "impl_self": null,
       "segment": "w_bytes_from_bytes",
@@ -2538,8 +2507,8 @@
     },
     {
       "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::b2a_base85",
-      "func_key": "pyre_module::module::binascii::init::b2a_base85",
+      "func": "pyre_module::module::binascii::b2a_base85",
+      "func_key": "pyre_module::module::binascii::b2a_base85",
       "fn_ident": "b2a_base85",
       "impl_self": null,
       "segment": "w_bytes_from_bytes",
@@ -2555,8 +2524,8 @@
     },
     {
       "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::b2a_base32",
-      "func_key": "pyre_module::module::binascii::init::b2a_base32",
+      "func": "pyre_module::module::binascii::b2a_base32",
+      "func_key": "pyre_module::module::binascii::b2a_base32",
       "fn_ident": "b2a_base32",
       "impl_self": null,
       "segment": "w_bytes_from_bytes",

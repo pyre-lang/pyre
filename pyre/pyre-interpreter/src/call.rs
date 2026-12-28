@@ -1861,44 +1861,38 @@ fn builtin_keyword_failure(
     Err(PyError::type_error(msg))
 }
 
-/// Materialize a Python call frame without retaining the by-value `PyFrame`
-/// construction temporary while that frame executes recursively.
+/// `pycode.py PyCode.funcrun`: `space.createframe(self, func.w_func_globals,
+/// func)`, then the bound arguments into `locals_cells_stack_w`.
 ///
-/// RPython allocates `PyFrame` as a GC object before `execute_frame`; the
-/// allocation graph has returned when the recursive interpreter graph runs.
-/// Keeping Rust's large `Result<PyFrame, _>` temporary in the executor's
-/// native frame multiplies stack use at every Python call, so preserve the
-/// same graph boundary explicitly.
+/// Its own native graph, so that none of its temporaries stay on the stack
+/// while the new frame executes recursively.
 /// `function.py` `_flat_pycall` is `@jit.unroll_safe` over the args loop.
 #[inline(never)]
 #[majit_macros::unroll_safe]
 fn make_user_call_frame(
     w_code: PyObjectRef,
+    func: PyObjectRef,
     args: &[PyObjectRef],
-    w_globals: PyObjectRef,
     execution_context: *const crate::PyExecutionContext,
-    closure: PyObjectRef,
 ) -> Result<crate::pyframe::FrameBox, crate::PyError> {
-    // `baseobjspace.py createframe` takes no argument list. Pin the
-    // positionals across `pick_builtin` (`pyframe.py Frame.__init__`) and
-    // write them after, `function.py` `new_frame.locals_cells_stack_w[i] =
-    // args_w[i]`.
+    // `baseobjspace.py createframe` takes no argument list and allocates, so
+    // the positionals stay pinned across it and are written after.
     let _roots = pyre_object::gc_roots::push_roots();
     let nargs = args.len();
-    let root_base = _roots.publish(&[w_code, w_globals, closure]);
+    let root_base = _roots.publish(&[w_code, func]);
     let args_base = _roots.publish(args);
-    _roots.normalize(root_base, 3 + nargs);
-    let mut frame = PyFrame::try_new_for_call_with_closure_and_globals_obj(
+    _roots.normalize(root_base, 2 + nargs);
+    let w_globals = unsafe { function_get_globals_obj(_roots.get(root_base + 1)) };
+    let mut frame = crate::pyframe::createframe_obj(
         _roots.get(root_base) as *const (),
-        _roots.get(root_base + 1),
+        w_globals,
         execution_context,
-        _roots.get(root_base + 2),
-        crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
+        Some(_roots.get(root_base + 1)),
     )?;
     for i in 0..nargs {
         frame.set_locals_w(i, _roots.get(args_base + i));
     }
-    crate::pyframe::FrameBox::new(frame)
+    Ok(frame)
 }
 
 /// PyPy `Function.funccall` prepares arguments and allocates the callee frame
@@ -1913,13 +1907,11 @@ fn prepare_user_call(
     methodcall: bool,
 ) -> Result<crate::pyframe::FrameBox, crate::PyError> {
     let mut w_code = unsafe { crate::getcode(callable) };
-    let mut w_globals = unsafe { function_get_globals_obj(callable) };
-    let mut closure = unsafe { function_get_closure(callable) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
     let code_ref = unsafe { &*func_code };
-    let mut final_args = pyre_object::with_roots!(callable, closure, w_code, w_globals => fill_user_function_args(callable, code_ref, args, methodcall))?
+    let mut final_args = pyre_object::with_roots!(callable, w_code => fill_user_function_args(callable, code_ref, args, methodcall))?
         as PyObjectRef;
-    let func_frame = pyre_object::with_roots!(callable, final_args => make_user_call_frame(w_code, unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() }, w_globals, execution_context, closure))?;
+    let func_frame = pyre_object::with_roots!(callable, final_args => make_user_call_frame(w_code, callable, unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() }, execution_context))?;
     Ok(func_frame)
 }
 
@@ -2048,8 +2040,6 @@ pub fn call_user_function_resolved(
     w_code: PyObjectRef,
     args: &[PyObjectRef],
 ) -> PyResult {
-    let w_globals = unsafe { function_get_globals_obj(callable) };
-    let closure = unsafe { function_get_closure(callable) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code) };
     let code_ref = unsafe { &*func_code };
 
@@ -2057,10 +2047,9 @@ pub fn call_user_function_resolved(
     // after (`function.py` `new_frame.locals_cells_stack_w[i] = args_w[i]`).
     let mut func_frame = pyre_object::with_roots!(callable => make_user_call_frame(
         w_code,
+        callable,
         args,
-        w_globals,
         execution_context,
-        closure,
     ))?;
     if crate::pyframe::code_flags_make_generator(code_ref.flags) {
         return frame_into_generator_for_function(func_frame, callable);
@@ -3595,30 +3584,26 @@ pub fn call_user_function_plain_with_ctx(
     args: &[PyObjectRef],
 ) -> PyResult {
     let mut w_code = unsafe { crate::getcode(callable) };
-    let mut w_globals = unsafe { function_get_globals_obj(callable) };
-    let mut closure = unsafe { function_get_closure(callable) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
     let code_ref = unsafe { &*func_code };
-    let mut final_args = pyre_object::with_roots!(callable, closure, w_code, w_globals => fill_user_function_args(callable, code_ref, args, false))?
+    let mut final_args = pyre_object::with_roots!(callable, w_code => fill_user_function_args(callable, code_ref, args, false))?
         as PyObjectRef;
 
     if crate::pyframe::code_flags_make_generator(code_ref.flags) {
         let gen_frame = pyre_object::with_roots!(callable, final_args => make_user_call_frame(
             w_code,
+            callable,
             unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
-            w_globals,
             execution_context,
-            closure,
         ))?;
         return frame_into_generator_for_function(gen_frame, callable);
     }
 
     let mut func_frame = pyre_object::with_roots!(final_args => make_user_call_frame(
         w_code,
+        callable,
         unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
-        w_globals,
         execution_context,
-        closure,
     ))?;
     func_frame.fix_array_ptrs();
     let _callee_locals_root = crate::pyframe::FrameLocalsRoot::new(func_frame.as_mut_ptr());
@@ -5017,20 +5002,16 @@ pub fn call_with_kwargs_in_ctx_impl(
             }
             // Create frame and execute.
             // Reload after `function_get_globals_obj`, which can collect.
-            // Copy `CodeFlags` before `try_new_for_call_with_closure_and_globals_obj`
-            // and pass that same word in; it is not read again afterwards.
+            // Copy `CodeFlags` before `createframe_obj` and pass that same
+            // word in; it is not read again afterwards.
             let w_globals = unsafe { function_get_globals_obj(current_callable()) };
-            let closure = unsafe { function_get_closure(current_callable()) } as PyObjectRef;
             let w_code_now = pyre_object::gc_roots::shadow_stack_get(w_code_slot);
             let code_flags = unsafe { (*(crate::w_code_get_ptr(w_code_now))).flags };
-            let mut func_frame = crate::pyframe::FrameBox::new(
-                crate::pyframe::PyFrame::try_new_for_call_with_closure_and_globals_obj(
-                    w_code_now as *const (),
-                    w_globals,
-                    execution_context,
-                    closure,
-                    crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
-                )?,
+            let mut func_frame = crate::pyframe::createframe_obj(
+                w_code_now as *const (),
+                w_globals,
+                execution_context,
+                Some(current_callable()),
             )?;
             // `function.py` writes locals after `createframe`; the bound
             // slots and packed tails already sit on the shadow stack.
@@ -6325,13 +6306,11 @@ fn issubtype_ptr(w_type: PyObjectRef, cls: PyObjectRef) -> bool {
 /// Helper: call a user function with arbitrary args from descriptor context.
 fn call_user_function_with_args(mut func: PyObjectRef, args: &[PyObjectRef]) -> PyObjectRef {
     let mut w_code = unsafe { crate::getcode(func) };
-    let mut w_globals = unsafe { function_get_globals_obj(func) };
-    let mut closure = unsafe { function_get_closure(func) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
     let exec_ctx = take_last_exec_ctx();
 
     let code_ref = unsafe { &*func_code };
-    let mut final_args = match pyre_object::with_roots!(closure, func, w_code, w_globals => fill_user_function_args(func, code_ref, args, false))
+    let mut final_args = match pyre_object::with_roots!(func, w_code => fill_user_function_args(func, code_ref, args, false))
     {
         Ok(v) => v as PyObjectRef,
         Err(e) => {
@@ -6344,10 +6323,9 @@ fn call_user_function_with_args(mut func: PyObjectRef, args: &[PyObjectRef]) -> 
     if crate::pyframe::code_flags_make_generator(code_ref.flags) {
         let gen_frame = match pyre_object::with_roots!(func, final_args => make_user_call_frame(
             w_code,
+            func,
             unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
-            w_globals,
             exec_ctx,
-            closure,
         )) {
             Ok(f) => f,
             Err(e) => {
@@ -6366,10 +6344,9 @@ fn call_user_function_with_args(mut func: PyObjectRef, args: &[PyObjectRef]) -> 
 
     let mut frame = match pyre_object::with_roots!(func, final_args => make_user_call_frame(
         w_code,
+        func,
         unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
-        w_globals,
         exec_ctx,
-        closure,
     )) {
         Ok(f) => f,
         Err(e) => {
@@ -7868,21 +7845,14 @@ fn build_class_inner(
     let exec_ctx = take_last_exec_ctx();
 
     // compiling.py `build_class`: `space.createframe(code, w_func.w_func_globals, w_func)`
-    // then `setdictscope(w_namespace)`.  The globals dict and the closure
-    // tuple both relocate, so they are read off the pinned function here.
+    // then `setdictscope(w_namespace)`.  The globals dict relocates, so it is
+    // read off the pinned function here.
     let body_fn = pyre_object::gc_roots::shadow_stack_get(body_fn_slot);
     let w_code = unsafe { crate::getcode(body_fn) };
     let w_globals = unsafe { function_get_globals_obj(body_fn) };
-    let closure = unsafe { function_get_closure(body_fn) } as PyObjectRef;
 
     let mut frame =
-        crate::pyframe::FrameBox::new(PyFrame::try_new_for_call_with_closure_and_globals_obj(
-            w_code as *const (),
-            w_globals,
-            exec_ctx,
-            closure,
-            crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
-        )?)?;
+        crate::pyframe::createframe_obj(w_code as *const (), w_globals, exec_ctx, Some(body_fn))?;
     // compiling.py `build_class`: `frame.setdictscope(w_namespace)` then
     // `frame.run()`.  The body executes against a namespace OBJECT so
     // STORE_NAME / LOAD_NAME route through the object form, not the raw

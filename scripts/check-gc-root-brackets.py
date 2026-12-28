@@ -501,38 +501,9 @@ def filter_table_rows(rows: list[dict]) -> tuple[list[dict], dict[str, int]]:
     return unique, dropped
 
 
-def fn_header_lines(source: str, ident: str) -> list[int]:
-    """The line of the name in each `fn <ident>` header of `source`.
-
-    `fn_header_lines` of `pyre-macros/src/gc_roots.rs` reads the same list, so
-    a row's `fn_index` means the same fn on both sides.
-    """
-    trivia = r"(?:\s|/\*.*?\*/|//[^\n]*\n)+"
-    header = re.compile(rf"(?<!\w)fn{trivia}({re.escape(ident)})(?!\w)", re.DOTALL)
-    lines = []
-    for m in header.finditer(source):
-        line_start = source.rfind("\n", 0, m.start()) + 1
-        if "//" not in source[line_start : m.start()]:
-            lines.append(source.count("\n", 0, m.start(1)) + 1)
-    return lines
-
-
-def shared_name_position(headers: list[int], row: dict) -> dict:
-    """`fn_index` and `fn_count` of a row whose fn name the file repeats."""
-    if len(headers) <= 1:
-        return {}
-    above = [line for line in headers if line <= row["line"]]
-    if not above:
-        sys.exit(
-            f"error: {row['file']}:{row['line']} is above every fn named "
-            f"{row['fn_ident']}; the analysis did not read this tree."
-        )
-    return {"fn_index": len(above) - 1, "fn_count": len(headers)}
-
-
 def table_row(row: dict) -> dict:
     func = row.get("func") or ""
-    return {
+    table = {
         "file": row.get("file") or "",
         "func": func,
         "func_key": row.get("func_key") or "",
@@ -545,6 +516,10 @@ def table_row(row: dict) -> dict:
         "line": row.get("line"),
         "col": row.get("col"),
     }
+    # Which fn owns the row, where the file has several of that name.
+    if (row.get("fn_count") or 1) > 1:
+        table.update(fn_index=row["fn_index"], fn_count=row["fn_count"])
+    return table
 
 
 def write_tables(jsonl_path: pathlib.Path) -> None:
@@ -580,11 +555,6 @@ def write_tables(jsonl_path: pathlib.Path) -> None:
     for subject, rows in by_subject.items():
         kept_src, dropped = filter_table_rows(rows)
         table_rows = [table_row(row) for row in kept_src]
-        for row in table_rows:
-            source = (ROOT / row["file"]).read_text(encoding="utf-8")
-            row.update(
-                shared_name_position(fn_header_lines(source, row["fn_ident"]), row)
-            )
         table_rows.sort(key=lambda r: (r["file"], r["line"], r["col"]))
         path = TABLE_PATHS[subject]
         payload = {"schema": 1, "subject": subject, "rows": table_rows}

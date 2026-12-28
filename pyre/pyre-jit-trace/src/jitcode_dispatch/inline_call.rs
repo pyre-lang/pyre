@@ -17007,7 +17007,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // is admissible with or without cellvars of its own: the existing cell
     // objects are threaded into this callee's own frame and each pure cellvar
     // takes a freshly emitted cell, exactly as
-    // PyFrame::finish_for_call_with_globals_obj does.
+    // PyFrame::initialize_frame_scopes does.
     if callee_args.len() != seeded_locals {
         return resolved_inline_decline(op.pc, line!());
     }
@@ -18232,7 +18232,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         let param_boxes: Vec<OpRef> = (0..seeded_locals)
             .map(|i| callee_args.get(i).expect("callee_args length checked"))
             .collect();
-        // `finish_for_call_with_globals_obj` fills the cell band in two
+        // `initialize_frame_scopes` fills the cell band in two
         // halves: one fresh `w_cell_new(PY_NULL, family)` per pure cellvar,
         // then the closure's existing cells.  Emit the first half as virtual
         // allocations so the callee's own LOAD_DEREF / STORE_DEREF pair folds
@@ -18349,28 +18349,14 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         // would be freed when this function returns while the Box value
         // still exists, leaving a dangling recording-time pointer.
         // Re-read after `to_pyobj` / cell emission, which can collect and
-        // forward the cell. `new_for_call_with_closure_and_globals_obj` and
-        // `FrameBox::new` also collect (`maybe_collect_for_external_malloc`).
+        // forward the cell. `createframe_obj` also collects.
         // `inline_w_globals` is the extra-area / shadow slot, not a copy
         // taken before this allocation.
-        let mut frame = match pyre_interpreter::pyframe::FrameBox::new(
-            match pyre_interpreter::pyframe::PyFrame::try_new_for_call_with_closure_and_globals_obj(
-                pyre_object::gc_roots::shadow_stack_get(inline_code_slot) as *const (),
-                pyre_object::gc_roots::shadow_stack_get(inline_globals_slot),
-                concrete_ec,
-                live_closure(),
-                // Inlined `execute_frame` is a normal call frame
-                // (`PyFrame.__init__` nursery locals). An old-gen array is
-                // not scanned by a minor, so a young local stored there is
-                // not forwarded.
-                pyre_interpreter::pyframe::FrameLocalsArrayAllocation::NurseryGc,
-            ) {
-                Ok(frame) => frame,
-                Err(err) => {
-                    crate::trace::set_walk_end_propagated_exception(err);
-                    return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
-                }
-            },
+        let mut frame = match pyre_interpreter::pyframe::createframe_obj(
+            pyre_object::gc_roots::shadow_stack_get(inline_code_slot) as *const (),
+            pyre_object::gc_roots::shadow_stack_get(inline_globals_slot),
+            concrete_ec,
+            Some(live_callable()),
         ) {
             Ok(frame) => frame,
             Err(err) => {
@@ -18891,7 +18877,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             // the frame-local shadow too so a later LOAD_DEREF re-reads the
             // same live cell instead of manufacturing an unstamped
             // GetarrayitemGcR result.  The freevar band follows the varnames
-            // and the pure cellvars (`finish_for_call_with_globals_obj`), so a
+            // and the pure cellvars (`initialize_frame_scopes`), so a
             // callee with a fresh cell of its own puts its first freevar past
             // that cell, not at the first non-varname slot.
             let freevar_base =

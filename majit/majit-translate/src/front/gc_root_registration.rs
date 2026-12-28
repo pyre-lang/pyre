@@ -94,7 +94,7 @@ pub(super) fn slot_is_local_aggregate(
 /// `drop(guard)` is `_t = Move(guard); core::mem::drop(Move(_t))`
 /// (`explicit_drop_guard_local`). That chain is the same close as a
 /// `Drop` terminator: the guard is destroyed and its value is unused.
-/// `#276` `finish_for_call_with_globals_obj` spells the MemoryError
+/// `#276` `try_new_for_call_with_closure_and_globals_obj` spells the MemoryError
 /// paths that way (`drop(_locals_root)`), so a local-aggregate
 /// `FrameLocalsRoot` stays off the jitcode.
 pub(super) fn locals_only_dropped(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {

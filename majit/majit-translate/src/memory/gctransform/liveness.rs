@@ -16,8 +16,59 @@ use crate::tool::algo::unionfind::UnionFind;
 use crate::translator::backendopt::graphanalyze::{Dependency, DependencyTracker};
 use majit_charon_reader::ullbc::{
     BasicBlock, CallFunc, CallKind, FunId, Operand, Place, PlaceKind, ProjectionElem, Rvalue,
-    StmtKind, SwitchTargets, TermKind, TyRef, TypeDeclKind, Unstructured,
+    SpanData, StmtKind, SwitchTargets, TermKind, TyRef, TypeDeclKind, Unstructured,
 };
+use proc_macro2::{LineColumn, TokenStream, TokenTree};
+
+/// The name of every fn in `source`, in any module, impl, body or `cfg`, and
+/// where it starts. `fn_names` of `gc_roots.rs` in pyre-macros reads the same
+/// list, so an [`fn_place`] means the same fn there. `None` when `source` does
+/// not lex.
+pub fn fn_names(source: &str) -> Option<Vec<(String, LineColumn)>> {
+    fn push(tokens: TokenStream, names: &mut Vec<(String, LineColumn)>) {
+        let mut after_fn = false;
+        for token in tokens {
+            let is_fn = matches!(&token, TokenTree::Ident(word) if word == "fn");
+            match token {
+                TokenTree::Ident(name) if after_fn => {
+                    let text = name.to_string();
+                    let text = text.strip_prefix("r#").unwrap_or(&text);
+                    names.push((text.to_string(), name.span().start()));
+                }
+                TokenTree::Group(group) => push(group.stream(), names),
+                _ => {}
+            }
+            after_fn = is_fn;
+        }
+    }
+    let mut names = Vec::new();
+    push(source.parse().ok()?, &mut names);
+    Some(names)
+}
+
+/// The index of the fn whose item is `span` among the fns its file names
+/// `ident`, and how many there are.
+///
+/// `span` is the item Charon recorded for the graph, so the answer does not
+/// depend on what else is around a call: the item starts before its own name
+/// and before every fn nested in its body.
+pub fn fn_place(
+    names: &[(String, LineColumn)],
+    ident: &str,
+    span: &SpanData,
+) -> Option<(usize, usize)> {
+    let start = LineColumn {
+        line: span.beg.line as usize,
+        column: span.beg.col as usize,
+    };
+    let end = LineColumn {
+        line: span.end.line as usize,
+        column: span.end.col as usize,
+    };
+    let same = || names.iter().filter(|(name, _)| name == ident);
+    let index = same().position(|(_, at)| start <= *at && *at < end)?;
+    Some((index, same().count()))
+}
 
 /// One call that can collect, with GC pointers live across it and no bracket.
 pub struct Finding {
@@ -4285,6 +4336,33 @@ mod tests {
     use majit_charon_reader::ullbc::{
         Operand, Place, PlaceKind, ProjectionElem, Rvalue, StmtKind, TyRef,
     };
+
+    #[test]
+    fn fn_place_reads_the_item_and_not_the_text_around_it() {
+        let place = |source: &str, beg: (u64, u64), end: (u64, u64)| {
+            let loc = |(line, col)| majit_charon_reader::ullbc::Loc { line, col };
+            let span = SpanData {
+                file_id: 0,
+                beg: loc(beg),
+                end: loc(end),
+            };
+            fn_place(&fn_names(source).unwrap(), "f", &span)
+        };
+        let one_line = "impl A { fn f() {} } impl B { pub fn f() {} }\n";
+        assert_eq!(place(one_line, (1, 9), (1, 18)), Some((0, 2)));
+        assert_eq!(place(one_line, (1, 30), (1, 43)), Some((1, 2)));
+
+        let nested = "fn f(a: T) {\n    fn f() {}\n    foo(a);\n}\n";
+        assert_eq!(place(nested, (1, 0), (4, 1)), Some((0, 2)));
+        assert_eq!(place(nested, (2, 4), (2, 13)), Some((1, 2)));
+
+        let text = "/* fn f() {} */\nconst S: &str = \"fn f() {}\";\n// fn f()\nfn r#f() {}\n";
+        assert_eq!(place(text, (4, 0), (4, 11)), Some((0, 1)));
+
+        // The item does not hold the name: a macro wrote the fn.
+        assert_eq!(place("fn g() {}\nfn f() {}\n", (1, 0), (1, 9)), None);
+        assert!(fn_names("fn f() {").is_none());
+    }
 
     fn ty() -> TyRef {
         TyRef::Dedup { id: 0 }

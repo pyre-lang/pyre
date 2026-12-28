@@ -107,10 +107,6 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // `@jit.unroll_safe`, over a code object's constant counts.
     (
         "try_new_for_call_with_closure_and_globals_obj",
-        "function.py _flat_pycall",
-    ),
-    (
-        "finish_for_call_with_globals_obj",
         "pyframe.py initialize_frame_scopes",
     ),
     // `function.py _flat_pycall` is `@jit.unroll_safe`: the user-function

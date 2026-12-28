@@ -1733,7 +1733,7 @@ pub unsafe fn alloc_fixed_array_with_header(
 /// `Failed` leaves MemoryError pending and returns null without the host
 /// `alloc_fixed_array_with_header` fallback; only `NoRoute` takes that
 /// fallback. Callers that can raise (`_parse`, `createframe_obj`,
-/// `finish_for_call_with_globals_obj`) propagate `fetch_memory_error`.
+/// `try_new_for_call_with_closure_and_globals_obj`) propagate `fetch_memory_error`.
 ///
 /// `malloc_varsize` runs `collect_and_reserve` when the nursery is full, so
 /// this is a collection point: the caller keeps its live pointers in its own
@@ -2075,7 +2075,7 @@ impl FrameBox {
         // A `FrameDebugData` the collector owns needs nothing beyond the
         // pointer: `FRAME_DEBUG_DATA_GC_TYPE_ID` declares every `PyObjectRef`
         // offset in it, so the ordinary walker forwards the interior.  A
-        // `std::alloc` block does not — `finish_for_call_with_globals_obj`
+        // `std::alloc` block does not — `try_new_for_call_with_closure_and_globals_obj`
         // creates the debug block on a stack `PyFrame`, where `aux_allocation`
         // answers `StdAlloc`, and the globals override a shared code object
         // stores there is then named by nothing the collector scans.  Publish
@@ -2725,7 +2725,7 @@ pub struct FrameLocalsRoot {
 impl FrameLocalsRoot {
     /// Residual when the dest is not a local-aggregate erase: returning
     /// `Self` is two words and is not ResidualRet-safe. Walked
-    /// `createframe` / `finish_for_call_with_globals_obj` keep this
+    /// `createframe` / `try_new_for_call_with_closure_and_globals_obj` keep this
     /// constructor so `gc_root_registration` can erase the opener
     /// (`gctransform/framework.py` roots the frame; the CALL must not stay).
     #[majit_macros::dont_look_inside]
@@ -2801,7 +2801,7 @@ pub fn unregister_frame_locals_slot(frame_ptr: *mut PyFrame) {
 /// access_directly=True, fresh_virtualizable=True)` before writing
 /// `self.locals_cells_stack_w`.  pyre's hint is per-block
 /// (`hint_fresh_virtualizable`), so this helper — the write's own
-/// graph once `finish_for_call_with_globals_obj` is looked inside —
+/// graph once `try_new_for_call_with_closure_and_globals_obj` is looked inside —
 /// needs the same pair.  Without it `is_virtualizable_getset` classifies
 /// the array field as a live virtualizable and `rewrite_op_setfield`
 /// panics (`jtransform.py`: "writing the array field itself").
@@ -4913,8 +4913,7 @@ impl PyFrame {
         }
 
         // Unified slot layout: only cellvars NOT in varnames take a fresh
-        // slot.  See `npure_cellvars` and `new_for_call_with_closure` for
-        // the call-site mirror.
+        // slot.  See `npure_cellvars`.
         let mut index = code.varnames.len();
         for _ in 0..npure {
             // pyframe.py `PyFrame.initialize_frame_scopes` `Cell(None, self.pycode.cell_families[i])`.
@@ -6793,7 +6792,7 @@ impl PyFrame {
     /// That removes the need for the legacy `_compute_args_as_cellvars`
     /// arg-to-cell copy: there is no separate cellvar slot to copy
     /// into.  Pure cellvars (cellvars not in varnames) are pre-
-    /// initialised as empty cells in `new_for_call_with_closure`.  This
+    /// initialised as empty cells in `initialize_frame_scopes`.  This
     /// function therefore has nothing to do; keep the entry point so
     /// other call sites that already invoke it remain valid.
     #[inline]
@@ -6988,87 +6987,15 @@ impl PyFrame {
         args
     }
 
-    /// Create a new frame for a function call.
+    /// The frame of a call the JIT rebuilds outside the interpreter, by value.
     ///
-    /// `baseobjspace.py createframe(code, w_globals, outer_func)` — no
-    /// argument list. Locals start empty (`pyframe.py Frame.__init__`
-    /// `locals_cells_stack_w = [None] * size`); the caller writes
-    /// positionals with [`Self::set_locals_w`].
-    /// The `code` pointer is shared from the function object -- no clone.
-    /// `closure` is a tuple of cell objects from the enclosing scope,
-    /// or PY_NULL if the function has no free variables.
-    pub fn new_for_call(
-        code: *const (),
-        execution_context: *const PyExecutionContext,
-    ) -> Result<Self, crate::PyError> {
-        Self::new_for_call_with_closure(code, execution_context, PY_NULL)
-    }
-
-    /// Frame builder used by residual-frame helpers. `PyFrame.__init__`
-    /// construction allocations return the originating error.
-    pub fn new_for_call_with_globals_obj(
-        code: *const (),
-        w_globals: PyObjectRef,
-        execution_context: *const PyExecutionContext,
-    ) -> Result<Self, crate::PyError> {
-        Self::new_for_call_with_closure_and_globals_obj(
-            code,
-            w_globals,
-            execution_context,
-            PY_NULL,
-            FrameLocalsArrayAllocation::StdAlloc,
-        )
-    }
-
-    /// Create a new frame for a function call with a closure.
-    pub fn new_for_call_with_closure(
-        code: *const (),
-        execution_context: *const PyExecutionContext,
-        closure: PyObjectRef,
-    ) -> Result<Self, crate::PyError> {
-        let w_globals = PY_NULL;
-        Self::new_for_call_with_closure_and_globals_obj(
-            code,
-            w_globals,
-            execution_context,
-            closure,
-            FrameLocalsArrayAllocation::StdAlloc,
-        )
-    }
-
-    /// `baseobjspace.py createframe` / `pyframe.py PyFrame.__init__`.
-    ///
-    /// Upstream `createframe(code, w_globals, outer_func)` builds an empty
-    /// frame; the caller stores arguments into `locals_cells_stack_w`
-    /// itself (`function.py funccall` / `_flat_pycall` /
-    /// `_flat_pycall_defaults`). There is no `args` parameter.
-    /// `PyFrame.__init__._always_inline_ = True` so the constructor is
-    /// inlined into those callers and `new_frame.run` stays on the
-    /// FLATPYCALL graph.
-    #[majit_macros::always_inline]
-    pub fn try_createframe(
-        code: *const (),
-        w_globals: PyObjectRef,
-        execution_context: *const PyExecutionContext,
-        closure: PyObjectRef,
-        allocation: FrameLocalsArrayAllocation,
-    ) -> Result<Self, crate::PyError> {
-        Self::finish_for_call_with_globals_obj(
-            code,
-            &[],
-            w_globals,
-            execution_context,
-            closure,
-            allocation,
-            true,
-        )
-    }
-
-    /// pyframe.py `Frame.__init__` resolves `self.builtin` through
-    /// `pick_builtin(w_globals)`, which raises a non-KeyError
-    /// `OperationError` straight out of `__init__`.  Fallible frame builder
-    /// mirroring that path. `baseobjspace.py createframe` takes no argument
-    /// list; locals stay `[None] * size` until the caller writes them.
+    /// The interpreter creates every frame with [`createframe_obj`]. The
+    /// callers here have the code, the globals and the closure of the callee
+    /// but not its function, so `pyframe.py PyFrame.__init__` and
+    /// `initialize_frame_scopes` are repeated for a closure in place of
+    /// `outer_func`. The locals stay `[None] * size` until the caller writes
+    /// them.
+    #[majit_macros::unroll_safe]
     pub fn try_new_for_call_with_closure_and_globals_obj(
         code: *const (),
         w_globals: PyObjectRef,
@@ -7076,96 +7003,16 @@ impl PyFrame {
         closure: PyObjectRef,
         allocation: FrameLocalsArrayAllocation,
     ) -> Result<Self, crate::PyError> {
-        Self::finish_for_call_with_globals_obj(
-            code,
-            &[],
-            w_globals,
-            execution_context,
-            closure,
-            allocation,
-            true,
-        )
-    }
-
-    /// `baseobjspace.py createframe(code, function.w_func_globals, function)`.
-    /// The semantic globals carrier is the dict object.
-    /// Sibling of `try_new_for_call_with_closure_and_globals_obj` that uses
-    /// `pick_builtin_obj` (non-raising lookup). `PyFrame.__init__` construction
-    /// allocations still return the originating error.
-    pub fn new_for_call_with_closure_and_globals_obj(
-        code: *const (),
-        w_globals: PyObjectRef,
-        execution_context: *const PyExecutionContext,
-        closure: PyObjectRef,
-        allocation: FrameLocalsArrayAllocation,
-    ) -> Result<Self, crate::PyError> {
-        Self::finish_for_call_with_globals_obj(
-            code,
-            &[],
-            w_globals,
-            execution_context,
-            closure,
-            allocation,
-            false,
-        )
-    }
-
-    /// Common tail of the frame builders: everything in `Frame.__init__`
-    /// except the `pick_builtin` resolution, which is lifted to the callers
-    /// so the fallible variant can propagate its error.
-    /// Locals start empty (`pyframe.py Frame.__init__`
-    /// `locals_cells_stack_w = [None] * size`); callers bind positionals
-    /// afterwards (`function.py` `new_frame.locals_cells_stack_w[i] = args_w[i]`).
-    ///
-    /// `pyframe.py initialize_frame_scopes` is `@jit.unroll_safe`.  The
-    /// cellvar / freevar loops below are that body fused into
-    /// `Frame.__init__`; without the hint `look_inside_graph` residualizes
-    /// the constructor and the FLATPYCALL path never looks inside to
-    /// `new_frame.run`.
-
-    #[majit_macros::unroll_safe]
-    fn finish_for_call_with_globals_obj(
-        code: *const (),
-        args: &[PyObjectRef],
-        w_globals: PyObjectRef,
-        execution_context: *const PyExecutionContext,
-        closure: PyObjectRef,
-        allocation: FrameLocalsArrayAllocation,
-        checked: bool,
-    ) -> Result<Self, crate::PyError> {
         // `alloc_frame_locals_array` is a collection point.  Keep the call
         // inputs in real shadow-stack slots and populate the new locals array
         // from those forwarded slots, matching gctransform/framework.py's
         // push_roots/pop_roots around a GC allocation.
         let _roots = pyre_object::gc_roots::push_roots();
-        // The scalars and `args` are two slices of one livevar set, so both are
-        // written before either is queried: a forwarding query is a safepoint,
-        // and `args` would still be off the root stack while the scalars ran
-        // theirs.
-        //
-        // Free-function publish: `_roots.publish(&[...])` / `_roots.publish(args)`
-        // lower the slice as a List and the annotator casts it to RootScope,
-        // which skips the looked-inside `funccall_valuestack` graph. Both
-        // slices still go out before the one `normalize` so no value is
-        // invisible when the first query safepoint runs.
-        let root_base = pyre_object::gc_roots::publish_roots(&[
-            code as PyObjectRef,
-            w_globals,
-            closure,
-            PY_NULL,
-        ]);
-        let args_base = pyre_object::gc_roots::publish_roots(args);
-        _roots.normalize(root_base, 4 + args.len());
-        // `pyframe.py Frame.__init__` resolves `self.builtin` here, with the
-        // args already rooted.
-        let w_builtin = if checked {
-            crate::baseobjspace::frame_builtin_obj_checked(
-                _roots.get(root_base + 1),
-                execution_context,
-            )?
-        } else {
-            crate::baseobjspace::frame_builtin_obj(_roots.get(root_base + 1), execution_context)
-        };
+        let root_base = _roots.pin_roots(&[code as PyObjectRef, w_globals, closure, PY_NULL]);
+        let w_builtin = crate::baseobjspace::frame_builtin_obj_checked(
+            _roots.get(root_base + 1),
+            execution_context,
+        )?;
         _roots.set(root_base + 3, w_builtin);
         // `w_code_get_ptr` yields the host `CodeObject`; sizes come from
         // that body (`varnames` / `ncells` / `max_stackdepth`), which stays

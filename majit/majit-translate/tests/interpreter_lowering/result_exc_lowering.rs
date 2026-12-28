@@ -3960,12 +3960,12 @@ fn check_vec_reverse_helper(path: &str) {
     );
 }
 
-/// `_flat_pycall` passes `&[]` into `try_new_for_call_with_closure_and_globals_obj`.
+/// `get_and_call_function_0_other` passes `&[]` into `call_function_impl_result`.
 /// That slice is the length-prefixed object GcArray (`rlist.py` `GcArray(OBJECTPTR)`);
 /// `do_fixed_newlist_clear` allocates it with `new_array_clear(0)`.
 #[test]
-fn flat_pycall_empty_slice_is_a_cleared_object_gcarray() {
-    let path = "pyre_interpreter::function::_flat_pycall";
+fn an_empty_object_slice_is_a_cleared_object_gcarray() {
+    let path = "pyre_interpreter::baseobjspace::get_and_call_function_0_other";
     let graph = lower_function(interp(), path).unwrap_or_else(|e| panic!("lower {path}: {e}"));
     let transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
     assert!(

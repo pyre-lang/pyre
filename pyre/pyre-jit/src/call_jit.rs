@@ -620,18 +620,24 @@ fn alloc_callee_frame(
     code: *const (),
     args_w: *mut pyre_object::FixedObjectArray,
     w_globals: PyObjectRef,
+    closure: PyObjectRef,
     execution_context: *const pyre_interpreter::PyExecutionContext,
 ) -> *mut PyFrame {
     // `baseobjspace.py createframe` takes no argument list. Pin the
     // argument list across `pick_builtin` and write its items after
     // (`function.py` `new_frame.locals_cells_stack_w[i] = args_w[i]`).
     let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[code as PyObjectRef, w_globals, args_w as PyObjectRef]);
+    let base = roots.pin_roots(&[
+        code as PyObjectRef,
+        w_globals,
+        args_w as PyObjectRef,
+        closure,
+    ]);
     let mut frame = match PyFrame::try_new_for_call_with_closure_and_globals_obj(
         roots.get(base) as *const (),
         roots.get(base + 1),
         execution_context,
-        PY_NULL,
+        roots.get(base + 3),
         pyre_interpreter::pyframe::FrameLocalsArrayAllocation::OldGenGc,
     ) {
         Ok(frame) => frame,
@@ -7904,10 +7910,12 @@ fn create_callee_frame_in_ctx(
             }
         };
     let w_globals = unsafe { function_get_globals_obj(roots.get(base)) };
+    let closure = unsafe { pyre_interpreter::function_get_closure(roots.get(base)) };
     alloc_callee_frame(
         roots.get(code_slot) as *const (),
         args_w,
         w_globals,
+        closure as PyObjectRef,
         execution_context,
     ) as i64
 }
@@ -7937,7 +7945,7 @@ fn alloc_matched_self_recursive_frame(
     };
     let func_code = roots.get(base) as *const ();
     let w_globals = roots.get(base + 1);
-    alloc_callee_frame(func_code, args_w, w_globals, execution_context)
+    alloc_callee_frame(func_code, args_w, w_globals, PY_NULL, execution_context)
 }
 
 #[majit_macros::dont_look_inside]
@@ -9067,6 +9075,32 @@ mod tests_create_callee_frame {
             .collect();
         jit_drop_callee_frame(ptr);
         assert_eq!(locals, [1, 2, 30]);
+    }
+
+    /// The free variables of the callee are the cells of its closure.
+    #[test]
+    fn the_callee_frame_takes_the_closure_of_the_function() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let code = pyre_interpreter::compile_exec(
+            "def outer(n):\n    def f(a): return a + n\n    return f\nf = outer(40)",
+        )
+        .unwrap();
+        let mut frame = PyFrame::new(code).expect("frame allocation");
+        frame.execute_frame(None).expect("define f");
+        let roots = pyre_object::gc_roots::push_roots();
+        let w_f = unsafe { pyre_object::w_dict_getitem_str(frame.get_w_globals(), "f") };
+        let f = roots.pin_roots(&[w_f.expect("f")]);
+
+        let ptr = create_callee_frame_impl(0, roots.get(f) as i64, &mut [w_int_new(2)]);
+        assert_ne!(ptr, 0);
+        let callee = unsafe { &*(ptr as *const PyFrame) };
+        let freevar = locals_w!(callee)[1];
+        let closure = unsafe { pyre_interpreter::function_get_closure(roots.get(f)) };
+        let cell = unsafe { pyre_interpreter::function::function_list_getitem(closure, 0) };
+        jit_drop_callee_frame(ptr);
+        assert!(!cell.is_null());
+        assert_eq!(freevar, cell);
     }
 }
 
