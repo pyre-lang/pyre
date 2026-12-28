@@ -943,6 +943,10 @@ pub struct WalkSession {
     /// `ResumeDataLoopMemo.number`). A numbered `CallResult` helper leaves
     /// this empty: its paused caller is the section itself.
     pub(crate) helper_outer_call_parent: Option<InlineParentFrame>,
+    /// `descr_call` between `__new__` and `__init__`: where the guards of the
+    /// `__init__` call resume until its frame is entered. The CALL itself
+    /// would run `__new__` a second time.
+    pub(crate) call_entry_tail: Option<CallEntryTail>,
     /// `MetaInterp.current_call_id`: the root portal owns id 0 and each
     /// subsequently entered Python portal frame consumes the next id.
     pub next_call_id: u64,
@@ -1136,6 +1140,7 @@ impl Default for WalkSession {
             pending_helper_level: None,
             pending_portal_level: None,
             helper_outer_call_parent: None,
+            call_entry_tail: None,
             next_call_id: 1,
             open_inline_activations: 0,
             root_stack_base: pyre_object::gc_roots::shadow_stack_len(),
@@ -9346,6 +9351,17 @@ const FBW_REC_CA_MAX_PARAMS: usize = 8;
 #[derive(Clone)]
 struct InlineParentFrame(std::rc::Rc<PausedCaller>);
 
+/// The operator tail a second call of the same opcode is opened from: the
+/// caller paused past the opcode, the first call's result and the tail's
+/// extra ref. See [`WalkSession::call_entry_tail`].
+#[derive(Clone)]
+pub(crate) struct CallEntryTail {
+    tail: crate::operator_continuation::OperatorTail,
+    caller: InlineParentFrame,
+    result: OpRef,
+    receiver: OpRef,
+}
+
 #[derive(Clone)]
 struct PausedCaller {
     data: InlineParentFrameData,
@@ -10032,6 +10048,11 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
             visitor(&mut root);
             level.concrete_frame = root.0;
         }
+    }
+    if let Some(entry) = session.call_entry_tail.as_mut() {
+        walk_inline_parent_frame(&mut entry.caller, owner, visitor);
+        walk_frontend_box(&mut entry.result, owner, visitor);
+        walk_frontend_box(&mut entry.receiver, owner, visitor);
     }
     if let Some(parent) = session.helper_outer_call_parent.as_mut() {
         walk_inline_parent_frame(parent, owner, visitor);
@@ -12221,7 +12242,7 @@ unsafe fn resolve_type_call_builtin_new(
     }
     let tp_init = unsafe { pyre_interpreter::baseobjspace::lookup_in_type(callable, "__init__") };
     let obj_init = unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_object, "__init__") };
-    let builtin_init = if tp_init == obj_init {
+    let own_init = if tp_init == obj_init {
         None
     } else {
         let init = tp_init?;
@@ -12241,6 +12262,11 @@ unsafe fn resolve_type_call_builtin_new(
         {
             return None;
         }
+        // The caller runs an own `__init__`, so nothing below is assumed of
+        // the arguments.
+        if own_init.is_some() {
+            continue;
+        }
         let w_class = unsafe { pyre_interpreter::objspace::std::mapdict::instance_getclass(*arg) };
         if w_class.is_null() || !unsafe { pyre_object::is_type(w_class) } {
             return None;
@@ -12257,14 +12283,13 @@ unsafe fn resolve_type_call_builtin_new(
         // `object`'s and `__new__` is not.  A heaptype argument (`Idx()`)
         // does not change that result type, so `descr_call` still enters
         // `__new__`.
-        if builtin_init.is_none()
-            && unsafe { pyre_object::typeobject::w_type_is_heaptype(w_class) }
+        if unsafe { pyre_object::typeobject::w_type_is_heaptype(w_class) }
             && !exact_complex_type(callable)
         {
             return None;
         }
     }
-    Some((tp_new, builtin_init))
+    Some((tp_new, own_init))
 }
 
 /// [`lookup_instance_dunder_call`] narrowed to an app-level `__call__` the
