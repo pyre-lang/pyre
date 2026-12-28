@@ -5681,7 +5681,7 @@ pub unsafe fn w_dict_delitem_str_no_proxy(obj: PyObjectRef, key: &str) -> bool {
 /// `as_str` returns never crosses the trace boundary; the residual is a
 /// single-word `bool`.  The wtf8-keyed dict adapters branch on this in place
 /// of `match key.as_str()`.
-#[majit_macros::dont_look_inside]
+#[majit_macros::dont_look_inside_cannot_raise]
 pub unsafe fn wtf8_key_is_utf8(key: &rustpython_wtf8::Wtf8) -> bool {
     key.as_str().is_ok()
 }

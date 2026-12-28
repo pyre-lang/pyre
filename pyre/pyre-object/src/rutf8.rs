@@ -305,7 +305,7 @@ pub fn wtf8_from_bytes(s: &[u8], allow_surrogates: bool) -> Result<&Wtf8, CheckE
 ///
 /// Counts the bytes that are *not* continuation bytes, which upstream spells as
 /// a signed-char comparison against `-0x40`.
-#[majit_macros::elidable]
+#[majit_macros::elidable_cannot_raise]
 pub fn codepoints_in_utf8(value: &Wtf8, start: usize, end: usize) -> usize {
     let value = value.as_bytes();
     let end = end.min(value.len());

@@ -1212,35 +1212,34 @@ fn stack_effect_identity_splits_impl_homonyms() {
             .any(|id| id.contains("::<impl ") && id.contains("::drop_in_place|")),
         "missing impl drop_in_place in {unique_drops:?}"
     );
-    let owners: Vec<String> = interpreter
+    let cell_checks: Vec<String> = interpreter
         .iter_local_fns()
         .filter(|fd| fd.body.is_some())
         .filter(|fd| {
-            fd.item_meta
-                .name_path_str()
-                .contains("typedef::method_owner::OWNER")
+            let path = fd.item_meta.name_path_str();
+            path == "pyre_interpreter::call::_" || path.starts_with("pyre_interpreter::call::_#")
         })
         .map(|fd| scope_owner_identity(interpreter, fd))
         .collect();
-    let mut unique_owners = owners.clone();
-    unique_owners.sort();
-    unique_owners.dedup();
+    let mut unique_cell_checks = cell_checks.clone();
+    unique_cell_checks.sort();
+    unique_cell_checks.dedup();
     assert_eq!(
-        unique_owners.len(),
-        owners.len(),
-        "typedef OWNER identities must be injective, got {owners:?}"
+        unique_cell_checks.len(),
+        cell_checks.len(),
+        "call `_` identities must be injective, got {cell_checks:?}"
     );
     assert!(
-        unique_owners
+        unique_cell_checks
             .iter()
-            .any(|id| id.starts_with("pyre_interpreter::typedef::method_owner::OWNER|")),
-        "missing OWNER in {unique_owners:?}"
+            .any(|id| id.starts_with("pyre_interpreter::call::_|")),
+        "missing call::_ in {unique_cell_checks:?}"
     );
     assert!(
-        unique_owners
+        unique_cell_checks
             .iter()
-            .any(|id| id.contains("method_owner::OWNER#1|")),
-        "missing OWNER#1 in {unique_owners:?}"
+            .any(|id| id.starts_with("pyre_interpreter::call::_#1|")),
+        "missing call::_#1 in {unique_cell_checks:?}"
     );
     let extern_root_scope: Vec<String> = interpreter
         .iter_fun_decls()
@@ -1281,8 +1280,8 @@ fn stack_effect_identity_splits_impl_homonyms() {
     for (i, id) in drops.iter().take(2).enumerate() {
         eprintln!("identity drop_in_place[{i}] = {id}");
     }
-    for (i, id) in owners.iter().take(2).enumerate() {
-        eprintln!("identity OWNER[{i}] = {id}");
+    for (i, id) in cell_checks.iter().take(2).enumerate() {
+        eprintln!("identity call::_[{i}] = {id}");
     }
     eprintln!("identity RootScope::get extern = {local}");
 }

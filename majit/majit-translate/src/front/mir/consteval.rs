@@ -6,7 +6,7 @@ impl<'a> Lowering<'a> {
     /// Resolve a global `def_id` to its fully-qualified path segments
     /// via the reader's `global_decls` table.
     ///
-    /// Function-local statics can share a leaf (`method_owner::OWNER`).
+    /// Statics local to one function can share a leaf.
     /// Charon stores the disambiguator as the `u64` of `NameSeg::Ident`;
     /// [`static_key_segments`] keeps it, so a `HostStaticAddrs` row names
     /// one of them.

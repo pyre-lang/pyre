@@ -6189,7 +6189,7 @@ fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::
                 pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(bases_slot));
         }
     }
-    let w_type = crate::typedef::make_builtin_type_with_metatype(
+    let w_type = crate::typedef::init_builtin_type_with_metatype(
         &qualified,
         |ns| install_namespace(ns, tp),
         pyre_object::gc_roots::shadow_stack_get(base_slot),
@@ -6246,6 +6246,13 @@ fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::
             );
         }
     };
+    // `W_TypeObject.ready` publishes the type through `base.__subclasses__()`,
+    // so it runs after every flag above is written.
+    if !unsafe {
+        pyre_object::typeobject::w_type_ready(pyre_object::gc_roots::shadow_stack_get(type_slot))
+    } {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     // `finish_type_2`'s `pto.c_tp_mro`, once there is a type to read one off.
     {
         let mro = unsafe {

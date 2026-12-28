@@ -2192,13 +2192,15 @@ fn ptr_null_constant(
                     "ptr::null()/ptr::null_mut() take no arguments",
                 ));
             };
-            // `llannotation.py` `lltype_to_annotation` of `Ptr(GcArray)`
-            // is the SomeList `project_struct_field_type` already
-            // builds. `getuniqueclassdef_for_struct_root` refuses that
-            // wrapper (`struct_root_is_gcarray_ptr_wrapper`) and would
-            // yield a classdef-less SomeInstance. `SomeList.can_be_none`
-            // is True (`model.py`); `unionof(s_None, SomeList)` is the
-            // list (`annmodel.SomeList.noneify`, `rlist.py`
+            // `llannotation.py` `lltype_to_annotation` answers `SomePtr`
+            // for `Ptr(GcArray)`. Here `project_struct_field_type` types
+            // every such array pointer as the wrapper's shared SomeList,
+            // so the null takes that annotation too: a `SomePtr` does not
+            // union with it. `getuniqueclassdef_for_struct_root` refuses
+            // the wrapper (`struct_root_is_gcarray_ptr_wrapper`) and
+            // would yield a classdef-less SomeInstance.
+            // `SomeList.can_be_none` is True (`model.py`), so a null is a
+            // valid value of the list (`rlist.py`
             // `AbstractBaseListRepr.convert_const(None)`).
             if let Some(s_list) = bk.gcarray_wrapper_ptr_annotation(spelling) {
                 return Ok(s_list);
