@@ -7625,6 +7625,25 @@ pub fn getdict(obj: PyObjectRef) -> PyResult {
     }
 }
 
+/// Whether [`getdict`] has a dictionary to answer for `obj`, without asking
+/// it: `_obj_getdict` and the function, staticmethod and classmethod owners
+/// create the dictionary on the first call, and `_obj_getdict` writes it to
+/// the `"dict"` SPECIAL slot, which changes the map of the instance.
+///
+/// # Safety
+/// `obj` must be a live object that is neither a `_thread._local` nor an
+/// exception, and `w_type` its class.
+unsafe fn getdict_answers_a_dict(obj: PyObjectRef, w_type: PyObjectRef) -> bool {
+    unsafe {
+        is_type(obj)
+            || is_module(obj)
+            || std::ptr::eq((*obj).ob_type, &crate::function::FUNCTION_TYPE)
+            || pyre_object::function::is_staticmethod(obj)
+            || pyre_object::function::is_classmethod(obj)
+            || pyre_object::w_type_get_hasdict(w_type)
+    }
+}
+
 /// `__slots__` storage fallback for a native-layout subclass instance.
 ///
 /// A `W_Member` slot normally reads/writes the receiver's mapdict slot
@@ -14940,7 +14959,10 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
         // interp_iobase.py W_IOBase.getdictvalue leaves a null w_dict
         // untouched. No tracer guard covers the slot, so the fold declines.
         return None;
-    } else if !getdict_backing_native(pyre_object::gc_roots::shadow_stack_get(base)).is_null() {
+    } else if getdict_answers_a_dict(
+        pyre_object::gc_roots::shadow_stack_get(base),
+        pyre_object::gc_roots::shadow_stack_get(base + 1),
+    ) {
         return None;
     }
     let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
@@ -29429,6 +29451,40 @@ mod tests {
         assert!(std::ptr::eq(fp_descr, w_descr));
         assert_ne!(fp_version_tag, 0);
         assert!(!owes_shadow_guard, "a list has no mapdict shadow guard");
+    }
+
+    /// A list subclass instance is declined, and its map keeps no `"dict"`
+    /// SPECIAL slot: the tracer guards the map after it has asked.
+    #[test]
+    fn bound_method_fast_path_leaves_the_map_of_a_builtin_subclass_alone() {
+        use crate::objspace::std::mapdict::{instance_get_dict_slot, instance_map_word};
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let roots = pyre_object::gc_roots::push_roots();
+        let w_list_type = crate::typedef::gettypeobject(&pyre_object::LIST_TYPE);
+        let w_namespace = pyre_object::w_dict_new();
+        let base = roots.pin_roots(&[w_namespace]);
+        let w_type = crate::call::call_function_impl_result(
+            crate::typedef::gettypeobject(&pyre_object::TYPE_TYPE),
+            &[
+                pyre_object::w_str_new("L"),
+                pyre_object::w_tuple_new(vec![w_list_type]),
+                roots.get(base),
+            ],
+        )
+        .expect("class L(list)");
+        let class_slot = roots.pin_roots(&[w_type]);
+        let obj = crate::call::call_function_impl_result(roots.get(class_slot), &[]).expect("L()");
+        let obj_slot = roots.pin_roots(&[obj]);
+        let map = unsafe { instance_map_word(roots.get(obj_slot)) };
+        assert!(!map.is_null());
+        assert!(unsafe { bound_method_attr_fast_path(roots.get(obj_slot), "append") }.is_none());
+        let obj = roots.get(obj_slot);
+        assert!(std::ptr::eq(unsafe { instance_map_word(obj) }, map));
+        assert!(unsafe { instance_get_dict_slot(obj) }.is_none());
+        // `getdict` does create it.
+        assert!(!getdict(obj).unwrap().is_null());
+        assert!(unsafe { instance_get_dict_slot(roots.get(obj_slot)) }.is_some());
     }
 
     /// An exception is not a mapdict instance, but it still has a shadowing
