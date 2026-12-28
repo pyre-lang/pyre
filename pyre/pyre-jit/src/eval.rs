@@ -3213,9 +3213,9 @@ fn build_gc() -> Box<MiniMarkGC> {
     // `pypy/objspace/std/dictmultiobject.py` — three sibling
     // W_DictView*Object classes (Keys / Values / Items) each
     // carry a `w_dict` PyObjectRef back to the source.  The three
-    // structs embed `W_DictViewObject` and share its tid, size and
-    // pointer offsets so the view's `w_dict` slot is traced
-    // regardless of which kind it represents.
+    // structs embed `W_DictViewObject` and have their own ids; they
+    // share the base's size and pointer offsets so the view's
+    // `w_dict` slot is traced regardless of which kind it represents.
     let w_dict_view_tid = gc.get_type_id(
         GcTypeKey::of(&pyre_object::dictmultiobject::W_DICT_VIEW_GC_TYPE_ID_CELL),
         || {
@@ -3235,6 +3235,7 @@ fn build_gc() -> Box<MiniMarkGC> {
         &pyre_object::dictmultiobject::DICT_VALUES_TYPE,
         &pyre_object::dictmultiobject::DICT_ITEMS_TYPE,
     ] {
+        // The concrete ids are assigned at the tail, where these entries are replaced.
         majit_gc::GcAllocator::register_vtable_for_type(
             &mut gc,
             tp as *const _ as usize,
@@ -5295,6 +5296,38 @@ fn build_gc() -> Box<MiniMarkGC> {
                 as pyre_object::lltype::PyreClassPyTypeOf>::DESCRIPTOR
                 .ptr_offsets,
         );
+    }
+    // `dictmultiobject.py W_DictViewKeysObject` / `W_DictViewValuesObject` /
+    // `W_DictViewItemsObject`: AUTO-ID after `W_StringIterObject`, each a
+    // subclass of `W_DictViewObject`. These replace the entries made at the
+    // base's registration.
+    for (cell, size, tp) in [
+        (
+            &pyre_object::dictmultiobject::W_DICT_VIEW_KEYS_GC_TYPE_ID_CELL,
+            std::mem::size_of::<pyre_object::dictmultiobject::W_DictViewKeysObject>(),
+            &pyre_object::dictmultiobject::DICT_KEYS_TYPE,
+        ),
+        (
+            &pyre_object::dictmultiobject::W_DICT_VIEW_VALUES_GC_TYPE_ID_CELL,
+            std::mem::size_of::<pyre_object::dictmultiobject::W_DictViewValuesObject>(),
+            &pyre_object::dictmultiobject::DICT_VALUES_TYPE,
+        ),
+        (
+            &pyre_object::dictmultiobject::W_DICT_VIEW_ITEMS_GC_TYPE_ID_CELL,
+            std::mem::size_of::<pyre_object::dictmultiobject::W_DictViewItemsObject>(),
+            &pyre_object::dictmultiobject::DICT_ITEMS_TYPE,
+        ),
+    ] {
+        let tid = gc.get_type_id(GcTypeKey::of(cell), || {
+            TypeInfo::object_subclass_with_gc_ptrs(
+                size,
+                w_dict_view_tid,
+                pyre_object::dictmultiobject::W_DICT_VIEW_GC_PTR_OFFSETS.to_vec(),
+            )
+        });
+        cell.set(tid);
+        majit_gc::GcAllocator::register_vtable_for_type(&mut gc, tp as *const _ as usize, tid);
+        pytype_to_tid.insert(tp as *const _ as usize, tid);
     }
     // The classes `pyre-module` registers close the rclass census, numbered
     // from `MODULE_FIRST_TYPE_ID` in the order its hooks list them.

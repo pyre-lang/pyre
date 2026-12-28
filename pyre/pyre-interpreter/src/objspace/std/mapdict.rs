@@ -7528,12 +7528,14 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
             let w_obj = roots.get(obj_slot);
             ensure_mapdict_initialized(w_obj);
             let inst = mapdict_carrier(w_obj);
-            // Same walk as `instance_node_dict_items`, so the same bracket: a value
-            // the read had to box is named by nothing the collector walks until the
-            // `Vec` is handed on, and old-gen birth buys immobility rather than
-            // survival, so the walk's own allocations can sweep one collected
-            // earlier.  Pin each value at its read and copy the run back once the
-            // walk is over; the names are immortal interned constants.
+            // `MapDictKeyIteratorReversed.__init__` keeps the attribute names,
+            // newest first. Reading must not convert the storage.
+            // A value the read had to box is named by nothing the collector walks
+            // until the `Vec` is handed on, and old-gen birth buys immobility
+            // rather than survival, so the walk's own allocations can sweep one
+            // collected earlier.  Pin each value at its read and copy the run
+            // back once the walk is over; the names are immortal interned
+            // constants.
             let mut nodes: Vec<MapRef> = Vec::new();
             let mut curr = node_search(inst._get_mapdict_map(), DICT);
             while let Some(node) = curr {
@@ -7541,18 +7543,24 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
                 curr = node_search((*node).as_plain().back, DICT);
             }
             let node_count = nodes.len();
-            let node_base = pin_dict_node_snapshot(&nodes);
+            let name_base = pin_dict_attr_names(&nodes);
             let values_base = pyre_object::gc_roots::shadow_stack_len();
             let mut items: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
             let mut i: usize = 0;
             while i < node_count {
-                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-                let w_key = pyre_object::unicodeobject::box_str_constant((*node).as_plain().name_wtf8());
-                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+                let name = pinned_attr_name(name_base + i);
+                let w_key = pyre_object::unicodeobject::box_str_constant(name);
+                let name = pinned_attr_name(name_base + i);
                 let inst = mapdict_carrier(roots.get(obj_slot));
-                let w_value = prim_direct_read(node, &inst);
-                let w_value = roots.pin_root(w_value);
-                items.push((w_key, w_value));
+                let map = inst._get_mapdict_map();
+                match find_map_attr(map, name, DICT) {
+                    Some(node) => {
+                        let w_value = prim_direct_read(node, &inst);
+                        let w_value = roots.pin_root(w_value);
+                        items.push((w_key, w_value));
+                    }
+                    None => break,
+                }
                 i += 1;
             }
             for (i, entry) in items.iter_mut().enumerate() {

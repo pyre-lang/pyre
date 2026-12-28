@@ -3249,13 +3249,14 @@ static W_DICT_VIEW_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|
 
 fn build_dict_view_subclass_group(
     size: usize,
+    type_id: u32,
     vtable: usize,
     simple_name: &'static str,
     def_path: &'static str,
 ) -> PyreObjectDescrGroup {
     build_object_descr_group_inlining_parent(
         size,
-        pyre_object::dictmultiobject::W_DICT_VIEW_GC_TYPE_ID,
+        type_id,
         vtable,
         &[],
         simple_name,
@@ -3269,9 +3270,12 @@ fn build_dict_view_subclass_group(
 }
 
 static W_DICT_VIEW_KEYS_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    use pyre_object::dictmultiobject::{DICT_KEYS_TYPE, W_DictViewKeysObject};
+    use pyre_object::dictmultiobject::{
+        DICT_KEYS_TYPE, W_DICT_VIEW_KEYS_GC_TYPE_ID_CELL, W_DictViewKeysObject,
+    };
     build_dict_view_subclass_group(
         std::mem::size_of::<W_DictViewKeysObject>(),
+        W_DICT_VIEW_KEYS_GC_TYPE_ID_CELL.get(),
         &DICT_KEYS_TYPE as *const _ as usize,
         "W_DictViewKeysObject",
         "dictmultiobject::W_DictViewKeysObject",
@@ -3279,9 +3283,12 @@ static W_DICT_VIEW_KEYS_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::
 });
 
 static W_DICT_VIEW_VALUES_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    use pyre_object::dictmultiobject::{DICT_VALUES_TYPE, W_DictViewValuesObject};
+    use pyre_object::dictmultiobject::{
+        DICT_VALUES_TYPE, W_DICT_VIEW_VALUES_GC_TYPE_ID_CELL, W_DictViewValuesObject,
+    };
     build_dict_view_subclass_group(
         std::mem::size_of::<W_DictViewValuesObject>(),
+        W_DICT_VIEW_VALUES_GC_TYPE_ID_CELL.get(),
         &DICT_VALUES_TYPE as *const _ as usize,
         "W_DictViewValuesObject",
         "dictmultiobject::W_DictViewValuesObject",
@@ -3289,9 +3296,12 @@ static W_DICT_VIEW_VALUES_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock
 });
 
 static W_DICT_VIEW_ITEMS_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    use pyre_object::dictmultiobject::{DICT_ITEMS_TYPE, W_DictViewItemsObject};
+    use pyre_object::dictmultiobject::{
+        DICT_ITEMS_TYPE, W_DICT_VIEW_ITEMS_GC_TYPE_ID_CELL, W_DictViewItemsObject,
+    };
     build_dict_view_subclass_group(
         std::mem::size_of::<W_DictViewItemsObject>(),
+        W_DICT_VIEW_ITEMS_GC_TYPE_ID_CELL.get(),
         &DICT_ITEMS_TYPE as *const _ as usize,
         "W_DictViewItemsObject",
         "dictmultiobject::W_DictViewItemsObject",

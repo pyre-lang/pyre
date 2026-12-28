@@ -1825,6 +1825,8 @@ pub fn all_subclass_range_aliases() -> Vec<SubclassRangeAlias> {
         // and alias at the interpreter tail (`all_subclass_range_aliases`).
         // `bytes_iterator` / `bytearray_iterator` use interpreter
         // `iterobject.py W_StringIterObject` and alias there too.
+        // `dict_keys` / `dict_values` / `dict_items` alias there with their
+        // own ids.
         subclass_range_alias(23, &crate::iterobject::MEMORY_ITER_TYPE),
         subclass_range_alias(23, &crate::iterobject::ARRAY_ITER_TYPE),
         subclass_range_alias(24, typed::<crate::interp_itertools::W_Count>()),
@@ -1922,9 +1924,7 @@ pub fn all_subclass_range_aliases() -> Vec<SubclassRangeAlias> {
         subclass_range_alias(35, &LONG_TYPE),
         subclass_range_alias(36, &MODULE_TYPE),
         subclass_range_alias(38, &MAPPING_PROXY_TYPE),
-        subclass_range_alias(39, &crate::dictmultiobject::DICT_KEYS_TYPE),
-        subclass_range_alias(39, &crate::dictmultiobject::DICT_VALUES_TYPE),
-        subclass_range_alias(39, &crate::dictmultiobject::DICT_ITEMS_TYPE),
+        // The dict view aliases are at the interpreter tail, with their own ids.
         subclass_range_alias(40, &crate::typedef::GETSET_DESCRIPTOR_TYPE),
         subclass_range_alias(45, &NONE_TYPE),
         subclass_range_alias(46, &NOTIMPLEMENTED_TYPE),

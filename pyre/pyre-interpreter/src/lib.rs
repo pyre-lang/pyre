@@ -1625,6 +1625,36 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
             },
             &crate::objspace::std::iterobject::BYTEARRAY_ITER_TYPE,
         ),
+        subclass_range_alias(
+            if cfg!(target_arch = "wasm32") {
+                224
+            } else if WINDOWS_CONSOLE_IO {
+                228
+            } else {
+                226
+            },
+            &pyre_object::dictmultiobject::DICT_KEYS_TYPE,
+        ),
+        subclass_range_alias(
+            if cfg!(target_arch = "wasm32") {
+                225
+            } else if WINDOWS_CONSOLE_IO {
+                229
+            } else {
+                227
+            },
+            &pyre_object::dictmultiobject::DICT_VALUES_TYPE,
+        ),
+        subclass_range_alias(
+            if cfg!(target_arch = "wasm32") {
+                226
+            } else if WINDOWS_CONSOLE_IO {
+                230
+            } else {
+                228
+            },
+            &pyre_object::dictmultiobject::DICT_ITEMS_TYPE,
+        ),
     ];
     aliases.extend(module_subclass_range_aliases());
     aliases.push(pyre_object::pyobject::subclass_range_alias(
@@ -1662,11 +1692,11 @@ const WINDOWS_CONSOLE_IO: bool = cfg!(all(windows, feature = "host_env", not(fea
 /// not depend on which modules are linked; the module classes follow in the
 /// order [`module_gc_types`] lists them.
 pub const MODULE_FIRST_TYPE_ID: u32 = if cfg!(target_arch = "wasm32") {
-    224
+    227
 } else if WINDOWS_CONSOLE_IO {
-    228
+    231
 } else {
-    226
+    229
 };
 
 /// The GC classes of builtin modules, in `build_gc` order: those of this
@@ -1744,6 +1774,20 @@ pub fn active_subclass_range_hierarchy() -> Vec<(u32, Option<u32>)> {
     active.push((instancemethod_id + 3, Some(0)));
     // `iterobject.py W_StringIterObject` — after `W_FastUnicodeIterObject`.
     active.push((instancemethod_id + 4, Some(0)));
+    // dictmultiobject.py W_DictViewKeysObject / W_DictViewValuesObject /
+    // W_DictViewItemsObject, each a subclass of W_DictViewObject.
+    active.push((
+        instancemethod_id + 5,
+        Some(pyre_object::dictmultiobject::W_DICT_VIEW_GC_TYPE_ID),
+    ));
+    active.push((
+        instancemethod_id + 6,
+        Some(pyre_object::dictmultiobject::W_DICT_VIEW_GC_TYPE_ID),
+    ));
+    active.push((
+        instancemethod_id + 7,
+        Some(pyre_object::dictmultiobject::W_DICT_VIEW_GC_TYPE_ID),
+    ));
     let module_types = module_gc_types();
     active.extend(
         module_types

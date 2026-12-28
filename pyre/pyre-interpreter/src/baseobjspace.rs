@@ -5338,10 +5338,22 @@ pub(crate) fn dict_view_iter_reduce_method(args: &[PyObjectRef]) -> PyResult {
         let kind = pyre_object::dictmultiobject::w_dict_view_iterator_get_kind(args[0]);
         let index = pyre_object::dictmultiobject::w_dict_view_iterator_get_index(args[0]);
         let reverse = pyre_object::dictmultiobject::w_dict_view_iterator_get_reverse(args[0]);
-        let mut entries = pyre_object::w_dict_items(w_dict);
-        if reverse {
-            entries.reverse();
-        }
+        let entries = if w_dict.is_null() {
+            Vec::new()
+        } else {
+            let startlen = pyre_object::dictmultiobject::w_dict_view_iterator_get_startlen(args[0]);
+            if pyre_object::w_dict_len(w_dict) as isize != startlen {
+                return Err(PyError::new(
+                    PyErrorKind::RuntimeError,
+                    "dictionary changed size during iteration".to_string(),
+                ));
+            }
+            let mut entries = pyre_object::w_dict_items(w_dict);
+            if reverse {
+                entries.reverse();
+            }
+            entries
+        };
         let rest: Vec<_> = entries.into_iter().skip(index).collect();
         let _roots = pyre_object::gc_roots::push_roots();
         let mut flat = Vec::with_capacity(rest.len() * 2);
@@ -5389,11 +5401,15 @@ pub(crate) fn dict_view_iter_reduce_method(args: &[PyObjectRef]) -> PyResult {
 }
 
 /// `dict_keyiterator.__length_hint__()` — remaining entries.
+/// `BaseIteratorImplementation.length`.
 pub(crate) fn dict_view_iter_length_hint_method(args: &[PyObjectRef]) -> PyResult {
     unsafe {
         let w_dict = pyre_object::dictmultiobject::w_dict_view_iterator_get_dict(args[0]);
+        if w_dict.is_null() {
+            return Ok(w_int_new(0));
+        }
         let startlen = pyre_object::dictmultiobject::w_dict_view_iterator_get_startlen(args[0]);
-        if pyre_object::w_dict_len(w_dict) != startlen {
+        if pyre_object::w_dict_len(w_dict) as isize != startlen {
             return Ok(w_int_new(0));
         }
         let index = pyre_object::dictmultiobject::w_dict_view_iterator_get_index(args[0]);
@@ -24374,7 +24390,10 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
         // `pypy/objspace/std/dictmultiobject.py _new_next`
         // line-by-line — two parity-mandated checks:
         //
+        //     if self.w_dict is None:
+        //         return EMPTY
         //     if self.len != self.w_dict.length():
+        //         self.len = -1
         //         raise oefmt(space.w_RuntimeError,
         //                     "dictionary changed size during iteration")
         //     ...
@@ -24387,14 +24406,21 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
         //         w_key = result[0]
         //         w_value = self.w_dict.getitem(w_key)
         //         if w_value is None:
+        //             self.len = -1
         //             raise "dictionary changed during iteration"
         //         return (w_key, w_value)
+        //     self.w_dict = None
+        //     return EMPTY
 
         use pyre_object::dictmultiobject as dv;
         let dict = dv::w_dict_view_iterator_get_dict(obj);
+        if dict.is_null() {
+            return Err(PyError::stop_iteration());
+        }
         let startlen = dv::w_dict_view_iterator_get_startlen(obj);
         let current_len = pyre_object::dictmultiobject::w_dict_len(dict);
-        if startlen != current_len {
+        if startlen != current_len as isize {
+            dv::w_dict_view_iterator_set_error_sticky(obj);
             return Err(PyError::new(
                 PyErrorKind::RuntimeError,
                 "dictionary changed size during iteration".to_string(),
@@ -24402,21 +24428,6 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
         }
         let reverse = dv::w_dict_view_iterator_get_reverse(obj);
         let index = dv::w_dict_view_iterator_get_index(obj);
-        if !reverse {
-            // PyPy's strategy iterator retains its native mutation state even
-            // when a delete+insert restores the original length; the stamp is
-            // pyre's explicit counterpart.
-            let start_keys_version = dv::w_dict_view_iterator_get_start_keys_version(obj);
-            if start_keys_version != dv::w_dict_keys_version(dict) {
-                return Err(PyError::new(
-                    PyErrorKind::RuntimeError,
-                    "dictionary keys changed during iteration".to_string(),
-                ));
-            }
-            if index >= startlen {
-                return Err(PyError::stop_iteration());
-            }
-        }
         // `_ll_dictnext` (`rordereddict.py`) walks entry slots, forwards
         // or — for `reversed(d)`, `objectmodel.reversed_dict` — backwards,
         // skipping the tombstones a delete leaves behind. The cursor is a
@@ -24461,18 +24472,33 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
                 cursor,
             )
         };
-        let Some((slot, k, v)) = found else {
-            return Err(PyError::stop_iteration());
-        };
         let obj = pyre_object::gc_roots::shadow_stack_get(walk_base);
         let dict = pyre_object::gc_roots::shadow_stack_get(walk_base + 1);
+        let Some((slot, k, v)) = found else {
+            let reverse = dv::w_dict_view_iterator_get_reverse(obj);
+            let err = if !reverse
+                && index as isize >= startlen
+                && dv::w_dict_keys_version(dict)
+                    != dv::w_dict_view_iterator_get_last_keys_version(obj)
+            {
+                PyError::new(
+                    PyErrorKind::RuntimeError,
+                    "dictionary keys changed during iteration".to_string(),
+                )
+            } else {
+                PyError::stop_iteration()
+            };
+            dv::w_dict_view_iterator_detach(obj);
+            return Err(err);
+        };
         let reverse = dv::w_dict_view_iterator_get_reverse(obj);
-        // A reverse walk ports `dictreviter_iter_lock_held`. It checks only
-        // the size (above) and, once `startlen` pairs are out, a found entry
-        // means keys changed. The storage here compacts trailing tombstones
+        // `dictiter_iternextkey_lock_held` and `dictreviter_iter_lock_held`
+        // both check the size first and treat an entry found after `startlen`
+        // pairs as changed keys. The storage here compacts trailing tombstones
         // (`_ll_dict_del`), so a cursor taken before `clear` can still reach
         // the new table's entries, where `dk_nentries` would stop it.
-        if reverse && index >= startlen {
+        if index as isize >= startlen {
+            dv::w_dict_view_iterator_detach(obj);
             return Err(PyError::new(
                 PyErrorKind::RuntimeError,
                 "dictionary keys changed during iteration".to_string(),
@@ -24481,6 +24507,7 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
         let start_strategy = dv::w_dict_view_iterator_get_strategy(obj);
         dv::w_dict_view_iterator_set_index(obj, index + 1);
         dv::w_dict_view_iterator_set_slot(obj, if reverse { slot } else { slot + 1 });
+        dv::w_dict_view_iterator_set_last_keys_version(obj, dv::w_dict_keys_version(dict));
         // `_new_next` strategy-transition handling.
         let current_strategy = pyre_object::dictmultiobject::w_dict_strategy_ref(dict);
         // `jit_w_tuple2` does not pin its arguments: `wraptuple2` →
@@ -24509,6 +24536,9 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
                     v = fresh;
                 }
                 None => {
+                    dv::w_dict_view_iterator_set_error_sticky(
+                        pyre_object::gc_roots::shadow_stack_get(walk_base),
+                    );
                     return Err(PyError::new(
                         PyErrorKind::RuntimeError,
                         "dictionary changed during iteration".to_string(),
@@ -24517,7 +24547,7 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
             }
         }
         // Keys / Values iterators return the cached entry as-is
-        // (`:836 if TP == 'key' or TP == 'value': return result`).
+        // (`_new_next` if TP == 'key' or TP == 'value': return result).
         return Ok(match kind {
             pyre_object::dictmultiobject::DictViewKind::Keys => k,
             pyre_object::dictmultiobject::DictViewKind::Values => v,
