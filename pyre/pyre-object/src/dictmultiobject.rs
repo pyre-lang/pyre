@@ -8474,7 +8474,9 @@ pub unsafe fn w_dict_view_iterator_get_strategy(obj: PyObjectRef) -> &'static Di
 /// PyPy's iterator ends in the table it started on; 3.15t reads the current
 /// one, so a key added after a switch of strategy is found and a value stored
 /// after it is returned. `switch_to_object_strategy` copies the live entries in
-/// order, which moves an entry down by the deleted slots below it.
+/// order, which moves an entry down by the deleted slots below it. The cursor
+/// moves with it, except when `insertion_resize` rebuilds a table of str keys:
+/// `di_pos` stays there.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_BaseDictMultiIterObject` made for `w_dict`.
@@ -8486,10 +8488,42 @@ pub unsafe fn w_dict_view_iterator_slot_in_current_table(
     unsafe {
         let it = &mut *(obj as *mut W_BaseDictMultiIterObject);
         if !it.dstorage.is_null() && !std::ptr::eq(it.strategy, w_dict_strategy_ref(w_dict)) {
-            it.slot -= deleted_slots_below(it.strategy, it.dstorage, it.slot);
+            let deleted = deleted_slots_below(it.strategy, it.dstorage, it.slot);
+            if deleted != 0
+                && (it.strategy.strategy_kind() != StrategyKind::Unicode
+                    || !has_non_str_key(w_dict))
+            {
+                it.slot -= deleted;
+            }
             it.dstorage = std::ptr::null_mut();
         }
         it.slot
+    }
+}
+
+/// Whether the object table of `w_dict` holds a key that is not an exact str.
+/// A lookup also switches a dict of str keys to the object strategy, but only
+/// an insertion brings such a key. The search starts at the end of the table,
+/// where an insertion puts it.
+///
+/// # Safety
+/// `w_dict` must point to a valid `W_DictObject`.
+unsafe fn has_non_str_key(w_dict: PyObjectRef) -> bool {
+    unsafe {
+        if w_dict_strategy_ref(w_dict).strategy_kind() != StrategyKind::Object {
+            return false;
+        }
+        let table = &*object_dict_table(w_dict);
+        let mut slot = table.entry_slots();
+        while slot > 0 {
+            slot -= 1;
+            if let Some(key) = table.slot_key(slot)
+                && !crate::is_exact_type(key.0, &crate::STR_TYPE)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
