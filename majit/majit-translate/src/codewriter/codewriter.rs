@@ -1021,6 +1021,11 @@ impl CodeWriter {
         // `FunctionDesc` sources (`ClassRepr.getclsfield` /
         // `ClassDef.add_source_for_attribute`). The map is FnPtr-field
         // families only (`register_fnptr_field_family_path`).
+        crate::translator::rtyper::cutover::stamp_fnptr_family_results(
+            &registry,
+            callcontrol.function_graphs(),
+            callcontrol.fnptr_field_family_impls(),
+        );
         registry.seed_fnptr_field_pbc_attrs(callcontrol.fnptr_field_family_impls());
         // RPython parity: `Translator.buildannotator()` /
         // `Translator.buildrtyper()` (`translator.py`) construct

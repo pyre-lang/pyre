@@ -5947,6 +5947,155 @@ mod tests {
         );
     }
 
+    /// A member of a pointer family returns a constant on its first return
+    /// link and a wider value on a later one. The caller must see the wider
+    /// result, or `flowin` follows one arm of the switch on it and
+    /// `transform_dead_code` removes the other.
+    #[test]
+    fn fnptr_family_call_sees_the_result_of_the_finished_member() {
+        use super::super::super::flowspace::model::{
+            BlockRefExt, ConstValue, Constant, GraphFunc, HostObject, Link, SpaceOperation,
+        };
+        use super::super::description::{DescEntry, FunctionDesc, GraphCacheKey};
+        use super::super::model::{SomeBool, SomePBC};
+        use crate::flowspace::argument::Signature;
+        use crate::flowspace::pygraph::PyGraph;
+        use crate::translator::transform::transform_dead_code;
+
+        let boolean = |value: bool| Some(Hlvalue::Constant(Constant::new(ConstValue::Bool(value))));
+        let zero = || Hlvalue::Constant(Constant::new(ConstValue::Int(0)));
+
+        for wide_first in [false, true] {
+            let translator = super::super::super::translator::translator::TranslationContext::new();
+            let ann = RPythonAnnotator::new(Some(translator), None, None, false);
+            let bk = ann.bookkeeper.clone();
+
+            let install = |name: &str, wide: bool| {
+                let flag = Variable::named("flag");
+                let x = Variable::named("x");
+                let start = Block::shared(vec![
+                    Hlvalue::Variable(flag.clone()),
+                    Hlvalue::Variable(x.clone()),
+                ]);
+                let graph = FunctionGraph::new(name, start.clone());
+                let returnblock = graph.returnblock.clone();
+                if wide {
+                    let y = Variable::named("y");
+                    let later = Block::shared(vec![Hlvalue::Variable(y.clone())]);
+                    later.closeblock(vec![
+                        Link::new(vec![Hlvalue::Variable(y)], Some(returnblock.clone()), None)
+                            .into_ref(),
+                    ]);
+                    start.borrow_mut().exitswitch = Some(Hlvalue::Variable(flag));
+                    start.closeblock(vec![
+                        Link::new(vec![zero()], Some(returnblock), boolean(false)).into_ref(),
+                        Link::new(vec![Hlvalue::Variable(x)], Some(later), boolean(true))
+                            .into_ref(),
+                    ]);
+                } else {
+                    start.closeblock(vec![
+                        Link::new(vec![zero()], Some(returnblock), None).into_ref(),
+                    ]);
+                }
+                let func =
+                    GraphFunc::new(name, Constant::new(ConstValue::Dict(Default::default())));
+                let host = HostObject::new_user_function(func.clone());
+                let signature = Signature::new(vec!["flag".into(), "x".into()], None, None);
+                let fd = Rc::new(RefCell::new(FunctionDesc::new(
+                    bk.clone(),
+                    Some(host.clone()),
+                    name,
+                    signature.clone(),
+                    None,
+                    None,
+                )));
+                fd.borrow()
+                    .set_fnptr_type_result(SomeValue::Integer(SomeInteger::default()));
+                fd.borrow().cache.borrow_mut().insert(
+                    GraphCacheKey::None,
+                    Rc::new(PyGraph {
+                        graph: Rc::new(RefCell::new(graph)),
+                        func,
+                        signature: RefCell::new(signature),
+                        defaults: RefCell::new(None),
+                        access_directly: std::cell::Cell::new(false),
+                    }),
+                );
+                bk.descs
+                    .borrow_mut()
+                    .insert(host.clone(), DescEntry::function(fd.clone()));
+                (host, fd)
+            };
+            let members = [
+                install("first_member", wide_first),
+                install("second_member", !wide_first),
+            ];
+            bk.register_fnptr_family_field(
+                "FamilyOwner",
+                "slot",
+                members.iter().map(|(host, _)| host.clone()).collect(),
+            );
+            let family = SomePBC::new(
+                members
+                    .iter()
+                    .map(|(_, fd)| DescEntry::function(fd.clone()))
+                    .collect::<Vec<_>>(),
+                false,
+            );
+
+            let args = ["fnptr", "flag", "x"].map(Variable::named);
+            let start = Block::shared(args.iter().cloned().map(Hlvalue::Variable).collect());
+            let caller = Rc::new(RefCell::new(FunctionGraph::new("caller", start.clone())));
+            let returnblock = caller.borrow().returnblock.clone();
+            let result = Variable::named("result");
+            let truth = Variable::named("truth");
+            start.borrow_mut().operations.extend([
+                SpaceOperation::new(
+                    "simple_call",
+                    args.iter().cloned().map(Hlvalue::Variable).collect(),
+                    Hlvalue::Variable(result.clone()),
+                ),
+                SpaceOperation::new(
+                    "bool",
+                    vec![Hlvalue::Variable(result.clone())],
+                    Hlvalue::Variable(truth.clone()),
+                ),
+            ]);
+            start.borrow_mut().exitswitch = Some(Hlvalue::Variable(truth));
+            start.closeblock(vec![
+                Link::new(vec![zero()], Some(returnblock.clone()), boolean(false)).into_ref(),
+                Link::new(
+                    vec![Hlvalue::Variable(result)],
+                    Some(returnblock),
+                    boolean(true),
+                )
+                .into_ref(),
+            ]);
+
+            ann.build_graph_types(
+                &caller,
+                &[
+                    Some(SomeValue::PBC(family)),
+                    Some(SomeValue::Bool(SomeBool::new())),
+                    Some(SomeValue::Integer(SomeInteger::default())),
+                ],
+                true,
+            )
+            .expect("annotate the caller");
+            let blocks = caller.borrow().iterblocks();
+            transform_dead_code(&ann, &blocks);
+
+            assert_eq!(
+                start.borrow().exits.len(),
+                2,
+                "both arms stay (wide member first: {wide_first})"
+            );
+            for (_, fd) in &members {
+                assert!(!fd.borrow().fnptr_member_substituted());
+            }
+        }
+    }
+
     #[test]
     fn complete_on_empty_schedule_is_noop() {
         // No pending blocks, no translator — complete() should fall

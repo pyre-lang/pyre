@@ -5806,6 +5806,43 @@ fn residual_registration_from_graph(
     Some((signature, result_shell?))
 }
 
+/// Stamp each harvested fn-pointer family member with the result it is
+/// declared with, for [`Bookkeeper::pbc_call`] to use when the member has no
+/// annotated graph (`llannotation.py` `SomePtr.call`:
+/// `lltype_to_annotation(FUNC.RESULT)`).
+///
+/// It is the annotation a residual stub of the same function returns. The
+/// graphs of the other members annotate a GC pointer as `SomeInstance`, and
+/// `pairtype(SomePtr, SomeObject).union` refuses to join that with the
+/// `SomePtr` of the bare `FUNC.RESULT`.
+///
+/// [`Bookkeeper::pbc_call`]: crate::annotator::bookkeeper::Bookkeeper::pbc_call
+pub(crate) fn stamp_fnptr_family_results(
+    registry: &CallRegistry,
+    store: &crate::codewriter::call::GraphStore,
+    families: &HashMap<(String, String), Vec<crate::parse::CallPath>>,
+) {
+    // Computing a result may intern a class, so the order must not be the
+    // map's.
+    let mut members: Vec<&crate::parse::CallPath> = families.values().flatten().collect();
+    members.sort_by(|a, b| a.segments.cmp(&b.segments));
+    members.dedup();
+    for path in members {
+        let key = FunctionPathKey::from(path);
+        let Some(entry) = registry
+            .lookup_existing(&key)
+            .or_else(|| registry.lookup(&key))
+        else {
+            continue;
+        };
+        if let Some(graph) = store.funcobj_header(path)
+            && let Some((_, s_result)) = residual_registration_from_graph(registry, &key, &graph)
+        {
+            entry.function_desc.borrow().set_fnptr_type_result(s_result);
+        }
+    }
+}
+
 /// Choose the annotation carried by a `dont_look_inside` stub's return link.
 ///
 /// Normally the front-end's FUNC.RESULT token is the semantic annotation
@@ -6321,7 +6358,15 @@ fn declared_funcptr_type_from_legacy(
     {
         ll
     } else {
-        return_token_to_lltype(legacy.return_type.as_deref())?
+        // A look-inside graph leaves `return_type` unstamped while
+        // `residual_return_type` holds the FUNC.RESULT token
+        // (`declared_return_annotation`). A graph with neither has an
+        // unknown result, which is not `lltype.Void`.
+        let token = legacy
+            .return_type
+            .as_deref()
+            .or(legacy.residual_return_type.as_deref())?;
+        return_token_to_lltype(Some(token))?
     };
     Some(crate::translator::rtyper::lltypesystem::lltype::FuncType {
         args,
@@ -30146,6 +30191,37 @@ mod tests {
         assert!(
             inst.classdef.is_some(),
             "residual ref + class root intern's the classdef, not the classdef-less shell"
+        );
+        let ft = declared_funcptr_type_from_legacy(&graph, None)
+            .expect("a residual ref token declares FUNC.RESULT");
+        assert_eq!(
+            ft.result,
+            crate::translator::rtyper::rclass::OBJECTPTR.clone(),
+            "an unstamped return_type is not lltype.Void"
+        );
+
+        let path = crate::parse::CallPath::from_segments(["unsafe_object_ptr"]);
+        let key = FunctionPathKey::from(&path);
+        let entry = registry.get_or_register(key, Signature::new(vec![], None, None));
+        let mut store = crate::codewriter::call::GraphStore::default();
+        store.insert(path.clone(), graph.clone());
+        // `FORCE_ATTRIBUTES_INTO_CLASSES` is process-global, so the owner needs
+        // a name no other test registers fields for.
+        let owner = "FamilyResultSlots".to_string();
+        let families = HashMap::from([((owner, "slot".to_string()), vec![path])]);
+        stamp_fnptr_family_results(&registry, &store, &families);
+        registry.seed_fnptr_field_pbc_attrs(&families);
+        let stamped = entry.function_desc.borrow().fnptr_signature_result();
+        assert!(
+            matches!(&stamped, SomeValue::Instance(inst)
+                if inst.can_be_none && inst.classdef.is_some()),
+            "a family member without a graph answers its declared result, got {stamped:?}"
+        );
+
+        graph.residual_return_type = None;
+        assert!(
+            declared_funcptr_type_from_legacy(&graph, None).is_none(),
+            "a graph with no token has an unknown result"
         );
 
         graph.return_type = Some("i64".into());
