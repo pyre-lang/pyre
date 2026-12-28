@@ -1,8 +1,10 @@
-# pyre-check: max-pypy-ratio=36
+# pyre-check: max-pypy-ratio=20
 # N is sized so pypy clears `FLOOR_GATE_MIN_BASELINE_S`.  At 100000
 # iterations the run finishes inside startup, pypy exec is clamped, and a
 # ratio is not a measurement.  3200000 iterations land pypy near 0.08s.
-# Local dynasm reads 17x; 36 leaves room for cranelift and a slower host.
+# CI reads 7.8x to 10.2x now that `list.extend(list)` is traced, and up to
+# 12.8x on Windows where the pypy time is short.  20 leaves room above that
+# and puts the derived floor at 5x.
 # `loops_compiled` stays 1, and the jitstats baseline still gates that shape.
 N = 3200000
 
