@@ -178,8 +178,8 @@ pub struct FrameInfo {
 pub enum VirtualInfo {
     /// resume.py VirtualInfo(descr, fielddescrs).
     VirtualObj {
-        /// resume.py:615 self.descr — live SizeDescr.
-        descr: Option<DescrRef>,
+        /// resume.py VirtualInfo.__init__ stores self.descr.
+        descr: DescrRef,
         type_id: u32,
         /// info.py:318 _known_class — vtable pointer.
         known_class: Option<i64>,
@@ -189,8 +189,8 @@ pub enum VirtualInfo {
     },
     /// resume.py VStructInfo(typedescr, fielddescrs).
     VStruct {
-        /// resume.py:631 self.typedescr — the full SizeDescr.
-        typedescr: Option<DescrRef>,
+        /// resume.py VStructInfo.__init__ stores self.typedescr.
+        typedescr: DescrRef,
         type_id: u32,
         fields: Vec<(u32, VirtualFieldSource)>,
         fielddescrs: Vec<FieldDescrInfo>,
@@ -198,8 +198,8 @@ pub enum VirtualInfo {
     },
     /// resume.py AbstractVArrayInfo (from NEW_ARRAY).
     VArray {
-        /// resume.py:646: self.arraydescr
-        arraydescr: Option<DescrRef>,
+        /// resume.py AbstractVArrayInfo.__init__ asserts arraydescr is not None.
+        arraydescr: DescrRef,
         /// resume.py: VArrayInfoClear.clear / VArrayInfoNotClear.clear
         clear: bool,
         /// Element values.
@@ -207,8 +207,8 @@ pub enum VirtualInfo {
     },
     /// resume.py VArrayStructInfo (from arrays with interior field access).
     VArrayStruct {
-        /// resume.py:739: self.arraydescr
-        arraydescr: Option<DescrRef>,
+        /// resume.py VArrayStructInfo.__init__ stores self.arraydescr.
+        arraydescr: DescrRef,
         /// resume.py:740: self.fielddescrs — live InteriorFieldDescr objects
         /// for setinteriorfield dispatch.
         fielddescrs: Vec<DescrRef>,
@@ -279,8 +279,8 @@ pub enum VirtualInfo {
     Empty,
 }
 
-// `history.py:125 id(descr)` parity — descr identity via Arc::ptr_eq;
-// fields with no descr (None) compare equal only when both are None.
+// history.py `AbstractDescr` defines no `__eq__`, so descrs compare by
+// identity; `Arc::ptr_eq` is that identity.
 impl PartialEq for VirtualInfo {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -302,7 +302,7 @@ impl PartialEq for VirtualInfo {
                     ..
                 },
             ) => {
-                opt_descr_arc_ptr_eq(a_descr, b_descr)
+                std::sync::Arc::ptr_eq(a_descr, b_descr)
                     && a1 == b1
                     && a3 == b3
                     && a4 == b4
@@ -326,7 +326,7 @@ impl PartialEq for VirtualInfo {
                     ..
                 },
             ) => {
-                opt_descr_arc_ptr_eq(a_descr, b_descr)
+                std::sync::Arc::ptr_eq(a_descr, b_descr)
                     && a1 == b1
                     && a3 == b3
                     && a4 == b4
@@ -343,7 +343,7 @@ impl PartialEq for VirtualInfo {
                     clear: b_clear,
                     items: b2,
                 },
-            ) => opt_descr_arc_ptr_eq(a_descr, b_descr) && a_clear == b_clear && a2 == b2,
+            ) => std::sync::Arc::ptr_eq(a_descr, b_descr) && a_clear == b_clear && a2 == b2,
             (VirtualInfo::Empty, VirtualInfo::Empty) => true,
             _ => false,
         }

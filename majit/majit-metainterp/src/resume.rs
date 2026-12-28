@@ -2304,14 +2304,14 @@ impl MaterializedVirtual {
     fn from_info(info: &VirtualInfo) -> Self {
         match info {
             VirtualInfo::VirtualObj { descr, type_id, .. } => MaterializedVirtual::Obj {
-                descr: descr.clone(),
+                descr: Some(descr.clone()),
                 type_id: *type_id,
                 fields: Vec::new(),
             },
             VirtualInfo::VStruct {
                 typedescr, type_id, ..
             } => MaterializedVirtual::Struct {
-                descr: typedescr.clone(),
+                descr: Some(typedescr.clone()),
                 type_id: *type_id,
                 fields: Vec::new(),
             },
@@ -2321,7 +2321,7 @@ impl MaterializedVirtual {
                 items,
                 ..
             } => MaterializedVirtual::Array {
-                descr: arraydescr.clone(),
+                descr: Some(arraydescr.clone()),
                 items: vec![MaterializedValue::Value(0); items.len()],
             },
             VirtualInfo::VArrayStruct {
@@ -2330,7 +2330,7 @@ impl MaterializedVirtual {
                 element_fields,
                 ..
             } => MaterializedVirtual::ArrayStruct {
-                descr: arraydescr.clone(),
+                descr: Some(arraydescr.clone()),
                 elements: vec![Vec::new(); element_fields.len()],
             },
             VirtualInfo::VRawBuffer {
@@ -2619,7 +2619,7 @@ impl ResumeDataVirtualAdder {
     /// Convenience: add a virtual object (NEW_WITH_VTABLE).
     pub fn add_virtual_obj(
         &mut self,
-        descr: Option<majit_ir::DescrRef>,
+        descr: majit_ir::DescrRef,
         type_id: u32,
         known_class: Option<i64>,
         fields: Vec<(u32, VirtualFieldSource)>,
@@ -2639,7 +2639,7 @@ impl ResumeDataVirtualAdder {
     /// Convenience: add a virtual struct (NEW).
     pub fn add_virtual_struct(
         &mut self,
-        typedescr: Option<majit_ir::DescrRef>,
+        typedescr: majit_ir::DescrRef,
         type_id: u32,
         fields: Vec<(u32, VirtualFieldSource)>,
         fielddescrs: Vec<majit_ir::FieldDescrInfo>,
@@ -7333,16 +7333,13 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
             } => {
                 // resume.py struct = decoder.allocate_with_vtable(descr=self.descr)
                 let vtable = known_class.unwrap_or(0) as usize;
-                let obj = descr
-                    .as_ref()
-                    .map(|d| decoder.allocate_with_vtable(d, vtable))
-                    .unwrap_or(0);
+                let obj = decoder.allocate_with_vtable(descr, vtable);
                 decoder.virtuals_cache.set_ptr(index, obj);
                 // resume.py return self.setfields(decoder, struct)
                 abstract_virtual_struct_info_setfields(
                     decoder,
                     index,
-                    descr.as_ref(),
+                    Some(descr),
                     fielddescrs,
                     fields,
                 );
@@ -7357,16 +7354,13 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                 ..
             } => {
                 // resume.py struct = decoder.allocate_struct(self.typedescr)
-                let obj = typedescr
-                    .as_ref()
-                    .map(|d| decoder.allocate_struct(d))
-                    .unwrap_or(0);
+                let obj = decoder.allocate_struct(typedescr);
                 decoder.virtuals_cache.set_ptr(index, obj);
                 // resume.py return self.setfields(decoder, struct)
                 abstract_virtual_struct_info_setfields(
                     decoder,
                     index,
-                    typedescr.as_ref(),
+                    Some(typedescr),
                     fielddescrs,
                     fields,
                 );
@@ -7382,40 +7376,33 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
             } => {
                 let length = items.len();
                 // resume.py: array = decoder.allocate_array(length, arraydescr, self.clear)
-                let array = arraydescr
-                    .as_ref()
-                    .map(|d| decoder.allocate_array(length, d, *clear))
-                    .unwrap_or(0);
+                let array = decoder.allocate_array(length, arraydescr, *clear);
                 decoder.virtuals_cache.set_ptr(index, array);
                 // resume.py:656-670: dispatch by arraydescr element type
                 let is_pointers = arraydescr
-                    .as_ref()
-                    .and_then(|d| d.as_array_descr())
+                    .as_array_descr()
                     .is_some_and(|ad| ad.is_array_of_pointers());
                 let is_floats = arraydescr
-                    .as_ref()
-                    .and_then(|d| d.as_array_descr())
+                    .as_array_descr()
                     .is_some_and(|ad| ad.is_array_of_floats());
-                if let Some(ad) = arraydescr.as_ref() {
-                    // resume.py: NB. the check for the kind of array elements
-                    // is moved out of the loop
-                    if is_pointers {
-                        for (i, num) in items.iter().enumerate() {
-                            if !virtual_source_is_uninitialized(num) {
-                                decoder.setarrayitem_ref(index, i, num, ad);
-                            }
+                // resume.py: NB. the check for the kind of array elements
+                // is moved out of the loop
+                if is_pointers {
+                    for (i, num) in items.iter().enumerate() {
+                        if !virtual_source_is_uninitialized(num) {
+                            decoder.setarrayitem_ref(index, i, num, arraydescr);
                         }
-                    } else if is_floats {
-                        for (i, num) in items.iter().enumerate() {
-                            if !virtual_source_is_uninitialized(num) {
-                                decoder.setarrayitem_float(index, i, num, ad);
-                            }
+                    }
+                } else if is_floats {
+                    for (i, num) in items.iter().enumerate() {
+                        if !virtual_source_is_uninitialized(num) {
+                            decoder.setarrayitem_float(index, i, num, arraydescr);
                         }
-                    } else {
-                        for (i, num) in items.iter().enumerate() {
-                            if !virtual_source_is_uninitialized(num) {
-                                decoder.setarrayitem_int(index, i, num, ad);
-                            }
+                    }
+                } else {
+                    for (i, num) in items.iter().enumerate() {
+                        if !virtual_source_is_uninitialized(num) {
+                            decoder.setarrayitem_int(index, i, num, arraydescr);
                         }
                     }
                 }
@@ -7430,10 +7417,7 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
             } => {
                 let size = element_fields.len();
                 // resume.py: array = decoder.allocate_array(self.size, self.arraydescr, clear=True)
-                let array = arraydescr
-                    .as_ref()
-                    .map(|d| decoder.allocate_array(size, d, /* clear */ true))
-                    .unwrap_or(0);
+                let array = decoder.allocate_array(size, arraydescr, /* clear */ true);
                 decoder.virtuals_cache.set_ptr(index, array);
                 // resume.py:752-759:
                 //   for i in range(self.size):
@@ -9235,7 +9219,7 @@ mod setfields_tests {
         alloc: &RecAllocator,
     ) {
         let vinfo = VirtualInfo::VirtualObj {
-            descr: Some(parent),
+            descr: parent,
             type_id: 1,
             known_class: None,
             fields,
@@ -9342,7 +9326,7 @@ mod setfields_tests {
         let (parent, ptr_fd, _int_fd) = pointer_as_int_parent();
         let tagged = tag(TAG_CONST_OFFSET, TAGCONST).unwrap();
         let rd = majit_ir::RdVirtualInfo::VirtualInfo {
-            descr: Some(parent),
+            descr: parent,
             type_id: 1,
             known_class: None,
             fielddescrs: vec![info_for(&ptr_fd, Type::Int)],
@@ -9492,7 +9476,7 @@ mod setfields_tests {
         let tagged_ref = tag(TAG_CONST_OFFSET, TAGCONST).unwrap();
         let tagged_int = tag(11, TAGINT).unwrap();
         let rd = majit_ir::RdVirtualInfo::VirtualInfo {
-            descr: Some(parent),
+            descr: parent,
             type_id: 1,
             known_class: None,
             fielddescrs: vec![ref_info, int_info],
@@ -9557,7 +9541,7 @@ mod setfields_tests {
         let tagged_ref = tag(TAG_CONST_OFFSET, TAGCONST).unwrap();
         let tagged_int = tag(13, TAGINT).unwrap();
         let rd = majit_ir::RdVirtualInfo::VStructInfo {
-            typedescr: Some(parent),
+            typedescr: parent,
             type_id: 2,
             fielddescrs: vec![ref_info, int_info],
             fieldnums: vec![tagged_ref, tagged_int],
@@ -9633,7 +9617,7 @@ mod pendingfields_tests {
 
     fn empty_virtual_obj(descr: majit_ir::DescrRef) -> VirtualInfo {
         VirtualInfo::VirtualObj {
-            descr: Some(descr),
+            descr,
             type_id: 1,
             known_class: None,
             fields: Vec::new(),

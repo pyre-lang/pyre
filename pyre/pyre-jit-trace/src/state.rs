@@ -12191,7 +12191,6 @@ fn materialize_concrete_virtual_ptr(
             fieldnums,
             ..
         } => {
-            let descr = descr.as_ref().expect("VirtualInfo: descr is None");
             let size_descr = descr.as_size_descr().expect("VirtualInfo: not a SizeDescr");
             let vtable = size_descr.vtable();
             // resume.py allocate_with_vtable(descr) → cpu.bh_new_with_vtable(descr)
@@ -12251,8 +12250,9 @@ fn materialize_concrete_virtual_ptr(
             fieldnums,
             ..
         } => {
-            let descr = typedescr.as_ref().expect("VStructInfo: typedescr is None");
-            let size_descr = descr.as_size_descr().expect("VStructInfo: not a SizeDescr");
+            let size_descr = typedescr
+                .as_size_descr()
+                .expect("VStructInfo: not a SizeDescr");
             // resume.py allocate_struct(typedescr) → cpu.bh_new(typedescr)
             let bh_descr = bh_size_descr_from_size_descr(size_descr, 0);
             let ptr = backend.bh_new(&bh_descr);
@@ -12305,9 +12305,7 @@ fn materialize_concrete_virtual_ptr(
             );
             // resume.py allocate_array(length, arraydescr, clear)
             // → cpu.bh_new_array_clear / bh_new_array
-            let descr = arraydescr
-                .as_ref()
-                .expect("resume.py VArrayInfoClear.allocate: self.arraydescr is required");
+            let descr = arraydescr;
             let ad = descr
                 .as_array_descr()
                 .expect("VArrayInfo: not an ArrayDescr");
@@ -12356,9 +12354,7 @@ fn materialize_concrete_virtual_ptr(
             // resume.py array = decoder.allocate_array(self.size,
             // self.arraydescr, clear=True) — uses the live `self.arraydescr`
             // directly.
-            let array_descr = arraydescr
-                .as_ref()
-                .expect("resume.py VArrayStructInfo.allocate: self.arraydescr is required");
+            let array_descr = arraydescr;
             let bh_array = bh_array_descr_from_descr(array_descr);
             // resume.py:749 clear=True → bh_new_array_clear
             let ptr = backend.bh_new_array_clear(*size as i64, &bh_array);
@@ -18803,7 +18799,7 @@ mod tests {
                     .expect("small virtual index is taggable")
             };
             let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(size_descr),
+                descr: size_descr,
                 type_id: 0,
                 known_class: None,
                 fielddescrs: vec![majit_ir::FieldDescrInfo {

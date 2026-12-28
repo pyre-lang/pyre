@@ -26215,7 +26215,7 @@ mod portal_resume_rebuild_tests {
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
             vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(majit_ir::descr::make_size_descr(16)),
+                descr: majit_ir::descr::make_size_descr(16),
                 type_id: 0,
                 known_class: None,
                 fielddescrs: vec![],
@@ -26300,7 +26300,7 @@ mod portal_resume_rebuild_tests {
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
             vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(majit_ir::descr::make_size_descr(16)),
+                descr: majit_ir::descr::make_size_descr(16),
                 type_id: 0,
                 known_class: None,
                 fielddescrs: vec![],
@@ -26378,7 +26378,7 @@ mod portal_resume_rebuild_tests {
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
             vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(size_descr),
+                descr: size_descr,
                 type_id: 0,
                 known_class: None,
                 fielddescrs: vec![majit_ir::FieldDescrInfo {
@@ -26556,7 +26556,7 @@ mod portal_resume_rebuild_tests {
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
             vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(majit_ir::descr::make_size_descr(16)),
+                descr: majit_ir::descr::make_size_descr(16),
                 type_id: 0,
                 known_class: None,
                 fielddescrs: vec![],

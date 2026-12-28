@@ -1467,7 +1467,7 @@ fn jit_state_restore_guard_failure_materializes_virtual_ref_from_resume_state() 
     let mut resume = ResumeDataVirtualAdder::new();
     resume.push_frame(0, 555);
     let virtual_index = resume.add_virtual_struct(
-        Some(typedescr_7),
+        typedescr_7,
         0,
         vec![(
             3,
@@ -1515,7 +1515,7 @@ fn jit_state_restore_guard_failure_materializes_nested_virtual_refs_in_dependenc
     let mut resume = ResumeDataVirtualAdder::new();
     resume.push_frame(0, 556);
     let inner = resume.add_virtual_struct(
-        Some(inner_typedescr),
+        inner_typedescr,
         0,
         vec![(
             0,
@@ -1525,7 +1525,7 @@ fn jit_state_restore_guard_failure_materializes_nested_virtual_refs_in_dependenc
         0,
     );
     let outer = resume.add_virtual_obj(
-        Some(outer_typedescr),
+        outer_typedescr,
         0,
         None,
         vec![
@@ -1584,8 +1584,8 @@ fn jit_state_restore_guard_failure_replays_pending_writes_with_virtual_target_an
     let meta = TestMeta { header_pc: 557 };
     let mut resume = ResumeDataVirtualAdder::new();
     resume.push_frame(0, 557);
-    let parent = resume.add_virtual_struct(Some(parent_typedescr), 0, vec![], vec![], 0);
-    let child = resume.add_virtual_struct(Some(child_typedescr), 0, vec![], vec![], 0);
+    let parent = resume.add_virtual_struct(parent_typedescr, 0, vec![], vec![], 0);
+    let child = resume.add_virtual_struct(child_typedescr, 0, vec![], vec![], 0);
     resume.set_slot_virtual(0, parent);
     resume.set_slot_virtual(1, child);
     let pending_descr: majit_ir::DescrRef = std::sync::Arc::new(
@@ -1738,7 +1738,13 @@ fn jit_state_restore_guard_failure_can_restore_multi_frame_state_via_generic_fra
 
     let mut resume = ResumeDataVirtualAdder::new();
     resume.push_frame(0, 300);
-    let virtual_index = resume.add_virtual_struct(None, 0, vec![], vec![], 0);
+    let virtual_index = resume.add_virtual_struct(
+        std::sync::Arc::new(majit_ir::descr::SimpleSizeDescr::new(0, 16, 1)),
+        0,
+        vec![],
+        vec![],
+        0,
+    );
     resume.set_slot_virtual(0, virtual_index);
     resume.set_slot_constant(1, majit_ir::Const::Int(1));
     resume.push_frame(0, 400);
@@ -1782,7 +1788,13 @@ fn jit_state_restore_guard_failure_reuses_virtual_cache_for_pending_writes() {
 
     let mut resume = ResumeDataVirtualAdder::new();
     resume.push_frame(0, 500);
-    let virtual_index = resume.add_virtual_struct(None, 0, vec![], vec![], 0);
+    let virtual_index = resume.add_virtual_struct(
+        std::sync::Arc::new(majit_ir::descr::SimpleSizeDescr::new(0, 16, 1)),
+        0,
+        vec![],
+        vec![],
+        0,
+    );
     resume.set_slot_virtual(0, virtual_index);
     resume.set_slot_constant(1, majit_ir::Const::Int(1));
     resume.push_frame(0, 600);

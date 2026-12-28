@@ -194,8 +194,8 @@ pub fn opt_descr_arc_ptr_eq(a: &Option<crate::DescrRef>, b: &Option<crate::Descr
 #[derive(Debug, Clone)]
 pub enum ResumeVirtualLayoutSummary {
     Object {
-        /// resume.py:615 self.descr — live SizeDescr, preserved across summary round-trip.
-        descr: Option<crate::DescrRef>,
+        /// resume.py VirtualInfo.__init__ stores self.descr.
+        descr: crate::DescrRef,
         type_id: u32,
         /// info.py:318 _known_class — vtable pointer.
         known_class: Option<i64>,
@@ -204,8 +204,8 @@ pub enum ResumeVirtualLayoutSummary {
         descr_size: usize,
     },
     Struct {
-        /// resume.py:631 self.typedescr — live SizeDescr, preserved across summary round-trip.
-        typedescr: Option<crate::DescrRef>,
+        /// resume.py VStructInfo.__init__ stores self.typedescr.
+        typedescr: crate::DescrRef,
         type_id: u32,
         fields: Vec<(u32, ResumeValueLayoutSummary)>,
         fielddescrs: Vec<crate::FieldDescrInfo>,
@@ -213,16 +213,16 @@ pub enum ResumeVirtualLayoutSummary {
     },
     /// resume.py AbstractVArrayInfo
     Array {
-        /// resume.py:646: self.arraydescr
-        arraydescr: Option<crate::DescrRef>,
+        /// resume.py AbstractVArrayInfo.__init__ asserts arraydescr is not None.
+        arraydescr: crate::DescrRef,
         /// resume.py: VArrayInfoClear.clear=True / VArrayInfoNotClear.clear=False
         clear: bool,
         items: Vec<ResumeValueLayoutSummary>,
     },
     /// resume.py VArrayStructInfo(arraydescr, size, fielddescrs)
     ArrayStruct {
-        /// resume.py:739: self.arraydescr
-        arraydescr: Option<crate::DescrRef>,
+        /// resume.py VArrayStructInfo.__init__ stores self.arraydescr.
+        arraydescr: crate::DescrRef,
         /// resume.py:740: self.fielddescrs
         fielddescrs: Vec<crate::DescrRef>,
         element_fields: Vec<Vec<(u32, ResumeValueLayoutSummary)>>,
