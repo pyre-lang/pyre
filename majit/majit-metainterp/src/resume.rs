@@ -1357,13 +1357,9 @@ pub fn virtual_info_from_rd(rd: &majit_ir::RdVirtualInfo) -> VirtualInfo {
             // FieldDescrInfo.index (stable_field_index of the same
             // offset/size/field_type); keying the vec by that hash makes
             // a later find return the first fieldnum for every duplicate.
-            // resume.py AbstractVirtualStructInfo.debug_prints:
-            // assert len(self.fielddescrs) == len(self.fieldnums)
-            assert_eq!(fielddescrs.len(), fieldnums.len(), "VirtualInfo fieldnums");
-            let fields = fieldnums
-                .iter()
-                .enumerate()
-                .map(|(i, &tagged)| (i as u32, rd_virtual_field_source(tagged)))
+            // for i in range(len(self.fielddescrs)): ... self.fieldnums[i]
+            let fields = (0..fielddescrs.len())
+                .map(|i| (i as u32, rd_virtual_field_source(fieldnums[i])))
                 .collect();
             VirtualInfo::VirtualObj {
                 descr: descr.clone(),
@@ -1381,13 +1377,10 @@ pub fn virtual_info_from_rd(rd: &majit_ir::RdVirtualInfo) -> VirtualInfo {
             fieldnums,
             descr_size,
         } => {
-            // resume.py AbstractVirtualStructInfo.debug_prints:
-            // assert len(self.fielddescrs) == len(self.fieldnums)
-            assert_eq!(fielddescrs.len(), fieldnums.len(), "VStructInfo fieldnums");
-            let fields = fieldnums
-                .iter()
-                .enumerate()
-                .map(|(i, &tagged)| (i as u32, rd_virtual_field_source(tagged)))
+            // resume.py AbstractVirtualStructInfo.setfields:
+            // for i in range(len(self.fielddescrs)): ... self.fieldnums[i]
+            let fields = (0..fielddescrs.len())
+                .map(|i| (i as u32, rd_virtual_field_source(fieldnums[i])))
                 .collect();
             VirtualInfo::VStruct {
                 typedescr: typedescr.clone(),
@@ -1438,18 +1431,15 @@ pub fn virtual_info_from_rd(rd: &majit_ir::RdVirtualInfo) -> VirtualInfo {
             // VArrayStructInfo.allocate reads self.fieldnums[p] for p in
             // range(self.size * len(self.fielddescrs)).
             let num_fields = rd_fielddescrs.len();
-            assert_eq!(
-                fieldnums.len(),
-                *size * num_fields,
-                "VArrayStructInfo fieldnums"
-            );
             let element_fields: Vec<Vec<(u32, VirtualFieldSource)>> = (0..*size)
                 .map(|i| {
                     // for j in range(len(self.fielddescrs)):
-                    fieldnums[i * num_fields..(i + 1) * num_fields]
-                        .iter()
-                        .enumerate()
-                        .map(|(j, &tagged)| (j as u32, rd_virtual_field_source(tagged)))
+                    //     num = self.fieldnums[p]; p += 1
+                    (0..num_fields)
+                        .map(|j| {
+                            let p = i * num_fields + j;
+                            (j as u32, rd_virtual_field_source(fieldnums[p]))
+                        })
                         .collect()
                 })
                 .collect();
