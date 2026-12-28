@@ -4529,11 +4529,17 @@ pub fn dump_rpy_heap(fd: i32) -> Result<bool, i32> {
         .map_or(Ok(false), |hook| hook(fd))
 }
 
+/// `framework.py` `finish_tables` calls `close_table` before
+/// `write_typeid_list`, so the list names every type a later heap dump can
+/// contain. Close the registry here for the same order.
 pub fn get_typeids_text() -> Option<Vec<u8>> {
+    ensure_type_registry_closed();
     ACTIVE_GET_TYPEIDS_TEXT.get().and_then(|hook| hook())
 }
 
+/// The registry is closed first, as in [`get_typeids_text`].
 pub fn get_typeids_list() -> Option<Vec<usize>> {
+    ensure_type_registry_closed();
     ACTIVE_GET_TYPEIDS_LIST.get().and_then(|hook| hook())
 }
 

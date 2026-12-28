@@ -29,6 +29,7 @@ cranelift-native = { workspace = true }
 target-lexicon = { workspace = true }
 parking_lot = { workspace = true }
 region = { workspace = true }
+rustc-hash = { workspace = true }
 
 [dev-dependencies]
 majit-gc = { workspace = true, features = ["gc_box"] }

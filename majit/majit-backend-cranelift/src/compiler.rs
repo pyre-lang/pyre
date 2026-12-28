@@ -2,9 +2,8 @@
 ///
 /// Translates majit IR traces into native code via Cranelift, then
 /// executes them as ordinary function pointers.
-use indexmap::{IndexMap, IndexSet};
 use majit_ir::IndexMapExt;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -39,6 +38,10 @@ use majit_ir::{
     AccumInfo, CallDescr, CompileArena, DescrRef, EffectInfo, FailDescr, GcRef, HandleFailClass,
     InputArgRc, OopSpecIndex, Op, OpCode, OpRc, OpRef, OpTypeIndex, Type, Value,
 };
+
+/// Keys are box numbers, frame positions and descr addresses.
+type IndexMap<K, V> = indexmap::IndexMap<K, V, rustc_hash::FxBuildHasher>;
+type IndexSet<T> = indexmap::IndexSet<T, rustc_hash::FxBuildHasher>;
 
 /// `have_debug_prints` — true only inside a debug section the `MAJIT_LOG`
 /// prefix filter accepts, so a category filter silences these sites.
@@ -906,9 +909,9 @@ fn is_vec_float_producing(opcode: OpCode) -> bool {
 /// Pre-scan ops to find positions that produce vector values.
 fn build_vec_oprefs(ops: &[OpRc], num_inputs: usize) -> IndexSet<u32> {
     if !USE_NATIVE_SIMD {
-        return IndexSet::new();
+        return IndexSet::default();
     }
-    let mut set = IndexSet::new();
+    let mut set = IndexSet::default();
     for (op_idx, op) in ops.iter().enumerate() {
         if is_vec_producing_opcode(op.opcode) {
             let vi = op_var_index(op, op_idx, num_inputs) as u32;
@@ -921,9 +924,9 @@ fn build_vec_oprefs(ops: &[OpRc], num_inputs: usize) -> IndexSet<u32> {
 /// Pre-scan to find which vector-producing positions have float type (F64X2).
 fn build_vec_float_oprefs(ops: &[OpRc], num_inputs: usize) -> IndexSet<u32> {
     if !USE_NATIVE_SIMD {
-        return IndexSet::new();
+        return IndexSet::default();
     }
-    let mut set = IndexSet::new();
+    let mut set = IndexSet::default();
     for (op_idx, op) in ops.iter().enumerate() {
         if is_vec_float_producing(op.opcode) {
             let vi = op_var_index(op, op_idx, num_inputs) as u32;
@@ -2187,7 +2190,7 @@ fn unregister_call_assembler_bridge_tree(fail_descrs: &[DescrRef]) {
 fn collect_call_assembler_expectations(
     ops: &[OpRc],
 ) -> Result<IndexMap<usize, (u64, Arc<JitCellToken>)>, BackendError> {
-    let mut expectations = IndexMap::new();
+    let mut expectations = IndexMap::default();
     for op in ops {
         let opcode = op.opcode;
         if !matches!(
@@ -3169,7 +3172,7 @@ impl PairedSlotStores {
 /// assigned in failarg order (`RegisterManager.loc` / `store_info_on_descr`);
 /// emission is the only thing reordered.
 fn sort_slot_stores<T>(pairs: Vec<(i32, T)>) -> Vec<(i32, T)> {
-    let mut last: IndexMap<i32, T> = IndexMap::new();
+    let mut last: IndexMap<i32, T> = IndexMap::default();
     for (offset, val) in pairs {
         last.insert(offset, val);
     }
@@ -4415,11 +4418,11 @@ extern "C" fn gc_jit_remember_young_pointer_from_array_shim(obj: u64) {
 }
 
 thread_local! {
-    static DECLARED_VARS_DEBUG: std::cell::RefCell<Option<indexmap::IndexSet<u32>>> = const { std::cell::RefCell::new(None) };
+    static DECLARED_VARS_DEBUG: std::cell::RefCell<Option<IndexSet<u32>>> = const { std::cell::RefCell::new(None) };
     /// Op-result variable positions: ops that define a result via def_var.
     /// When an OpRef is both an op-result and a Const-shaped encoding,
     /// the variable takes precedence over the constant.
-    static OP_RESULT_VARS: std::cell::RefCell<Option<indexmap::IndexSet<u32>>> = const { std::cell::RefCell::new(None) };
+    static OP_RESULT_VARS: std::cell::RefCell<Option<IndexSet<u32>>> = const { std::cell::RefCell::new(None) };
     /// `assembler.py` `genop_load_from_gc_table` base for this compile.
     static GC_TABLE_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Entry SSA of that base. `emit_load_gc_table_slot` uses it so the
@@ -4430,8 +4433,8 @@ thread_local! {
     /// OpRef raw. rewrite.py clears `gcrefs_recently_loaded` at LABEL, so a
     /// later failarg must rematerialize the load rather than reuse a
     /// preamble SSA value that is not a LABEL arg.
-    static GC_TABLE_VAR_INDEX: std::cell::RefCell<indexmap::IndexMap<u32, u32>> =
-        std::cell::RefCell::new(indexmap::IndexMap::new());
+    static GC_TABLE_VAR_INDEX: std::cell::RefCell<IndexMap<u32, u32>> =
+        std::cell::RefCell::new(IndexMap::default());
 }
 
 /// RAII guard that restores `GC_TABLE_BASE` / `GC_TABLE_BASE_VAR` /
@@ -4441,7 +4444,7 @@ thread_local! {
 struct GcTableCompileGuard {
     saved_base: usize,
     saved_base_var: Option<Variable>,
-    saved_index: indexmap::IndexMap<u32, u32>,
+    saved_index: IndexMap<u32, u32>,
 }
 
 impl GcTableCompileGuard {
@@ -4685,7 +4688,7 @@ fn last_usage_of(box_: &Operand) -> Option<i32> {
 /// emit skip sees the same live boxes the reverse walk would.
 #[cfg(test)]
 fn rebind_trace_arg_boxes(inputargs: &[InputArgRc], operations: &[OpRc]) {
-    let mut map = IndexMap::<OpRef, Operand>::new();
+    let mut map = IndexMap::<OpRef, Operand>::default();
     fn insert_op_raw(map: &mut IndexMap<OpRef, Operand>, raw: u32, box_: &Operand) {
         map.insert(OpRef::int_op(raw), box_.clone());
         map.insert(OpRef::float_op(raw), box_.clone());
@@ -5362,7 +5365,7 @@ fn validate_oprefs_for_compile(inputargs: &[InputArgRc], ops: &[OpRc]) -> Result
     // recoverable case. Walk the ops in trace order with a single
     // `seen` set; do NOT pre-collect a `defined` set that lets
     // forward-references slip through.
-    let mut seen: indexmap::IndexSet<u32> = indexmap::IndexSet::new();
+    let mut seen: IndexSet<u32> = IndexSet::default();
     for input in inputargs {
         seen.insert(input.index);
     }
@@ -5610,7 +5613,7 @@ fn expected_call_assembler_result_kind(call_descr: &dyn CallDescr) -> Result<u64
 }
 
 fn build_known_values_set(inputargs: &[InputArgRc], ops: &[OpRc]) -> IndexSet<u32> {
-    let mut known = IndexSet::new();
+    let mut known = IndexSet::default();
     for input in inputargs {
         known.insert(input.index);
     }
@@ -5623,7 +5626,7 @@ fn build_known_values_set(inputargs: &[InputArgRc], ops: &[OpRc]) -> IndexSet<u3
 }
 
 fn build_used_vars_set(ops: &[OpRc]) -> IndexSet<u32> {
-    let mut used = IndexSet::new();
+    let mut used = IndexSet::default();
     for op in ops {
         for arg in op.getarglist() {
             if !arg.is_none() && !arg.is_constant() {
@@ -5647,7 +5650,7 @@ fn build_force_token_set(_inputargs: &[InputArgRc], _ops: &[OpRc]) -> IndexSet<u
     // copies in the ordinary Ref root set so moving collectors update them.
     // The empty compatibility set leaves the existing exit-layout plumbing in
     // place while giving FORCE_TOKEN the same treatment as every other Ref.
-    IndexSet::new()
+    IndexSet::default()
 }
 
 /// Auxiliary LABEL type overrides on top of `OpTypeIndex`.
@@ -5669,8 +5672,8 @@ fn build_type_overrides(
     ops: &[OpRc],
     type_index: &OpTypeIndex<'_, OpRc, InputArgRc>,
 ) -> (IndexMap<u32, Type>, IndexMap<u32, usize>) {
-    let mut overrides: IndexMap<u32, Type> = IndexMap::new();
-    let mut op_def_positions: IndexMap<u32, usize> = IndexMap::new();
+    let mut overrides: IndexMap<u32, Type> = IndexMap::default();
+    let mut op_def_positions: IndexMap<u32, usize> = IndexMap::default();
 
     for (op_idx, op) in ops.iter().enumerate() {
         let result_type = op.result_type();
@@ -5701,7 +5704,7 @@ fn build_type_overrides(
     // Key by `descr_identity` (`x86/regalloc.py consider_jump`,
     // `x86/assembler.py closing_jump` / `fixup_target_tokens`):
     // `Descr::index` is not unique across distinct TargetToken objects.
-    let mut label_by_descr: IndexMap<usize, usize> = IndexMap::new();
+    let mut label_by_descr: IndexMap<usize, usize> = IndexMap::default();
     let mut jumps_by_descr: Vec<(usize, usize)> = Vec::new();
     for (op_idx, op) in ops.iter().enumerate() {
         if op.opcode == OpCode::Label {
@@ -5799,7 +5802,7 @@ fn lookup_type_at(
 /// allocator to spill the hot induction variables. The x86 backend applies
 /// this test at every LABEL, so do the same here.
 fn compute_loop_phi_keep(ops: &[OpRc], label_indices: &[usize]) -> IndexMap<usize, Vec<bool>> {
-    let mut last_real_use: IndexMap<u32, usize> = IndexMap::new();
+    let mut last_real_use: IndexMap<u32, usize> = IndexMap::default();
     for (op_idx, op) in ops.iter().enumerate() {
         if matches!(op.opcode, OpCode::Label | OpCode::Jump) {
             continue;
@@ -5814,7 +5817,7 @@ fn compute_loop_phi_keep(ops: &[OpRc], label_indices: &[usize]) -> IndexMap<usiz
         }
     }
 
-    let mut keep_by_label = IndexMap::new();
+    let mut keep_by_label = IndexMap::default();
     for &label_idx in label_indices {
         // A LABEL reached only by a terminator has no fall-through site to seed
         // its frame slot. LABEL 0 cannot have a non-inputarg producer before it.
@@ -5851,7 +5854,7 @@ fn compute_loop_phi_keep(ops: &[OpRc], label_indices: &[usize]) -> IndexMap<usiz
             continue;
         }
 
-        let mut redefined: IndexSet<u32> = IndexSet::new();
+        let mut redefined: IndexSet<u32> = IndexSet::default();
         for op in ops.iter().skip(label_idx + 1) {
             if op.result_type() != Type::Void {
                 let result = op.pos().get();
@@ -5914,7 +5917,7 @@ fn compute_loop_phi_keep(ops: &[OpRc], label_indices: &[usize]) -> IndexMap<usiz
                 .filter_map(|&li| ops[li].getdescr().map(|d| majit_ir::descr_identity(&d)))
                 .collect();
             loop {
-                let mut escapes: IndexSet<u32> = IndexSet::new();
+                let mut escapes: IndexSet<u32> = IndexSet::default();
                 for (idx, op) in ops.iter().enumerate() {
                     if idx <= label_idx || op.opcode != OpCode::Jump {
                         continue;
@@ -6022,7 +6025,7 @@ fn build_ref_root_slots(
     overrides: &IndexMap<u32, Type>,
     force_tokens: &IndexSet<u32>,
 ) -> Result<Vec<(Operand, usize)>, BackendError> {
-    let mut seen = IndexSet::new();
+    let mut seen = IndexSet::default();
     let mut slots = Vec::new();
 
     // `regalloc.py` `v.type == REF`: a frame slot is a GC root because of
@@ -6060,7 +6063,7 @@ fn build_ref_root_slots(
     // optimizer replaced with constants (e.g. guard_value'd code/namespace)
     // are never referenced by ops — they don't need GC root slots.
     // Build the set of inputarg OpRef raw values actually used in ops.
-    let mut used_inputargs: IndexSet<u32> = IndexSet::new();
+    let mut used_inputargs: IndexSet<u32> = IndexSet::default();
     for op in ops.iter() {
         for arg in op.getarglist().iter().chain(
             op.getfailargs()
@@ -7093,14 +7096,12 @@ fn live_ref_root_slots_at(
     position: usize,
     ref_root_slots: &[(Operand, usize)],
     defined_ref_vars: &IndexSet<u32>,
-) -> Vec<(Operand, usize)> {
+) -> Vec<(u32, usize)> {
     ref_root_slots
         .iter()
-        .filter(|(box_, _)| {
-            defined_ref_vars.contains(&box_.to_opref().raw())
-                && last_usage_of(box_).is_some_and(|u| u >= position as i32)
-        })
-        .cloned()
+        .filter(|(box_, _)| last_usage_of(box_).is_some_and(|u| u >= position as i32))
+        .map(|(box_, slot)| (box_.to_opref().raw(), *slot))
+        .filter(|(var_idx, _)| defined_ref_vars.contains(var_idx))
         .collect()
 }
 
@@ -12534,7 +12535,7 @@ impl CraneliftMut {
                 fixed_area,
             )
         } else {
-            IndexMap::new()
+            IndexMap::default()
         };
         let mut bind_occupied: IndexSet<usize> = bind_homes.values().copied().collect();
         let absolute_homes = is_bridge;
@@ -12569,7 +12570,7 @@ impl CraneliftMut {
         //    typing must round-trip through resume. FORCE_TOKEN is a Ref and uses
         //    the forwarded ref-root home.
         if !loop_phi_keep_by_label.is_empty() {
-            let input_idxs: indexmap::IndexSet<u32> = inputargs.iter().map(|ia| ia.index).collect();
+            let input_idxs: IndexSet<u32> = inputargs.iter().map(|ia| ia.index).collect();
             loop_phi_keep_by_label.retain(|&label_idx, keep| {
                 let label_args = ops[label_idx].getarglist();
                 for (i, keep) in keep.iter_mut().enumerate() {
@@ -12609,15 +12610,15 @@ impl CraneliftMut {
                 keep.iter().any(|keep| !keep)
             });
         }
-        let mut bridge_home_intervals: IndexMap<u32, (usize, usize)> = IndexMap::new();
-        let mut bridge_var_slots: IndexMap<u32, usize> = IndexMap::new();
+        let mut bridge_home_intervals: IndexMap<u32, (usize, usize)> = IndexMap::default();
+        let mut bridge_var_slots: IndexMap<u32, usize> = IndexMap::default();
         let identity_floor = if absolute_homes {
             max_label_arity(ops)
         } else {
             0
         };
         let demoted_home_index = if absolute_homes {
-            let mut demoted_vars: IndexSet<u32> = IndexSet::new();
+            let mut demoted_vars: IndexSet<u32> = IndexSet::default();
             for (&li, keep) in &loop_phi_keep_by_label {
                 for (_, raw) in nonref_demoted_positions(li, keep, ops, &ref_root_slots) {
                     demoted_vars.insert(raw);
@@ -12644,7 +12645,7 @@ impl CraneliftMut {
                 }
             }
             ref_root_slots = project_ref_root_slots(&ref_root_boxes);
-            let mut demoted = IndexMap::new();
+            let mut demoted = IndexMap::default();
             for &var in &demoted_vars {
                 if let Some(&home) = var_slots.get(&var) {
                     demoted.insert(var, home);
@@ -12666,7 +12667,7 @@ impl CraneliftMut {
                 let ref_vars: IndexSet<u32> =
                     ref_root_slots.iter().map(|&(var_idx, _)| var_idx).collect();
                 let demoted_vars: IndexSet<u32> = demoted.keys().copied().collect();
-                let empty_bind = IndexMap::new();
+                let empty_bind = IndexMap::default();
                 let (var_slots, _) = assign_bridge_homes_linear_scan(
                     &intervals,
                     &empty_bind,
@@ -12680,7 +12681,7 @@ impl CraneliftMut {
                     }
                 }
                 ref_root_slots = project_ref_root_slots(&ref_root_boxes);
-                let mut packed = IndexMap::new();
+                let mut packed = IndexMap::default();
                 for raw in demoted.keys().copied() {
                     if let Some(&home) = var_slots.get(&raw) {
                         packed.insert(raw, home);
@@ -12914,13 +12915,13 @@ impl CraneliftMut {
             .filter(|input| input.tp.get() == Type::Ref && !force_tokens.contains(&input.index))
             .map(|input| input.index)
             .collect();
-        let mut synced_ref_vars: IndexSet<u32> = IndexSet::new();
-        let mut stale_ref_vars: IndexSet<u32> = IndexSet::new();
+        let mut synced_ref_vars: IndexSet<u32> = IndexSet::default();
+        let mut stale_ref_vars: IndexSet<u32> = IndexSet::default();
         // regalloc.py `fm.bindings` for the boxes `before_call` publishes into
         // the dense `jf_frame` area: slot index → the box living there. Read by
         // `get_gcmap` so the published words keep being forwarded for as long
         // as `is_still_alive` holds, not only across the call that wrote them.
-        let mut dense_ref_bindings: IndexMap<usize, Operand> = IndexMap::new();
+        let mut dense_ref_bindings: IndexMap<usize, Operand> = IndexMap::default();
 
         // regalloc.py compute_vars_longevity — last_usage lives on each
         // producer box. get_gcmap / next_op_can_accept_cc read it there.
@@ -13280,7 +13281,7 @@ impl CraneliftMut {
         // Packed into the same tail as ref-roots (`assign_bridge_homes_linear_scan`).
         let nonref_home_base_ofs = ref_root_base_ofs;
         let demoted_nonref_positions_by_label: IndexMap<usize, Vec<(usize, u32, i32)>> = {
-            let mut m: IndexMap<usize, Vec<(usize, u32, i32)>> = IndexMap::new();
+            let mut m: IndexMap<usize, Vec<(usize, u32, i32)>> = IndexMap::default();
             for (&label_idx, keep) in &loop_phi_keep_by_label {
                 let mut positions = Vec::new();
                 for (i, raw) in nonref_demoted_positions(label_idx, keep, ops, &ref_root_slots) {
@@ -13302,7 +13303,7 @@ impl CraneliftMut {
         // code emission reaches a LABEL whose fall-through path has seeded the
         // root slot. Guard emission receives it explicitly; nested compilation
         // therefore cannot observe or overwrite another trace's state.
-        let mut demoted_failarg_slots: IndexMap<u32, i32> = IndexMap::new();
+        let mut demoted_failarg_slots: IndexMap<u32, i32> = IndexMap::default();
 
         if std::env::var_os("MAJIT_DUMP_CLIF").is_some() {
             for &li in &label_indices {
@@ -13318,9 +13319,8 @@ impl CraneliftMut {
         // Collect all variable declarations into a map (index -> type)
         // before declaring them sequentially. Cranelift 0.130 declare_var
         // returns auto-assigned indices, so we must declare in order 0..max.
-        let mut var_types: indexmap::IndexMap<u32, cranelift_codegen::ir::Type> =
-            indexmap::IndexMap::new();
-        let mut declared_vars = indexmap::IndexSet::new();
+        let mut var_types: IndexMap<u32, cranelift_codegen::ir::Type> = IndexMap::default();
+        let mut declared_vars = IndexSet::default();
 
         // Always declare inputarg variables, even when the trace starts
         // with a LABEL (preamble peeling). Preamble guards reference
@@ -13427,8 +13427,8 @@ impl CraneliftMut {
         // deterministic. Nested compiles each own the map on their stack.
         let mut var_keys: Vec<u32> = var_types.keys().copied().collect();
         var_keys.sort_unstable();
-        let mut opref_var_map: indexmap::IndexMap<u32, Variable> =
-            indexmap::IndexMap::with_capacity(var_keys.len());
+        let mut opref_var_map: IndexMap<u32, Variable> =
+            IndexMap::with_capacity_and_hasher(var_keys.len(), Default::default());
         for opref_idx in var_keys {
             let ty = var_types.get(&opref_idx).copied().unwrap_or(cl_types::I64);
             let returned_var = builder.declare_var(ty);
@@ -13472,7 +13472,7 @@ impl CraneliftMut {
         });
 
         // Save op-result positions for resolve_opref collision handling.
-        let mut op_result_positions = indexmap::IndexSet::new();
+        let mut op_result_positions = IndexSet::default();
         for ia in inputargs {
             op_result_positions.insert(ia.index);
         }
@@ -14351,14 +14351,15 @@ impl CraneliftMut {
                     | OpCode::CallAssemblerF
                     | OpCode::CallAssemblerN
             );
-            let live_ref_root_slots =
-                live_ref_root_slots_at(op_idx, &ref_root_boxes, &defined_ref_vars);
-            let live_ref_root_raw: Vec<(u32, usize)> = live_ref_root_slots
-                .iter()
-                .map(|(box_, slot)| (box_.to_opref().raw(), *slot))
-                .collect();
+            // regalloc.py reads the live bindings in `before_call` and
+            // `get_gcmap`, which only the `consider_*` of an op that can
+            // collect calls. Both walk every ref root, so an op that never
+            // asks for them must not pay for them.
+            let live_ref_root_raw = LazyCell::new(|| {
+                live_ref_root_slots_at(op_idx, &ref_root_boxes, &defined_ref_vars)
+            });
             // Every path of these calls runs `spill_ref_roots` over
-            // `live_ref_root_slots` before the call; a CALL_MAY_FORCE does so
+            // `live_ref_root_raw` before the call; a CALL_MAY_FORCE does so
             // only when its callee can collect (`emit_indirect_call_from_parts`).
             let spills_ref_roots = match op.opcode {
                 OpCode::CallMayForceI
@@ -14384,9 +14385,9 @@ impl CraneliftMut {
                     .get_mut(guard_idx)
                     .filter(|info| info.source_op_index == op_idx + 1)
             {
-                let spilled: IndexSet<u32> = live_ref_root_slots
+                let spilled: IndexSet<u32> = live_ref_root_raw
                     .iter()
-                    .map(|(box_, _)| box_.to_opref().raw())
+                    .map(|&(var_idx, _)| var_idx)
                     .filter(|&var_idx| var_idx != vi)
                     .chain(stale_ref_vars.iter().copied())
                     .collect();
@@ -14418,16 +14419,18 @@ impl CraneliftMut {
             };
             // regalloc.py:1089-1106 get_gcmap: per-call-site gcmap
             // marking the alive ref root slots at this position.
-            let per_call_gcmap = get_gcmap(
-                &mut gcmaps,
-                op_idx,
-                ref_root_gcmap_base,
-                pre_call_failarg_slots,
-                &dense_ref_bindings,
-                &ref_root_boxes,
-                &defined_ref_vars,
-                &demoted_failarg_slots,
-            );
+            let per_call_gcmap = LazyCell::new(|| {
+                get_gcmap(
+                    &mut gcmaps,
+                    op_idx,
+                    ref_root_gcmap_base,
+                    pre_call_failarg_slots,
+                    &dense_ref_bindings,
+                    &ref_root_boxes,
+                    &defined_ref_vars,
+                    &demoted_failarg_slots,
+                )
+            });
 
             match op.opcode {
                 // ── Integer arithmetic ──
@@ -15946,7 +15949,7 @@ impl CraneliftMut {
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
-                        per_call_gcmap,
+                        *per_call_gcmap,
                     );
                     if let Some(result) = call_result {
                         builder.def_var(var(&opref_var_map, vi), result);
@@ -15981,6 +15984,8 @@ impl CraneliftMut {
                 | OpCode::CallAssemblerR
                 | OpCode::CallAssemblerF
                 | OpCode::CallAssemblerN => {
+                    // Taken before the publish below rebinds the dense slots.
+                    let per_call_gcmap = *per_call_gcmap;
                     let descr = op.getdescr().ok_or_else(|| {
                         unsupported_semantics(op.opcode, "call-assembler op must have a descriptor")
                     })?;
@@ -16521,6 +16526,8 @@ impl CraneliftMut {
                 | OpCode::CallMayForceR
                 | OpCode::CallMayForceF
                 | OpCode::CallMayForceN => {
+                    // Taken before the publish below rebinds the dense slots.
+                    let per_call_gcmap = *per_call_gcmap;
                     // x86/assembler.py _genop_call_may_force:
                     //   self._store_force_index(self._find_nearby_operation(+1))
                     //   self._genop_call(op, arglocs, result_loc)
@@ -16612,6 +16619,8 @@ impl CraneliftMut {
                 }
 
                 OpCode::CallReleaseGilI | OpCode::CallReleaseGilF | OpCode::CallReleaseGilN => {
+                    // Taken before the publish below rebinds the dense slots.
+                    let per_call_gcmap = *per_call_gcmap;
                     // x86/assembler.py _genop_call_release_gil:
                     //   self._store_force_index(self._find_nearby_operation(+1))
                     //   self._genop_call(op, arglocs, result_loc, is_call_release_gil=True)
@@ -16856,7 +16865,7 @@ impl CraneliftMut {
                                 &stale_ref_vars,
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
-                                per_call_gcmap,
+                                *per_call_gcmap,
                                 stub_addr,
                             );
                         } else {
@@ -16879,7 +16888,7 @@ impl CraneliftMut {
                                 &stale_ref_vars,
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
-                                per_call_gcmap,
+                                *per_call_gcmap,
                             );
                             jf_ptr = reloaded_jf.expect("cond_call is collecting");
                             builder.ins().set_pinned_reg(jf_ptr);
@@ -16981,7 +16990,7 @@ impl CraneliftMut {
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
-                            per_call_gcmap,
+                            *per_call_gcmap,
                         );
                         if let Some(result) = result {
                             call_result = result;
@@ -17119,7 +17128,7 @@ impl CraneliftMut {
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
                         );
-                        emit_push_gcmap(&mut builder, jf_ptr, per_call_gcmap);
+                        emit_push_gcmap(&mut builder, jf_ptr, *per_call_gcmap);
                         let slow_r = emit_host_call(
                             module,
                             &mut builder,
@@ -17136,7 +17145,7 @@ impl CraneliftMut {
                             ptr_type,
                             call_conv,
                         );
-                        emit_pop_gcmap(&mut builder, jf_ptr_slow, per_call_gcmap);
+                        emit_pop_gcmap(&mut builder, jf_ptr_slow, *per_call_gcmap);
                         reload_ref_roots(
                             &mut builder,
                             &opref_var_map,
@@ -17196,7 +17205,7 @@ impl CraneliftMut {
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
-                            per_call_gcmap,
+                            *per_call_gcmap,
                             gc_alloc_nursery_headerless_shim as *const () as usize,
                             &[size],
                             Some(cl_types::I64),
@@ -17327,7 +17336,7 @@ impl CraneliftMut {
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
                         );
-                        emit_push_gcmap(&mut builder, jf_ptr, per_call_gcmap);
+                        emit_push_gcmap(&mut builder, jf_ptr, *per_call_gcmap);
                         let ps = builder
                             .ins()
                             .iadd_imm_s(size_total, -(GcHeader::SIZE as i64));
@@ -17348,7 +17357,7 @@ impl CraneliftMut {
                             ptr_type,
                             call_conv,
                         );
-                        emit_pop_gcmap(&mut builder, jf_ptr_slow, per_call_gcmap);
+                        emit_pop_gcmap(&mut builder, jf_ptr_slow, *per_call_gcmap);
                         reload_ref_roots(
                             &mut builder,
                             &opref_var_map,
@@ -17521,7 +17530,7 @@ impl CraneliftMut {
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
                     );
-                    emit_push_gcmap(&mut builder, jf_ptr, per_call_gcmap);
+                    emit_push_gcmap(&mut builder, jf_ptr, *per_call_gcmap);
                     let slow_result = emit_host_call(
                         module,
                         &mut builder,
@@ -17534,7 +17543,7 @@ impl CraneliftMut {
                     .expect("GC varsize allocation helper must return a value");
                     let jf_ptr_slow =
                         emit_reload_frame_if_necessary(module, &mut builder, ptr_type, call_conv);
-                    emit_pop_gcmap(&mut builder, jf_ptr_slow, per_call_gcmap);
+                    emit_pop_gcmap(&mut builder, jf_ptr_slow, *per_call_gcmap);
                     reload_ref_roots(
                         &mut builder,
                         &opref_var_map,
@@ -17658,7 +17667,7 @@ impl CraneliftMut {
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
                     );
-                    emit_push_gcmap(&mut builder, jf_ptr, per_call_gcmap);
+                    emit_push_gcmap(&mut builder, jf_ptr, *per_call_gcmap);
                     let size = builder
                         .ins()
                         .iadd_imm_s(size_total, -(GcHeader::SIZE as i64));
@@ -17674,7 +17683,7 @@ impl CraneliftMut {
                     .expect("GC frame allocation helper must return a value");
                     let jf_ptr_slow =
                         emit_reload_frame_if_necessary(module, &mut builder, ptr_type, call_conv);
-                    emit_pop_gcmap(&mut builder, jf_ptr_slow, per_call_gcmap);
+                    emit_pop_gcmap(&mut builder, jf_ptr_slow, *per_call_gcmap);
                     reload_ref_roots(
                         &mut builder,
                         &opref_var_map,
@@ -19665,7 +19674,7 @@ impl CraneliftMut {
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
                             );
-                            emit_push_gcmap(&mut builder, jf_ptr, per_call_gcmap);
+                            emit_push_gcmap(&mut builder, jf_ptr, *per_call_gcmap);
                             let slow_obj = emit_host_call(
                                 module,
                                 &mut builder,
@@ -19682,7 +19691,7 @@ impl CraneliftMut {
                                 ptr_type,
                                 call_conv,
                             );
-                            emit_pop_gcmap(&mut builder, jf_ptr_slow, per_call_gcmap);
+                            emit_pop_gcmap(&mut builder, jf_ptr_slow, *per_call_gcmap);
                             reload_ref_roots(
                                 &mut builder,
                                 &opref_var_map,
@@ -19811,7 +19820,7 @@ impl CraneliftMut {
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
-                        per_call_gcmap,
+                        *per_call_gcmap,
                         gc_alloc_varsize_shim as *const () as usize,
                         &[base_size, item_size, length, type_id],
                         Some(cl_types::I64),
@@ -19969,7 +19978,7 @@ impl CraneliftMut {
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
-                        per_call_gcmap,
+                        *per_call_gcmap,
                         gc_alloc_lowlevel_string_shim as *const () as usize,
                         &[type_id, base_size, item_size, len],
                         Some(cl_types::I64),
@@ -19991,6 +20000,7 @@ impl CraneliftMut {
                 }
             }
 
+            drop(live_ref_root_raw);
             if op.result_type() == Type::Ref && !force_tokens.contains(&vi) {
                 defined_ref_vars.insert(vi);
             }
@@ -20582,8 +20592,8 @@ fn compute_bridge_home_intervals(
     home_vars: &IndexSet<u32>,
 ) -> IndexMap<u32, (usize, usize)> {
     let num_inputs = inputargs.len();
-    let mut start: IndexMap<u32, usize> = IndexMap::new();
-    let mut last_use: IndexMap<u32, usize> = IndexMap::new();
+    let mut start: IndexMap<u32, usize> = IndexMap::default();
+    let mut last_use: IndexMap<u32, usize> = IndexMap::default();
     for ia in inputargs {
         if home_vars.contains(&ia.index) {
             start.insert(ia.index, 0);
@@ -20610,7 +20620,7 @@ fn compute_bridge_home_intervals(
             }
         }
     }
-    let mut intervals = IndexMap::new();
+    let mut intervals = IndexMap::default();
     for &var in home_vars {
         let s = start.get(&var).copied().unwrap_or(0);
         let e = last_use.get(&var).copied().unwrap_or(s);
@@ -20648,10 +20658,10 @@ fn assign_bridge_homes_linear_scan(
         let bind_first = if bind_homes.contains_key(var) { 0 } else { 1 };
         (s, bind_first, *var)
     });
-    let mut occupied: IndexSet<usize> = IndexSet::new();
+    let mut occupied: IndexSet<usize> = IndexSet::default();
     let mut active: Vec<(usize, usize, u32)> = Vec::new();
-    let mut var_slots: IndexMap<u32, usize> = IndexMap::new();
-    let mut all_assigned: IndexSet<usize> = IndexSet::new();
+    let mut var_slots: IndexMap<u32, usize> = IndexMap::default();
+    let mut all_assigned: IndexSet<usize> = IndexSet::default();
     for var in order {
         let (start, last_use) = intervals[&var];
         let mut ended: Vec<usize> = Vec::new();
@@ -20708,7 +20718,7 @@ fn bridge_exit_dense_occupied(
     homes: &FailArgHomes<'_>,
     finish_arity: usize,
 ) -> IndexSet<usize> {
-    let mut occ = IndexSet::new();
+    let mut occ = IndexSet::default();
     if !homes.absolute_homes {
         return occ;
     }
@@ -20744,7 +20754,7 @@ fn bridge_bind_homes(
     source_slots: &[usize],
     fixed_area: usize,
 ) -> IndexMap<u32, usize> {
-    let mut homes = IndexMap::new();
+    let mut homes = IndexMap::default();
     for (i, ia) in inputargs.iter().enumerate() {
         let slot = source_slots.get(i).copied().unwrap_or(i);
         // `rebuild_faillocs_from_descr` REGISTER case: a parent location
@@ -20826,7 +20836,7 @@ fn pack_fail_locs(
     if identity {
         return ((0..fail_arg_refs.len()).collect(), fail_arg_refs.len());
     }
-    let mut box_to_dense: IndexMap<u32, usize> = IndexMap::new();
+    let mut box_to_dense: IndexMap<u32, usize> = IndexMap::default();
     let mut used: IndexSet<usize> = extra_occupied.iter().copied().collect();
     if homes.absolute_homes {
         // Live homes arrive in `extra_occupied`. Also pin this guard's own
@@ -20877,7 +20887,7 @@ fn demoted_home_index_map(
     mut occupied: Option<&mut IndexSet<usize>>,
     start: usize,
 ) -> IndexMap<u32, usize> {
-    let mut map = IndexMap::new();
+    let mut map = IndexMap::default();
     let mut next = 0usize;
     for (&label_idx, keep) in loop_phi_keep_by_label {
         for (_i, raw) in nonref_demoted_positions(label_idx, keep, ops, ref_root_slots) {
@@ -24617,7 +24627,7 @@ mod tests {
                         && tok.bytes().nth(5).is_some_and(|b| b.is_ascii_digit())
                 })
         }
-        let cold_blocks: indexmap::IndexSet<&str> = clif
+        let cold_blocks: IndexSet<&str> = clif
             .lines()
             .map(str::trim)
             .filter(|t| t.starts_with("block") && t.ends_with(':') && t.contains("cold"))
@@ -24625,7 +24635,7 @@ mod tests {
             .collect();
         let mut slt: Option<&str> = None;
         let mut slt_uextend = false;
-        let mut sge_names = indexmap::IndexSet::new();
+        let mut sge_names = IndexSet::default();
         let mut fail_first = false;
         for line in clif.lines() {
             let t = line.trim();
@@ -38975,10 +38985,10 @@ mod tests {
         let i1 = OpRef::input_arg_int(1);
         let r0 = OpRef::input_arg_ref(0);
         let roots = [(0u32, 0usize)];
-        let demoted: IndexMap<u32, usize> = IndexMap::new();
+        let demoted: IndexMap<u32, usize> = IndexMap::default();
 
-        let empty_bind = IndexMap::new();
-        let empty_occ = IndexSet::new();
+        let empty_bind = IndexMap::default();
+        let empty_occ = IndexSet::default();
         let loop_homes = FailArgHomes {
             ref_root_slots: &[],
             demoted_home_index: &demoted,
@@ -39017,7 +39027,7 @@ mod tests {
 
         // Bridge bind set: a failarg that is an inputarg maps to its home;
         // a new box takes the lowest slot not in this guard's resident homes.
-        let mut bind = IndexMap::new();
+        let mut bind = IndexMap::default();
         bind.insert(i0.raw(), 2);
         let occupied: IndexSet<usize> = std::iter::once(2).collect();
         let bridge_homes = FailArgHomes {
@@ -39044,7 +39054,7 @@ mod tests {
             mk_op(OpCode::Label, &[i0, i1], 0, &arena),
             mk_op(OpCode::Label, &[i0, i1], 1, &arena),
         ];
-        let mut keep = IndexMap::new();
+        let mut keep = IndexMap::default();
         keep.insert(0, vec![false, false]);
         keep.insert(1, vec![false, false]);
         let map = demoted_home_index_map(&keep, &ops, &[], None, 0);
@@ -39087,15 +39097,15 @@ mod tests {
                 &arena,
             ),
         ];
-        let mut home_vars = IndexSet::new();
+        let mut home_vars = IndexSet::default();
         home_vars.insert(1);
         home_vars.insert(3);
         let intervals = compute_bridge_home_intervals(&inputargs, &ops, &home_vars);
-        let mut refs = IndexSet::new();
+        let mut refs = IndexSet::default();
         refs.insert(1);
         refs.insert(3);
-        let demoted = IndexSet::new();
-        let empty_bind = IndexMap::new();
+        let demoted = IndexSet::default();
+        let empty_bind = IndexMap::default();
         let (slots, _) =
             assign_bridge_homes_linear_scan(&intervals, &empty_bind, &refs, &demoted, 0);
         let span = slots.values().copied().max().map(|s| s + 1).unwrap_or(0);
@@ -39121,14 +39131,14 @@ mod tests {
     fn test_assign_bridge_ref_root_slots_starts_at_fixed_area() {
         let _test_gil = crate::test_gil();
         let mut slots = [(0u32, 99usize)];
-        let bind = IndexMap::new();
-        let mut occupied = IndexSet::new();
+        let bind = IndexMap::default();
+        let mut occupied = IndexSet::default();
         assign_bridge_ref_root_slots(&mut slots, &bind, &mut occupied, 1);
         assert_eq!(slots[0].1, 1);
         assert!(occupied.contains(&1));
         assert!(!occupied.contains(&0));
 
-        let mut bound = IndexMap::new();
+        let mut bound = IndexMap::default();
         bound.insert(0u32, 4usize);
         let mut occupied = std::iter::once(4usize).collect();
         let mut slots = [(0u32, 99usize)];
@@ -39173,7 +39183,7 @@ mod tests {
                 &arena,
             ),
         ];
-        let mut home_vars = IndexSet::new();
+        let mut home_vars = IndexSet::default();
         for ia in &inputargs {
             home_vars.insert(ia.index);
         }
@@ -39185,14 +39195,14 @@ mod tests {
         assert_eq!(intervals.get(&3), Some(&(0, 1)));
         assert_eq!(intervals.get(&6), Some(&(2, 3)));
 
-        let mut bind = IndexMap::new();
+        let mut bind = IndexMap::default();
         bind.insert(0, 0);
         bind.insert(1, 1);
         bind.insert(2, 2);
         bind.insert(3, 3);
-        let mut refs = IndexSet::new();
+        let mut refs = IndexSet::default();
         refs.insert(6);
-        let demoted = IndexSet::new();
+        let demoted = IndexSet::default();
         let (slots, assigned) =
             assign_bridge_homes_linear_scan(&intervals, &bind, &refs, &demoted, 0);
         assert_eq!(slots.get(&6), Some(&0), "new Ref reuses the dead bind home");
@@ -39230,7 +39240,7 @@ mod tests {
                 &arena,
             ),
         ];
-        let mut home_vars = IndexSet::new();
+        let mut home_vars = IndexSet::default();
         home_vars.insert(0);
         home_vars.insert(1);
         let intervals = compute_bridge_home_intervals(&inputargs, &ops, &home_vars);
@@ -39274,17 +39284,17 @@ mod tests {
                 &arena,
             ),
         ];
-        let mut home_vars = IndexSet::new();
+        let mut home_vars = IndexSet::default();
         home_vars.insert(0);
         home_vars.insert(1);
         home_vars.insert(3);
         let intervals = compute_bridge_home_intervals(&inputargs, &ops, &home_vars);
-        let mut bind = IndexMap::new();
+        let mut bind = IndexMap::default();
         bind.insert(0, 0);
         bind.insert(1, 1);
-        let mut refs = IndexSet::new();
+        let mut refs = IndexSet::default();
         refs.insert(3);
-        let demoted = IndexSet::new();
+        let demoted = IndexSet::default();
         let identity_floor = max_label_arity(&ops);
         assert_eq!(identity_floor, 1);
         let (slots, _) =

@@ -1943,6 +1943,7 @@ dependencies = [
  "majit-rlib",
  "parking_lot",
  "region",
+ "rustc-hash",
  "smallvec",
  "target-lexicon",
 ]

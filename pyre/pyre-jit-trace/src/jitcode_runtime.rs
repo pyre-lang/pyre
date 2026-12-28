@@ -2375,16 +2375,21 @@ pub fn materialize_gccache_owned_descrs() {
     }
 }
 
-/// Trace-start publication plus a drain of unresolved tids.
+/// Mint every build-time descr that names a collector type, then drain the
+/// unresolved tids.
 ///
 /// `ensure_type_registry_closed` (`gctypelayout.py` `encode_type_shapes_now`)
-/// runs this before `freeze_types`. Kind-0 decode is its own `Once`;
-/// collector tid stamping is a second `Once` entered only after a
-/// collector exists. This drain still walks unresolved entries so an
-/// EffectInfo / rehydrate mint that skipped mint-time `init_size_descr`
-/// (no GIL, inside `gc_op`, or no collector) is stamped before freeze.
+/// runs this before `freeze_types`. EffectInfo members are minted here too:
+/// upstream's `effectinfo.py` `effectinfo_from_writeanalyze` asks
+/// `cpu.fielddescrof` / `cpu.arraydescrof` during translation, before
+/// `framework.py` `finish_tables` closes the table. A trace runs the
+/// rehydrate before it closes the registry, so this call is a `Once` hit
+/// there; it does the work when something else closes the registry first.
+/// The drain walks unresolved entries again so a mint that skipped
+/// `init_size_descr` (no GIL, inside `gc_op`, or no collector) is stamped
+/// before freeze.
 pub fn materialize_gccache_owned_descrs_before_freeze() {
-    materialize_gccache_owned_descrs();
+    rehydrate_build_descr_raw_sets();
     drain_unresolved_gccache_tids();
     crate::descr::refresh_pyre_class_vtable_tids();
 }
@@ -2591,12 +2596,12 @@ fn register_array_layout(
 /// [`crate::state::blackhole_control_opcodes`],
 /// [`crate::state::setup_indirectcalltargets`],
 /// [`crate::state::bytecode_for_address`].  An interpreter that never traces
-/// never runs it.  Kind-0 minting is not in that set:
+/// never runs it, unless it reads the type id table: the type-registry close
+/// hook runs this pass as well.  Kind-0 minting is not in that set:
 /// [`materialize_gccache_owned_descrs`] runs from
-/// `publish_kind0_descrs_before_trace` before the portal walk, and from the
-/// type-registry close hook. A process that never traces does not decode
-/// the table. The call below is the `Once` hitting an already-published
-/// table, then the EffectInfo and Call passes.
+/// `publish_kind0_descrs_before_trace` before the portal walk. A process that
+/// does neither does not decode the table. The call below is the `Once`
+/// hitting an already-published table, then the EffectInfo and Call passes.
 ///
 /// **Its size is not currently measured, and two obvious instruments cannot
 /// measure it.**  Allocation here is mmap-backed, so `malloc_history` / `heap`
