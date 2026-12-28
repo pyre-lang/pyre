@@ -49,6 +49,7 @@ use crate::flowspace::model::ConstValue;
 use crate::translator::rtyper::lltypesystem::llmemory::{cast_adr_to_ptr, cast_int_to_adr};
 use crate::translator::rtyper::lltypesystem::lltype::{
     _address, _ptr, LowLevelType, LowLevelValue, direct_arrayitems, direct_fieldptr, direct_ptradd,
+    typeOf_const,
 };
 
 /// Fold callable signature. `None` mirrors upstream's "exception →
@@ -952,22 +953,12 @@ fn assert_ulllong(opname: &str, varname: &str, v: &ConstValue) -> Result<u128, O
     }
 }
 
-/// `rarithmetic.is_valid_int`: a word-sized int, a bool, or a 128-bit
-/// value that fits in `i64`. Used by `op_lllong_lshift`,
-/// `op_lllong_rshift`, `op_ulllong_rshift`.
+/// `rarithmetic.is_valid_int`: an int, a long, a bool or a `base_int` whose
+/// value fits in a word.
 fn assert_valid_int(opname: &str, varname: &str, v: &ConstValue) -> Result<i64, OpimplError> {
-    let assertion = format!("is_valid_int({varname})");
-    match v {
-        ConstValue::Int(n) => Ok(*n),
-        ConstValue::Bool(b) => Ok(i64::from(*b)),
-        ConstValue::Int128(n) => {
-            i64::try_from(*n).map_err(|_| opimpl_assert_failed(opname, &assertion))
-        }
-        ConstValue::UInt128(n) => {
-            i64::try_from(*n).map_err(|_| opimpl_assert_failed(opname, &assertion))
-        }
-        _ => Err(opimpl_assert_failed(opname, &assertion)),
-    }
+    v.python_int_eq_key()
+        .and_then(|n| i64::try_from(&n).ok())
+        .ok_or_else(|| opimpl_assert_failed(opname, &format!("is_valid_int({varname})")))
 }
 
 /// `op_ulllong_lshift`: `isinstance(y, int)` (a bool is an int; an
@@ -1488,9 +1479,19 @@ fn opimpl_error(message: impl Into<String>) -> OpimplError {
 fn checkptr(ptr: &ConstValue) -> Result<&_ptr, OpimplError> {
     match ptr {
         ConstValue::LLPtr(p) => Ok(p),
-        other => Err(opimpl_error(format!(
-            "TypeError: arg must be a pointer, got {other:?} instead"
-        ))),
+        // `typeOf` of a string: `assert len(val) == 1`.
+        ConstValue::ByteStr(s) if s.len() != 1 => {
+            Err(opimpl_error("AssertionError: len(val) == 1"))
+        }
+        ConstValue::UniStr(s) if s.chars().count() != 1 => {
+            Err(opimpl_error("AssertionError: len(val) == 1"))
+        }
+        other => {
+            let ty = typeOf_const(other).map_err(|e| opimpl_error(e.to_string()))?;
+            Err(opimpl_error(format!(
+                "TypeError: arg must be a pointer, got <{ty}> instead"
+            )))
+        }
     }
 }
 
@@ -1502,46 +1503,42 @@ fn assert_field(field: &ConstValue) -> Result<&str, OpimplError> {
         .ok_or_else(|| opimpl_error(format!("AssertionError: {field:?} is not a field name")))
 }
 
-/// `getattr(obj, field)` / `array[index]`, which is a pointer for an inlined
-/// container.
-fn inlined_container(
-    opname: &str,
-    obj: &_ptr,
-    part: Result<LowLevelValue, String>,
-) -> Result<ConstValue, OpimplError> {
-    let failed = |e: String| opimpl_error(format!("{opname}: {e}"));
-    match part.map_err(failed)? {
-        LowLevelValue::Ptr(p) => Ok(ConstValue::LLPtr(p)),
-        LowLevelValue::InteriorPtr(ip) => {
-            let p = ip._as_container_ptr(obj._solid).map_err(failed)?;
-            Ok(ConstValue::LLPtr(Box::new(p)))
-        }
-        other => Err(failed(format!("{other:?} is not a pointer"))),
-    }
-}
-
 /// RPython `op_getsubstruct` (`opimpl.py`). The type of the field tells it
 /// from `op_getfield`.
 pub fn op_getsubstruct(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
     let obj = checkptr(&args[0])?;
     let field = assert_field(&args[1])?;
-    let field_type = match LowLevelType::from(obj._TYPE.TO.clone()) {
-        LowLevelType::Struct(s) => s.getattr_field_type(field),
-        _ => None,
-    };
-    if !field_type.is_some_and(|t| t.is_container_type()) {
+    let field_type = LowLevelType::from(obj._TYPE.TO.clone())
+        .struct_field_type(field)
+        .ok_or_else(|| opimpl_error(format!("AttributeError: {}", obj._TYPE._nofield(field))))?;
+    if !field_type.is_container_type() {
         return Err(opimpl_error(format!(
             "AssertionError: the field {field} is not a container"
         )));
     }
-    inlined_container("getsubstruct", obj, obj.getattr(field))
+    obj.getattr(field)
+        .and_then(|part| part.to_constvalue())
+        .map_err(|e| opimpl_error(format!("getsubstruct: {e}")))
 }
 
-/// RPython `op_getarraysubstruct` (`opimpl.py`).
+/// RPython `op_getarraysubstruct` (`opimpl.py`): `array[index]`.
 pub fn op_getarraysubstruct(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
     let array = checkptr(&args[0])?;
-    let index = assert_valid_int("getarraysubstruct", "index", &args[1])?;
-    inlined_container("getarraysubstruct", array, array.getitem(index))
+    let index = args[1].python_int_eq_key().ok_or_else(|| {
+        opimpl_error(format!(
+            "TypeError: getarraysubstruct: {:?} is not an index",
+            args[1]
+        ))
+    })?;
+    let index = i64::try_from(&index).map_err(|_| {
+        opimpl_error(format!(
+            "IndexError: getarraysubstruct: array index out of bounds: {index}"
+        ))
+    })?;
+    array
+        .getitem(index)
+        .and_then(|item| item.to_constvalue())
+        .map_err(|e| opimpl_error(format!("getarraysubstruct: {e}")))
 }
 
 fn interior_pointer(result: Result<_ptr, String>) -> Result<ConstValue, OpimplError> {
@@ -1699,7 +1696,9 @@ pub fn op_ptr_iszero(args: &[ConstValue]) -> Option<ConstValue> {
 /// `==` delegates to `fakeaddress.__eq__` ([`_address::_eq`]).
 pub fn op_adr_eq(args: &[ConstValue]) -> Option<ConstValue> {
     match args {
-        [ConstValue::LLAddress(a), ConstValue::LLAddress(b)] => Some(ConstValue::Bool(a._eq(b))),
+        [ConstValue::LLAddress(a), ConstValue::LLAddress(b)] => {
+            a._try_eq(b).ok().map(ConstValue::Bool)
+        }
         _ => None,
     }
 }
@@ -1708,7 +1707,9 @@ pub fn op_adr_eq(args: &[ConstValue]) -> Option<ConstValue> {
 /// addr2`, delegating to `fakeaddress.__ne__` ([`_address::_ne`]).
 pub fn op_adr_ne(args: &[ConstValue]) -> Option<ConstValue> {
     match args {
-        [ConstValue::LLAddress(a), ConstValue::LLAddress(b)] => Some(ConstValue::Bool(a._ne(b))),
+        [ConstValue::LLAddress(a), ConstValue::LLAddress(b)] => {
+            a._try_eq(b).ok().map(|equal| ConstValue::Bool(!equal))
+        }
         _ => None,
     }
 }
@@ -2316,26 +2317,12 @@ pub fn op_unlikely(args: &[ConstValue]) -> Option<ConstValue> {
 // reduces to "land the carrier, then lift the upstream body".
 // Categorized blockers (each entry cites `opimpl.py:<line>`):
 //
-// 1. lltype struct/array/interior carrier (5 ops):
-//      op_getsubstruct          :138-143
-//      op_getarraysubstruct     :145-150
-//      op_getarraysize          :179-181
-//      op_getfield              :583-588
-//      op_getarrayitem          :590-595
-//    Convergence: `lltype.rs::Ptr` + immutable-field bookkeeping
-//    (`rpython/rtyper/lltypesystem/lltype.py:_immutable_field`) and
-//    a `ConstValue::LLPtr`-aware deref.
-//
-// 2. lltype interior-pointer carrier (4 ops):
-//      op_getinteriorarraysize  :152-160
-//      op_getinteriorfield      :162-177
-//      op_direct_fieldptr       :183-186
-//      op_direct_arrayitems     :188-190
-//    Convergence: `lltype._interior_ptr` analogue.
-//
-// 3. raw pointer arithmetic (1 op):
-//      op_direct_ptradd         :192-202
-//    Convergence: typed raw-pointer carrier with bounds metadata.
+// 1. reads of an immutable field or item (5 ops):
+//      op_getarraysize, op_getfield, op_getarrayitem,
+//      op_getinteriorarraysize, op_getinteriorfield
+//    `LLFrame` evaluates them and `constfold.rs` does not fold them.
+//    Convergence: the bodies over `ConstValue::LLPtr` with the
+//    `_immutable_field` / `_immutable_interiorfield` checks.
 //
 // 4. llmemory address carrier — all landed (adr_lt/le/eq/ne/gt/ge/
 //    delta/add/sub + cast_int_to_adr + cast_adr_to_ptr). `cast_adr_to_ptr`

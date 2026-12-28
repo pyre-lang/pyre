@@ -513,6 +513,7 @@ pub(crate) fn const_truthy(value: &ConstValue) -> bool {
         ConstValue::ModuleDict(dict) => dict.len() != 0,
         ConstValue::LLAddress(addr) => addr.nonzero(),
         ConstValue::AddressAsInt(addr) => addr.nonzero(),
+        ConstValue::LLInteriorPtr(ptr) => ptr.nonzero(),
         ConstValue::Atom(_)
         | ConstValue::Code(_)
         | ConstValue::Function(_)

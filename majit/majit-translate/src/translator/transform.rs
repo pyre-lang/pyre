@@ -1053,6 +1053,7 @@ fn is_valid_contains_key(cv: &ConstValue) -> bool {
         | ConstValue::Graphs(_)
         | ConstValue::LowLevelType(_)
         | ConstValue::LLPtr(_)
+        | ConstValue::LLInteriorPtr(_)
         | ConstValue::LLAddress(_)
         | ConstValue::AddressAsInt(_)
         | ConstValue::Atom(_)

@@ -10,7 +10,7 @@ pub use crate::translator::rtyper::lltypesystem::lltype::{
 };
 
 use crate::translator::rtyper::lltypesystem::lltype::{
-    self, _address, _ptr, InteriorOffset, LowLevelType, LowLevelValue, typeOf_value,
+    self, _abstract_ptr, _address, _ptr, InteriorOffset, LowLevelType, LowLevelValue, typeOf_value,
 };
 
 /// `LLInterpreter.heap`: "module or object that provides malloc, etc for
@@ -30,13 +30,17 @@ pub trait Heap {
 
     fn setfield(
         &self,
-        p: &mut _ptr,
+        p: &mut dyn _abstract_ptr,
         field_name: &str,
         newvalue: LowLevelValue,
     ) -> Result<(), String>;
 
-    fn setarrayitem(&self, p: &mut _ptr, index: i64, newvalue: LowLevelValue)
-    -> Result<(), String>;
+    fn setarrayitem(
+        &self,
+        p: &mut dyn _abstract_ptr,
+        index: i64,
+        newvalue: LowLevelValue,
+    ) -> Result<(), String>;
 
     fn setinterior(
         &self,
@@ -72,7 +76,7 @@ impl Heap for LLHeap {
 
     fn setfield(
         &self,
-        p: &mut _ptr,
+        p: &mut dyn _abstract_ptr,
         field_name: &str,
         newvalue: LowLevelValue,
     ) -> Result<(), String> {
@@ -81,7 +85,7 @@ impl Heap for LLHeap {
 
     fn setarrayitem(
         &self,
-        p: &mut _ptr,
+        p: &mut dyn _abstract_ptr,
         index: i64,
         newvalue: LowLevelValue,
     ) -> Result<(), String> {
@@ -120,12 +124,20 @@ pub fn free(p: &_ptr, flavor: MallocFlavor, track_allocation: bool) -> Result<()
 }
 
 /// RPython `setfield = setattr` (`llheap.py`).
-pub fn setfield(p: &mut _ptr, field_name: &str, newvalue: LowLevelValue) -> Result<(), String> {
+pub fn setfield(
+    p: &mut dyn _abstract_ptr,
+    field_name: &str,
+    newvalue: LowLevelValue,
+) -> Result<(), String> {
     p.setattr(field_name, newvalue)
 }
 
 /// RPython `setarrayitem = operator.setitem` (`llheap.py`).
-pub fn setarrayitem(p: &mut _ptr, index: i64, newvalue: LowLevelValue) -> Result<(), String> {
+pub fn setarrayitem(
+    p: &mut dyn _abstract_ptr,
+    index: i64,
+    newvalue: LowLevelValue,
+) -> Result<(), String> {
     p.setitem(index, newvalue)
 }
 

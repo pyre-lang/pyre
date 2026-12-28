@@ -14,8 +14,9 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     _address, _arraylenref, _endmarker, _ptr, _ptr_obj, _wref, Array, ArrayContainer,
     CastWhateverError, FixedSizeArray, GCREF, GcKind, LowLevelType, LowLevelValue, MallocFlavor,
     NONGCREF, ParentIndex, Ptr, PtrTarget, UninitializedOk, WEAKREF_PTR, WeakKeyDictionary,
-    cast_int_to_ptr, cast_opaque_ptr, cast_pointer, container_value_as_ptr, direct_arrayitems,
-    direct_fieldptr, direct_ptradd, malloc_with_kwds, normalizeptr, nullptr, parentlink,
+    cast_int_to_ptr, cast_opaque_ptr, cast_pointer, container_getattr, container_value_as_ptr,
+    direct_arrayitems, direct_fieldptr, direct_ptradd, malloc_with_kwds, normalizeptr, nullptr,
+    parentlink,
 };
 
 /// RPython `class fakeaddress(object)` (llmemory.py).
@@ -513,6 +514,12 @@ impl AddressOffset {
             }
             // `symbolic.get_field_token(STRUCT, fldname)[0]`.
             AddressOffset::FieldOffset(offset) => {
+                if let LowLevelType::FixedSizeArray(array) = &offset.TYPE {
+                    let index = array
+                        .item_index(&offset.fldname)
+                        .ok_or_else(|| format!("{array:?} has no field {}", offset.fldname))?;
+                    return Ok(item_byte_size(&array.OF, layout)? * index as i64);
+                }
                 let LowLevelType::Struct(st) = &offset.TYPE else {
                     return Err(format!("FieldOffset on non-struct {:?}", offset.TYPE));
                 };
@@ -1172,13 +1179,9 @@ fn field_offset_ref(ty: &LowLevelType, fldname: &str, struct_ptr: &_ptr) -> Resu
     } else {
         struct_ptr
     };
-    let LowLevelType::Struct(st) = ty else {
-        return Err(format!("FieldOffset::ref on non-struct {ty:?}"));
-    };
-    let field_ty = st
-        ._flds
-        .get(fldname)
-        .ok_or_else(|| format!("{} has no field {fldname:?}", st._name))?;
+    let field_ty = ty
+        .struct_field_type(fldname)
+        .ok_or_else(|| format!("{ty:?} has no field {fldname:?}"))?;
     if !field_ty.is_container_type() {
         // primitive field → `direct_fieldptr(struct, fldname)`
         // (llmemory.py:205-206).
@@ -1187,10 +1190,12 @@ fn field_offset_ref(ty: &LowLevelType, fldname: &str, struct_ptr: &_ptr) -> Resu
     let obj = struct_ptr
         ._obj()
         .map_err(|_| "FieldOffset::ref: delayed pointer".to_string())?;
-    let _ptr_obj::Struct(s) = &obj else {
-        return Err(format!("FieldOffset::ref target is not a struct: {obj:?}"));
+    let container = match obj {
+        _ptr_obj::Struct(s) => LowLevelValue::Struct(Box::new(s)),
+        _ptr_obj::Array(a) => LowLevelValue::Array(Box::new(a)),
+        obj => return Err(format!("FieldOffset::ref target is not a struct: {obj:?}")),
     };
-    let sub = s._getattr(fldname, false)?;
+    let sub = container_getattr(&container, fldname)?;
     container_value_as_ptr(&sub, true)
         .ok_or_else(|| "FieldOffset::ref: field is not a container".into())
 }
@@ -1522,11 +1527,8 @@ fn sizeof_none(ty: &LowLevelType) -> Result<AddressOffset, String> {
 /// `llmemory.offsetof(TYPE, fldname)` (llmemory.py) —
 /// `FieldOffset(TYPE, fldname)`, asserting the field exists.
 pub fn offsetof(struct_ty: &LowLevelType, fldname: &str) -> Result<AddressOffset, String> {
-    let LowLevelType::Struct(st) = struct_ty else {
-        return Err(format!("offsetof: {struct_ty:?} is not a Struct"));
-    };
-    if st._flds.get(fldname).is_none() {
-        return Err(format!("offsetof: {} has no field {fldname}", st._name));
+    if struct_ty.struct_field_type(fldname).is_none() {
+        return Err(format!("offsetof: {struct_ty:?} has no field {fldname}"));
     }
     Ok(AddressOffset::FieldOffset(FieldOffset {
         TYPE: struct_ty.clone(),

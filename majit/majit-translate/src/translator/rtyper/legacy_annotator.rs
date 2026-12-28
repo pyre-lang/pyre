@@ -3211,6 +3211,8 @@ fn const_value_type(value: &ConstValue) -> ValueType {
         ConstValue::Long(_) => ValueType::Unknown,
         ConstValue::Float(_) | ConstValue::LongFloat(_) => ValueType::Float,
         ConstValue::SingleFloat(_) => ValueType::SingleFloat,
+        // `history.getkind` does not support an `InteriorPtr`.
+        ConstValue::LLInteriorPtr(_) => ValueType::Unknown,
         ConstValue::Placeholder => ValueType::Unknown,
         // `bookkeeper.py immutablevalue` `issubclass(tp, str)` →
         // `SomeString` / `SomeChar`. Link constants take that shell

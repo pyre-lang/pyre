@@ -1696,6 +1696,9 @@ pub(crate) fn constvalue_kind(cv: &ConstValue) -> char {
         ConstValue::Int128(_) | ConstValue::UInt128(_) => {
             panic!("getkind: 128-bit integer constant is too large (history.py:62)")
         }
+        ConstValue::LLInteriorPtr(ptr) => {
+            panic!("getkind: type {:?} not supported (history.py)", ptr._TYPE())
+        }
         ConstValue::Long(_) => {
             // `history.getkind`: `NotImplementedError("type %s is too large" % TYPE)`.
             panic!("getkind: type Long is too large (history.py:62 NotImplementedError)")

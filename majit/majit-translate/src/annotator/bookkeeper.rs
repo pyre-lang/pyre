@@ -10060,6 +10060,10 @@ impl Bookkeeper {
                 }
                 Ok(result)
             }
+            // No `ExtRegistryEntry` for `_interior_ptr`, only for `_ptr`.
+            ConstValue::LLInteriorPtr(_) => Err(AnnotatorError::new(format!(
+                "Don't know how to represent {x:?}"
+            ))),
             ConstValue::AddressOffset(_) | ConstValue::AddressAsInt(_) => {
                 // AddressOffset.annotation() / AddressAsInt.annotation()
                 // return SomeInteger().
