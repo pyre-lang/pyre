@@ -142,4 +142,30 @@ for _ in range(2000):
     total += int(a_bytes.issubset(b_bytes))
     total += int(a_bytes.isdisjoint(a_str))
 assert total == 2000 * 5
+
+# 7. Reentrant __hash__ clearing destination set during wrapped probe.
+hash_armed = False
+hash_right_box = []
+
+
+class ClearOnHash:
+    def __hash__(self):
+        if hash_armed:
+            hash_right_box[0].clear()
+        return hash(1)
+
+    def __eq__(self, other):
+        return other == 1
+
+
+hash_left = {ClearOnHash()}
+hash_right_box.append({1})
+hash_armed = True
+assert hash_left.issubset(hash_right_box[0]) is True
+
+hash_armed = False
+hash_right_box[0] = {1}
+hash_armed = True
+assert hash_left.isdisjoint(hash_right_box[0]) is False
+hash_armed = False
 print("OK")
