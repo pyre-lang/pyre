@@ -670,27 +670,14 @@ impl RPythonTyper {
     pub fn lltype_to_classdef_mapping(
         &self,
     ) -> HashMap<LowLevelType, Option<Rc<RefCell<crate::annotator::classdesc::ClassDef>>>> {
-        // `result[repr.lowleveltype] = classdef`. Every repr is set up when
-        // `specialize` returns upstream. Here a repr may still be waiting for
-        // its setup, or have failed it; no value has its type then, and the
-        // incomplete type is not a key.
         let mut result = HashMap::new();
-        let mut map = |lowleveltype: &LowLevelType, classdef| {
-            let complete = match lowleveltype {
-                LowLevelType::Ptr(ptr) => LowLevelType::from(ptr.TO.clone()).is_complete(),
-                lowleveltype => lowleveltype.is_complete(),
-            };
-            if complete {
-                result.insert(lowleveltype.clone(), classdef);
-            }
-        };
         for repr in self.instance_reprs.borrow().values() {
-            map(repr.lowleveltype(), repr.classdef());
+            result.insert(repr.lowleveltype().clone(), repr.classdef());
         }
         // A ClassDef represented by `RecordRepr` has no entry in
         // `instance_reprs`; its layout maps back to it the same way.
         for repr in self.record_reprs.borrow().values().flatten() {
-            map(repr.lowleveltype(), Some(repr.classdef()));
+            result.insert(repr.lowleveltype().clone(), Some(repr.classdef()));
         }
         result
     }
@@ -7282,7 +7269,7 @@ mod tests {
     }
 
     #[test]
-    fn lltype_to_classdef_mapping_leaves_out_a_repr_without_a_layout() {
+    fn lltype_to_classdef_mapping_maps_an_instance_type_to_its_class() {
         use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
 
         let (ann, rtyper) = initialized_rtyper();
@@ -7296,8 +7283,6 @@ mod tests {
         let classdef = crate::annotator::classdesc::ClassDesc::getuniqueclassdef(desc).unwrap();
         crate::translator::rtyper::normalizecalls::assign_inheritance_ids(&ann);
         let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).unwrap();
-        assert_eq!(rtyper.lltype_to_classdef_mapping().len(), before);
-
         rtyper.call_all_setups().unwrap();
         let mapping = rtyper.lltype_to_classdef_mapping();
         assert_eq!(mapping.len(), before + 1);
