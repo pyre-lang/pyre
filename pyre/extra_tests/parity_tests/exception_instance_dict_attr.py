@@ -554,8 +554,100 @@ def getattribute_slot_does_not_run_the_hook():
                     raise AssertionError(base)
 
 
+def raising_descriptor_in_a_hot_loop():
+    import sys
+
+    # The AttributeError of a `__get__` reaches `__getattr__` when the type has
+    # one, and otherwise leaves with the attribute's name and the receiver.
+    def getter(self):
+        raise AttributeError("inner")
+
+    def get(self, obj, owner):
+        raise AttributeError("inner")
+
+    def set(self, obj, value):
+        raise AttributeError("inner")
+
+    # Each case compiles its own loops.
+    source = """
+def hooked(o):
+    for _ in range(1500):
+        assert o.p == "p", o
+        assert getattr(o, "p") == "p", o
+
+def plain(o, check):
+    for _ in range(1500):
+        try:
+            o.p
+        except AttributeError as e:
+            check(e, o, False)
+        else:
+            raise AssertionError(o)
+
+def by_name(o, check):
+    for _ in range(1500):
+        try:
+            getattr(o, "p")
+        except AttributeError as e:
+            check(e, o, True)
+        else:
+            raise AssertionError(o)
+"""
+    is_property = False
+
+    def check(e, o, is_getattr):
+        assert str(e) == "inner"
+        # On 3.15 an inlined `property` getter of LOAD_ATTR skips the pair;
+        # 3.11 has no pair for an error a descriptor raises.
+        if sys.version_info >= (3, 12) and (is_getattr or not is_property):
+            assert e.name == "p" and e.obj is o, o
+
+    data = type("Data", (), {"__get__": get, "__set__": set})
+    nondata = type("NonData", (), {"__get__": get})
+    for make in (lambda: property(getter), data, nondata):
+        is_property = make not in (data, nondata)
+        hook = {"__getattr__": lambda self, name: name, "p": make()}
+        attrs = {"p": make()}
+        for base in (object, tuple, Exception, type):
+            args = ("C", (), {}) if base is type else ()
+            loops = {}
+            exec(source, loops)
+            loops["hooked"](type("A", (base,), dict(hook))(*args))
+            o = type("A", (base,), dict(attrs))(*args)
+            loops["plain"](o, check)
+            loops["by_name"](o, check)
+
+
+
+def unset_dictionary_in_a_hot_loop():
+    # A stream and an exception create their dictionary on demand. A method
+    # read finds none and leaves it that way.
+    import io
+
+    def stream():
+        b = io.BytesIO(b"xy")
+        for _ in range(3000):
+            b.readline
+        return b
+
+    def error():
+        e = ValueError(1)
+        for _ in range(3000):
+            e.with_traceback
+        return e
+
+    b = stream()
+    assert b.readline() == b"xy"
+    assert b.__dict__ == {}
+    b.tag = 1
+    assert b.tag == 1
+    assert len(error().__reduce__()) == 2
+
+
+unset_dictionary_in_a_hot_loop()
+raising_descriptor_in_a_hot_loop()
 getattribute_slot_does_not_run_the_hook()
 dict_owner_attributes()
 raising_key_reaches_the_reader()
 metadata_names_of_builtin_receivers()
-print("OK dict owners")
+print("OK")

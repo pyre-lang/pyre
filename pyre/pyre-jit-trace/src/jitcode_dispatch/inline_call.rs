@@ -31,10 +31,16 @@ struct BoundMethodInline {
     receiver: pyre_object::PyObjectRef,
 }
 
-/// The receiver and attribute name an inlined `__getattribute__` /
-/// `__getattr__` call was resolved for, carried into the callee walk so an
-/// `AttributeError` the hook raises can be given the `name` / `obj` pair
-/// `enrich_attribute_error` (`error.rs`) fills in.
+/// The receiver and attribute name an inlined `__getattribute__`,
+/// `__getattr__` or descriptor `__get__` call was resolved for, carried into
+/// the callee walk so an `AttributeError` it raises can be given the `name` /
+/// `obj` pair `enrich_attribute_error` (`error.rs`) fills in.
+///
+/// [3.15-spec] an `AttributeError` of a getter gets `name` and `obj` <->
+/// `objspace.py StdObjSpace.getattr` re-raises it unchanged — `e.name` after
+/// `c.p` with a raising property `p`; evidence: v3.15.0 `Objects/object.c
+/// PyObject_GetAttr`, which calls `_PyObject_SetAttributeErrorContext` for
+/// every failed lookup.
 #[derive(Clone, Copy)]
 struct AttributeErrorInlineContext {
     obj: OpRef,
@@ -16791,6 +16797,76 @@ pub(crate) fn try_walker_inline_resolved_user_call<Sym: WalkSym>(
     )
 }
 
+/// Inline the `__get__` (or `property` getter) that `space.getattr` calls for
+/// an attribute read. `baseobjspace::getattr` passes an `AttributeError` that
+/// leaves the call through `enrich_attribute_error`; `attribute` is the pair
+/// it fills in.
+#[allow(clippy::too_many_arguments)]
+fn try_walker_inline_descriptor_getter<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op: &DecodedOp,
+    code: &[u8],
+    dst: usize,
+    getter: pyre_object::PyObjectRef,
+    getter_const: OpRef,
+    arg_concretes: Vec<ConcreteValue>,
+    callee_args: Vec<OpRef>,
+    callee_arg_concretes: Vec<ConcreteValue>,
+    w_code: *const (),
+    nparams: usize,
+    has_closure: bool,
+    receiver_guard: Option<ExceptionInlineReceiverGuard>,
+    attribute: AttributeErrorInlineContext,
+) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    try_walker_inline_resolved_user_call_inner(
+        ctx,
+        op,
+        code,
+        'r',
+        dst,
+        getter,
+        getter_const,
+        getter,
+        arg_concretes,
+        callee_args,
+        callee_arg_concretes,
+        None,
+        w_code,
+        nparams,
+        has_closure,
+        receiver_guard,
+        None,
+        // LOAD_ATTR is not a CALL either, but this entry is left admitted
+        // as it was: only the subscript one has a witness.
+        true,
+        // Getter bodies commonly read `self._slot` — a LOAD_ATTR the method-form
+        // support gate would otherwise reject; the sub-walk folds it to a slot
+        // read (same allowance the exception `__str__`/`__repr__` override uses).
+        false,
+        None,
+        None,
+        false,
+        false,
+        Some(attribute),
+        None,
+        None,
+        Vec::new(),
+        None,
+        None,
+        false,
+    )
+}
+
+/// The interned name object of an attribute read, for
+/// [`AttributeErrorInlineContext`].
+fn attribute_name_const<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    name: &Wtf8,
+) -> (OpRef, pyre_object::PyObjectRef) {
+    let name_obj = pyre_object::unicodeobject::box_str_constant(name) as pyre_object::PyObjectRef;
+    (ctx.trace_ctx.const_ref(name_obj as i64), name_obj)
+}
+
 /// Seed an inlined callee's parameter boxes into [`CalleeLocalsShadow`].
 ///
 /// `MIFrame.setup_call` copies the caller's argument boxes into the callee
@@ -21637,6 +21713,14 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     let name_pin = builtin_guards
         .and_then(|(.., concrete_name)| residual_call::owner_root_if_gc(concrete_name as usize));
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
+    let (attr_name_op, attr_name) = match builtin_guards {
+        // The caller's own name object.
+        Some((.., concrete_name)) => {
+            let concrete_name = pinned_obj(&name_pin, concrete_name);
+            (ctx.trace_ctx.const_ref(concrete_name as i64), concrete_name)
+        }
+        None => attribute_name_const(ctx, name),
+    };
     // Everything below emits, and the callee inline has decline paths of its
     // own past this point, so keep a rewind point the way the type-call fold
     // does.
@@ -21683,32 +21767,27 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         ConcreteValue::Null,
         ConcreteValue::Ref(concrete_obj),
     ];
-    let inlined = try_walker_inline_resolved_user_call(
+    let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
+    let inlined = try_walker_inline_descriptor_getter(
         ctx,
         op,
         code,
-        'r',
         dst,
         fget,
         fget_const,
-        fget,
         arg_concretes,
         vec![obj],
         vec![ConcreteValue::Ref(concrete_obj)],
-        None,
         w_code,
         nparams,
         has_closure,
         Some((obj, concrete_obj, w_type, version_tag, None)),
-        None,
-        // LOAD_ATTR is not a CALL either, but this entry is left admitted
-        // as it was: only the subscript one below has a witness.
-        true,
-        // Getter bodies commonly read `self._slot` — a LOAD_ATTR the method-form
-        // support gate would otherwise reject; the sub-walk folds it to a slot
-        // read (same allowance the exception `__str__`/`__repr__` override uses).
-        false,
-        None,
+        AttributeErrorInlineContext {
+            obj,
+            obj_concrete: concrete_obj,
+            name: attr_name_op,
+            name_concrete: attr_name,
+        },
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -21741,10 +21820,11 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
         return Ok(None);
     }
-    let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
+    let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
         return Ok(None);
     };
-    let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
+    let (attr_name_op, attr_name) = attribute_name_const(ctx, Wtf8::new(name.as_str()));
+    let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
         return Ok(None);
     };
     let Some((w_type, version_tag, w_descr, descr_type, _, descr_map, w_get)) = (unsafe {
@@ -21795,15 +21875,14 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
         ConcreteValue::Ref(concrete_obj),
         ConcreteValue::Ref(w_type),
     ];
-    let inlined = try_walker_inline_resolved_user_call(
+    let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
+    let inlined = try_walker_inline_descriptor_getter(
         ctx,
         op,
         code,
-        'r',
         dst,
         w_get,
         get_const,
-        w_get,
         arg_concretes,
         vec![descr_const, obj, type_const],
         vec![
@@ -21811,15 +21890,16 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
             ConcreteValue::Ref(concrete_obj),
             ConcreteValue::Ref(w_type),
         ],
-        None,
         w_code,
         nparams,
         has_closure,
         Some((obj, concrete_obj, w_type, version_tag, None)),
-        None,
-        true,
-        false,
-        None,
+        AttributeErrorInlineContext {
+            obj,
+            obj_concrete: concrete_obj,
+            name: attr_name_op,
+            name_concrete: attr_name,
+        },
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -21905,6 +21985,7 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
         return Ok(None);
     };
+    let (attr_name_op, attr_name) = attribute_name_const(ctx, Wtf8::new(name.as_str()));
     let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
         if fbw_inline_diag_enabled() {
             eprintln!(
@@ -22007,15 +22088,21 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
         ConcreteValue::Ref(instance_concrete),
         ConcreteValue::Ref(w_owner),
     ];
-    let inlined = try_walker_inline_resolved_user_call(
+    // `space.getattr`'s own receiver: the class itself for a class access,
+    // where `__get__` is passed `None`.
+    let (receiver_op, receiver) = if pins.class_access {
+        (owner_const, w_owner)
+    } else {
+        (instance_op, instance_concrete)
+    };
+    let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
+    let inlined = try_walker_inline_descriptor_getter(
         ctx,
         op,
         code,
-        'r',
         dst,
         w_get,
         get_const,
-        w_get,
         arg_concretes,
         vec![descr_const, instance_op, owner_const],
         vec![
@@ -22023,15 +22110,16 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
             ConcreteValue::Ref(instance_concrete),
             ConcreteValue::Ref(w_owner),
         ],
-        None,
         w_code,
         nparams,
         has_closure,
         None,
-        None,
-        true,
-        false,
-        None,
+        AttributeErrorInlineContext {
+            obj: receiver_op,
+            obj_concrete: receiver,
+            name: attr_name_op,
+            name_concrete: attr_name,
+        },
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);

@@ -2700,17 +2700,21 @@ pub unsafe fn property_get_fast_path_wtf8(
     name: &Wtf8,
 ) -> Option<(PyObjectRef, u64, PyObjectRef, PyObjectRef)> {
     let (w_type, version_tag, w_descr) = unsafe { property_descr_fast_path_wtf8(w_obj, name) }?;
-    if unsafe { crate::baseobjspace::getattribute_if_not_from_object(w_type) }.is_some() {
+    // The lookups below reach `box_str_constant`.
+    let roots = pyre_object::gc_roots::push_roots();
+    let type_at = roots.pin_roots(&[w_type, w_descr]);
+    let descr_at = type_at + 1;
+    if unsafe { crate::baseobjspace::getattribute_if_not_from_object(roots.get(type_at)) }.is_some()
+        || unsafe { crate::baseobjspace::lookup_in_type_where(roots.get(type_at), "__getattr__") }
+            .is_some()
+    {
         return None;
     }
-    if unsafe { crate::baseobjspace::lookup_in_type_where(w_type, "__getattr__") }.is_some() {
-        return None;
-    }
-    let fget = unsafe { pyre_object::descriptor::w_property_get_fget(w_descr) };
+    let fget = unsafe { pyre_object::descriptor::w_property_get_fget(roots.get(descr_at)) };
     if fget.is_null() || unsafe { pyre_object::pyobject::is_none(fget) } {
         return None;
     }
-    Some((w_type, version_tag, w_descr, fget))
+    Some((roots.get(type_at), version_tag, roots.get(descr_at), fget))
 }
 
 /// `typeobject.py W_TypeObject.descr_getattribute` data-descriptor arm when
