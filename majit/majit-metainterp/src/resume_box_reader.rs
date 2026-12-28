@@ -564,7 +564,7 @@ enum ResolvedPendingField {
     Field {
         target: i64,
         stored: ResolvedStore,
-        info: majit_ir::FieldDescrInfo,
+        descr: majit_ir::DescrRef,
     },
     Array {
         item_index: i32,
@@ -574,16 +574,26 @@ enum ResolvedPendingField {
     },
 }
 
-/// `operand_concrete` + field-type bank check, the failure set of
-/// `apply_setfield` before it writes.
+/// `operand_concrete` + field-kind bank check, the failure set of
+/// `apply_setfield` before it writes. The kind is the
+/// `ResumeDataDirectReader.setfield` split: `is_pointer_field` → Ref,
+/// `is_float_field` → Float, else Int.
 fn resolve_setfield(
     ctx: &crate::TraceCtx,
     cache: &BridgeVirtualCache<'_>,
     struct_op: OpRef,
     value_op: OpRef,
-    field_type: majit_ir::Type,
+    descr: &majit_ir::DescrRef,
 ) -> Option<(i64, ResolvedStore)> {
     use majit_ir::Value;
+    let fd = descr.as_field_descr()?;
+    let field_type = if fd.is_pointer_field() {
+        majit_ir::Type::Ref
+    } else if fd.is_float_field() {
+        majit_ir::Type::Float
+    } else {
+        majit_ir::Type::Int
+    };
     let Some(Value::Ref(target)) = operand_concrete(ctx, cache, struct_op) else {
         return None;
     };
@@ -603,12 +613,12 @@ fn write_setfield(
     allocator: &dyn crate::resume::BlackholeAllocator,
     target: i64,
     stored: ResolvedStore,
-    info: &majit_ir::FieldDescrInfo,
+    descr: &majit_ir::DescrRef,
 ) {
     match stored {
-        ResolvedStore::Ref(v) => allocator.bh_setfield_gc_r(target, v, info),
-        ResolvedStore::Float(bits) => allocator.bh_setfield_gc_f(target, bits, info),
-        ResolvedStore::Int(i) => allocator.bh_setfield_gc_i(target, i, info),
+        ResolvedStore::Ref(v) => allocator.bh_setfield_gc_r(target, v, descr),
+        ResolvedStore::Float(bits) => allocator.bh_setfield_gc_f(target, bits, descr),
+        ResolvedStore::Int(i) => allocator.bh_setfield_gc_i(target, i, descr),
     }
 }
 
@@ -630,13 +640,12 @@ fn apply_setfield(
     allocator: &dyn crate::resume::BlackholeAllocator,
     struct_op: OpRef,
     value_op: OpRef,
-    info: &majit_ir::FieldDescrInfo,
+    descr: &majit_ir::DescrRef,
 ) -> bool {
-    let Some((target, stored)) = resolve_setfield(ctx, cache, struct_op, value_op, info.field_type)
-    else {
+    let Some((target, stored)) = resolve_setfield(ctx, cache, struct_op, value_op, descr) else {
         return false;
     };
-    write_setfield(allocator, target, stored, info);
+    write_setfield(allocator, target, stored, descr);
     true
 }
 
@@ -909,9 +918,8 @@ pub fn materialize_bridge_virtual(
     fn setfields(
         ctx: &mut crate::TraceCtx,
         struct_op: OpRef,
-        fielddescrs: &[majit_ir::FieldDescrInfo],
+        fielddescrs: &[majit_ir::DescrRef],
         fieldnums: &[i16],
-        parent_descr: majit_ir::DescrRef,
         rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
         resume_data: &crate::jit_state::ResumeDataResult,
         cache: &mut BridgeVirtualCache<'_>,
@@ -921,7 +929,7 @@ pub fn materialize_bridge_virtual(
         // debug_prints, not this allocate path: a short fieldnums raises
         // IndexError here, a longer one is ignored.
         for i in 0..fielddescrs.len() {
-            let fd_info = &fielddescrs[i];
+            let field_descr = fielddescrs[i].clone();
             let fnum = fieldnums[i];
             if fnum == majit_ir::resumedata::UNINITIALIZED_TAG {
                 continue;
@@ -941,19 +949,7 @@ pub fn materialize_bridge_virtual(
                 continue;
             }
             // resume.py self.setfields → decoder.setfield(struct,
-            // fieldnum, self.fielddescrs[i]): reuse the parent SizeDescr's
-            // live FieldDescr (canonical immutable / quasi-immutable /
-            // ei_index) rather than reconstructing a partial copy. The row
-            // is `fielddescrs[i]`; an offset alone does not name it when two
-            // fields overlay one word.
-            let field_descr =
-                crate::resume::live_field_descr_for_resume(Some(&parent_descr), i, fd_info)
-                    .unwrap_or_else(|| {
-                        majit_ir::descr::field_descr_from_parent_by_offset(
-                            &parent_descr,
-                            fd_info.offset,
-                        )
-                    });
+            // fieldnum, self.fielddescrs[i]).
             // resume.py allocate_with_vtable materializer operations use
             // `execute_and_record`.
             ctx.profiler()
@@ -971,11 +967,13 @@ pub fn materialize_bridge_virtual(
                 .mark_escaped(OpCode::SetfieldGc, None, &[struct_op, value]);
             ctx.record_op_with_descr(OpCode::SetfieldGc, &[struct_op, value], field_descr.clone());
             if let Some(allocator) = cache.allocator()
-                && !apply_setfield(ctx, cache, allocator, struct_op, value, fd_info)
+                && !apply_setfield(ctx, cache, allocator, struct_op, value, &field_descr)
             {
+                let fd = field_descr.as_field_descr();
                 bridge_materialize_once(&format!(
                     "[bridgeB] setfields apply failed i={i} offset={} ty={:?}",
-                    fd_info.offset, fd_info.field_type
+                    fd.map(|f| f.offset()).unwrap_or(0),
+                    fd.map(|f| f.field_type()),
                 ));
                 return false;
             }
@@ -989,7 +987,7 @@ pub fn materialize_bridge_virtual(
             // the parent guard's fail_args via `set_opref_concrete`)
             // surface through that `value` field; unstamped operands
             // return `None` so the downstream sanity check skips.
-            ctx.heapcache_setfield_cached(struct_op, fd_info.index, value);
+            ctx.heapcache_setfield_cached(struct_op, field_descr.index(), value);
         }
         true
     }
@@ -1039,7 +1037,6 @@ pub fn materialize_bridge_virtual(
                 new_op,
                 fielddescrs,
                 fieldnums,
-                size_descr,
                 rd_virtuals,
                 resume_data,
                 cache,
@@ -1097,7 +1094,6 @@ pub fn materialize_bridge_virtual(
                 new_op,
                 fielddescrs,
                 fieldnums,
-                struct_descr,
                 rd_virtuals,
                 resume_data,
                 cache,
@@ -1713,16 +1709,6 @@ pub fn rebuilt_value_to_opref(
     }
 }
 
-fn pending_field_descr_info(descr: &majit_ir::DescrRef) -> Option<majit_ir::FieldDescrInfo> {
-    let fd = descr.as_field_descr()?;
-    Some(majit_ir::FieldDescrInfo {
-        index: descr.index(),
-        offset: fd.offset(),
-        field_type: fd.field_type(),
-        field_size: fd.field_size(),
-    })
-}
-
 fn record_pending_setfield(
     ctx: &mut crate::TraceCtx,
     target_op: OpRef,
@@ -1781,8 +1767,8 @@ fn write_resolved_pending_field(
         ResolvedPendingField::Field {
             target,
             stored,
-            info,
-        } => write_setfield(allocator, *target, *stored, info),
+            descr,
+        } => write_setfield(allocator, *target, *stored, descr),
         ResolvedPendingField::Array {
             item_index,
             descr,
@@ -1812,15 +1798,11 @@ pub fn emit_pending_field_op(
     if item_index < 0 {
         record_pending_setfield(ctx, target_op, value_op, descr);
         if let Some(allocator) = cache.allocator() {
-            let Some(info) = pending_field_descr_info(descr) else {
-                return false;
-            };
-            let Some((target, stored)) =
-                resolve_setfield(ctx, cache, target_op, value_op, info.field_type)
+            let Some((target, stored)) = resolve_setfield(ctx, cache, target_op, value_op, descr)
             else {
                 return false;
             };
-            write_setfield(allocator, target, stored, &info);
+            write_setfield(allocator, target, stored, descr);
         }
         ctx.heapcache_setfield_cached(target_op, descr.index(), value_op);
     } else {
@@ -1930,11 +1912,8 @@ pub fn replay_pending_fields(
                 return false;
             }
             if pending.item_index < 0 {
-                let Some(info) = pending_field_descr_info(descr) else {
-                    return false;
-                };
                 let Some((target, stored)) =
-                    resolve_setfield(ctx, cache, target_op, value_op, info.field_type)
+                    resolve_setfield(ctx, cache, target_op, value_op, descr)
                 else {
                     return false;
                 };
@@ -1943,7 +1922,7 @@ pub fn replay_pending_fields(
                 resolved.push(ResolvedPendingField::Field {
                     target,
                     stored,
-                    info,
+                    descr: descr.clone(),
                 });
             } else {
                 let Some((array, stored)) =
@@ -2707,9 +2686,7 @@ mod tests {
     #[test]
     fn materialize_pointer_field_ref_operand_matches_snapshot_kind() {
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::{
-            ArrayFlag, Const, Descr, FieldDescr, FieldDescrInfo, GcRef, SimpleFieldDescr,
-        };
+        use majit_ir::{ArrayFlag, Const, FieldDescr, GcRef, SimpleFieldDescr};
         use std::cell::RefCell;
         use std::sync::Arc;
 
@@ -2722,10 +2699,10 @@ mod tests {
             fn allocate_with_vtable(&self, _descr: &majit_ir::DescrRef, _vtable: usize) -> i64 {
                 0xBEEF
             }
-            fn bh_setfield_gc_r(&self, _struct_ptr: i64, value: i64, _descr_info: &FieldDescrInfo) {
+            fn bh_setfield_gc_r(&self, _struct_ptr: i64, value: i64, _descr: &majit_ir::DescrRef) {
                 self.refs.borrow_mut().push(value);
             }
-            fn bh_setfield_gc_i(&self, _struct_ptr: i64, value: i64, _descr_info: &FieldDescrInfo) {
+            fn bh_setfield_gc_i(&self, _struct_ptr: i64, value: i64, _descr: &majit_ir::DescrRef) {
                 self.ints.borrow_mut().push(value);
             }
         }
@@ -2762,12 +2739,7 @@ mod tests {
             descr: parent,
             type_id: 1,
             known_class: None,
-            fielddescrs: vec![FieldDescrInfo {
-                index: ptr_fd.index(),
-                offset: ptr_fd.offset(),
-                field_type: Type::Ref,
-                field_size: ptr_fd.field_size(),
-            }],
+            fielddescrs: vec![ptr_fd.clone() as majit_ir::DescrRef],
             fieldnums: vec![tagged],
             descr_size: 32,
         })];
@@ -2779,37 +2751,6 @@ mod tests {
         assert!(!result.is_none(), "pointer-field virtual must materialize");
         assert_eq!(*alloc.refs.borrow(), vec![0x1111]);
         assert!(alloc.ints.borrow().is_empty());
-
-        // setfields passes `self.fielddescrs[i]`. An Int row overlaying the
-        // pointer's word sits earlier in the list; the row is the one at the
-        // snapshot's position, not the first at that offset.
-        let word_fd = Arc::new(
-            SimpleFieldDescr::new(0x1000_0abd, 16, 8, Type::Int, false).with_index_in_parent(0),
-        );
-        let overlay_ptr_fd = Arc::new(
-            SimpleFieldDescr::new(0x1000_0abc, 16, 8, Type::Ref, false)
-                .with_flag(ArrayFlag::Pointer)
-                .with_index_in_parent(1),
-        );
-        let overlay_parent: majit_ir::DescrRef = Arc::new(
-            SimpleSizeDescr::new(0x3000_0002, 32, 1).with_all_fielddescrs(vec![
-                word_fd.clone() as Arc<dyn FieldDescr>,
-                overlay_ptr_fd.clone() as Arc<dyn FieldDescr>,
-            ]),
-        );
-        let live = crate::resume::live_field_descr_for_resume(
-            Some(&overlay_parent),
-            1,
-            &FieldDescrInfo {
-                index: overlay_ptr_fd.index(),
-                offset: 16,
-                field_type: Type::Ref,
-                field_size: 8,
-            },
-        )
-        .expect("the snapshot row is listed");
-        assert!(live.as_field_descr().unwrap().is_pointer_field());
-        assert_eq!(live.index(), overlay_ptr_fd.index());
     }
 
     /// pyjitpl.py `MetaInterp.rebuild_state_after_failure` /

@@ -11224,10 +11224,11 @@ pub(crate) fn reconstruct_inline_recipe(
             else {
                 decline!("FrameVirtualNotStruct");
             };
-            let Some(arr_field_idx) = fielddescrs
-                .iter()
-                .position(|fd| fd.offset == crate::frame_layout::PYFRAME_LOCALS_CELLS_STACK_OFFSET)
-            else {
+            let Some(arr_field_idx) = fielddescrs.iter().position(|fd| {
+                fd.as_field_descr().is_some_and(|f| {
+                    f.offset() == crate::frame_layout::PYFRAME_LOCALS_CELLS_STACK_OFFSET
+                })
+            }) else {
                 decline!("NoLocalsArrayField");
             };
             let Some(&arr_fieldnum) = fieldnums.get(arr_field_idx) else {
@@ -11819,23 +11820,9 @@ fn decode_tagged_concrete(
     }
 }
 
-fn bh_field_descr_from_info(fd: &majit_ir::FieldDescrInfo) -> majit_jitcode::jitcode::BhDescr {
-    majit_jitcode::jitcode::BhDescr::Field {
-        offset: fd.offset,
-        field_size: fd.field_size,
-        field_type: fd.field_type,
-        field_flag: majit_ir::ArrayFlag::from_field_type(fd.field_type),
-        is_field_signed: matches!(fd.field_type, Type::Int),
-        is_immutable: false,
-        is_quasi_immutable: false,
-        // A live `FieldDescrInfo` carries a resolved index.
-        index_in_parent: Some(fd.index as usize),
-        parent: None,
-        name: String::new(),
-        owner: String::new(),
-        load_is_acquire: false,
-        store_is_release: false,
-    }
+fn bh_field_descr_from_info(fd: &majit_ir::DescrRef) -> majit_jitcode::jitcode::BhDescr {
+    let field = fd.as_field_descr().expect("setfield: not a FieldDescr");
+    majit_jitcode::jitcode::BhDescr::from_field_descr(field)
 }
 
 fn bh_size_descr_from_size_descr(
@@ -11901,7 +11888,7 @@ fn setfield_concrete_from_tagged(
     backend: &dyn majit_backend::Backend,
     struct_ptr: i64,
     vidx: usize,
-    fd: &majit_ir::FieldDescrInfo,
+    fd: &majit_ir::DescrRef,
     fieldnum: i16,
     rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     fail_values: &[i64],
@@ -11911,52 +11898,49 @@ fn setfield_concrete_from_tagged(
     cache: &mut BridgeVirtualCache<'_>,
 ) {
     let descr = bh_field_descr_from_info(fd);
-    match fd.field_type {
-        Type::Ref => {
-            let value = decode_tagged_for_kind(
-                fieldnum,
-                Type::Ref,
-                rd_virtuals,
-                fail_values,
-                num_failargs,
-                storage,
-                backend,
-                callinfocollection,
-                cache,
-            );
-            let struct_ptr = live_concrete_addr(cache, vidx, struct_ptr);
-            backend.bh_setfield_gc_r(struct_ptr, majit_ir::GcRef(value as usize), &descr);
-        }
-        Type::Float => {
-            let value = decode_tagged_for_kind(
-                fieldnum,
-                Type::Float,
-                rd_virtuals,
-                fail_values,
-                num_failargs,
-                storage,
-                backend,
-                callinfocollection,
-                cache,
-            );
-            let struct_ptr = live_concrete_addr(cache, vidx, struct_ptr);
-            backend.bh_setfield_gc_f(struct_ptr, f64::from_bits(value as u64), &descr);
-        }
-        _ => {
-            let value = decode_tagged_for_kind(
-                fieldnum,
-                Type::Int,
-                rd_virtuals,
-                fail_values,
-                num_failargs,
-                storage,
-                backend,
-                callinfocollection,
-                cache,
-            );
-            let struct_ptr = live_concrete_addr(cache, vidx, struct_ptr);
-            backend.bh_setfield_gc_i(struct_ptr, value, &descr);
-        }
+    let field = fd.as_field_descr().expect("setfield: not a FieldDescr");
+    if field.is_pointer_field() {
+        let value = decode_tagged_for_kind(
+            fieldnum,
+            Type::Ref,
+            rd_virtuals,
+            fail_values,
+            num_failargs,
+            storage,
+            backend,
+            callinfocollection,
+            cache,
+        );
+        let struct_ptr = live_concrete_addr(cache, vidx, struct_ptr);
+        backend.bh_setfield_gc_r(struct_ptr, majit_ir::GcRef(value as usize), &descr);
+    } else if field.is_float_field() {
+        let value = decode_tagged_for_kind(
+            fieldnum,
+            Type::Float,
+            rd_virtuals,
+            fail_values,
+            num_failargs,
+            storage,
+            backend,
+            callinfocollection,
+            cache,
+        );
+        let struct_ptr = live_concrete_addr(cache, vidx, struct_ptr);
+        backend.bh_setfield_gc_f(struct_ptr, f64::from_bits(value as u64), &descr);
+    } else {
+        let value = decode_tagged_for_kind(
+            fieldnum,
+            Type::Int,
+            rd_virtuals,
+            fail_values,
+            num_failargs,
+            storage,
+            backend,
+            callinfocollection,
+            cache,
+        );
+        let struct_ptr = live_concrete_addr(cache, vidx, struct_ptr);
+        backend.bh_setfield_gc_i(struct_ptr, value, &descr);
     }
 }
 
@@ -18813,12 +18797,7 @@ mod tests {
                 descr: size_descr,
                 type_id: 0,
                 known_class: None,
-                fielddescrs: vec![majit_ir::FieldDescrInfo {
-                    index: 0,
-                    offset: 0,
-                    field_type: Type::Ref,
-                    field_size: 8,
-                }],
+                fielddescrs: vec![field.clone() as majit_ir::DescrRef],
                 fieldnums: vec![majit_ir::resumedata::NULLREF],
                 descr_size: 16,
             })];

@@ -1353,10 +1353,7 @@ pub fn virtual_info_from_rd(rd: &majit_ir::RdVirtualInfo) -> VirtualInfo {
             descr_size,
         } => {
             // AbstractVirtualStructInfo.setfields is 1:1 fielddescrs[i] /
-            // fieldnums[i]. Two flattened leaves can share
-            // FieldDescrInfo.index (stable_field_index of the same
-            // offset/size/field_type); keying the vec by that hash makes
-            // a later find return the first fieldnum for every duplicate.
+            // fieldnums[i].
             // for i in range(len(self.fielddescrs)): ... self.fieldnums[i]
             let fields = (0..fielddescrs.len())
                 .map(|i| (i as u32, rd_virtual_field_source(fieldnums[i])))
@@ -2613,7 +2610,7 @@ impl ResumeDataVirtualAdder {
         type_id: u32,
         known_class: Option<i64>,
         fields: Vec<(u32, VirtualFieldSource)>,
-        fielddescrs: Vec<majit_ir::FieldDescrInfo>,
+        fielddescrs: Vec<majit_ir::DescrRef>,
         descr_size: usize,
     ) -> usize {
         self.add_virtual(VirtualInfo::VirtualObj {
@@ -2632,7 +2629,7 @@ impl ResumeDataVirtualAdder {
         typedescr: majit_ir::DescrRef,
         type_id: u32,
         fields: Vec<(u32, VirtualFieldSource)>,
-        fielddescrs: Vec<majit_ir::FieldDescrInfo>,
+        fielddescrs: Vec<majit_ir::DescrRef>,
         descr_size: usize,
     ) -> usize {
         self.add_virtual(VirtualInfo::VStruct {
@@ -6475,20 +6472,23 @@ pub trait BlackholeAllocator {
     fn bh_raw_store_i(&self, buffer: i64, offset: i64, value: i64, descr: &majit_ir::DescrRef) {
         let _ = (buffer, offset, value, descr);
     }
-    /// `resume.py:1517 cpu.bh_setfield_gc_i(struct, value, descr)` —
+    /// `resume.py ResumeDataDirectReader.setfield` →
+    /// `cpu.bh_setfield_gc_i(struct, value, descr)` —
     /// integer setfield dispatched from `resume.py setfield`.
-    fn bh_setfield_gc_i(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
-        let _ = (struct_ptr, value, descr_info);
+    fn bh_setfield_gc_i(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
+        let _ = (struct_ptr, value, descr);
     }
-    /// `resume.py:1512 cpu.bh_setfield_gc_r(struct, value, descr)` —
+    /// `resume.py ResumeDataDirectReader.setfield` →
+    /// `cpu.bh_setfield_gc_r(struct, value, descr)` —
     /// pointer setfield dispatched when `descr.is_pointer_field()`.
-    fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
-        let _ = (struct_ptr, value, descr_info);
+    fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
+        let _ = (struct_ptr, value, descr);
     }
-    /// `resume.py:1515 cpu.bh_setfield_gc_f(struct, value, descr)` —
+    /// `resume.py ResumeDataDirectReader.setfield` →
+    /// `cpu.bh_setfield_gc_f(struct, value, descr)` —
     /// float setfield dispatched when `descr.is_float_field()`.
-    fn bh_setfield_gc_f(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
-        let _ = (struct_ptr, value, descr_info);
+    fn bh_setfield_gc_f(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
+        let _ = (struct_ptr, value, descr);
     }
     /// Pyre-specific: box a raw int to a PyObject ref.
     ///
@@ -6743,46 +6743,49 @@ impl BlackholeAllocator for LlmodelBlackholeAllocator {
         }
     }
 
-    fn bh_setfield_gc_i(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
+    fn bh_setfield_gc_i(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
         if struct_ptr == 0 {
             return;
         }
+        let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
         unsafe {
             majit_backend::llmodel::write_int_at_mem(
                 struct_ptr as usize,
-                descr_info.offset,
-                descr_info.field_size,
+                fd.offset(),
+                fd.field_size(),
                 value,
                 false,
             );
         }
     }
 
-    fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
+    fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
         if struct_ptr == 0 {
             return;
         }
+        let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
         // Barrier first: `gc_write_barrier` must run before the store so
         // a concurrent minor cannot miss the young referent.
         majit_gc::gc_write_barrier(majit_ir::GcRef(struct_ptr as usize));
         unsafe {
             majit_backend::llmodel::write_ref_at_mem(
                 struct_ptr as usize,
-                descr_info.offset,
+                fd.offset(),
                 value as usize,
                 false,
             );
         }
     }
 
-    fn bh_setfield_gc_f(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
+    fn bh_setfield_gc_f(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
         if struct_ptr == 0 {
             return;
         }
+        let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
         unsafe {
             majit_backend::llmodel::write_float_at_mem(
                 struct_ptr as usize,
-                descr_info.offset,
+                fd.offset(),
                 f64::from_bits(value as u64),
             );
         }
@@ -7121,57 +7124,6 @@ fn vstr_plain_info_allocate(
     string
 }
 
-/// Recover the live `FieldDescr` `AbstractResumeDataReader.setfield`
-/// would receive. Snapshot `FieldDescrInfo` is the spec form; the parent
-/// SizeDescr still owns the canonical descr (`is_pointer_field` /
-/// `is_float_field`).
-///
-/// `index`+offset is unique for a FLAG_POINTER Int whose snapshot
-/// `field_type` was stored as Int. Two flattened leaves can share that
-/// pair (`stable_field_index`); then keep the snapshot bank
-/// (`snapshot_field_descr_info`).
-pub(crate) fn live_field_descr_for_resume(
-    parent: Option<&majit_ir::DescrRef>,
-    i: usize,
-    info: &majit_ir::FieldDescrInfo,
-) -> Option<majit_ir::DescrRef> {
-    let sd = parent?.as_size_descr()?;
-    let fields = sd.all_fielddescrs();
-    // `AbstractVirtualStructInfo.setfields` reads `self.fielddescrs[i]`,
-    // and the snapshot was written from `descr.get_all_fielddescrs()` in
-    // order. Two fields that overlay one word share the offset, so only
-    // the position names the row.
-    if let Some(fd) = fields
-        .get(i)
-        .filter(|fd| fd.index() == info.index && fd.offset() == info.offset)
-    {
-        return Some(std::sync::Arc::clone(fd) as majit_ir::DescrRef);
-    }
-    let want_ptr = info.field_type == majit_ir::Type::Ref;
-    let want_float = info.field_type == majit_ir::Type::Float;
-    let same_index_offset: Vec<&std::sync::Arc<dyn majit_ir::FieldDescr>> = fields
-        .iter()
-        .filter(|fd| fd.index() == info.index && fd.offset() == info.offset)
-        .collect();
-    if same_index_offset.len() == 1 {
-        return Some(std::sync::Arc::clone(same_index_offset[0]) as majit_ir::DescrRef);
-    }
-    if let Some(fd) = same_index_offset
-        .iter()
-        .find(|fd| fd.is_pointer_field() == want_ptr && fd.is_float_field() == want_float)
-    {
-        return Some(std::sync::Arc::clone(*fd) as majit_ir::DescrRef);
-    }
-    fields
-        .iter()
-        .find(|fd| {
-            fd.offset() == info.offset
-                && fd.is_pointer_field() == want_ptr
-                && fd.is_float_field() == want_float
-        })
-        .map(|fd| std::sync::Arc::clone(fd) as majit_ir::DescrRef)
-}
-
 /// Field kinds aligned with `VirtualFieldsInfo.field_oprefs` when that
 /// list is `SizeDescr.all_fielddescrs()` order (`get_virtual_fields` /
 /// `virtual_field_oprefs_for_descrs`). Missing or length-mismatched
@@ -7187,7 +7139,7 @@ fn field_kinds_for_virtual(vf: &majit_ir::VirtualFieldsInfo) -> Vec<Option<majit
     }
     fds.iter()
         .map(|fd| {
-            // Same split as `snapshot_field_descr_info`: pointer → Ref,
+            // resume.py AbstractResumeDataReader.setfield: pointer → Ref,
             // float → Float, else the descr's own `field_type`. A
             // `Type::Ref` leaf without FLAG_POINTER still encodes as Ref.
             Some(if fd.is_pointer_field() {
@@ -7201,65 +7153,29 @@ fn field_kinds_for_virtual(vf: &majit_ir::VirtualFieldsInfo) -> Vec<Option<majit
         .collect()
 }
 
-/// `resume.py AbstractResumeDataReader.setfield` kind:
-/// `is_pointer_field` → REF, `is_float_field` → FLOAT, else INT.
-/// Snapshot (`snapshot_field_descr_info`) writes the same split, so a
-/// Ref/Float snapshot is the bank `fieldnums[i]` was tagged with — do
-/// not decode_int it because a colliding live Int sibling won the
-/// parent-list lookup. Live flags only *upgrade* an Int snapshot
-/// (FLAG_POINTER, or `field_type` Ref without FLAG_POINTER).
-fn resume_setfield_kind(
-    live: Option<&majit_ir::DescrRef>,
-    info: &majit_ir::FieldDescrInfo,
-) -> majit_ir::Type {
-    if info.field_type == majit_ir::Type::Ref || info.field_type == majit_ir::Type::Float {
-        return info.field_type;
-    }
-    if let Some(fd) = live.and_then(|d| d.as_field_descr()) {
-        if fd.is_pointer_field() {
-            majit_ir::Type::Ref
-        } else if fd.is_float_field() {
-            majit_ir::Type::Float
-        } else {
-            fd.field_type()
-        }
-    } else {
-        info.field_type
-    }
-}
-
 /// `resume.py AbstractVirtualStructInfo.setfields(decoder, struct)`
 /// — iterate fielddescrs/fieldnums and call decoder.setfield per
-/// non-UNINITIALIZED entry.  pyre threads the spec-form `FieldDescrInfo`
-/// through `bh_setfield_gc_{i,r,f}` because the descr Arc is not interned
-/// alongside the spec on `VirtualInfo::{VirtualObj, VStruct}.fielddescrs`.
-/// Decode kind follows `AbstractResumeDataReader.setfield` on the live
-/// FieldDescr recovered from the parent SizeDescr, not the snapshot
-/// `field_type` alone (a FLAG_POINTER Int field, or a snapshot fallback
-/// that stored `Type::Int`, still decodes as Ref).
+/// non-UNINITIALIZED entry. Dispatch matches
+/// `resume.py ResumeDataDirectReader.setfield`:
+/// `is_pointer_field` → `_r`, `is_float_field` → `_f`, else `_i`.
 fn abstract_virtual_struct_info_setfields(
     decoder: &mut ResumeDataDirectReader,
     index: usize,
-    parent: Option<&majit_ir::DescrRef>,
-    fielddescrs: &[majit_ir::FieldDescrInfo],
+    fielddescrs: &[majit_ir::DescrRef],
     fields: &[(u32, VirtualFieldSource)],
 ) {
     // resume.py AbstractVirtualStructInfo.setfields:
     // for i in range(len(self.fielddescrs)):
     //     decoder.setfield(struct, self.fieldnums[i], self.fielddescrs[i])
-    for (i, descr_info) in fielddescrs.iter().enumerate() {
-        let live = live_field_descr_for_resume(parent, i, descr_info);
-        // `self.fieldnums[i]` with `self.fielddescrs[i]`: encode
-        // (`get_virtual_fields` / `parent_list_slot_in`) lined the two
-        // snapshot lists up; rematching by `FieldDescrInfo.index` would
-        // re-cross the 1:1 pairing when two leaves share a hash.
+    for (i, descr) in fielddescrs.iter().enumerate() {
+        let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
         let (_, source) = &fields[i];
         // resume.py if not tagged_eq(num, UNINITIALIZED)
         if virtual_source_is_uninitialized(source) {
             continue;
         }
         // resume.py decoder.setfield(struct, num, descr)
-        // AbstractResumeDataReader.setfield: is_pointer_field / is_float_field / else.
+        // ResumeDataDirectReader.setfield: is_pointer_field / is_float_field / else.
         //
         // decode_field_source* may materialize a nested virtual, whose
         // allocation can trigger a minor collection that relocates this
@@ -7267,28 +7183,18 @@ fn abstract_virtual_struct_info_setfields(
         // place; pyre's is a raw i64, so re-read the forwarded pointer from
         // the rooted virtuals_ptr_cache[index] slot after each decode and
         // before the write (see getvirtual_ptr at the `bad cache` comment).
-        match resume_setfield_kind(live.as_ref(), descr_info) {
-            majit_ir::Type::Ref => {
-                let value = decoder.decode_field_source(source);
-                let struct_ptr = decoder.virtuals_cache.get_ptr(index);
-                decoder
-                    .allocator
-                    .bh_setfield_gc_r(struct_ptr, value, descr_info);
-            }
-            majit_ir::Type::Float => {
-                let value = decoder.decode_field_source_float(source);
-                let struct_ptr = decoder.virtuals_cache.get_ptr(index);
-                decoder
-                    .allocator
-                    .bh_setfield_gc_f(struct_ptr, value, descr_info);
-            }
-            _ => {
-                let value = decoder.decode_field_source_int(source);
-                let struct_ptr = decoder.virtuals_cache.get_ptr(index);
-                decoder
-                    .allocator
-                    .bh_setfield_gc_i(struct_ptr, value, descr_info);
-            }
+        if fd.is_pointer_field() {
+            let value = decoder.decode_field_source(source);
+            let struct_ptr = decoder.virtuals_cache.get_ptr(index);
+            decoder.allocator.bh_setfield_gc_r(struct_ptr, value, descr);
+        } else if fd.is_float_field() {
+            let value = decoder.decode_field_source_float(source);
+            let struct_ptr = decoder.virtuals_cache.get_ptr(index);
+            decoder.allocator.bh_setfield_gc_f(struct_ptr, value, descr);
+        } else {
+            let value = decoder.decode_field_source_int(source);
+            let struct_ptr = decoder.virtuals_cache.get_ptr(index);
+            decoder.allocator.bh_setfield_gc_i(struct_ptr, value, descr);
         }
     }
 }
@@ -7326,13 +7232,7 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                 let obj = decoder.allocate_with_vtable(descr, vtable);
                 decoder.virtuals_cache.set_ptr(index, obj);
                 // resume.py return self.setfields(decoder, struct)
-                abstract_virtual_struct_info_setfields(
-                    decoder,
-                    index,
-                    Some(descr),
-                    fielddescrs,
-                    fields,
-                );
+                abstract_virtual_struct_info_setfields(decoder, index, fielddescrs, fields);
                 // re-read the forwarded pointer (setfields may have triggered
                 // a relocating minor collection); return the live cache slot.
                 decoder.virtuals_cache.get_ptr(index)
@@ -7347,13 +7247,7 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                 let obj = decoder.allocate_struct(typedescr);
                 decoder.virtuals_cache.set_ptr(index, obj);
                 // resume.py return self.setfields(decoder, struct)
-                abstract_virtual_struct_info_setfields(
-                    decoder,
-                    index,
-                    Some(typedescr),
-                    fielddescrs,
-                    fields,
-                );
+                abstract_virtual_struct_info_setfields(decoder, index, fielddescrs, fields);
                 // re-read the forwarded pointer (setfields may have triggered
                 // a relocating minor collection); return the live cache slot.
                 decoder.virtuals_cache.get_ptr(index)
@@ -7842,34 +7736,25 @@ impl<'a> ResumeDataDirectReader<'a> {
     pub fn setfield(&mut self, struct_tagged: i16, fieldnum: i16, descr: &majit_ir::DescrRef) {
         let fd = descr
             .as_field_descr()
-            .expect("resume.py:1509 setfield requires FieldDescr");
-        let descr_info = majit_ir::FieldDescrInfo {
-            index: descr.index(),
-            offset: fd.offset(),
-            field_type: fd.field_type(),
-            field_size: fd.field_size(),
-        };
-        if fd.field_type() == majit_ir::Type::Ref {
+            .expect("resume.py ResumeDataDirectReader.setfield requires FieldDescr");
+        if fd.is_pointer_field() {
             // resume.py newvalue = self.decode_ref(fieldnum)
             let value = self.decode_ref(fieldnum);
             let struct_ptr = self.decode_ref(struct_tagged);
             // resume.py self.cpu.bh_setfield_gc_r(struct, newvalue, descr)
-            self.allocator
-                .bh_setfield_gc_r(struct_ptr, value, &descr_info);
+            self.allocator.bh_setfield_gc_r(struct_ptr, value, descr);
         } else if fd.is_float_field() {
             // resume.py newvalue = self.decode_float(fieldnum)
             let value = self.decode_float(fieldnum);
             let struct_ptr = self.decode_ref(struct_tagged);
             // resume.py self.cpu.bh_setfield_gc_f(struct, newvalue, descr)
-            self.allocator
-                .bh_setfield_gc_f(struct_ptr, value, &descr_info);
+            self.allocator.bh_setfield_gc_f(struct_ptr, value, descr);
         } else {
             // resume.py newvalue = self.decode_int(fieldnum)
             let value = self.decode_int(fieldnum);
             let struct_ptr = self.decode_ref(struct_tagged);
             // resume.py self.cpu.bh_setfield_gc_i(struct, newvalue, descr)
-            self.allocator
-                .bh_setfield_gc_i(struct_ptr, value, &descr_info);
+            self.allocator.bh_setfield_gc_i(struct_ptr, value, descr);
         }
     }
 
@@ -9141,9 +9026,7 @@ mod setfields_tests {
     use super::*;
     use majit_backend::FailArgSource;
     use majit_ir::descr::SimpleSizeDescr;
-    use majit_ir::{
-        ArrayFlag, Const, Descr, FieldDescr, FieldDescrInfo, GcRef, SimpleFieldDescr, Type,
-    };
+    use majit_ir::{ArrayFlag, Const, Descr, FieldDescr, GcRef, SimpleFieldDescr, Type};
     use std::cell::RefCell;
     use std::sync::Arc;
 
@@ -9160,10 +9043,10 @@ mod setfields_tests {
         fn bh_new(&self, _typedescr: &majit_ir::DescrRef) -> i64 {
             0xBEEF
         }
-        fn bh_setfield_gc_r(&self, _struct_ptr: i64, value: i64, _descr_info: &FieldDescrInfo) {
+        fn bh_setfield_gc_r(&self, _struct_ptr: i64, value: i64, _descr: &majit_ir::DescrRef) {
             self.refs.borrow_mut().push(value);
         }
-        fn bh_setfield_gc_i(&self, _struct_ptr: i64, value: i64, _descr_info: &FieldDescrInfo) {
+        fn bh_setfield_gc_i(&self, _struct_ptr: i64, value: i64, _descr: &majit_ir::DescrRef) {
             self.ints.borrow_mut().push(value);
         }
     }
@@ -9192,18 +9075,13 @@ mod setfields_tests {
         (parent, ptr_fd, int_fd)
     }
 
-    fn info_for(fd: &SimpleFieldDescr, field_type: Type) -> FieldDescrInfo {
-        FieldDescrInfo {
-            index: fd.index(),
-            offset: fd.offset(),
-            field_type,
-            field_size: fd.field_size(),
-        }
+    fn info_for(fd: &Arc<SimpleFieldDescr>) -> majit_ir::DescrRef {
+        fd.clone() as majit_ir::DescrRef
     }
 
     fn allocate_virtual_obj(
         parent: majit_ir::DescrRef,
-        fielddescrs: Vec<FieldDescrInfo>,
+        fielddescrs: Vec<majit_ir::DescrRef>,
         fields: Vec<(u32, VirtualFieldSource)>,
         consts: &[Const],
         alloc: &RecAllocator,
@@ -9233,8 +9111,8 @@ mod setfields_tests {
     fn setfields_decodes_pointer_field_by_is_pointer_field_not_field_type() {
         let _test_gil = crate::test_gil();
         // AbstractResumeDataReader.setfield uses is_pointer_field, not
-        // field_type(). A FLAG_POINTER field whose snapshot FieldDescrInfo
-        // still says Int must decode_ref.
+        // field_type(). A FLAG_POINTER field whose IR type is Int must
+        // decode_ref.
         let (parent, ptr_fd, _int_fd) = pointer_as_int_parent();
         assert!(ptr_fd.is_pointer_field());
         assert_eq!(ptr_fd.field_type(), Type::Int);
@@ -9243,7 +9121,7 @@ mod setfields_tests {
         let alloc = RecAllocator::default();
         allocate_virtual_obj(
             parent,
-            vec![info_for(&ptr_fd, Type::Int)],
+            vec![info_for(&ptr_fd)],
             vec![(ptr_fd.index(), ResumeValueSource::Tagged(tagged))],
             &consts,
             &alloc,
@@ -9267,7 +9145,7 @@ mod setfields_tests {
         let alloc = RecAllocator::default();
         allocate_virtual_obj(
             parent,
-            vec![info_for(&int_fd, Type::Int), info_for(&ptr_fd, Type::Int)],
+            vec![info_for(&int_fd), info_for(&ptr_fd)],
             vec![
                 (0, ResumeValueSource::Tagged(tagged_int)),
                 (1, ResumeValueSource::Tagged(tagged_ref)),
@@ -9280,37 +9158,6 @@ mod setfields_tests {
     }
 
     #[test]
-    fn setfields_decodes_ref_field_type_without_pointer_flag() {
-        let _test_gil = crate::test_gil();
-        // field_type=Ref, is_pointer_field=false. Snapshot stores else
-        // field_type(); setfields must still decode_ref.
-        let fd = Arc::new(
-            SimpleFieldDescr::new(0x1000_0eee, 8, 8, Type::Ref, false)
-                .with_flag(ArrayFlag::Signed)
-                .with_index_in_parent(0),
-        );
-        assert!(!fd.is_pointer_field());
-        assert_eq!(fd.field_type(), Type::Ref);
-        let parent: majit_ir::DescrRef = Arc::new(
-            SimpleSizeDescr::new(0x3000_0002, 16, 2)
-                .with_all_fielddescrs(vec![fd.clone() as Arc<dyn FieldDescr>]),
-        );
-        fd.set_parent_descr(&parent);
-        let tagged = tag(TAG_CONST_OFFSET, TAGCONST).unwrap();
-        let consts = [Const::from_gcref(GcRef(0x3333))];
-        let alloc = RecAllocator::default();
-        allocate_virtual_obj(
-            parent,
-            vec![info_for(&fd, Type::Int)],
-            vec![(fd.index(), ResumeValueSource::Tagged(tagged))],
-            &consts,
-            &alloc,
-        );
-        assert_eq!(*alloc.refs.borrow(), vec![0x3333]);
-        assert!(alloc.ints.borrow().is_empty());
-    }
-
-    #[test]
     fn virtual_info_from_rd_setfields_uses_live_pointer_flag() {
         let _test_gil = crate::test_gil();
         let (parent, ptr_fd, _int_fd) = pointer_as_int_parent();
@@ -9319,7 +9166,7 @@ mod setfields_tests {
             descr: parent,
             type_id: 1,
             known_class: None,
-            fielddescrs: vec![info_for(&ptr_fd, Type::Int)],
+            fielddescrs: vec![info_for(&ptr_fd)],
             fieldnums: vec![tagged],
             descr_size: 32,
         };
@@ -9340,220 +9187,6 @@ mod setfields_tests {
         assert_eq!(*alloc.refs.borrow(), vec![0x4444]);
         assert!(alloc.ints.borrow().is_empty());
     }
-
-    #[test]
-    fn setfields_same_offset_uses_snapshot_kind_not_first_sibling() {
-        let _test_gil = crate::test_gil();
-        // Flattened leaves share offset 16. Snapshot Int must pair with
-        // slot 1 (AbstractResumeDataReader.setfield kind), not the first
-        // same-offset Ref sibling at slot 0.
-        let ptr_fd = Arc::new(
-            SimpleFieldDescr::new(0x1000_3002, 16, 8, Type::Ref, false).with_index_in_parent(0),
-        );
-        let int_fd = Arc::new(
-            SimpleFieldDescr::new(0x1000_3001, 16, 8, Type::Int, false).with_index_in_parent(1),
-        );
-        let parent: majit_ir::DescrRef = Arc::new(
-            SimpleSizeDescr::new(0x3000_0003, 32, 1).with_all_fielddescrs(vec![
-                ptr_fd.clone() as Arc<dyn FieldDescr>,
-                int_fd.clone() as Arc<dyn FieldDescr>,
-            ]),
-        );
-        ptr_fd.set_parent_descr(&parent);
-        int_fd.set_parent_descr(&parent);
-        let int_info = FieldDescrInfo {
-            index: 0xDEAD_0001,
-            offset: 16,
-            field_type: Type::Int,
-            field_size: 8,
-        };
-        let ref_info = FieldDescrInfo {
-            index: 0xDEAD_0002,
-            offset: 16,
-            field_type: Type::Ref,
-            field_size: 8,
-        };
-        let tagged_ref = tag(TAG_CONST_OFFSET, TAGCONST).unwrap();
-        let tagged_int = tag(9, TAGINT).unwrap();
-        let consts = [Const::from_gcref(GcRef(0x5555))];
-        let alloc = RecAllocator::default();
-        allocate_virtual_obj(
-            parent,
-            vec![int_info, ref_info],
-            vec![
-                (0, ResumeValueSource::Tagged(tagged_int)),
-                (1, ResumeValueSource::Tagged(tagged_ref)),
-            ],
-            &consts,
-            &alloc,
-        );
-        assert_eq!(*alloc.refs.borrow(), vec![0x5555]);
-        assert_eq!(*alloc.ints.borrow(), vec![9]);
-    }
-
-    #[test]
-    fn setfields_snapshot_ref_does_not_decode_int_colliding_live_int() {
-        let _test_gil = crate::test_gil();
-        // stable_field_index can make the live Int sibling share
-        // index+offset with the snapshot Ref leaf. Live-first
-        // AbstractResumeDataReader.setfield dispatch would then
-        // decode_int the TAGCONST. Snapshot field_type is the bank
-        // snapshot_field_descr_info wrote.
-        let collide = 0x1000_00aa;
-        let int_fd = Arc::new(
-            SimpleFieldDescr::new(collide, 16, 8, Type::Int, false).with_index_in_parent(0),
-        );
-        let parent: majit_ir::DescrRef = Arc::new(
-            SimpleSizeDescr::new(0x3000_0006, 24, 1)
-                .with_all_fielddescrs(vec![int_fd.clone() as Arc<dyn FieldDescr>]),
-        );
-        int_fd.set_parent_descr(&parent);
-        let ref_info = FieldDescrInfo {
-            index: collide,
-            offset: 16,
-            field_type: Type::Ref,
-            field_size: 8,
-        };
-        let tagged_ref = tag(TAG_CONST_OFFSET, TAGCONST).unwrap();
-        let consts = [Const::from_gcref(GcRef(0x8888))];
-        let alloc = RecAllocator::default();
-        allocate_virtual_obj(
-            parent,
-            vec![ref_info],
-            vec![(0, ResumeValueSource::Tagged(tagged_ref))],
-            &consts,
-            &alloc,
-        );
-        assert_eq!(*alloc.refs.borrow(), vec![0x8888]);
-        assert!(alloc.ints.borrow().is_empty());
-    }
-
-    #[test]
-    fn setfields_duplicate_index_uses_positional_fieldnums() {
-        let _test_gil = crate::test_gil();
-        // stable_field_index can give two snapshot leaves the same
-        // FieldDescrInfo.index. virtual_info_from_rd used to key fields
-        // by that hash, so find fed the Ref TAGCONST to the Int descr
-        // (Const::getint). AbstractVirtualStructInfo.setfields is
-        // positional.
-        let ptr_fd = Arc::new(
-            SimpleFieldDescr::new(0x1000_4002, 8, 8, Type::Ref, false).with_index_in_parent(0),
-        );
-        let int_fd = Arc::new(
-            SimpleFieldDescr::new(0x1000_4001, 16, 8, Type::Int, false).with_index_in_parent(1),
-        );
-        let parent: majit_ir::DescrRef = Arc::new(
-            SimpleSizeDescr::new(0x3000_0004, 24, 1).with_all_fielddescrs(vec![
-                ptr_fd.clone() as Arc<dyn FieldDescr>,
-                int_fd.clone() as Arc<dyn FieldDescr>,
-            ]),
-        );
-        ptr_fd.set_parent_descr(&parent);
-        int_fd.set_parent_descr(&parent);
-        let collide = 0x1000_00ff;
-        let ref_info = FieldDescrInfo {
-            index: collide,
-            offset: 8,
-            field_type: Type::Ref,
-            field_size: 8,
-        };
-        let int_info = FieldDescrInfo {
-            index: collide,
-            offset: 16,
-            field_type: Type::Int,
-            field_size: 8,
-        };
-        let tagged_ref = tag(TAG_CONST_OFFSET, TAGCONST).unwrap();
-        let tagged_int = tag(11, TAGINT).unwrap();
-        let rd = majit_ir::RdVirtualInfo::VirtualInfo {
-            descr: parent,
-            type_id: 1,
-            known_class: None,
-            fielddescrs: vec![ref_info, int_info],
-            fieldnums: vec![tagged_ref, tagged_int],
-            descr_size: 24,
-        };
-        let vinfo = virtual_info_from_rd(&rd);
-        match &vinfo {
-            VirtualInfo::VirtualObj { fields, .. } => {
-                assert_eq!(fields[0].0, 0);
-                assert_eq!(fields[1].0, 1);
-            }
-            other => panic!("expected VirtualObj, got {other:?}"),
-        }
-        let consts = [Const::from_gcref(GcRef(0x6666))];
-        let alloc = RecAllocator::default();
-        let mut reader = ResumeDataDirectReader::new(
-            &[0, 0],
-            &consts,
-            &[],
-            None,
-            FailArgSource::Slice(&[]),
-            None,
-            &alloc,
-        );
-        reader.virtuals_cache = VirtualCache::from_caches(vec![0], vec![0]);
-        vinfo.allocate(&mut reader, 0);
-        assert_eq!(*alloc.refs.borrow(), vec![0x6666]);
-        assert_eq!(*alloc.ints.borrow(), vec![11]);
-    }
-
-    #[test]
-    fn setfields_duplicate_index_vstruct_uses_positional_fieldnums() {
-        let _test_gil = crate::test_gil();
-        let ptr_fd = Arc::new(
-            SimpleFieldDescr::new(0x1000_4102, 8, 8, Type::Ref, false).with_index_in_parent(0),
-        );
-        let int_fd = Arc::new(
-            SimpleFieldDescr::new(0x1000_4101, 16, 8, Type::Int, false).with_index_in_parent(1),
-        );
-        let parent: majit_ir::DescrRef = Arc::new(
-            SimpleSizeDescr::new(0x3000_0005, 24, 2).with_all_fielddescrs(vec![
-                ptr_fd.clone() as Arc<dyn FieldDescr>,
-                int_fd.clone() as Arc<dyn FieldDescr>,
-            ]),
-        );
-        ptr_fd.set_parent_descr(&parent);
-        int_fd.set_parent_descr(&parent);
-        let collide = 0x1000_00fe;
-        let ref_info = FieldDescrInfo {
-            index: collide,
-            offset: 8,
-            field_type: Type::Ref,
-            field_size: 8,
-        };
-        let int_info = FieldDescrInfo {
-            index: collide,
-            offset: 16,
-            field_type: Type::Int,
-            field_size: 8,
-        };
-        let tagged_ref = tag(TAG_CONST_OFFSET, TAGCONST).unwrap();
-        let tagged_int = tag(13, TAGINT).unwrap();
-        let rd = majit_ir::RdVirtualInfo::VStructInfo {
-            typedescr: parent,
-            type_id: 2,
-            fielddescrs: vec![ref_info, int_info],
-            fieldnums: vec![tagged_ref, tagged_int],
-            descr_size: 24,
-        };
-        let vinfo = virtual_info_from_rd(&rd);
-        let consts = [Const::from_gcref(GcRef(0x7777))];
-        let alloc = RecAllocator::default();
-        let mut reader = ResumeDataDirectReader::new(
-            &[0, 0],
-            &consts,
-            &[],
-            None,
-            FailArgSource::Slice(&[]),
-            None,
-            &alloc,
-        );
-        reader.virtuals_cache = VirtualCache::from_caches(vec![0], vec![0]);
-        vinfo.allocate(&mut reader, 0);
-        assert_eq!(*alloc.refs.borrow(), vec![0x7777]);
-        assert_eq!(*alloc.ints.borrow(), vec![13]);
-    }
 }
 
 #[cfg(test)]
@@ -9561,8 +9194,8 @@ mod pendingfields_tests {
     use super::ResumeDecodeCall;
     use super::*;
     use majit_backend::FailArgSource;
+    use majit_ir::Type;
     use majit_ir::descr::{SimpleFieldDescr, SimpleSizeDescr};
-    use majit_ir::{FieldDescrInfo, Type};
     use std::cell::{Cell, RefCell};
     use std::sync::Arc;
 
@@ -9600,7 +9233,7 @@ mod pendingfields_tests {
         fn bh_new(&self, descr: &majit_ir::DescrRef) -> i64 {
             self.allocate_with_vtable(descr, 0)
         }
-        fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, _descr_info: &FieldDescrInfo) {
+        fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, _descr: &majit_ir::DescrRef) {
             self.stores.borrow_mut().push((struct_ptr, value));
         }
     }

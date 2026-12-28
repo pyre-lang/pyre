@@ -8938,7 +8938,8 @@ mod tests {
         );
         let (live_slot, live_tag) = live[0];
         assert_eq!(
-            item_fielddescrs[live_slot].index, 42,
+            item_fielddescrs[live_slot].index(),
+            42,
             "the live slot must be the field_descr(42) the SETFIELD_GC named; \
              got {:?}",
             item_fielddescrs[live_slot]

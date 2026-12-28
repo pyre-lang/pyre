@@ -12,7 +12,7 @@ use majit_ir::resumedata::{
     PendingFieldLayoutSummary, ResumeValueKind, ResumeValueLayoutSummary, ResumeVirtualKind,
     ResumeVirtualLayoutSummary, opt_descr_arc_ptr_eq,
 };
-use majit_ir::{Const, DescrRef, FieldDescrInfo};
+use majit_ir::{Const, DescrRef};
 
 /// Tagged source for a value that must be reconstructed on resume.
 ///
@@ -184,7 +184,7 @@ pub enum VirtualInfo {
         /// info.py:318 _known_class — vtable pointer.
         known_class: Option<i64>,
         fields: Vec<(u32, VirtualFieldSource)>,
-        fielddescrs: Vec<FieldDescrInfo>,
+        fielddescrs: Vec<DescrRef>,
         descr_size: usize,
     },
     /// resume.py VStructInfo(typedescr, fielddescrs).
@@ -193,7 +193,7 @@ pub enum VirtualInfo {
         typedescr: DescrRef,
         type_id: u32,
         fields: Vec<(u32, VirtualFieldSource)>,
-        fielddescrs: Vec<FieldDescrInfo>,
+        fielddescrs: Vec<DescrRef>,
         descr_size: usize,
     },
     /// resume.py AbstractVArrayInfo (from NEW_ARRAY).
@@ -305,7 +305,11 @@ impl PartialEq for VirtualInfo {
                 std::sync::Arc::ptr_eq(a_descr, b_descr)
                     && a1 == b1
                     && a3 == b3
-                    && a4 == b4
+                    && a4.len() == b4.len()
+                    && a4
+                        .iter()
+                        .zip(b4.iter())
+                        .all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
                     && a5 == b5
             }
             (
@@ -329,7 +333,11 @@ impl PartialEq for VirtualInfo {
                 std::sync::Arc::ptr_eq(a_descr, b_descr)
                     && a1 == b1
                     && a3 == b3
-                    && a4 == b4
+                    && a4.len() == b4.len()
+                    && a4
+                        .iter()
+                        .zip(b4.iter())
+                        .all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
                     && a5 == b5
             }
             (
