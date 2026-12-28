@@ -437,6 +437,7 @@ jobs:
       shell: bash
       env:
         PYTHONUNBUFFERED: "1"
+        MAJIT_DECLINE_LOG: ${{ runner.os == 'Linux' && '1' || '' }}
       run: |
         if [ "${LLBC_LAYOUT_TARGETS:-}" = "none" ]; then
           # Drop any cross-target layout sidecars unpacked by `restore-keys`
@@ -1619,13 +1620,15 @@ jobs:
       run: echo "LLBC_LAYOUT_TARGETS=none" >> "$GITHUB_ENV"
     - name: Compute prepass cache key
       # Cross-run reuse of `target/pyre-jit-trace-cache` (~14-28 MB after
-      # dropping the opt-in debug JSON). On macOS, Windows, and Linux
-      # cranelift, restoring an exact hit skips compiling host
-      # `majit-translate`, `pyre-interpreter`, `pyre-module`, and running the
-      # prepass. On Linux dynasm, native `pyre-dynasm` keeps `MAJIT_DECLINE_LOG=1`
-      # (and skips `PYRE_PREPASS_CACHE_ONLY`) so it still emits the live
-      # skip-subject census, while `pyre-wasm` strips `MAJIT_DECLINE_LOG` in
-      # `check.py` and restores its cached wasm32 prepass outputs in-process.
+      # dropping the opt-in debug JSON). On macOS, Windows, Linux cranelift,
+      # and Linux dynasm (when the entry carries `decline_census.txt`),
+      # restoring an exact hit skips compiling host `majit-translate`,
+      # `pyre-interpreter`, `pyre-module`, and running the prepass. On Linux
+      # dynasm, `pyre-dynasm` keeps `MAJIT_DECLINE_LOG=1` so cache hits replay
+      # `decline_census.txt` for `check-rtyper-skip-subjects.py` while
+      # `PYRE_PREPASS_CACHE_ONLY=auto` falls back to `prepass-module` if
+      # `decline_census.txt` is absent. `pyre-wasm` strips `MAJIT_DECLINE_LOG`
+      # in `check.py` and restores its cached wasm32 prepass outputs in-process.
       # Cache keys cannot contain commas.
       id: jit-trace-cache-key
       shell: bash
@@ -1645,16 +1648,17 @@ jobs:
       with:
         path: target/pyre-jit-trace-cache
         key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.jit-trace-cache-key.outputs.backend }}-${{ steps.jit-trace-cache-key.outputs.key }}
-    - name: Download bootstrap JIT cache (non-Linux)
-      # Optional handoff from `prepare-charon-llbc-{macos,windows}` when it
-      # ran `MAJIT_FNADDR_BOOTSTRAP`. `PYRE_PREPASS_CACHE_ONLY=auto` restores
-      # in `cache-restore` mode and falls back to `prepass-module` on any
-      # mismatch, while `Save prepass cache` still populates actions/cache on
-      # `main`. Linux dynasm keeps `MAJIT_DECLINE_LOG=1` for its live
-      # skip-subject census, and Linux cranelift is a non-`pyre-module` core
-      # build with a distinct cache key.
+    - name: Download bootstrap JIT cache
+      # Optional handoff from `prepare-charon-llbc-{linux,macos,windows}` when
+      # it ran `MAJIT_FNADDR_BOOTSTRAP`. On Linux, `Extract LLBC` sets
+      # `MAJIT_DECLINE_LOG=1` so the cached entry includes `decline_census.txt`
+      # for stderr replay on `pyre-check-linux` (dynasm). `PYRE_PREPASS_CACHE_ONLY=auto`
+      # restores in `cache-restore` mode and falls back to `prepass-module` on
+      # any mismatch (including a missing `decline_census.txt`), while
+      # `Save prepass cache` still populates actions/cache on `main`. Linux
+      # cranelift is a non-`pyre-module` core build with a distinct cache key.
       id: jit-trace-cache-prepare
-      if: runner.os != 'Linux' && steps.jit-trace-cache.outputs.cache-hit != 'true'
+      if: (runner.os != 'Linux' || matrix.backend == 'dynasm') && steps.jit-trace-cache.outputs.cache-hit != 'true'
       continue-on-error: true
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
       with:
@@ -1713,7 +1717,7 @@ jobs:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
         PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
         MAJIT_DECLINE_LOG: ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && '1' || '' }}
-        PYRE_PREPASS_CACHE_ONLY: ${{ ((runner.os != 'Linux' || matrix.backend != 'dynasm') && steps.jit-trace-cache.outputs.cache-hit == 'true' || (runner.os != 'Linux' && steps.jit-trace-cache-prepare.outcome == 'success')) && 'auto' || '' }}
+        PYRE_PREPASS_CACHE_ONLY: ${{ (steps.jit-trace-cache.outputs.cache-hit == 'true' || ((runner.os != 'Linux' || matrix.backend == 'dynasm') && steps.jit-trace-cache-prepare.outcome == 'success')) && 'auto' || '' }}
       run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} ${{ runner.os == 'macOS' && '--cranelift-with-modules' || '' }} --build=only
     - name: Upload generated JIT cache (non-Linux)
       # Hand `pyre-dynasm`'s release-built `pyre-jit-trace` prepass cache to

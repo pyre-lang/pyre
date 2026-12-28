@@ -65,6 +65,26 @@ pub(super) const PEAK_RSS_BUDGET_ENV: &str = "PYRE_PREPASS_PEAK_RSS_BUDGET_MIB";
 pub(super) const EMIT_JIT_METADATA_ENV: &str = "PYRE_EMIT_JIT_METADATA";
 /// Rewritten on every cache hit; its mtime is the entry's last-use stamp.
 const CODEGEN_CACHE_USED_MARKER: &str = ".last-used";
+/// Cached stderr replay of a `MAJIT_DECLINE_LOG=1` run so `cache-restore`
+/// satisfies `scripts/check-rtyper-skip-subjects.py` without re-running the
+/// prepass.
+pub(super) const DECLINE_CENSUS_FILE: &str = "decline_census.txt";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclineLogMode {
+    Off,
+    Counters,
+    Events,
+}
+
+fn decline_log_mode() -> DeclineLogMode {
+    match std::env::var_os("MAJIT_DECLINE_LOG") {
+        Some(value) if value == "2" => DeclineLogMode::Events,
+        Some(value) if value == "0" || value.is_empty() => DeclineLogMode::Off,
+        Some(_) => DeclineLogMode::Counters,
+        None => DeclineLogMode::Off,
+    }
+}
 pub(super) const CODEGEN_OUTPUTS: &[&str] = &[
     "jit_trace_gen.rs",
     "minted_exception_classes.rs",
@@ -211,7 +231,9 @@ pub fn restore_only_main() {
     let cache_key = codegen_cache_key(manifest_dir, &repo_root, &source_paths);
     let cache_dir = codegen_cache_dir(&repo_root, &cache_key);
 
-    if let Some(reason) = cache_bypass_reason(majit_ir::descr::field_mint_trace_enabled()) {
+    if let Some(reason) =
+        cache_bypass_reason(majit_ir::descr::field_mint_trace_enabled(), &cache_dir)
+    {
         println!(
             "cargo::error=pyre-jit-trace cache-restore mode cannot run while {reason} is enabled: \
              rebuild with the `prepass` (or `prepass-module`) feature enabled"
@@ -242,7 +264,10 @@ pub fn restore_only_main() {
 
 /// Return the reason a build must bypass cache restore and run the full
 /// prepass, or `None` when restoring from cache is valid.
-pub(super) fn cache_bypass_reason(field_mint_trace: bool) -> Option<&'static str> {
+pub(super) fn cache_bypass_reason(
+    field_mint_trace: bool,
+    cache_dir: &std::path::Path,
+) -> Option<&'static str> {
     // The verbose prepass is a census over every attempted graph. Restoring
     // generated outputs would skip the analysis entirely and leave no
     // `PREPASS phaseA/phaseB fail` lines, contradicting the documented
@@ -250,11 +275,15 @@ pub(super) fn cache_bypass_reason(field_mint_trace: bool) -> Option<&'static str
     if std::env::var_os("MAJIT_RTYPER_VERBOSE").is_some_and(|value| value == "1") {
         return Some("MAJIT_RTYPER_VERBOSE=1");
     }
-    // The decline census is likewise written by the analysis; a restore
-    // leaves `check-rtyper-skip-subjects.py` a stderr with no census line.
-    if std::env::var_os("MAJIT_DECLINE_LOG").is_some_and(|value| value != "0" && !value.is_empty())
-    {
-        return Some("MAJIT_DECLINE_LOG");
+    // `MAJIT_DECLINE_LOG=2` streams every individual decline and stays
+    // uncached. Counter mode (`MAJIT_DECLINE_LOG=1`) can restore when the
+    // entry carries `decline_census.txt` for stderr replay.
+    match decline_log_mode() {
+        DeclineLogMode::Events => return Some("MAJIT_DECLINE_LOG=2"),
+        DeclineLogMode::Counters if !cache_dir.join(DECLINE_CENSUS_FILE).is_file() => {
+            return Some("MAJIT_DECLINE_LOG");
+        }
+        DeclineLogMode::Off | DeclineLogMode::Counters => {}
     }
     // The callee census is emitted from the analysis itself. A cache restore
     // would print no rows, which is indistinguishable from an empty census.
@@ -1154,6 +1183,21 @@ pub(super) fn restore_codegen_cache(cache_dir: &std::path::Path, out_dir: &str) 
     {
         return false;
     }
+    let decline_census = if decline_log_mode() == DeclineLogMode::Counters {
+        let census_path = cache_dir.join(DECLINE_CENSUS_FILE);
+        match std::fs::read_to_string(&census_path) {
+            Ok(census) => Some(census),
+            Err(e) => {
+                eprintln!(
+                    "[pyre-jit-trace build.rs] warning: cache restore failed for {}: {e}",
+                    census_path.display()
+                );
+                return false;
+            }
+        }
+    } else {
+        None
+    };
     for name in CODEGEN_OUTPUTS {
         let src = cache_dir.join(name);
         let dst = std::path::Path::new(out_dir).join(name);
@@ -1164,6 +1208,9 @@ pub(super) fn restore_codegen_cache(cache_dir: &std::path::Path, out_dir: &str) 
             );
             return false;
         }
+    }
+    if let Some(census) = decline_census {
+        eprint!("{census}");
     }
     true
 }
