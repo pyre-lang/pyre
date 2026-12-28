@@ -25,7 +25,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::thread::ThreadId;
 
 use crate::annotator::model::{KnownType, RIntClass};
@@ -2292,6 +2292,56 @@ impl WeakContainer {
     }
 }
 
+/// `weakref.WeakKeyDictionary` with containers as keys, which compare by
+/// identity.
+///
+/// A `Weak` runs nothing when its target dies, so the entries of dead keys go
+/// at the next growth. An entry of a freed key goes then too, as in
+/// `_subarray._cleanup_cache`: every use of a freed container raises.
+pub(crate) struct WeakKeyDictionary<V> {
+    /// The `Weak` keeps the address that is the identity from being reused.
+    data: HashMap<usize, (WeakContainer, V)>,
+    /// The number of entries at which the dead ones are looked for.
+    limit: usize,
+}
+
+impl<V> Default for WeakKeyDictionary<V> {
+    fn default() -> Self {
+        WeakKeyDictionary {
+            data: HashMap::new(),
+            limit: 16,
+        }
+    }
+}
+
+impl<V> WeakKeyDictionary<V> {
+    /// `self.setdefault(key, make())`.
+    pub(crate) fn setdefault(&mut self, key: &_ptr_obj, make: impl FnOnce() -> V) -> &mut V {
+        let identity = match key {
+            _ptr_obj::Struct(s) => s.identity(),
+            _ptr_obj::Array(a) => a.identity(),
+            _ptr_obj::Subarray(s) => s._identity,
+            other => panic!("{other:?} is not the parent of an interior container"),
+        };
+        if self.data.len() >= self.limit && !self.data.contains_key(&identity) {
+            self.remove_dead();
+            self.limit = (self.data.len() * 2).max(16);
+        }
+        let entry = self.data.entry(identity).or_insert_with(|| {
+            let key = WeakContainer::downgrade(key).expect("a parent has a weak form");
+            (key, make())
+        });
+        &mut entry.1
+    }
+
+    fn remove_dead(&mut self) {
+        self.data.retain(|_, (key, _)| {
+            key.upgrade()
+                .is_some_and(|container| container._try_check().is_ok())
+        });
+    }
+}
+
 /// `_ptr._obj0` slot (lltype.py `_obj0` attribute). `_setobj`
 /// (lltype.py) classifies the target into one of these forms when
 /// a pointer is set:
@@ -2498,27 +2548,6 @@ pub struct Parentable {
     /// `_wrparent`/`_parent_type`/`_parent_index`/`_keepparent`
     /// (lltype.py), installed by `_setparentstructure`.
     parent: Mutex<Option<ParentLink>>,
-    /// The entries that the `WeakKeyDictionary`s of the interior containers
-    /// have for this container. They live as long as their key, so the key
-    /// owns them: every thread finds the same ones, and they go with it.
-    interiors: Interiors,
-}
-
-#[derive(Default)]
-struct Interiors {
-    /// `_subarray._cache[T][self]` (lltype.py).
-    subarrays: Mutex<HashMap<ParentIndex, _subarray>>,
-    /// `_arraylenref._cache[self]` (lltype.py).
-    arraylenref: OnceLock<_arraylenref>,
-    /// `_end_markers[self]` (llmemory.py).
-    endmarker: OnceLock<_endmarker>,
-}
-
-impl fmt::Debug for Interiors {
-    /// Non-recursive: an `_arraylenref` holds the array it belongs to.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Interiors").finish_non_exhaustive()
-    }
 }
 
 /// `_parentable._wrparent` + `_parent_type` + `_parent_index` + `_keepparent`
@@ -2583,7 +2612,6 @@ impl Parentable {
         Parentable {
             storage_live: std::sync::atomic::AtomicBool::new(true),
             parent: Mutex::new(None),
-            interiors: Interiors::default(),
         }
     }
 
@@ -2945,6 +2973,16 @@ fn build_array(type_: ArrayContainer, items: Vec<LowLevelValue>) -> _array {
     a
 }
 
+/// `_subarray._cache`: `TYPE -> weak{ parentarray -> {subarrays} }`.
+static SUBARRAY_CACHE: LazyLock<Mutex<HashMap<LowLevelType, WeakKeyDictionary<Subarrays>>>> =
+    LazyLock::new(Mutex::default);
+
+type Subarrays = HashMap<ParentIndex, _subarray>;
+
+/// `_arraylenref._cache`: `array -> _arraylenref`.
+static ARRAYLENREF_CACHE: LazyLock<Mutex<WeakKeyDictionary<_arraylenref>>> =
+    LazyLock::new(Mutex::default);
+
 impl _subarray {
     /// `_parentable._was_freed` (lltype.py) — delegates to the
     /// shared `_parentable`, which walks the parent chain.
@@ -3061,17 +3099,18 @@ impl _subarray {
     /// (`direct_fieldptr`, `_parent_index` a name) or the parent array `OF`
     /// (`direct_arrayitems`/`direct_ptradd`, `_parent_index` an integer); the
     /// subarray `_TYPE` is `FixedSizeArray(ITEMTYPE, 1)`. The `_subarray` is
-    /// memoized per `(parent, baseoffset_or_fieldname)` in
-    /// [`Interiors::subarrays`], so re-deriving the same interior pointer
-    /// reuses one container identity.
+    /// memoized per `(parent, baseoffset_or_fieldname)` in [`SUBARRAY_CACHE`],
+    /// so re-deriving the same interior pointer reuses one container identity.
     fn _makeptr(parent: &_ptr_obj, key: ParentIndex, solid: bool) -> Result<_ptr, String> {
-        let cache = match parent {
-            _ptr_obj::Struct(_) | _ptr_obj::Array(_) | _ptr_obj::Subarray(_) => {
-                parentable_of_obj(parent).expect("these are `_parentable`s")
-            }
-            _ => return Err("_subarray._makeptr: parent must be a struct or array".into()),
-        };
-        let mut cache = cache.interiors.subarrays.lock();
+        if !matches!(
+            parent,
+            _ptr_obj::Struct(_) | _ptr_obj::Array(_) | _ptr_obj::Subarray(_)
+        ) {
+            return Err("_subarray._makeptr: parent must be a struct or array".into());
+        }
+        let mut caches = SUBARRAY_CACHE.lock();
+        let d = caches.entry(parent._container_type()).or_default();
+        let cache = d.setdefault(parent, HashMap::new);
         let sub = match cache.get(&key) {
             Some(sub) => sub.clone(),
             None => {
@@ -3129,7 +3168,6 @@ impl _subarray {
 /// implement `ArrayLengthOffset`. Its `_TYPE` is always `FixedSizeArray(Signed,
 /// 1)` and `getitem(0)` reads the parent array's current length.
 ///
-/// The `_cache` entry of an array is [`Interiors::arraylenref`].
 /// `setitem` (in-place shrink, lltype.py) is ported in full.
 #[derive(Clone, Debug)]
 pub struct _arraylenref {
@@ -3195,20 +3233,18 @@ impl _arraylenref {
 
     /// `_arraylenref._makeptr(array, solid)` (lltype.py) —
     /// `_ptr(Ptr(FixedSizeArray(Signed, 1)), lenref, solid)`. The `lenref` is
-    /// memoized in [`Interiors::arraylenref`], so re-deriving the length
-    /// pointer of one array reuses its identity.
+    /// memoized in [`ARRAYLENREF_CACHE`], so re-deriving the length pointer of
+    /// one array reuses its identity.
     pub(crate) fn _makeptr(array: Box<_array>, solid: bool) -> _ptr {
         let arraytype = FixedSizeArray::new(LowLevelType::Signed, 1);
-        let lenref = array
-            .0
-            ._parentable
-            .interiors
-            .arraylenref
-            .get_or_init(|| _arraylenref {
+        let key = _ptr_obj::Array((*array).clone());
+        let lenref = ARRAYLENREF_CACHE
+            .lock()
+            .setdefault(&key, || _arraylenref {
                 _identity: fresh_low_level_container_identity(),
-                array: array.clone(),
-            });
-        let lenref = lenref.clone();
+                array,
+            })
+            .clone();
         _ptr::new_with_solid(
             Ptr {
                 TO: PtrTarget::FixedSizeArray(arraytype),
@@ -3224,8 +3260,6 @@ impl _arraylenref {
 /// array. Its `_TYPE` is the array item struct type `A`; it carries a parent
 /// link back to the array at the end index but exposes no fields — every field
 /// access raises (`__getattr__`, lltype.py).
-///
-/// The `_end_markers` entry of an array is [`Interiors::endmarker`].
 #[derive(Clone, Debug)]
 pub struct _endmarker {
     pub _identity: usize,
@@ -3257,8 +3291,9 @@ impl _endmarker {
 
     /// `_endmarker_struct(A, parent=array, parentindex=index)`
     /// (llmemory.py) — the sentinel `_struct` linked to the parent array
-    /// at the end index. `A` is the array item struct type.
-    fn new(item_type: &Struct, parent: &_ptr_obj, index: usize) -> _endmarker {
+    /// at the end index. `A` is the array item struct type. The caller looks it
+    /// up in `_end_markers`, which is in `llmemory`.
+    pub(crate) fn new(item_type: &Struct, parent: &_ptr_obj, index: usize) -> _endmarker {
         let endmarker = _endmarker {
             _identity: fresh_low_level_container_identity(),
             TYPE: item_type.clone(),
@@ -3272,14 +3307,6 @@ impl _endmarker {
             ParentIndex::Item(index as i64),
         );
         endmarker
-    }
-
-    /// `_end_markers[array]`, made at the first request (llmemory.py
-    /// `ItemOffset.ref`).
-    pub(crate) fn of_array(item_type: &Struct, array: &_array, index: usize) -> _endmarker {
-        let make = || _endmarker::new(item_type, &_ptr_obj::Array(array.clone()), index);
-        let endmarker = array.0._parentable.interiors.endmarker.get_or_init(make);
-        endmarker.clone()
     }
 
     /// `_endmarker_struct(...)._as_ptr()` (llmemory.py) — a `Ptr(A)` to
@@ -3454,7 +3481,6 @@ impl Hash for _array {
 /// and its `_parent_index` is the parent field name (`direct_fieldptr`) or the
 /// item base offset (`direct_arrayitems`); `getitem(i)` redirects into the
 /// parent at `base + i`.
-/// The `_cache` entries of a parent are [`Interiors::subarrays`].
 #[derive(Clone, Debug)]
 pub struct _subarray {
     pub _identity: usize,
@@ -11366,7 +11392,7 @@ mod tests {
     }
 
     #[test]
-    fn interior_containers_belong_to_their_parent() {
+    fn interior_containers_are_shared_and_go_with_their_parent() {
         let array_ty = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Signed)));
         let mut arrayptr = malloc(array_ty, Some(3), MallocFlavor::Gc, true).unwrap();
         arrayptr.setitem(0, LowLevelValue::Signed(7)).unwrap();
@@ -11389,8 +11415,6 @@ mod tests {
         let other = array.clone();
         let made = std::thread::spawn(move || lenref(other)).join().unwrap();
         assert_eq!(made._obj().unwrap(), lenref(array)._obj().unwrap());
-        // Printing the array ends, although its length reference holds it.
-        assert!(!format!("{:?}", arrayptr._obj().unwrap()).is_empty());
 
         // The subarray goes with an array that nothing else keeps.
         let array_ty = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Signed)));
@@ -11400,7 +11424,33 @@ mod tests {
         drop(items);
         assert!(weak.upgrade().is_some());
         drop(arrayptr);
+        for d in SUBARRAY_CACHE.lock().values_mut() {
+            d.remove_dead();
+        }
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn weak_key_dictionary_drops_dead_and_freed_keys_when_it_grows() {
+        let array = |flavor| {
+            let array = match flavor {
+                MallocFlavor::Gc => Array::gc(LowLevelType::Signed),
+                MallocFlavor::Raw => Array::new(LowLevelType::Signed),
+            };
+            malloc(LowLevelType::Array(Box::new(array)), Some(1), flavor, true).unwrap()
+        };
+        let mut d = WeakKeyDictionary::default();
+        let kept = array(MallocFlavor::Gc);
+        let freed = array(MallocFlavor::Raw);
+        *d.setdefault(&kept._obj().unwrap(), || 0) = 7;
+        d.setdefault(&freed._obj().unwrap(), || 8);
+        free(&freed, "raw", true).unwrap();
+        for i in 0..1000 {
+            d.setdefault(&array(MallocFlavor::Gc)._obj().unwrap(), || i);
+            assert!(d.data.len() <= 16);
+        }
+        assert_eq!(*d.setdefault(&kept._obj().unwrap(), || 9), 7);
+        assert!(d.data.values().all(|(_, value)| *value != 8));
     }
 
     #[test]

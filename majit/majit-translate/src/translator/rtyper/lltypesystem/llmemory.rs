@@ -2,6 +2,7 @@
 //! low-level memory addresses.
 #![allow(non_camel_case_types, non_snake_case)]
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
 
@@ -12,9 +13,9 @@ use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
     _address, _arraylenref, _endmarker, _ptr, _ptr_obj, _wref, Array, ArrayContainer,
     CastWhateverError, FixedSizeArray, GCREF, GcKind, LowLevelType, LowLevelValue, MallocFlavor,
-    NONGCREF, ParentIndex, Ptr, PtrTarget, UninitializedOk, WEAKREF_PTR, cast_int_to_ptr,
-    cast_opaque_ptr, cast_pointer, container_value_as_ptr, direct_arrayitems, direct_fieldptr,
-    direct_ptradd, malloc_with_kwds, normalizeptr, nullptr, parentlink,
+    NONGCREF, ParentIndex, Ptr, PtrTarget, UninitializedOk, WEAKREF_PTR, WeakKeyDictionary,
+    cast_int_to_ptr, cast_opaque_ptr, cast_pointer, container_value_as_ptr, direct_arrayitems,
+    direct_fieldptr, direct_ptradd, malloc_with_kwds, normalizeptr, nullptr, parentlink,
 };
 
 /// RPython `class fakeaddress(object)` (llmemory.py).
@@ -31,6 +32,9 @@ pub struct NullAddressError;
 /// RPython `class DanglingPointerError(Exception)` (llmemory.py).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DanglingPointerError;
+
+/// `_end_markers`: `<array of STRUCT> -> _endmarker`.
+static END_MARKERS: LazyLock<Mutex<WeakKeyDictionary<_endmarker>>> = LazyLock::new(Mutex::default);
 
 /// RPython `_fakeaccessor` (`llmemory.py`) and typed subclasses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,7 +676,12 @@ fn item_offset_ref(ty: &LowLevelType, repeat: i64, firstitemptr: &_ptr) -> Resul
                 "ItemOffset::ref end marker on non-struct item {ty:?}"
             ));
         };
-        let endmarker = _endmarker::of_array(item_struct, arr, index as usize);
+        let endmarker = END_MARKERS
+            .lock()
+            .setdefault(&parent, || {
+                _endmarker::new(item_struct, &parent, index as usize)
+            })
+            .clone();
         return Ok(endmarker._as_ptr(true));
     }
     // `parent.getitem(index)` (llmemory.py). A varsize `_array.getitem`
