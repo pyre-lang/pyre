@@ -1,11 +1,11 @@
-# pyre-check: max-pypy-ratio=18
+# pyre-check: max-pypy-ratio=12
 #
-# Floor is 18 / 4 = 4.5x. CI measured cranelift 12.8x (ubuntu) and
-# 11.8x (macOS arm64), dynasm 7.1x (macOS arm64); local macOS arm64 dynasm
-# 5.3x-5.5x, and 4.7x-4.9x once `UnicodeDictStrategy.setitem_str` is
-# looked inside. Ceiling = 1.4 x the largest. Before the recursive call folded
-# to CALL_ASSEMBLER here, the same workload ran about 8x slower than now,
-# past this ceiling.
+# Floor is 12 / 4 = 3x. The name lookup passes the name's own `STR` to the
+# dict strategy, which takes the run from 5.2G to 3.15G instructions. CI
+# measured dynasm 4.7x (ubuntu) and 7.1x (windows) and cranelift 6.5x with
+# that; local macOS arm64 dynasm is 3.9x.
+# Before the recursive call folded to CALL_ASSEMBLER here, the same workload
+# ran about 8x slower than that, past this ceiling.
 #
 # A self-recursive function defined and driven in code executed with a
 # plain `{}` as globals.  Its `LOAD_GLOBAL` cannot fold to a constant, so
