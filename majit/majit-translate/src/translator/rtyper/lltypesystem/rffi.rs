@@ -861,19 +861,24 @@ pub fn cast_value(tgt: &LowLevelType, value: &ConstValue) -> Result<ConstValue, 
     ))))
 }
 
+fn unwrap_address(adr: &_address) -> ConstValue {
+    match adr {
+        _address::Null => ConstValue::Int(0),
+        _address::IntCast(n) => ConstValue::Int(*n),
+        _address::Fake(ptr) => {
+            if ptr.nonzero() {
+                ConstValue::LLPtr(ptr.clone())
+            } else {
+                ConstValue::Int(0)
+            }
+        }
+    }
+}
+
 fn unwrap_force_cast_source(value: &ConstValue) -> ConstValue {
     match value {
-        ConstValue::AddressAsInt(adr) | ConstValue::LLAddress(adr) => match adr {
-            _address::Null => ConstValue::Int(0),
-            _address::IntCast(n) => ConstValue::Int(*n),
-            _address::Fake(ptr) => {
-                if ptr.nonzero() {
-                    ConstValue::LLPtr(ptr.clone())
-                } else {
-                    ConstValue::Int(0)
-                }
-            }
-        },
+        ConstValue::AddressAsInt(adr) => unwrap_address(adr),
+        ConstValue::LLAddress(adr) => unwrap_address(adr),
         ConstValue::SingleFloat(_) | ConstValue::LongFloat(_) => {
             r_singlefloat_or_r_longfloat_as_float(value)
         }

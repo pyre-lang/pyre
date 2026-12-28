@@ -2721,8 +2721,12 @@ fn repr_of(v: &ConstValue, visiting: &mut Vec<ConstValue>) -> Result<String, Str
         }
         ConstValue::AddressOffset(offset) => offset.to_string(),
         // `AddressAsInt.__repr__` (`llmemory.py`).
-        ConstValue::AddressAsInt(_address::Fake(ptr)) => format!("<AddressAsInt {ptr}>"),
-        ConstValue::AddressAsInt(_address::Null) => "<AddressAsInt None>".to_string(),
+        ConstValue::AddressAsInt(adr) => match &**adr {
+            _address::Fake(ptr) => format!("<AddressAsInt {ptr}>"),
+            _address::Null => "<AddressAsInt None>".to_string(),
+            // Not a `fakeaddress`: no `ptr` attribute.
+            _address::IntCast(_) => format!("<AddressAsInt at {:p}>", Arc::as_ptr(adr)),
+        },
         v => v.to_string(),
     })
 }

@@ -1011,7 +1011,7 @@ fn opkind_from_rtyper_constant(c: &Constant) -> Option<OpKind> {
         ConstValue::Float(bits) | ConstValue::LongFloat(bits) => Some(OpKind::ConstFloat(*bits)),
         ConstValue::SingleFloat(bits) => Some(OpKind::ConstSingleFloat(*bits)),
         ConstValue::UniChar(cp) => Some(OpKind::ConstInt(*cp as i64)),
-        ConstValue::AddressAsInt(addr) => match addr {
+        ConstValue::AddressAsInt(addr) => match &**addr {
             _address::Null => Some(OpKind::ConstInt(0)),
             _address::IntCast(n) => Some(OpKind::ConstInt(*n)),
             _address::Fake(_) => None,

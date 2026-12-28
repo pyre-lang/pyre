@@ -12278,8 +12278,8 @@ mod tests {
         let ConstValue::AddressAsInt(adr) = &got else {
             panic!("expected AddressAsInt, got {got:?}");
         };
-        assert_eq!(*adr, cast_ptr_to_adr(&live));
-        assert_eq!(cast_int_value_to_adr(&got).as_ref(), Some(adr));
+        assert_eq!(**adr, cast_ptr_to_adr(&live));
+        assert_eq!(cast_int_value_to_adr(&got).as_ref(), Some(&**adr));
     }
 
     #[test]

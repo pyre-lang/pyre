@@ -1829,7 +1829,7 @@ pub fn cast_adr_to_int_value(
                 if let Ok(Some(_ptr_obj::IntCast(n))) = ptr._obj0_value() {
                     Ok(ConstValue::Int(n))
                 } else {
-                    Ok(ConstValue::AddressAsInt(adr.clone()))
+                    Ok(ConstValue::address_as_int(adr.clone()))
                 }
             }
         },
@@ -1865,7 +1865,7 @@ pub fn cast_int_to_adr(int: i64) -> Option<_address> {
 /// `cast_int_to_adr` including `isinstance(int, AddressAsInt): return int.adr`.
 pub fn cast_int_value_to_adr(value: &ConstValue) -> Option<_address> {
     match value {
-        ConstValue::AddressAsInt(adr) => Some(adr.clone()),
+        ConstValue::AddressAsInt(adr) => Some((**adr).clone()),
         ConstValue::Int(n) => cast_int_to_adr(*n),
         _ => None,
     }

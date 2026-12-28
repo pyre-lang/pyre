@@ -884,7 +884,10 @@ mod tests {
         // External funcobj: external='C' + _callbacks=Graphs([cb_key]).
         let mut attrs: HashMap<String, ConstValue> = HashMap::new();
         attrs.insert("external".to_string(), ConstValue::byte_str("C"));
-        attrs.insert("_callbacks".to_string(), ConstValue::Graphs(vec![cb_key]));
+        attrs.insert(
+            "_callbacks".to_string(),
+            ConstValue::graph_keys(vec![cb_key]),
+        );
         let functype = FuncType {
             args: vec![],
             result: LowLevelType::Void,

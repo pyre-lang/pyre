@@ -22357,7 +22357,7 @@ pub(crate) fn materialize_const_result(
         ConstValue::UniChar(cp) => OpKind::ConstInt(*cp as i64),
         ConstValue::AddressAsInt(addr) => {
             use crate::translator::rtyper::lltypesystem::lltype::_address;
-            match addr {
+            match &**addr {
                 _address::Null => OpKind::ConstInt(0),
                 _address::IntCast(n) => OpKind::ConstInt(*n),
                 _address::Fake(_) => return materialize_const_result_copy(result, c),

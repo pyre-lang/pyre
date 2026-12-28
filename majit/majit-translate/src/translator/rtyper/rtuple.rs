@@ -2632,6 +2632,24 @@ mod tests {
             panic!("expected LLPtr");
         };
         assert_eq!(pa._hashable_identity(), pc._hashable_identity());
+
+        // An item without a hash is looked up by its identity.
+        let r_void: Arc<dyn Repr> = crate::translator::rtyper::rmodel::impossible_repr();
+        let repr = TupleRepr::new(&rtyper, vec![r_int.clone(), r_void]).unwrap();
+        let pointer = |value: &ConstValue| match repr.convert_const(value).unwrap().value {
+            ConstValue::LLPtr(p) => p._hashable_identity(),
+            other => panic!("expected LLPtr, got {other:?}"),
+        };
+        for item in [
+            || ConstValue::address_as_int(lltype::_address::Null),
+            || ConstValue::graph_keys(vec![1]),
+            || ConstValue::List(Arc::new(Vec::new())),
+        ] {
+            let value = ConstValue::tuple(vec![ConstValue::Int(42), item()]);
+            assert_eq!(pointer(&value), pointer(&value));
+            let other = ConstValue::tuple(vec![ConstValue::Int(42), item()]);
+            assert_ne!(pointer(&value), pointer(&other));
+        }
     }
 
     #[test]

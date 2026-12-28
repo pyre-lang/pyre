@@ -4,10 +4,10 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 /// `MAX_STACK_SIZE` (`stack.h`). PowerPC and S390X have large frames.
-const MAX_STACK_SIZE: usize = if cfg!(any(
+const MAX_STACK_SIZE: isize = if cfg!(any(
     target_arch = "powerpc",
     target_arch = "powerpc64",
     target_arch = "s390x"
@@ -17,8 +17,9 @@ const MAX_STACK_SIZE: usize = if cfg!(any(
     3 << 18
 };
 
-/// `rpy_stacktoobig.stack_length`.
-static STACK_LENGTH: AtomicUsize = AtomicUsize::new(MAX_STACK_SIZE);
+/// `rpy_stacktoobig.stack_length`, a `Signed` that the checks compare as an
+/// `Unsigned`.
+static STACK_LENGTH: AtomicIsize = AtomicIsize::new(MAX_STACK_SIZE);
 
 thread_local! {
     /// `pypy_threadlocal_s.stack_end`: the highest position seen in this
@@ -47,7 +48,7 @@ fn stack_current() -> usize {
 pub fn stack_check() -> Result<(), StackOverflow> {
     let current = stack_current();
     let ofs = STACK_END.get().wrapping_sub(current);
-    if ofs <= STACK_LENGTH.load(Ordering::Relaxed) {
+    if ofs <= STACK_LENGTH.load(Ordering::Relaxed) as usize {
         return Ok(());
     }
     if stack_too_big_slowpath(current) {
@@ -59,7 +60,7 @@ pub fn stack_check() -> Result<(), StackOverflow> {
 /// `LL_stack_too_big_slowpath`.
 fn stack_too_big_slowpath(current: usize) -> bool {
     let baseptr = STACK_END.get();
-    let max_stack_size = STACK_LENGTH.load(Ordering::Relaxed);
+    let max_stack_size = STACK_LENGTH.load(Ordering::Relaxed) as usize;
     if baseptr != 0 {
         let diff = baseptr.wrapping_sub(current);
         if diff <= max_stack_size {
@@ -88,8 +89,8 @@ pub fn stack_set_length_fraction(fraction: f64) {
 
 /// The length for `fraction`, clamped to three quarters of the stack of the
 /// OS, so that the check fires before the guard page is reached.
-fn stack_length_for(fraction: f64, os_limit: usize) -> usize {
-    let length = (MAX_STACK_SIZE as f64 * fraction) as usize;
+fn stack_length_for(fraction: f64, os_limit: isize) -> isize {
+    let length = (MAX_STACK_SIZE as f64 * fraction) as isize;
     if os_limit > 0 {
         length.min(os_limit - (os_limit >> 2))
     } else {
@@ -99,30 +100,30 @@ fn stack_length_for(fraction: f64, os_limit: usize) -> usize {
 
 /// `_ll_stack_os_limit`: the size of the stack as the OS sees it, 0 if it is
 /// unknown or unlimited.
-fn stack_os_limit() -> usize {
-    static CACHED: OnceLock<usize> = OnceLock::new();
+fn stack_os_limit() -> isize {
+    static CACHED: OnceLock<isize> = OnceLock::new();
     *CACHED.get_or_init(query_stack_os_limit)
 }
 
 #[cfg(windows)]
-fn query_stack_os_limit() -> usize {
+fn query_stack_os_limit() -> isize {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
     }
-    let (mut low, mut high) = (0, 0);
+    let (mut low, mut high) = (0usize, 0usize);
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-    high - low
+    (high - low) as isize
 }
 
 #[cfg(unix)]
-fn query_stack_os_limit() -> usize {
+fn query_stack_os_limit() -> isize {
     let mut rl = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     match unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut rl) } {
-        0 if rl.rlim_cur != libc::RLIM_INFINITY => rl.rlim_cur as usize,
+        0 if rl.rlim_cur != libc::RLIM_INFINITY => rl.rlim_cur as isize,
         _ => 0,
     }
 }
@@ -151,11 +152,14 @@ mod tests {
             }
         }
         let first = levels(0);
-        assert!((1..=MAX_STACK_SIZE / 1024).contains(&first), "{first}");
+        assert!(
+            (1..=MAX_STACK_SIZE as usize / 1024).contains(&first),
+            "{first}"
+        );
         // The end of the stack belongs to the thread: a deeper start has less.
         #[inline(never)]
         fn deeper() -> usize {
-            let frame = std::hint::black_box([0u8; MAX_STACK_SIZE / 2]);
+            let frame = std::hint::black_box([0u8; MAX_STACK_SIZE as usize / 2]);
             levels(0) + usize::from(frame[0])
         }
         assert!(deeper() < first);
@@ -166,7 +170,7 @@ mod tests {
     fn stack_check_does_not_raise_in_critical_code() {
         #[inline(never)]
         fn too_deep() -> Result<(), StackOverflow> {
-            let frame = std::hint::black_box([0u8; MAX_STACK_SIZE + 1024]);
+            let frame = std::hint::black_box([0u8; MAX_STACK_SIZE as usize + 1024]);
             stack_check().map(|()| assert_eq!(frame[0], 0))
         }
         assert_eq!(stack_check(), Ok(()));
@@ -183,6 +187,7 @@ mod tests {
         assert_eq!(stack_length_for(50.0, 0), MAX_STACK_SIZE * 50);
         assert_eq!(stack_length_for(50.0, 8 << 20), 6 << 20);
         assert_eq!(stack_length_for(1.0, 8 << 20), MAX_STACK_SIZE);
+        assert_eq!(stack_length_for(-0.5, 8 << 20), -MAX_STACK_SIZE / 2);
         // The length is the one of every thread, so it is set to what it is.
         stack_set_length_fraction(1.0);
         assert_eq!(

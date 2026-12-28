@@ -511,7 +511,8 @@ pub(crate) fn const_truthy(value: &ConstValue) -> bool {
         ConstValue::List(items) => !items.is_empty(),
         ConstValue::Dict(items) => !items.is_empty(),
         ConstValue::ModuleDict(dict) => dict.len() != 0,
-        ConstValue::LLAddress(addr) | ConstValue::AddressAsInt(addr) => addr.nonzero(),
+        ConstValue::LLAddress(addr) => addr.nonzero(),
+        ConstValue::AddressAsInt(addr) => addr.nonzero(),
         ConstValue::Atom(_)
         | ConstValue::Code(_)
         | ConstValue::Function(_)

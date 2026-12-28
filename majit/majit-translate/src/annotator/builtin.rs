@@ -60,6 +60,7 @@ use super::model::{
     union, unionof,
 };
 use crate::flowspace::model::ConstValue;
+use crate::translator::rtyper::debug;
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
 use crate::translator::rtyper::rclass::OBJECTPTR;
 
@@ -840,10 +841,14 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     analyzer_for(
         &mut reg,
         "majit_rlib.debug.ll_assert_not_none",
-        rtyper_ll_assert_not_none,
+        debug::rtyper_ll_assert_not_none,
     );
     // `rtyper/debug.py` — `Entry(_about_=ll_assert).compute_result_annotation`.
-    analyzer_for_no_result(&mut reg, "majit_rlib.debug.ll_assert", rtyper_ll_assert);
+    analyzer_for_no_result(
+        &mut reg,
+        "majit_rlib.debug.ll_assert",
+        debug::rtyper_ll_assert,
+    );
     // Rust primitive type conversion impls — all return `SomeInteger`.
     analyzer_for(&mut reg, "u32.from", primitive_integer_conversion);
     analyzer_for(&mut reg, "i64.from", primitive_integer_conversion);
@@ -1472,7 +1477,8 @@ pub fn builtin_bool(
             ConstValue::AddressOffset(_) => true,
             ConstValue::InheritanceId { .. } => true,
             ConstValue::Vtable { .. } => true,
-            ConstValue::LLAddress(addr) | ConstValue::AddressAsInt(addr) => addr.nonzero(),
+            ConstValue::LLAddress(addr) => addr.nonzero(),
+            ConstValue::AddressAsInt(addr) => addr.nonzero(),
             // Placeholder never appears in production flow; stay
             // conservative rather than crash.
             ConstValue::Placeholder => return Ok(SomeValue::Bool(r)),
@@ -3509,45 +3515,6 @@ fn rlib_check_not_access_directly(
         ));
     }
     Ok(s_arg.clone())
-}
-
-/// `rtyper/debug.py` `Entry(_about_=ll_assert).compute_result_annotation`:
-///
-/// ```python
-/// def compute_result_annotation(self, s_x, s_msg):
-///     assert s_msg.is_constant(), ("ll_assert(x, msg): "
-///                                  "the msg must be constant")
-///     return None
-/// ```
-fn rtyper_ll_assert(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds_s: &HashMap<String, Option<SomeValue>>,
-) -> Result<(), AnnotatorError> {
-    use crate::translator::rtyper::extregistry::{bind_args, read_arg};
-
-    let [_s_x, s_msg] = bind_args(["s_x", "s_msg"], args_s, kwds_s)?;
-    if !read_arg("s_msg", s_msg)?.is_constant() {
-        return Err(AnnotatorError::new(
-            "AssertionError: ll_assert(x, msg): the msg must be constant",
-        ));
-    }
-    Ok(())
-}
-
-/// `rtyper/debug.py` `Entry(_about_=ll_assert_not_none).compute_result_annotation`:
-///
-/// ```python
-/// def compute_result_annotation(self, s_x):
-///     return s_x.nonnoneify()
-/// ```
-fn rtyper_ll_assert_not_none(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    _kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    let s_arg = arg_at(args_s, 0, "debug.ll_assert_not_none");
-    Ok(s_arg.nonnoneify())
 }
 
 /// Analyzer for the `majit_metainterp` crate's `pub fn -> bool` flag
@@ -6128,7 +6095,7 @@ mod tests {
             true,
             std::collections::BTreeMap::new(),
         ));
-        let out = rtyper_ll_assert_not_none(&bk, &[Some(nullable)], &HashMap::new())
+        let out = debug::rtyper_ll_assert_not_none(&bk, &[Some(nullable)], &HashMap::new())
             .expect("ll_assert_not_none annotates");
         let SomeValue::Instance(inst) = out else {
             panic!("nonnoneify keeps the instance shape, got {out:?}")

@@ -2663,6 +2663,12 @@ impl HostEnv {
                 .module_get("ll_assert_not_none")
                 .expect("majit_rlib.debug.ll_assert_not_none bound above"),
         );
+        debug.module_set(
+            "ll_assert",
+            majit_rlib_debug
+                .module_get("ll_assert")
+                .expect("majit_rlib.debug.ll_assert bound above"),
+        );
 
         // Container constructors emitted as `[Type, "new"]` 2-segment
         // FunctionPath callsites by pyre-source helpers.  Same shape
@@ -3548,7 +3554,7 @@ pub enum ConstValue {
     /// without breaking `HostEnv`'s global `Sync` invariants, so the
     /// port stores graph identities as `usize` values
     /// (`GraphKey::as_usize()`).
-    Graphs(Vec<usize>),
+    Graphs(Arc<Vec<usize>>),
     /// RPython flowmodel `Constant(TYPE, lltype.Void)` where `TYPE` is
     /// itself an lltype object, e.g. `rptr.py`'s `INTERIOR_PTR_TYPE`
     /// argument to `malloc`.
@@ -3563,7 +3569,8 @@ pub enum ConstValue {
     /// RPython `llmemory.AddressAsInt` (`Symbolic` whose `lltype()` is
     /// `Signed`). Payload is the address `cast_adr_to_int(..., 'symbolic')`
     /// captured; `intmask` of a Symbolic returns the Symbolic.
-    AddressAsInt(crate::translator::rtyper::lltypesystem::lltype::_address),
+    /// The handle is the identity of the `Symbolic`.
+    AddressAsInt(Arc<crate::translator::rtyper::lltypesystem::lltype::_address>),
     /// Unsize vtable word (`rclass.py` `inputconst(CLASSTYPE, getvtable())`).
     /// `assembler.py emit_const` keys the constant object itself; the
     /// assembler records [`crate::jitcode::ConstIRelocKind::Vtable`].
@@ -4076,6 +4083,23 @@ impl std::fmt::Display for ConstValue {
     }
 }
 
+fn hash_address<H: Hasher>(
+    addr: &crate::translator::rtyper::lltypesystem::lltype::_address,
+    state: &mut H,
+) {
+    match addr {
+        crate::translator::rtyper::lltypesystem::lltype::_address::Null => 0u8.hash(state),
+        crate::translator::rtyper::lltypesystem::lltype::_address::Fake(p) => {
+            1u8.hash(state);
+            p._hashable_identity().hash(state);
+        }
+        crate::translator::rtyper::lltypesystem::lltype::_address::IntCast(n) => {
+            2u8.hash(state);
+            n.hash(state);
+        }
+    }
+}
+
 impl Hash for ConstValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
         if let Some(cp) = self.unicode_scalar_codepoint() {
@@ -4141,17 +4165,8 @@ impl Hash for ConstValue {
             ConstValue::Graphs(graphs) => graphs.hash(state),
             ConstValue::LowLevelType(lltype) => lltype.hash(state),
             ConstValue::LLPtr(ptr) => ptr._hashable_identity().hash(state),
-            ConstValue::LLAddress(addr) | ConstValue::AddressAsInt(addr) => match addr {
-                crate::translator::rtyper::lltypesystem::lltype::_address::Null => 0u8.hash(state),
-                crate::translator::rtyper::lltypesystem::lltype::_address::Fake(p) => {
-                    1u8.hash(state);
-                    p._hashable_identity().hash(state);
-                }
-                crate::translator::rtyper::lltypesystem::lltype::_address::IntCast(n) => {
-                    2u8.hash(state);
-                    n.hash(state);
-                }
-            },
+            ConstValue::LLAddress(addr) => hash_address(addr, state),
+            ConstValue::AddressAsInt(addr) => hash_address(addr, state),
             ConstValue::HostObject(obj) => obj.hash(state),
             ConstValue::Opaque(opaque) => opaque.hash(state),
             ConstValue::Repr(repr) => repr.hash(state),
@@ -4590,9 +4605,8 @@ pub struct Constant {
     /// when `hash((type(value), value))` raises `TypeError`. For `List` /
     /// `Dict` that identity is the inner `Arc` (`Arc::ptr_eq`), the same
     /// convention `annotator/bookkeeper.rs` `ArcIdentity` / `ListArcIdentity`
-    /// use, and so it is for a `Tuple` containing an unhashable item.
-    /// `Graphs` still hash and compare with this field: `Graphs(Vec<usize>)`
-    /// carries no shared object identity.
+    /// use, and so it is for a `Tuple` containing an unhashable item, for
+    /// `Graphs` and for `AddressAsInt`. This field is not a part of the key.
     pub id: u64,
     /// RPython `Hashable.value`.
     pub value: ConstValue,
@@ -4683,11 +4697,10 @@ impl Constant {
     /// when that raises `TypeError`. Rust's `Hash` cannot throw, so this
     /// predicate pre-classifies the `ConstValue` variants whose contents
     /// are unhashable under Python's own rules (`list.__hash__ = None`,
-    /// `dict.__hash__ = None`) or whose Rust container (`Graphs` is a
-    /// `Vec<GraphId>`) has no meaningful value-identity. `PartialEq` /
+    /// `dict.__hash__ = None`; `Graphs` is a list). `PartialEq` /
     /// `Hash` for `Constant` then use `Arc::ptr_eq` for an unhashable
-    /// `Tuple`/`List`/`Dict` (the Arc is `id(self.value)`) and `self.id`
-    /// for `Graphs`.
+    /// `Tuple`/`List`/`Dict`/`Graphs`/`AddressAsInt` (the Arc is
+    /// `id(self.value)`).
     fn uses_hashable_identity_fallback(value: &ConstValue) -> bool {
         match value {
             ConstValue::List(_)
@@ -4842,10 +4855,9 @@ impl PartialEq for Constant {
                 | (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
                 (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
                 (ConstValue::ModuleDict(a), ConstValue::ModuleDict(b)) => a == b,
-                // `Graphs(Vec<usize>)` carries no shared object identity.
-                // `AddressAsInt` is a `Symbolic` (unhashable), keyed by `id(value)`.
-                (ConstValue::Graphs(_), ConstValue::Graphs(_))
-                | (ConstValue::AddressAsInt(_), ConstValue::AddressAsInt(_)) => self.id == other.id,
+                (ConstValue::Graphs(a), ConstValue::Graphs(b)) => Arc::ptr_eq(a, b),
+                // A `Symbolic` has no hash.
+                (ConstValue::AddressAsInt(a), ConstValue::AddressAsInt(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             }
         } else {
@@ -4860,7 +4872,7 @@ impl Hash for Constant {
     /// `flowspace/model.py Hashable.__init__` / `Hashable.__hash__` hashes
     /// `Hashable.key`. For an unhashable `Tuple`/`List`/`Dict` the key is
     /// `id(self.value)`, i.e. the inner `Arc`'s address, consistent with the
-    /// `Arc::ptr_eq` equality. `Graphs` still hash `self.id`.
+    /// `Arc::ptr_eq` equality. So it is for `Graphs` and `AddressAsInt`.
     fn hash<H: Hasher>(&self, state: &mut H) {
         if Self::uses_hashable_identity_fallback(&self.value) {
             match &self.value {
@@ -4869,7 +4881,9 @@ impl Hash for Constant {
                 }
                 ConstValue::Dict(d) => (Arc::as_ptr(d) as *const () as usize).hash(state),
                 ConstValue::ModuleDict(d) => d.hash(state),
-                _ => self.id.hash(state),
+                ConstValue::Graphs(g) => (Arc::as_ptr(g) as *const () as usize).hash(state),
+                ConstValue::AddressAsInt(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
+                other => unreachable!("{} has a hash", const_value_variant_name(other)),
             }
         } else {
             self.value.hash(state);
@@ -4889,6 +4903,16 @@ impl ConstValue {
     /// Wrap an `f64` into the bit-preserving `Float` variant.
     pub fn float(value: f64) -> Self {
         ConstValue::Float(value.to_bits())
+    }
+
+    /// A fresh `AddressAsInt(adr)` (`llmemory.py`).
+    pub fn address_as_int(adr: crate::translator::rtyper::lltypesystem::lltype::_address) -> Self {
+        ConstValue::AddressAsInt(Arc::new(adr))
+    }
+
+    /// A fresh list of graph keys.
+    pub fn graph_keys(keys: Vec<usize>) -> Self {
+        ConstValue::Graphs(Arc::new(keys))
     }
 
     /// Fresh `build_int` instance (`signed_int.__new__` /
@@ -4928,6 +4952,8 @@ impl ConstValue {
             }
             (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
             (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
+            (ConstValue::Graphs(a), ConstValue::Graphs(b)) => Arc::ptr_eq(a, b),
+            (ConstValue::AddressAsInt(a), ConstValue::AddressAsInt(b)) => Arc::ptr_eq(a, b),
             (ConstValue::RInt(_, _, a), ConstValue::RInt(_, _, b)) => a.is_same(*b),
             _ => self == other,
         }
@@ -7291,10 +7317,11 @@ mod tests {
     #[test]
     fn address_as_int_constant_uses_identity_fallback() {
         use lltype::_address;
-        let a = Constant::new(ConstValue::AddressAsInt(_address::Null));
-        let b = Constant::new(ConstValue::AddressAsInt(_address::Null));
+        let a = Constant::new(ConstValue::address_as_int(_address::Null));
+        let b = Constant::new(ConstValue::address_as_int(_address::Null));
         assert_ne!(a, b);
-        assert_eq!(a, a);
+        // The key is the identity of the value, not of its wrapper.
+        assert_eq!(a, Constant::new(a.value.clone()));
     }
 
     #[test]
@@ -7859,9 +7886,9 @@ mod tests {
 
     #[test]
     fn graphs_constants_use_hashable_identity_fallback() {
-        let a = Constant::new(ConstValue::Graphs(vec![1, 2]));
-        let b = Constant::new(ConstValue::Graphs(vec![1, 2]));
-        let c = a.clone();
+        let a = Constant::new(ConstValue::graph_keys(vec![1, 2]));
+        let b = Constant::new(ConstValue::graph_keys(vec![1, 2]));
+        let c = Constant::new(a.value.clone());
 
         let hash_of = |v: &Constant| {
             let mut h = DefaultHasher::new();
@@ -8041,7 +8068,7 @@ mod tests {
 
     #[test]
     fn graphs_constant_is_not_foldable() {
-        let c = Constant::new(ConstValue::Graphs(vec![1, 2, 3]));
+        let c = Constant::new(ConstValue::graph_keys(vec![1, 2, 3]));
         assert!(!c.foldable());
     }
 

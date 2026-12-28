@@ -1204,9 +1204,9 @@ impl ExtRegistryEntry {
             // rtyper/debug.py — `Entry(_about_=ll_assert_not_none).specialize_call`:
             //     hop.genop('debug_assert_not_none', [v0]); return v0
             ExtRegistryEntry::AssertNotNone => {
-                Ok(super::rbuiltin::rtype_ll_assert_not_none as BuiltinTyperFn)
+                Ok(super::debug::rtype_ll_assert_not_none as BuiltinTyperFn)
             }
-            ExtRegistryEntry::Assert => Ok(super::rbuiltin::rtype_ll_assert as BuiltinTyperFn),
+            ExtRegistryEntry::Assert => Ok(super::debug::rtype_ll_assert as BuiltinTyperFn),
             ExtRegistryEntry::JitForceVirtualizable => {
                 Ok(super::rbuiltin::rtype_jit_force_virtualizable as BuiltinTyperFn)
             }

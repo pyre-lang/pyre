@@ -933,7 +933,10 @@ impl Repr for BuiltinFunctionRepr {
 
 /// The call `bltintyper(hop2, **kwds_i)` of `BuiltinFunctionRepr._call` for a
 /// typer whose only parameter is `hop`.
-fn takes_only_hop(typer: &str, kwds_i: &HashMap<String, usize>) -> Result<(), TyperError> {
+pub(super) fn takes_only_hop(
+    typer: &str,
+    kwds_i: &HashMap<String, usize>,
+) -> Result<(), TyperError> {
     match kwds_i.keys().min() {
         None => Ok(()),
         Some(key) => Err(TyperError::message(format!(
@@ -1923,73 +1926,6 @@ pub(super) fn rtype_non_constant(
     };
     hop.exception_cannot_occur()?;
     Ok(Some(hop.inputarg(&r_result, 0)?))
-}
-
-/// `rtyper/debug.py` `Entry(_about_=ll_assert).specialize_call`:
-///
-/// ```python
-/// def specialize_call(self, hop):
-///     vlist = hop.inputargs(lltype.Bool, lltype.Void)
-///     hop.exception_cannot_occur()
-///     hop.genop('debug_assert', vlist)
-/// ```
-pub(super) fn rtype_ll_assert(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
-    use crate::translator::rtyper::rtyper::GenopResult;
-
-    takes_only_hop("specialize_call", kwds_i)?;
-    let vlist = hop.inputargs(vec![
-        ConvertedTo::LowLevelType(&LowLevelType::Bool),
-        ConvertedTo::LowLevelType(&LowLevelType::Void),
-    ])?;
-    hop.exception_cannot_occur()?;
-    let _ = hop.genop("debug_assert", vlist, GenopResult::Void);
-    Ok(None)
-}
-
-/// `rtyper/debug.py` `Entry(_about_=ll_assert_not_none).specialize_call`:
-///
-/// ```python
-/// def specialize_call(self, hop):
-///     from rpython.annotator import model as annmodel
-///     from rpython.rtyper.error import TyperError
-///     if annmodel.s_None.contains(hop.args_s[0]):
-///         raise TyperError("ll_assert_not_none(None) detected.  This might "
-///                          "come from something that annotates as "
-///                          "'raise None'.")
-///     [v0] = hop.inputargs(hop.args_r[0])
-///     hop.exception_cannot_occur()
-///     hop.genop('debug_assert_not_none', [v0])
-///     return v0
-/// ```
-pub(super) fn rtype_ll_assert_not_none(
-    hop: &HighLevelOp,
-    kwds_i: &HashMap<String, usize>,
-) -> RTypeResult {
-    use crate::annotator::model::s_none;
-    use crate::translator::rtyper::rtyper::GenopResult;
-
-    takes_only_hop("specialize_call", kwds_i)?;
-    let s_x = hop.args_s.borrow()[0].clone();
-    if s_none().contains(&s_x) {
-        return Err(TyperError::message(
-            "ll_assert_not_none(None) detected.  This might come from something that annotates as 'raise None'.".to_string(),
-        ));
-    }
-    let r0 = hop
-        .args_r
-        .borrow()
-        .first()
-        .and_then(Clone::clone)
-        .ok_or_else(|| {
-            TyperError::message("rtype_ll_assert_not_none: missing argument repr".to_string())
-        })?;
-    let mut vlist = hop.inputargs(vec![ConvertedTo::Repr(r0.as_ref())])?;
-    let v0 = vlist.pop().ok_or_else(|| {
-        TyperError::message("rtype_ll_assert_not_none: inputargs returned no value".to_string())
-    })?;
-    hop.exception_cannot_occur()?;
-    let _ = hop.genop("debug_assert_not_none", vec![v0.clone()], GenopResult::Void);
-    Ok(Some(v0))
 }
 
 /// rlib/jit.py `Entry(_about_=hint).specialize_call`:
@@ -6545,6 +6481,7 @@ pub(crate) mod tests {
     use crate::test_support::rtyping::{
         called_function, empty_llops, initialized_rtyper, operation, typed_var,
     };
+    use crate::translator::rtyper::debug::{rtype_ll_assert, rtype_ll_assert_not_none};
 
     fn host_bltin(name: &str) -> HostObject {
         HostObject::new_builtin_callable(name)
@@ -8795,6 +8732,12 @@ pub(crate) mod tests {
         );
         let host = host_bltin("majit_rlib.debug.ll_assert");
         assert_findbltintyper(host, rtype_ll_assert, "majit_rlib.debug.ll_assert");
+        let qualified = HOST_ENV.import_module("majit_rlib.debug").unwrap();
+        let bare = HOST_ENV.import_module("debug").unwrap();
+        for name in ["ll_assert", "ll_assert_not_none"] {
+            let member = bare.module_get(name).unwrap();
+            assert_eq!(member, qualified.module_get(name).unwrap());
+        }
     }
 
     #[test]
@@ -9585,7 +9528,7 @@ pub(crate) mod tests {
         let Hlvalue::Constant(graphs) = &ops.ops[1].args[1] else {
             panic!("c_graphs");
         };
-        assert_eq!(graphs.value, ConstValue::Graphs(expected_graphs));
+        assert_eq!(graphs.value, ConstValue::graph_keys(expected_graphs));
         let Hlvalue::Variable(called) = &ops.ops[1].result else {
             panic!("indirect_call result");
         };
