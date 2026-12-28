@@ -214,21 +214,21 @@ pub fn leak_typedef(
 /// the object struct; in pyre, instance attributes are stored in a
 /// dict, so the Member acts as a marker and accessor by name.
 ///
-/// The macro skips the non-PyObjectRef `index` (u32) and `name`
-/// (`*const String`) fields when emitting GC pointer offsets — only
+/// The macro skips the non-PyObjectRef `index` (u32), `name` and `doc`
+/// (immortal rstr `STR`) fields when emitting GC pointer offsets — only
 /// `w_cls` is traced.
 #[pyre_class("member_descriptor", type_id = 26, static_name = "MEMBER")]
 pub struct W_MemberDescr {
     /// Slot index (base_nslots + position in newslotnames).
     pub index: u32,
-    /// Slot name (owned, leaked).
-    pub name: *const String,
+    /// Slot name (`Member.name`) — immortal rstr `STR`.
+    pub name: *mut crate::unicodeobject::UnicodeValueStorage,
     /// Owning type object (for typecheck).
     pub w_cls: PyObjectRef,
     /// `PyMemberDef.doc` for native member descriptors.  Like CPython's
     /// static C string, this is non-GC metadata; Python `__slots__` members
     /// leave it null.
-    pub doc: *const String,
+    pub doc: *mut crate::unicodeobject::UnicodeValueStorage,
 }
 
 /// Python 3.14's function type exposes five direct `PyMemberDef` entries.
@@ -378,9 +378,9 @@ pub fn w_member_new_with_doc(
     let _roots = crate::gc_roots::push_roots();
     let root_base = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(w_cls);
-    let name = crate::lltype::malloc_raw(name);
-    let doc = doc.map_or(std::ptr::null(), |doc| {
-        crate::lltype::malloc_raw(doc) as *const String
+    let name = crate::unicodeobject::alloc_utf8_payload(name.as_bytes(), false);
+    let doc = doc.map_or(std::ptr::null_mut(), |doc| {
+        crate::unicodeobject::alloc_utf8_payload(doc.as_bytes(), false)
     });
     let w_cls = crate::gc_roots::shadow_stack_get(root_base);
     // Managed (`malloc_typed_managed` / `malloc_fixedsize`), not the immortal
@@ -441,7 +441,7 @@ pub unsafe fn is_member(obj: PyObjectRef) -> bool {
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_member_get_name(obj: PyObjectRef) -> &'static str {
-    unsafe { &*(*(obj as *const W_MemberDescr)).name }
+    unsafe { crate::typeobject::name_as_str((*(obj as *const W_MemberDescr)).name) }
 }
 
 /// Get the optional CPython `PyMemberDef.doc`.
@@ -453,7 +453,7 @@ pub unsafe fn w_member_get_doc(obj: PyObjectRef) -> Option<&'static str> {
     if doc.is_null() {
         None
     } else {
-        Some(unsafe { &*doc })
+        Some(unsafe { crate::typeobject::name_as_str(doc) })
     }
 }
 
