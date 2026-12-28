@@ -8050,6 +8050,7 @@ mod tests {
         // `get_w_value` passes it as the message operand and as `name`.
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
+        let _ = crate::builtins::new_builtin_module_dict();
         let raise = || {
             let payload =
                 pyre_object::unicodeobject::alloc_utf8_payload("h\u{e9}".as_bytes(), true);

@@ -3690,6 +3690,7 @@ mod tests {
     /// `_check_not_duplicate_kwargs` `'%S'` is `space.str(w_key)`, not `%T`.
     #[test]
     fn check_not_duplicate_kwargs_non_str_key_uses_str() {
+        crate::typedef::init_typeobjects();
         let w_key = pyre_object::w_int_new(7);
         let existing = vec![w_key];
         let new = vec![w_key];
