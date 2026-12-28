@@ -1508,9 +1508,9 @@ fn callable_proxy_descr__call_args(
 ) -> Result<PyObjectRef, PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let self_base = _roots.pin_roots(&[self_]);
-    let pos = &args.arguments_w;
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
+    let pos = args.args_slice();
+    let names = args.keyword_names_slice();
+    let values = args.keywords_slice();
     let pos_base = _roots.pin_roots(pos);
     let names_base = _roots.pin_roots(names);
     let values_base = _roots.pin_roots(values);
@@ -1521,7 +1521,11 @@ fn callable_proxy_descr__call_args(
     let pos_now: Vec<PyObjectRef> = (0..npos).map(|i| _roots.get(pos_base + i)).collect();
     let names_now: Vec<PyObjectRef> = (0..nnames).map(|i| _roots.get(names_base + i)).collect();
     let values_now: Vec<PyObjectRef> = (0..nnames).map(|i| _roots.get(values_base + i)).collect();
-    let forwarded = crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?;
+    let forwarded = crate::rooted_arguments!(crate::argument::Arguments::with_kw(
+        &pos_now,
+        &names_now,
+        &values_now
+    )?);
     crate::call::call_args(_roots.get(obj_slot), &forwarded)
 }
 

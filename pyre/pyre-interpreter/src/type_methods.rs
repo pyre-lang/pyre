@@ -7749,7 +7749,7 @@ pub fn dict_init_or_update(
         .collect::<Vec<_>>();
     require_receiver(&rooted_args, "update")?;
     let rest = &rooted_args[1..];
-    let arguments = crate::argument::Arguments::positional_only(rest)?;
+    let arguments = crate::rooted_arguments!(crate::argument::Arguments::positional_only(rest)?);
     dict_init_or_update_args(
         pyre_object::gc_roots::shadow_stack_get(root_base),
         &arguments,
@@ -7770,7 +7770,7 @@ pub fn dict_init_or_update_args(
     let _roots = pyre_object::gc_roots::push_roots();
     let self_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(self_);
-    let nargs = args.arguments_w.len();
+    let nargs = args.args_slice().len();
     if nargs > 1 {
         // `init_or_update`: `shortname = funcname.split('.')[-1]`
         let shortname = name.rsplit('.').next().unwrap_or(name);
@@ -7834,9 +7834,9 @@ pub fn dict_method_update_args(
 /// `try_walker_inline_builtin_call` with `no jitcode for address`.
 ///
 /// Type-call walks this with `[self]` or `[self, src]`. Keywords stay on
-/// `Arguments` (`dict_descr_init_args` → `parse_obj`). `Arguments::new`'s
-/// `freeze_gc_arrays` is residual, so the length-1/2 body calls `update1`
-/// directly the way `descr_init` does after a no-keyword `parse_obj`.
+/// `Arguments` (`dict_descr_init_args` → `parse_obj`). The length-1/2 body
+/// calls `update1` directly the way `descr_init` does after a no-keyword
+/// `parse_obj`.
 pub fn __majit_wrap_dict_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     if args.len() > 2 || args.is_empty() {
         return dict_init_or_update(args, "dict");

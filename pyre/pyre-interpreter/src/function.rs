@@ -5143,11 +5143,9 @@ pub fn funccall_valuestack(
     {
         // Two `pin_root` calls, not `pin_roots(&[code, w_obj])`: that
         // temporary array lowers as `newlist` and the annotator then casts
-        // the list to RootScope. `make_arguments` and `dropvalues` do not
-        // allocate, and `funcrun_obj` publishes the rest before its first
-        // collecting call, so the argument array needs no loop here
-        // (`function.py funccall_valuestack` has none; a pin loop in this
-        // graph is `loop-without-unroll_safe` under `access_directly`).
+        // the list to RootScope. A pin loop in this graph is
+        // `loop-without-unroll_safe` under `access_directly`
+        // (`function.py funccall_valuestack` has none).
         let pair_base = pyre_object::gc_roots::shadow_stack_len();
         let _ = _entry_roots.pin_root(code as PyObjectRef);
         let _ = _entry_roots.pin_root(unsafe { &*caller.live() }.peekvalue(nargs - 1));
@@ -5158,14 +5156,11 @@ pub fn funccall_valuestack(
                 return pyre_object::PY_NULL;
             }
         };
+        let args = crate::rooted_arguments!(args);
         let code = _entry_roots.get(pair_base);
         let w_obj = _entry_roots.get(pair_base + 1);
         unsafe { &mut *caller.live() }.dropvalues(dropvalues);
-        return crate::gateway::BuiltinCodePassThroughArguments1::funcrun_obj(
-            code,
-            w_obj,
-            args.arguments_w_gc,
-        );
+        return crate::gateway::BuiltinCodePassThroughArguments1::funcrun_obj(code, w_obj, &args);
     }
 
     // function.py:201-203 — fallback: build Arguments via make_arguments
@@ -5184,6 +5179,7 @@ pub fn funccall_valuestack(
                 return pyre_object::PY_NULL;
             }
         };
+    let args = crate::rooted_arguments!(args);
     unsafe { &mut *caller.live() }.dropvalues(dropvalues);
     match crate::call::function_call_args(_roots.get(root_base), &args) {
         Ok(v) => v,

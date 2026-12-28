@@ -250,9 +250,9 @@ fn partial_call_args(
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     partial_call_impl(
         w_self,
-        &args.arguments_w,
-        args.keyword_names_w.as_deref().unwrap_or(&[]),
-        args.keywords_w.as_deref().unwrap_or(&[]),
+        args.args_slice(),
+        args.keyword_names_slice(),
+        args.keywords_slice(),
     )
 }
 
@@ -432,9 +432,12 @@ fn partial_call_impl(
     } else {
         let names_now = copy_range(kw_names_base, kw_n);
         let values_now = copy_range(kw_values_base, kw_n);
+        let forwarded = pyre_interpreter::rooted_arguments!(
+            pyre_interpreter::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?
+        );
         pyre_interpreter::call::call_args(
             pyre_object::gc_roots::shadow_stack_get(func_slot),
-            &pyre_interpreter::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?,
+            &forwarded,
         )
     }
 }

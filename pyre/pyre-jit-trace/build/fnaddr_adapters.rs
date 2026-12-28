@@ -7263,24 +7263,25 @@ mod tests {
     /// each one alone looks like a plain field.
     #[test]
     fn rtyped_inline_vec_header_words_are_rejected() {
-        let target = record_target(
-            "pyre_interpreter::argument::prepend",
-            adt_ty("pyre_interpreter::argument::Arguments"),
-        );
+        let target = record_target("example::holder_items", adt_ty("example::Holder"));
         let plan = plan_adapter(&target).expect("plan");
         let word = |part: usize| {
-            let name = format!("argument::Arguments.arguments_w.__native_word_{}", 8 * part);
+            let name = format!("example::Holder.items.__native_word_{}", 8 * part);
             field_spec(&name, 8 * part, 8, ArrayFlag::Unsigned, false)
         };
         // The dotted word rows carry no owner; the plain field names it.
-        let twin = field_spec(
-            "argument::Arguments.arguments_w_gc",
+        let items_ptr = field_spec(
+            "example::Holder.items_ptr",
             24,
             8,
             ArrayFlag::Pointer,
             false,
         );
-        let layouts = vec![size_spec(0x7777, 32, vec![word(0), word(1), word(2), twin])];
+        let layouts = vec![size_spec(
+            0x7777,
+            32,
+            vec![word(0), word(1), word(2), items_ptr],
+        )];
         assert_eq!(
             attach_rtyped_layouts(&plan.result, &layouts),
             Err("rtyped-owned-field")

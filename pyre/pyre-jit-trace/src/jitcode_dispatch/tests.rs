@@ -41654,7 +41654,7 @@ fn portal_finish_forces_virtualizable_onto_live_frame() {
 /// the operand must be `>= num_regs_i` rather than a working register
 /// filled by `int_copy` of `ConstFnAddr` after the previous `-live-`.
 #[test]
-fn arguments_new_residual_funcptrs_are_constant_window() {
+fn match_signature_residual_funcptrs_are_constant_window() {
     use majit_jitcode::jitcode::ConstIRelocKind;
 
     let mut found = false;
@@ -41662,12 +41662,12 @@ fn arguments_new_residual_funcptrs_are_constant_window() {
         let Some(ConstIRelocKind::FnAddr { path, .. }) = &jc.fnaddr_reloc else {
             continue;
         };
-        if path != "argument::Arguments::new" {
+        if path != "argument::Arguments::match_signature" {
             continue;
         }
         found = true;
         let Some(body) = jc.try_body() else {
-            panic!("argument::Arguments::new has no body");
+            panic!("argument::Arguments::match_signature has no body");
         };
         let num_i = body.c_num_regs_i as usize;
         let mut residual_count = 0usize;
@@ -41692,10 +41692,13 @@ fn arguments_new_residual_funcptrs_are_constant_window() {
         }
         assert!(
             residual_count > 0,
-            "argument::Arguments::new has no residual_call"
+            "argument::Arguments::match_signature has no residual_call"
         );
     }
-    assert!(found, "argument::Arguments::new jitcode missing");
+    assert!(
+        found,
+        "argument::Arguments::match_signature jitcode missing"
+    );
 }
 
 /// `PyFrame::load_common_constant` / `load_common_constant_value` push a

@@ -831,7 +831,7 @@ fn ast_init_from(positional: &[PyObjectRef], kwargs: Option<PyObjectRef>) -> cra
 /// copies declared instance entries, overlays keywords, and invokes the live
 /// node type so missing/unknown names surface through `ast_type_init`.
 fn ast_replace_args(self_: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
-    if !args.arguments_w.is_empty() {
+    if !args.args_slice().is_empty() {
         return Err(crate::PyError::type_error(
             "__replace__() takes no positional arguments",
         ));

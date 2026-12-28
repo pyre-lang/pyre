@@ -1588,24 +1588,18 @@ fn dispatch(slot: usize, opcode: u8) -> Result<(), PyError> {
             // PyPy `Arguments(space, [], w_stararg=w_args)` accepts every
             // iterable and delegates non-iterable failure to argument
             // expansion; REDUCE does not impose a tuple-only shortcut.
-            let mut args = Vec::new();
-            pyre_interpreter::argument::combine_starargs_wrapped(
-                &mut args,
+            let args_arr = pyre_interpreter::argument::combine_starargs_wrapped(
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::gc_roots::shadow_stack_get(args_slot),
                 pyre_object::gc_roots::shadow_stack_get(func_slot),
             )?;
-            let arg_base = pyre_object::gc_roots::shadow_stack_len();
-            for arg in args {
-                let _ = pyre_object::gc_roots::pin_root(arg);
-            }
-            let rooted_args: Vec<PyObjectRef> = (arg_base
-                ..pyre_object::gc_roots::shadow_stack_len())
-                .map(pyre_object::gc_roots::shadow_stack_get)
-                .collect();
-            let w_obj = call_fn(
-                pyre_object::gc_roots::shadow_stack_get(func_slot),
-                &rooted_args,
-            )?;
+            let _ = pyre_object::gc_roots::pin_root(args_arr as PyObjectRef);
+            let arr_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+            let args_arr = pyre_object::gc_roots::shadow_stack_get(arr_slot)
+                as *mut pyre_object::FixedObjectArray;
+            let w_obj = call_fn(pyre_object::gc_roots::shadow_stack_get(func_slot), unsafe {
+                (*args_arr).as_slice()
+            })?;
             let _ = pyre_object::gc_roots::pin_root(w_obj);
             let result_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             // The callable remains in place at stack[-1], matching PyPy's
@@ -2382,56 +2376,59 @@ fn new_instance_star(
         return call_fn(w_new, &[w_cls]);
     }
 
-    let mut unpacked = Vec::new();
-    pyre_interpreter::argument::combine_starargs_wrapped(
-        &mut unpacked,
+    let args_arr = pyre_interpreter::argument::combine_starargs_wrapped(
+        pyre_object::object_array::prebuilt_empty_object_array(),
         pyre_object::gc_roots::shadow_stack_get(star_slot),
         pyre_object::gc_roots::shadow_stack_get(new_slot),
     )?;
-    let positional_base = pyre_object::gc_roots::shadow_stack_len();
-    for value in unpacked {
-        let _ = pyre_object::gc_roots::pin_root(value);
-    }
+    let _ = pyre_object::gc_roots::pin_root(args_arr as PyObjectRef);
+    let pos_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
 
-    let mut keyword_names = Vec::new();
-    let mut keyword_values = Vec::new();
+    let mut names_arr: *mut pyre_object::FixedObjectArray = std::ptr::null_mut();
+    let mut values_arr: *mut pyre_object::FixedObjectArray = std::ptr::null_mut();
     if let Some(kwargs_slot) = kwargs_slot {
-        pyre_interpreter::argument::combine_starstarargs_wrapped(
-            &mut keyword_names,
-            &mut keyword_values,
+        (names_arr, values_arr) = pyre_interpreter::argument::combine_starstarargs_wrapped(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
             pyre_object::gc_roots::shadow_stack_get(kwargs_slot),
             pyre_object::gc_roots::shadow_stack_get(new_slot),
         )?;
-    }
-    let keyword_name_base = pyre_object::gc_roots::shadow_stack_len();
-    for name in keyword_names {
-        let _ = pyre_object::gc_roots::pin_root(name);
-    }
-    let keyword_value_base = pyre_object::gc_roots::shadow_stack_len();
-    for value in keyword_values {
-        let _ = pyre_object::gc_roots::pin_root(value);
+        let kw_base = pyre_object::gc_roots::publish_roots(&[
+            names_arr as PyObjectRef,
+            values_arr as PyObjectRef,
+        ]);
+        pyre_object::gc_roots::normalize_roots(kw_base, 2);
+        names_arr =
+            pyre_object::gc_roots::shadow_stack_get(kw_base) as *mut pyre_object::FixedObjectArray;
+        values_arr = pyre_object::gc_roots::shadow_stack_get(kw_base + 1)
+            as *mut pyre_object::FixedObjectArray;
     }
 
-    let mut call_args = Vec::with_capacity(1 + keyword_name_base.saturating_sub(positional_base));
+    let args_arr =
+        pyre_object::gc_roots::shadow_stack_get(pos_slot) as *mut pyre_object::FixedObjectArray;
+    let n_pos = unsafe { (*args_arr).len() };
+    let mut call_args = Vec::with_capacity(1 + n_pos);
     call_args.push(pyre_object::gc_roots::shadow_stack_get(cls_slot));
-    call_args
-        .extend((positional_base..keyword_name_base).map(pyre_object::gc_roots::shadow_stack_get));
+    call_args.extend_from_slice(unsafe { (*args_arr).as_slice() });
     let w_new = pyre_object::gc_roots::shadow_stack_get(new_slot);
-    if keyword_name_base == keyword_value_base {
+    let nkw = if names_arr.is_null() {
+        0
+    } else {
+        unsafe { (*names_arr).len() }
+    };
+    if nkw == 0 {
         drop(_roots);
         return call_fn(w_new, &call_args);
     }
-    let keyword_count = keyword_value_base - keyword_name_base;
-    let kwargs: Vec<_> = (0..keyword_count)
-        .map(|index| {
-            let name = pyre_object::gc_roots::shadow_stack_get(keyword_name_base + index);
-            let value = pyre_object::gc_roots::shadow_stack_get(keyword_value_base + index);
-            (
-                unsafe { pyre_object::unicodeobject::w_str_get_wtf8(name) }.to_owned(),
-                value,
-            )
-        })
-        .collect();
+    let mut kwargs = Vec::with_capacity(nkw);
+    for index in 0..nkw {
+        let name = unsafe { (*names_arr).as_slice()[index] };
+        let value = unsafe { (*values_arr).as_slice()[index] };
+        kwargs.push((
+            unsafe { pyre_object::unicodeobject::w_str_get_wtf8(name) }.to_owned(),
+            value,
+        ));
+    }
     drop(_roots);
     let ec = pyre_interpreter::call::getexecutioncontext();
     if ec.is_null() {

@@ -18043,6 +18043,7 @@ pub fn call(
             return PY_NULL;
         }
     };
+    let args = crate::rooted_arguments!(args);
     match call_args(callable(), &args) {
         Ok(result) => result,
         Err(error) => {
@@ -18072,14 +18073,14 @@ pub fn call_args(
         if crate::call::is_user_pycode_function(func) {
             return crate::call::funcrun_obj(func, receiver, args);
         }
-        // `prepend` → `replace_arguments` → `freeze_gc_arrays` allocates.
-        // `func` is read after that malloc; pin it (`argument.py prepend`
-        // builds a new `Arguments`, then `_Method.call_args` recurses).
+        // `argument.py prepend` builds a new `Arguments`, then
+        // `_Method.call_args` recurses. Pin `func` across that malloc.
         let _roots = pyre_object::gc_roots::push_roots();
         let func_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(func);
         let receiver = pyre_object::gc_roots::pin_root(receiver);
         let prepended = args.prepend(receiver)?;
+        let prepended = crate::rooted_arguments!(prepended);
         return call_args(
             pyre_object::gc_roots::shadow_stack_get(func_slot),
             &prepended,
@@ -18102,17 +18103,17 @@ fn call_args_generic(
     callable: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base =
-        pyre_object::gc_roots::publish_roots(&[callable, args.arguments_w_gc as PyObjectRef]);
-    pyre_object::gc_roots::normalize_roots(base, 2);
-    let callable = pyre_object::gc_roots::shadow_stack_get(base);
-    // The struct can move here and is not read again; the roots keep
-    // the arrays alive while the callee uses the slices.
-    crate::call::call_callable_in_ctx(crate::call::getexecutioncontext(), callable, unsafe {
-        (*(pyre_object::gc_roots::shadow_stack_get(base + 1) as *mut pyre_object::FixedObjectArray))
-            .as_slice()
-    })
+    // The roots keep the array alive while the callee uses the slice; an
+    // `Arguments` made in a trace can move here and is not read again.
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.publish(&[callable, args.arguments_w as PyObjectRef]);
+    roots.normalize(base, 2);
+    let arguments_w = roots.get(base + 1) as *mut pyre_object::FixedObjectArray;
+    crate::call::call_callable_in_ctx(
+        crate::call::getexecutioncontext(),
+        roots.get(base),
+        unsafe { (*arguments_w).as_slice() },
+    )
 }
 
 /// Residual: `descroperation.py call_args` looks up `__call__` and
@@ -18126,9 +18127,29 @@ fn call_args_keyword_pairs(
     callable: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
-    let keyword_names_w: &[PyObjectRef] = args.keyword_names_slice();
-    let keywords_w: &[PyObjectRef] = args.keywords_slice();
-    let pos = args.args_slice();
+    let methodcall = args.methodcall;
+    let roots = pyre_object::gc_roots::push_roots();
+    let callable_slot = roots.publish(&[callable]);
+    let arr_base = roots.publish(&[
+        args.arguments_w as PyObjectRef,
+        args.keyword_names_w as PyObjectRef,
+        args.keywords_w as PyObjectRef,
+    ]);
+    roots.normalize(callable_slot, 4);
+    let arguments_w = roots.get(arr_base) as *mut pyre_object::FixedObjectArray;
+    let keyword_names_w = roots.get(arr_base + 1) as *mut pyre_object::FixedObjectArray;
+    let keywords_w = roots.get(arr_base + 2) as *mut pyre_object::FixedObjectArray;
+    let pos = unsafe { (*arguments_w).as_slice() };
+    let keyword_names_w: &[PyObjectRef] = if keyword_names_w.is_null() {
+        &[]
+    } else {
+        unsafe { (*keyword_names_w).as_slice() }
+    };
+    let keywords_w: &[PyObjectRef] = if keywords_w.is_null() {
+        &[]
+    } else {
+        unsafe { (*keywords_w).as_slice() }
+    };
     debug_assert_eq!(keyword_names_w.len(), keywords_w.len());
     for &name in keyword_names_w {
         if unsafe { !is_str(name) } {
@@ -18142,12 +18163,10 @@ fn call_args_keyword_pairs(
     // its slot.
     let npos = pos.len();
     let nkw = keyword_names_w.len();
-    let roots = pyre_object::gc_roots::push_roots();
-    let callable_slot = roots.publish(&[callable]);
     let pos_base = roots.publish(pos);
     let values_base = roots.publish(keywords_w);
     let names_base = roots.publish(keyword_names_w);
-    roots.normalize(callable_slot, 1 + npos + nkw + nkw);
+    roots.normalize(callable_slot, 4 + npos + nkw + nkw);
     let callable = roots.get(callable_slot);
     let pos_now: Vec<PyObjectRef> = (0..npos).map(|i| roots.get(pos_base + i)).collect();
     let values_now: Vec<PyObjectRef> = (0..nkw).map(|i| roots.get(values_base + i)).collect();
@@ -18160,7 +18179,7 @@ fn call_args_keyword_pairs(
         &values_now,
         true,
         std::ptr::null_mut(),
-        args.methodcall,
+        methodcall,
     )
 }
 
@@ -18308,41 +18327,17 @@ pub fn call_args_and_c_profile(
     let args_base = roots.pin_roots(args);
     let mut rooted_args = vec![PY_NULL; nargs];
     pyre_object::gc_roots::shadow_stack_copy_range(args_base, &mut rooted_args);
-    let mut arguments = match crate::argument::Arguments::positional_only(&rooted_args) {
+    let arguments = match crate::argument::Arguments::positional_only(&rooted_args) {
         Ok(arguments) => arguments,
         Err(error) => {
             crate::call::set_call_error(error);
             return pyre_object::PY_NULL;
         }
     };
+    let arguments = crate::rooted_arguments!(arguments);
     pyre_object::gc_roots::shadow_stack_copy_range(args_base, &mut rooted_args);
     callable = roots.get(callable_slot);
-    call_args_and_c_profile_args(&frame_anchor, callable, &mut arguments, &rooted_args)
-}
-
-/// Copy `arguments_w` / `keyword_names_w` / `keywords_w` back from the
-/// shadow-stack pins taken before a collecting profile hook, then rebuild
-/// the `make_sure_not_resized` twins. `argument.py Arguments.__init__` keeps
-/// all three lists in GC storage; `keyword_names_w is None` stays None.
-#[majit_macros::dont_look_inside]
-fn refresh_arguments_from_roots(
-    arguments: &mut crate::argument::Arguments,
-    positional_base: usize,
-    keyword_names_base: Option<usize>,
-    keyword_base: Option<usize>,
-) -> Result<(), crate::PyError> {
-    pyre_object::gc_roots::shadow_stack_copy_range(positional_base, &mut arguments.arguments_w);
-    if let Some(base) = keyword_names_base {
-        if let Some(ref mut keyword_names_w) = arguments.keyword_names_w {
-            pyre_object::gc_roots::shadow_stack_copy_range(base, keyword_names_w);
-        }
-    }
-    if let Some(base) = keyword_base {
-        if let Some(ref mut keywords_w) = arguments.keywords_w {
-            pyre_object::gc_roots::shadow_stack_copy_range(base, keywords_w);
-        }
-    }
-    arguments.freeze_gc_arrays()
+    call_args_and_c_profile_args(&frame_anchor, callable, &arguments, &rooted_args)
 }
 
 /// `baseobjspace.py call_args_and_c_profile` with a
@@ -18367,50 +18362,40 @@ fn refresh_arguments_from_roots(
 pub fn call_args_and_c_profile_args(
     frame_anchor: &crate::eval::FrameAnchor,
     callable: PyObjectRef,
-    arguments: &mut crate::argument::Arguments,
+    arguments: &crate::argument::Arguments,
     _flat_args: &[PyObjectRef],
 ) -> PyObjectRef {
     // Reaching here means a profile function is installed, so the tracer hooks
-    // below run Python — and the callee runs in between.  The `Arguments`
-    // arrays' items are published at entry, because the hooks can collect.
-    // Dispatch from the roots, and refresh the `Arguments` vectors before
-    // the return hook reads them again.
+    // below run Python — and the callee runs in between. Publish the callable
+    // and the three argument arrays (`shadowstack.py` `push_roots`).
+    let jit_few_keywords = arguments.jit_few_keywords;
+    let methodcall = arguments.methodcall;
     let roots = pyre_object::gc_roots::push_roots();
     let callable_slot = pyre_object::gc_roots::publish_roots(&[callable]);
-    let positional_base = pyre_object::gc_roots::publish_roots(arguments.args_slice());
-    let names: &[PyObjectRef] = arguments.keyword_names_slice();
-    let keywords: &[PyObjectRef] = arguments.keywords_slice();
-    let npos = arguments.arguments_w.len();
-    let nnames = names.len();
-    let nkw = keywords.len();
-    // `argument.py Arguments.__init__` stores `keyword_names_w` as None or a
-    // list. Pin the list only when it holds objects so a collecting
-    // `c_call_trace` cannot leave stale name words in the native Vec.
-    let (keyword_names_base, names_len) = if arguments.keyword_names_w.is_some() && nnames != 0 {
-        (Some(pyre_object::gc_roots::publish_roots(names)), nnames)
-    } else {
-        (None, 0)
+    let arr_base = pyre_object::gc_roots::publish_roots(&[
+        arguments.arguments_w as PyObjectRef,
+        arguments.keyword_names_w as PyObjectRef,
+        arguments.keywords_w as PyObjectRef,
+    ]);
+    pyre_object::gc_roots::normalize_roots(callable_slot, 4);
+    let arguments = crate::argument::Arguments {
+        arguments_w: pyre_object::gc_roots::shadow_stack_get(arr_base)
+            as *mut pyre_object::FixedObjectArray,
+        keyword_names_w: pyre_object::gc_roots::shadow_stack_get(arr_base + 1)
+            as *mut pyre_object::FixedObjectArray,
+        keywords_w: pyre_object::gc_roots::shadow_stack_get(arr_base + 2)
+            as *mut pyre_object::FixedObjectArray,
+        jit_few_keywords,
+        methodcall,
     };
-    let (keyword_base, keyword_len) = if nkw == 0 {
-        (None, 0)
-    } else {
-        (Some(pyre_object::gc_roots::publish_roots(keywords)), nkw)
-    };
-    pyre_object::gc_roots::normalize_roots(callable_slot, 1 + npos + names_len + keyword_len);
 
-    if let Err(error) =
-        refresh_arguments_from_roots(arguments, positional_base, keyword_names_base, keyword_base)
-    {
-        crate::call::set_call_error(error);
-        return pyre_object::PY_NULL;
-    }
     let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
     if !ec.is_null() {
         let traced = unsafe {
             (*ec).c_call_trace(
                 frame_anchor.live(),
                 pyre_object::gc_roots::shadow_stack_get(callable_slot),
-                Some(arguments),
+                Some(&arguments),
             )
         };
         if let Err(err) = traced {
@@ -18418,15 +18403,19 @@ pub fn call_args_and_c_profile_args(
             return pyre_object::PY_NULL;
         }
     }
-    if let Err(error) =
-        refresh_arguments_from_roots(arguments, positional_base, keyword_names_base, keyword_base)
-    {
-        crate::call::set_call_error(error);
-        return pyre_object::PY_NULL;
-    }
+    let arguments = crate::argument::Arguments {
+        arguments_w: pyre_object::gc_roots::shadow_stack_get(arr_base)
+            as *mut pyre_object::FixedObjectArray,
+        keyword_names_w: pyre_object::gc_roots::shadow_stack_get(arr_base + 1)
+            as *mut pyre_object::FixedObjectArray,
+        keywords_w: pyre_object::gc_roots::shadow_stack_get(arr_base + 2)
+            as *mut pyre_object::FixedObjectArray,
+        jit_few_keywords,
+        methodcall,
+    };
     let w_res = match call_args(
         pyre_object::gc_roots::shadow_stack_get(callable_slot),
-        arguments,
+        &arguments,
     ) {
         Ok(result) => result,
         Err(error) => {
@@ -18481,23 +18470,26 @@ pub fn call_args_and_c_profile_args(
         }
         return pyre_object::PY_NULL;
     }
-    // `refresh_arguments_from_roots` freezes new GcArray twins and can
-    // collect. Pin the callee result first; `c_return_trace` also runs
-    // Python, so the same slot is what the return hook reads back.
+    // Pin the callee result first; `c_return_trace` runs Python, so the
+    // same slot is what the return hook reads back.
     let result_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_res);
-    if let Err(error) =
-        refresh_arguments_from_roots(arguments, positional_base, keyword_names_base, keyword_base)
-    {
-        crate::call::set_call_error(error);
-        return pyre_object::PY_NULL;
-    }
+    let arguments = crate::argument::Arguments {
+        arguments_w: pyre_object::gc_roots::shadow_stack_get(arr_base)
+            as *mut pyre_object::FixedObjectArray,
+        keyword_names_w: pyre_object::gc_roots::shadow_stack_get(arr_base + 1)
+            as *mut pyre_object::FixedObjectArray,
+        keywords_w: pyre_object::gc_roots::shadow_stack_get(arr_base + 2)
+            as *mut pyre_object::FixedObjectArray,
+        jit_few_keywords,
+        methodcall,
+    };
     if !ec.is_null() {
         let traced = unsafe {
             (*ec).c_return_trace(
                 frame_anchor.live(),
                 pyre_object::gc_roots::shadow_stack_get(callable_slot),
-                Some(arguments),
+                Some(&arguments),
             )
         };
         if let Err(err) = traced {

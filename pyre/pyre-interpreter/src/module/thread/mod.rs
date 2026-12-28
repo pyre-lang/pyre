@@ -1222,7 +1222,7 @@ mod rlock_class {
     ) -> Result<PyObjectRef, crate::PyError> {
         rlock_new(
             w_type,
-            !args.arguments_w.is_empty(),
+            !args.args_slice().is_empty(),
             crate::builtins::arguments_has_keywords(args),
         )
     }

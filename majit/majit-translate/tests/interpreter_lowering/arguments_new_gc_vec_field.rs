@@ -1,10 +1,7 @@
-//! `Arguments::new` GC `Vec` / `Option<Vec>` fields.
+//! `Arguments::new` GC array pointer fields.
 //!
-//! Native residual ABI stores the 24-byte cap-niched header in the parent
-//! (`rptr.py` `InteriorPtrRepr` field-only `parentptrtype`;
-//! `jtransform.py` `rewrite_op_getsubstruct` is raw-only). A header
-//! address or `__discriminant` of `Option` as a GC object is the
-//! getsubstruct / blackhole abort.
+//! Each list is a `make_sure_not_resized` array stored as a pointer on
+//! the parent (`argument.py` `Arguments.__init__`). Null is PyPy None.
 
 use crate::common;
 
@@ -56,7 +53,7 @@ fn producer_kind<'a>(
     })
 }
 
-fn is_keyword_option_vec_field(name: &str) -> bool {
+fn is_keyword_array_field(name: &str) -> bool {
     name.contains("keyword_names_w") || name.contains("keywords_w")
 }
 
@@ -68,10 +65,11 @@ fn any_op(graph: &FunctionGraph, pred: impl Fn(&OpKind) -> bool) -> bool {
         .any(|op| pred(&op.kind))
 }
 
-/// A GC `Arguments` Vec / Option<Vec> field.
-fn is_gc_arguments_vec(field: &FieldDescriptor) -> bool {
+/// A GC `Arguments` array pointer field.
+fn is_gc_arguments_array(field: &FieldDescriptor) -> bool {
     field.owner_declared_gc == Some(true)
-        && (is_keyword_option_vec_field(&field.name) || field.name.contains("arguments_w"))
+        && (is_keyword_array_field(&field.name) || field.name.contains("arguments_w"))
+        && field.vec_part.is_none()
 }
 
 fn owner_contains(field: &FieldDescriptor, text: &str) -> bool {
@@ -91,10 +89,17 @@ fn arguments_new_gc_option_vec_fields_are_parent_getfields() {
             |kind| matches!(kind, OpKind::FieldRead { field, ty, .. } if pred(field, ty)),
         )
     };
-    let writes = |part: VecFieldPart| {
+    let writes_vec_part = |part: VecFieldPart| {
         any_op(&graph, |kind| {
             matches!(kind, OpKind::FieldWrite { field, .. }
-                if is_gc_arguments_vec(field) && field.vec_part == Some(part))
+                if (is_keyword_array_field(&field.name) || field.name.contains("arguments_w"))
+                    && field.vec_part == Some(part))
+        })
+    };
+    let writes_pointer = |needle: &str| {
+        any_op(&graph, |kind| {
+            matches!(kind, OpKind::FieldWrite { field, .. }
+                if field.name.contains(needle) && field.vec_part.is_none())
         })
     };
     let raw_addr_abort = any_op(&graph, |kind| {
@@ -109,12 +114,12 @@ fn arguments_new_gc_option_vec_fields_are_parent_getfields() {
     });
     let taken = any_op(&graph, |kind| {
         matches!(kind, OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
-            if field.taken_by_address && is_gc_arguments_vec(field))
+            if field.taken_by_address && is_gc_arguments_array(field))
     });
     // (property, observed, expected)
     for (property, observed, expected) in [
         ("Abort RawAddr", raw_addr_abort, false),
-        ("GC Vec field taken_by_address", taken, false),
+        ("GC array field taken_by_address", taken, false),
         (
             "GC FieldRead of Option.__discriminant",
             reads(&|field, _| {
@@ -127,31 +132,44 @@ fn arguments_new_gc_option_vec_fields_are_parent_getfields() {
         (
             "24-byte inline_vec Int load as the discriminant",
             reads(&|field, ty| {
-                is_gc_arguments_vec(field)
+                (is_keyword_array_field(&field.name) || field.name.contains("arguments_w"))
                     && field.inline_vec
                     && field.vec_part.is_none()
                     && matches!(ty, ValueType::Int)
             }),
             false,
         ),
-        ("parent Cap setfield", writes(VecFieldPart::Cap), true),
-        ("parent Buf setfield", writes(VecFieldPart::Buf), true),
-        ("parent Len setfield", writes(VecFieldPart::Len), true),
+        (
+            "parent Cap setfield",
+            writes_vec_part(VecFieldPart::Cap),
+            false,
+        ),
+        (
+            "parent Buf setfield",
+            writes_vec_part(VecFieldPart::Buf),
+            false,
+        ),
+        (
+            "parent Len setfield",
+            writes_vec_part(VecFieldPart::Len),
+            false,
+        ),
         (
             "parent Len getfield",
             reads(&|field, _| {
-                is_gc_arguments_vec(field) && field.vec_part == Some(VecFieldPart::Len)
+                (is_keyword_array_field(&field.name) || field.name.contains("arguments_w"))
+                    && field.vec_part == Some(VecFieldPart::Len)
             }),
+            false,
+        ),
+        (
+            "FieldWrite of arguments_w pointer",
+            writes_pointer("arguments_w"),
             true,
         ),
         (
-            "Tuple<Option<Vec>, ..> item is a GC pointer (`rtuple.py` TUPLE_TYPE)",
-            reads(&|field, ty| {
-                field.name.starts_with("__pos_")
-                    && owner_contains(field, "Tuple<")
-                    && owner_contains(field, "Option<Vec")
-                    && matches!(ty, ValueType::Ref(_))
-            }),
+            "FieldWrite of keyword_names_w or keywords_w pointer",
+            writes_pointer("keyword_names_w") || writes_pointer("keywords_w"),
             true,
         ),
     ] {
@@ -159,8 +177,8 @@ fn arguments_new_gc_option_vec_fields_are_parent_getfields() {
     }
 }
 
-/// A native residual cannot receive `InteriorPtrRepr.parentptrtype` as a
-/// raw Vec address. The GC field words must be spilled before the call.
+/// `unpack` reads the `arguments_w` pointer and copies items; it does not
+/// copy a Vec header off the GC object.
 #[test]
 fn arguments_unpack_spills_gc_vec_header_for_native_slice_copy() {
     let llbc = interpreter_llbc();
@@ -174,76 +192,96 @@ fn arguments_unpack_spills_gc_vec_header_for_native_slice_copy() {
     });
     assert!(
         !bare_option_tag,
-        "tuple transport must preserve native GC Option header provenance\n{}",
+        "keyword None is a null array pointer, not Option<Vec>\n{}",
         graph.dump()
     );
-    let mut copied = false;
+    let mut pointer_read = false;
+    let mut cap_read = false;
     for block in &graph.blocks {
         for op in &block.operations {
             if let OpKind::FieldRead { field, .. } = &op.kind {
-                copied |= field.name == "arguments_w" && field.vec_part == Some(VecFieldPart::Cap);
+                if field.name.contains("arguments_w") {
+                    if field.vec_part == Some(VecFieldPart::Cap) {
+                        cap_read = true;
+                    }
+                    if field.vec_part.is_none() {
+                        pointer_read = true;
+                    }
+                }
             }
         }
     }
     assert!(
-        copied,
-        "native slice copy must read the Arguments vector header words\n{}",
+        pointer_read,
+        "unpack must read the Arguments.arguments_w pointer\n{}",
         graph.dump()
     );
     assert!(
-        graph
-            .blocks
-            .iter()
-            .flat_map(|b| &b.operations)
-            .any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "temporary native header must be released after the cannot-raise residual"
+        !cap_read,
+        "unpack must not copy a Vec header off Arguments.arguments_w\n{}",
+        graph.dump()
     );
 }
 
-/// `Option<Vec>::as_deref` on a GC parent field must be `field is None` on
-/// the cap word (`rnone.py` `rtype_is_None`), not `ne(header, 0)`
-/// (`finish_gc_header_views` `Fix::Tag`).
+/// `topacked` tests `self.keyword_names_w is not None` as a null pointer
+/// (`argument.py` `topacked`).
 #[test]
 fn arguments_topacked_option_vec_as_deref_is_a_none_test() {
     let llbc = interpreter_llbc();
     let graph = with_shared_lowering(llbc, |context| {
         lower_arguments_method(llbc, context, "topacked")
     });
-    let mut has_is_none = false;
-    let mut has_header_ne_zero = false;
+    let mut has_names_ptr_read = false;
+    let mut has_names_null_test = false;
+    let mut has_option_cap = false;
     for block in &graph.blocks {
         for op in &block.operations {
-            let OpKind::BinOp {
-                op: name, lhs, rhs, ..
-            } = &op.kind
-            else {
-                continue;
-            };
-            let Some(OpKind::FieldRead { field, .. }) = producer_kind(&graph, lhs) else {
-                continue;
-            };
-            if !is_keyword_option_vec_field(&field.name) {
-                continue;
-            }
-            match (name.as_str(), field.vec_part, producer_kind(&graph, rhs)) {
-                ("is_", Some(VecFieldPart::OptionCap), Some(OpKind::ConstNone)) => {
-                    has_is_none = true;
+            match &op.kind {
+                OpKind::FieldRead { field, .. }
+                    if field.name.contains("keyword_names_w") && field.vec_part.is_none() =>
+                {
+                    has_names_ptr_read = true;
                 }
-                ("ne", None, Some(OpKind::ConstInt(0))) => {
-                    has_header_ne_zero = true;
+                OpKind::FieldRead { field, .. }
+                    if is_keyword_array_field(&field.name)
+                        && field.vec_part == Some(VecFieldPart::OptionCap) =>
+                {
+                    has_option_cap = true;
+                }
+                OpKind::BinOp {
+                    op: name, lhs, rhs, ..
+                } => {
+                    let Some(OpKind::FieldRead { field, .. }) = producer_kind(&graph, lhs) else {
+                        continue;
+                    };
+                    if !field.name.contains("keyword_names_w") || field.vec_part.is_some() {
+                        continue;
+                    }
+                    match (name.as_str(), producer_kind(&graph, rhs)) {
+                        ("eq" | "ne" | "is_" | "is_not", Some(OpKind::ConstInt(0)))
+                        | ("eq" | "ne" | "is_" | "is_not", Some(OpKind::ConstNone)) => {
+                            has_names_null_test = true;
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
         }
     }
     assert!(
-        has_is_none,
-        "as_deref disc of a GC Option<Vec> field must be `is None` of its cap word\n{}",
+        has_names_ptr_read,
+        "topacked must read the keyword_names_w pointer\n{}",
         graph.dump()
     );
     assert!(
-        !has_header_ne_zero,
-        "as_deref disc of a GC Option<Vec> field must not be ne(field, 0)\n{}",
+        has_names_null_test,
+        "topacked must test keyword_names_w is null (`argument.py` topacked)\n{}",
+        graph.dump()
+    );
+    assert!(
+        !has_option_cap,
+        "keyword None is a null array pointer, not OptionCap\n{}",
         graph.dump()
     );
 }

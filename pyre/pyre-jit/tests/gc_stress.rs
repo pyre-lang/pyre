@@ -3202,12 +3202,10 @@ assert add(1, 2) == 3
     );
 }
 
-/// `call_args_and_c_profile_args` pins `arguments_w` / `keywords_w` across
-/// `c_call_trace` / `c_return_trace`, then `refresh_arguments_from_roots`
-/// copies them back before `freeze_gc_arrays`. `keyword_names_w` is the
-/// third list `argument.py Arguments.__init__` keeps in GC storage; a
-/// profile callback that collects must not leave those name objects as
-/// stale native Vec words (`MAJIT_GC_NURSERY_POISON`).
+/// `call_args_and_c_profile_args` pins `arguments_w` / `keyword_names_w` /
+/// `keywords_w` across `c_call_trace` / `c_return_trace`. A profile
+/// callback that collects must keep those arrays live
+/// (`MAJIT_GC_NURSERY_POISON`).
 #[test]
 fn profiled_builtin_keyword_names_reload_after_hooks() {
     run_with_env(
@@ -3242,7 +3240,7 @@ finally:
 "#,
         "profiled_builtin_keyword_names.py",
         "profiled builtin keyword names",
-        "refresh_arguments_from_roots must copy keyword_names_w after the profile hooks",
+        "profiled builtin keyword names must survive collection during the profile hooks",
     );
 }
 
@@ -3253,13 +3251,7 @@ finally:
 /// operands rather than dangling nursery pointers.
 #[test]
 fn arguments_jit_hopeless_builtin_and_call_kw_survive_nursery_flip() {
-    run_with_env(
-        &[
-            ("PYPY_GC_NURSERY", "64k"),
-            ("PYPY_GC_DEBUG", "1"),
-            ("PYPY_GC_NURSERY_DEBUG", "1"),
-        ],
-        r#"
+    const PROGRAM: &str = r#"
 prefix = "test"
 names = [f"test_{i}" for i in range(60)] + [f"helper_{i}" for i in range(60)]
 
@@ -3286,11 +3278,24 @@ for round_idx in range(150):
     assert len(ordered) == 40
     kw_hits += len(ordered)
 assert kw_hits == 6000
-"#,
-        "arguments_jit_nursery_flip.py",
-        "JIT Arguments nursery-flip rooting",
-        "HOPELESS builtin and CALL_KW Arguments paths must survive nursery collections",
-    );
+"#;
+    for nursery in ["64k", "67776", "68k", "78080", "106000"] {
+        run_with_env(
+            &[
+                ("PYPY_GC_NURSERY", nursery),
+                ("PYPY_GC_DEBUG", "1"),
+                ("PYPY_GC_NURSERY_DEBUG", "1"),
+                ("PYTHONHASHSEED", "0"),
+            ],
+            PROGRAM,
+            "arguments_jit_nursery_flip.py",
+            "JIT Arguments nursery-flip rooting",
+            "HOPELESS builtin and CALL_KW Arguments paths must survive nursery collections",
+        );
+        if std::env::var_os("PYRE_GC_STRESS_CHILD").is_some() {
+            return;
+        }
+    }
 }
 
 /// Regression for two JIT/GC bugs surfaced together by `statistics`:

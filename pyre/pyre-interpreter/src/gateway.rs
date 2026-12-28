@@ -513,17 +513,12 @@ pub struct BuiltinCodePassThroughArguments1 {
 
 impl BuiltinCodePassThroughArguments1 {
     /// gateway.py `BuiltinCodePassThroughArguments1.funcrun_obj`: call the
-    /// builtin with `[w_obj] + args_w`.
+    /// builtin with `[w_obj] + args.arguments_w`.
     ///
-    /// `args` is the GC array of `Arguments`; its items are published here
-    /// before any collecting call. Publish `[code]`,
-    /// `[w_obj]`, and `args` before any collecting call, then one
-    /// `normalize` of the whole run (`RootScope::publish` /
-    /// `normalize`; sequential `pin_root` queries after the first write
-    /// and leaves the rest invisible). Rebuild the flat `[w_obj, ...args]`
-    /// from the forwarded slots. A `|index| get` closure over the RootScope
-    /// unions `Ptr(RootScope)` with the index word; the copy helper is the
-    /// `framework.py pop_roots` loop, outside this graph.
+    /// Publish `[code]`, `[w_obj]`, and the three argument arrays before any
+    /// collecting call, then one `normalize` of the whole run
+    /// (`RootScope::publish` / `normalize`). Rebuild the flat
+    /// `[w_obj, ...args]` from the rooted args array.
     ///
     /// Not inlined into `funccall_valuestack`: a rest-copy loop in that
     /// graph is `loop-without-unroll_safe` under `access_directly`.
@@ -531,19 +526,24 @@ impl BuiltinCodePassThroughArguments1 {
     pub fn funcrun_obj(
         code: PyObjectRef,
         w_obj: PyObjectRef,
-        args: *mut pyre_object::FixedObjectArray,
+        args: &crate::argument::Arguments,
     ) -> PyObjectRef {
-        let args = unsafe { (*args).as_slice() };
-        let n_rest = args.len();
+        let n_rest = unsafe { (*args.arguments_w).len() };
         let roots = pyre_object::gc_roots::push_roots();
         let root_base = roots.base();
         let _ = roots.publish(&[code]);
         let _ = roots.publish(&[w_obj]);
-        let args_base = roots.publish(args);
-        roots.normalize(root_base, 2 + n_rest);
+        let arr_base = roots.publish(&[
+            args.arguments_w as PyObjectRef,
+            args.keyword_names_w as PyObjectRef,
+            args.keywords_w as PyObjectRef,
+        ]);
+        roots.normalize(root_base, 5);
+        let arr = roots.get(arr_base) as *mut pyre_object::FixedObjectArray;
+        let rest = unsafe { (*arr).as_slice() };
         let mut live = vec![pyre_object::PY_NULL; 1 + n_rest];
         live[0] = roots.get(root_base + 1);
-        pyre_object::gc_roots::shadow_stack_copy_range(args_base, &mut live[1..]);
+        live[1..].copy_from_slice(rest);
         match unsafe { crate::builtin_code_call(roots.get(root_base), &live) } {
             Ok(v) => v,
             Err(e) => {
