@@ -316,7 +316,9 @@ fn prejit_inline_helpers(
                     std::rc::Rc::clone(lltype_to_classdef.get_or_insert_with(|| {
                         // `RPythonTyper.specialize` ends with every repr set up;
                         // the graphs lowered before this one can have added some.
-                        rtyper.call_all_setups_skip_tolerant();
+                        rtyper
+                            .call_all_setups()
+                            .expect("a repr of a specialized graph has a setup");
                         std::rc::Rc::new(rtyper.lltype_to_classdef_mapping())
                     })),
                     crate::translator::backendopt::canraise::RaiseAnalyzer::new(translator),
