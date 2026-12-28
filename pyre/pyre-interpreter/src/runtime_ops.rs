@@ -1396,9 +1396,10 @@ pub fn binary_slice_values(
 /// three operands as one livevar set before any safepoint (`pin_roots`).
 /// `shadow_stack_erase` scalar-replaces that Open/Publish/Close
 /// (`w_range_iter_one_arg_new`), so the descended jitcode has no residual
-/// root calls. Integer-list copy then walks `ll_listslice_inner`; that
-/// helper's `new_int_list` bracket is erased the same way, leaving
-/// `new_array` + `OS_ARRAYCOPY` in the compiled loop.
+/// root calls. Integer-list copy then walks `ll_listslice_inner` →
+/// `w_list_getslice_inner` → `ll_listslice_int`; that helper's
+/// `newlist` bracket is erased the same way, leaving `new_array` +
+/// `OS_ARRAYCOPY` in the compiled loop.
 #[inline(never)]
 pub(crate) fn binary_slice_values_inner(
     obj: PyObjectRef,

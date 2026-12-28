@@ -3731,6 +3731,13 @@ fn list_storage_bodies_do_not_reach_a_blocker() {
         "copy_into_float",
         "copy_into_items",
         "list_resize_target",
+        "ll_listslice_int",
+        "ll_listslice_float",
+        "ll_listslice_items",
+        "getslice_step_int",
+        "getslice_step_float",
+        "getslice_step_items",
+        "w_list_getslice_inner",
     ] {
         let jitcode = named_jitcode(name).unwrap_or_else(|| panic!("jitcode {name}"));
         assert!(

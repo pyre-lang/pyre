@@ -30564,7 +30564,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_unwrapped_i64_to_vec_and_with_capacity_share_signed_rustvec_repr() {
+    fn i64_to_vec_and_with_capacity_share_signed_rustvec_repr() {
         use crate::model::{CallTarget, OpKind};
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
         use crate::translator::rtyper::rrustvec::rust_vec_lltype;
@@ -30578,37 +30578,36 @@ mod tests {
             &[object],
             crate::HostStaticAddrs::default(),
             &["listobject"],
-            &["w_list_getslice"],
+            &["switch_to_object_strategy", "int_or_float_encode_ints"],
         )
-        .expect("lower copy_unwrapped_range");
-        let graph = program
-            .functions
-            .iter()
-            .find(|function| function.name.contains("copy_unwrapped_range__spec_i64_"))
-            .unwrap_or_else(|| panic!("missing i64 copy_unwrapped_range specialization"))
-            .graph();
-
-        let mut fast = None;
-        let mut stepped = None;
-        for operation in graph.blocks.iter().flat_map(|block| &block.operations) {
-            let OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } = &operation.kind
-            else {
-                continue;
-            };
-            match segments.last().map(String::as_str) {
-                Some("ll_slice_to_vec_signed_i") => fast = operation.result.clone(),
-                Some("ll_vec_newlist_hint_i") => stepped = operation.result.clone(),
-                _ => {}
-            }
-        }
-        let fast = fast.expect("unit-step slice copy producer");
-        let stepped = stepped.expect("stepped with_capacity producer");
+        .expect("lower the i64 Vec producers");
+        let producer = |name: &str, helper: &str| {
+            let graph = program
+                .functions
+                .iter()
+                .find(|function| function.name == name)
+                .unwrap_or_else(|| panic!("{name} lowers"))
+                .graph();
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .find_map(|operation| match &operation.kind {
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some(helper) => {
+                        operation.result.clone()
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} calls {helper}"))
+        };
+        let copied = producer("switch_to_object_strategy", "ll_slice_to_vec_signed_i");
+        let reserved = producer("int_or_float_encode_ints", "ll_vec_newlist_hint_i");
         let expected = rust_vec_lltype(&LowLevelType::Signed);
-        assert_eq!(fast.concretetype(), Some(expected.clone()));
-        assert_eq!(stepped.concretetype(), Some(expected));
+        assert_eq!(copied.concretetype(), Some(expected.clone()));
+        assert_eq!(reserved.concretetype(), Some(expected));
     }
 
     #[test]

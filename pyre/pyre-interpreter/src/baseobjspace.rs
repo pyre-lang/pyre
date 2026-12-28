@@ -3243,6 +3243,33 @@ fn string_index_type_error(index: PyObjectRef) -> PyError {
     PyError::type_error(format!("string indices must be integers, not '{tp}'"))
 }
 
+/// The slice arm of `W_ListObject.descr_getitem` once threads exist. The
+/// guard covers the length read, `W_SliceObject.adjust_indices` and the copy:
+/// waiting for the lock can let another thread shrink the list.
+///
+/// # Safety
+/// `obj` must point to a valid list. `start`, `stop` and `step` are the
+/// result of `W_SliceObject.unpack`.
+#[majit_macros::dont_look_inside]
+pub(crate) unsafe fn getslice_locked(
+    obj: PyObjectRef,
+    start: i64,
+    stop: i64,
+    step: i64,
+) -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::pin_roots(&[obj]);
+    let _list_guard = pyre_object::listobject::w_list_lock(obj);
+    let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+    let len = w_list_len(obj) as i64;
+    let (start, stop, step, slicelength) =
+        crate::sliceobject::slice_adjust_indices(start, stop, step, len);
+    if slicelength == 0 {
+        return w_list_new(Vec::new());
+    }
+    pyre_object::listobject::w_list_getslice_inner(obj, start, stop, step, slicelength)
+}
+
 #[inline(never)]
 pub(crate) unsafe fn getitem_list(obj: PyObjectRef, index: PyObjectRef) -> PyResult {
     let mut obj = obj;
@@ -3261,6 +3288,11 @@ pub(crate) unsafe fn getitem_list(obj: PyObjectRef, index: PyObjectRef) -> PyRes
             obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             unpacked
         };
+        // Unpublished `gil_ready` is lock-free; once threads exist, one
+        // residual acquires, reads the length, copies, and releases.
+        if pyre_object::gil_ready::gil_ready_word() != 0 {
+            return crate::runtime_ops::obj_or_memory_error(getslice_locked(obj, rs, rp, st));
+        }
         // The length is read after the unpack, not before: a component's
         // `__index__` may have appended to or truncated this very list, and
         // the bounds are clamped against what it holds now.
@@ -3274,13 +3306,9 @@ pub(crate) unsafe fn getitem_list(obj: PyObjectRef, index: PyObjectRef) -> PyRes
         }
         // `W_ListObject.getslice` → `strategy.getslice`. Range strategies
         // materialise inside that call (`BaseRangeListStrategy.getslice`).
-        return crate::runtime_ops::obj_or_memory_error(pyre_object::listobject::w_list_getslice(
-            obj,
-            start,
-            stop,
-            step,
-            slicelength,
-        ));
+        return crate::runtime_ops::obj_or_memory_error(
+            pyre_object::listobject::w_list_getslice_inner(obj, start, stop, step, slicelength),
+        );
     }
     // `descr_getitem`: getindex_w(index, IndexError, "list") coerces a
     // non-slice key through `__index__`.  The coercion is inlined rather

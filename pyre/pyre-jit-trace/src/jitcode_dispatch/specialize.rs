@@ -6583,7 +6583,7 @@ const BINARY_OP_DESCENT: HelperDescent = HelperDescent {
 /// with no jitcode of its own. The inner opens a RootScope and batch-
 /// publishes the three operands; `shadow_stack_erase` scalar-replaces that
 /// bracket (`w_range_iter_one_arg_new`), so the walk never sees `push_roots`.
-/// Integer-list copy walks `ll_listslice_inner` → `ll_listslice_new_int_list`
+/// List copy walks `ll_listslice_inner` → `ll_listslice_{int,float,items}`
 /// (`rlist.py ll_listslice_startstop`): `newlist(length)` becomes `new_array`,
 /// `list.int_items` a getfield, `list.ll_arraycopy` `OS_ARRAYCOPY` as CallN.
 /// `w_list_adopt_int_items` is `from_storage_and_strategy` (`instantiate` plus

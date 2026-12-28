@@ -17672,7 +17672,7 @@ fn handle<Sym: WalkSym>(
                     // Ref arrays: BUILD_LIST / tuple slice. Signed/Float
                     // arrays: IntegerListStrategy `newlist` (`int_ll_newlist`
                     // → `new_array`). A later void `OS_ARRAYCOPY` into that
-                    // dest (`ll_listslice_new_int_list`) needs a concrete
+                    // dest (`ll_listslice_int`) needs a concrete
                     // block or the walk aborts `ResidualCallArgUnbound`.
                     // `bh_new_array` (`llmodel.py`) passes the live
                     // `arraydescr` to `gc_malloc_array`. Item width and
