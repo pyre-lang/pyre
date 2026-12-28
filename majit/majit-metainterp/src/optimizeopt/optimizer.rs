@@ -124,6 +124,11 @@ pub trait Optimization {
         self.have_postprocess()
     }
 
+    /// `optimizer.py` `Optimization.emit_extra(op, emit=True)`: records the
+    /// extra operation as `self.last_emitted_operation` (clearing any
+    /// `REMOVED` marker) before forwarding to `self.next_optimization`.
+    fn note_emit_extra(&self, _op: &OpRc) {}
+
     /// Called once before optimization starts.
     fn setup(&self) {}
 
@@ -2095,6 +2100,12 @@ impl Optimizer {
     /// come through here too.
     /// The walk enters optimizations, which force with themselves as `optforce`; the
     /// Optimizer-as-`optforce` state (`Optimizer.emit_extra`) is cleared for it and restored.
+    pub(super) fn note_pass_emit_extra(&self, pass_idx: usize, op: &OpRc) {
+        if let Some(pass) = self.passes.get(pass_idx) {
+            pass.note_emit_extra(op);
+        }
+    }
+
     pub(super) fn send_extra_operation_after(
         &mut self,
         after_pass_idx: usize,
