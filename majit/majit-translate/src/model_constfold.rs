@@ -9,9 +9,9 @@
 //! Three differences follow from the representation:
 //!
 //! - A constant is the result of a `Const*` operation here, not a
-//!   `Constant` operand.  [`known_constants`] reads those operations, so
-//!   `constant_fold_block` and the second half of `constant_diffuse` are one
-//!   analysis instead of a rewrite that replaces operands.  The operations
+//!   `Constant` operand.  [`fold_block`] reads those operations, so
+//!   `constant_fold_block` and `constant_diffuse` add to a table of constants
+//!   instead of replacing operands.  The operations
 //!   that are left unread go with the other dead variables
 //!   (`transform_dead_op_vars`).
 //! - The operations are the high-level ones, so [`fold_op`] evaluates
@@ -27,7 +27,7 @@ use crate::flowspace::operation;
 use crate::model::{
     BlockId, ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, ValueType,
 };
-use crate::model_ssa::{is_ssi, iterblocks_of_all_entries, ssa_to_ssi};
+use crate::model_ssa::{is_ssi, iterblocks_of_all_entries, iterlinks_of_all_entries, ssa_to_ssi};
 
 /// The value of every Variable that is a constant on all paths.
 type KnownConstants = HashMap<Variable, ConstValue>;
@@ -138,54 +138,130 @@ fn link_constant(
     }
 }
 
-/// `constant_fold_block` on every block and the second half of
-/// `constant_diffuse` (the same constant at the same position of all links
-/// into a block), to a fixpoint.
-#[expect(
-    clippy::mutable_key_type,
-    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
-)]
-fn known_constants(graph: &FunctionGraph) -> KnownConstants {
-    let mut entries: Vec<Vec<(BlockId, usize)>> = vec![Vec::new(); graph.blocks.len()];
+/// `mkentrymap`: the links into every block.
+fn entry_links(graph: &FunctionGraph) -> Vec<Vec<(BlockId, usize)>> {
+    let mut entries = vec![Vec::new(); graph.blocks.len()];
     for block in &graph.blocks {
         for (exit, link) in block.exits.iter().enumerate() {
             entries[link.target.0].push((block.id, exit));
         }
     }
+    entries
+}
+
+/// `constant_fold_block`, up to its exitswitch: the results of `block` that
+/// are constants.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn fold_block(graph: &FunctionGraph, known: &mut KnownConstants, block: BlockId) {
+    for op in &graph.block(block).operations {
+        if let Some(result) = &op.result
+            && !known.contains_key(result)
+            && let Some(value) = fold_op(&op.kind, |v| known.get(v).cloned())
+        {
+            known.insert(result.clone(), value);
+        }
+    }
+}
+
+/// The second half of `constant_diffuse` for one block: its inputargs that
+/// are the same constant on all `links`.  Returns whether there is a new one.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn diffuse_into_block(
+    graph: &FunctionGraph,
+    known: &mut KnownConstants,
+    links: &[(BlockId, usize)],
+    block: BlockId,
+) -> bool {
+    if block == graph.startblock || links.is_empty() {
+        return false;
+    }
+    let mut diffuse = Vec::new();
+    for (slot, inputarg) in graph.block(block).inputargs.iter().enumerate() {
+        if known.contains_key(inputarg) {
+            continue;
+        }
+        let mut constants = links.iter().map(|&(source, exit)| {
+            let link = &graph.block(source).exits[exit];
+            link_constant(graph, known, source, link, slot)
+        });
+        if let Some(Some(first)) = constants.next()
+            && constants.all(|other| other.as_ref() == Some(&first))
+        {
+            diffuse.push((inputarg.clone(), first));
+        }
+    }
+    let found = !diffuse.is_empty();
+    known.extend(diffuse);
+    found
+}
+
+/// Every constant of the graph, to a fixpoint.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn known_constants(graph: &FunctionGraph) -> KnownConstants {
+    let entries = entry_links(graph);
     let mut known = KnownConstants::new();
     loop {
         let before = known.len();
         for block in &graph.blocks {
-            let links = &entries[block.id.0];
-            if block.id != graph.startblock && !links.is_empty() {
-                for (slot, inputarg) in block.inputargs.iter().enumerate() {
-                    if known.contains_key(inputarg) {
-                        continue;
-                    }
-                    let mut constants = links.iter().map(|&(source, exit)| {
-                        let link = &graph.block(source).exits[exit];
-                        link_constant(graph, &known, source, link, slot)
-                    });
-                    if let Some(Some(first)) = constants.next()
-                        && constants.all(|other| other.as_ref() == Some(&first))
-                    {
-                        known.insert(inputarg.clone(), first);
-                    }
-                }
-            }
-            for op in &block.operations {
-                if let Some(result) = &op.result
-                    && !known.contains_key(result)
-                    && let Some(value) = fold_op(&op.kind, |v| known.get(v).cloned())
-                {
-                    known.insert(result.clone(), value);
-                }
-            }
+            diffuse_into_block(graph, &mut known, &entries[block.id.0], block.id);
+            fold_block(graph, &mut known, block.id);
         }
         if known.len() == before {
             return known;
         }
     }
+}
+
+/// `constant_diffuse`, one pass over the blocks.  Returns whether it found a
+/// constant.
+///
+/// Upstream writes a constant into the link or the block, so it finds each
+/// one once.  The front's graphs have no `concretetype` for the `Constant`
+/// yet: an inputarg that upstream removes is added to `known` instead, and
+/// `diffused_exits` has the exits on which it replaces `vexit`.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn constant_diffuse(
+    graph: &FunctionGraph,
+    known: &mut KnownConstants,
+    diffused_exits: &mut HashSet<(BlockId, usize)>,
+) -> bool {
+    let mut found = false;
+    let blocks = iterblocks_of_all_entries(graph);
+    for &source in &blocks {
+        let block = graph.block(source);
+        for (exit, link) in block.exits.iter().enumerate() {
+            let passes_vexit = link.args.iter().any(|arg| {
+                matches!(arg, LinkArg::Value(v)
+                    if diffused_exitcase(&block.exitswitch, link, v).is_some())
+            });
+            if passes_vexit {
+                found |= diffused_exits.insert((source, exit));
+            }
+        }
+    }
+    let entries = entry_links(graph);
+    for block in blocks {
+        if graph.block(block).exits.is_empty() {
+            continue;
+        }
+        if diffuse_into_block(graph, known, &entries[block.0], block) {
+            fold_block(graph, known, block);
+            found = true;
+        }
+    }
+    found
 }
 
 /// The exit a switch on `value` takes, if any arm does.
@@ -278,8 +354,9 @@ fn fold_known_exitswitches(graph: &mut FunctionGraph, known: &KnownConstants) ->
 
 /// What `prepare_constant_fold_link` found out about one link.
 enum FoldedLink {
-    /// The link's constants decide everything `link.target` does: it goes to
-    /// this target with these args.
+    /// `rewire_link_for_known_exitswitch`: `link.target` does nothing but
+    /// switch on a constant of the link, so the link goes to this target with
+    /// these args.
     Rewire(BlockId, Vec<LinkArg>),
     /// They decide the operations before this position.
     Split(usize, HashMap<Variable, LinkArg>),
@@ -360,27 +437,22 @@ fn prepare_constant_fold_link(
         position += 1;
     }
 
-    if position == block.operations.len() {
-        let next = match &block.exitswitch {
-            // `rewire_link_for_known_exitswitch`
-            Some(ExitSwitch::Value(vexit)) => values
-                .get(vexit)
-                .and_then(|value| exit_for_switch_constant(graph, block.id, value)),
-            // `rewire_links`: a split here would leave nothing in the second
-            // part.
-            None if folded_count > 0 && block.exits.len() == 1 => Some(0),
-            _ => None,
-        };
-        if let Some(next) = next {
-            let next = &block.exits[next];
-            complete_constants(graph, link, &mut constants);
-            return Some(FoldedLink::Rewire(
-                next.target,
-                substitute(&next.args, &constants),
-            ));
-        }
+    if folded_count > 0 {
+        return Some(FoldedLink::Split(position, constants));
     }
-    (folded_count > 0).then_some(FoldedLink::Split(position, constants))
+    // Nothing to fold: only an exitswitch is left to try.
+    let Some(ExitSwitch::Value(vexit)) = &block.exitswitch else {
+        return None;
+    };
+    if position < block.operations.len() {
+        return None;
+    }
+    let next = &block.exits[exit_for_switch_constant(graph, block.id, values.get(vexit)?)?];
+    complete_constants(graph, link, &mut constants);
+    Some(FoldedLink::Rewire(
+        next.target,
+        substitute(&next.args, &constants),
+    ))
 }
 
 /// `[constants.get(v, v) for v in args]`
@@ -400,55 +472,65 @@ fn substitute(args: &[LinkArg], constants: &HashMap<Variable, LinkArg>) -> Vec<L
 /// A link into a block to be split: the position, the link, and its constants.
 type Split = (usize, (BlockId, usize), HashMap<Variable, LinkArg>);
 
-/// The link half of `constant_fold_graph`, one round.  A link is followed
-/// until its constants decide nothing more.  One that comes back to a block
-/// with the same args is in a ring of constant switches, which upstream
-/// follows for ever; it stops there.  Returns the number of rewired links.
+/// What one round of [`constant_fold_links`] did.
+struct FoldedLinks {
+    /// A link was sent past a switch.
+    rewired: bool,
+    /// `splitblocks` was not empty: an operation was folded.
+    split: bool,
+}
+
+/// The link half of `constant_fold_graph`, one round: every link is handled
+/// once, in the order of `list(graph.iterlinks())`.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn constant_fold_links(graph: &mut FunctionGraph, known: &KnownConstants) -> usize {
-    let mut rewired = 0;
+fn constant_fold_links(
+    graph: &mut FunctionGraph,
+    known: &mut KnownConstants,
+    diffused_exits: &mut HashSet<(BlockId, usize)>,
+) -> FoldedLinks {
+    let mut rewired = false;
+    let mut split = false;
     let mut splitblocks: Vec<(BlockId, Vec<Split>)> = Vec::new();
-    for source in iterblocks_of_all_entries(graph) {
-        for exit in 0..graph.block(source).exits.len() {
-            let original = graph.block(source).exits[exit].clone();
-            let mut seen = HashSet::from([(original.target, original.args.clone())]);
-            while let Some(fold) = prepare_constant_fold_link(graph, known, source, exit) {
+    for (source, exit) in iterlinks_of_all_entries(graph) {
+        match prepare_constant_fold_link(graph, known, source, exit) {
+            None => {}
+            Some(FoldedLink::Rewire(next, args)) => {
                 let link = &mut graph.block_mut(source).exits[exit];
-                match fold {
-                    FoldedLink::Rewire(next, args) => {
-                        link.target = next;
-                        link.args = args;
-                        if !seen.insert((next, link.args.clone())) {
-                            break;
-                        }
-                    }
-                    FoldedLink::Split(position, constants) => {
-                        let target = link.target;
-                        let split = (position, (source, exit), constants);
-                        match splitblocks.iter_mut().find(|(block, _)| *block == target) {
-                            Some((_, splits)) => splits.push(split),
-                            None => splitblocks.push((target, vec![split])),
-                        }
-                        break;
-                    }
-                }
+                link.target = next;
+                link.args = args;
+                rewired = true;
             }
-            let link = &graph.block(source).exits[exit];
-            if link.target != original.target || link.args != original.args {
-                rewired += 1;
+            Some(FoldedLink::Split(position, constants)) => {
+                let target = graph.block(source).exits[exit].target;
+                let one = (position, (source, exit), constants);
+                match splitblocks.iter_mut().find(|(block, _)| *block == target) {
+                    Some((_, splits)) => splits.push(one),
+                    None => splitblocks.push((target, vec![one])),
+                }
+                split = true;
             }
         }
     }
-    rewired + rewire_links(graph, splitblocks)
+    rewire_links(graph, known, diffused_exits, splitblocks);
+    FoldedLinks { rewired, split }
 }
 
 /// `rewire_links`: the incoming links of a block may split it at different
-/// positions, so it is split gradually, from the end.
-fn rewire_links(graph: &mut FunctionGraph, splitblocks: Vec<(BlockId, Vec<Split>)>) -> usize {
-    let mut rewired = 0;
+/// positions, so it is split gradually, from the end.  What was diffused into
+/// a block goes with the part it is split into.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn rewire_links(
+    graph: &mut FunctionGraph,
+    known: &mut KnownConstants,
+    diffused_exits: &mut HashSet<(BlockId, usize)>,
+    splitblocks: Vec<(BlockId, Vec<Split>)>,
+) {
     // A split moves the exits of a block to its second part.
     let mut moved: HashMap<BlockId, BlockId> = HashMap::new();
     for (block, mut splits) in splitblocks {
@@ -458,6 +540,19 @@ fn rewire_links(graph: &mut FunctionGraph, splitblocks: Vec<(BlockId, Vec<Split>
             if position < current.operations.len() || current.exitswitch.is_some() {
                 let rest = crate::unsimplify::split_block(graph, block, position, None);
                 moved.entry(block).or_insert(rest);
+                for exit in 0..graph.block(rest).exits.len() {
+                    if diffused_exits.remove(&(block, exit)) {
+                        diffused_exits.insert((rest, exit));
+                    }
+                }
+                let passed = &graph.block(block).exits[0].args;
+                for (arg, inputarg) in passed.iter().zip(&graph.block(rest).inputargs) {
+                    if let LinkArg::Value(v) = arg
+                        && let Some(value) = known.get(v).cloned()
+                    {
+                        known.insert(inputarg.clone(), value);
+                    }
+                }
             }
             // The exits of a block that was itself split are in the part that
             // the first split took off its end.
@@ -472,47 +567,69 @@ fn rewire_links(graph: &mut FunctionGraph, splitblocks: Vec<(BlockId, Vec<Split>
             let link = &mut graph.block_mut(source).exits[exit];
             link.target = target;
             link.args = args;
-            rewired += 1;
         }
     }
-    rewired
 }
 
 /// `constant_fold_graph`: fold inside the blocks, then along the links, until
-/// nothing changes.  Returns whether anything did.
+/// a round neither diffuses a constant nor folds an operation.  A switch that
+/// a link was sent past does not start another round.  Returns whether
+/// anything changed.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
 pub fn constant_fold_graph(graph: &mut FunctionGraph) -> bool {
     let mut changed = false;
-    crate::model::eliminate_empty_blocks(graph);
-    crate::model::clear_unreachable_blocks(graph);
+    remove_folded_paths(graph);
     // The flow space hands upstream a graph in SSI form.  Here a block below
     // may read what a folded block defines, and a link may not go past the
-    // definition then.  The folds keep the form, so one conversion is enough.
-    // It leaves an operand alone that no path defines; the graph is in SSI
-    // form once the arm that reads it is gone.
+    // definition then.  The folds keep the form.  The conversion leaves an
+    // operand alone that some path does not define, so it is tried again
+    // once a fold has removed a path.
     let mut ssi = is_ssi(graph);
     if !ssi && is_foldable(graph) {
         ssa_to_ssi(graph);
         ssi = is_ssi(graph);
         changed = true;
     }
-    loop {
+    while !ssi {
         let known = known_constants(graph);
-        let mut folded = fold_known_exitswitches(graph, &known);
-        if folded == 0 && ssi {
-            folded = constant_fold_links(graph, &known);
-        }
-        if folded == 0 {
+        if fold_known_exitswitches(graph, &known) == 0 {
             return changed;
         }
         changed = true;
-        crate::model::eliminate_empty_blocks(graph);
-        crate::model::clear_unreachable_blocks(graph);
-        ssi = ssi || is_ssi(graph);
+        remove_folded_paths(graph);
+        ssa_to_ssi(graph);
+        ssi = is_ssi(graph);
     }
+    let mut known = KnownConstants::new();
+    for block in iterblocks_of_all_entries(graph) {
+        fold_block(graph, &mut known, block);
+    }
+    if fold_known_exitswitches(graph, &known) > 0 {
+        changed = true;
+        remove_folded_paths(graph);
+    }
+    let mut diffused_exits = HashSet::new();
+    loop {
+        let diffused = constant_diffuse(graph, &mut known, &mut diffused_exits);
+        let switches = fold_known_exitswitches(graph, &known);
+        let links = constant_fold_links(graph, &mut known, &mut diffused_exits);
+        if switches > 0 || links.rewired || links.split {
+            changed = true;
+            remove_folded_paths(graph);
+        }
+        if !diffused && !links.split {
+            return changed;
+        }
+    }
+}
+
+/// Drop the blocks that a fold left empty or without a link into them.
+fn remove_folded_paths(graph: &mut FunctionGraph) {
+    crate::model::eliminate_empty_blocks(graph);
+    crate::model::clear_unreachable_blocks(graph);
 }
 
 /// Whether a switch is decided by a constant, or a link's constants decide
@@ -607,6 +724,8 @@ mod tests {
                 _ => ConstValue::uni_str("default"),
             }));
         }
+        // `set_branch` puts the false exit first; the catch-all is last.
+        graph.block_mut(block).exits.reverse();
     }
 
     /// `entry` passes `flag` to a block that switches on it.  Returns the
@@ -884,7 +1003,12 @@ mod tests {
             let expected = arms[usize::from(!taken)];
             assert_eq!(graph.block(known).exits[0].target, expected, "{op}");
             assert_eq!(graph.block(unknown).exits[0].target, join, "{op}");
-            assert_eq!(graph.block(join).exits.len(), 2, "{op}");
+            // The operations and the switch are in two blocks now.
+            let [rest] = graph.block(join).exits.as_slice() else {
+                panic!("{op}: a split block has one exit");
+            };
+            assert!(graph.block(rest.target).operations.is_empty(), "{op}");
+            assert_eq!(graph.block(rest.target).exits.len(), 2, "{op}");
         }
     }
 
@@ -941,15 +1065,234 @@ mod tests {
         graph.set_branch(b, b_args[0].clone(), a, b_args.clone(), out, vec![]);
         push(&mut graph, out, effect());
         graph.set_goto(out, graph.returnblock, vec![]);
-        assert!(!constant_fold_graph(&mut graph));
+        assert!(constant_fold_graph(&mut graph));
         let targets = graph.block(entry).exits.iter().map(|exit| exit.target);
-        assert!(targets.eq([b, a]), "the false exit comes first");
+        assert!(targets.eq([b, b]), "the true exit is sent past one switch");
     }
 
-    /// A link that comes back to a block with other constants goes on: the
-    /// steps of a counter are followed to the exit of its loop.
+    /// The round that sends a link past a switch is followed by another one
+    /// when it diffused a constant: the link meets a second switch then.
     #[test]
-    fn a_loop_of_constant_steps_is_followed_to_its_end() {
+    fn a_diffused_constant_starts_another_round() {
+        let mut graph = FunctionGraph::new("diffused");
+        let entry = graph.startblock;
+        let q = graph.alloc_value_var();
+        let unknown = graph.alloc_value_var();
+        graph.push_inputarg_var(entry, q.clone());
+        graph.push_inputarg_var(entry, unknown.clone());
+        let (a, a_args) = graph.create_block_with_arg_vars(2);
+        let (b, b_args) = graph.create_block_with_arg_vars(1);
+        let (c, c_args) = graph.create_block_with_arg_vars(1);
+        let yes = graph.create_block();
+        let no = graph.create_block();
+        graph.block_mut(graph.returnblock).inputargs.clear();
+        graph.set_branch(
+            entry,
+            q.clone(),
+            a,
+            vec![q.clone(), q.clone()],
+            a,
+            vec![q, unknown],
+        );
+        let x = a_args[1].clone();
+        graph.set_branch(a, a_args[0].clone(), b, vec![x.clone()], c, vec![x]);
+        push(&mut graph, c, effect());
+        graph.set_goto(c, b, c_args);
+        graph.set_branch(b, b_args[0].clone(), yes, vec![], no, vec![]);
+        // Switch on the inputargs themselves.
+        for block in [entry, a, b] {
+            let block = graph.block_mut(block);
+            let Some(OpKind::UnaryOp { operand, .. }) = block.operations.pop().map(|op| op.kind)
+            else {
+                panic!("set_branch pushes a bool");
+            };
+            block.exitswitch = Some(ExitSwitch::Value(operand));
+        }
+        for block in [yes, no] {
+            push(&mut graph, block, effect());
+            graph.set_goto(block, graph.returnblock, vec![]);
+        }
+        assert!(constant_fold_graph(&mut graph));
+        let mut targets: Vec<_> = graph
+            .block(entry)
+            .exits
+            .iter()
+            .map(|exit| (exit.exitcase.clone(), exit.target))
+            .collect();
+        targets.sort_by_key(|(_, target)| target.0);
+        assert_eq!(
+            targets,
+            [
+                (Some(ExitCase::Bool(false)), c),
+                (Some(ExitCase::Bool(true)), yes)
+            ]
+        );
+    }
+
+    /// An exit of a switch on an integer.
+    fn case(graph: &FunctionGraph, n: i64, target: BlockId, args: Vec<Variable>) -> Link {
+        let exitcase = Some(ExitCase::Const(ConstValue::Int(n)));
+        Link::from_variables(graph, args, target, exitcase).with_llexitcase_from_exitcase()
+    }
+
+    /// End `block`, which has no operation, with a switch on `flag`.
+    fn switch_on_flag(
+        graph: &mut FunctionGraph,
+        block: BlockId,
+        flag: &Variable,
+        if_false: BlockId,
+        if_true: BlockId,
+        true_args: Vec<Variable>,
+    ) {
+        let exits = [(false, if_false, vec![]), (true, if_true, true_args)]
+            .map(|(case, target, args)| {
+                Link::from_variables(graph, args, target, Some(ExitCase::Bool(case)))
+                    .with_llexitcase_from_exitcase()
+            })
+            .to_vec();
+        graph.set_control_flow_metadata(block, Some(ExitSwitch::Value(flag.clone())), exits);
+    }
+
+    /// The links below a block are handled before the next link into it, so
+    /// the second link into `a` is sent where the exit of `a` already goes.
+    #[test]
+    fn links_are_folded_depth_first() {
+        let mut graph = FunctionGraph::new("order");
+        let entry = graph.startblock;
+        let selector = graph.alloc_value_var();
+        let unknown = graph.alloc_value_var();
+        graph.push_inputarg_var(entry, selector.clone());
+        graph.push_inputarg_var(entry, unknown.clone());
+        let flag = push(&mut graph, entry, OpKind::ConstBool(true));
+        graph.block_mut(graph.returnblock).inputargs.clear();
+        let returnblock = graph.returnblock;
+        let (a, a_args) = graph.create_block_with_arg_vars(1);
+        let (b, b_args) = graph.create_block_with_arg_vars(1);
+        let [done, other] = [graph.create_block(), graph.create_block()];
+        for block in [done, other] {
+            push(&mut graph, block, effect());
+            graph.set_goto(block, returnblock, vec![]);
+        }
+        switch_on_flag(&mut graph, a, &a_args[0], other, b, a_args.clone());
+        // A literal, not the switched value: nothing is diffused.
+        graph.block_mut(a).exits[1].args =
+            vec![LinkArg::Const(Constant::new(ConstValue::Bool(true)))];
+        switch_on_flag(&mut graph, b, &b_args[0], other, done, vec![]);
+        let exits = [(a, &flag), (a, &flag), (a, &unknown), (b, &unknown)];
+        let exits = exits.into_iter().enumerate();
+        let exits = exits
+            .map(|(n, (target, arg))| case(&graph, n as i64, target, vec![arg.clone()]))
+            .collect();
+        graph.set_control_flow_metadata(entry, Some(ExitSwitch::Value(selector)), exits);
+        assert!(constant_fold_graph(&mut graph));
+        let targets = graph.block(entry).exits.iter().map(|exit| exit.target);
+        assert!(targets.eq([b, done, a, b]));
+    }
+
+    /// `constant_diffuse` goes over the blocks once per round.  A constant
+    /// that moves down a chain visited from its end takes a round for each
+    /// block, and each round sends the entry's link past one more switch.
+    #[test]
+    fn constants_are_diffused_one_pass_per_round() {
+        const CHAIN: usize = 4;
+        const SWITCHES: usize = CHAIN + 1;
+        let mut graph = FunctionGraph::new("chains");
+        let entry = graph.startblock;
+        let selector = graph.alloc_value_var();
+        let unknown = graph.alloc_value_var();
+        graph.push_inputarg_var(entry, selector.clone());
+        graph.push_inputarg_var(entry, unknown.clone());
+        graph.block_mut(graph.returnblock).inputargs.clear();
+        let returnblock = graph.returnblock;
+        let one = push(&mut graph, entry, OpKind::ConstInt(1));
+        let flag = push(&mut graph, entry, OpKind::ConstBool(true));
+        let [done, other] = [graph.create_block(), graph.create_block()];
+        for block in [done, other] {
+            push(&mut graph, block, effect());
+            graph.set_goto(block, returnblock, vec![]);
+        }
+        let chain: Vec<_> = (0..CHAIN)
+            .map(|_| graph.create_block_with_arg_vars(1))
+            .collect();
+        for (i, (block, args)) in chain.iter().enumerate() {
+            push(&mut graph, *block, effect());
+            match chain.get(i + 1) {
+                Some((next, _)) => graph.set_goto(*block, *next, args.clone()),
+                None => graph.set_goto(*block, returnblock, vec![]),
+            }
+        }
+        // Each switch passes on the flags of the ones below it.
+        let switches: Vec<_> = (0..SWITCHES)
+            .map(|i| graph.create_block_with_arg_vars(SWITCHES - i))
+            .collect();
+        for (i, (block, args)) in switches.iter().enumerate() {
+            let (next, passed) = match switches.get(i + 1) {
+                Some((next, _)) => (*next, args[1..].to_vec()),
+                None => (done, vec![]),
+            };
+            switch_on_flag(&mut graph, *block, &args[0], other, next, passed);
+        }
+        let mut exits = Vec::new();
+        for (block, _) in chain.iter().rev() {
+            exits.push(case(&graph, exits.len() as i64, *block, vec![one.clone()]));
+        }
+        let constant_path = exits.len();
+        exits.push(case(
+            &graph,
+            constant_path as i64,
+            switches[0].0,
+            vec![flag; SWITCHES],
+        ));
+        for (block, args) in &switches {
+            let args = vec![unknown.clone(); args.len()];
+            exits.push(case(&graph, exits.len() as i64, *block, args));
+        }
+        graph.set_control_flow_metadata(entry, Some(ExitSwitch::Value(selector)), exits);
+        assert!(constant_fold_graph(&mut graph));
+        assert_eq!(graph.block(entry).exits[constant_path].target, done);
+    }
+
+    /// The part a block is split into gets new names for what was already
+    /// diffused into the block; that is not another constant.
+    #[test]
+    fn a_split_does_not_diffuse_again() {
+        let mut graph = FunctionGraph::new("split");
+        let entry = graph.startblock;
+        let inputs: Vec<_> = (0..3).map(|_| graph.alloc_value_var()).collect();
+        for input in &inputs {
+            graph.push_inputarg_var(entry, input.clone());
+        }
+        let [selector, unknown, switched] = <[_; 3]>::try_from(inputs).unwrap();
+        let seven = push(&mut graph, entry, OpKind::ConstInt(7));
+        let three = push(&mut graph, entry, OpKind::ConstInt(3));
+        let (join, args) = graph.create_block_with_arg_vars(3);
+        let [k, x, vexit] = <[_; 3]>::try_from(args).unwrap();
+        let exits = [three, unknown].map(|x| vec![seven.clone(), x, switched.clone()]);
+        let exits = exits.into_iter().enumerate();
+        let exits = exits
+            .map(|(n, args)| case(&graph, n as i64, join, args))
+            .collect();
+        graph.set_control_flow_metadata(entry, Some(ExitSwitch::Value(selector)), exits);
+        push(&mut graph, join, binop("add", &x, &x, ValueType::Int));
+        push(&mut graph, join, binop("floordiv", &k, &k, ValueType::Int));
+        let exits = (0..2)
+            .map(|n| case(&graph, n, graph.returnblock, vec![vexit.clone()]))
+            .collect();
+        graph.set_control_flow_metadata(join, Some(ExitSwitch::Value(vexit)), exits);
+
+        let mut known = KnownConstants::new();
+        let mut diffused_exits = HashSet::new();
+        fold_block(&graph, &mut known, entry);
+        assert!(constant_diffuse(&graph, &mut known, &mut diffused_exits));
+        assert_eq!(known.get(&k), Some(&ConstValue::Int(7)));
+        assert!(constant_fold_links(&mut graph, &mut known, &mut diffused_exits).split);
+        assert!(!constant_diffuse(&graph, &mut known, &mut diffused_exits));
+    }
+
+    /// The steps of a counter are not followed to the exit of its loop: the
+    /// round that only sends the link past the switch is the last one.
+    #[test]
+    fn a_loop_of_constant_steps_is_followed_once() {
         let mut graph = FunctionGraph::new("counter");
         let entry = graph.startblock;
         let (head, args) = graph.create_block_with_arg_vars(1);
@@ -972,11 +1315,11 @@ mod tests {
         let [exit] = graph.block(entry).exits.as_slice() else {
             panic!("one exit");
         };
-        assert_eq!(exit.target, out);
-        let [LinkArg::Const(last)] = exit.args.as_slice() else {
-            panic!("the last value of the counter: {:?}", exit.args);
+        assert_eq!(exit.target, head);
+        let [LinkArg::Const(first)] = exit.args.as_slice() else {
+            panic!("the first value of the counter: {:?}", exit.args);
         };
-        assert_eq!(last.value, ConstValue::Int(3));
+        assert_eq!(first.value, ConstValue::Int(1));
     }
 
     /// An operand that no path defines keeps the graph out of SSI form only
@@ -999,6 +1342,29 @@ mod tests {
             dead,
             vec![],
         );
+        assert!(!is_ssi(&graph));
+        assert!(constant_fold_graph(&mut graph));
+        assert!(is_ssi(&graph));
+        assert_eq!(graph.block(ok).exits[0].target, drop_block);
+    }
+
+    /// `value` cannot be passed along the links while a dead arm reaches the
+    /// join without defining it.
+    #[test]
+    fn an_operand_is_threaded_once_the_arm_that_lacks_it_is_gone() {
+        let (mut graph, [ok, _], join, drop_block, _) = drop_flag_join();
+        let live = graph.startblock;
+        let value = push(&mut graph, live, effect());
+        push(&mut graph, drop_block, truth(&value));
+        let start = graph.create_block();
+        let dead = graph.create_block();
+        let is_ok = push(&mut graph, start, effect());
+        let flag = push(&mut graph, start, OpKind::ConstBool(true));
+        graph.set_branch(start, flag, live, vec![is_ok], dead, vec![]);
+        let cleared = push(&mut graph, dead, OpKind::ConstBool(false));
+        let other = push(&mut graph, dead, effect());
+        graph.set_goto(dead, join, vec![cleared, other]);
+        graph.startblock = start;
         assert!(!is_ssi(&graph));
         assert!(constant_fold_graph(&mut graph));
         assert!(is_ssi(&graph));
