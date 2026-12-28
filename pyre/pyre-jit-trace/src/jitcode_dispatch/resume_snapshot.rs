@@ -1626,15 +1626,18 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
     if let Some((tail, caller, answer)) = scope.operator_tail_after_call {
         return walker_capture_operator_tail_after_call_guard(ctx, op_pc, tail, caller, answer);
     }
-    let call_entry_tail = ctx.session.borrow().call_entry_tail.clone();
-    if let Some(entry) = call_entry_tail {
+    let operator_tail = scope
+        .operator_tail_assembler
+        .clone()
+        .or_else(|| ctx.session.borrow().call_entry_tail.clone());
+    if let Some(entry) = operator_tail {
         return walker_capture_operator_tail_result_guard(
             ctx,
             op_pc,
             entry.tail,
             entry.caller,
             entry.result,
-            Some(entry.receiver),
+            entry.receiver,
         );
     }
     let ops_at_guard = ctx.trace_ctx.num_recorded_ops();

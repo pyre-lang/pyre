@@ -5973,8 +5973,17 @@ fn finish_inlined_portal_at_merge_point(
     let _ = meta.finishframe_to_caller(Some(trace_ctx), None, false);
 }
 
+/// The operator a loop-bearing dunder was called from: its tail, the caller
+/// paused past the operator's opcode and the tail's extra ref.
+pub(crate) type OperatorTailCall = (
+    crate::operator_continuation::OperatorTail,
+    InlineParentFrame,
+    Option<OpRef>,
+);
+
 /// Writes the caller's result register and returns `Continue` or `SubRaise`
-/// at `op.next_pc`. `token` is `get_assembler_token`'s result: `Some` records
+/// at `op.next_pc`. Under an `operator_tail` the call's result is what the
+/// operator still has to process, so it comes back as `SubReturn` instead. `token` is `get_assembler_token`'s result: `Some` records
 /// `CALL_ASSEMBLER`, `None` records `direct_call_may_force` of the portal
 /// runner (`compile_tmp_callback` produced no token). A missing token is not
 /// itself a decline. The shared recorder returns `None` before any op when
@@ -5999,8 +6008,10 @@ pub(crate) fn emit_walker_loop_callee_call_assembler<Sym: WalkSym>(
     send_ex_generator: Option<OpRef>,
     constructor_assembler_caller: Option<InlineParentFrame>,
     send_ex_assembler_caller: Option<InlineParentFrame>,
+    operator_tail: Option<OperatorTailCall>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
     let _ = nlocals;
+    let returns_to_operator = operator_tail.is_some();
     let Some(recorded) = record_walker_loop_callee_portal_call(
         ctx,
         op.pc,
@@ -6017,6 +6028,7 @@ pub(crate) fn emit_walker_loop_callee_call_assembler<Sym: WalkSym>(
         send_ex_generator,
         constructor_assembler_caller,
         send_ex_assembler_caller,
+        operator_tail,
     )?
     else {
         // Recorder preflight missed after the prologue ran. The sub-walk
@@ -6027,6 +6039,16 @@ pub(crate) fn emit_walker_loop_callee_call_assembler<Sym: WalkSym>(
     if let Some((exc, exc_concrete)) = recorded.raised {
         return Ok(Some((
             DispatchOutcome::SubRaise { exc, exc_concrete },
+            op.next_pc,
+        )));
+    }
+    if returns_to_operator {
+        let result_concrete = concrete_from_recorded_opref(ctx, recorded.result);
+        return Ok(Some((
+            DispatchOutcome::SubReturn {
+                result: Some(recorded.result),
+                result_concrete,
+            },
             op.next_pc,
         )));
     }
@@ -6098,6 +6120,7 @@ pub(crate) fn record_walker_loop_callee_portal_call<Sym: WalkSym>(
     send_ex_generator: Option<OpRef>,
     constructor_assembler_caller: Option<InlineParentFrame>,
     send_ex_assembler_caller: Option<InlineParentFrame>,
+    operator_tail: Option<OperatorTailCall>,
 ) -> Result<Option<WalkerLoopCalleePortalRecord>, DispatchError> {
     debug_assert!(callee_frame != OpRef::NONE && callee_ec != OpRef::NONE);
     // Nursery-born `W_Code` must sit on the extra-area before
@@ -6335,17 +6358,26 @@ pub(crate) fn record_walker_loop_callee_portal_call<Sym: WalkSym>(
     // A generator resume is the same shape: the portal return is `_send_ex`'s
     // pending result, not the FOR_ITER item, until `bh_send_ex_tail` checks
     // `frame_finished_execution`.
-    let blackhole_result = if constructor_result.is_some() || send_ex_generator.is_some() {
-        None
-    } else {
-        resume_pc
-            .zip(dst)
-            .map(|(next_pc, (bank, color))| (next_pc, bank, color))
-    };
+    // An operator still has to process what its dunder returned.
+    let blackhole_result =
+        if constructor_result.is_some() || send_ex_generator.is_some() || operator_tail.is_some() {
+            None
+        } else {
+            resume_pc
+                .zip(dst)
+                .map(|(next_pc, (bank, color))| (next_pc, bank, color))
+        };
     let assembler_continuation_escape = if let Some((instance, _)) = constructor_result.as_ref() {
         Some(AssemblerContinuationEscape::Constructor {
             call_pc: pc,
             instance: *instance,
+        })
+    } else if let Some((tail, caller, receiver)) = operator_tail.as_ref() {
+        Some(AssemblerContinuationEscape::OperatorTail {
+            call_pc: pc,
+            tail: *tail,
+            caller: caller.clone(),
+            receiver: *receiver,
         })
     } else {
         send_ex_generator.map(|generator| AssemblerContinuationEscape::SendEx {
@@ -6385,6 +6417,8 @@ pub(crate) fn record_walker_loop_callee_portal_call<Sym: WalkSym>(
     let portal_descr_for_record = portal_descr.clone();
     let token_for_record = token.clone();
     let is_constructor = constructor_result.is_some();
+    // The operator's opcode is not complete when its dunder returns.
+    let completed_pc = resume_pc.filter(|_| operator_tail.is_none());
     let mut ran = false;
     let mut call_returned = false;
     let mut ca_result = OpRef::NONE;
@@ -6455,7 +6489,7 @@ pub(crate) fn record_walker_loop_callee_portal_call<Sym: WalkSym>(
                     call_returned.then_some(ca_result),
                 );
             }
-            if ran && let Some(next_pc) = resume_pc {
+            if ran && let Some(next_pc) = completed_pc {
                 ctx.live_after_jit_pc = next_pc;
             }
             if leave_callee_ec {
@@ -6498,7 +6532,7 @@ pub(crate) fn record_walker_loop_callee_portal_call<Sym: WalkSym>(
         }
     };
     if ran || matches!(exec, ResidualExecOutcome::Executed(_)) {
-        if let Some(next_pc) = resume_pc {
+        if let Some(next_pc) = completed_pc {
             ctx.live_after_jit_pc = next_pc;
         }
     }
@@ -6525,8 +6559,9 @@ pub(crate) fn record_walker_loop_callee_portal_call<Sym: WalkSym>(
         // `descr_call`'s tail (`ctor_continuation` assembler resume) so a
         // force still runs the check and the tail's `ref_return` fills dest.
         // A non-constructor CALL writes the assembler result before the
-        // guards, matching `do_residual_call`.
-        if constructor_result.is_none() {
+        // guards, matching `do_residual_call`. An operator writes its own
+        // answer once it has processed the result.
+        if constructor_result.is_none() && operator_tail.is_none() {
             let write_err = write_residual_call_result_to_dst(ctx, pc, dst, dst_bank, ca_result);
             if let Err(e) = write_err {
                 if leave_callee_ec {
@@ -6556,6 +6591,12 @@ pub(crate) fn record_walker_loop_callee_portal_call<Sym: WalkSym>(
             .map(|(instance, _)| (*instance, ca_result, constructor_assembler_caller)),
         send_ex_assembler: send_ex_generator
             .map(|generator| (generator, ca_result, send_ex_assembler_caller)),
+        operator_tail_assembler: operator_tail.map(|(tail, caller, receiver)| CallEntryTail {
+            tail,
+            caller,
+            result: ca_result,
+            receiver,
+        }),
         ..Default::default()
     };
 
@@ -12918,6 +12959,7 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
         wrapper_items.extend_from_slice(&r_args[2..]);
         wrapper_item_concretes.extend_from_slice(&arg_concretes[2..]);
     }
+    let mut w_call_box = OpRef::NONE;
     if type_call_init.is_some() {
         let wrapper_item_pins = residual_call::owner_roots_for_concretes(&wrapper_item_concretes);
         match attach_type_call_new_wrapper_parent(
@@ -12926,8 +12968,9 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
             &wrapper_items,
             &wrapper_item_concretes,
         ) {
-            Some(level) => {
+            Some((level, w_call)) => {
                 site.nested_helper_entry = Some(level);
+                w_call_box = w_call;
                 // `framework.py gct_fv_gc_malloc` push_roots/pop_roots
                 residual_call::refresh_pinned_concretes(
                     &mut wrapper_item_concretes,
@@ -12957,6 +13000,7 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
         site,
         type_call_init.map(|tp_init| BuiltinWrapperTypeCallInit {
             tp_init: pinned_obj(&tp_init_pin, tp_init),
+            w_call_box,
             r_args,
             arg_concretes: &arg_concretes,
             arg_pins: &arg_pins,
@@ -12984,13 +13028,13 @@ fn numbered_call_result_helper_level<Sym: WalkSym>(
 /// `typeobject.py descr_call` after builtin `__new__`: put
 /// `OperatorTail::TypeCallNew` between the Python caller (paused past the
 /// CALL) and the `__new__` wrapper. The receiver is the `(w_type, *args)`
-/// tuple `descr_call` keeps for `__init__`.
+/// tuple `descr_call` keeps for `__init__`, returned next to the level.
 fn attach_type_call_new_wrapper_parent<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     level: Option<HelperLevel>,
     w_call_items: &[OpRef],
     w_call_concretes: &[ConcreteValue],
-) -> Option<HelperLevel> {
+) -> Option<(HelperLevel, OpRef)> {
     let level = level?;
     if level.parents.is_empty() {
         return None;
@@ -13033,7 +13077,7 @@ fn attach_type_call_new_wrapper_parent<Sym: WalkSym>(
         crate::operator_continuation::OperatorTail::TypeCallNew,
         &[w_call_op],
     )?;
-    Some(append_helper_parent(level, tail))
+    Some((append_helper_parent(level, tail), w_call_op))
 }
 
 /// Resume site for a translated builtin-wrapper sub-walk.
@@ -13054,6 +13098,8 @@ pub(crate) struct BuiltinWrapperCallSite {
 /// builtin gateway or a Python function.
 pub(crate) struct BuiltinWrapperTypeCallInit<'a> {
     tp_init: pyre_object::PyObjectRef,
+    /// The `(w_type, *args)` tuple of `OperatorTail::TypeCallNew`.
+    w_call_box: OpRef,
     r_args: &'a [OpRef],
     arg_concretes: &'a [ConcreteValue],
     arg_pins: &'a [Option<majit_gc::shadow_stack::OwnerRootGuard>],
@@ -13640,18 +13686,53 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
                     let mut init_arg_concretes = init.arg_concretes.to_vec();
                     refresh_pinned_concretes(&mut init_arg_concretes, init.arg_pins);
                     let tp_init = pinned_obj(&tp_init_pin, init.tp_init);
-                    if let Some(resolved) = unsafe { resolve_inlinable_callee(tp_init) } {
-                        return try_walker_inline_type_call_python_init(
+                    // `descr_call` looks `__init__` up once `__new__` has
+                    // returned: `__new__` can run Python that replaces it.
+                    let w_init = match (concrete, walker_concrete_ref_object(ctx, init.r_args[0])) {
+                        (ConcreteValue::Ref(instance), Some(w_type)) if !instance.is_null() => {
+                            pyre_interpreter::call::type_call_init_type(instance, w_type).and_then(
+                                |w_insttype| unsafe {
+                                    pyre_interpreter::baseobjspace::lookup_in_type(
+                                        w_insttype, "__init__",
+                                    )
+                                },
+                            )
+                        }
+                        _ => None,
+                    };
+                    let is_python = |w_func| unsafe { resolve_inlinable_callee(w_func) }.is_some();
+                    if w_init.is_some_and(is_python) {
+                        let caller = compute_inline_caller_frame(ctx, op.pc).ok();
+                        if let Some(caller) = caller
+                            && let Some(inlined) = try_walker_inline_type_call_init_after_new(
+                                ctx,
+                                op,
+                                code,
+                                dst,
+                                value,
+                                concrete,
+                                init.w_call_box,
+                                &caller,
+                            )?
+                        {
+                            return Ok(Some(inlined));
+                        }
+                        return decline_type_call_init_after_builtin_new(
                             ctx,
                             op,
-                            code,
-                            init.r_args,
-                            dst,
-                            tp_init,
-                            resolved,
                             value,
-                            concrete,
-                            init_arg_concretes,
+                            init.w_call_box,
+                            rewind,
+                        );
+                    }
+                    if is_python(tp_init)
+                        || w_init.is_some_and(|w_init| !std::ptr::eq(w_init, tp_init))
+                    {
+                        return decline_type_call_init_after_builtin_new(
+                            ctx,
+                            op,
+                            value,
+                            init.w_call_box,
                             rewind,
                         );
                     }
@@ -13807,92 +13888,21 @@ fn builtin_gateway_undescendable_reason(
     None
 }
 
-/// `typeobject.py descr_call`'s `__init__` half after a builtin `__new__`
-/// already ran, for an `__init__` that is a Python function: enter it as the
-/// frame `MetaInterp.perform_call` pushes, with the instance as `self`.
-/// `constructor_result` keeps the instance as the CALL result.
+/// Leave the `__init__` half after a builtin `__new__` that already ran.
 ///
-/// A decline follows the rule of [`try_walker_inline_type_call_builtin_init`]:
-/// cut the whole CALL back when nothing but `__new__`'s allocation happened,
-/// and abort the walk otherwise.
-#[allow(clippy::too_many_arguments)]
-fn try_walker_inline_type_call_python_init<Sym: WalkSym>(
+/// The whole CALL is cut back to the ordinary residual when nothing but
+/// `__new__`'s allocation happened. After any other effect it must not run
+/// again, so the walk stops in `descr_call`'s tail with the instance pending.
+fn decline_type_call_init_after_builtin_new<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: &DecodedOp,
-    code: &[u8],
-    r_args: &[OpRef],
-    dst: usize,
-    tp_init: pyre_object::PyObjectRef,
-    (w_code, nparams, has_closure): (*const (), usize, bool),
     instance: OpRef,
-    instance_concrete: ConcreteValue,
-    mut arg_concretes: Vec<ConcreteValue>,
+    w_call_box: OpRef,
     rewind: SubWalkRewind,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    let inlined = match (
-        instance_concrete,
-        walker_concrete_ref_object(ctx, r_args[0]),
-    ) {
-        // `descr_call` looks `__init__` up on the type of the new object; the
-        // one resolved for the CALL is that of the called class.
-        (ConcreteValue::Ref(instance_obj), Some(w_type))
-            if std::ptr::eq(
-                unsafe {
-                    pyre_interpreter::objspace::std::mapdict::instance_getclass(instance_obj)
-                },
-                w_type,
-            ) =>
-        {
-            arg_concretes[0] = ConcreteValue::Ref(w_type);
-            arg_concretes[1] = ConcreteValue::Null;
-            let mut callee_args = vec![instance];
-            callee_args.extend_from_slice(&r_args[2..]);
-            let mut callee_arg_concretes = vec![instance_concrete];
-            callee_arg_concretes.extend_from_slice(&arg_concretes[2..]);
-            if fbw_inline_diag_enabled() {
-                eprintln!(
-                    "[type-call-init] pc={} class={} init=Python",
-                    op.pc,
-                    unsafe { pyre_object::w_type_get_name(w_type) },
-                );
-            }
-            let init_pin = residual_call::owner_root_if_gc(tp_init as usize);
-            let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
-            let init_const = ctx.trace_ctx.const_ref(tp_init as i64);
-            let tp_init = pinned_obj(&init_pin, tp_init);
-            let w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
-            try_walker_inline_resolved_user_call(
-                ctx,
-                op,
-                code,
-                'r',
-                dst,
-                tp_init,
-                // The function itself: its defaults are read off this operand.
-                init_const,
-                tp_init,
-                arg_concretes,
-                callee_args,
-                callee_arg_concretes,
-                None,
-                w_code,
-                nparams,
-                has_closure,
-                None,
-                None,
-                true,
-                false,
-                Some((instance, instance_concrete)),
-            )?
-        }
-        _ => None,
-    };
-    if inlined.is_some() {
-        return Ok(inlined);
-    }
     if fbw_inline_diag_enabled() {
         eprintln!(
-            "[type-call-rewind] pc={} why=Python __init__ after a builtin __new__ declined",
+            "[type-call-rewind] pc={} why=__init__ after a builtin __new__ declined",
             op.pc
         );
     }
@@ -13900,9 +13910,15 @@ fn try_walker_inline_type_call_python_init<Sym: WalkSym>(
         rewind.cut(ctx);
         return Ok(None);
     }
-    Err(super::fbw_state::fbw_decline_inline_callee(
-        ctx, op.pc, None,
-    ))
+    let caller = compute_inline_caller_frame(ctx, op.pc).ok();
+    abort_operator_tail_after_return(
+        ctx,
+        op.pc,
+        caller.as_ref(),
+        crate::operator_continuation::OperatorTail::TypeCallNew,
+        instance,
+        Some(w_call_box),
+    )
 }
 
 /// `typeobject.py descr_call`'s `__init__` half after a builtin `__new__`
@@ -15163,6 +15179,86 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
     {
         fbw_foriter_inflight_popframe(owner);
     }
+    let outcome = match outcome {
+        DispatchOutcome::SubLoopCalleeCallAssembler { token, target_pc } => {
+            // `opimpl_jit_merge_point` finishes this frame and calls the
+            // portal with the current merge-point args. Residualizing the
+            // original CALL would re-run the prefix the sub-walk already
+            // executed. A recorder refusal blackholes from the merge point
+            // (the mid-body latch above; `ctor_continuation` plays the
+            // tail). When the recorder can emit, `descr_call`'s tail is the
+            // assembler resume captured on `GUARD_NOT_FORCED`, and the
+            // instance dest write happens after the None check. An operator
+            // tail processes the call's result as the return of the dunder.
+            if !loop_callee_portal_call_can_record(
+                ctx,
+                state.ca_callee_frame,
+                pyre_object::gc_roots::shadow_stack_get(state.inline_code_slot) as *const (),
+                target_pc,
+            ) {
+                record_deferred_portal_leave(deferred_portal_leave, ctx.trace_ctx, ctx.metainterp);
+                return Err(DispatchError::callee_inline_unsupported(op.pc));
+            }
+            // `get_assembler_token` (`warmstate.py`): no procedure token yet
+            // records the call through `compile_tmp_callback`. A token that
+            // is still missing records `direct_call_may_force`.
+            let token = match token {
+                Some(token) => Some(token),
+                None => {
+                    let pin = majit_metainterp::GreenRefPin::pin_one(
+                        pyre_object::gc_roots::shadow_stack_get(state.inline_code_slot) as usize,
+                    );
+                    super::portal_assembler_token(pin.save(), target_pc, state.is_being_profiled)
+                }
+            };
+            let operator_tail = match (state.operator_tail, operator_tail_caller.as_ref()) {
+                (Some(tail), Some(caller)) => Some((tail, caller.clone(), state.format_receiver)),
+                (Some(_), None) => {
+                    record_deferred_portal_leave(
+                        deferred_portal_leave,
+                        ctx.trace_ctx,
+                        ctx.metainterp,
+                    );
+                    return Err(DispatchError::callee_inline_unsupported(op.pc));
+                }
+                (None, _) => None,
+            };
+            let emitted = emit_walker_loop_callee_call_assembler(
+                ctx,
+                op,
+                state.dst_bank,
+                state.dst,
+                state.ca_callee_frame,
+                state.ca_callee_ec,
+                state.ca_nlocals,
+                token,
+                target_pc,
+                pyre_object::gc_roots::shadow_stack_get(state.inline_code_slot) as *const (),
+                state.is_being_profiled,
+                state.constructor_result,
+                None,
+                constructor_assembler_caller.clone(),
+                None,
+                operator_tail,
+            );
+            record_deferred_portal_leave(deferred_portal_leave, ctx.trace_ctx, ctx.metainterp);
+            match emitted? {
+                Some((returned @ DispatchOutcome::SubReturn { .. }, _)) => {
+                    // The dunder ran to its end in the portal call, which
+                    // enters no new frame for the odometer to see. Refusing
+                    // its result must not run it again.
+                    fbw_bump_executed_effect("loop_callee_portal");
+                    fbw_bump_heap_writing_effect("loop_callee_portal");
+                    if let Some(caller) = operator_tail_caller.as_mut() {
+                        super::resume_snapshot::refresh_paused_parent_concretes(ctx, caller);
+                    }
+                    returned
+                }
+                finished => return Ok(finished),
+            }
+        }
+        outcome => outcome,
+    };
     match outcome {
         DispatchOutcome::SubReturn {
             result,
@@ -15866,56 +15962,6 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                     op.next_pc,
                 )))
             }
-        }
-        DispatchOutcome::SubLoopCalleeCallAssembler { token, target_pc } => {
-            // `opimpl_jit_merge_point` finishes this frame and calls the
-            // portal with the current merge-point args. Residualizing the
-            // original CALL would re-run the prefix the sub-walk already
-            // executed. A recorder refusal blackholes from the merge point
-            // (the mid-body latch above; `ctor_continuation` plays the
-            // tail). When the recorder can emit, `descr_call`'s tail is the
-            // assembler resume captured on `GUARD_NOT_FORCED`, and the
-            // instance dest write happens after the None check.
-            if !loop_callee_portal_call_can_record(
-                ctx,
-                state.ca_callee_frame,
-                pyre_object::gc_roots::shadow_stack_get(state.inline_code_slot) as *const (),
-                target_pc,
-            ) {
-                record_deferred_portal_leave(deferred_portal_leave, ctx.trace_ctx, ctx.metainterp);
-                return Err(DispatchError::callee_inline_unsupported(op.pc));
-            }
-            // `get_assembler_token` (`warmstate.py`): no procedure token yet
-            // records the call through `compile_tmp_callback`. A token that
-            // is still missing records `direct_call_may_force`.
-            let token = match token {
-                Some(token) => Some(token),
-                None => {
-                    let pin = majit_metainterp::GreenRefPin::pin_one(
-                        pyre_object::gc_roots::shadow_stack_get(state.inline_code_slot) as usize,
-                    );
-                    super::portal_assembler_token(pin.save(), target_pc, state.is_being_profiled)
-                }
-            };
-            let emitted = emit_walker_loop_callee_call_assembler(
-                ctx,
-                op,
-                state.dst_bank,
-                state.dst,
-                state.ca_callee_frame,
-                state.ca_callee_ec,
-                state.ca_nlocals,
-                token,
-                target_pc,
-                pyre_object::gc_roots::shadow_stack_get(state.inline_code_slot) as *const (),
-                state.is_being_profiled,
-                state.constructor_result,
-                None,
-                constructor_assembler_caller,
-                None,
-            );
-            record_deferred_portal_leave(deferred_portal_leave, ctx.trace_ctx, ctx.metainterp);
-            emitted
         }
         other => Ok(Some((other, op.next_pc))),
     }
@@ -19488,8 +19534,8 @@ fn type_call_decline(reason: &str) -> Result<Option<(DispatchOutcome, usize)>, D
     Ok(None)
 }
 
-/// `typeobject.py descr_call`'s `__init__` half after an inlined Python
-/// `__new__` returned `value`, for an `__init__` that is a Python function:
+/// `typeobject.py descr_call`'s `__init__` half after an inlined `__new__`
+/// returned `value`, for an `__init__` that is a Python function:
 /// enter it as the frame `MetaInterp.perform_call` pushes, with the instance
 /// as `self` and as the CALL result (`constructor_result`).
 ///
@@ -19602,7 +19648,7 @@ fn try_walker_inline_type_call_init_after_new<Sym: WalkSym>(
     arg_concretes.extend_from_slice(&callee_arg_concretes[1..]);
     if fbw_inline_diag_enabled() {
         eprintln!(
-            "[type-call-init] pc={} class={} init=Python after new=Python",
+            "[type-call-init] pc={} class={} init=Python",
             op.pc,
             unsafe { pyre_object::w_type_get_name(w_insttype) },
         );
@@ -19613,7 +19659,7 @@ fn try_walker_inline_type_call_init_after_new<Sym: WalkSym>(
         tail,
         caller: caller.clone(),
         result: value,
-        receiver: w_call_box,
+        receiver: Some(w_call_box),
     });
     let inlined = try_walker_inline_resolved_user_call(
         ctx,
@@ -25374,6 +25420,7 @@ fn finish_generator_resume_call_assembler<Sym: WalkSym>(
         Some(iter_op),
         None,
         Some(caller_parent.clone()),
+        None,
     );
     record_deferred_portal_leave(deferred_portal_leave, ctx.trace_ctx, ctx.metainterp);
     match emitted? {
