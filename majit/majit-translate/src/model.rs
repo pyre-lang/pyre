@@ -11649,6 +11649,18 @@ pub(crate) fn niche_is_none_uses_const_none(cast: Option<&(String, ValueType)>) 
 }
 
 impl FunctionGraph {
+    /// The declared Rust return is an owned `String` while this graph returns
+    /// the `STR` (`rstr.py` `StringRepr.lowleveltype`). The published address
+    /// of such a function answers a raw header, so its result is not this
+    /// graph's result.
+    pub(crate) fn returns_str_for_rust_string(&self) -> bool {
+        self.return_is_str
+            && self
+                .return_class_root
+                .as_deref()
+                .is_some_and(crate::front::mir::is_rust_heap_string_root)
+    }
+
     /// `flowcontext.py` `fixeggblocks`: `del block.framestate` after the
     /// graph is built ("memory saver"). The MIR front stores that
     /// construction snapshot on [`Block::framestate`]. The codewriter

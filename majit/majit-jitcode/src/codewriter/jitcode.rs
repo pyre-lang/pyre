@@ -556,6 +556,12 @@ pub struct JitCode {
     /// never went through that constructor (`JitCode::new`).
     #[serde(default)]
     pub fnaddr_reloc: Option<ConstIRelocKind>,
+    /// The native function returns a Rust `String`, which its published
+    /// address hands back as a raw header, where this jitcode returns the
+    /// `STR` itself. A residual call converts the header
+    /// (`jtransform` `handle_residual_call`); an `inline_call` has no such
+    /// step, so it cannot use [`Self::fnaddr`].
+    pub fnaddr_returns_rust_string: bool,
     /// RPython `jitcode.py` `self.calldescr = calldescr`. Set in
     /// `JitCode.__init__` (`call.py get_jitcode`) before assemble.
     /// OnceLock because pyre hands out `Arc<JitCode>` shells before the
@@ -905,6 +911,7 @@ impl JitCode {
             name: name.into(),
             fnaddr: 0,
             fnaddr_reloc: None,
+            fnaddr_returns_rust_string: false,
             calldescr: OnceLock::new(),
             jitdriver_sd: OnceLock::new(),
             index: OnceLock::new(),
@@ -1591,6 +1598,7 @@ impl Clone for JitCode {
             name: self.name.clone(),
             fnaddr: self.fnaddr,
             fnaddr_reloc: self.fnaddr_reloc.clone(),
+            fnaddr_returns_rust_string: self.fnaddr_returns_rust_string,
             calldescr: self.calldescr.clone(),
             jitdriver_sd: self.jitdriver_sd.clone(),
             index: self.index.clone(),

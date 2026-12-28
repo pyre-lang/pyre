@@ -3991,6 +3991,7 @@ fn latch_constructor_assembler_escape<Sym: WalkSym>(
         ctx,
         call_pc,
         tail_parent,
+        None,
         last_exc_value,
         raising_exception,
         "ctor-assembler-escape",
@@ -4030,6 +4031,7 @@ fn latch_send_ex_assembler_escape<Sym: WalkSym>(
         ctx,
         call_pc,
         tail_parent,
+        None,
         last_exc_value,
         raising_exception,
         "send-ex-assembler-escape",
@@ -4037,13 +4039,49 @@ fn latch_send_ex_assembler_escape<Sym: WalkSym>(
     )
 }
 
-/// Paused callers plus a synthesised assembler-resume tail. Constructor and
-/// send_ex `CALL_ASSEMBLER` share this latch: `vable_after_residual_call`
-/// blackholes the framestack that `do_recursive_call` recorded the call in.
+/// Latch the paused callers plus an operator tail so a tracing-time vable
+/// escape during a loop-bearing dunder's `CALL_ASSEMBLER` resumes in the
+/// operator with the dunder's return pending.
+#[allow(clippy::too_many_arguments)]
+fn latch_operator_tail_assembler_escape<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    call_pc: usize,
+    tail: crate::operator_continuation::OperatorTail,
+    caller: InlineParentFrame,
+    receiver: Option<OpRef>,
+    pending: OpRef,
+    last_exc_value: i64,
+    raising_exception: bool,
+) -> bool {
+    let Some(mut tail_parent) =
+        super::operator_continuation_parent_frame(tail, receiver.as_slice())
+    else {
+        latchdbg!("origin=operator-tail-assembler-escape tail");
+        return false;
+    };
+    tail_parent.boxes[0] = pending;
+    latch_assembler_continuation_escape(
+        ctx,
+        call_pc,
+        tail_parent,
+        Some(caller),
+        last_exc_value,
+        raising_exception,
+        "operator-tail-assembler-escape",
+        "OperatorTailAssemblerEscapeLatched",
+    )
+}
+
+/// Paused callers plus a synthesised assembler-resume tail. Constructor,
+/// send_ex and operator-tail `CALL_ASSEMBLER` share this latch:
+/// `vable_after_residual_call` blackholes the framestack that
+/// `do_recursive_call` recorded the call in.
+#[allow(clippy::too_many_arguments)]
 fn latch_assembler_continuation_escape<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     call_pc: usize,
     tail_parent: InlineParentFrame,
+    caller: Option<InlineParentFrame>,
     last_exc_value: i64,
     raising_exception: bool,
     origin: &'static str,
@@ -4099,7 +4137,8 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
                 .collect()
         })
         .collect();
-    let Ok(mut caller) = super::compute_inline_caller_frame(ctx, call_pc) else {
+    let caller = caller.or_else(|| super::compute_inline_caller_frame(ctx, call_pc).ok());
+    let Some(mut caller) = caller else {
         latchdbg!("origin={origin} caller");
         return false;
     };
@@ -6790,10 +6829,35 @@ fn allow_numbered_may_force_record<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>)
 /// Escape handoff for a `CALL_ASSEMBLER` whose result is not the caller's
 /// dest. Constructor: `descr_call`'s tail after `__init__`. Send-ex:
 /// `_send_ex`'s tail after the portal return (`frame_finished_execution`).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum AssemblerContinuationEscape {
-    Constructor { call_pc: usize, instance: OpRef },
-    SendEx { call_pc: usize, generator: OpRef },
+    Constructor {
+        call_pc: usize,
+        instance: OpRef,
+    },
+    SendEx {
+        call_pc: usize,
+        generator: OpRef,
+    },
+    /// The operator a loop-bearing dunder was called from, with the caller
+    /// paused past the operator's opcode and the tail's extra ref.
+    OperatorTail {
+        call_pc: usize,
+        tail: crate::operator_continuation::OperatorTail,
+        caller: InlineParentFrame,
+        receiver: Option<OpRef>,
+    },
+}
+
+impl AssemblerContinuationEscape {
+    /// The ref the tail still reads after the call.
+    fn live_box(&self) -> Option<OpRef> {
+        match *self {
+            AssemblerContinuationEscape::Constructor { instance, .. } => Some(instance),
+            AssemblerContinuationEscape::SendEx { generator, .. } => Some(generator),
+            AssemblerContinuationEscape::OperatorTail { receiver, .. } => receiver,
+        }
+    }
 }
 
 /// Whether this residual would apply the first effect of the numbered helper
@@ -7013,10 +7077,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     // or the generator portal can collect, and the assembler tail still needs
     // `w_newobject` / the generator `_send_ex` reads.
     let assembler_tail_pin = assembler_continuation_escape.as_ref().and_then(|escape| {
-        let boxed = match *escape {
-            AssemblerContinuationEscape::Constructor { instance, .. } => instance,
-            AssemblerContinuationEscape::SendEx { generator, .. } => generator,
-        };
+        let boxed = escape.live_box()?;
         match ctx.trace_ctx.concrete_of_opref(boxed) {
             Some(majit_ir::Value::Ref(gc)) if gc != majit_ir::GcRef::NO_CONCRETE => {
                 owner_root_if_gc(gc.0)
@@ -8434,14 +8495,11 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                 // `ABORT_ESCAPE`. Resume in that tail with the portal result
                 // already written, then let `_setup_return_value_r` fill the
                 // caller's dest.
-                let boxed = match escape {
-                    AssemblerContinuationEscape::Constructor { instance, .. } => instance,
-                    AssemblerContinuationEscape::SendEx { generator, .. } => generator,
-                };
+                let boxed = escape.live_box();
                 let (live_box, _live_pin) = if let Some(pin) = assembler_tail_pin.as_ref() {
                     (Some(OpRef::const_ptr(pin.get())), None)
                 } else {
-                    match ctx.trace_ctx.concrete_of_opref(boxed) {
+                    match boxed.and_then(|boxed| ctx.trace_ctx.concrete_of_opref(boxed)) {
                         Some(majit_ir::Value::Ref(gc)) if gc != majit_ir::GcRef::NO_CONCRETE => {
                             let pin = owner_root_if_gc(gc.0);
                             let live = pin.as_ref().map_or(gc, |p| p.get());
@@ -8450,7 +8508,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                         _ => (None, None),
                     }
                 };
-                if let Some(live_box) = live_box {
+                if live_box.is_some() || boxed.is_none() {
                     let (portal_result, _result_pin, last_exc_value, raising_exception) =
                         match exec_result {
                             Ok(value) => {
@@ -8465,8 +8523,11 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                                 true,
                             ),
                         };
-                    match escape {
-                        AssemblerContinuationEscape::Constructor { call_pc, .. } => {
+                    match (escape, live_box) {
+                        (
+                            AssemblerContinuationEscape::Constructor { call_pc, .. },
+                            Some(live_box),
+                        ) => {
                             let _ = latch_constructor_assembler_escape(
                                 ctx,
                                 call_pc,
@@ -8476,7 +8537,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                                 raising_exception,
                             );
                         }
-                        AssemblerContinuationEscape::SendEx { call_pc, .. } => {
+                        (AssemblerContinuationEscape::SendEx { call_pc, .. }, Some(live_box)) => {
                             let _ = latch_send_ex_assembler_escape(
                                 ctx,
                                 call_pc,
@@ -8486,6 +8547,27 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                                 raising_exception,
                             );
                         }
+                        (
+                            AssemblerContinuationEscape::OperatorTail {
+                                call_pc,
+                                tail,
+                                caller,
+                                ..
+                            },
+                            receiver,
+                        ) => {
+                            let _ = latch_operator_tail_assembler_escape(
+                                ctx,
+                                call_pc,
+                                tail,
+                                caller,
+                                receiver,
+                                portal_result,
+                                last_exc_value,
+                                raising_exception,
+                            );
+                        }
+                        (_, None) => unreachable!("these tails always read a box"),
                     }
                 } else if fbw_debug_abort_enabled() {
                     let origin = match escape {
@@ -8494,6 +8576,9 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                         }
                         AssemblerContinuationEscape::SendEx { .. } => {
                             "send-ex-assembler-escape generator-concrete"
+                        }
+                        AssemblerContinuationEscape::OperatorTail { .. } => {
+                            "operator-tail-assembler-escape receiver-concrete"
                         }
                     };
                     eprintln!("[latch-decline] origin={origin}");
@@ -12482,13 +12567,26 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         if let Some(inlined) = try_walker_inline_hash_builtin(ctx, op, code, &r_args, dst)? {
             return Ok(inlined);
         }
-        // A class is not a `Function`, so the user-call route above declined it.
-        if let Some(inlined) = try_walker_inline_type_call(ctx, op, code, &r_args, dst_bank, dst)? {
-            apply_inlined_call_stack_effect_after_success(
-                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
-            );
-            return Ok(inlined);
-        }
+    }
+    // A class is not a `Function`, so the user-call route above declined it.
+    if let Some(inlined) = try_walker_inline_type_call(
+        ctx,
+        op,
+        code,
+        &r_args,
+        foldable_runtime_helper,
+        dst_bank,
+        dst,
+    )? {
+        apply_inlined_call_stack_effect_after_success(
+            ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+        );
+        return Ok(inlined);
+    }
+    if ctx.is_authoritative_executor
+        && dst_bank == 'r'
+        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
+    {
         // `float` subclass construction: `w_float_subclass_new` +
         // `tag_subclass_instance`. `try_walker_inline_type_call` takes
         // `object.__new__` and a Python `__new__` whose `__init__` is
@@ -13881,13 +13979,21 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     }
 
     // A class is not a `Function`, so the user-call route above declined it.
+    if let Some(inlined) = try_walker_inline_type_call(
+        ctx,
+        op,
+        code,
+        &r_args,
+        foldable_runtime_helper,
+        dst_bank,
+        dst,
+    )? {
+        apply_inlined_call_stack_effect_after_success(
+            ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+        );
+        return Ok(inlined);
+    }
     if foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn {
-        if let Some(inlined) = try_walker_inline_type_call(ctx, op, code, &r_args, dst_bank, dst)? {
-            apply_inlined_call_stack_effect_after_success(
-                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
-            );
-            return Ok(inlined);
-        }
         // `float` subclass construction: `w_float_subclass_new` +
         // `tag_subclass_instance`. `try_walker_inline_type_call` takes
         // `object.__new__` and a Python `__new__` whose `__init__` is

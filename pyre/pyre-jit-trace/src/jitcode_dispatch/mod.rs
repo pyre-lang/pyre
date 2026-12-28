@@ -5218,6 +5218,7 @@ fn finish_recursive_inline<Sym: WalkSym>(
                 None,
                 None,
                 None,
+                None,
             )?;
             inline_call::record_deferred_portal_leave(
                 Some(jd_index),
@@ -9301,6 +9302,12 @@ pub(crate) struct GuardCaptureScope {
     /// `framestack[-1]`.
     pub send_ex_assembler: Option<(OpRef, OpRef, Option<InlineParentFrame>)>,
 
+    /// `CALL_ASSEMBLER` of a loop-bearing dunder under an operator tail:
+    /// `opimpl_jit_merge_point` popped the dunder's frame, and the operator is
+    /// `framestack[-1]` when `do_recursive_call` records the call. The call's
+    /// guards resume in the tail with the call's result pending.
+    pub operator_tail_assembler: Option<CallEntryTail>,
+
     /// Operator-tail residual after the inlined dunder has returned: snapshot
     /// `GUARD_EXCEPTION` / `GUARD_NO_EXCEPTION` at the tail's after-call
     /// `-live-` with the residual's answer so a raise of the tail helper
@@ -9359,7 +9366,7 @@ pub(crate) struct CallEntryTail {
     tail: crate::operator_continuation::OperatorTail,
     caller: InlineParentFrame,
     result: OpRef,
-    receiver: OpRef,
+    receiver: Option<OpRef>,
 }
 
 #[derive(Clone)]
@@ -10053,7 +10060,9 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
     if let Some(entry) = session.call_entry_tail.as_mut() {
         walk_inline_parent_frame(&mut entry.caller, owner, visitor);
         walk_frontend_box(&mut entry.result, owner, visitor);
-        walk_frontend_box(&mut entry.receiver, owner, visitor);
+        if let Some(receiver) = entry.receiver.as_mut() {
+            walk_frontend_box(receiver, owner, visitor);
+        }
     }
     if let Some(parent) = session.helper_outer_call_parent.as_mut() {
         walk_inline_parent_frame(parent, owner, visitor);
