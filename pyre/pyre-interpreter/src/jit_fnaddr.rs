@@ -7387,12 +7387,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
                 )
             }
         }
-        extern "C" fn w_list_getitems_word(obj: i64) -> i64 {
-            majit_ir::icf_identity!("jit_fnaddr::w_list_getitems_word");
-            unsafe {
-                pyre_object::listobject::w_list_getitems(obj as pyre_object::PyObjectRef) as i64
-            }
-        }
         extern "C" fn w_list_temporarily_as_objects_word(obj: i64) -> i64 {
             majit_ir::icf_identity!("jit_fnaddr::w_list_temporarily_as_objects_word");
             unsafe {
@@ -7617,7 +7611,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             &mut entries,
             "pyre_object::listobject::w_list_getitems",
             "pyre_object::w_list_getitems",
-            w_list_getitems_word,
+            pyre_object::listobject::__majit_call_target_w_list_getitems,
         );
         cpa1!(
             &mut entries,

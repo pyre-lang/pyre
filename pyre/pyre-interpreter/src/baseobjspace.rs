@@ -3258,7 +3258,8 @@ pub(crate) unsafe fn getslice_locked(
     step: i64,
 ) -> PyObjectRef {
     let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = pyre_object::gc_roots::pin_roots(&[obj]);
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let obj = pyre_object::gc_roots::pin_root(obj);
     let _list_guard = pyre_object::listobject::w_list_lock(obj);
     let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     let len = w_list_len(obj) as i64;
