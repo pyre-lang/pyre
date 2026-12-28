@@ -2652,10 +2652,10 @@ fn graph_calls_object_key_eq(graph: &majit_translate::model::FunctionGraph) -> b
 /// i64 item retypes through `rarithmetic.intmask` before it is passed to
 /// `int_or_float_encode_int` (`IntegerRepr.convert_from_to`).
 #[test]
-fn integer_to_int_or_float_passes_intmask_of_slice_getitem_to_encode_int() {
+fn encode_ints_passes_intmask_of_slice_getitem_to_encode_int() {
     let llbc = load_llbc(OBJECT_LLBC);
     let graph =
-        lower_function(llbc, "integer_to_int_or_float").expect("lower integer_to_int_or_float");
+        lower_function(llbc, "int_or_float_encode_ints").expect("lower int_or_float_encode_ints");
     let mut encode_arg = None;
     let mut by_result = std::collections::HashMap::new();
     for op in graph.blocks.iter().flat_map(|b| &b.operations) {

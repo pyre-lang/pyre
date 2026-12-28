@@ -657,6 +657,42 @@ unsafe fn range_list_values(list: &W_ListObject) -> Vec<i64> {
         .collect()
 }
 
+/// `BaseRangeListStrategy._getitems_range(w_list, False)`: one Signed block of
+/// `length` slots, filled from start/step.
+///
+/// `dont_look_inside`: the fill is a loop (`SimpleRangeListStrategy` /
+/// `RangeListStrategy._getitems_range`).
+///
+/// # Safety
+/// `obj` is a live SimpleRange or Range list.
+#[majit_macros::dont_look_inside]
+pub unsafe fn getitems_range_int(obj: PyObjectRef) -> *mut TypedItemsBlock {
+    let _roots = crate::gc_roots::push_roots();
+    let obj = crate::gc_roots::pin_root(obj);
+    let list = &*(obj as *const W_ListObject);
+    let length = range_list_length(list) as i64;
+    let (start, step) = range_list_start_step(list);
+    let dest = int_ll_newlist(length);
+    if length > 0 && crate::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
+        return dest;
+    }
+    let dest_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(dest as PyObjectRef);
+    let dest_now = crate::gc_roots::shadow_stack_get(dest_slot) as *mut TypedItemsBlock;
+    if length > 0 {
+        let base = typed_items_block_items_base(dest_now) as *mut i64;
+        let mut i = start;
+        let mut n = 0i64;
+        while n < length {
+            *base.add(n as usize) = i;
+            // The value past the last item can leave the Signed range.
+            i = i.wrapping_add(step);
+            n += 1;
+        }
+    }
+    crate::gc_roots::shadow_stack_get(dest_slot) as *mut TypedItemsBlock
+}
+
 impl W_ListObject {
     /// `_Py_atomic_load_ssize_relaxed(&ob_size)` on the Object-strategy length.
     ///
@@ -1492,16 +1528,38 @@ fn int_or_float_is_int(value: i64) -> bool {
     ((value as u64) >> 32) as u32 == INT_OR_FLOAT_INT_HIGH_WORD
 }
 
+/// `longlong2float.py can_encode_int32`.
+#[inline]
+fn can_encode_int32(value: i64) -> bool {
+    value == value as i32 as i64
+}
+
+/// `longlong2float.py encode_int32_into_longlong_nan`.
+#[inline]
+fn encode_int32_into_longlong_nan(value: i64) -> i64 {
+    ((INT_OR_FLOAT_INT_HIGH_WORD as u64) << 32 | value as u32 as u64) as i64
+}
+
+/// `longlong2float.py can_encode_float`.
+#[inline]
+fn can_encode_float(value: f64) -> bool {
+    !int_or_float_is_int(value.to_bits() as i64)
+}
+
 #[inline]
 fn int_or_float_encode_int(value: i64) -> Option<i64> {
-    let value = i32::try_from(value).ok()?;
-    Some(((INT_OR_FLOAT_INT_HIGH_WORD as u64) << 32 | value as u32 as u64) as i64)
+    if !can_encode_int32(value) {
+        return None;
+    }
+    Some(encode_int32_into_longlong_nan(value))
 }
 
 #[inline]
 fn int_or_float_encode_float(value: f64) -> Option<i64> {
-    let bits = value.to_bits();
-    (((bits >> 32) as u32) != INT_OR_FLOAT_INT_HIGH_WORD).then_some(bits as i64)
+    if !can_encode_float(value) {
+        return None;
+    }
+    Some(value.to_bits() as i64)
 }
 
 /// `None` when any item has no `IntOrFloatListStrategy` encoding.
@@ -1586,14 +1644,95 @@ fn boxed_from_int_or_float(values: &[i64], we_are_jitted: bool) -> Vec<PyObjectR
     items
 }
 
-/// listobject.py IntegerListStrategy.switch_to_int_or_float_strategy, fused
-/// with its `int_2_float_or_int` conversion.
+/// `IntegerListStrategy.int_2_float_or_int`: a fresh Signed block of exactly
+/// `n` encoded slots. Null without a pending MemoryError is the upstream
+/// `ValueError` (an int that `can_encode_int32` rejects). Checks every item
+/// before it allocates.
 ///
-/// Upstream's switch is traceable and only the looping `int_2_float_or_int`
-/// is left residual by the codewriter policy. Here conversion, storage
-/// installation and the strategy store are one residual: `IntArray::install`
-/// tears down the outgoing block, whose dealloc is a GC safepoint, so the
-/// installation stays out of traced code too.
+/// `dont_look_inside`: the conversion loops.
+///
+/// # Safety
+/// `obj` is a live Integer-strategy list.
+#[majit_macros::dont_look_inside]
+pub unsafe fn int_2_float_or_int(obj: PyObjectRef) -> *mut TypedItemsBlock {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let obj = crate::gc_roots::pin_root(obj);
+    let list = &*(obj as *const W_ListObject);
+    let n = ll_list_int_length(list);
+    let mut i = 0usize;
+    while i < n {
+        if !can_encode_int32(ll_list_int_getitem_fast(list, i)) {
+            return std::ptr::null_mut();
+        }
+        i += 1;
+    }
+    let dest = int_ll_newlist(n as i64);
+    if n > 0 && crate::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
+        return dest;
+    }
+    let dest_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(dest as PyObjectRef);
+    if n > 0 {
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        let list = &*(obj as *const W_ListObject);
+        let dest_now = crate::gc_roots::shadow_stack_get(dest_slot) as *mut TypedItemsBlock;
+        let src_base = typed_items_block_items_base(ll_list_int_items(list)) as *const i64;
+        let dest_base = typed_items_block_items_base(dest_now) as *mut i64;
+        i = 0;
+        while i < n {
+            *dest_base.add(i) = encode_int32_into_longlong_nan(*src_base.add(i));
+            i += 1;
+        }
+    }
+    crate::gc_roots::shadow_stack_get(dest_slot) as *mut TypedItemsBlock
+}
+
+/// `FloatListStrategy.float_2_float_or_int`: a fresh Signed block of exactly
+/// `n` encoded slots. Null without a pending MemoryError is the upstream
+/// `ValueError` (a float that `can_encode_float` rejects). One loop checks
+/// and stores each item; the block has the length the upstream `append`s
+/// reach.
+///
+/// `dont_look_inside`: the conversion loops.
+///
+/// # Safety
+/// `obj` is a live Float-strategy list.
+#[majit_macros::dont_look_inside]
+pub unsafe fn float_2_float_or_int(obj: PyObjectRef) -> *mut TypedItemsBlock {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let obj = crate::gc_roots::pin_root(obj);
+    let list = &*(obj as *const W_ListObject);
+    let n = ll_list_float_length(list);
+    let dest = int_ll_newlist(n as i64);
+    if n > 0 && crate::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
+        return dest;
+    }
+    let dest_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(dest as PyObjectRef);
+    if n > 0 {
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        let list = &*(obj as *const W_ListObject);
+        let dest_now = crate::gc_roots::shadow_stack_get(dest_slot) as *mut TypedItemsBlock;
+        let src_base = typed_items_block_items_base(ll_list_float_items(list)) as *const f64;
+        let dest_base = typed_items_block_items_base(dest_now) as *mut i64;
+        let mut i = 0usize;
+        while i < n {
+            let floatval = *src_base.add(i);
+            if !can_encode_float(floatval) {
+                return std::ptr::null_mut();
+            }
+            *dest_base.add(i) = floatval.to_bits() as i64;
+            i += 1;
+        }
+    }
+    crate::gc_roots::shadow_stack_get(dest_slot) as *mut TypedItemsBlock
+}
+
+/// listobject.py IntegerListStrategy.switch_to_int_or_float_strategy.
+/// Conversion is [`int_2_float_or_int`]; installation stays residual because
+/// `IntArray::install` tears down the outgoing block at a GC safepoint.
 #[majit_macros::dont_look_inside]
 unsafe fn integer_to_int_or_float(obj: PyObjectRef) -> bool {
     let _roots = crate::gc_roots::push_roots();
@@ -1601,18 +1740,18 @@ unsafe fn integer_to_int_or_float(obj: PyObjectRef) -> bool {
     let obj = crate::gc_roots::pin_root(obj);
     let list = &mut *(obj as *mut W_ListObject);
     let old_cap = strategy_capacity(list).unwrap_or(0);
-    let source = list.int_items.as_slice();
-    let mut values = Vec::with_capacity(source.len());
-    for &value in source {
-        let Some(encoded) = int_or_float_encode_int(value) else {
-            return false;
-        };
-        values.push(encoded);
-    }
-    let fresh = IntArray::from_vec(values);
-    if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let items = int_2_float_or_int(obj);
+    if items.is_null() {
         return false;
     }
+    let items_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(items as PyObjectRef);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let n = w_list_len(obj);
+    let mut fresh = IntArray::empty();
+    fresh.block = crate::gc_roots::shadow_stack_get(items_slot) as *mut TypedItemsBlock;
+    fresh.set_len(n);
     install_rooted_int_items(obj_slot, fresh);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let list = &mut *(obj as *mut W_ListObject);
@@ -1621,14 +1760,9 @@ unsafe fn integer_to_int_or_float(obj: PyObjectRef) -> bool {
     true
 }
 
-/// listobject.py FloatListStrategy.switch_to_int_or_float_strategy, fused
-/// with its `float_2_float_or_int` conversion.
-///
-/// Upstream's switch is traceable and only the looping `float_2_float_or_int`
-/// is left residual by the codewriter policy. Here conversion, storage
-/// installation and the strategy store are one residual: `IntArray::install`
-/// and `FloatArray::install` tear down the outgoing blocks, whose dealloc is a
-/// GC safepoint, so the installation stays out of traced code too.
+/// listobject.py FloatListStrategy.switch_to_int_or_float_strategy.
+/// Conversion is [`float_2_float_or_int`]; installation stays residual because
+/// the outgoing int/float blocks are torn down at a GC safepoint.
 #[majit_macros::dont_look_inside]
 unsafe fn float_to_int_or_float(obj: PyObjectRef) -> bool {
     let _roots = crate::gc_roots::push_roots();
@@ -1636,24 +1770,20 @@ unsafe fn float_to_int_or_float(obj: PyObjectRef) -> bool {
     let obj = crate::gc_roots::pin_root(obj);
     let list = &mut *(obj as *mut W_ListObject);
     let old_cap = strategy_capacity(list).unwrap_or(0);
-    let source = list.float_items.as_slice();
-    let mut values = Vec::with_capacity(source.len());
-    for &value in source {
-        let Some(encoded) = int_or_float_encode_float(value) else {
-            return false;
-        };
-        values.push(encoded);
-    }
-    let fresh = IntArray::from_vec(values);
-    if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let items = float_2_float_or_int(obj);
+    if items.is_null() {
         return false;
     }
+    let items_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(items as PyObjectRef);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let n = w_list_len(obj);
+    let mut fresh = IntArray::empty();
+    fresh.block = crate::gc_roots::shadow_stack_get(items_slot) as *mut TypedItemsBlock;
+    fresh.set_len(n);
     install_rooted_int_items(obj_slot, fresh);
-    let empty_float = FloatArray::from_vec(Vec::new());
-    if crate::gc_hook::gc_alloc_failed_pending() && empty_float.block.is_null() {
-        return false;
-    }
-    install_rooted_float_items(obj_slot, empty_float);
+    install_rooted_float_items(obj_slot, FloatArray::empty());
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let list = &mut *(obj as *mut W_ListObject);
     list.strategy = ListStrategy::IntOrFloat;
@@ -1918,11 +2048,16 @@ pub unsafe fn switch_range_to_integer_strategy(list: &mut W_ListObject) -> PyObj
     let obj_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(list as *mut W_ListObject as PyObjectRef);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let values = range_list_values(&*(obj as *const W_ListObject));
-    let fresh = IntArray::from_vec(values);
-    if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
+    let n = range_list_length(&*(obj as *const W_ListObject)) as i64;
+    let items = getitems_range_int(obj);
+    if crate::gc_hook::gc_alloc_failed_pending() && items.is_null() {
         return crate::PY_NULL;
     }
+    let items_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(items as PyObjectRef);
+    let mut fresh = IntArray::empty();
+    fresh.block = crate::gc_roots::shadow_stack_get(items_slot) as *mut TypedItemsBlock;
+    fresh.set_len(n as usize);
     install_rooted_int_items(obj_slot, fresh);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let list = &mut *(obj as *mut W_ListObject);
@@ -3037,9 +3172,9 @@ pub unsafe fn w_list_mul(obj: PyObjectRef, factor: i64) -> PyObjectRef {
 /// [`w_list_mul`]'s body, run with the list's guard already held, or
 /// with `gil_ready` still unpublished.
 ///
-/// Range storage is shared onto a clone (`BaseRangeListStrategy.clone`)
-/// and only the clone is materialised (`inplace_mul`); the receiver keeps
-/// its range.
+/// A range takes `ListStrategy.mul`: clone, then
+/// `BaseRangeListStrategy.inplace_mul` switches the clone to Integer storage
+/// and repeats it in place. The receiver keeps its range.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`. The caller holds
@@ -3065,7 +3200,12 @@ pub unsafe fn w_list_mul_inner(obj: PyObjectRef, factor: i64) -> PyObjectRef {
             if crate::gc_hook::gc_alloc_failed_pending() && clone.is_null() {
                 return crate::PY_NULL;
             }
-            ll_mul_int(clone, factor)
+            crate::gc_roots::shadow_stack_set(clone_slot, clone);
+            ll_inplace_mul_int(clone, factor);
+            if crate::gc_hook::gc_alloc_failed_pending() {
+                return crate::PY_NULL;
+            }
+            crate::gc_roots::shadow_stack_get(clone_slot)
         }
         ListStrategy::Integer | ListStrategy::IntOrFloat => {
             let obj = crate::gc_roots::shadow_stack_get(obj_slot);
@@ -3181,9 +3321,11 @@ pub unsafe fn w_list_add_inner(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
     }
     let b = crate::gc_roots::shadow_stack_get(b_slot);
     let len2 = w_list_len(b);
-    // [3.15-spec] `list_concat_lock_held` allocates `Py_SIZE(a) + Py_SIZE(b)`
-    // slots for every pair of operands, which `list.__sizeof__` reports.
-    // `descr_add` passes this sizehint only when both strategies match.
+    // [3.15-spec] `list_concat_lock_held` (Objects/listobject.c, v3.15.1)
+    // allocates exactly `Py_SIZE(a) + Py_SIZE(b)` slots; `sys.getsizeof(a + b)`
+    // measured on 3.15.2t for all pairs of int, float, str, bytes, object,
+    // range and int-or-float lists; `descr_add` passes the hint only when both
+    // strategies match.
     let Some(sizehint) = (len1 as i64).checked_add(len2 as i64) else {
         majit_gc::raise_memory_error();
         return crate::PY_NULL;
@@ -3330,19 +3472,17 @@ unsafe fn extend_from_list_storage(list: PyObjectRef, other: PyObjectRef) {
             ListStrategy::SimpleRange | ListStrategy::Range
         )
     {
-        let clone = w_list_clone_inner(other);
-        if clone.is_null() {
+        let other = crate::gc_roots::shadow_stack_get(other_slot);
+        let n = w_list_len(other);
+        let items = getitems_range_int(other);
+        if crate::gc_hook::gc_alloc_failed_pending() && items.is_null() {
             return;
         }
-        let clone_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(clone);
-        let clone = crate::gc_roots::shadow_stack_get(clone_slot);
-        let clone = switch_range_to_integer_strategy(&mut *(clone as *mut W_ListObject));
-        if crate::gc_hook::gc_alloc_failed_pending() && clone.is_null() {
-            return;
-        }
+        let items_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(items as PyObjectRef);
         let list = crate::gc_roots::shadow_stack_get(list_slot);
-        ll_extend_int(list, clone);
+        let items_now = crate::gc_roots::shadow_stack_get(items_slot) as *mut TypedItemsBlock;
+        ll_extend_int_items(list, items_now, n as i64);
         return;
     }
     if list_strategy == ListStrategy::Integer
@@ -3378,22 +3518,20 @@ unsafe fn extend_from_list_storage(list: PyObjectRef, other: PyObjectRef) {
     } else if list_strategy == ListStrategy::IntOrFloat
         && matches!(other_strategy, ListStrategy::Integer | ListStrategy::Float)
     {
-        let clone = w_list_clone_inner(other);
-        if clone.is_null() {
-            return;
-        }
-        let clone_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(clone);
-        let clone = crate::gc_roots::shadow_stack_get(clone_slot);
-        let converted = if other_strategy == ListStrategy::Integer {
-            integer_to_int_or_float(clone)
+        let other = crate::gc_roots::shadow_stack_get(other_slot);
+        let items = if other_strategy == ListStrategy::Integer {
+            int_2_float_or_int(other)
         } else {
-            float_to_int_or_float(clone)
+            float_2_float_or_int(other)
         };
-        if converted {
+        if !items.is_null() {
+            let items_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(items as PyObjectRef);
+            let other = crate::gc_roots::shadow_stack_get(other_slot);
+            let n = w_list_len(other);
             let list = crate::gc_roots::shadow_stack_get(list_slot);
-            let clone = crate::gc_roots::shadow_stack_get(clone_slot);
-            ll_extend_int(list, clone);
+            let items_now = crate::gc_roots::shadow_stack_get(items_slot) as *mut TypedItemsBlock;
+            ll_extend_int_items(list, items_now, n as i64);
             return;
         }
         if crate::gc_hook::gc_alloc_failed_pending() {
@@ -3632,25 +3770,58 @@ pub unsafe fn copy_into_items(list: PyObjectRef, other: PyObjectRef) {
     list_write_barrier(list);
 }
 
-/// `W_ListObject._temporarily_as_objects`: a fresh Object-strategy list
-/// holding the donor's items. The donor itself keeps its strategy.
-unsafe fn w_list_temporarily_as_objects(obj: PyObjectRef) -> PyObjectRef {
+/// `W_ListObject.getitems` for a strategy other than Object: every item
+/// wrapped into one fresh items block of exactly `n` slots. Wrapping reuses
+/// [`temporarily_as_objects`]. Null with a pending MemoryError on failure.
+///
+/// `dont_look_inside`: the wrapping loops (`getitems_copy` /
+/// `_getitems_range`).
+///
+/// # Safety
+/// `obj` is a live list whose strategy is not Object.
+#[majit_macros::dont_look_inside]
+pub unsafe fn w_list_getitems(obj: PyObjectRef) -> *mut ItemsBlock {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let obj = crate::gc_roots::pin_root(obj);
+    let n = w_list_len(obj);
+    if n == 0 {
+        return crate::object_array::ll_prebuilt_empty_items_block();
+    }
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let items_w = temporarily_as_objects(&*(obj as *const W_ListObject), false);
+    if items_w.len() != n {
+        return std::ptr::null_mut();
+    }
+    // `alloc_list_items_block_gc` roots the items across its allocation.
+    alloc_list_items_block_gc(&items_w)
+}
+
+/// `W_ListObject._temporarily_as_objects`: an Object list returns itself.
+/// Otherwise `getitems`, then `from_storage_and_strategy` via
+/// [`w_list_adopt_object_items`]. The donor keeps its strategy.
+///
+/// # Safety
+/// `obj` is a live list.
+#[inline(never)]
+pub unsafe fn w_list_temporarily_as_objects(obj: PyObjectRef) -> PyObjectRef {
     let strategy = (*(obj as *const W_ListObject)).strategy;
     if strategy == ListStrategy::Object {
         return obj;
     }
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(obj);
+    let obj = crate::gc_roots::pin_root(obj);
+    let n = w_list_len(obj);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let clone = w_list_clone_inner(obj);
-    if clone.is_null() {
-        return clone;
+    let list_w = w_list_getitems(obj);
+    let list_w_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(list_w as PyObjectRef);
+    if n > 0 && crate::gc_hook::gc_alloc_failed_pending() && list_w.is_null() {
+        return crate::PY_NULL;
     }
-    let clone_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(clone);
-    let clone = crate::gc_roots::shadow_stack_get(clone_slot);
-    switch_to_object_strategy(&mut *(clone as *mut W_ListObject))
+    let list_w = crate::gc_roots::shadow_stack_get(list_w_slot) as *mut ItemsBlock;
+    w_list_adopt_object_items(list_w, n)
 }
 
 /// `W_ListObject.getslice` → `strategy.getslice`, run with the list's guard
@@ -5893,6 +6064,35 @@ pub unsafe fn ll_extend_int(list: PyObjectRef, other: PyObjectRef) {
     crate::object_array::ll_arraycopy_int_items_block(src, dest, 0, len1 as i64, len2 as i64);
 }
 
+/// `rlist.py ll_extend` with the source ARRAY given directly: root it, resize,
+/// reread both, one `ll_arraycopy_int_items_block`.
+///
+/// # Safety
+/// `list` is a live Integer / IntOrFloat list. `items` is a live Signed block
+/// of at least `n` slots.
+#[inline(never)]
+pub unsafe fn ll_extend_int_items(list: PyObjectRef, items: *mut TypedItemsBlock, n: i64) {
+    let _roots = crate::gc_roots::push_roots();
+    let list_slot = crate::gc_roots::shadow_stack_len();
+    let list = crate::gc_roots::pin_root(list);
+    let items_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(items as PyObjectRef);
+    let len1 = w_list_len(list);
+    let Some(newlength) = (len1 as i64).checked_add(n) else {
+        majit_gc::raise_memory_error();
+        return;
+    };
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    ll_list_int_resize_ge(list, newlength as usize);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return;
+    }
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    let src = crate::gc_roots::shadow_stack_get(items_slot) as *mut TypedItemsBlock;
+    let dest = ll_list_int_items(&*(list as *const W_ListObject));
+    crate::object_array::ll_arraycopy_int_items_block(src, dest, 0, len1 as i64, n);
+}
+
 /// `rlist.py ll_extend` for Float storage.
 ///
 /// # Safety
@@ -6261,6 +6461,46 @@ pub unsafe fn ll_alloc_and_set_items(count: i64, item: PyObjectRef) -> *mut Item
         ll_alloc_and_set_jit_items(count, item)
     } else {
         ll_alloc_and_set_nojit_items(count, item)
+    }
+}
+
+/// `rlist.py ll_inplace_mul` for Integer / IntOrFloat storage.
+///
+/// `dont_look_inside`: `jtransform.py` has no lowering for the
+/// `list.inplace_mul` oopspec, so the call is residual.
+///
+/// # Safety
+/// `list` is a live list whose strategy stores a Signed items block.
+#[majit_macros::dont_look_inside]
+pub unsafe fn ll_inplace_mul_int(list: PyObjectRef, factor: i64) {
+    if factor == 1 {
+        return;
+    }
+    let _roots = crate::gc_roots::push_roots();
+    let list_slot = crate::gc_roots::shadow_stack_len();
+    let list = crate::gc_roots::pin_root(list);
+    let length = w_list_len(list) as i64;
+    let factor = if factor < 0 { 0 } else { factor };
+    let Some(resultlen) = length.checked_mul(factor) else {
+        majit_gc::raise_memory_error();
+        return;
+    };
+    // `res._ll_resize(resultlen)` is `_ll_list_resize`: the allocated size
+    // becomes exactly `resultlen`.
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    ll_list_int_resize_hint_really(list, resultlen, false);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return;
+    }
+    let list = &mut *(crate::gc_roots::shadow_stack_get(list_slot) as *mut W_ListObject);
+    ll_list_int_set_len(list, resultlen as usize);
+    let mut j = length;
+    while j < resultlen {
+        let items = ll_list_int_items(
+            &*(crate::gc_roots::shadow_stack_get(list_slot) as *const W_ListObject),
+        );
+        crate::object_array::ll_arraycopy_int_items_block(items, items, 0, j, length);
+        j += length;
     }
 }
 
@@ -13137,6 +13377,251 @@ mod tests {
             );
             assert_eq!(w_list_len(dest), 3);
             assert_eq!(w_list_allocated(dest), 4);
+        }
+    }
+
+    const PAIR_STRATEGIES: [ListStrategy; 8] = [
+        ListStrategy::Integer,
+        ListStrategy::IntOrFloat,
+        ListStrategy::Float,
+        ListStrategy::Object,
+        ListStrategy::Bytes,
+        ListStrategy::Ascii,
+        ListStrategy::SimpleRange,
+        ListStrategy::Range,
+    ];
+
+    fn is_range_pair_strategy(strategy: ListStrategy) -> bool {
+        matches!(strategy, ListStrategy::SimpleRange | ListStrategy::Range)
+    }
+
+    fn expected_pair_extend_physical(left: ListStrategy, right: ListStrategy) -> usize {
+        if is_range_pair_strategy(left) && is_range_pair_strategy(right) {
+            12
+        } else {
+            8
+        }
+    }
+
+    #[test]
+    fn add_and_extend_pair_items_strategy_and_physical_size() {
+        unsafe {
+            for &left_s in &PAIR_STRATEGIES {
+                for &right_s in &PAIR_STRATEGIES {
+                    let a = list_of_strategy(left_s);
+                    let b = list_of_strategy(right_s);
+                    let a_snap = w_list_clone(a);
+                    let b_snap = w_list_clone(b);
+                    let sum = w_list_add(a, b);
+                    assert!(!sum.is_null(), "add {left_s:?} + {right_s:?}");
+                    assert_eq!(
+                        (*(sum as *const W_ListObject)).strategy,
+                        expected_add_strategy(
+                            left_s,
+                            w_list_len(a_snap),
+                            right_s,
+                            w_list_len(b_snap)
+                        ),
+                        "add strategy {left_s:?} + {right_s:?}"
+                    );
+                    assert_concat_items(sum, a_snap, b_snap);
+                    assert_eq!(
+                        w_list_physical_size(sum),
+                        Some(w_list_len(a_snap) + w_list_len(b_snap)),
+                        "add physical {left_s:?} + {right_s:?}"
+                    );
+                    assert_list_unchanged(a, a_snap);
+                    assert_list_unchanged(b, b_snap);
+                    assert_eq!(
+                        (*(b as *const W_ListObject)).strategy,
+                        right_s,
+                        "add donor strategy {left_s:?} + {right_s:?}"
+                    );
+
+                    let dest = list_of_strategy(left_s);
+                    let donor = list_of_strategy(right_s);
+                    let dest_snap = w_list_clone(dest);
+                    let donor_snap = w_list_clone(donor);
+                    w_list_extend_from_list(dest, donor);
+                    assert!(
+                        !crate::gc_hook::gc_alloc_failed_pending(),
+                        "extend {left_s:?} += {right_s:?}"
+                    );
+                    assert_eq!(
+                        (*(dest as *const W_ListObject)).strategy,
+                        expected_extend_strategy(left_s, right_s, w_list_len(donor_snap)),
+                        "extend strategy {left_s:?} += {right_s:?}"
+                    );
+                    assert_concat_items(dest, dest_snap, donor_snap);
+                    assert_eq!(
+                        w_list_physical_size(dest),
+                        Some(expected_pair_extend_physical(left_s, right_s)),
+                        "extend physical {left_s:?} += {right_s:?}"
+                    );
+                    assert_list_unchanged(donor, donor_snap);
+                    assert_eq!(
+                        (*(donor as *const W_ListObject)).strategy,
+                        right_s,
+                        "extend donor strategy {left_s:?} += {right_s:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn add_and_extend_self_for_each_pair_strategy() {
+        unsafe {
+            for &strategy in &PAIR_STRATEGIES {
+                let list = list_of_strategy(strategy);
+                let snap = w_list_clone(list);
+                let n = w_list_len(list);
+                w_list_extend_from_list(list, list);
+                assert!(
+                    !crate::gc_hook::gc_alloc_failed_pending(),
+                    "self-extend {strategy:?}"
+                );
+                assert_eq!(
+                    (*(list as *const W_ListObject)).strategy,
+                    expected_extend_strategy(strategy, strategy, n),
+                    "self-extend strategy {strategy:?}"
+                );
+                assert_concat_items(list, snap, snap);
+                assert_eq!(
+                    w_list_physical_size(list),
+                    Some(expected_pair_extend_physical(strategy, strategy)),
+                    "self-extend physical {strategy:?}"
+                );
+
+                let a = list_of_strategy(strategy);
+                let sum = w_list_add(a, a);
+                assert!(!sum.is_null(), "self-add {strategy:?}");
+                assert_eq!(
+                    (*(sum as *const W_ListObject)).strategy,
+                    expected_add_strategy(strategy, n, strategy, n),
+                    "self-add strategy {strategy:?}"
+                );
+                assert_concat_items(sum, a, a);
+                assert_eq!(
+                    w_list_physical_size(sum),
+                    Some(n * 2),
+                    "self-add physical {strategy:?}"
+                );
+                assert_eq!(
+                    (*(a as *const W_ListObject)).strategy,
+                    strategy,
+                    "self-add donor {strategy:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn range_mul_factors_keep_receiver_and_physical_size() {
+        unsafe {
+            for factor in [-1i64, 0, 1, 2, 5] {
+                let times = if factor < 0 { 0 } else { factor as usize };
+                let simple = w_list_new_range(0, 1, 4);
+                let product = w_list_mul(simple, factor);
+                assert_eq!(
+                    (*(simple as *const W_ListObject)).strategy,
+                    ListStrategy::SimpleRange
+                );
+                assert_eq!(w_list_len(simple), 4);
+                assert_eq!(
+                    (*(product as *const W_ListObject)).strategy,
+                    ListStrategy::Integer
+                );
+                assert_eq!(w_list_len(product), 4 * times);
+                assert_eq!(w_list_physical_size(product), Some(4 * times));
+                if times > 0 {
+                    assert_repeated_items(simple, product, times as i64);
+                }
+
+                let range = w_list_new_range(10, -2, 4);
+                let product = w_list_mul(range, factor);
+                assert_eq!(
+                    (*(range as *const W_ListObject)).strategy,
+                    ListStrategy::Range
+                );
+                assert_eq!(w_list_len(range), 4);
+                assert_eq!(w_int_get_value(w_list_getitem(range, 0).unwrap()), 10);
+                assert_eq!(
+                    (*(product as *const W_ListObject)).strategy,
+                    ListStrategy::Integer
+                );
+                assert_eq!(w_list_len(product), 4 * times);
+                assert_eq!(w_list_physical_size(product), Some(4 * times));
+                if times > 0 {
+                    assert_repeated_items(range, product, times as i64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int_or_float_rejects_unencodable_integer_and_float_donors() {
+        unsafe {
+            let recv = w_list_new(vec![w_int_new(1), crate::floatobject::w_float_new(2.0)]);
+            let donor = w_list_new(vec![w_int_new(i32::MAX as i64 + 1)]);
+            assert_eq!(
+                (*(recv as *const W_ListObject)).strategy,
+                ListStrategy::IntOrFloat
+            );
+            assert_eq!(
+                (*(donor as *const W_ListObject)).strategy,
+                ListStrategy::Integer
+            );
+            w_list_extend_from_list(recv, donor);
+            assert!(!crate::gc_hook::gc_alloc_failed_pending());
+            assert_eq!(
+                (*(recv as *const W_ListObject)).strategy,
+                ListStrategy::Object
+            );
+            assert_eq!(
+                (*(donor as *const W_ListObject)).strategy,
+                ListStrategy::Integer
+            );
+            assert_eq!(w_list_len(recv), 3);
+            assert_eq!(
+                w_int_get_value(w_list_getitem(recv, 2).unwrap()),
+                i32::MAX as i64 + 1
+            );
+
+            let recv = w_list_new(vec![w_int_new(1), crate::floatobject::w_float_new(2.0)]);
+            let donor = w_list_new(vec![w_int_new(i32::MAX as i64 + 1)]);
+            let sum = w_list_add(recv, donor);
+            assert_eq!(
+                (*(sum as *const W_ListObject)).strategy,
+                ListStrategy::Object
+            );
+            assert_eq!(
+                (*(donor as *const W_ListObject)).strategy,
+                ListStrategy::Integer
+            );
+
+            let recv = w_list_new(vec![w_int_new(1), crate::floatobject::w_float_new(2.0)]);
+            let donor = w_list_new(vec![crate::floatobject::w_float_new(1.5)]);
+            assert_eq!(
+                (*(donor as *const W_ListObject)).strategy,
+                ListStrategy::Float
+            );
+            let marked = f64::from_bits(((INT_OR_FLOAT_INT_HIGH_WORD as u64) << 32) | 1);
+            ll_list_float_setitem_fast(&mut *(donor as *mut W_ListObject), 0, marked);
+            w_list_extend_from_list(recv, donor);
+            assert!(!crate::gc_hook::gc_alloc_failed_pending());
+            assert_eq!(
+                (*(recv as *const W_ListObject)).strategy,
+                ListStrategy::Object
+            );
+            assert_eq!(
+                (*(donor as *const W_ListObject)).strategy,
+                ListStrategy::Float
+            );
+            assert_eq!(
+                crate::floatobject::w_float_get_value(w_list_getitem(recv, 2).unwrap()).to_bits(),
+                marked.to_bits()
+            );
         }
     }
 }

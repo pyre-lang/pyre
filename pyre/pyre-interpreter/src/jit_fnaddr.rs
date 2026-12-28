@@ -7317,6 +7317,58 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
                 )
             }
         }
+        extern "C" fn ll_extend_int_items_word(list: i64, items: i64, n: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::ll_extend_int_items_word");
+            unsafe {
+                pyre_object::listobject::ll_extend_int_items(
+                    list as pyre_object::PyObjectRef,
+                    items as *mut pyre_object::object_array::TypedItemsBlock,
+                    n,
+                )
+            }
+        }
+        extern "C" fn getitems_range_int_word(obj: i64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::getitems_range_int_word");
+            unsafe {
+                pyre_object::listobject::getitems_range_int(obj as pyre_object::PyObjectRef) as i64
+            }
+        }
+        extern "C" fn int_2_float_or_int_word(obj: i64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::int_2_float_or_int_word");
+            unsafe {
+                pyre_object::listobject::int_2_float_or_int(obj as pyre_object::PyObjectRef) as i64
+            }
+        }
+        extern "C" fn float_2_float_or_int_word(obj: i64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::float_2_float_or_int_word");
+            unsafe {
+                pyre_object::listobject::float_2_float_or_int(obj as pyre_object::PyObjectRef)
+                    as i64
+            }
+        }
+        extern "C" fn ll_inplace_mul_int_word(list: i64, factor: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::ll_inplace_mul_int_word");
+            unsafe {
+                pyre_object::listobject::ll_inplace_mul_int(
+                    list as pyre_object::PyObjectRef,
+                    factor,
+                )
+            }
+        }
+        extern "C" fn w_list_getitems_word(obj: i64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::w_list_getitems_word");
+            unsafe {
+                pyre_object::listobject::w_list_getitems(obj as pyre_object::PyObjectRef) as i64
+            }
+        }
+        extern "C" fn w_list_temporarily_as_objects_word(obj: i64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::w_list_temporarily_as_objects_word");
+            unsafe {
+                pyre_object::listobject::w_list_temporarily_as_objects(
+                    obj as pyre_object::PyObjectRef,
+                ) as i64
+            }
+        }
         extern "C" fn ll_extend_float_word(a: i64, b: i64) {
             majit_ir::icf_identity!("jit_fnaddr::ll_extend_float_word");
             unsafe {
@@ -7498,6 +7550,48 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             "pyre_object::listobject::ll_extend_int",
             "pyre_object::ll_extend_int",
             ll_extend_int_word,
+        );
+        cpa3!(
+            &mut entries,
+            "pyre_object::listobject::ll_extend_int_items",
+            "pyre_object::ll_extend_int_items",
+            ll_extend_int_items_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::getitems_range_int",
+            "pyre_object::getitems_range_int",
+            getitems_range_int_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::int_2_float_or_int",
+            "pyre_object::int_2_float_or_int",
+            int_2_float_or_int_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::float_2_float_or_int",
+            "pyre_object::float_2_float_or_int",
+            float_2_float_or_int_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_inplace_mul_int",
+            "pyre_object::ll_inplace_mul_int",
+            ll_inplace_mul_int_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::w_list_getitems",
+            "pyre_object::w_list_getitems",
+            w_list_getitems_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::w_list_temporarily_as_objects",
+            "pyre_object::w_list_temporarily_as_objects",
+            w_list_temporarily_as_objects_word,
         );
         cpa2!(
             &mut entries,

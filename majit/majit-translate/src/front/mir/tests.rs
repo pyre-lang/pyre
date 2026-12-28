@@ -107844,13 +107844,12 @@ fn items_block_capacity_on_an_items_block_stays_a_call() {
     );
 }
 
-/// `float_to_int_or_float` is `source = float_items.as_slice();
-/// Vec::with_capacity(source.len())`. The as_slice fold used to keep
-/// only `block` (`ll_items`); `source.len()` then became
-/// `ll_fixed_length`. Record `l.length` (`ll_length`).
+/// `w_list_find_or_count_fast` is `items = float_items.as_slice();
+/// stop.min(items.len())`. The as_slice fold used to keep only `block`
+/// (`ll_items`); `items.len()` then became `ll_fixed_length`. Record `l.length` (`ll_length`).
 #[test]
 fn float_array_slice_len_reads_logical_len() {
-    let graph = lower_object_fn("pyre_object::listobject::float_to_int_or_float");
+    let graph = lower_object_fn("pyre_object::listobject::w_list_find_or_count_fast");
     let ops = graph_ops(&graph);
     let has_len = ops.iter().any(|op| {
         matches!(

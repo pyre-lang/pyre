@@ -3720,6 +3720,7 @@ fn list_storage_bodies_do_not_reach_a_blocker() {
     crate::jitcode_runtime::install_global_build_descr_pool();
     for name in [
         "ll_extend_int",
+        "ll_extend_int_items",
         "ll_extend_float",
         "ll_extend_items",
         "ll_mul_int",
@@ -3738,6 +3739,9 @@ fn list_storage_bodies_do_not_reach_a_blocker() {
         "getslice_step_float",
         "getslice_step_items",
         "w_list_getslice_inner",
+        "w_list_temporarily_as_objects",
+        "w_list_add_inner",
+        "w_list_mul_inner",
     ] {
         let jitcode = named_jitcode(name).unwrap_or_else(|| panic!("jitcode {name}"));
         assert!(
