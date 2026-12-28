@@ -6995,12 +6995,13 @@ fn get_gcmap(
             live_bit_positions.push(ref_root_gcmap_base + slot);
             continue;
         }
-        if !defined_ref_vars.contains(&var_idx) {
-            continue;
-        }
         // regalloc.py/1102: box.type == REF and self.rm.is_still_alive(box)
         // is_still_alive: longevity[v].last_usage >= position
-        if last_usage_of(box_).is_some_and(|u| u >= position as i32) {
+        // Most refs of a long trace are dead at any one call, so this comes
+        // before the hashed definition lookup.
+        if last_usage_of(box_).is_some_and(|u| u >= position as i32)
+            && defined_ref_vars.contains(&var_idx)
+        {
             live_bit_positions.push(ref_root_gcmap_base + slot);
         }
     }
