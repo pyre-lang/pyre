@@ -590,6 +590,49 @@ impl JitFrameDescrs {
     }
 }
 
+/// Pure decision outcome of `rewrite.py` `cpu_simplify_scale`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimplifiedScale {
+    Const,
+    Passthrough,
+    PreScale {
+        opcode: OpCode,
+        lhs: OpRef,
+        rhs_const: i64,
+    },
+}
+
+/// `rpython/jit/backend/llsupport/rewrite.py` `cpu_simplify_scale`.
+pub fn cpu_simplify_scale(
+    load_supported_factors: &[i64],
+    index_box: &Operand,
+    index_const: Option<i64>,
+    factor: i64,
+    offset: i64,
+) -> (i64, i64, SimplifiedScale) {
+    if let Some(index_val) = index_const {
+        return (1, index_val * factor + offset, SimplifiedScale::Const);
+    }
+    if factor != 1 && !load_supported_factors.contains(&factor) {
+        assert!(factor > 0, "cpu_simplify_scale: factor must be positive");
+        let prescale = if (factor & (factor - 1)) == 0 {
+            SimplifiedScale::PreScale {
+                opcode: OpCode::IntLshift,
+                lhs: index_box.to_opref(),
+                rhs_const: (factor as u64).trailing_zeros() as i64,
+            }
+        } else {
+            SimplifiedScale::PreScale {
+                opcode: OpCode::IntMul,
+                lhs: index_box.to_opref(),
+                rhs_const: factor,
+            }
+        };
+        return (1, offset, prescale);
+    }
+    (factor, offset, SimplifiedScale::Passthrough)
+}
+
 /// rewrite.py `cpu_simplify_scale` return value.
 ///
 /// Encodes the three semantic outcomes that upstream signals via the
@@ -2563,27 +2606,24 @@ impl GcRewriterImpl {
         offset: i64,
         st: &mut RewriteState,
     ) -> (i64, i64, ScaledIndex) {
-        // rewrite.py:1118-1122 — ConstInt path.
-        if let Some(index_val) = st.resolve_constant(index_box) {
-            return (1, index_val * factor + offset, ScaledIndex::Const);
-        }
-        // rewrite.py:1124-1133 — non-constant path.
-        if factor != 1 && !self.load_supported_factors.contains(&factor) {
-            assert!(factor > 0, "cpu_simplify_scale: factor must be positive");
-            // rewrite.py:1127-1131 — power-of-two factor → INT_LSHIFT,
-            // else INT_MUL.
-            let mul_op = if (factor & (factor - 1)) == 0 {
-                let shift = (factor as u64).trailing_zeros() as i64;
-                let shift_ref = st.const_int(shift);
-                mk_op(OpCode::IntLshift, &[index_box.clone(), shift_ref])
-            } else {
-                let factor_ref = st.const_int(factor);
-                mk_op(OpCode::IntMul, &[index_box.clone(), factor_ref])
-            };
-            return (1, offset, ScaledIndex::PreScale(mul_op));
-        }
-        // rewrite.py:1132 — pass-through.
-        (factor, offset, ScaledIndex::Passthrough(index_box.clone()))
+        let (factor, offset, simplified) = cpu_simplify_scale(
+            self.load_supported_factors,
+            index_box,
+            st.resolve_constant(index_box),
+            factor,
+            offset,
+        );
+        let scaled = match simplified {
+            SimplifiedScale::Const => ScaledIndex::Const,
+            SimplifiedScale::Passthrough => ScaledIndex::Passthrough(index_box.clone()),
+            SimplifiedScale::PreScale {
+                opcode, rhs_const, ..
+            } => {
+                let rhs = st.const_int(rhs_const);
+                ScaledIndex::PreScale(mk_op(opcode, &[index_box.clone(), rhs]))
+            }
+        };
+        (factor, offset, scaled)
     }
 
     /// rewrite.py `handle_getarrayitem`.
@@ -7610,6 +7650,45 @@ mod tests {
             fail_args[0].const_value(),
             Some(Value::Ref(GcRef(0x9C_0000_1000))),
             "failarg stays a ConstPtr for deopt rematerialize"
+        );
+    }
+
+    #[test]
+    fn cpu_simplify_scale_handles_const_passthrough_and_prescale() {
+        let arena = CompileArena::new();
+        let idx = bound_operand_from_opref(OpRef::int_op(5), &arena);
+
+        assert_eq!(
+            cpu_simplify_scale(&[1], &idx, Some(3), 8, 16),
+            (1, 40, SimplifiedScale::Const)
+        );
+        assert_eq!(
+            cpu_simplify_scale(&[1, 2, 4, 8], &idx, None, 8, 16),
+            (8, 16, SimplifiedScale::Passthrough)
+        );
+        assert_eq!(
+            cpu_simplify_scale(&[1], &idx, None, 8, 16),
+            (
+                1,
+                16,
+                SimplifiedScale::PreScale {
+                    opcode: OpCode::IntLshift,
+                    lhs: OpRef::int_op(5),
+                    rhs_const: 3,
+                }
+            )
+        );
+        assert_eq!(
+            cpu_simplify_scale(&[1], &idx, None, 3, 16),
+            (
+                1,
+                16,
+                SimplifiedScale::PreScale {
+                    opcode: OpCode::IntMul,
+                    lhs: OpRef::int_op(5),
+                    rhs_const: 3,
+                }
+            )
         );
     }
 }

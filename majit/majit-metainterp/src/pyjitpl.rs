@@ -11097,9 +11097,14 @@ impl<M: Clone> MetaInterp<M> {
         let optimized_ops = {
             let driver_vec = false; // jitdriver_sd.vec
             let (vectorize, vec_all, vec_cost) = self.snapshot_compiling_vec_params();
-            let vec_size = self.backend.vector_register_size();
+            let vector_ext = self.backend.vector_ext().copied();
+            let load_supported_factors = self.backend.load_supported_factors();
             let vec_gate = (vectorize && driver_vec) || vec_all;
-            if vec_gate && vec_size != 0 && !retried_without_unroll {
+            if vec_gate
+                && let Some(vext) = vector_ext
+                && vext.is_enabled()
+                && !retried_without_unroll
+            {
                 // vector.py `user_code = not jitdriver_sd.vec and warmstate.vec_all`.
                 let user_code = !driver_vec && vec_all;
                 // Vectorizer-internal stage still carries `Vec<Op>`;
@@ -11111,9 +11116,10 @@ impl<M: Clone> MetaInterp<M> {
                 unroll_opt.compile_arena.adopt_args_of(&optimized_ops);
                 let plain_ops: Vec<Op> = optimized_ops.iter().map(|rc| (**rc).clone()).collect();
                 let vec_arena = Rc::clone(&unroll_opt.compile_arena);
-                crate::optimizeopt::vector::apply_loop_vectorization(
+                crate::optimizeopt::vector::apply_loop_vectorization_with_ext(
                     plain_ops,
-                    vec_size,
+                    vext,
+                    load_supported_factors,
                     vec_cost as i32,
                     user_code,
                     &vec_arena,

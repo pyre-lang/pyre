@@ -11188,6 +11188,7 @@ fn resolve_fail_arg_types(
 pub struct CraneliftBackend {
     cpu_tracker: Arc<majit_backend::CpuTotalTracker>,
     cpu: Arc<CraneliftCpu>,
+    vector_ext: Option<majit_backend::vector_ext::VectorExt>,
     /// The one code generator (`Assembler386`). `JITModule` defines one
     /// function at a time, so a compilation holds it throughout, and it
     /// allocates in the GC meanwhile.
@@ -11328,6 +11329,11 @@ impl CraneliftBackend {
         CraneliftBackend {
             cpu_tracker: Arc::clone(&assembler.cpu_tracker),
             cpu,
+            vector_ext: if USE_NATIVE_SIMD {
+                Some(majit_backend::vector_ext::VectorExt::with_size(16, false))
+            } else {
+                None
+            },
             assembler: parking_lot::Mutex::new(assembler),
         }
     }
@@ -22004,7 +22010,11 @@ impl majit_backend::Backend for CraneliftBackend {
     /// native-SIMD lowering is compiled out the width is 0 (no vector_ext),
     /// which keeps `optimize_vector` from being entered (compile.py:303).
     fn vector_register_size(&self) -> usize {
-        if USE_NATIVE_SIMD { 16 } else { 0 }
+        self.vector_ext.as_ref().map_or(0, |v| v.vec_size())
+    }
+
+    fn vector_ext(&self) -> Option<&majit_backend::vector_ext::VectorExt> {
+        self.vector_ext.as_ref()
     }
 
     fn cpu_tracker(&self) -> &Arc<majit_backend::CpuTotalTracker> {
@@ -40885,5 +40895,23 @@ mod tests {
             !backend_b.get_latest_descr(&frame_b).is_finish(),
             "a trace compiled after arming must bake the same test-local word address"
         );
+    }
+
+    #[test]
+    fn cranelift_backend_owns_vector_ext() {
+        let backend = CraneliftBackend::new();
+        let vext = majit_backend::Backend::vector_ext(&backend);
+        if USE_NATIVE_SIMD {
+            let vext = vext.expect("cranelift backend with USE_NATIVE_SIMD exposes VectorExt");
+            assert!(vext.is_enabled());
+            assert_eq!(vext.vec_size(), 16);
+            assert_eq!(
+                majit_backend::Backend::vector_register_size(&backend),
+                vext.vec_size()
+            );
+        } else {
+            assert!(vext.is_none());
+            assert_eq!(majit_backend::Backend::vector_register_size(&backend), 0);
+        }
     }
 }

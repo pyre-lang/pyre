@@ -4495,13 +4495,8 @@ pub trait Backend: Send {
     }
 
     /// `rpython/jit/backend/llsupport/vector_ext.py` `VectorExt` owned by the CPU.
-    fn vector_ext(&self) -> Option<vector_ext::VectorExt> {
-        let sz = self.vector_register_size();
-        if sz > 0 {
-            Some(vector_ext::VectorExt::with_size(sz, false))
-        } else {
-            None
-        }
+    fn vector_ext(&self) -> Option<&vector_ext::VectorExt> {
+        None
     }
 
     /// `llmodel.py` `load_supported_factors`.
