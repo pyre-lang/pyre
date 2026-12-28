@@ -12879,6 +12879,18 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         }
     }
 
+    // STORE_SLICE walks `runtime_ops::store_slice_values`: the slice object
+    // and `space.setitem` down to the strategy's `setslice`.
+    if ctx.is_authoritative_executor
+        && dst_bank == 'v'
+        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::StoreSlice
+        && let Some(outcome) = try_walker_orthodox_store_slice(ctx, op.pc, &r_args, dst, dst_bank)?
+    {
+        fbw_mark_foriter_body_effect_since_consume();
+        fbw_bump_executed_effect("store_slice_descent");
+        return Ok((outcome, op.next_pc));
+    }
+
     // GET_ITER records `W_Range.descr_iter` (`RANGE_ITER_DESCENT`) for
     // exact `range`, `iter_w` for exact `zip` / `map` / `filter`,
     // `descr_iter` for exact sequence iterators,

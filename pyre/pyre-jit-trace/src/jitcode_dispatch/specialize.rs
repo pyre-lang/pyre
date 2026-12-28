@@ -18146,6 +18146,97 @@ fn walker_guard_exact_str<Sym: WalkSym>(
     )
 }
 
+/// Exact lists, and `None` or exact `int` slice parts: `__index__` and
+/// `__iter__` of anything else run Python, which a walk that then declines
+/// would have run twice.
+///
+/// # Safety
+/// Every argument must be a live object.
+unsafe fn setslice_operands_run_no_python(
+    list: pyre_object::PyObjectRef,
+    parts: &[pyre_object::PyObjectRef],
+    value: pyre_object::PyObjectRef,
+) -> bool {
+    unsafe {
+        pyre_object::is_exact_list(list)
+            && pyre_object::is_exact_list(value)
+            && parts.iter().all(|&w_part| {
+                pyre_object::is_none(w_part)
+                    || (pyre_object::is_int(w_part)
+                        && pyre_object::is_exact_builtin_instance(w_part))
+            })
+    }
+}
+
+/// STORE_SLICE: walk `runtime_ops::store_slice_values`.
+///
+/// `STORE_SUBSCR` over the slice `BUILD_SLICE` made (`pyopcode.py`): the
+/// slice object is virtual, and `listobject.py descr_setitem` is recorded
+/// down to `strategy.setslice`. Not a spec-fold row.
+const STORE_SLICE_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::runtime_ops::store_slice_values",
+    decline_tag: "STORE-SLICE-SUBWALK",
+};
+
+/// Walk `store_slice_values` for `list[start:stop] = list`. Other operands
+/// keep the residual ([`setslice_operands_run_no_python`]).
+pub(crate) fn try_walker_orthodox_store_slice<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    r_args: &[OpRef],
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    let &[list_op, start_op, stop_op, value_op] = r_args else {
+        return Ok(None);
+    };
+    let (Some(list_obj), Some(start_obj), Some(stop_obj), Some(value_obj)) = (
+        walker_concrete_ref_object(ctx, list_op),
+        walker_concrete_ref_object(ctx, start_op),
+        walker_concrete_ref_object(ctx, stop_op),
+        walker_concrete_ref_object(ctx, value_op),
+    ) else {
+        return Ok(None);
+    };
+    if !unsafe { setslice_operands_run_no_python(list_obj, &[start_obj, stop_obj], value_obj) }
+        || take_operator_residual_decline::<Sym>(op_pc)
+    {
+        return Ok(None);
+    }
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &STORE_SLICE_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    walker_guard_exact_instance(
+        ctx,
+        op_pc,
+        list_op,
+        &pyre_object::pyobject::LIST_TYPE as *const _ as i64,
+        pyre_object::pyobject::get_instantiate(&pyre_object::pyobject::LIST_TYPE),
+    )?;
+    run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
+        &[],
+        &[
+            (list_op, list_obj),
+            (start_op, start_obj),
+            (stop_op, stop_obj),
+            (value_op, value_obj),
+        ],
+        &[],
+        dst,
+        dst_bank,
+        &STORE_SLICE_DESCENT,
+        None,
+    )
+}
+
 /// STORE_SUBSCR of a list slice: walk `baseobjspace::setitem_list_slice`.
 ///
 /// `listobject.py descr_setitem` is recorded down to `_base_setslice`, whose
@@ -18157,9 +18248,7 @@ const SETSLICE_DESCENT: HelperDescent = HelperDescent {
 
 /// Walk `setitem_list_slice` for `list[slice] = list`.
 ///
-/// Only exact lists, and `None` or exact `int` slice parts: `__index__` and
-/// `__iter__` of anything else run Python, which a walk that then declines
-/// would have run twice. Those sites keep the residual.
+/// Other operands keep the residual ([`setslice_operands_run_no_python`]).
 pub(crate) fn try_walker_orthodox_setslice<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -18179,16 +18268,16 @@ pub(crate) fn try_walker_orthodox_setslice<Sym: WalkSym>(
         return Ok(None);
     };
     let admitted = unsafe {
-        let part = |w_part: pyre_object::PyObjectRef| {
-            pyre_object::is_none(w_part)
-                || (pyre_object::is_int(w_part) && pyre_object::is_exact_builtin_instance(w_part))
-        };
-        pyre_object::is_exact_list(list_obj)
-            && pyre_object::is_slice(key_obj)
-            && pyre_object::is_exact_list(value_obj)
-            && part(pyre_object::w_slice_get_start(key_obj))
-            && part(pyre_object::w_slice_get_stop(key_obj))
-            && part(pyre_object::w_slice_get_step(key_obj))
+        pyre_object::is_slice(key_obj)
+            && setslice_operands_run_no_python(
+                list_obj,
+                &[
+                    pyre_object::w_slice_get_start(key_obj),
+                    pyre_object::w_slice_get_stop(key_obj),
+                    pyre_object::w_slice_get_step(key_obj),
+                ],
+                value_obj,
+            )
     };
     if !admitted || take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
