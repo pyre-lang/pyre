@@ -10490,8 +10490,9 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 
     /// Heap-writing / frame-entering residual odometer. Bumped when a
-    /// completed residual writes live heap, enters a user frame, or runs
-    /// an unjournaled `ForIterNext`, unless EffectInfo, a fresh-object
+    /// completed residual writes live heap, enters a user frame, is a
+    /// may-force call inside a looked-inside helper, or runs an
+    /// unjournaled `ForIterNext`, unless EffectInfo, a fresh-object
     /// callee (`make_pyerror`, `*alloc_and_set_nonnull_r_trampoline`), or
     /// a Void residual whose every writable Ref argument is unescaped
     /// (`heapcache.py HeapCache.is_unescaped`) proves it writes no object

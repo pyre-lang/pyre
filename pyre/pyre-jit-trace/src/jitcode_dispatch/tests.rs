@@ -6158,6 +6158,62 @@ fn abort_latch_does_not_rerun_object_new_after_dest_write() {
     );
 }
 
+extern "C" fn ref_to_none_for_walker_test(_arg: i64) -> i64 {
+    pyre_object::w_none() as i64
+}
+
+/// An `inline_call_*` that calls its callee's `fnaddr` has run it. Its dest may
+/// be the register of an operand, so an abort of the same step resumes after
+/// the CALL (`pyjitpl.py` `_get_opimpl_method` already advanced `MIFrame.pc`);
+/// at the CALL it would run the callee again over its own result.
+#[test]
+fn residualized_inline_call_resumes_after_the_call_it_ran() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_r/dIR>r")
+        .expect("`inline_call_ir_r/dIR>r` must be in the insns table");
+    // descr 0, empty I-list, R-list [r0], dst r0.
+    let code = [inline_byte, 0, 0, 0, 1, 0, 0];
+    let next_pc = decode_op_at(&code, 0).expect("the CALL decodes").next_pc;
+    assert_eq!(next_pc, code.len());
+    let mut tc = fresh_trace_ctx();
+    let operand = tc.const_ref(pyre_object::w_str_new("ab") as i64);
+    let funcptr = tc.const_int(ref_to_none_for_walker_test as *const () as i64);
+    let descr = make_call_descr(
+        83,
+        vec![Type::Ref],
+        Type::Ref,
+        majit_ir::ExtraEffect::CannotRaise,
+    );
+    let regs_r = [operand];
+    let regs_i: [OpRef; 0] = [];
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            concrete_registers_r: vec![ConcreteValue::Null],
+            ..Default::default()
+        }),
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        is_authoritative_executor: true,
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        ..test_walk_context(&mut tc, &session)
+    };
+    let setup = super::inline_call::InlineFnaddrCall {
+        fnaddr: ref_to_none_for_walker_test as *const () as i64,
+        allboxes: vec![funcptr, operand],
+        descr,
+    };
+    assert!(super::inline_call::residualize_inline_call_setup(&mut wc, &code, 0, setup).is_ok());
+    assert_ne!(
+        wc.registers_r.get(0),
+        Some(operand),
+        "the dest is the operand's register"
+    );
+    assert_eq!(residual_call::abort_latch_resume_pc(&wc, 0), next_pc);
+}
+
 /// The step of a residual CALL that returned `Continue` leaves the CALL behind
 /// (`pyjitpl.py` `make_result_of_lastop`), whichever route wrote dest: an abort
 /// at a later opcode resumes there. A dest whose value is unknown cannot be
@@ -23842,6 +23898,56 @@ fn execute_may_force_via_hook(
     Ok((exec, born))
 }
 
+/// A value-returning may-force call in a looked-inside helper may have run
+/// arbitrary code without entering a user frame (`W_Map.next_w` over a
+/// builtin). A later guard of the helper must not resume at the CALL and run
+/// it again (`numbered_helper_chain_has_effect`).
+#[test]
+fn may_force_residual_in_a_numbered_helper_counts_as_an_effect() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let mut tc = fresh_trace_ctx();
+    let allboxes = [
+        tc.const_int(pyre_interpreter::residual_word_addr!(2, add2_for_walker_test,) as i64),
+        tc.const_int(40),
+        tc.const_int(2),
+    ];
+    let descr = make_call_descr(
+        1,
+        vec![Type::Int, Type::Int],
+        Type::Int,
+        majit_ir::ExtraEffect::RandomEffects,
+    );
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut level = numbered_helper_level(vec![numbered_helper_parent(1, 0)]);
+    level.entry_heap_writing_effects = fbw_heap_writing_effect_count();
+    session.borrow_mut().framestack.push(level);
+    let mut mode = test_fbw_mode();
+    mode.inline_subwalk = true;
+    mode.transparent_helper_subwalk = true;
+    mode.allow_numbered_may_force = true;
+    let mut wc = WalkContext {
+        fbw_mode: mode,
+        is_authoritative_executor: true,
+        ..test_walk_context(&mut tc, &session)
+    };
+    assert!(!super::resume_snapshot::numbered_helper_chain_has_effect(
+        &session.borrow()
+    ));
+    let (exec, _) = execute_may_force_via_hook(
+        &mut wc,
+        &allboxes,
+        &descr,
+        descr.as_call_descr().expect("SimpleCallDescr"),
+        0,
+        true,
+    )
+    .expect("the residual executes");
+    assert!(matches!(exec, ResidualExecOutcome::Executed(_)));
+    assert!(super::resume_snapshot::numbered_helper_chain_has_effect(
+        &session.borrow()
+    ));
+}
+
 #[test]
 fn elidable_or_memoryerror_call_executes_and_stamps_its_result() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -31558,6 +31664,79 @@ fn first_effect_without_a_trailing_live_is_admitted_when_it_cannot_raise() {
         );
         assert_eq!(answer.is_some(), refused, "{effect:?}: {answer:?}");
     }
+}
+
+/// `optimize_VIRTUAL_REF_FINISH` forces an inlined callee's frame without
+/// `_nonstandard_virtualizable`. The stores record no guard, so they need no
+/// resume pc, also after a residual call reset the heapcache flags that name
+/// the frame an allocation of this trace.
+#[test]
+fn forcing_a_folded_inline_frame_records_stores_and_no_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let mut tc = fresh_trace_ctx();
+    let info = crate::frame_layout::build_pyframe_virtualizable_info();
+    let slot_count = info.num_static_extra_boxes + 1;
+    let portal = tc.const_ref(1);
+    let boxes = vec![tc.const_null(); slot_count];
+    let values = vec![Value::Ref(majit_ir::GcRef::NULL); slot_count];
+    tc.install_virtualizable_info(info.clone());
+    tc.init_virtualizable_boxes(
+        &info,
+        portal,
+        Value::Ref(majit_ir::GcRef(1)),
+        &boxes,
+        &values,
+        &[1],
+    );
+    let frame_box = tc.record_op(majit_ir::OpCode::NewWithVtable, &[]);
+    tc.heap_cache_mut().new_object(frame_box);
+    tc.heap_cache_mut().reset_keep_likely_virtuals();
+    assert!(
+        !tc.heap_cache()
+            .is_known_nonstandard_virtualizable(frame_box)
+    );
+    let local = tc.const_null();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut mode = test_fbw_mode();
+    mode.inline_subwalk = true;
+    mode.transparent_helper_subwalk = true;
+    let ancestor = WalkFrameState::new(WalkFrameStateData {
+        callee_shadow: Some(CalleeLocalsShadow {
+            fold_frame_reg: 0,
+            frame_box,
+            opref: [(0, local)].into_iter().collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let before = tc.num_recorded_ops();
+    let mut wc = WalkContext {
+        fbw_mode: mode,
+        ..test_walk_context(&mut tc, &session)
+    };
+    let emitted =
+        super::residual_call::emit_shadow_slot_stores(&mut wc, 5, &ancestor, frame_box, true);
+    assert!(matches!(emitted, Ok(true)), "got {emitted:?}");
+    assert_eq!(
+        ancestor
+            .borrow()
+            .callee_shadow
+            .as_ref()
+            .map(|shadow| shadow.fold_frame_reg),
+        Some(u16::MAX)
+    );
+    drop(wc);
+    let recorded: Vec<_> = tc.ops()[before..].iter().map(|op| op.opcode).collect();
+    assert!(
+        recorded.contains(&majit_ir::OpCode::SetarrayitemGc),
+        "{recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|opcode| opcode.is_guard() || *opcode == majit_ir::OpCode::PtrEq),
+        "{recorded:?}"
+    );
 }
 
 /// `helper_may_force_resumes_in_frame` admits a numbered chain only when

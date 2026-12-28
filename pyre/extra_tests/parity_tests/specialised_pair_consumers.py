@@ -171,6 +171,31 @@ def unpack_sources():
             raise AssertionError("unpacked %r" % (value,))
 
 
+class Yielding:
+    def __init__(self, *items):
+        self.items = items
+
+    def __iter__(self):
+        for item in self.items:
+            yield item
+
+
+def unpack_fresh_iterators():
+    """The iterator is born in the loop that drains it."""
+    total = 0
+    for i in range(N):
+        a, b = Yielding(i, 1)
+        c, d = map(abs, (-i, b))
+        e, f = [c, d]
+        assert a == c == e == i and b == d == f == 1
+        try:
+            a, b = Yielding(*range(i % 4))
+            total += b
+        except ValueError:
+            total += 10
+    assert total == N // 4 * (1 + 10 * 3), total
+
+
 def unpack_lengths():
     """Tuples of each arity, unpacked in the loop that built them."""
     total = 0
@@ -294,9 +319,71 @@ def pair_type_dispatch():
             Saver().save((bytes(s), (s, "x")))
 
 
+class Stops(ValueError, StopIteration):
+    pass
+
+
+class Raising:
+    def __init__(self, error):
+        self.error = error
+        self.left = 1
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.left:
+            self.left = 0
+            return 1
+        raise self.error
+
+
+def unpack_named_handler(source):
+    """The handler cannot raise, so its `del error` cleanup is unreachable."""
+    try:
+        a, b = source
+    except ValueError as error:
+        return 1
+    except KeyError as error:
+        return 3
+    return a + b
+
+
+def empty_try():
+    try:
+        pass
+    except ValueError:
+        return 1
+    return 2
+
+
+def unpack_in_named_handler():
+    total = 0
+    for i in range(N):
+        total += unpack_named_handler(iter((i, 2)))
+        total += unpack_named_handler(zip((i,), (1,)) if i % 5 == 0 else iter((1, 2)))
+        total += unpack_named_handler(map(int, ("1", "2" if i % 3 else "x")))
+        total += unpack_named_handler(Raising(KeyError() if i % 2 else Stops()))
+        total += empty_try()
+    return total
+
+
+def expected_in_named_handler():
+    total = 0
+    for i in range(N):
+        total += i + 2
+        total += 1 if i % 5 == 0 else 3
+        total += 3 if i % 3 else 1
+        total += 3 if i % 2 else 1
+        total += 2
+    return total
+
+
 produced_pairs()
 index_guards()
+assert unpack_in_named_handler() == expected_in_named_handler()
 unpack_sources()
+unpack_fresh_iterators()
 unpack_lengths()
 starred()
 starred_length_hint()

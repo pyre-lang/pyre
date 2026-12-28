@@ -1829,6 +1829,12 @@ fn setup_dispatch_loop(
     all_walker_blocks: &mut Vec<SpamBlockRef>,
 ) -> DispatchLoop {
     let lv = pyre_jit_trace::state::liveness_for(code as *const _);
+    // `flowcontext.py build_flow` records the blocks control flow reaches. No
+    // edge reaches the `e = None; del e` cleanup of an `except E as e:` whose
+    // body cannot raise: its operand stack is unknown, and a pop there names a
+    // Variable that no block defines, which `-live-` then carries through every
+    // case of the switch.
+    let is_case = |py_pc: usize| is_python_instruction_start(code, py_pc) && lv.is_reachable(py_pc);
     // Loop-carried SSA is the union of instruction-start live sets
     // (`interp_jit.py PyFrame.dispatch` carries the frame red; locals
     // that are dead at every case need no phi). Padding the head to
@@ -1837,7 +1843,7 @@ fn setup_dispatch_loop(
     let mut live_local = vec![false; nlocals];
     let mut max_case_depth: usize = 0;
     for py_pc in 0..code.instructions.len() {
-        if !is_python_instruction_start(code, py_pc) {
+        if !is_case(py_pc) {
             continue;
         }
         for (i, slot) in live_local.iter_mut().enumerate() {
@@ -1902,7 +1908,7 @@ fn setup_dispatch_loop(
     );
     let mut case_blocks = Vec::new();
     for py_pc in 0..code.instructions.len() {
-        if !is_python_instruction_start(code, py_pc) {
+        if !is_case(py_pc) {
             continue;
         }
         let depth = handler_depth_at
@@ -6579,7 +6585,7 @@ fn register_helper_fn_pointers(
     );
     // `bh_unpack_sequence_fn` is the residual fallback of the
     // `unpack_sequence` HLOp.  For a non-list/tuple sequence it drives the
-    // iterator protocol (`runtime_ops::unpack_sequence_iterable` →
+    // iterator protocol (`baseobjspace::unpackiterable_unroll` →
     // `baseobjspace::iter`/`next`), so a user `__iter__`/`__next__` can run
     // Python and force the virtualizable → `CallFlavor::MayForce`, symmetric
     // with `unpack_ex_fn` and the `virtualizable_analyzer.analyze(op)` row of
@@ -21294,6 +21300,63 @@ mod tests {
             panic!("body instruction green must map to the dispatch-loop head");
         };
         assert_eq!(noop_entry, body_entry);
+    }
+
+    /// The `e = None; del e` cleanup of an `except E as e:` whose body cannot
+    /// raise, and the handler of a `try` whose body cannot raise, have no
+    /// incoming edge. A case for them reads operands no block defines, and
+    /// those stay live up to the function entry.
+    #[test]
+    fn unreachable_bytecode_gets_no_dispatch_case() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let _ = pyre_interpreter::builtins::new_builtin_module_dict();
+        for source in [
+            "def f(it):\n    try:\n        a, b = it\n    except ValueError as e:\n        return 1\n    return 2\n",
+            "def f(it):\n    try:\n        pass\n    except ValueError:\n        return 1\n    return 2\n",
+        ] {
+            let code = first_nested_function_code(source);
+            let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
+            let code = unsafe { &*(pyre_interpreter::w_code_get_ptr(w_code)) };
+            let live_vars = pyre_jit_trace::state::liveness_for(code as *const _);
+            assert!(
+                (0..code.instructions.len()).any(|py_pc| {
+                    is_python_instruction_start(code, py_pc) && !live_vars.is_reachable(py_pc)
+                }),
+                "fixture must contain unreachable bytecode: {source}"
+            );
+            let writer = CodeWriter::new();
+            let pyjit = writer.transform_graph_to_jitcode(code).unwrap();
+            let entry = pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code)
+                .next()
+                .expect("jitcode must have an op");
+            assert_eq!(entry.opname, "live");
+            let offset = majit_jitcode::liveness::decode_offset(&pyjit.jitcode.code, entry.pc + 1);
+            let all = pyre_jit_trace::assembler::all_liveness_snapshot();
+            assert!(majit_jitcode::liveness::liveness_record_is_complete(
+                &all, offset
+            ));
+            let mut live_r = Vec::new();
+            // SAFETY: the record at `offset` was just checked to be complete.
+            unsafe {
+                majit_jitcode::jitcode::enumerate_vars(
+                    offset,
+                    &all,
+                    |_| {},
+                    |reg| live_r.push(reg as u16),
+                    |_| {},
+                );
+            }
+            live_r.sort_unstable();
+            let mut inputs = vec![
+                pyjit.metadata.portal_frame_reg,
+                pyjit.metadata.portal_ec_reg,
+            ];
+            inputs.sort_unstable();
+            assert_eq!(
+                live_r, inputs,
+                "only the frame and the ec are live at the entry of {source}"
+            );
+        }
     }
 
     #[test]

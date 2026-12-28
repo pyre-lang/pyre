@@ -6671,33 +6671,6 @@ fn allow_numbered_may_force_record<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>)
         && ctx.fbw_mode.allow_numbered_may_force
 }
 
-/// Whether a force of an enclosing inlined frame by this residual could not
-/// be recorded.
-///
-/// `do_residual_call` step 3 (`vrefs_after_residual_call` /
-/// `stop_tracking_virtualref`) writes a forced inline frame's folded locals
-/// before `direct_call_may_force`. Each store goes through
-/// `_nonstandard_virtualizable`, whose `implement_guard_value` resumes at the
-/// residual's own pc. A transparent helper has no such coordinate at a pc
-/// with no `-live-`. The call has run by then, so the walk refuses before it.
-fn forced_inline_callee_retire_is_unresumable<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-) -> bool {
-    if !ctx.fbw_mode.transparent_helper_subwalk {
-        return false;
-    }
-    let standard = ctx.trace_ctx.standard_virtualizable_box();
-    let folded_ancestor = inline_callee_shadow_states(ctx).iter().any(|state| {
-        state.borrow().callee_shadow.as_ref().is_some_and(|shadow| {
-            shadow.fold_frame_reg != u16::MAX
-                && shadow.frame_box != OpRef::NONE
-                && standard != Some(shadow.frame_box)
-        })
-    });
-    folded_ancestor && !super::resume_snapshot::helper_plain_guard_resumes_in_frame(ctx, op_pc)
-}
-
 /// `executor.execute_varargs` for one residual, then the caller's
 /// `record_after_execute` hook.
 ///
@@ -6878,10 +6851,6 @@ pub(crate) fn residual_call_refused_up_front<Sym: WalkSym>(
             )
         {
             Some(("may-force-in-transparent-helper", addr, 0))
-        } else if may_force_needs_helper_frame_resume(ctx, call_opcode, call_descr, addr)
-            && forced_inline_callee_retire_is_unresumable(ctx, op_pc)
-        {
-            Some(("may-force-under-folded-inline-callee", addr, 0))
         } else if first_effect_is_unresumable(
             ctx,
             call_descr,
@@ -8781,6 +8750,22 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         // and the bridge drain consult before `try_adopt_blackhole`.
         fbw_bump_executed_effect("residual");
         fbw_bump_heap_writing_effect("residual");
+    } else if helper != majit_ir::RuntimeHelperKind::ForIterNext
+        && !provably_side_effect_free
+        && !is_idempotent_gc_barrier
+        && !writes_gc_liveness_root_only
+        && may_force_needs_helper_frame_resume(ctx, call_opcode, call_descr, func_ptr as i64)
+    {
+        // `residual_call_refused_up_front` admits these only when the post-call
+        // guards resume in the helper, because the call may have run arbitrary
+        // code. A native `next` (`W_Map.next_w` over a builtin) returns a value
+        // and enters no user frame, so neither signal above sees it; uncounted,
+        // a later guard of the helper resumed at the CALL and ran `next` again.
+        // This is the guard-resume odometer alone. The opaque call may equally
+        // be a read (`w_array_bytes`), and the executed-effect odometer makes a
+        // declined sub-walk abandon the walk instead of residualizing its own
+        // CALL, which replays every effect applied before that CALL.
+        fbw_bump_heap_writing_effect("may_force_in_helper");
     }
     match exec_result {
         Ok(mut result_i64) => {
@@ -9746,7 +9731,7 @@ fn emit_folded_inline_callee_array_stores<Sym: WalkSym>(
 /// is not `registers_r[portal_frame_reg]`. `record_only` skips the concrete
 /// heap write (`vable_setarrayitem_record_only`); the portal arm passes false.
 /// Missing vable descrs leave the fold in place and return false.
-fn emit_shadow_slot_stores<Sym: WalkSym>(
+pub(super) fn emit_shadow_slot_stores<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     pc: usize,
     state: &WalkFrameState,
@@ -9795,40 +9780,40 @@ fn emit_shadow_slot_stores<Sym: WalkSym>(
         slots
     };
 
+    // `stop_tracking_virtualref` records VIRTUAL_REF_FINISH alone, and
+    // `optimize_VIRTUAL_REF_FINISH` forces the virtual without
+    // `_nonstandard_virtualizable`: an inlined callee's frame is another object
+    // than the portal's, so its box decides and no PTR_EQ guard is recorded.
+    let nonstandard = ctx.trace_ctx.standard_virtualizable_box() != Some(frame_box);
     for (slot, value, concrete) in slots {
         let index = ctx.trace_ctx.const_int(slot);
-        let store = vable_ops::with_replace_frames(ctx, |ctx| {
-            let nonstandard =
-                vable_ops::walker_nonstandard_virtualizable(ctx, pc, frame_box, &fdescr)?;
-            let stored = if record_only {
-                ctx.trace_ctx.vable_setarrayitem_record_only(
-                    nonstandard,
-                    pc,
-                    frame_box,
-                    index,
-                    slot,
-                    fdescr.clone(),
-                    adescr.clone(),
-                    value,
-                    concrete,
-                    false,
-                )
-            } else {
-                ctx.trace_ctx.vable_setarrayitem_checked(
-                    nonstandard,
-                    pc,
-                    frame_box,
-                    index,
-                    slot,
-                    fdescr.clone(),
-                    adescr.clone(),
-                    value,
-                    concrete,
-                    false,
-                )
-            };
-            Ok(stored)
-        })?;
+        let store = if record_only {
+            ctx.trace_ctx.vable_setarrayitem_record_only(
+                nonstandard,
+                pc,
+                frame_box,
+                index,
+                slot,
+                fdescr.clone(),
+                adescr.clone(),
+                value,
+                concrete,
+                false,
+            )
+        } else {
+            ctx.trace_ctx.vable_setarrayitem_checked(
+                nonstandard,
+                pc,
+                frame_box,
+                index,
+                slot,
+                fdescr.clone(),
+                adescr.clone(),
+                value,
+                concrete,
+                false,
+            )
+        };
         match store {
             VableArrayStore::Stored(_) => {}
             VableArrayStore::OutOfVable => {}

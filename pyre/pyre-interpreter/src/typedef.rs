@@ -2875,8 +2875,10 @@ pub(crate) unsafe fn stamp_new_descr_self(ns: PyObjectRef, type_obj: PyObjectRef
             let descr_slot = function_slot + 1;
             if qualname_unset {
                 let type_obj = pyre_object::gc_roots::shadow_stack_get(save_point + 1);
-                let qualname = format!("{}.{}", pyre_object::w_type_get_qualname(type_obj), key);
-                let w_qualname = pyre_object::w_str_new(&qualname);
+                let mut qualname = pyre_object::w_type_get_qualname(type_obj).to_owned();
+                qualname.push_str(".");
+                qualname.push_str(&key);
+                let w_qualname = pyre_object::w_str_from_wtf8(qualname);
                 let function = pyre_object::gc_roots::shadow_stack_get(function_slot);
                 crate::function::function_set_qualname(function, w_qualname);
             }
@@ -15189,8 +15191,8 @@ fn patch_getset_descriptor_metadata() {
                 // `w_objclass`; CPython 3.14 uses that owner for both
                 // __objclass__ and __qualname__, so prefer it here.
                 let owner = getset_descriptor_owner(descr);
-                let type_qualname = if owner.is_null() {
-                    "?".to_string()
+                let mut combined = if owner.is_null() {
+                    Wtf8Buf::from("?")
                 } else {
                     pyre_object::with_roots!(descr => descriptor_owner_qualname(owner))
                 };
@@ -15201,8 +15203,10 @@ fn patch_getset_descriptor_metadata() {
                 } else {
                     "<generic property>".to_string()
                 };
+                combined.push_str(".");
+                combined.push_str(&name);
                 let combined = pyre_object::with_roots!(
-                    descr => pyre_object::w_str_new_managed(&format!("{type_qualname}.{name}"))
+                    descr => pyre_object::w_str_from_wtf8_managed(combined)
                 );
                 pyre_object::typedef::w_getset_set_qualname(descr, combined);
                 Ok(combined)
@@ -15273,8 +15277,8 @@ unsafe fn getset_descriptor_owner(descr: PyObjectRef) -> PyObjectRef {
 /// The owner component used by CPython 3.14 descriptor `__qualname__`.
 /// Heap classes carry their compiler-stamped qualified name in their own
 /// namespace; static types fall back to the bare final component of tp_name.
-unsafe fn descriptor_owner_qualname(owner: PyObjectRef) -> String {
-    unsafe { pyre_object::w_type_get_qualname(owner) }.to_string()
+unsafe fn descriptor_owner_qualname(owner: PyObjectRef) -> Wtf8Buf {
+    unsafe { pyre_object::w_type_get_qualname(owner) }.to_owned()
 }
 
 /// `descrobject.c descr_repr`.
@@ -21305,14 +21309,14 @@ fn init_member_descriptor_type(ns: PyObjectRef) {
             }
             let name = unsafe { pyre_object::w_member_get_name(member) };
             let owner = unsafe { pyre_object::w_member_get_cls(member) };
-            let owner_qualname = if owner.is_null() {
-                "?".to_string()
+            let mut qualname = if owner.is_null() {
+                Wtf8Buf::from("?")
             } else {
-                unsafe { pyre_object::w_type_get_qualname(owner) }.to_string()
+                unsafe { descriptor_owner_qualname(owner) }
             };
-            Ok(pyre_object::w_str_new_managed(&format!(
-                "{owner_qualname}.{name}"
-            )))
+            qualname.push_str(".");
+            qualname.push_str(name);
+            Ok(pyre_object::w_str_from_wtf8_managed(qualname))
         },
         2,
     );

@@ -108,4 +108,82 @@ except TypeError as e:
     assert str(e) == "dict expected at most 1 argument, got 2", e
 else:
     raise AssertionError("two-arg constructor succeeded")
+
+
+# `a, b = o` / `UNPACK_SEQUENCE`: `_PyEval_UnpackIterableStackRef` rewrites the
+# TypeError only when the type has no `__iter__` and is not a sequence; pypy3
+# rewrites every TypeError raised while unpacking.
+N = 3000
+
+
+class Failing:
+    """Yields one item, then raises `error`; without one, a second item."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def __iter__(self):
+        yield 1
+        if self.error is not None:
+            raise self.error
+        yield 2
+
+
+class NoIterator:
+    def __iter__(self):
+        raise TypeError("no iterator")
+
+
+class NotIterable:
+    __iter__ = None
+
+
+class WrongIterator:
+    def __iter__(self):
+        return 5
+
+
+def unpack_type_errors():
+    """Only a TypeError about a non-iterable is replaced."""
+    seen = {}
+    for i in range(N):
+        for value in (
+            Failing((None, TypeError("late"), KeyError("late"))[i % 3]),
+            NoIterator() if i % 2 else [i, i],
+            NotIterable() if i % 5 == 0 else (i, i),
+            WrongIterator(),
+            i if i % 5 == 1 else map(abs, (i, i)),
+        ):
+            try:
+                a, b = value
+                outcome = "ok" if (a, b) in ((1, 2), (i, i)) else (a, b)
+            except (TypeError, KeyError) as e:
+                outcome = str(e)
+            seen[outcome] = seen.get(outcome, 0) + 1
+    assert seen == {
+        "ok": N // 3 + N // 2 + 2 * (N - N // 5),
+        "late": N // 3,
+        "'late'": N // 3,
+        "no iterator": N // 2,
+        "'NotIterable' object is not iterable": N // 5,
+        "WrongIterator.__iter__() must return an iterator, not int": N,
+        "cannot unpack non-iterable int object": N // 5,
+    }, seen
+
+
+unpack_type_errors()
+
+
+# `in` on `__contains__ = None`; pypy3 calls the None.
+class Refused(list):
+    __contains__ = None
+
+
+try:
+    1 in Refused()
+except TypeError as e:
+    assert str(e) == "'Refused' object is not a container", e
+else:
+    raise AssertionError("Refused is a container")
+
 print("OK")

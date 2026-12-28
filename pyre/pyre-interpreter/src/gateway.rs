@@ -2289,7 +2289,7 @@ fn builtin_names(
                 Some(r) if unsafe { pyre_object::typeobject::is_type(r) } => unsafe {
                     pyre_object::w_type_get_qualname(r)
                 },
-                _ => method_qualifier(owner.type_name),
+                _ => Wtf8::new(method_qualifier(owner.type_name)),
             };
             format!("{ty}.{}", code.name)
         }

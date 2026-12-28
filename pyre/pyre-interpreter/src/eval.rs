@@ -7566,8 +7566,8 @@ mod tests {
         // `find_best_base` gives VS StopIteration's instance layout even though
         // ValueError supplies `__new__`, so the instance carries that tag.
         assert_eq!(err.kind, PyErrorKind::StopIteration);
-        // The object walk answers from the MRO, independently of the tag.
-        assert!(crate::error::exception_object_matches_stop_iteration(exc));
+        // The class match answers from the MRO, independently of the tag.
+        assert!(crate::baseobjspace::operation_error_match_stop_iteration_mro(err.as_raw()));
         assert!(err.matches_stop_iteration());
         assert!(PyError::stop_iteration().matches_stop_iteration());
         assert!(!PyError::value_error("not exhausted").matches_stop_iteration());

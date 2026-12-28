@@ -7473,8 +7473,7 @@ pub(crate) fn type_new_take_qualname(w_type: PyObjectRef, ns: PyObjectRef) -> cr
             crate::type_methods::arg_type_name(value),
         )));
     }
-    let value = roots.pin_root(value);
-    check_surrogate(value)?;
+    let _ = roots.pin_root(value);
     unsafe {
         pyre_object::w_type_set_qualname(roots.get(base + 1), roots.get(base + 2));
         pyre_object::w_dict_delitem_str_no_proxy(roots.get(base), "__qualname__");

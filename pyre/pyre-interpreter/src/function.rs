@@ -2021,18 +2021,17 @@ pub unsafe fn fget_func_qualname(obj: PyObjectRef) -> PyObjectRef {
         // plain-name fallback.
         let qualname =
             if !func.w_new_self.is_null() && pyre_object::typeobject::is_type(func.w_new_self) {
-                format!(
-                    "{}.{}",
-                    pyre_object::w_type_get_qualname(func.w_new_self),
-                    function_get_name(obj)
-                )
+                let mut qualname = pyre_object::w_type_get_qualname(func.w_new_self).to_owned();
+                qualname.push_str(".");
+                qualname.push_str(function_get_name(obj));
+                qualname
             } else {
-                function_get_name(obj).to_owned()
+                Wtf8Buf::from(function_get_name(obj))
             };
         let _roots = pyre_object::gc_roots::push_roots();
         let _ = pyre_object::gc_roots::pin_root(obj);
         let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        let value = pyre_object::w_str_new_managed(&qualname);
+        let value = pyre_object::w_str_from_wtf8_managed(qualname);
         if value.is_null() {
             return value;
         }

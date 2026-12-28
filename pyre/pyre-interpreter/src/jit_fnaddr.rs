@@ -4358,17 +4358,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::exc_kind_discriminant",
         crate::opcode_ops::bh_w_exception_get_kind,
     );
-    // `exception_object_matches_stop_iteration` performs the cached
-    // StopIteration class lookup and MRO match for the caught exception
-    // object. Its residual call rides a C-ABI bridge that returns the boolean
-    // in the integer result slot. Emitted by `try_fuse_drain_match` for the
-    // drain loop's exception-edge subclass test.
-    cpa1!(
-        &mut entries,
-        "pyre_interpreter::error::exception_object_matches_stop_iteration",
-        "pyre_interpreter::exception_object_matches_stop_iteration",
-        crate::opcode_ops::bh_exception_object_matches_stop_iteration,
-    );
     // `is_reusable_ll_exc_instance` residualises over process-global
     // `OnceLock` prebuilt instances. Bind the word-ABI bridge: a raw
     // `-> bool` defines only the low byte of the result.

@@ -249,4 +249,34 @@ def remove_dead_weakref_hooked_getitem():
 
 
 remove_dead_weakref_hooked_getitem()
+
+
+def referent_type_name_survives_a_collection_in_the_namespace_lookup():
+    """The `__module__` lookup for the referent's type name runs a colliding
+    key's `__eq__`; the type can move before its qualified name is read.
+    """
+    import warnings
+
+    class Colliding:
+        def __hash__(self):
+            return hash("__module__")
+
+        def __eq__(self, other):
+            junk = [bytearray(64) for _ in range(20_000)]
+            gc.collect()
+            return False
+
+    for i in range(10):
+        qualname = "Outer.Inner%d" % i
+        namespace = {Colliding(): 1, "__qualname__": qualname, "__module__": "modu"}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            cls = type("Inner%d" % i, (), namespace)
+        obj = cls()
+        text = repr(weakref.ref(obj))
+        # `W_WeakrefBase.descr__repr__` prints the bare name.
+        assert "'modu.%s'" % qualname in text or "'Inner%d'" % i in text, text
+
+
+referent_type_name_survives_a_collection_in_the_namespace_lookup()
 print("OK")

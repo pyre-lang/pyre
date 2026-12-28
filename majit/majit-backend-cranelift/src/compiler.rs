@@ -14125,7 +14125,16 @@ impl CraneliftMut {
                     builder.switch_to_block(*label_block);
                     // A LABEL binds its REF arguments (`build_ref_root_slots`):
                     // each is a live box from here on, holding the value the
-                    // incoming edge passed.
+                    // incoming edge passed. No other box is live: `regalloc.py
+                    // prepare_op_label` runs over a trace whose ops after a
+                    // LABEL read only that LABEL's arguments. In a merged
+                    // function a box of the ops before this LABEL can have its
+                    // last use in a bridge placed after the loop body, so
+                    // `last_usage` alone would keep it live here, while an edge
+                    // from another bridge arrives without having refreshed it
+                    // across that bridge's collecting calls. The walk state of
+                    // its source guard brings the box back for its own bridge.
+                    defined_ref_vars.clear();
                     for arg in ops[op_idx].getarglist() {
                         if let Some(raw) = label_ref_arg_raw(&arg)
                             && !force_tokens.contains(&raw)
@@ -26449,6 +26458,152 @@ mod tests {
             "the bridge must collect and forward the reference"
         );
         assert_eq!(unsafe { *(moved.0 as *const u64) }, 0xB12D_6001);
+    }
+
+    /// Collect, then overwrite the emptied nursery, so an address from before
+    /// the collection no longer names an object.
+    extern "C" fn collect_and_scribble_nursery(_unused: i64) {
+        with_cranelift_gc_required(|gc| {
+            gc.collect_nursery();
+            for _ in 0..16 {
+                // Longer than the objects under test, so that their old
+                // addresses fall inside a filler, not on one.
+                let filler = gc.alloc_nursery_typed(0, 104);
+                unsafe { std::ptr::write_bytes(filler.0 as *mut u8, 0x5A, 104) };
+            }
+        });
+    }
+
+    /// `regalloc.py prepare_op_label`: after a LABEL only its arguments are
+    /// live. `q` is read by the ops before the inner LABEL and by the bridge
+    /// attached to their guard, which the merged function places after the
+    /// loop body. The bridge attached to the body's guard collects without `q`
+    /// and jumps back to the inner LABEL, whose next collecting call must not
+    /// trace the address `q` had before.
+    #[test]
+    fn merged_loop_body_does_not_root_boxes_from_before_its_label() {
+        let _test_gil = crate::test_gil();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let _const_ptr_guard = const_ptr_gc_test_guard();
+        let mut gc = MiniMarkGC::with_config(GcConfig {
+            nursery_size: 65536,
+            large_object_threshold: 1024,
+            ..GcConfig::default()
+        });
+        let type_id = gc.register_type(TypeInfo::simple(16));
+        assert_eq!(type_id, 0, "the filler objects use this type");
+        let p_root = gc.alloc_with_type(type_id, 16);
+        let q_root = gc.alloc_with_type(type_id, 16);
+        unsafe { *(p_root.0 as *mut u64) = 0xB12D_6002 };
+        let backend = backend_with_gc(gc);
+
+        let outer = make_label_descr(1_500_297);
+        let inner = make_label_descr(1_500_298);
+        let resume_descr = |types: Vec<Type>| {
+            let locs = (0..types.len()).map(|i| i as u16).collect();
+            let descr = mk_test_resume_guard_descr(types);
+            descr
+                .as_fail_descr()
+                .unwrap()
+                .set_rd_locs(majit_ir::RdLocs::from_vec(locs));
+            descr
+        };
+        let before_descr = resume_descr(vec![Type::Ref, Type::Ref, Type::Int]);
+        let body_descr = resume_descr(vec![Type::Ref, Type::Int]);
+        let exit_descr = resume_descr(vec![Type::Ref]);
+
+        let outer_inputs = vec![
+            InputArg::new_ref_rc(0),
+            InputArg::new_ref_rc(1),
+            InputArg::new_int_rc(2),
+        ];
+        let (p, q, n) = (
+            OpRef::input_arg_ref(0),
+            OpRef::input_arg_ref(1),
+            OpRef::input_arg_int(2),
+        );
+        let guard = |opcode, cond, descr: &DescrRef, failargs: &[OpRef]| {
+            let op = mk_op_with_descr(opcode, &[cond], OpRef::NONE.raw(), descr.clone(), &arena);
+            op.setfailargs(failargs.iter().map(|&arg| rb(arg)).collect());
+            op
+        };
+        let collect = || {
+            mk_op_with_descr(
+                OpCode::CallN,
+                &[
+                    OpRef::const_int(collect_and_scribble_nursery as *const () as usize as i64),
+                    OpRef::const_int(0),
+                ],
+                OpRef::NONE.raw(),
+                make_call_descr(vec![Type::Int], Type::Void),
+                &arena,
+            )
+        };
+        let transfer = |opcode, args: &[OpRef], target: &DescrRef| {
+            mk_op_with_descr(opcode, args, OpRef::NONE.raw(), target.clone(), &arena)
+        };
+        let ops = vec![
+            transfer(OpCode::Label, &[p, q, n], &outer),
+            mk_op(OpCode::IntEq, &[n, OpRef::const_int(100)], 3, &arena),
+            guard(
+                OpCode::GuardFalse,
+                OpRef::int_op(3),
+                &before_descr,
+                &[p, q, n],
+            ),
+            transfer(OpCode::Label, &[p, n], &inner),
+            mk_op(OpCode::IntGt, &[n, OpRef::const_int(0)], 4, &arena),
+            guard(OpCode::GuardTrue, OpRef::int_op(4), &exit_descr, &[p]),
+            mk_op(OpCode::IntEq, &[n, OpRef::const_int(2)], 5, &arena),
+            guard(OpCode::GuardFalse, OpRef::int_op(5), &body_descr, &[p, n]),
+            collect(),
+            mk_op(OpCode::IntSub, &[n, OpRef::const_int(1)], 6, &arena),
+            transfer(OpCode::Jump, &[p, OpRef::int_op(6)], &inner),
+        ];
+        let token = JitCellToken::new(1_500_297);
+        token.record_target_token(outer.clone());
+        token.record_target_token(inner.clone());
+        backend.compile_loop(&outer_inputs, &ops, &token).unwrap();
+        let entry = || {
+            token
+                .compiled
+                .get()
+                .unwrap()
+                .downcast_ref::<CompiledLoop>()
+                .unwrap()
+                .entry_code_ptr
+                .load(Ordering::Acquire)
+        };
+        let entry_before = entry();
+
+        let before_bridge = vec![
+            mk_op(OpCode::IntSub, &[n, OpRef::const_int(1)], 3, &arena),
+            transfer(OpCode::Jump, &[p, q, OpRef::int_op(3)], &outer),
+        ];
+        backend
+            .compile_bridge(as_fd(&before_descr), &outer_inputs, &before_bridge, &token)
+            .unwrap();
+
+        let body_inputs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
+        let body_n = OpRef::input_arg_int(1);
+        let body_bridge = vec![
+            collect(),
+            mk_op(OpCode::IntSub, &[body_n, OpRef::const_int(1)], 2, &arena),
+            transfer(OpCode::Jump, &[p, OpRef::int_op(2)], &inner),
+        ];
+        backend
+            .compile_bridge(as_fd(&body_descr), &body_inputs, &body_bridge, &token)
+            .unwrap();
+        assert_ne!(entry(), entry_before, "the bridges are merged");
+
+        let frame = backend.execute_token(
+            &token,
+            &[Value::Ref(p_root), Value::Ref(q_root), Value::Int(2)],
+        );
+        let moved = backend.get_ref_value(&frame, 0);
+        assert_ne!(moved, p_root);
+        assert_eq!(unsafe { *(moved.0 as *const u64) }, 0xB12D_6002);
     }
 
     /// gcreftracer.py gcrefs_trace: a later `assemble_bridge` must read the

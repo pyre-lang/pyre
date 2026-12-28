@@ -2172,14 +2172,6 @@ pub extern "C" fn bh_w_exception_get_kind(evalue: i64) -> i64 {
     ))
 }
 
-/// C-ABI residual bridge for `exception_object_matches_stop_iteration`: the
-/// caught exception value rides in through the integer arg slot, the
-/// [`bh_w_exception_get_kind`] twin; its boolean result rides back in the
-/// integer result slot.
-pub extern "C" fn bh_exception_object_matches_stop_iteration(evalue: i64) -> i64 {
-    crate::error::exception_object_matches_stop_iteration(evalue as usize as PyObjectRef) as i64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
