@@ -597,6 +597,13 @@ impl W_TextIOWrapper {
         );
     }
 
+    /// `DecodeBuffer.reset`. Residual: `decoded` is stored inline, and the address of an inline
+    /// struct inside a GC object is not a value the JIT can hold.
+    #[majit_macros::dont_look_inside]
+    fn reset_decoded(&mut self) {
+        self.decoded.reset();
+    }
+
     /// PyPy `W_TextIOWrapper._set_encoder_decoder`.
     fn set_encoder_decoder(&mut self, codec: PyObjectRef) -> Result<(), crate::PyError> {
         let _roots = pyre_object::gc_roots::push_roots();
@@ -1111,7 +1118,7 @@ impl W_TextIOWrapper {
             this.publish_refs();
             this.line_buffering = line_buffering;
             this.write_through = write_through;
-            this.decoded.reset();
+            this.reset_decoded();
             this.snapshot = None;
             this.pending_bytes = None;
             this.pending_bytes_count = 0;

@@ -15484,6 +15484,28 @@ mod tests {
         );
     }
 
+    /// `#[pyre_class(..., user_layout)]` `allocate_instance` emits a word-ABI
+    /// trampoline into HELPER_FNADDRS, distinct from the same class's
+    /// `allocate`.
+    #[test]
+    fn jit_trace_fnaddrs_covers_allocate_instance() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        let instance_full = "pyre_object::functional::W_Enumerate::allocate_instance";
+        let instance_short = "functional::W_Enumerate::allocate_instance";
+        let allocate_full = "pyre_object::functional::W_Enumerate::allocate";
+        for path in [instance_full, instance_short, allocate_full] {
+            let addr = *bindings
+                .get(path)
+                .unwrap_or_else(|| panic!("missing {path}"));
+            assert_ne!(addr, 0, "{path} must be a real fnaddr");
+        }
+        assert_eq!(bindings[instance_full], bindings[instance_short]);
+        assert_ne!(
+            bindings[instance_full], bindings[allocate_full],
+            "allocate_instance must keep a distinct address from allocate"
+        );
+    }
+
     /// `w_bytes_from_bytes` is a slice entry; residual calls pass the
     /// pointer/length words.
     #[test]

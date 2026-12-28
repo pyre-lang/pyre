@@ -79,7 +79,8 @@ pub enum ArgConversion {
         by_ref: bool,
         mutable: bool,
     },
-    /// By-value `String` / `Wtf8Buf` built from one STR word.
+    /// A `Wtf8Buf` is built from one STR word; a `String` is moved out of
+    /// the raw header (`ResultConversion::StringHeader`), which is then freed.
     OwnedStr {
         wtf8: bool,
     },

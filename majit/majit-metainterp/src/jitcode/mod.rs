@@ -898,6 +898,9 @@ impl JitCode {
     /// (`pyjitpl.py` `setup_call` / `fill_registers`). That read is
     /// flow-insensitive, so the answer may be `true` for a body that cannot
     /// stop, never `false` for one that can through a constant funcptr.
+    /// A callee without a callable address whose body contains `abort` also
+    /// answers true: the blackhole byte-interprets that body and cannot
+    /// finish it.
     pub fn blackhole_may_reject_unresolved_call(&self) -> bool {
         *self
             .blackhole_may_reject_unresolved_call
@@ -1050,7 +1053,9 @@ pub fn compute_reachable_symbolic_residuals(root: &JitCode) -> ReachableSymbolic
 }
 
 /// Uncached form of [`JitCode::blackhole_may_reject_unresolved_call`]. With
-/// `root_starts`, only those instruction starts of `root` are read.
+/// `root_starts`, only those instruction starts of `root` are read. A non-root
+/// body whose read starts include `abort` answers true: that callee is
+/// byte-interpreted and cannot be finished.
 pub fn compute_blackhole_may_reject_unresolved_call(
     root: &JitCode,
     root_starts: Option<&[usize]>,
@@ -1088,6 +1093,7 @@ pub fn compute_blackhole_may_reject_unresolved_call(
             Some(root_starts) if first => root_starts.to_vec(),
             _ => starts.iter().copied().collect(),
         };
+        let is_root = first;
         first = false;
         let num_regs_i = jitcode.num_regs_i();
         let register_sources = int_register_constant_sources(
@@ -1100,6 +1106,9 @@ pub fn compute_blackhole_may_reject_unresolved_call(
             let Some(&opcode) = jitcode.code.get(pc) else {
                 continue;
             };
+            if !is_root && opcode == insns::BC_ABORT {
+                return true;
+            }
             if is_residual_call(opcode) {
                 let Some(&funcptr_reg) = jitcode.code.get(pc + 1) else {
                     continue;
@@ -2240,6 +2249,39 @@ mod tests {
         assert!(
             !reject(vec![BC_RESIDUAL_CALL_R_V, 1, 0, 0, 0], vec![real], vec![0],),
             "no int arguments, real funcptr"
+        );
+    }
+
+    /// A callee without a callable address whose body has `abort` is
+    /// byte-interpreted and cannot be finished; the same op in the root
+    /// alone does not change the answer.
+    #[test]
+    fn blackhole_may_reject_unresolved_call_on_abort_in_a_callee() {
+        let _test_gil = crate::test_gil();
+        let mut callee = JitCodeBuilder::new();
+        callee.abort();
+        let callee = std::sync::Arc::new(callee.finish());
+        assert!(
+            !majit_jitcode::codewriter::call::is_callable_fnaddr(callee.fnaddr),
+            "the callee has no callable address, so the blackhole byte-interprets it"
+        );
+
+        let mut root = JitCodeBuilder::new();
+        let descr = root.add_sub_jitcode_arc(std::sync::Arc::clone(&callee));
+        root.inline_call(descr);
+        root.void_return();
+        let root = root.finish();
+        assert!(
+            root.blackhole_may_reject_unresolved_call(),
+            "an inline call into an abort body without a callable address rejects"
+        );
+
+        let mut abort_root = JitCodeBuilder::new();
+        abort_root.abort();
+        let abort_root = abort_root.finish();
+        assert!(
+            !abort_root.blackhole_may_reject_unresolved_call(),
+            "abort in the root alone does not change the answer"
         );
     }
 

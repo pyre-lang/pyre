@@ -32467,6 +32467,60 @@ fn dummy_handoff(name: &str, pc: usize) -> AbortHandoffFrame {
     AbortHandoffFrame { miframe, banks }
 }
 
+#[test]
+fn a_level_resuming_on_an_abort_op_may_stop_the_blackhole() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let frame_at = |name: &str, code: Vec<u8>, pc: usize| {
+        let runtime_jc = majit_metainterp::jitcode::JitCode::new(name);
+        runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code,
+            startpoints: Some([0_usize].into_iter().collect()),
+            ..Default::default()
+        });
+        majit_metainterp::MIFrame::new(std::sync::Arc::new(runtime_jc), pc)
+    };
+
+    let mut abort_code = live();
+    let abort_pc = abort_code.len();
+    abort_code.extend(abort_op());
+    assert!(
+        super::level_may_stop_blackhole(
+            &frame_at("abort-after-live", abort_code.clone(), 0),
+            false,
+            None
+        ),
+        "live then abort: resume at pc 0 skips live and stops on abort"
+    );
+    assert!(
+        super::level_may_stop_blackhole(
+            &frame_at("abort-after-live", abort_code, abort_pc),
+            false,
+            None
+        ),
+        "resume on the abort op itself stops the blackhole"
+    );
+
+    let mut ret_code = live();
+    let ret_pc = ret_code.len();
+    ret_code.extend(void_return());
+    assert!(
+        !super::level_may_stop_blackhole(
+            &frame_at("void-return-after-live", ret_code.clone(), 0),
+            false,
+            None
+        ),
+        "live then void_return is not a stop"
+    );
+    assert!(
+        !super::level_may_stop_blackhole(
+            &frame_at("void-return-after-live", ret_code, ret_pc),
+            false,
+            None
+        ),
+        "resume on void_return is not a stop"
+    );
+}
+
 /// `WalkFrameState::ptr_eq` is the per-activation identity
 /// (`attach_live_caller` / `MetaInterp.newframe`). Recursion can put the
 /// same helper jitcode on the stack twice, so jitcode index alone is not

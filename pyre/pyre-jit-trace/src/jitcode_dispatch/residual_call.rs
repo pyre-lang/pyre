@@ -2495,6 +2495,8 @@ pub(crate) fn prepare_force_quasi_immutable_abort<Sym: WalkSym>(
 /// callee's exception to the landing catch (`_run_forever`).
 /// An `OperatorTail` opens with an `inline_call_*` that only names the
 /// return register and never runs.
+/// `abort` is an op the codewriter could not lower; a frame that resumes on one stops
+/// there.
 pub(crate) fn level_may_stop_blackhole(
     frame: &majit_metainterp::MIFrame,
     in_flight_callee_may_raise: bool,
@@ -2506,6 +2508,17 @@ pub(crate) fn level_may_stop_blackhole(
     // executed CALL, `blackhole_scan_root_pcs` starts at `pc` so that
     // CALL is not re-dispatched; `catch_predecessor_is_reachable` then
     // skips only that call's landing catch.
+    let mut pc = frame.pc;
+    while let Some(op) = decode_op_at(&frame.jitcode.code, pc) {
+        if op.opname == "live" {
+            pc = op.next_pc;
+            continue;
+        }
+        if op.opname == "abort" {
+            return true;
+        }
+        break;
+    }
     if remaining_param_fed_residual_uncallable(frame, in_flight_callee_may_raise, banks) {
         return true;
     }
