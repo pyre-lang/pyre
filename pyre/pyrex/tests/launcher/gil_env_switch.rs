@@ -454,6 +454,36 @@ fn loops_compiled_running(source_name: &str, source: &str, env: &[(&str, &str)])
 }
 
 #[test]
+fn pyre_gil_zero_threads_read_the_closed_type_table() {
+    let source = r#"
+import gc
+import threading
+
+barrier = threading.Barrier(8)
+lengths = []
+
+def read():
+    barrier.wait()
+    lengths.append(len(gc.get_typeids_list()))
+
+threads = [threading.Thread(target=read) for _ in range(8)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+print(len(lengths), len(set(lengths)))
+"#;
+    for jit in ["0", "1"] {
+        let env = [("PYRE_GIL", "0"), ("PYRE_JIT", jit)];
+        assert_eq!(
+            stdout_of_source_timeout("typeids_threads", source, &env, 60),
+            "8 1",
+            "PYRE_JIT={jit}"
+        );
+    }
+}
+
+#[test]
 fn pyre_gil_zero_compiles_loops() {
     for (name, env) in [
         ("gil_env_switch_jit_loop_on.py", &[][..]),

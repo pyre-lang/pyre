@@ -16155,8 +16155,17 @@ fn install_build_time_liveness_before_trace(meta: &majit_metainterp::MetaInterpS
 /// thread can come in meanwhile. Without the GIL a second thread would wait in
 /// a `Once` for this one, which can stop there for a collection that waits for
 /// the second thread. So the setup is done while there is one thread.
+///
+/// `framework.py finish_tables` closes the type table before the program runs
+/// too, with or without a JIT. `ensure_type_registry_closed` checks, stamps the
+/// remaining descrs and freezes in separate steps, so two threads must not be
+/// in it together.
 fn finish_setup_before_first_thread() {
-    if !majit_gc::rgil::gil_disabled() || pyre_jit_env_disabled() || jit_is_off() {
+    if !majit_gc::rgil::gil_disabled() {
+        return;
+    }
+    majit_gc::ensure_type_registry_closed();
+    if pyre_jit_env_disabled() || jit_is_off() {
         return;
     }
     let (driver, _) = driver_pair();
