@@ -20721,12 +20721,8 @@ impl<'a> Transformer<'a> {
             return false;
         }
         self.callcontrol.as_deref().is_some_and(|cc| {
-            cc.target_to_path_and_graph(target).is_some_and(|(_, g)| {
-                g.return_is_str
-                    && g.return_class_root
-                        .as_deref()
-                        .is_some_and(crate::front::mir::is_rust_heap_string_root)
-            })
+            cc.target_to_path_and_graph(target)
+                .is_some_and(|(_, g)| g.returns_str_for_rust_string())
         })
     }
 

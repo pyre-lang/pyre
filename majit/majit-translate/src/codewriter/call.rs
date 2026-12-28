@@ -15095,6 +15095,10 @@ impl CallControl {
             .cloned()
             .unwrap_or_else(|| resolved_path.canonical_key());
         shell.fnaddr = fnaddr;
+        shell.fnaddr_returns_rust_string = self
+            .function_graphs
+            .get(&path)
+            .is_some_and(|graph| graph.returns_str_for_rust_string());
         shell.fnaddr_reloc = Some(crate::jitcode::ConstIRelocKind::FnAddr {
             path: reloc_path.clone(),
             symbolic,
@@ -40576,6 +40580,26 @@ mod tests {
                 symbolic: false,
             })
         );
+    }
+
+    /// The shell records whether the function's address answers a raw `String`
+    /// header where the graph returns `STR`. A `&str` function has no `String`
+    /// root, and a `String` graph that still returns the header matches its
+    /// address.
+    #[test]
+    fn get_jitcode_shell_records_a_rust_string_result() {
+        let marked = |return_is_str: bool, root: Option<&str>| {
+            let mut cc = CallControl::new();
+            let path = CallPath::from_segments(["helpers", "type_name"]);
+            let mut graph = FunctionGraph::new("type_name");
+            graph.return_is_str = return_is_str;
+            graph.return_class_root = root.map(str::to_string);
+            cc.register_function_graph(path.clone(), graph);
+            cc.get_jitcode(&path).fnaddr_returns_rust_string
+        };
+        assert!(marked(true, Some("string::String")));
+        assert!(!marked(true, None));
+        assert!(!marked(false, Some("string::String")));
     }
 
     /// A look-inside graph whose host formal is `FrameAnchor` must not

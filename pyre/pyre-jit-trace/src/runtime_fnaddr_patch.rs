@@ -161,7 +161,8 @@ pub fn patch_constants_i_fnaddrs(jitcodes: &mut [Arc<JitCode>]) {
 /// Clear `JitCode.fnaddr` where the address cannot be called with one word
 /// per argument and one result register
 /// ([`pyre_interpreter::is_abi_unsound_argument_residual`] /
-/// [`pyre_interpreter::is_abi_unsound_result_residual`]).
+/// [`pyre_interpreter::is_abi_unsound_result_residual`]), or where it returns
+/// the raw header of a Rust `String` (`JitCode.fnaddr_returns_rust_string`).
 ///
 /// `bhimpl_inline_call_*` calls `jitcode.fnaddr`. A helper that returns
 /// `Option<i64>` answers its discriminant there, where the jitcode's own
@@ -177,7 +178,8 @@ pub fn clear_abi_unsound_fnaddrs(jitcodes: &mut [Arc<JitCode>]) {
     for arc in jitcodes.iter_mut() {
         let addr = arc.fnaddr as usize;
         if arc.try_body().is_none()
-            || !(pyre_interpreter::is_abi_unsound_argument_residual(addr)
+            || !(arc.fnaddr_returns_rust_string
+                || pyre_interpreter::is_abi_unsound_argument_residual(addr)
                 || pyre_interpreter::is_abi_unsound_result_residual(addr))
         {
             continue;
@@ -2760,17 +2762,30 @@ mod tests {
             jitcode("unsound", unsound, true),
             jitcode("sound", sound, true),
             jitcode("unsound_without_body", unsound, false),
+            jitcode("rust_string", sound, true),
         ];
+        Arc::get_mut(&mut callees[3])
+            .unwrap()
+            .fnaddr_returns_rust_string = true;
 
         clear_abi_unsound_fnaddrs(&mut callees);
 
         assert_eq!(callees[0].fnaddr, 0);
         assert_eq!(callees[1].fnaddr, sound);
         assert_eq!(callees[2].fnaddr, unsound);
+        assert_eq!(callees[3].fnaddr, 0);
 
         let mut jcs = unpatched_production_jitcodes();
         patch_constants_i_fnaddrs(&mut jcs);
         clear_abi_unsound_fnaddrs(&mut jcs);
+        // `object_functionstr_type_name` returns a `String`; the message
+        // builders that inline it read an `STR`.
+        let type_name = jcs
+            .iter()
+            .find(|jc| jc.name == "object_functionstr_type_name")
+            .expect("the TypeError builders inline object_functionstr_type_name");
+        assert!(type_name.fnaddr_returns_rust_string);
+        assert_eq!(type_name.fnaddr, 0);
         for jc in jcs.iter().filter(|jc| jc.try_body().is_some()) {
             let addr = jc.fnaddr as usize;
             assert!(
