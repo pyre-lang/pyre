@@ -1,4 +1,7 @@
-# pyre-check: max-pypy-ratio=12
+# pyre-check: max-pypy-ratio=8
+# CI readings on dynasm and cranelift, 2026-12-27 and 28: Linux 3.2x-5.3x,
+# macOS 2.4x-3.0x. The floor, a fourth of the ceiling, sits under the fastest.
+#
 # An `except E as e:` handler whose exception variable `e` is captured by a
 # nested function makes `e` a cell variable, so the implicit handler cleanup
 # emits DELETE_DEREF (clear the cell contents) rather than DELETE_FAST. The
