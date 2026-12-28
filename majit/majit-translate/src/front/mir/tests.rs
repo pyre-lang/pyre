@@ -7610,12 +7610,13 @@ fn through_links(graph: &FunctionGraph, var: &Variable) -> Variable {
     var
 }
 
-/// `w_list_getslice` copies `i64`, `f64`, byte string and text string items
-/// through `copy_unwrapped_range<T>(&[T], ..)`. Each call passes the word its
-/// own instance declares (`callparse.py` `getrinputs`): the address of the
-/// items, annotated as an integer. Object items do not take this path.
+/// `switch_to_object_strategy` boxes `i64` items through
+/// `boxed_from_ints(&[i64], ..)`, and `splice_rooted_int_items` calls the `i64`
+/// instance of `donor_slice_aliases_receiver<T>(&[T], &[T])`. Each call passes
+/// the word its callee declares (`callparse.py` `getrinputs`): the address of
+/// the items, annotated as an integer.
 #[test]
-fn w_list_getslice_passes_each_instance_its_declared_slice() {
+fn each_item_slice_call_passes_its_declared_word() {
     use crate::front::mir::value_type_bank;
     use crate::model::{CallTarget, LinkArg, OpKind};
 
@@ -7628,64 +7629,65 @@ fn w_list_getslice_passes_each_instance_its_declared_slice() {
         &[object],
         crate::HostStaticAddrs::default(),
         &["listobject"],
-        &["w_list_getslice"],
+        &[
+            "switch_to_object_strategy",
+            "splice_rooted_int_items",
+            "boxed_from_ints",
+        ],
     )
-    .expect("lower w_list_getslice");
+    .expect("lower the callers and the callee that is not generic");
     let bookkeeper = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
     bookkeeper.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
-    let graph = program
-        .functions
-        .iter()
-        .find(|function| function.name == "w_list_getslice")
-        .expect("w_list_getslice lowers")
-        .graph();
-    let ops = window_graph_ops(graph);
-    let mut lowered = 0;
-    for op in &ops {
-        let OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } = &op.kind
-        else {
-            continue;
-        };
-        let Some(leaf) = segments
-            .last()
-            .filter(|leaf| leaf.starts_with("copy_unwrapped_range"))
-        else {
-            continue;
-        };
-        let Some(LinkArg::Value(src)) = args.first() else {
-            panic!("{leaf} takes the slice first; graph={}", graph.dump());
-        };
-        let passed = map_or_producer_ty(graph, &through_links(graph, src));
-        // An instance the front rejects has no graph to compare with.
-        let Some(callee) = program
+    let mut lowered = std::collections::BTreeSet::new();
+    for name in ["switch_to_object_strategy", "splice_rooted_int_items"] {
+        let graph = program
             .functions
             .iter()
-            .find(|function| function.name == *leaf)
-        else {
-            continue;
-        };
-        lowered += 1;
-        let cells = crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells(
-            callee.graph(),
-            Some(&bookkeeper),
-        )
-        .unwrap_or_else(|error| panic!("{leaf} formals: {error:?}"));
-        assert!(
-            matches!(&cells[0], crate::annotator::model::SomeValue::Integer(_))
-                && value_type_bank(&passed) == value_type_bank(&ValueType::Unsigned),
-            "{leaf} declares {:?} and receives {passed:?}",
-            cells[0]
-        );
+            .find(|function| function.name == name)
+            .unwrap_or_else(|| panic!("{name} lowers"))
+            .graph();
+        let ops = window_graph_ops(graph);
+        for op in &ops {
+            let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let Some((leaf, callee_name)) = segments.last().and_then(|leaf| {
+                ["boxed_from_ints", "donor_slice_aliases_receiver"]
+                    .into_iter()
+                    .find(|name| leaf.starts_with(name))
+                    .map(|name| (leaf, name))
+            }) else {
+                continue;
+            };
+            let Some(LinkArg::Value(src)) = args.first() else {
+                panic!("{leaf} takes the slice first; graph={}", graph.dump());
+            };
+            let passed = map_or_producer_ty(graph, &through_links(graph, src));
+            let callee = program
+                .functions
+                .iter()
+                .find(|function| function.name == *leaf)
+                .unwrap_or_else(|| panic!("{leaf} lowers"));
+            lowered.insert(callee_name);
+            let cells = crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells(
+                callee.graph(),
+                Some(&bookkeeper),
+            )
+            .unwrap_or_else(|error| panic!("{leaf} formals: {error:?}"));
+            assert!(
+                matches!(&cells[0], crate::annotator::model::SomeValue::Integer(_))
+                    && value_type_bank(&passed) == value_type_bank(&ValueType::Unsigned),
+                "{leaf} declares {:?} and receives {passed:?}",
+                cells[0]
+            );
+        }
     }
-    assert!(
-        lowered > 1,
-        "more than one instance lowers, got {lowered}; graph={}",
-        graph.dump()
-    );
+    assert_eq!(lowered.len(), 2, "both callees are reached: {lowered:?}");
 }
 
 /// `Rvalue::Len` of leftover `&[u32]` is the pair length word.
@@ -20245,7 +20247,7 @@ fn absorb_struct_field_rows_replaces_empty_opaque_identity_rows() {
         "rlist::TypedItemsBlock".to_string(),
         vec![
             ("capacity".to_string(), "usize".to_string()),
-            ("items".to_string(), "[u64; 0]".to_string()),
+            ("items".to_string(), "[i64; 0]".to_string()),
         ],
     );
     src.fields.insert(
@@ -55221,7 +55223,7 @@ fn null_mut_of_typed_items_block_is_gcarray_nullptr() {
     use crate::model::{CallTarget, LinkArg, OpKind};
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
     let usize_ty = interior_usize();
-    let items = interior_array_zero(interior_u64());
+    let items = interior_array_zero(interior_i64());
     let block = interior_struct(
         0,
         &["lltypesystem", "rlist", "TypedItemsBlock"],
@@ -55296,8 +55298,8 @@ fn null_mut_of_typed_items_block_is_gcarray_nullptr() {
     assert_eq!(arr._gckind, GcKind::Gc, "nullptr is GcArray, not raw Array");
     assert_eq!(
         arr.OF,
-        LowLevelType::Unsigned,
-        "TypedItemsBlock [u64; 0] ITEM follows scalar_lltype(u64), got {:?}",
+        LowLevelType::Signed,
+        "TypedItemsBlock [i64; 0] ITEM follows scalar_lltype(i64), got {:?}",
         arr.OF
     );
     match &args[1] {
@@ -107856,13 +107858,12 @@ fn items_block_capacity_on_an_items_block_stays_a_call() {
     );
 }
 
-/// `float_to_int_or_float` is `source = float_items.as_slice();
-/// Vec::with_capacity(source.len())`. The as_slice fold used to keep
-/// only `block` (`ll_items`); `source.len()` then became
-/// `ll_fixed_length`. Record `l.length` (`ll_length`).
+/// `w_list_find_or_count_fast` is `items = float_items.as_slice();
+/// stop.min(items.len())`. The as_slice fold used to keep only `block`
+/// (`ll_items`); `items.len()` then became `ll_fixed_length`. Record `l.length` (`ll_length`).
 #[test]
 fn float_array_slice_len_reads_logical_len() {
-    let graph = lower_object_fn("pyre_object::listobject::float_to_int_or_float");
+    let graph = lower_object_fn("pyre_object::listobject::w_list_find_or_count_fast");
     let ops = graph_ops(&graph);
     let has_len = ops.iter().any(|op| {
         matches!(

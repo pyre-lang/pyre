@@ -8925,7 +8925,7 @@ impl Bookkeeper {
         // A declared two-field `{integer, [T; 0]}` is `GcArray` itself
         // (`lltype.py` `GcArray`): `rlist.py` `l.items`,
         // `rordereddict.py` `DICTENTRYARRAY = GcArray(DICTENTRY)`.
-        // A scalar-item tail (`TypedItemsBlock` `[u64; 0]`) is
+        // A scalar-item tail (`TypedItemsBlock` `[i64; 0]`) is
         // `SomePtr(GcArray(ITEM))` so `len` is `getarraysize` and
         // `getitem` is `getarrayitem` (`rptr.py` `PtrRepr.rtype_len`,
         // `llannotation.py` `pairtype(SomePtr, IntegerRepr)`). Projecting
@@ -14575,7 +14575,7 @@ mod tests {
             "lltypesystem::rlist::TypedItemsBlock".to_string(),
             vec![
                 ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64; 0]".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
             ],
         );
         reg.note_declared_gc_name("lltypesystem::rlist::TypedItemsBlock");
@@ -18470,7 +18470,7 @@ mod tests {
             "lltypesystem::rlist::TypedItemsBlock".to_string(),
             vec![
                 ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64; 0]".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
             ],
         );
         note_declared_gc(
@@ -18480,7 +18480,7 @@ mod tests {
         bk.set_struct_fields(Rc::new(reg));
 
         use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
-        let want_of = scalar_lltype("u64").expect("u64 is a Number");
+        let want_of = scalar_lltype("i64").expect("i64 is a Number");
         for spelling in [
             "lltypesystem::rlist::TypedItemsBlock",
             "*mut lltypesystem::rlist::TypedItemsBlock",
@@ -18493,7 +18493,7 @@ mod tests {
             match &ptr.ll_ptrtype.TO {
                 PtrTarget::Array(arr) => assert_eq!(
                     arr.OF, want_of,
-                    "{spelling} ITEM must follow scalar_lltype(u64), got {:?}",
+                    "{spelling} ITEM must follow scalar_lltype(i64), got {:?}",
                     arr.OF
                 ),
                 other => panic!("{spelling} must be Ptr(GcArray), got {other:?}"),
@@ -18611,7 +18611,7 @@ mod tests {
             "TypedItemsBlock".to_string(),
             vec![
                 ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64; 0]".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
             ],
         );
         note_declared_gc(&mut reg, &["TypedItemsBlock"]);
@@ -21957,7 +21957,7 @@ mod tests {
             items.to_string(),
             vec![
                 ("capacity".into(), "usize".into()),
-                ("items".into(), "[u64; 0]".into()),
+                ("items".into(), "[i64; 0]".into()),
             ],
         );
 

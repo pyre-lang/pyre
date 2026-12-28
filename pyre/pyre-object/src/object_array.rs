@@ -95,7 +95,7 @@ pub static PY_OBJECT_ARRAY_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
 /// numbers apart per call site is what let the two scalar-array tids be
 /// registered with `GcTypedArray`'s bare length word while the blocks actually
 /// allocated under them were [`TypedItemsBlock`]s: the two structs agree on
-/// 64-bit and differ by four bytes on wasm32, where the `[u64; 0]` items pad a
+/// 64-bit and differ by four bytes on wasm32, where the `[i64; 0]` items pad a
 /// 4-byte length prefix out to 8. Every minor-collection copy of an
 /// `rbigint._digits` block was then sized four bytes short and dropped the high
 /// half of its last digit.

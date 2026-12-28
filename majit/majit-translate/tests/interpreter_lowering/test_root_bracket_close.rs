@@ -934,7 +934,7 @@ fn a_constant_offset_bracket_is_scalar_replaced() {
     for name in [
         "w_range_iter_one_arg_new",
         "ll_listslice_inner",
-        "ll_listslice_new_int_list",
+        "ll_listslice_int",
         "install_ascii_items",
         "format_int_decimal",
     ] {
@@ -1597,12 +1597,12 @@ fn dict_operation_guard_ctor_is_not_a_residual_fnaddr() {
 }
 
 /// `int_ll_newlist` is `@oopspec("newlist(length)")`. After jtransform the
-/// call in `ll_listslice_new_int_list` is `new_array` of
+/// call in `ll_listslice_int` is `new_array` of
 /// `LIST_INT_ITEMS_ARRAY`, not a residual Call.
 #[test]
-fn ll_listslice_new_int_list_newlist_becomes_new_array() {
+fn ll_listslice_int_newlist_becomes_new_array() {
     let llbc = object_llbc();
-    let graph = lower_named(llbc, "ll_listslice_new_int_list");
+    let graph = lower_named(llbc, "ll_listslice_int");
     let mut cc = CallControl::new();
     for op in graph.blocks.iter().flat_map(|b| &b.operations) {
         let OpKind::Call {
@@ -2073,7 +2073,7 @@ fn mapdict_nth_key_and_value_lower_copied_pointer_items() {
 
 /// `_orig_ll_list_int_resize_hint_really` is the look_inside body the
 /// LIST_EXTEND unroll walks. Its `int_ll_newlist` must become `new_array`
-/// the same way `ll_listslice_new_int_list` does; a residual call aborts
+/// the same way `ll_listslice_int` does; a residual call aborts
 /// the helper subwalk at that pc.
 #[test]
 fn orig_ll_list_int_resize_hint_really_newlist_becomes_new_array() {

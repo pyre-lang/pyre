@@ -12059,7 +12059,7 @@ mod tests {
             owner.to_string(),
             vec![
                 ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64; 0]".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
             ],
         );
         fields.note_declared_gc_name(owner);
@@ -12111,7 +12111,7 @@ mod tests {
             registry_key.to_string(),
             vec![
                 ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64; 0]".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
             ],
         );
         fields.note_declared_gc_name(registry_key);
@@ -12155,7 +12155,7 @@ mod tests {
             owner.to_string(),
             vec![
                 ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64; 0]".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
             ],
         );
         fields.note_declared_gc_name(owner);
@@ -12402,13 +12402,24 @@ mod tests {
                 projected.join(" | ")
             );
         };
-        assert!(
-            matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
-            "typed_items_block_capacity Input must be Ptr(GcArray), got {:?}; harvest={}; inputs={}; arraylen={has_arraylen}; projected={}",
-            ptr.ll_ptrtype.TO,
-            harvest.join(" | "),
-            inputs.join(" | "),
-            projected.join(" | ")
+        let PtrTarget::Array(array) = &ptr.ll_ptrtype.TO else {
+            panic!(
+                "typed_items_block_capacity Input must be Ptr(GcArray), got {:?}; harvest={}; inputs={}; arraylen={has_arraylen}; projected={}",
+                ptr.ll_ptrtype.TO,
+                harvest.join(" | "),
+                inputs.join(" | "),
+                projected.join(" | ")
+            );
+        };
+        // `descr.py` `get_array_descr` keys on the ARRAY. A second key for the
+        // Integer list storage hides `list.int_setitem` stores from reads that
+        // reach the block through its declared type.
+        assert_eq!(
+            crate::codewriter::call::interned_array_gccache_key_of(array),
+            majit_ir::descr::interned_array_gccache_key(
+                majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY
+            ),
+            "TypedItemsBlock is the Integer list's GcArray(Signed), got {array:?}"
         );
         assert!(
             has_arraylen,
@@ -12558,7 +12569,7 @@ mod tests {
             owner.to_string(),
             vec![
                 ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64; 0]".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
             ],
         );
         bk.set_struct_fields(Rc::new(fields));

@@ -908,23 +908,15 @@ fn bigint_i64_try_from_real_declines_u32_result() {
 }
 
 /// PyPy's `ObjSpace.c_int_w` performs the same signed 32-bit bounds
-/// check explicitly. Anchor Rust's `i32::try_from(i64)` spelling in both
-/// the interpreter helper and the int-or-float list strategy: neither may
-/// retain an opaque core call, and both must keep a runtime Result tag.
+/// check explicitly. Anchor Rust's `i32::try_from(i64)` spelling in a
+/// `map_err` and in an `is_err` caller: neither may retain an opaque core
+/// call, and both must keep a runtime Result tag.
 #[test]
 fn i64_to_i32_try_from_real_sites_lower_to_checked_result() {
     use crate::model::{CallTarget, OpKind};
 
-    for (path, fname) in [
-        (
-            crate::runtime_names::artifacts::INTERPRETER_ULLBC,
-            "index_c_int_w",
-        ),
-        (
-            crate::runtime_names::artifacts::OBJECT_ULLBC,
-            "int_or_float_encode_int",
-        ),
-    ] {
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    for fname in ["index_c_int_w", "traceback_c_int_arg"] {
         let llbc = crate::test_support::load_ullbc(path);
         let graph = crate::test_support::lower_function(llbc, fname)
             .unwrap_or_else(|e| panic!("lower {fname}: {e:?}"));

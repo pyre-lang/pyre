@@ -61545,7 +61545,7 @@ mod tests {
         assert_eq!(ops[0].result, Some(result));
     }
 
-    /// `TypedItemsBlock` rust layout `{capacity: usize, items: [u64; 0]}`
+    /// `TypedItemsBlock` rust layout `{capacity: usize, items: [i64; 0]}`
     /// is IntegerListStrategy storage (`GcArray(Signed)`). `newlist(length)`
     /// emits `new_array` with `LIST_INT_ITEMS_ARRAY`, not the object
     /// `ItemsBlock` identity `newlist_clear` Fallback would mint.
@@ -61569,7 +61569,7 @@ mod tests {
             "TypedItemsBlock".to_string(),
             vec![
                 ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64; 0]".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
             ],
         );
         struct_fields.note_declared_gc_name("TypedItemsBlock");
