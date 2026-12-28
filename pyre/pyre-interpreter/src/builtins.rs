@@ -7467,11 +7467,10 @@ pub(crate) fn py_repr_clipped_200(
 ) -> Result<rustpython_wtf8::Wtf8Buf, crate::PyError> {
     const MAX_REPR_CODE_POINTS: usize = 200;
     let rendered = unsafe { crate::display::py_repr_wtf8(obj) }?;
-    let mut clipped = rustpython_wtf8::Wtf8Buf::new();
-    for point in rendered.code_points().take(MAX_REPR_CODE_POINTS) {
-        clipped.push(point);
-    }
-    Ok(clipped)
+    Ok(crate::display::truncate_code_points(
+        rendered,
+        MAX_REPR_CODE_POINTS,
+    ))
 }
 
 /// [3.15-spec] `typeobject.py _store_type_in_classcell` formats the
@@ -14788,6 +14787,28 @@ pub(crate) fn _string_to_int_or_long_unicode(
     parse_int_from_str(w_value(), &normalized, 10)
 }
 
+/// [`invalid_int_literal`] of a `str` subclass, whose `__repr__` can be
+/// app-level code.
+///
+/// [3.15-spec] the `__repr__` runs at the raise and its exception replaces the
+/// ValueError <-> `util.py wrap_parsestringerror` defers `%R` to the first
+/// message read, where `OpErrFmt` prints `<repr raised>` — `int(S("x"))` with
+/// a raising `S.__repr__`; evidence: v3.15.0 `Objects/longobject.c
+/// PyLong_FromUnicodeObject` (`PyErr_Format` `%.200R`) and `Python/errors.c
+/// _PyErr_FormatV`, which leaves the exception of the formatting in place.
+fn invalid_int_literal_app_repr(w_source: PyObjectRef, base: u32) -> crate::PyError {
+    match py_repr_clipped_200(w_source) {
+        Ok(repr) => {
+            let mut message = rustpython_wtf8::Wtf8Buf::from_string(format!(
+                "invalid literal for int() with base {base}: "
+            ));
+            message.push_wtf8(&repr);
+            crate::PyError::value_error(message)
+        }
+        Err(err) => err,
+    }
+}
+
 /// `wrap_parsestringerror(space, e, w_source)` — report the original Python
 /// source object, not the whitespace-trimmed or Unicode-normalized buffer the
 /// number parser consumes internally.
@@ -14803,7 +14824,11 @@ fn invalid_int_literal(w_source: PyObjectRef, base: u32) -> crate::PyError {
     // `_PyLong_FromBytes` renders the buffer it was handed through a fresh
     // `PyBytes_FromStringAndSize`, so a `bytearray` — or a subclass of either
     // — reports its contents as `b'-'` rather than its own repr.
-    let rendered = if unsafe { pyre_object::bytesobject::is_bytes_like(w_source) } {
+    let is_bytes_like = unsafe { pyre_object::bytesobject::is_bytes_like(w_source) };
+    if !is_bytes_like && !unsafe { pyre_object::is_exact_type(w_source, &pyre_object::STR_TYPE) } {
+        return invalid_int_literal_app_repr(w_source, base);
+    }
+    let rendered = if is_bytes_like {
         // Copy the contents out before allocating: the source is free to move
         // while the new object is built.
         let clipped = unsafe {

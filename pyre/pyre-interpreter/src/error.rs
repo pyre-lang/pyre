@@ -7045,16 +7045,15 @@ pub fn type_name_str(w_obj: PyObjectRef) -> &'static str {
 /// The `%R` operand of `error.py OpErrFmt._compute_value` as an rstr `STR`:
 /// `space.utf8_w(space.repr(value))`. Null when the allocation was refused.
 ///
-/// `py_repr_wtf8` renders into a host `Wtf8Buf`, which is not a translated
+/// [`format_obj_as_utf8`] renders into a host `Wtf8Buf`, which is not a translated
 /// value, so the conversion is one residual call.
 #[majit_macros::dont_look_inside]
 fn deferred_repr_storage(
     w_obj: PyObjectRef,
 ) -> *mut pyre_object::unicodeobject::UnicodeValueStorage {
-    // `py_repr_wtf8` allocates and may run Python; `w_obj` is not read again
+    // The conversion allocates and may run Python; `w_obj` is not read again
     // after it.
-    let source_repr = unsafe { crate::display::py_repr_wtf8(w_obj) }
-        .unwrap_or_else(|_| Wtf8Buf::from_string("<unprintable>".to_string()));
+    let source_repr = format_obj_as_utf8(w_obj, 'R');
     // [3.15-spec] `%.200R` precision the int-literal message uses: upstream
     // `OpErrFmt` renders the full repr; CPython 3.15
     // `PyLong_FromUnicodeObject` / `_PyLong_FromBytes` format `%.200R`; the

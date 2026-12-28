@@ -3091,7 +3091,7 @@ pub(crate) fn sre_match_repr_str(
     let (start, end) = span;
     let subj = unsafe { subject_of((*mp).w_string, (*mp).w_buffer) };
     let w_match_str = RootedObject::pin(slice_subject(subj, span, w_none()));
-    let matchrepr = truncate_code_points(
+    let matchrepr = crate::display::truncate_code_points(
         unsafe { crate::display::py_repr_wtf8(w_match_str.get()) }?,
         50,
     );
@@ -3100,26 +3100,6 @@ pub(crate) fn sre_match_repr_str(
         matchrepr,
         ">",
     ))
-}
-
-/// The first `limit` code points of `text`, for the repr truncations that
-/// `str[:limit]` performs on a subject that may hold a lone surrogate
-/// (`interp_sre.py W_SRE_Pattern.repr_w` `space.getslice(..., 0, 200)`).
-fn truncate_code_points(text: rustpython_wtf8::Wtf8Buf, limit: usize) -> rustpython_wtf8::Wtf8Buf {
-    let src: &rustpython_wtf8::Wtf8 = &text;
-    let nbytes = src.as_bytes().len();
-    let mut pos = 0usize;
-    let mut n = 0usize;
-    while n < limit && pos < nbytes {
-        pos = pyre_object::rutf8::next_codepoint_pos(src, pos);
-        n += 1;
-    }
-    if pos >= nbytes {
-        return text;
-    }
-    let mut out = rustpython_wtf8::Wtf8Buf::new();
-    out.push_wtf8(unsafe { rustpython_wtf8::Wtf8::from_bytes_unchecked(&src.as_bytes()[..pos]) });
-    out
 }
 
 fn sre_match_repr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -3173,7 +3153,7 @@ pub(crate) fn sre_pattern_repr_str(
     mut pat: PyObjectRef,
 ) -> Result<rustpython_wtf8::Wtf8Buf, crate::PyError> {
     let mut w_pattern = unsafe { (*(pat as *const W_SRE_Pattern)).w_pattern };
-    let u = truncate_code_points(
+    let u = crate::display::truncate_code_points(
         pyre_object::with_roots!(pat, w_pattern => unsafe { crate::display::py_repr_wtf8(w_pattern) })?,
         200,
     );
