@@ -2252,8 +2252,13 @@ unsafe fn memoryview_release_buffer_wrapper(wrapper: PyObjectRef) {
         let returned_owner = w_memoryview_obj(r_mv);
         let r_obj = pyre_object::gc_roots::shadow_stack_get(sp + 2);
         if !std::ptr::eq(returned_owner, r_obj) {
+            // The lookup can collect.
             if let Some(descr) = memoryview_python_release_descr(r_obj) {
-                memoryview_call_python_release_unraisable(r_obj, r_mv, descr);
+                memoryview_call_python_release_unraisable(
+                    pyre_object::gc_roots::shadow_stack_get(sp + 2),
+                    pyre_object::gc_roots::shadow_stack_get(sp + 1),
+                    descr,
+                );
             }
         } else if !w_memoryview_released(r_mv) {
             // The Python release override runs app-level code and collects,
