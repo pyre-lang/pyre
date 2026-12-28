@@ -524,8 +524,10 @@ Known divergences, each documented at its definition:
   from the `PyMem_*` family is a different allocator's and must go back to
   `PyMem_Free`. A request smaller than a `PyObject` header is rounded up to
   one, because freeing a block clears that header;
-- `PyList_New(n)` fills the slots with `None` rather than NULL, `PyTuple_New(n)`
-  leaving them NULL as CPython does;
+- `PyList_New(n)` fills the slots with `None` rather than NULL. `PyTuple_New(n)`
+  leaves them NULL as CPython does, and has no interpreter object until the
+  tuple is first read as a value. `PyTuple_SetItem` raises `SystemError` from
+  then on;
 - the locale codec converts as UTF-8 rather than as whatever `LC_CTYPE`
   names: pyre reads no locale, and the filesystem encoding it does have is
   UTF-8 on the platforms this builds for. A process started under a non-UTF-8

@@ -23,11 +23,11 @@ use crate::translator::rtyper::lltypesystem::lltype::{
 };
 use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, CWCHARP};
 use crate::translator::rtyper::lltypesystem::rstr::{
-    STRPTR, UNICODEPTR, build_ll_mallocstr_helper_graph, chars_array_ptr_lltype_from_strptr,
-    copy_contents_helper, copy_raw_to_string_helper, jit_isconstant_intrinsic_funcptr,
-    struct_lltype_from_strptr,
+    STRPTR, UNICODEPTR, build_ll_mallocstr_helper_graph, copy_contents_helper,
+    copy_raw_to_string_helper, jit_isconstant_intrinsic_funcptr, struct_lltype_from_strptr,
 };
 use crate::translator::rtyper::rbuilder;
+use crate::translator::rtyper::rlist::emit_debug_assert;
 use crate::translator::rtyper::rmodel::{
     PtrRepr, RTypeResult, Repr, ReprState, gc_flavor_const, lowlevel_type_const,
 };
@@ -562,7 +562,7 @@ fn build_ll_shrink_array_helper_graph(
         );
         for offset in &offsets {
             let c_offset = constant_with_lltype(
-                ConstValue::AddressOffset(offset.clone()),
+                ConstValue::address_offset(offset.clone()),
                 LowLevelType::Signed,
             );
             adr = genop(
@@ -628,11 +628,82 @@ fn ll_shrink_array_helper(
     )
 }
 
+/// `ll_assert(v_left <opname> v_right, msg)` of two integers.
+fn emit_ll_assert_int(
+    block: &BlockRef,
+    opname: &str,
+    v_left: &Variable,
+    v_right: Hlvalue,
+    msg: &'static str,
+) {
+    let ok = variable_with_lltype("ok", LowLevelType::Bool);
+    block.borrow_mut().operations.push(SpaceOperation::new(
+        opname,
+        vec![Hlvalue::Variable(v_left.clone()), v_right],
+        Hlvalue::Variable(ok.clone()),
+    ));
+    emit_debug_assert(block, ok, msg);
+}
+
+/// The operation on `buf.chars[..]`: `chars` is a raw array inlined into a GC
+/// structure, so `buf.chars` is an interior pointer (`_ptr._expose`,
+/// `lltype.py`) and its uses are the operations of `InteriorPtrRepr`
+/// (`rptr.py`) on `buf`.
+fn emit_interior_chars(
+    block: &BlockRef,
+    opname: &str,
+    buf: &Variable,
+    rest: &[&Variable],
+    result: Variable,
+) {
+    let mut args = vec![
+        Hlvalue::Variable(buf.clone()),
+        constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
+    ];
+    args.extend(rest.iter().map(|&v| Hlvalue::Variable(v.clone())));
+    block.borrow_mut().operations.push(SpaceOperation::new(
+        opname,
+        args,
+        Hlvalue::Variable(result),
+    ));
+}
+
+/// `len(buf.chars)`.
+fn emit_len_chars(block: &BlockRef, buf: &Variable) -> Variable {
+    let length = variable_with_lltype("length", LowLevelType::Signed);
+    emit_interior_chars(block, "getinteriorarraysize", buf, &[], length.clone());
+    length
+}
+
+/// `buf.chars[index]`.
+fn emit_get_char(
+    block: &BlockRef,
+    buf: &Variable,
+    index: &Variable,
+    char_lltype: &LowLevelType,
+) -> Variable {
+    let ch = variable_with_lltype("char", char_lltype.clone());
+    emit_interior_chars(block, "getinteriorfield", buf, &[index], ch.clone());
+    ch
+}
+
+/// `buf.chars[index] = ch`.
+fn emit_set_char(block: &BlockRef, buf: &Variable, index: &Variable, ch: &Variable) {
+    emit_interior_chars(
+        block,
+        "setinteriorfield",
+        buf,
+        &[index, ch],
+        variable_with_lltype("v", LowLevelType::Void),
+    );
+}
+
 /// Synthesise `ll_shrink_final(ll_builder)` (`rbuilder.py`):
 ///
 /// ```python
 /// final_size = ll_builder.current_pos
-/// ll_assert(final_size <= ll_builder.total_size, "...")   # debug-only, omitted
+/// ll_assert(final_size <= ll_builder.total_size,
+///           "final_size > ll_builder.total_size?")
 /// buf = rgc.ll_shrink_array(ll_builder.current_buf, final_size)
 /// ll_builder.current_buf = buf
 /// ll_builder.current_end = final_size
@@ -674,6 +745,22 @@ pub fn build_ll_shrink_final_helper_graph(
         ],
         Hlvalue::Variable(final_size.clone()),
     ));
+    let total_size = variable_with_lltype("total_size", LowLevelType::Signed);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![
+            Hlvalue::Variable(ll_builder.clone()),
+            void_field_const("total_size"),
+        ],
+        Hlvalue::Variable(total_size.clone()),
+    ));
+    emit_ll_assert_int(
+        &startblock,
+        "int_le",
+        &final_size,
+        Hlvalue::Variable(total_size),
+        "final_size > ll_builder.total_size?",
+    );
     // buf = rgc.ll_shrink_array(ll_builder.current_buf, final_size)
     let old_buf = variable_with_lltype("old_buf", buf_lltype.clone());
     startblock.borrow_mut().operations.push(SpaceOperation::new(
@@ -753,7 +840,7 @@ pub fn build_ll_shrink_final_helper_graph(
 /// (the trailing `int_add_ovf`) and `block_fast_body`; the `except
 /// OverflowError: pass` edge routes the overflow to the slow path.
 /// `mallocfn` / `copy_string_contents` / `ll_grow_by` are `direct_call` callee
-/// consts. Debug-only `ll_assert`s omitted. Returns `Void`.
+/// consts. Returns `Void`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_ll_grow_and_append_helper_graph(
     name: &str,
@@ -761,7 +848,6 @@ pub fn build_ll_grow_and_append_helper_graph(
     piece_ptr_lltype: LowLevelType,
     piece_struct: LowLevelType,
     buf_lltype: LowLevelType,
-    chars_array_ptr_lltype: LowLevelType,
     copy_fn: Constant,
     grow_by_fn: Constant,
 ) -> Result<PyGraph, TyperError> {
@@ -957,6 +1043,13 @@ pub fn build_ll_grow_and_append_helper_graph(
         vec![Hlvalue::Variable(s_end), Hlvalue::Variable(s_pos.clone())],
         Hlvalue::Variable(s_part1.clone()),
     );
+    emit_ll_assert_int(
+        &block_slow,
+        "int_lt",
+        &s_part1,
+        Hlvalue::Variable(s.3.clone()),
+        "part1 >= size",
+    );
     let s_buf = variable_with_lltype("current_buf", buf_lltype.clone());
     push(
         &block_slow,
@@ -1008,6 +1101,23 @@ pub fn build_ll_grow_and_append_helper_graph(
             Hlvalue::Variable(s_size2.clone()),
         ],
         Hlvalue::Variable(void_result()),
+    );
+    let s_pos2 = variable_with_lltype("current_pos", LowLevelType::Signed);
+    push(
+        &block_slow,
+        "getfield",
+        vec![
+            Hlvalue::Variable(s.0.clone()),
+            void_field_const("current_pos"),
+        ],
+        Hlvalue::Variable(s_pos2.clone()),
+    );
+    emit_ll_assert_int(
+        &block_slow,
+        "int_eq",
+        &s_pos2,
+        signed(0),
+        "current_pos must be 0 after grow()",
     );
     // ll_builder.current_pos = size
     push(
@@ -1072,23 +1182,7 @@ pub fn build_ll_grow_and_append_helper_graph(
     // block_b3: size == len(ll_str.chars)
     let b3 = arg_tuple(&builder_ptr_lltype, &buf_lltype);
     let block_b3 = Block::shared(tuple_vals(&b3));
-    let b3_chars = variable_with_lltype("chars", chars_array_ptr_lltype);
-    push(
-        &block_b3,
-        "getsubstruct",
-        vec![
-            Hlvalue::Variable(b3.1.clone()),
-            constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-        ],
-        Hlvalue::Variable(b3_chars.clone()),
-    );
-    let b3_len = variable_with_lltype("length", LowLevelType::Signed);
-    push(
-        &block_b3,
-        "getarraysize",
-        vec![Hlvalue::Variable(b3_chars)],
-        Hlvalue::Variable(b3_len.clone()),
-    );
+    let b3_len = emit_len_chars(&block_b3, &b3.1);
     let b3_eq = variable_with_lltype("size_eq_len", LowLevelType::Bool);
     push(
         &block_b3,
@@ -1356,15 +1450,13 @@ pub fn build_ll_append_multiple_char_helper_graph(
 ///     buf.chars[i] = char
 /// ```
 ///
-/// The two `xrange` loops become `int_lt` header / `setarrayitem`+`int_add`
-/// body pairs (each `buf.chars[i]` is `getsubstruct('chars')` +
-/// `setarrayitem`). `ll_grow_by` is a `direct_call` callee const. Returns
+/// The two `xrange` loops become `int_lt` header / `setinteriorfield`+`int_add`
+/// body pairs. `ll_grow_by` is a `direct_call` callee const. Returns
 /// `Void`.
 pub fn build_ll__ll_append_multiple_char_helper_graph(
     name: &str,
     builder_ptr_lltype: LowLevelType,
     char_lltype: LowLevelType,
-    chars_array_ptr_lltype: LowLevelType,
     buf_lltype: LowLevelType,
     grow_by_fn: Constant,
 ) -> Result<PyGraph, TyperError> {
@@ -1391,30 +1483,6 @@ pub fn build_ll__ll_append_multiple_char_helper_graph(
             .operations
             .push(SpaceOperation::new(opname, args, out));
     };
-    // Emit `chars = getsubstruct(buf, 'chars'); setarrayitem(chars, i, char)`.
-    let write_char =
-        |block: &crate::flowspace::model::BlockRef, buf: &Variable, i: &Variable, ch: &Variable| {
-            let chars = variable_with_lltype("chars", chars_array_ptr_lltype.clone());
-            push(
-                block,
-                "getsubstruct",
-                vec![
-                    Hlvalue::Variable(buf.clone()),
-                    constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-                ],
-                Hlvalue::Variable(chars.clone()),
-            );
-            push(
-                block,
-                "setarrayitem",
-                vec![
-                    Hlvalue::Variable(chars),
-                    Hlvalue::Variable(i.clone()),
-                    Hlvalue::Variable(ch.clone()),
-                ],
-                Hlvalue::Variable(void_result()),
-            );
-        };
 
     let ll_builder = variable_with_lltype("ll_builder", builder_ptr_lltype.clone());
     let char_v = variable_with_lltype("char", char_lltype.clone());
@@ -1463,7 +1531,7 @@ pub fn build_ll__ll_append_multiple_char_helper_graph(
         Hlvalue::Variable(b2_end.clone()),
     ]);
     // body: buf.chars[i] = char; i += 1; loop back.
-    write_char(&block_l2_body, &b2_buf, &b2_i, &b2_char);
+    emit_set_char(&block_l2_body, &b2_buf, &b2_i, &b2_char);
     let b2_i2 = variable_with_lltype("i", LowLevelType::Signed);
     push(
         &block_l2_body,
@@ -1628,7 +1696,7 @@ pub fn build_ll__ll_append_multiple_char_helper_graph(
         Hlvalue::Variable(b1_i.clone()),
         Hlvalue::Variable(b1_end0.clone()),
     ]);
-    write_char(&block_l1_body, &b1_buf, &b1_i, &b1_char);
+    emit_set_char(&block_l1_body, &b1_buf, &b1_i, &b1_char);
     let b1_i2 = variable_with_lltype("i", LowLevelType::Signed);
     push(
         &block_l1_body,
@@ -1828,7 +1896,6 @@ pub fn build_ll_jit_try_append_multiple_char_helper_graph(
     name: &str,
     builder_ptr_lltype: LowLevelType,
     char_lltype: LowLevelType,
-    chars_array_ptr_lltype: LowLevelType,
     buf_lltype: LowLevelType,
     isconstant_fn: Constant,
     ll_append_char_fn: Constant,
@@ -1868,31 +1935,6 @@ pub fn build_ll_jit_try_append_multiple_char_helper_graph(
             Hlvalue::Variable(size.clone()),
         ]);
         (llb, ch, size, block)
-    };
-    let write_char = |block: &crate::flowspace::model::BlockRef,
-                      buf: &Variable,
-                      pos: &Variable,
-                      ch: &Variable| {
-        let chars = variable_with_lltype("chars", chars_array_ptr_lltype.clone());
-        push(
-            block,
-            "getsubstruct",
-            vec![
-                Hlvalue::Variable(buf.clone()),
-                constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-            ],
-            Hlvalue::Variable(chars.clone()),
-        );
-        push(
-            block,
-            "setarrayitem",
-            vec![
-                Hlvalue::Variable(chars),
-                Hlvalue::Variable(pos.clone()),
-                Hlvalue::Variable(ch.clone()),
-            ],
-            Hlvalue::Variable(void_result()),
-        );
     };
 
     let (ll_builder, char_v, size, startblock) = mk_base_block(&builder_ptr_lltype, &char_lltype);
@@ -1976,7 +2018,7 @@ pub fn build_ll_jit_try_append_multiple_char_helper_graph(
         Hlvalue::Variable(b_pos.clone()),
         Hlvalue::Variable(b_stop.clone()),
     ]);
-    write_char(&block_loop_body, &b_buf, &b_pos, &b_char);
+    emit_set_char(&block_loop_body, &b_buf, &b_pos, &b_char);
     let b_pos_next = variable_with_lltype("pos", LowLevelType::Signed);
     push(
         &block_loop_body,
@@ -2611,7 +2653,6 @@ pub fn build_ll_append_helper_graph(
     name: &str,
     builder_ptr_lltype: LowLevelType,
     buf_lltype: LowLevelType,
-    chars_array_ptr_lltype: LowLevelType,
     jit_append_fn: Constant,
     ll_append_fn: Constant,
 ) -> Result<PyGraph, TyperError> {
@@ -2669,27 +2710,7 @@ pub fn build_ll_append_helper_graph(
         Hlvalue::Variable(nj_llb.clone()),
         Hlvalue::Variable(nj_str.clone()),
     ]);
-    let chars = variable_with_lltype("chars", chars_array_ptr_lltype);
-    block_nojit
-        .borrow_mut()
-        .operations
-        .push(SpaceOperation::new(
-            "getsubstruct",
-            vec![
-                Hlvalue::Variable(nj_str.clone()),
-                constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-            ],
-            Hlvalue::Variable(chars.clone()),
-        ));
-    let len = variable_with_lltype("length", LowLevelType::Signed);
-    block_nojit
-        .borrow_mut()
-        .operations
-        .push(SpaceOperation::new(
-            "getarraysize",
-            vec![Hlvalue::Variable(chars)],
-            Hlvalue::Variable(len.clone()),
-        ));
+    let len = emit_len_chars(&block_nojit, &nj_str);
     block_nojit
         .borrow_mut()
         .operations
@@ -2759,7 +2780,6 @@ pub fn build_ll_jit_append_helper_graph(
     name: &str,
     builder_ptr_lltype: LowLevelType,
     buf_lltype: LowLevelType,
-    chars_array_ptr_lltype: LowLevelType,
     try_append_slice_fn: Constant,
     res0_fn: Constant,
 ) -> Result<PyGraph, TyperError> {
@@ -2811,21 +2831,7 @@ pub fn build_ll_jit_append_helper_graph(
     ]);
 
     // startblock: len(ll_str.chars); handled = try_append_slice(...); branch.
-    let chars = variable_with_lltype("chars", chars_array_ptr_lltype);
-    startblock.borrow_mut().operations.push(SpaceOperation::new(
-        "getsubstruct",
-        vec![
-            Hlvalue::Variable(ll_str.clone()),
-            constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-        ],
-        Hlvalue::Variable(chars.clone()),
-    ));
-    let len = variable_with_lltype("length", LowLevelType::Signed);
-    startblock.borrow_mut().operations.push(SpaceOperation::new(
-        "getarraysize",
-        vec![Hlvalue::Variable(chars)],
-        Hlvalue::Variable(len.clone()),
-    ));
+    let len = emit_len_chars(&startblock, &ll_str);
     let handled = variable_with_lltype("handled", LowLevelType::Bool);
     startblock.borrow_mut().operations.push(SpaceOperation::new(
         "direct_call",
@@ -2889,7 +2895,6 @@ pub fn build_ll_append_char_helper_graph(
     name: &str,
     builder_ptr_lltype: LowLevelType,
     char_lltype: LowLevelType,
-    chars_array_ptr_lltype: LowLevelType,
     buf_lltype: LowLevelType,
     grow_by_fn: Constant,
 ) -> Result<PyGraph, TyperError> {
@@ -3110,24 +3115,7 @@ pub fn build_ll_append_char_helper_graph(
         vec![Hlvalue::Variable(llb_tail), void_field_const("current_buf")],
         Hlvalue::Variable(buf.clone()),
     ));
-    let chars = variable_with_lltype("chars", chars_array_ptr_lltype);
-    block_tail.borrow_mut().operations.push(SpaceOperation::new(
-        "getsubstruct",
-        vec![
-            Hlvalue::Variable(buf),
-            constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-        ],
-        Hlvalue::Variable(chars.clone()),
-    ));
-    block_tail.borrow_mut().operations.push(SpaceOperation::new(
-        "setarrayitem",
-        vec![
-            Hlvalue::Variable(chars),
-            Hlvalue::Variable(pos),
-            Hlvalue::Variable(char_tail),
-        ],
-        Hlvalue::Variable(void_result()),
-    ));
+    emit_set_char(&block_tail, &buf, &pos, &char_tail);
 
     block_tail.closeblock(vec![
         Link::new(vec![none_const()], Some(graph.returnblock.clone()), None).into_ref(),
@@ -3451,7 +3439,6 @@ pub fn build_ll_jit_try_append_slice_helper_graph(
     name: &str,
     builder_ptr_lltype: LowLevelType,
     buf_lltype: LowLevelType,
-    chars_array_ptr_lltype: LowLevelType,
     char_lltype: LowLevelType,
     isconstant_fn: Constant,
     ll_append_char_fn: Constant,
@@ -3513,52 +3500,6 @@ pub fn build_ll_jit_try_append_slice_helper_graph(
             Hlvalue::Variable(start.clone()),
         ]);
         (llb, s, start, block)
-    };
-    let read_char =
-        |block: &crate::flowspace::model::BlockRef, ll_str: &Variable, start: &Variable| {
-            let chars = variable_with_lltype("chars", chars_array_ptr_lltype.clone());
-            push(
-                block,
-                "getsubstruct",
-                vec![
-                    Hlvalue::Variable(ll_str.clone()),
-                    constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-                ],
-                Hlvalue::Variable(chars.clone()),
-            );
-            let ch = variable_with_lltype("char", char_lltype.clone());
-            push(
-                block,
-                "getarrayitem",
-                vec![Hlvalue::Variable(chars), Hlvalue::Variable(start.clone())],
-                Hlvalue::Variable(ch.clone()),
-            );
-            ch
-        };
-    let write_char = |block: &crate::flowspace::model::BlockRef,
-                      buf: &Variable,
-                      pos: &Variable,
-                      ch: &Variable| {
-        let chars = variable_with_lltype("chars", chars_array_ptr_lltype.clone());
-        push(
-            block,
-            "getsubstruct",
-            vec![
-                Hlvalue::Variable(buf.clone()),
-                constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-            ],
-            Hlvalue::Variable(chars.clone()),
-        );
-        push(
-            block,
-            "setarrayitem",
-            vec![
-                Hlvalue::Variable(chars),
-                Hlvalue::Variable(pos.clone()),
-                Hlvalue::Variable(ch.clone()),
-            ],
-            Hlvalue::Variable(void_result()),
-        );
     };
 
     let (ll_builder, ll_str, start, size, startblock) =
@@ -3717,7 +3658,7 @@ pub fn build_ll_jit_try_append_slice_helper_graph(
     // size == 1: ll_append_char(ll_builder, ll_str.chars[start]); return True.
     let (a_llb, a_str, a_start, block_append_one) =
         mk_start_block(&builder_ptr_lltype, &buf_lltype);
-    let a_char = read_char(&block_append_one, &a_str, &a_start);
+    let a_char = emit_get_char(&block_append_one, &a_str, &a_start, &char_lltype);
     push(
         &block_append_one,
         "direct_call",
@@ -3797,8 +3738,8 @@ pub fn build_ll_jit_try_append_slice_helper_graph(
         Hlvalue::Variable(b_pos.clone()),
         Hlvalue::Variable(b_stop.clone()),
     ]);
-    let b_char = read_char(&block_loop_body, &b_str, &b_start);
-    write_char(&block_loop_body, &b_buf, &b_pos, &b_char);
+    let b_char = emit_get_char(&block_loop_body, &b_str, &b_start, &char_lltype);
+    emit_set_char(&block_loop_body, &b_buf, &b_pos, &b_char);
     let b_pos_next = variable_with_lltype("pos", LowLevelType::Signed);
     push(
         &block_loop_body,
@@ -4215,6 +4156,7 @@ pub(crate) fn close_ovfcheck_block(
 /// old_piece = lltype.malloc(PIECE)
 /// old_piece.buf = ll_builder.current_buf
 /// old_piece.prev_piece = ll_builder.extra_pieces
+/// ll_assert(bool(old_piece.buf), "no buf??")
 /// ll_builder.current_buf = new_string
 /// ll_builder.current_pos = 0
 /// ll_builder.current_end = needed
@@ -4230,7 +4172,7 @@ pub(crate) fn close_ovfcheck_block(
 /// that does not catch OverflowError, so the edges are load-bearing, not
 /// decorative. `~63` is the `int_and` mask `-64`. `mallocfn` is a `direct_call`
 /// callee const; `piece_struct` is `PIECE` (`STRINGPIECE`/`UNICODEPIECE`).
-/// Debug-only `ll_assert` omitted. Returns `Void`.
+/// Returns `Void`.
 pub fn build_ll_grow_by_helper_graph(
     name: &str,
     builder_ptr_lltype: LowLevelType,
@@ -4367,7 +4309,7 @@ pub fn build_ll_grow_by_helper_graph(
         Hlvalue::Variable(old_piece.clone()),
     );
     // old_piece.buf = ll_builder.current_buf
-    let cur_buf = variable_with_lltype("current_buf", buf_lltype);
+    let cur_buf = variable_with_lltype("current_buf", buf_lltype.clone());
     push(
         &block_d,
         "getfield",
@@ -4408,6 +4350,24 @@ pub fn build_ll_grow_by_helper_graph(
         ],
         Hlvalue::Variable(void_result()),
     );
+    let piece_buf = variable_with_lltype("buf", buf_lltype);
+    push(
+        &block_d,
+        "getfield",
+        vec![
+            Hlvalue::Variable(old_piece.clone()),
+            void_field_const("buf"),
+        ],
+        Hlvalue::Variable(piece_buf.clone()),
+    );
+    let has_buf = variable_with_lltype("has_buf", LowLevelType::Bool);
+    push(
+        &block_d,
+        "ptr_nonzero",
+        vec![Hlvalue::Variable(piece_buf)],
+        Hlvalue::Variable(has_buf.clone()),
+    );
+    emit_debug_assert(&block_d, has_buf, "no buf??");
     // ll_builder.current_buf = new_string; current_pos = 0; current_end = needed;
     // total_size = total_new; extra_pieces = old_piece.
     for (field, value) in [
@@ -4504,7 +4464,6 @@ pub fn build_ll_append_res0_helper_graph(
     name: &str,
     builder_ptr_lltype: LowLevelType,
     buf_lltype: LowLevelType,
-    chars_array_ptr_lltype: LowLevelType,
     ll_append_fn: Constant,
 ) -> Result<PyGraph, TyperError> {
     let void_result = || variable_with_lltype("v", LowLevelType::Void);
@@ -4529,21 +4488,7 @@ pub fn build_ll_append_res0_helper_graph(
     );
 
     // len(ll_str.chars)
-    let chars = variable_with_lltype("chars", chars_array_ptr_lltype);
-    startblock.borrow_mut().operations.push(SpaceOperation::new(
-        "getsubstruct",
-        vec![
-            Hlvalue::Variable(ll_str.clone()),
-            constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-        ],
-        Hlvalue::Variable(chars.clone()),
-    ));
-    let len = variable_with_lltype("length", LowLevelType::Signed);
-    startblock.borrow_mut().operations.push(SpaceOperation::new(
-        "getarraysize",
-        vec![Hlvalue::Variable(chars)],
-        Hlvalue::Variable(len.clone()),
-    ));
+    let len = emit_len_chars(&startblock, &ll_str);
     // _ll_append(ll_builder, ll_str, 0, len)
     startblock.borrow_mut().operations.push(SpaceOperation::new(
         "direct_call",
@@ -4948,10 +4893,13 @@ pub fn build_ll__ll_append_helper_graph(
 ///
 /// ```python
 /// final_size = BaseStringBuilderRepr.ll_getlength(ll_builder)
+/// ll_assert(final_size >= 0, "negative final_size")
 /// extra = ll_builder.extra_pieces
 /// ll_builder.extra_pieces = lltype.nullptr(...)
 /// if ll_builder.current_pos == 0 and not extra.prev_piece:   # fast path
 ///     piece = extra.buf
+///     ll_assert(final_size == len(piece.chars),
+///               "bogus final_size in fold_pieces")
 ///     ll_builder.total_size = final_size
 ///     ll_builder.current_buf = piece
 ///     ll_builder.current_pos = final_size
@@ -4960,6 +4908,8 @@ pub fn build_ll__ll_append_helper_graph(
 /// result = ll_builder.mallocfn(final_size)
 /// piece = ll_builder.current_buf
 /// piece_lgt = ll_builder.current_pos
+/// ll_assert(ll_builder.current_end == len(piece.chars),
+///           "bogus last piece_lgt")
 /// ll_builder.total_size = final_size
 /// ll_builder.current_buf = result
 /// ll_builder.current_pos = final_size
@@ -4967,29 +4917,28 @@ pub fn build_ll__ll_append_helper_graph(
 /// dst = final_size
 /// while True:
 ///     dst -= piece_lgt
+///     ll_assert(dst >= 0, "rbuilder build: overflow")
 ///     ll_builder.copy_string_contents(piece, result, 0, dst, piece_lgt)
 ///     if not extra:
 ///         break
 ///     piece = extra.buf
 ///     piece_lgt = len(piece.chars)
 ///     extra = extra.prev_piece
+/// ll_assert(dst == 0, "rbuilder build: underflow")
 /// ```
 ///
 /// `ll_getlength` / `mallocfn` / `copy_string_contents` are baked in as
 /// `direct_call` callee consts. The short-circuit `and` splits the header
 /// into a `current_pos == 0` test then a `not extra.prev_piece` test; both
 /// `not <ptr>` conditions use `ptr_nonzero` with the null case on the False
-/// arm (the ported string-helper convention). Debug-only `ll_assert`s
-/// omitted. `piece_ptr_lltype` = `STRINGPIECEPTR`/`UNICODEPIECEPTR`,
-/// `buf_lltype` = `STRPTR`/`UNICODEPTR`, `chars_array_ptr_lltype` the
-/// `getsubstruct('chars')` interior array pointer. Returns `Void`.
+/// arm (the ported string-helper convention). `piece_ptr_lltype` = `STRINGPIECEPTR`/`UNICODEPIECEPTR`,
+/// `buf_lltype` = `STRPTR`/`UNICODEPTR`. Returns `Void`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_ll_fold_pieces_helper_graph(
     name: &str,
     builder_ptr_lltype: LowLevelType,
     piece_ptr_lltype: LowLevelType,
     buf_lltype: LowLevelType,
-    chars_array_ptr_lltype: LowLevelType,
     getlength_fn: Constant,
     mallocfn: Constant,
     copy_fn: Constant,
@@ -5053,27 +5002,7 @@ pub fn build_ll_fold_pieces_helper_graph(
             vec![Hlvalue::Variable(n_extra.clone()), void_field_const("buf")],
             Hlvalue::Variable(n_piece.clone()),
         ));
-    let n_chars = variable_with_lltype("chars", chars_array_ptr_lltype);
-    block_loop_next
-        .borrow_mut()
-        .operations
-        .push(SpaceOperation::new(
-            "getsubstruct",
-            vec![
-                Hlvalue::Variable(n_piece.clone()),
-                constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-            ],
-            Hlvalue::Variable(n_chars.clone()),
-        ));
-    let n_piece_lgt = variable_with_lltype("piece_lgt", LowLevelType::Signed);
-    block_loop_next
-        .borrow_mut()
-        .operations
-        .push(SpaceOperation::new(
-            "getarraysize",
-            vec![Hlvalue::Variable(n_chars)],
-            Hlvalue::Variable(n_piece_lgt.clone()),
-        ));
+    let n_piece_lgt = emit_len_chars(&block_loop_next, &n_piece);
     let n_extra2 = variable_with_lltype("extra", piece_ptr_lltype.clone());
     block_loop_next
         .borrow_mut()
@@ -5098,6 +5027,20 @@ pub fn build_ll_fold_pieces_helper_graph(
         .into_ref(),
     ]);
 
+    // block_done(dst): the loop has ended.
+    let e_dst = variable_with_lltype("dst", LowLevelType::Signed);
+    let block_done = Block::shared(vec![Hlvalue::Variable(e_dst.clone())]);
+    emit_ll_assert_int(
+        &block_done,
+        "int_eq",
+        &e_dst,
+        signed_zero(),
+        "rbuilder build: underflow",
+    );
+    block_done.closeblock(vec![
+        Link::new(vec![none_const()], Some(graph.returnblock.clone()), None).into_ref(),
+    ]);
+
     // block_loop: dst -= piece_lgt; copy_string_contents(piece, result, 0,
     //             dst, piece_lgt); if not extra: break.
     let l_dst2 = variable_with_lltype("dst", LowLevelType::Signed);
@@ -5109,6 +5052,13 @@ pub fn build_ll_fold_pieces_helper_graph(
         ],
         Hlvalue::Variable(l_dst2.clone()),
     ));
+    emit_ll_assert_int(
+        &block_loop,
+        "int_ge",
+        &l_dst2,
+        signed_zero(),
+        "rbuilder build: overflow",
+    );
     block_loop.borrow_mut().operations.push(SpaceOperation::new(
         "direct_call",
         vec![
@@ -5140,10 +5090,10 @@ pub fn build_ll_fold_pieces_helper_graph(
             bool_case(true),
         )
         .into_ref(),
-        // not extra -> break -> return.
+        // not extra -> break.
         Link::new(
-            vec![none_const()],
-            Some(graph.returnblock.clone()),
+            vec![Hlvalue::Variable(l_dst2)],
+            Some(block_done),
             bool_case(false),
         )
         .into_ref(),
@@ -5164,6 +5114,14 @@ pub fn build_ll_fold_pieces_helper_graph(
         vec![Hlvalue::Variable(f_extra), void_field_const("buf")],
         Hlvalue::Variable(f_piece.clone()),
     ));
+    let f_length = emit_len_chars(&block_fast, &f_piece);
+    emit_ll_assert_int(
+        &block_fast,
+        "int_eq",
+        &f_fs,
+        Hlvalue::Variable(f_length),
+        "bogus final_size in fold_pieces",
+    );
     for (field, value) in [
         ("total_size", Hlvalue::Variable(f_fs.clone())),
         ("current_buf", Hlvalue::Variable(f_piece)),
@@ -5217,6 +5175,23 @@ pub fn build_ll_fold_pieces_helper_graph(
         ],
         Hlvalue::Variable(s_piece_lgt.clone()),
     ));
+    let s_end = variable_with_lltype("current_end", LowLevelType::Signed);
+    block_slow.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![
+            Hlvalue::Variable(s_llb.clone()),
+            void_field_const("current_end"),
+        ],
+        Hlvalue::Variable(s_end.clone()),
+    ));
+    let s_length = emit_len_chars(&block_slow, &s_piece);
+    emit_ll_assert_int(
+        &block_slow,
+        "int_eq",
+        &s_end,
+        Hlvalue::Variable(s_length),
+        "bogus last piece_lgt",
+    );
     for (field, value) in [
         ("total_size", Hlvalue::Variable(s_fs.clone())),
         ("current_buf", Hlvalue::Variable(s_result.clone())),
@@ -5314,6 +5289,13 @@ pub fn build_ll_fold_pieces_helper_graph(
         ],
         Hlvalue::Variable(fs.clone()),
     ));
+    emit_ll_assert_int(
+        &startblock,
+        "int_ge",
+        &fs,
+        signed_zero(),
+        "negative final_size",
+    );
     let extra = variable_with_lltype("extra", piece_ptr_lltype.clone());
     startblock.borrow_mut().operations.push(SpaceOperation::new(
         "getfield",
@@ -5693,7 +5675,7 @@ fn build_ll_arrayclear_helper_graph_with_array(
         "adr_add",
         vec![
             Hlvalue::Variable(adr),
-            constant_with_lltype(ConstValue::AddressOffset(offset), LowLevelType::Signed),
+            constant_with_lltype(ConstValue::address_offset(offset), LowLevelType::Signed),
         ],
         Hlvalue::Variable(dest_addr.clone()),
     ));
@@ -6025,10 +6007,6 @@ impl BuilderType {
             .lowlevel_helper_function_with_builder(name, args, result, |rtyper, _, _| build(rtyper))
     }
 
-    fn chars_ptr(&self) -> Result<LowLevelType, TyperError> {
-        chars_array_ptr_lltype_from_strptr(&self.buf_ptr)
-    }
-
     fn mallocfn(&self, rtyper: &RPythonTyper) -> Result<Constant, TyperError> {
         let name = self.mallocfn_name;
         let malloc = rtyper.lowlevel_helper_function_with_builder(
@@ -6097,7 +6075,6 @@ impl BuilderType {
                 self.piece_ptr.clone(),
                 self.piece_struct.clone(),
                 self.buf_ptr.clone(),
-                self.chars_ptr()?,
                 self.copy_string_contents(rtyper)?,
                 functionptr_const(rtyper, &grow_by)?,
             )?;
@@ -6114,7 +6091,6 @@ impl BuilderType {
                 "ll_append",
                 self.builder_ptr.clone(),
                 self.buf_ptr.clone(),
-                self.chars_ptr()?,
                 functionptr_const(rtyper, &jit_append)?,
                 functionptr_const(rtyper, &ll_append)?,
             )?;
@@ -6136,7 +6112,6 @@ impl BuilderType {
                     NAME,
                     self.builder_ptr.clone(),
                     self.buf_ptr.clone(),
-                    self.chars_ptr()?,
                     functionptr_const(rtyper, &try_append_slice)?,
                     functionptr_const(rtyper, &res0)?,
                 )?;
@@ -6158,7 +6133,6 @@ impl BuilderType {
                     NAME,
                     self.builder_ptr.clone(),
                     self.buf_ptr.clone(),
-                    self.chars_ptr()?,
                     functionptr_const(rtyper, &ll_append)?,
                 )?;
                 Ok(with_func_attrs(graph, dont_look_inside))
@@ -6179,7 +6153,6 @@ impl BuilderType {
                     NAME,
                     self.builder_ptr.clone(),
                     self.char_type.clone(),
-                    self.chars_ptr()?,
                     self.buf_ptr.clone(),
                     functionptr_const(rtyper, &grow_by)?,
                 )?;
@@ -6287,7 +6260,6 @@ impl BuilderType {
                 NAME,
                 self.builder_ptr.clone(),
                 self.buf_ptr.clone(),
-                self.chars_ptr()?,
                 self.char_type.clone(),
                 self.isconstant(rtyper)?,
                 functionptr_const(rtyper, &append_char)?,
@@ -6323,7 +6295,6 @@ impl BuilderType {
                 NAME,
                 self.builder_ptr.clone(),
                 self.char_type.clone(),
-                self.chars_ptr()?,
                 self.buf_ptr.clone(),
                 functionptr_const(rtyper, &grow_by)?,
             )?;
@@ -6340,7 +6311,6 @@ impl BuilderType {
                 NAME,
                 self.builder_ptr.clone(),
                 self.char_type.clone(),
-                self.chars_ptr()?,
                 self.buf_ptr.clone(),
                 self.isconstant(rtyper)?,
                 functionptr_const(rtyper, &append_char)?,
@@ -6419,7 +6389,6 @@ impl BuilderType {
                 self.builder_ptr.clone(),
                 self.piece_ptr.clone(),
                 self.buf_ptr.clone(),
-                self.chars_ptr()?,
                 functionptr_const(rtyper, &getlength)?,
                 self.mallocfn(rtyper)?,
                 self.copy_string_contents(rtyper)?,
@@ -6894,7 +6863,8 @@ mod tests {
         assert_eq!(helper.func.name, "ll_shrink_final");
         let inner = helper.graph.borrow();
         let startblock = inner.startblock.borrow();
-        // final_size = current_pos; buf = shrink(current_buf, final_size); 3 setfields
+        // final_size = current_pos; ll_assert(final_size <= total_size);
+        // buf = shrink(current_buf, final_size); 3 setfields
         let ops: Vec<&str> = startblock
             .operations
             .iter()
@@ -6904,6 +6874,9 @@ mod tests {
             ops,
             vec![
                 "getfield",
+                "getfield",
+                "int_le",
+                "debug_assert",
                 "getfield",
                 "direct_call",
                 "setfield",
@@ -6949,7 +6922,6 @@ mod tests {
             "_ll_append_multiple_char",
             super::STRINGBUILDERPTR.clone(),
             LowLevelType::Char,
-            super::STRPTR.clone(), // chars array ptr placeholder
             super::STRPTR.clone(),
             dummy_funcptr_const(),
         )
@@ -6977,8 +6949,7 @@ mod tests {
         assert_eq!(n("int_sub"), 2);
         assert_eq!(n("int_gt"), 1);
         assert_eq!(n("int_lt"), 2); // two loop headers
-        assert_eq!(n("getsubstruct"), 2); // buf.chars in each loop body
-        assert_eq!(n("setarrayitem"), 2); // char writes
+        assert_eq!(n("setinteriorfield"), 2); // char writes
         assert_eq!(n("int_add"), 3); // two i+=1 + end=pos+times
         assert_eq!(n("direct_call"), 1); // ll_grow_by
         assert_eq!(n("setfield"), 1); // current_pos = end
@@ -6996,7 +6967,6 @@ mod tests {
             "ll_jit_try_append_multiple_char",
             super::STRINGBUILDERPTR.clone(),
             LowLevelType::Char,
-            super::STRPTR.clone(), // chars array ptr placeholder
             super::STRPTR.clone(),
             dummy_funcptr_const(),
             dummy_funcptr_const(),
@@ -7029,8 +6999,7 @@ mod tests {
         assert_eq!(n("int_add"), 2); // stop = pos + size; pos += 1
         assert_eq!(n("setfield"), 1);
         assert_eq!(n("int_lt"), 1);
-        assert_eq!(n("getsubstruct"), 1);
-        assert_eq!(n("setarrayitem"), 1);
+        assert_eq!(n("setinteriorfield"), 1);
 
         let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
             panic!("returnblock inputarg must be a Variable");
@@ -7092,7 +7061,6 @@ mod tests {
             "ll_jit_try_append_slice",
             super::STRINGBUILDERPTR.clone(),
             super::STRPTR.clone(),
-            super::STRPTR.clone(), // chars array ptr placeholder
             LowLevelType::Char,
             dummy_funcptr_const(),
             dummy_funcptr_const(),
@@ -7123,9 +7091,8 @@ mod tests {
         assert_eq!(n("int_sub"), 1);
         assert_eq!(n("int_le"), 2);
         assert_eq!(n("int_lt"), 1);
-        assert_eq!(n("getsubstruct"), 3); // loop read/write + size==1 read
-        assert_eq!(n("getarrayitem"), 2); // loop read + size==1 read
-        assert_eq!(n("setarrayitem"), 1);
+        assert_eq!(n("getinteriorfield"), 2); // loop read + size==1 read
+        assert_eq!(n("setinteriorfield"), 1);
         assert_eq!(n("int_add"), 3); // stop, pos += 1, start += 1
         assert_eq!(n("setfield"), 1);
 
@@ -7202,12 +7169,11 @@ mod tests {
                 "ll_append",
                 super::STRINGBUILDERPTR.clone(),
                 super::STRPTR.clone(),
-                super::STRPTR.clone(),
                 dummy_funcptr_const(),
                 dummy_funcptr_const(),
             )
             .expect("build_ll_append_helper_graph"),
-            &[("getsubstruct", 1), ("getarraysize", 1)], // jit: ll_jit_append; interp: getsubstruct+getarraysize+_ll_append
+            &[("getinteriorarraysize", 1)], // jit: ll_jit_append; interp: len + _ll_append
             None,
         );
         check_ll_append_we_are_jitted(
@@ -7245,7 +7211,6 @@ mod tests {
             "ll_append_char",
             super::STRINGBUILDERPTR.clone(),
             LowLevelType::Char,
-            super::STRPTR.clone(), // chars array ptr placeholder
             super::STRPTR.clone(),
             dummy_funcptr_const(),
         )
@@ -7323,7 +7288,6 @@ mod tests {
             "ll_jit_append",
             super::STRINGBUILDERPTR.clone(),
             super::STRPTR.clone(),
-            super::STRPTR.clone(),
             dummy_funcptr_const(),
             dummy_funcptr_const(),
         )
@@ -7336,7 +7300,7 @@ mod tests {
             .iter()
             .map(|o| o.opname.as_str())
             .collect();
-        assert_eq!(ops, vec!["getsubstruct", "getarraysize", "direct_call"]);
+        assert_eq!(ops, vec!["getinteriorarraysize", "direct_call"]);
         assert_eq!(startblock.exits.len(), 2);
         drop(startblock);
         let (count, all_ops) = walk_ops(&inner.startblock);
@@ -7401,7 +7365,6 @@ mod tests {
             super::STRINGPIECEPTR.clone(),
             super::STRINGPIECE.clone(),
             super::STRPTR.clone(),
-            super::STRPTR.clone(), // chars array ptr placeholder
             dummy_funcptr_const(),
             dummy_funcptr_const(),
         )
@@ -7428,12 +7391,13 @@ mod tests {
         assert_eq!(count, 8);
         let n = |name: &str| all_ops.iter().filter(|o| o.as_str() == name).count();
         assert_eq!(n("int_gt"), 1);
-        assert_eq!(n("int_eq"), 3); // pos==0, start==0, size==len
-        assert_eq!(n("getsubstruct"), 1);
-        assert_eq!(n("getarraysize"), 1);
+        assert_eq!(n("int_eq"), 4); // pos==0, start==0, size==len, ll_assert(pos==0)
+        assert_eq!(n("int_lt"), 1); // ll_assert(part1 < size)
+        assert_eq!(n("debug_assert"), 2);
+        assert_eq!(n("getinteriorarraysize"), 1);
         assert_eq!(n("int_add_ovf"), 1); // fast_check: total_size + size
         assert_eq!(n("malloc"), 1); // fast_body: new piece
-        assert_eq!(n("getfield"), 7);
+        assert_eq!(n("getfield"), 8);
         assert_eq!(n("setfield"), 5); // 4 fast + 1 slow (current_pos)
         assert_eq!(n("int_sub"), 2); // slow: part1, size-part1
         assert_eq!(n("int_add"), 1); // slow: start+part1
@@ -7518,7 +7482,9 @@ mod tests {
         assert_eq!(n("int_and"), 1); // & ~63
         assert_eq!(n("direct_call"), 1); // mallocfn
         assert_eq!(n("malloc"), 1); // old_piece
-        assert_eq!(n("getfield"), 3); // total_size, current_buf, extra_pieces
+        assert_eq!(n("getfield"), 4); // total_size, current_buf, extra_pieces, buf
+        assert_eq!(n("ptr_nonzero"), 1); // ll_assert(bool(old_piece.buf))
+        assert_eq!(n("debug_assert"), 1);
         assert_eq!(n("setfield"), 7); // buf, prev_piece + 5 builder fields
 
         // The OverflowError handler has no ops and raises MemoryError via a
@@ -7840,7 +7806,6 @@ mod tests {
             "ll_append_res0",
             super::STRINGBUILDERPTR.clone(),
             super::STRPTR.clone(),
-            super::STRPTR.clone(), // chars array ptr placeholder
             dummy_funcptr_const(),
         )
         .expect("build_ll_append_res0_helper_graph");
@@ -7852,7 +7817,7 @@ mod tests {
             .iter()
             .map(|o| o.opname.as_str())
             .collect();
-        assert_eq!(ops, vec!["getsubstruct", "getarraysize", "direct_call"]);
+        assert_eq!(ops, vec!["getinteriorarraysize", "direct_call"]);
         assert_eq!(startblock.inputargs.len(), 2);
         let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
             panic!("returnblock inputarg must be a Variable");
@@ -7971,7 +7936,6 @@ mod tests {
             super::STRINGBUILDERPTR.clone(),
             super::STRINGPIECEPTR.clone(),
             super::STRPTR.clone(),
-            super::STRPTR.clone(), // chars array ptr placeholder
             dummy_funcptr_const(),
             dummy_funcptr_const(),
             dummy_funcptr_const(),
@@ -7991,9 +7955,11 @@ mod tests {
             start_ops,
             vec![
                 "direct_call", // ll_getlength
-                "getfield",    // extra_pieces
-                "setfield",    // extra_pieces = null
-                "getfield",    // current_pos
+                "int_ge",      // ll_assert(final_size >= 0)
+                "debug_assert",
+                "getfield", // extra_pieces
+                "setfield", // extra_pieces = null
+                "getfield", // current_pos
                 "int_eq",
             ]
         );
@@ -8001,17 +7967,18 @@ mod tests {
         drop(startblock);
 
         let (count, all_ops) = walk_ops(&inner.startblock);
-        // start, cond2, fast, slow, loop, loop_next, returnblock
-        assert_eq!(count, 7);
+        // start, cond2, fast, slow, loop, loop_next, done, returnblock
+        assert_eq!(count, 8);
         let n = |name: &str| all_ops.iter().filter(|o| o.as_str() == name).count();
         assert_eq!(n("direct_call"), 3); // ll_getlength, mallocfn, copy_string_contents
-        assert_eq!(n("getfield"), 8);
+        assert_eq!(n("getfield"), 9);
         assert_eq!(n("setfield"), 9); // extra_pieces=null + 4 fast + 4 slow
-        assert_eq!(n("int_eq"), 1);
+        assert_eq!(n("int_eq"), 4); // current_pos == 0 and three ll_asserts
+        assert_eq!(n("int_ge"), 2);
+        assert_eq!(n("debug_assert"), 5);
         assert_eq!(n("int_sub"), 1); // dst -= piece_lgt
         assert_eq!(n("ptr_nonzero"), 2); // not prev_piece, not extra
-        assert_eq!(n("getsubstruct"), 1); // len(piece.chars)
-        assert_eq!(n("getarraysize"), 1);
+        assert_eq!(n("getinteriorarraysize"), 3); // len(piece.chars)
 
         // Void return.
         let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
@@ -8536,7 +8503,9 @@ mod tests {
             let array = LowLevelType::from(raw_ptr.TO.clone());
             let mut charp = malloc(array, Some(size), MallocFlavor::Raw, true).expect("malloc");
             for (i, ch) in s.chars().enumerate() {
-                charp.setitem(i, self.ll_char(ch)).expect("in bounds");
+                charp
+                    .setitem(i as i64, self.ll_char(ch))
+                    .expect("in bounds");
             }
             let args = [
                 sb.clone(),

@@ -5430,17 +5430,25 @@ impl MetaInterpShared {
             return;
         }
         // warmstate.py WarmEnterState.__init__: wrap
-        // jd._should_unroll_one_iteration_ptr.
-        let ptr = self
+        // jd._should_unroll_one_iteration_ptr and
+        // jd._get_printable_location_ptr.
+        let (unroll_ptr, loc_ptr, name) = self
             .staticdata
-            .with_jitdriver_sd(jd_no, |jd| jd.should_unroll_one_iteration_ptr)
-            .flatten();
+            .with_jitdriver_sd(jd_no, |jd| {
+                (
+                    jd.should_unroll_one_iteration_ptr,
+                    jd.get_printable_location_ptr,
+                    jd.name.clone(),
+                )
+            })
+            .unwrap_or((None, None, "jitdriver".into()));
         let state = WarmEnterState::new_for_driver(
             self.staticdata.jitcounter.clone(),
             self.staticdata.memory_manager.clone(),
             jd_no,
         );
-        state.set_should_unroll_one_iteration_ptr(ptr);
+        state.set_should_unroll_one_iteration_ptr(unroll_ptr);
+        state.set_get_printable_location_ptr(loc_ptr, name);
         let mut pushed_shell = false;
         self.staticdata.with_jitdrivers_sd_mut(|jds| {
             while jds.len() <= jd_no {
@@ -6265,15 +6273,6 @@ impl MetaInterpShared {
 }
 
 impl<M: Clone> MetaInterp<M> {
-    /// Update the green_key associated with the current trace.
-    /// Called when tracing started at function entry but the loop closes
-    /// at a backward jump with a different PC.
-    pub fn update_tracing_green_key(&mut self, key: u64, raw: (usize, usize)) {
-        if let Some(ctx) = self.tracing.as_mut() {
-            ctx.set_green_key(key, raw);
-        }
-    }
-
     /// compile.py:269-270: return cross-loop cut info if the current trace
     /// closes at a different loop header than where it started.
     pub fn cross_loop_cut_info(&self) -> Option<(usize, Vec<crate::trace_ctx::GreenBox>)> {
@@ -7414,6 +7413,8 @@ impl<M: Clone> MetaInterp<M> {
             self.preserve_nested_overflow(green_key, driver_descriptor.as_deref());
             return BackEdgeAction::AlreadyTracing;
         }
+        let mut live_values = live_values.to_vec();
+        let live_roots = crate::warmstate::root_ref_values(&mut live_values, "trace_start");
         let jd_no = self.entry_warm_jd(driver_descriptor.as_deref());
         let pin = crate::warmstate::GreenRefPin::adopt(code_slot);
         let mut owned_fallback = None;
@@ -7453,12 +7454,13 @@ impl<M: Clone> MetaInterp<M> {
             .flags
             .get()
             .contains(crate::warmstate::JcFlags::JC_FORCE_FINISH);
+        drop(live_roots);
         self.finish_force_start_tracing(
             green_key,
             target_pc,
             jd_no,
             driver_descriptor,
-            live_values,
+            &mut live_values,
             &mut typed_values,
             finish_pin,
             force_finish,
@@ -7472,12 +7474,15 @@ impl<M: Clone> MetaInterp<M> {
         target_pc: usize,
         jd_no: usize,
         driver_descriptor: Option<std::sync::Arc<JitDriverStaticData>>,
-        live_values: &[Value],
+        live_values: &mut [Value],
         typed_values: &mut majit_ir::GreenKey,
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
         jitcell: std::sync::Arc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
+        let num_inputs = live_values.len();
+        let input_types: Vec<_> = live_values.iter().map(|value| value.get_type()).collect();
+        let live_roots = crate::warmstate::root_ref_values(live_values, "trace_start");
         // The commit marked this cell. Carry that cell's identity into
         // the TraceCtx, JitCellToken and the unconditional
         // finally-clear (`warmstate.py bound_reached`).
@@ -7494,15 +7499,14 @@ impl<M: Clone> MetaInterp<M> {
         // RPython pyjitpl.py `create_empty_history(inputargs)`: the
         // MetaInterp owns the history/Trace factory, not warmstate.
         let mut recorder = crate::recorder::Trace::new();
-        for value in live_values {
-            recorder.record_input_arg(value.get_type());
+        for ty in input_types {
+            recorder.record_input_arg(ty);
         }
 
         if crate::majit_log_enabled() {
             eprintln!(
                 "[jit] force start tracing at key={}, num_inputs={}",
-                green_key,
-                live_values.len()
+                green_key, num_inputs
             );
         }
 
@@ -7515,6 +7519,13 @@ impl<M: Clone> MetaInterp<M> {
         );
         ctx.jitcell = Some(crate::warmstate::TracingCellMark::new(jitcell));
         live_greenkey_after_collect(pin, typed_values);
+        if crate::loop_census::enabled() {
+            let line = self
+                .warm_state_for_driver(jd_no)
+                .get_location_str(&typed_values.values);
+            crate::loop_census::note_formatted(green_key, line);
+            live_greenkey_after_collect(pin, typed_values);
+        }
         let green_key_raw = (
             crate::warmstate::caller_pin_live_code(pin.save(), &typed_values.types) as usize,
             target_pc,
@@ -7523,13 +7534,14 @@ impl<M: Clone> MetaInterp<M> {
         // pyjitpl.py:2789 warmrunnerstate.trace_limit snapshot.
         ctx.set_trace_limit(self.warm_state_for_driver(jd_no).trace_limit() as usize);
         ctx.callinfocollection = self.callinfocollection();
-        // history.py/268/314 — Const{Int,Float,Ptr}.value
-        // is inline on the Box; snapshot each value as an
-        // inline-const OpRef (ConstPtr gcrefs GC-forwarded in place).
-        ctx.initial_inputarg_consts = live_values
-            .iter()
-            .map(OpRef::const_inline_from_value)
+        // history.py Const{Int,Float,Ptr}.value is inline on the Box;
+        // snapshot each value as an inline-const OpRef. `const_inline_from_value`
+        // interns a Ref, which can collect, so later elements are re-read from
+        // the rooted slice (ConstPtr gcrefs GC-forwarded in place).
+        ctx.initial_inputarg_consts = (0..num_inputs)
+            .map(|i| OpRef::const_inline_from_value(&live_roots.value(i)))
             .collect();
+        drop(live_roots);
         ctx.stamp_live_inputargs(live_values);
         if let Some(ref descriptor) = driver_descriptor {
             ctx.set_driver_descriptor(descriptor.clone());
@@ -7620,6 +7632,8 @@ impl<M: Clone> MetaInterp<M> {
             self.preserve_nested_overflow(green_key, driver_descriptor.as_deref());
             return BackEdgeAction::AlreadyTracing;
         }
+        let mut live_values = live_values.to_vec();
+        let live_roots = crate::warmstate::root_ref_values(&mut live_values, "trace_start");
 
         let jd_no = self.entry_warm_jd(driver_descriptor.as_deref());
         let pin = crate::warmstate::GreenRefPin::adopt(code_slot);
@@ -7659,11 +7673,12 @@ impl<M: Clone> MetaInterp<M> {
             .flags
             .get()
             .contains(crate::warmstate::JcFlags::JC_FORCE_FINISH);
+        drop(live_roots);
         self.finish_bound_reached(
             green_key,
             target_pc,
             driver_descriptor,
-            live_values,
+            &mut live_values,
             &mut typed_values,
             finish_pin,
             force_finish,
@@ -7676,12 +7691,13 @@ impl<M: Clone> MetaInterp<M> {
         green_key: u64,
         target_pc: usize,
         driver_descriptor: Option<std::sync::Arc<JitDriverStaticData>>,
-        live_values: &[Value],
+        live_values: &mut [Value],
         typed_values: &mut majit_ir::GreenKey,
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
         jitcell: std::sync::Arc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
+        let live_roots = crate::warmstate::root_ref_values(live_values, "trace_start");
         pin.reload(typed_values);
         self.prepare_trace_start_runtime();
         live_greenkey_after_collect(pin, typed_values);
@@ -7689,10 +7705,12 @@ impl<M: Clone> MetaInterp<M> {
             crate::warmstate::caller_pin_live_code(pin.save(), &typed_values.types) as usize,
             target_pc,
         );
+        let green_key_values = typed_values.clone();
+        drop(live_roots);
         self.setup_tracing(
             green_key,
             green_key_raw,
-            typed_values.clone(),
+            green_key_values,
             driver_descriptor,
             live_values,
             pin,
@@ -8239,11 +8257,14 @@ impl<M: Clone> MetaInterp<M> {
         green_key_raw: (usize, usize),
         mut green_key_values: majit_ir::GreenKey,
         driver_descriptor: Option<std::sync::Arc<JitDriverStaticData>>,
-        live_values: &[Value],
+        live_values: &mut [Value],
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
         jitcell: std::sync::Arc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
+        let num_inputs = live_values.len();
+        let input_types: Vec<_> = live_values.iter().map(|value| value.get_type()).collect();
+        let live_roots = crate::warmstate::root_ref_values(live_values, "trace_start");
         // warmstate.py bound_reached: MetaInterp(...) then
         // compile_and_run_once. The long-lived object stays; attempt
         // fields start as `__init__` left them.
@@ -8251,15 +8272,14 @@ impl<M: Clone> MetaInterp<M> {
         // RPython pyjitpl.py `create_empty_history(inputargs)` — the
         // MetaInterp owns the history factory.
         let mut recorder = crate::recorder::Trace::new();
-        for value in live_values {
-            recorder.record_input_arg(value.get_type());
+        for ty in input_types {
+            recorder.record_input_arg(ty);
         }
 
         if crate::majit_log_enabled() {
             eprintln!(
                 "[jit] start tracing at key={}, num_inputs={}",
-                green_key,
-                live_values.len()
+                green_key, num_inputs
             );
         }
 
@@ -8275,6 +8295,13 @@ impl<M: Clone> MetaInterp<M> {
         );
         ctx.jitcell = Some(crate::warmstate::TracingCellMark::new(jitcell));
         live_greenkey_after_collect(pin, &mut green_key_values);
+        if crate::loop_census::enabled() {
+            let line = self
+                .warm_state_for_driver(jd_no)
+                .get_location_str(&green_key_values.values);
+            crate::loop_census::note_formatted(green_key, line);
+            live_greenkey_after_collect(pin, &mut green_key_values);
+        }
         let green_key_raw = (
             crate::warmstate::caller_pin_live_code(pin.save(), &green_key_values.types) as usize,
             green_key_raw.1,
@@ -8285,13 +8312,14 @@ impl<M: Clone> MetaInterp<M> {
         // a warmstate borrow at every check site.
         ctx.set_trace_limit(self.warm_state_for_driver(jd_no).trace_limit() as usize);
         ctx.callinfocollection = self.callinfocollection();
-        // history.py/268/314 — Const{Int,Float,Ptr}.value is inline
-        // on the Box; snapshot each value as an inline-const OpRef
-        // (ConstPtr gcrefs GC-forwarded in place).
-        ctx.initial_inputarg_consts = live_values
-            .iter()
-            .map(OpRef::const_inline_from_value)
+        // history.py Const{Int,Float,Ptr}.value is inline on the Box;
+        // snapshot each value as an inline-const OpRef. `const_inline_from_value`
+        // interns a Ref, which can collect, so later elements are re-read from
+        // the rooted slice (ConstPtr gcrefs GC-forwarded in place).
+        ctx.initial_inputarg_consts = (0..num_inputs)
+            .map(|i| OpRef::const_inline_from_value(&live_roots.value(i)))
             .collect();
+        drop(live_roots);
         ctx.stamp_live_inputargs(live_values);
         if let Some(ref descriptor) = driver_descriptor {
             ctx.set_driver_descriptor(descriptor.clone());
@@ -25603,10 +25631,12 @@ impl MetaInterpStaticData {
             }
             if let Some(ws) = &jd.warmstate {
                 // warmstate.py WarmEnterState.__init__ wraps
-                // jd._should_unroll_one_iteration_ptr. A shell's WarmEnterState
-                // may already exist from make_enter_function, so copy the ptr
+                // jd._should_unroll_one_iteration_ptr and
+                // jd._get_printable_location_ptr. A shell's WarmEnterState
+                // may already exist from make_enter_function, so copy the ptrs
                 // whenever a descriptor lands on a live state.
                 ws.set_should_unroll_one_iteration_ptr(jd.should_unroll_one_iteration_ptr);
+                ws.set_get_printable_location_ptr(jd.get_printable_location_ptr, jd.name.clone());
             }
             jd.index = Some(idx); // call.py `CallControl.__init__` `jd.index = index`
             if replace_slot {
@@ -28501,6 +28531,7 @@ mod metainterp_static_data_tests {
             frame_value_count_fn: None,
             get_unique_id: None,
             should_unroll_one_iteration_ptr: None,
+            get_printable_location_ptr: None,
             warmstate: None,
         };
         {

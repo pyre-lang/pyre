@@ -970,39 +970,36 @@ pub(crate) fn raw_struct_ptr_from_layout(
     Some(crate::translator::rtyper::llannotation::lltype_to_annotation(ptr))
 }
 
-/// Interned `Ptr(Struct raw)` of a harvested storage-raw enum base.
+/// `Ptr` of a `*mut T` / `*const T` spelling whose `T` is raw storage, or
+/// `None` for a GC pointee.
 ///
-/// `derive_subject_inputcells` seeds `&CStruct` (`rffi.py` `CStruct`)
-/// through [`raw_struct_ptr_from_layout`] → [`owner_ll_container`] once
-/// CallControl layouts exist. An enum base's only harvest row is
-/// `__discriminant` (`derive_program_metadata`). Lowering holds that
-/// registry and not the layout table, so the intern is the tag row and
-/// `GcKind::Raw`. A Rust-repr enum is `rclass.py` `getinstancerepr`.
-pub(crate) fn raw_enum_base_ptr_lltype(
-    registry: &crate::front::StructFieldRegistry,
-    class_root: &str,
+/// This is the type a field of that spelling has, so a field, a `Vec` item
+/// and a pointer constant are the one `Ptr` (`lltype.py`
+/// `LowLevelType.__eq__`). The layout table is filled before the first body
+/// is lowered.
+pub(crate) fn raw_pointer_lltype(
+    registry: Option<&crate::front::StructFieldRegistry>,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+    pointer: &str,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, Ptr, Struct};
+    use crate::translator::rtyper::lltypesystem::lltype::GcKind;
 
-    let lookup = generic_owner_lookup(class_root);
-    if !registry.is_enum_base(lookup) || !registry.enum_base_has_payload(lookup) {
-        return None;
-    }
-    let rows = registry.field_rows(lookup)?;
-    let [row] = rows else {
-        return None;
-    };
-    if row.name != "__discriminant" {
-        return None;
-    }
-    let tag = scalar_lltype(&row.ty)?;
-    let body = Struct::registry_fields(
-        class_root,
-        vec![("__discriminant".to_string(), tag)],
-        GcKind::Raw,
-    );
-    let ptr = Ptr::from_container_type(LowLevelType::Struct(Box::new(body))).ok()?;
-    Some(LowLevelType::Ptr(Box::new(ptr)))
+    let registry = registry?;
+    let pointer = crate::front::typestr::borrowed_pointer_word(pointer);
+    let pointee = pointer
+        .strip_prefix("*mut ")
+        .or_else(|| pointer.strip_prefix("*const "))?
+        .trim();
+    (is_c_void_leaf_spelling(pointee) || registry.names_raw_word_owner(pointee)).then(|| {
+        field_spelling_lltype(
+            registry,
+            layouts,
+            pointer,
+            GcKind::Raw,
+            0,
+            &mut PendingContainers::default(),
+        )
+    })
 }
 
 /// MiniMark varsize container: last field is a varsize Array
@@ -1312,18 +1309,71 @@ impl PendingContainers {
     }
 }
 
+/// Identity of the container of `name`: its STRUCT, the name it is built
+/// under and its gckind. `None` for an owner that is neither declared raw
+/// storage nor laid out.
+///
+/// A declared raw struct is `'raw'` whatever its fields are: `lltype.py`
+/// `Struct._gckind` is the declaration, and `jtransform.py`
+/// `rewrite_op_getfield` reads an immutable GC pointer field of a raw
+/// struct. Any other owner takes the gckind of its registered layout.
+fn owner_container_key<'n>(
+    registry: &crate::front::StructFieldRegistry,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+    name: &'n str,
+) -> Option<(
+    majit_ir::descr::StructId,
+    std::borrow::Cow<'n, str>,
+    crate::translator::rtyper::lltypesystem::lltype::GcKind,
+)> {
+    use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+    let lookup = generic_owner_lookup(name);
+    let declared = registry.names_raw_word_owner(lookup).then_some(GcKind::Raw);
+    let registered = layout_for_owner(layouts, lookup).map(|(_sid, layout)| layout.gckind);
+    let gckind = declared.or(registered)?;
+    // Without a layout to hold the Struct, every spelling builds it under
+    // one name.
+    let name = if registered == Some(gckind) {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(raw_container_name(registry, name))
+    };
+    let sid = owner_struct_id(generic_owner_lookup(&name));
+    Some((sid, name, gckind))
+}
+
+/// Name of a raw container that no layout holds: the owner and every type
+/// argument under their registered declaration, so all spellings of one
+/// instantiation build one Struct (`lltype.py` `LowLevelType.__eq__`).
+fn raw_container_name(registry: &crate::front::StructFieldRegistry, name: &str) -> String {
+    let name = intern_class_key_from_registry(registry, name, true);
+    let Some(start) = name.find('<') else {
+        return name;
+    };
+    let args = crate::codewriter::call::map_type_paths(&name[start..], |path| {
+        intern_class_key_from_registry(registry, path, true)
+    });
+    format!("{}{args}", &name[..start])
+}
+
+/// `StructId` of an owner path; its own path is the identity of a struct
+/// the id table does not hold.
+fn owner_struct_id(owner: &str) -> majit_ir::descr::StructId {
+    majit_ir::descr::struct_id_for_name(owner)
+        .unwrap_or_else(|| majit_ir::descr::StructId::from_canonical(owner))
+}
+
 /// Container lltype of `name`: a finished `Struct`, or the `ForwardReference`
-/// already being built for a pointer back to it. Uses the registered layout
-/// gckind and its `ll_struct` / `ll_struct_by_args` cache.
+/// already being built for a pointer back to it ([`owner_container_key`]).
 fn owner_ll_container(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
     name: &str,
     building: &mut PendingContainers,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-    let lookup = generic_owner_lookup(name);
-    let (_sid, layout) = layout_for_owner(layouts, lookup)?;
-    owner_ll_container_with_gckind(registry, layouts, name, layout.gckind, building)
+    let (_sid, name, gckind) = owner_container_key(registry, layouts, name)?;
+    owner_ll_container_with_gckind(registry, layouts, &name, gckind, building)
 }
 
 /// Container lltype of `name` built with `gckind` as the struct `_gckind`
@@ -1331,7 +1381,11 @@ fn owner_ll_container(
 /// `InstanceRepr._setup_repr`). Nested owners reached from fields keep
 /// their registered layout gckind. The layout `ll_struct` /
 /// `ll_struct_by_args` cache is used only when `gckind` equals the
-/// registered layout gckind.
+/// registered layout gckind. A field takes the immutability rank of the
+/// layout, or the declared one ([`FieldRow::immutable`]) when the layout has
+/// none.
+///
+/// [`FieldRow::immutable`]: crate::front::semantic::FieldRow::immutable
 fn owner_ll_container_with_gckind(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
@@ -1339,7 +1393,7 @@ fn owner_ll_container_with_gckind(
     gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
     building: &mut PendingContainers,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
 
     // Field rows and layouts are registered under the bare owner. The
     // `<...>` suffix is only the concrete arguments for field spellings.
@@ -1347,14 +1401,17 @@ fn owner_ll_container_with_gckind(
     // `ll_struct`: `Raw<f64>` and `Raw<usize>` share that slot.
     let lookup = generic_owner_lookup(name);
     let generic = name.contains('<');
-    let (sid, layout) = layout_for_owner(layouts, lookup)?;
-    let cache = gckind == layout.gckind;
+    let sid = owner_struct_id(lookup);
+    let layout = layout_for_owner(layouts, lookup).map(|(_sid, layout)| layout);
+    let cache = layout.as_ref().filter(|layout| layout.gckind == gckind);
     // The rows decide whether `name` has a container. Asking the cache first
     // would answer for a spelling without rows once its STRUCT is built.
-    let rows = registry
-        .field_rows(lookup)
-        .filter(|rows| !rows.is_empty())?;
-    if cache && let Some(st) = cached_ll_struct(&layout, name) {
+    // A declared raw struct may have no fields (`lltype.py` `Struct`).
+    let rows = registry.field_rows(lookup)?;
+    if rows.is_empty() && !(gckind == GcKind::Raw && registry.names_raw_word_owner(lookup)) {
+        return None;
+    }
+    if let Some(st) = cache.and_then(|layout| cached_ll_struct(layout, name)) {
         return Some(LowLevelType::Struct(Box::new(st)));
     }
     if let Some(entry) = building.position(sid, name, gckind)
@@ -1382,12 +1439,12 @@ fn owner_ll_container_with_gckind(
             field_spelling_lltype(registry, layouts, &concrete, gckind, index, building)
         };
         fields.push((row.name.clone(), field_t));
-        if let Some(rank) = layout
-            .fields
-            .iter()
-            .find(|field| field.name == row.name)
+        let rank = layout
+            .as_ref()
+            .and_then(|layout| layout.fields.iter().find(|field| field.name == row.name))
             .and_then(|field| field.rank)
-        {
+            .or(row.immutable);
+        if let Some(rank) = rank {
             ranks.push((row.name.clone(), rank));
         }
     }
@@ -1395,23 +1452,20 @@ fn owner_ll_container_with_gckind(
         .position(sid, name, gckind)
         .expect("a started container stays pending until it is finished");
     building.entries.remove(entry);
-    if fields.is_empty() {
+    if fields.is_empty() && !rows.is_empty() {
         return None;
     }
     let mut st = crate::translator::rtyper::lltypesystem::lltype::Struct::registry_fields(
         name, fields, gckind,
     );
     // The ranking `InstanceRepr._setup_immutable_field_list` initializes
-    // on `object_type`, read from the owner layout ranks.
+    // on `object_type`.
     crate::translator::rtyper::rclass::stamp_immutable_fields_by_value(&mut st, &ranks);
     fwd.r#become(LowLevelType::Struct(Box::new(st.clone())))
         .expect("registry struct gckind matches its ForwardReference");
-    if cache {
+    if let Some(layout) = cache {
         if generic {
-            layout
-                .ll_struct_by_args
-                .borrow_mut()
-                .insert(name.to_string(), st.clone());
+            layout.set_instantiated_ll_struct(name, st.clone());
         } else {
             *layout.ll_struct.borrow_mut() = Some(st.clone());
         }
@@ -1434,7 +1488,7 @@ fn cached_ll_struct(
     name: &str,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Struct> {
     if name.contains('<') {
-        layout.ll_struct_by_args.borrow().get(name).cloned()
+        layout.instantiated_ll_struct(name)
     } else {
         layout.ll_struct.borrow().clone()
     }
@@ -1455,8 +1509,8 @@ fn pointer_target_container(
     if building.any_started()
         && embeds_started_owner(registry, layouts, name, building, &mut Vec::new())
     {
-        let (sid, layout) = layout_for_owner(layouts, generic_owner_lookup(name))?;
-        let entry = building.hand_out(sid, name, layout.gckind);
+        let (sid, name, gckind) = owner_container_key(registry, layouts, name)?;
+        let entry = building.hand_out(sid, &name, gckind);
         return Some(LowLevelType::ForwardReference(Box::new(
             building.entries[entry].fwd.clone(),
         )));
@@ -1474,18 +1528,21 @@ fn embeds_started_owner(
     seen: &mut Vec<String>,
 ) -> bool {
     let lookup = generic_owner_lookup(name);
-    let Some((sid, layout)) = layout_for_owner(layouts, lookup) else {
+    let Some((sid, key, gckind)) = owner_container_key(registry, layouts, name) else {
         return false;
     };
     let Some(rows) = registry.field_rows(lookup) else {
         return false;
     };
     // A finished container has finished by-value fields.
-    if cached_ll_struct(&layout, name).is_some() || seen.iter().any(|have| have == name) {
+    let finished = layout_for_owner(layouts, lookup)
+        .filter(|(_sid, layout)| layout.gckind == gckind)
+        .is_some_and(|(_sid, layout)| cached_ll_struct(&layout, &key).is_some());
+    if finished || seen.iter().any(|have| have == name) {
         return false;
     }
     if building
-        .position(sid, name, layout.gckind)
+        .position(sid, &key, gckind)
         .is_some_and(|entry| building.entries[entry].started)
     {
         return true;
@@ -1995,6 +2052,18 @@ fn field_spelling_lltype(
         if pointee == "u8" {
             return crate::translator::rtyper::lltypesystem::rffi::CCHARP.clone();
         }
+        // `rffi.py` `VOIDP` / `VOIDPP`: a `void *` field is the same `Ptr`
+        // that a null or a cast of that type carries.
+        if is_c_void_leaf_spelling(&pointee) {
+            return crate::translator::rtyper::lltypesystem::rffi::VOIDP.clone();
+        }
+        if pointee
+            .strip_prefix("*const ")
+            .or_else(|| pointee.strip_prefix("*mut "))
+            .is_some_and(is_c_void_leaf_spelling)
+        {
+            return crate::translator::rtyper::lltypesystem::rffi::VOIDPP.clone();
+        }
         if pointee == "i8" && (spelling.starts_with("*const ") || parent_gckind == GcKind::Raw) {
             return LowLevelType::Address;
         }
@@ -2108,7 +2177,9 @@ fn pointer_field_lltype(
     pointee: &str,
     building: &mut PendingContainers,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
-    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget};
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        LowLevelType, OpaqueType, Ptr, PtrTarget,
+    };
 
     let pointee = pointee.trim();
     // `pointee` is already one pointer peel of the field spelling.
@@ -2134,12 +2205,13 @@ fn pointer_field_lltype(
     if crate::front::typestr::peel_pointer_prefix(pointee).is_some() {
         return LowLevelType::Address;
     }
-    let Some(container) = pointer_target_container(registry, layouts, pointee, building) else {
-        return LowLevelType::Address;
-    };
-    let to = match container {
-        LowLevelType::Struct(st) => PtrTarget::Struct(*st),
-        LowLevelType::ForwardReference(fwd) => PtrTarget::ForwardReference(*fwd),
+    let to = match pointer_target_container(registry, layouts, pointee, building) {
+        Some(LowLevelType::Struct(st)) => PtrTarget::Struct(*st),
+        Some(LowLevelType::ForwardReference(fwd)) => PtrTarget::ForwardReference(*fwd),
+        // Raw storage whose fields are not known is `rffi.COpaquePtr`.
+        None if registry.names_raw_word_owner(pointee) => {
+            PtrTarget::Opaque(OpaqueType::new(&raw_container_name(registry, pointee)))
+        }
         _ => return LowLevelType::Address,
     };
     LowLevelType::Ptr(Box::new(Ptr { TO: to }))
@@ -3062,7 +3134,7 @@ fn lookup_immutable_fields_identity<'a>(
 /// Pointer-free `c_void` / `core::ffi::c_void` leaf (`rffi.py` VOIDP
 /// pointee). A VOIDPP spelling still ends with `::c_void` after one
 /// `*mut` peel.
-fn is_c_void_leaf_spelling(ty: &str) -> bool {
+pub(crate) fn is_c_void_leaf_spelling(ty: &str) -> bool {
     let t = ty.trim();
     if t.contains('*') {
         return false;
@@ -4011,7 +4083,7 @@ impl Bookkeeper {
     pub fn raw_struct_ptr_annotation(&self, class_root: &str) -> Option<super::model::SomeValue> {
         let registry = self.struct_fields.borrow();
         let registry = registry.as_ref()?;
-        let layouts = self.struct_layouts.borrow().clone()?;
+        let layouts = self.struct_layouts.borrow().clone().unwrap_or_default();
         raw_struct_ptr_from_layout(registry, &layouts, class_root)
     }
 
@@ -8072,8 +8144,9 @@ impl Bookkeeper {
     /// Signedness is the item lltype, not the register kind. `usize` and
     /// `u64` are `SomeInteger(unsigned=True)` (`rint.py` `unsigned_repr`,
     /// the type `descr.py` `get_type_flag` reads as FLAG_UNSIGNED).
-    /// `isize` and `i64` stay signed. Float and reference items still come
-    /// from `SomeRustVec::for_kind`.
+    /// `isize` and `i64` stay signed. A pointer to a raw struct is
+    /// `SomePtr`. Float and GC reference items still come from
+    /// `SomeRustVec::for_kind`.
     pub fn project_rust_vec(&self, ty: &str) -> Option<SomeValue> {
         use majit_ir::rvec::VecItemKind;
         let kind =
@@ -8086,9 +8159,27 @@ impl Bookkeeper {
                     false, unsigned,
                 )))
             }
-            VecItemKind::Float | VecItemKind::Ref => super::model::SomeRustVec::for_kind(kind),
+            VecItemKind::Ref => match majit_ir::rvec::vec_item_spelling(ty)
+                .and_then(|item| self.raw_pointer_annotation(item.trim()))
+            {
+                Some(s_item) => super::model::SomeRustVec::new(s_item),
+                None => super::model::SomeRustVec::for_kind(kind),
+            },
+            VecItemKind::Float => super::model::SomeRustVec::for_kind(kind),
         };
         Some(SomeValue::RustVec(s_vec))
+    }
+
+    /// `SomePtr` of [`raw_pointer_lltype`] for a `*mut T` / `*const T`
+    /// spelling whose `T` is raw storage, or `None` for a GC pointee.
+    ///
+    /// The item of a `Vec` header a graph carries has that type, and so does
+    /// a field of the same spelling.
+    fn raw_pointer_annotation(&self, pointer: &str) -> Option<SomeValue> {
+        let registry = self.struct_fields.borrow();
+        let layouts = self.struct_layouts.borrow().clone().unwrap_or_default();
+        raw_pointer_lltype(registry.as_deref(), &layouts, pointer)
+            .map(crate::translator::rtyper::llannotation::lltype_to_annotation)
     }
 
     /// Stored raw pointers (`*mut T` / `*const T`) and the `PyObjectRef`
@@ -8439,6 +8530,12 @@ impl Bookkeeper {
                     // (`native_result`).
                     | SomeValue::Impossible
             ) {
+                // The value of a fieldless enum is its tag, and raw storage
+                // of unknown fields has no value; a pointer to either is still
+                // the address of raw storage (`history.py` `getkind`).
+                if let Some(s_ptr) = self.raw_pointer_annotation(t) {
+                    return s_ptr;
+                }
                 crate::codewriter::annotation_state::record_classdef_less_mint(
                     "project_struct_field_type.raw_ptr_scalar",
                     t,
@@ -12277,7 +12374,7 @@ fn call_shape_from_const(cv: &ConstValue) -> Result<CallShape, AnnotatorError> {
         }
     };
     let mut shape_keys = Vec::with_capacity(keys_tuple.len());
-    for k in keys_tuple {
+    for k in keys_tuple.iter() {
         if let Some(s) = k.as_text() {
             shape_keys.push(s.to_string());
         } else {
@@ -21794,6 +21891,35 @@ mod tests {
         );
     }
 
+    /// A `void *` field is `rffi.VOIDP`, the `Ptr` a null or a cast of that
+    /// type carries. `llannotation.py` has no union of `SomeAddress` and
+    /// `SomePtr`, so an `Address` field could not merge with either.
+    #[test]
+    fn void_pointer_field_is_voidp() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use crate::translator::rtyper::lltypesystem::rffi::{VOIDP, VOIDPP};
+
+        let reg = crate::front::StructFieldRegistry::default();
+        let (layouts, _ids) = crate::test_support::layout_table_for(&[], GcKind::Raw);
+        for gckind in [GcKind::Raw, GcKind::Gc] {
+            for (spelling, expected) in [
+                ("*const core::ffi::c_void", &*VOIDP),
+                ("*mut c_void", &*VOIDP),
+                ("*mut *mut core::ffi::c_void", &*VOIDPP),
+            ] {
+                let field = super::field_spelling_lltype(
+                    &reg,
+                    &layouts,
+                    spelling,
+                    gckind,
+                    1,
+                    &mut PendingContainers::default(),
+                );
+                assert_eq!(&field, expected, "{spelling} in a {gckind:?} owner");
+            }
+        }
+    }
+
     /// `PyObject` is the inlined field-0 parent of `W_IntObject`, so
     /// `gc_struct_ptr_lltype_from_layout` leaves it for `getinstancerepr`.
     /// `TypedItemsBlock` is a `GcType` seed that no owner inlines.
@@ -24390,7 +24516,7 @@ mod tests {
     fn immutablevalue_tuple_walks_items() {
         let bk = bk();
         let s = bk
-            .immutablevalue(&ConstValue::Tuple(vec![
+            .immutablevalue(&ConstValue::tuple(vec![
                 ConstValue::Int(1),
                 ConstValue::Bool(false),
             ]))
@@ -24833,7 +24959,7 @@ mod tests {
         let mut inner = IndexMap::new();
         inner.insert(
             ConstValue::HostObject(first_dk),
-            ConstValue::Tuple(vec![ConstValue::Int(10), ConstValue::HostObject(grow)]),
+            ConstValue::tuple(vec![ConstValue::Int(10), ConstValue::HostObject(grow)]),
         );
         r_dict
             .instance_set("_dict", ConstValue::Dict(Arc::new(inner)))

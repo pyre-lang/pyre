@@ -3129,7 +3129,7 @@ fn exception_class_vec_string_join_lowers_to_str_join() {
                 value_map.insert(var.clone(), hl.clone());
                 arg_hls.push(hl);
             }
-            LinkArg::Const(constant) => arg_hls.push(Hlvalue::Constant(constant.clone())),
+            LinkArg::Const(constant) => arg_hls.push(Hlvalue::Constant((**constant).clone())),
         }
     }
     let translated = crate::translator::rtyper::flowspace_adapter::translate_op(

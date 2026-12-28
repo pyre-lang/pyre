@@ -60,6 +60,7 @@ use super::model::{
     union, unionof,
 };
 use crate::flowspace::model::ConstValue;
+use crate::translator::rtyper::debug;
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
 use crate::translator::rtyper::rclass::OBJECTPTR;
 
@@ -197,6 +198,8 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
         "rpython.rlib.objectmodel.r_dict" | "rpython.rlib.objectmodel.r_ordereddict" => {
             &["s_force_non_null", "s_simple_hash_eq"]
         }
+        // compute_result_annotation(self, s_x, s_msg) of `ll_assert`
+        "majit_rlib.debug.ll_assert" => &["s_x", "s_msg"],
         // ann_typeOf(s_val)
         "lltype.typeOf" => &["s_val"],
         // ann_malloc(s_T, s_n=None, s_flavor=None, ...)
@@ -838,7 +841,13 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     analyzer_for(
         &mut reg,
         "majit_rlib.debug.ll_assert_not_none",
-        rtyper_ll_assert_not_none,
+        debug::rtyper_ll_assert_not_none,
+    );
+    // `rtyper/debug.py` — `Entry(_about_=ll_assert).compute_result_annotation`.
+    analyzer_for_no_result(
+        &mut reg,
+        "majit_rlib.debug.ll_assert",
+        debug::rtyper_ll_assert,
     );
     // Rust primitive type conversion impls — all return `SomeInteger`.
     analyzer_for(&mut reg, "u32.from", primitive_integer_conversion);
@@ -1468,7 +1477,8 @@ pub fn builtin_bool(
             ConstValue::AddressOffset(_) => true,
             ConstValue::InheritanceId { .. } => true,
             ConstValue::Vtable { .. } => true,
-            ConstValue::LLAddress(addr) | ConstValue::AddressAsInt(addr) => addr.nonzero(),
+            ConstValue::LLAddress(addr) => addr.nonzero(),
+            ConstValue::AddressAsInt(addr) => addr.nonzero(),
             // Placeholder never appears in production flow; stay
             // conservative rather than crash.
             ConstValue::Placeholder => return Ok(SomeValue::Bool(r)),
@@ -2182,13 +2192,15 @@ fn ptr_null_constant(
                     "ptr::null()/ptr::null_mut() take no arguments",
                 ));
             };
-            // `llannotation.py` `lltype_to_annotation` of `Ptr(GcArray)`
-            // is the SomeList `project_struct_field_type` already
-            // builds. `getuniqueclassdef_for_struct_root` refuses that
-            // wrapper (`struct_root_is_gcarray_ptr_wrapper`) and would
-            // yield a classdef-less SomeInstance. `SomeList.can_be_none`
-            // is True (`model.py`); `unionof(s_None, SomeList)` is the
-            // list (`annmodel.SomeList.noneify`, `rlist.py`
+            // `llannotation.py` `lltype_to_annotation` answers `SomePtr`
+            // for `Ptr(GcArray)`. Here `project_struct_field_type` types
+            // every such array pointer as the wrapper's shared SomeList,
+            // so the null takes that annotation too: a `SomePtr` does not
+            // union with it. `getuniqueclassdef_for_struct_root` refuses
+            // the wrapper (`struct_root_is_gcarray_ptr_wrapper`) and
+            // would yield a classdef-less SomeInstance.
+            // `SomeList.can_be_none` is True (`model.py`), so a null is a
+            // valid value of the list (`rlist.py`
             // `AbstractBaseListRepr.convert_const(None)`).
             if let Some(s_list) = bk.gcarray_wrapper_ptr_annotation(spelling) {
                 return Ok(s_list);
@@ -3505,21 +3517,6 @@ fn rlib_check_not_access_directly(
         ));
     }
     Ok(s_arg.clone())
-}
-
-/// `rtyper/debug.py` `Entry(_about_=ll_assert_not_none).compute_result_annotation`:
-///
-/// ```python
-/// def compute_result_annotation(self, s_x):
-///     return s_x.nonnoneify()
-/// ```
-fn rtyper_ll_assert_not_none(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    _kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    let s_arg = arg_at(args_s, 0, "debug.ll_assert_not_none");
-    Ok(s_arg.nonnoneify())
 }
 
 /// Analyzer for the `majit_metainterp` crate's `pub fn -> bool` flag
@@ -5137,6 +5134,16 @@ mod tests {
             )],
         );
         reg.raw_word_owners.insert(inner.to_string());
+        reg.fields.insert(
+            "mmap::Tag".to_string(),
+            vec![("__discriminant".into(), "u8".into())],
+        );
+        reg.raw_word_owners.insert("mmap::Tag".to_string());
+        reg.fields.insert(
+            "mmap::Empty".to_string(),
+            Vec::<crate::front::semantic::FieldRow>::new(),
+        );
+        reg.raw_word_owners.insert("mmap::Empty".to_string());
         bk.set_struct_fields(Rc::new(reg));
         let mut cc = crate::call::CallControl::new();
         cc.set_struct_layout(
@@ -5211,6 +5218,82 @@ mod tests {
             matches!(merged, SomeValue::Ptr(_)),
             "typed null_raw must stay SomePtr, got {merged:?}"
         );
+    }
+
+    /// The items of a `Vec<*mut T>` of a raw struct are `SomePtr` of the
+    /// registered struct, an int-kinded word that does not merge with an
+    /// integer. The kind does not depend on the layout table.
+    #[test]
+    fn raw_struct_pointer_vec_item_is_the_registered_ptrtype() {
+        let (bk, _ids) = raw_mapped_obj_bk();
+        let s_ptr = bk
+            .raw_struct_ptr_annotation("mmap::MappedObj")
+            .expect("raw struct ptr");
+        let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec("Vec<*mut mmap::MappedObj>")
+        else {
+            panic!("Vec<*mut T> must be SomeRustVec");
+        };
+        assert_eq!(*s_vec.s_item, s_ptr);
+        assert_eq!(s_vec.item_kind(), Some(majit_ir::rvec::VecItemKind::Int));
+
+        assert!(bk.raw_struct_ptr_annotation("mmap::Tag").is_none());
+        let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec("Vec<*const mmap::Tag>") else {
+            panic!("Vec<*const T> must be SomeRustVec");
+        };
+        assert_eq!(s_vec.item_kind(), Some(majit_ir::rvec::VecItemKind::Int));
+        assert!(matches!(&*s_vec.s_item, SomeValue::Ptr(_)));
+        let s_int = SomeValue::Integer(crate::annotator::model::SomeInteger::new(false, false));
+        assert!(crate::annotator::model::unionof([&*s_vec.s_item, &s_int]).is_err());
+
+        // A field of the item's spelling has the item's annotation, so the
+        // field can be appended.
+        for item in [
+            "*mut mmap::MappedObj",
+            "*mut mmap::Tag",
+            "*const mmap::Tag",
+            "*mut mmap::Empty",
+            "*mut core::ffi::c_void",
+        ] {
+            let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec(&format!("Vec<{item}>"))
+            else {
+                panic!("Vec<{item}> must be SomeRustVec");
+            };
+            assert_eq!(bk.project_struct_field_type(item), *s_vec.s_item, "{item}");
+        }
+        // A declared struct without fields is a Struct, not an opaque type.
+        let Some(SomeValue::Ptr(s_empty)) = bk.raw_struct_ptr_annotation("mmap::Empty") else {
+            panic!("a pointer to an empty raw struct is SomePtr");
+        };
+        assert!(matches!(
+            s_empty.ll_ptrtype.TO,
+            crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Struct(_)
+        ));
+
+        let without_layouts = super::super::bookkeeper::Bookkeeper::new();
+        without_layouts.set_struct_fields(Rc::new(
+            bk.struct_fields
+                .borrow()
+                .as_deref()
+                .cloned()
+                .expect("registry"),
+        ));
+        for vec in ["Vec<*mut mmap::Tag>", "Vec<*mut core::ffi::c_void>"] {
+            let Some(SomeValue::RustVec(s_vec)) = without_layouts.project_rust_vec(vec) else {
+                panic!("{vec} must be SomeRustVec");
+            };
+            assert_eq!(
+                s_vec.item_kind(),
+                Some(majit_ir::rvec::VecItemKind::Int),
+                "{vec}"
+            );
+            assert!(matches!(&*s_vec.s_item, SomeValue::Ptr(_)), "{vec}");
+        }
+
+        let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec("Vec<*mut pyobject::PyObject>")
+        else {
+            panic!("Vec<PyObjectRef> must be SomeRustVec");
+        };
+        assert_eq!(s_vec.item_kind(), Some(majit_ir::rvec::VecItemKind::Ref));
     }
 
     /// `lltype.nullptr(T)` of a flavor-raw class (`_alloc_flavor_ = raw`)
@@ -6070,6 +6153,26 @@ mod tests {
 
     /// `rtyper/debug.py Entry.compute_result_annotation` is `s_x.nonnoneify()`.
     #[test]
+    fn ll_assert_has_no_result_and_needs_a_constant_message() {
+        let bk = Rc::new(Bookkeeper::new());
+        let s_x = Some(SomeValue::Bool(SomeBool::new()));
+        let s_msg = bk.immutablevalue(&ConstValue::byte_str("msg")).unwrap();
+        let s_variable_msg = SomeValue::String(SomeString::new(false, false));
+        let call = |args_s: &[Option<SomeValue>], kwds_s: &[(&str, &SomeValue)]| {
+            let kwds_s = kwds_s
+                .iter()
+                .map(|(name, s_arg)| (name.to_string(), Some((*s_arg).clone())))
+                .collect();
+            super::call_builtin(Some(&bk), "majit_rlib.debug.ll_assert", args_s, &kwds_s)
+        };
+        assert_eq!(call(&[s_x.clone(), Some(s_msg.clone())], &[]), Ok(None));
+        assert_eq!(call(&[s_x.clone()], &[("s_msg", &s_msg)]), Ok(None));
+        let error = call(&[s_x.clone(), Some(s_variable_msg)], &[]).unwrap_err();
+        assert!(error.to_string().contains("must be constant"), "{error}");
+        assert!(call(&[s_x], &[]).is_err());
+    }
+
+    #[test]
     fn rtyper_ll_assert_not_none_nonnoneifies_nullable_instance() {
         let bk = bk();
         let SomeValue::Instance(src) = instance_of(&bk, "PyFrame", false, &[]) else {
@@ -6080,7 +6183,7 @@ mod tests {
             true,
             std::collections::BTreeMap::new(),
         ));
-        let out = rtyper_ll_assert_not_none(&bk, &[Some(nullable)], &HashMap::new())
+        let out = debug::rtyper_ll_assert_not_none(&bk, &[Some(nullable)], &HashMap::new())
             .expect("ll_assert_not_none annotates");
         let SomeValue::Instance(inst) = out else {
             panic!("nonnoneify keeps the instance shape, got {out:?}")

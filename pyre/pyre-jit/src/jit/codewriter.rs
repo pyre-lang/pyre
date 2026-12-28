@@ -20404,7 +20404,9 @@ pub fn register_portal_jitdriver(code: &pyre_interpreter::CodeObject, w_code: *c
         .is_some()
         && let Some(existing) = writer.callcontrol().find_compiled_jitcode_arc(code_ptr)
     {
-        existing.stamp_w_code(roots.get(w_slot) as *const ());
+        writer
+            .callcontrol()
+            .stamp_w_code(&existing, code_ptr, roots.get(w_slot) as *const ());
         return true;
     }
     // codewriter.py `setup_jitdriver(jd)` — register the
@@ -20644,7 +20646,9 @@ fn compile_jitcode_via_raw_code(
         .callcontrol()
         .find_compiled_jitcode_arc(code as *const _)
     {
-        existing.stamp_w_code(w_code);
+        writer
+            .callcontrol()
+            .stamp_w_code(&existing, raw_code, w_code);
         return Some(existing);
     }
 

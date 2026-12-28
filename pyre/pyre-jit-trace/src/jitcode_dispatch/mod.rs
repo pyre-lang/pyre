@@ -4284,6 +4284,9 @@ fn portal_mainjitcode_index(jd_index: usize) -> Option<usize> {
             crate::unpack_into_state::UNPACK_INTO_PORTAL_KEY
         }
         crate::sortkey_state::SORTKEY_JD_INDEX => crate::sortkey_state::SORTKEY_PORTAL_KEY,
+        crate::update_set_state::UPDATE_SET_JD_INDEX => {
+            crate::update_set_state::UPDATE_SET_PORTAL_KEY
+        }
         _ => return None,
     };
     crate::jitcode_runtime::portal_jitcode_for_key(key).map(|jc| jc.index())
@@ -18858,8 +18861,8 @@ fn handle<Sym: WalkSym>(
             }
 
             // Non-pypyjit, non-generatorentry novable drivers (`unpackiterable`,
-            // `tuplehash`, `list_extend`, `filter`, `unpack_into`) enter this
-            // walker only as nested portals (`recursive_call_inline_or_assembler`
+            // `tuplehash`, `list_extend`, `filter`, `unpack_into`, `update_set`)
+            // enter this walker only as nested portals (`recursive_call_inline_or_assembler`
             // -> `run_driver_portal_subwalk`). Follow `MIFrame.opimpl_jit_merge_point`
             // (`pyjitpl.py`): segmented-trace check, `seen_loop_header_for_jdindex`
             // / `no_loop_header` auto-stamp, `should_unroll_one_iteration`, then

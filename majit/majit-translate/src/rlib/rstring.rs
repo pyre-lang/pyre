@@ -6217,7 +6217,7 @@ fn search_array_type_id(base: &Variable) -> Option<String> {
 fn search_linkarg(hlv: &Hlvalue) -> LinkArg {
     match hlv {
         Hlvalue::Variable(v) => LinkArg::Value(v.clone()),
-        Hlvalue::Constant(c) => LinkArg::Const(c.clone()),
+        Hlvalue::Constant(c) => LinkArg::from(c.clone()),
     }
 }
 

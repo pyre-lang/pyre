@@ -259,14 +259,15 @@ fn propagates_exception(graph: &FunctionGraph, block: &crate::model::Block) -> b
 /// Whether the handler around a call still sees every exception of `callee`
 /// once its blocks are part of the caller.
 ///
-/// As in `any_call_to_raising_graphs`, an operation that raises without an
-/// exception exit of its own would leave the caller past the handler. In a
-/// block that ends in its exceptblock, the exit itself is linked to the
-/// handler, which is what `BaseInliner.inline_once` does for
-/// `inline_guarded_calls_no_matter_what`. Upstream's
-/// `any_call_to_raising_graphs` refuses such a callee too, but there
-/// `dispatch_bytecode` holds these calls and `handle_bytecode` the handler;
-/// the portal here is one graph. The handler has to take every exception:
+/// An operation whose exception no exit of its block takes would leave the
+/// caller past the handler. An edge to the exceptblock of `callee` is linked
+/// to the handler instead, by `rewire_exceptblock_with_guard`.
+///
+/// `any_call_to_raising_graphs` also refuses a callee for a call whose
+/// exceptions its own exits all take. The portal has one such call,
+/// `run_trace_func` in `bytecode_only_trace`. Upstream makes it in
+/// `dispatch_bytecode`, outside of the `try` of `handle_bytecode`; the portal
+/// here is one graph. The handler has to take every exception:
 /// choosing between typed ones is `generic_exception_matching`, which this
 /// IR does not have.
 fn guard_can_take_exceptions(
@@ -284,7 +285,11 @@ fn guard_can_take_exceptions(
         && (!reaches_exceptblock || catch_all_exit(block).is_some())
 }
 
-/// The operations of `callee` that raise without an exception exit.
+/// The operations of `callee` that raise past the exception exits of their
+/// block. `does_raise_directly` leaves out the last operation of any block
+/// that has such exits: they name every exception of a primitive operation,
+/// and `CallOp.canraise` gives a call the one for `Exception`. A call that has
+/// only typed exits here lets the other exceptions leave the graph.
 pub(crate) fn unguarded_raising_ops<'g>(
     callee: &'g FunctionGraph,
     cc: &CallControl,
@@ -292,7 +297,12 @@ pub(crate) fn unguarded_raising_ops<'g>(
 ) -> Vec<&'g SpaceOperation> {
     let mut raising = Vec::new();
     for block in callee.iterblocks() {
-        let consider_ops_to = block.operations.len() - usize::from(block.canraise());
+        let guarded = block.canraise()
+            && (!matches!(
+                block.operations.last().map(|op| &op.kind),
+                Some(OpKind::Call { .. } | OpKind::IndirectCall { .. })
+            ) || block.exits.iter().any(Link::catches_all_exceptions));
+        let consider_ops_to = block.operations.len() - usize::from(guarded);
         raising.extend(
             block.operations[..consider_ops_to]
                 .iter()
@@ -2671,6 +2681,71 @@ mod tests {
         assert_eq!(link.args[1], evalue);
         let passed = link.args[0].as_variable().expect("the kept value");
         assert!(*passed == kept || raising.inputargs.contains(passed));
+    }
+
+    /// Pass one argument in the call of `caller`.
+    fn pass_one(caller: &mut FunctionGraph) {
+        for op in &mut caller.blocks[caller.startblock.0].operations {
+            if let OpKind::Call { args, .. } = &mut op.kind {
+                args.push(crate::model::LinkArg::Const(
+                    crate::flowspace::model::Constant::new(
+                        crate::flowspace::model::ConstValue::Int(1),
+                    )
+                    .into(),
+                ));
+            }
+        }
+    }
+
+    /// The callee takes some exceptions of a call that has no graph. Another
+    /// one would leave the caller past its handler.
+    #[test]
+    fn minimal_inline_refuses_a_guarded_callee_that_takes_only_some_exceptions() {
+        for (exitcase, fails) in [
+            (crate::model::exception_exitcase(), false),
+            (crate::model::error_carrier_exitcase(), true),
+        ] {
+            let (mut callee, ..) = guarded_caller("unknown");
+            callee.name = "marked".into();
+            callee.hints.push("always_inline".into());
+            callee.blocks[callee.startblock.0].exits[1].exitcase = Some(exitcase);
+            let mut cc = CallControl::new();
+            cc.register_function_graph(CallPath::from_segments(["marked"]), callee);
+            cc.find_all_graphs_for_tests();
+            let (mut caller, ..) = guarded_caller("marked");
+            pass_one(&mut caller);
+            let result = inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone());
+            assert_eq!(result.is_err(), fails, "{result:?}");
+        }
+    }
+
+    /// The exits of a primitive operation name every exception it has.
+    #[test]
+    fn minimal_inline_takes_a_guarded_callee_with_a_typed_exit_of_an_operation() {
+        let (mut callee, ..) = guarded_caller("replaced");
+        callee.name = "marked".into();
+        callee.hints.push("always_inline".into());
+        let lhs = callee.alloc_value_var();
+        let start = callee.startblock.0;
+        callee.blocks[start].inputargs = vec![lhs.clone()];
+        callee.blocks[start].operations.last_mut().unwrap().kind = OpKind::BinOp {
+            op: "int_add_ovf".into(),
+            lhs: lhs.clone(),
+            rhs: lhs.clone(),
+            result_ty: crate::model::ValueType::Int,
+        };
+        let overflow = &mut callee.blocks[start].exits[1];
+        overflow.exitcase = Some(crate::model::overflowerror_exitcase());
+        overflow.args[0] = crate::model::LinkArg::Value(lhs);
+        let mut cc = CallControl::new();
+        cc.register_function_graph(CallPath::from_segments(["marked"]), callee);
+        cc.find_all_graphs_for_tests();
+        let (mut caller, ..) = guarded_caller("marked");
+        pass_one(&mut caller);
+        assert_eq!(
+            inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()).unwrap(),
+            1
+        );
     }
 
     /// `f(x)` in tail position: the catch raises the same instance again, so

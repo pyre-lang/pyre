@@ -1147,6 +1147,7 @@ const RECOGNIZED_JITDRIVER_RECEIVER_ROOTS: &[&str] = &[
     "FilterJitDriver",
     "UnpackIntoJitDriver",
     "SortkeyJitDriver",
+    "UpdateSetJitDriver",
 ];
 
 /// The null-pointer builtins `HostEnv::bootstrap` registers
@@ -4766,7 +4767,7 @@ impl<'a> Transformer<'a> {
                 }
                 for (slot, arg) in link.args.iter().enumerate() {
                     let c = match arg {
-                        crate::model::LinkArg::Const(c) => Some(c.clone()),
+                        crate::model::LinkArg::Const(c) => Some((**c).clone()),
                         crate::model::LinkArg::Value(v) => {
                             if FunctionGraph::concretetype_of(v) == crate::model::ConcreteType::Void
                                 && self.operand_is_none_constant(graph, v)
@@ -5508,12 +5509,10 @@ impl<'a> Transformer<'a> {
                 target: CallTarget::function_path(["jit_force_virtualizable"]),
                 args: vec![
                     crate::model::LinkArg::from(renamed_base.clone()),
-                    crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
-                        crate::flowspace::model::ConstValue::byte_str(&field.name),
+                    crate::model::LinkArg::from(crate::flowspace::model::ConstValue::byte_str(
+                        &field.name,
                     )),
-                    crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
-                        flags.to_const(),
-                    )),
+                    crate::model::LinkArg::from(flags.to_const()),
                 ],
                 result_ty: ValueType::Void,
             },
@@ -5591,7 +5590,7 @@ impl<'a> Transformer<'a> {
                 result: None,
                 kind: OpKind::JitForceQuasiImmutable {
                     base: crate::model::LinkArg::from(renamed_base),
-                    mutate_field,
+                    mutate_field: Box::new(mutate_field),
                 },
             },
         ]
@@ -7720,9 +7719,7 @@ impl<'a> Transformer<'a> {
                 let itemsize = *itemsize as i64;
                 let bytes = if *is_item_signed { -itemsize } else { itemsize };
                 let c_int = |n: i64| {
-                    crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
-                        crate::flowspace::model::ConstValue::Int(n),
-                    ))
+                    crate::model::LinkArg::from(crate::flowspace::model::ConstValue::Int(n))
                 };
                 RewriteResult::Replace(vec![SpaceOperation {
                     result: op.result.clone(),
@@ -8178,11 +8175,11 @@ impl<'a> Transformer<'a> {
                     result: op.result.clone(),
                     kind: OpKind::CallResidual {
                         funcptr: CallFuncPtr::Value(funcptr),
-                        descriptor: CallDescriptor::from_signature(
+                        descriptor: Box::new(CallDescriptor::from_signature(
                             &[majit_ir::value::Type::Int],
                             majit_ir::value::Type::Ref,
                             EffectInfo::new(ExtraEffect::ElidableOrMemoryError, OopSpecIndex::None),
-                        ),
+                        )),
                         args_i: vec![operand.clone()],
                         args_r: vec![],
                         args_f: vec![],
@@ -8228,11 +8225,11 @@ impl<'a> Transformer<'a> {
                     result: op.result.clone(),
                     kind: OpKind::CallResidual {
                         funcptr: CallFuncPtr::Value(funcptr),
-                        descriptor: CallDescriptor::from_signature(
+                        descriptor: Box::new(CallDescriptor::from_signature(
                             &[majit_ir::value::Type::Float],
                             majit_ir::value::Type::Ref,
                             EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
-                        ),
+                        )),
                         args_i: vec![],
                         args_r: vec![],
                         args_f: vec![operand.clone()],
@@ -8434,7 +8431,7 @@ impl<'a> Transformer<'a> {
                     result: streq.clone(),
                     kind: OpKind::CallResidual {
                         funcptr: CallFuncPtr::Value(funcptr),
-                        descriptor,
+                        descriptor: Box::new(descriptor),
                         args_i: vec![],
                         args_r: vec![lhs.clone(), rhs.clone()],
                         args_f: vec![],
@@ -8730,11 +8727,11 @@ impl<'a> Transformer<'a> {
                     result: op.result.clone(),
                     kind: OpKind::CallResidual {
                         funcptr: CallFuncPtr::Value(funcptr),
-                        descriptor: CallDescriptor::from_signature(
+                        descriptor: Box::new(CallDescriptor::from_signature(
                             &[majit_ir::value::Type::Float, majit_ir::value::Type::Float],
                             majit_ir::value::Type::Float,
                             EffectInfo::new(ExtraEffect::ElidableCanRaise, OopSpecIndex::None),
-                        ),
+                        )),
                         args_i: vec![],
                         args_r: vec![],
                         args_f: vec![lhs, rhs],
@@ -8798,14 +8795,14 @@ impl<'a> Transformer<'a> {
                     result: op.result.clone(),
                     kind: OpKind::CallResidual {
                         funcptr: CallFuncPtr::Value(funcptr),
-                        descriptor: CallDescriptor::from_signature(
+                        descriptor: Box::new(CallDescriptor::from_signature(
                             &[majit_ir::value::Type::Ref, majit_ir::value::Type::Ref],
                             majit_ir::value::Type::Ref,
                             EffectInfo::new(
                                 ExtraEffect::ElidableOrMemoryError,
                                 OopSpecIndex::StrConcat,
                             ),
-                        ),
+                        )),
                         args_i: vec![],
                         args_r: vec![lhs, rhs],
                         args_f: vec![],
@@ -8998,11 +8995,11 @@ impl<'a> Transformer<'a> {
                     result: op.result.clone(),
                     kind: OpKind::CallResidual {
                         funcptr: CallFuncPtr::Value(funcptr),
-                        descriptor: CallDescriptor::from_signature(
+                        descriptor: Box::new(CallDescriptor::from_signature(
                             &[majit_ir::value::Type::Int],
                             majit_ir::value::Type::Ref,
                             EffectInfo::new(ExtraEffect::ElidableOrMemoryError, OopSpecIndex::None),
-                        ),
+                        )),
                         args_i: vec![rhs.clone()],
                         args_r: vec![],
                         args_f: vec![],
@@ -9288,14 +9285,14 @@ impl<'a> Transformer<'a> {
                         result: op.result.clone(),
                         kind: OpKind::CallResidual {
                             funcptr: CallFuncPtr::Value(funcptr),
-                            descriptor: CallDescriptor::from_signature(
+                            descriptor: Box::new(CallDescriptor::from_signature(
                                 &[majit_ir::value::Type::Int],
                                 majit_ir::value::Type::Float,
                                 EffectInfo::new(
                                     ExtraEffect::ElidableCannotRaise,
                                     OopSpecIndex::None,
                                 ),
-                            ),
+                            )),
                             args_i: vec![operand.clone()],
                             args_r: vec![],
                             args_f: vec![],
@@ -9330,14 +9327,14 @@ impl<'a> Transformer<'a> {
                         result: op.result.clone(),
                         kind: OpKind::CallResidual {
                             funcptr: CallFuncPtr::Value(funcptr),
-                            descriptor: CallDescriptor::from_signature(
+                            descriptor: Box::new(CallDescriptor::from_signature(
                                 &[majit_ir::value::Type::Float],
                                 majit_ir::value::Type::Int,
                                 EffectInfo::new(
                                     ExtraEffect::ElidableCannotRaise,
                                     OopSpecIndex::None,
                                 ),
-                            ),
+                            )),
                             args_i: vec![],
                             args_r: vec![],
                             args_f: vec![operand.clone()],
@@ -9563,11 +9560,11 @@ impl<'a> Transformer<'a> {
                 result: op.result.clone(),
                 kind: OpKind::CallResidual {
                     funcptr: CallFuncPtr::Value(funcptr),
-                    descriptor: CallDescriptor::from_signature(
+                    descriptor: Box::new(CallDescriptor::from_signature(
                         &[majit_ir::value::Type::Int],
                         majit_ir::value::Type::Int,
                         threadlocalref_effect_info(extra, OopSpecIndex::ThreadlocalrefGet),
-                    ),
+                    )),
                     args_i: vec![offset.clone()],
                     args_r: vec![],
                     args_f: vec![],
@@ -9601,11 +9598,11 @@ impl<'a> Transformer<'a> {
                 result: op.result.clone(),
                 kind: OpKind::CallResidual {
                     funcptr: CallFuncPtr::Value(funcptr),
-                    descriptor: CallDescriptor::from_signature(
+                    descriptor: Box::new(CallDescriptor::from_signature(
                         &[majit_ir::value::Type::Int, majit_ir::value::Type::Int],
                         majit_ir::value::Type::Void,
                         threadlocalref_effect_info(ExtraEffect::CannotRaise, OopSpecIndex::None),
-                    ),
+                    )),
                     args_i: vec![offset.clone(), value.clone()],
                     args_r: vec![],
                     args_f: vec![],
@@ -10612,11 +10609,11 @@ impl<'a> Transformer<'a> {
                 result,
                 kind: OpKind::CallResidual {
                     funcptr: CallFuncPtr::Value(funcptr),
-                    descriptor: CallDescriptor::from_signature(
+                    descriptor: Box::new(CallDescriptor::from_signature(
                         &[arg_type],
                         majit_ir::value::Type::Ref,
                         EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
-                    ),
+                    )),
                     args_i,
                     args_r,
                     args_f: vec![],
@@ -10737,11 +10734,11 @@ impl<'a> Transformer<'a> {
                     result: Some(coerced),
                     kind: OpKind::CallResidual {
                         funcptr: CallFuncPtr::Value(funcptr),
-                        descriptor: CallDescriptor::from_signature(
+                        descriptor: Box::new(CallDescriptor::from_signature(
                             &[majit_ir::value::Type::Ref],
                             majit_ir::value::Type::Ref,
                             EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
-                        ),
+                        )),
                         args_i: vec![],
                         args_r: vec![operand.clone()],
                         args_f: vec![],
@@ -10933,11 +10930,11 @@ impl<'a> Transformer<'a> {
                 result: Some(boxed.clone()),
                 kind: OpKind::CallResidual {
                     funcptr: CallFuncPtr::Value(funcptr),
-                    descriptor: CallDescriptor::from_signature(
+                    descriptor: Box::new(CallDescriptor::from_signature(
                         &arg_types,
                         majit_ir::value::Type::Int,
                         EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
-                    ),
+                    )),
                     args_i,
                     args_r,
                     args_f: vec![],
@@ -11149,11 +11146,11 @@ impl<'a> Transformer<'a> {
                 result,
                 kind: OpKind::CallResidual {
                     funcptr: CallFuncPtr::Value(funcptr),
-                    descriptor: CallDescriptor::from_signature(
+                    descriptor: Box::new(CallDescriptor::from_signature(
                         &[majit_ir::value::Type::Int],
                         majit_ir::value::Type::Int,
                         EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None),
-                    ),
+                    )),
                     args_i: vec![operand.clone()],
                     args_r: vec![],
                     args_f: vec![],
@@ -11224,11 +11221,11 @@ impl<'a> Transformer<'a> {
                 result,
                 kind: OpKind::CallResidual {
                     funcptr: CallFuncPtr::Value(funcptr),
-                    descriptor: CallDescriptor::from_signature(
+                    descriptor: Box::new(CallDescriptor::from_signature(
                         &[majit_ir::value::Type::Int, majit_ir::value::Type::Int],
                         majit_ir::value::Type::Int,
                         EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None),
-                    ),
+                    )),
                     args_i: vec![lhs_var, rhs_var],
                     args_r: vec![],
                     args_f: vec![],
@@ -11793,7 +11790,7 @@ impl<'a> Transformer<'a> {
                 result: None,
                 kind: OpKind::JitForceQuasiImmutable {
                     base: v_inst,
-                    mutate_field,
+                    mutate_field: Box::new(mutate_field),
                 },
             },
         ])
@@ -13308,7 +13305,7 @@ impl<'a> Transformer<'a> {
                     kind: OpKind::RecordQuasiImmutField {
                         base: base.clone(),
                         field: field.clone(),
-                        mutate_field,
+                        mutate_field: Box::new(mutate_field),
                     },
                 },
                 read,
@@ -13889,7 +13886,7 @@ impl<'a> Transformer<'a> {
                         item_ty: typed_item_ty,
                         array_itemsize: itemsize,
                         array_is_signed: is_signed,
-                        array_descr,
+                        array_descr: array_descr.map(Box::new),
                     },
                 },
             ]);
@@ -14096,7 +14093,7 @@ impl<'a> Transformer<'a> {
                     item_ty: ValueType::Ref(None),
                     array_itemsize: itemsize,
                     array_is_signed: is_signed,
-                    array_descr,
+                    array_descr: array_descr.map(Box::new),
                 },
             },
         ])
@@ -14151,7 +14148,7 @@ impl<'a> Transformer<'a> {
                         item_ty: typed_item_ty,
                         array_itemsize: itemsize,
                         array_is_signed: is_signed,
-                        array_descr,
+                        array_descr: array_descr.map(Box::new),
                     },
                 },
             ]);
@@ -15603,8 +15600,8 @@ impl<'a> Transformer<'a> {
                 kind: OpKind::FieldWrite {
                     base: result.clone(),
                     field: crate::model::FieldDescriptor::new("__discriminant", Some(result_base)),
-                    value: crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
-                        crate::flowspace::model::ConstValue::Int(tag),
+                    value: crate::model::LinkArg::from(crate::flowspace::model::ConstValue::Int(
+                        tag,
                     )),
                     ty: ValueType::Int,
                 },
@@ -15720,10 +15717,8 @@ impl<'a> Transformer<'a> {
                             "__discriminant",
                             Some(result_base.to_string()),
                         ),
-                        value: crate::model::LinkArg::Const(
-                            crate::flowspace::model::Constant::new(
-                                crate::flowspace::model::ConstValue::Int(tag),
-                            ),
+                        value: crate::model::LinkArg::from(
+                            crate::flowspace::model::ConstValue::Int(tag),
                         ),
                         ty: ValueType::Int,
                     },
@@ -16240,7 +16235,7 @@ impl<'a> Transformer<'a> {
                             // `materialize_const_result`.
                             NormalizedArg::Constant(c) => {
                                 let var = graph.alloc_value_var_with_type(link_arg_concrete_type(
-                                    &LinkArg::Const(c.clone()),
+                                    &LinkArg::from(c.clone()),
                                 ));
                                 prefix.push(materialize_const_result(var.clone(), &c));
                                 eff.push(var);
@@ -19861,7 +19856,7 @@ impl<'a> Transformer<'a> {
             OpKind::ConditionalCallValue {
                 value: condition_or_value_var,
                 funcptr: func_target,
-                descriptor: descriptor.clone(),
+                descriptor: Box::new(descriptor.clone()),
                 args_i,
                 args_r,
                 args_f,
@@ -19871,7 +19866,7 @@ impl<'a> Transformer<'a> {
             OpKind::ConditionalCall {
                 condition: condition_or_value_var,
                 funcptr: func_target,
-                descriptor: descriptor.clone(),
+                descriptor: Box::new(descriptor.clone()),
                 args_i,
                 args_r,
                 args_f,
@@ -20335,7 +20330,7 @@ impl<'a> Transformer<'a> {
             kind: OpKind::RecordKnownResult {
                 result_value,
                 funcptr: target.clone(),
-                descriptor: descriptor.clone(),
+                descriptor: Box::new(descriptor.clone()),
                 args_i,
                 args_r,
                 args_f,
@@ -20409,7 +20404,7 @@ impl<'a> Transformer<'a> {
                     // `do_rename(op.result, Constant)`: LinkArg uses see the
                     // Constant via `renamings_constants`; Variable-only slots
                     // keep `result`, defined once here (`materialize` / ConstInt).
-                    self.do_rename(result.clone(), RenameTarget::Const(c.clone()));
+                    self.do_rename(result.clone(), RenameTarget::Const((**c).clone()));
                     ops.push(materialize_const_result(result, c));
                 }
             }
@@ -20646,7 +20641,7 @@ impl<'a> Transformer<'a> {
             result: op.result.clone(),
             kind: OpKind::CallResidual {
                 funcptr,
-                descriptor,
+                descriptor: Box::new(descriptor),
                 args_i,
                 args_r,
                 args_f,
@@ -20706,11 +20701,11 @@ impl<'a> Transformer<'a> {
                 result: op.result.clone(),
                 kind: OpKind::CallResidual {
                     funcptr: CallFuncPtr::Value(helper_funcptr),
-                    descriptor: CallDescriptor::from_signature(
+                    descriptor: Box::new(CallDescriptor::from_signature(
                         &[majit_ir::value::Type::Ref],
                         majit_ir::value::Type::Ref,
                         EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
-                    ),
+                    )),
                     args_i: vec![],
                     args_r: vec![native_tmp],
                     args_f: vec![],
@@ -20905,7 +20900,7 @@ impl<'a> Transformer<'a> {
                     result: op.result.clone(),
                     kind: OpKind::CallResidual {
                         funcptr: CallFuncPtr::Value(funcptr_value.clone()),
-                        descriptor,
+                        descriptor: Box::new(descriptor),
                         args_i,
                         args_r,
                         args_f,
@@ -20952,7 +20947,7 @@ impl<'a> Transformer<'a> {
                     result: op.result.clone(),
                     kind: OpKind::CallResidual {
                         funcptr: CallFuncPtr::Value(funcptr_value),
-                        descriptor,
+                        descriptor: Box::new(descriptor),
                         args_i,
                         args_r,
                         args_f,
@@ -21280,7 +21275,7 @@ fn optimize_goto_if_not(graph: &mut FunctionGraph, block_idx: usize) -> bool {
                     if arg.as_variable() == Some(&v) {
                         // `Constant(link.llexitcase, lltype.Bool)` —
                         // bool value carries the `lltype.Bool` concretetype.
-                        *arg = LinkArg::Const(Constant::with_concretetype(
+                        *arg = LinkArg::from(Constant::with_concretetype(
                             ConstValue::Bool(bool_const),
                             LowLevelType::Bool,
                         ));
@@ -22353,7 +22348,7 @@ pub(crate) fn materialize_const_result(
         ConstValue::UniChar(cp) => OpKind::ConstInt(*cp as i64),
         ConstValue::AddressAsInt(addr) => {
             use crate::translator::rtyper::lltypesystem::lltype::_address;
-            match addr {
+            match &**addr {
                 _address::Null => OpKind::ConstInt(0),
                 _address::IntCast(n) => OpKind::ConstInt(*n),
                 _address::Fake(_) => return materialize_const_result_copy(result, c),
@@ -22429,7 +22424,7 @@ pub(crate) fn materialize_const_result_copy(
         result: Some(result),
         kind: OpKind::LoweredBlackholeOp {
             opname: opname.to_string(),
-            args: vec![LinkArg::Const(c.clone())],
+            args: vec![LinkArg::from(c.clone())],
         },
     }
 }
@@ -22736,7 +22731,7 @@ fn remap_link_arg(
         LinkArg::Const(c) => LinkArg::Const(c.clone()),
         LinkArg::Value(v) => {
             if let Some(c) = lookup_renamed_constant(v, aliases, constants) {
-                return LinkArg::Const(c);
+                return LinkArg::from(c);
             }
             LinkArg::Value(remap_value(v, aliases))
         }
@@ -23986,7 +23981,7 @@ fn cast_int_to_ptr_v_input(
         if let Some(v_input) = v_input {
             return match v_input {
                 LinkArg::Value(v) => Some(CastIntToPtrInput::Var(v.clone())),
-                LinkArg::Const(c) => Some(CastIntToPtrInput::Const(c.clone())),
+                LinkArg::Const(c) => Some(CastIntToPtrInput::Const((**c).clone())),
             };
         }
     }
@@ -25953,6 +25948,7 @@ fn threadlocalref_loop_invariant_flag(
 mod tests {
     use super::*;
     use crate::codewriter::type_state::ConcreteType;
+    use crate::flowspace::model::Constant;
     use crate::model::{CallFuncPtr, CallTarget, FunctionGraph, LinkArg, OpKind, ValueType};
     use crate::test_support::rtyping::{empty_llops, initialized_rtyper, typed_var};
 
@@ -26154,7 +26150,7 @@ mod tests {
                 kind: OpKind::InteriorFieldRead {
                     base: base.clone(),
                     index: index.clone(),
-                    field: FieldDescriptor::new("f_valid", Some("odictentry".into())),
+                    field: Box::new(FieldDescriptor::new("f_valid", Some("odictentry".into()))),
                     item_ty: ValueType::Int,
                     array_type_id: Some("GcArray<odictentry>".into()),
                     array: Some(concrete.clone()),
@@ -26168,7 +26164,7 @@ mod tests {
                 kind: OpKind::InteriorFieldWrite {
                     base: base.clone(),
                     index: index.clone(),
-                    field: FieldDescriptor::new("f_valid", Some("odictentry".into())),
+                    field: Box::new(FieldDescriptor::new("f_valid", Some("odictentry".into()))),
                     value: LinkArg::Value(value.clone()),
                     item_ty: ValueType::Int,
                     array_type_id: Some("GcArray<odictentry>".into()),
@@ -26210,7 +26206,7 @@ mod tests {
                 kind: OpKind::InteriorFieldRead {
                     base: mismatch_base.clone(),
                     index: mismatch_index,
-                    field: FieldDescriptor::new("f_valid", Some("odictentry".into())),
+                    field: Box::new(FieldDescriptor::new("f_valid", Some("odictentry".into()))),
                     item_ty: ValueType::Int,
                     array_type_id: Some("GcArray<odictentry_other>".into()),
                     array: Some(other),
@@ -31746,7 +31742,7 @@ mod tests {
     /// `do_rename`: `_cast_whatever(Signed, True)` is `1`.
     #[test]
     fn do_rename_casts_bool_true_constant_to_signed_one() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
         let config = GraphTransformConfig::default();
@@ -31766,7 +31762,7 @@ mod tests {
     /// `do_rename`: `_cast_whatever(Unsigned, -1)` is `r_uint` wrap.
     #[test]
     fn do_rename_casts_signed_minus_one_constant_to_unsigned_max() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
         let config = GraphTransformConfig::default();
@@ -32019,7 +32015,7 @@ mod tests {
     /// `do_rename` swallows only `RuntimeError` (`except RuntimeError: return`).
     #[test]
     fn recast_of_widening_to_trash_is_skipped() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         let (live, _child_ptr, parent_ptr) = child_ptr_standalone_and_parent_type();
         let mut graph = FunctionGraph::new("recast_runtime");
         let var = graph.alloc_value_var();
@@ -32036,7 +32032,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "DelayedPointer")]
     fn recast_of_delayed_pointer_does_not_swallow() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::{_ptr, DelayedPointer};
         let (_live, child_ptr, parent_ptr) = child_ptr_standalone_and_parent_type();
         let delayed = _ptr::new(child_ptr, Err(DelayedPointer));
@@ -33376,11 +33372,11 @@ mod tests {
                 graph.startblock,
                 OpKind::CallResidual {
                     funcptr: CallFuncPtr::Target(CallTarget::function_path(["arg_type_name"])),
-                    descriptor: CallDescriptor::from_signature(
+                    descriptor: Box::new(CallDescriptor::from_signature(
                         &[],
                         Type::Ref,
                         EffectInfo::default(),
-                    ),
+                    )),
                     args_i: vec![],
                     args_r: vec![],
                     args_f: vec![],
@@ -34117,11 +34113,11 @@ mod tests {
                     graph.startblock,
                     OpKind::CallResidual {
                         funcptr: CallFuncPtr::Target(CallTarget::function_path([name])),
-                        descriptor: CallDescriptor::from_signature(
+                        descriptor: Box::new(CallDescriptor::from_signature(
                             &[],
                             Type::Ref,
                             EffectInfo::default(),
-                        ),
+                        )),
                         args_i: vec![],
                         args_r: vec![],
                         args_f: vec![],
@@ -34495,11 +34491,11 @@ mod tests {
             result,
             kind: OpKind::CallResidual {
                 funcptr,
-                descriptor: crate::call::CallDescriptor::from_signature(
+                descriptor: Box::new(crate::call::CallDescriptor::from_signature(
                     &[majit_ir::value::Type::Ref],
                     majit_ir::value::Type::Ref,
                     EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
-                ),
+                )),
                 args_i: vec![],
                 args_r,
                 args_f: vec![],
@@ -37842,7 +37838,7 @@ mod tests {
                     args_r,
                     result_kind,
                     ..
-                } => Some((descriptor, args_r.as_slice(), *result_kind)),
+                } => Some((descriptor.as_ref(), args_r.as_slice(), *result_kind)),
                 _ => None,
             })
             .expect("gc_identityhash/gc_id must rewrite to a residual helper call")
@@ -37929,7 +37925,7 @@ mod tests {
                 graph.startblock,
                 OpKind::LoweredBlackholeOp {
                     opname: opname.to_string(),
-                    args: vec![LinkArg::Const(objectptr_const(true))],
+                    args: vec![LinkArg::from(objectptr_const(true))],
                 },
                 true,
             )
@@ -39846,7 +39842,7 @@ mod tests {
 
     #[test]
     fn rewrite_op_jit_force_quasi_immutable_emits_live_and_llop() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
 
         for (graph_name, type_path, receiver_root, mutate_field_name) in [
             ("set_code", "function::Function", "Function", "mutate_code"),
@@ -39875,7 +39871,7 @@ mod tests {
                     },
                     args: vec![
                         LinkArg::from(inst.clone()),
-                        LinkArg::Const(Constant::new(ConstValue::byte_str(mutate_field_name))),
+                        LinkArg::from(ConstValue::byte_str(mutate_field_name)),
                     ],
                     result_ty: ValueType::Void,
                 },
@@ -39984,7 +39980,7 @@ mod tests {
 
     #[test]
     fn rewrite_op_jit_force_quasi_immutable_leaves_unmarked_same_named_call() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
 
         let mut graph = FunctionGraph::new("set_code");
         let inst = graph.alloc_value_var();
@@ -40005,7 +40001,7 @@ mod tests {
                 },
                 args: vec![
                     LinkArg::from(inst.clone()),
-                    LinkArg::Const(Constant::new(ConstValue::byte_str("mutate_code"))),
+                    LinkArg::from(ConstValue::byte_str("mutate_code")),
                 ],
                 result_ty: ValueType::Void,
             },
@@ -40040,10 +40036,10 @@ mod tests {
 
     #[test]
     fn rewrite_op_jit_force_quasi_immutable_accepts_const_receiver() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
 
         let mut graph = FunctionGraph::new("set_code_prebuilt");
-        let inst = LinkArg::Const(Constant::with_concretetype(
+        let inst = LinkArg::from(Constant::with_concretetype(
             ConstValue::None,
             qi_ptr_struct("function::Function"),
         ));
@@ -40063,7 +40059,7 @@ mod tests {
                 },
                 args: vec![
                     inst.clone(),
-                    LinkArg::Const(Constant::new(ConstValue::byte_str("mutate_code"))),
+                    LinkArg::from(ConstValue::byte_str("mutate_code")),
                 ],
                 result_ty: ValueType::Void,
             },
@@ -40101,7 +40097,7 @@ mod tests {
 
     #[test]
     fn rewrite_op_jit_force_quasi_immutable_owner_comes_from_v_inst_to() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
 
         let mut graph = FunctionGraph::new("force_on_other");
         let inst = graph.alloc_value_var();
@@ -40123,7 +40119,7 @@ mod tests {
                 },
                 args: vec![
                     LinkArg::from(inst.clone()),
-                    LinkArg::Const(Constant::new(ConstValue::byte_str("mutate_code"))),
+                    LinkArg::from(ConstValue::byte_str("mutate_code")),
                 ],
                 result_ty: ValueType::Void,
             },
@@ -40157,7 +40153,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "no STRUCT concretetype")]
     fn rewrite_op_jit_force_quasi_immutable_opaque_v_inst_panics() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::GCREF;
 
         let mut graph = FunctionGraph::new("opaque_force");
@@ -40180,7 +40176,7 @@ mod tests {
                 },
                 args: vec![
                     LinkArg::from(inst.clone()),
-                    LinkArg::Const(Constant::new(ConstValue::byte_str("mutate_code"))),
+                    LinkArg::from(ConstValue::byte_str("mutate_code")),
                 ],
                 result_ty: ValueType::Void,
             },
@@ -40196,7 +40192,7 @@ mod tests {
         expected = "v_inst typed rclass.OBJECTPTR (legacy Skip arm or a too-wide annotation)"
     )]
     fn rewrite_op_jit_force_quasi_immutable_objectptr_v_inst_panics() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::rclass::OBJECTPTR;
 
         let mut graph = FunctionGraph::new("objectptr_force");
@@ -40219,7 +40215,7 @@ mod tests {
                 },
                 args: vec![
                     LinkArg::from(inst.clone()),
-                    LinkArg::Const(Constant::new(ConstValue::byte_str("mutate_code"))),
+                    LinkArg::from(ConstValue::byte_str("mutate_code")),
                 ],
                 result_ty: ValueType::Void,
             },
@@ -40697,7 +40693,7 @@ mod tests {
                 target: CallTarget::function_path(["jit_record_exact_value"]),
                 args: vec![
                     LinkArg::from(lt.clone()),
-                    LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+                    LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
                         crate::flowspace::model::ConstValue::Bool(true),
                         crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Bool,
                     )),
@@ -40764,7 +40760,7 @@ mod tests {
             graph.startblock,
             OpKind::Call {
                 target: CallTarget::function_path(["jit_record_exact_value"]),
-                args: vec![LinkArg::from(value.clone()), LinkArg::Const(const_value)],
+                args: vec![LinkArg::from(value.clone()), LinkArg::from(const_value)],
                 result_ty: ValueType::Void,
             },
             false,
@@ -40847,7 +40843,7 @@ mod tests {
                 target: CallTarget::function_path(helper),
                 args: vec![
                     LinkArg::from(value.clone()),
-                    LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+                    LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
                         crate::flowspace::model::ConstValue::Bool(true),
                         crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Bool,
                     )),
@@ -40924,7 +40920,7 @@ mod tests {
             graph.startblock,
             OpKind::Call {
                 target: CallTarget::function_path(["majit_rlib", "jit", "record_exact_value"]),
-                args: vec![LinkArg::from(value), LinkArg::Const(const_value)],
+                args: vec![LinkArg::from(value), LinkArg::from(const_value)],
                 result_ty: ValueType::Ref(None),
             },
             result.clone(),
@@ -41093,7 +41089,7 @@ mod tests {
                 target: CallTarget::function_path(["majit_rlib", "jit", "record_exact_value"]),
                 args: vec![
                     LinkArg::from(value),
-                    LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+                    LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
                         ConstValue::Int(99),
                         crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
                     )),
@@ -41201,7 +41197,7 @@ mod tests {
     /// predecessor, and `graph.startblock` itself is skipped.
     #[test]
     fn seed_incoming_constants_reads_startblock_reach_only() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::model::LinkArg;
 
         fn graph_with_extra_pred(secondary_entry: bool) -> (FunctionGraph, crate::model::BlockId) {
@@ -41211,22 +41207,14 @@ mod tests {
             let arg = graph.alloc_value_var();
             graph.push_inputarg_var(target, arg);
             graph.set_return(target, None);
-            graph.set_goto_mixed(
-                start,
-                target,
-                vec![LinkArg::Const(Constant::new(ConstValue::Int(7)))],
-            );
+            graph.set_goto_mixed(start, target, vec![LinkArg::from(ConstValue::Int(7))]);
             let other = graph.create_block();
             if secondary_entry {
                 let param = graph.alloc_value_var();
                 graph.push_inputarg_var(other, param.clone());
                 graph.push_op_with_result_var(other, OpKind::input("p", ValueType::Int), param);
             }
-            graph.set_goto_mixed(
-                other,
-                target,
-                vec![LinkArg::Const(Constant::new(ConstValue::Int(9)))],
-            );
+            graph.set_goto_mixed(other, target, vec![LinkArg::from(ConstValue::Int(9))]);
             (graph, target)
         }
 
@@ -41257,11 +41245,7 @@ mod tests {
         graph.push_inputarg_var(start, param.clone());
         let body = graph.create_block();
         graph.set_goto_mixed(start, body, vec![]);
-        graph.set_goto_mixed(
-            body,
-            start,
-            vec![LinkArg::Const(Constant::new(ConstValue::Int(3)))],
-        );
+        graph.set_goto_mixed(body, start, vec![LinkArg::from(ConstValue::Int(3))]);
         let mut transformer = Transformer::new(&config);
         transformer.seed_inputargs_from_incoming_constants(&graph, start.0);
         assert!(
@@ -41445,7 +41429,7 @@ mod tests {
                 target: CallTarget::function_path(["majit_rlib", "jit", "record_exact_value"]),
                 args: vec![
                     LinkArg::from(value.clone()),
-                    LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+                    LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
                         crate::flowspace::model::ConstValue::Bool(true),
                         crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Bool,
                     )),
@@ -41615,7 +41599,7 @@ mod tests {
                 target: CallTarget::function_path(["x", "jit_record_exact_value"]),
                 args: vec![
                     LinkArg::from(lt),
-                    LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+                    LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
                         crate::flowspace::model::ConstValue::Bool(true),
                         crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Bool,
                     )),
@@ -41712,7 +41696,7 @@ mod tests {
     /// `vable_flags[args[0]]` from the third-arg flags dict.
     #[test]
     fn rewrite_op_jit_force_virtualizable_files_three_arg_flags() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
 
         let mut graph = FunctionGraph::new("force_three_arg");
         let frame_var = graph.alloc_value_var();
@@ -41728,8 +41712,8 @@ mod tests {
                 target: CallTarget::function_path(["jit_force_virtualizable"]),
                 args: vec![
                     LinkArg::from(frame_var.clone()),
-                    LinkArg::Const(Constant::new(ConstValue::byte_str("next_instr"))),
-                    LinkArg::Const(Constant::new(ConstValue::Dict(std::sync::Arc::new(flags)))),
+                    LinkArg::from(ConstValue::byte_str("next_instr")),
+                    LinkArg::from(ConstValue::Dict(std::sync::Arc::new(flags))),
                 ],
                 result_ty: ValueType::Void,
             },
@@ -42961,6 +42945,12 @@ mod tests {
         let sortkey_merge = CallTarget::method("jit_merge_point", Some("SortkeyJitDriver".into()));
         assert_eq!(
             jit_marker_key_from_target(&sortkey_merge, &default_jitdriver_receiver_roots()),
+            Some(JitMarkerKey::JitMergePoint)
+        );
+        let update_set_merge =
+            CallTarget::method("jit_merge_point", Some("UpdateSetJitDriver".into()));
+        assert_eq!(
+            jit_marker_key_from_target(&update_set_merge, &default_jitdriver_receiver_roots()),
             Some(JitMarkerKey::JitMergePoint)
         );
 
@@ -44648,7 +44638,7 @@ mod tests {
     /// (`tyref_interned_as_gc_instance`).
     #[test]
     fn leftover_getfield_of_typed_none_rename_is_dropped() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
 
         let (mut graph, dest) = undefined_base_pos0_graph();
         let config = GraphTransformConfig::default();
@@ -48210,9 +48200,7 @@ mod tests {
             kind: OpKind::FieldWrite {
                 base,
                 field: crate::model::FieldDescriptor::new(field, Some(field_owner.into())),
-                value: LinkArg::Const(crate::flowspace::model::Constant::new(
-                    crate::flowspace::model::ConstValue::Int(value),
-                )),
+                value: LinkArg::from(crate::flowspace::model::ConstValue::Int(value)),
                 ty: ValueType::Int,
             },
         }
@@ -48371,9 +48359,7 @@ mod tests {
                     OpKind::FieldWrite {
                         base: result.clone(),
                         field: FieldDescriptor::new(field, Some(field_owner.into())),
-                        value: LinkArg::Const(crate::flowspace::model::Constant::new(
-                            crate::flowspace::model::ConstValue::Int(value),
-                        )),
+                        value: LinkArg::from(crate::flowspace::model::ConstValue::Int(value)),
                         ty: ValueType::Int,
                     },
                     false,
@@ -48904,7 +48890,7 @@ mod tests {
             OpKind::FieldWrite {
                 base: base.clone(),
                 field: FieldDescriptor::new("hash", Some("rpy_string".to_string())),
-                value: LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+                value: LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
                     crate::flowspace::model::ConstValue::Int(0),
                     LowLevelType::Signed,
                 )),
@@ -50079,11 +50065,11 @@ mod tests {
             entry,
             OpKind::CallResidual {
                 funcptr: CallFuncPtr::Value(fnaddr),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[majit_ir::value::Type::Ref],
                     majit_ir::value::Type::Void,
                     EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![obj.clone()],
                 args_f: vec![],
@@ -50108,11 +50094,11 @@ mod tests {
     ) -> OpKind {
         OpKind::CallResidual {
             funcptr: CallFuncPtr::Value(fnaddr),
-            descriptor: CallDescriptor::from_signature(
+            descriptor: Box::new(CallDescriptor::from_signature(
                 &[majit_ir::value::Type::Ref],
                 majit_ir::value::Type::Void,
                 EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
-            ),
+            )),
             args_i: vec![],
             args_r: vec![obj.clone()],
             args_f: vec![],
@@ -55909,9 +55895,9 @@ mod tests {
         let consts: Vec<i64> = args[2..]
             .iter()
             .map(|arg| match arg {
-                crate::model::LinkArg::Const(c) => match c.value {
-                    crate::flowspace::model::ConstValue::Int(n) => n,
-                    ref other => panic!("expected an int constant, got {other:?}"),
+                crate::model::LinkArg::Const(c) => match &c.value {
+                    crate::flowspace::model::ConstValue::Int(n) => *n,
+                    other => panic!("expected an int constant, got {other:?}"),
                 },
                 other => panic!("expected a constant, got {other:?}"),
             })

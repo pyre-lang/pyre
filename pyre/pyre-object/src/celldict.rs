@@ -1438,9 +1438,8 @@ impl ModuleDictStrategy {
 
     /// Shared body of [`Self::_setitem_str_cell_known`]. `None` stores through
     /// [`module_dict_storage_set`]; `Some(block)` through
-    /// [`module_dict_storage_set_storage`] (`celldict.py setitem` after
-    /// `try_unwrap_key`). The `None` arm must not pin a key block: a
-    /// `pin_root` residual there lands in every STORE_GLOBAL loop.
+    /// [`module_dict_storage_set_storage`]: the new entry keeps the caller's
+    /// `STR`, which moves with the collections in between.
     #[expect(
         clippy::not_unsafe_ptr_arg_deref,
         reason = "PyObjectRef is a GC-managed VM handle whose validity is established at the interpreter boundary; this item is the safe object-space facade"

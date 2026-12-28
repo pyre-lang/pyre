@@ -111,15 +111,17 @@ pub fn sortkey_green_hash(strategy_type: PyObjectRef, tp: PyObjectRef) -> u64 {
 /// `JitCell.get_jitcell(*greenargs)` compares the live greens in place, so
 /// this builds no [`GreenKey`]. Function-entry uses the same
 /// `resolve_cell_key_with_greenargs` door (`eval.rs`
-/// `tick_function_entry_from_portal`).
+/// `tick_function_entry_from_portal`). The caller hashes first and passes
+/// the greens re-read from their pin, because hashing a ref can collect
+/// (`incminimark.py _find_shadow`).
 #[inline]
 pub fn sortkey_resolved_cell_key(
     warm: &majit_metainterp::warmstate::WarmEnterState,
+    hash: u64,
     strategy_type: PyObjectRef,
     tp: PyObjectRef,
 ) -> u64 {
     let greenargs = [strategy_type as i64, tp as i64];
-    let hash = sortkey_green_hash(strategy_type, tp);
     warm.resolve_cell_key_with_greenargs(hash, &greenargs, &SORTKEY_GREEN_TYPES)
 }
 

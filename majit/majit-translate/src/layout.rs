@@ -1169,6 +1169,94 @@ mod tests {
         assert_eq!(unpeeled_key.flag, majit_ir::descr::ArrayFlag::Struct);
     }
 
+    /// `descr.py` `get_type_flag`: a `Ptr` to a raw struct is
+    /// `FLAG_UNSIGNED`, so a C struct of such pointers stays raw. A pointer
+    /// to any other struct is `FLAG_POINTER`.
+    #[test]
+    fn pointer_to_a_raw_struct_is_an_address_word() {
+        use crate::front::semantic::{FieldRow, StructFieldRegistry};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let (table, procs, object) = ("capi::Table", "capi::Procs", "obj::Object");
+        let holder = "obj::Holder";
+        let mut reg = StructFieldRegistry::default();
+        reg.fields
+            .insert(procs.to_string(), vec![FieldRow::named("get", "usize")]);
+        reg.fields.insert(
+            table.to_string(),
+            vec![
+                FieldRow::named("size", "usize"),
+                FieldRow::named("procs", "*mut capi::Procs"),
+                FieldRow::named("base", "*const capi::Table"),
+            ],
+        );
+        reg.fields.insert(
+            holder.to_string(),
+            vec![
+                FieldRow::named("procs", "*mut capi::Procs"),
+                FieldRow::named("object", "*mut obj::Object"),
+            ],
+        );
+        reg.raw_word_owners.insert(table.to_string());
+        reg.raw_word_owners.insert(procs.to_string());
+
+        let known = HashSet::from([table, procs, object, holder].map(str::to_string));
+        let provider = HeuristicLayoutProvider::from_struct_fields(
+            &provider_pair_fields(&reg),
+            &known,
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let flags = |owner: &str| -> Vec<_> {
+            let layout = provider.get_struct_layout(owner).unwrap();
+            layout
+                .fields
+                .iter()
+                .map(|field| (field.name.clone(), field.flag, field.field_type))
+                .collect()
+        };
+        let address = (
+            majit_ir::descr::ArrayFlag::Unsigned,
+            majit_ir::value::Type::Int,
+        );
+        let word = |name: &str| (name.to_string(), address.0, address.1);
+        assert_eq!(flags(table), [word("size"), word("procs"), word("base")]);
+        assert_eq!(
+            provider.get_struct_layout(table).unwrap().gckind,
+            GcKind::Raw
+        );
+        let gc_word = (
+            "object".to_string(),
+            majit_ir::descr::ArrayFlag::Pointer,
+            majit_ir::value::Type::Ref,
+        );
+        assert_eq!(flags(holder), [word("procs"), gc_word]);
+        assert_eq!(
+            provider.get_struct_layout(holder).unwrap().gckind,
+            GcKind::Gc
+        );
+
+        // The flavor of the owner does not follow from the field's flag
+        // (`rclass.py` `InstanceRepr._setup_repr`).
+        let no_flavor = HashSet::new();
+        assert!(reg.instance_points_to_raw_struct(holder, &no_flavor));
+        assert!(!reg.instance_points_to_raw_struct(table, &no_flavor));
+        assert!(!reg.instance_points_to_raw_struct(object, &no_flavor));
+        // `_alloc_flavor_ = 'raw'` is the owner's own declaration.
+        let raw_flavor = HashSet::from([holder.to_string()]);
+        assert!(!reg.instance_points_to_raw_struct(holder, &raw_flavor));
+
+        let mut cc = crate::codewriter::call::CallControl::new();
+        cc.set_struct_fields(reg);
+        let (flag, ty, _) = cc.type_flag("*mut capi::Procs", None);
+        assert_eq!((flag, ty), address);
+        let (flag, _, _) = cc.type_flag("*mut obj::Object", None);
+        assert_eq!(flag, majit_ir::descr::ArrayFlag::Pointer);
+        // A bare leaf with no `StructId` may name another module's struct.
+        let (flag, _, _) = cc.type_flag("*mut ZzUnregisteredProcs", None);
+        assert_eq!(flag, majit_ir::descr::ArrayFlag::Pointer);
+    }
+
     /// Explicit sum-shell payload slots are WORD (`rclass.py`
     /// `InstanceRepr._setup_repr`; `symbolic.get_field_token` of
     /// `llmemory.GCREF`). wasm32 WORD is 4; a host-sized 8-byte slot

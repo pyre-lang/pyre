@@ -77,7 +77,7 @@
 use parking_lot::Mutex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Arguments;
+use std::fmt::{Arguments, Write as _};
 use std::sync::{LazyLock, OnceLock};
 
 /// Every instrumented gate's census name, in one place.
@@ -263,6 +263,11 @@ pub fn enabled() -> bool {
 static COUNTS: LazyLock<Mutex<BTreeMap<(&'static str, Cow<'static, str>), Row>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+/// Formatted `[decline] {gate} {class} {subject}: {reason}` lines captured
+/// at [`Level::Counters`] so a build script can replay the full stderr
+/// contract of a `MAJIT_DECLINE_LOG=1` run on a cache hit.
+static REASON_LINES: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
 /// One `(gate, reason)` row.
 ///
 /// `events` and `subjects` can differ and the difference is the point:
@@ -344,7 +349,11 @@ pub fn record_reason(gate: &'static str, class: &'static str, reason: &str, subj
         return;
     }
     bump(gate, Cow::Borrowed(class), Some(subject));
-    eprintln!("[decline] {gate} {class} {subject}: {reason}");
+    let line = format!("[decline] {gate} {class} {subject}: {reason}");
+    if level == Level::Counters {
+        REASON_LINES.lock().push(line.clone());
+    }
+    eprintln!("{line}");
 }
 
 /// Record a gate's ACCEPT arm, so its rows sum to a denominator.
@@ -402,30 +411,33 @@ pub fn subjects_of(gate: &str, reason: &str) -> Vec<String> {
 /// map is never cleared, because clearing it would let one run's dump
 /// silently omit declines that a previous run in the same binary had
 /// already recorded.
-pub fn dump_to_stderr(label: &str) {
-    if !enabled() {
-        return;
-    }
+fn format_summary(label: &str) -> String {
     let rows = snapshot();
     let total: u64 = rows.iter().map(|(_, _, n, _)| n).sum();
-    eprintln!(
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "=== majit decline census [{label}]: {total} events, {rows_len} (gate, reason) rows ===",
         rows_len = rows.len()
     );
-    eprintln!(
+    let _ = writeln!(
+        out,
         "    events  subjects  reason        (subjects = DISTINCT named subjects; '-' = call site named none)"
     );
     if rows.is_empty() {
         // Distinguish "no gate declined" from "the census was on but no
         // instrumented gate ran": both print this line, and neither is
         // evidence that a lowering succeeded.
-        eprintln!("  (no instrumented gate recorded a decline in this process)");
-        return;
+        let _ = writeln!(
+            out,
+            "  (no instrumented gate recorded a decline in this process)"
+        );
+        return out;
     }
     let mut current = "";
     for (gate, reason, events, subjects) in rows {
         if gate != current {
-            eprintln!("  {gate}");
+            let _ = writeln!(out, "  {gate}");
             current = gate;
         }
         // A row whose subjects were never named prints `-` rather than
@@ -436,7 +448,7 @@ pub fn dump_to_stderr(label: &str) {
         } else {
             subjects.to_string()
         };
-        eprintln!("    {events:6}  {subjects:>8}  {reason}");
+        let _ = writeln!(out, "    {events:6}  {subjects:>8}  {reason}");
     }
     // rust-vec-drop names the graphs, so a leak census can say which
     // headers a Drop could not prove this graph allocated.
@@ -450,11 +462,37 @@ pub fn dump_to_stderr(label: &str) {
         if names.is_empty() {
             continue;
         }
-        eprintln!("  rust-vec-drop {reason} subjects ({n}):", n = names.len());
+        let _ = writeln!(
+            out,
+            "  rust-vec-drop {reason} subjects ({n}):",
+            n = names.len()
+        );
         for name in names {
-            eprintln!("    {name}");
+            let _ = writeln!(out, "    {name}");
         }
     }
+    out
+}
+
+pub fn dump_to_stderr(label: &str) {
+    if !enabled() {
+        return;
+    }
+    eprint!("{}", format_summary(label));
+}
+
+/// Format the complete stderr output of a [`Level::Counters`] run
+/// (`MAJIT_DECLINE_LOG=1`) for cache replay, or `None` at other levels.
+pub fn format_counters_replay(label: &str) -> Option<String> {
+    if level() != Level::Counters {
+        return None;
+    }
+    let mut out = String::new();
+    for line in REASON_LINES.lock().iter() {
+        let _ = writeln!(out, "{line}");
+    }
+    out.push_str(&format_summary(label));
+    Some(out)
 }
 
 /// Dump the census when this value is dropped, including during an
@@ -508,5 +546,45 @@ mod tests {
         let before = row(snapshot());
         record(GATE, "probe", format_args!("subject"));
         assert_eq!(row(snapshot()), before + u64::from(enabled()));
+    }
+
+    #[test]
+    fn format_summary_matches_census_banner_and_gate_header() {
+        const GATE: &str = "decline::tests::format_summary_matches_census_banner_and_gate_header";
+        record_reason(GATE, "reason-class", "detail", "subject-a");
+        let summary = format_summary("analyze_pipeline");
+        assert!(
+            summary.starts_with("=== majit decline census [analyze_pipeline]: "),
+            "unexpected banner: {summary}"
+        );
+        assert!(
+            summary.contains(
+                "    events  subjects  reason        (subjects = DISTINCT named subjects; '-' = call site named none)\n"
+            ),
+            "missing header: {summary}"
+        );
+        if enabled() {
+            assert!(
+                summary.contains(&format!("  {GATE}\n")),
+                "missing gate section: {summary}"
+            );
+            assert!(
+                summary.contains("reason-class"),
+                "missing reason class: {summary}"
+            );
+        }
+        let replay = format_counters_replay("analyze_pipeline");
+        assert_eq!(replay.is_some(), level() == Level::Counters);
+        if let Some(replay) = replay {
+            let line = format!("[decline] {GATE} reason-class subject-a: detail\n");
+            assert!(
+                replay.contains(&line),
+                "missing recorded reason line in replay: {replay}"
+            );
+            assert!(
+                replay.ends_with(&summary),
+                "replay should end with format_summary output"
+            );
+        }
     }
 }

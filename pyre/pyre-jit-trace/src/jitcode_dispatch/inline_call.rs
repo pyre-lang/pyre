@@ -35296,12 +35296,8 @@ fn recursive_portal_inline_parents<Sym: WalkSym>(
     // A helper on top has `w_code == 0`; `compute_inline_caller_frame`
     // would `ensure_jitcode_index` slot 0. Capture the Python caller
     // (`last_python_inline`) at the CALL (`pyjitpl.py` `newframe`).
-    // Copy the code pointer first: `if let` keeps the `WalkSession`
-    // `RefCell` borrow for the whole arm, and
-    // `compute_nested_inline_caller_frame` records GETFIELD / SETARRAYITEM
-    // (`opencoder.py` `Trace._double_ops` collects). `shadowstack.py`
-    // `push_roots` / `pop_roots`; same copy-out as
-    // `compute_inline_caller_frame`.
+    // Copy the code pointer first: the callee borrows `WalkSession`
+    // again, so the `RefCell` borrow must end first.
     let caller_code = ctx
         .session
         .borrow()

@@ -121,14 +121,16 @@ pub fn unpack_into_green_hash(pycode: PyObjectRef) -> u64 {
 /// `warmstate.py JitCell.get_jitcell`: resolve the cell once for the door.
 ///
 /// `JitCell.get_jitcell(*greenargs)` compares the live greens in place, so
-/// this builds no [`GreenKey`].
+/// this builds no [`GreenKey`]. The caller hashes first and passes the greens
+/// re-read from their pin, because hashing a ref can collect
+/// (`incminimark.py _find_shadow`).
 #[inline]
 pub fn unpack_into_resolve_jit_cell(
     warm: &majit_metainterp::warmstate::WarmEnterState,
+    hash: u64,
     pycode: PyObjectRef,
 ) -> majit_metainterp::warmstate::ResolvedJitCell {
     let greenargs = [pycode as i64];
-    let hash = unpack_into_green_hash(pycode);
     warm.resolve_jit_cell(hash, &greenargs, &UNPACK_INTO_GREEN_TYPES)
 }
 
@@ -253,12 +255,12 @@ mod tests {
             "the squatter keeps the raw hash; the typed cell is minted"
         );
         assert_eq!(
-            unpack_into_resolve_jit_cell(&jd5, pycode).cell_key(),
+            unpack_into_resolve_jit_cell(&jd5, hash, pycode).cell_key(),
             Some(minted),
             "jd6 comparekey walks to the typed cell"
         );
         assert_eq!(
-            unpack_into_resolve_jit_cell(&portal, pycode).cell_key(),
+            unpack_into_resolve_jit_cell(&portal, hash, pycode).cell_key(),
             None,
             "portal slot 0 has no unpack_into cell for these greens"
         );

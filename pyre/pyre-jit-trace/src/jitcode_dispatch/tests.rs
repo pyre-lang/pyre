@@ -743,6 +743,35 @@ fn list_extend_portal_reachable_symbolic_residual_scan_is_empty() {
 }
 
 #[test]
+fn update_set_portal_reachable_symbolic_residual_scan_is_empty() {
+    let _ = crate::jitcode_runtime::all_jitcodes();
+    crate::jitcode_runtime::install_global_build_descr_pool();
+    let canonical = crate::jitcode_runtime::portal_jitcode_for_key(
+        crate::update_set_state::UPDATE_SET_PORTAL_KEY,
+    )
+    .expect("the build-time table registers the update_set portal");
+    let portal = crate::jitcode_runtime::get_runtime_jitcode_by_index(canonical.index())
+        .expect("the update_set portal index resolves to a runtime jitcode");
+
+    let scan = portal.reachable_symbolic_residuals();
+    let fresh = majit_metainterp::jitcode::compute_reachable_symbolic_residuals(&portal);
+    assert_eq!(
+        scan, &fresh,
+        "the build-time table must name the same closure a body scan walks",
+    );
+    assert!(
+        scan.visited_jitcodes > 0,
+        "the update_set portal itself must be visited"
+    );
+    assert_eq!(
+        scan.targets,
+        Vec::<i64>::new(),
+        "named shadow_stack_get / next / add residuals must resolve; \
+         a leftover target:closure.call hash aborts the jd8 walk",
+    );
+}
+
+#[test]
 fn propagated_subwalk_abort_cannot_rebind_its_pc_to_a_caller_frame() {
     let _test_gil = crate::TestGilGuard::acquire();
     let mut session = WalkSession::default();
@@ -32447,6 +32476,60 @@ fn dummy_handoff(name: &str, pc: usize) -> AbortHandoffFrame {
     let miframe = dummy_miframe(name, pc);
     let banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     AbortHandoffFrame { miframe, banks }
+}
+
+#[test]
+fn a_level_resuming_on_an_abort_op_may_stop_the_blackhole() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let frame_at = |name: &str, code: Vec<u8>, pc: usize| {
+        let runtime_jc = majit_metainterp::jitcode::JitCode::new(name);
+        runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code,
+            startpoints: Some([0_usize].into_iter().collect()),
+            ..Default::default()
+        });
+        majit_metainterp::MIFrame::new(std::sync::Arc::new(runtime_jc), pc)
+    };
+
+    let mut abort_code = live();
+    let abort_pc = abort_code.len();
+    abort_code.extend(abort_op());
+    assert!(
+        super::level_may_stop_blackhole(
+            &frame_at("abort-after-live", abort_code.clone(), 0),
+            false,
+            None
+        ),
+        "live then abort: resume at pc 0 skips live and stops on abort"
+    );
+    assert!(
+        super::level_may_stop_blackhole(
+            &frame_at("abort-after-live", abort_code, abort_pc),
+            false,
+            None
+        ),
+        "resume on the abort op itself stops the blackhole"
+    );
+
+    let mut ret_code = live();
+    let ret_pc = ret_code.len();
+    ret_code.extend(void_return());
+    assert!(
+        !super::level_may_stop_blackhole(
+            &frame_at("void-return-after-live", ret_code.clone(), 0),
+            false,
+            None
+        ),
+        "live then void_return is not a stop"
+    );
+    assert!(
+        !super::level_may_stop_blackhole(
+            &frame_at("void-return-after-live", ret_code, ret_pc),
+            false,
+            None
+        ),
+        "resume on void_return is not a stop"
+    );
 }
 
 /// `WalkFrameState::ptr_eq` is the per-activation identity

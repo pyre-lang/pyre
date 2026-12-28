@@ -1346,37 +1346,58 @@ fn make_declared_simple_group_if(
             Some((spec, rows))
         });
     if let Some((spec, rows)) = agreed {
-        let mut specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = spec
-            .all_fielddescrs
-            .iter()
-            .map(simple_field_spec_from_bh)
-            .collect();
-        for (d, &j) in rows.iter().enumerate() {
-            specs[j].index = declared[d].index;
-            specs[j].is_class_word = declared[d].is_class_word;
-            specs[j].virtualizable = declared[d].virtualizable;
-            specs[j].load_is_acquire = declared[d].load_is_acquire;
-            specs[j].store_is_release = declared[d].store_is_release;
-        }
-        let group = majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
-            index,
-            size,
-            type_id,
-            cache_key,
-            vtable,
-            is_gc_managed,
-            headerless,
-            is_immutable,
-            &specs,
-            extra_gc_fielddescrs,
-        );
-        return majit_ir::descr::SimpleDescrGroup {
-            size_descr: group.size_descr,
-            field_descrs: rows
-                .iter()
-                .map(|&j| group.field_descrs[j].clone())
-                .collect(),
+        // `get_size_descr_listed` prepends an extra `w_class` edge and
+        // numbers the specs after it. The packed list already opens with
+        // that leaf (`heaptracker.py all_fielddescrs`), so drop it the
+        // way `build_object_descr_group_inlining_parent` uses `header_rows`.
+        let drop_header = !headerless && extra_gc_fielddescrs.iter().any(|fd| fd.is_w_class());
+        let header_rows = if drop_header {
+            shipped_header_rows(&spec, headerless)
+        } else {
+            Some(0)
         };
+        if let Some(header_rows) = header_rows
+            && rows.iter().all(|&j| j >= header_rows)
+        {
+            let mut specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = spec
+                .all_fielddescrs
+                .iter()
+                .map(simple_field_spec_from_bh)
+                .collect();
+            for (d, &j) in rows.iter().enumerate() {
+                specs[j].index = declared[d].index;
+                specs[j].is_class_word = declared[d].is_class_word;
+                specs[j].virtualizable = declared[d].virtualizable;
+                specs[j].load_is_acquire = declared[d].load_is_acquire;
+                specs[j].store_is_release = declared[d].store_is_release;
+            }
+            if header_rows > 0 {
+                specs.drain(..header_rows);
+                for (i, spec) in specs.iter_mut().enumerate() {
+                    spec.index_in_parent = i;
+                }
+            }
+            let rows: Vec<usize> = rows.iter().map(|&j| j - header_rows).collect();
+            let group = majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+                index,
+                size,
+                type_id,
+                cache_key,
+                vtable,
+                is_gc_managed,
+                headerless,
+                is_immutable,
+                &specs,
+                extra_gc_fielddescrs,
+            );
+            return majit_ir::descr::SimpleDescrGroup {
+                size_descr: group.size_descr,
+                field_descrs: rows
+                    .iter()
+                    .map(|&j| group.field_descrs[j].clone())
+                    .collect(),
+            };
+        }
     }
     majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
         index,
@@ -13373,6 +13394,137 @@ mod tests {
             w_class.index(),
             shared.index(),
             "W_TypeObject.w_class must be the shared PyObject.w_class leaf"
+        );
+    }
+
+    /// `heaptracker.py get_fielddescr_index_in` / `all_fielddescrs`: a
+    /// runtime FieldDescr's `index_in_parent` is the field's position in
+    /// the owning STRUCT, inlined parent structs flattened first. A
+    /// hand-written group that lists only the `?` field numbers that
+    /// field 0 and aliases it with `class` at the same slot.
+    #[test]
+    fn runtime_field_positions_match_the_translated_layout() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        force_all_declared_groups();
+        use majit_jitcode::jitcode::BhDescr;
+
+        let mut mismatches: Vec<String> = Vec::new();
+        let mut checked = 0usize;
+        for bh in crate::jitcode_runtime::all_descrs() {
+            let BhDescr::Field {
+                owner,
+                name,
+                index_in_parent: Some(translated),
+                ..
+            } = bh
+            else {
+                continue;
+            };
+            if owner.is_empty() {
+                continue;
+            }
+            let leaf = name.rsplit('.').next().unwrap_or(name.as_str());
+            let label = format!("{owner}.{leaf}");
+            checked += 1;
+            let runtime = make_descr_from_bh(bh);
+            let Some(field) = runtime.as_field_descr() else {
+                continue;
+            };
+            let runtime_iip = field.index_in_parent();
+            if runtime_iip == *translated {
+                continue;
+            }
+            let line = format!("{label}: runtime {runtime_iip}, translated {translated}");
+            if mismatches.iter().any(|seen| seen == &line) {
+                continue;
+            }
+            mismatches.push(line);
+        }
+        assert!(
+            checked > 0,
+            "all_descrs() had no Field entries with owner and index_in_parent"
+        );
+        assert!(
+            mismatches.is_empty(),
+            "runtime index_in_parent disagrees with the translator:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    /// `heaptracker.py all_fielddescrs`: a declared group's SizeDescr lists
+    /// the whole STRUCT, each row's `index_in_parent` equal to its position.
+    #[test]
+    fn declared_groups_list_the_whole_struct() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let mut diffs: Vec<String> = Vec::new();
+        let mut seen: Vec<u64> = Vec::new();
+        for (def_path, force) in DECLARED_GROUPS {
+            let key = majit_ir::descr::path_hash(def_path);
+            let Some(packed) = crate::jitcode_runtime::packed_parent_layout_for(key) else {
+                continue;
+            };
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            force();
+            let gc = majit_ir::descr::gc_cache().lock();
+            let Some(size) = gc
+                ._cache_size
+                .get(&majit_ir::descr::LLType::Struct(key))
+                .or_else(|| {
+                    gc._cache_size.get(&majit_ir::descr::LLType::Struct(
+                        majit_ir::descr::path_hash_for_gc_kind(def_path, true),
+                    ))
+                })
+                .or_else(|| {
+                    gc._cache_size.get(&majit_ir::descr::LLType::Struct(
+                        majit_ir::descr::path_hash_for_gc_kind(def_path, false),
+                    ))
+                })
+                .and_then(|descr| descr.as_size_descr())
+            else {
+                diffs.push(format!("{def_path}: no SizeDescr after force"));
+                continue;
+            };
+            let listed = size.all_fielddescrs();
+            // `AuditHolder` leaves out only its trailing `hooks_w`, a two-word
+            // boxed slice, so the rows it does list keep their positions.
+            let omits_trailing_slice = def_path.ends_with("AuditHolder")
+                && listed.len() + 1 == packed.all_fielddescrs.len();
+            if listed.len() != packed.all_fielddescrs.len() && !omits_trailing_slice {
+                diffs.push(format!(
+                    "{def_path}: len runtime {} packed {}",
+                    listed.len(),
+                    packed.all_fielddescrs.len()
+                ));
+            }
+            let n = listed.len().min(packed.all_fielddescrs.len());
+            for i in 0..n {
+                let runtime = &listed[i];
+                let translated = &packed.all_fielddescrs[i];
+                if runtime.offset() != translated.offset {
+                    diffs.push(format!(
+                        "{def_path}[{i}] {}: offset runtime {} packed {}",
+                        runtime.field_key(),
+                        runtime.offset(),
+                        translated.offset
+                    ));
+                }
+                if runtime.index_in_parent() != translated.index_in_parent {
+                    diffs.push(format!(
+                        "{def_path}[{i}] {}: index_in_parent runtime {} packed {}",
+                        runtime.field_key(),
+                        runtime.index_in_parent(),
+                        translated.index_in_parent
+                    ));
+                }
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "declared SizeDescr disagrees with the packed STRUCT:\n{}",
+            diffs.join("\n")
         );
     }
 

@@ -2,19 +2,20 @@
 //! low-level memory addresses.
 #![allow(non_camel_case_types, non_snake_case)]
 
-use std::cell::RefCell;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
 
 use crate::annotator::model::{KnownType, SomeObject, SomeObjectTrait, SomeValue};
 use crate::flowspace::model::ConstValue;
+use crate::flowspace::operation::string_repr;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
     _address, _arraylenref, _endmarker, _ptr, _ptr_obj, _wref, Array, ArrayContainer,
     CastWhateverError, FixedSizeArray, GCREF, GcKind, LowLevelType, LowLevelValue, MallocFlavor,
-    NONGCREF, ParentIndex, Ptr, PtrTarget, UninitializedOk, WEAKREF_PTR, cast_int_to_ptr,
-    cast_opaque_ptr, cast_pointer, container_value_as_ptr, direct_arrayitems, direct_fieldptr,
-    direct_ptradd, malloc_with_kwds, normalizeptr, nullptr, parentlink,
+    NONGCREF, ParentIndex, Ptr, PtrTarget, UninitializedOk, WEAKREF_PTR, WeakKeyDictionary,
+    cast_int_to_ptr, cast_opaque_ptr, cast_pointer, container_value_as_ptr, direct_arrayitems,
+    direct_fieldptr, direct_ptradd, malloc_with_kwds, normalizeptr, nullptr, parentlink,
 };
 
 /// RPython `class fakeaddress(object)` (llmemory.py).
@@ -32,15 +33,8 @@ pub struct NullAddressError;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DanglingPointerError;
 
-thread_local! {
-    /// `_end_markers` (llmemory.py) — `<array of STRUCT>` identity →
-    /// its `_endmarker`. `ItemOffset.ref` memoizes the sentinel per parent
-    /// array so two references to one array's end share an identity.
-    /// Upstream uses a `WeakKeyDictionary`; the translator never frees these
-    /// containers, so a strong map keyed by identity is the consistent
-    /// adaptation (as for `_subarray._cache` / `_arraylenref._cache`).
-    static END_MARKERS: RefCell<HashMap<usize, _endmarker>> = RefCell::new(HashMap::new());
-}
+/// `_end_markers`: `<array of STRUCT> -> _endmarker`.
+static END_MARKERS: LazyLock<Mutex<WeakKeyDictionary<_endmarker>>> = LazyLock::new(Mutex::default);
 
 /// RPython `_fakeaccessor` (`llmemory.py`) and typed subclasses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,6 +361,32 @@ pub enum AddressOffset {
     ArrayLengthOffset(ArrayLengthOffset),
 }
 
+/// The `__repr__` of each class. `repr(T)` of a low-level type is
+/// `'<%s>' % T`.
+impl std::fmt::Display for AddressOffset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AddressOffset::ItemOffset(offset) => {
+                write!(f, "<ItemOffset <{}> {}>", offset.TYPE, offset.repeat)
+            }
+            AddressOffset::FieldOffset(offset) => {
+                let fldname = string_repr("", offset.fldname.bytes().map(u32::from));
+                write!(f, "<FieldOffset <{}> {fldname}>", offset.TYPE)
+            }
+            AddressOffset::CompositeOffset(offset) => {
+                let offsets: Vec<String> = offset.offsets.iter().map(ToString::to_string).collect();
+                write!(f, "< {} >", offsets.join(" + "))
+            }
+            AddressOffset::ArrayItemsOffset(offset) => {
+                write!(f, "< ArrayItemsOffset <{}> >", offset.0)
+            }
+            AddressOffset::ArrayLengthOffset(offset) => {
+                write!(f, "< ArrayLengthOffset <{}> >", offset.0)
+            }
+        }
+    }
+}
+
 impl AddressOffset {
     /// llmemory.py `def lltype(self): return lltype.Signed`.
     pub fn lltype(&self) -> LowLevelType {
@@ -656,21 +676,12 @@ fn item_offset_ref(ty: &LowLevelType, repeat: i64, firstitemptr: &_ptr) -> Resul
                 "ItemOffset::ref end marker on non-struct item {ty:?}"
             ));
         };
-        // `_end_markers` is a `WeakKeyDictionary` keyed by the parent array
-        // (llmemory.py). The keyed `Arc::as_ptr` address can be reused
-        // after the array is dropped, so a cache hit is accepted only when the
-        // stored end marker's weak `_wrparent` still upgrades to *this* array
-        // (`parent_is`); a stale hit on a reused address recomputes, emulating
-        // the auto-evicting dictionary.
-        let array_id = arr.identity();
-        let cached = END_MARKERS
-            .with(|c| c.borrow().get(&array_id).cloned())
-            .filter(|e| e.parent_is(&parent));
-        let endmarker = cached.unwrap_or_else(|| {
-            let e = _endmarker::new(item_struct, &parent, index as usize);
-            END_MARKERS.with(|c| c.borrow_mut().insert(array_id, e.clone()));
-            e
-        });
+        let endmarker = END_MARKERS
+            .lock()
+            .setdefault(&parent, || {
+                _endmarker::new(item_struct, &parent, index as usize)
+            })
+            .clone();
         return Ok(endmarker._as_ptr(true));
     }
     // `parent.getitem(index)` (llmemory.py). A varsize `_array.getitem`
@@ -1037,7 +1048,7 @@ fn obj_getitem(
 ) -> Result<LowLevelValue, String> {
     match obj {
         _ptr_obj::Array(a) => a.getitem(i, uninitialized_ok),
-        _ptr_obj::Subarray(s) => s.getitem(i, uninitialized_ok),
+        _ptr_obj::Subarray(s) => s.getitem(i as i64, uninitialized_ok),
         other => Err(format!("{other:?} has no getitem")),
     }
 }
@@ -1045,7 +1056,7 @@ fn obj_getitem(
 fn obj_setitem(obj: &_ptr_obj, i: usize, val: LowLevelValue) -> bool {
     match obj {
         _ptr_obj::Array(a) => a.setitem(i, val),
-        _ptr_obj::Subarray(s) => s.setitem(i, val),
+        _ptr_obj::Subarray(s) => s.setitem(i as i64, val),
         _ => false,
     }
 }
@@ -1495,14 +1506,6 @@ pub fn extra_item_after_alloc(array_ty: &LowLevelType) -> i64 {
     }
 }
 
-/// `TYPE.OF` for an `Array` (llmemory.py `ItemOffset(TYPE.OF)`).
-fn array_of(array_ty: &LowLevelType) -> Result<LowLevelType, String> {
-    match array_ty {
-        LowLevelType::Array(arr) => Ok(arr.OF.clone()),
-        other => Err(format!("itemoffsetof: {other:?} is not an Array")),
-    }
-}
-
 /// `llmemory._sizeof_none(TYPE)` (llmemory.py) — `ItemOffset(TYPE)`,
 /// asserting `not TYPE._is_varsize()` (so an `Array` or a varsize `Struct`
 /// must be sized with an explicit `n`).
@@ -1536,7 +1539,7 @@ pub fn offsetof(struct_ty: &LowLevelType, fldname: &str) -> Result<AddressOffset
 pub fn itemoffsetof(array_ty: &LowLevelType, n: i64) -> Result<AddressOffset, String> {
     let result = AddressOffset::ArrayItemsOffset(ArrayItemsOffset(array_ty.clone()));
     if n != 0 {
-        let of = array_of(array_ty)?;
+        let of = array_of_type(array_ty)?;
         let item = AddressOffset::ItemOffset(ItemOffset {
             TYPE: of,
             repeat: 1,
@@ -1591,7 +1594,7 @@ fn sizeof_offset(ty: &LowLevelType, n: Option<i64>) -> Result<AddressOffset, Str
             LowLevelType::Array(_) => {
                 // `n += extra_item_after_alloc(TYPE)`
                 let n = n + extra_item_after_alloc(ty);
-                let of = array_of(ty)?;
+                let of = array_of_type(ty)?;
                 // `_sizeof_none(TYPE.OF) * n` — `_sizeof_none` asserts the
                 // element type is not itself varsize.
                 let item = sizeof_none(&of)?
@@ -1608,7 +1611,7 @@ fn sizeof_offset(ty: &LowLevelType, n: Option<i64>) -> Result<AddressOffset, Str
 /// sizeof(TYPE))` accepts the result because `AddressOffset.lltype() ==
 /// Signed` (matching RPython's `typeOf(Symbolic) -> val.lltype()`).
 pub fn sizeof(ty: &LowLevelType, n: Option<i64>) -> Result<ConstValue, String> {
-    Ok(ConstValue::AddressOffset(sizeof_offset(ty, n)?))
+    Ok(ConstValue::address_offset(sizeof_offset(ty, n)?))
 }
 
 /// `llmemory.dead_wref` (llmemory.py) — `_wref(None)._as_ptr()`, the
@@ -1810,7 +1813,7 @@ pub fn cast_adr_to_int_value(
                 if let Ok(Some(_ptr_obj::IntCast(n))) = ptr._obj0_value() {
                     Ok(ConstValue::Int(n))
                 } else {
-                    Ok(ConstValue::AddressAsInt(adr.clone()))
+                    Ok(ConstValue::address_as_int(adr.clone()))
                 }
             }
         },
@@ -1846,7 +1849,7 @@ pub fn cast_int_to_adr(int: i64) -> Option<_address> {
 /// `cast_int_to_adr` including `isinstance(int, AddressAsInt): return int.adr`.
 pub fn cast_int_value_to_adr(value: &ConstValue) -> Option<_address> {
     match value {
-        ConstValue::AddressAsInt(adr) => Some(adr.clone()),
+        ConstValue::AddressAsInt(adr) => Some((**adr).clone()),
         ConstValue::Int(n) => cast_int_to_adr(*n),
         _ => None,
     }
@@ -2264,7 +2267,7 @@ mod tests {
         // llmemory.py `sizeof(TYPE) -> ItemOffset(TYPE)`.
         assert_eq!(
             sizeof(&LowLevelType::Signed, None),
-            Ok(ConstValue::AddressOffset(item(LowLevelType::Signed, 1)))
+            Ok(ConstValue::address_offset(item(LowLevelType::Signed, 1)))
         );
     }
 
@@ -2287,7 +2290,7 @@ mod tests {
         ]);
         assert_eq!(
             sizeof(&array_ty, Some(3)),
-            Ok(ConstValue::AddressOffset(expected))
+            Ok(ConstValue::address_offset(expected))
         );
     }
 
@@ -2372,7 +2375,7 @@ mod tests {
         ]);
         assert_eq!(
             sizeof(&chars, Some(3)),
-            Ok(ConstValue::AddressOffset(expected))
+            Ok(ConstValue::address_offset(expected))
         );
     }
 

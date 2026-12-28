@@ -4901,7 +4901,7 @@ fn assert_distinct_graph_keys(llbc: &'static Llbc, members: &[&FunDecl], label: 
     );
 }
 
-/// Distinct FunDecls in the OWNER#k, destructor#k, `_#k` bit-flag, and
+/// Distinct FunDecls in the `call::_#k`, destructor#k, `_#k` bit-flag, and
 /// `_ast::convert` closure groups occupy distinct graphs; a Call from one
 /// `_#k` member to another names that member's own `_#k`.
 ///
@@ -4918,16 +4918,17 @@ fn colliding_fundecl_groups_occupy_distinct_graphs() {
         return;
     };
 
-    // Each `method_owner` arm holds its own `static OWNER`.
-    let owners: Vec<&FunDecl> = interpreter
+    // Each fn-pointer cell declared in `call` checks its type in its own
+    // `const _`.
+    let cell_checks: Vec<&FunDecl> = interpreter
         .iter_local_fns()
         .filter(|fd| {
-            name_path_contains(fd, "method_owner")
-                && last_ident(fd).is_some_and(|(name, _)| name == "OWNER")
+            let path = fd.item_meta.name_path();
+            path == "pyre_interpreter::call::_" || path.starts_with("pyre_interpreter::call::_#")
         })
         .collect();
-    assert_unique_call_paths(interpreter, &owners, "OWNER#k");
-    assert_distinct_graph_keys(interpreter, &owners, "OWNER#k");
+    assert_unique_call_paths(interpreter, &cell_checks, "call::_#k");
+    assert_distinct_graph_keys(interpreter, &cell_checks, "call::_#k");
 
     let destructors: Vec<&FunDecl> = module
         .iter_local_fns()

@@ -3486,11 +3486,11 @@ impl NamespaceOpcodeHandler for PyFrame {
         nameindex: usize,
         value: Self::Value,
     ) -> Result<(), PyError> {
-        // Three allocations sit between the opcode's `pop_value` and the store:
+        // Two allocations sit between the opcode's `pop_value` and the store:
         // `get_or_create_w_locals` when the frame has no mapping yet, and
-        // `named_key_hash` / `w_code_getname_w_or_new` when the `co_names_w`
-        // slot is not realized.  The popped value's only name is this word,
-        // and `w_code` is live across `store_name_into_dict`.
+        // `w_code_getname_w_or_new` when the `co_names_w` slot is not realized.
+        // The popped value's only name is this word, and `w_code` is live
+        // across `store_name_into_dict`.
         // Pin the frame first: `get_or_create_w_locals` collects
         // (`pyframe.py getorcreatedebug` / `space.newdict`), and
         // shadowstack.py pop_roots rewrites that GCREF before `getcode_w`.
@@ -3503,16 +3503,22 @@ impl NamespaceOpcodeHandler for PyFrame {
         let w_code = unsafe { &*(roots.get(frame_slot) as *mut PyFrame) }.getcode_w();
         let value = roots.get(frame_slot + 1);
         let base = roots.pin_roots(&[value, w_locals, w_code]);
-        let hash = crate::baseobjspace::named_key_hash(name, roots.get(base + 2), nameindex);
-        if store_name_into_dict(roots.get(base + 1), name, hash, roots.get(base)) {
+        let w_name =
+            unsafe { crate::pycode::w_code_getname_w_or_new(roots.get(base + 2), nameindex, name) };
+        let name_slot = roots.pin_roots(&[w_name]);
+        let hash = unsafe { pyre_object::unicodeobject::w_str_hash_memoized(roots.get(name_slot)) };
+        if store_name_into_dict(
+            roots.get(base + 1),
+            roots.get(name_slot),
+            hash,
+            roots.get(base),
+        ) {
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
             return Ok(());
         }
-        let w_code = roots.get(base + 2);
-        let key = unsafe { crate::pycode::w_code_getname_w_or_new(w_code, nameindex, name) };
-        crate::baseobjspace::setitem(roots.get(base + 1), key, roots.get(base))?;
+        crate::baseobjspace::setitem(roots.get(base + 1), roots.get(name_slot), roots.get(base))?;
         Ok(())
     }
 
@@ -3528,25 +3534,29 @@ impl NamespaceOpcodeHandler for PyFrame {
         nameindex: usize,
         value: Self::Value,
     ) -> Result<(), PyError> {
-        // `named_key_hash` / `w_code_getname_w_or_new` realize the name when
-        // the `co_names_w` slot is not, and the mapping's own `__setitem__`
-        // runs Python: the popped value's only name is this word.
+        // `w_code_getname_w_or_new` realizes the name when the `co_names_w`
+        // slot is not, and the mapping's own `__setitem__` runs Python: the
+        // popped value's only name is this word.
         let w_globals = self.get_w_globals();
         let w_code = self.getcode_w();
         let roots = pyre_object::gc_roots::push_roots();
         let base = roots.pin_roots(&[value, w_globals, w_code]);
-        let hash = crate::baseobjspace::named_key_hash(name, roots.get(base + 2), nameindex);
+        let w_name =
+            unsafe { crate::pycode::w_code_getname_w_or_new(roots.get(base + 2), nameindex, name) };
+        let name_slot = roots.pin_roots(&[w_name]);
+        let hash = unsafe { pyre_object::unicodeobject::w_str_hash_memoized(roots.get(name_slot)) };
         let w_globals = roots.get(base + 1);
         if !w_globals.is_null() {
-            if store_name_into_dict(w_globals, name, hash, roots.get(base)) {
+            if store_name_into_dict(w_globals, roots.get(name_slot), hash, roots.get(base)) {
                 if pyre_object::gc_hook::gc_alloc_failed_pending() {
                     return Err(crate::runtime_ops::fetch_memory_error());
                 }
             } else {
-                let w_code = roots.get(base + 2);
-                let key =
-                    unsafe { crate::pycode::w_code_getname_w_or_new(w_code, nameindex, name) };
-                crate::baseobjspace::setitem(roots.get(base + 1), key, roots.get(base))?;
+                crate::baseobjspace::setitem(
+                    roots.get(base + 1),
+                    roots.get(name_slot),
+                    roots.get(base),
+                )?;
             }
         }
         Ok(())
@@ -3776,12 +3786,22 @@ pub unsafe fn load_global_via_cache_extern(
 /// Answers `false` when `w_ns` is not a dict, leaving the caller on the
 /// object-keyed path. `hash` is `ll_strhash` of the shared name string.
 /// `ModuleDictStrategy.setitem_str` is void and can raise MemoryError; callers check `gc_alloc_failed_pending` after it, the `exceptiontransform.py gen_exc_check` shape, which the annotator folds out of the jitcode.
-fn store_name_into_dict(w_ns: PyObjectRef, name: &str, hash: i64, value: PyObjectRef) -> bool {
+fn store_name_into_dict(
+    w_ns: PyObjectRef,
+    w_name: PyObjectRef,
+    hash: i64,
+    value: PyObjectRef,
+) -> bool {
     if !unsafe { pyre_object::is_dict(w_ns) } {
         return false;
     }
     unsafe {
-        pyre_object::dictmultiobject::w_dict_setitem_str_hashed(w_ns, name, hash, value);
+        pyre_object::dictmultiobject::w_dict_setitem_str_storage_hashed(
+            w_ns,
+            pyre_object::unicodeobject::w_str_storage(w_name),
+            hash,
+            value,
+        );
     }
     true
 }
@@ -3818,12 +3838,8 @@ pub unsafe fn store_name_value_w(
     let w_locals = roots.get(locals_slot);
     // `pyopcode.py STORE_NAME` is `space.setitem_str(w_locals, name, w)`.
     // Hash is 0: `ModuleDictStrategy.setitem_str` discards it, and a
-    // non-module mapping hashes the borrowed bytes (`store_name_into_dict`).
-    // A lone surrogate has no `&str` dict key. `setitem` below keeps the
-    // object (`W_UnicodeObject.text_w` returns the buffer verbatim).
-    if let Some(name) = unsafe { pyre_object::unicodeobject::w_str_get_value_opt(w_name) }
-        && store_name_into_dict(w_locals, name, 0, value)
-    {
+    // non-module mapping hashes the name's `STR` (`store_name_into_dict`).
+    if store_name_into_dict(w_locals, w_name, 0, value) {
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
@@ -3883,16 +3899,12 @@ pub unsafe fn store_global_value_w(
 ) -> Result<(), PyError> {
     // `pyopcode.py STORE_GLOBAL` keeps the name, value and globals in
     // GC-traced frame/argument slots. Hash is 0: `ModuleDictStrategy.setitem_str`
-    // discards it, and a non-module mapping hashes the borrowed bytes
-    // (`store_name_into_dict`). Avoid `is_some_and` so the walker does not
-    // record a synthetic closure ctor (`pyframe.py get_f_trace_opcodes`).
+    // discards it, and a non-module mapping hashes the name's `STR`
+    // (`store_name_into_dict`).
     let mut w_globals = frame.get_w_globals();
     if !w_globals.is_null() {
-        let stored = pyre_object::with_roots!(value, w_globals, w_name => unsafe {
-            match pyre_object::unicodeobject::w_str_get_value_opt(w_name) {
-                Some(name) => store_name_into_dict(w_globals, name, 0, value),
-                None => false,
-            }
+        let stored = pyre_object::with_roots!(value, w_globals, w_name => {
+            store_name_into_dict(w_globals, w_name, 0, value)
         });
         if stored {
             if pyre_object::gc_hook::gc_alloc_failed_pending() {

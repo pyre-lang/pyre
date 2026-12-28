@@ -933,7 +933,10 @@ impl Repr for BuiltinFunctionRepr {
 
 /// The call `bltintyper(hop2, **kwds_i)` of `BuiltinFunctionRepr._call` for a
 /// typer whose only parameter is `hop`.
-fn takes_only_hop(typer: &str, kwds_i: &HashMap<String, usize>) -> Result<(), TyperError> {
+pub(super) fn takes_only_hop(
+    typer: &str,
+    kwds_i: &HashMap<String, usize>,
+) -> Result<(), TyperError> {
     match kwds_i.keys().min() {
         None => Ok(()),
         Some(key) => Err(TyperError::message(format!(
@@ -1923,51 +1926,6 @@ pub(super) fn rtype_non_constant(
     };
     hop.exception_cannot_occur()?;
     Ok(Some(hop.inputarg(&r_result, 0)?))
-}
-
-/// `rtyper/debug.py` `Entry(_about_=ll_assert_not_none).specialize_call`:
-///
-/// ```python
-/// def specialize_call(self, hop):
-///     from rpython.annotator import model as annmodel
-///     from rpython.rtyper.error import TyperError
-///     if annmodel.s_None.contains(hop.args_s[0]):
-///         raise TyperError("ll_assert_not_none(None) detected.  This might "
-///                          "come from something that annotates as "
-///                          "'raise None'.")
-///     [v0] = hop.inputargs(hop.args_r[0])
-///     hop.exception_cannot_occur()
-///     hop.genop('debug_assert_not_none', [v0])
-///     return v0
-/// ```
-pub(super) fn rtype_ll_assert_not_none(
-    hop: &HighLevelOp,
-    _kwds_i: &HashMap<String, usize>,
-) -> RTypeResult {
-    use crate::annotator::model::s_none;
-    use crate::translator::rtyper::rtyper::GenopResult;
-
-    let s_x = hop.args_s.borrow()[0].clone();
-    if s_none().contains(&s_x) {
-        return Err(TyperError::message(
-            "ll_assert_not_none(None) detected.  This might come from something that annotates as 'raise None'.".to_string(),
-        ));
-    }
-    let r0 = hop
-        .args_r
-        .borrow()
-        .first()
-        .and_then(Clone::clone)
-        .ok_or_else(|| {
-            TyperError::message("rtype_ll_assert_not_none: missing argument repr".to_string())
-        })?;
-    let mut vlist = hop.inputargs(vec![ConvertedTo::Repr(r0.as_ref())])?;
-    let v0 = vlist.pop().ok_or_else(|| {
-        TyperError::message("rtype_ll_assert_not_none: inputargs returned no value".to_string())
-    })?;
-    hop.exception_cannot_occur()?;
-    let _ = hop.genop("debug_assert_not_none", vec![v0.clone()], GenopResult::Void);
-    Ok(Some(v0))
 }
 
 /// rlib/jit.py `Entry(_about_=hint).specialize_call`:
@@ -3613,7 +3571,7 @@ pub fn rtype_offsetof(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RT
     };
     let field = String::from_utf8_lossy(field);
     let offset = llmemory::offsetof(TYPE, &field).map_err(TyperError::message)?;
-    let c = HighLevelOp::inputconst(&LowLevelType::Signed, &ConstValue::AddressOffset(offset))?;
+    let c = HighLevelOp::inputconst(&LowLevelType::Signed, &ConstValue::address_offset(offset))?;
     Ok(Some(Hlvalue::Constant(c)))
 }
 
@@ -6523,6 +6481,7 @@ pub(crate) mod tests {
     use crate::test_support::rtyping::{
         called_function, empty_llops, initialized_rtyper, operation, typed_var,
     };
+    use crate::translator::rtyper::debug::{rtype_ll_assert, rtype_ll_assert_not_none};
 
     fn host_bltin(name: &str) -> HostObject {
         HostObject::new_builtin_callable(name)
@@ -7098,13 +7057,14 @@ pub(crate) mod tests {
         // `hop.inputconst(lltype.Signed, ...)` — the carrier lltype is Signed.
         assert_eq!(c.concretetype, Some(LowLevelType::Signed));
         // The value is the symbolic `FieldOffset(rpy_string, 'chars')`.
-        match c.value {
-            ConstValue::AddressOffset(AddressOffset::FieldOffset(f)) => {
-                assert_eq!(f.fldname, "chars");
-                assert_eq!(f.TYPE, str_ty);
-            }
-            other => panic!("expected a FieldOffset, got {other:?}"),
-        }
+        let ConstValue::AddressOffset(offset) = &c.value else {
+            panic!("expected an AddressOffset, got {:?}", c.value);
+        };
+        let AddressOffset::FieldOffset(f) = &**offset else {
+            panic!("expected a FieldOffset, got {offset:?}");
+        };
+        assert_eq!(f.fldname, "chars");
+        assert_eq!(f.TYPE, str_ty);
     }
 
     #[test]
@@ -7164,9 +7124,9 @@ pub(crate) mod tests {
 
         // Position 1: the shape constant — SomeTuple of
         // (Int(shape_cnt), Tuple(Str(...)), Bool(shape_star)).
-        let shape_const = ConstValue::Tuple(vec![
+        let shape_const = ConstValue::tuple(vec![
             ConstValue::Int(shape_cnt as i64),
-            ConstValue::Tuple(
+            ConstValue::tuple(
                 shape_keys
                     .iter()
                     .map(|k| ConstValue::byte_str(*k))
@@ -8706,6 +8666,50 @@ pub(crate) mod tests {
         );
     }
 
+    /// `Entry(_about_=ll_assert).specialize_call` genops a void
+    /// `debug_assert` of the condition and the message, and returns None.
+    #[test]
+    fn rtype_ll_assert_emits_debug_assert_and_returns_none() {
+        use crate::annotator::model::{SomeBool, SomeString};
+        use crate::flowspace::model::Variable;
+
+        let hop = dummy_hop();
+        let condition = Variable::named("x");
+        condition.set_concretetype(Some(LowLevelType::Bool));
+        let message = Constant::new(ConstValue::byte_str("msg"));
+        let mut s_message = SomeString::new(false, false);
+        s_message.inner.base.const_box = Some(message.clone());
+        *hop.args_v.borrow_mut() = vec![
+            Hlvalue::Variable(condition.clone()),
+            Hlvalue::Constant(message.clone()),
+        ];
+        *hop.args_s.borrow_mut() = vec![
+            SomeValue::Bool(SomeBool::new()),
+            SomeValue::String(s_message),
+        ];
+        *hop.args_r.borrow_mut() = vec![
+            Some(crate::translator::rtyper::rbool::bool_repr()),
+            Some(crate::translator::rtyper::rstr::string_repr()),
+        ];
+
+        let keyword = HashMap::from([("i_msg".to_string(), 1)]);
+        assert!(rtype_ll_assert(&hop, &keyword).is_err());
+        assert!(rtype_ll_assert_not_none(&hop, &keyword).is_err());
+        assert!(rtype_ll_assert(&hop, &HashMap::new()).unwrap().is_none());
+        let llops = hop.llops.borrow();
+        let [op] = llops.ops.as_slice() else {
+            panic!("one operation, got {:?}", llops.ops);
+        };
+        assert_eq!(op.opname, "debug_assert");
+        assert_eq!(op.args[0], Hlvalue::Variable(condition));
+        let Hlvalue::Constant(c_message) = &op.args[1] else {
+            panic!("the message is a constant");
+        };
+        assert_eq!(c_message.value, message.value);
+        assert_eq!(c_message.concretetype, Some(LowLevelType::Void));
+        assert!(llops._called_exception_is_here_or_cannot_occur);
+    }
+
     #[test]
     fn rtype_ll_assert_not_none_rejects_s_none() {
         let hop = dummy_hop();
@@ -8727,6 +8731,14 @@ pub(crate) mod tests {
             rtype_ll_assert_not_none,
             "majit_rlib.debug.ll_assert_not_none",
         );
+        let host = host_bltin("majit_rlib.debug.ll_assert");
+        assert_findbltintyper(host, rtype_ll_assert, "majit_rlib.debug.ll_assert");
+        let qualified = HOST_ENV.import_module("majit_rlib.debug").unwrap();
+        let bare = HOST_ENV.import_module("debug").unwrap();
+        for name in ["ll_assert", "ll_assert_not_none"] {
+            let member = bare.module_get(name).unwrap();
+            assert_eq!(member, qualified.module_get(name).unwrap());
+        }
     }
 
     #[test]
@@ -9517,7 +9529,7 @@ pub(crate) mod tests {
         let Hlvalue::Constant(graphs) = &ops.ops[1].args[1] else {
             panic!("c_graphs");
         };
-        assert_eq!(graphs.value, ConstValue::Graphs(expected_graphs));
+        assert_eq!(graphs.value, ConstValue::graph_keys(expected_graphs));
         let Hlvalue::Variable(called) = &ops.ops[1].result else {
             panic!("indirect_call result");
         };

@@ -3547,8 +3547,11 @@ pub fn scan(
             let at = term_span(llbc, &body.body()[b].terminator.span, &fd.item_meta.span);
             stats.stale_pin_reads.push(StalePinRead {
                 func_name: fd.item_meta.name_path(),
-                file: llbc.file_path(at.file_id).unwrap_or_default().to_string(),
-                line: at.beg.line,
+                file: llbc
+                    .file_path(u64::from(at.file_id))
+                    .unwrap_or_default()
+                    .to_string(),
+                line: u64::from(at.beg.line),
                 pin_name: term_pin_names[b].clone(),
                 locals,
                 movable,
@@ -3630,7 +3633,9 @@ pub fn scan(
                         Some(last) if last.0 == fname => last.3 += 1,
                         _ => stats.opaque_bodies.push((
                             fname,
-                            llbc.file_path(at.file_id).unwrap_or_default().to_string(),
+                            llbc.file_path(u64::from(at.file_id))
+                                .unwrap_or_default()
+                                .to_string(),
                             reason,
                             1,
                         )),
@@ -3703,8 +3708,11 @@ pub fn scan(
                         movable.sort();
                         stats.stale_pin_reads.push(StalePinRead {
                             func_name: fd.item_meta.name_path(),
-                            file: llbc.file_path(at.file_id).unwrap_or_default().to_string(),
-                            line: at.beg.line,
+                            file: llbc
+                                .file_path(u64::from(at.file_id))
+                                .unwrap_or_default()
+                                .to_string(),
+                            line: u64::from(at.beg.line),
                             pin_name: cg.names.get(callee).cloned().unwrap_or_default(),
                             locals: locals_named,
                             movable,
@@ -3752,8 +3760,11 @@ pub fn scan(
                 stats.withheld_bracket_short += 1;
                 stats.short_brackets.push(ShortBracket {
                     func_name: fd.item_meta.name_path(),
-                    file: llbc.file_path(at.file_id).unwrap_or_default().to_string(),
-                    line: at.beg.line,
+                    file: llbc
+                        .file_path(u64::from(at.file_id))
+                        .unwrap_or_default()
+                        .to_string(),
+                    line: u64::from(at.beg.line),
                     callee_name: cg.names.get(callee).cloned().unwrap_or_default(),
                     missing,
                     missing_local,
@@ -3808,16 +3819,24 @@ pub fn scan(
             let at = term_span(llbc, &bb.terminator.span, &fd.item_meta.span);
             let callee_name = cg.names.get(callee).cloned().unwrap_or_default();
             let last = callee_last_segment(&callee_name);
-            let (callee_ordinal, segment_calls, span_dups, segment_span_dups) =
-                body_call_rank(&body_calls, b, last, at.beg.line, at.beg.col);
+            let (callee_ordinal, segment_calls, span_dups, segment_span_dups) = body_call_rank(
+                &body_calls,
+                b,
+                last,
+                u64::from(at.beg.line),
+                u64::from(at.beg.col),
+            );
             findings.push(Finding {
                 func: id,
                 func_name: fd.item_meta.name_path(),
-                file: llbc.file_path(at.file_id).unwrap_or_default().to_string(),
-                line: at.beg.line,
-                col: at.beg.col,
-                end_line: at.end.line,
-                end_col: at.end.col,
+                file: llbc
+                    .file_path(u64::from(at.file_id))
+                    .unwrap_or_default()
+                    .to_string(),
+                line: u64::from(at.beg.line),
+                col: u64::from(at.beg.col),
+                end_line: u64::from(at.end.line),
+                end_col: u64::from(at.end.col),
                 callee_id: *callee,
                 callee_name,
                 callee_ordinal,
@@ -3912,8 +3931,8 @@ fn collect_forward_calls(
         let at = term_span(llbc, &bb.terminator.span, item_span);
         calls.push(BodyCall {
             block: b,
-            line: at.beg.line,
-            col: at.beg.col,
+            line: u64::from(at.beg.line),
+            col: u64::from(at.beg.col),
             last: call_callee_last_segment(&call.func, names)
                 .unwrap_or("")
                 .to_string(),
@@ -4339,7 +4358,7 @@ mod tests {
 
     #[test]
     fn fn_place_reads_the_item_and_not_the_text_around_it() {
-        let place = |source: &str, beg: (u64, u64), end: (u64, u64)| {
+        let place = |source: &str, beg: (u32, u32), end: (u32, u32)| {
             let loc = |(line, col)| majit_charon_reader::ullbc::Loc { line, col };
             let span = SpanData {
                 file_id: 0,

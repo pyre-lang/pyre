@@ -1,13 +1,17 @@
 //! `tuple` -- PyPy `cpyext/tupleobject.py`.
+//!
+//! A block [`PyTuple_New`] hands out has no interpreter object behind it.  Its
+//! slots are written until [`realize_pending`] builds the tuple out of them,
+//! the first time the block is read as a value.
 
 use super::object::argument;
 use super::pyobject::{self, CPyObject};
-use super::typeobject::{CPyTypeObject, CPyVarObject};
+use super::typeobject::{CPyTypeObject, CPyVarObject, PyTuple_Type, TpFlags};
 use pyre_object::PyObjectRef;
 use std::ffi::c_int;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-/// `PyTupleObject` -- the header, and the items that follow it.
+/// `PyTupleObject` -- the header, the hash, and the items that follow them.
 ///
 /// `tupleobject.py PyTupleObjectFields` gives the mirror an array of
 /// `ob_size` `PyObject *`, filled when the mirror is built, so that
@@ -18,44 +22,105 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 /// nothing keeps alive.
 ///
 /// `ob_item` is declared at one slot, which is what `tupleobject.h` spells;
-/// [`item_bytes`] is what decides how many the block really has.
+/// [`mirror_size`] is what decides how many the block really has.
+///
+/// [3.15-spec] `ob_hash` ↔ `PyTupleObjectFields` has no such field;
+/// `Include/cpython/tupleobject.h` declares it, and `tuple.__basicsize__` is
+/// the offset of `ob_item` behind it.
 #[repr(C)]
 pub struct CPyTupleObject {
     pub ob_base: CPyVarObject,
+    /// -1: the hash is cached in the interpreter object alone.
+    pub ob_hash: isize,
     pub ob_item: [*mut CPyObject; 1],
 }
 
-/// The array follows the header with nothing between, which is what lets a
-/// block hold it and a reader find it.
+/// Where a block's items start, which is `tuple`'s `tp_basicsize`.
+const ITEMS_OFFSET: usize = std::mem::offset_of!(CPyTupleObject, ob_item);
+
 const _: () = assert!(
-    std::mem::offset_of!(CPyTupleObject, ob_item) == size_of::<CPyVarObject>(),
-    "a tuple mirror's items start where its header ends"
+    ITEMS_OFFSET == size_of::<CPyVarObject>() + size_of::<isize>(),
+    "a tuple mirror's items start where its hash ends"
 );
 
 /// Whether a mirror of `ob_type` carries its items in its own block.
 ///
-/// The array starts where the header ends, so only a tuple whose type declared
+/// The array starts at [`ITEMS_OFFSET`], so only a tuple whose type declared
 /// nothing past it has the room; one that added fields of its own keeps the
 /// array beside the block instead, which is what
 /// [`pyobject::items_or_build`] answers with.  The flag is what makes the
 /// layout a tuple's rather than that of any other type sized like one.
-fn carries_items(ob_type: *mut CPyTypeObject) -> bool {
-    if ob_type.is_null() {
-        return false;
-    }
-    let flags = unsafe { (*ob_type).tp_flags };
-    flags.contains(super::typeobject::TpFlags::PY_TPFLAGS_TUPLE_SUBCLASS)
-        && unsafe { (*ob_type).tp_basicsize } == size_of::<CPyVarObject>() as isize
+pub(super) fn carries_items(ob_type: *mut CPyTypeObject) -> bool {
+    is_tuple_type(ob_type) && unsafe { (*ob_type).tp_basicsize } == ITEMS_OFFSET as isize
 }
 
-/// `pyobject.py allocate`'s `size += itemcount * itemsize`, for the one
-/// type whose items live in its block.
-pub(super) fn item_bytes(w_obj: PyObjectRef, ob_type: *mut CPyTypeObject) -> usize {
-    if !carries_items(ob_type) || unsafe { !pyre_object::is_tuple(w_obj) } {
-        return 0;
+/// `PyType_FastSubclass(ob_type, Py_TPFLAGS_TUPLE_SUBCLASS)`.
+fn is_tuple_type(ob_type: *mut CPyTypeObject) -> bool {
+    !ob_type.is_null()
+        && unsafe { (*ob_type).tp_flags }.contains(TpFlags::PY_TPFLAGS_TUPLE_SUBCLASS)
+}
+
+/// `tupleobject.py tuple_check_ref`, off the block's own type: the question
+/// does not make a value of a block still being filled.
+pub(super) fn is_tuple_mirror(raw: *mut CPyObject) -> bool {
+    !raw.is_null() && is_tuple_type(unsafe { (*raw).ob_type })
+}
+
+/// Which of [`pyobject::UNREALIZED`], [`pyobject::REALIZING`] and
+/// [`pyobject::REALIZED`] a tuple block is in, kept in the header word nothing
+/// else uses.
+fn state(raw: *mut CPyObject) -> &'static AtomicUsize {
+    unsafe { AtomicUsize::from_ptr(&raw mut (*raw).ob_pyre_pad) }
+}
+
+/// Whether C may still write the slots -- `not pyobj_has_w_obj(ref)`.
+fn is_unrealized(raw: *mut CPyObject) -> bool {
+    state(raw).load(Ordering::Acquire) == pyobject::UNREALIZED as usize
+}
+
+/// Mark a tuple block that is given an interpreter object from outside.
+pub(super) fn mark_realized(raw: *mut CPyObject) {
+    if is_tuple_mirror(raw) {
+        state(raw).store(pyobject::REALIZED as usize, Ordering::Release);
     }
-    unsafe { pyre_object::tupleobject::w_tuple_len(w_obj) }
-        .saturating_mul(size_of::<*mut CPyObject>())
+}
+
+/// Fill in what a new mirror of the tuple `w_obj` starts with, before it is
+/// linked.  The items are [`fill_missing`]'s.
+pub(super) fn attach(raw: *mut CPyObject, w_obj: PyObjectRef) {
+    if unsafe { !pyre_object::is_tuple(w_obj) } {
+        return;
+    }
+    unsafe { (*(raw as *mut CPyTupleObject)).ob_hash = -1 };
+    state(raw).store(pyobject::REALIZED as usize, Ordering::Release);
+}
+
+/// How large the mirror of `w_obj` has to be, or `None` when it is no tuple --
+/// `pyobject.py allocate`'s `size += itemcount * itemsize`.
+///
+/// The object decides it rather than the type mirror's flags: the first tuples
+/// are mirrored while `tuple`'s own mirror is still being filled, and a block
+/// has to have the room by the time [`carries_items`] says it does.
+pub(super) fn mirror_size(w_obj: PyObjectRef, ob_type: *mut CPyTypeObject) -> Option<usize> {
+    if unsafe { !pyre_object::is_tuple(w_obj) } {
+        return None;
+    }
+    block_size(ob_type, unsafe {
+        pyre_object::tupleobject::w_tuple_len(w_obj)
+    })
+}
+
+/// `object.c _generic_alloc`'s `_PyObject_VAR_SIZE(type, nitems + 1)`, the one
+/// more being a sentinel.  A type that is still being filled counts as `tuple`.
+fn block_size(ob_type: *mut CPyTypeObject, length: usize) -> Option<usize> {
+    let (basicsize, itemsize) = match ob_type.is_null() {
+        true => (0, 0),
+        false => unsafe { ((*ob_type).tp_basicsize, (*ob_type).tp_itemsize) },
+    };
+    length
+        .checked_add(1)?
+        .checked_mul((itemsize.max(0) as usize).max(size_of::<*mut CPyObject>()))?
+        .checked_add((basicsize.max(0) as usize).max(ITEMS_OFFSET))
 }
 
 /// One slot of an in-block item array, as the atomic every writer goes through.
@@ -73,7 +138,7 @@ unsafe fn slot<'a>(items: *mut *mut CPyObject, index: usize) -> &'a AtomicPtr<CP
 /// Where `raw`'s items sit, for a block that carries them.
 ///
 /// The count is `ob_size`, which [`super::typeobject::stamp_ob_size`] filled
-/// from the same length [`item_bytes`] sized the block by.
+/// from the same length [`mirror_size`] sized the block by.
 fn items_in_block(raw: *mut CPyObject) -> Option<(*mut *mut CPyObject, usize)> {
     if raw.is_null() || !carries_items(unsafe { (*raw).ob_type }) {
         return None;
@@ -82,7 +147,7 @@ fn items_in_block(raw: *mut CPyObject) -> Option<(*mut *mut CPyObject, usize)> {
     // Reached from the block's base rather than through the declared slot: an
     // empty tuple's block ends where its array starts, and that address is
     // still the one a reader is handed.
-    let items = unsafe { raw.byte_add(size_of::<CPyVarObject>()) } as *mut *mut CPyObject;
+    let items = unsafe { raw.byte_add(ITEMS_OFFSET) } as *mut *mut CPyObject;
     Some((items, length))
 }
 
@@ -139,7 +204,8 @@ fn fill_missing(raw: *mut CPyObject, items: *mut *mut CPyObject, length: usize) 
 /// A `tp_dealloc` that resurrects the block leaves these slots cleared, and
 /// they are owed again rather than lost: `PyTuple_GET_ITEM(ob, i)` is
 /// `_PyTuple_ITEMS(ob)[i]`, so the next read fills them from the tuple the
-/// restored link answers with.
+/// restored link answers with.  An unrealized block has no tuple to answer, and
+/// is left with empty slots.
 pub(super) fn forget_block(raw: *mut CPyObject) {
     let Some((items, length)) = items_in_block(raw) else {
         return;
@@ -152,24 +218,240 @@ pub(super) fn forget_block(raw: *mut CPyObject) {
     }
 }
 
-/// A tuple of NULL slots for the caller to fill through `PyTuple_SetItem`.
+/// `tupleobject.c tuple_traverse`, read as [`super::gc::c_edges`] reads a
+/// `tp_traverse`.
 ///
-/// This is the layout the interpreter's own two-step tuple construction uses
-/// (`module/marshal`: `w_tuple_new_array_backed(vec![PY_NULL; len])` followed
-/// by `w_tuple_setitem_initializing`), and the only one that has a setter:
-/// `w_tuple_new` would pick the arity-2 specialisation, which stores its items
-/// inline and cannot be filled afterwards.  Reading a slot before writing it
-/// therefore yields NULL, exactly as it does in CPython.
+/// Without it an item that leads back to its tuple is never collected: the
+/// slot's count roots the item, the item roots the tuple, and the tuple's
+/// death is what would give the count back.
+///
+/// [3.15-spec] such a cycle is collected, as CPython `v3.15.2`,
+/// `Objects/tupleobject.c tuple_traverse` has it (the tuple cycles of
+/// `test_cycles_collected.py` are, on 3.15.2) ↔ `incminimark.py
+/// _rrc_major_trace` roots whatever a mirror holds a count of, and
+/// `cpyext/src/tupleobject.c` has no traverse.
+///
+/// A block with no interpreter object is held by C alone, and so is what its
+/// slots name.  A type with a `tp_traverse` of its own reports for itself, and
+/// a slot counted twice would hide a reference from outside.
+pub(super) fn mirror_edges(blocks: &[usize], edges: &mut Vec<(usize, Vec<usize>)>) {
+    for &address in blocks {
+        let raw = address as *mut CPyObject;
+        let Some((items, length)) = items_in_block(raw) else {
+            continue;
+        };
+        if state(raw).load(Ordering::Acquire) != pyobject::REALIZED as usize
+            || super::gc::tp_traverse_of(raw).is_some()
+        {
+            continue;
+        }
+        let referents: Vec<usize> = (0..length)
+            .map(|index| unsafe { slot(items, index) }.load(Ordering::Acquire) as usize)
+            .filter(|&entry| entry != 0)
+            .collect();
+        if !referents.is_empty() {
+            edges.push((address, referents));
+        }
+    }
+}
+
+/// `tupleobject.py tuple_alloc` -- a block of `length` NULL slots with one
+/// reference and no interpreter object, for `tuple` or a type [`carries_items`]
+/// answers for.  NULL, with `MemoryError` recorded, when there is no memory.
+pub(super) fn allocate(ob_type: *mut CPyTypeObject, length: usize) -> *mut CPyObject {
+    let raw = block_size(ob_type, length).map_or(std::ptr::null_mut(), |size| {
+        pyobject::allocate_raw(size, true) as *mut CPyObject
+    });
+    if raw.is_null() {
+        return unsafe { super::pyerrors::PyErr_NoMemory() };
+    }
+    pyobject::own_heap_type(ob_type);
+    unsafe {
+        (*raw).ob_refcnt = 1;
+        (*raw).ob_type = ob_type;
+        (*(raw as *mut CPyVarObject)).ob_size = length as isize;
+        (*(raw as *mut CPyTupleObject)).ob_hash = -1;
+    }
+    debug_assert!(is_unrealized(raw));
+    raw
+}
+
+/// `tupleobject.py tuple_from_args_w` -- the arguments of a call as a new
+/// tuple, without an interpreter object for as long as C reads the slots alone.
+///
+/// `item` answers with the argument at an index, read anew each time: the
+/// `make_ref` of the one before can have moved it.  NULL, with `MemoryError`
+/// recorded, when there is no memory.
+pub(super) fn from_args(length: usize, item: impl Fn(usize) -> PyObjectRef) -> *mut CPyObject {
+    let raw = allocate(&raw mut PyTuple_Type, length);
+    let Some((items, length)) = items_in_block(raw) else {
+        return raw;
+    };
+    for index in 0..length {
+        let entry = pyobject::make_ref(item(index));
+        unsafe { slot(items, index) }.store(entry, Ordering::Release);
+    }
+    raw
+}
+
+/// Build the tuple of a block [`allocate`] handed out and link the two --
+/// `tupleobject.py tuple_realize`.
+///
+/// Reached from [`super::pyobject::realize`].  The slots must not be modified
+/// after this.  An item that cannot be realized leaves the block as it was,
+/// with the reason recorded.
+///
+/// [3.15-spec] a slot still NULL stays an empty slot of the tuple ↔
+/// `tuple_realize` ends the process ("found NULLs as items");
+/// `lib-python/3/test/test_capi/test_tuple.py test_tuple_new` is handed such a
+/// tuple and reads the slot back as NULL.
+pub(super) fn realize_pending(raw: *mut CPyObject) {
+    let Some((items, length)) = items_in_block(raw) else {
+        return;
+    };
+    if state(raw).load(Ordering::Acquire) == pyobject::REALIZED as usize {
+        return;
+    }
+    // Every item has its object before the block is claimed: building one can
+    // run into this block again, or into one another thread has claimed.
+    for index in 0..length {
+        let entry = unsafe { slot(items, index) }.load(Ordering::Acquire);
+        if !entry.is_null() && unsafe { pyobject::from_ref(entry) }.is_null() {
+            return;
+        }
+    }
+    let mut items_w = Vec::new();
+    if items_w.try_reserve_exact(length).is_err() {
+        unsafe { super::pyerrors::PyErr_NoMemory() };
+        return;
+    }
+    let claimed = pyobject::claim_realize(|| {
+        let found = state(raw).compare_exchange(
+            pyobject::UNREALIZED as usize,
+            pyobject::REALIZING as usize,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        found.unwrap_or_else(|found| found) as u8
+    });
+    if !claimed {
+        return;
+    }
+    // Nothing here allocates: the loop above realized every item.
+    items_w
+        .extend((0..length).map(|index| unsafe {
+            pyobject::from_ref(slot(items, index).load(Ordering::Acquire))
+        }));
+    let ob_type = unsafe { (*raw).ob_type };
+    let w_obj = match std::ptr::eq(ob_type, &raw mut PyTuple_Type) {
+        true => pyre_object::tupleobject::w_tuple_new_array_backed(items_w),
+        false => pyre_object::tupleobject::w_tuple_subclass_new_array_backed(
+            items_w,
+            super::typeobject::interpreter_type(ob_type),
+        ),
+    };
+    if w_obj.is_null() {
+        // No memory for the object: the block is as it was.
+        state(raw).store(pyobject::UNREALIZED as usize, Ordering::Release);
+        unsafe { super::pyerrors::PyErr_NoMemory() };
+        return;
+    }
+    let refcnt = unsafe { (*raw).ob_refcnt };
+    pyobject::link_allocated(w_obj, raw, pyobject::REFCNT_FROM_PYPY + refcnt);
+    state(raw).store(pyobject::REALIZED as usize, Ordering::Release);
+    // `tp_alloc` tracks a block it hands out linked; this one is linked now.
+    if !std::ptr::eq(ob_type, &raw mut PyTuple_Type) {
+        super::gc::track(raw);
+    }
+}
+
+/// A tuple of NULL slots for the caller to fill through [`PyTuple_SetItem`] or
+/// [`_PyTuple_SET_ITEM`].
+///
+/// There is no interpreter object yet: what the tuple will hold is not decided
+/// until C stops writing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyTuple_New(size: isize) -> *mut CPyObject {
     if size < 0 {
         unsafe { super::pyerrors::PyErr_BadInternalCall() };
         return std::ptr::null_mut();
     }
-    let Some(items) = super::object::item_slots(size, pyre_object::PY_NULL) else {
-        return std::ptr::null_mut();
+    allocate(&raw mut PyTuple_Type, size as usize)
+}
+
+/// `_PyObject_IsUniquelyReferenced`, of the references C holds.
+fn is_uniquely_referenced(raw: *mut CPyObject) -> bool {
+    let linked = unsafe { (*raw).ob_pyre_link } != 0;
+    let share = if linked {
+        pyobject::REFCNT_FROM_PYPY
+    } else {
+        0
     };
-    pyobject::make_ref(pyre_object::tupleobject::w_tuple_new_array_backed(items))
+    unsafe { (*raw).ob_refcnt - share == 1 }
+}
+
+/// `_PyTuple_Resize(&v, newsize)` -- a new block holding what still fits, with
+/// the reference to the old one released.  The slots past the old length are
+/// NULL.
+///
+/// Every failure leaves `*pv` NULL, so a caller owes nothing further.
+///
+/// [3.15-spec] only for a `tuple` itself, and unless it is empty only for one
+/// nothing else in C refers to; a refusal and a failed allocation both give
+/// the old tuple back and clear `*pv` ↔ `tupleobject.py _PyTuple_Resize` takes
+/// a subclass and a shared tuple, and leaves both alone when it raises.
+/// CPython `v3.15.2`, `Objects/tupleobject.c _PyTuple_Resize`:
+/// `!Py_IS_TYPE(v, &PyTuple_Type)` and, for a nonzero size,
+/// `!_PyObject_IsUniquelyReferenced(*pv)` lead to `*pv = 0; Py_XDECREF(v)`;
+/// `lib-python/3/test/test_capi/test_tuple.py test__tuple_resize`.  3.15.2
+/// raises SystemError for an empty instance of a subclass as well.
+///
+/// A reference only the interpreter holds is not seen.  It keeps the old
+/// tuple, which this never writes to.
+///
+/// # Safety
+/// `pv` must be a writable `PyObject *` holding a reference this call takes
+/// over.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _PyTuple_Resize(pv: *mut *mut CPyObject, newsize: isize) -> c_int {
+    if pv.is_null() {
+        unsafe { super::pyerrors::PyErr_BadInternalCall() };
+        return -1;
+    }
+    let old = unsafe { *pv };
+    let valid = newsize >= 0
+        && unsafe { PyTuple_CheckExact(old) } != 0
+        && (unsafe { PyTuple_Size(old) } == 0 || is_uniquely_referenced(old));
+    if valid && unsafe { PyTuple_Size(old) } == newsize {
+        return 0;
+    }
+    unsafe { *pv = std::ptr::null_mut() };
+    let resized = match valid {
+        true => allocate(&raw mut PyTuple_Type, newsize as usize),
+        false => {
+            unsafe { super::pyerrors::PyErr_BadInternalCall() };
+            std::ptr::null_mut()
+        }
+    };
+    if let Some((items, length)) = items_in_block(resized) {
+        let kept = length.min(unsafe { PyTuple_Size(old) }.max(0) as usize);
+        let from = unsafe { _PyTuple_ITEMS(old) };
+        for index in 0..kept {
+            let entry = unsafe { slot(from, index) }.load(Ordering::Acquire);
+            unsafe {
+                pyobject::incref(entry);
+                slot(items, index).store(entry, Ordering::Release);
+            }
+        }
+    }
+    unsafe {
+        pyobject::decref(old);
+        *pv = resized;
+    }
+    match resized.is_null() {
+        true => -1,
+        false => 0,
+    }
 }
 
 /// The tuple `object` stands for, or nothing -- with nothing said about why.
@@ -212,62 +494,69 @@ pub unsafe extern "C" fn PyTuple_FromArray(
     unsafe { super::object::tuple_from_vector(array, size as usize) }
 }
 
-/// A tuple, or the `SystemError` `PyErr_BadInternalCall` records.
-fn tuple_argument(object: *mut CPyObject) -> Option<PyObjectRef> {
-    let value = argument(object)?;
-    if !unsafe { pyre_object::is_tuple(value) } {
+/// Whether `object` is a tuple, or the `SystemError` `PyErr_BadInternalCall`
+/// records.
+fn check_ref(object: *mut CPyObject) -> bool {
+    let is_tuple = is_tuple_mirror(object);
+    if !is_tuple {
         unsafe { super::pyerrors::PyErr_BadInternalCall() };
-        return None;
     }
-    Some(value)
+    is_tuple
+}
+
+fn index_error(message: &'static str) {
+    super::pyerrors::set_pending_error(crate::PyError::new(
+        crate::PyErrorKind::IndexError,
+        message,
+    ));
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyTuple_Size(object: *mut CPyObject) -> isize {
-    let Some(value) = tuple_argument(object) else {
+    if !check_ref(object) {
         return -1;
-    };
-    unsafe { pyre_object::tupleobject::w_tuple_len(value) as isize }
+    }
+    unsafe { (*(object as *mut CPyVarObject)).ob_size }
 }
 
-/// Borrowed, owned by the tuple's mirror for as long as it lives.
+/// Borrowed, owned by the tuple's block for as long as it lives.  NULL without
+/// an exception for a slot not written yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyTuple_GetItem(object: *mut CPyObject, index: isize) -> *mut CPyObject {
-    let Some(value) = tuple_argument(object) else {
+    if !check_ref(object) {
         return std::ptr::null_mut();
-    };
+    }
     // A negative index does not count from the end.
-    let item = match index < 0 {
-        true => None,
-        false => unsafe { pyre_object::tupleobject::w_tuple_getitem(value, index as i64) },
-    };
-    let Some(item) = item else {
-        super::pyerrors::set_pending_error(crate::PyError::new(
-            crate::PyErrorKind::IndexError,
-            "tuple index out of range",
-        ));
+    if index < 0 || index >= unsafe { PyTuple_Size(object) } {
+        index_error("tuple index out of range");
         return std::ptr::null_mut();
-    };
-    pyobject::borrow_from(object, item)
+    }
+    let items = unsafe { _PyTuple_ITEMS(object) };
+    if items.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { slot(items, index as usize) }.load(Ordering::Acquire)
 }
 
 /// The item array a tuple mirror hands out — `tupleobject.py` gives its mirror
 /// an `ob_item` of `ob_size` `PyObject *`, and `PyTuple_GET_ITEM` reads it.
 ///
 /// Built on first ask and kept: what a tuple holds does not change, save
-/// through [`PyTuple_SetItem`] and [`_PyTuple_SET_ITEM`], which write the slot
-/// they changed.  The entries are references the array owns, so a slot read
-/// through it is good for as long as the mirror is, and they go back when the
-/// mirror dies.
+/// through [`_PyTuple_SET_ITEM`], which writes the slot it changed.  The
+/// entries are references the array owns, so a slot read through it is good for
+/// as long as the mirror is, and they go back when the mirror dies.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _PyTuple_ITEMS(object: *mut CPyObject) -> *mut *mut CPyObject {
+    if let Some((items, length)) = items_in_block(object) {
+        // The slots of an unrealized block are the tuple's only contents.
+        if !is_unrealized(object) {
+            fill_missing(object, items, length);
+        }
+        return items;
+    }
     let Some(value) = tuple_value(object) else {
         return std::ptr::null_mut();
     };
-    if let Some((items, length)) = items_in_block(object) {
-        fill_missing(object, items, length);
-        return items;
-    }
     pyobject::items_or_build(object, || {
         let length = unsafe { pyre_object::tupleobject::w_tuple_len(value) };
         (0..length)
@@ -323,10 +612,14 @@ pub unsafe extern "C" fn _PyTuple_SET_ITEM(
     index: isize,
     item: *mut CPyObject,
 ) {
-    super::object::realize_all([object, item]);
     if unsafe { _PyTuple_ITEMS(object) }.is_null() || index < 0 {
         return;
     }
+    if is_unrealized(object) {
+        replace_item(object, index as usize, item);
+        return;
+    }
+    super::object::realize_all([item]);
     let Some(value) = tuple_value(object) else {
         return;
     };
@@ -350,63 +643,40 @@ pub unsafe extern "C" fn _PyTuple_SET_ITEM(
     }
 }
 
-/// Steals a reference to `item`, gives back the one the slot held, and is only
-/// defined on a tuple no other code has seen yet — the contract
-/// `PyTuple_SetItem` documents.
+/// Steals a reference to `item` and gives back the one the slot held.  Only for
+/// a tuple with no interpreter object: one that has been read as a value may
+/// not change any more.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyTuple_SetItem(
     object: *mut CPyObject,
     index: isize,
     item: *mut CPyObject,
 ) -> c_int {
-    super::object::realize_all([object, item]);
-    let Some(value) = tuple_argument(object) else {
-        unsafe { pyobject::decref(item) };
-        return -1;
+    let size = match check_ref(object) {
+        true => unsafe { PyTuple_Size(object) },
+        false => {
+            unsafe { pyobject::decref(item) };
+            return -1;
+        }
     };
-    let length = unsafe { pyre_object::tupleobject::w_tuple_len(value) } as isize;
-    if index < 0 || index >= length {
+    if index < 0 || index >= size {
         unsafe { pyobject::decref(item) };
-        super::pyerrors::set_pending_error(crate::PyError::new(
-            crate::PyErrorKind::IndexError,
-            "tuple assignment index out of range",
-        ));
+        index_error("tuple assignment index out of range");
         return -1;
     }
-    let roots = pyre_object::gc_roots::push_roots();
-    let value_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(value);
-    let w_item = unsafe { pyobject::from_ref(item) };
-    // Realizing the item failed, and recorded why.
-    if w_item.is_null() && !item.is_null() {
-        unsafe { pyobject::decref(item) };
-        return -1;
-    }
-    let stored = is_array_backed(pyre_object::gc_roots::shadow_stack_get(value_slot))
-        .then(|| unsafe {
-            pyre_object::tupleobject::w_tuple_setitem_unchecked(
-                pyre_object::gc_roots::shadow_stack_get(value_slot),
-                index as usize,
-                w_item,
-            )
-        })
-        .flatten();
-    if stored.is_none() {
+    let previous = match is_unrealized(object) {
+        true => replace_item(object, index as usize, item),
+        false => None,
+    };
+    let Some(previous) = previous else {
         unsafe { pyobject::decref(item) };
         super::pyerrors::set_pending_error(crate::PyError::new(
             crate::PyErrorKind::SystemError,
-            "PyTuple_SetItem(): the tuple is not one PyTuple_New built",
+            "PyTuple_SetItem called on tuple after use of tuple",
         ));
         return -1;
-    }
-    // A caller holding the address `PyTuple_GET_ITEM` gave it reads the new
-    // value through it, so the slot is written rather than the array rebuilt,
-    // and the stolen reference is what the array is given.  Where there is no
-    // array to take it, it is released here instead.
-    match replace_item(object, index as usize, item) {
-        Some(previous) => unsafe { pyobject::decref(previous) },
-        None => unsafe { pyobject::decref(item) },
-    }
+    };
+    unsafe { pyobject::decref(previous) };
     0
 }
 
@@ -418,8 +688,12 @@ pub unsafe extern "C" fn PyTuple_GetSlice(
     low: isize,
     high: isize,
 ) -> *mut CPyObject {
+    if !check_ref(object) {
+        return std::ptr::null_mut();
+    }
+    super::object::realize_all([object]);
     let slice = super::sliceobject::range_slice(low, high);
-    let Some(value) = tuple_argument(object) else {
+    let Some(value) = argument(object) else {
         return std::ptr::null_mut();
     };
     super::object::result(crate::baseobjspace::getitem(value, slice))
@@ -427,18 +701,18 @@ pub unsafe extern "C" fn PyTuple_GetSlice(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyTuple_Check(object: *mut CPyObject) -> c_int {
-    let object = unsafe { pyobject::from_ref(object) };
-    (!object.is_null() && unsafe { pyre_object::is_tuple(object) }) as c_int
+    is_tuple_mirror(object) as c_int
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyTuple_CheckExact(object: *mut CPyObject) -> c_int {
-    let object = unsafe { pyobject::from_ref(object) };
-    (!object.is_null() && super::object::is_exactly(object, &pyre_object::TUPLE_TYPE)) as c_int
+    (!object.is_null() && std::ptr::eq(unsafe { (*object).ob_type }, &raw mut PyTuple_Type))
+        as c_int
 }
 
 pub(super) fn ensure_linked() {
     std::hint::black_box(PyTuple_New as *const ());
+    std::hint::black_box(_PyTuple_Resize as *const ());
     std::hint::black_box(PyTuple_Size as *const ());
     std::hint::black_box(PyTuple_GetItem as *const ());
     std::hint::black_box(_PyTuple_ITEMS as *const ());

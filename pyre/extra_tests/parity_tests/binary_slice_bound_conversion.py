@@ -352,3 +352,42 @@ def assign_list_to_itself():
 
 
 assign_list_to_itself()
+
+
+def assign_between_item_types():
+    ints = [1, 2, 3]
+    floats = [0.5, 1.5, 2.5]
+    donors = {
+        "int": [7, 8, 9],
+        "float": [7.5, 8.5, 9.5],
+        "mixed": [7, 8.5, 9],
+        "big": [2**60, 2**61, 2**62],
+        "str": ["x", "y", "z"],
+        "range": list(range(5, 8)),
+        "step": list(range(9, 3, -2)),
+    }
+    for name, donor in donors.items():
+        kept = donor[:]
+        for start in (ints, floats):
+            for i in range(300):
+                work = start * 2
+                work[1:4] = donor
+                assert work == start[:1] + kept + start[1:], (name, work)
+                assert [type(x) for x in work[1:4]] == [type(x) for x in kept]
+                assert [type(x) for x in work[4:]] == [type(x) for x in start[1:]]
+                work = start * 2
+                work[::2] = donor
+                assert work[::2] == kept, (name, work)
+                assert work[1::2] == (start * 2)[1::2], (name, work)
+                work[4::-2] = donor
+                assert work[::2] == kept[::-1], (name, work)
+                try:
+                    work[::3] = donor
+                except ValueError as e:
+                    assert "sequence of size 3 to extended slice of size 2" in str(e)
+                else:
+                    assert False
+                assert donor == kept, (name, donor)
+
+
+assign_between_item_types()

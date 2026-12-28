@@ -2667,7 +2667,7 @@ fn cached_vtype_ll_struct(
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Struct> {
     let layout = cpu.struct_layout_for(vtype)?;
     if vtype.contains('<') {
-        layout.ll_struct_by_args.borrow().get(vtype).cloned()
+        layout.instantiated_ll_struct(vtype)
     } else {
         layout.ll_struct.borrow().clone()
     }
@@ -4442,7 +4442,9 @@ impl StoreCore {
         key: GraphKey,
         build: impl FnOnce() -> Option<FunctionGraph> + 'static,
     ) {
-        let (identity, name, specialization) = key;
+        let identity = key.0.clone();
+        let name = key.1.clone();
+        let specialization = key.2;
         let mut header = FunctionGraph::new(name);
         header.source_identity = identity;
         header.specialization = specialization;
@@ -6859,6 +6861,69 @@ pub struct StructLayout {
     >,
 }
 
+/// `spelling` with every path token in it replaced by `rename`. The variant
+/// tail of an instantiation (`Holder<T>::Some`) is not a path of its own.
+pub(crate) fn map_type_paths(spelling: &str, rename: impl Fn(&str) -> String) -> String {
+    let is_path = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+    let mut mapped = String::new();
+    let mut rest = spelling;
+    while let Some(c) = rest.chars().next() {
+        let path = is_path(c);
+        let end = rest.find(|c| is_path(c) != path).unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(end);
+        if path && !token.starts_with("::") {
+            mapped.push_str(&rename(token));
+        } else {
+            mapped.push_str(token);
+        }
+        rest = tail;
+    }
+    mapped
+}
+
+impl StructLayout {
+    /// Key of `ll_struct_by_args`: the argument list and any variant tail of
+    /// `name`, with each struct named by its [`majit_ir::descr::StructId`].
+    ///
+    /// The head only spells the owner of this layout. `Node` and
+    /// `gc::Node` are one argument when the leaf is unique, and `a::Node` and
+    /// `b::Node` are two: spellings of one type share one Struct
+    /// (`lltype.py` `LowLevelType.__eq__`).
+    fn instantiation_key(name: &str) -> String {
+        let Some(start) = name.find('<') else {
+            return String::new();
+        };
+        map_type_paths(
+            &name[start..],
+            |path| match majit_ir::descr::struct_id_for_name(path) {
+                Some(id) => format!("#{:x}", id.as_u64()),
+                None => path.to_string(),
+            },
+        )
+    }
+
+    /// The Struct built for the instantiation `name` spells.
+    pub(crate) fn instantiated_ll_struct(
+        &self,
+        name: &str,
+    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Struct> {
+        self.ll_struct_by_args
+            .borrow()
+            .get(&Self::instantiation_key(name))
+            .cloned()
+    }
+
+    pub(crate) fn set_instantiated_ll_struct(
+        &self,
+        name: &str,
+        st: crate::translator::rtyper::lltypesystem::lltype::Struct,
+    ) {
+        self.ll_struct_by_args
+            .borrow_mut()
+            .insert(Self::instantiation_key(name), st);
+    }
+}
+
 /// The `struct_layouts` map, shared with the annotator bookkeeper so a
 /// raw-pointer seed reads the same `StructLayout` records the codewriter
 /// registered. The built `lltype.Struct` lives on each record's `ll_struct`.
@@ -8915,8 +8980,8 @@ impl CallControl {
         let Some(layout) = layout else {
             return false;
         };
-        if let Some(s) = layout.ll_struct_by_args.borrow().get(owner) {
-            return crate::codewriter::heaptracker::is_immutable_struct(s);
+        if let Some(s) = layout.instantiated_ll_struct(owner) {
+            return crate::codewriter::heaptracker::is_immutable_struct(&s);
         }
         layout
             .ll_struct
@@ -10590,7 +10655,7 @@ impl CallControl {
             return None;
         }
         let leaf = &entries[0];
-        let (_, ir_type, _) = get_type_flag(&leaf.ty, &self.raw_alloc_flavor_structs);
+        let (_, ir_type, _) = self.type_flag(&leaf.ty, None);
         if ir_type == majit_ir::value::Type::Void || self.is_known_struct(&leaf.ty) {
             return None;
         }
@@ -23082,7 +23147,7 @@ fn compute_struct_size_uncached(
                 .map(|l| l.size)
                 .unwrap_or(crate::layout::target_word_size())
         } else {
-            let (_, field_type, s) = get_type_flag(field_type_str, &cc.raw_alloc_flavor_structs);
+            let (_, field_type, s) = cc.type_flag(field_type_str, None);
             if field_type == majit_ir::value::Type::Void || s == 0 {
                 continue;
             }
@@ -25326,7 +25391,7 @@ fn effect_array_op_facts(
 fn effect_linkarg(hlv: &crate::flowspace::model::Hlvalue) -> LinkArg {
     match hlv {
         crate::flowspace::model::Hlvalue::Variable(v) => LinkArg::Value(v.clone()),
-        crate::flowspace::model::Hlvalue::Constant(c) => LinkArg::Const(c.clone()),
+        crate::flowspace::model::Hlvalue::Constant(c) => LinkArg::from(c.clone()),
     }
 }
 
@@ -26009,7 +26074,7 @@ fn effect_transduce_op(
                 OpKind::InteriorFieldRead {
                     base,
                     index,
-                    field: FieldDescriptor::new(field_name, owner_root),
+                    field: Box::new(FieldDescriptor::new(field_name, owner_root)),
                     item_ty: effect_value_type_of(&result),
                     array_type_id,
                     array,
@@ -26044,7 +26109,7 @@ fn effect_transduce_op(
                 OpKind::InteriorFieldWrite {
                     base,
                     index,
-                    field: FieldDescriptor::new(field_name, owner_root),
+                    field: Box::new(FieldDescriptor::new(field_name, owner_root)),
                     value,
                     item_ty,
                     array_type_id,
@@ -39459,13 +39524,13 @@ mod tests {
         let LowLevelType::Ptr(charp) = &*CCHARP else {
             panic!("CCHARP is a Ptr");
         };
-        let nullptr = LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+        let nullptr = LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
             ConstValue::LLPtr(Box::new(nullptr(charp.TO.clone().into()).unwrap())),
             (*CCHARP).clone(),
         ));
         let declared = CallTarget::function_path(["external"]).with_fun_decl_id(7);
         let null = || {
-            LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+            LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
                 ConstValue::Int(0),
                 (*CCHARP).clone(),
             ))
@@ -42557,7 +42622,7 @@ mod tests {
         let mut cc = CallControl::new();
         cc.function_graphs.insert_deferred(
             impl_path.clone(),
-            (None, "alloc_impl".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "alloc_impl".to_string(), GraphSpecialization::Regular),
             || None,
         );
 
@@ -46176,7 +46241,7 @@ mod tests {
 
     #[test]
     fn finish_rewrites_remaining_force_calls_and_drops_access_directly() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::model::{CallTarget, OpKind, ValueType};
 
         let mut cc = CallControl::new();
@@ -46203,10 +46268,8 @@ mod tests {
                 target: CallTarget::function_path(["executioncontext", "jit_force_virtualizable"]),
                 args: vec![
                     crate::model::LinkArg::from(frame_var.clone()),
-                    crate::model::LinkArg::Const(Constant::new(ConstValue::byte_str("last_instr"))),
-                    crate::model::LinkArg::Const(Constant::new(ConstValue::Dict(
-                        std::sync::Arc::new(flags),
-                    ))),
+                    crate::model::LinkArg::from(ConstValue::byte_str("last_instr")),
+                    crate::model::LinkArg::from(ConstValue::Dict(std::sync::Arc::new(flags))),
                 ],
                 result_ty: ValueType::Void,
             },
@@ -46218,9 +46281,9 @@ mod tests {
                 target: CallTarget::function_path(["jit_force_virtualizable"]),
                 args: vec![
                     crate::model::LinkArg::from(frame_var),
-                    crate::model::LinkArg::Const(Constant::new(ConstValue::byte_str("pycode"))),
-                    crate::model::LinkArg::Const(Constant::new(ConstValue::Dict(
-                        std::sync::Arc::new(indexmap::IndexMap::new()),
+                    crate::model::LinkArg::from(ConstValue::byte_str("pycode")),
+                    crate::model::LinkArg::from(ConstValue::Dict(std::sync::Arc::new(
+                        indexmap::IndexMap::new(),
                     ))),
                 ],
                 result_ty: ValueType::Void,
@@ -46445,7 +46508,7 @@ mod tests {
         let mut lazy = handler_call_control();
         lazy.function_graphs.insert_deferred(
             lazy_path.clone(),
-            (None, "caller".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "caller".to_string(), GraphSpecialization::Regular),
             Box::new(|| Some(deferred_family_caller("caller"))),
         );
         for cc in [&mut cc, &mut lazy] {
@@ -46455,7 +46518,7 @@ mod tests {
         }
         assert!(
             lazy.function_graphs.graphs.borrow()
-                [&(None, "caller".to_string(), GraphSpecialization::Regular)]
+                [&GraphKey::new(None, "caller".to_string(), GraphSpecialization::Regular,)]
                 .graph
                 .get()
                 .is_none(),
@@ -46476,7 +46539,7 @@ mod tests {
         cc.materialize_deferred_indirect_families();
         cc.function_graphs.insert_deferred(
             path.clone(),
-            (None, "late".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "late".to_string(), GraphSpecialization::Regular),
             Box::new(|| Some(deferred_family_caller("late"))),
         );
         let kind = first_op_kind(&cc, &path);
@@ -46490,7 +46553,7 @@ mod tests {
         let mut cc = CallControl::new();
         cc.function_graphs.insert_deferred(
             path.clone(),
-            (None, "broken".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "broken".to_string(), GraphSpecialization::Regular),
             Box::new(|| None),
         );
         assert!(!cc.function_graphs.contains_key(&path));
@@ -46503,7 +46566,7 @@ mod tests {
     #[test]
     fn a_mark_on_an_unbuilt_funcobj_lands_on_its_graph() {
         let path = CallPath::from_segments(["pure"]);
-        let key = (None, "pure".to_string(), GraphSpecialization::Regular);
+        let key = GraphKey::new(None, "pure".to_string(), GraphSpecialization::Regular);
         let mut cc = CallControl::new();
         cc.function_graphs
             .insert_deferred(path.clone(), key.clone(), || {
@@ -46531,7 +46594,7 @@ mod tests {
         let mut cc = CallControl::new();
         cc.function_graphs.insert_deferred(
             path.clone(),
-            (None, "opaque".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "opaque".to_string(), GraphSpecialization::Regular),
             || None,
         );
         cc.mark_external_gc_effects(path.clone());
@@ -46635,7 +46698,7 @@ mod tests {
         let mut store = GraphStore::new();
         store.insert_deferred(
             path.clone(),
-            (None, "helper".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "helper".to_string(), GraphSpecialization::Regular),
             move || {
                 flag.set(true);
                 Some(FunctionGraph::new("helper"))
@@ -50464,14 +50527,14 @@ mod tests {
         for name in ["refused", "declared", "pure", "template", "force_vref"] {
             cc.function_graphs.insert_deferred(
                 CallPath::from_segments([name]),
-                (None, name.to_string(), GraphSpecialization::Regular),
+                GraphKey::new(None, name.to_string(), GraphSpecialization::Regular),
                 || None,
             );
         }
         let copy = "template__spec_deadbeefdeadbeef";
         cc.function_graphs.insert_deferred(
             CallPath::from_segments([copy]),
-            (None, copy.to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, copy.to_string(), GraphSpecialization::Regular),
             || None,
         );
         cc.mark_decorator_hints(
@@ -52043,7 +52106,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52107,7 +52170,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52196,7 +52259,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52263,7 +52326,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52482,7 +52545,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(items_ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(items_ofs), LowLevelType::Signed),
             ],
             Hlvalue::Variable(result.clone()),
         ));
@@ -52493,7 +52556,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(field_ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(field_ofs), LowLevelType::Signed),
             ],
             Hlvalue::Variable(result.clone()),
         ));
@@ -52561,7 +52624,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52607,7 +52670,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52656,7 +52719,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52706,7 +52769,7 @@ mod tests {
                 crate::flowspace::model::Hlvalue::Variable(base),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52754,7 +52817,7 @@ mod tests {
                     constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                     constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                     constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                    constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                    constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
                 ],
                 result,
             );
@@ -52853,7 +52916,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -53006,7 +53069,7 @@ mod tests {
             OpKind::InteriorFieldWrite {
                 base,
                 index,
-                field: crate::model::FieldDescriptor::new("v", Some("x".into())),
+                field: Box::new(crate::model::FieldDescriptor::new("v", Some("x".into()))),
                 value: LinkArg::Value(value),
                 item_ty: ValueType::Int,
                 array_type_id: Some(array_type_id_of_lltype(&array)),
@@ -53103,7 +53166,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -53130,7 +53193,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -53177,7 +53240,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             Hlvalue::Variable(void.clone()),
         ));
@@ -53596,12 +53659,12 @@ mod tests {
         cc.register_function_graph(eager.clone(), deferred_family_caller("eager"));
         cc.function_graphs.insert_deferred(
             built_lazy.clone(),
-            (None, "built_lazy".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "built_lazy".to_string(), GraphSpecialization::Regular),
             Box::new(|| Some(deferred_family_caller("built_lazy"))),
         );
         cc.function_graphs.insert_deferred(
             unbuilt_lazy.clone(),
-            (
+            GraphKey::new(
                 None,
                 "unbuilt_lazy".to_string(),
                 GraphSpecialization::Regular,
@@ -53620,10 +53683,10 @@ mod tests {
             "{built_lazy_kind}"
         );
         assert!(
-            cc.function_graphs.graphs.borrow()[&(
+            cc.function_graphs.graphs.borrow()[&GraphKey::new(
                 None,
                 "unbuilt_lazy".to_string(),
-                GraphSpecialization::Regular
+                GraphSpecialization::Regular,
             )]
                 .graph
                 .get()
@@ -53660,9 +53723,7 @@ mod tests {
                 specialization: GraphSpecialization::AccessDirect,
                 is_closure_body: false,
             },
-            args: vec![LinkArg::Const(crate::flowspace::model::Constant::new(
-                ConstValue::Int(0),
-            ))],
+            args: vec![LinkArg::from(ConstValue::Int(0))],
             result_ty: ValueType::Ref(None),
         };
         assert!(call_is_access_directly_identity(&ad_cast));

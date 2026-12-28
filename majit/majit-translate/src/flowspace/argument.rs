@@ -377,7 +377,7 @@ mod test {
 
     #[test]
     fn as_list_unpacks_star_tuple() {
-        let star = Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![
+        let star = Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![
             ConstValue::Int(2),
             ConstValue::Int(3),
         ])));

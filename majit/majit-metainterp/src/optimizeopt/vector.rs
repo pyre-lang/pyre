@@ -32,74 +32,9 @@ pub use crate::optimizeopt::schedule::{
 
 /// Cost model for deciding whether vectorization is profitable.
 ///
-/// From rpython/jit/metainterp/optimizeopt/vector.py.
-///
-/// Vectorization has overhead from:
-/// - Pack/unpack operations to move scalars into/out of vector registers
-/// - Potential register pressure increase
-///
-/// It saves:
-/// - Instruction count reduction (N scalar ops -> 1 vector op)
-/// - Memory bandwidth (packed loads/stores)
-///   vector.py: GenericCostModel — per-opcode cost estimation.
-///   Maps opcodes to their estimated cost in abstract units.
-pub struct GenericCostModel {
-    /// Per-opcode cost overrides: opcode -> cost.
-    per_opcode_cost: indexmap::IndexMap<OpCode, i32>,
-    /// Default cost for opcodes not in the override map.
-    default_cost: i32,
-}
-
-impl GenericCostModel {
-    pub fn new() -> Self {
-        let mut costs: indexmap::IndexMap<OpCode, i32> = indexmap::IndexMap::new();
-        // vector.py: memory ops are more expensive than ALU ops
-        costs.insert(OpCode::GetarrayitemGcI, 3);
-        costs.insert(OpCode::GetarrayitemGcR, 3);
-        costs.insert(OpCode::GetarrayitemGcF, 3);
-        costs.insert(OpCode::SetarrayitemGc, 3);
-        costs.insert(OpCode::GetfieldGcI, 2);
-        costs.insert(OpCode::GetfieldGcR, 2);
-        costs.insert(OpCode::SetfieldGc, 2);
-        // Float ops are more expensive
-        costs.insert(OpCode::FloatAdd, 2);
-        costs.insert(OpCode::FloatSub, 2);
-        costs.insert(OpCode::FloatMul, 2);
-        costs.insert(OpCode::FloatTrueDiv, 4);
-        GenericCostModel {
-            per_opcode_cost: costs,
-            default_cost: 1,
-        }
-    }
-
-    /// Get the cost of a single operation.
-    pub fn op_cost(&self, opcode: OpCode) -> i32 {
-        self.per_opcode_cost
-            .get(&opcode)
-            .copied()
-            .unwrap_or(self.default_cost)
-    }
-
-    /// Estimate total savings from vectorizing a pack group.
-    pub fn estimate_savings(&self, group: &Pack) -> i32 {
-        let n = group.members.len() as i32;
-        let per_op = self.op_cost(group.scalar_opcode);
-        // Savings = (n - 1) ops eliminated * per-op cost.
-        // Cost = pack + unpack overhead.
-        let savings = (n - 1) * per_op;
-        let overhead = 2 * 2; // 2 pack/unpack ops at cost 2 each
-        savings - overhead
-    }
-}
-
-impl Default for GenericCostModel {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// vector.py (GenericCostModel): Cost model using a single `savings`
-/// counter. Positive savings = profitable; negative = not worth it.
+/// From rpython/jit/metainterp/optimizeopt/vector.py (`GenericCostModel`):
+/// tracks a single `savings` counter (positive = profitable; negative = not
+/// worth it).
 pub struct CostModel {
     /// Minimum group size to consider vectorization (default: 2).
     pub min_pack_size: usize,
@@ -284,85 +219,6 @@ impl PackSet {
                 break;
             }
         }
-    }
-
-    /// vector.py: extend_packset()
-    ///
-    /// Follow dependency chains to find more candidates to put into pairs.
-    /// For each existing pack, check if the users (def->use) or producers
-    /// (use->def) of the packed ops can also form isomorphic pairs.
-    pub fn extend_packset(&mut self, graph: &DependencyGraph) {
-        loop {
-            let count_before = self.packs.len();
-            let num_packs = self.packs.len();
-            for pi in 0..num_packs {
-                if self.packs[pi].members.len() < 2 {
-                    continue;
-                }
-                let left = self.packs[pi].members[0];
-                let right = self.packs[pi].members[1];
-                // follow_def_uses: users of left/right that are isomorphic
-                for &uleft in &graph.nodes[left].users {
-                    for &uright in &graph.nodes[right].users {
-                        let Some(uleft_op) = graph.nodes[uleft].getoperation() else {
-                            continue;
-                        };
-                        let Some(uright_op) = graph.nodes[uright].getoperation() else {
-                            continue;
-                        };
-                        if uleft < uright
-                            && uleft_op.opcode == uright_op.opcode
-                            && !self.already_packed(uleft)
-                            && !self.already_packed(uright)
-                        {
-                            let sc = uleft_op.opcode;
-                            self.packs.push(Pack {
-                                scalar_opcode: sc,
-                                vector_opcode: sc.to_vector().unwrap_or(sc),
-                                members: vec![uleft, uright],
-                                is_accumulating: false,
-                                position: -1,
-                                operator: None,
-                            });
-                        }
-                    }
-                }
-                // follow_use_defs: deps of left/right that are isomorphic
-                for &dleft in &graph.nodes[left].deps {
-                    for &dright in &graph.nodes[right].deps {
-                        let Some(dleft_op) = graph.nodes[dleft].getoperation() else {
-                            continue;
-                        };
-                        let Some(dright_op) = graph.nodes[dright].getoperation() else {
-                            continue;
-                        };
-                        if dleft < dright
-                            && dleft_op.opcode == dright_op.opcode
-                            && !self.already_packed(dleft)
-                            && !self.already_packed(dright)
-                        {
-                            let sc = dleft_op.opcode;
-                            self.packs.push(Pack {
-                                scalar_opcode: sc,
-                                vector_opcode: sc.to_vector().unwrap_or(sc),
-                                members: vec![dleft, dright],
-                                is_accumulating: false,
-                                position: -1,
-                                operator: None,
-                            });
-                        }
-                    }
-                }
-            }
-            if self.packs.len() == count_before {
-                break;
-            }
-        }
-    }
-
-    /// Check if an op index is already in some pack.
-    fn already_packed(&self, idx: usize) -> bool {
-        self.packs.iter().any(|p| p.members.contains(&idx))
     }
 
     /// `vector.py` `PackSet.split_overloaded_packs`.
@@ -594,8 +450,10 @@ impl PackSet {
         {
             return true;
         }
-        // vector.py:747-750: INT_SIGNEXT backward prohibition
-        if !forward && packed.opcode == OpCode::IntSignext {
+        // `vector.py` `PackSet.prohibit_packing`: prohibit packing a candidate
+        // `INT_SIGNEXT` in the backward direction because its type cannot be
+        // determined.
+        if !forward && inquestion.opcode == OpCode::IntSignext {
             return true;
         }
         false
@@ -1621,8 +1479,8 @@ impl VectorizingOptimizerState {
 
     // ── vector.py: extend_packset / follow_def_uses / follow_use_defs
 
-    /// vector.py: extend_packset — follow dependency chains to find
-    /// more candidates to put into pairs.
+    /// `vector.py` `VectorizingOptimizer.extend_packset` — follow dependency
+    /// chains to find more candidates to put into pairs.
     pub fn extend_packset(
         &mut self,
         graph: &DependencyGraph,
@@ -1632,25 +1490,34 @@ impl VectorizingOptimizerState {
             Some(ps) => ps,
             None => return Ok(()),
         };
+        Self::extend_packset_in(packset, graph, state)
+    }
+
+    /// `vector.py` `VectorizingOptimizer.extend_packset` — traverse the
+    /// growing `packs` list with `while i < packset.packs.len()` so packs
+    /// appended during a pass are visited in that same pass.
+    pub(crate) fn extend_packset_in(
+        packset: &mut PackSet,
+        graph: &DependencyGraph,
+        state: &mut VecScheduleState,
+    ) -> Result<(), NotAVectorizeableLoop> {
         let mut pack_count = packset.num_packs();
         loop {
-            // vector.py: follow_def_uses for each 2-pack
-            let num_packs = packset.packs.len();
-            for i in 0..num_packs {
-                if packset.packs[i].members.len() == 2 {
-                    let pack_snap = packset.packs[i].clone();
-                    Self::follow_def_uses(packset, &pack_snap, graph, state)?;
-                }
+            let mut i = 0;
+            while i < packset.packs.len() {
+                // Clone the 2-pack handle because `follow_def_uses` appends
+                // new pairs to `packset.packs`.
+                let pack = packset.packs[i].clone();
+                Self::follow_def_uses(packset, &pack, graph, state)?;
+                i += 1;
             }
             if pack_count == packset.num_packs() {
-                // vector.py: no new packs from def-uses, try use-defs
                 pack_count = packset.num_packs();
-                let num_packs = packset.packs.len();
-                for i in 0..num_packs {
-                    if packset.packs[i].members.len() == 2 {
-                        let pack_snap = packset.packs[i].clone();
-                        Self::follow_use_defs(packset, &pack_snap, graph, state)?;
-                    }
+                let mut i = 0;
+                while i < packset.packs.len() {
+                    let pack = packset.packs[i].clone();
+                    Self::follow_use_defs(packset, &pack, graph, state)?;
+                    i += 1;
                 }
                 if pack_count == packset.num_packs() {
                     break;
@@ -1669,7 +1536,7 @@ impl VectorizingOptimizerState {
         graph: &DependencyGraph,
         state: &mut VecScheduleState,
     ) -> Result<(), NotAVectorizeableLoop> {
-        debug_assert!(pack.members.len() == 2);
+        assert_eq!(pack.members.len(), 2);
         let left_idx = pack.members[0];
         let right_idx = *pack.members.last().unwrap();
 
@@ -1713,7 +1580,7 @@ impl VectorizingOptimizerState {
         graph: &DependencyGraph,
         state: &mut VecScheduleState,
     ) -> Result<(), NotAVectorizeableLoop> {
-        debug_assert!(pack.members.len() == 2);
+        assert_eq!(pack.members.len(), 2);
         let left_idx = pack.members[0];
         let right_idx = *pack.members.last().unwrap();
         let left_opref = graph.nodes[left_idx].op().pos().get();
@@ -1975,9 +1842,12 @@ impl VectorizingOptimizerState {
         }
         let mut pack_set = PackSet::new();
         for pack in seed_packs {
-            pack_set.add_pack(pack);
+            for pair in pack.members.windows(2) {
+                pack_set.add_pack(pack.clone_with_members(pair.to_vec()));
+            }
         }
-        Self::extend_packset_static(&mut pack_set, &dep_graph, &mut sched_state).ok()?;
+        VectorizingOptimizerState::extend_packset_in(&mut pack_set, &dep_graph, &mut sched_state)
+            .ok()?;
         Self::combine_packset_static(&mut pack_set);
         pack_set
             .split_overloaded_packs(
@@ -2016,39 +1886,7 @@ impl VectorizingOptimizerState {
         Some(loop_.finaloplist(None, false, include_label, &mut sched_state))
     }
 
-    // ── Static variants for extend/combine (used by try_vectorize) ─────
-
-    fn extend_packset_static(
-        pack_set: &mut PackSet,
-        graph: &DependencyGraph,
-        state: &mut VecScheduleState,
-    ) -> Result<(), NotAVectorizeableLoop> {
-        let mut pack_count = pack_set.num_packs();
-        loop {
-            let num_packs = pack_set.packs.len();
-            for i in 0..num_packs {
-                if pack_set.packs[i].members.len() == 2 {
-                    let pack_snap = pack_set.packs[i].clone();
-                    Self::follow_def_uses(pack_set, &pack_snap, graph, state)?;
-                }
-            }
-            if pack_count == pack_set.num_packs() {
-                pack_count = pack_set.num_packs();
-                let num_packs = pack_set.packs.len();
-                for i in 0..num_packs {
-                    if pack_set.packs[i].members.len() == 2 {
-                        let pack_snap = pack_set.packs[i].clone();
-                        Self::follow_use_defs(pack_set, &pack_snap, graph, state)?;
-                    }
-                }
-                if pack_count == pack_set.num_packs() {
-                    break;
-                }
-            }
-            pack_count = pack_set.num_packs();
-        }
-        Ok(())
-    }
+    // ── Static variant for combine (used by try_vectorize) ─────────────
 
     fn combine_packset_static(pack_set: &mut PackSet) {
         if pack_set.packs.is_empty() {
@@ -4185,10 +4023,58 @@ mod tests {
     }
 
     #[test]
-    fn test_generic_cost_model() {
-        let model = GenericCostModel::new();
-        assert!(model.op_cost(OpCode::GetarrayitemGcI) > model.op_cost(OpCode::IntAdd));
-        assert!(model.op_cost(OpCode::FloatTrueDiv) >= model.op_cost(OpCode::FloatAdd));
+    fn test_prohibit_packing_backward_rejects_inquestion_int_signext() {
+        let arena = CompileArena::new();
+        let x0 = bx(OpRef::input_arg_int(100), &arena);
+        let c4 = bx(OpRef::const_int(4), &arena);
+        let add = Op::new(OpCode::IntAdd, &[x0, x0]);
+        add.pos().set(OpRef::int_op(0));
+        let signext = Op::new(OpCode::IntSignext, &[x0, c4]);
+        signext.pos().set(OpRef::int_op(1));
+
+        assert!(PackSet::prohibit_packing(&add, &signext, false));
+        assert!(!PackSet::prohibit_packing(&signext, &add, false));
+        assert!(!PackSet::prohibit_packing(&add, &signext, true));
+    }
+
+    #[test]
+    fn test_extend_packset_visits_newly_appended_packs_in_same_pass() {
+        let arena = CompileArena::new();
+        let x0 = bx(OpRef::input_arg_int(100), &arena);
+        let x1 = bx(OpRef::input_arg_int(101), &arena);
+        let x2 = bx(OpRef::input_arg_int(102), &arena);
+        let mut ops = vec![
+            // seed_pack: [0, 1]
+            Op::new(OpCode::IntAdd, &[x0, x1]),
+            Op::new(OpCode::IntAdd, &[x0, x2]),
+            // mid_pack: [2, 3] (uses seed_pack)
+            Op::new(OpCode::IntAdd, &[bx(OpRef::int_op(0), &arena), x1]),
+            Op::new(OpCode::IntAdd, &[bx(OpRef::int_op(1), &arena), x2]),
+            // leaf_pack: [4, 5] (uses mid_pack)
+            Op::new(OpCode::IntAdd, &[bx(OpRef::int_op(2), &arena), x1]),
+            Op::new(OpCode::IntAdd, &[bx(OpRef::int_op(3), &arena), x2]),
+        ];
+        assign_positions(&mut ops, 0);
+        let graph = DependencyGraph::build(&ops, &|_| None);
+
+        let mut packset = PackSet::new();
+        packset.add_pack(Pack {
+            scalar_opcode: OpCode::IntAdd,
+            vector_opcode: OpCode::VecIntAdd,
+            members: vec![0, 1],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        });
+        VectorizingOptimizerState::extend_packset_in(
+            &mut packset,
+            &graph,
+            &mut VecScheduleState::new(0),
+        )
+        .expect("multi-hop chain must extend cleanly");
+
+        let members: Vec<Vec<usize>> = packset.packs.iter().map(|p| p.members.clone()).collect();
+        assert_eq!(members, vec![vec![0, 1], vec![2, 3], vec![4, 5]]);
     }
 
     #[test]

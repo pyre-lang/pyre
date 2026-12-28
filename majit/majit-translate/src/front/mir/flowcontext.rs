@@ -1939,6 +1939,7 @@ impl<'a> Lowering<'a> {
             empty_program_oopspec(),
             None,
             None,
+            Default::default(),
             BindingKey::all_one(),
             None,
         )
@@ -1965,6 +1966,7 @@ impl<'a> Lowering<'a> {
         program_oopspec: &'a std::collections::HashSet<String>,
         value_type_by_id: Option<&'a std::cell::RefCell<Vec<Option<ValueType>>>>,
         struct_fields: Option<&'a crate::front::semantic::StructFieldRegistry>,
+        struct_layouts: crate::codewriter::call::StructLayoutTable,
         input_bindings: BindingKey,
         binding_graphs: Option<
             &'a std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>,
@@ -2182,7 +2184,7 @@ impl<'a> Lowering<'a> {
             // `_handle_list_call` reads `args[0].concretetype`
             // (`jtransform.py` `LIST = deref(args[0].concretetype)`).
             // A one-word `Vec` parameter is `RustVecRepr.lowleveltype`.
-            stamp_rust_vec_header(&var, &local.ty, llbc);
+            stamp_rust_vec_header(&var, &local.ty, llbc, struct_fields, &struct_layouts);
             // Every raw `*u8` parameter is CCHARP (`rffi.py` `CCHARP`).
             // Live-in inputargs stamp the same way; `FrameState.copy` inherits it.
             stamp_raw_u8_ccharp(&var, &local.ty, llbc);
@@ -2996,7 +2998,13 @@ impl<'a> Lowering<'a> {
                 if let Some(local) = body.locals.locals.get(local_idx) {
                     let entry = local_entry_stamp[local_idx].get_or_insert_with(|| {
                         let probe = Variable::new();
-                        stamp_rust_vec_header(&probe, &local.ty, llbc);
+                        stamp_rust_vec_header(
+                            &probe,
+                            &local.ty,
+                            llbc,
+                            struct_fields,
+                            &struct_layouts,
+                        );
                         stamp_raw_u8_ccharp(&probe, &local.ty, llbc);
                         let is_rstr = rstr_str_ptr_locals.binary_search(&local_idx).is_ok();
                         if is_rstr {
@@ -3016,7 +3024,7 @@ impl<'a> Lowering<'a> {
                 } else if let Some(slot_ty) =
                     atomic_shadow_slot_ty(&atomic_class, &atomic_shadow, local_idx)
                 {
-                    stamp_rust_vec_header(&var, slot_ty, llbc);
+                    stamp_rust_vec_header(&var, slot_ty, llbc, struct_fields, &struct_layouts);
                     stamp_raw_u8_ccharp(&var, slot_ty, llbc);
                 }
                 if owner_slots.contains(&local_idx) {
@@ -3033,7 +3041,7 @@ impl<'a> Lowering<'a> {
             graph,
             llbc,
             struct_fields,
-            struct_layouts: Default::default(),
+            struct_layouts,
             inline_variant_fields: &[],
             raw_alloc_flavor_structs: raw_alloc_flavor_structs.clone(),
             dont_look_inside,
@@ -6954,9 +6962,7 @@ impl<'a> Lowering<'a> {
                     // self-describing Int / Bool / Float `ConstValue`
                     // variant via `constant_kind` (`getkind` fallback), so
                     // the `setfield_gc_<kind>` opname is keyed correctly.
-                    Some(const_value) => {
-                        LinkArg::Const(crate::flowspace::model::Constant::new(const_value))
-                    }
+                    Some(const_value) => LinkArg::from(const_value),
                     None => {
                         let (op, value_var) = self.build_rvalue(mir_bb, rvalue, &dest_ty, None)?;
                         // If `build_rvalue` produced an op, emit it first

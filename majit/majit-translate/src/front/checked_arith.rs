@@ -60,7 +60,7 @@
 //! fresh None arm rejoin at the original continuation, and no residual
 //! `checked_*` call remains.
 
-use crate::flowspace::model::{ConstValue, Constant, Variable};
+use crate::flowspace::model::{ConstValue, Variable};
 use crate::front::option_variant::{emit_sum_variant_arms, validate_dynamic_option_exit};
 use crate::front::result_exc::{
     assert_block_pure_besides, assert_single_pred, back_substitute, collapse_pos0_read,
@@ -258,7 +258,7 @@ pub(crate) struct CheckedArithOkOrElseSite {
 }
 
 fn int_const(i: i64) -> LinkArg {
-    LinkArg::Const(Constant::new(ConstValue::Int(i)))
+    LinkArg::from(ConstValue::Int(i))
 }
 
 /// `_ovf2long` (`_int_add_ovf` and twins) is a `dont_look_inside`

@@ -380,6 +380,14 @@ static INDIRECTCALLTARGET_BY_FNADDR: LazyLock<indexmap::IndexMap<usize, usize>> 
         let inherited = JITCODE_INHERITED_TRAIT_DEFAULTS;
         let adapter_rows = crate::runtime_fnaddr_patch::generated_fnaddr_rows();
         let adapter_by_path = ict_adapter_addrs_by_path(&adapter_rows);
+        // The address a `MethodOwner` stores, when it is another copy of the
+        // function than the one published for its path.
+        let owner_rows: Vec<(&'static str, i64, i64)> =
+            pyre_interpreter::typedef::method_owner_fnaddrs()
+                .into_iter()
+                .map(|(path, addr)| (path, addr, addr))
+                .collect();
+        let owner_by_path = ict_adapter_addrs_by_path(&owner_rows);
         for &(index, build_fnaddr) in &entries {
             let path = paths.get(index).copied().unwrap_or("");
             let method = path.rsplit_once("::").map(|(_, m)| m).unwrap_or("");
@@ -421,16 +429,18 @@ static INDIRECTCALLTARGET_BY_FNADDR: LazyLock<indexmap::IndexMap<usize, usize>> 
             // `getfunctionptr(graph)`. The generated adapter is that
             // word-ABI pointer; the interpreter stores the real Rust fn
             // (`BuiltinCode.func__args__`). Bind both to this jitcode.
-            ict_insert_generated_adapter_addrs(
-                &mut by_fnaddr,
-                &mut declined,
-                path,
-                &adapter_by_path,
-                index,
-                method,
-                paths,
-                build_fnaddr,
-            );
+            for by_path in [&adapter_by_path, &owner_by_path] {
+                ict_insert_generated_adapter_addrs(
+                    &mut by_fnaddr,
+                    &mut declined,
+                    path,
+                    by_path,
+                    index,
+                    method,
+                    paths,
+                    build_fnaddr,
+                );
+            }
             // GraphStore aliases of this jitcode (`JitCodeIndex.alias_groups`)
             // share the one body. Host `jit_trace_fnaddrs` publishes some
             // wrappers only under the identity spelling while `paths[i]` is
@@ -451,16 +461,18 @@ static INDIRECTCALLTARGET_BY_FNADDR: LazyLock<indexmap::IndexMap<usize, usize>> 
                             build_fnaddr,
                         );
                     }
-                    ict_insert_generated_adapter_addrs(
-                        &mut by_fnaddr,
-                        &mut declined,
-                        &asked,
-                        &adapter_by_path,
-                        index,
-                        method,
-                        paths,
-                        build_fnaddr,
-                    );
+                    for by_path in [&adapter_by_path, &owner_by_path] {
+                        ict_insert_generated_adapter_addrs(
+                            &mut by_fnaddr,
+                            &mut declined,
+                            &asked,
+                            by_path,
+                            index,
+                            method,
+                            paths,
+                            build_fnaddr,
+                        );
+                    }
                 }
             }
             // Bind the rustc vtable slot the tracer loads (`FieldDescr.offset`
@@ -6544,6 +6556,30 @@ mod tests {
         );
     }
 
+    /// The address a `MethodOwner` stores reaches the jitcode of its layout
+    /// test, whichever native copy of an `#[inline]` function it is.
+    #[test]
+    fn method_owner_layout_tests_resolve_to_their_jitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let rows = pyre_interpreter::typedef::method_owner_fnaddrs();
+        for path in [
+            "pyre_object::typeobject::is_type",
+            "pyre_object::interp_exceptions::is_exception",
+        ] {
+            let &(_, addr) = rows
+                .iter()
+                .find(|(published, _)| *published == path)
+                .unwrap_or_else(|| panic!("{path} is not a method owner's layout test"));
+            let index = indirectcalltarget_index_for_address(addr as usize)
+                .unwrap_or_else(|| panic!("{path} has no jitcode at {addr:#x}"));
+            assert!(
+                JITCODE_PATH_DISPLAY_NAMES[index].ends_with(path.rsplit_once("::").unwrap().1),
+                "{path} resolves to {}",
+                JITCODE_PATH_DISPLAY_NAMES[index]
+            );
+        }
+    }
+
     #[test]
     fn ict_fnaddr_path_matches_crate_prefix() {
         assert!(ict_fnaddr_path_matches("mod::f", "mod::f"));
@@ -8496,6 +8532,9 @@ mod tests {
         };
         use crate::unpack_into_state::UNPACK_INTO_PORTAL_KEY;
         use crate::unpack_state::UnpackJitState;
+        use crate::update_set_state::{
+            UPDATE_SET_MARKER_REDS, UPDATE_SET_PORTAL_KEY, update_set_live_values,
+        };
         use majit_ir::{GcRef, Type, Value};
         use majit_metainterp::decode_jit_merge_point_banks;
         use pyre_object::PyObjectRef;
@@ -8506,8 +8545,8 @@ mod tests {
             .collect();
         assert_eq!(
             keys.len(),
-            8,
-            "eight configured drivers (jd0-jd7), got {keys:?}"
+            9,
+            "nine configured drivers (jd0-jd8), got {keys:?}"
         );
 
         for driver in COMPILED_JIT_DRIVERS.iter() {
@@ -8551,6 +8590,9 @@ mod tests {
                     crate::unpack_into_state::UnpackIntoJitState::unpack_into_driver_descriptor()
                 }
                 k if k == SORTKEY_PORTAL_KEY => SortkeyJitState::sortkey_driver_descriptor(),
+                k if k == crate::update_set_state::UPDATE_SET_PORTAL_KEY => {
+                    crate::update_set_state::UpdateSetJitState::update_set_driver_descriptor()
+                }
                 other => panic!("unexpected compiled driver `{other}`"),
             };
             let runtime_types: Vec<Type> = descriptor.reds().iter().map(|var| var.tp).collect();
@@ -8570,6 +8612,7 @@ mod tests {
             // own order; `positions` maps a seeded slot to its operand.
             let obj = 0x44 as PyObjectRef;
             let list_w = 0x100 as PyObjectRef;
+            let w_item = 0x180 as PyObjectRef;
             let word = |obj: PyObjectRef| Value::Ref(GcRef(obj as usize));
             let (declared, marker, live) = match key.as_str() {
                 k if k == TUPLEHASH_PORTAL_KEY => (
@@ -8581,6 +8624,11 @@ mod tests {
                     SORTKEY_MARKER_REDS.as_slice(),
                     vec![Value::Int(0), word(list_w), word(obj)],
                     sortkey_live_values(0, list_w, obj).to_vec(),
+                ),
+                k if k == UPDATE_SET_PORTAL_KEY => (
+                    UPDATE_SET_MARKER_REDS.as_slice(),
+                    vec![word(obj), word(list_w), word(w_item), Value::Int(1)],
+                    update_set_live_values(obj, list_w, w_item, 1).to_vec(),
                 ),
                 _ => {
                     let identity: Vec<u32> = (0..driver.red_args_types.len() as u32).collect();

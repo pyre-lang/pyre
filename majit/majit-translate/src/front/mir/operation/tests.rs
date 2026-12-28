@@ -1987,11 +1987,7 @@ fn constant_null_return_is_interned() {
         assert_eq!(rewrites, 1);
         assert_ne!(after, before);
         let (rewrites, before, after) = return_behind_null_test(
-            |_, _, _| {
-                crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
-                    crate::flowspace::model::ConstValue::None,
-                ))
-            },
+            |_, _, _| crate::model::LinkArg::from(crate::flowspace::model::ConstValue::None),
             exitcase,
         );
         assert_eq!(rewrites, 1);

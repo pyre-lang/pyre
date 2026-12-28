@@ -1503,7 +1503,7 @@ fn spaceop_args_as_normalized(op: &SpaceOperation) -> Vec<NormalizedArg> {
             .iter()
             .map(|arg| match arg {
                 LinkArg::Value(var) => NormalizedArg::Pass(var.clone()),
-                LinkArg::Const(c) => NormalizedArg::Constant(c.clone()),
+                LinkArg::Const(c) => NormalizedArg::Constant((**c).clone()),
             })
             .collect(),
         other => panic!(
@@ -2766,7 +2766,7 @@ mod tests {
             result: None,
             kind: OpKind::LoweredBlackholeOp {
                 opname: opname.to_string(),
-                args: vec![LinkArg::Const(c)],
+                args: vec![LinkArg::from(c)],
             },
         }
     }

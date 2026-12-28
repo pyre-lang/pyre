@@ -8525,6 +8525,17 @@ fn full_body_walk_trace<Sym: WalkSym>(
                 let key = typed.get_uhash();
                 code_pin.reload(&mut typed);
                 let ctx = live_trace_ctx(meta);
+                if majit_metainterp::loop_census::enabled() {
+                    let jd_no = ctx.driver_descriptor().and_then(|d| d.index).unwrap_or(0);
+                    let line = ctx
+                        .metainterp_sd()
+                        .with_jitdriver_sd(jd_no, |jd| jd.warmstate.clone())
+                        .flatten()
+                        .map(|ws| ws.get_location_str(&typed.values))
+                        .unwrap_or_else(|| "(jitdriver: no get_printable_location)".to_string());
+                    majit_metainterp::loop_census::note_formatted(key, line);
+                    code_pin.reload(&mut typed);
+                }
                 ctx.set_green_key(key, (code_pin.get(), loop_header_pc));
                 ctx.header_pc = loop_header_pc;
                 if loop_header_pc != start_pc {

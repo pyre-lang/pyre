@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn dynamic_option_aggregate_constructs_variants_before_the_join() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         let mut graph = FunctionGraph::new("dynamic_option");
         let block = graph.startblock;
         let owner = "core::option::Option<usize>";
@@ -896,7 +896,7 @@ mod tests {
             vec![
                 LinkArg::Value(result.clone()),
                 LinkArg::Value(live),
-                LinkArg::Const(Constant::new(ConstValue::Int(7))),
+                LinkArg::from(ConstValue::Int(7)),
             ],
         );
         emit_option_variant_dynamic(
@@ -943,10 +943,7 @@ mod tests {
             assert_eq!(arm.exits[0].args.len(), 3);
             assert!(matches!(
                 &arm.exits[0].args[2],
-                LinkArg::Const(Constant {
-                    value: ConstValue::Int(7),
-                    ..
-                })
+                LinkArg::Const(c) if matches!(&c.value, ConstValue::Int(7))
             ));
             for arg in &arm.exits[0].args[..2] {
                 let LinkArg::Value(value) = arg else {

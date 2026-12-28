@@ -222,6 +222,7 @@ impl Layout {
     "flag_patma_collection?",
     "flag_map_or_seq",
     "flag_disallow_instantiation",
+    "flag_has_vectorcall",
     "flag_method_descriptor",
     "flag_abstract?",
     "compares_by_identity_status?",
@@ -427,7 +428,7 @@ pub struct W_TypeObject {
     /// pointer.  Set once by `PyType_Ready` for a type whose spec named
     /// `Py_tp_vectorcall`; never inherited by a subclass (the default is
     /// `false`), which is the field's own rule.
-    pub flag_has_vectorcall: std::sync::atomic::AtomicBool,
+    pub flag_has_vectorcall: bool,
     /// Interpreter-only opt-in for a builtin type whose own explicit
     /// `__getattribute__` entry must be dispatched through the object space.
     /// Heap-type owners are admitted structurally; builtin types default to
@@ -822,7 +823,7 @@ pub fn w_type_new(name: &str, bases: PyObjectRef, dict_ptr: crate::gc_hook::GCRE
         // Heap subclasses are always instantiable (their `tp_new` is the
         // slot wrapper); only builtin disallow-types flip this.
         flag_disallow_instantiation: false,
-        flag_has_vectorcall: std::sync::atomic::AtomicBool::new(false),
+        flag_has_vectorcall: false,
         flag_dispatch_own_getattribute: std::sync::atomic::AtomicBool::new(false),
         flag_abstract: std::sync::atomic::AtomicBool::new(false),
         // Allocated lazily on the first loop registration.
@@ -976,7 +977,7 @@ pub fn w_type_alloc_builtin() -> PyObjectRef {
         // generator / coroutine / frame typedefs flip it via
         // `w_type_set_disallow_instantiation`.
         flag_disallow_instantiation: false,
-        flag_has_vectorcall: std::sync::atomic::AtomicBool::new(false),
+        flag_has_vectorcall: false,
         flag_dispatch_own_getattribute: std::sync::atomic::AtomicBool::new(false),
         flag_abstract: std::sync::atomic::AtomicBool::new(false),
         // Allocated lazily on the first loop registration.
@@ -1173,9 +1174,7 @@ pub unsafe fn w_type_has_vectorcall(w_type: PyObjectRef) -> bool {
     if w_type.is_null() || !is_type(w_type) {
         return false;
     }
-    let t = &*(w_type as *const W_TypeObject);
-    t.flag_has_vectorcall
-        .load(std::sync::atomic::Ordering::Acquire)
+    (*(w_type as *const W_TypeObject)).flag_has_vectorcall
 }
 
 /// `tp_vectorcall` setter — `PyType_Ready` calls this for a type whose spec
@@ -1187,9 +1186,7 @@ pub unsafe fn w_type_set_has_vectorcall(w_type: PyObjectRef) {
     if w_type.is_null() || !is_type(w_type) {
         return;
     }
-    let t = &*(w_type as *const W_TypeObject);
-    t.flag_has_vectorcall
-        .store(true, std::sync::atomic::Ordering::Release);
+    (*(w_type as *mut W_TypeObject)).flag_has_vectorcall = true;
 }
 
 /// Whether a builtin `w_type` opts its own explicit `__getattribute__` entry

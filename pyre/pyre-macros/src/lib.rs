@@ -2521,7 +2521,8 @@ impl syn::parse::Parse for PyreClassAttrs {
     }
 }
 
-/// Word-ABI residual trampolines for `allocate` / `allocate_stable`.
+/// Word-ABI residual trampolines for `allocate` / `allocate_stable`, and
+/// for `user_layout` classes also `allocate_instance`.
 ///
 /// `#[dont_look_inside]` skips a by-value `Self` payload
 /// (`HelperFnAddrSkip::Other`): `helper_arg_from_i64` cannot rebuild
@@ -2530,18 +2531,39 @@ impl syn::parse::Parse for PyreClassAttrs {
 /// every class in the module. This expander knows `#st_name` and emits
 /// one Ref-word trampoline per constructor (`std::ptr::read` of the
 /// payload, then the real allocate), the ABI residual_call_r_r uses.
+/// `allocate_instance` takes a second word (`w_subtype`) and uses ABI
+/// `"ww>w"`.
 fn emit_pyre_class_allocate_word_fnaddrs(
     st_name: &syn::Ident,
-    methods: &[&str],
+    methods: &[(&str, bool)],
 ) -> proc_macro2::TokenStream {
-    let parts = methods.iter().map(|method| {
+    let parts = methods.iter().map(|&(method, takes_subtype)| {
         let trampoline = format_ident!("__majit_call_target_{st_name}_{method}");
         let ctor = format_ident!("__majit_register_helper_fnaddr_{st_name}_{method}");
         let method_ident = format_ident!("{method}");
+        let arity: u8 = if takes_subtype { 2 } else { 1 };
+        let abi = if takes_subtype { "ww>w" } else { "w>w" };
+        let params = if takes_subtype {
+            quote! { payload: i64, w_subtype: i64 }
+        } else {
+            quote! { payload: i64 }
+        };
+        let invoke = if takes_subtype {
+            quote! {
+                #st_name::#method_ident(
+                    payload,
+                    w_subtype as usize as ::pyre_object::PyObjectRef,
+                )
+            }
+        } else {
+            quote! {
+                #st_name::#method_ident(payload)
+            }
+        };
         quote! {
             #[doc(hidden)]
             #[allow(non_snake_case, dead_code)]
-            extern "C" fn #trampoline(payload: i64) -> i64 {
+            extern "C" fn #trampoline(#params) -> i64 {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     #[::majit_ir::linkme::distributed_slice(::majit_ir::helper_fnaddr::HELPER_FNADDRS)]
@@ -2557,8 +2579,8 @@ fn emit_pyre_class_allocate_word_fnaddrs(
                                 stringify!(#method_ident),
                             ),
                             #trampoline as *const (),
-                            1,
-                            "w>w",
+                            #arity,
+                            #abi,
                         );
                 }
                 ::majit_ir::icf_identity!(::core::concat!(
@@ -2569,7 +2591,7 @@ fn emit_pyre_class_allocate_word_fnaddrs(
                     stringify!(#method_ident),
                 ));
                 let payload = unsafe { ::std::ptr::read(payload as *const #st_name) };
-                #st_name::#method_ident(payload) as usize as i64
+                #invoke as usize as i64
             }
 
             #[cfg(target_arch = "wasm32")]
@@ -2585,8 +2607,8 @@ fn emit_pyre_class_allocate_word_fnaddrs(
                         stringify!(#method_ident),
                     ),
                     #trampoline as *const (),
-                    1,
-                    "w>w",
+                    #arity,
+                    #abi,
                 );
             }
         }
@@ -3108,6 +3130,11 @@ fn expand_pyre_class(
                 /// `w_class` from `layout_header_class` with the map
                 /// `user_setup` installs (`rclass.py` `instantiate`). The
                 /// finalizer enqueue runs when that class has `__del__`.
+                /// The allocation is nonmovable, which `jtransform.py
+                /// rewrite_op_malloc` refuses (`UnsupportedMallocFlags`), so the
+                /// function is `dont_look_inside` and its calls are residual
+                /// (`policy.py look_inside_graph`).
+                #[::majit_macros::dont_look_inside]
                 pub fn allocate_instance(
                     #payload_binding: Self,
                     w_subtype: ::pyre_object::PyObjectRef,
@@ -3236,10 +3263,15 @@ fn expand_pyre_class(
             }
         }
     };
-    let allocate_word_methods: &[&str] = if no_allocate_stable {
-        &["allocate"]
-    } else {
-        &["allocate", "allocate_stable"]
+    let allocate_word_methods: &[(&str, bool)] = match (no_allocate_stable, user_layout) {
+        (false, false) => &[("allocate", false), ("allocate_stable", false)],
+        (true, false) => &[("allocate", false)],
+        (false, true) => &[
+            ("allocate", false),
+            ("allocate_stable", false),
+            ("allocate_instance", true),
+        ],
+        (true, true) => &[("allocate", false), ("allocate_instance", true)],
     };
     let allocate_word_fnaddrs =
         emit_pyre_class_allocate_word_fnaddrs(&st_name, allocate_word_methods);

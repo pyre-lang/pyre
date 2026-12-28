@@ -3436,15 +3436,15 @@ pub(crate) fn span_data_from_body(raw: &RawValue) -> Option<SpanData> {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SpanData {
-    pub file_id: u64,
+    pub file_id: u32,
     pub beg: Loc,
     pub end: Loc,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Loc {
-    pub line: u64,
-    pub col: u64,
+    pub line: u32,
+    pub col: u32,
 }
 
 #[derive(Debug, Deserialize)]

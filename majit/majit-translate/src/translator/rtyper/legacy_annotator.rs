@@ -4573,18 +4573,8 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         branch_start_to_preds(&mut graph, pred1, pred2);
-        graph.set_goto_mixed(
-            pred1,
-            join,
-            vec![LinkArg::Const(crate::flowspace::model::Constant::new(left))],
-        );
-        graph.set_goto_mixed(
-            pred2,
-            join,
-            vec![LinkArg::Const(crate::flowspace::model::Constant::new(
-                right,
-            ))],
-        );
+        graph.set_goto_mixed(pred1, join, vec![LinkArg::from(left)]);
+        graph.set_goto_mixed(pred2, join, vec![LinkArg::from(right)]);
         graph.set_return(join, Some(phi.clone()));
         (graph, phi)
     }
@@ -4666,20 +4656,8 @@ mod tests {
         let entry = graph.startblock;
         let pred2 = graph.create_block();
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
-        graph.set_goto_mixed(
-            entry,
-            join,
-            vec![LinkArg::Const(crate::flowspace::model::Constant::new(
-                repr_const(&handle_a),
-            ))],
-        );
-        graph.set_goto_mixed(
-            pred2,
-            join,
-            vec![LinkArg::Const(crate::flowspace::model::Constant::new(
-                repr_const(&handle_b),
-            ))],
-        );
+        graph.set_goto_mixed(entry, join, vec![LinkArg::from(repr_const(&handle_a))]);
+        graph.set_goto_mixed(pred2, join, vec![LinkArg::from(repr_const(&handle_b))]);
         graph.set_return(join, Some(phi_args[0].clone()));
         refuse_merged_frozen_pbc_reprs(&graph).expect("unreachable distinct Repr does not join");
     }
@@ -4707,11 +4685,7 @@ mod tests {
         *src_var.annotation.borrow_mut() = Some(Rc::new(s_pbc));
 
         branch_start_to_preds(&mut graph, pred1, pred2);
-        graph.set_goto_mixed(
-            pred1,
-            join,
-            vec![LinkArg::Const(crate::flowspace::model::Constant::new(c))],
-        );
+        graph.set_goto_mixed(pred1, join, vec![LinkArg::from(c)]);
         graph.set_goto(pred2, join, vec![src_var]);
         graph.set_return(join, Some(phi.clone()));
 
@@ -5749,7 +5723,6 @@ mod tests {
     #[test]
     fn none_const_joins_instance_as_nullable() {
         use crate::annotator::classdesc::ClassDef;
-        use crate::flowspace::model::Constant;
 
         let bk = Rc::new(Bookkeeper::new());
         let _host = bk.intern_class_by_qualname("bytecode::CodeObject");
@@ -5769,11 +5742,7 @@ mod tests {
         let phi_var = phi_args[0].clone();
         branch_start_to_preds(&mut graph, pred1, pred2);
         graph.set_goto(pred1, join, vec![inst]);
-        graph.set_goto_mixed(
-            pred2,
-            join,
-            vec![LinkArg::Const(Constant::new(ConstValue::None))],
-        );
+        graph.set_goto_mixed(pred2, join, vec![LinkArg::from(ConstValue::None)]);
         graph.set_return(join, Some(phi_var.clone()));
         annotate_with_bookkeeper(&graph, Some(&bk));
         match read_binding_some(&phi_var).as_deref() {
@@ -6107,16 +6076,8 @@ mod tests {
         let some_link = Link::from_variables(&graph, vec![], some_arm, Some(ExitCase::Bool(true)))
             .with_llexitcase_from_exitcase();
         graph.closeblock(entry, vec![none_link, some_link]);
-        graph.set_goto_mixed(
-            none_body,
-            entry,
-            vec![LinkArg::Const(Constant::new(ConstValue::Int(1)))],
-        );
-        graph.set_goto_mixed(
-            some_arm,
-            entry,
-            vec![LinkArg::Const(Constant::new(ConstValue::None))],
-        );
+        graph.set_goto_mixed(none_body, entry, vec![LinkArg::from(ConstValue::Int(1))]);
+        graph.set_goto_mixed(some_arm, entry, vec![LinkArg::from(ConstValue::None)]);
 
         annotate_inner(&graph, None).expect(
             "marker s_None / bool False must drop the Some-arm continue before the loop phi",
@@ -7807,7 +7768,7 @@ mod tests {
     fn link_const_int_zero_into_unsigned_slot_ok() {
         // `bookkeeper.py immutablevalue(int)` of `0` is nonneg; union
         // with Unsigned wins unsigned (`pairtype(SomeInteger, SomeInteger).union`).
-        use crate::flowspace::model::Constant;
+
         let bk = Rc::new(Bookkeeper::new());
         let mut graph = FunctionGraph::new("link_const_int_zero");
         let pred_unsigned = graph.create_block();
@@ -7819,11 +7780,7 @@ mod tests {
             .unwrap();
         branch_start_to_preds(&mut graph, pred_unsigned, pred_const);
         graph.set_goto(pred_unsigned, join, vec![unsigned_var]);
-        graph.set_goto_mixed(
-            pred_const,
-            join,
-            vec![LinkArg::Const(Constant::new(ConstValue::Int(0)))],
-        );
+        graph.set_goto_mixed(pred_const, join, vec![LinkArg::from(ConstValue::Int(0))]);
         graph.set_return(join, Some(phi.clone()));
         annotate_inner(&graph, Some(&bk)).expect("link ConstValue::Int(0) ∪ Unsigned");
         match read_binding_some(&phi).as_deref() {
@@ -7841,16 +7798,12 @@ mod tests {
         // `bookkeeper.immutablevalue(value)`. A machine-range long is
         // `SomeInteger(nonneg = x >= 0)` holding `int(x)`; a larger one
         // raises "seeing a prebuilt long".
-        use crate::flowspace::model::Constant;
+
         let link_const = |value: ConstValue| {
             let mut graph = FunctionGraph::new("link_numeric_const");
             let (join, phi_args) = graph.create_block_with_arg_vars(1);
             let phi = phi_args[0].clone();
-            graph.set_goto_mixed(
-                graph.startblock,
-                join,
-                vec![LinkArg::Const(Constant::new(value))],
-            );
+            graph.set_goto_mixed(graph.startblock, join, vec![LinkArg::from(value)]);
             graph.set_return(join, Some(phi.clone()));
             (annotate_inner(&graph, None), phi)
         };
@@ -7966,7 +7919,7 @@ mod tests {
     fn bytestr_link_const_joins_str_slot() {
         // `bookkeeper.py immutablevalue` `issubclass(tp, str)` →
         // `SomeString` / `SomeChar`.
-        use crate::flowspace::model::Constant;
+
         let bk = Rc::new(Bookkeeper::new());
         let mut graph = FunctionGraph::new("bytestr_link");
         let pred_str = graph.create_block();
@@ -7981,7 +7934,7 @@ mod tests {
         graph.set_goto_mixed(
             pred_const,
             join,
-            vec![LinkArg::Const(Constant::new(ConstValue::byte_str("eq")))],
+            vec![LinkArg::from(ConstValue::byte_str("eq"))],
         );
         graph.set_return(join, Some(phi.clone()));
         annotate_inner(&graph, Some(&bk)).expect("ByteStr ∪ Str");

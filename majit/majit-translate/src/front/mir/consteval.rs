@@ -6,7 +6,7 @@ impl<'a> Lowering<'a> {
     /// Resolve a global `def_id` to its fully-qualified path segments
     /// via the reader's `global_decls` table.
     ///
-    /// Function-local statics can share a leaf (`method_owner::OWNER`).
+    /// Statics local to one function can share a leaf.
     /// Charon stores the disambiguator as the `u64` of `NameSeg::Ident`;
     /// [`static_key_segments`] keeps it, so a `HostStaticAddrs` row names
     /// one of them.
@@ -2318,6 +2318,35 @@ pub(crate) fn discover_raw_struct_paths(
     paths
 }
 
+/// Structs and enums of this artefact that are raw storage, the pointees of
+/// an address word (`history.py` `getkind` of a raw `Ptr`).
+///
+/// Wider than [`discover_raw_struct_paths`]: an enum by value is its
+/// discriminant or its payload, but a pointer to it is one address either way.
+pub(crate) fn discover_raw_pointee_paths(
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    llbc.iter_type_decls()
+        .filter(|decl| {
+            matches!(decl.kind, TypeDeclKind::Struct(_) | TypeDeclKind::Enum(_))
+                && llbc
+                    .transparent_scalar_kind(decl.item_meta.name_path_str())
+                    .is_none()
+                && type_decl_is_raw_word_owner(
+                    decl,
+                    llbc,
+                    gc_struct_ids,
+                    immutable_fields,
+                    raw_alloc_flavor_structs,
+                )
+        })
+        .map(|decl| decl.item_meta.name_path())
+        .collect()
+}
+
 /// Path, register-bank kind, and inner width of a transparent scalar whose
 /// defining crate is outside the extraction set.
 ///
@@ -2473,6 +2502,46 @@ fn transparent_scalar_kind_type_flag(
     }
 }
 
+/// Publish the transparent scalars and the raw struct and pointee paths of the linked
+/// input on every artefact.
+///
+/// The scalars go first. A raw struct may hold a transparent word another
+/// artefact declares (`CPyTypeObject.tp_flags`); that field is an `Opaque`
+/// type here, and its registered kind is what makes it a raw word.
+pub(crate) fn link_raw_struct_paths(
+    llbcs: &[&Llbc],
+    transparent_scalars: &[(String, majit_charon_reader::TransparentScalarKind)],
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) {
+    for llbc in llbcs {
+        llbc.register_transparent_scalar_kinds(transparent_scalars.iter().cloned());
+    }
+    let linked = |discover: fn(&Llbc, &_, &_, &_) -> Vec<String>| {
+        let mut paths: Vec<String> = llbcs
+            .iter()
+            .flat_map(|llbc| {
+                discover(
+                    llbc,
+                    gc_struct_ids,
+                    immutable_fields,
+                    raw_alloc_flavor_structs,
+                )
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    };
+    let raw_structs = linked(discover_raw_struct_paths);
+    let raw_pointees = linked(discover_raw_pointee_paths);
+    for llbc in llbcs {
+        llbc.register_raw_struct_paths(raw_structs.iter().cloned());
+        llbc.register_raw_pointee_paths(raw_pointees.iter().cloned());
+    }
+}
+
 pub fn link_transparent_scalar_types<L: std::borrow::Borrow<Llbc>>(llbcs: &[L]) {
     let llbc_refs: Vec<&Llbc> = llbcs.iter().map(std::borrow::Borrow::borrow).collect();
     let llbcs: &[&Llbc] = &llbc_refs;
@@ -2482,7 +2551,7 @@ pub fn link_transparent_scalar_types<L: std::borrow::Borrow<Llbc>>(llbcs: &[L]) 
     }
     let gc_struct_ids = declared_gc.gc_struct_ids();
     let mut discovered = Vec::new();
-    let mut raw_structs = Vec::new();
+    let mut immutable_fields = ImmutableFieldsTable::new();
     let mut raw_alloc = Vec::new();
     let mut foldable_cross = Vec::new();
     let mut foldable_impl: Vec<Vec<(String, OpKind)>> = Vec::new();
@@ -2498,15 +2567,11 @@ pub fn link_transparent_scalar_types<L: std::borrow::Borrow<Llbc>>(llbcs: &[L]) 
     let raw_alloc_set: std::collections::HashSet<String> = raw_alloc.iter().cloned().collect();
     for llbc in llbcs {
         discovered.extend(discover_transparent_scalar_kinds(llbc));
-        let ranks = crate::front::llbc_hints::harvest_immutable_fields_from_llbcs(
+        for (name, fields) in crate::front::llbc_hints::harvest_immutable_fields_from_llbcs(
             std::slice::from_ref(*llbc),
-        );
-        raw_structs.extend(discover_raw_struct_paths(
-            llbc,
-            &gc_struct_ids,
-            &ranks,
-            &raw_alloc_set,
-        ));
+        ) {
+            immutable_fields.entry(name).or_insert(fields);
+        }
         let mut impl_folds = Vec::new();
         for (path, op) in discover_foldable_const_lits(llbc) {
             if path.contains('<') {
@@ -2519,14 +2584,17 @@ pub fn link_transparent_scalar_types<L: std::borrow::Borrow<Llbc>>(llbcs: &[L]) 
     }
     discovered.sort_by(|a, b| a.0.cmp(&b.0));
     discovered.dedup();
-    raw_structs.sort();
-    raw_structs.dedup();
     raw_alloc.sort();
     raw_alloc.dedup();
     let foldable_cross = register_foldable_const_lits(foldable_cross);
+    link_raw_struct_paths(
+        llbcs,
+        &discovered,
+        &gc_struct_ids,
+        &immutable_fields,
+        &raw_alloc_set,
+    );
     for (llbc, impl_folds) in llbcs.iter().zip(foldable_impl) {
-        llbc.register_transparent_scalar_kinds(discovered.iter().cloned());
-        llbc.register_raw_struct_paths(raw_structs.iter().cloned());
         llbc.register_raw_alloc_flavor_paths(raw_alloc.iter().cloned());
         attach_foldable_const_lits(llbc, &foldable_cross);
         attach_foldable_const_lits(llbc, &impl_folds);

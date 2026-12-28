@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::codewriter::getslice::{LinkClasses, array_identity_of_base};
 use crate::codewriter::type_state::valuetype_to_concrete;
-use crate::flowspace::model::{ConstValue, Constant, Variable};
+use crate::flowspace::model::{ConstValue, Variable};
 use crate::front::result_exc::op_operand_vars;
 use crate::model::{
     BlockId, CallTarget, ConcreteType, ExitCase, ExitSwitch, FieldDescriptor, FunctionGraph, Link,
@@ -700,9 +700,7 @@ fn lower_site(graph: &mut FunctionGraph, d: usize, anchor_idx: usize) -> Result<
     }
     let init_arg = match &kind {
         IterKind::Range { start, .. } => LinkArg::Value(start.clone()),
-        IterKind::Slice { .. } | IterKind::Enumerate { .. } => {
-            LinkArg::Const(Constant::new(ConstValue::Int(0)))
-        }
+        IterKind::Slice { .. } | IterKind::Enumerate { .. } => LinkArg::from(ConstValue::Int(0)),
     };
     for bi in 0..graph.blocks.len() {
         for li in 0..graph.blocks[bi].exits.len() {

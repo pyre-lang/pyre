@@ -1014,9 +1014,7 @@ mod tests {
         let (target, _) = g.create_block_with_arg_vars(1);
         g.block_mut(entry).exits = vec![
             crate::model::Link::new_mixed(
-                vec![LinkArg::Const(crate::flowspace::model::Constant::new(
-                    ConstValue::UInt128(1),
-                ))],
+                vec![LinkArg::from(ConstValue::UInt128(1))],
                 target,
                 None,
             )
@@ -1588,9 +1586,7 @@ mod tests {
         let (target, _) = g.create_block_with_arg_vars(1);
         g.block_mut(entry).exits = vec![
             crate::model::Link::new_mixed(
-                vec![LinkArg::Const(crate::flowspace::model::Constant::new(
-                    ConstValue::float(1.0),
-                ))],
+                vec![LinkArg::from(ConstValue::float(1.0))],
                 target,
                 None,
             )

@@ -374,7 +374,7 @@ impl PackedLocalRow {
     /// Snapshot link words and the Repr annotation of each bound slot
     /// (`STORE_FAST` of a non-interior is seen-None).
     pub(in crate::front::mir) fn pack_bindings(row: &[Option<LocalValue>]) -> Self {
-        let mut bound = Vec::new();
+        let mut bound = Vec::with_capacity(row.iter().filter(|s| s.is_some()).count());
         let mut interiors = Vec::new();
         for (i, slot) in row.iter().enumerate() {
             let Some(value) = slot else {
@@ -701,26 +701,28 @@ pub(in crate::front::mir) struct PackedFrameState {
     pub(in crate::front::mir) reprs_complete: bool,
 }
 
-/// True when every packed `locals_w` cell is `Variable` at the same slot
+/// True when every bound `locals_w` cell is `Variable` at the same slot
 /// with the same id as `entries`. Unpack then leaves `locals_w` empty and
 /// `FrameState::locals_w_view` rebuilds it from `entries`.
 fn locals_w_matches_entries(
     entries: &[(u32, crate::flowspace::model::Variable)],
-    locals_w: &[(u32, crate::flowspace::model::Hlvalue)],
+    locals_w: &[Option<crate::flowspace::model::Hlvalue>],
 ) -> bool {
-    if entries.len() != locals_w.len() {
-        return false;
-    }
-    entries
+    let mut packed = locals_w
         .iter()
-        .zip(locals_w.iter())
-        .all(|((ei, ev), (li, lh))| {
-            *ei == *li
-                && matches!(
-                    lh,
-                    crate::flowspace::model::Hlvalue::Variable(v) if v.id() == ev.id()
-                )
-        })
+        .enumerate()
+        .filter_map(|(i, v)| v.as_ref().map(|v| (i as u32, v)));
+    entries.iter().all(|(ei, ev)| {
+        matches!(
+            packed.next(),
+            Some((li, lh))
+                if *ei == li
+                    && matches!(
+                        lh,
+                        crate::flowspace::model::Hlvalue::Variable(v) if v.id() == ev.id()
+                    )
+        )
+    }) && packed.next().is_none()
 }
 
 impl PackedFrameState {
@@ -731,23 +733,26 @@ impl PackedFrameState {
         reprs_complete: bool,
     ) -> Self {
         let entries_len = fs.entries.len();
-        let mut locals_w_len = fs.locals_w.len();
-        let entries: Vec<(u32, crate::flowspace::model::Variable)> =
-            std::mem::take(&mut fs.entries)
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, v)| v.map(|v| (i as u32, v)))
-                .collect();
-        let mut locals_w: Vec<(u32, crate::flowspace::model::Hlvalue)> =
-            std::mem::take(&mut fs.locals_w)
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, v)| v.map(|v| (i as u32, v)))
-                .collect();
-        if locals_w_matches_entries(&entries, &locals_w) {
-            locals_w.clear();
-            locals_w_len = 0;
+        let locals_w_unpacked_len = fs.locals_w.len();
+        let mut entries = Vec::with_capacity(fs.entries.iter().filter(|s| s.is_some()).count());
+        for (i, v) in std::mem::take(&mut fs.entries).into_iter().enumerate() {
+            if let Some(v) = v {
+                entries.push((i as u32, v));
+            }
         }
+        let matches = locals_w_matches_entries(&entries, &fs.locals_w);
+        let (locals_w, locals_w_len) = if matches {
+            let _ = std::mem::take(&mut fs.locals_w);
+            (Vec::new(), 0)
+        } else {
+            let mut packed = Vec::with_capacity(fs.locals_w.iter().filter(|s| s.is_some()).count());
+            for (i, v) in std::mem::take(&mut fs.locals_w).into_iter().enumerate() {
+                if let Some(v) = v {
+                    packed.push((i as u32, v));
+                }
+            }
+            (packed, locals_w_unpacked_len)
+        };
         Self {
             rest: fs,
             entries_len,

@@ -480,10 +480,10 @@ impl Holder {
                 // upstream callparse.py — `return self.value`
                 // (because the value is a Python tuple already).
                 let items = match value {
-                    ConstValue::Tuple(items) => items.clone(),
+                    ConstValue::Tuple(items) => items,
                     other => panic!("Holder::Const::items called on non-tuple value: {other:?}"),
                 };
-                items.into_iter().map(Holder::const_).collect()
+                items.iter().cloned().map(Holder::const_).collect()
             }
             Holder::NewTuple { holders, .. } => holders.clone(),
             other => panic!("Holder::items called on non-tuple holder: {other:?}"),
@@ -936,7 +936,7 @@ mod tests {
 
     #[test]
     fn const_holder_is_tuple_recognises_constvalue_tuple() {
-        let h = Holder::const_(ConstValue::Tuple(vec![
+        let h = Holder::const_(ConstValue::tuple(vec![
             ConstValue::Int(1),
             ConstValue::Int(2),
         ]));
@@ -977,7 +977,7 @@ mod tests {
 
     #[test]
     fn const_holder_items_returns_per_element_const_holders() {
-        let h = Holder::const_(ConstValue::Tuple(vec![
+        let h = Holder::const_(ConstValue::tuple(vec![
             ConstValue::Int(1),
             ConstValue::Int(2),
         ]));
@@ -1115,7 +1115,7 @@ mod tests {
     #[test]
     fn match_signature_stararg_unpacks_into_positional() {
         // 1 positional + stararg holding tuple-of-2 → 3 positional total.
-        let stararg = Holder::const_(ConstValue::Tuple(vec![
+        let stararg = Holder::const_(ConstValue::tuple(vec![
             ConstValue::Int(2),
             ConstValue::Int(3),
         ]));
@@ -1143,9 +1143,9 @@ mod tests {
 
     #[test]
     fn call_shape_from_const_decodes_simple_positional_only() {
-        let c = ConstValue::Tuple(vec![
+        let c = ConstValue::tuple(vec![
             ConstValue::Int(2),
-            ConstValue::Tuple(vec![]),
+            ConstValue::tuple(vec![]),
             ConstValue::Bool(false),
         ]);
         let shape = call_shape_from_const(&c).expect("shape decode");
@@ -1156,9 +1156,9 @@ mod tests {
 
     #[test]
     fn call_shape_from_const_decodes_star_present() {
-        let c = ConstValue::Tuple(vec![
+        let c = ConstValue::tuple(vec![
             ConstValue::Int(1),
-            ConstValue::Tuple(vec![ConstValue::byte_str("kw")]),
+            ConstValue::tuple(vec![ConstValue::byte_str("kw")]),
             ConstValue::Bool(true),
         ]);
         let shape = call_shape_from_const(&c).expect("shape decode");

@@ -232,7 +232,7 @@ fn _find_calls_from(
                 && let ConstValue::Graphs(graph_keys) = &c.value
             {
                 let trans_graphs = translator.graphs.borrow();
-                for key in graph_keys {
+                for key in graph_keys.iter() {
                     if let Some(g) = trans_graphs
                         .iter()
                         .find(|g| crate::flowspace::model::GraphKey::of(g).as_usize() == *key)

@@ -1876,9 +1876,7 @@ mod tests {
             .iter_mut()
             .find(|link| link.target == site_block)
             .unwrap();
-        self_link.args[0] = LinkArg::Const(crate::flowspace::model::Constant::new(
-            crate::flowspace::model::ConstValue::Int(7),
-        ));
+        self_link.args[0] = LinkArg::from(crate::flowspace::model::ConstValue::Int(7));
 
         assert_eq!(
             resolve_block_alias(&g, &phi),
@@ -1905,9 +1903,8 @@ mod tests {
         let root = resolve_block_alias(&g, &phi).unwrap();
         let unreachable = g.create_block();
         g.set_goto(unreachable, site_block, vec![root.clone()]);
-        g.block_mut(unreachable).exits[0].args[0] = LinkArg::Const(
-            crate::flowspace::model::Constant::new(crate::flowspace::model::ConstValue::Int(7)),
-        );
+        g.block_mut(unreachable).exits[0].args[0] =
+            LinkArg::from(crate::flowspace::model::ConstValue::Int(7));
 
         assert_eq!(
             resolve_block_alias(&g, &phi),

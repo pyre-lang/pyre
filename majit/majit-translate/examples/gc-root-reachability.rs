@@ -118,7 +118,7 @@ fn finding_fn_place(
     let Some(span) = llbc
         .fn_by_id(f.func)
         .and_then(|fd| llbc.span_data(&fd.item_meta.span))
-        .filter(|span| llbc.file_path(span.file_id) == Some(f.file.as_str()))
+        .filter(|span| llbc.file_path(u64::from(span.file_id)) == Some(f.file.as_str()))
     else {
         return Ok(None);
     };

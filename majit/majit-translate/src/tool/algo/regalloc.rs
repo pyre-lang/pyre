@@ -932,7 +932,10 @@ fn log_portal_ref_colors(graph: &FunctionGraph, coloring: &VarMap<usize>) {
                     funcptr: crate::model::CallFuncPtr::Target(target),
                     ..
                 } => format!("call:{target}"),
-                OpKind::FieldRead { field, .. } | OpKind::InteriorFieldRead { field, .. } => {
+                OpKind::FieldRead { field, .. } => {
+                    format!("field:{}", field.name)
+                }
+                OpKind::InteriorFieldRead { field, .. } => {
                     format!("field:{}", field.name)
                 }
                 OpKind::VableFieldRead { .. } => "vable".into(),
@@ -1002,9 +1005,8 @@ fn call_kind_mentions_scope(kind: &OpKind) -> bool {
 
 fn is_scope_load(kind: &OpKind) -> bool {
     match kind {
-        OpKind::FieldRead { field, .. } | OpKind::InteriorFieldRead { field, .. } => {
-            field.name == "scope"
-        }
+        OpKind::FieldRead { field, .. } => field.name == "scope",
+        OpKind::InteriorFieldRead { field, .. } => field.name == "scope",
         OpKind::VableFieldRead { .. } => true,
         _ => false,
     }

@@ -1980,7 +1980,12 @@ impl<'a> Lowering<'a> {
                             || tyref_option_of_rust_vec_item_kind(&dest, self.llbc).is_some();
                         site.result_rust_vec_lltype =
                             tyref_option_of_rust_vec_projection(&dest, self.llbc).map(|proj| {
-                                rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item))
+                                rust_vec_header_lltype(
+                                    proj.kind,
+                                    Some(&proj.annotation_item),
+                                    self.struct_fields,
+                                    &self.struct_layouts,
+                                )
                             });
                         site.result_scalar_niche =
                             !site.result_niche && tyref_option_nonzero_scalar(&dest, self.llbc);
@@ -2830,7 +2835,7 @@ impl<'a> Lowering<'a> {
     /// `Constant(bool, lltype.Bool)` for one `is_some` link slot.
     fn fn_niche_is_some_link_const(is_some: bool) -> crate::model::LinkArg {
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        crate::model::LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+        crate::model::LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
             crate::flowspace::model::ConstValue::Bool(is_some),
             LowLevelType::Bool,
         ))

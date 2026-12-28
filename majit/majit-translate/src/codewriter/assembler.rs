@@ -768,7 +768,7 @@ pub(crate) fn resolve_const_i_value(value: &ConstValue, callcontrol: Option<&Cal
         }
         ConstValue::ByteStr(bytes) if bytes.len() == 1 => bytes[0] as i64,
         ConstValue::SingleFloat(bits) => super::longlong::singlefloat2int(f32::from_bits(*bits)),
-        ConstValue::AddressAsInt(addr) => match addr {
+        ConstValue::AddressAsInt(addr) => match &**addr {
             crate::translator::rtyper::lltypesystem::lltype::_address::Null => 0,
             crate::translator::rtyper::lltypesystem::lltype::_address::IntCast(n) => *n,
             crate::translator::rtyper::lltypesystem::lltype::_address::Fake(_) => {
@@ -2752,7 +2752,7 @@ impl AssemblerEncode for Assembler {
                     self.current_graph_name.as_deref().unwrap_or("?"),
                     &describe_v_inst_from_var(base, &state.var_producers),
                 );
-                for fd in [field, mutate_field] {
+                for fd in [field, mutate_field.as_ref()] {
                     let descr_idx = self.emit_ready_descr(fielddescrof(
                         fd,
                         &crate::model::ValueType::Unknown,
@@ -5910,8 +5910,12 @@ pub(crate) fn is_unsupported_const_for_emit(
             | ConstValue::RInt(_, _, _)
             | ConstValue::SingleFloat(_)
             | ConstValue::Vtable { .. }
-            | ConstValue::LLAddress(_address::Null | _address::IntCast(_))
-            | ConstValue::AddressAsInt(_address::Null | _address::IntCast(_)) => false,
+            | ConstValue::LLAddress(_address::Null | _address::IntCast(_)) => false,
+            ConstValue::AddressAsInt(addr)
+                if matches!(**addr, _address::Null | _address::IntCast(_)) =>
+            {
+                false
+            }
             ConstValue::ByteStr(bytes) if bytes.len() == 1 => false,
             ConstValue::LLPtr(ptr) => {
                 if !ptr.nonzero() {
@@ -7650,8 +7654,7 @@ fn heuristic_struct_size_for_bh(cc: &CallControl, owner: &str) -> Option<usize> 
                 .map(|layout| layout.size)
                 .unwrap_or(std::mem::size_of::<usize>())
         } else {
-            let (_, field_type, size) =
-                type_flag_from_str(field_type_str, &cc.raw_alloc_flavor_structs);
+            let (_, field_type, size) = cc.type_flag(field_type_str, None);
             if field_type == majit_ir::value::Type::Void || size == 0 {
                 continue;
             }
@@ -8079,11 +8082,21 @@ pub(crate) fn fielddescrof(
         // out of the other's slot.  `descr.py:228` has no such split because
         // one walker answers both questions upstream; taking the position from
         // the attached list restores that.
+        //
+        // Two leaves can share a field_key at different offsets
+        // (`heaptracker.py get_fielddescr_index_in` / `all_fielddescrs`).
+        // Prefer the row that matches both the key and the resolved offset.
         if let Some(parent_spec) = parent.as_ref()
             && let Some(pos) = parent_spec
                 .all_fielddescrs
                 .iter()
-                .position(|spec| spec.field_key() == field_key)
+                .position(|spec| spec.field_key() == field_key && spec.offset == offset)
+                .or_else(|| {
+                    parent_spec
+                        .all_fielddescrs
+                        .iter()
+                        .position(|spec| spec.field_key() == field_key)
+                })
         {
             index_in_parent = Some(pos);
         } else if !found_parent_field
@@ -8147,7 +8160,7 @@ pub(crate) fn fielddescrof(
     // is `l.length`. A Rust `Vec<T>` is those two words inside the value.
     // `Box<[T]>` is a fat pointer: data word, then length word
     // (`fat_ptr_layout::probe`). Charon records neither split. Applied
-    // after the slot census so the parent slot stays the field's.
+    // after the slot census; a listed word then takes its own parent row.
     if let Some(part) = field.vec_part {
         let vec_layout = crate::vec_layout::probe();
         let fat_layout = crate::fat_ptr_layout::probe();
@@ -8234,6 +8247,17 @@ pub(crate) fn fielddescrof(
         field_flag = flag;
         is_field_signed = false;
         field_key = format!("{field_key}{suffix}");
+        // heaptracker.py get_fielddescr_index_in numbers a field by its own
+        // name. A parent that lists the words as separate rows must give
+        // each word that row; a one-row parent keeps the unsuffixed slot.
+        if let Some(parent_spec) = parent.as_ref()
+            && let Some(pos) = parent_spec
+                .all_fielddescrs
+                .iter()
+                .position(|spec| spec.field_key() == field_key && spec.offset == offset)
+        {
+            index_in_parent = Some(pos);
+        }
         // `.buf` / `.len` / fat-pointer words are a new layout, not the
         // parent field whose stored Acquire/Release stamps were copied above.
         load_is_acquire = false;
@@ -8541,7 +8565,7 @@ fn arraydescrof(
 /// `jtransform.py rewrite_op_getarrayitem` / `rewrite_op_setarrayitem` /
 /// `rewrite_op_getarraysize` put `vinfo.array_descrs[arrayindex]` on the op.
 fn vable_array_descr_from_op(
-    array_descr: &Option<crate::model::VableArrayDescr>,
+    array_descr: &Option<Box<crate::model::VableArrayDescr>>,
     array_index: usize,
 ) -> crate::jitcode::BhDescr {
     array_descr
@@ -9032,7 +9056,7 @@ pub(crate) fn host_header_layout() -> crate::call::StructLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flowspace::model::{ConstValue, HostObject};
+    use crate::flowspace::model::{ConstValue, Constant, HostObject};
     use crate::regalloc;
     use crate::test_support::mir_json;
     use crate::test_support::rtyping::initialized_rtyper;
@@ -10795,6 +10819,176 @@ mod tests {
             parent.as_ref().unwrap().all_fielddescrs[index_in_parent.unwrap()].offset,
             offset
         );
+    }
+
+    /// Two `w_class` rows: the descr for the second offset takes that
+    /// row's position (`heaptracker.py get_fielddescr_index_in`).
+    #[test]
+    fn fielddescrof_uses_the_w_class_row_at_the_resolved_offset() {
+        use crate::model::FieldDescriptor;
+
+        let parent = "dup_wclass_Parent";
+        let child = "dup_wclass_Child";
+        let cc = g9s3_layout_cc(&[
+            (parent, &[("w_class", "*mut u8")]),
+            (
+                child,
+                &[
+                    ("base", parent),
+                    ("w_function", "*mut u8"),
+                    ("w_self", "*mut u8"),
+                    ("w_class", "*mut u8"),
+                ],
+            ),
+        ]);
+        let spec = bh_size_spec_from_callcontrol(&cc, child).expect("child size spec");
+        let w_class_rows: Vec<(usize, usize)> = spec
+            .all_fielddescrs
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.field_key() == "w_class")
+            .map(|(i, row)| (i, row.offset))
+            .collect();
+        assert_eq!(
+            w_class_rows.len(),
+            2,
+            "parent list must have two w_class rows"
+        );
+        let (second_pos, second_offset) = w_class_rows[1];
+        let crate::jitcode::BhDescr::Field {
+            offset,
+            index_in_parent,
+            parent: Some(parent_spec),
+            ..
+        } = fielddescrof(
+            &FieldDescriptor::new("w_class", Some(child.to_string())),
+            &crate::model::ValueType::Ref(None),
+            Some(&cc),
+            true,
+        )
+        else {
+            panic!("fielddescrof must produce a field descriptor");
+        };
+        assert_eq!(offset, second_offset);
+        assert_eq!(index_in_parent, Some(second_pos));
+        assert_eq!(
+            parent_spec.all_fielddescrs[index_in_parent.unwrap()].offset,
+            offset
+        );
+    }
+
+    /// A fat word is numbered by its own listed row
+    /// (`heaptracker.py get_fielddescr_index_in`).
+    #[test]
+    fn fielddescrof_numbers_a_fat_word_by_its_own_row() {
+        use crate::call::CallControl;
+        use crate::model::{FieldDescriptor, VecFieldPart};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::{descr::ArrayFlag, value::Type};
+
+        let word = crate::layout::target_word_size();
+        let fat = crate::fat_ptr_layout::probe();
+        let mint = |cc: &CallControl, owner: &str, part: VecFieldPart| {
+            let ty = match part {
+                VecFieldPart::FatData => crate::model::ValueType::Ref(None),
+                _ => crate::model::ValueType::Unsigned,
+            };
+            let crate::jitcode::BhDescr::Field {
+                offset,
+                index_in_parent,
+                parent: Some(parent_spec),
+                ..
+            } = fielddescrof(
+                &FieldDescriptor::new("__pos_0", Some(owner.to_string())).with_vec_part(part),
+                &ty,
+                Some(cc),
+                true,
+            )
+            else {
+                panic!("fielddescrof must produce a field descriptor");
+            };
+            (offset, index_in_parent, parent_spec)
+        };
+
+        let split = "fat_word_rows::Holder";
+        let one = "fat_word_one::Holder";
+        let split_id = majit_ir::descr::StructId::from_canonical(split);
+        let one_id = majit_ir::descr::StructId::from_canonical(one);
+        let _registry = register_struct_ids_serialized(HashMap::from([
+            (split.to_string(), Some(split_id)),
+            (one.to_string(), Some(one_id)),
+        ]));
+        let mut split_cc = CallControl::new();
+        let mut split_fields = crate::front::StructFieldRegistry::default();
+        split_fields.fields.insert(
+            split.to_string(),
+            vec![
+                ("__pos_0".to_string(), "&[u8]".to_string()),
+                ("__pos_0.data".to_string(), "*const u8".to_string()),
+                ("__pos_0.len".to_string(), "usize".to_string()),
+            ],
+        );
+        split_cc.set_struct_fields(split_fields);
+        split_cc.set_struct_layout(
+            split_id,
+            struct_layout_of(
+                2 * word,
+                word,
+                GcKind::Gc,
+                &[
+                    ("__pos_0", 0, 2 * word, ArrayFlag::Pointer, Type::Ref),
+                    (
+                        "__pos_0.data",
+                        fat.data_offset,
+                        word,
+                        ArrayFlag::Pointer,
+                        Type::Ref,
+                    ),
+                    (
+                        "__pos_0.len",
+                        fat.len_offset,
+                        word,
+                        ArrayFlag::Unsigned,
+                        Type::Int,
+                    ),
+                ],
+            ),
+        );
+        let spec = bh_size_spec_from_callcontrol(&split_cc, split).expect("split size spec");
+        let data_pos = spec
+            .all_fielddescrs
+            .iter()
+            .position(|row| row.field_key() == "__pos_0.data" && row.offset == fat.data_offset)
+            .expect("parent list must have a data row");
+        let len_pos = spec
+            .all_fielddescrs
+            .iter()
+            .position(|row| row.field_key() == "__pos_0.len" && row.offset == fat.len_offset)
+            .expect("parent list must have a length row");
+        let (data_offset, data_index, data_parent) = mint(&split_cc, split, VecFieldPart::FatData);
+        assert_eq!(data_offset, fat.data_offset);
+        assert_eq!(data_index, Some(data_pos));
+        assert_eq!(
+            data_parent.all_fielddescrs[data_index.unwrap()].offset,
+            data_offset
+        );
+        let (len_offset, len_index, len_parent) = mint(&split_cc, split, VecFieldPart::FatLen);
+        assert_eq!(len_offset, fat.len_offset);
+        assert_eq!(len_index, Some(len_pos));
+        assert_eq!(
+            len_parent.all_fielddescrs[len_index.unwrap()].offset,
+            len_offset
+        );
+
+        let one_cc = two_word_fat_struct_callcontrol(one, one_id, "__pos_0");
+        let one_spec = bh_size_spec_from_callcontrol(&one_cc, one).expect("one-row size spec");
+        assert_eq!(one_spec.all_fielddescrs.len(), 1);
+        assert_eq!(one_spec.all_fielddescrs[0].field_key(), "__pos_0");
+        let one_pos = one_spec.all_fielddescrs[0].index_in_parent;
+        let (_, data_index, _) = mint(&one_cc, one, VecFieldPart::FatData);
+        assert_eq!(data_index, Some(one_pos));
+        let (_, len_index, _) = mint(&one_cc, one, VecFieldPart::FatLen);
+        assert_eq!(len_index, Some(one_pos));
     }
 
     #[test]
@@ -13157,11 +13351,11 @@ mod tests {
                     "listobject",
                     "ll_list_int_resize_hint_really",
                 ]),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Void,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![],
                 args_f: vec![],
@@ -13221,11 +13415,11 @@ mod tests {
             result: None,
             kind: OpKind::CallResidual {
                 funcptr: CallFuncPtr::Target(CallTarget::function_path(["helpers", "foo"])),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Void,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![arg],
                 args_f: vec![],
@@ -13292,11 +13486,11 @@ mod tests {
             result: None,
             kind: OpKind::CallResidual {
                 funcptr: CallFuncPtr::Target(CallTarget::function_path(["helpers", "foo"])),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Void,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![arg],
                 args_f: vec![],
@@ -13349,11 +13543,11 @@ mod tests {
             result: None,
             kind: OpKind::CallResidual {
                 funcptr: CallFuncPtr::Value(funcptr),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Void,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![arg],
                 args_f: vec![],
@@ -13410,11 +13604,11 @@ mod tests {
                     "unicodeobject",
                     "w_str_compute_index_storage",
                 ]),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Ref,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![arg.clone()],
                 args_f: vec![],
@@ -13481,11 +13675,11 @@ mod tests {
             kind: OpKind::ConditionalCallValue {
                 value: value.clone(),
                 funcptr: CallTarget::function_path(["rstr", "ll_strhash"]),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Int],
                     Type::Int,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![arg.clone()],
                 args_r: vec![],
                 args_f: vec![],
@@ -13652,7 +13846,7 @@ mod tests {
     #[test]
     fn encode_regorconst_source_threads_short_argcode() {
         use crate::flatten::{RegOrConst, Register};
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
 
         let mut asm = Assembler::new();
         let mut state = empty_state();
@@ -14777,12 +14971,12 @@ mod tests {
     fn resolve_const_i_address_as_int_null_and_intcast() {
         use crate::translator::rtyper::lltypesystem::lltype::_address;
         assert_eq!(
-            Assembler::resolve_const_i_value(&ConstValue::AddressAsInt(_address::Null), None),
+            Assembler::resolve_const_i_value(&ConstValue::address_as_int(_address::Null), None),
             0
         );
         assert_eq!(
             Assembler::resolve_const_i_value(
-                &ConstValue::AddressAsInt(_address::IntCast(41)),
+                &ConstValue::address_as_int(_address::IntCast(41)),
                 None
             ),
             41
@@ -14819,7 +15013,7 @@ mod tests {
         )
         .unwrap();
         Assembler::resolve_const_i_value(
-            &ConstValue::AddressAsInt(_address::Fake(Box::new(live))),
+            &ConstValue::address_as_int(_address::Fake(Box::new(live))),
             None,
         );
     }
@@ -15195,7 +15389,7 @@ mod tests {
             graph.startblock,
             OpKind::Call {
                 target: CallTarget::function_path(["jit_record_exact_value"]),
-                args: vec![LinkArg::from(value.clone()), LinkArg::Const(const_value)],
+                args: vec![LinkArg::from(value.clone()), LinkArg::from(const_value)],
                 result_ty: ValueType::Void,
             },
             false,
@@ -15221,7 +15415,7 @@ mod tests {
 
     #[test]
     fn assembles_record_exact_value_r_prebuilt_str_matches_emit_const_r() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::rstr::{
             STRPTR, const_str_cache_llstr, ll_strhash_value,
         };
@@ -15265,7 +15459,7 @@ mod tests {
 
     #[test]
     fn assembles_record_exact_value_r_null_ptr_to_null_ref() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::{self, LowLevelType};
 
         let LowLevelType::Ptr(objectptr) = crate::translator::rtyper::rclass::OBJECTPTR.clone()
@@ -15298,7 +15492,7 @@ mod tests {
 
     #[test]
     fn assembles_record_exact_value_i_int_constant_unchanged() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
         let (asm, body) = assemble_record_exact_value(
@@ -15895,7 +16089,10 @@ mod tests {
             graph.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(base_var.clone()),
-                mutate_field: FieldDescriptor::new("mutate_code", Some("Function".to_string())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_code",
+                    Some("Function".to_string()),
+                )),
             },
             false,
         );
@@ -15954,7 +16151,10 @@ mod tests {
             graph.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(base_var.clone()),
-                mutate_field: FieldDescriptor::new("mutate_code", Some("Function".to_string())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_code",
+                    Some("Function".to_string()),
+                )),
             },
             false,
         );
@@ -16030,7 +16230,10 @@ mod tests {
             graph.startblock,
             OpKind::JitForceQuasiImmutable {
                 base: LinkArg::Value(base_var.clone()),
-                mutate_field: FieldDescriptor::new("mutate_code", Some(owner.to_string())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_code",
+                    Some(owner.to_string()),
+                )),
             },
             false,
         );
@@ -16062,11 +16265,14 @@ mod tests {
         graph.push_op_var(
             graph.startblock,
             OpKind::JitForceQuasiImmutable {
-                base: LinkArg::Const(Constant::with_concretetype(
+                base: LinkArg::from(Constant::with_concretetype(
                     ConstValue::LLPtr(Box::new(null)),
                     crate::translator::rtyper::rclass::OBJECTPTR.clone(),
                 )),
-                mutate_field: FieldDescriptor::new("mutate_code", Some("Function".to_string())),
+                mutate_field: Box::new(FieldDescriptor::new(
+                    "mutate_code",
+                    Some("Function".to_string()),
+                )),
             },
             false,
         );
@@ -17118,7 +17324,7 @@ mod tests {
     #[test]
     fn assemble_setfield_const_int_uses_c_form() {
         use crate::flatten::flatten_graph;
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::jtransform::{GraphTransformConfig, Transformer};
         use crate::model::{FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType};
 
@@ -17134,7 +17340,7 @@ mod tests {
                 OpKind::FieldWrite {
                     base: base_var.clone(),
                     field: FieldDescriptor::new("x", Some("Point".into())),
-                    value: LinkArg::Const(Constant::new(ConstValue::Int(value))),
+                    value: LinkArg::from(ConstValue::Int(value)),
                     ty: ValueType::Unknown,
                 },
                 false,
@@ -17182,7 +17388,7 @@ mod tests {
     #[test]
     fn assemble_setfield_vable_const_int_uses_pool_form() {
         use crate::flatten::flatten_graph;
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::jtransform::{GraphTransformConfig, Transformer, VirtualizableFieldDescriptor};
         use crate::model::{FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType};
 
@@ -17200,7 +17406,7 @@ mod tests {
                 OpKind::FieldWrite {
                     base: base_var.clone(),
                     field: FieldDescriptor::new("depth", Some("Frame".into())),
-                    value: LinkArg::Const(Constant::new(ConstValue::Int(value))),
+                    value: LinkArg::from(ConstValue::Int(value)),
                     ty: ValueType::Int,
                 },
                 false,
@@ -19029,7 +19235,7 @@ mod tests {
                 .iter()
                 .flat_map(|block| &block.operations)
                 .find_map(|op| match &op.kind {
-                    OpKind::VableArrayLen { array_descr, .. } => array_descr.clone(),
+                    OpKind::VableArrayLen { array_descr, .. } => array_descr.clone().map(|d| *d),
                     _ => None,
                 });
             (rewritten, descr)
@@ -19244,7 +19450,7 @@ mod tests {
     #[test]
     fn vable_array_write_of_a_constant_encodes_the_pool_slot() {
         use crate::flatten::flatten_graph;
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::front::mir::release_declared_vable_array_address;
         use crate::jtransform::{GraphTransformConfig, Transformer, VirtualizableFieldDescriptor};
         use crate::model::{FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType};
@@ -19276,7 +19482,7 @@ mod tests {
             )
             .unwrap();
         assert!(release_declared_vable_array_address(&mut graph, &array));
-        let stored = LinkArg::Const(Constant::new(ConstValue::Int(0)));
+        let stored = LinkArg::from(ConstValue::Int(0));
         graph.push_op_var(
             graph.startblock,
             OpKind::ArrayWrite {
@@ -19873,7 +20079,7 @@ mod tests {
                 OpKind::InteriorFieldRead {
                     base: base.clone(),
                     index: index.clone(),
-                    field: FieldDescriptor::new("x", Some("Point".into())),
+                    field: Box::new(FieldDescriptor::new("x", Some("Point".into()))),
                     item_ty: ValueType::Int,
                     array_type_id: Some("Vec<Point>".into()),
                     array: Some(test_point_array()),
@@ -19934,7 +20140,7 @@ mod tests {
             OpKind::InteriorFieldWrite {
                 base: base.clone(),
                 index: index.clone(),
-                field: FieldDescriptor::new("p", Some("Point".into())),
+                field: Box::new(FieldDescriptor::new("p", Some("Point".into()))),
                 value: crate::model::LinkArg::Value(value.clone()),
                 item_ty: ValueType::Ref(None),
                 array_type_id: Some("Vec<Point>".into()),
@@ -19994,7 +20200,7 @@ mod tests {
                 OpKind::InteriorFieldRead {
                     base: base.clone(),
                     index: index.clone(),
-                    field: FieldDescriptor::new("x", Some("Missing".into())),
+                    field: Box::new(FieldDescriptor::new("x", Some("Missing".into()))),
                     item_ty: ValueType::Int,
                     array_type_id: Some("Vec<Missing>".into()),
                     array: Some(test_missing_array()),

@@ -1161,7 +1161,7 @@ pub(super) fn forget_block(raw: *mut CPyObject) {
 /// belong to the rawrefcount C graph: treating a short-lived bound method's
 /// `m_self` as an outside reference keeps its receiver alive for an extra
 /// collection, which is observable for `_cffi_backend.FFI` and its type cache.
-pub(super) fn mirror_edges(edges: &mut Vec<(usize, Vec<usize>)>) {
+pub(super) fn mirror_edges(blocks: &[usize], edges: &mut Vec<(usize, Vec<usize>)>) {
     // `c_edges` holds the collector. `as_pyobj` would `create_ref` the
     // carrier types and allocate their `tp_mro` tuples
     // (`describe_interpreter_type`). incminimark.py
@@ -1172,7 +1172,7 @@ pub(super) fn mirror_edges(edges: &mut Vec<(usize, Vec<usize>)>) {
     if function == 0 && method == 0 {
         return;
     }
-    for address in pyobject::entered_blocks() {
+    for &address in blocks {
         let raw = address as *mut CPyObject;
         let tp = unsafe { (*raw).ob_type } as usize;
         if tp != function && tp != method {

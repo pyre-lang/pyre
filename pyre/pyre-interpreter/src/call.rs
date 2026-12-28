@@ -1293,6 +1293,99 @@ pub fn sortkey_portal_runner(
     }
 }
 
+/// What `update_set_driver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum UpdateSetJitExit {
+    /// `jitexc.py DoneWithThisFrameVoid`: the portal returns.
+    DoneWithThisFrameVoid,
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds.
+    ContinueRunningNormally {
+        tp: PyObjectRef,
+        w_iter: PyObjectRef,
+        w_set: PyObjectRef,
+        w_item: PyObjectRef,
+        wrap_hash_error: i64,
+    },
+}
+
+/// jd8 (`setobject.py` `update_set_driver`) merge-point hook.
+/// `strategy` is the address of `W_SetObject.strategy`; `tp` is
+/// `iterator_greenkey`; `w_iter` / `w_set` / `w_item` / `wrap_hash_error`
+/// are the `reds='auto'` values live at the marker.
+type UpdateSetMergeFn = fn(
+    strategy: i64,
+    tp: PyObjectRef,
+    w_iter: PyObjectRef,
+    w_set: PyObjectRef,
+    w_item: PyObjectRef,
+    wrap_hash_error: i64,
+) -> Option<Box<UpdateSetJitExit>>;
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static UPDATE_SET_MERGE_HOOK: UpdateSetMergeFn);
+
+pub fn register_update_set_merge_hook(f: UpdateSetMergeFn) {
+    UPDATE_SET_MERGE_HOOK.set_first(f);
+}
+
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameVoid` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `UpdateSetJitDriver::jit_merge_point`.
+#[inline]
+pub fn update_set_merge_point(
+    strategy: i64,
+    tp: PyObjectRef,
+    w_iter: PyObjectRef,
+    w_set: PyObjectRef,
+    w_item: PyObjectRef,
+    wrap_hash_error: i64,
+) -> Option<Box<UpdateSetJitExit>> {
+    UPDATE_SET_MERGE_HOOK
+        .get()
+        .and_then(|f| f(strategy, tp, w_iter, w_set, w_item, wrap_hash_error))
+}
+
+/// `warmspot.py rewrite_jit_merge_point` for `update_set_driver`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
+type UpdateSetPortalRunnerFn =
+    fn(PyObjectRef, PyObjectRef, PyObjectRef, PyObjectRef, i64) -> Result<(), crate::PyError>;
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static UPDATE_SET_PORTAL_RUNNER_HOOK: UpdateSetPortalRunnerFn);
+
+pub fn register_update_set_portal_runner_hook(f: UpdateSetPortalRunnerFn) {
+    UPDATE_SET_PORTAL_RUNNER_HOOK.set_first(f);
+}
+
+/// `warmspot.py ll_portal_runner` for `update_set_driver`. Falls back to
+/// [`crate::objspace::std::setobject::update_set_portal`] when the JIT has
+/// not installed a runner.
+#[inline]
+pub fn update_set_portal_runner(
+    tp: PyObjectRef,
+    w_iter: PyObjectRef,
+    w_set: PyObjectRef,
+    w_item: PyObjectRef,
+    wrap_hash_error: i64,
+) -> Result<(), crate::PyError> {
+    match UPDATE_SET_PORTAL_RUNNER_HOOK.get() {
+        Some(f) => f(tp, w_iter, w_set, w_item, wrap_hash_error),
+        None => crate::objspace::std::setobject::update_set_portal(
+            tp,
+            w_iter,
+            w_set,
+            w_item,
+            wrap_hash_error,
+        ),
+    }
+}
+
 /// jd0 (`pypyjitdriver`) portal runner. Twin of [`unpack_portal_runner`] /
 /// [`sortkey_portal_runner`], with Recursive polarity: `guess_call_kind`
 /// classifies a direct call of this name as `recursive` because it is

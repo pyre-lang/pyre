@@ -1013,7 +1013,7 @@ mod tests {
         ssa.insns.push(FlatOp::op(SpaceOperation {
             kind: OpKind::CallResidual {
                 funcptr: CallFuncPtr::Target(funcptr),
-                descriptor,
+                descriptor: Box::new(descriptor),
                 args_i: vec![int_arg],
                 args_r: vec![ref_arg],
                 args_f: vec![],

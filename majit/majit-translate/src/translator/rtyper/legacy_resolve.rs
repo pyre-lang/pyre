@@ -1476,7 +1476,7 @@ mod tests {
             crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Void,
         );
         graph.blocks[entry.0].exits.push(Link::new_mixed(
-            vec![LinkArg::Const(void_none)],
+            vec![LinkArg::from(void_none)],
             target,
             None,
         ));
@@ -1536,18 +1536,8 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         branch_start_to_preds(&mut graph, pred1, pred2);
-        graph.set_goto_mixed(
-            pred1,
-            join,
-            vec![LinkArg::Const(crate::flowspace::model::Constant::new(left))],
-        );
-        graph.set_goto_mixed(
-            pred2,
-            join,
-            vec![LinkArg::Const(crate::flowspace::model::Constant::new(
-                right,
-            ))],
-        );
+        graph.set_goto_mixed(pred1, join, vec![LinkArg::from(left)]);
+        graph.set_goto_mixed(pred2, join, vec![LinkArg::from(right)]);
         graph.set_return(join, Some(phi.clone()));
         (graph, phi)
     }
@@ -1629,11 +1619,7 @@ mod tests {
         *src_var.annotation.borrow_mut() = Some(Rc::new(s_pbc));
 
         branch_start_to_preds(&mut graph, pred1, pred2);
-        graph.set_goto_mixed(
-            pred1,
-            join,
-            vec![LinkArg::Const(crate::flowspace::model::Constant::new(c))],
-        );
+        graph.set_goto_mixed(pred1, join, vec![LinkArg::from(c)]);
         graph.set_goto(pred2, join, vec![src_var]);
         graph.set_return(join, Some(phi.clone()));
 

@@ -269,9 +269,9 @@ fn list_ll_setitem_fast(
     val: LowLevelValue,
 ) -> Result<(), TyperError> {
     match &result._TYPE.TO {
-        PtrTarget::Array(_) | PtrTarget::FixedSizeArray(_) => {
-            result.setitem(index, val).map_err(TyperError::message)
-        }
+        PtrTarget::Array(_) | PtrTarget::FixedSizeArray(_) => result
+            .setitem(index as i64, val)
+            .map_err(TyperError::message),
         PtrTarget::Struct(_) => {
             let items_val = result.getattr("items").map_err(TyperError::message)?;
             let LowLevelValue::Ptr(mut items_ptr) = items_val else {
@@ -279,7 +279,9 @@ fn list_ll_setitem_fast(
                     "list convert_const: items field is not a pointer, got {items_val:?}"
                 )));
             };
-            items_ptr.setitem(index, val).map_err(TyperError::message)
+            items_ptr
+                .setitem(index as i64, val)
+                .map_err(TyperError::message)
         }
         other => Err(TyperError::message(format!(
             "list convert_const: ll_setitem_fast on unexpected pointer target {other:?}"
@@ -5457,7 +5459,8 @@ fn emit_delslice_resize(
     }
 }
 
-fn emit_debug_assert(block: &BlockRef, cond: Variable, msg: &'static str) {
+/// `ll_assert(cond, msg)` (`rtyper/debug.py`).
+pub(crate) fn emit_debug_assert(block: &BlockRef, cond: Variable, msg: &'static str) {
     block.borrow_mut().operations.push(SpaceOperation::new(
         "debug_assert",
         vec![
@@ -8100,7 +8103,7 @@ fn emit_get_raw_buf(
         "adr_add",
         vec![
             Hlvalue::Variable(adr),
-            constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+            constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
         ],
         Hlvalue::Variable(buf.clone()),
     ));

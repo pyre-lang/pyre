@@ -7214,7 +7214,13 @@ impl<'a> Lowering<'a> {
                         vec![args[0].clone(), len],
                         self.value_type_of(&dest_ty),
                     );
-                    stamp_rust_vec_header(&result, &dest_ty, self.llbc);
+                    stamp_rust_vec_header(
+                        &result,
+                        &dest_ty,
+                        self.llbc,
+                        self.struct_fields,
+                        &self.struct_layouts,
+                    );
                     result
                 }
                 "core::slice::<Impl>::swap" if repeat_recv => {
@@ -8473,9 +8479,8 @@ fn push_spilled_object_vec_header(
         result: Some(header.clone()),
         kind: crate::model::cast_instance_call("Vec<*mut PyObject>", address),
     });
-    header.set_concretetype(Some(rust_vec_header_lltype(
-        majit_ir::rvec::VecItemKind::Ref,
-        Some("*mut PyObject"),
+    header.set_concretetype(Some(crate::translator::rtyper::rrustvec::rust_vec_lltype(
+        &crate::translator::rtyper::lltypesystem::lltype::GCREF,
     )));
     header
 }
@@ -9545,13 +9550,21 @@ pub(in crate::front::mir) fn tyref_rust_vec_layout(
 pub(crate) fn rust_vec_header_lltype(
     kind: majit_ir::rvec::VecItemKind,
     item_spelling: Option<&str>,
+    struct_fields: Option<&crate::front::StructFieldRegistry>,
+    struct_layouts: &crate::codewriter::call::StructLayoutTable,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
     use crate::translator::rtyper::rrustvec::rust_vec_lltype;
     let item = match kind {
         majit_ir::rvec::VecItemKind::Int => match item_spelling {
             Some("usize" | "u64") => LowLevelType::Unsigned,
-            _ => LowLevelType::Signed,
+            Some(spelling) => crate::annotator::bookkeeper::raw_pointer_lltype(
+                struct_fields,
+                struct_layouts,
+                spelling,
+            )
+            .unwrap_or(LowLevelType::Signed),
+            None => LowLevelType::Signed,
         },
         majit_ir::rvec::VecItemKind::Float => LowLevelType::Float,
         majit_ir::rvec::VecItemKind::Ref => {
@@ -9576,6 +9589,8 @@ pub(in crate::front::mir) fn stamp_rust_vec_header(
     var: &crate::flowspace::model::Variable,
     ty: &TyRef,
     llbc: &Llbc,
+    struct_fields: Option<&crate::front::StructFieldRegistry>,
+    struct_layouts: &crate::codewriter::call::StructLayoutTable,
 ) {
     let Some(proj) = tyref_rust_vec_projection(ty, llbc) else {
         return;
@@ -9586,6 +9601,8 @@ pub(in crate::front::mir) fn stamp_rust_vec_header(
     var.set_concretetype(Some(rust_vec_header_lltype(
         proj.kind,
         Some(&proj.annotation_item),
+        struct_fields,
+        struct_layouts,
     )));
 }
 
@@ -9599,12 +9616,19 @@ pub(in crate::front::mir) fn stamp_rust_vec_header_force(
     var: &crate::flowspace::model::Variable,
     ty: &TyRef,
     llbc: &Llbc,
+    struct_fields: Option<&crate::front::StructFieldRegistry>,
+    struct_layouts: &crate::codewriter::call::StructLayoutTable,
 ) {
     let Some(kind) = tyref_rust_vec_item_kind(ty, llbc) else {
         return;
     };
     let spelling = tyref_rust_vec_item_spelling(ty, llbc);
-    var.set_concretetype(Some(rust_vec_header_lltype(kind, spelling.as_deref())));
+    var.set_concretetype(Some(rust_vec_header_lltype(
+        kind,
+        spelling.as_deref(),
+        struct_fields,
+        struct_layouts,
+    )));
 }
 
 /// RegularCall dest of a by-value object `Vec`: force the raw header when
@@ -9616,6 +9640,8 @@ pub(in crate::front::mir) fn stamp_by_value_object_vec_call_dest(
     dest_ty: &TyRef,
     result_ty: &crate::model::ValueType,
     llbc: &Llbc,
+    struct_fields: Option<&crate::front::StructFieldRegistry>,
+    struct_layouts: &crate::codewriter::call::StructLayoutTable,
 ) {
     let object_vec = tyref_is_by_value_object_pointer_vec(dest_class_ty, llbc)
         || tyref_is_by_value_object_pointer_vec(dest_ty, llbc);
@@ -9625,11 +9651,11 @@ pub(in crate::front::mir) fn stamp_by_value_object_vec_call_dest(
             crate::model::ValueType::Int | crate::model::ValueType::Unsigned
         )
     {
-        stamp_rust_vec_header_force(var, dest_class_ty, llbc);
-        stamp_rust_vec_header_force(var, dest_ty, llbc);
+        stamp_rust_vec_header_force(var, dest_class_ty, llbc, struct_fields, struct_layouts);
+        stamp_rust_vec_header_force(var, dest_ty, llbc, struct_fields, struct_layouts);
     } else {
-        stamp_rust_vec_header(var, dest_class_ty, llbc);
-        stamp_rust_vec_header(var, dest_ty, llbc);
+        stamp_rust_vec_header(var, dest_class_ty, llbc, struct_fields, struct_layouts);
+        stamp_rust_vec_header(var, dest_ty, llbc, struct_fields, struct_layouts);
     }
 }
 
@@ -9832,6 +9858,36 @@ fn rust_vec_one_word_copy_struct_physical(ty: &TyRef, llbc: &Llbc) -> Option<Str
     Some(rust_vec_one_word_copy_struct_item(ty, llbc)?.physical)
 }
 
+/// `*mut T` spelling of a `Vec` item that points to a raw
+/// struct or enum (`Llbc::is_raw_pointee_path`) or is `void *`, with the declaring crate and the
+/// type arguments of `T`. `history.py` `getkind` of a `Ptr`
+/// whose `TO._gckind` is `'raw'` is `'int'`; the pointee's declaration
+/// answers that, the item spelling does not.
+///
+/// `*const T` and `*mut T` are one spelling. A Rust `*mut T` coerces to
+/// `*const T` without a cast, and `rffi.py` `CONST_VOIDP` differs from
+/// `VOIDP` only in how C renders it.
+fn rust_vec_raw_struct_ptr_item(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    let item = rust_vec_item_tyref(ty, llbc)?;
+    let item = tyref_node(&item, llbc).and_then(|node| strip_ty_indirections(node, llbc))?;
+    let pointee = strip_ty_indirections(item.get("RawPtr")?.as_array()?.first()?, llbc)
+        .and_then(|node| type_node_peel_aliases_subst(node, llbc))?;
+    let pointee = pointee.as_ref();
+    let path = llbc
+        .type_by_id(adt_node_def_id(pointee)?)?
+        .item_meta
+        .name_path_str();
+    if !llbc.is_raw_pointee_path(path)
+        && !crate::annotator::bookkeeper::is_c_void_leaf_spelling(path)
+    {
+        return None;
+    }
+    Some(format!(
+        "*mut {}",
+        instantiated_decl_spelling(pointee, path, llbc)
+    ))
+}
+
 /// Logical item of a `&[T]` / `&mut [T]` whose item is a one-word `Copy`
 /// struct ([`one_word_copy_struct_item`]).
 pub(in crate::front::mir) fn pair_slice_one_word_copy_struct_item(
@@ -9865,10 +9921,13 @@ pub(in crate::front::mir) fn tyref_rust_vec_class_root(ty: &TyRef, llbc: &Llbc) 
 
 /// AST spelling of a one-word `alloc::vec::Vec<T>`, by value, behind a
 /// borrow, or behind a raw pointer. `None` when the items are not one word.
-/// A one-word `Copy` struct item is recorded as `Vec<{physical}>`.
+/// A one-word `Copy` struct item is recorded as `Vec<{physical}>`, a raw
+/// struct pointer item under the registered owner path of its pointee.
 pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> Option<String> {
-    if let Some(physical) = rust_vec_one_word_copy_struct_physical(ty, llbc) {
-        return Some(format!("Vec<{physical}>"));
+    if let Some(item) = rust_vec_one_word_copy_struct_physical(ty, llbc)
+        .or_else(|| rust_vec_raw_struct_ptr_item(ty, llbc))
+    {
+        return Some(format!("Vec<{item}>"));
     }
     let node = tyref_rust_vec_adt_node(ty, llbc)?;
     let ast = charon_type_value_to_ast_string(node, llbc, 0);
@@ -10068,6 +10127,12 @@ pub(in crate::front::mir) fn tyref_rust_vec_projection(
         return Some(RustVecProjection {
             kind: majit_ir::rvec::VecItemKind::Int,
             annotation_item: physical,
+        });
+    }
+    if let Some(annotation_item) = rust_vec_raw_struct_ptr_item(ty, llbc) {
+        return Some(RustVecProjection {
+            kind: majit_ir::rvec::VecItemKind::Int,
+            annotation_item,
         });
     }
     if let Some(ast) = tyref_one_word_vec_ast(ty, llbc) {

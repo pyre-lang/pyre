@@ -314,8 +314,7 @@ pub unsafe extern "C" fn PySequence_Fast(
 /// no item array of its own, so the length comes from the interpreter object.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PySequence_Fast_GET_SIZE(object: *mut CPyObject) -> isize {
-    let value = unsafe { pyobject::from_ref(object) };
-    if unsafe { !value.is_null() && pyre_object::is_tuple(value) } {
+    if super::tupleobject::is_tuple_mirror(object) {
         return unsafe { super::tupleobject::PyTuple_Size(object) };
     }
     unsafe { super::listobject::PyList_Size(object) }
@@ -327,8 +326,7 @@ pub unsafe extern "C" fn PySequence_Fast_GET_ITEM(
     object: *mut CPyObject,
     index: isize,
 ) -> *mut CPyObject {
-    let value = unsafe { pyobject::from_ref(object) };
-    if unsafe { !value.is_null() && pyre_object::is_tuple(value) } {
+    if super::tupleobject::is_tuple_mirror(object) {
         return unsafe { super::tupleobject::PyTuple_GetItem(object, index) };
     }
     unsafe { super::listobject::PyList_GetItem(object, index) }
@@ -344,8 +342,7 @@ pub unsafe extern "C" fn PySequence_Fast_GET_ITEM(
 /// exactly as it borrows from `ob_item` upstream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PySequence_Fast_ITEMS(object: *mut CPyObject) -> *mut *mut CPyObject {
-    let value = unsafe { pyobject::from_ref(object) };
-    if unsafe { !value.is_null() && pyre_object::is_tuple(value) } {
+    if super::tupleobject::is_tuple_mirror(object) {
         // A tuple's `ob_item` is where it is for as long as the tuple lives,
         // so the array is the one `PyTuple_GET_ITEM` hands out rather than a
         // second one that would leave the first pointing at nothing.

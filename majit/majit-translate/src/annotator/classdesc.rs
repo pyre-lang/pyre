@@ -1041,7 +1041,7 @@ impl InstanceSource {
                     result.push(value.as_text().unwrap().to_string())
                 }
                 ConstValue::Tuple(items) => {
-                    for item in items {
+                    for item in items.iter() {
                         match item {
                             value if value.as_text().is_some() => {
                                 result.push(value.as_text().unwrap().to_string())
@@ -4371,7 +4371,7 @@ mod tests {
         let cls = HostObject::new_class("pkg.X", vec![base]);
         cls.class_set(
             "__slots__",
-            ConstValue::Tuple(vec![ConstValue::byte_str("slot_a")]),
+            ConstValue::tuple(vec![ConstValue::byte_str("slot_a")]),
         );
         let obj = HostObject::new_instance(cls, vec![]);
         obj.instance_set("dyn", ConstValue::Int(1)).unwrap();
@@ -4552,7 +4552,7 @@ mod tests {
         let cls = HostObject::new_class("pkg.Immut", vec![]);
         cls.class_set(
             "_immutable_fields_",
-            ConstValue::Tuple(vec![ConstValue::byte_str("a"), ConstValue::byte_str("b")]),
+            ConstValue::tuple(vec![ConstValue::byte_str("a"), ConstValue::byte_str("b")]),
         );
         let desc_rc = ClassDesc::new(&bk, cls, None, None, None).unwrap();
         let cd = desc_rc.borrow();
@@ -4602,7 +4602,7 @@ mod tests {
         let cls = HostObject::new_class("pkg.Slotted", vec![]);
         cls.class_set(
             "__slots__",
-            ConstValue::Tuple(vec![ConstValue::byte_str("x"), ConstValue::byte_str("y")]),
+            ConstValue::tuple(vec![ConstValue::byte_str("x"), ConstValue::byte_str("y")]),
         );
         let desc_rc = ClassDesc::new(&bk, cls, None, None, None).unwrap();
         let cd = desc_rc.borrow();
@@ -4833,7 +4833,7 @@ mod tests {
         let cls = HostObject::new_class("pkg.C", vec![]);
         cls.class_set(
             "_immutable_fields_",
-            ConstValue::Tuple(vec![ConstValue::byte_str("lst[*]")]),
+            ConstValue::tuple(vec![ConstValue::byte_str("lst[*]")]),
         );
         let desc = ClassDesc::new(&bk, cls, None, None, None).unwrap();
         let s_list = SomeValue::List(SomeList::new(ListDef::new(

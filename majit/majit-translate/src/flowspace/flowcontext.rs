@@ -51,8 +51,8 @@ use rustpython_compiler_core::bytecode::oparg::VarNums;
 
 use super::argument::{CallShape, CallSpec};
 use super::bytecode::{
-    BinaryOperator, BytecodeCorruption, ComparisonOperator, ConstantData, ExceptionTableEntry,
-    HostCode, Instruction, MakeFunctionFlag,
+    BinaryOperator, BytecodeCorruption, ComparisonOperator, ExceptionTableEntry, HostCode,
+    Instruction, MakeFunctionFlag,
 };
 use super::framestate::{FrameState, StackElem};
 use super::model::{
@@ -372,9 +372,9 @@ fn import_name_name_index(oparg: u32) -> usize {
 }
 
 fn build_call_shape_constant(shape: &CallShape) -> Hlvalue {
-    Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![
+    Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![
         ConstValue::Int(shape.shape_cnt as i64),
-        ConstValue::Tuple(shape.shape_keys.iter().map(ConstValue::byte_str).collect()),
+        ConstValue::tuple(shape.shape_keys.iter().map(ConstValue::byte_str).collect()),
         ConstValue::Bool(shape.shape_star),
     ])))
 }
@@ -853,6 +853,9 @@ pub enum FlowContextError {
     StopFlowing,
     BytecodeCorruption(BytecodeCorruption),
     Flowing(FlowingError),
+    /// A `RuntimeError` of the host that no `except` of the flow space covers,
+    /// like the one of the `%r` in `PureOperation.constfold`.
+    RuntimeError(String),
     Signal(Box<FlowSignal>),
 }
 
@@ -1641,9 +1644,7 @@ impl FlowContext {
                 "constant index {index} out of range"
             )))
         })?;
-        Ok(Hlvalue::Constant(Constant::new(Self::host_const_value(
-            constant,
-        )?)))
+        Ok(Hlvalue::Constant(Constant::new(constant.clone())))
     }
 
     pub fn getname_u(&self, index: usize) -> Result<&str, FlowContextError> {
@@ -1670,7 +1671,7 @@ impl FlowContext {
                 value: ConstValue::Tuple(items),
                 ..
             }) => items
-                .into_iter()
+                .iter()
                 .map(|item| {
                     item.as_text().map(str::to_owned).ok_or_else(|| {
                         FlowContextError::Flowing(FlowingError::new(format!(
@@ -1682,47 +1683,6 @@ impl FlowContext {
             other => Err(FlowContextError::Flowing(FlowingError::new(format!(
                 "CALL_KW expected tuple constant, got {other:?}"
             )))),
-        }
-    }
-
-    pub(crate) fn host_const_value(
-        constant: &ConstantData,
-    ) -> Result<ConstValue, FlowContextError> {
-        match constant {
-            ConstantData::Boolean { value } => Ok(ConstValue::Bool(*value)),
-            ConstantData::Integer { value } => {
-                let value = i64::try_from(value.clone()).map_err(|_| {
-                    FlowContextError::Flowing(FlowingError::new(format!(
-                        "integer constant does not fit in i64: {value}"
-                    )))
-                })?;
-                Ok(ConstValue::Int(value))
-            }
-            ConstantData::Float { value } => Ok(ConstValue::float(*value)),
-            ConstantData::None => Ok(ConstValue::None),
-            ConstantData::Str { value } => Ok(ConstValue::uni_str(value.to_string())),
-            ConstantData::Bytes { value } => Ok(ConstValue::byte_str(value)),
-            ConstantData::Tuple { elements } => {
-                let mut out = Vec::with_capacity(elements.len());
-                for element in elements {
-                    out.push(Self::host_const_value(element)?);
-                }
-                Ok(ConstValue::Tuple(out))
-            }
-            ConstantData::Code { code } => {
-                Ok(ConstValue::Code(Box::new(HostCode::from_code(code))))
-            }
-            // upstream `Constant.value` can hold an arbitrary Python object.
-            // In the Rust port, variants other than bool / int / float / None /
-            // str / bytes / tuple / code (frozenset, complex, and so on) are
-            // not structurally converted yet, but the value must be kept, so
-            // it is wrapped with `HostObject::new_opaque`. Flowspace's
-            // structural-analysis path leaves the opaque object in the
-            // Constant, and the annotator can look at it again when needed.
-            other => {
-                let qualname = format!("opaque-{other:?}");
-                Ok(ConstValue::HostObject(HostObject::new_opaque(qualname)))
-            }
         }
     }
 
@@ -2194,7 +2154,7 @@ impl FlowContext {
         // RuntimeError, so `except StackOverflow:` is handled directly by the
         // simple-class branch above). No substitute is needed.
         if let ConstValue::Tuple(elements) = check_value {
-            for klass in elements {
+            for klass in elements.iter() {
                 let w_klass = Hlvalue::Constant(Constant::new(klass.clone()));
                 if self.exception_match(w_exc_type, &w_klass)? {
                     return Ok(true);
@@ -2491,9 +2451,7 @@ impl FlowContext {
                                 Hlvalue::Constant(Constant {
                                     value: ConstValue::List(items),
                                     ..
-                                }) => Hlvalue::Constant(Constant::new(ConstValue::Tuple(
-                                    items.as_ref().clone(),
-                                ))),
+                                }) => Hlvalue::Constant(Constant::new(ConstValue::tuple(items.as_ref().clone()))),
                                 other => self.record_pure_op("list_to_tuple", vec![other])?,
                             }
                         }
@@ -2610,7 +2568,7 @@ impl FlowContext {
                                 Hlvalue::Variable(_) => unreachable!(),
                             })
                             .collect();
-                        Hlvalue::Constant(Constant::new(ConstValue::Tuple(elements)))
+                        Hlvalue::Constant(Constant::new(ConstValue::tuple(elements)))
                     } else {
                         self.record_pure_op("newtuple", items)?
                     };
@@ -3277,8 +3235,8 @@ impl FlowContext {
                                 Hlvalue::Constant(Constant {
                                     value: ConstValue::Tuple(items),
                                     ..
-                                }) => items.into_iter().map(Constant::new).collect(),
-                                Hlvalue::Constant(Constant {
+                                })
+                                | Hlvalue::Constant(Constant {
                                     value: ConstValue::List(items),
                                     ..
                                 }) => items.iter().cloned().map(Constant::new).collect(),
@@ -3566,7 +3524,9 @@ mod test {
             .constants
             .iter()
             .find_map(|constant| match constant {
-                ConstantData::Code { code } => Some((**code).clone()),
+                rustpython_compiler_core::bytecode::ConstantData::Code { code } => {
+                    Some((**code).clone())
+                }
                 _ => None,
             })
             .expect("source should contain a function body")
@@ -3617,6 +3577,28 @@ mod test {
             .make_recorder(),
         );
         ctx
+    }
+
+    #[test]
+    fn loads_of_one_constant_give_the_same_object() {
+        let ctx = flow_context("def f():\n    return (1, 2.5, 1 << 70)\n");
+        let load = |index| match ctx.getconstant_w(index).expect("a constant") {
+            Hlvalue::Constant(constant) => constant.value,
+            other => panic!("not a constant: {other:?}"),
+        };
+        let index = (0..ctx.pycode.consts.len())
+            .find(|&index| matches!(load(index), ConstValue::Tuple(_)))
+            .expect("the tuple");
+        assert!(load(index).object_is(&load(index)));
+        // An integer beyond the machine word is a `long`, which the annotator
+        // rejects.
+        let ConstValue::Tuple(items) = load(index) else {
+            unreachable!()
+        };
+        assert_eq!(
+            items[2],
+            ConstValue::Long(malachite_bigint::BigInt::from(1i128 << 70))
+        );
     }
 
     #[test]
@@ -3749,7 +3731,7 @@ mod test {
                 .unwrap()
         );
         assert!(
-            !ctx.guessbool(Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![]))))
+            !ctx.guessbool(Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![]))))
                 .unwrap()
         );
     }
@@ -3790,7 +3772,7 @@ mod test {
         assert!(
             ctx.exception_match(
                 &exception_class_value("ValueError"),
-                &Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![
+                &Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![
                     ConstValue::HostObject(HOST_ENV.lookup_builtin("ImportError").unwrap()),
                     ConstValue::HostObject(HOST_ENV.lookup_builtin("ValueError").unwrap()),
                 ]))),
@@ -3892,7 +3874,7 @@ mod test {
         let mut ctx = flow_context("def f():\n    return 1\n");
         let err = ctx
             .unpack_sequence(
-                Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![ConstValue::Int(1)]))),
+                Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![ConstValue::Int(1)]))),
                 2,
             )
             .unwrap_err();
@@ -3950,7 +3932,7 @@ mod test {
         let link = return_links[0].borrow();
         assert_eq!(
             link.args[0],
-            Some(Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![
+            Some(Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![
                 ConstValue::Int(1),
                 ConstValue::Int(2),
             ]))))
@@ -4433,7 +4415,7 @@ mod test {
             .expect("pow(2, 3)");
         assert_eq!(result, iconst(8));
         // `pow(2, *(3,))`: a constant `*args` is expanded.
-        let star = Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![ConstValue::Int(3)])));
+        let star = Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![ConstValue::Int(3)])));
         let result = ctx
             .call_function(pow, vec![iconst(2)], HashMap::new(), Some(star), None)
             .expect("pow(2, *(3,))");

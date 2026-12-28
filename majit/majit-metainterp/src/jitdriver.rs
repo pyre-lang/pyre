@@ -1604,6 +1604,12 @@ pub struct JitDriverStaticData {
     /// `self.should_unroll_one_iteration(greenkey)` (False when the ptr is
     /// None). Callers use `jitdriver_sd.warmstate.should_unroll_one_iteration`.
     pub should_unroll_one_iteration_ptr: Option<fn(&[i64]) -> bool>,
+    /// warmspot.py `jd._get_printable_location_ptr`.
+    ///
+    /// Raw callable `make_driverhook_graphs` installs on the driver.
+    /// `warmstate.py WarmEnterState` wraps it as `get_location_str(greenkey)`.
+    /// Greens are the typed key's values in declaration order.
+    pub get_printable_location_ptr: Option<fn(&[i64]) -> String>,
     /// warmspot.py `make_enter_function`: `jd.warmstate = WarmEnterState(self, jd)`.
     ///
     /// Absent until `MetaInterp::make_enter_function` runs for this slot.
@@ -1697,6 +1703,7 @@ impl JitDriverStaticData {
             frame_value_count_fn: None,
             get_unique_id: None,
             should_unroll_one_iteration_ptr: None,
+            get_printable_location_ptr: None,
             warmstate: None,
         };
         // warmspot.py:529/538 — keep `index_of_virtualizable` in sync

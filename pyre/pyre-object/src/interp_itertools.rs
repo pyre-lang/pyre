@@ -1180,6 +1180,13 @@ pub unsafe fn is_zip_longest(obj: PyObjectRef) -> bool {
     unsafe { py_type_check(obj, &ZIP_LONGEST_TYPE) || py_type_check(obj, &ZIP_LONGEST_USER_TYPE) }
 }
 
+/// # Safety
+/// `obj` must point to a valid `W_ZipLongest`.
+#[inline]
+pub unsafe fn w_zip_longest_get_iterators(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const W_ZipLongest)).w_iterators }
+}
+
 // ── W_Pairwise — pypy/module/itertools/interp_itertools.py:class W_Pairwise ──
 //
 // ```python

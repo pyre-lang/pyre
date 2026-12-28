@@ -26,8 +26,8 @@ mod pypyjit_policy;
 mod virtualizable_spec;
 
 use super::cache_restore::{
-    CODEGEN_OUTPUTS, DETERMINISM_CHECK_ENV, DeterminismCheck, EMIT_JIT_METADATA_ENV,
-    PEAK_RSS_BUDGET_ENV, cache_bypass_reason,
+    CODEGEN_OUTPUTS, DECLINE_CENSUS_FILE, DETERMINISM_CHECK_ENV, DeterminismCheck,
+    EMIT_JIT_METADATA_ENV, PEAK_RSS_BUDGET_ENV, cache_bypass_reason,
     codegen_cache::{LLBC_CRATES, LLBC_SUBDIR},
     codegen_cache_dir, codegen_cache_key, collect_source_paths, emit_rerun_directives,
     forward_engine_env_aliases, llbc_layout_sidecars, preflight_llbc_or_fail, prune_codegen_cache,
@@ -1350,6 +1350,45 @@ fn real_main() {
                     split_portal: false,
                     extends: None,
                 },
+                majit_translate::JitDriverSpec {
+                    // `setobject.py` `update_set_driver`.
+                    // Upstream's greens are `['tp', 'strategy']`; `strategy`
+                    // is an Int here, and `decode_hp_hint_args` wants ints
+                    // first. reds='auto'.
+                    // The portal is the source-level split of
+                    // `_update_from_iterable` at `jit_merge_point`.
+                    portal: majit_translate::CallPath::from_segments([
+                        "objspace",
+                        "std",
+                        "setobject",
+                        "update_set_portal",
+                    ]),
+                    portal_runner: Some(majit_translate::CallPath::from_segments([
+                        "eval",
+                        "ll_update_set_portal_runner_shim",
+                    ])),
+                    greens: vec!["strategy".to_string(), "tp".to_string()],
+                    reds: vec![],
+                    green_kinds: vec![majit_ir::Type::Int, majit_ir::Type::Ref],
+                    red_kinds: vec![],
+                    autoreds: true,
+                    virtualizables: vec![],
+                    red_types: vec![],
+                    // `warmspot.py split_graph_and_record_jitdriver` copies
+                    // `_update_from_iterable` and cuts at `jit_merge_point`.
+                    // The registered jitcode is `update_set_portal_portal`.
+                    split_portal: true,
+                    // `_update_from_iterable` calls `update_set_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "update_set_portal_runner",
+                    ])),
+                },
             ],
             // pyre production registers no trait-dispatch families (#346).
             register_trait_families: Vec::new(),
@@ -1540,7 +1579,7 @@ fn real_main() {
     // Extraction sets `MAJIT_FNADDR_BOOTSTRAP` only when the keyed directory
     // is missing, so this is one prepass per combined key.
     if !fnaddr_bootstrap
-        && cache_bypass_reason(majit_ir::descr::field_mint_trace_enabled()).is_none()
+        && cache_bypass_reason(majit_ir::descr::field_mint_trace_enabled(), &cache_dir).is_none()
         && restore_codegen_cache(&cache_dir, &out_dir)
     {
         eprintln!(
@@ -2489,7 +2528,15 @@ fn real_main() {
         return;
     }
 
-    if let Err(e) = store_codegen_cache(&cache_dir, &out_dir, emit_jit_metadata) {
+    let decline_census = (determinism_check == DeterminismCheck::Off)
+        .then(|| majit_translate::decline::format_counters_replay("analyze_pipeline"))
+        .flatten();
+    if let Err(e) = store_codegen_cache(
+        &cache_dir,
+        &out_dir,
+        emit_jit_metadata,
+        decline_census.as_deref(),
+    ) {
         eprintln!(
             "[pyre-jit-trace build.rs] warning: could not store generated JIT trace cache {}: {e}",
             cache_key
@@ -2945,11 +2992,26 @@ fn store_codegen_cache(
     cache_dir: &std::path::Path,
     out_dir: &str,
     emit_jit_metadata: bool,
+    decline_census: Option<&str>,
 ) -> std::io::Result<()> {
     if CODEGEN_OUTPUTS
         .iter()
         .all(|name| cache_dir.join(name).is_file())
     {
+        if let Some(census) = decline_census {
+            let census_path = cache_dir.join(DECLINE_CENSUS_FILE);
+            if !census_path.is_file() {
+                let tmp_path =
+                    cache_dir.join(format!(".{DECLINE_CENSUS_FILE}.tmp-{}", std::process::id()));
+                std::fs::write(&tmp_path, census)?;
+                if let Err(e) = std::fs::rename(&tmp_path, &census_path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    if !census_path.is_file() {
+                        return Err(e);
+                    }
+                }
+            }
+        }
         return Ok(());
     }
     let Some(parent) = cache_dir.parent() else {
@@ -2980,6 +3042,9 @@ fn store_codegen_cache(
         let src = std::path::Path::new(out_dir).join("jit_metadata.json");
         let dst = tmp_dir.join("jit_metadata.json");
         std::fs::copy(src, dst)?;
+    }
+    if let Some(census) = decline_census {
+        std::fs::write(tmp_dir.join(DECLINE_CENSUS_FILE), census)?;
     }
     match std::fs::rename(&tmp_dir, cache_dir) {
         Ok(()) => Ok(()),

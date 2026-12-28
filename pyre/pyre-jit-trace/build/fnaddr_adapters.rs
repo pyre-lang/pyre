@@ -1633,6 +1633,17 @@ fn emit_owned_vec(out: &mut String, slot: usize, elem: SliceElem, gcarray: bool,
     );
 }
 
+/// The word is the header `write_raw_owned_header` returned. The callee
+/// takes the `String`, so the header block is freed here. A null word is
+/// that function's failed allocation, with MemoryError pending.
+fn emit_owned_string_header(out: &mut String, slot: usize, crate_head: &str) {
+    let free = raw_free_path(crate_head);
+    let _ = write!(
+        out,
+        "if a{slot} == 0 {{ ::std::string::String::new() }} else {{ let __fnaddr_string = unsafe {{ ::core::ptr::read(a{slot} as usize as *const ::std::string::String) }}; {free}(a{slot} as usize); __fnaddr_string }}"
+    );
+}
+
 fn emit_conversion_value(
     out: &mut String,
     conversion: &ArgConversion,
@@ -1686,7 +1697,10 @@ fn emit_conversion_value(
         ArgConversion::FixedArray {
             by_ref, mutable, ..
         } => emit_fixed_array(out, slot, *by_ref, *mutable),
-        ArgConversion::OwnedStr { wtf8 } => emit_owned_str(out, slot, *wtf8),
+        ArgConversion::OwnedStr { wtf8: false } => {
+            emit_owned_string_header(out, slot, crate_head);
+        }
+        ArgConversion::OwnedStr { wtf8: true } => emit_owned_str(out, slot, true),
         ArgConversion::OwnedVec { elem, gcarray } => {
             emit_owned_vec(out, slot, *elem, *gcarray, crate_head);
         }
@@ -1779,8 +1793,14 @@ fn emit_conversion_binding(
     out.push_str(name);
     out.push_str(" = ");
     match conversion {
-        ArgConversion::Str { wtf8, .. } | ArgConversion::OwnedStr { wtf8 } => {
+        ArgConversion::Str { wtf8, .. } => {
             emit_owned_str(out, slot, *wtf8);
+        }
+        ArgConversion::OwnedStr { wtf8: false } => {
+            emit_owned_string_header(out, slot, crate_head);
+        }
+        ArgConversion::OwnedStr { wtf8: true } => {
+            emit_owned_str(out, slot, true);
         }
         ArgConversion::GcArraySlice {
             elem: SliceElem::Object,
@@ -8050,6 +8070,33 @@ mod tests {
             let target = public_target(path, sig, vec![opt], TyShape::Unit);
             assert_eq!(plan_adapter(&target), Err(err), "{path}");
         }
+    }
+
+    #[test]
+    fn owned_string_argument_is_moved_out_of_its_raw_header() {
+        let emit = |wtf8: bool| {
+            let mut out = String::new();
+            emit_conversion_binding(
+                &mut out,
+                &ArgConversion::OwnedStr { wtf8 },
+                0,
+                "pyre_interpreter",
+                "__fnaddr_a0",
+                "",
+                false,
+            );
+            out
+        };
+        let string_src = emit(false);
+        assert!(
+            string_src.contains("::core::ptr::read(a0 as usize as *const ::std::string::String)"),
+            "{string_src}"
+        );
+        assert!(string_src.contains("raw_free(a0 as usize)"), "{string_src}");
+        assert!(!string_src.contains("rstr_payload(a0)"), "{string_src}");
+        let wtf8_src = emit(true);
+        assert!(wtf8_src.contains("rstr_payload(a0)"), "{wtf8_src}");
+        assert!(!wtf8_src.contains("raw_free"), "{wtf8_src}");
     }
 
     #[test]

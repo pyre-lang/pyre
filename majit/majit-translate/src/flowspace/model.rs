@@ -1173,7 +1173,7 @@ fn host_object_own_getattr(pyobj: &HostObject, name: &str) -> Option<ConstValue>
                 if graph_func.defaults.is_empty() {
                     Some(ConstValue::None)
                 } else {
-                    Some(ConstValue::Tuple(
+                    Some(ConstValue::tuple(
                         graph_func
                             .defaults
                             .iter()
@@ -1189,7 +1189,7 @@ fn host_object_own_getattr(pyobj: &HostObject, name: &str) -> Option<ConstValue>
                 if graph_func.closure.is_empty() {
                     Some(ConstValue::None)
                 } else {
-                    Some(ConstValue::Tuple(
+                    Some(ConstValue::tuple(
                         graph_func
                             .closure
                             .iter()
@@ -1486,7 +1486,7 @@ pub(crate) fn const_runtime_getattr(
                 if func.defaults.is_empty() {
                     Ok(Some(ConstValue::None))
                 } else {
-                    Ok(Some(ConstValue::Tuple(
+                    Ok(Some(ConstValue::tuple(
                         func.defaults
                             .iter()
                             .map(|constant| constant.value.clone())
@@ -1498,7 +1498,7 @@ pub(crate) fn const_runtime_getattr(
                 if func.closure.is_empty() {
                     Ok(Some(ConstValue::None))
                 } else {
-                    Ok(Some(ConstValue::Tuple(
+                    Ok(Some(ConstValue::tuple(
                         func.closure
                             .iter()
                             .map(|constant| constant.value.clone())
@@ -2642,11 +2642,15 @@ impl HostEnv {
         // Registering it as a host callable lets
         // `populate_call_registry_from_call_graphs` skip the lifted body
         // so Layer-3b resolution reaches this entry, whose analyzer
-        // answers `s_x.nonnoneify()`.
+        // answers `s_x.nonnoneify()`. `ll_assert` is an entry of its own too.
         let majit_rlib_debug = HostObject::new_module("majit_rlib.debug");
         majit_rlib_debug.module_set(
             "ll_assert_not_none",
             HostObject::new_builtin_callable("majit_rlib.debug.ll_assert_not_none"),
+        );
+        majit_rlib_debug.module_set(
+            "ll_assert",
+            HostObject::new_builtin_callable("majit_rlib.debug.ll_assert"),
         );
         // The callers live in `majit-rlib` itself, so the front can spell the
         // path crate-qualified or bare. Bind the bare module to the SAME
@@ -2658,6 +2662,12 @@ impl HostEnv {
             majit_rlib_debug
                 .module_get("ll_assert_not_none")
                 .expect("majit_rlib.debug.ll_assert_not_none bound above"),
+        );
+        debug.module_set(
+            "ll_assert",
+            majit_rlib_debug
+                .module_get("ll_assert")
+                .expect("majit_rlib.debug.ll_assert bound above"),
         );
 
         // Container constructors emitted as `[Type, "new"]` 2-segment
@@ -3516,8 +3526,9 @@ pub enum ConstValue {
     /// surrogate, so the carrier is `u32`.
     UniChar(u32),
     /// Python tuple constant. Used by `CallSpec.as_list()` to unpack
-    /// `*args` exactly like upstream's `w_stararg.value`.
-    Tuple(Vec<ConstValue>),
+    /// `*args` exactly like upstream's `w_stararg.value`. `Arc` is the
+    /// shared handle for one host tuple object, as in `List`.
+    Tuple(Arc<Vec<ConstValue>>),
     /// Python list constant. Flowspace treats tuple/list starred args
     /// identically at this phase: each element is rewrapped into an
     /// individual `Constant`. `Arc` is the shared handle for one host
@@ -3543,7 +3554,7 @@ pub enum ConstValue {
     /// without breaking `HostEnv`'s global `Sync` invariants, so the
     /// port stores graph identities as `usize` values
     /// (`GraphKey::as_usize()`).
-    Graphs(Vec<usize>),
+    Graphs(Arc<Vec<usize>>),
     /// RPython flowmodel `Constant(TYPE, lltype.Void)` where `TYPE` is
     /// itself an lltype object, e.g. `rptr.py`'s `INTERIOR_PTR_TYPE`
     /// argument to `malloc`.
@@ -3558,7 +3569,8 @@ pub enum ConstValue {
     /// RPython `llmemory.AddressAsInt` (`Symbolic` whose `lltype()` is
     /// `Signed`). Payload is the address `cast_adr_to_int(..., 'symbolic')`
     /// captured; `intmask` of a Symbolic returns the Symbolic.
-    AddressAsInt(crate::translator::rtyper::lltypesystem::lltype::_address),
+    /// The handle is the identity of the `Symbolic`.
+    AddressAsInt(Arc<crate::translator::rtyper::lltypesystem::lltype::_address>),
     /// Unsize vtable word (`rclass.py` `inputconst(CLASSTYPE, getvtable())`).
     /// `assembler.py emit_const` keys the constant object itself; the
     /// assembler records [`crate::jitcode::ConstIRelocKind::Vtable`].
@@ -3588,7 +3600,8 @@ pub enum ConstValue {
     /// subclasses). `lltype()` is `Signed`; downstream `inputconst(Signed,
     /// sizeof(TYPE))` accepts this so concrete byte sizes are resolved
     /// only at code emission, not at rtyper time.
-    AddressOffset(crate::translator::rtyper::lltypesystem::llmemory::AddressOffset),
+    /// The `Arc` is the object: a `Symbolic` compares and hashes by identity.
+    AddressOffset(Arc<crate::translator::rtyper::lltypesystem::llmemory::AddressOffset>),
     /// Deviation from upstream (parity rule #1): RPython uses a Python
     /// class (`SpecTag`) whose identity is the instance's `id()`. Rust
     /// has no cross-session `id()`, so we materialise identity as an
@@ -3911,7 +3924,10 @@ impl Hash for OpaqueConst {
 /// same bits are the same object, and structural (bitwise) equality is the
 /// `is` test.
 fn python_seq_eq(a: &[ConstValue], b: &[ConstValue]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || x.python_eq(y))
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.object_is(y) || x.python_eq(y))
 }
 
 /// `dictmultiobject.py DictStrategy.eq` / `_eq`: equal lengths, then each
@@ -3926,7 +3942,9 @@ fn python_dict_eq(
             let w_rightval = b
                 .get(w_key)
                 .or_else(|| b.iter().find(|(k, _)| w_key.python_eq(k)).map(|(_, v)| v));
-            w_rightval.is_some_and(|w_rightval| w_val == w_rightval || w_val.python_eq(w_rightval))
+            w_rightval.is_some_and(|w_rightval| {
+                w_val.object_is(w_rightval) || w_val.python_eq(w_rightval)
+            })
         })
 }
 
@@ -4071,6 +4089,23 @@ impl std::fmt::Display for ConstValue {
     }
 }
 
+fn hash_address<H: Hasher>(
+    addr: &crate::translator::rtyper::lltypesystem::lltype::_address,
+    state: &mut H,
+) {
+    match addr {
+        crate::translator::rtyper::lltypesystem::lltype::_address::Null => 0u8.hash(state),
+        crate::translator::rtyper::lltypesystem::lltype::_address::Fake(p) => {
+            1u8.hash(state);
+            p._hashable_identity().hash(state);
+        }
+        crate::translator::rtyper::lltypesystem::lltype::_address::IntCast(n) => {
+            2u8.hash(state);
+            n.hash(state);
+        }
+    }
+}
+
 impl Hash for ConstValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
         if let Some(cp) = self.unicode_scalar_codepoint() {
@@ -4136,17 +4171,8 @@ impl Hash for ConstValue {
             ConstValue::Graphs(graphs) => graphs.hash(state),
             ConstValue::LowLevelType(lltype) => lltype.hash(state),
             ConstValue::LLPtr(ptr) => ptr._hashable_identity().hash(state),
-            ConstValue::LLAddress(addr) | ConstValue::AddressAsInt(addr) => match addr {
-                crate::translator::rtyper::lltypesystem::lltype::_address::Null => 0u8.hash(state),
-                crate::translator::rtyper::lltypesystem::lltype::_address::Fake(p) => {
-                    1u8.hash(state);
-                    p._hashable_identity().hash(state);
-                }
-                crate::translator::rtyper::lltypesystem::lltype::_address::IntCast(n) => {
-                    2u8.hash(state);
-                    n.hash(state);
-                }
-            },
+            ConstValue::LLAddress(addr) => hash_address(addr, state),
+            ConstValue::AddressAsInt(addr) => hash_address(addr, state),
             ConstValue::HostObject(obj) => obj.hash(state),
             ConstValue::Opaque(opaque) => opaque.hash(state),
             ConstValue::Repr(repr) => repr.hash(state),
@@ -4585,9 +4611,8 @@ pub struct Constant {
     /// when `hash((type(value), value))` raises `TypeError`. For `List` /
     /// `Dict` that identity is the inner `Arc` (`Arc::ptr_eq`), the same
     /// convention `annotator/bookkeeper.rs` `ArcIdentity` / `ListArcIdentity`
-    /// use. `Graphs` and a `Tuple` containing an unhashable item still
-    /// hash and compare with this field: pyre's `Vec`-backed tuple and
-    /// `Graphs(Vec<usize>)` carry no shared object identity.
+    /// use, and so it is for a `Tuple` containing an unhashable item, for
+    /// `Graphs` and for `AddressAsInt`. This field is not a part of the key.
     pub id: u64,
     /// RPython `Hashable.value`.
     pub value: ConstValue,
@@ -4678,20 +4703,20 @@ impl Constant {
     /// when that raises `TypeError`. Rust's `Hash` cannot throw, so this
     /// predicate pre-classifies the `ConstValue` variants whose contents
     /// are unhashable under Python's own rules (`list.__hash__ = None`,
-    /// `dict.__hash__ = None`) or whose Rust container (`Graphs` is a
-    /// `Vec<GraphId>`) has no meaningful value-identity. `PartialEq` /
-    /// `Hash` for `Constant` then use `Arc::ptr_eq` for `List`/`Dict`
-    /// (the Arc is `id(self.value)`) and `self.id` for `Graphs` / an
-    /// unhashable `Tuple`.
+    /// `dict.__hash__ = None`; `Graphs` is a list). `PartialEq` /
+    /// `Hash` for `Constant` then use `Arc::ptr_eq` for an unhashable
+    /// value (the Arc is `id(self.value)`; an `LLPtr` has its own identity).
     fn uses_hashable_identity_fallback(value: &ConstValue) -> bool {
         match value {
             ConstValue::List(_)
             | ConstValue::Dict(_)
             | ConstValue::ModuleDict(_)
             | ConstValue::Graphs(_) => true,
-            // `AddressAsInt` is a `Symbolic` (`objectmodel.py`);
-            // `Hashable.__init__` falls back to `id(self.value)`.
-            ConstValue::AddressAsInt(_) => true,
+            // `Symbolic.__hash__` (`objectmodel.py`) and
+            // `_abstract_ptr.__hash__` (`lltype.py`) raise.
+            ConstValue::AddressAsInt(_) | ConstValue::AddressOffset(_) | ConstValue::LLPtr(_) => {
+                true
+            }
             ConstValue::Tuple(items) => items.iter().any(Self::uses_hashable_identity_fallback),
             _ => false,
         }
@@ -4778,7 +4803,7 @@ fn constant_trace_window() -> Option<&'static (u64, u64)> {
 }
 
 // Exists to localise prepass nondeterminism (gh#1139).
-fn const_value_variant_name(value: &ConstValue) -> &'static str {
+pub(crate) fn const_value_variant_name(value: &ConstValue) -> &'static str {
     match value {
         ConstValue::Atom(_) => "Atom",
         ConstValue::Placeholder => "Placeholder",
@@ -4826,25 +4851,33 @@ pub fn next_constant_id() -> u64 {
 
 impl PartialEq for Constant {
     /// `flowspace/model.py Hashable.__init__` / `Hashable.__eq__` compare
-    /// `self.key`. Unhashable `List`/`Dict` keys are `id(self.value)` —
-    /// the inner `Arc` — so two wrappers of the same object are equal.
+    /// `self.key`. The key of an unhashable `Tuple`/`List`/`Dict` is
+    /// `id(self.value)` — the inner `Arc` — so two wrappers of the same object are equal.
     fn eq(&self, other: &Self) -> bool {
         if Self::uses_hashable_identity_fallback(&self.value)
             || Self::uses_hashable_identity_fallback(&other.value)
         {
             match (&self.value, &other.value) {
-                (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
+                (ConstValue::Tuple(a), ConstValue::Tuple(b))
+                | (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
                 (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
                 (ConstValue::ModuleDict(a), ConstValue::ModuleDict(b)) => a == b,
-                // Vec-backed `Tuple` / `Graphs(Vec<usize>)` carry no shared object identity.
-                // `AddressAsInt` is a `Symbolic` (unhashable), keyed by `id(value)`.
-                (ConstValue::Graphs(_), ConstValue::Graphs(_))
-                | (ConstValue::Tuple(_), ConstValue::Tuple(_))
-                | (ConstValue::AddressAsInt(_), ConstValue::AddressAsInt(_)) => self.id == other.id,
+                (ConstValue::Graphs(a), ConstValue::Graphs(b)) => Arc::ptr_eq(a, b),
+                // A `Symbolic` has no hash.
+                (ConstValue::AddressAsInt(a), ConstValue::AddressAsInt(b)) => Arc::ptr_eq(a, b),
+                (ConstValue::AddressOffset(a), ConstValue::AddressOffset(b)) => Arc::ptr_eq(a, b),
+                (ConstValue::LLPtr(a), ConstValue::LLPtr(b)) => {
+                    a._hashable_identity() == b._hashable_identity()
+                }
                 _ => false,
             }
         } else {
-            self.value == other.value
+            match (&self.value, &other.value) {
+                // The keys are `(tuple, value)`: only the type of the tuple
+                // itself is compared, its items by `==`.
+                (ConstValue::Tuple(_), ConstValue::Tuple(_)) => self.value.python_eq(&other.value),
+                (a, b) => a == b,
+            }
         }
     }
 }
@@ -4853,17 +4886,25 @@ impl Eq for Constant {}
 
 impl Hash for Constant {
     /// `flowspace/model.py Hashable.__init__` / `Hashable.__hash__` hashes
-    /// `Hashable.key`. For `List`/`Dict` the key is `id(self.value)`, i.e.
-    /// the inner `Arc`'s address, consistent with the `Arc::ptr_eq` equality.
-    /// `Graphs` and an unhashable `Tuple` still hash `self.id`.
+    /// `Hashable.key`. For an unhashable `Tuple`/`List`/`Dict` the key is
+    /// `id(self.value)`, i.e. the inner `Arc`'s address, consistent with the
+    /// `Arc::ptr_eq` equality. So it is for `Graphs` and `AddressAsInt`.
     fn hash<H: Hasher>(&self, state: &mut H) {
         if Self::uses_hashable_identity_fallback(&self.value) {
             match &self.value {
-                ConstValue::List(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
+                ConstValue::Tuple(a) | ConstValue::List(a) => {
+                    (Arc::as_ptr(a) as *const () as usize).hash(state)
+                }
                 ConstValue::Dict(d) => (Arc::as_ptr(d) as *const () as usize).hash(state),
                 ConstValue::ModuleDict(d) => d.hash(state),
-                _ => self.id.hash(state),
+                ConstValue::Graphs(g) => (Arc::as_ptr(g) as *const () as usize).hash(state),
+                ConstValue::AddressAsInt(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
+                ConstValue::AddressOffset(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
+                ConstValue::LLPtr(p) => p._hashable_identity().hash(state),
+                other => unreachable!("{} has a hash", const_value_variant_name(other)),
             }
+        } else if let ConstValue::Tuple(_) = &self.value {
+            self.value.python_hash(state);
         } else {
             self.value.hash(state);
         }
@@ -4882,6 +4923,23 @@ impl ConstValue {
     /// Wrap an `f64` into the bit-preserving `Float` variant.
     pub fn float(value: f64) -> Self {
         ConstValue::Float(value.to_bits())
+    }
+
+    /// A fresh `AddressAsInt(adr)` (`llmemory.py`).
+    pub fn address_as_int(adr: crate::translator::rtyper::lltypesystem::lltype::_address) -> Self {
+        ConstValue::AddressAsInt(Arc::new(adr))
+    }
+
+    /// A fresh `AddressOffset` (`llmemory.py`).
+    pub fn address_offset(
+        offset: crate::translator::rtyper::lltypesystem::llmemory::AddressOffset,
+    ) -> Self {
+        ConstValue::AddressOffset(Arc::new(offset))
+    }
+
+    /// A fresh list of graph keys.
+    pub fn graph_keys(keys: Vec<usize>) -> Self {
+        ConstValue::Graphs(Arc::new(keys))
     }
 
     /// Fresh `build_int` instance (`signed_int.__new__` /
@@ -4911,12 +4969,19 @@ impl ConstValue {
     ///
     /// HostObject / Opaque / SpecTag already compare by identity in
     /// `PartialEq`. RInt compares by value there (`Hashable.key`);
-    /// identity is the token minted at construction. A list or a dict is
-    /// the object its handle refers to.
+    /// identity is the token minted at construction. A tuple, a list or a
+    /// dict is the object its handle refers to; empty tuples are
+    /// unique-ified (`W_AbstractTupleObject.is_w`).
     pub fn object_is(&self, other: &Self) -> bool {
         match (self, other) {
+            (ConstValue::Tuple(a), ConstValue::Tuple(b)) => {
+                Arc::ptr_eq(a, b) || (a.is_empty() && b.is_empty())
+            }
             (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
             (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
+            (ConstValue::Graphs(a), ConstValue::Graphs(b)) => Arc::ptr_eq(a, b),
+            (ConstValue::AddressAsInt(a), ConstValue::AddressAsInt(b)) => Arc::ptr_eq(a, b),
+            (ConstValue::AddressOffset(a), ConstValue::AddressOffset(b)) => Arc::ptr_eq(a, b),
             (ConstValue::RInt(_, _, a), ConstValue::RInt(_, _, b)) => a.is_same(*b),
             _ => self == other,
         }
@@ -4928,6 +4993,9 @@ impl ConstValue {
     pub fn python_eq(&self, other: &Self) -> bool {
         if let (Some(a), Some(b)) = (self.python_int_eq_key(), other.python_int_eq_key()) {
             return a == b;
+        }
+        if let Some(equal) = crate::flowspace::operation::lowlevel_eq(self, other) {
+            return equal.unwrap_or_else(|exception| panic!("{exception}"));
         }
         match (self, other) {
             // `float.__eq__`: by value, so NaN is unequal to itself.
@@ -4968,10 +5036,39 @@ impl ConstValue {
         }
     }
 
+    /// `hash(v)`: the same for all values that are [`Self::python_eq`].
+    fn python_hash<H: Hasher>(&self, state: &mut H) {
+        let integer = match self {
+            ConstValue::Float(bits) => {
+                let f = f64::from_bits(*bits);
+                (f.fract() == 0.0)
+                    .then(|| num_traits::FromPrimitive::from_f64(f))
+                    .flatten()
+            }
+            _ => self.python_int_eq_key(),
+        };
+        if let Some(n) = integer {
+            return n.hash(state);
+        }
+        match self {
+            // An ASCII `str` equals its `unicode`.
+            ConstValue::ByteStr(b) if b.is_ascii() => {
+                ConstValue::UniStr(String::from_utf8_lossy(b).into_owned()).hash(state)
+            }
+            ConstValue::Tuple(items) => {
+                items.len().hash(state);
+                for item in items.iter() {
+                    item.python_hash(state);
+                }
+            }
+            _ => self.hash(state),
+        }
+    }
+
     /// Every Python int carrier compares numerically: `bool`, the host
     /// ints, `long` (`rarithmetic.py is_valid_int` accepts a small long
     /// as a switch case) and `build_int` instances.
-    fn python_int_eq_key(&self) -> Option<BigInt> {
+    pub(crate) fn python_int_eq_key(&self) -> Option<BigInt> {
         use crate::rlib::rarithmetic::RIntValue;
         match self {
             ConstValue::Bool(b) => Some(BigInt::from(u8::from(*b))),
@@ -4987,6 +5084,11 @@ impl ConstValue {
             }),
             _ => None,
         }
+    }
+
+    /// Construct a tuple constant: a new tuple object.
+    pub fn tuple(items: Vec<ConstValue>) -> Self {
+        ConstValue::Tuple(Arc::new(items))
     }
 
     /// Construct a Python 2 byte string (`str`) constant.
@@ -5190,8 +5292,7 @@ impl ConstValue {
     /// iteration matches Python semantics), dict (iteration over keys).
     pub fn iter_items(&self) -> Option<Vec<ConstValue>> {
         match self {
-            ConstValue::Tuple(items) => Some(items.clone()),
-            ConstValue::List(items) => Some(items.as_ref().clone()),
+            ConstValue::Tuple(items) | ConstValue::List(items) => Some(items.as_ref().clone()),
             ConstValue::ByteStr(value) => Some(
                 value
                     .iter()
@@ -7274,12 +7375,64 @@ mod tests {
     }
 
     #[test]
+    fn hashable_key_of_a_tuple_compares_its_items() {
+        use crate::translator::rtyper::lltypesystem::llmemory::{AddressOffset, ItemOffset};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelType, MallocFlavor, Struct, malloc,
+        };
+        let hash = |c: &Constant| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            c.hash(&mut h);
+            h.finish()
+        };
+        let c = |items: &[ConstValue]| Constant::new(ConstValue::tuple(items.to_vec()));
+        let same = |a: &[ConstValue], b: &[ConstValue]| {
+            let (a, b) = (c(a), c(b));
+            assert!(a != b || hash(&a) == hash(&b), "{a:?} {b:?}");
+            a == b
+        };
+        let (one, yes) = (ConstValue::Int(1), ConstValue::Bool(true));
+        // The type of the value itself is in the key, those of its items are not.
+        assert_ne!(Constant::new(one.clone()), Constant::new(yes.clone()));
+        assert!(same(&[one.clone()], &[yes.clone()]));
+        assert!(same(&[one.clone()], &[ConstValue::float(1.0)]));
+        assert!(same(&[ConstValue::float(0.0)], &[ConstValue::float(-0.0)]));
+        assert!(same(
+            &[ConstValue::byte_str("a")],
+            &[ConstValue::UniChar(97)]
+        ));
+        let nested = |v: &ConstValue| [ConstValue::tuple(vec![v.clone()])];
+        assert!(same(&nested(&one), &nested(&yes)));
+        assert!(!same(&[one.clone()], &[ConstValue::float(1.5)]));
+        assert!(!same(&[one.clone()], &[one.clone(), one.clone()]));
+
+        // A tuple with an item without a hash is compared by identity.
+        let s = LowLevelType::Struct(Box::new(Struct::gc("s", vec![])));
+        let ptr = ConstValue::LLPtr(Box::new(malloc(s, None, MallocFlavor::Gc, true).unwrap()));
+        let offset = || {
+            ConstValue::address_offset(AddressOffset::ItemOffset(ItemOffset {
+                TYPE: LowLevelType::Char,
+                repeat: 1,
+            }))
+        };
+        assert_ne!(Constant::new(offset()), Constant::new(offset()));
+        for item in [ptr, offset()] {
+            let made = c(&[item.clone()]);
+            assert_eq!(made, Constant::new(made.value.clone()));
+            assert_eq!(hash(&made), hash(&Constant::new(made.value.clone())));
+            assert_eq!(Constant::new(item.clone()), Constant::new(item.clone()));
+            assert!(!same(&[item.clone()], &[item]));
+        }
+    }
+
+    #[test]
     fn address_as_int_constant_uses_identity_fallback() {
         use lltype::_address;
-        let a = Constant::new(ConstValue::AddressAsInt(_address::Null));
-        let b = Constant::new(ConstValue::AddressAsInt(_address::Null));
+        let a = Constant::new(ConstValue::address_as_int(_address::Null));
+        let b = Constant::new(ConstValue::address_as_int(_address::Null));
         assert_ne!(a, b);
-        assert_eq!(a, a);
+        // The key is the identity of the value, not of its wrapper.
+        assert_eq!(a, Constant::new(a.value.clone()));
     }
 
     #[test]
@@ -7726,13 +7879,14 @@ mod tests {
 
     #[test]
     fn tuple_with_unhashable_item_uses_hashable_identity_fallback() {
-        let a = Constant::new(ConstValue::Tuple(vec![ConstValue::List(Arc::new(vec![
+        let a = Constant::new(ConstValue::tuple(vec![ConstValue::List(Arc::new(vec![
             ConstValue::Int(1),
         ]))]));
-        let b = Constant::new(ConstValue::Tuple(vec![ConstValue::List(Arc::new(vec![
+        let b = Constant::new(ConstValue::tuple(vec![ConstValue::List(Arc::new(vec![
             ConstValue::Int(1),
         ]))]));
-        let c = a.clone();
+        // The key is the identity of the tuple, not of its wrapper.
+        let c = Constant::new(a.value.clone());
 
         let hash_of = |v: &Constant| {
             let mut h = DefaultHasher::new();
@@ -7771,10 +7925,10 @@ mod tests {
     #[test]
     fn tuple_with_function_item_uses_element_hashable_identity() {
         let globals = Constant::new(ConstValue::Dict(Default::default()));
-        let a = Constant::new(ConstValue::Tuple(vec![ConstValue::Function(Box::new(
+        let a = Constant::new(ConstValue::tuple(vec![ConstValue::Function(Box::new(
             GraphFunc::new("f", globals.clone()),
         ))]));
-        let b = Constant::new(ConstValue::Tuple(vec![ConstValue::Function(Box::new(
+        let b = Constant::new(ConstValue::tuple(vec![ConstValue::Function(Box::new(
             GraphFunc::new("f", globals),
         ))]));
         let c = a.clone();
@@ -7843,9 +7997,9 @@ mod tests {
 
     #[test]
     fn graphs_constants_use_hashable_identity_fallback() {
-        let a = Constant::new(ConstValue::Graphs(vec![1, 2]));
-        let b = Constant::new(ConstValue::Graphs(vec![1, 2]));
-        let c = a.clone();
+        let a = Constant::new(ConstValue::graph_keys(vec![1, 2]));
+        let b = Constant::new(ConstValue::graph_keys(vec![1, 2]));
+        let c = Constant::new(a.value.clone());
 
         let hash_of = |v: &Constant| {
             let mut h = DefaultHasher::new();
@@ -8025,7 +8179,7 @@ mod tests {
 
     #[test]
     fn graphs_constant_is_not_foldable() {
-        let c = Constant::new(ConstValue::Graphs(vec![1, 2, 3]));
+        let c = Constant::new(ConstValue::graph_keys(vec![1, 2, 3]));
         assert!(!c.foldable());
     }
 
@@ -8153,7 +8307,7 @@ mod tests {
     #[test]
     fn python_eq_compares_tuple_and_list_items_by_python_eq() {
         // `(True, 1.0) == (1, 1)`; `[u'a'] == ['a']`; lengths must agree.
-        let t = |v: Vec<ConstValue>| ConstValue::Tuple(v);
+        let t = |v: Vec<ConstValue>| ConstValue::tuple(v);
         assert!(
             t(vec![ConstValue::Bool(true), ConstValue::float(1.0)])
                 .python_eq(&t(vec![ConstValue::Int(1), ConstValue::Int(1)]))
@@ -9160,12 +9314,12 @@ mod tests {
         let func = HostObject::new_user_function(graph_func);
 
         let defaults = host_getattr(&func, "__defaults__").expect("function.__defaults__");
-        assert_eq!(defaults, ConstValue::Tuple(vec![ConstValue::Int(7)]));
+        assert_eq!(defaults, ConstValue::tuple(vec![ConstValue::Int(7)]));
 
         let closure = host_getattr(&func, "__closure__").expect("function.__closure__");
         assert_eq!(
             closure,
-            ConstValue::Tuple(vec![ConstValue::byte_str("cell")])
+            ConstValue::tuple(vec![ConstValue::byte_str("cell")])
         );
     }
 

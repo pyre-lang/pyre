@@ -18160,8 +18160,8 @@ fn walker_guard_exact_str<Sym: WalkSym>(
 
 /// STORE_SUBSCR of a list slice: walk `baseobjspace::setitem_list_slice`.
 ///
-/// `listobject.py descr_setitem` is recorded down to `strategy.setslice`,
-/// whose loop keeps it a call (`list_setslice`). Not a spec-fold row.
+/// `listobject.py descr_setitem` is recorded down to `_base_setslice`, whose
+/// loop keeps it a call (`integer_base_setslice`). Not a spec-fold row.
 const SETSLICE_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::baseobjspace::setitem_list_slice",
     decline_tag: "SETSLICE-SUBWALK",

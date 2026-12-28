@@ -32,11 +32,19 @@ pub fn check_not_access_directly<T>(arg: T) -> T {
     arg
 }
 
+/// `rtyper/debug.py ll_assert(x, msg)`: `assert x, msg`.
+///
+/// The message must be constant. The translator lowers the call to
+/// `debug_assert` (`translator/rtyper/debug.rs`).
+#[inline(always)]
+pub fn ll_assert(x: bool, msg: &'static str) {
+    assert!(x, "{msg}");
+}
+
 /// `rtyper/debug.py ll_assert_not_none(x)`: `assert x is not None; return x`.
 ///
 /// The translator gives the result `s_x.nonnoneify()` and lowers the call
-/// to `debug_assert_not_none` (`annotator/builtin.rs`,
-/// `translator/rtyper/rbuiltin.rs`), so a caller's raw object pointer is
+/// to `debug_assert_not_none` (`translator/rtyper/debug.rs`), so a caller's raw object pointer is
 /// known to be non-null past this point.
 #[inline(always)]
 pub fn ll_assert_not_none<T>(x: *mut T) -> *mut T {
@@ -47,6 +55,13 @@ pub fn ll_assert_not_none<T>(x: *mut T) -> *mut T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "bad length")]
+    fn ll_assert_panics_with_the_message() {
+        ll_assert(true, "not this one");
+        ll_assert(false, "bad length");
+    }
 
     #[test]
     fn ll_assert_not_none_returns_a_non_null_pointer_unchanged() {

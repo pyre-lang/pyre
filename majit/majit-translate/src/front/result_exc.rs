@@ -10564,7 +10564,7 @@ fn plan_join_sources(
 fn planned_from_linkarg(arg: &LinkArg) -> PlannedIncoming {
     match arg {
         LinkArg::Value(v) => PlannedIncoming::Value(v.clone()),
-        LinkArg::Const(c) => PlannedIncoming::Const(c.clone()),
+        LinkArg::Const(c) => PlannedIncoming::Const((**c).clone()),
     }
 }
 
@@ -10593,7 +10593,7 @@ fn plan_cast_arm(
         ArmReplacement::Value(LinkArg::Value(v)) => {
             NarrowFrom::Input(add_var(PlannedIncoming::Value(v.clone())))
         }
-        ArmReplacement::Value(LinkArg::Const(c)) => NarrowFrom::Const(c.clone()),
+        ArmReplacement::Value(LinkArg::Const(c)) => NarrowFrom::Const((**c).clone()),
     };
     let outgoing: Vec<JoinSlot> = sources
         .iter()
@@ -10602,7 +10602,7 @@ fn plan_cast_arm(
             JoinSource::Arg(LinkArg::Value(v)) => {
                 JoinSlot::Input(add_var(PlannedIncoming::Value(v.clone())))
             }
-            JoinSource::Arg(LinkArg::Const(c)) => JoinSlot::Const(c.clone()),
+            JoinSource::Arg(LinkArg::Const(c)) => JoinSlot::Const((**c).clone()),
         })
         .collect();
     (
@@ -11028,7 +11028,7 @@ fn resolve_incoming(incoming: &[PlannedIncoming], payload: &Variable) -> Vec<Lin
         .map(|item| match item {
             PlannedIncoming::Payload => LinkArg::Value(payload.clone()),
             PlannedIncoming::Value(v) => LinkArg::Value(v.clone()),
-            PlannedIncoming::Const(c) => LinkArg::Const(c.clone()),
+            PlannedIncoming::Const(c) => LinkArg::from(c.clone()),
         })
         .collect()
 }
@@ -11061,7 +11061,7 @@ fn emit_join_cast_arm(
                     .cloned()
                     .expect("cast arm outgoing input the plan recorded"),
             ),
-            JoinSlot::Const(c) => LinkArg::Const(c.clone()),
+            JoinSlot::Const(c) => LinkArg::from(c.clone()),
         })
         .collect();
     graph.set_goto_mixed(bb, inspect.saved_exit.target, outgoing);
@@ -11765,9 +11765,7 @@ pub(crate) fn map_continue_arm_args(
             }
             LinkArg::Value(v) if disc_var == Some(v) => {
                 passed_disc = true;
-                normal_args.push(LinkArg::Const(crate::flowspace::model::Constant::new(
-                    crate::flowspace::model::ConstValue::Int(0),
-                )));
+                normal_args.push(LinkArg::from(crate::flowspace::model::ConstValue::Int(0)));
             }
             LinkArg::Value(v) => {
                 let v_a = back_substitute(graph, chain, v, name)?;
@@ -17734,21 +17732,15 @@ fn project_arm_args(
                 } else {
                     crate::flowspace::model::ConstValue::Int(disc_case)
                 };
-                Ok(LinkArg::Const(crate::flowspace::model::Constant::new(
-                    value,
-                )))
+                Ok(LinkArg::from(value))
             }
-            LinkArg::Value(var) if var == disc => {
-                Ok(LinkArg::Const(crate::flowspace::model::Constant::new(
-                    crate::flowspace::model::ConstValue::Int(disc_case),
-                )))
-            }
+            LinkArg::Value(var) if var == disc => Ok(LinkArg::from(
+                crate::flowspace::model::ConstValue::Int(disc_case),
+            )),
             LinkArg::Value(var)
                 if let Some((_, value)) = derived.iter().find(|(from, _)| from == var) =>
             {
-                Ok(LinkArg::Const(crate::flowspace::model::Constant::new(
-                    value.clone(),
-                )))
+                Ok(LinkArg::from(value.clone()))
             }
             LinkArg::Value(var) if extra.iter().any(|(from, _)| from == var) => {
                 Ok(LinkArg::Value(linear_remap(extra, var)))
@@ -18433,7 +18425,7 @@ fn try_fuse_drain_match(
     spec: crate::ErrorCarrierSpec<'_>,
     tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<(), String> {
-    use crate::flowspace::model::{ConstValue, Constant};
+    use crate::flowspace::model::ConstValue;
     use crate::model::{BlockId, ExitCase};
     let name = graph.name.clone();
 
@@ -18715,7 +18707,7 @@ fn try_fuse_drain_match(
                 payload_positions.push(i);
             }
             LinkArg::Value(v) if *v == disc_var => {
-                normal_args.push(LinkArg::Const(Constant::new(ConstValue::Int(0))));
+                normal_args.push(LinkArg::from(ConstValue::Int(0)));
             }
             LinkArg::Value(v) => match origin_link_arg(graph, &a_to_b_chain, v, &name)? {
                 LinkArg::Value(v_a) => normal_args.push(LinkArg::Value(v_a)),
@@ -18824,14 +18816,10 @@ fn try_fuse_drain_match(
         let mut steps = 0usize;
         'walk: loop {
             if current == bool_temp || current == predicate_result {
-                return Ok(BreakArg::Const(LinkArg::Const(Constant::new(
-                    ConstValue::Bool(true),
-                ))));
+                return Ok(BreakArg::Const(LinkArg::from(ConstValue::Bool(true))));
             }
             if current == disc_var {
-                return Ok(BreakArg::Const(LinkArg::Const(Constant::new(
-                    ConstValue::Int(1),
-                ))));
+                return Ok(BreakArg::Const(LinkArg::from(ConstValue::Int(1))));
             }
             if current == err_payload
                 || err_extracts.iter().any(|extract| current == extract.result)
@@ -23468,9 +23456,7 @@ fn plan_question_diamond(
                     normal_args.push(LinkArg::Value(r.clone()));
                     shell_positions.push(pos);
                 } else if *value == disc_var {
-                    normal_args.push(LinkArg::Const(crate::flowspace::model::Constant::new(
-                        crate::flowspace::model::ConstValue::Int(0),
-                    )));
+                    normal_args.push(LinkArg::from(crate::flowspace::model::ConstValue::Int(0)));
                 } else {
                     let origin = back_substitute(
                         graph,
@@ -25452,7 +25438,7 @@ mod static_result_shell_tests {
                     scalar_word: None,
                     declared_fn_ptr: false,
                 },
-                value: LinkArg::Const(crate::flowspace::model::Constant::new(value)),
+                value: LinkArg::from(value),
                 ty,
             },
         });
@@ -29825,10 +29811,10 @@ mod rebuilt_shell_collapse_tests {
         let slot = crate::flowspace::model::Constant::new(ConstValue::Int(0));
         fix.graph.blocks[fix.normal].exits[0]
             .args
-            .push(LinkArg::Const(slot.clone()));
+            .push(LinkArg::from(slot.clone()));
         fix.graph.blocks[fix.handler].exits[0]
             .args
-            .push(LinkArg::Const(slot));
+            .push(LinkArg::from(slot));
         let _ = push_shadow_stack_get(&mut fix.graph, match_id, &idx);
         collapse(&mut fix).expect("const-supplied restore input collapses");
         assert_eq!(shell_ctors(&fix.graph), 0, "Ok and Err shells are removed");
@@ -32468,7 +32454,7 @@ mod rebuilt_shell_collapse_tests {
         for &p in &producers {
             graph.blocks[p].exits[0]
                 .args
-                .push(LinkArg::Const(Constant::new(ConstValue::Int(0))));
+                .push(LinkArg::from(ConstValue::Int(0)));
         }
         insert_match_keepalive(&mut graph, m, indep);
         rewire_result_exc_call_sites(
@@ -40292,7 +40278,7 @@ mod control_flow_path_tests {
             OpKind::FieldWrite {
                 base: c_args[0].clone(),
                 field: FieldDescriptor::new("x", Some("S".into())),
-                value: LinkArg::Const(Constant::new(ConstValue::Int(1))),
+                value: LinkArg::from(ConstValue::Int(1)),
                 ty: ValueType::Int,
             },
             false,
@@ -42425,7 +42411,7 @@ mod exception_sum_match_installer_tests {
         ExceptionSum, ExceptionSumPayload, ExceptionSumVariant, ResultExcCall,
         install_exception_sum_match,
     };
-    use crate::flowspace::model::{ConstValue, Constant, HostObject};
+    use crate::flowspace::model::{ConstValue, HostObject};
     use crate::front::llbc_hints::ExceptionClassHint;
     use crate::model::{
         BlockId, CallTarget, ExitCase, ExitSwitch, FieldDescriptor, FunctionGraph, Link, LinkArg,
@@ -42649,7 +42635,7 @@ mod exception_sum_match_installer_tests {
             OpKind::FieldWrite {
                 base: open.shell.clone(),
                 field: FieldDescriptor::new("n", None),
-                value: LinkArg::Const(Constant::new(ConstValue::Int(1))),
+                value: LinkArg::from(ConstValue::Int(1)),
                 ty: ValueType::Int,
             },
             false,
@@ -43890,7 +43876,7 @@ mod exception_sum_match_installer_tests {
             .push_op_var(handler, OpKind::ConstInt(99), true)
             .expect("const");
         open.graph.set_return(handler, Some(inputs[1].clone()));
-        let extra = LinkArg::Const(Constant::new(ConstValue::Int(7)));
+        let extra = LinkArg::from(ConstValue::Int(7));
         let to_handler = Link::new_mixed(
             vec![LinkArg::Value(open.err_shell.clone()), extra.clone()],
             handler,
