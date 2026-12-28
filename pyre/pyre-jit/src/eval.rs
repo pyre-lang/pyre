@@ -974,6 +974,18 @@ unsafe fn bytes_dict_storage_custom_trace(
     storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
 }
 
+/// `rerased.new_erasing_pair("unicode")`: a `UnicodeDictStrategy` key is the
+/// `W_UnicodeObject` and a value is `W_Root`. Both are GC refs, and both can
+/// move, so the entries array's visit rewrites them.
+unsafe fn unicode_dict_storage_custom_trace(
+    obj_addr: usize,
+    f: &mut dyn FnMut(*mut majit_ir::GcRef),
+) {
+    let storage = &mut *(obj_addr as *mut pyre_object::dictmultiobject::UnicodeDictStorage);
+    f(storage.entries_slot() as *mut majit_ir::GcRef);
+    storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
+}
+
 /// `rordereddict.py` `GcStruct("dicttable")` for a set: every live
 /// `ObjectKey` pointer word. The digest lives in `Entry.f_hash`
 /// (`ll_hash_from_cache`) and is content-derived (`space.hash_w`), so
@@ -4112,7 +4124,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     // dictmultiobject.py W_BaseDictMultiIterObject is a normal GC object.
     // The six concrete Python types (forward + reversed × keys/values/items)
-    // share one payload layout and the traced `w_dict` / `strategy` edges
+    // share one payload layout and the traced `w_dict` / `strategy` / `dstorage` edges
     // (`BaseIteratorImplementation`). Auto-register at the tail so no
     // fixed frame/type ids shift.
     let w_dict_view_iterator_tid = gc.get_type_id(
@@ -6323,6 +6335,23 @@ fn build_gc() -> Box<MiniMarkGC> {
         },
     );
     pyre_object::listobject::KEY_CONTAINER_GC_TYPE_ID.set(key_container_tid);
+    // `UnicodeDictStrategy` storage box and its entries array. The entries
+    // array traces the `W_UnicodeObject` key (`UnicodeKey::GC_REF_OFFSETS`)
+    // and the value.
+    register_traced_storage_box::<pyre_object::dictmultiobject::UnicodeDictStorage>(
+        &mut gc,
+        &pyre_object::dictmultiobject::UNICODE_DICT_STORAGE_GC_TYPE_ID_CELL,
+        unicode_dict_storage_custom_trace,
+        pyre_object::gc_storage::storage_box_destructor::<
+            pyre_object::dictmultiobject::UnicodeDictStorage,
+        >,
+        pyre_object::dictmultiobject::set_unicode_dict_storage_gc_type_id,
+    );
+    register_dict_entries::<pyre_object::dictmultiobject::UnicodeKey, pyre_object::PyObjectRef>(
+        &mut gc,
+        &pyre_object::rordereddict_entries::UNICODE_KEY_PYOBJECT_ENTRIES_GC_TYPE_ID_CELL,
+        pyre_object::rordereddict::set_unicode_key_pyobject_entries_gc_type_id,
+    );
     // Fail-descr MiniMark cell (`assembler.py get_gcref_from_faildescr`).
     // Absolute tail so the JITFRAME census ids and later `TypeIdCell::auto`
     // registrations do not move.

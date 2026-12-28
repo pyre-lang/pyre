@@ -283,7 +283,6 @@ unsafe fn kwargs_append(w_dict: PyObjectRef, w_key: PyObjectRef, w_value: PyObje
         (*keys_w).length = index as i64;
         return false;
     }
-    crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
     true
 }
 
@@ -640,7 +639,6 @@ impl DictStrategyMethods for KwargsDictStrategy {
         }
         let mut w_key = crate::with_roots!(w_dict => ll_pop_default(kwargs_storage(w_dict).0));
         let w_value = crate::with_roots!(w_dict, w_key => ll_pop_default(kwargs_storage(w_dict).1));
-        crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
         Some((w_key, w_value))
     }
 
@@ -666,16 +664,11 @@ impl DictStrategyMethods for KwargsDictStrategy {
         let _roots = crate::gc_roots::push_roots();
         let dict_slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(w_dict);
-        let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
-        let nonempty = w_dict_kwargs_len(w_dict) != 0;
         let fresh = self.get_empty_storage();
         let fresh_slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(fresh as crate::PyObjectRef);
         let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
         let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
-        if nonempty {
-            dict.keys_version = dict.keys_version.wrapping_add(1);
-        }
         dict.dstorage = crate::gc_roots::shadow_stack_get(fresh_slot) as crate::gc_hook::GCREF;
         crate::dictmultiobject::dict_write_barrier(w_dict);
     }

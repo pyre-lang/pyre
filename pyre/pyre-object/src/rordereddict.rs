@@ -47,6 +47,7 @@ pub use crate::rordereddict_entries::{
     set_bytes_key_pyobject_entries_gc_type_id, set_i64_pyobject_entries_gc_type_id,
     set_identity_key_pyobject_entries_gc_type_id, set_object_key_pyobject_entries_gc_type_id,
     set_object_key_unit_entries_gc_type_id, set_str_key_pyobject_entries_gc_type_id,
+    set_unicode_key_pyobject_entries_gc_type_id,
 };
 
 /// An index slot naming no entry, and one whose entry has been deleted.
@@ -2399,17 +2400,32 @@ where
         Some(unsafe { &(*self.entry_ptr().add(slot)).value })
     }
 
-    /// `ll_dict_get`: the found entry's value, `d.entries[index].value`,
-    /// read as one interior field instead of a reference into the array.
-    pub fn get_value<Q>(&self, key: &Q) -> Option<V>
+    /// `ll_dict_getitem`: `d.entries[index].value` of the found entry, `None`
+    /// for a missing key.
+    ///
+    /// `ll_dict_lookup` answers a live slot, so nothing is rechecked.
+    ///
+    /// # Safety
+    /// Comparing `key` with a stored key must not run user code: a callback
+    /// that reshapes the dict leaves the answered slot stale. Such a probe
+    /// goes through [`Self::get_value_with_hash`].
+    pub unsafe fn getitem<Q>(&self, key: &Q) -> Option<V>
     where
         Q: Hash + Equivalent<K> + ?Sized,
         V: Copy,
     {
-        self.get_value_with_hash(self.hash_of(key), key)
+        let d = self as *const Self as *mut Self;
+        let index = unsafe { ll_dict_lookup(d, self.hash_of(key), key) };
+        if index >= 0 {
+            Some(unsafe { self.value_at(index as usize) })
+        } else {
+            None
+        }
     }
 
-    /// [`Self::get_value`] with the caller's digest (`ll_dict_getitem_with_hash`).
+    /// The found entry's value, read as one interior field instead of a
+    /// reference into the array, for a probe whose comparison may reshape
+    /// the dict.
     pub fn get_value_with_hash<Q>(&self, hash: u64, key: &Q) -> Option<V>
     where
         Q: Equivalent<K> + ?Sized,
@@ -3365,7 +3381,7 @@ mod tests {
         let mut scalar: RDict<u64, u64> = RDict::new();
         scalar.insert(1, 10);
         scalar.insert(1, 20);
-        assert_eq!(scalar.get_value(&1), Some(20));
+        assert_eq!(unsafe { scalar.getitem(&1) }, Some(20));
         assert_eq!(scalar.len(), 1);
 
         assert!(!<() as GcRefOffsets>::NEEDS_WRITE_BARRIER);
@@ -3394,6 +3410,10 @@ mod tests {
         assert_eq!(
             zst,
             offset_of!(crate::dictmultiobject::BytesDictStorage, num_live_items)
+        );
+        assert_eq!(
+            zst,
+            offset_of!(crate::dictmultiobject::UnicodeDictStorage, num_live_items)
         );
         assert_eq!(
             zst,

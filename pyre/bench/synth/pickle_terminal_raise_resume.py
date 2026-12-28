@@ -39,7 +39,11 @@ import encodings.raw_unicode_escape
 try:
     import pypyjit
 
-    pypyjit.set_param("threshold=1,function_threshold=1")
+    # Several `save`/`load` traces run past the limit, and the bytecode the cut
+    # lands on decides which method gets its own entry trace. A wasm trace is a
+    # few ops longer than the 64-bit one, so the limit must sit away from such
+    # a step: 5776..5908 read the same counters on dynasm, cranelift and wasm.
+    pypyjit.set_param("threshold=1,function_threshold=1,trace_limit=5850")
 except ImportError:
     pass
 

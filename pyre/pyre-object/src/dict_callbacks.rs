@@ -10,9 +10,12 @@
 //! (`rordereddict.py` `get_ll_dict`). PyPy creates object dicts as
 //! `r_dict(space.eq_w, space.hash_w)` (`dictmultiobject.py`
 //! `ObjectDictStrategy.get_empty_storage`) and object sets as
-//! `r_dict(space.eq_w, space.hash_w)` (`setobject.py` `newset`). Unicode
-//! dicts own `unicode_eq` / `unicode_hash` instead
-//! (`dictmultiobject.py` `create_empty_unicode_key_dict`).
+//! `r_dict(space.eq_w, space.hash_w)` (`setobject.py` `newset`). A Unicode
+//! dict is `r_dict(unicode_eq, unicode_hash)`
+//! (`dictmultiobject.py` `create_empty_unicode_key_dict`): its own `DICT`
+//! with one constant function per slot, so the pair is
+//! [`UnicodeKey`](crate::dictmultiobject::UnicodeKey)'s `Eq` / `Hash` and
+//! takes no field.
 //!
 //! Custom tables store the `space_eq_w` / `space_hash_w` function items
 //! (`r_dict(space.eq_w, space.hash_w)`). Those items read this registry
@@ -316,39 +319,10 @@ pub unsafe fn space_hash_w(obj: PyObjectRef) -> i64 {
 /// Every build stores the function items. The registry trampoline is
 /// never written into `fnkeyeq` / `fnkeyhash`.
 pub fn object_key_build_hasher() -> ObjectKeyBuildHasher {
-    ObjectKeyBuildHasher::with_callbacks(space_eq_w, space_hash_w)
-}
-
-/// Memoized exact-str hash: `unicodeobject.py` `unicode_hash` /
-/// `rstr.py` `ll_strhash`, the digest
-/// `w_dict_lookup_or_null_unicode_strategy` / `w_dict_index_of_unicode_locked` use.
-///
-/// # Safety
-/// `obj` must be an exact `W_UnicodeObject`.
-pub unsafe fn unicode_object_key_hash(obj: PyObjectRef) -> i64 {
-    crate::unicodeobject::w_str_hash_memoized(obj)
-}
-
-/// Exact-str WTF-8 equality, identity first. The typed comparison
-/// `dict_entries_index_of_unicode_str_hashed` uses via `TypeDictLookupKey`.
-///
-/// # Safety
-/// `a` and `b` must be valid `PyObjectRef`s (null tolerated).
-pub unsafe fn unicode_object_key_eq(a: PyObjectRef, b: PyObjectRef) -> bool {
-    if std::ptr::eq(a, b) {
-        return true;
+    ObjectKeyBuildHasher {
+        fnkeyeq: space_eq_w,
+        fnkeyhash: space_hash_w,
     }
-    if a.is_null() || b.is_null() {
-        return false;
-    }
-    crate::unicodeobject::is_str(a)
-        && crate::unicodeobject::is_str(b)
-        && crate::w_str_get_wtf8(a).as_bytes() == crate::w_str_get_wtf8(b).as_bytes()
-}
-
-/// Unicode-dict hasher policy: `r_dict(unicode_eq, unicode_hash)`.
-pub fn unicode_key_build_hasher() -> ObjectKeyBuildHasher {
-    ObjectKeyBuildHasher::with_callbacks(unicode_object_key_eq, unicode_object_key_hash)
 }
 
 /// Direct `fnkeyeq` or `fnkeyhash` function item stored on a custom table
@@ -405,7 +379,7 @@ pub fn register_object_callback_fncarrier(carrier: ObjectCallbackFnAddrCarrier) 
         .push(carrier);
 }
 
-/// Visit the four local direct items, then every link-time carrier.
+/// Visit the two local direct items, then every link-time carrier.
 ///
 /// The table owns these pointers (`rordereddict.py` `get_ll_dict`
 /// `fnkeyeq` / `fnkeyhash`). `codewriter.py` sets
@@ -421,14 +395,6 @@ pub fn for_each_object_callback_fnaddr(mut visit: impl FnMut(&'static str, usize
     visit(
         concat!(module_path!(), "::space_hash_w"),
         space_hash_w as *const () as usize,
-    );
-    visit(
-        concat!(module_path!(), "::unicode_object_key_eq"),
-        unicode_object_key_eq as *const () as usize,
-    );
-    visit(
-        concat!(module_path!(), "::unicode_object_key_hash"),
-        unicode_object_key_hash as *const () as usize,
     );
     #[cfg(not(target_arch = "wasm32"))]
     for carrier in PYRE_OBJECT_CALLBACK_FNADDRS {
@@ -545,51 +511,22 @@ mod tests {
     }
 
     #[test]
-    fn object_and_unicode_tables_carry_expected_fn_addresses() {
+    fn object_tables_carry_expected_fn_addresses() {
         register_interpreter_object_callbacks(test_cb_a());
         register_interpreter_object_callbacks(test_cb_a());
         let object = object_dict_storage_new();
         assert_hasher_fns(*object.hash_builder(), space_eq_w, space_hash_w);
-
-        let unicode = ObjectDictStorage::with_hasher(unicode_key_build_hasher());
-        assert_hasher_fns(
-            *unicode.hash_builder(),
-            unicode_object_key_eq,
-            unicode_object_key_hash,
-        );
-        let unicode_raw = crate::dictmultiobject::create_empty_unicode_key_dict();
-        let unicode_in_place = unsafe { &*(unicode_raw as *const ObjectDictStorage) };
-        assert_hasher_fns(
-            *unicode_in_place.hash_builder(),
-            unicode_object_key_eq,
-            unicode_object_key_hash,
-        );
 
         let set = SetItemsStorage::with_hasher(object_key_build_hasher());
         assert_hasher_fns(*set.hash_builder(), space_eq_w, space_hash_w);
     }
 
     #[test]
-    fn copy_and_clone_keep_object_unicode_and_set_callbacks() {
+    fn copy_and_clone_keep_object_and_set_callbacks() {
         register_interpreter_object_callbacks(test_cb_a());
         let mut object = object_dict_storage_new();
         let cloned_object = object.clone_rooted();
         assert_hasher_fns(*cloned_object.hash_builder(), space_eq_w, space_hash_w);
-
-        let mut unicode = ObjectDictStorage::with_hasher(unicode_key_build_hasher());
-        let mut unicode_dest = object_dict_storage_new();
-        unicode_dest.copy_from(&mut unicode);
-        assert_hasher_fns(
-            *unicode_dest.hash_builder(),
-            unicode_object_key_eq,
-            unicode_object_key_hash,
-        );
-        let cloned_unicode = unicode.clone_rooted();
-        assert_hasher_fns(
-            *cloned_unicode.hash_builder(),
-            unicode_object_key_eq,
-            unicode_object_key_hash,
-        );
 
         let mut set = SetItemsStorage::with_hasher(object_key_build_hasher());
         let cloned_set = set.clone_rooted();
@@ -907,20 +844,6 @@ mod tests {
     }
 
     #[test]
-    fn unicode_table_eq_is_exact_str_compare() {
-        use crate::dictmultiobject::ObjectKey;
-        crate::interp_exceptions::install_test_rpyexc();
-        unsafe {
-            let table = ObjectDictStorage::with_hasher(unicode_key_build_hasher());
-            let a = crate::w_str_new("same");
-            let b = crate::w_str_new("same");
-            let c = crate::w_str_new("other");
-            assert!(table.ll_keyeq_custom(ObjectKey(a), ObjectKey(b)));
-            assert!(!table.ll_keyeq_custom(ObjectKey(a), ObjectKey(c)));
-        }
-    }
-
-    #[test]
     fn colliding_keys_run_ll_keyeq_custom() {
         use crate::dictmultiobject::{ObjectKey, object_key_for};
         use crate::longobject::w_long_new;
@@ -1026,16 +949,8 @@ mod tests {
                 "pyre_object::dict_callbacks::space_hash_w",
                 space_hash_w as *const () as usize,
             ),
-            (
-                "pyre_object::dict_callbacks::unicode_object_key_eq",
-                unicode_object_key_eq as *const () as usize,
-            ),
-            (
-                "pyre_object::dict_callbacks::unicode_object_key_hash",
-                unicode_object_key_hash as *const () as usize,
-            ),
         ];
-        let mut found = [None; 4];
+        let mut found = [None; 2];
         for_each_object_callback_fnaddr(|path, addr| {
             for (i, (want_path, _)) in expected.iter().enumerate() {
                 if path == *want_path {

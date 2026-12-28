@@ -2990,7 +2990,7 @@ static FUNCTION_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
 ///
 /// Positional `all_fielddescrs` is the heaptracker walk (`heaptracker.py
 /// all_fielddescrs`): the struct's own field names in offset order
-/// (`dstorage`, `dstrategy`, `keys_version`, `clear_gen`), with the
+/// (`dstorage`, `dstrategy`, `keys_version`), with the
 /// inherited class word prepended by the group factory. `newdict_empty` and
 /// `w_dict_new_kwargs` store those fields, and `force_box` writes a virtual
 /// field back through the slot `derive_index_in_parent` finds for its name.
@@ -3031,15 +3031,6 @@ static W_DICT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
             (
                 "keys_version",
                 std::mem::offset_of!(pyre_object::dictmultiobject::W_DictObject, keys_version),
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
-                false,
-                false,
-            ),
-            (
-                "clear_gen",
-                std::mem::offset_of!(pyre_object::dictmultiobject::W_DictObject, clear_gen),
                 std::mem::size_of::<usize>(),
                 Type::Int,
                 false,
@@ -3102,7 +3093,7 @@ static W_DICT_LOOKUP_NS_DESCR: LazyLock<DescrRef> = LazyLock::new(|| {
 /// = ['mstrategy?']`: `jtransform.py rewrite_op_getfield` emits
 /// `record_quasiimmut_field` on this field. Both flags match
 /// `ModuleDictStrategy.version` (`descr.py` `!= False`). The payload prefix
-/// (`dstorage` / `mstrategy` / `keys_version` / `clear_gen`) stays
+/// (`dstorage` / `mstrategy` / `keys_version`) stays
 /// offset-identical to `W_DictObject`.
 ///
 /// `mutate_mstrategy` is the hidden OBJECTPTR `rclass.py InstanceRepr._setup_repr`
@@ -3141,15 +3132,6 @@ static W_MODULE_DICT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new
                     pyre_object::dictmultiobject::W_ModuleDictObject,
                     keys_version
                 ),
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
-                false,
-                false,
-            ),
-            (
-                "clear_gen",
-                std::mem::offset_of!(pyre_object::dictmultiobject::W_ModuleDictObject, clear_gen),
                 std::mem::size_of::<usize>(),
                 Type::Int,
                 false,
@@ -16964,11 +16946,11 @@ mod tests {
             "mstrategy"
         );
         assert_eq!(
-            W_MODULE_DICT_DESCR_GROUP.field_descrs[4].field_key(),
+            W_MODULE_DICT_DESCR_GROUP.field_descrs[3].field_key(),
             "mutate_mstrategy"
         );
         assert_eq!(
-            W_MODULE_DICT_DESCR_GROUP.field_descrs[5].field_key(),
+            W_MODULE_DICT_DESCR_GROUP.field_descrs[4].field_key(),
             "mutate_mstrategy_lock"
         );
     }
@@ -19939,7 +19921,7 @@ fn bind_minted_size_descr(cache_key: u64, owner: &str, vtable: u64) {
 /// STRUCT identity is `BhSizeSpec.type_id` and the field-name prefix.
 /// Row `owner` is that STRUCT spelling. Distinct RDict specializations
 /// keep distinct rows. Interpreter birth is
-/// `try_gc_alloc_young_nonmoving_no_collect_raw` for the six RDict
+/// `try_gc_alloc_young_nonmoving_no_collect_raw` for the seven RDict
 /// storages (`malloc_young_nonmoving_storage!`) and
 /// `gc_alloc_nursery_storage_box` for kwargs.
 struct DictStorageSizeBind {
@@ -19967,6 +19949,11 @@ const DICT_STORAGE_SIZE_BINDS: &[DictStorageSizeBind] = &[
     DictStorageSizeBind {
         owner: "rordereddict::RDict<BytesKey,*mut PyObject,BuildHasherDefault<ObjectKeyHasher>>",
         cell_tid: pyre_object::dictmultiobject::bytes_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<UnicodeKey,*mut PyObject,BuildHasherDefault<ObjectKeyHasher>>",
+        cell_tid: pyre_object::dictmultiobject::unicode_dict_storage_gc_type_id,
         non_moving: true,
     },
     DictStorageSizeBind {
@@ -23294,6 +23281,24 @@ pub fn rehydrate_effect_info(ei: &mut majit_ir::EffectInfo) {
     ei._write_descrs_arrays = Some(write_arrays);
     ei._readonly_descrs_interiorfields = Some(readonly_interiorfields);
     ei._write_descrs_interiorfields = Some(write_interiorfields);
+    ei.extradescrs = match keys.extradescrs.as_ref() {
+        Some(members) => {
+            let mut out = Vec::with_capacity(members.len());
+            let mut complete = true;
+            for m in members {
+                let looked_up = descr_from_set_member(m);
+                record_set_member_lookup(m, &looked_up);
+                match looked_up {
+                    SetMemberLookup::Resolved(d) => out.push(d),
+                    SetMemberLookup::AbsentContainer | SetMemberLookup::Ambiguous => {
+                        complete = false
+                    }
+                }
+            }
+            complete.then_some(out)
+        }
+        None => None,
+    };
 }
 
 /// Restore `single_write_descr_array` from build-time slot indices into
@@ -23343,6 +23348,20 @@ pub fn prepare_frozen_effect_info_from_slots(
     ei.single_write_descr_array = match slots.write_arrays.as_slice() {
         [only] => resolved.get(*only as usize).and_then(Clone::clone),
         _ => None,
+    };
+    ei.extradescrs = match slots.extradescrs.as_ref() {
+        Some(indices) => {
+            let mut out = Vec::with_capacity(indices.len());
+            let mut complete = true;
+            for &index in indices {
+                match resolved.get(index as usize).and_then(Option::as_ref) {
+                    Some(descr) => out.push(descr.clone()),
+                    None => complete = false,
+                }
+            }
+            complete.then_some(out)
+        }
+        None => None,
     };
 }
 

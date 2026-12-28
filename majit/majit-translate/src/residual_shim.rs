@@ -111,7 +111,7 @@ pub struct LlbcFnCatalogEntry {
     /// Parallel to the signature inputs: [`tyref_packs_instance_bits`].
     pub(crate) args_pack_instance_bits: Vec<bool>,
     /// Some signature input is a borrow the callee's graph receives as the
-    /// borrowed word (`rint.py` `IntegerRepr`), where its Rust body reads an
+    /// borrowed word ([`tyref_borrows_a_word`]), where its Rust body reads an
     /// address. A `&mut` one is also an extra result of that graph.
     pub(crate) borrows_a_word: bool,
     /// [`result_lacks_instance_word`] of the result (`Ok` payload of a
@@ -179,7 +179,7 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
             .signature
             .inputs
             .iter()
-            .any(|ty| crate::front::mir::tyref_borrow_is_its_word(ty, llbc));
+            .any(|ty| tyref_borrows_a_word(ty, llbc));
         // `l.ll_items()` is `l.items` (`rlist.py`): the callee's graph returns
         // the array it was passed, its Rust body the address of `items[0]`.
         let ret_lacks_instance_word =
@@ -221,6 +221,18 @@ fn provided_method_trait_type_argc(fd: &FunDecl) -> usize {
         .as_ref()
         .and_then(|generics| generics.trait_clauses.first())
         .map_or(0, |trait_self| trait_self.types.len())
+}
+
+/// Whether a borrowed `ty` crosses the residual ABI as the pointee's word: an
+/// integer (`rint.py` `IntegerRepr`), or the object pointer a one-field key
+/// wraps (`&StrKey`), where the Rust body would read the object header as the
+/// key. A `&PyError` is rebuilt by [`error_handle_ref_ty`].
+fn tyref_borrows_a_word(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::mir::tyref_borrow_is_its_word(ty, llbc)
+        || matches!(
+            crate::ty_shape_of(ty, llbc, &HashSet::new()),
+            crate::pipeline::TyShape::BorrowedScalarAdt { .. }
+        ) && !shim_ty_to_rust(ty, llbc).is_some_and(|rust| error_handle_ref_ty(&rust).is_some())
 }
 
 fn decl_is_method(fd: &FunDecl) -> bool {
@@ -3346,6 +3358,17 @@ mod tests {
                     "{hasher}::{method}"
                 );
             }
+        }
+        for key in [
+            "dictmultiobject::ObjectKey",
+            "dictmultiobject::BytesKey",
+            "celldict::StrKey",
+            "identitydict::IdentityKey",
+        ] {
+            assert!(
+                borrows(&format!("<pyre_object::{key} as core::cmp::PartialEq>::eq")),
+                "{key}::eq"
+            );
         }
         // `&self` of a strategy instance is a real pointer.
         assert!(!borrows(

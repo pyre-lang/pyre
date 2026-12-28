@@ -134,6 +134,40 @@ fn integer_repr_hasher_type_arg(ty: &TyRef, llbc: &Llbc) -> Option<serde_json::V
     }))
 }
 
+/// The `hash` a borrowed key runs: `impl<T: Hash> Hash for &T` forwards to
+/// `T::hash`, and its one clause is the `T: Hash` that names that impl.
+/// `None` when the call's own impl is not that one of core.
+///
+/// A reference to a key is the key's word here, so the arguments stay as
+/// they are; `integer_hasher_write_leaf` peels an integer key the same way.
+fn referent_hash_method(payload: &serde_json::Value, llbc: &Llbc) -> Option<u64> {
+    let method_idx = payload.get(1)?.clone();
+    let mut payload = payload.clone();
+    let mut borrowed = false;
+    loop {
+        let impl_id = crate::front::clause_spec::resolved_trait_impl_id(&payload, llbc)?;
+        let (fn_id, generics) = crate::front::clause_spec::trait_impl_method(&payload, None, llbc)?;
+        let self_ty = llbc
+            .trait_impls_raw()
+            .get(impl_id as usize)?
+            .pointer("/impl_trait/generics/types/0")?;
+        if strip_ty_indirections(self_ty, llbc)?.get("Ref").is_none() {
+            return borrowed.then_some(fn_id);
+        }
+        // A `Hash` impl for a reference to a type of another crate is its own
+        // `keyhash`.
+        let method = llbc.fn_by_id(fn_id)?;
+        if !method.item_meta.name_path_str().starts_with("core::") {
+            return None;
+        }
+        let [referent] = generics.get("trait_refs")?.as_array()?.as_slice() else {
+            return None;
+        };
+        payload = serde_json::json!([referent, method_idx]);
+        borrowed = true;
+    }
+}
+
 /// Hasher method `core::hash` uses for an integer `Hash::hash` (`write_i64` …).
 fn integer_hasher_write_leaf(ty: &TyRef, llbc: &Llbc) -> Option<&'static str> {
     let node = tyref_node(ty, llbc)?;
@@ -1148,6 +1182,17 @@ impl<'a> Lowering<'a> {
                     | "core::slice::<Impl>::last_mut"
             )
         })
+    }
+
+    /// `true` when `reg` is `<[u8]>::first` / `last`: an item read bounded by
+    /// the length word, so a window receiver passes both of its words.
+    pub(in crate::front::mir) fn is_window_first_or_last_call(&self, reg: &RegularCall) -> bool {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        self.llbc
+            .fn_by_id(*id)
+            .is_some_and(decl_is_slice_first_or_last)
     }
 
     /// ARRAY identity proof for the scalar-index `<[T]>::get` rewrite.
@@ -10357,14 +10402,14 @@ impl<'a> Lowering<'a> {
     ) -> Option<Vec<String>> {
         let fn_id = match &reg.kind {
             CallKind::Fun(FunId::Regular { id }) => *id,
-            CallKind::Trait(v) => {
-                crate::front::clause_spec::trait_impl_method(v, Some(&reg.generics), self.llbc)
-                    .map(|(id, _)| id)
-                    .or_else(|| {
-                        trait_method_on_known_receiver(first_arg_ty, v, self.llbc)
-                            .map(|(id, _, _)| id)
-                    })?
-            }
+            CallKind::Trait(v) => referent_hash_method(v, self.llbc)
+                .or_else(|| {
+                    crate::front::clause_spec::trait_impl_method(v, Some(&reg.generics), self.llbc)
+                        .map(|(id, _)| id)
+                })
+                .or_else(|| {
+                    trait_method_on_known_receiver(first_arg_ty, v, self.llbc).map(|(id, _, _)| id)
+                })?,
             _ => return None,
         };
         let fd = self.llbc.fn_by_id(fn_id)?;

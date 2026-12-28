@@ -1431,8 +1431,15 @@ impl<'a> Lowering<'a> {
                 if body_takes_data_word {
                     self.note_address_pair_without_repr();
                 }
+                let window_item_read = src_is_window
+                    && !self.operand_is_string_byte_view(&op)
+                    && matches!(
+                        &call.func,
+                        CallFunc::Regular(reg) if self.is_window_first_or_last_call(reg)
+                    );
                 if decl_wants_pair
                     || slice_len_or_is_empty
+                    || window_item_read
                     || !(src_is_window || lowered_from_data_word || body_takes_data_word)
                 {
                     pair_lens.push((index, len));
@@ -1708,12 +1715,17 @@ impl<'a> Lowering<'a> {
             .find(|(index, _)| *index == 0)
             .map(|(_, len)| len.clone());
         // `first` / `last` / `get` of a leftover F1 receiver is
-        // `(data, len, ..)`. Their recorded diamonds bound by that length.
+        // `(data, len, ..)`, and so is `first` / `last` of a byte window.
+        // Their recorded diamonds bound by that length.
         let f1_recv_words = usize::from(
             window_recv_len.is_some()
-                && first_arg_ty
+                && (first_arg_ty
                     .as_ref()
-                    .is_some_and(|ty| tyref_is_leftover_f1_slice_value(ty, self.llbc)),
+                    .is_some_and(|ty| tyref_is_leftover_f1_slice_value(ty, self.llbc))
+                    || matches!(
+                        &call.func,
+                        CallFunc::Regular(reg) if self.is_window_first_or_last_call(reg)
+                    )),
         );
         // Their item is read at the descr of `T` (`rffi.py` `CArrayPtr`).
         // Only a scalar is read: the referent of a cell or an atomic stays a

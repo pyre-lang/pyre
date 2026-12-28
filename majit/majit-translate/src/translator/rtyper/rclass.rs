@@ -2579,6 +2579,50 @@ pub struct InstanceRepr {
 }
 
 impl InstanceRepr {
+    /// `InstanceRepr._setup_repr` `r = self.rtyper.getrepr(s_value)` of one
+    /// attribute.
+    ///
+    /// `SomePBC.rtyper_makerepr` gives a set of one function the Void
+    /// `FunctionRepr`, so the attribute has no storage. A field the Rust
+    /// struct declares as a `fn` pointer is a word that compiled code reads,
+    /// so its repr is [`FnPtrFieldRepr`] and a store writes the function's
+    /// address. Reads are unaffected: `rtype_getattr` folds a constant
+    /// `s_result`.
+    fn instance_field_repr(
+        &self,
+        rtyper: &Rc<RPythonTyper>,
+        attr: &str,
+        s_value: &SomeValue,
+    ) -> Result<Arc<dyn Repr>, TyperError> {
+        let r = rtyper.getrepr(s_value)?;
+        if r.repr_class_id() != ReprClassId::FunctionRepr {
+            return Ok(r);
+        }
+        Ok(match self.declared_fn_ptr_field_type(attr) {
+            Some(ptrtype) => Arc::new(super::rpbc::FnPtrFieldRepr::new(rtyper, ptrtype)),
+            None => r,
+        })
+    }
+
+    /// The `Ptr(FuncType)` of `attr` when the struct declares it as a `fn`
+    /// pointer. A dotted name is a leaf of a by-value nested struct
+    /// (`hash_builder.fnkeyeq`).
+    fn declared_fn_ptr_field_type(&self, attr: &str) -> Option<Ptr> {
+        let classdef = self.classdef.as_ref()?.borrow();
+        let bk = classdef.bookkeeper.upgrade()?;
+        let fields = bk.struct_fields.borrow();
+        let registry = fields.as_ref()?;
+        let mut ty = classdef.name.clone();
+        for name in attr.split('.') {
+            let rows = registry.intern_field_rows(&ty)?;
+            ty = rows.iter().find(|row| row.name == name)?.ty.clone();
+        }
+        match crate::annotator::bookkeeper::fn_ptr_somevalue_for_spelling_in(&ty, Some(&bk))? {
+            SomeValue::Ptr(s_ptr) => Some(s_ptr.ll_ptrtype),
+            _ => None,
+        }
+    }
+
     /// RPython `InstanceRepr.__init__(self, rtyper, classdef,
     /// gcflavor='gc')` (rclass.py).
     ///
@@ -6315,7 +6359,7 @@ impl Repr for InstanceRepr {
             if *readonly {
                 continue;
             }
-            let r = rtyper.getrepr(s_value)?;
+            let r = self.instance_field_repr(&rtyper, attr_name, s_value)?;
             let native_q = attr_name.strip_prefix("mutate_").and_then(|q| {
                 let is_watcher = attrs_sorted
                     .get(q)

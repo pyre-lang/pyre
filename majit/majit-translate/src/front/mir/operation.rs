@@ -16074,6 +16074,26 @@ impl<'a> Lowering<'a> {
         {
             return self.pair_iter_item(mir_bb, &place, opt as usize, &place_ty);
         }
+        // `for &byte in bytes`: the pattern derefs that payload in place. An
+        // `Iter<u8>` payload is the byte's address, so this is the
+        // `raw_load` a later `*byte` is.
+        if let PlaceKind::Projection(payload, ProjectionElem::Atom(atom)) = &place.kind
+            && atom == "Deref"
+            && let PlaceKind::Projection(option, ProjectionElem::Tagged(v)) = &payload.kind
+            && v.get("Field").is_some()
+            && let PlaceKind::Local(opt) = option.kind
+            && let Some(iter) = self.slice_next_iter.get(opt as usize).copied().flatten()
+            && self
+                .body
+                .locals
+                .locals
+                .get(iter)
+                .is_some_and(|loc| tyref_is_u8_slice_iter(&loc.ty, self.llbc))
+        {
+            let addr = self.resolve_place(mir_bb, clone_place(payload))?;
+            let zero = self.emit_const_uint(mir_bb, 0);
+            return Ok(self.emit_window_raw_load(mir_bb, addr, zero));
+        }
         // The `Some` payload of a pair-slice `get` is the item at the address
         // the `Option` holds.
         if let PlaceKind::Projection(inner, ProjectionElem::Tagged(v)) = &place.kind

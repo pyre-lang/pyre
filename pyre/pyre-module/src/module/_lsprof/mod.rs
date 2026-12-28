@@ -375,7 +375,7 @@ pub(crate) fn _get_or_make_subentry(
     let mut w_self = w_self;
     let mut w_entry = w_entry;
     if let Some(w_sub) = pyre_object::with_roots!(w_self, w_entry => {
-        unsafe { identity_dict(entry(w_self).calls).get_value(&IdentityKey(w_entry)) }
+        unsafe { identity_dict(entry(w_self).calls).getitem(&IdentityKey(w_entry)) }
     }) {
         return w_sub;
     }
@@ -749,7 +749,7 @@ pub(crate) fn _get_or_make_entry(
     let mut w_self = w_self;
     let mut f_code = f_code;
     if let Some(e) = pyre_object::with_roots!(w_self, f_code => {
-        unsafe { identity_dict(profiler(w_self).data).get_value(&IdentityKey(f_code)) }
+        unsafe { identity_dict(profiler(w_self).data).getitem(&IdentityKey(f_code)) }
     }) {
         return e;
     }
