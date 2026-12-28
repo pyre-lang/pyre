@@ -4030,30 +4030,6 @@ unsafe fn _set_mapdict_storage_and_map(
     }
 }
 
-/// mapdict.py `_mapdict_init_empty` — allocate an instance, store `map`,
-/// leave storage null. Null when the allocation failed
-/// (`gc_alloc_failed_pending()` and null).
-///
-/// # Safety
-/// `map` must be a live map node, or the caller handles a null result.
-unsafe fn _mapdict_init_empty(map: MapRef) -> PyObjectRef {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[map as PyObjectRef]);
-    let obj = pyre_object::w_instance_new(pyre_object::PY_NULL);
-    if obj.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
-        return pyre_object::PY_NULL;
-    }
-    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(obj);
-    unsafe {
-        _set_mapdict_map(
-            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
-        );
-    }
-    pyre_object::gc_roots::shadow_stack_get(obj_slot)
-}
-
 /// rerased `erase_unboxed` / `unerase_unboxed` (mapdict.py:38-41) — the
 /// unboxed longlong list lives in an otherwise-`PyObjectRef` storage slot.
 ///
@@ -4106,12 +4082,21 @@ fn erase_unboxed_single(val: i64) -> PyObjectRef {
     }
 }
 
-/// `erase_unboxed(unboxed + [val])` (`rlist.py` `ll_concat`), for the
-/// `length` items of `unboxed`. Null when the allocation failed. Can collect.
+/// `len(unerase_unboxed(slot))`.
 ///
 /// # Safety
-/// `unboxed` must be a live erased list of `length` items.
-unsafe fn erase_unboxed_append(unboxed: PyObjectRef, length: usize, val: i64) -> PyObjectRef {
+/// `slot` must have been produced by `erase_unboxed` and still be live.
+unsafe fn unboxed_len(slot: PyObjectRef) -> usize {
+    unsafe { pyre_object::object_array::typed_items_block_capacity(unerase_unboxed(slot)) }
+}
+
+/// `erase_unboxed(unboxed + [val])` (`rlist.py` `ll_concat`). Null when the
+/// allocation failed. Can collect.
+///
+/// # Safety
+/// `unboxed` must be a live erased list.
+unsafe fn erase_unboxed_append(unboxed: PyObjectRef, val: i64) -> PyObjectRef {
+    let length = unsafe { unboxed_len(unboxed) };
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[unboxed]);
     unsafe {
@@ -4686,8 +4671,9 @@ unsafe fn node_copy(self_node: MapRef, obj: PyObjectRef) -> Result<PyObjectRef, 
         Ok(pyre_object::gc_roots::shadow_stack_get(new_obj_slot))
     } else {
         // Terminator.copy: empty carrier on this terminator.
-        let result =
-            unsafe { _mapdict_init_empty(pyre_object::gc_roots::shadow_stack_get(base) as MapRef) };
+        let result = pyre_object::mapdict::mapdict_object_new(
+            pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+        );
         if result.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(());
         }
@@ -4758,7 +4744,7 @@ unsafe fn node_set_terminator(
             }
             _ => new_terminator,
         };
-        let result = unsafe { _mapdict_init_empty(term) };
+        let result = pyre_object::mapdict::mapdict_object_new(term);
         if result.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(());
         }
@@ -5007,7 +4993,7 @@ unsafe fn node_materialize_dict(
         match t.kind {
             TerminatorKind::Dict => {
                 let devolved = t.devolved_dict_terminator.get();
-                let result = unsafe { _mapdict_init_empty(devolved) };
+                let result = pyre_object::mapdict::mapdict_object_new(devolved);
                 if result.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
                     return Err(());
                 }
@@ -5555,17 +5541,13 @@ unsafe fn switch_map_and_write_increase_storage1(
                 pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
             )
         };
-        debug_assert_eq!(
-            unsafe { unboxed_items(pyre_object::gc_roots::shadow_stack_get(old_slot)) }.len(),
-            listindex
+        // `assert len(unboxed) == self.listindex` is inside the helper.
+        majit_rlib::jit::record_exact_value(
+            unsafe { unboxed_len(pyre_object::gc_roots::shadow_stack_get(old_slot)) },
+            listindex,
         );
-        let unboxed = unsafe {
-            erase_unboxed_append(
-                pyre_object::gc_roots::shadow_stack_get(old_slot),
-                listindex,
-                val,
-            )
-        };
+        let unboxed =
+            unsafe { erase_unboxed_append(pyre_object::gc_roots::shadow_stack_get(old_slot), val) };
         if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
             return false;
         }
@@ -5909,6 +5891,7 @@ pub unsafe fn node_write(
                 // `set_ever_mutated` may sweep a quasi-immut field and park.
                 let _roots = pyre_object::gc_roots::push_roots();
                 let base = pyre_object::gc_roots::pin_roots(&[attr as PyObjectRef, obj, w_value]);
+                let attr = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
                 unsafe { (*attr).as_plain() }.set_ever_mutated(true);
                 (
                     pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
@@ -6344,7 +6327,7 @@ pub unsafe fn walk_terminator_for_dicts(f: &mut dyn FnMut(*mut PyObjectRef)) {
 /// mapdict.py `make_instance_dict`.
 #[majit_macros::dont_look_inside]
 pub fn make_instance_dict() -> PyObjectRef {
-    let w_fake_object = unsafe { _mapdict_init_empty(get_terminator_for_dicts()) };
+    let w_fake_object = pyre_object::mapdict::mapdict_object_new(get_terminator_for_dicts());
     let _roots = pyre_object::gc_roots::push_roots();
     let fake_slot = pyre_object::gc_roots::pin_roots(&[w_fake_object]);
     _obj_getdict(pyre_object::gc_roots::shadow_stack_get(fake_slot))
@@ -6369,7 +6352,8 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
     /// Production dstorage is likewise the backing instance
     /// (mapdict.py).
     fn get_empty_storage(&self) -> pyre_object::gc_hook::GCREF {
-        unsafe { _mapdict_init_empty(get_terminator_for_dicts()) as pyre_object::gc_hook::GCREF }
+        pyre_object::mapdict::mapdict_object_new(get_terminator_for_dicts())
+            as pyre_object::gc_hook::GCREF
     }
 
     /// mapdict.py `getitem`.
@@ -7354,7 +7338,7 @@ mod tests {
     /// Fresh GC instance on `map` with `slots` installed as storage.
     unsafe fn gc_obj(map: MapRef, slots: &[PyObjectRef]) -> PyObjectRef {
         let _roots = pyre_object::gc_roots::push_roots();
-        let obj = _mapdict_init_empty(map);
+        let obj = pyre_object::mapdict::mapdict_object_new(map);
         let base = pyre_object::gc_roots::pin_roots(&[obj, map as PyObjectRef]);
         if slots.is_empty() {
             return pyre_object::gc_roots::shadow_stack_get(base);
@@ -7386,7 +7370,7 @@ mod tests {
         unsafe {
             let _roots = pyre_object::gc_roots::push_roots();
             let term = boxed_dict_terminator();
-            let obj = _mapdict_init_empty(term);
+            let obj = pyre_object::mapdict::mapdict_object_new(term);
             assert!(!obj.is_null());
             let base = pyre_object::gc_roots::pin_roots(&[obj, term as PyObjectRef]);
             // Force a collection; the instance and its map must survive it.
@@ -7910,6 +7894,12 @@ mod tests {
             let first_carrier =
                 (*(first as *const pyre_object::W_DictObject)).dstorage as PyObjectRef;
             assert_eq!(_obj_getdict(first_carrier), first);
+            // `w_fake_object = Object()` is not a `W_ObjectObject`.
+            assert!(std::ptr::eq(
+                (*first_carrier).ob_type,
+                &pyre_object::mapdict::MAPDICT_OBJECT_TYPE
+            ));
+            assert!(!pyre_object::is_instance(first_carrier));
             // The shared terminator names no class (`space.fromcache` builds it
             // with `None`), so `maybe_register_user_finalizer` has nothing to
             // ask and the carrier stays off the finalizer queue.

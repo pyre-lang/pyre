@@ -5478,6 +5478,45 @@ mod tests {
         );
     }
 
+    /// `jtransform.py rewrite_op_malloc` emits `new_with_vtable` only for a
+    /// STRUCT `heaptracker.py get_vtable_for_gcstruct` answers, and
+    /// `rewrite_op_setfield` drops the `typeptr` store on that ground. A size
+    /// descr that resolves to no vtable therefore allocates an object whose
+    /// class word is never written.
+    #[test]
+    fn every_new_with_vtable_size_descr_resolves_a_vtable() {
+        use majit_jitcode::jitcode::BhDescr;
+
+        let _test_gil = crate::TestGilGuard::acquire();
+        materialize_gccache_owned_descrs();
+        let mut seen = 0usize;
+        let mut missing = std::collections::BTreeSet::new();
+        for jc in all_jitcodes() {
+            for op in decoded_ops(&jc.code) {
+                if op.opname != "new_with_vtable" {
+                    continue;
+                }
+                let index =
+                    usize::from(u16::from_le_bytes([jc.code[op.pc + 1], jc.code[op.pc + 2]]));
+                let descr = get_descr_by_index(index).expect("new_with_vtable descr");
+                assert!(
+                    matches!(descr, BhDescr::Size { .. }),
+                    "{}: {descr:?}",
+                    jc.name
+                );
+                seen += 1;
+                if descr.get_vtable() == 0 {
+                    missing.insert(jc.name.clone());
+                }
+            }
+        }
+        assert!(seen > 0, "no new_with_vtable in the loaded jitcodes");
+        assert!(
+            missing.is_empty(),
+            "new_with_vtable without a class word in: {missing:?}"
+        );
+    }
+
     #[test]
     fn descr_index_kind_matches_each_serialized_entry() {
         let _test_gil = crate::TestGilGuard::acquire();

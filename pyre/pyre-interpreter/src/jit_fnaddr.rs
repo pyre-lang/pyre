@@ -10351,6 +10351,7 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
             "weakref::WEAKREF_LAYOUT_USER_TYPE",
             weakref::WEAKREF_LAYOUT_USER_TYPE
         ),
+        pytype_addr!("mapdict::MAPDICT_OBJECT_TYPE", mapdict::MAPDICT_OBJECT_TYPE),
         pytype_addr!(
             "celldict::OBJECT_MUTABLE_CELL_TYPE",
             celldict::OBJECT_MUTABLE_CELL_TYPE

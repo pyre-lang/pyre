@@ -11401,7 +11401,8 @@ mod tests {
         });
         let gc = majit_ir::descr::gc_cache().lock();
         for path in &full_paths {
-            let key = majit_ir::descr::path_hash(path);
+            // The STRUCT key has no raw-identifier sigil (`module::r#struct`).
+            let key = majit_ir::descr::path_hash(&path.replace("r#", ""));
             assert!(
                 gc._cache_gcstruct2vtable.contains_key(&key),
                 "missing vtable row for {path}"
@@ -19484,12 +19485,11 @@ fn publish_pyre_class_vtables_inner() {
         if vtable == 0 {
             return;
         }
-        let stripped = match struct_path.split_once("::") {
-            Some((_, rest)) => rest,
-            None => struct_path,
-        };
+        // `module_path!()` spells a raw identifier with its sigil
+        // (`module::r#struct`), the STRUCT key does not.
+        let (module_path, name) = struct_path.rsplit_once("::").unwrap_or(("", struct_path));
         rows.push((
-            majit_ir::descr::path_hash(stripped),
+            majit_ir::descr::path_hash_stripped_crate(module_path, name),
             vtable,
             published_class_tid(cell),
         ));
@@ -19520,6 +19520,24 @@ fn publish_pyre_class_vtables_inner() {
         "pyre_object::listobject::KeyContainer",
         &pyre_object::listobject::KEY_CONTAINER_TYPE as *const _ as usize,
         &pyre_object::listobject::KEY_CONTAINER_GC_TYPE_ID,
+    );
+    // No typedef either: `mapdict.py class Object(W_Root)`,
+    // `celldict.py class VersionTag(object)`, and the box that holds a
+    // `weakref.ref` where a GC reference is stored.
+    publish(
+        "pyre_object::mapdict::Object",
+        &pyre_object::mapdict::MAPDICT_OBJECT_TYPE as *const _ as usize,
+        &pyre_object::mapdict::MAPDICT_OBJECT_GC_TYPE_ID_CELL,
+    );
+    publish(
+        "pyre_object::celldict::VersionTag",
+        &pyre_object::celldict::VERSION_TAG_TYPE as *const _ as usize,
+        &pyre_object::celldict::W_VERSION_TAG_GC_TYPE_ID_CELL,
+    );
+    publish(
+        "pyre_object::weakref::GcWeakrefBox",
+        &pyre_object::weakref::GC_WEAKREF_BOX_TYPE as *const _ as usize,
+        &pyre_object::weakref::GC_WEAKREF_BOX_GC_TYPE_ID_CELL,
     );
     let mut gc = majit_ir::descr::gc_cache().lock();
     for (hash, vtable, tid) in rows {

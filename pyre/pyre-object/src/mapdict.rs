@@ -766,6 +766,64 @@ const _: () = {
     assert!(std::mem::offset_of!(MapdictStorageMixin, storage) == std::mem::size_of::<MapRef>());
 };
 
+/// `mapdict.py Object(W_Root)`: "a fake object that can be used to back
+/// instance dictionaries. also for the result of delete, copy, etc". It has
+/// no typedef; `getclass` is `BaseUserClassMapdict.getclass`
+/// (`_share_methods`).
+#[repr(C)]
+pub struct Object {
+    pub ob_header: crate::pyobject::PyObject,
+    pub map: MapRef,
+    pub storage: *mut crate::object_array::ItemsBlock,
+}
+
+const _: () = {
+    assert!(
+        std::mem::offset_of!(Object, storage)
+            == std::mem::offset_of!(Object, map) + std::mem::size_of::<MapRef>()
+    );
+};
+
+crate::mapdict_mixin_access! {
+    /// `Object`'s `import_from_mixin(MapdictStorageMixin)` accessors.
+    pub static MAPDICT_OBJECT_ACCESS for Object;
+}
+
+/// Typeptr of [`Object`].
+pub static MAPDICT_OBJECT_TYPE: crate::pyobject::PyType =
+    crate::pyobject::new_pytype_with_mapdict_mixin_access(
+        "Object",
+        std::mem::offset_of!(Object, map),
+        &MAPDICT_OBJECT_ACCESS,
+    );
+
+/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for [`Object`].
+/// `build_gc` assigns the id.
+pub static MAPDICT_OBJECT_GC_TYPE_ID_CELL: TypeIdCell = TypeIdCell::auto();
+
+impl GcType for Object {
+    fn type_id() -> u32 {
+        MAPDICT_OBJECT_GC_TYPE_ID_CELL.get()
+    }
+    const SIZE: usize = std::mem::size_of::<Object>();
+}
+
+/// `result = Object(); result._mapdict_init_empty(map)`. Null when the
+/// allocation failed. Can collect.
+pub fn mapdict_object_new(map: MapRef) -> PyObjectRef {
+    let _roots = crate::gc_roots::push_roots();
+    let map_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(map as PyObjectRef);
+    crate::lltype::malloc_typed_managed(Object {
+        ob_header: crate::pyobject::PyObject {
+            ob_type: &MAPDICT_OBJECT_TYPE,
+            w_class: crate::PY_NULL,
+        },
+        map: crate::gc_roots::shadow_stack_get(map_slot) as MapRef,
+        storage: std::ptr::null_mut(),
+    }) as PyObjectRef
+}
+
 /// Per-class copies of `MapdictStorageMixin._get_mapdict_map` /
 /// `_set_mapdict_map` / `_mapdict_read_storage` field accessors
 /// (`typedef.py` `_getusercls` `import_from_mixin`). `getclass` is

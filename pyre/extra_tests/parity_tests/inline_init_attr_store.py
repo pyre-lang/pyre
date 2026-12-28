@@ -234,5 +234,40 @@ def store_attr_add_then_guard_failure():
     assert total == expected, (total, expected)
 
 
+def read_converts_an_unboxed_attribute():
+    """A read moves an instance off its unboxed map once the class stops unboxing.
+
+    Storing a `str` over a `float` attribute freezes unboxing for that name.
+    The first read of each older instance then copies its attributes to boxed
+    ones, so the hot loop allocates the copy's carrier on every pass.
+    """
+
+    class Mixed:
+        pass
+
+    def build(i):
+        o = Mixed()
+        o.count = i
+        o.ratio = 1.5
+        o.name = "x"
+        return o
+
+    objs = [build(i) for i in range(4000)]
+    objs[0].ratio = "s"
+
+    ratios = 0.0
+    counts = 0
+    for o in objs[1:]:
+        ratios += o.ratio
+        counts += o.count
+    assert ratios == 1.5 * 3999, ratios
+    assert counts == sum(range(4000)), counts
+    for i, o in enumerate(objs):
+        assert o.count == i, (i, o.count)
+        assert o.ratio == (1.5 if i else "s"), (i, o.ratio)
+        assert o.name == "x", (i, o.name)
+
+
 store_attr_add_then_guard_failure()
+read_converts_an_unboxed_attribute()
 print("OK")

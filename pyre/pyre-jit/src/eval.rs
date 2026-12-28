@@ -5373,6 +5373,21 @@ fn build_gc() -> Box<MiniMarkGC> {
         &mut pytype_to_tid,
         &pyre_interpreter::module::__pypy__::interp_identitydict::W_IDENTITYDICT_USER_PYRE_CLASS_DESCRIPTOR,
     );
+    // `mapdict.py Object` — AUTO-ID after the identity_dict classes.
+    {
+        let cell = &pyre_object::mapdict::MAPDICT_OBJECT_GC_TYPE_ID_CELL;
+        let tp = &pyre_object::mapdict::MAPDICT_OBJECT_TYPE as *const _ as usize;
+        let tid = gc.get_type_id(GcTypeKey::of(cell), || {
+            TypeInfo::object_subclass_with_custom_trace(
+                <pyre_object::mapdict::Object as pyre_object::lltype::GcType>::SIZE,
+                object_tid,
+                object_object_custom_trace,
+            )
+        });
+        cell.set(tid);
+        majit_gc::GcAllocator::register_vtable_for_type(&mut gc, tp, tid);
+        pytype_to_tid.insert(tp, tid);
+    }
     // The classes `pyre-module` registers close the rclass census, numbered
     // from `MODULE_FIRST_TYPE_ID` in the order its hooks list them.
     assert_eq!(
