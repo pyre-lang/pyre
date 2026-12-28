@@ -791,10 +791,10 @@ pub(super) fn call_cfunction_in_class(
             keywords_arg = pyobject::make_ref(pyre_object::tupleobject::w_tuple_new(names));
         }
     } else if !flags.intersects(MethFlags::METH_NOARGS | MethFlags::METH_O) {
-        let items: Vec<PyObjectRef> = (0..positional.len()).map(value_slot).collect();
-        let tuple = pyre_object::tupleobject::w_tuple_new(items);
-        let tuple_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(tuple);
+        arguments = tupleobject::from_args(positional.len(), value_slot);
+        if arguments.is_null() {
+            return from_c_result(arguments);
+        }
         if flags.contains(MethFlags::METH_KEYWORDS) && !keywords.is_empty() {
             let dict = pyre_object::dictmultiobject::w_dict_new();
             let dict_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -810,7 +810,6 @@ pub(super) fn call_cfunction_in_class(
             }
             keywords_arg = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(dict_slot));
         }
-        arguments = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(tuple_slot));
     } else if flags.contains(MethFlags::METH_O) {
         arguments = pyobject::make_ref(value_slot(0));
     }

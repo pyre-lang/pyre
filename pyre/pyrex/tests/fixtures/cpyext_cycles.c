@@ -156,6 +156,17 @@ static PyTypeObject DoomedType = {
     .tp_finalize = doomed_finalize,
 };
 
+/* A tuple with a field of its own, which leaves its items no room at
+   `ob_item`: the layer keeps their array beside the block. */
+static PyTypeObject TaggedType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "cpyext_cycles.Tagged",
+    .tp_basicsize = sizeof(PyTupleObject) + sizeof(void *),
+    .tp_itemsize = sizeof(PyObject *),
+    .tp_base = &PyTuple_Type,
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+};
+
 /* An external root no traversal can discover, so whatever it names has to
    survive however the rest of the graph looks. */
 static PyObject *pinned = NULL;
@@ -191,6 +202,15 @@ static PyObject *m_peek_list(PyObject *self, PyObject *sequence)
 {
     (void)self;
     if (PyList_GetItem(sequence, 0) == NULL) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *m_peek_tuple(PyObject *self, PyObject *sequence)
+{
+    (void)self;
+    if (PyTuple_GetItem(sequence, 0) == NULL) {
         return NULL;
     }
     Py_RETURN_NONE;
@@ -232,6 +252,7 @@ static PyMethodDef methods[] = {
     {"pin", m_pin, METH_O, "hold one reference in a C global"},
     {"pinned_ref", m_pinned_ref, METH_NOARGS, "what the C global holds"},
     {"peek_list", m_peek_list, METH_O, "take a borrow on a list's first item"},
+    {"peek_tuple", m_peek_tuple, METH_O, "take a borrow on a tuple's first item"},
     {"peek_dict", m_peek_dict, METH_VARARGS, "take a borrow on a dict value"},
     {"hold_item", m_hold_item, METH_O, "keep the borrow on a list's first item"},
     {"held_item", m_held_item, METH_NOARGS, "read the kept borrow back"},
@@ -258,6 +279,9 @@ PyMODINIT_FUNC PyInit_cpyext_cycles(void)
     if (PyType_Ready(&DoomedType) < 0) {
         return NULL;
     }
+    if (PyType_Ready(&TaggedType) < 0) {
+        return NULL;
+    }
     PyObject *m = PyModule_Create(&module);
     if (m == NULL) {
         return NULL;
@@ -271,6 +295,12 @@ PyMODINIT_FUNC PyInit_cpyext_cycles(void)
     Py_INCREF(&DoomedType);
     if (PyModule_AddObject(m, "Doomed", (PyObject *)&DoomedType) < 0) {
         Py_DECREF(&DoomedType);
+        Py_DECREF(m);
+        return NULL;
+    }
+    Py_INCREF(&TaggedType);
+    if (PyModule_AddObject(m, "Tagged", (PyObject *)&TaggedType) < 0) {
+        Py_DECREF(&TaggedType);
         Py_DECREF(m);
         return NULL;
     }

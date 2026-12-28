@@ -147,6 +147,12 @@ pub type FinalizerClaimFn = fn(usize) -> bool;
 /// Answers with every block whose references the embedder can enumerate, and
 /// what each one references.
 ///
+/// The argument is every mirror on the P and O lists, the ones
+/// `incminimark.py rrc_minor_collection_trace` and
+/// `rrc_major_collection_trace` walk.  Only those have a header to read: an
+/// embedder's allocator also hands out plain buffers, whose first words are
+/// the extension's data.
+///
 /// A mirror's count above [`REFCNT_FROM_PYPY`] otherwise means "C still holds
 /// the linked object", which a reference cycle through C defeats: the two ends
 /// of the cycle hold each other, so each reads as externally held and neither
@@ -165,7 +171,7 @@ pub type FinalizerClaimFn = fn(usize) -> bool;
 /// precedent for the shape is `_hpy_universal`'s tracer
 /// (`pypy/module/_hpy_universal/interp_type.py:44,103-113`), which calls a
 /// user-defined traverse from the collector for the same reason.
-pub type CEdgeCensusFn = fn() -> Vec<(usize, Vec<usize>)>;
+pub type CEdgeCensusFn = fn(&[usize]) -> Vec<(usize, Vec<usize>)>;
 
 #[cfg(test)]
 mod tests {

@@ -131,13 +131,6 @@ fn block_at(address: usize) -> Option<Block> {
     BLOCK_SIZES.lock().get(&address).copied()
 }
 
-/// Every entered mirror block, for C-owned fields that are not covered by
-/// `tp_traverse`. The allocation record is already the owner of this census;
-/// callers filter the copied stable addresses by their concrete C type.
-pub(super) fn entered_blocks() -> Vec<usize> {
-    BLOCK_SIZES.lock().keys().copied().collect()
-}
-
 /// Whether the block at `address` is one this layer handed out.
 ///
 /// Only such a block arrives with a header worth reading: [`allocate_raw`]
@@ -242,9 +235,10 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
     // So are a `bytes`'s payload and the code points of a `str`.
     let size = match super::bytesobject::mirror_size(w_obj, ob_type)
         .or_else(|| super::unicodeobject::mirror_size(w_obj, ob_type))
+        .or_else(|| super::tupleobject::mirror_size(w_obj, ob_type))
     {
         Some(size) => size,
-        None => mirror_size(ob_type) + super::tupleobject::item_bytes(w_obj, ob_type),
+        None => mirror_size(ob_type),
     };
     w_obj = roots.get(obj_slot);
     let raw = allocate(REFCNT_FROM_PYPY, ob_type, size);
@@ -254,6 +248,7 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
     unsafe { super::typeobject::stamp_ob_size(raw, w_obj, size) };
     super::bytesobject::attach(raw, w_obj);
     super::unicodeobject::attach(raw, w_obj);
+    super::tupleobject::attach(raw, w_obj);
     enter(w_obj, raw, size);
     // Each fill allocates, so the object is read back through the mirror
     // before the next one rather than kept in a local: the block's address
@@ -611,6 +606,7 @@ pub(super) unsafe fn realize(raw: *mut CPyObject) {
     }
     super::unicodeobject::realize_pending(raw);
     super::bytesobject::realize_pending(raw);
+    super::tupleobject::realize_pending(raw);
     super::frameobject::realize_pending(raw);
 }
 
@@ -866,12 +862,18 @@ unsafe fn dealloc(raw: *mut CPyObject) {
 /// `PyObject_Init` reads `ob_pyre_link` to tell a block that is already an
 /// object from one that is still bytes, so the header has to mean something
 /// before anything is stamped into it.
+///
+/// The collector counts the block towards its next collection, as each of
+/// upstream's allocations does (`lltype.malloc(..., add_memory_pressure=True)`).
+/// Nothing is collected here while the GIL is on; without it the report can
+/// wait for another thread's collection, so a caller reads its objects again.
 pub(super) fn allocate_raw(size: usize, zeroed: bool) -> *mut std::ffi::c_void {
     // Rounded up to the alignment, a size has to stay a `Layout`'s.
     if size > isize::MAX as usize - (BLOCK_ALIGN - 1) {
         return std::ptr::null_mut();
     }
     let size = size.max(size_of::<CPyObject>());
+    majit_gc::add_memory_pressure(size as isize, majit_ir::GcRef::NULL);
     let layout = block_layout(size);
     let raw = unsafe {
         if zeroed {
@@ -1161,9 +1163,9 @@ pub(super) fn items_or_build(
 /// Put `item` in one slot of an array already handed out, leaving its address
 /// alone, and answer with what it displaced.
 ///
-/// What changes a tuple after C has seen it is `PyTuple_SetItem` and
-/// `PyTuple_SET_ITEM`, and a caller holding the address `PyTuple_GET_ITEM`
-/// gave it has to read the new value through it.
+/// What changes a tuple after C has seen it is `PyTuple_SET_ITEM`, and a
+/// caller holding the address `PyTuple_GET_ITEM` gave it has to read the new
+/// value through it.
 ///
 /// The array takes over `item`'s reference and gives up the one it answers
 /// with; a caller that gets nothing back -- no array, or an index past its end
@@ -1176,6 +1178,22 @@ pub(super) fn replace_cached_item(
     let mut cache = ITEM_ARRAYS.lock();
     let slot = cache.get_mut(&(raw as usize))?.get_mut(index)?;
     Some(std::mem::replace(slot, item as usize) as *mut CPyObject)
+}
+
+/// This table read as [`super::gc::c_edges`] reads a `tp_traverse`: a slot's
+/// reference is the container's, as one in the container's own block is;
+/// [`super::tupleobject::mirror_edges`] says what is left out.
+pub(super) fn item_array_edges(edges: &mut Vec<(usize, Vec<usize>)>) {
+    for (container, items) in ITEM_ARRAYS.lock().iter() {
+        let raw = container.address() as *mut CPyObject;
+        if unsafe { (*raw).ob_pyre_link } == 0 || super::gc::tp_traverse_of(raw).is_some() {
+            continue;
+        }
+        let referents: Vec<usize> = items.iter().copied().filter(|&entry| entry != 0).collect();
+        if !referents.is_empty() {
+            edges.push((container.address(), referents));
+        }
+    }
 }
 
 /// Drop the array a dying container mirror handed out, and the references it

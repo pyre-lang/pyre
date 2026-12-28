@@ -10,9 +10,10 @@
 # second; keeping everything a block references alive passes the second and
 # leaks the first.
 #
-# Two kinds of such a reference: a C field, reported by `tp_traverse`, and the
+# Three kinds of such a reference: a C field, reported by `tp_traverse`, the
 # borrow the layer owns on a container's behalf, which lives in a side table
-# no traverse can reach.
+# no traverse can reach, and an item in a tuple's own block or in the array
+# kept beside it.
 
 import gc
 import cpyext_cycles as m
@@ -76,6 +77,16 @@ watch = weakref.ref(holder)
 del items, holder
 collect()
 assert watch() is None, 'a list cycle through a borrow was not collected'
+
+for kind in tuple, m.Tagged:
+    holder = Holder()
+    pair = kind((holder, 1, 2))
+    holder.back = pair
+    m.peek_tuple(pair)
+    watch = weakref.ref(holder)
+    del pair, holder
+    collect()
+    assert watch() is None, 'a %r cycle through an item was not collected' % kind
 
 mapping = {}
 holder = Holder()

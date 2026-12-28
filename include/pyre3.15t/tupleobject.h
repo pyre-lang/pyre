@@ -21,10 +21,12 @@ extern "C" {
    The struct is spelled out because an extension names the type, and its
    `ob_item` is declared the way the reference header declares it: one element
    standing for however many `ob_size` says.  Nothing here reads it through the
-   struct -- the array lives beside the block rather than at the end of it, so
-   `_PyTuple_ITEMS` is what finds it. */
+   struct: a slot of a tuple the interpreter made is filled when the array is
+   first asked for, and a type with fields of its own keeps the array beside
+   the block, so `_PyTuple_ITEMS` is what finds it. */
 typedef struct {
     PyObject_VAR_HEAD
+    Py_hash_t ob_hash;
     PyObject *ob_item[1];
 } PyTupleObject;
 

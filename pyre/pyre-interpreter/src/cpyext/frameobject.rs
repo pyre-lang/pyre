@@ -302,7 +302,7 @@ pub unsafe extern "C" fn PyFrame_New(
     PENDING.lock().insert(hold(raw as usize));
     let py_frame = raw as *mut CPyFrameObject;
     unsafe {
-        (*py_frame).f_code = pyobject::make_ref(w_code);
+        (*py_frame).f_code = pyobject::make_ref(pyobject::from_ref(code));
         (*py_frame).f_globals = pyobject::make_ref(pyobject::from_ref(globals));
         (*py_frame).f_locals = pyobject::make_ref(pyobject::from_ref(locals));
     }
