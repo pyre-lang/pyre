@@ -11137,30 +11137,29 @@ mod tests {
         );
     }
 
-    /// `flatten_list_storage_field` names `int_items.len` on the list
-    /// owner. `heaptracker.all_fielddescrs` recurses the nested
-    /// `IntArray` STRUCT (`rlist.py` LIST length); the owner layout lists
-    /// `int_items` itself, not the dotted leaf.
+    /// `flatten_inlined_struct_field` names `part.len` on the owner.
+    /// `heaptracker.all_fielddescrs` recurses the nested STRUCT; the owner
+    /// layout lists `part` itself, not the dotted leaf.
     #[test]
-    fn fielddescrof_resolves_list_storage_dotted_leaf() {
+    fn fielddescrof_resolves_inlined_struct_dotted_leaf() {
         use crate::call::CallControl;
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
         use majit_ir::{descr::ArrayFlag, value::Type};
 
-        let list = "list_storage_fd::W_ListObject";
-        let inner = "list_storage_fd::IntArray";
-        let list_id = majit_ir::descr::StructId::from_canonical(list);
+        let owner = "inlined_struct_fd::Holder";
+        let inner = "inlined_struct_fd::Inner";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
         let inner_id = majit_ir::descr::StructId::from_canonical(inner);
         let _registry = register_struct_ids_serialized(HashMap::from([
-            (list.to_string(), Some(list_id)),
+            (owner.to_string(), Some(owner_id)),
             (inner.to_string(), Some(inner_id)),
         ]));
 
         let mut cc = CallControl::new();
         let mut struct_fields = crate::front::StructFieldRegistry::default();
         struct_fields.fields.insert(
-            list.to_string(),
-            vec![("int_items".to_string(), inner.to_string())],
+            owner.to_string(),
+            vec![("part".to_string(), inner.to_string())],
         );
         cc.set_struct_fields(struct_fields);
         cc.set_known_struct_names([inner.to_string()].into_iter().collect());
@@ -11169,11 +11168,11 @@ mod tests {
             ("len", 8, 8, ArrayFlag::Unsigned, Type::Int),
         ];
         cc.set_struct_layout(inner_id, struct_layout_of(16, 8, GcKind::Raw, &inner_rows));
-        let list_rows = [("int_items", 0, 16, ArrayFlag::Struct, Type::Ref)];
-        cc.set_struct_layout(list_id, struct_layout_of(16, 8, GcKind::Gc, &list_rows));
+        let owner_rows = [("part", 0, 16, ArrayFlag::Struct, Type::Ref)];
+        cc.set_struct_layout(owner_id, struct_layout_of(16, 8, GcKind::Gc, &owner_rows));
 
         let crate::jitcode::BhDescr::Field { offset, .. } = fielddescrof(
-            &crate::model::FieldDescriptor::new("int_items.len", Some(list.to_string())),
+            &crate::model::FieldDescriptor::new("part.len", Some(owner.to_string())),
             &crate::model::ValueType::Unsigned,
             Some(&cc),
             true,

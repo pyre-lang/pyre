@@ -332,30 +332,42 @@ fn grow_int_items_block_call_once_has_no_layout_new_residual() {
     );
 }
 
-/// `ll_list_int_length` is `l.int_items.len()` — `rlist.py` LIST
+/// `ll_list_int_length` is `l.length` — `rlist.py` LIST
 /// `("length", Signed)`, `jtransform.py` `_handle_list_call` `list.int_len`
-/// → `getfield_gc_i(l, int_items.len)`. A residual `__len` was
-/// `getattr(__len__)` on the nested `IntArray`.
+/// → `getfield_gc_i(l, length)`. The body calls `length_relaxed`, whose
+/// Relaxed load is that field read.
 #[test]
-fn ll_list_int_length_reads_int_array_len_field() {
+fn ll_list_int_length_reads_the_list_length_field() {
     let llbc = load_object();
-    let graph =
+    let leaf =
         lower_function(llbc, "listobject::ll_list_int_length").expect("lower ll_list_int_length");
+    assert_eq!(
+        ops(&leaf)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, .. } => call_leaf(target),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["length_relaxed"],
+        "ll_list_int_length only reads the length"
+    );
+    let graph = lower_function(llbc, "listobject::<Impl>::length_relaxed")
+        .expect("lower W_ListObject::length_relaxed");
     assert!(
         ops(&graph).any(|op| matches!(
             &op.kind,
             OpKind::FieldRead {
                 field,
-                ty: ValueType::Int,
+                ty: ValueType::Int | ValueType::Unsigned,
                 ..
-            } if field.name == "len"
-                && field.owner_root.as_deref() == Some("IntArray")
+            } if field.name == "length"
+                && field.owner_root.as_deref() == Some("listobject::W_ListObject")
         )),
-        "ll_list_int_length must getfield IntArray.len, ops {:?}",
+        "length_relaxed must getfield W_ListObject.length, ops {:?}",
         ops(&graph)
             .map(|op| {
                 let rendered = format!("{:?}", op.kind);
-                rendered.chars().take(90).collect::<String>()
+                rendered.chars().take(400).collect::<String>()
             })
             .collect::<Vec<_>>()
     );
@@ -364,7 +376,7 @@ fn ll_list_int_length_reads_int_array_len_field() {
             &op.kind,
             OpKind::Call { target, .. } if call_leaf(target) == Some("__len")
         )),
-        "IntArray::len must not residualise as __len"
+        "the list length must not residualise as __len"
     );
 }
 

@@ -1493,7 +1493,6 @@ impl<'a> Lowering<'a> {
                 array_type_id: None,
                 rust_vec: None,
                 list_root: None,
-                items_owner: None,
                 no_element: false,
             },
         );
@@ -2802,16 +2801,12 @@ impl<'a> Lowering<'a> {
     /// ty is the generic param for generic ADTs, which
     /// `tyref_to_value_type` can only degrade to `Ref(None)`).
     /// `heaptracker.py all_fielddescrs` flattens a by-value nested
-    /// struct into dotted leaves on the outer GC owner. `W_ListObject`
-    /// stores Integer/Float items as an inline `IntArray` /
-    /// `FloatArray`; a read or write of `.block` / `.len` is therefore
-    /// `getfield_gc` / `setfield_gc(l, int_items.block)` — the same field
-    /// `_handle_list_call` and `rlist.py` `l.items` / `l.items = newitems`
-    /// use. Without the flatten, Charon emits `FieldRead`/`FieldWrite(block)`
-    /// on the nested `IntArray` copy, so heap CSE of `int_items.block`
-    /// misses the access and a `getfield` of `IntArray.block` at offset 0
-    /// loads the typed-block capacity header.
-    pub(in crate::front::mir) fn flatten_list_storage_field(
+    /// struct into dotted leaves on the outer GC owner, so a read or write
+    /// of `obj.field.leaf` is `getfield_gc` / `setfield_gc(obj, field.leaf)`.
+    /// Without the flatten, Charon emits `FieldRead`/`FieldWrite(leaf)` on
+    /// the nested copy, and heap CSE of the owner's `field.leaf` misses the
+    /// access.
+    pub(in crate::front::mir) fn flatten_inlined_struct_field(
         &self,
         inner: &Place,
         elem: &ProjectionElem,
@@ -2840,13 +2835,6 @@ impl<'a> Lowering<'a> {
                     else {
                         return Ok(None);
                     };
-                    if is_flattened_storage_leaf(&owner, &nested_name, &leaf_name) {
-                        return Ok(Some((
-                            owner,
-                            format!("{nested_name}.{leaf_name}"),
-                            owner_id,
-                        )));
-                    }
                     // `heaptracker.py all_fielddescrs` recurses into an
                     // inlined `lltype.Struct`; `lltype.Struct._note_inlined_into`
                     // gives the nested field the outer `_gckind`. A
@@ -3572,7 +3560,7 @@ impl<'a> Lowering<'a> {
             return self.pair_setitem(mir_bb, seq, &index_payload.clone(), value, &value_ty);
         }
         if let Some((owner, flat_name, owner_id)) =
-            self.flatten_list_storage_field(&inner, &elem)?
+            self.flatten_inlined_struct_field(&inner, &elem)?
         {
             let list_place = peel_nested_storage_place(inner);
             let base = self.resolve_place(mir_bb, list_place)?;
@@ -3864,7 +3852,7 @@ impl<'a> Lowering<'a> {
                     // later binding of the MIR local cannot redirect
                     // the store.
                     let base_var = alias.base_var.clone();
-                    let (mut arr, idx) = if alias.captured_operands {
+                    let (arr, idx) = if alias.captured_operands {
                         (alias.base_var, alias.index_var)
                     } else {
                         (
@@ -3872,14 +3860,6 @@ impl<'a> Lowering<'a> {
                             self.realias_operand(alias.index_local, alias.index_var),
                         )
                     };
-                    // The read already used `ll_items` (`block`). Preferring
-                    // the wrapper local here would cast `BytesArray` to
-                    // `[str]` without that field (`ll_setitem_fast`).
-                    if let Some(owner) = alias.items_owner
-                        && alias.base_local.is_some()
-                    {
-                        arr = self.emit_string_array_items_read(bb_id, arr, owner);
-                    }
                     if let Some(kind) = alias.rust_vec {
                         let stored = if let Some(item) =
                             tyref_one_word_copy_struct_item(dest_ty, self.llbc)
@@ -4205,7 +4185,7 @@ impl<'a> Lowering<'a> {
                     // `lltype.Struct` fields. An enum variant payload is a
                     // nested getfield of `__pos_0` on that variant, not an
                     // inlined Struct of the variant owner — the same skip
-                    // `flatten_list_storage_field` takes via
+                    // `flatten_inlined_struct_field` takes via
                     // `tyref_is_enum_free`. `struct_field_offset_from_payload`
                     // returns None when `variant_idx.is_some()`; that is
                     // "not an inlined struct field", not a nonzero inlined
@@ -16926,7 +16906,7 @@ impl<'a> Lowering<'a> {
                         return Ok(self.emit_unit(self.emit_bb(mir_bb)));
                     }
                     if let Some((owner, flat_name, owner_id)) =
-                        self.flatten_list_storage_field(&inner, &elem)?
+                        self.flatten_inlined_struct_field(&inner, &elem)?
                     {
                         let list_place = peel_nested_storage_place(clone_place(&inner));
                         let base = self.resolve_place(mir_bb, list_place)?;
@@ -17002,23 +16982,12 @@ impl<'a> Lowering<'a> {
                     let window_index = !string_byte_view
                         && !list_view
                         && self.place_is_window_index_base(inner.as_ref());
-                    let string_array_view = self
-                        .string_array_view_locals
-                        .iter()
-                        .any(|(local, _)| place_references_local(&inner, *local));
                     let address_pair = !string_byte_view
                         && !list_view
-                        && !string_array_view
                         && self.place_is_address_pair_index_base(&inner);
                     let (value_local, index_spelling) = index_identity_inputs(&inner, self.llbc);
                     let (mut array_type_id, mut nolength) =
                         fixed_array_index_identity(value_local, &index_spelling);
-                    if string_array_view {
-                        array_type_id = Some(STRING_GCREF_GCARRAY_TYPE_ID.to_string());
-                        nolength = crate::front::typestr::nolength_from_array_type_id(
-                            array_type_id.as_deref(),
-                        );
-                    }
                     if window_index {
                         let data = if let Some((ptr, _)) =
                             self.pair_place_parts(mir_bb, inner.as_ref())?
@@ -17069,19 +17038,17 @@ impl<'a> Lowering<'a> {
                     });
                     let is_fat_items = fat_data.is_some();
                     let base = if let Some(data) = fat_data {
-                        if !string_array_view {
-                            let remapped = crate::front::typestr::fat_box_array_id(&index_spelling)
-                                .or_else(|| {
-                                    array_type_id
-                                        .as_deref()
-                                        .and_then(crate::front::typestr::fat_box_array_id)
-                                });
-                            if let Some(id) = remapped {
-                                array_type_id = Some(id);
-                                nolength = crate::front::typestr::nolength_from_array_type_id(
-                                    array_type_id.as_deref(),
-                                );
-                            }
+                        let remapped = crate::front::typestr::fat_box_array_id(&index_spelling)
+                            .or_else(|| {
+                                array_type_id
+                                    .as_deref()
+                                    .and_then(crate::front::typestr::fat_box_array_id)
+                            });
+                        if let Some(id) = remapped {
+                            array_type_id = Some(id);
+                            nolength = crate::front::typestr::nolength_from_array_type_id(
+                                array_type_id.as_deref(),
+                            );
                         }
                         data
                     } else {
@@ -17154,7 +17121,6 @@ impl<'a> Lowering<'a> {
                     // header so a residual `&str` trampoline
                     // (`codepoints_in_utf8`) rebuilds via `rstr_payload`.
                     if !string_byte_view
-                        && !string_array_view
                         && !list_view
                         && tyref_is_rust_heap_string(&place_ty, self.llbc)
                     {
@@ -17195,9 +17161,7 @@ impl<'a> Lowering<'a> {
                         OpKind::ArrayRead {
                             base,
                             index: idx_var,
-                            item_ty: if string_array_view {
-                                ValueType::Str
-                            } else if element_is_pointer_word {
+                            item_ty: if element_is_pointer_word {
                                 ValueType::Ref(None)
                             } else {
                                 self.value_type_of(&place_ty)
@@ -17216,17 +17180,6 @@ impl<'a> Lowering<'a> {
                         result: Some(res.clone()),
                         kind,
                     });
-                    if string_array_view {
-                        return Ok(self
-                            .narrow_value_to_instance_root(
-                                bb_id,
-                                crate::model::LinkArg::Value(res),
-                                "str",
-                            )
-                            .as_variable()
-                            .expect("a string-list getitem recast stays a Variable")
-                            .clone());
-                    }
                     return Ok(res);
                 }
                 // Positional aggregate `.N` read: the base local was

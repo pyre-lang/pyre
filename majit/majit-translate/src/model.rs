@@ -7885,11 +7885,11 @@ pub fn fuse_boxing_alloc_with(
                 let skip = usize::from(depth + 1 != chain.len());
                 for (field_name, payload_ty) in fields.iter().skip(skip) {
                     payload_at = Some(format!("{level_owner}.{field_name}"));
-                    // Inlined nested structs (`W_ListObject.int_items: IntArray`)
+                    // Inlined nested structs (`outer.part: Inner`)
                     // flatten to the same leaves `expand_inline_struct` returns
                     // (`zero_contents` recurses into an inlined STRUCT;
                     // `heaptracker.all_fielddescrs` numbers those leaves on
-                    // the GC owner as dotted `int_items.block`). A missing or
+                    // the GC owner as dotted `part.block`). A missing or
                     // conflicting by-value store, or a non-variable nested
                     // value, leaves `malloc_typed` residual. Empty constructor
                     // leaves stay zero-filled (`clear_gc_fields`); live inner

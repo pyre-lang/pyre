@@ -6590,8 +6590,16 @@ macro_rules! base_setslice {
                     return object_base_setslice(obj, start, step, slicelength, w_other);
                 }
 
-                let oldsize = w_list_len(obj) as i64;
-                let len2 = w_list_len(w_other) as i64;
+                // `items = self.unerase(w_list.lstorage)`, `oldsize = len(items)`.
+                let list = &*(obj as *const pyre_object::listobject::W_ListObject);
+                let oldsize = list.length_relaxed() as i64;
+                // The test above leaves `w_other` in this strategy or empty.
+                let other = &*(w_other as *const pyre_object::listobject::W_ListObject);
+                let len2 = if other.strategy == $strategy {
+                    other.length_relaxed() as i64
+                } else {
+                    0
+                };
                 if step == 1 {
                     // Support list resizing for non-extended slices.
                     let delta = slicelength - len2;
@@ -6695,7 +6703,9 @@ base_setslice!(
     integer_base_setslice,
     ListStrategy::Integer,
     pyre_object::listobject::ll_list_int_resize_ge,
-    items = |list| (*list).int_items.as_mut_slice().as_mut_ptr(),
+    items = |list| pyre_object::object_array::typed_items_block_items_base(
+        (*list).items as *mut pyre_object::object_array::TypedItemsBlock
+    ) as *mut i64,
     get = |items, i| *items.add(i),
     set = |items, i, item| *items.add(i) = item,
 );
@@ -6703,7 +6713,9 @@ base_setslice!(
     float_base_setslice,
     ListStrategy::Float,
     pyre_object::listobject::ll_list_float_resize_ge,
-    items = |list| (*list).float_items.as_mut_slice().as_mut_ptr(),
+    items = |list| pyre_object::object_array::typed_items_block_items_base(
+        (*list).items as *mut pyre_object::object_array::TypedItemsBlock
+    ) as *mut f64,
     get = |items, i| *items.add(i),
     set = |items, i, item| *items.add(i) = item,
 );
@@ -6711,7 +6723,9 @@ base_setslice!(
     int_or_float_base_setslice,
     ListStrategy::IntOrFloat,
     pyre_object::listobject::ll_list_int_resize_ge,
-    items = |list| (*list).int_items.as_mut_slice().as_mut_ptr(),
+    items = |list| pyre_object::object_array::typed_items_block_items_base(
+        (*list).items as *mut pyre_object::object_array::TypedItemsBlock
+    ) as *mut i64,
     get = |items, i| *items.add(i),
     set = |items, i, item| *items.add(i) = item,
 );

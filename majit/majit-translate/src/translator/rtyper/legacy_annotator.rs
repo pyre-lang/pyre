@@ -1555,7 +1555,7 @@ fn same_as_integer_incoming(operand: &Variable, result_ty: &ValueType) -> Option
 }
 
 /// `unaryop.py` `SomeObject.len` / `rlist.py` `ll_length`. `vec_part`
-/// `Len` / `FatLen` are length words; `IntArray` / `FloatArray` `"len"`
+/// `Len` / `FatLen` are length words; `IntArray` `"len"`
 /// is `typed_array_len_owner`. `FatMeta` is the dyn vtable word
 /// (`rtuple.py` `TupleRepr.rtype_getitem` of `two_word_fat_struct`)
 /// and keeps the element's signed `SomeInteger`. A signed field that
@@ -1564,8 +1564,7 @@ fn is_container_len_field(field: &crate::model::FieldDescriptor) -> bool {
     matches!(
         field.vec_part,
         Some(VecFieldPart::Len | VecFieldPart::FatLen)
-    ) || (field.name == "len"
-        && matches!(field.owner_root.as_deref(), Some("IntArray" | "FloatArray")))
+    ) || (field.name == "len" && field.owner_root.as_deref() == Some("IntArray"))
 }
 
 /// Host-niche `Option<Cow<str>>` FieldRead is a nullable SomeString.

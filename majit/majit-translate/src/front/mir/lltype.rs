@@ -18109,6 +18109,15 @@ pub(in crate::front::mir) fn is_object_ref_items_ptr(ty: &TyRef, llbc: &Llbc) ->
     raw_ptr_pointee_class_root(inner, llbc).is_some()
 }
 
+/// `*const *const STR`: the element pointer of a list of rstr payloads.
+pub(in crate::front::mir) fn is_str_ref_items_ptr(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_node(ty, llbc)
+        .and_then(|node| strip_ty_wrappers(node, llbc)?.get("RawPtr")?.get(0))
+        .is_some_and(|item| {
+            is_raw_ptr_to_str_family_spelling(&charon_type_value_to_ast_string(item, llbc, 0))
+        })
+}
+
 /// List spelling of an object-items pointer (`*mut *mut Class`).
 ///
 /// `items_block_items_base` returns that pointer, null when the block is
@@ -27953,23 +27962,19 @@ pub(crate) fn charon_array_len_to_string(len: &serde_json::Value, llbc: &Llbc) -
         .unwrap_or_else(|| format!("??len:{body}"))
 }
 
-/// The by-value nested struct leaves [`Lowering::flatten_list_storage_field`]
-/// names `nested.leaf` on their GC owner: `W_ListObject`'s inline
-/// Integer/Float/Bytes/Ascii storage `block` and `len`. writeanalyze reads
-/// the same set, so an effect names a dotted leaf exactly when the trace's
-/// field descr is that leaf.
-pub(crate) fn is_flattened_storage_leaf(owner: &str, nested: &str, leaf: &str) -> bool {
-    matches!(leaf, "block" | "len")
-        && matches!(
-            nested,
-            "int_items" | "float_items" | "bytes_items" | "ascii_items"
-        )
-        && owner.rsplit("::").next() == Some("W_ListObject")
+/// `(canonical path, items field, length field)` of a record that a slice
+/// accessor views: `rlist.py` LIST `("length", Signed)` and `items`.
+pub(crate) fn list_storage_record(owner: &str) -> (&'static str, &'static str, &'static str) {
+    match owner {
+        "IntArray" => ("int_array::IntArray", "block", "len"),
+        "W_ListObject" => ("listobject::W_ListObject", "items", "length"),
+        _ => unreachable!("the list storage records are closed"),
+    }
 }
 
-/// Drop Deref wrappers and the by-value storage field (`int_items` /
-/// `float_items` / …) so the write base is the list pointer. Pair of
-/// [`Lowering::flatten_list_storage_field`].
+/// Drop Deref wrappers and the by-value struct field so the base is the
+/// pointer to the owner. Pair of
+/// [`Lowering::flatten_inlined_struct_field`].
 pub(in crate::front::mir) fn peel_nested_storage_place(inner: Place) -> Place {
     let mut cur = inner;
     loop {
@@ -28418,22 +28423,6 @@ pub(in crate::front::mir) fn is_std_alloc_raw_name_path(path: &str) -> bool {
     n >= 3 && crate::translator::rtyper::cutover::is_std_alloc_raw(&segs[n - 3..])
 }
 
-pub(in crate::front::mir) fn is_string_array_base_adapter(name: &str) -> bool {
-    path_ends_with_segments(name, "bytes_array::<Impl>::base")
-        || path_ends_with_segments(name, "unicode_array::<Impl>::base")
-}
-
-/// `BytesArray` / `UnicodeArray` methods share `items_block_items_base`
-/// with object lists, but their items are `SomeString` (`BytesListStrategy`
-/// / `AsciiListStrategy`, `externalvsinternal(..., gcref=True)`). Narrowing
-/// that accessor to `[PyObject]` there unions `Instance(PyObject)` with
-/// `String` at `ll_setitem_fast`. Brick 3 already recovers `[str]` for
-/// those graphs (`string_items_elem_ptr_add`).
-pub(in crate::front::mir) fn graph_is_string_items_owner(name: &str) -> bool {
-    name.split("::")
-        .any(|seg| matches!(path_segment_ident(seg), "bytes_array" | "unicode_array"))
-}
-
 /// True for the `ItemsBlock` / `TypedItemsBlock` items-base accessor bodies
 /// whose `.add(*_ITEMS_OFFSET)` the front-end collapses to the
 /// receiver (see [`Lowering::is_items_block_base_ptr_add`]).
@@ -28445,19 +28434,10 @@ pub(in crate::front::mir) fn graph_is_string_items_owner(name: &str) -> bool {
 /// invariant above from pulling a scalar block into the `Ref`-typed array ops
 /// — the element side is refused by [`is_object_ref_items_ptr`] as well, so the
 /// two gates agree by construction rather than by coincidence.
-/// The `is_string_array_base_adapter` arm is currently INERT through the sole
-/// consumer [`Lowering::is_items_block_base_ptr_add`], which also requires a
-/// `ptr::add` / `wrapping_add` in the same body: `BytesArray::base` /
-/// `UnicodeArray::base` are `items_block_items_base(self.block)`, a call, and
-/// carry no `.add` to collapse.  It is kept so the predicate answers the
-/// question its name asks for the whole family, and it becomes live the
-/// moment either body spells the offset itself — but do not read a passing
-/// `offset_leaf` assertion over those two graphs as evidence that it fired.
 pub(crate) fn graph_is_items_block_base_accessor(name: &str) -> bool {
     is_object_items_block_base_accessor(name)
         || is_typed_items_block_base_accessor(name)
         || is_typed_array_base_adapter(name)
-        || is_string_array_base_adapter(name)
 }
 
 /// One path segment, with a raw-identifier prefix removed.  `r#struct` and

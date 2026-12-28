@@ -10692,10 +10692,10 @@ impl CallControl {
     ///
     /// `heaptracker.py all_fielddescrs` flattens a nested STRUCT's leaves
     /// into its GC owner, and the trace caches that owner's dotted leaf. A
-    /// body reaching the nested struct through a reference (`&l.int_items`)
+    /// body reaching the nested struct through a reference (`&obj.field`)
     /// reads or writes the same bytes, while `effectinfo.py consider_struct`
-    /// keeps no effect on a non-GC STRUCT. The dotted leaves are the ones
-    /// [`crate::front::mir::is_flattened_storage_leaf`] names.
+    /// keeps no effect on a non-GC STRUCT. A struct at offset 0 is the
+    /// `_first_struct` header and keeps its own leaf names.
     fn by_value_embedding_leaves(&self, owner: &str, path: &str) -> Vec<(String, String)> {
         let rows = self.by_value_embedders.get_or_init(|| {
             // Dual-publish clones the same field rows under the leaf and a
@@ -10735,14 +10735,8 @@ impl CallControl {
             .iter()
             .take_while(|(inner, _, _)| inner == &owner_canon)
             .filter(|(_, outer, fname)| {
-                crate::front::mir::is_flattened_storage_leaf(outer, fname, path)
-                    || self
-                        .layout_field_offset(
-                            majit_ir::descr::struct_id_for_name(outer),
-                            outer,
-                            fname,
-                        )
-                        .is_some_and(|offset| offset != 0)
+                self.layout_field_offset(majit_ir::descr::struct_id_for_name(outer), outer, fname)
+                    .is_some_and(|offset| offset != 0)
             })
             .map(|(_, outer, fname)| (outer.clone(), format!("{fname}.{path}")))
             .collect()
@@ -21518,19 +21512,16 @@ impl CallControl {
         if let Some(fty) = self.field_type(owner, &field.name)
             && self.is_known_struct(fty)
             && let Some(rows) = self.struct_field_entries(fty)
+            && self
+                .layout_field_offset(
+                    majit_ir::descr::struct_id_for_name(owner),
+                    owner,
+                    &field.name,
+                )
+                .is_some_and(|offset| offset != 0)
         {
             leaves.extend(
                 rows.iter()
-                    .filter(|row| {
-                        crate::front::mir::is_flattened_storage_leaf(owner, &field.name, &row.name)
-                            || self
-                                .layout_field_offset(
-                                    majit_ir::descr::struct_id_for_name(owner),
-                                    owner,
-                                    &field.name,
-                                )
-                                .is_some_and(|offset| offset != 0)
-                    })
                     .map(|row| (owner.to_string(), format!("{}.{}", field.name, row.name))),
             );
         }
@@ -50675,49 +50666,88 @@ mod tests {
         }
     }
 
+    fn rw_embedder_ids() -> HashMap<String, Option<majit_ir::descr::StructId>> {
+        ["Holder", "other::Holder"]
+            .into_iter()
+            .map(|owner| {
+                let id = majit_ir::descr::StructId::from_canonical(owner);
+                (owner.to_string(), Some(id))
+            })
+            .collect()
+    }
+
+    fn rw_register_embedders() -> crate::test_support::StructRegistryTestGuard {
+        crate::test_support::register_struct_registries_serialized(
+            rw_embedder_ids(),
+            HashMap::new(),
+        )
+    }
+
+    /// Both holders store `part` inline after a one-word header.
+    fn rw_embed_part_behind_header(cc: &mut CallControl) {
+        for (owner, id) in rw_embedder_ids() {
+            let layout = StructLayout {
+                size: 24,
+                align: 8,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "part".into(),
+                    offset: 8,
+                    size: 16,
+                    flag: majit_ir::descr::ArrayFlag::Struct,
+                    field_type: majit_ir::value::Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(HashMap::new()),
+            };
+            cc.set_struct_layout(id.unwrap_or_else(|| panic!("{owner} has an id")), layout);
+        }
+    }
+
     /// A write of a by-value nested struct's field through a reference to
     /// it is a write of the owner's dotted leaf too: the owner stores the
     /// struct inline, and the trace caches the dotted `(STRUCT, "f.leaf")`.
     /// A write of the whole nested struct field writes every dotted leaf.
     #[test]
     fn readwrite_nested_struct_field_names_the_owner_dotted_leaf() {
+        let _registry = rw_register_embedders();
         let mut cc = CallControl::new();
         let mut cache = AnalysisCache::default();
         let mut fields = crate::front::StructFieldRegistry::default();
         fields.fields.insert(
-            "IntArray".to_string(),
+            "Inner".to_string(),
             vec![
                 ("block".to_string(), "*mut u8".to_string()),
                 ("len".to_string(), "usize".to_string()),
             ],
         );
         fields.fields.insert(
-            "W_ListObject".to_string(),
+            "Holder".to_string(),
             vec![
                 ("strategy".to_string(), "usize".to_string()),
-                ("int_items".to_string(), "IntArray".to_string()),
+                ("part".to_string(), "Inner".to_string()),
             ],
         );
         cc.set_struct_fields(fields);
-        cc.set_known_struct_names(["IntArray".to_string()].into_iter().collect());
-        let list = Some("W_ListObject".to_string());
-        rw_register(&mut cc, "set_len", vec![rw_write_field("IntArray", "len")]);
+        rw_embed_part_behind_header(&mut cc);
+        cc.set_known_struct_names(["Inner".to_string()].into_iter().collect());
+        let list = Some("Holder".to_string());
+        rw_register(&mut cc, "set_len", vec![rw_write_field("Inner", "len")]);
         let effects = rw_of(&cc, &mut cache, "set_len");
         let own = cc
             .descr_indices
-            .field_index(&Some("IntArray".to_string()), "len");
-        let len = cc.descr_indices.field_index(&list, "int_items.len");
+            .field_index(&Some("Inner".to_string()), "len");
+        let len = cc.descr_indices.field_index(&list, "part.len");
         assert_eq!(write_fields(&effects), vec![own, len]);
 
         // Storing the whole nested struct stores each of its leaves.
-        rw_register(
-            &mut cc,
-            "set_items",
-            vec![rw_write_field("W_ListObject", "int_items")],
-        );
+        rw_register(&mut cc, "set_items", vec![rw_write_field("Holder", "part")]);
         let effects = rw_of(&cc, &mut cache, "set_items");
-        let whole = cc.descr_indices.field_index(&list, "int_items");
-        let block = cc.descr_indices.field_index(&list, "int_items.block");
+        let whole = cc.descr_indices.field_index(&list, "part");
+        let block = cc.descr_indices.field_index(&list, "part.block");
         assert_eq!(write_fields(&effects), vec![whole, block, len]);
     }
 
@@ -50728,51 +50758,50 @@ mod tests {
     /// that shares the leaf name is a different identity.
     #[test]
     fn readwrite_method_on_embedded_struct_names_the_owner_dotted_leaf() {
+        let _registry = rw_register_embedders();
         let mut cc = CallControl::new();
         let mut cache = AnalysisCache::default();
         let mut fields = crate::front::StructFieldRegistry::default();
         fields.fields.insert(
-            "int_array::IntArray".to_string(),
+            "inner::Inner".to_string(),
             vec![
                 ("block".to_string(), "*mut u8".to_string()),
                 ("len".to_string(), "usize".to_string()),
             ],
         );
         fields.fields.insert(
-            "W_ListObject".to_string(),
+            "Holder".to_string(),
             vec![
                 ("strategy".to_string(), "usize".to_string()),
-                ("int_items".to_string(), "int_array::IntArray".to_string()),
+                ("part".to_string(), "inner::Inner".to_string()),
             ],
         );
         fields.fields.insert(
-            "other::IntArray".to_string(),
+            "other::Inner".to_string(),
             vec![
                 ("block".to_string(), "*mut u8".to_string()),
                 ("len".to_string(), "usize".to_string()),
             ],
         );
         fields.fields.insert(
-            "other::W_ListObject".to_string(),
+            "other::Holder".to_string(),
             vec![
                 ("strategy".to_string(), "usize".to_string()),
-                ("int_items".to_string(), "other::IntArray".to_string()),
+                ("part".to_string(), "other::Inner".to_string()),
             ],
         );
         cc.set_struct_fields(fields);
+        rw_embed_part_behind_header(&mut cc);
         cc.set_known_struct_names(
-            [
-                "int_array::IntArray".to_string(),
-                "other::IntArray".to_string(),
-            ]
-            .into_iter()
-            .collect(),
+            ["inner::Inner".to_string(), "other::Inner".to_string()]
+                .into_iter()
+                .collect(),
         );
 
-        let registered = CallPath::for_impl_method("int_array::IntArray", "set_len");
+        let registered = CallPath::for_impl_method("inner::Inner", "set_len");
         let mut set_len = FunctionGraph::new("set_len");
         let entry = set_len.startblock;
-        let write = rw_write_field("int_array::IntArray", "len");
+        let write = rw_write_field("inner::Inner", "len");
         if let OpKind::FieldWrite { base, .. } = &write {
             set_len.push_inputarg_var(entry, base.clone());
         }
@@ -50784,7 +50813,7 @@ mod tests {
         helper.push_op_var(
             entry,
             OpKind::Call {
-                target: CallTarget::method("set_len", Some("int_array::IntArray".into()))
+                target: CallTarget::method("set_len", Some("inner::Inner".into()))
                     .with_resolved_path(registered),
                 args: Vec::new(),
                 result_ty: ValueType::Void,
@@ -50794,14 +50823,14 @@ mod tests {
         cc.register_function_graph(CallPath::from_segments(["ll_set_len"]), helper);
 
         let effects = rw_of(&cc, &mut cache, "ll_set_len");
-        let list = Some("W_ListObject".to_string());
-        let dotted = cc.descr_indices.field_index(&list, "int_items.len");
+        let list = Some("Holder".to_string());
+        let dotted = cc.descr_indices.field_index(&list, "part.len");
         assert!(
             write_fields(&effects).contains(&dotted),
-            "Method set_len write of IntArray.len is W_ListObject.int_items.len"
+            "Method set_len write of Inner.len is Holder.part.len"
         );
-        let other = Some("other::W_ListObject".to_string());
-        let other_dotted = cc.descr_indices.field_index(&other, "int_items.len");
+        let other = Some("other::Holder".to_string());
+        let other_dotted = cc.descr_indices.field_index(&other, "part.len");
         assert!(
             !write_fields(&effects).contains(&other_dotted),
             "a same-leaf STRUCT in another module is not this owner's dotted leaf"
@@ -50810,39 +50839,41 @@ mod tests {
 
     /// A process-global origin rewrite of the GC owner's leaf is not a
     /// dual-publish alias in this CallControl. `canonical_struct_name`
-    /// would spell `other::W_ListObject`; that key is absent here, so
-    /// the registered leaf still names `int_items.len`.
+    /// would spell `other::Holder`; that key is absent here, so
+    /// the registered leaf still names `part.len`.
     #[test]
     fn readwrite_nested_struct_field_keeps_owner_leaf_under_foreign_origin() {
-        let _origins = crate::test_support::register_struct_origins_serialized(
-            std::collections::HashMap::from([("W_ListObject".to_string(), "other".to_string())]),
+        let _registry = crate::test_support::register_struct_registries_serialized(
+            rw_embedder_ids(),
+            std::collections::HashMap::from([("Holder".to_string(), "other".to_string())]),
         );
         let mut cc = CallControl::new();
         let mut cache = AnalysisCache::default();
         let mut fields = crate::front::StructFieldRegistry::default();
         fields.fields.insert(
-            "IntArray".to_string(),
+            "Inner".to_string(),
             vec![
                 ("block".to_string(), "*mut u8".to_string()),
                 ("len".to_string(), "usize".to_string()),
             ],
         );
         fields.fields.insert(
-            "W_ListObject".to_string(),
+            "Holder".to_string(),
             vec![
                 ("strategy".to_string(), "usize".to_string()),
-                ("int_items".to_string(), "IntArray".to_string()),
+                ("part".to_string(), "Inner".to_string()),
             ],
         );
         cc.set_struct_fields(fields);
-        cc.set_known_struct_names(["IntArray".to_string()].into_iter().collect());
-        let list = Some("W_ListObject".to_string());
-        rw_register(&mut cc, "set_len", vec![rw_write_field("IntArray", "len")]);
+        rw_embed_part_behind_header(&mut cc);
+        cc.set_known_struct_names(["Inner".to_string()].into_iter().collect());
+        let list = Some("Holder".to_string());
+        rw_register(&mut cc, "set_len", vec![rw_write_field("Inner", "len")]);
         let effects = rw_of(&cc, &mut cache, "set_len");
         let own = cc
             .descr_indices
-            .field_index(&Some("IntArray".to_string()), "len");
-        let len = cc.descr_indices.field_index(&list, "int_items.len");
+            .field_index(&Some("Inner".to_string()), "len");
+        let len = cc.descr_indices.field_index(&list, "part.len");
         assert_eq!(write_fields(&effects), vec![own, len]);
     }
 
@@ -50850,20 +50881,18 @@ mod tests {
     /// follows STRUCT identity, so both embedders still receive the effect.
     #[test]
     fn readwrite_equal_layout_distinct_declarations_keep_both_embedders() {
-        let _origins = crate::test_support::register_struct_origins_serialized(
-            std::collections::HashMap::new(),
-        );
+        let _registry = rw_register_embedders();
         let mut cc = CallControl::new();
         let mut cache = AnalysisCache::default();
         let mut fields = crate::front::StructFieldRegistry::default();
         fields.fields.insert(
-            "IntArray".to_string(),
+            "Inner".to_string(),
             vec![("len".to_string(), "usize".to_string())],
         );
-        for owner in ["W_ListObject", "other::W_ListObject"] {
+        for owner in ["Holder", "other::Holder"] {
             fields.fields.insert(
                 owner.to_string(),
-                vec![("int_items".to_string(), "IntArray".to_string())],
+                vec![("part".to_string(), "Inner".to_string())],
             );
             fields.class_identity.insert(
                 owner.to_string(),
@@ -50875,16 +50904,17 @@ mod tests {
             );
         }
         cc.set_struct_fields(fields);
-        cc.set_known_struct_names(["IntArray".to_string()].into_iter().collect());
-        rw_register(&mut cc, "set_len", vec![rw_write_field("IntArray", "len")]);
+        rw_embed_part_behind_header(&mut cc);
+        cc.set_known_struct_names(["Inner".to_string()].into_iter().collect());
+        rw_register(&mut cc, "set_len", vec![rw_write_field("Inner", "len")]);
         let effects = rw_of(&cc, &mut cache, "set_len");
-        for owner in ["W_ListObject", "other::W_ListObject"] {
+        for owner in ["Holder", "other::Holder"] {
             let dotted = cc
                 .descr_indices
-                .field_index(&Some(owner.to_string()), "int_items.len");
+                .field_index(&Some(owner.to_string()), "part.len");
             assert!(
                 write_fields(&effects).contains(&dotted),
-                "missing {owner}.int_items.len"
+                "missing {owner}.part.len"
             );
         }
     }

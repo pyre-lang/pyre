@@ -5001,9 +5001,9 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
 /// `list_strategy_for` / `w_list_new` does at runtime, so the traced object
 /// matches the strategy the blackhole rebuilds on deopt:
 ///   * `list_strategy_for` → Integer AND every element an exact
-///     `W_IntObject` → Integer (`int_items` typed block, elements unboxed
+///     `W_IntObject` → Integer (`GcArray(Signed)` block, elements unboxed
 ///     via `walker_unbox_int`);
-///   * → Float → Float (`float_items` typed block, strict `W_FloatObject`
+///   * → Float → Float (`GcArray(Float)` block, strict `W_FloatObject`
 ///     elements only, so exact-type by construction);
 ///   * → Object → Object (boxed refs into an `ItemsBlock`).
 ///
@@ -5199,8 +5199,6 @@ pub(crate) fn try_walker_specialize_newlist<Sym: WalkSym>(
                 &mut *ctx.trace_ctx,
                 &raws,
                 crate::state::int_gcarray_descr(),
-                crate::descr::list_int_items_len_descr(),
-                crate::descr::list_int_items_block_descr(),
                 ListStrategy::Integer,
             )
         }
@@ -5231,8 +5229,6 @@ pub(crate) fn try_walker_specialize_newlist<Sym: WalkSym>(
                 &mut *ctx.trace_ctx,
                 &raws,
                 crate::state::float_gcarray_descr(),
-                crate::descr::list_float_items_len_descr(),
-                crate::descr::list_float_items_block_descr(),
                 ListStrategy::Float,
             )
         }
@@ -6585,7 +6581,7 @@ const BINARY_OP_DESCENT: HelperDescent = HelperDescent {
 /// bracket (`w_range_iter_one_arg_new`), so the walk never sees `push_roots`.
 /// List copy walks `ll_listslice_inner` → `ll_listslice_{int,float,items}`
 /// (`rlist.py ll_listslice_startstop`): `newlist(length)` becomes `new_array`,
-/// `list.int_items` a getfield, `list.ll_arraycopy` `OS_ARRAYCOPY` as CallN.
+/// `list.items` a getfield, `list.ll_arraycopy` `OS_ARRAYCOPY` as CallN.
 /// `w_list_adopt_int_items` is `from_storage_and_strategy` (`instantiate` plus
 /// field stores): `malloc_typed_managed` so `fuse_boxing_alloc` records
 /// `new_with_vtable` + `setfield_gc`.

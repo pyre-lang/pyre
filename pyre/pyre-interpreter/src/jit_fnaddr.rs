@@ -6513,8 +6513,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     // exit inside it is numbered against `w_list_append`'s own jitcode and is
     // resumed there in the blackhole (`resume.py:1339 jitcodes[jitcode_pos]`).
     // The resumed body then reaches the per-strategy store its arm selected —
-    // `W_ListObject::object_push` for the Object strategy, `IntArray::push` /
-    // `FloatArray::push` for the unwrapped ones — each a `residual_call`, and
+    // `W_ListObject::object_push` for the Object strategy — a `residual_call`, and
     // `blackhole.py:1230 bhimpl_residual_call_*` takes the funcptr straight to
     // an indirect branch.  Upstream never has to bind these: `call.py:181-183
     // getfunctionptr(graph)` resolves every callee in the same translation.
@@ -6586,41 +6585,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         &mut entries,
         "pyre_object::listobject::W_ListObject::object_push",
         pyre_object::W_ListObject::object_push,
-    );
-    p2!(
-        &mut entries,
-        "pyre_object::IntArray::push",
-        pyre_object::IntArray::push
-    );
-    p2!(
-        &mut entries,
-        "pyre_object::int_array::IntArray::push",
-        pyre_object::IntArray::push,
-    );
-    p2!(
-        &mut entries,
-        "pyre_object::FloatArray::push",
-        pyre_object::FloatArray::push,
-    );
-    p2!(
-        &mut entries,
-        "pyre_object::BytesArray::push",
-        pyre_object::bytes_array::BytesArray::push,
-    );
-    p2!(
-        &mut entries,
-        "pyre_object::bytes_array::BytesArray::push",
-        pyre_object::bytes_array::BytesArray::push,
-    );
-    p1!(
-        &mut entries,
-        "pyre_object::BytesArray::spare_capacity",
-        pyre_object::bytes_array::BytesArray::spare_capacity,
-    );
-    p1!(
-        &mut entries,
-        "pyre_object::bytes_array::BytesArray::spare_capacity",
-        pyre_object::bytes_array::BytesArray::spare_capacity,
     );
     // The same resume needs the jitcode *shells* it inline-calls to carry a
     // real address: `blackhole.py bhimpl_inline_call_ir_v bhimpl_inline_call_*` calls
@@ -12986,19 +12950,6 @@ mod tests {
             Some(&object_push),
             "Charon 3-segment object_push"
         );
-        let int_push = pyre_object::IntArray::push as *const () as usize as i64;
-        assert_eq!(
-            bindings.get("pyre_object::int_array::IntArray::push"),
-            Some(&int_push),
-            "Charon 3-segment IntArray::push"
-        );
-        let bytes_push = pyre_object::bytes_array::BytesArray::push as *const () as usize as i64;
-        for path in [
-            "pyre_object::bytes_array::BytesArray::push",
-            "pyre_object::BytesArray::push",
-        ] {
-            assert_eq!(bindings.get(path), Some(&bytes_push), "missing {path}");
-        }
         for (path, expected) in [
             (
                 "pyre_object::listobject::is_float_strategy_item",

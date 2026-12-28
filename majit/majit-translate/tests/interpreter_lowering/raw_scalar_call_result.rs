@@ -344,10 +344,7 @@ fn mapdict_get_reads_map_field_as_ref() {
 fn typed_array_base_call_stays_int() {
     let llbc = load_llbc(OBJECT_LLBC);
     common::with_shared_lowering(llbc, |context| {
-        for path in [
-            "pyre_object::int_array::<Impl>::index",
-            "pyre_object::float_array::<Impl>::index",
-        ] {
+        for path in ["pyre_object::int_array::<Impl>::index"] {
             let graph = lower_fun_decl(context, find_exact(llbc, path)).unwrap_or_else(|err| {
                 panic!("lower {path}: {err}");
             });

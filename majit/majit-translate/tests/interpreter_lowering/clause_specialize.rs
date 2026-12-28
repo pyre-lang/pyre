@@ -2654,7 +2654,8 @@ fn graph_calls_object_key_eq(graph: &majit_translate::model::FunctionGraph) -> b
 #[test]
 fn boxed_from_ints_passes_intmask_of_slice_getitem_to_w_int_new() {
     let llbc = load_llbc(OBJECT_LLBC);
-    let graph = lower_function(llbc, "listobject::boxed_from_ints").expect("lower boxed_from_ints");
+    let graph = lower_function(llbc, "listobject::_orig_boxed_from_ints")
+        .expect("lower _orig_boxed_from_ints");
     let mut boxed = None;
     let mut by_result = std::collections::HashMap::new();
     for op in graph.blocks.iter().flat_map(|b| &b.operations) {
@@ -2671,7 +2672,27 @@ fn boxed_from_ints_passes_intmask_of_slice_getitem_to_w_int_new() {
             boxed = args[0].as_variable().cloned();
         }
     }
-    let arg = boxed.expect("calls w_int_new");
+    // The value the links forward into a block's inputarg.
+    let source_of = |var: &majit_translate::flowspace::model::Variable| {
+        let mut var = var.clone();
+        while let Some((block, index)) = graph.blocks.iter().find_map(|block| {
+            let index = block.inputargs.iter().position(|arg| *arg == var)?;
+            Some((block, index))
+        }) {
+            let link = graph
+                .blocks
+                .iter()
+                .flat_map(|source| &source.exits)
+                .find(|link| link.target == block.id)
+                .expect("an inputarg enters through a link");
+            var = link.args[index]
+                .as_variable()
+                .expect("the link forwards a variable")
+                .clone();
+        }
+        var
+    };
+    let arg = source_of(&boxed.expect("calls w_int_new"));
     let producer = *by_result
         .get(&arg.id())
         .expect("w_int_new argument has a producer");
@@ -2688,9 +2709,11 @@ fn boxed_from_ints_passes_intmask_of_slice_getitem_to_w_int_new() {
         Some("intmask"),
         "signed i64 slice item must retype through intmask"
     );
-    let getitem = args[0]
-        .as_variable()
-        .expect("intmask argument is a variable");
+    let getitem = source_of(
+        args[0]
+            .as_variable()
+            .expect("intmask argument is a variable"),
+    );
     let getitem_op = *by_result
         .get(&getitem.id())
         .expect("intmask argument has a producer");

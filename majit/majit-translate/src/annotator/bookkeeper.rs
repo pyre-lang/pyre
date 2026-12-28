@@ -7382,51 +7382,6 @@ impl Bookkeeper {
                 }
             }
         }
-        // Flattened nested storage leaves (`W_ListObject.int_items.block`)
-        // are the same `{name}.{leaf}` getfields a Vec field seeds as
-        // `{name}.len`. The nested `block` is the `_arrayfld` pointer
-        // (`SomePtr(GcArray(ITEM))`); `len` is the Signed count.
-        let nested_leaves: Vec<(String, String)> = {
-            let guard = self.struct_fields.borrow();
-            let Some(reg) = guard.as_ref() else {
-                return Ok(());
-            };
-            let mut leaves = Vec::new();
-            for row in &fields {
-                let Some(nested_rows) = reg.field_rows(&row.ty) else {
-                    continue;
-                };
-                for nested in nested_rows {
-                    if crate::front::mir::is_flattened_storage_leaf(n, &row.name, &nested.name) {
-                        leaves.push((format!("{}.{}", row.name, nested.name), nested.ty.clone()));
-                    }
-                }
-            }
-            leaves
-        };
-        for (leaf_name, leaf_ty) in nested_leaves {
-            let s_value = if leaf_name.rsplit('.').next() == Some("len") {
-                SomeValue::Integer(SomeInteger::new(true, false))
-            } else {
-                self.project_struct_field_type(&leaf_ty)
-            };
-            let mut classdef_mut = classdef.borrow_mut();
-            let attr = classdef_mut
-                .attrs
-                .entry(leaf_name.clone())
-                .or_insert_with(|| super::classdesc::Attribute::new(leaf_name.clone()));
-            let is_untyped_force_shell = matches!(
-                &attr.s_value,
-                SomeValue::Instance(inst)
-                    if inst.classdef.is_none()
-                        && !inst.can_be_none
-                        && inst.flags.is_empty()
-                        && inst.base.const_box.is_none()
-            );
-            if matches!(attr.s_value, SomeValue::Impossible) || is_untyped_force_shell {
-                attr.s_value = s_value;
-            }
-        }
         Ok(())
     }
 
@@ -18785,76 +18740,6 @@ mod tests {
                 "{spelling} must keep its ClassDef, not collapse to a byte list"
             );
         }
-    }
-
-    #[test]
-    fn w_list_object_seeds_flattened_int_items_block_as_gcarray_ptr() {
-        use crate::annotator::model::SomeValue;
-        use crate::front::StructFieldRegistry;
-        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
-
-        let bk = bk();
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            "W_ListObject".to_string(),
-            vec![
-                ("length".to_string(), "i64".to_string()),
-                ("int_items".to_string(), "IntArray".to_string()),
-                ("float_items".to_string(), "FloatArray".to_string()),
-            ],
-        );
-        reg.fields.insert(
-            "IntArray".to_string(),
-            vec![
-                ("block".to_string(), "*mut TypedItemsBlock".to_string()),
-                ("len".to_string(), "usize".to_string()),
-            ],
-        );
-        reg.fields.insert(
-            "FloatArray".to_string(),
-            vec![
-                ("block".to_string(), "*mut TypedItemsBlock".to_string()),
-                ("len".to_string(), "usize".to_string()),
-            ],
-        );
-        reg.fields.insert(
-            "TypedItemsBlock".to_string(),
-            vec![
-                ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[i64; 0]".to_string()),
-            ],
-        );
-        note_declared_gc(&mut reg, &["TypedItemsBlock"]);
-        bk.set_struct_fields(Rc::new(reg));
-
-        let classdef = bk
-            .getuniqueclassdef_for_struct_root("W_ListObject")
-            .expect("W_ListObject registers");
-        let guard = classdef.borrow();
-        let block = guard
-            .attrs
-            .get("int_items.block")
-            .expect("int_items.block attr projected");
-        let SomeValue::Ptr(ptr) = &block.s_value else {
-            panic!(
-                "int_items.block must be SomePtr(GcArray), got {:?}",
-                block.s_value
-            );
-        };
-        assert!(
-            matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
-            "int_items.block must be Ptr(GcArray), got {:?}",
-            ptr.ll_ptrtype.TO
-        );
-        let len = guard
-            .attrs
-            .get("int_items.len")
-            .expect("int_items.len attr projected");
-        assert!(
-            matches!(len.s_value, SomeValue::Integer(_)),
-            "int_items.len must be Signed, got {:?}",
-            len.s_value
-        );
     }
 
     #[test]

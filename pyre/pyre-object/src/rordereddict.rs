@@ -1005,7 +1005,7 @@ impl<K, V, S> RDict<K, V, S> {
     /// `alloc_typed_items_block` may return a movable nursery block. Until
     /// `self.indexes` holds it, `visit_indexes` cannot forward it, and
     /// `dealloc_typed_items_block` on the outgoing table is a safepoint
-    /// (`IntArray::install` / `IntArray::pin_block`).
+    /// (`IntArray::pin_block`).
     fn install_index_block(&mut self, new_size: usize) -> bool {
         let _roots = crate::gc_roots::push_roots();
         let had_old_indexes = !self.indexes.is_null();

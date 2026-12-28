@@ -6,7 +6,7 @@
 //! `core::slice::raw::from_raw_parts` is Opaque in the LLBC.  A handful of
 //! adapters already lower it during body lowering by aliasing the destination
 //! to the block header — `bytes_block_chars` (address-taken `chars` FieldRead),
-//! `BytesArray`/`UnicodeArray::as_slice` (items-view), `RBigInt::digits`
+//! `W_ListObject::{int,float}_items_as_slice` (items-view), `RBigInt::digits`
 //! (capacity-length typed items).  Those folds key on the *enclosing function
 //! name*, so a helper with the same callee shape
 //! (`utf8_payload_bytes`: `from_raw_parts(header.add(CHARS_OFFSET), len)`)

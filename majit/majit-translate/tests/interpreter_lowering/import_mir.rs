@@ -16,9 +16,7 @@ use majit_translate::{
     HostStaticAddrs,
     LayoutProvider,
     SemanticProgram,
-    annotator::classdesc::{
-        register_flattened_list_storage_leaves, register_struct_fields_with_layout,
-    },
+    annotator::classdesc::register_struct_fields_with_layout,
     codewriter::{
         CodeWriter,
         call::CallControl,
@@ -394,7 +392,6 @@ fn check_pycode_code_ptr_is_raw_int_kind(program: &SemanticProgram) {
                 });
             register_struct_fields_with_layout(qualified, fields, layout_pairs.as_deref());
         }
-        register_flattened_list_storage_leaves(&program.struct_field_attrs);
     }
     let is_coroutine = program
         .functions

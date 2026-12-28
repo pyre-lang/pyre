@@ -1653,7 +1653,7 @@ const _: () = assert!(
 /// A nursery block can move. Callers must shadow-stack every live block across
 /// a collecting call, reload it afterwards, and remember an old owner when
 /// publishing the young block. `list_object_custom_trace` forwards the
-/// `int_items.block` / `float_items.block` owner slots in place.
+/// owning list's `items` slot in place.
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.

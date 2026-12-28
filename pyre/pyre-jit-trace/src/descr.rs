@@ -3849,9 +3849,8 @@ static W_SUPER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
 static W_LIST_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     // Upstream `rpython/rtyper/lltypesystem/rlist.py:116`
     //     GcStruct("list", ("length", Signed), ("items", Ptr(ITEMARRAY)))
-    // The parity-field pair is `(length, items)`. `strategy` +
-    // `int_items` / `float_items` / `bytes_items` are pyre-only PRE-EXISTING-
-    // ADAPTATIONs for the PyPy interp-level strategy split.
+    // The parity-field pair is `(length, items)`. `strategy` is
+    // `W_ListObject.strategy`; `items` is its erased `lstorage`.
     build_object_descr_group_with_def_path(
         std::mem::size_of::<W_ListObject>(),
         W_LIST_GC_TYPE_ID,
@@ -3876,11 +3875,10 @@ static W_LIST_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 false,
                 false,
             ),
-            // rlist.py:116 `("items", Ptr(GcArray(OBJECTPTR)))`. Points
-            // at the `ItemsBlock` GcArray body. Mutable: re-pointed when
-            // the Object-strategy storage is reallocated
-            // (`list.object_grow` → `grow_list_items_block`) or when the
-            // strategy switches.
+            // `W_ListObject.lstorage`, the erased storage of the current
+            // strategy: `Ptr(GcArray(T))` with T from the strategy, or the
+            // state box of Size / SimpleRange / Range. Mutable: re-pointed
+            // when the storage is reallocated or the strategy switches.
             (
                 "items",
                 std::mem::offset_of!(W_ListObject, items),
@@ -3895,9 +3893,8 @@ static W_LIST_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 // flips it from Integer/Float to Object when an
                 // incompatible item is stored. A trace that folded
                 // `strategy == Float` at trace-time into a constant would
-                // then read from `float_items.block` (empty after the
-                // switch) and dereference garbage — the spectral_norm n=10
-                // SIGSEGV root cause.
+                // then read the switched `items` block as `GcArray(Float)`
+                // — the spectral_norm n=10 SIGSEGV root cause.
                 //
                 // Upstream PyPy handles this with a quasi-immutable flag
                 // + invalidate_compiled_code hook on strategy change;
@@ -3907,92 +3904,6 @@ static W_LIST_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 "strategy",
                 std::mem::offset_of!(W_ListObject, strategy),
                 1,
-                Type::Int,
-                false,
-                false,
-                false,
-            ),
-            // Integer-strategy typed storage (pyre-only
-            // TODO vs listobject.py's
-            // IntegerListStrategy at the interp level — upstream keeps
-            // the unwrap inline and doesn't add a separate backing
-            // array). `IntArray` is `{block, len}`.
-            (
-                "int_items.block",
-                std::mem::offset_of!(W_ListObject, int_items) + INT_ARRAY_BLOCK_OFFSET,
-                WORD,
-                Type::Ref,
-                false,
-                false,
-                false,
-            ),
-            (
-                "int_items.len",
-                std::mem::offset_of!(W_ListObject, int_items) + INT_ARRAY_LEN_OFFSET,
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
-                false,
-                false,
-            ),
-            // Float-strategy typed storage. `FloatArray` is `{block, len}`.
-            (
-                "float_items.block",
-                std::mem::offset_of!(W_ListObject, float_items) + FLOAT_ARRAY_BLOCK_OFFSET,
-                WORD,
-                Type::Ref,
-                false,
-                false,
-                false,
-            ),
-            (
-                "float_items.len",
-                std::mem::offset_of!(W_ListObject, float_items) + FLOAT_ARRAY_LEN_OFFSET,
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
-                false,
-                false,
-            ),
-            // listobject.py `BytesListStrategy` stores erased `rpython str`
-            // pointers in its own GcArray(GCREF). `BytesArray` is `{block, len}`.
-            (
-                "bytes_items.block",
-                std::mem::offset_of!(W_ListObject, bytes_items)
-                    + pyre_object::bytes_array::BYTES_ARRAY_BLOCK_OFFSET,
-                std::mem::size_of::<usize>(),
-                Type::Ref,
-                false,
-                false,
-                false,
-            ),
-            (
-                "bytes_items.len",
-                std::mem::offset_of!(W_ListObject, bytes_items)
-                    + pyre_object::bytes_array::BYTES_ARRAY_LEN_OFFSET,
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
-                false,
-                false,
-            ),
-            // AsciiListStrategy stores exact ASCII `_utf8` rpython-string
-            // pointers in the same GcArray(GCREF) representation.
-            (
-                "ascii_items.block",
-                std::mem::offset_of!(W_ListObject, ascii_items)
-                    + pyre_object::unicode_array::UNICODE_ARRAY_BLOCK_OFFSET,
-                std::mem::size_of::<usize>(),
-                Type::Ref,
-                false,
-                false,
-                false,
-            ),
-            (
-                "ascii_items.len",
-                std::mem::offset_of!(W_ListObject, ascii_items)
-                    + pyre_object::unicode_array::UNICODE_ARRAY_LEN_OFFSET,
-                std::mem::size_of::<usize>(),
                 Type::Int,
                 false,
                 false,
@@ -4921,10 +4832,7 @@ use pyre_object::interp_exceptions::{
 };
 use pyre_object::intobject::W_IntObject;
 use pyre_object::pyobject::W_CLASS_OFFSET;
-use pyre_object::{
-    BOOL_INTVAL_OFFSET, FLOAT_ARRAY_BLOCK_OFFSET, FLOAT_ARRAY_LEN_OFFSET, INT_ARRAY_BLOCK_OFFSET,
-    INT_ARRAY_LEN_OFFSET, INT_INTVAL_OFFSET, W_ListObject, W_TupleObject,
-};
+use pyre_object::{BOOL_INTVAL_OFFSET, INT_INTVAL_OFFSET, W_ListObject, W_TupleObject};
 // Re-import the rest without duplication
 use pyre_object::{COMPLEX_TYPE, FLOAT_TYPE, INT_TYPE};
 
@@ -5473,13 +5381,8 @@ pub fn w_super_size_descr() -> DescrRef {
 
 /// Size descriptor for `W_ListObject` allocation via NewWithVtable.
 /// vtable = &LIST_TYPE; the Object-strategy fields `length` / `items` /
-/// `strategy` are SetField'd after. `int_items.block` / `float_items.block` /
-/// `bytes_items.block`
-/// are GC-pointer fields of this descr, so `rewrite.py:498-504
-/// clear_gc_fields` zeroes them behind the allocation (== empty, never read
-/// under the Object strategy); their `len` halves are plain ints and stay at
-/// whatever the recycled nursery bytes held, which no strategy reads while the
-/// block slot is null.
+/// `strategy` are SetField'd after. `items` is a GC-pointer field of this
+/// descr, so `rewrite.py clear_gc_fields` zeroes it behind the allocation.
 pub fn w_list_size_descr() -> DescrRef {
     W_LIST_DESCR_GROUP.size_descr.clone()
 }
@@ -8641,62 +8544,23 @@ pub fn w_object_object_user_size_descr() -> DescrRef {
     gc._cache_size.get(&key).cloned().unwrap_or(descr)
 }
 
-/// rlist.py:116 `l.length` — live length of a list under the Object
-/// strategy. Under Integer/Float/Bytes strategies this field is 0 and
-/// consumers must dispatch on `list.strategy` first.
+/// `rlist.py` `l.length` — live length of the array in `items`, for every
+/// strategy that stores one. Empty, Size and the range strategies keep 0.
 pub fn list_length_descr() -> DescrRef {
     field_descr_from_group_named(&W_LIST_DESCR_GROUP, "length")
 }
 
-/// rlist.py:116 `l.items: Ptr(GcArray(OBJECTPTR))` — pointer to the
-/// `ItemsBlock` GcArray body. Callers that need items[i] must combine
-/// with the `PY_OBJECT_ARRAY` array descr (item_size=8, Ref,
-/// base_size=`ITEMS_BLOCK_ITEMS_OFFSET`); callers that need capacity
-/// must issue `ArraylenGc` against the same array descr.
+/// `rlist.py` `l.items` — pointer to the GcArray body of the current
+/// strategy. Callers combine it with that strategy's array descr:
+/// `pyobject_gcarray_descr` for Object / Bytes / Ascii, `int_gcarray_descr`
+/// for Integer / IntOrFloat, `float_gcarray_descr` for Float. The capacity is
+/// `ArraylenGc` against the same array descr.
 pub fn list_items_descr() -> DescrRef {
     field_descr_from_group_named(&W_LIST_DESCR_GROUP, "items")
 }
 
 pub fn list_strategy_descr() -> DescrRef {
     field_descr_from_group_named(&W_LIST_DESCR_GROUP, "strategy")
-}
-
-pub fn list_int_items_len_descr() -> DescrRef {
-    field_descr_from_group_named(&W_LIST_DESCR_GROUP, "int_items.len")
-}
-
-pub fn list_float_items_len_descr() -> DescrRef {
-    field_descr_from_group_named(&W_LIST_DESCR_GROUP, "float_items.len")
-}
-
-/// `Ptr(GcArray(Signed))` — the `int_items` backing block (`erase([int])`).
-/// Read as a Ref; combine with the GcArray(Signed) array descr
-/// (`int_gcarray_descr`) for `GetarrayitemGcI` / `SetarrayitemGc`.
-pub fn list_int_items_block_descr() -> DescrRef {
-    field_descr_from_group_named(&W_LIST_DESCR_GROUP, "int_items.block")
-}
-
-/// `Ptr(GcArray(Float))` — the `float_items` backing block (`erase([float])`).
-/// Read as a Ref; combine with the GcArray(Float) array descr
-/// (`float_gcarray_descr`) for `GetarrayitemGcF` / `SetarrayitemGc`.
-pub fn list_float_items_block_descr() -> DescrRef {
-    field_descr_from_group_named(&W_LIST_DESCR_GROUP, "float_items.block")
-}
-
-pub fn list_bytes_items_len_descr() -> DescrRef {
-    field_descr_from_group_named(&W_LIST_DESCR_GROUP, "bytes_items.len")
-}
-
-pub fn list_bytes_items_block_descr() -> DescrRef {
-    field_descr_from_group_named(&W_LIST_DESCR_GROUP, "bytes_items.block")
-}
-
-pub fn list_ascii_items_len_descr() -> DescrRef {
-    field_descr_from_group_named(&W_LIST_DESCR_GROUP, "ascii_items.len")
-}
-
-pub fn list_ascii_items_block_descr() -> DescrRef {
-    field_descr_from_group_named(&W_LIST_DESCR_GROUP, "ascii_items.block")
 }
 
 pub fn list_w_class_descr() -> DescrRef {
@@ -12632,13 +12496,13 @@ mod tests {
     /// `fieldname` key, not a payload-vector index. After
     /// `heaptracker.py all_fielddescrs` started prepending `PyObject.w_class`
     /// and the group factory dropped the trailing duplicate, a hardcoded
-    /// index 12 (`ascii_items.block`) was past the end of the payload
-    /// vector and the bytes/ascii accessors answered neighbouring fields.
+    /// index was past the end of the payload vector and answered a
+    /// neighbouring field.
     #[test]
-    fn list_typed_storage_descrs_name_their_own_offsets() {
+    fn list_storage_descrs_name_their_own_offsets() {
         let _test_gil = crate::TestGilGuard::acquire();
         let offset = |descr: DescrRef| descr.as_field_descr().expect("list FieldDescr").offset();
-        let cases: [(&str, DescrRef, usize); 11] = [
+        let cases: [(&str, DescrRef, usize); 3] = [
             (
                 "length",
                 list_length_descr(),
@@ -12653,50 +12517,6 @@ mod tests {
                 "strategy",
                 list_strategy_descr(),
                 std::mem::offset_of!(W_ListObject, strategy),
-            ),
-            (
-                "int_items.len",
-                list_int_items_len_descr(),
-                std::mem::offset_of!(W_ListObject, int_items) + INT_ARRAY_LEN_OFFSET,
-            ),
-            (
-                "int_items.block",
-                list_int_items_block_descr(),
-                std::mem::offset_of!(W_ListObject, int_items) + INT_ARRAY_BLOCK_OFFSET,
-            ),
-            (
-                "float_items.len",
-                list_float_items_len_descr(),
-                std::mem::offset_of!(W_ListObject, float_items) + FLOAT_ARRAY_LEN_OFFSET,
-            ),
-            (
-                "float_items.block",
-                list_float_items_block_descr(),
-                std::mem::offset_of!(W_ListObject, float_items) + FLOAT_ARRAY_BLOCK_OFFSET,
-            ),
-            (
-                "bytes_items.len",
-                list_bytes_items_len_descr(),
-                std::mem::offset_of!(W_ListObject, bytes_items)
-                    + pyre_object::bytes_array::BYTES_ARRAY_LEN_OFFSET,
-            ),
-            (
-                "bytes_items.block",
-                list_bytes_items_block_descr(),
-                std::mem::offset_of!(W_ListObject, bytes_items)
-                    + pyre_object::bytes_array::BYTES_ARRAY_BLOCK_OFFSET,
-            ),
-            (
-                "ascii_items.len",
-                list_ascii_items_len_descr(),
-                std::mem::offset_of!(W_ListObject, ascii_items)
-                    + pyre_object::unicode_array::UNICODE_ARRAY_LEN_OFFSET,
-            ),
-            (
-                "ascii_items.block",
-                list_ascii_items_block_descr(),
-                std::mem::offset_of!(W_ListObject, ascii_items)
-                    + pyre_object::unicode_array::UNICODE_ARRAY_BLOCK_OFFSET,
             ),
         ];
         for (name, descr, want) in cases {
@@ -15678,110 +15498,6 @@ mod tests {
     }
 
     #[test]
-    fn make_descr_from_bh_bridges_codewriter_strategy_items_leaves_to_group() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        use majit_ir::descr::ArrayFlag;
-        use majit_jitcode::jitcode::BhDescr;
-
-        // Shape `_handle_list_call` emits and the codewriter assembler
-        // round-trips: dotted nested name, owner `W_ListObject`, offset 0
-        // (unresolved, because `W_ListObject` is not in the codewriter
-        // struct layouts), no parent. Without the bridge these mint a
-        // SimpleFieldDescr at offset 0 (the list header).
-        for (name, expected, ty) in [
-            ("int_items.len", list_int_items_len_descr(), Type::Int),
-            ("int_items.block", list_int_items_block_descr(), Type::Ref),
-            ("float_items.len", list_float_items_len_descr(), Type::Int),
-            (
-                "float_items.block",
-                list_float_items_block_descr(),
-                Type::Ref,
-            ),
-            ("bytes_items.len", list_bytes_items_len_descr(), Type::Int),
-            (
-                "bytes_items.block",
-                list_bytes_items_block_descr(),
-                Type::Ref,
-            ),
-            ("ascii_items.len", list_ascii_items_len_descr(), Type::Int),
-            (
-                "ascii_items.block",
-                list_ascii_items_block_descr(),
-                Type::Ref,
-            ),
-        ] {
-            let descr = make_descr_from_bh(&BhDescr::Field {
-                offset: 0,
-                field_size: 8,
-                field_type: ty,
-                field_flag: ArrayFlag::Signed,
-                is_field_signed: false,
-                is_immutable: false,
-                is_quasi_immutable: false,
-                index_in_parent: Some(0),
-                parent: None,
-                name: name.into(),
-                owner: "W_ListObject".into(),
-                load_is_acquire: false,
-                store_is_release: false,
-            });
-            let field = descr.as_field_descr().expect("Field BhDescr -> FieldDescr");
-            assert_ne!(field.offset(), 0, "{name} bridged to the list header");
-            assert_eq!(
-                field.offset(),
-                expected.as_field_descr().unwrap().offset(),
-                "{name} offset must match the W_LIST_DESCR_GROUP entry",
-            );
-        }
-    }
-
-    #[test]
-    fn make_descr_from_bh_bridges_codewriter_bare_items_aliases_to_block_group() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        use majit_ir::descr::ArrayFlag;
-        use majit_jitcode::jitcode::BhDescr;
-
-        // A bare `int_items` / `float_items` / `bytes_items` read (the
-        // `w_list_append` body
-        // reads the typed-storage struct base before reaching `.ptr`/`.len`)
-        // must bridge to the same canonical `.block` group entry as the dotted
-        // `.block` leaf — a populated parent_descr and the `.block` offset, not
-        // the offset-0 list header.
-        for (name, expected) in [
-            ("int_items", list_int_items_block_descr()),
-            ("float_items", list_float_items_block_descr()),
-            ("bytes_items", list_bytes_items_block_descr()),
-            ("ascii_items", list_ascii_items_block_descr()),
-        ] {
-            let descr = make_descr_from_bh(&BhDescr::Field {
-                offset: 0,
-                field_size: 8,
-                field_type: Type::Ref,
-                field_flag: ArrayFlag::Signed,
-                is_field_signed: false,
-                is_immutable: false,
-                is_quasi_immutable: false,
-                index_in_parent: Some(0),
-                parent: None,
-                name: name.into(),
-                owner: "W_ListObject".into(),
-                load_is_acquire: false,
-                store_is_release: false,
-            });
-            let field = descr.as_field_descr().expect("Field BhDescr -> FieldDescr");
-            assert!(
-                field.get_parent_descr().is_some(),
-                "{name} must carry a parent_descr after the bridge",
-            );
-            assert_eq!(
-                field.offset(),
-                expected.as_field_descr().unwrap().offset(),
-                "{name} offset must match the `.block` W_LIST_DESCR_GROUP entry",
-            );
-        }
-    }
-
-    #[test]
     fn make_descr_from_bh_bridges_codewriter_list_header_fields_to_group() {
         let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
@@ -15848,14 +15564,7 @@ mod tests {
             pyre_object::listobject::W_ListObjectUser,
             storage
         )));
-        assert!(list_gc_offsets.contains(
-            &(std::mem::offset_of!(W_ListObject, bytes_items)
-                + pyre_object::bytes_array::BYTES_ARRAY_BLOCK_OFFSET)
-        ));
-        assert!(list_gc_offsets.contains(
-            &(std::mem::offset_of!(W_ListObject, ascii_items)
-                + pyre_object::unicode_array::UNICODE_ARRAY_BLOCK_OFFSET)
-        ));
+        assert!(list_gc_offsets.contains(&std::mem::offset_of!(W_ListObject, items)));
     }
 
     #[test]
@@ -21266,17 +20975,12 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
         } => {
             let field_key = bh_field_cache_key(owner, name);
             // list-append codewriter descr-bridge: `_handle_list_call`
-            // (codewriter/jtransform.rs) lowers Integer-strategy list
-            // ops to fields on the dotted nested names
-            // `int_items.{len,block}` (owner `W_ListObject`).
-            // `bh_field_name` treats the dotted name as already-qualified,
-            // and `W_ListObject` is a runtime Rust type absent from the
-            // codewriter struct layouts, so the assembler's `fielddescrof`
-            // leaves these at offset 0 (the list header). Map the leaves to
-            // the canonical `W_LIST_DESCR_GROUP` entries the walker-native
-            // list specializations already use so an assembled codewriter
-            // list body addresses `IntArray.{len,block}` rather
-            // than the header.
+            // (codewriter/jtransform.rs) lowers list ops to the fields
+            // `length` / `items` of owner `W_ListObject`, a runtime Rust type
+            // absent from the codewriter struct layouts, so the assembler's
+            // `fielddescrof` leaves these at offset 0 (the list header). Map
+            // them to the canonical `W_LIST_DESCR_GROUP` entries the
+            // walker-native list specializations already use.
             //
             // This runs BEFORE the parent-group lookup below, not after: when
             // the codewriter DOES model the parent struct, that lookup answers
@@ -21286,7 +20990,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
             // walker-native specializations.  The heapcache and the optimizer's
             // heap pass both key on descr identity, so the split silently
             // breaks aliasing: the `w_list_append` sub-walk's
-            // `SetfieldGc(int_items.len)` does not invalidate the `len(xs)`
+            // `SetfieldGc(length)` does not invalidate the `len(xs)`
             // read that follows it, which then folds to the pre-append length
             // (one skipped `list.pop(0)` per compiled loop entry). One field is
             // one descr — `metainterp_sd.all_descrs` has no second entry for a
@@ -21675,32 +21379,12 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
             }
             if owner.as_str() == "W_ListObject" {
                 match name.as_str() {
-                    "int_items.len" => return list_int_items_len_descr(),
-                    "int_items.block" => return list_int_items_block_descr(),
-                    "float_items.len" => return list_float_items_len_descr(),
-                    "float_items.block" => return list_float_items_block_descr(),
-                    "bytes_items.len" => return list_bytes_items_len_descr(),
-                    "bytes_items.block" => return list_bytes_items_block_descr(),
-                    "ascii_items.len" => return list_ascii_items_len_descr(),
-                    "ascii_items.block" => return list_ascii_items_block_descr(),
-                    // A bare `int_items` / `float_items` read addresses the
-                    // typed-storage struct base, which is its first field
-                    // (`block`, `INT_ARRAY_BLOCK_OFFSET == 0`) — the same
-                    // offset + `Ref` type as the `.block` leaf above. The
-                    // `w_list_append` body reads `int_items` directly before
-                    // reaching `.len`; bridge it to the canonical
-                    // `.block` group entry so the read resolves a parent_descr.
-                    "int_items" => return list_int_items_block_descr(),
-                    "float_items" => return list_float_items_block_descr(),
-                    "bytes_items" => return list_bytes_items_block_descr(),
-                    "ascii_items" => return list_ascii_items_block_descr(),
                     // The `w_list_append` body's `match list.strategy` reads the
                     // header `strategy` field directly.  The codewriter resolves
                     // its offset but produces a `SimpleFieldDescr` with no
                     // `parent_descr` backreference, which the optimizer's
                     // `ensure_ptr_info_arg0` rejects.  Bridge it to the canonical
-                    // group entry (correct offset + parent_descr) like the
-                    // `int_items.*` leaves above.
+                    // group entry (correct offset + parent_descr).
                     "strategy" => return list_strategy_descr(),
                     "length" => return list_length_descr(),
                     "items" => return list_items_descr(),

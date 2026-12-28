@@ -767,11 +767,7 @@ impl<'a> Lowering<'a> {
         // List ∪ Instance. Recast onto the ItemsBlock list spelling
         // `malloc_varsize_clear_alloc` already shares
         // (`ITEMS_BLOCK_CAST_ROOT` / `project_cast_root`).
-        // Bytes/unicode arrays share this helper; a `[PyObject]` dest
-        // would union Instance(PyObject) with String at `ll_setitem_fast`.
-        if is_object_items_block_base_accessor(&self.graph.name)
-            && !graph_is_string_items_owner(&self.graph.name)
-        {
+        if is_object_items_block_base_accessor(&self.graph.name) {
             let root = "object_array::ItemsBlock".to_string();
             let recast_ty = ValueType::Ref(Some(root.clone()));
             let bb_id = self.emit_bb(mir_bb);

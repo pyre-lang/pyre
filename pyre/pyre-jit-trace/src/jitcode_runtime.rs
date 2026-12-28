@@ -7028,33 +7028,26 @@ mod tests {
     }
 
     #[test]
-    fn array_empty_jitcodes_residualize_nullptr_as_ref_constant() {
+    fn empty_list_jitcode_stores_nullptr_as_a_ref_constant() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // `IntArray::empty` / `FloatArray::empty` used to residualize
-        // `emit_typed_nullptr` as `int_copy 0` + `cast_int_to_ptr/i>r`.
-        // `blackhole.py bhimpl_cast_int_to_ptr` asserts odd, so a
-        // TraceTooLong abort that resumes inside those helpers panicked.
-        // `lltype.py cast_int_to_ptr` of 0 is `nullptr`; jtransform now
-        // emits `ConstRefNull` like `UnicodeArray::empty` / `BytesArray::empty`.
-        for path in [
-            "int_array::IntArray::empty",
-            "float_array::FloatArray::empty",
-            "unicode_array::UnicodeArray::empty",
-            "bytes_array::BytesArray::empty",
-        ] {
-            let jc = pathed_jitcode(path).unwrap_or_else(|| panic!("{path} jitcode"));
-            let ops: Vec<_> = decoded_ops(&jc.code).collect();
-            assert!(!ops.is_empty(), "{path} jitcode is empty");
-            let casts: Vec<_> = ops
-                .iter()
-                .filter(|op| op.opname == "cast_int_to_ptr")
-                .map(|op| op.key)
-                .collect();
-            assert!(
-                casts.is_empty(),
-                "{path} must residualize nullptr as a ref constant, not cast_int_to_ptr; ops={casts:?}"
-            );
-        }
+        // `EmptyListStrategy` erases `None`: `w_list_make_empty` stores a null
+        // `items`. `lltype.py cast_int_to_ptr` of 0 is `nullptr`, so the store
+        // takes a null ref constant. `blackhole.py bhimpl_cast_int_to_ptr`
+        // asserts an odd int, and a TraceTooLong abort can resume inside this
+        // helper.
+        let path = "listobject::w_list_make_empty";
+        let jc = pathed_jitcode(path).unwrap_or_else(|| panic!("{path} jitcode"));
+        let ops: Vec<_> = decoded_ops(&jc.code).collect();
+        assert!(!ops.is_empty(), "{path} jitcode is empty");
+        let casts: Vec<_> = ops
+            .iter()
+            .filter(|op| op.opname == "cast_int_to_ptr")
+            .map(|op| op.key)
+            .collect();
+        assert!(
+            casts.is_empty(),
+            "{path} must store nullptr as a ref constant, not cast_int_to_ptr; ops={casts:?}"
+        );
     }
 
     #[test]

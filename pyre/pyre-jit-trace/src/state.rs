@@ -5679,7 +5679,7 @@ pub(crate) fn wrapfloat(ctx: &mut TraceCtx, value: OpRef) -> OpRef {
 /// pyre-specific length FIELDS off the host wrapper struct via
 /// getfield (TODO: bring to parity) and is reserved for callers
 /// that still go through that path (`str_len`, `dict_len`,
-/// `list_length`, typed list `int_items.len`).
+/// `list_length`).
 pub(crate) fn opimpl_arraylen_gc(ctx: &mut TraceCtx, array: OpRef, descr: DescrRef) -> OpRef {
     if let Some(cached) = ctx.heapcache_arraylen(array) {
         // pyjitpl.py opimpl_getinteriorfield_gc_i `_opimpl_arraylen_gc` cache hit:
