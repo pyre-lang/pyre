@@ -10357,7 +10357,7 @@ impl<'a> Lowering<'a> {
         // Copy/Move of a `FnDef`-typed local is that same value; resolving
         // the place would bind an unspelled Input (`valuetype_to_someshell`
         // of `Ref(None)`), which cannot union a function PBC.
-        if let Some(decoded) = self.operand_fn_item_decoded(&op) {
+        if let Some(decoded) = self.operand_fn_item_decoded(&op)? {
             let bb_id = self.emit_bb(mir_bb);
             return Ok(self.emit_decoded_const(bb_id, decoded));
         }
@@ -12112,7 +12112,7 @@ impl<'a> Lowering<'a> {
             });
             return Ok(var);
         }
-        if let Some(decoded) = self.fn_item_const_segments(value) {
+        if let Some(decoded) = self.fn_item_const_segments(value)? {
             let bb_id = self.emit_bb(mir_bb);
             return Ok(self.emit_decoded_const(bb_id, decoded));
         }
@@ -12124,43 +12124,70 @@ impl<'a> Lowering<'a> {
     /// Path a `FnDef` constant names: `FunctionDesc.cachedgraph` of the
     /// instantiation a call to the same item names (`description.py`
     /// `getuniquegraph` / `specialize`, `bookkeeper.py` `getdesc`).
-    /// `enqueue_spec` registers that `__spec_` graph, so the value and a
-    /// direct call resolve to one callee. A reflexive `impl<T> From<T> for T`
-    /// gets its identity body this way; direct calls of the same impl alias
-    /// (`is_reflexive_from`), a fn-item value cannot.
+    /// [`Self::generic_fn_item_segments`] registers that graph, so the value
+    /// and a direct call resolve to one callee. A reflexive
+    /// `impl<T> From<T> for T` gets its identity body this way; direct calls
+    /// of the same impl alias (`is_reflexive_from`), a fn-item value cannot.
     pub(in crate::front::mir) fn fn_item_const_segments(
         &self,
         value: &serde_json::Value,
-    ) -> Option<DecodedConst> {
-        let reg = fn_def_of_const(self.llbc, value)?;
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return None;
+    ) -> Result<Option<DecodedConst>, LowerError> {
+        let Some(reg) = fn_def_of_const(self.llbc, value) else {
+            return Ok(None);
         };
-        let fd = self.llbc.fn_by_id(*id)?;
-        let segments = self.enqueue_spec(
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return Ok(None);
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .generic_fn_item_segments(fd, &reg.generics)?
+            .map(|segments| decoded_fn_item_const(self.llbc, fd, segments)))
+    }
+
+    /// Segments of one instantiation of a generic function item, in the order
+    /// a direct call picks them: the `__spec_` graph, then the `__inst_`
+    /// residual of a `dont_look_inside` function. `getfunctionptr(graph)`
+    /// gives the value and the call the address of that same graph
+    /// (`rpbc.py` `FunctionReprBase.call`).
+    fn generic_fn_item_segments(
+        &self,
+        fd: &FunDecl,
+        generics: &serde_json::Value,
+    ) -> Result<Option<Vec<String>>, LowerError> {
+        let spec = self.enqueue_spec(
             fd,
-            &reg.generics,
+            generics,
             crate::front::repr_binding::BindingKey::all_one(),
-        )?;
-        Some(decoded_fn_item_const(self.llbc, fd, segments))
+        );
+        match spec {
+            Some(segments) => Ok(Some(segments)),
+            None => self.residual_generic_fun_segments(fd, generics),
+        }
     }
 
     /// Function constant named by a `FnDef` Const or a Copy/Move of a
-    /// `FnDef`-typed place. `enqueue_spec` matches
+    /// `FnDef`-typed place. The name matches
     /// [`Self::fn_item_const_segments`] when the item is generic
     /// (`description.py` `FunctionDesc.cachedgraph` /
     /// `getuniquegraph`); otherwise harvest (`fundecl_fn_item_segments`).
     pub(in crate::front::mir) fn operand_fn_item_decoded(
         &self,
         op: &Operand,
-    ) -> Option<DecodedConst> {
-        let reg = operand_fn_item_call(self.llbc, Some(op))?;
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return None;
+    ) -> Result<Option<DecodedConst>, LowerError> {
+        let Some(reg) = operand_fn_item_call(self.llbc, Some(op)) else {
+            return Ok(None);
         };
-        let fd = self.llbc.fn_by_id(*id)?;
-        let segments = self.fn_item_segments_from_instantiation(fd, &reg.generics)?;
-        Some(decoded_fn_item_const(self.llbc, fd, segments))
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return Ok(None);
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .fn_item_segments_from_instantiation(fd, &reg.generics)?
+            .map(|segments| decoded_fn_item_const(self.llbc, fd, segments)))
     }
 
     /// Direct-call segments of a function item given its FunDecl and the
@@ -12173,16 +12200,12 @@ impl<'a> Lowering<'a> {
         &self,
         fd: &FunDecl,
         generics: &serde_json::Value,
-    ) -> Option<Vec<String>> {
+    ) -> Result<Option<Vec<String>>, LowerError> {
         if crate::front::clause_spec::decl_is_generic(fd) {
-            self.enqueue_spec(
-                fd,
-                generics,
-                crate::front::repr_binding::BindingKey::all_one(),
-            )
+            self.generic_fn_item_segments(fd, generics)
         } else {
             let segments = fundecl_fn_item_segments(self.llbc, fd);
-            (!segments.is_empty()).then_some(segments)
+            Ok((!segments.is_empty()).then_some(segments))
         }
     }
 
@@ -12191,13 +12214,22 @@ impl<'a> Lowering<'a> {
     /// (`regular_call_from_fn_def`). `None` when that node cannot be read
     /// as a `RegularCall` — the map-adapter capture then declines rather
     /// than naming the unspecialized template.
-    pub(in crate::front::mir) fn tyref_fn_item_segments(&self, ty: &TyRef) -> Option<Vec<String>> {
-        let fn_def = type_node_fn_def(tyref_node(ty, self.llbc)?, self.llbc)?;
-        let reg = regular_call_from_fn_def(fn_def)?;
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return None;
+    pub(in crate::front::mir) fn tyref_fn_item_segments(
+        &self,
+        ty: &TyRef,
+    ) -> Result<Option<Vec<String>>, LowerError> {
+        let Some(reg) = tyref_node(ty, self.llbc)
+            .and_then(|node| type_node_fn_def(node, self.llbc))
+            .and_then(regular_call_from_fn_def)
+        else {
+            return Ok(None);
         };
-        let fd = self.llbc.fn_by_id(*id)?;
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return Ok(None);
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Ok(None);
+        };
         self.fn_item_segments_from_instantiation(fd, &reg.generics)
     }
 

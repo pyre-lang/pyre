@@ -1903,6 +1903,14 @@ where
     S: AbstractUnwrappedSetStrategy,
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
+    // `ll_prepare_dict_update(dic1, dic2.num_live_items)`.
+    let num_extra = unsafe { w_set_len(crate::gc_roots::shadow_stack_get(src_slot)) };
+    let dst = crate::gc_roots::shadow_stack_get(dst_slot);
+    let storage = unsafe { &mut *strategy.storage_ptr(&*(dst as *mut W_SetObject)) };
+    crate::rordereddict::ll_prepare_dict_update(storage, num_extra);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return Err(SetUpdateError::Memory);
+    }
     // `ll_dict_update` (`rordereddict.py`) reads `dic2.entries` again for each
     // item: `_ll_dict_setitem_lookup_done` allocates.
     let mut failed = false;
@@ -1946,6 +1954,9 @@ where
             let src_storage = unsafe { &*strategy.storage_ptr(&*(src as *const W_SetObject)) };
             if !src_storage.contains_with_hash(hash, &key) {
                 fresh.setitem_with_hash(hash, key, ());
+                if crate::gc_hook::gc_alloc_failed_pending() {
+                    return Err(SetUpdateError::Memory);
+                }
             }
             from = slot + 1;
         }
@@ -2011,6 +2022,9 @@ where
         // Re-read the pin. A probe above may have moved a nursery block.
         let key = snap_key(strategy, &snap, live_i);
         fresh.setitem(key, ());
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return Err(SetUpdateError::Memory);
+        }
     }
     let len = fresh.len();
     let storage = crate::gc_storage::gc_alloc_storage_box(fresh, strategy.storage_gc_type_id());
@@ -2058,6 +2072,29 @@ where
     update_object_from_other(dst_slot, src_slot)
 }
 
+/// `_difference_update_unwrapped` when both operands share one storage:
+/// `my_dict.clear()`. The set keeps its strategy.
+unsafe fn clear_own_storage<K, H>(
+    w_set: PyObjectRef,
+    storage: *mut crate::rordereddict::RDict<K, (), H>,
+) -> Result<(), SetUpdateError>
+where
+    (K, ()): crate::rordereddict::GcEntriesType,
+{
+    // `ll_dict_clear` allocates the new index array.
+    let _roots = crate::gc_roots::push_roots();
+    let set_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(w_set);
+    unsafe { (*storage).clear() };
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return Err(SetUpdateError::Memory);
+    }
+    let set = unsafe { &mut *(crate::gc_roots::shadow_stack_get(set_slot) as *mut W_SetObject) };
+    set.set_len_relaxed(0);
+    set.hash = -1;
+    Ok(())
+}
+
 /// `AbstractUnwrappedSetStrategy.difference_update`.
 unsafe fn unwrapped_difference_update<S>(
     strategy: &S,
@@ -2073,9 +2110,8 @@ where
         return Ok(());
     }
     if same_erased_storage(w_set, w_other) {
-        unsafe { w_set_clear(w_set) };
-        set_write_barrier(w_set);
-        return Ok(());
+        let storage = unsafe { strategy.storage_ptr(&*(w_set as *const W_SetObject)) };
+        return clear_own_storage(w_set, storage);
     }
     let _roots = crate::gc_roots::push_roots();
     let dst_slot = crate::gc_roots::shadow_stack_len();
@@ -3774,6 +3810,10 @@ unsafe fn object_set_merge_captured(
     let dst = crate::gc_roots::shadow_stack_get(dst_slot);
     let dst_items = capture_set_items(dst);
     let src_items = capture_set_items(src);
+    crate::rordereddict::ll_prepare_dict_update(&mut *dst_items, (*src_items).len());
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return Err(SetUpdateError::Memory);
+    }
     let mut i = 0;
     while let Some((slot, &key, _)) = (*src_items).next_entry(i) {
         let hash = (*src_items).slot_hash(slot).unwrap_or(0) as i64;
@@ -4910,9 +4950,8 @@ impl SetStrategy for ObjectSetStrategy {
             return Ok(());
         }
         if same_erased_storage(w_set, w_other) {
-            w_set_clear(w_set);
-            set_write_barrier(w_set);
-            return Ok(());
+            let storage = object_set_storage_ptr(&*(w_set as *const W_SetObject));
+            return clear_own_storage(w_set, storage);
         }
         let _roots = crate::gc_roots::push_roots();
         let dst_slot = crate::gc_roots::shadow_stack_len();
@@ -5954,13 +5993,17 @@ mod tests {
                 SetStrategyKind::Int
             );
             assert!(!(*(other as *const W_SetObject)).sstorage.is_null());
-            // Same storage (`s -= s`) goes through `w_set_clear`.
+            // Same storage (`s -= s`) is `my_dict.clear()`: the strategy and
+            // the dict stay.
+            w_set_add(other, w_int_new(5));
+            let storage = (*(other as *const W_SetObject)).sstorage;
             assert!(w_set_difference_update_from_set(other, other).is_ok());
+            assert_eq!(w_set_len(other), 0);
             assert_eq!(
                 (*(other as *const W_SetObject)).strategy.kind,
-                SetStrategyKind::Empty
+                SetStrategyKind::Int
             );
-            assert!((*(other as *const W_SetObject)).sstorage.is_null());
+            assert_eq!((*(other as *const W_SetObject)).sstorage, storage);
         }
     }
 

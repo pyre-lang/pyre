@@ -9463,6 +9463,12 @@ where
     );
     p2_inst!(
         entries,
+        "pyre_object::rordereddict::_ll_dict_resize_to",
+        pyre_object::rordereddict::_ll_dict_resize_to::<K, V, S>,
+        &kvs,
+    );
+    p2_inst!(
+        entries,
         "pyre_object::rordereddict::ll_dictnext_trampoline",
         pyre_object::rordereddict::ll_dictnext_trampoline::<K, V, S>,
         &kvs,
@@ -14256,6 +14262,17 @@ mod tests {
             bindings["objspace::std::classdict::CLASS_DICT_STRATEGY_REF"],
             crate::objspace::std::classdict::class_dict_strategy_ref() as *const _ as i64
         );
+    }
+
+    #[test]
+    fn dyn_impl_key_matches_whole_path_segments_only() {
+        assert!(dyn_impl_key_matches("a::b::Ty", "a::b::Ty"));
+        assert!(dyn_impl_key_matches("b::Ty", "a::b::Ty"));
+        assert!(dyn_impl_key_matches("a::b::Ty", "b::Ty"));
+        assert!(!dyn_impl_key_matches("a::b::MyTy", "Ty"));
+        assert!(!dyn_impl_key_matches("Ty", "a::b::MyTy"));
+        assert!(!dyn_impl_key_matches("", "a::b::Ty"));
+        assert!(!dyn_impl_key_matches("a::c::Ty", "b::Ty"));
     }
 
     #[test]
