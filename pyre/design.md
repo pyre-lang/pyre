@@ -408,10 +408,10 @@ it skips the builtin.
 
 ### 3.8 The fold layer: hand-written compensation for an opaque objspace
 
-As of 2026-12-27, pyre records traces through **31** `try_walker_specialize_*`
-functions — **28** in `jitcode_dispatch/specialize.rs` and **3** in
+As of 2026-12-28, pyre records traces through **30** `try_walker_specialize_*`
+functions — **27** in `jitcode_dispatch/specialize.rs` and **3** in
 `inline_call.rs` (`instance_iter`, `instance_next`, `generator_next`) —
-described by the **31** rows of `SPEC_FOLD_ROWS` (down from 63 functions /
+described by the **30** rows of `SPEC_FOLD_ROWS` (down from 63 functions /
 70 rows on 2026-09-27; one fold can back several rows, and row-less folds
 exist). The rows that only named an orthodox sub-walk (the labels ending in
 `_descent`) have since retired: BINARY_OP, COMPARE_OP, CONTAINS_OP and
@@ -425,15 +425,15 @@ Every command below is quoted as it must be typed.
 
 * Rows — select the complete `spec_folds!` invocation by its symbol boundaries:
   `sed -n '/^spec_folds! {/,/^}/p' pyre/pyre-jit-trace/src/jitcode_dispatch/diag.rs | rg -cF '=> ("'`
-  answers **31**. A fixed line range is invalid here: the previous range
+  answers **30**. A fixed line range is invalid here: the previous range
   ended before the macro did and published a stale count.
   `-F` is load-bearing: without it the `(` is an unclosed regex group and
   `rg` exits 2 rather than counting.
 * Definitions — `rg -c` reports one count *per file*, so sum the matches
   instead:
-  `rg -o 'fn try_walker_specialize_' pyre/ majit/ -g '*.rs' | wc -l` answers **31**.
+  `rg -o 'fn try_walker_specialize_' pyre/ majit/ -g '*.rs' | wc -l` answers **30**.
   The descent entries are a separate population:
-  `rg -o 'fn try_walker_orthodox_' pyre/ majit/ -g '*.rs' | wc -l` answers **36**
+  `rg -o 'fn try_walker_orthodox_' pyre/ majit/ -g '*.rs' | wc -l` answers **37**
   (up from 18).
 * Corpus — `ls pyre/bench/synth/*.py | wc -l`. Non-recursive **on purpose**:
   it answers **664** (up from 560). A recursive walk also sweeps archived

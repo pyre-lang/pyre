@@ -6342,36 +6342,8 @@ pub(crate) fn trace_mapdict_storage_setitem(
     ctx.heapcache_setarrayitem(block, index, descr_idx, value);
 }
 
-/// `GetarrayitemGcI(block, index)` against `int_gcarray_descr` — the
-/// `IntegerListStrategy` GC-array read. Mirrors
-/// [`trace_items_block_getitem_value`] (the Object-strategy GcArray(OBJECTPTR)
-/// read) but with an `Int` item type, so the read routes through the heap cache.
-pub(crate) fn trace_int_block_getitem_value(
-    ctx: &mut TraceCtx,
-    block: OpRef,
-    index: OpRef,
-) -> OpRef {
-    let descr = int_gcarray_descr();
-    let descr_idx = descr.index();
-    if let Some(cached) = ctx.heapcache_getarrayitem(block, index, descr_idx) {
-        return cached;
-    }
-    ctx.profiler()
-        .count_ops(OpCode::GetarrayitemGcI, majit_metainterp::counters::OPS);
-    ctx.profiler().count_ops(
-        OpCode::GetarrayitemGcI,
-        majit_metainterp::counters::RECORDED_OPS,
-    );
-    let result = ctx.record_op_with_descr(OpCode::GetarrayitemGcI, &[block, index], descr.clone());
-    if let Some(live_value) = array_load_for_cache(ctx, block, index, &descr, majit_ir::Type::Int) {
-        ctx.set_opref_concrete(result, live_value);
-    }
-    ctx.heapcache_getarrayitem_now_known(block, index, descr_idx, result);
-    result
-}
-
-/// Companion of [`trace_int_block_getitem_value`] — `SetarrayitemGc(block,
-/// index, value)` against `int_gcarray_descr` (int items carry no pointer, so
+/// `IntegerListStrategy` storage write: `SetarrayitemGc(block, index, value)`
+/// against `int_gcarray_descr` (int items carry no pointer, so
 /// no write barrier is emitted).
 pub(crate) fn trace_int_block_setitem_value(
     ctx: &mut TraceCtx,

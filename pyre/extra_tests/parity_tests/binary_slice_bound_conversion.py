@@ -211,4 +211,144 @@ class Hinted:
 dest.extend(Hinted())
 print(grew[0])
 assert grew[0]
+
+
+# `listobject.py descr_setitem`, the slice arm, in a compiled loop. Every
+# receiver keeps its storage strategy, switches it, or resizes.
+def assign_slices(n):
+    ints = [0] * 10
+    floats = [0.5] * 6
+    objs = ["", None, 2, 3, 4]
+    texts = ["a", "b", "c", "d"]
+    mixed = [1, 2, 3, 4]
+    sized = [7, 8, 9]
+    errors = 0
+    for i in range(n):
+        ints[2:5] = [i, i + 1, i + 2]
+        ints[-2:] = [i, -i]
+        ints[1::4] = [i, i, i]
+        ints[6:4:-1] = [i + 6, i + 5]
+        floats[1:3] = [i * 0.5, 1.5]
+        objs[1:3] = [floats, i]
+        texts[::2] = ["x", "y"]
+        mixed[1:3] = [i, 2.5]
+        mixed[:] = [1, 2, 3, 4]
+        sized[1:2] = [i, i]
+        sized[1:3] = [i]
+        sized[3:1] = [5]
+        sized[3:] = []
+        ints[::-1] = ints
+        ints[:] = ints
+        try:
+            ints[::3] = [i, i]
+        except ValueError as exc:
+            errors += 1
+            message = str(exc)
+    return ints, floats, objs[2], texts, mixed, sized, errors, message
+
+
+got = assign_slices(5000)
+print(got)
+assert got == (
+    [4999, 4999, 4998, 5005, 5004, 5001, 5000, 4999, 4999, 4998],
+    [0.5, 2499.5, 1.5, 0.5, 0.5, 0.5],
+    4999,
+    ["x", "b", "y", "d"],
+    [1, 2, 3, 4],
+    [7, 4999, 9],
+    5000,
+    "attempt to assign sequence of size 2 to extended slice of size 4",
+)
+
+
+class OwnIterList(list):
+    def __iter__(self):
+        return iter([7, 8, 9])
+
+
+class OwnIterTuple(tuple):
+    def __iter__(self):
+        return iter([7, 8, 9])
+
+
+class NoIterator:
+    def __iter__(self):
+        raise TypeError("mine")
+
+
+class FailingIterator:
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        raise TypeError("later")
+
+
+class Truncates:
+    def __init__(self, target):
+        self.target = target
+
+    def __iter__(self):
+        del self.target[2:]
+        return iter("xy")
+
+
+def assign_other_sources(n):
+    for _ in range(n):
+        out = []
+        for source in (OwnIterList([1, 2]), OwnIterTuple((1, 2)), (4, 5, 6), {3: 0, 2: 0, 1: 0}):
+            target = [0] * 5
+            target[::2] = source
+            out.append(target)
+            target = [0] * 3
+            target[1:2] = source
+            out.append(target)
+        target = [1, 2, 3, 4]
+        target[1:4] = Truncates(target)
+        out.append(target)
+        for source in (3, None, NoIterator(), FailingIterator()):
+            for key in (slice(0, 1), slice(None), slice(None, None, 2)):
+                try:
+                    [0, 0][key] = source
+                except TypeError as exc:
+                    out.append(str(exc))
+    return out
+
+
+got = assign_other_sources(1200)
+print(got)
+wanted = "must assign iterable to extended slice"
+assert got == [
+    [7, 0, 8, 0, 9],
+    [0, 7, 8, 9, 0],
+    [7, 0, 8, 0, 9],
+    [0, 7, 8, 9, 0],
+    [4, 0, 5, 0, 6],
+    [0, 4, 5, 6, 0],
+    [3, 0, 2, 0, 1],
+    [0, 3, 2, 1, 0],
+    [1, "x", "y"],
+] + [wanted] * 9 + ["later"] * 3
 print("OK")
+
+
+def assign_list_to_itself():
+    for items in (
+        [1, 2, 3],
+        [1.5, 2.5, 3.5],
+        [1, 2.5, 3],
+        ["a", "b", "c"],
+        [b"a", b"b", b"c"],
+        [None, [], ()],
+    ):
+        for _ in range(300):
+            work = items[:]
+            work[::1] = work
+            assert work == items, work
+            work[0:3] = work
+            assert work == items, work
+            work[::-1] = work
+            assert work == items[::-1], work
+
+
+assign_list_to_itself()

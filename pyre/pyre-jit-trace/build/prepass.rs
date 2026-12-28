@@ -610,6 +610,15 @@ fn real_main() {
                     "runtime_ops",
                     "binary_slice_values_inner",
                 ]),
+                // STORE_SUBSCR of a list slice. The residual
+                // `bh_store_subscr_fn` reaches it, not the portal, so the
+                // descent looks the body up by this graph key
+                // (`specialize.rs try_walker_orthodox_setslice`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "setitem_list_slice",
+                ]),
                 // UNPACK_SEQUENCE `lower_unpack_sequence_hlop_to_insn`. The
                 // portal handler is residual, so the lowering looks the body
                 // up by this graph key.

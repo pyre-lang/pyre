@@ -3106,6 +3106,21 @@ unsafe fn jit_setitem_list(
     }
 }
 
+/// `list_setslice` returns nothing, as its calldescr says: wasm calls the table
+/// entry directly only when both signatures agree. An error is
+/// `BH_LAST_EXC_VALUE`.
+fn jit_list_setslice(
+    obj: pyre_object::PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    w_other: pyre_object::PyObjectRef,
+) {
+    if let Err(error) = crate::baseobjspace::list_setslice(obj, start, step, slicelength, w_other) {
+        crate::runtime_ops::jit_publish_residual_error(error);
+    }
+}
+
 /// `getitem_tuple` is the same `(r, r) -> r` erasure as `getitem_list`.
 unsafe fn jit_getitem_tuple(
     obj: pyre_object::PyObjectRef,
@@ -3184,6 +3199,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         &mut entries,
         "pyre_interpreter::baseobjspace::setitem_list",
         jit_setitem_list,
+    );
+    p5!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::list_setslice",
+        jit_list_setslice,
     );
     p0!(
         &mut entries,
