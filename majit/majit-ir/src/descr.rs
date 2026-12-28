@@ -6316,8 +6316,11 @@ pub trait FailDescr: Descr {
     }
 
     /// `compile.py` `start_compiling — self.status |=
-    /// ST_BUSY_FLAG`.
-    fn start_compiling(&self) {}
+    /// ST_BUSY_FLAG`. Returns whether this call set the flag. With the GIL
+    /// disabled another thread can set it after `must_compile` read `status`.
+    fn start_compiling(&self) -> bool {
+        true
+    }
 
     /// `compile.py` `done_compiling — self.status &=
     /// ~ST_BUSY_FLAG`.

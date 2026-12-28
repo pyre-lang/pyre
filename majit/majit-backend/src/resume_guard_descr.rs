@@ -480,8 +480,8 @@ impl FailDescr for ResumeGuardDescr {
     fn get_status(&self) -> u64 {
         self.status.load(Ordering::Acquire)
     }
-    fn start_compiling(&self) {
-        self.status.fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel);
+    fn start_compiling(&self) -> bool {
+        self.status.fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel) & STATUS_BUSY_FLAG == 0
     }
     fn done_compiling(&self) {
         self.status.fetch_and(!STATUS_BUSY_FLAG, Ordering::AcqRel);

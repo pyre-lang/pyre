@@ -1806,6 +1806,39 @@ fn alloc_fail_index() -> u32 {
 // `guard_value_counter_slot` in majit-backend's `resume_guard_descr.rs`, which
 // this block mirrors.
 pub(crate) const STATUS_BUSY_FLAG: u64 = 0x01;
+
+/// `compile.py AbstractResumeGuardDescr.handle_fail` brackets
+/// `_trace_and_compile_from_bridge` with `start_compiling()` and, in the
+/// `finally`, `done_compiling()`.
+#[must_use = "drop it to clear ST_BUSY_FLAG"]
+pub struct GuardCompiling<'a>(&'a dyn FailDescr);
+
+impl<'a> GuardCompiling<'a> {
+    /// `None` when another thread has this guard: the caller resumes in the
+    /// blackhole, as for a `must_compile` that found `ST_BUSY_FLAG` set.
+    ///
+    /// The GIL makes `must_compile` and `start_compiling` one step. Without it
+    /// the other thread can be in the middle of the bridge, or have attached
+    /// it already. `x86/assembler.py patch_jump_for_descr` clears
+    /// `adr_jump_offset` before the flag is cleared.
+    pub fn start(fd: &'a dyn FailDescr) -> Option<Self> {
+        Self::start_with(fd, majit_gc::rgil::gil_disabled())
+    }
+
+    fn start_with(fd: &'a dyn FailDescr, gil_disabled: bool) -> Option<Self> {
+        if !fd.start_compiling() {
+            return None;
+        }
+        let this = GuardCompiling(fd);
+        (!gil_disabled || fd.adr_jump_offset() != 0).then_some(this)
+    }
+}
+
+impl Drop for GuardCompiling<'_> {
+    fn drop(&mut self) {
+        self.0.done_compiling();
+    }
+}
 pub(crate) const STATUS_SHIFT: u32 = 3;
 pub(crate) const STATUS_SHIFT_MASK: u64 = !((1u64 << STATUS_SHIFT) - 1);
 
@@ -2198,10 +2231,12 @@ impl FailDescr for ResumeAtPositionDescr {
     fn get_status(&self) -> u64 {
         self.inner.status.load(Ordering::Acquire)
     }
-    fn start_compiling(&self) {
+    fn start_compiling(&self) -> bool {
         self.inner
             .status
-            .fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel);
+            .fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel)
+            & STATUS_BUSY_FLAG
+            == 0
     }
     fn done_compiling(&self) {
         self.inner
@@ -2577,10 +2612,12 @@ impl FailDescr for ResumeGuardForcedDescr {
     fn get_status(&self) -> u64 {
         self.inner.status.load(Ordering::Acquire)
     }
-    fn start_compiling(&self) {
+    fn start_compiling(&self) -> bool {
         self.inner
             .status
-            .fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel);
+            .fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel)
+            & STATUS_BUSY_FLAG
+            == 0
     }
     fn done_compiling(&self) {
         self.inner
@@ -2799,10 +2836,12 @@ impl FailDescr for ResumeGuardExcDescr {
     fn get_status(&self) -> u64 {
         self.inner.status.load(Ordering::Acquire)
     }
-    fn start_compiling(&self) {
+    fn start_compiling(&self) -> bool {
         self.inner
             .status
-            .fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel);
+            .fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel)
+            & STATUS_BUSY_FLAG
+            == 0
     }
     fn done_compiling(&self) {
         self.inner
@@ -3198,8 +3237,8 @@ impl FailDescr for ResumeGuardCopiedDescr {
     fn get_status(&self) -> u64 {
         self.status.load(Ordering::Acquire)
     }
-    fn start_compiling(&self) {
-        self.status.fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel);
+    fn start_compiling(&self) -> bool {
+        self.status.fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel) & STATUS_BUSY_FLAG == 0
     }
     fn done_compiling(&self) {
         self.status.fetch_and(!STATUS_BUSY_FLAG, Ordering::AcqRel);
@@ -3422,8 +3461,8 @@ impl FailDescr for ResumeGuardCopiedExcDescr {
     fn get_status(&self) -> u64 {
         self.inner.get_status()
     }
-    fn start_compiling(&self) {
-        self.inner.start_compiling();
+    fn start_compiling(&self) -> bool {
+        self.inner.start_compiling()
     }
     fn done_compiling(&self) {
         self.inner.done_compiling();
@@ -3852,10 +3891,12 @@ impl FailDescr for CompileLoopVersionDescr {
     fn get_status(&self) -> u64 {
         self.inner.status.load(Ordering::Acquire)
     }
-    fn start_compiling(&self) {
+    fn start_compiling(&self) -> bool {
         self.inner
             .status
-            .fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel);
+            .fetch_or(STATUS_BUSY_FLAG, Ordering::AcqRel)
+            & STATUS_BUSY_FLAG
+            == 0
     }
     fn done_compiling(&self) {
         self.inner
@@ -4843,6 +4884,34 @@ mod fail_descr_tests {
     /// per-guard attribute of the base. pyre writes the terminal-decline
     /// stamp through `&dyn FailDescr` (`pyjitpl.rs` `compile_bridge`), so
     /// each subclass `impl FailDescr` must override getter and setter.
+    #[test]
+    fn one_thread_compiles_the_bridge_of_a_guard() {
+        let _test_gil = crate::test_gil();
+        fn assert_exclusive(descr: DescrRef) {
+            let fd: &dyn FailDescr = descr.as_fail_descr().expect("FailDescr");
+            fd.set_adr_jump_offset(0x1000);
+            let compiling = GuardCompiling::start_with(fd, true).expect("the guard is free");
+            assert!(GuardCompiling::start_with(fd, true).is_none());
+            assert_ne!(
+                fd.get_status() & STATUS_BUSY_FLAG,
+                0,
+                "the refused start leaves the flag of the first"
+            );
+            fd.set_adr_jump_offset(0); // "patched"
+            drop(compiling);
+            assert!(GuardCompiling::start_with(fd, true).is_none());
+            assert_eq!(fd.get_status() & STATUS_BUSY_FLAG, 0);
+        }
+
+        assert_exclusive(make_resume_guard_descr_typed(vec![Type::Int]));
+        assert_exclusive(make_resume_at_position_descr_typed(vec![Type::Int]));
+        assert_exclusive(make_resume_guard_exc_descr_typed(vec![Type::Int]));
+        let donor = make_resume_guard_descr_typed(vec![Type::Int]);
+        assert_exclusive(make_resume_guard_copied_descr(donor));
+        let exc_donor = make_resume_guard_exc_descr_typed(vec![Type::Int]);
+        assert_exclusive(make_resume_guard_copied_exc_descr(exc_donor));
+    }
+
     #[test]
     fn abstract_resume_guard_subclasses_flip_bridge_declined_terminally() {
         let _test_gil = crate::test_gil();

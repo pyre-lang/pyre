@@ -4380,6 +4380,12 @@ pub fn trace_and_compile_from_bridge(
     guard_exc: i64,
     call_assembler: bool,
 ) -> BridgeResolution {
+    let fd = descr_arc
+        .as_fail_descr()
+        .expect("handle_fail is a method of the failing descr");
+    let Some(_compiling) = majit_metainterp::GuardCompiling::start(fd) else {
+        return BridgeResolution::ResumeBlackhole;
+    };
     // gct_direct_call: incoming GC refs are rooted before a collecting park.
     // The park is this outer `BridgeNestedTraceGuard` (`compile.py`
     // `_trace_and_compile_from_bridge` constructs a fresh MetaInterp).
@@ -7348,13 +7354,7 @@ fn jit_ca_handle_guard_failure(
         );
     }
 
-    // compile.py try/finally: `start_compiling()` before
-    // bridge, `done_compiling()` on every unwind path.  RAII guard
-    // dispatches both via `descr.as_fail_descr()` (instance-method
-    // dispatch per `compile.py`); drop pairs `done_compiling`
-    // with the matching `start_compiling` even on panic.
     let resolution = {
-        let _guard = crate::eval::GuardCompilingScope::new(&descr_arc);
         // `call_assembler = true`: a committed walk stamps the callee frame for
         // the blackhole hook. A JUMP attach returns `CompiledContinue` and
         // re-enters the portal; a finished walk returns its concrete.
@@ -7512,7 +7512,6 @@ fn try_compile_ca_bridge(
     let no_vinfo = guard_driver_has_no_vable(descr_arc);
     let guard_exc_root = majit_metainterp::blackhole::GuardExcRoot::park(*guard_exc);
     let resolution = {
-        let _guard = crate::eval::GuardCompilingScope::new(descr_arc);
         if no_vinfo {
             trace_and_compile_from_bridge(descr_arc, None, raw_values, guard_exc_root.get(), true)
         } else {
