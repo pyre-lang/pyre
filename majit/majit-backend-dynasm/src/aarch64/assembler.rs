@@ -1447,7 +1447,7 @@ impl<'a> AssemblerARM64<'a> {
         dynasm!(self.mc ; .arch aarch64
             ; ldr x0, [x16, EXC_VALUE_OFS]
             ; str xzr, [x16, EXC_VALUE_OFS]
-            // assembler.py:535-536 — clear pos_exception.
+            // `_store_and_reset_exception`: clear pos_exception.
             ; str xzr, [x16, EXC_TYPE_OFS]
             // assembler.py:565 — store x0 → jf_guard_exc.
             ; str x0, [x29, JF_GUARD_EXC_OFS as u32]
@@ -6292,7 +6292,48 @@ impl<'a> AssemblerARM64<'a> {
         }
     }
 
-    fn emit_call_from_arglocs(&mut self, arglocs: &[Loc], func_index: usize, save_err: i64) {
+    /// callbuilder.py `call_releasegil_addr_and_move_real_arguments`. The
+    /// arguments are in place and every other value is in the frame
+    /// (`save_all_regs`), so x19 and x20 are free: x19 keeps the word for
+    /// [`Self::move_real_result_and_call_reacqgil_addr`], x20 keeps ip1.
+    fn call_releasegil_addr_and_move_real_arguments(&mut self) {
+        dynasm!(self.mc ; .arch aarch64 ; mov x20, x17);
+        self.emit_push_all_volatile_regs();
+        self.emit_mov_imm64(
+            8,
+            majit_gc::gc_sync::release_gil_before_call as *const () as i64,
+        );
+        dynasm!(self.mc ; .arch aarch64 ; blr x8 ; mov x19, x0);
+        self.emit_pop_all_volatile_regs();
+        dynasm!(self.mc ; .arch aarch64 ; mov x17, x20);
+    }
+
+    /// callbuilder.py `move_real_result_and_call_reacqgil_addr`. The result is
+    /// in x0 or d0.
+    fn move_real_result_and_call_reacqgil_addr(&mut self) {
+        dynasm!(self.mc ; .arch aarch64
+            ; str x0, [sp, -16]!
+            ; str d0, [sp, 8]
+            ; mov x0, x19
+        );
+        self.emit_mov_imm64(
+            8,
+            majit_gc::gc_sync::reacquire_gil_after_call as *const () as i64,
+        );
+        dynasm!(self.mc ; .arch aarch64
+            ; blr x8
+            ; ldr d0, [sp, 8]
+            ; ldr x0, [sp], 16
+        );
+    }
+
+    /// `save_err` is `Some` for a CALL_RELEASE_GIL.
+    fn emit_call_from_arglocs(
+        &mut self,
+        arglocs: &[Loc],
+        func_index: usize,
+        save_err: Option<i64>,
+    ) {
         let arg_count = arglocs.len();
         // `Aarch64CallBuilder.emit_raw_call` is `BL` / `BLR x8` with no
         // extra save of `fp`/`lr`. `x29` is the jitframe pointer here;
@@ -6442,7 +6483,14 @@ impl<'a> AssemblerARM64<'a> {
         }
 
         // llsupport/callbuilder.py `emit_call_release_gil`:
-        // write_real_errno(); emit_raw_call(); read_real_errno().
+        // call_releasegil_addr_and_move_real_arguments(); write_real_errno();
+        // emit_raw_call(); read_real_errno();
+        // move_real_result_and_call_reacqgil_addr().
+        let is_call_release_gil = save_err.is_some();
+        let save_err = save_err.unwrap_or(0);
+        if is_call_release_gil {
+            self.call_releasegil_addr_and_move_real_arguments();
+        }
         // `current_sp` is only the outgoing arg area (`callbuilder.py
         // restore_stack_pointer`); `fp`/`lr` stay in the entry frame.
         let current_sp = stack_bytes as u32;
@@ -6467,6 +6515,9 @@ impl<'a> AssemblerARM64<'a> {
 
         if stack_bytes != 0 {
             dynasm!(self.mc ; .arch aarch64 ; add sp, sp, stack_bytes as u32);
+        }
+        if is_call_release_gil {
+            self.move_real_result_and_call_reacqgil_addr();
         }
     }
 
@@ -6509,11 +6560,7 @@ impl<'a> AssemblerARM64<'a> {
     fn _genop_call_with_arglocs(&mut self, op: &Op, arglocs: &[Loc]) {
         // [resloc, size, sign, saveerr, func, args...] for CALL_RELEASE_GIL.
         let is_call_release_gil = op.opcode.is_call_release_gil();
-        let save_err = if is_call_release_gil {
-            Self::argloc_imm(arglocs, 3)
-        } else {
-            0
-        };
+        let save_err = is_call_release_gil.then(|| Self::argloc_imm(arglocs, 3));
         let func_index = 3 + usize::from(is_call_release_gil);
         // aarch64/callbuilder.py `prepare_arguments` sorts arguments by
         // location type alone, and `load_result` asserts on a `'S'` result
@@ -6546,12 +6593,17 @@ impl<'a> AssemblerARM64<'a> {
         // `if effectinfo is None or effectinfo.check_can_collect(): cb.emit()`
         // else `cb.emit_no_collect()`. A missing CallDescr is the None arm.
         // SAFETY: op's descr is not set or cleared while this view lives.
-        let can_collect =
-            unsafe { op.with_call_descr(|descr| descr.get_extra_info().check_can_collect()) }
+        // CALL_RELEASE_GIL always pushes one
+        // (`push_gcmap_for_call_release_gil`): another thread can collect while
+        // the GIL is released.
+        let can_collect = op.opcode.is_call_release_gil()
+            || unsafe { op.with_call_descr(|descr| descr.get_extra_info().check_can_collect()) }
                 .unwrap_or(true);
-        if can_collect && let Some(gcmap) = self.pending_malloc_nursery_gcmap {
-            self.push_gcmap(gcmap as *mut usize);
-        }
+        let pushed_gcmap = can_collect && self.push_pending_call_gcmap();
+        assert!(
+            pushed_gcmap || !op.opcode.is_call_release_gil(),
+            "call_release_gil without a gcmap"
+        );
         self._genop_call_with_arglocs(op, arglocs);
         if can_collect {
             self.reload_frame_if_necessary();
@@ -7526,7 +7578,7 @@ impl<'a> AssemblerARM64<'a> {
         // spilled Ref slot unforwarded.
         self.push_all_regs_to_jitframe(&[], true);
         let pushed_gcmap = self.push_pending_call_gcmap();
-        self.emit_call_from_arglocs(arglocs, 1, 0);
+        self.emit_call_from_arglocs(arglocs, 1, None);
         self.pop_pending_call_gcmap_after_collect(pushed_gcmap);
         self.pop_all_regs_from_jitframe(&[], true);
 

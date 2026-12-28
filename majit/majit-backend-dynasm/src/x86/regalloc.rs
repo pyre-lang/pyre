@@ -1821,7 +1821,9 @@ impl<'a> RegAlloc<'a> {
         // excluded and `noregs` is the shadow-stack flag for the same
         // reason as `consider_call` (`x86/callbuilder.py push_gcmap`,
         // `aarch64/callbuilder.py push_gcmap`).
-        let gcmap = if can_collect {
+        // `push_gcmap_for_call_release_gil` takes one whatever the callee's
+        // effects are: another thread can collect while the GIL is released.
+        let gcmap = if can_collect || op.opcode.is_call_release_gil() {
             Some(self.get_gcmap(
                 &[call_result_gpr()],
                 crate::regalloc::RegAlloc::CALL_PUSH_GCMAP_NOREGS,

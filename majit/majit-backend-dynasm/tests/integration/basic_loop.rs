@@ -13,8 +13,8 @@ use std::sync::{Arc, LazyLock};
 
 use majit_backend::{Backend, JitCellToken, STATUS_TYPE_MASK, make_resume_guard_descr_typed};
 use majit_ir::{
-    CompileArena, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
-    make_array_descr, make_loop_target_descr,
+    CompileArena, EffectInfo, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
+    make_array_descr, make_call_descr, make_loop_target_descr,
 };
 
 use majit_backend_dynasm::runner::DynasmBackend;
@@ -131,6 +131,132 @@ fn guard_not_forced_2_arms_returned_force_token_and_preserves_failargs() {
     assert!(backend.is_force_token_armed(raw_token));
     let forced = backend.force(raw_token).expect("armed force token");
     assert_eq!(backend.get_int_value(&forced, 0), 42);
+}
+
+extern "C" fn weighted_sum_without_gil(
+    a: i64,
+    x: f64,
+    b: i64,
+    c: i64,
+    d: i64,
+    y: f64,
+    e: i64,
+    f: i64,
+    g: i64,
+    h: i64,
+    i: i64,
+) -> i64 {
+    assert!(!majit_gc::rgil::am_i_holding_the_gil());
+    let ints = [a, b, c, d, e, f, g, h, i];
+    let sum: i64 = ints.iter().zip(1..).map(|(v, weight)| v * weight).sum();
+    sum + (x * 1000.0 + y * 10000.0) as i64
+}
+
+extern "C" fn half_without_gil(a: i64) -> f64 {
+    assert!(!majit_gc::rgil::am_i_holding_the_gil());
+    a as f64 / 2.0
+}
+
+/// `callbuilder.py` `emit_call_release_gil`: the raw call runs without the GIL,
+/// and neither its arguments nor its result are lost around the two calls that
+/// release and retake it.
+#[test]
+fn call_release_gil_releases_the_gil_around_the_raw_call() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let backend = DynasmBackend::new();
+    backend.attach_default_test_descrs();
+    let token = JitCellToken::new(1);
+    let arg_types = [
+        Type::Int,
+        Type::Float,
+        Type::Int,
+        Type::Int,
+        Type::Int,
+        Type::Float,
+        Type::Int,
+        Type::Int,
+        Type::Int,
+        Type::Int,
+        Type::Int,
+    ];
+    let inputargs: Vec<InputArgRc> = arg_types
+        .iter()
+        .enumerate()
+        .map(|(index, &tp)| InputArg::from_type_rc(tp, index as u32))
+        .collect();
+    let n = inputargs.len() as u32;
+
+    let mut args = vec![
+        rb(OpRef::const_int(0)),
+        rb(OpRef::const_int(
+            weighted_sum_without_gil as *const () as usize as i64,
+        )),
+    ];
+    args.extend(inputargs.iter().map(|arg| rb(arg.opref())));
+    let call_int = Op::new(OpCode::CallReleaseGilI, &args);
+    call_int.pos().set(OpRef::int_op(n));
+    call_int.setdescr(make_call_descr(
+        arg_types.to_vec(),
+        Type::Int,
+        EffectInfo::default(),
+    ));
+
+    let call_float = Op::new(
+        OpCode::CallReleaseGilF,
+        &[
+            rb(OpRef::const_int(0)),
+            rb(OpRef::const_int(
+                half_without_gil as *const () as usize as i64,
+            )),
+            rb(OpRef::int_op(n)),
+        ],
+    );
+    call_float.pos().set(OpRef::float_op(n + 1));
+    // The gcmap is pushed for a callee that cannot collect as well: another
+    // thread can collect while the GIL is released.
+    let mut cannot_collect = EffectInfo::default();
+    cannot_collect.can_collect = false;
+    call_float.setdescr(make_call_descr(
+        vec![Type::Int],
+        Type::Float,
+        cannot_collect,
+    ));
+
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::float_op(n + 1))]);
+    finish.pos().set(OpRef::void_op(n + 2));
+    finish.set_fail_arg_types(vec![Type::Float]);
+    finish.setfailargs(vec![rb(OpRef::float_op(n + 1))].into());
+
+    let ops: Vec<OpRc> = vec![call_int, call_float, finish]
+        .into_iter()
+        .map(OpRc::new)
+        .collect();
+    common::rebind_trace_arg_boxes(&inputargs, &ops);
+    backend
+        .compile_loop(&inputargs, &ops, &token)
+        .expect("compile CALL_RELEASE_GIL");
+
+    let frame = backend.execute_token(
+        &token,
+        &[
+            Value::Int(1),
+            Value::Float(1.5),
+            Value::Int(2),
+            Value::Int(3),
+            Value::Int(4),
+            Value::Float(2.5),
+            Value::Int(5),
+            Value::Int(6),
+            Value::Int(7),
+            Value::Int(8),
+            Value::Int(9),
+        ],
+    );
+    // 1*1 + 2*2 + .. + 9*9 = 285, plus 1500 and 25000.
+    assert_eq!(backend.get_float_value(&frame, 0), 26785.0 / 2.0);
+    assert!(majit_gc::rgil::am_i_holding_the_gil());
 }
 
 #[test]

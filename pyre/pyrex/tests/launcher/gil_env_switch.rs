@@ -635,6 +635,50 @@ print(results == [(True, 99)] * 3)
     );
 }
 
+/// `ticks` moves only while the C call is in progress if the compiled call
+/// releases the GIL.
+#[cfg(all(unix, feature = "pyre-module"))]
+#[test]
+fn compiled_cffi_call_releases_the_gil() {
+    let source = r#"
+import threading
+import _cffi_backend as b
+
+usleep = b.load_library(None, 0).load_function(
+    b.new_function_type((b.new_primitive_type("unsigned int"),),
+                        b.new_primitive_type("int")), "usleep")
+ticks = [0]
+stop = False
+go = threading.Event()
+
+def spin():
+    go.wait()
+    while not stop:
+        ticks[0] += 1
+
+def call(delays):
+    moved = 0
+    for delay in delays:
+        before = ticks[0]
+        usleep(delay)
+        moved = ticks[0] - before
+    return moved
+
+thread = threading.Thread(target=spin)
+thread.start()
+call([1] * 5000)
+go.set()
+moved = call([1, 1, 1000000])
+stop = True
+thread.join()
+print(moved > 1000 or moved)
+"#;
+    assert_eq!(
+        stdout_of_source_timeout("gil_jit_cffi_call.py", source, &[], 120),
+        "True"
+    );
+}
+
 #[test]
 fn pyre_gil_zero_novable_drivers_and_settrace() {
     let source = r#"

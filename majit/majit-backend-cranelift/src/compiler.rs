@@ -645,34 +645,6 @@ pub fn jit_threadlocalref_base() -> *const i64 {
     majit_rlib::rthread::threadlocalref_addr()
 }
 
-// ── GIL release/reacquire shims ──
-
-/// User-installable hook for GIL release before CallReleaseGil.
-static GIL_RELEASE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-/// User-installable hook for GIL reacquire after CallReleaseGil.
-static GIL_REACQUIRE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-
-/// Install custom GIL release/reacquire hooks.
-pub fn set_gil_hooks(
-    release: impl Fn() + Send + Sync + 'static,
-    reacquire: impl Fn() + Send + Sync + 'static,
-) {
-    let _ = GIL_RELEASE_HOOK.set(Box::new(release));
-    let _ = GIL_REACQUIRE_HOOK.set(Box::new(reacquire));
-}
-
-extern "C" fn gil_release_shim() {
-    if let Some(hook) = GIL_RELEASE_HOOK.get() {
-        hook();
-    }
-}
-
-extern "C" fn jit_reacquire_gil_shim() {
-    if let Some(hook) = GIL_REACQUIRE_HOOK.get() {
-        hook();
-    }
-}
-
 /// callbuilder.py `write_real_errno`, run just before the raw call. The
 /// shim itself does not touch `errno` after setting it.
 extern "C" fn jit_write_real_errno(save_err: i64) {
@@ -16596,16 +16568,17 @@ impl CraneliftMut {
                     );
                     emit_push_gcmap(&mut builder, call_jf, per_call_gcmap);
 
-                    // Release GIL (call the pre-hook)
-                    let _ = emit_host_call(
+                    // callbuilder.py `call_releasegil_addr_and_move_real_arguments`
+                    let released = emit_host_call(
                         module,
                         &mut builder,
                         ptr_type,
                         call_conv,
-                        gil_release_shim as *const () as usize,
+                        majit_gc::gc_sync::release_gil_before_call as *const () as usize,
                         &[],
-                        None,
-                    );
+                        Some(cl_types::I64),
+                    )
+                    .expect("release_gil_before_call returns a word");
 
                     // Make the actual call
                     let mut sig = Signature::new(call_conv);
@@ -16622,9 +16595,9 @@ impl CraneliftMut {
                     // CallReleaseGil{I,F,N} the function pointer lives
                     // at `op.arg(1)` and the C arguments start at
                     // `op.args[2..]`. The leading `op.arg(0)` (savebox)
-                    // is consumed by the GIL-release pre-hook in
-                    // RPython (`backend/x86/assembler.py:2242-2244
-                    // _genop_call_release_gil`'s `_store_force_index` /
+                    // is consumed before the GIL release in RPython
+                    // (`backend/x86/assembler.py`
+                    // `_genop_call_release_gil`'s `_store_force_index` /
                     // `is_call_release_gil=True` offset). Pyre's
                     // dynasm backend mirrors that with
                     // `func_index = 3 + is_call_release_gil` at
@@ -16692,14 +16665,14 @@ impl CraneliftMut {
                         );
                     }
 
-                    // Reacquire GIL (call the post-hook)
+                    // callbuilder.py `move_real_result_and_call_reacqgil_addr`
                     let _ = emit_host_call(
                         module,
                         &mut builder,
                         ptr_type,
                         call_conv,
-                        jit_reacquire_gil_shim as *const () as usize,
-                        &[],
+                        majit_gc::gc_sync::reacquire_gil_after_call as *const () as usize,
+                        &[released],
                         None,
                     );
 

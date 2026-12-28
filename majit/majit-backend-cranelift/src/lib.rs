@@ -20,8 +20,7 @@ pub use compiler::{
     jit_exc_value_peek, jit_exc_value_raw, register_call_assembler_blackhole,
     register_call_assembler_bridge, register_call_assembler_force,
     register_call_assembler_unbox_int, register_jitframe_layout, register_prologue_probe_addr,
-    register_resumedata_deopt, register_stack_check_addresses, set_gil_hooks,
-    set_savedata_ref_on_deadframe,
+    register_resumedata_deopt, register_stack_check_addresses, set_savedata_ref_on_deadframe,
 };
 
 /// Hold the GIL across a unit test that enters process-global JIT state.

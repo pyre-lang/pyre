@@ -1440,6 +1440,37 @@ fn test_call_release_gil_i_compiles_and_executes() {
     );
 }
 
+extern "C" fn ffi_add_without_gil(a: i64, b: i64) -> i64 {
+    assert!(!majit_gc::rgil::am_i_holding_the_gil());
+    a + b
+}
+
+/// `callbuilder.py` `emit_call_release_gil`: the raw call runs without the GIL.
+#[test]
+fn call_release_gil_releases_the_gil_around_the_raw_call() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let cd = call_descr_release_gil_i(60, vec![Type::Int, Type::Int]);
+    let mut rec = Trace::new();
+    let a = rec.record_input_arg(Type::Int);
+    let b = rec.record_input_arg(Type::Int);
+    let saveerr = OpRef::const_int(0);
+    let fn_ptr = OpRef::const_int(ffi_add_without_gil as *const () as usize as i64);
+    let result = rec.record_op_with_descr(OpCode::CallReleaseGilI, &[saveerr, fn_ptr, a, b], cd);
+    let guard = rec.record_guard(OpCode::GuardNotForced, &[], Some(make_descr(0)));
+    rec.finish(&[result], make_finish());
+    let trace = rec.get_trace();
+    set_guard_failargs(&trace, guard, &[a, b, result]);
+
+    let backend = CraneliftBackend::new();
+    let token = JitCellToken::new(601);
+    backend
+        .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
+        .expect("CallReleaseGilI should compile");
+    let frame = backend.execute_token(&token, &[Value::Int(10), Value::Int(32)]);
+    assert_eq!(backend.get_int_value(&frame, 0), 42);
+    assert!(majit_gc::rgil::am_i_holding_the_gil());
+}
+
 #[test]
 fn test_call_release_gil_i_no_args() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
