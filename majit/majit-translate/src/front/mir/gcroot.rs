@@ -2586,6 +2586,13 @@ pub struct RootStackState {
             crate::translator::backendopt::graphanalyze::Dependency<bool>,
         >,
     >,
+    /// Memoized `shadow_stack_erase::look_through` results keyed by `(FunDecl::def_id, allow_cached)`.
+    /// Entries are stored only when the recursive evaluation never hit an `in_flight` cycle.
+    pub(in crate::front::mir) look_through_cache: std::cell::RefCell<
+        rustc_hash::FxHashMap<(u64, bool), Option<super::shadow_stack_erase::Leaf>>,
+    >,
+    /// Tracks whether an active `look_through` call tree consulted `in_flight` to break a cycle.
+    pub(in crate::front::mir) look_through_cycle_hit: std::cell::Cell<bool>,
 }
 
 /// The impl bodies behind each trait method of one artefact.
@@ -2629,6 +2636,8 @@ impl RootStackState {
                     crate::translator::backendopt::graphanalyze::Dependency::new(false)
                 }),
             ),
+            look_through_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
+            look_through_cycle_hit: std::cell::Cell::new(false),
         }
     }
 }

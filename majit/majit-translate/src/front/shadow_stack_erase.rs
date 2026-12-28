@@ -81,7 +81,7 @@ use serde_json::{Value, json};
 
 /// One shadow-stack operation, keyed by the callee's path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Leaf {
+pub(in crate::front::mir) enum Leaf {
     Open,
     Close,
     Base,
@@ -2644,9 +2644,7 @@ fn classify_or_look_through_with_root_stack(
     if call_is_anchor_identity(call, llbc) {
         return None;
     }
-    look_through(call, llbc, root_stack, in_flight, allow_cached)
-        .ok()
-        .map(|leaf| (leaf, false))
+    look_through(call, llbc, root_stack, in_flight, allow_cached).map(|leaf| (leaf, false))
 }
 
 /// Copy/cast definition of a wrapper local. Dual assignment clears the
@@ -2817,7 +2815,7 @@ fn wrapper_call_leaf(
     match classify_call(call, llbc) {
         Some((Leaf::Unmodeled, _)) => None,
         Some((leaf, _)) => Some(leaf),
-        None => look_through(call, llbc, root_stack, in_flight, false).ok(),
+        None => look_through(call, llbc, root_stack, in_flight, false),
     }
 }
 
@@ -3007,26 +3005,49 @@ fn look_through(
     root_stack: &super::RootStackState,
     in_flight: &[u64],
     allow_cached: bool,
-) -> Result<Leaf, Refusal> {
-    let path = callee_path(call, llbc).ok_or("unmodeled-use")?;
-    let Some(id) = callee_fun_id(call) else {
-        return Err(unmodeled_use(&path));
-    };
+) -> Option<Leaf> {
+    let id = callee_fun_id(call)?;
     if in_flight.contains(&id) {
-        return Err(unmodeled_use(&path));
+        root_stack.look_through_cycle_hit.set(true);
+        return None;
     }
-    let Some(fd) = llbc.fn_by_id(id) else {
-        return Err(unmodeled_use(&path));
-    };
+    if let Some(&cached) = root_stack
+        .look_through_cache
+        .borrow()
+        .get(&(id, allow_cached))
+    {
+        return cached;
+    }
+    let prev_cycle = root_stack.look_through_cycle_hit.replace(false);
+    let result = look_through_uncached(id, llbc, root_stack, in_flight, allow_cached);
+    let hit_cycle = root_stack.look_through_cycle_hit.get();
+    root_stack
+        .look_through_cycle_hit
+        .set(prev_cycle || hit_cycle);
+    if !hit_cycle {
+        root_stack
+            .look_through_cache
+            .borrow_mut()
+            .insert((id, allow_cached), result);
+    }
+    result
+}
+
+fn look_through_uncached(
+    id: u64,
+    llbc: &Llbc,
+    root_stack: &super::RootStackState,
+    in_flight: &[u64],
+    allow_cached: bool,
+) -> Option<Leaf> {
+    let fd = llbc.fn_by_id(id)?;
     if runtime_shadow_stack_body(fd.item_meta.name_path_str()) {
-        return Err(unmodeled_use(&path));
+        return None;
     }
     if super::frame_anchor::is_helper(fd, llbc) {
-        return Err(unmodeled_use(&path));
+        return None;
     }
-    let Some(body) = fd.unstructured_transient() else {
-        return Err(unmodeled_use(&path));
-    };
+    let body = fd.unstructured_transient()?;
     let mut nested = Vec::with_capacity(in_flight.len() + 1);
     nested.extend_from_slice(in_flight);
     nested.push(id);
@@ -3046,7 +3067,7 @@ fn look_through(
                 opaque = true;
                 continue;
             }
-            Some((Leaf::Unmodeled, _)) => return Err(unmodeled_use(&path)),
+            Some((Leaf::Unmodeled, _)) => return None,
             Some((leaf, method)) => (
                 leaf,
                 matches!(leaf, Leaf::Get | Leaf::Set | Leaf::CopyRange)
@@ -3058,17 +3079,17 @@ fn look_through(
                     continue;
                 }
                 match look_through(inner, llbc, root_stack, &nested, false) {
-                    Ok(leaf) => (
+                    Some(leaf) => (
                         leaf,
                         matches!(leaf, Leaf::Get | Leaf::Set | Leaf::CopyRange)
                             .then(|| inner.args.first().and_then(operand_local))
                             .flatten(),
                     ),
-                    Err(_) if allow_cached => {
+                    None if allow_cached => {
                         opaque = true;
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    None => return None,
                 }
             }
         };
@@ -3083,14 +3104,14 @@ fn look_through(
         if !matches!(leaf, Leaf::Get | Leaf::Set | Leaf::CopyRange) || found_index_local == Some(1)
         {
             if wrapper_forwards_single_leaf(&body, llbc, root_stack, &nested, leaf) {
-                return Ok(leaf);
+                return Some(leaf);
             }
         }
     }
     // Unmodeled inners (`opaque`) mean this body is not the reload
     // primitive and not a cached-slot wrapper of only classified leaves.
     if !allow_cached || opaque {
-        return Err(unmodeled_use(&path));
+        return None;
     }
     match analyze_in(&body, llbc, root_stack, &nested, false) {
         Ok(Some(plan))
@@ -3119,9 +3140,9 @@ fn look_through(
                     }
                 }
                 if !wrapper_forwards_plan(&body, llbc, root_stack, &nested, &plan, leaf) {
-                    return Err(unmodeled_use(&path));
+                    return None;
                 }
-                Ok(leaf)
+                Some(leaf)
             } else if matches!(plan.specials.get(&0), Some(Special::SlotHandle)) {
                 if !wrapper_forwards_plan(
                     &body,
@@ -3131,18 +3152,18 @@ fn look_through(
                     &plan,
                     Leaf::ResolveSlot,
                 ) {
-                    return Err(unmodeled_use(&path));
+                    return None;
                 }
-                Ok(Leaf::ResolveSlot)
+                Some(Leaf::ResolveSlot)
             } else {
                 if !wrapper_forwards_plan(&body, llbc, root_stack, &nested, &plan, Leaf::CacheSlot)
                 {
-                    return Err(unmodeled_use(&path));
+                    return None;
                 }
-                Ok(Leaf::CacheSlot)
+                Some(Leaf::CacheSlot)
             }
         }
-        _ => Err(unmodeled_use(&path)),
+        _ => None,
     }
 }
 
@@ -16459,6 +16480,95 @@ mod tests {
         assert!(
             classify_or_look_through(&call, &llbc, &[], true).is_none(),
             "reload dest other than _0 must not look through as SlotTop"
+        );
+    }
+
+    #[test]
+    fn look_through_cache_reuses_result_and_skips_cycles() {
+        let wrapper_body = two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(1)], 3, 1)),
+                bb(call_fun(2, vec![copy(3), copy(2)], 4, 2)),
+                bb(json!("Return")),
+            ],
+            5,
+        );
+        let caller_body = two_arg_body(
+            vec![
+                bb(call_fun(3, vec![copy(1), copy(2)], 0, 1)),
+                bb(json!("Return")),
+            ],
+            3,
+        );
+        let cyc_a_body = two_arg_body(
+            vec![
+                bb(call_fun(6, vec![copy(1), copy(2)], 0, 1)),
+                bb(json!("Return")),
+            ],
+            3,
+        );
+        let cyc_b_body = two_arg_body(
+            vec![
+                bb(call_fun(5, vec![copy(1), copy(2)], 0, 1)),
+                bb(json!("Return")),
+            ],
+            3,
+        );
+        let mut funs = cached_slot_leaves();
+        funs.push(opaque_fun(
+            3,
+            &["lib", "reload_into_temp"],
+            json!({ "Unstructured": wrapper_body }),
+        ));
+        funs.push(opaque_fun(
+            4,
+            &["lib", "caller"],
+            json!({ "Unstructured": caller_body }),
+        ));
+        funs.push(opaque_fun(
+            5,
+            &["lib", "cyc_a"],
+            json!({ "Unstructured": cyc_a_body }),
+        ));
+        funs.push(opaque_fun(
+            6,
+            &["lib", "cyc_b"],
+            json!({ "Unstructured": cyc_b_body }),
+        ));
+        let llbc = cached_slot_llbc(funs);
+        let root_stack = super::super::RootStackState::new(&llbc);
+        let caller = llbc.fn_by_id(4).unwrap().unstructured().unwrap();
+        let call = match caller.body()[0].term_ref(&llbc) {
+            Ok(TermKind::Call { call, .. }) => call,
+            other => panic!("expected wrapper Call, got {other:?}"),
+        };
+        assert!(
+            classify_or_look_through_with_root_stack(&call, &llbc, &root_stack, &[], true)
+                .is_none()
+        );
+        assert!(
+            classify_or_look_through_with_root_stack(&call, &llbc, &root_stack, &[], true)
+                .is_none()
+        );
+        assert_eq!(
+            root_stack.look_through_cache.borrow().get(&(3, true)),
+            Some(&None)
+        );
+        let cyc_a = llbc.fn_by_id(5).unwrap().unstructured().unwrap();
+        let cyc_call = match cyc_a.body()[0].term_ref(&llbc) {
+            Ok(TermKind::Call { call, .. }) => call,
+            other => panic!("expected cycle Call, got {other:?}"),
+        };
+        assert!(
+            classify_or_look_through_with_root_stack(&cyc_call, &llbc, &root_stack, &[5], false)
+                .is_none()
+        );
+        assert!(
+            !root_stack
+                .look_through_cache
+                .borrow()
+                .contains_key(&(6, false)),
+            "cycle-dependent result must not populate look_through_cache"
         );
     }
 

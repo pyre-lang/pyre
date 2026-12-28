@@ -1490,21 +1490,113 @@ fn intern_enum_from_ty_at(
     if depth > 12 {
         return;
     }
-    if let Some(id) = match ty {
-        TyRef::Dedup { id } => Some(*id as usize),
-        TyRef::Inline { value: (id, _) } => Some(*id as usize),
-        TyRef::Other(_) => None,
-    } {
-        if id >= visited_depth.len() {
-            visited_depth.resize(id + 1, 0);
+    let encoded = (depth as u8) + 1;
+    let node = match ty {
+        TyRef::Dedup { id } => {
+            let idx = *id as usize;
+            if idx >= visited_depth.len() {
+                visited_depth.resize(idx + 1, 0);
+            }
+            if visited_depth[idx] != 0 && visited_depth[idx] <= encoded {
+                return;
+            }
+            visited_depth[idx] = encoded;
+            let Some(body) = llbc.dedup_body(*id) else {
+                return;
+            };
+            body
         }
-        let encoded = (depth as u8) + 1;
-        if visited_depth[id] != 0 && visited_depth[id] <= encoded {
-            return;
+        TyRef::Inline { value: (id, body) } => {
+            let idx = *id as usize;
+            if idx >= visited_depth.len() {
+                visited_depth.resize(idx + 1, 0);
+            }
+            if visited_depth[idx] != 0 && visited_depth[idx] <= encoded {
+                return;
+            }
+            visited_depth[idx] = encoded;
+            body
         }
-        visited_depth[id] = encoded;
+        TyRef::Other(body) => body,
+    };
+    intern_enum_from_value_at(
+        llbc,
+        gc_struct_ids,
+        node,
+        found,
+        tombstoned,
+        visited_depth,
+        depth,
+    );
+}
+
+fn intern_enum_from_value_at<'a>(
+    llbc: &'a Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    mut node: &'a serde_json::Value,
+    found: &mut rustc_hash::FxHashMap<(u64, String), RefEnumInst>,
+    tombstoned: &std::collections::HashSet<String>,
+    visited_depth: &mut Vec<u8>,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
     }
-    let Some(adt) = tyref_adt_map(ty, llbc) else {
+    let encoded = (depth as u8) + 1;
+    let adt = 'peel: {
+        for _ in 0..24 {
+            let Some(obj) = node.as_object() else {
+                return;
+            };
+            match type_node_entry(obj) {
+                Some(("Deduplicated", id_val)) => {
+                    let Some(id) = id_val.as_u64() else {
+                        return;
+                    };
+                    let idx = id as usize;
+                    if idx >= visited_depth.len() {
+                        visited_depth.resize(idx + 1, 0);
+                    }
+                    if visited_depth[idx] != 0 && visited_depth[idx] <= encoded {
+                        return;
+                    }
+                    visited_depth[idx] = encoded;
+                    let Some(body) = llbc.dedup_body(id) else {
+                        return;
+                    };
+                    node = body;
+                }
+                Some(("Value" | "HashConsedValue", arr_val)) => {
+                    let Some(arr) = arr_val.as_array().filter(|a| a.len() == 2) else {
+                        return;
+                    };
+                    if let Some(id) = arr[0].as_u64() {
+                        let idx = id as usize;
+                        if idx >= visited_depth.len() {
+                            visited_depth.resize(idx + 1, 0);
+                        }
+                        if visited_depth[idx] != 0 && visited_depth[idx] <= encoded {
+                            return;
+                        }
+                        visited_depth[idx] = encoded;
+                    }
+                    node = &arr[1];
+                }
+                Some(("Ref", arr_val)) => {
+                    let Some(inner) = arr_val.as_array().and_then(|a| a.get(1)) else {
+                        return;
+                    };
+                    node = inner;
+                }
+                Some(("Adt", adt_val)) => {
+                    let Some(adt) = adt_val.as_object() else {
+                        return;
+                    };
+                    break 'peel adt;
+                }
+                _ => return,
+            }
+        }
         return;
     };
     maybe_insert_ref_enum_inst(adt, llbc, gc_struct_ids, tombstoned, found);
@@ -1518,27 +1610,15 @@ fn intern_enum_from_ty_at(
         return;
     };
     for t in types {
-        if let Some(id) = t.get("Deduplicated").and_then(serde_json::Value::as_u64) {
-            intern_enum_from_ty_at(
-                llbc,
-                gc_struct_ids,
-                &TyRef::Dedup { id },
-                found,
-                tombstoned,
-                visited_depth,
-                depth + 1,
-            );
-        } else {
-            intern_enum_from_ty_at(
-                llbc,
-                gc_struct_ids,
-                &TyRef::Other(t.clone().into()),
-                found,
-                tombstoned,
-                visited_depth,
-                depth + 1,
-            );
-        }
+        intern_enum_from_value_at(
+            llbc,
+            gc_struct_ids,
+            t,
+            found,
+            tombstoned,
+            visited_depth,
+            depth + 1,
+        );
     }
 }
 
@@ -1644,6 +1724,9 @@ fn intern_enums_from_unstructured_with_mask(
             }
         }
         for st in &bb.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(st.kind.get()) != Some("Assign") {
+                continue;
+            }
             let Ok(StmtKind::Assign(place, rvalue)) = st.stmt_kind_ref() else {
                 continue;
             };

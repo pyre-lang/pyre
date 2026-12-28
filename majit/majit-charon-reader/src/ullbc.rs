@@ -131,7 +131,7 @@ pub struct FunDecl {
     /// every read, the shape 0.1.273 emitted inline. `None` when this
     /// declaration was not loaded through [`crate::Llbc::from_slice`].
     #[serde(skip)]
-    promoted_inits: Option<Arc<Vec<Option<PromotedRead>>>>,
+    promoted_inits: Option<Arc<PromotedInitTable>>,
     /// Fun-decl ids of `core::intrinsics::{add,sub,mul}_with_overflow`, mapped
     /// to the MIR `*Checked` op name. [`FunDecl::unstructured`] rewrites those
     /// calls back to `BinaryOp`. `None` when this declaration was not loaded
@@ -537,11 +537,11 @@ impl FunDecl {
             let splices = *self.splices_promoted.get_or_init(|| {
                 self.promoted_inits
                     .as_ref()
-                    .is_some_and(|table| table.iter().any(Option::is_some))
+                    .is_some_and(|table| table.has_any)
                     && memchr::memmem::find(raw.as_bytes(), b"\"Global\"").is_some()
             });
             if splices && let Some(table) = &self.promoted_inits {
-                splice_promoted_reads(&mut u, table, false);
+                splice_promoted_reads(&mut u, &table.entries, false);
             }
             self.rewrite_checked_binop_calls(&mut u);
             duplicate_return(&mut u);
@@ -602,16 +602,13 @@ impl FunDecl {
         let Some(table) = &self.promoted_inits else {
             return;
         };
-        if !table
-            .iter()
-            .any(|entry| matches!(entry, Some(PromotedRead::StrLiteral { .. })))
-        {
+        if !table.has_str_literal {
             return;
         }
         if !body.body().iter().any(block_raw_has_global) {
             return;
         }
-        splice_promoted_reads(body, table, true);
+        splice_promoted_reads(body, &table.entries, true);
     }
 
     /// Restore the MIR `BinaryOp(AddWithOverflow|SubWithOverflow|MulWithOverflow)`
@@ -630,10 +627,6 @@ impl FunDecl {
         if table.is_empty() {
             return;
         }
-        let mut table_ids: Vec<u64> = table.iter().map(|&(id, _)| id).collect();
-        if table_ids.windows(2).any(|w| w[0] > w[1]) {
-            table_ids.sort_unstable();
-        }
         let mut consumed: Vec<usize> = Vec::new();
         let body_span = body.span.clone();
         {
@@ -644,7 +637,7 @@ impl FunDecl {
                     continue;
                 }
                 if !raw_fun_ids(raw.as_bytes())
-                    .any(|fun_id| table_ids.binary_search(&fun_id).is_ok())
+                    .any(|fun_id| table.iter().any(|&(id, _)| id == fun_id))
                 {
                     continue;
                 }
@@ -712,16 +705,27 @@ impl FunDecl {
         let len = body.body().len();
         let mut preds = vec![0u32; len];
         for bb in body.body() {
-            let mut kind: Value = serde_json::from_str(bb.terminator.kind.get())
-                .expect("raw kind is a parsed JSON value");
-            for_each_term_kind_block_index(&mut kind, &mut |slot| {
-                if let Some(idx) = slot.as_u64() {
-                    let idx = idx as usize;
-                    if idx < len {
-                        preds[idx] += 1;
-                    }
+            let raw = bb.terminator.kind.get();
+            if raw_term_kind_is_targetless(raw) {
+                continue;
+            }
+            if !visit_raw_term_kind_block_indices(raw, |idx| {
+                let idx = idx as usize;
+                if idx < len {
+                    preds[idx] += 1;
                 }
-            });
+            }) {
+                let mut kind: Value =
+                    serde_json::from_str(raw).expect("raw kind is a parsed JSON value");
+                for_each_term_kind_block_index(&mut kind, &mut |slot| {
+                    if let Some(idx) = slot.as_u64() {
+                        let idx = idx as usize;
+                        if idx < len {
+                            preds[idx] += 1;
+                        }
+                    }
+                });
+            }
         }
         let removed: Vec<bool> = (0..len)
             .map(|i| consumed.contains(&i) && preds[i] == 0)
@@ -739,9 +743,34 @@ impl FunDecl {
             kept.push(bb);
         }
         for bb in &mut kept {
-            let mut kind: Value = serde_json::from_str(bb.terminator.kind.get())
-                .expect("raw kind is a parsed JSON value");
+            let raw = bb.terminator.kind.get();
+            if raw_term_kind_is_targetless(raw) {
+                continue;
+            }
+            let mut needs_remap = false;
+            let scanned = visit_raw_term_kind_block_indices(raw, |idx| {
+                if remap_block_index(idx, &old_to_new, u64::MAX) != idx {
+                    needs_remap = true;
+                }
+            });
+            if scanned && !needs_remap {
+                continue;
+            }
             // No remaining edge targets a removed block (its in-degree is 0), so u64::MAX is never written.
+            if scanned
+                && let Some((rewritten, changed)) =
+                    remap_raw_term_kind_block_indices(raw, &old_to_new, u64::MAX)
+            {
+                if changed {
+                    bb.terminator.kind =
+                        RawValue::from_string(rewritten).expect("remapped JSON is valid");
+                    bb.terminator.value_cache = OnceLock::new();
+                    bb.term_cache = OnceLock::new();
+                }
+                continue;
+            }
+            let mut kind: Value =
+                serde_json::from_str(raw).expect("raw kind is a parsed JSON value");
             let mut changed = false;
             for_each_term_kind_block_index(&mut kind, &mut |slot| {
                 let before = slot.as_u64();
@@ -803,7 +832,7 @@ pub fn duplicate_return(body: &mut Unstructured) {
 
 /// The variant name of a raw enum value: `"Return"` -> `Return`,
 /// `{ "Call": ... }` -> `Call`. Whitespace between tokens is allowed.
-fn raw_variant_name(raw: &str) -> Option<&str> {
+pub fn raw_variant_name(raw: &str) -> Option<&str> {
     let raw = raw.trim_start();
     if let Some(rest) = raw.strip_prefix('"') {
         let end = rest.find('"')?;
@@ -1004,32 +1033,187 @@ impl FunDecl {
     }
 
     fn project_first_arg_local_name(&self) -> Option<String> {
-        #[derive(Deserialize)]
-        struct Proj {
-            #[serde(rename = "Unstructured")]
-            u: BodyProj,
+        const EARLY_EXIT: &str = "\0first_arg_done";
+
+        struct FirstLocalSeed<'a>(&'a mut Option<Option<String>>);
+
+        impl<'de> serde::de::DeserializeSeed<'de> for FirstLocalSeed<'_> {
+            type Value = ();
+
+            fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                deserializer.deserialize_map(self)
+            }
         }
-        #[derive(Deserialize)]
-        struct BodyProj {
-            locals: LocalsProj,
+
+        impl<'de> serde::de::Visitor<'de> for FirstLocalSeed<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Unstructured body")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<(), M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "Unstructured" {
+                        map.next_value_seed(UnstructuredLocalsSeed(self.0))?;
+                        return Err(serde::de::Error::custom(EARLY_EXIT));
+                    }
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(())
+            }
         }
-        #[derive(Deserialize)]
+
+        struct UnstructuredLocalsSeed<'a>(&'a mut Option<Option<String>>);
+
+        impl<'de> serde::de::DeserializeSeed<'de> for UnstructuredLocalsSeed<'_> {
+            type Value = ();
+
+            fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                deserializer.deserialize_map(self)
+            }
+        }
+
+        impl<'de> serde::de::Visitor<'de> for UnstructuredLocalsSeed<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Unstructured body object")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<(), M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "locals" {
+                        let locals = map.next_value::<LocalsProj>()?;
+                        let name = if locals.arg_count < 1 {
+                            None
+                        } else {
+                            locals.first_arg_name
+                        };
+                        *self.0 = Some(name);
+                        return Err(serde::de::Error::custom(EARLY_EXIT));
+                    }
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(())
+            }
+        }
+
         struct LocalsProj {
             arg_count: u64,
-            locals: Vec<LocalNameProj>,
+            first_arg_name: Option<String>,
         }
+
+        impl<'de> Deserialize<'de> for LocalsProj {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct LocalsVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for LocalsVisitor {
+                    type Value = LocalsProj;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("locals object")
+                    }
+
+                    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+                    where
+                        M: serde::de::MapAccess<'de>,
+                    {
+                        let mut arg_count = None;
+                        let mut first_arg_name = None;
+                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            match key.as_ref() {
+                                "arg_count" => {
+                                    arg_count = Some(map.next_value::<u64>()?);
+                                }
+                                "locals" => {
+                                    first_arg_name = map.next_value::<SecondLocalName>()?.0;
+                                }
+                                _ => {
+                                    map.next_value::<serde::de::IgnoredAny>()?;
+                                }
+                            }
+                        }
+                        Ok(LocalsProj {
+                            arg_count: arg_count
+                                .ok_or_else(|| serde::de::Error::missing_field("arg_count"))?,
+                            first_arg_name,
+                        })
+                    }
+                }
+
+                deserializer.deserialize_map(LocalsVisitor)
+            }
+        }
+
+        struct SecondLocalName(Option<String>);
+
+        impl<'de> Deserialize<'de> for SecondLocalName {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct SeqVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for SeqVisitor {
+                    type Value = SecondLocalName;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("locals sequence")
+                    }
+
+                    fn visit_seq<S>(self, mut seq: S) -> Result<Self::Value, S::Error>
+                    where
+                        S: serde::de::SeqAccess<'de>,
+                    {
+                        let mut idx = 0usize;
+                        let mut out = None;
+                        while idx < 2 {
+                            if idx == 0 {
+                                if seq.next_element::<serde::de::IgnoredAny>()?.is_none() {
+                                    return Ok(SecondLocalName(None));
+                                }
+                            } else if let Some(local) = seq.next_element::<LocalNameProj>()? {
+                                out = local.name;
+                            }
+                            idx += 1;
+                        }
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(SecondLocalName(out))
+                    }
+                }
+
+                deserializer.deserialize_seq(SeqVisitor)
+            }
+        }
+
         #[derive(Deserialize)]
         struct LocalNameProj {
             #[serde(default)]
             name: Option<String>,
         }
+
         let body = self.body.as_ref()?;
         body.with_json(|raw| {
-            let proj = serde_json::from_str::<Proj>(raw).ok()?;
-            if proj.u.locals.arg_count < 1 {
-                return None;
-            }
-            proj.u.locals.locals.get(1).and_then(|l| l.name.clone())
+            let mut result: Option<Option<String>> = None;
+            let mut de = serde_json::Deserializer::from_str(raw);
+            let _ = serde::de::DeserializeSeed::deserialize(FirstLocalSeed(&mut result), &mut de);
+            result.flatten()
         })
     }
 
@@ -3861,6 +4045,27 @@ enum PromotedRead {
 /// The string-literal `GlobalDecl` is dropped after its literal is recorded, so
 /// [`crate::Llbc::global_by_id`] returns `None` for it, as for an id
 /// Charon 0.1.298 never emitted.
+#[derive(Debug)]
+struct PromotedInitTable {
+    entries: Vec<Option<PromotedRead>>,
+    has_any: bool,
+    has_str_literal: bool,
+}
+
+impl PromotedInitTable {
+    fn new(entries: Vec<Option<PromotedRead>>) -> Self {
+        let has_any = entries.iter().any(Option::is_some);
+        let has_str_literal = entries
+            .iter()
+            .any(|entry| matches!(entry, Some(PromotedRead::StrLiteral { .. })));
+        Self {
+            entries,
+            has_any,
+            has_str_literal,
+        }
+    }
+}
+
 pub(crate) fn attach_promoted_inits(
     file: &mut crate::schema::LlbcFile,
     dedup_const: &[(u64, crate::DedupBody)],
@@ -3871,7 +4076,7 @@ pub(crate) fn attach_promoted_inits(
             file.translated.global_decls[i] = None;
         }
     }
-    let table = Arc::new(table);
+    let table = Arc::new(PromotedInitTable::new(table));
     let checked = collect_checked_binop_calls(file);
     for fd in file.translated.fun_decls.iter_mut().flatten() {
         fd.promoted_inits = Some(Arc::clone(&table));
@@ -3906,7 +4111,7 @@ pub(crate) fn refresh_promoted_inits(
         .filter(|table| {
             stale
                 .iter()
-                .any(|&at| table.get(at).is_some_and(Option::is_some))
+                .any(|&at| table.entries.get(at).is_some_and(Option::is_some))
         })
     else {
         return;
@@ -3918,14 +4123,14 @@ pub(crate) fn refresh_promoted_inits(
     }
     let mut table = Arc::into_inner(table).expect("every declaration dropped its table");
     for at in stale {
-        if let Some(entry) = table.get_mut(at)
+        if let Some(entry) = table.entries.get_mut(at)
             && entry.is_some()
             && let Some(gd) = file.translated.global_decls[at].as_ref()
         {
             *entry = promoted_init_from_global(file, gd, dedup_const);
         }
     }
-    let table = Arc::new(table);
+    let table = Arc::new(PromotedInitTable::new(table.entries));
     for fd in file.translated.fun_decls.iter_mut().flatten() {
         fd.promoted_inits = Some(Arc::clone(&table));
         fd.splices_promoted.take();
@@ -4259,8 +4464,7 @@ struct StrTempCand<'a> {
 struct StrTempRemoval {
     block: usize,
     def_stmt: usize,
-    live: String,
-    dead: String,
+    local: u64,
 }
 
 /// Forward a once-used string-literal temporary into its `Move`/`Copy` use.
@@ -4352,22 +4556,48 @@ fn forward_str_literal_temps(body: &mut Unstructured, rewrites: &[(u64, Value)])
         removals.push(StrTempRemoval {
             block: def.block,
             def_stmt,
-            live: format!(r#"{{"StorageLive":{}}}"#, cand.n),
-            dead: format!(r#"{{"StorageDead":{}}}"#, cand.n),
+            local: cand.n,
         });
     }
+    if removals.is_empty() {
+        return;
+    }
+
+    let mut def_locs: Vec<(usize, usize)> =
+        removals.iter().map(|r| (r.block, r.def_stmt)).collect();
+    def_locs.sort_unstable();
+    let mut removed_locals: Vec<u64> = removals.iter().map(|r| r.local).collect();
+    removed_locals.sort_unstable();
+    removed_locals.dedup();
 
     for (bi, bb) in body.body_mut().iter_mut().enumerate() {
         let mut i = 0;
         bb.statements.retain(|st| {
             let raw = st.kind.get();
-            let remove = removals
-                .iter()
-                .any(|r| (r.block == bi && r.def_stmt == i) || raw == r.live || raw == r.dead);
+            let remove = def_locs.binary_search(&(bi, i)).is_ok()
+                || storage_stmt_local_id(raw)
+                    .is_some_and(|n| removed_locals.binary_search(&n).is_ok());
             i += 1;
             !remove
         });
     }
+}
+
+fn storage_stmt_local_id(raw: &str) -> Option<u64> {
+    if !raw.as_bytes().starts_with(b"{\"Storage") {
+        return None;
+    }
+    let rest = raw
+        .strip_prefix(r#"{"StorageLive":"#)
+        .or_else(|| raw.strip_prefix(r#"{"StorageDead":"#))?;
+    let digits = rest.strip_suffix('}')?;
+    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) {
+        return None;
+    }
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
 }
 
 fn record_raw_local_mentions(kind: &str, candidates: &mut [StrTempCand<'_>], loc: KindLoc) {
@@ -4681,6 +4911,610 @@ fn remap_u64_slot(slot: &mut Value, old_to_new: &[Option<u64>], resume: u64) {
         return;
     };
     *slot = Value::from(remap_block_index(old, old_to_new, resume));
+}
+
+fn raw_term_kind_is_targetless(raw: &str) -> bool {
+    matches!(
+        raw_variant_name(raw),
+        Some("Return" | "UnwindResume" | "UnwindTerminate" | "Abort" | "UndefinedBehavior")
+    )
+}
+
+/// Scan block-index slots of a raw terminator JSON without allocating a `serde_json::Value` tree.
+/// Returns `false` when the JSON shape is outside what `for_each_term_kind_block_index` handles
+/// (for example a non-u64 slot or unusual payload), so the caller can fall back to `Value`.
+fn visit_raw_term_kind_block_indices(raw: &str, mut f: impl FnMut(u64)) -> bool {
+    struct RootVisitor<'a, F>(&'a mut F);
+
+    impl<'de, F: FnMut(u64)> serde::de::Visitor<'de> for RootVisitor<'_, F> {
+        type Value = ();
+
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("terminator kind")
+        }
+
+        fn visit_str<E>(self, _v: &str) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_map<M>(self, mut map: M) -> Result<(), M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "Goto" => {
+                        map.next_value_seed(GotoSeed(self.0))?;
+                    }
+                    "Call" | "Drop" | "Assert" | "Panic" => {
+                        map.next_value_seed(EdgePairSeed(self.0))?;
+                    }
+                    "Switch" => {
+                        map.next_value_seed(SwitchSeed(self.0))?;
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct GotoSeed<'a, F>(&'a mut F);
+    impl<'de, F: FnMut(u64)> serde::de::DeserializeSeed<'de> for GotoSeed<'_, F> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de, F: FnMut(u64)> serde::de::Visitor<'de> for GotoSeed<'_, F> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("Goto payload")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "target" {
+                    let target = map.next_value::<u64>()?;
+                    (self.0)(target);
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct EdgePairSeed<'a, F>(&'a mut F);
+    impl<'de, F: FnMut(u64)> serde::de::DeserializeSeed<'de> for EdgePairSeed<'_, F> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de, F: FnMut(u64)> serde::de::Visitor<'de> for EdgePairSeed<'_, F> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("Call/Drop/Assert/Panic payload")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "target" | "on_unwind" => {
+                        if let Some(idx) = map.next_value::<Option<u64>>()? {
+                            (self.0)(idx);
+                        }
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct U64SeqSeed<'a, F>(&'a mut F);
+    impl<'de, F: FnMut(u64)> serde::de::DeserializeSeed<'de> for U64SeqSeed<'_, F> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de, F: FnMut(u64)> serde::de::Visitor<'de> for U64SeqSeed<'_, F> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("block-index sequence")
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            while let Some(idx) = seq.next_element::<u64>()? {
+                (self.0)(idx);
+            }
+            Ok(())
+        }
+    }
+
+    struct SwitchSeed<'a, F>(&'a mut F);
+    impl<'de, F: FnMut(u64)> serde::de::DeserializeSeed<'de> for SwitchSeed<'_, F> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de, F: FnMut(u64)> serde::de::Visitor<'de> for SwitchSeed<'_, F> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("Switch payload")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "branches" => {
+                        map.next_value_seed(U64SeqSeed(self.0))?;
+                    }
+                    "targets" => {
+                        map.next_value_seed(SwitchTargetsSeed(self.0))?;
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct SwitchTargetsSeed<'a, F>(&'a mut F);
+    impl<'de, F: FnMut(u64)> serde::de::DeserializeSeed<'de> for SwitchTargetsSeed<'_, F> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de, F: FnMut(u64)> serde::de::Visitor<'de> for SwitchTargetsSeed<'_, F> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("Switch targets")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "If" => {
+                        map.next_value_seed(U64SeqSeed(self.0))?;
+                    }
+                    "SwitchInt" => {
+                        map.next_value_seed(SwitchIntSeed(self.0))?;
+                    }
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct SwitchIntSeed<'a, F>(&'a mut F);
+    impl<'de, F: FnMut(u64)> serde::de::DeserializeSeed<'de> for SwitchIntSeed<'_, F> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de, F: FnMut(u64)> serde::de::Visitor<'de> for SwitchIntSeed<'_, F> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("SwitchInt tuple")
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_none() {
+                return Ok(());
+            }
+            if seq.next_element_seed(SwitchArmsSeed(self.0))?.is_none() {
+                return Ok(());
+            }
+            if let Some(default) = seq.next_element::<u64>()? {
+                (self.0)(default);
+            }
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(())
+        }
+    }
+
+    struct SwitchArmsSeed<'a, F>(&'a mut F);
+    impl<'de, F: FnMut(u64)> serde::de::DeserializeSeed<'de> for SwitchArmsSeed<'_, F> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de, F: FnMut(u64)> serde::de::Visitor<'de> for SwitchArmsSeed<'_, F> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("SwitchInt arms")
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            while seq.next_element_seed(SwitchArmPairSeed(self.0))?.is_some() {}
+            Ok(())
+        }
+    }
+
+    struct SwitchArmPairSeed<'a, F>(&'a mut F);
+    impl<'de, F: FnMut(u64)> serde::de::DeserializeSeed<'de> for SwitchArmPairSeed<'_, F> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de, F: FnMut(u64)> serde::de::Visitor<'de> for SwitchArmPairSeed<'_, F> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("SwitchInt arm pair")
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_none() {
+                return Ok(());
+            }
+            if let Some(target) = seq.next_element::<u64>()? {
+                (self.0)(target);
+            }
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(())
+        }
+    }
+
+    struct RootSeed<'a, F>(&'a mut F);
+    impl<'de, F: FnMut(u64)> serde::de::DeserializeSeed<'de> for RootSeed<'_, F> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(RootVisitor(self.0))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(raw);
+    serde::de::DeserializeSeed::deserialize(RootSeed(&mut f), &mut de).is_ok() && de.end().is_ok()
+}
+
+/// Rewrite block-index slots of a raw terminator JSON while copying all opaque
+/// fields verbatim via `&RawValue` (preserving key order and avoiding a
+/// `serde_json::Value` tree). Returns `None` if an unexpected shape requires
+/// falling back to `Value` + `for_each_term_kind_block_index`.
+fn remap_raw_term_kind_block_indices(
+    raw: &str,
+    old_to_new: &[Option<u64>],
+    resume: u64,
+) -> Option<(String, bool)> {
+    use std::fmt::Write as _;
+
+    struct RemapState<'a> {
+        old_to_new: &'a [Option<u64>],
+        resume: u64,
+        out: String,
+        changed: bool,
+    }
+
+    impl RemapState<'_> {
+        fn push_key(&mut self, first: &mut bool, key: &str) {
+            if !*first {
+                self.out.push(',');
+            }
+            *first = false;
+            if key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                self.out.push('"');
+                self.out.push_str(key);
+                self.out.push('"');
+            } else {
+                self.out
+                    .push_str(&serde_json::to_string(key).expect("string key serializes"));
+            }
+            self.out.push(':');
+        }
+
+        fn push_remapped_u64(&mut self, old: u64) {
+            let new = remap_block_index(old, self.old_to_new, self.resume);
+            if new != old {
+                self.changed = true;
+            }
+            let _ = write!(&mut self.out, "{new}");
+        }
+    }
+
+    struct RootRemapSeed<'a, 'b>(&'a mut RemapState<'b>);
+    impl<'de> serde::de::DeserializeSeed<'de> for RootRemapSeed<'_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for RootRemapSeed<'_, '_> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("terminator kind object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            self.0.out.push('{');
+            let mut first = true;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                self.0.push_key(&mut first, &key);
+                match key.as_ref() {
+                    "Goto" => map.next_value_seed(GotoRemapSeed(self.0))?,
+                    "Call" | "Drop" | "Assert" | "Panic" => {
+                        map.next_value_seed(EdgePairRemapSeed(self.0))?
+                    }
+                    "Switch" => map.next_value_seed(SwitchRemapSeed(self.0))?,
+                    _ => {
+                        let raw_val = map.next_value::<&'de RawValue>()?;
+                        self.0.out.push_str(raw_val.get());
+                    }
+                }
+            }
+            self.0.out.push('}');
+            Ok(())
+        }
+    }
+
+    struct GotoRemapSeed<'a, 'b>(&'a mut RemapState<'b>);
+    impl<'de> serde::de::DeserializeSeed<'de> for GotoRemapSeed<'_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for GotoRemapSeed<'_, '_> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("Goto payload")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            self.0.out.push('{');
+            let mut first = true;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                self.0.push_key(&mut first, &key);
+                if key == "target" {
+                    let old = map.next_value::<u64>()?;
+                    self.0.push_remapped_u64(old);
+                } else {
+                    let raw_val = map.next_value::<&'de RawValue>()?;
+                    self.0.out.push_str(raw_val.get());
+                }
+            }
+            self.0.out.push('}');
+            Ok(())
+        }
+    }
+
+    struct EdgePairRemapSeed<'a, 'b>(&'a mut RemapState<'b>);
+    impl<'de> serde::de::DeserializeSeed<'de> for EdgePairRemapSeed<'_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for EdgePairRemapSeed<'_, '_> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("Call/Drop/Assert/Panic payload")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            self.0.out.push('{');
+            let mut first = true;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                self.0.push_key(&mut first, &key);
+                match key.as_ref() {
+                    "target" | "on_unwind" => match map.next_value::<Option<u64>>()? {
+                        Some(old) => self.0.push_remapped_u64(old),
+                        None => self.0.out.push_str("null"),
+                    },
+                    _ => {
+                        let raw_val = map.next_value::<&'de RawValue>()?;
+                        self.0.out.push_str(raw_val.get());
+                    }
+                }
+            }
+            self.0.out.push('}');
+            Ok(())
+        }
+    }
+
+    struct U64SeqRemapSeed<'a, 'b>(&'a mut RemapState<'b>);
+    impl<'de> serde::de::DeserializeSeed<'de> for U64SeqRemapSeed<'_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for U64SeqRemapSeed<'_, '_> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("block-index sequence")
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            self.0.out.push('[');
+            let mut first = true;
+            while let Some(old) = seq.next_element::<u64>()? {
+                if !first {
+                    self.0.out.push(',');
+                }
+                first = false;
+                self.0.push_remapped_u64(old);
+            }
+            self.0.out.push(']');
+            Ok(())
+        }
+    }
+
+    struct SwitchRemapSeed<'a, 'b>(&'a mut RemapState<'b>);
+    impl<'de> serde::de::DeserializeSeed<'de> for SwitchRemapSeed<'_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for SwitchRemapSeed<'_, '_> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("Switch payload")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            self.0.out.push('{');
+            let mut first = true;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                self.0.push_key(&mut first, &key);
+                match key.as_ref() {
+                    "branches" => map.next_value_seed(U64SeqRemapSeed(self.0))?,
+                    "targets" => map.next_value_seed(SwitchTargetsRemapSeed(self.0))?,
+                    _ => {
+                        let raw_val = map.next_value::<&'de RawValue>()?;
+                        self.0.out.push_str(raw_val.get());
+                    }
+                }
+            }
+            self.0.out.push('}');
+            Ok(())
+        }
+    }
+
+    struct SwitchTargetsRemapSeed<'a, 'b>(&'a mut RemapState<'b>);
+    impl<'de> serde::de::DeserializeSeed<'de> for SwitchTargetsRemapSeed<'_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for SwitchTargetsRemapSeed<'_, '_> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("Switch targets")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            self.0.out.push('{');
+            let mut first = true;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                self.0.push_key(&mut first, &key);
+                match key.as_ref() {
+                    "If" => map.next_value_seed(U64SeqRemapSeed(self.0))?,
+                    "SwitchInt" => map.next_value_seed(SwitchIntRemapSeed(self.0))?,
+                    _ => {
+                        let raw_val = map.next_value::<&'de RawValue>()?;
+                        self.0.out.push_str(raw_val.get());
+                    }
+                }
+            }
+            self.0.out.push('}');
+            Ok(())
+        }
+    }
+
+    struct SwitchIntRemapSeed<'a, 'b>(&'a mut RemapState<'b>);
+    impl<'de> serde::de::DeserializeSeed<'de> for SwitchIntRemapSeed<'_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for SwitchIntRemapSeed<'_, '_> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("SwitchInt tuple")
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            self.0.out.push('[');
+            let Some(ty_raw) = seq.next_element::<&'de RawValue>()? else {
+                self.0.out.push(']');
+                return Ok(());
+            };
+            self.0.out.push_str(ty_raw.get());
+            if seq.next_element_seed(CommaArmsRemapSeed(self.0))?.is_some() {
+                if let Some(default) = seq.next_element::<u64>()? {
+                    self.0.out.push(',');
+                    self.0.push_remapped_u64(default);
+                }
+                while let Some(extra) = seq.next_element::<&'de RawValue>()? {
+                    self.0.out.push(',');
+                    self.0.out.push_str(extra.get());
+                }
+            }
+            self.0.out.push(']');
+            Ok(())
+        }
+    }
+
+    struct CommaArmsRemapSeed<'a, 'b>(&'a mut RemapState<'b>);
+    impl<'de> serde::de::DeserializeSeed<'de> for CommaArmsRemapSeed<'_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            self.0.out.push(',');
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for CommaArmsRemapSeed<'_, '_> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("SwitchInt arms")
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            self.0.out.push('[');
+            let mut first = true;
+            while seq
+                .next_element_seed(SwitchArmPairRemapSeed {
+                    state: self.0,
+                    first: &mut first,
+                })?
+                .is_some()
+            {}
+            self.0.out.push(']');
+            Ok(())
+        }
+    }
+
+    struct SwitchArmPairRemapSeed<'a, 'b, 'c> {
+        state: &'a mut RemapState<'b>,
+        first: &'c mut bool,
+    }
+    impl<'de> serde::de::DeserializeSeed<'de> for SwitchArmPairRemapSeed<'_, '_, '_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            if !*self.first {
+                self.state.out.push(',');
+            }
+            *self.first = false;
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for SwitchArmPairRemapSeed<'_, '_, '_> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("SwitchInt arm pair")
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+            self.state.out.push('[');
+            if let Some(val_raw) = seq.next_element::<&'de RawValue>()? {
+                self.state.out.push_str(val_raw.get());
+                if let Some(target) = seq.next_element::<u64>()? {
+                    self.state.out.push(',');
+                    self.state.push_remapped_u64(target);
+                }
+                while let Some(extra) = seq.next_element::<&'de RawValue>()? {
+                    self.state.out.push(',');
+                    self.state.out.push_str(extra.get());
+                }
+            }
+            self.state.out.push(']');
+            Ok(())
+        }
+    }
+
+    let mut state = RemapState {
+        old_to_new,
+        resume,
+        out: String::with_capacity(raw.len()),
+        changed: false,
+    };
+    let mut de = serde_json::Deserializer::from_str(raw);
+    serde::de::DeserializeSeed::deserialize(RootRemapSeed(&mut state), &mut de).ok()?;
+    de.end().ok()?;
+    Some((state.out, state.changed))
 }
 
 fn for_each_term_kind_block_index(kind: &mut Value, f: &mut impl FnMut(&mut Value)) {
@@ -8256,6 +9090,128 @@ mod tests {
                 assert_eq!(op, serde_json::json!("MulChecked"));
             }
             other => panic!("expected Assign(_, BinaryOp(MulChecked, ..)), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_first_arg_local_name_handles_key_orders_and_edges() {
+        let with_body = |body: Value| {
+            let mut decl = fun_decl_from_blocks(vec![]);
+            decl.body = Some(crate::RawBody::from_value(&body));
+            decl.first_arg_local_name()
+        };
+        assert_eq!(
+            with_body(serde_json::json!({
+                "Unstructured": {
+                    "locals": {
+                        "arg_count": 1,
+                        "locals": [{"name": null}, {"name": "self"}]
+                    },
+                    "body": []
+                }
+            })),
+            Some("self".to_string())
+        );
+        assert_eq!(
+            with_body(serde_json::json!({
+                "Unstructured": {
+                    "body": [],
+                    "locals": {
+                        "locals": [{"name": null}, {"name": "payload"}, {"name": "tmp"}],
+                        "arg_count": 1
+                    }
+                }
+            })),
+            Some("payload".to_string())
+        );
+        assert_eq!(
+            with_body(serde_json::json!({
+                "Unstructured": {
+                    "locals": {
+                        "arg_count": 0,
+                        "locals": [{"name": null}, {"name": "self"}]
+                    },
+                    "body": []
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            with_body(serde_json::json!({
+                "Unstructured": {
+                    "locals": {
+                        "arg_count": 1,
+                        "locals": [{"name": null}]
+                    },
+                    "body": []
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            with_body(serde_json::json!({
+                "Unstructured": {
+                    "locals": {
+                        "arg_count": 1,
+                        "locals": [{"name": null}, {"name": null}]
+                    },
+                    "body": []
+                }
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn storage_stmt_local_id_matches_canonical_compact_json() {
+        assert_eq!(storage_stmt_local_id(r#"{"StorageLive":0}"#), Some(0));
+        assert_eq!(storage_stmt_local_id(r#"{"StorageDead":42}"#), Some(42));
+        assert_eq!(storage_stmt_local_id(r#"{"StorageLive":01}"#), None);
+        assert_eq!(storage_stmt_local_id(r#"{"StorageLive": 1}"#), None);
+        assert_eq!(storage_stmt_local_id(r#"{"Assign":[]}"#), None);
+    }
+
+    #[test]
+    fn remap_raw_term_kind_block_indices_matches_value_fallback() {
+        let old_to_new = vec![Some(0), None, Some(1), Some(2), Some(3)];
+        let cases = [
+            serde_json::json!({"Goto": {"target": 2}}),
+            serde_json::json!({"Call": {"call": {"func": 7}, "target": 3, "on_unwind": 4}}),
+            serde_json::json!({"Assert": {"cond": {"Copy": 1}, "expected": true, "target": 2, "on_unwind": 4}}),
+            serde_json::json!({"Switch": {"discr": {"Copy": 1}, "targets": {"If": [2, 3]}}}),
+            serde_json::json!({"Switch": {"discr": {"Copy": 1}, "branches": [2, 4], "targets": {"SwitchInt": ["U8", [["0", 2], ["1", 3]], 4]}}}),
+            serde_json::json!("Return"),
+        ];
+        for case in cases {
+            let raw = serde_json::to_string(&case).unwrap();
+            let mut visited = Vec::new();
+            assert!(visit_raw_term_kind_block_indices(&raw, |idx| visited.push(idx)));
+            let mut expected = case.clone();
+            let mut exp_visited = Vec::new();
+            let mut exp_changed = false;
+            for_each_term_kind_block_index(&mut expected, &mut |slot| {
+                if let Some(idx) = slot.as_u64() {
+                    exp_visited.push(idx);
+                }
+                let before = slot.as_u64();
+                remap_u64_slot(slot, &old_to_new, u64::MAX);
+                if slot.as_u64() != before {
+                    exp_changed = true;
+                }
+            });
+            visited.sort_unstable();
+            exp_visited.sort_unstable();
+            assert_eq!(visited, exp_visited, "visited mismatch for {raw}");
+            if raw_term_kind_is_targetless(&raw) {
+                assert!(!exp_changed);
+                continue;
+            }
+            let (rewritten, changed) =
+                remap_raw_term_kind_block_indices(&raw, &old_to_new, u64::MAX)
+                    .expect("raw remap succeeds");
+            assert_eq!(changed, exp_changed, "changed mismatch for {raw}");
+            let got: Value = serde_json::from_str(&rewritten).unwrap();
+            assert_eq!(got, expected, "remapped mismatch for {raw}");
         }
     }
 

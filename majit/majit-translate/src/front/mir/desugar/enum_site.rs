@@ -329,7 +329,7 @@ impl<'a> Lowering<'a> {
                 v = arr.first()?;
                 continue;
             }
-            return Some(crate::front::result_exc::tyref_from_json(v.clone()));
+            return Some(crate::front::result_exc::tyref_from_json_ref(v));
         }
     }
 

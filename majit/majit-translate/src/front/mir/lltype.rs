@@ -18110,17 +18110,96 @@ pub(in crate::front::mir) fn tyref_closure_env_borrowed_fn_ptr(ty: &TyRef, llbc:
     tyref_is_declared_fn_ptr(&TyRef::Other(pointee.clone().into()), llbc)
 }
 
+/// Fast structural reject for [`tyref_option_payload_is_fn_ptr`] so
+/// non-`Option` types skip `tyref_to_ast_string`.
+fn tyref_can_spell_as_option(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(mut node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    for _ in 0..24 {
+        let Some(obj) = node.as_object() else {
+            return false;
+        };
+        let Some((tag, payload)) = type_node_entry(obj) else {
+            return true;
+        };
+        match tag {
+            "Deduplicated" => {
+                let Some(id) = payload.as_u64() else {
+                    return true;
+                };
+                let Some(body) = llbc.dedup_body(id) else {
+                    return false;
+                };
+                node = body;
+            }
+            "Value" | "HashConsedValue" => {
+                let Some(arr) = payload.as_array().filter(|a| a.len() == 2) else {
+                    return true;
+                };
+                node = &arr[1];
+            }
+            "Ref" => {
+                let Some(inner) = payload.as_array().and_then(|a| a.get(1)) else {
+                    return false;
+                };
+                node = inner;
+            }
+            "RawPtr" => {
+                let Some(inner) = payload.as_array().and_then(|a| a.first()) else {
+                    return false;
+                };
+                node = inner;
+            }
+            "Scalar" | "Literal" | "FnPtr" | "FnDef" | "DynTrait" | "TypeVar" | "Array"
+            | "Slice" | "Tuple" => return false,
+            "Adt" => {
+                let Some(adt) = payload.as_object() else {
+                    return true;
+                };
+                if adt.get("builtin").is_some_and(|b| !b.is_null()) {
+                    return false;
+                }
+                if let Some(def_id) = adt.get("id").and_then(serde_json::Value::as_u64) {
+                    let Some(td) = llbc.type_by_id(def_id) else {
+                        return false;
+                    };
+                    if matches!(td.kind, TypeDeclKind::Alias(_)) {
+                        return true;
+                    }
+                    let path = td.item_meta.name_path_str();
+                    return path == "Option" || path.ends_with("::Option");
+                }
+                if let Some(path) = adt
+                    .get("id")
+                    .and_then(|i| i.get("Path"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    return path == "Option" || path.ends_with("::Option");
+                }
+                return true;
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+
 /// `Option<fn(..)>` — the nullable raw function pointer, one machine address.
 pub(in crate::front::mir) fn tyref_option_payload_is_fn_ptr(ty: &TyRef, llbc: &Llbc) -> bool {
-    if crate::front::result_exc::tyref_is_option(ty, llbc)
-        && let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, llbc)
-    {
-        if tyref_node(&payload, llbc).is_some_and(|node| type_node_is_fn_ptr(node, llbc)) {
-            return true;
+    if crate::front::result_exc::tyref_is_option(ty, llbc) {
+        if let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, llbc) {
+            if tyref_node(&payload, llbc).is_some_and(|node| type_node_is_fn_ptr(node, llbc)) {
+                return true;
+            }
+            if majit_ir::descr::is_fn_ptr_spelling(&tyref_to_ast_string(&payload, llbc)) {
+                return true;
+            }
         }
-        if majit_ir::descr::is_fn_ptr_spelling(&tyref_to_ast_string(&payload, llbc)) {
-            return true;
-        }
+        return false;
+    }
+    if !tyref_can_spell_as_option(ty, llbc) {
+        return false;
     }
     majit_ir::descr::is_option_of_fn_ptr_spelling(&tyref_to_ast_string(ty, llbc))
 }
@@ -18874,7 +18953,7 @@ pub(in crate::front::mir) fn json_ty_adt_def_id(
 
 /// The single Charon type-node constructor and its payload. Wrapper and
 /// leaf nodes are one-key objects (`Adt`, `Ref`, `Deduplicated`, …).
-fn type_node_entry(
+pub(in crate::front::mir) fn type_node_entry(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<(&str, &serde_json::Value)> {
     if obj.len() != 1 {
@@ -26127,11 +26206,7 @@ fn adt_one_word_copy_struct_vec_ast(
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &Llbc,
 ) -> Option<String> {
-    rust_vec_one_word_copy_struct_item(
-        &TyRef::Other(serde_json::json!({ "Adt": adt }).into()),
-        llbc,
-    )
-    .map(|item| format!("Vec<{}>", item.physical))
+    adt_map_one_word_copy_struct_vec_item(adt, llbc).map(|item| format!("Vec<{}>", item.physical))
 }
 
 /// Format a Charon `Adt` type body (`{"id": …, "generics": {"types": […]}}`).

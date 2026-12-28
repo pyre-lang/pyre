@@ -144,7 +144,7 @@ fn ref_pointee_ty(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
     };
     // A raw `Adt` constructor does not deserialize as `TyRef`;
     // `from_value(...).ok()` dropped it (`tyref_from_json`).
-    Some(crate::front::result_exc::tyref_from_json(inner.clone()))
+    Some(crate::front::result_exc::tyref_from_json_ref(inner))
 }
 
 /// Peel every pointer layer, then say whether the pointee contains a guard

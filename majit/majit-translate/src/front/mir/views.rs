@@ -9746,6 +9746,64 @@ pub(in crate::front::mir) fn rust_vec_one_word_copy_struct_item(
     one_word_copy_struct_item(&item, llbc)
 }
 
+/// [`rust_vec_one_word_copy_struct_item`] from a borrowed Charon `Adt` map,
+/// without allocating or serializing a wrapper `{"Adt": ...}` `Value`.
+pub(in crate::front::mir) fn adt_map_one_word_copy_struct_vec_item(
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+) -> Option<OneWordStructItem> {
+    let vec_id = alloc_vec_type_decl_id(llbc)?;
+    let def_id = adt.get("id")?.as_u64()?;
+    if def_id == vec_id {
+        let item = super::type_decl_ref_generics(adt, llbc)
+            .and_then(|g| g.get("types"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|types| types.first())?;
+        return one_word_copy_struct_item(item, llbc);
+    }
+    let td = llbc.type_by_id(def_id)?;
+    let TypeDeclKind::Alias(aliased) = &td.kind else {
+        return None;
+    };
+    let mut node = aliased.get("aliased_ty").unwrap_or(aliased);
+    let mut seen: Vec<u64> = vec![def_id];
+    loop {
+        let stripped = strip_ty_indirections(node, llbc)?;
+        if let Some(pointee) = stripped
+            .get("RawPtr")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            node = pointee;
+            continue;
+        }
+        if let Some(pointee) = stripped
+            .get("Ref")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.get(1))
+        {
+            node = pointee;
+            continue;
+        }
+        let next_id = adt_node_def_id(stripped)?;
+        let next_td = llbc.type_by_id(next_id)?;
+        match &next_td.kind {
+            TypeDeclKind::Alias(aliased) => {
+                if seen.contains(&next_id) {
+                    return None;
+                }
+                seen.push(next_id);
+                node = aliased.get("aliased_ty").unwrap_or(aliased);
+            }
+            _ if next_id == vec_id => {
+                let item = adt_node_type_subst(stripped, llbc).into_iter().next()?;
+                return one_word_copy_struct_item(&item, llbc);
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Item `TyRef` of an `alloc::vec::Vec<T>` by value or behind a pointer.
 pub(in crate::front::mir) fn rust_vec_item_tyref(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
     let node = tyref_rust_vec_adt_node(ty, llbc)?;
@@ -10065,7 +10123,93 @@ pub(in crate::front::mir) fn tyref_rust_vec_item_kind(
 /// borrow, or behind a raw pointer (`tyref_rust_vec_adt_node`).
 /// Length is `ll_vec_as_len` / `getfield "len"` (`rlist.py` `ll_length`,
 /// `rrustvec.rs` `RustVecRepr::rtype_len`), never `getarraysize`.
+/// Fast structural reject for [`tyref_is_native_kind_none_vec`] so non-`Vec`
+/// locals skip AST rendering and `tyref_input_class_root`.
+fn tyref_can_be_native_kind_none_vec(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(mut node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    for _ in 0..24 {
+        let Some(obj) = node.as_object() else {
+            return false;
+        };
+        let Some((tag, payload)) = super::type_node_entry(obj) else {
+            return true;
+        };
+        match tag {
+            "Deduplicated" => {
+                let Some(id) = payload.as_u64() else {
+                    return true;
+                };
+                let Some(body) = llbc.dedup_body(id) else {
+                    return false;
+                };
+                node = body;
+            }
+            "Value" | "HashConsedValue" => {
+                let Some(arr) = payload.as_array().filter(|a| a.len() == 2) else {
+                    return true;
+                };
+                node = &arr[1];
+            }
+            "Ref" => {
+                let Some(inner) = payload.as_array().and_then(|a| a.get(1)) else {
+                    return false;
+                };
+                node = inner;
+            }
+            "RawPtr" => {
+                let Some(inner) = payload.as_array().and_then(|a| a.first()) else {
+                    return false;
+                };
+                node = inner;
+            }
+            "Scalar" | "Literal" | "FnPtr" | "FnDef" | "DynTrait" | "TypeVar" | "Array"
+            | "Slice" | "Tuple" => return false,
+            "Adt" => {
+                let Some(adt) = payload.as_object() else {
+                    return true;
+                };
+                if adt.get("builtin").is_some_and(|b| !b.is_null()) {
+                    return false;
+                }
+                if let Some(def_id) = adt.get("id").and_then(serde_json::Value::as_u64) {
+                    let Some(td) = llbc.type_by_id(def_id) else {
+                        return false;
+                    };
+                    if matches!(td.kind, TypeDeclKind::Alias(_)) {
+                        return true;
+                    }
+                    let path = td.item_meta.name_path_str();
+                    return path == "Vec"
+                        || path.ends_with("::Vec")
+                        || path == "Option"
+                        || path.ends_with("::Option")
+                        || crate::front::std_identity::is_std_cell_wrapper_path(path);
+                }
+                if let Some(path) = adt
+                    .get("id")
+                    .and_then(|i| i.get("Path"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    return path == "Vec"
+                        || path.ends_with("::Vec")
+                        || path == "Option"
+                        || path.ends_with("::Option")
+                        || crate::front::std_identity::is_std_cell_wrapper_path(path);
+                }
+                return true;
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+
 pub(in crate::front::mir) fn tyref_is_native_kind_none_vec(ty: &TyRef, llbc: &Llbc) -> bool {
+    if !tyref_can_be_native_kind_none_vec(ty, llbc) {
+        return false;
+    }
     if tyref_is_by_value_vec_string(ty, llbc) {
         return false;
     }

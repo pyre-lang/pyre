@@ -775,8 +775,47 @@ fn option_payload_slot<'l>(ty: &'l TyRef, llbc: &'l Llbc) -> Option<&'l serde_js
 /// `from_value::<TyRef>(…).ok()` dropped those constructors, so
 /// `Option<&OwnedFd>` lost `T` and a later Discriminant could not read
 /// `getkind(var.concretetype)` (`rnone.py` `rtype_is_None`).
+#[cfg(test)]
 pub(crate) fn tyref_from_json(v: serde_json::Value) -> TyRef {
-    serde_json::from_value(v.clone()).unwrap_or(TyRef::Other(v.into()))
+    if let serde_json::Value::Object(mut map) = v {
+        if let Some(id) = map.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            return TyRef::Dedup { id };
+        }
+        if let Some(arr) = map.get("Value").and_then(serde_json::Value::as_array)
+            && arr.len() == 2
+            && arr[0].is_u64()
+        {
+            let Some(serde_json::Value::Array(mut arr)) = map.remove("Value") else {
+                unreachable!();
+            };
+            let body = arr.pop().expect("len == 2");
+            let id = arr.pop().expect("len == 2").as_u64().expect("checked u64");
+            return TyRef::Inline {
+                value: (id, body.into()),
+            };
+        }
+        return TyRef::Other(serde_json::Value::Object(map).into());
+    }
+    TyRef::Other(v.into())
+}
+
+/// Borrowed counterpart of [`tyref_from_json`] that avoids cloning
+/// `Deduplicated` entries and the outer `Value` wrapper.
+pub(crate) fn tyref_from_json_ref(v: &serde_json::Value) -> TyRef {
+    if let serde_json::Value::Object(map) = v {
+        if let Some(id) = map.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            return TyRef::Dedup { id };
+        }
+        if let Some(arr) = map.get("Value").and_then(serde_json::Value::as_array)
+            && arr.len() == 2
+            && let Some(id) = arr[0].as_u64()
+        {
+            return TyRef::Inline {
+                value: (id, arr[1].clone().into()),
+            };
+        }
+    }
+    TyRef::Other(v.clone().into())
 }
 
 /// The `T` of an `Option<T>` as its own [`TyRef`] — for an
@@ -786,7 +825,7 @@ pub(crate) fn tyref_from_json(v: serde_json::Value) -> TyRef {
 /// A slice iterator yields `Option<&T>`, so the answer still carries the
 /// `&`; callers that want the item's own shape peel it (`strip_ty_wrappers`).
 pub(crate) fn tyref_option_payload(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
-    option_payload_slot(ty, llbc).map(|slot| tyref_from_json(slot.clone()))
+    option_payload_slot(ty, llbc).map(tyref_from_json_ref)
 }
 
 /// Collapse a scoped callee's returnblock to a genuine void return.
@@ -28527,6 +28566,34 @@ mod tyref_from_json_tests {
         match tyref_from_json(serde_json::json!({"Deduplicated": 3u64})) {
             TyRef::Dedup { id } => assert_eq!(id, 3),
             other => panic!("expected Dedup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tyref_from_json_and_ref_match_serde_for_all_shapes() {
+        let cases = [
+            serde_json::json!({"Deduplicated": 9u64}),
+            serde_json::json!({"Value": [4u64, {"Scalar": "I64"}]}),
+            serde_json::json!({"Adt": {"id": 7}}),
+            serde_json::json!({"Ref": [0, {"Scalar": "U8"}, "Shared"]}),
+            serde_json::json!({"Scalar": "Bool"}),
+            serde_json::json!({"Deduplicated": "not_u64"}),
+            serde_json::json!({"Value": [4u64]}),
+            serde_json::json!({"Value": ["bad", {"Scalar": "I64"}]}),
+            serde_json::json!({"Deduplicated": 5u64, "extra": true}),
+            serde_json::json!("Never"),
+        ];
+        for v in cases {
+            let expected: TyRef = serde_json::from_value(v.clone())
+                .unwrap_or_else(|_| TyRef::Other(v.clone().into()));
+            let got_owned = tyref_from_json(v.clone());
+            let got_ref = super::tyref_from_json_ref(&v);
+            assert_eq!(
+                format!("{got_owned:?}"),
+                format!("{expected:?}"),
+                "owned {v}"
+            );
+            assert_eq!(format!("{got_ref:?}"), format!("{expected:?}"), "ref {v}");
         }
     }
 }
