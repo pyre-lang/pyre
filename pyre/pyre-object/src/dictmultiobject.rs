@@ -5311,12 +5311,11 @@ pub unsafe fn w_dict_getitem_str_hashed(
     nullable_to_option(w_dict_get_strategy(obj).getitem_str_hashed(obj, key, hash))
 }
 
-/// Word-ABI residual of [`w_dict_getitem_str_hashed`].
-///
-/// PyPy's `getitem_str(w_dict, key)` takes an rpython `str` (`Ptr(STR)`,
-/// one GCREF). pyre's borrowed `&str` is two words, so a residual of
-/// the `&str` spelling cannot describe the key. The wrapped name from
-/// `co_names_w` is already one GCREF. Null result is a miss (`None`).
+/// `W_DictMultiObject.getitem_str` for a wrapped name:
+/// `self.get_strategy().getitem_str(self, key)`, where `key` is the `STR` of
+/// the name (`W_UnicodeObject._utf8`), a lone surrogate included. The guard
+/// keeps the name, and through it the `STR`, alive for the strategy. Null
+/// result is a miss (`None`).
 ///
 /// Residualised so interpret does not walk the `DictStrategy` trait
 /// object: `&dyn Trait` is also two words, and a parentless
@@ -5331,12 +5330,7 @@ pub unsafe fn w_dict_getitem_str_hashed_w(
         return crate::pyobject::PY_NULL;
     }
     lock_dict_refs!(_dict_guard, obj, key);
-    // A lone-surrogate name has no `&str` view; it takes `space.getitem`.
-    let found = match crate::unicodeobject::w_str_get_value_opt(key) {
-        Some(s) => w_dict_getitem_str_hashed(obj, s, hash),
-        None => w_dict_lookup(obj, key),
-    };
-    found.unwrap_or(crate::pyobject::PY_NULL)
+    w_dict_get_strategy(obj).getitem_str_hashed(obj, crate::unicodeobject::w_str_storage(key), hash)
 }
 
 /// Error-propagating sibling of [`w_dict_getitem_str`], the str-keyed
@@ -5534,6 +5528,30 @@ pub unsafe fn w_dict_setitem_str_hashed(
         w_module_dict_setitem_str_module_strategy(obj, rustpython_wtf8::Wtf8::new(key), value);
         return;
     }
+    w_dict_setitem_str_storage_hashed(
+        obj,
+        crate::unicodeobject::prebuilt_str_storage(key),
+        hash,
+        value,
+    )
+}
+
+/// [`w_dict_setitem_str_hashed`] for a caller that holds the `STR` itself:
+/// `W_DictMultiObject.setitem_str(key, w_value)`. A new entry keeps `key`.
+///
+/// # Safety
+/// Same as [`w_dict_setitem_str`]; `key` is a live `STR`.
+pub unsafe fn w_dict_setitem_str_storage_hashed(
+    obj: PyObjectRef,
+    key: *mut Utf8Str,
+    hash: i64,
+    value: PyObjectRef,
+) {
+    if is_module_dict(obj) && !w_module_dict_is_object_strategy(obj) {
+        // `ModuleDictStrategy.setitem_str`: a new entry keeps `key`.
+        w_module_dict_setitem_str_storage(obj, key, value);
+        return;
+    }
     // `UnicodeDictStrategy.setitem_str` (`dictmultiobject.py`): storage is
     // `r_dict(unicode_eq, unicode_hash)`. Look inside this arm so STORE_NAME
     // on a regular str-keyed dict does not residualise the ObjectDictStrategy
@@ -5541,13 +5559,7 @@ pub unsafe fn w_dict_setitem_str_hashed(
     // random_effects, which `do_residual_call` records as CallMayForce and
     // then refuses inside the frameless `store_name_value_w` helper).
     if !is_module_dict(obj) && w_dict_get_strategy(obj).strategy_kind() == StrategyKind::Unicode {
-        lock_dict_refs!(_dict_guard, obj, value);
-        w_dict_setitem_str_unicode_strategy_hashed(
-            obj,
-            crate::unicodeobject::prebuilt_str_storage(key),
-            hash,
-            value,
-        );
+        w_dict_setitem_str_unicode_strategy_hashed(obj, key, hash, value);
         return;
     }
     w_dict_setitem_str_hashed_generic(obj, key, hash, value)
@@ -5569,7 +5581,7 @@ pub unsafe fn w_dict_setitem_str_unicode_strategy_hashed(
     w_value: PyObjectRef,
 ) {
     let roots = crate::gc_roots::push_roots();
-    let dict_slot = roots.publish(&[w_dict, w_value, key as PyObjectRef]);
+    let dict_slot = roots.pin_roots(&[w_dict, w_value, key as PyObjectRef]);
     let value_slot = dict_slot + 1;
     let key_slot = dict_slot + 2;
     let found = dict_entries_index_of_unicode_str(
@@ -5600,31 +5612,25 @@ pub unsafe fn w_dict_setitem_str_unicode_strategy_hashed(
     };
 }
 
-/// Generic (non-module) arm of [`w_dict_setitem_str_hashed`].
+/// Generic (non-module) arm of [`w_dict_setitem_str_storage_hashed`].
 ///
 /// The non-module strategies can run user `__hash__`/`__eq__` and mutate
 /// storage under the dict lock.
 #[majit_macros::dont_look_inside]
 /// # Safety
-/// Same as [`w_dict_setitem_str_hashed`].
+/// Same as [`w_dict_setitem_str_storage_hashed`].
 unsafe fn w_dict_setitem_str_hashed_generic(
     obj: PyObjectRef,
-    key: &str,
+    key: *mut Utf8Str,
     hash: i64,
     value: PyObjectRef,
 ) {
-    lock_dict_refs!(_dict_guard, obj, value);
-    let key = crate::unicodeobject::prebuilt_str_storage(key);
-    w_dict_get_strategy(obj).setitem_str_hashed(obj, key, hash, value)
+    let key = key as PyObjectRef;
+    lock_dict_refs!(_dict_guard, obj, value, key);
+    w_dict_get_strategy(obj).setitem_str_hashed(obj, key as *mut Utf8Str, hash, value)
 }
 
-/// Word-ABI residual of [`w_dict_setitem_str_hashed`].
-///
-/// PyPy's `setitem_str(w_dict, key, w_value)` takes an rpython `str`
-/// (`Ptr(STR)`, one GCREF). pyre's borrowed `&str` is two words, so a
-/// residual of the `&str` spelling cannot be bound and stays a
-/// symbolic hash. The wrapped name from `co_names_w` is already one
-/// GCREF.
+/// Residual of [`w_dict_setitem_str_storage_hashed`] for a wrapped name.
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_setitem_str_hashed_w(
     obj: PyObjectRef,
@@ -5636,11 +5642,7 @@ pub unsafe fn w_dict_setitem_str_hashed_w(
         return;
     }
     lock_dict_refs!(_dict_guard, obj, value, key);
-    // A lone-surrogate name has no `&str` view; it takes `space.setitem`.
-    match crate::unicodeobject::w_str_get_value_opt(key) {
-        Some(s) => w_dict_setitem_str_hashed(obj, s, hash, value),
-        None => w_dict_store(obj, key, value),
-    }
+    w_dict_setitem_str_storage_hashed(obj, crate::unicodeobject::w_str_storage(key), hash, value)
 }
 
 /// Compatibility spelling retained until the remaining callers are collapsed.
@@ -5649,24 +5651,6 @@ pub unsafe fn w_dict_setitem_str_hashed_w(
 /// `obj` must point to a valid `W_DictObject`.
 pub unsafe fn w_dict_setitem_str_no_proxy(obj: PyObjectRef, key: &str, value: PyObjectRef) {
     w_dict_setitem_str(obj, key, value);
-}
-
-/// After a strategy switch, store `key` on whatever strategy `w_dict` now
-/// holds. UTF-8 keys take [`w_dict_setitem_str`] so the unicode arm keeps
-/// `prebuilt_str_storage` rather than wrapping a nursery STR through
-/// [`crate::unicodeobject::w_str_from_storage`]. A lone-surrogate key stays
-/// on [`DictStrategy::setitem_str`].
-pub(crate) unsafe fn setitem_str_on_current_strategy(
-    w_dict: PyObjectRef,
-    key: *mut Utf8Str,
-    w_value: PyObjectRef,
-) {
-    let wtf8 = crate::unicodeobject::utf8_payload_wtf8(key);
-    if wtf8_key_is_utf8(wtf8) {
-        w_dict_setitem_str(w_dict, wtf8_key_as_str_unchecked(wtf8), w_value);
-    } else {
-        w_dict_get_strategy(w_dict).setitem_str(w_dict, key, w_value);
-    }
 }
 
 /// Compatibility spelling retained until the remaining callers are collapsed.
@@ -9644,7 +9628,7 @@ impl DictStrategyMethods for EmptyKwargsDictStrategy {
         // `w_dict` / `w_value` across `switch_to_kwargs_strategy`.
         let mut w_key = key as PyObjectRef;
         crate::with_roots!(w_dict, w_key, w_value => self.switch_to_kwargs_strategy(w_dict));
-        setitem_str_on_current_strategy(w_dict, w_key as *mut Utf8Str, w_value);
+        w_dict_setitem_str_storage_hashed(w_dict, w_key as *mut Utf8Str, 0, w_value);
     }
 
     unsafe fn delitem(&self, w_dict: PyObjectRef, w_key: PyObjectRef) -> bool {
@@ -9833,7 +9817,7 @@ impl DictStrategyMethods for EmptyDictStrategy {
         crate::with_roots!(w_dict, w_key, w_value => {
             install_empty_strategy(w_dict, unicode_dict_strategy_ref())
         });
-        setitem_str_on_current_strategy(w_dict, w_key as *mut Utf8Str, w_value);
+        w_dict_setitem_str_storage_hashed(w_dict, w_key as *mut Utf8Str, 0, w_value);
     }
 
     unsafe fn delitem(&self, _w_dict: PyObjectRef, w_key: PyObjectRef) -> bool {
@@ -10242,7 +10226,7 @@ impl DictStrategyMethods for BytesDictStrategy {
         if !switched {
             return;
         }
-        setitem_str_on_current_strategy(w_dict, w_key as *mut Utf8Str, w_value);
+        w_dict_setitem_str_storage_hashed(w_dict, w_key as *mut Utf8Str, 0, w_value);
     }
 
     /// `dictmultiobject.py AbstractTypedStrategy.delitem`.
@@ -10784,7 +10768,7 @@ impl DictStrategyMethods for IntDictStrategy {
         if !switched {
             return;
         }
-        setitem_str_on_current_strategy(w_dict, w_key as *mut Utf8Str, w_value);
+        w_dict_setitem_str_storage_hashed(w_dict, w_key as *mut Utf8Str, 0, w_value);
     }
 
     /// `dictmultiobject.py AbstractTypedStrategy.delitem`.

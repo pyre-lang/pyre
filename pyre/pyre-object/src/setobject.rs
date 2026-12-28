@@ -69,16 +69,18 @@ pub fn w_set_iter_new(w_set: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
     let w_set = crate::gc_roots::pin_root(w_set);
     let startlen = unsafe { w_set_len(w_set) };
-    W_SetIterObject::allocate_stable(W_SetIterObject {
+    // `malloc_typed_managed` does not collect; the iterator can move at the
+    // next minor collection, like the list iterator.
+    crate::lltype::malloc_typed_managed(W_SetIterObject {
         ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
+            ob_type: &SET_ITERATOR_TYPE as *const PyType,
+            w_class: crate::pyobject::get_instantiate(&SET_ITERATOR_TYPE),
         },
         w_set,
         startlen,
         index: 0,
         slot: 0,
-    })
+    }) as PyObjectRef
 }
 
 #[inline]

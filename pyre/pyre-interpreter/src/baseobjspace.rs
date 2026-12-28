@@ -21445,6 +21445,24 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
         if pyre_object::is_set_iterator(obj) {
             return Ok(obj);
         }
+        // `interp_deque.py W_Deque.iter`; a heap subtype may replace
+        // `__iter__`.
+        if crate::module::_collections::is_deque(obj) {
+            if let Some(w_iter) =
+                builtin_iter_override(obj, &crate::module::_collections::DEQUE_TYPE)?
+            {
+                return Ok(w_iter);
+            }
+            return Ok(crate::module::_collections::deque_descr_iter(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            ));
+        }
+        // `W_DequeIter.iter` / `W_DequeRevIter.iter` — `return self`.
+        if crate::module::_collections::is_deque_iter(obj)
+            || crate::module::_collections::is_deque_rev_iter(obj)
+        {
+            return Ok(obj);
+        }
         // `range` sequence → a `rangeiterator` (machine-int, JIT) when the
         // bounds fit a word, else a `longrange_iterator`.
         // `W_Range` is nursery (`malloc_typed_managed`); reload the receiver
