@@ -339,46 +339,6 @@ impl UnicodeArray {
         }
     }
 
-    pub fn splice(
-        &mut self,
-        start: usize,
-        remove_count: usize,
-        values: &[*const UnicodeValueStorage],
-    ) {
-        let old_len = self.len_relaxed();
-        let start = start.min(old_len);
-        let removed = remove_count.min(old_len - start);
-        let new_len = old_len - removed + values.len();
-        let _roots = crate::gc_roots::push_roots();
-        let root_base = crate::gc_roots::shadow_stack_len();
-        for &value in values {
-            let _ = crate::gc_roots::pin_root(value as PyObjectRef);
-        }
-        assert!(
-            new_len <= self.capacity(),
-            "UnicodeArray splice needs {new_len} slots but capacity is {}; \
-             reserve through W_ListObject::ascii_grow first",
-            self.capacity(),
-        );
-        self.barrier();
-        self.before_move_barrier();
-        unsafe {
-            let base = self.base();
-            std::ptr::copy(
-                base.add(start + removed),
-                base.add(start + values.len()),
-                old_len - start - removed,
-            );
-            self.set_len_relaxed(new_len);
-            for i in 0..values.len() {
-                *base.add(start + i) = crate::gc_roots::shadow_stack_get(root_base + i);
-            }
-            for i in new_len..old_len {
-                *base.add(i) = std::ptr::null_mut();
-            }
-        }
-    }
-
     pub fn drain(&mut self, range: std::ops::Range<usize>) {
         assert!(range.start <= range.end && range.end <= self.len_relaxed());
         let count = range.end - range.start;

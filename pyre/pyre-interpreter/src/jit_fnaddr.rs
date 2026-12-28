@@ -3158,8 +3158,20 @@ jit_base_setslice!(
     crate::baseobjspace::float_base_setslice
 );
 jit_base_setslice!(
-    jit_list_base_setslice,
-    crate::baseobjspace::list_base_setslice
+    jit_int_or_float_base_setslice,
+    crate::baseobjspace::int_or_float_base_setslice
+);
+jit_base_setslice!(
+    jit_bytes_base_setslice,
+    crate::baseobjspace::bytes_base_setslice
+);
+jit_base_setslice!(
+    jit_ascii_base_setslice,
+    crate::baseobjspace::ascii_base_setslice
+);
+jit_base_setslice!(
+    jit_object_base_setslice,
+    crate::baseobjspace::object_base_setslice
 );
 
 /// `getitem_tuple` is the same `(r, r) -> r` erasure as `getitem_list`.
@@ -3265,13 +3277,23 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     p5!(
         &mut entries,
-        "pyre_interpreter::baseobjspace::list_base_setslice",
-        jit_list_base_setslice,
+        "pyre_interpreter::baseobjspace::int_or_float_base_setslice",
+        jit_int_or_float_base_setslice,
     );
-    up1!(
+    p5!(
         &mut entries,
-        "pyre_object::listobject::w_list_range_as_integer",
-        pyre_object::listobject::w_list_range_as_integer,
+        "pyre_interpreter::baseobjspace::bytes_base_setslice",
+        jit_bytes_base_setslice,
+    );
+    p5!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::ascii_base_setslice",
+        jit_ascii_base_setslice,
+    );
+    p5!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::object_base_setslice",
+        jit_object_base_setslice,
     );
     p0!(
         &mut entries,

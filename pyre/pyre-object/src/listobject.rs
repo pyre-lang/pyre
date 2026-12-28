@@ -912,6 +912,24 @@ pub unsafe fn w_list_range_as_integer(w_list: PyObjectRef) -> PyObjectRef {
     w_list_adopt_int_items(getitems_range_int(w_list), length, ListStrategy::Integer)
 }
 
+/// `IntOrFloatListStrategy._temporary_longlong_list` of the donor's
+/// `int_2_float_or_int` / `float_2_float_or_int`. Null as in
+/// [`int_2_float_or_int`].
+/// # Safety
+/// `w_list` is a live Integer- or Float-strategy list.
+pub unsafe fn w_list_temporary_longlong_list(w_list: PyObjectRef) -> PyObjectRef {
+    let length = w_list_len(w_list);
+    let items = if (*(w_list as *const W_ListObject)).strategy == ListStrategy::Integer {
+        int_2_float_or_int(w_list)
+    } else {
+        float_2_float_or_int(w_list)
+    };
+    if items.is_null() {
+        return crate::PY_NULL;
+    }
+    w_list_adopt_int_items(items, length, ListStrategy::IntOrFloat)
+}
+
 impl W_ListObject {
     /// `_Py_atomic_load_ssize_relaxed(&ob_size)` on the Object-strategy length.
     ///
@@ -1352,86 +1370,6 @@ impl W_ListObject {
         }
     }
 
-    unsafe fn object_splice(
-        &mut self,
-        start: usize,
-        remove_count: usize,
-        new_values: &[PyObjectRef],
-    ) {
-        let old_len = self.length_relaxed();
-        let s = start.min(old_len);
-        let slicelength = remove_count.min(old_len - s);
-        let len2 = new_values.len();
-        let new_len = old_len - slicelength + len2;
-        // Root the incoming values across a possible (collecting) grow, then
-        // write them from the relocated slots. No-op under the std::alloc
-        // fallback; covers both the grow and no-grow branches uniformly.
-        let _roots = crate::gc_roots::push_roots();
-        let obj_slot = crate::gc_roots::shadow_stack_len();
-        crate::gc_roots::publish_roots(&[self as *mut W_ListObject as PyObjectRef]);
-        let save = crate::gc_roots::shadow_stack_len();
-        crate::gc_roots::publish_roots(new_values);
-        crate::gc_roots::normalize_roots(obj_slot, new_values.len() + 1);
-        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-        list_write_barrier(obj);
-        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-        let list = &mut *(obj as *mut W_ListObject);
-        if len2 > slicelength {
-            if new_len > list.object_items_capacity() {
-                let obj = W_ListObject::object_grow(obj, new_len);
-                if crate::gc_hook::gc_alloc_failed_pending() {
-                    return;
-                }
-                let list = &mut *(obj as *mut W_ListObject);
-                // rlist.py ll_listsetslice: ll_arraymove(l.items, s + slicelength, s + len2, old_len - s - slicelength).
-                crate::object_array::ll_arraymove_items_block(
-                    list.items,
-                    (s + slicelength) as i64,
-                    (s + len2) as i64,
-                    (old_len - s - slicelength) as i64,
-                );
-                list.set_length_relaxed(new_len);
-            } else {
-                let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-                let list = &mut *(obj as *mut W_ListObject);
-                // rlist.py ll_listsetslice: ll_arraymove(l.items, s + slicelength, s + len2, old_len - s - slicelength).
-                crate::object_array::ll_arraymove_items_block(
-                    list.items,
-                    (s + slicelength) as i64,
-                    (s + len2) as i64,
-                    (old_len - s - slicelength) as i64,
-                );
-                list.set_length_relaxed(new_len);
-            }
-        } else if slicelength > len2 {
-            let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-            let list = &mut *(obj as *mut W_ListObject);
-            // rlist.py ll_listsetslice: ll_arraymove(l.items, s + slicelength, s + len2, old_len - s - slicelength).
-            crate::object_array::ll_arraymove_items_block(
-                list.items,
-                (s + slicelength) as i64,
-                (s + len2) as i64,
-                (old_len - s - slicelength) as i64,
-            );
-            // Shrinking splice: `ll_setitem_fast` of null on the vacated tail.
-            for i in new_len..old_len {
-                items_block_set_ref(list.items, i, PY_NULL);
-            }
-            list.set_length_relaxed(new_len);
-        }
-        if len2 > 0 {
-            let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-            let list = &mut *(obj as *mut W_ListObject);
-            for i in 0..len2 {
-                items_block_set_ref(
-                    list.items,
-                    s + i,
-                    crate::gc_roots::shadow_stack_get(save + i),
-                );
-            }
-        }
-    }
-
     unsafe fn object_to_vec(&self) -> Vec<PyObjectRef> {
         let base = items_block_items_base(self.items);
         let length = self.length_relaxed();
@@ -1780,24 +1718,6 @@ fn int_or_float_encode_float(value: f64) -> Option<i64> {
         return None;
     }
     Some(value.to_bits() as i64)
-}
-
-/// `None` when any item has no `IntOrFloatListStrategy` encoding.
-fn int_or_float_encode_ints(values: &[i64]) -> Option<Vec<i64>> {
-    let mut encoded = Vec::with_capacity(values.len());
-    for &value in values {
-        encoded.push(int_or_float_encode_int(value)?);
-    }
-    Some(encoded)
-}
-
-/// `None` when any item has no `IntOrFloatListStrategy` encoding.
-fn int_or_float_encode_floats(values: &[f64]) -> Option<Vec<i64>> {
-    let mut encoded = Vec::with_capacity(values.len());
-    for &value in values {
-        encoded.push(int_or_float_encode_float(value)?);
-    }
-    Some(encoded)
 }
 
 #[inline]
@@ -10106,84 +10026,6 @@ unsafe fn install_rooted_float_items(obj_slot: usize, mut fresh: FloatArray) {
     crate::object_array::dealloc_typed_items_block(old);
 }
 
-/// True when `donor` is a view into `receiver`'s storage (including
-/// `list[i:j] = list` where the donor is the receiver itself).
-fn donor_slice_aliases_receiver<T>(receiver: &[T], donor: &[T]) -> bool {
-    if donor.is_empty() || receiver.is_empty() {
-        return false;
-    }
-    let r_start = receiver.as_ptr() as usize;
-    let r_end = r_start + receiver.len() * std::mem::size_of::<T>();
-    let d = donor.as_ptr() as usize;
-    d >= r_start && d < r_end
-}
-
-unsafe fn splice_rooted_int_items(
-    obj_slot: usize,
-    start: usize,
-    remove_count: usize,
-    values: &[i64],
-) -> bool {
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &*(obj as *const W_ListObject);
-    let removed = remove_count.min(list.int_items.len().saturating_sub(start));
-    let new_len = list.int_items.len() - removed + values.len();
-    let must_grow = new_len > list.int_items.heap_capacity();
-    // Grow is `alloc_typed_items_block` (collects); a borrowed donor slice
-    // into a nursery block would go stale. Overlap with the receiver is
-    // `copy_from_slice` UB even without a malloc. Copy only those paths;
-    // `_ll_list_resize_ge` overallocates (`rlist.py`).
-    let owned;
-    let src: &[i64] =
-        if must_grow || donor_slice_aliases_receiver(list.int_items.as_slice(), values) {
-            owned = values.to_vec();
-            &owned
-        } else {
-            values
-        };
-    if must_grow {
-        ll_list_int_resize_hint_really(obj, new_len as i64, true);
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            return false;
-        }
-    }
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &mut *(obj as *mut W_ListObject);
-    list.int_items.splice(start, remove_count, src);
-    !crate::gc_hook::gc_alloc_failed_pending()
-}
-
-unsafe fn splice_rooted_float_items(
-    obj_slot: usize,
-    start: usize,
-    remove_count: usize,
-    values: &[f64],
-) -> bool {
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &*(obj as *const W_ListObject);
-    let removed = remove_count.min(list.float_items.len().saturating_sub(start));
-    let new_len = list.float_items.len() - removed + values.len();
-    let must_grow = new_len > list.float_items.heap_capacity();
-    let owned;
-    let src: &[f64] =
-        if must_grow || donor_slice_aliases_receiver(list.float_items.as_slice(), values) {
-            owned = values.to_vec();
-            &owned
-        } else {
-            values
-        };
-    if must_grow {
-        ll_list_float_resize_hint_really(obj, new_len as i64, true);
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            return false;
-        }
-    }
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &mut *(obj as *mut W_ListObject);
-    list.float_items.splice(start, remove_count, src);
-    !crate::gc_hook::gc_alloc_failed_pending()
-}
-
 /// Install `IntegerListStrategy` over `EmptyListStrategy` or
 /// `SizeListStrategy`. Returns false when the list already has another
 /// strategy. Caller holds no list lock; this acquires it.
@@ -10343,111 +10185,6 @@ pub unsafe fn w_list_install_ascii_items(
     true
 }
 
-/// `AbstractUnwrappedStrategy.setslice` where the source has `slicelength`
-/// items and both lists use one storage: `delta == 0`, so the receiver keeps
-/// its block and nothing here can collect. Answers `false`, with both lists
-/// untouched, when the strategies differ or the storage is not one of these.
-/// # Safety
-/// `obj` and `w_other` are live lists, `w_other` holds `slicelength` items,
-/// `step` is positive when they are the same list, and `start + i * step` is in range of `obj` for
-/// every `i < slicelength`.
-pub unsafe fn w_list_setslice_same_length(
-    obj: PyObjectRef,
-    start: i64,
-    step: i64,
-    slicelength: i64,
-    w_other: PyObjectRef,
-) -> bool {
-    let list = obj as *mut W_ListObject;
-    let other = w_other as *const W_ListObject;
-    if (*list).strategy != (*other).strategy {
-        return false;
-    }
-    let len2 = slicelength as usize;
-    // `items[start] = other_items[i]; start += step`. `start` is not read after
-    // the last item, where the addition may wrap.
-    let mut start = start;
-    match (*list).strategy {
-        ListStrategy::Integer | ListStrategy::IntOrFloat => {
-            let other_items = (*other).int_items.as_slice().as_ptr();
-            let items = (*list).int_items.as_mut_slice().as_mut_ptr();
-            for i in 0..len2 {
-                *items.add(start as usize) = *other_items.add(i);
-                start = start.wrapping_add(step);
-            }
-        }
-        ListStrategy::Float => {
-            let other_items = (*other).float_items.as_slice().as_ptr();
-            let items = (*list).float_items.as_mut_slice().as_mut_ptr();
-            for i in 0..len2 {
-                *items.add(start as usize) = *other_items.add(i);
-                start = start.wrapping_add(step);
-            }
-        }
-        ListStrategy::Object => {
-            list_write_barrier(obj);
-            for i in 0..len2 {
-                let item = crate::object_array::items_block_get_ref((*other).items, i);
-                items_block_set_ref((*list).items, start as usize, item);
-                start = start.wrapping_add(step);
-            }
-        }
-        _ => return false,
-    }
-    true
-}
-
-/// listobject.py setslice — strategy-preserving.
-///
-/// When replacement is a list with the same strategy, operates on typed
-/// storage directly. Otherwise falls back to Object strategy.
-/// `start` and `end` are already normalized (non-negative, clamped).
-/// # Safety
-/// The caller must uphold every validity, runtime-type, aliasing, and lifetime
-/// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn w_list_setslice(
-    obj: PyObjectRef,
-    start: usize,
-    end: usize,
-    w_other: PyObjectRef,
-) -> Result<(), &'static str> {
-    w_list_setslice_mode(obj, start, end, w_other, false)
-}
-
-/// `w_list_setslice` with PyPy's `jit.we_are_jitted()` value threaded to the
-/// donor's `AbstractUnwrappedStrategy.getitems_copy` fallback.
-/// # Safety
-/// The caller must uphold every validity, runtime-type, aliasing, and lifetime
-/// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn w_list_setslice_mode(
-    obj: PyObjectRef,
-    start: usize,
-    end: usize,
-    w_other: PyObjectRef,
-    we_are_jitted: bool,
-) -> Result<(), &'static str> {
-    let _roots = crate::gc_roots::push_roots();
-    let root_base = crate::gc_roots::shadow_stack_len();
-    crate::gc_roots::publish_roots(&[obj, w_other]);
-    crate::gc_roots::normalize_roots(root_base, 2);
-    let obj = crate::gc_roots::shadow_stack_get(root_base);
-    let w_other = crate::gc_roots::shadow_stack_get(root_base + 1);
-    let old_size = (&*(obj as *const W_ListObject)).live_len();
-    let result = w_list_setslice_inner(obj, start, end, w_other, we_are_jitted);
-    if result.is_ok() {
-        let obj = crate::gc_roots::shadow_stack_get(root_base);
-        let list = &*(obj as *const W_ListObject);
-        if list.live_len() == 0 {
-            // [3.15-spec] `list_ass_slice_lock_held`: `Py_SIZE(a) + d == 0` is `list_clear`.
-            w_list_clear(obj);
-        } else if list.live_len() != old_size {
-            // `list_ass_slice` / `list_resize` when the slice length changes.
-            sync_physical_after_len_change(obj, root_base, old_size);
-        }
-    }
-    result
-}
-
 /// Leave the CPy strategy for an empty Object one, when `obj` is a list under
 /// it: `W_ListObject.clear` drops the storage without reading an item.
 ///
@@ -10502,355 +10239,27 @@ pub unsafe fn w_list_take_back_cpy_items(obj: PyObjectRef) -> bool {
     take_back_cpy_items(roots.get(obj_slot))
 }
 
-unsafe fn w_list_setslice_inner(
-    obj: PyObjectRef,
-    start: usize,
-    end: usize,
-    w_other: PyObjectRef,
-    we_are_jitted: bool,
-) -> Result<(), &'static str> {
-    let _roots = crate::gc_roots::push_roots();
-    let root_base = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(obj);
-    let _ = crate::gc_roots::pin_root(w_other);
-    let obj = crate::gc_roots::shadow_stack_get(root_base);
-    let w_other = crate::gc_roots::shadow_stack_get(root_base + 1);
-    let list = &mut *(obj as *mut W_ListObject);
-    // A backwards slice (start > stop) is an empty removal, i.e. a pure
-    // insertion at `start` — never a negative-length window.
-    let end = end.max(start);
-    if matches!(
-        list.strategy,
-        ListStrategy::SimpleRange | ListStrategy::Range
-    ) {
-        let obj = switch_range_to_integer_strategy(list);
-        if crate::gc_hook::gc_alloc_failed_pending() && obj.is_null() {
-            return Err("MemoryError");
-        }
-        return w_list_setslice_inner(
-            obj,
-            start,
-            end,
-            crate::gc_roots::shadow_stack_get(root_base + 1),
-            we_are_jitted,
-        );
+/// `EmptyListStrategy.setslice` with `step == 1`: the receiver takes the
+/// donor's strategy and `strategy.getstorage_copy(w_other)`.
+///
+/// [3.15-spec] `list_ass_slice_lock_held`: an empty result is `list_clear`,
+/// any other is sized by one `list_resize`.
+/// # Safety
+/// `obj` is a live Empty- or Size-strategy list and `w_other` a live list.
+pub unsafe fn w_list_empty_setslice(obj: PyObjectRef, w_other: PyObjectRef) {
+    let roots = crate::gc_roots::push_roots();
+    let obj_slot = roots.base();
+    let obj = roots.pin_root(obj);
+    copy_into(obj, w_other);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return;
     }
-    if list.strategy == ListStrategy::CPy
-        || (is_list(w_other) && (*(w_other as *const W_ListObject)).strategy == ListStrategy::CPy)
-    {
-        // `CPyListStrategy.setslice` for the receiver, and
-        // `W_ListObject._temporarily_as_objects` for the source: C can hold the
-        // address of the source's array, which nothing here changes.
-        if !take_back_cpy_items(crate::gc_roots::shadow_stack_get(root_base)) {
-            return Err("MemoryError");
-        }
-        let w_other = crate::gc_roots::shadow_stack_get(root_base + 1);
-        if is_list(w_other) && (*(w_other as *const W_ListObject)).strategy == ListStrategy::CPy {
-            let w_objectlist = cpy_list_clone(w_other);
-            if w_objectlist.is_null() {
-                return Err("MemoryError");
-            }
-            crate::gc_roots::shadow_stack_set(root_base + 1, w_objectlist);
-        }
-        return w_list_setslice_inner(
-            crate::gc_roots::shadow_stack_get(root_base),
-            start,
-            end,
-            crate::gc_roots::shadow_stack_get(root_base + 1),
-            we_are_jitted,
-        );
-    }
-    if is_list(w_other) {
-        let other = &*(w_other as *const W_ListObject);
-        // listobject.py EmptyListStrategy.setslice: adopt donor's
-        // strategy and storage wholesale. start/end are 0 because list
-        // is empty, so this is just "become a copy of w_other".
-        if matches!(list.strategy, ListStrategy::Empty | ListStrategy::Size) {
-            // EmptyListStrategy.setslice: `getstorage_copy` then assign
-            // strategy/storage. That copy is `copy_into`.
-            copy_into(
-                crate::gc_roots::shadow_stack_get(root_base),
-                crate::gc_roots::shadow_stack_get(root_base + 1),
-            );
-            if crate::gc_hook::gc_alloc_failed_pending() {
-                return Err("MemoryError");
-            }
-            return Ok(());
-        }
-        // listobject.py/2013 IntegerListStrategy and :2096/2110
-        // FloatListStrategy first generalize themselves when the donor is a
-        // compatible numeric strategy, then re-dispatch the same setslice.
-        if list.strategy == ListStrategy::Integer && other.strategy == ListStrategy::Range {
-            let donated = range_list_values(other);
-            let s = start.min(list.int_items.len());
-            let e = end.min(list.int_items.len());
-            if !splice_rooted_int_items(root_base, s, e - s, &donated) {
-                return Err("MemoryError");
-            }
-            return Ok(());
-        }
-        if list.strategy == ListStrategy::Integer
-            && matches!(
-                other.strategy,
-                ListStrategy::Float | ListStrategy::IntOrFloat
-            )
-            && integer_to_int_or_float(list as *mut W_ListObject as PyObjectRef)
-        {
-            return w_list_setslice_inner(obj, start, end, w_other, we_are_jitted);
-        }
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            return Err("MemoryError");
-        }
-        if list.strategy == ListStrategy::Float
-            && matches!(
-                other.strategy,
-                ListStrategy::Integer | ListStrategy::IntOrFloat
-            )
-            && float_to_int_or_float(list as *mut W_ListObject as PyObjectRef)
-        {
-            return w_list_setslice_inner(obj, start, end, w_other, we_are_jitted);
-        }
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            return Err("MemoryError");
-        }
-        // listobject.py IntOrFloatListStrategy.setslice converts an
-        // Integer/Float donor to temporary signed-longlong storage without
-        // de-specialising the receiver.
-        if list.strategy == ListStrategy::IntOrFloat
-            && matches!(other.strategy, ListStrategy::Integer | ListStrategy::Float)
-        {
-            let converted: Option<Vec<i64>> = match other.strategy {
-                ListStrategy::Integer => int_or_float_encode_ints(other.int_items.as_slice()),
-                ListStrategy::Float => int_or_float_encode_floats(other.float_items.as_slice()),
-                _ => unreachable!(),
-            };
-            if let Some(converted) = converted {
-                let s = start.min(list.int_items.len());
-                let e = end.min(list.int_items.len());
-                if !splice_rooted_int_items(root_base, s, e - s, &converted) {
-                    return Err("MemoryError");
-                }
-                return Ok(());
-            }
-        }
-        // listobject.py: not self.list_is_correct_type(w_other) and w_other.length() != 0
-        // Only switch strategy when donor is non-empty AND has different type.
-        // Empty donor → pure deletion, strategy preserved.
-        let other_len = w_list_len(w_other);
-        if list.strategy == other.strategy || other_len == 0 {
-            match list.strategy {
-                ListStrategy::Empty
-                | ListStrategy::Size
-                | ListStrategy::SimpleRange
-                | ListStrategy::Range
-                | ListStrategy::CPy => unreachable!("handled above"),
-                ListStrategy::Integer => {
-                    let new_items = if list.strategy == other.strategy {
-                        other.int_items.as_slice()
-                    } else {
-                        &[]
-                    };
-                    let s = start.min(list.int_items.len());
-                    let e = end.min(list.int_items.len());
-                    // RPython AbstractUnwrappedStrategy.setslice mutates the
-                    // unerased typed storage directly. It copies backwards
-                    // when the donor is the receiver;
-                    // `splice_rooted_int_items` snapshots the donor instead.
-                    if !splice_rooted_int_items(root_base, s, e - s, new_items) {
-                        return Err("MemoryError");
-                    }
-                    return Ok(());
-                }
-                ListStrategy::IntOrFloat => {
-                    let new_items = if list.strategy == other.strategy {
-                        other.int_items.as_slice()
-                    } else {
-                        &[]
-                    };
-                    let s = start.min(list.int_items.len());
-                    let e = end.min(list.int_items.len());
-                    // RPython AbstractUnwrappedStrategy.setslice mutates the
-                    // unerased typed storage directly. It copies backwards
-                    // when the donor is the receiver;
-                    // `splice_rooted_int_items` snapshots the donor instead.
-                    if !splice_rooted_int_items(root_base, s, e - s, new_items) {
-                        return Err("MemoryError");
-                    }
-                    return Ok(());
-                }
-                ListStrategy::Float => {
-                    let new_items = if list.strategy == other.strategy {
-                        other.float_items.as_slice()
-                    } else {
-                        &[]
-                    };
-                    let s = start.min(list.float_items.len());
-                    let e = end.min(list.float_items.len());
-                    // RPython AbstractUnwrappedStrategy.setslice mutates the
-                    // unerased typed storage directly. It copies backwards
-                    // when the donor is the receiver;
-                    // `splice_rooted_float_items` snapshots the donor instead.
-                    if !splice_rooted_float_items(root_base, s, e - s, new_items) {
-                        return Err("MemoryError");
-                    }
-                    return Ok(());
-                }
-                ListStrategy::Bytes => {
-                    let obj = crate::gc_roots::shadow_stack_get(root_base);
-                    let w_other = crate::gc_roots::shadow_stack_get(root_base + 1);
-                    let list = &*(obj as *const W_ListObject);
-                    let other = &*(w_other as *const W_ListObject);
-                    let donates = list.strategy == other.strategy;
-                    let s = start.min(list.bytes_items.len());
-                    let e = end.min(list.bytes_items.len());
-                    if obj == w_other {
-                        let mut values = list.bytes_items.to_vec();
-                        let donated = values.clone();
-                        values.splice(s..e, donated);
-                        let fresh = BytesArray::from_vec(values);
-                        if crate::gc_hook::gc_alloc_failed_pending() {
-                            return Err("MemoryError");
-                        }
-                        let (block, len) = fresh.into_raw_parts();
-                        // `from_vec` can collect.
-                        let obj = crate::gc_roots::shadow_stack_get(root_base);
-                        W_ListObject::install_bytes_items(obj, block, len);
-                        return Ok(());
-                    }
-                    // `splice` may not publish a fresh block itself, so the
-                    // room it needs is reserved through the list first.  The
-                    // grow collects, so the donor slice is taken after it.
-                    let donated = if donates { other.bytes_items.len() } else { 0 };
-                    let grown = list.bytes_items.len() - (e - s) + donated;
-                    if grown > list.bytes_items.heap_capacity() {
-                        W_ListObject::bytes_grow(obj, grown);
-                        if crate::gc_hook::gc_alloc_failed_pending() {
-                            return Err("MemoryError");
-                        }
-                    }
-                    let obj = crate::gc_roots::shadow_stack_get(root_base);
-                    let w_other = crate::gc_roots::shadow_stack_get(root_base + 1);
-                    let list = &mut *(obj as *mut W_ListObject);
-                    let other = &*(w_other as *const W_ListObject);
-                    let new_items = if donates {
-                        other.bytes_items.as_slice()
-                    } else {
-                        &[]
-                    };
-                    list.bytes_items.splice(s, e - s, new_items);
-                    if crate::gc_hook::gc_alloc_failed_pending() {
-                        return Err("MemoryError");
-                    }
-                    return Ok(());
-                }
-                ListStrategy::Ascii => {
-                    let obj = crate::gc_roots::shadow_stack_get(root_base);
-                    let w_other = crate::gc_roots::shadow_stack_get(root_base + 1);
-                    let list = &*(obj as *const W_ListObject);
-                    let other = &*(w_other as *const W_ListObject);
-                    let donates = list.strategy == other.strategy;
-                    let s = start.min(list.ascii_items.len());
-                    let e = end.min(list.ascii_items.len());
-                    if obj == w_other {
-                        let mut values = list.ascii_items.to_vec();
-                        let donated = values.clone();
-                        values.splice(s..e, donated);
-                        let fresh = UnicodeArray::from_vec(values);
-                        if crate::gc_hook::gc_alloc_failed_pending() {
-                            return Err("MemoryError");
-                        }
-                        let (block, len) = fresh.into_raw_parts();
-                        // `from_vec` can collect.
-                        let obj = crate::gc_roots::shadow_stack_get(root_base);
-                        W_ListObject::install_ascii_items(obj, block, len);
-                        return Ok(());
-                    }
-                    let donated = if donates { other.ascii_items.len() } else { 0 };
-                    let grown = list.ascii_items.len() - (e - s) + donated;
-                    if grown > list.ascii_items.heap_capacity() {
-                        W_ListObject::ascii_grow(obj, grown);
-                        if crate::gc_hook::gc_alloc_failed_pending() {
-                            return Err("MemoryError");
-                        }
-                    }
-                    let obj = crate::gc_roots::shadow_stack_get(root_base);
-                    let w_other = crate::gc_roots::shadow_stack_get(root_base + 1);
-                    let list = &mut *(obj as *mut W_ListObject);
-                    let other = &*(w_other as *const W_ListObject);
-                    let new_items = if donates {
-                        other.ascii_items.as_slice()
-                    } else {
-                        &[]
-                    };
-                    list.ascii_items.splice(s, e - s, new_items);
-                    if crate::gc_hook::gc_alloc_failed_pending() {
-                        return Err("MemoryError");
-                    }
-                    return Ok(());
-                }
-                ListStrategy::Object => {
-                    // AbstractUnwrappedStrategy.setslice (listobject.py):
-                    // `items += [none]*delta` / `del items[start:start+delta]`
-                    // then `items[start] = other_items[i]`. `object_splice`
-                    // is that rlist grow + `ll_arraymove` + `ll_setitem_fast`.
-                    let obj = crate::gc_roots::shadow_stack_get(root_base);
-                    let w_other = crate::gc_roots::shadow_stack_get(root_base + 1);
-                    let list = &*(obj as *const W_ListObject);
-                    let other = &*(w_other as *const W_ListObject);
-                    let s = start.min(list.length_relaxed());
-                    let e = end.min(list.length_relaxed());
-                    let donated = if obj == w_other {
-                        list.object_to_vec()
-                    } else if other.strategy == ListStrategy::Object {
-                        other.object_to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    let obj = crate::gc_roots::shadow_stack_get(root_base);
-                    let list = &mut *(obj as *mut W_ListObject);
-                    list.object_splice(s, e - s, &donated);
-                    if crate::gc_hook::gc_alloc_failed_pending() {
-                        return Err("MemoryError");
-                    }
-                    return Ok(());
-                }
-            }
-        }
-    }
-    // listobject.py:1751-1753: strategies differ and donor is non-empty →
-    // switch to object strategy, then splice as objects.
-    let new_items: Vec<PyObjectRef> = if is_list(w_other) {
-        let other = &*(w_other as *const W_ListObject);
-        temporarily_as_objects(other, we_are_jitted)
+    let obj = roots.get(obj_slot);
+    if (*(obj as *const W_ListObject)).live_len() == 0 {
+        w_list_clear(obj);
     } else {
-        return Err("non-list iterable");
-    };
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        return Err("MemoryError");
+        sync_physical_after_len_change(obj, obj_slot, 0);
     }
-    let _new_item_roots = crate::gc_roots::push_roots();
-    let new_item_base = crate::gc_roots::shadow_stack_len();
-    crate::gc_roots::publish_roots(&new_items);
-    crate::gc_roots::normalize_roots(new_item_base, new_items.len());
-    let obj = crate::gc_roots::shadow_stack_get(root_base);
-    let list = &mut *(obj as *mut W_ListObject);
-    let obj = switch_to_object_strategy(list);
-    if crate::gc_hook::gc_alloc_failed_pending() && obj.is_null() {
-        return Err("MemoryError");
-    }
-    let mut rooted_new_items = Vec::with_capacity(new_items.len());
-    for i in 0..new_items.len() {
-        rooted_new_items.push(crate::gc_roots::shadow_stack_get(new_item_base + i));
-    }
-    let obj = crate::gc_roots::shadow_stack_get(root_base);
-    let list = &mut *(obj as *mut W_ListObject);
-    let s = start.min(list.length_relaxed());
-    let e = end.min(list.length_relaxed());
-    list.object_splice(s, e - s, &rooted_new_items);
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        return Err("MemoryError");
-    }
-    Ok(())
 }
 
 #[majit_macros::dont_look_inside]
@@ -11202,7 +10611,7 @@ mod tests {
         let source = w_list_new_range(2, 4, 3);
         let destination = w_list_new(Vec::new());
         unsafe {
-            w_list_setslice(destination, 0, 0, source).unwrap();
+            w_list_empty_setslice(destination, source);
             assert_eq!(
                 (*(destination as *const W_ListObject)).strategy,
                 ListStrategy::Range
@@ -12045,15 +11454,8 @@ mod tests {
     }
 
     #[test]
-    fn setslice_and_deleteslice_to_empty_zeros_capacity() {
+    fn deleteslice_to_empty_zeros_capacity() {
         // [3.15-spec] `list_ass_slice_lock_held`: `Py_SIZE(a) + d == 0` is `list_clear`.
-        let empty = w_list_new(Vec::new());
-        let list = w_list_new(vec![w_int_new(1), w_int_new(2), w_int_new(3)]);
-        unsafe {
-            w_list_setslice(list, 0, 3, empty).unwrap();
-            assert_eq!(w_list_len(list), 0);
-            assert_physical_eq_allocated(list, 0);
-        }
         let list = w_list_new(vec![w_int_new(1), w_int_new(2), w_int_new(3)]);
         unsafe {
             w_list_delslice(list, 0, 3);
@@ -12375,28 +11777,6 @@ mod tests {
             assert!(w_list_uses_int_storage(list));
             w_list_append(list, crate::floatobject::w_float_new(2.5));
             assert!(w_list_uses_object_storage(list));
-        }
-    }
-
-    #[test]
-    fn test_int_or_float_setslice_accepts_integer_and_float_strategies() {
-        let list = w_list_new(vec![w_int_new(1), crate::floatobject::w_float_new(4.0)]);
-        let integers = w_list_new(vec![w_int_new(2), w_int_new(3)]);
-        let floats = w_list_new(vec![crate::floatobject::w_float_new(2.5)]);
-        unsafe {
-            w_list_setslice(list, 1, 1, integers).unwrap();
-            assert!(w_list_uses_int_or_float_storage(list));
-            w_list_setslice(list, 1, 3, floats).unwrap();
-            assert!(w_list_uses_int_or_float_storage(list));
-            assert_eq!(w_list_len(list), 3);
-            assert_eq!(
-                crate::floatobject::w_float_get_value(w_list_getitem(list, 1).unwrap()),
-                2.5
-            );
-            assert_eq!(
-                crate::floatobject::w_float_get_value(w_list_getitem(list, 2).unwrap()),
-                4.0
-            );
         }
     }
 
@@ -12791,50 +12171,12 @@ mod tests {
     }
 
     #[test]
-    fn test_delslice_and_setslice_empty_keep_integer_strategy() {
+    fn test_delslice_keeps_integer_strategy() {
         let list = w_list_new(vec![w_int_new(1), w_int_new(2), w_int_new(3)]);
-        let empty = w_list_new(Vec::new());
         unsafe {
             w_list_delslice(list, 0, 3);
             assert!(w_list_uses_int_storage(list));
             assert_eq!(w_list_len(list), 0);
-
-            let list = w_list_new(vec![w_int_new(1), w_int_new(2), w_int_new(3)]);
-            w_list_setslice(list, 0, 3, empty).unwrap();
-            assert!(w_list_uses_int_storage(list));
-            assert_eq!(w_list_len(list), 0);
-        }
-    }
-
-    /// `list[1:2] = list` on each unwrapped strategy: the donor is read before
-    /// the receiver's storage changes.
-    #[test]
-    fn test_setslice_of_itself_keeps_typed_strategy() {
-        let ints = || vec![w_int_new(1), w_int_new(2), w_int_new(3)];
-        let floats = || vec![w_float_new(1.0), w_float_new(2.0), w_float_new(3.0)];
-        let mixed = || vec![w_int_new(1), w_float_new(2.0), w_int_new(3)];
-        for (items, strategy) in [
-            (ints(), ListStrategy::Integer),
-            (floats(), ListStrategy::Float),
-            (mixed(), ListStrategy::IntOrFloat),
-        ] {
-            let list = w_list_new(items);
-            unsafe {
-                assert_eq!((*(list as *const W_ListObject)).strategy, strategy);
-                w_list_setslice(list, 1, 2, list).unwrap();
-                assert_eq!((*(list as *const W_ListObject)).strategy, strategy);
-                let values: Vec<f64> = (0..w_list_len(list))
-                    .map(|i| {
-                        let item = w_list_getitem(list, i as i64).unwrap();
-                        if crate::is_float(item) {
-                            w_float_get_value(item)
-                        } else {
-                            crate::w_int_get_value(item) as f64
-                        }
-                    })
-                    .collect();
-                assert_eq!(values, [1.0, 1.0, 2.0, 3.0, 3.0]);
-            }
         }
     }
 
@@ -13784,7 +13126,7 @@ mod tests {
             let empty = w_list_new(Vec::new());
             let empty_allocated = w_list_allocated(empty);
             assert_eq!(empty_allocated, 0);
-            w_list_setslice(empty, 0, 0, donor).unwrap();
+            w_list_empty_setslice(empty, donor);
             assert_eq!(
                 (*(empty as *const W_ListObject)).strategy,
                 ListStrategy::Integer
@@ -13794,7 +13136,7 @@ mod tests {
 
             let size = w_list_new_with_sizehint(4);
             let sizehint = sizehint_state_value((*(size as *const W_ListObject)).items);
-            w_list_setslice(size, 0, 0, donor).unwrap();
+            w_list_empty_setslice(size, donor);
             assert_eq!(
                 (*(size as *const W_ListObject)).strategy,
                 ListStrategy::Integer

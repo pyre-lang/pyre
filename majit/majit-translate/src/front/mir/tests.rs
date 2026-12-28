@@ -7720,43 +7720,50 @@ fn through_links(graph: &FunctionGraph, var: &Variable) -> Variable {
 }
 
 /// `switch_to_object_strategy` boxes `i64` items through
-/// `boxed_from_ints(&[i64], ..)`, and `splice_rooted_int_items` calls the `i64`
-/// instance of `donor_slice_aliases_receiver<T>(&[T], &[T])`. Each call passes
-/// the word its callee declares (`callparse.py` `getrinputs`): the address of
-/// the items, annotated as an integer.
+/// `boxed_from_ints(&[i64], ..)`, and `ll_find_char` calls the `u8` instance
+/// of `ll_find_char_loop<C>(&[C], ..)`. Each call passes the word its callee
+/// declares (`callparse.py` `getrinputs`): the address of the items,
+/// annotated as an integer.
 #[test]
 fn each_item_slice_call_passes_its_declared_word() {
     use crate::front::mir::value_type_bank;
     use crate::model::{CallTarget, LinkArg, OpKind};
+    use crate::runtime_names::artifacts::{MAJIT_RLIB_ULLBC, OBJECT_ULLBC};
 
-    let Some(object) =
-        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
-    else {
-        return;
-    };
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[object],
-        crate::HostStaticAddrs::default(),
-        &["listobject"],
-        &[
+    for (artifact, module, name, callee_name) in [
+        (
+            OBJECT_ULLBC,
+            "listobject",
             "switch_to_object_strategy",
-            "splice_rooted_int_items",
             "boxed_from_ints",
-        ],
-    )
-    .expect("lower the callers and the callee that is not generic");
-    let bookkeeper = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
-    bookkeeper.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
-    let mut lowered = std::collections::BTreeSet::new();
-    for name in ["switch_to_object_strategy", "splice_rooted_int_items"] {
+        ),
+        (
+            MAJIT_RLIB_ULLBC,
+            "rstr",
+            "ll_find_char",
+            "ll_find_char_loop",
+        ),
+    ] {
+        let Some(llbc) = crate::test_support::load_ullbc_if_present(artifact) else {
+            continue;
+        };
+        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+            &[llbc],
+            crate::HostStaticAddrs::default(),
+            &[module],
+            &[name, callee_name],
+        )
+        .unwrap_or_else(|error| panic!("lower {name} and {callee_name}: {error:?}"));
+        let bookkeeper = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        bookkeeper.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
         let graph = program
             .functions
             .iter()
             .find(|function| function.name == name)
             .unwrap_or_else(|| panic!("{name} lowers"))
             .graph();
-        let ops = window_graph_ops(graph);
-        for op in &ops {
+        let mut reached = false;
+        for op in &window_graph_ops(graph) {
             let OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
@@ -7765,12 +7772,7 @@ fn each_item_slice_call_passes_its_declared_word() {
             else {
                 continue;
             };
-            let Some((leaf, callee_name)) = segments.last().and_then(|leaf| {
-                ["boxed_from_ints", "donor_slice_aliases_receiver"]
-                    .into_iter()
-                    .find(|name| leaf.starts_with(name))
-                    .map(|name| (leaf, name))
-            }) else {
+            let Some(leaf) = segments.last().filter(|leaf| leaf.starts_with(callee_name)) else {
                 continue;
             };
             let Some(LinkArg::Value(src)) = args.first() else {
@@ -7782,7 +7784,7 @@ fn each_item_slice_call_passes_its_declared_word() {
                 .iter()
                 .find(|function| function.name == *leaf)
                 .unwrap_or_else(|| panic!("{leaf} lowers"));
-            lowered.insert(callee_name);
+            reached = true;
             let cells = crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells(
                 callee.graph(),
                 Some(&bookkeeper),
@@ -7795,8 +7797,8 @@ fn each_item_slice_call_passes_its_declared_word() {
                 cells[0]
             );
         }
+        assert!(reached, "{name} calls {callee_name}");
     }
-    assert_eq!(lowered.len(), 2, "both callees are reached: {lowered:?}");
 }
 
 /// `Rvalue::Len` of leftover `&[u32]` is the pair length word.

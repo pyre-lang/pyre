@@ -272,44 +272,6 @@ impl FloatArray {
         self.as_mut_slice().reverse();
     }
 
-    pub fn splice(&mut self, start: usize, remove_count: usize, new_values: &[f64]) {
-        let old_len = self.len_relaxed();
-        let s = start.min(old_len);
-        let slicelength = remove_count.min(old_len - s);
-        let len2 = new_values.len();
-        let new_len = old_len - slicelength + len2;
-        if len2 > slicelength {
-            if new_len > self.capacity() {
-                self.grow(new_len);
-                if crate::gc_hook::gc_alloc_failed_pending() {
-                    return;
-                }
-            }
-            unsafe {
-                let base = self.base();
-                std::ptr::copy(
-                    base.add(s + slicelength),
-                    base.add(s + len2),
-                    old_len - s - slicelength,
-                );
-            }
-            self.set_len_relaxed(new_len);
-        } else if slicelength > len2 {
-            unsafe {
-                let base = self.base();
-                std::ptr::copy(
-                    base.add(s + slicelength),
-                    base.add(s + len2),
-                    old_len - s - slicelength,
-                );
-            }
-            self.set_len_relaxed(new_len);
-        }
-        if len2 > 0 {
-            self.as_mut_slice()[s..s + len2].copy_from_slice(new_values);
-        }
-    }
-
     pub fn drain(&mut self, range: std::ops::Range<usize>) {
         let start = range.start;
         let end = range.end;
