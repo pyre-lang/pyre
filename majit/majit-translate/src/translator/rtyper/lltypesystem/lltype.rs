@@ -20,7 +20,7 @@
 
 use parking_lot::Mutex;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -51,6 +51,9 @@ thread_local! {
 
     /// `TLS.seeing` of `saferecursive`: the calls that are running.
     static TLS_SEEING: RefCell<Vec<(&'static str, u64)>> = const { RefCell::new(Vec::new()) };
+
+    /// `TLS.seeing_eq` of `safe_equal`: the pairs that are being compared.
+    static TLS_SEEING_EQ: RefCell<HashSet<(u64, u64)>> = RefCell::new(HashSet::new());
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -822,6 +825,24 @@ fn saferecursive(func: &'static str, id: u64, body: impl FnOnce() -> String) -> 
     body()
 }
 
+/// `safe_equal` (`lltype.py`): a comparison of the same two containers that is
+/// already running answers true, which ends the walk of a cyclic type.
+fn safe_equal(left: &ContainerId, right: &ContainerId, body: impl FnOnce() -> bool) -> bool {
+    /// The `finally` of `safe_equal`.
+    struct Seeing((u64, u64));
+    impl Drop for Seeing {
+        fn drop(&mut self) {
+            TLS_SEEING_EQ.with(|seeing| seeing.borrow_mut().remove(&self.0));
+        }
+    }
+    let seeingkey = (left.0, right.0);
+    if !TLS_SEEING_EQ.with(|seeing| seeing.borrow_mut().insert(seeingkey)) {
+        return true;
+    }
+    let _seeing = Seeing(seeingkey);
+    body()
+}
+
 /// `str(T)`.
 impl fmt::Display for LowLevelType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1201,48 +1222,21 @@ pub enum LowLevelType {
 
 impl PartialEq for LowLevelType {
     fn eq(&self, other: &Self) -> bool {
-        // Cycle short-circuit: two ForwardReferences sharing the
-        // same Arc compare equal without descending into resolved
-        // types (closes `OBJECT_VTABLE → instantiate → OBJECTPTR →
-        // OBJECT → CLASSTYPE → OBJECT_VTABLE`).
-        if let (LowLevelType::ForwardReference(left_fwd), LowLevelType::ForwardReference(right_fwd)) =
+        if let (LowLevelType::ForwardReference(left), LowLevelType::ForwardReference(right)) =
             (self, other)
-            && Arc::ptr_eq(&left_fwd.target, &right_fwd.target)
         {
-            return true;
+            return left == right;
         }
-        // Saferecursive guard — when one side is a ForwardReference
-        // and we're already comparing it elsewhere on the stack
-        // (cycle through the resolved type), short-circuit to `true`.
-        // Mirrors RPython `saferecursive(safe_equal, True)` from
-        // `lltype.py` — re-entering the same comparison means
-        // the outer call hasn't returned False, so the optimistic
-        // cycle assumption is "equal". The re-entry case happens for
-        // `Struct == ForwardReference` asymmetric pairs where the
-        // Struct contains a Ptr looping back to the same fwd.
-        if let LowLevelType::ForwardReference(forward_ref) = self
-            && let Some(real) = forward_ref.resolved()
+        // A resolved forward reference is its real container.
+        if let LowLevelType::ForwardReference(left) = self
+            && let Some(real) = left.resolved()
         {
-            let id = Arc::as_ptr(&forward_ref.target) as *const _ as usize;
-            if FORWARD_REF_EQ_GUARD.with(|g| g.borrow().contains(&id)) {
-                return true;
-            }
-            FORWARD_REF_EQ_GUARD.with(|g| g.borrow_mut().insert(id));
-            let r = real == *other;
-            FORWARD_REF_EQ_GUARD.with(|g| g.borrow_mut().remove(&id));
-            return r;
+            return real == *other;
         }
-        if let LowLevelType::ForwardReference(forward_ref) = other
-            && let Some(real) = forward_ref.resolved()
+        if let LowLevelType::ForwardReference(right) = other
+            && let Some(real) = right.resolved()
         {
-            let id = Arc::as_ptr(&forward_ref.target) as *const _ as usize;
-            if FORWARD_REF_EQ_GUARD.with(|g| g.borrow().contains(&id)) {
-                return true;
-            }
-            FORWARD_REF_EQ_GUARD.with(|g| g.borrow_mut().insert(id));
-            let r = *self == real;
-            FORWARD_REF_EQ_GUARD.with(|g| g.borrow_mut().remove(&id));
-            return r;
+            return *self == real;
         }
         match (self, other) {
             (LowLevelType::Void, LowLevelType::Void)
@@ -1260,16 +1254,19 @@ impl PartialEq for LowLevelType {
             | (LowLevelType::UniChar, LowLevelType::UniChar)
             | (LowLevelType::Address, LowLevelType::Address) => true,
             (LowLevelType::Number(left), LowLevelType::Number(right)) => left == right,
-            (LowLevelType::Func(left), LowLevelType::Func(right)) => left == right,
-            (LowLevelType::Struct(left), LowLevelType::Struct(right)) => left == right,
-            (LowLevelType::Array(left), LowLevelType::Array(right)) => left == right,
+            (LowLevelType::Func(left), LowLevelType::Func(right)) => {
+                safe_equal(&left._id, &right._id, || left == right)
+            }
+            (LowLevelType::Struct(left), LowLevelType::Struct(right)) => {
+                safe_equal(&left._id, &right._id, || left == right)
+            }
+            (LowLevelType::Array(left), LowLevelType::Array(right)) => {
+                safe_equal(&left._id, &right._id, || left == right)
+            }
             (LowLevelType::FixedSizeArray(left), LowLevelType::FixedSizeArray(right)) => {
-                left == right
+                safe_equal(&left._id, &right._id, || left == right)
             }
             (LowLevelType::Opaque(left), LowLevelType::Opaque(right)) => left == right,
-            (LowLevelType::ForwardReference(left), LowLevelType::ForwardReference(right)) => {
-                left == right
-            }
             (LowLevelType::Ptr(left), LowLevelType::Ptr(right)) => left == right,
             (LowLevelType::InteriorPtr(left), LowLevelType::InteriorPtr(right)) => left == right,
             _ => false,
@@ -5185,13 +5182,6 @@ pub fn typeOf_value(value: &LowLevelValue) -> ConcretetypePlaceholder {
     }
 }
 
-/// RPython `safe_equal(x, y)` (`lltype.py`). The Rust port routes
-/// recursion-sensitive low-level comparisons through their own `PartialEq`
-/// implementations, so this public helper is the same equality surface.
-pub fn safe_equal<T: PartialEq>(x: &T, y: &T) -> bool {
-    x == y
-}
-
 /// RPython `isCompatibleType(TYPE1, TYPE2)` (`lltype.py`):
 /// dispatches to `TYPE1._is_compatible(TYPE2)`. The Rust port folds
 /// `LowLevelType._is_compatible = __eq__` into [`PartialEq`].
@@ -6263,30 +6253,12 @@ impl ForwardReference {
 
 impl PartialEq for ForwardReference {
     fn eq(&self, other: &Self) -> bool {
-        // Identity short-circuit: clones of the same `ForwardReference`
-        // share the `Arc<Mutex<_>>` target, so pointer equality on the
-        // Arc proves equivalence without recursing into the resolved
-        // type — required to break cycles like `OBJECT_VTABLE →
-        // OBJECTPTR → OBJECT → CLASSTYPE → OBJECT_VTABLE` (the
-        // `instantiate` funcptr field closes the cycle and structural
-        // recursion through `resolved == resolved` would not terminate).
+        // Clones of one forward reference are the same upstream object.
         if Arc::ptr_eq(&self.target, &other.target) {
             return true;
         }
         match (self.resolved(), other.resolved()) {
-            (Some(left), Some(right)) => {
-                let id = Arc::as_ptr(&self.target) as *const _ as usize;
-                if FORWARD_REF_EQ_GUARD.with(|g| g.borrow().contains(&id)) {
-                    // Already comparing this fwd elsewhere on the
-                    // stack — short-circuit to `true` per RPython
-                    // `saferecursive(safe_equal, True)` (lltype.py).
-                    return true;
-                }
-                FORWARD_REF_EQ_GUARD.with(|g| g.borrow_mut().insert(id));
-                let r = left == right;
-                FORWARD_REF_EQ_GUARD.with(|g| g.borrow_mut().remove(&id));
-                r
-            }
+            (Some(left), Some(right)) => left == right,
             (Some(_), None) | (None, Some(_)) => false,
             (None, None) => self._gckind == other._gckind,
         }
@@ -6296,13 +6268,6 @@ impl PartialEq for ForwardReference {
 impl Eq for ForwardReference {}
 
 thread_local! {
-    /// TLS-based saferecursive guard. Tracks the set of
-    /// `ForwardReference` Arc pointers currently being compared / hashed
-    /// on this thread's stack, so re-entry on the same `Arc` short-
-    /// circuits to identity comparison / identity hashing instead of
-    /// recursing forever through a cyclic type graph.
-    static FORWARD_REF_EQ_GUARD: std::cell::RefCell<std::collections::HashSet<usize>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
     /// `TLS.nested_hash_level` (`lltype.py`).
     static NESTED_HASH_LEVEL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -9092,7 +9057,6 @@ mod tests {
 
     #[test]
     fn public_type_helpers_follow_upstream_names() {
-        assert!(safe_equal(&LowLevelType::Signed, &LowLevelType::Signed));
         assert!(isCompatibleType(
             &LowLevelType::Signed,
             &LowLevelType::Signed
@@ -10231,6 +10195,40 @@ mod tests {
         let lhs = LowLevelType::ForwardReference(Box::new(fwd_a));
         let rhs = LowLevelType::ForwardReference(Box::new(fwd_b));
         assert_eq!(lhs, rhs);
+    }
+
+    /// `safe_equal` answers true only for the pair that is being compared: the
+    /// same type against another partner is compared for real.
+    #[test]
+    fn a_cyclic_type_is_compared_again_with_another_partner() {
+        let ptr_to = |fwd: &ForwardReference| {
+            LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::ForwardReference(fwd.clone()),
+            }))
+        };
+        let other = ForwardReference::gc();
+        other
+            .r#become(LowLevelType::Struct(Box::new(Struct::gc(
+                "Other",
+                vec![("x".into(), LowLevelType::Signed)],
+            ))))
+            .unwrap();
+        let node = |second: Option<&ForwardReference>| {
+            let fwd = ForwardReference::gc();
+            let fields = vec![
+                ("a".into(), ptr_to(&fwd)),
+                ("b".into(), ptr_to(second.unwrap_or(&fwd))),
+            ];
+            fwd.r#become(LowLevelType::Struct(Box::new(Struct::gc("S", fields))))
+                .unwrap();
+            LowLevelType::ForwardReference(Box::new(fwd))
+        };
+        let same = node(None);
+        let different = node(Some(&other));
+        assert_eq!(same, node(None));
+        assert_ne!(same, different);
+        assert_ne!(different, same);
+        assert_ne!(same.become_container(), different.become_container());
     }
 
     #[test]
