@@ -26123,12 +26123,13 @@ pub(in crate::front::mir) fn option_payload_tuple_suffix(recv_ty: &TyRef, llbc: 
 /// `tyref_tuple_suffix`. [`strip_ty_indirections`] leaves a `Ref` in place
 /// so [`render_adt_type_args`] can keep `&` on a raw-storage referent.
 pub(in crate::front::mir) fn payload_tuple_suffix(payload: &TyRef, llbc: &Llbc) -> String {
-    let Some(node) = tyref_node(payload, llbc)
-        .and_then(|n| strip_ty_indirections(n, llbc))
-        .cloned()
-    else {
+    let Some(node) = tyref_node(payload, llbc) else {
         return String::new();
     };
+    // A unit type kind is a bare string (`{"Value":[id,"Never"]}`), which has
+    // no object node to strip down to. The item still counts: `TupleRepr` of
+    // one Void item is a struct pointer, and only `()` is Void.
+    let node = strip_ty_indirections(node, llbc).unwrap_or(node).clone();
     let wrapper = serde_json::json!({
         "Adt": {
             "id": 0, "builtin": "Tuple",
