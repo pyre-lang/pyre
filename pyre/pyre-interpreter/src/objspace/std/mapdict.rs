@@ -3988,23 +3988,12 @@ unsafe fn _set_mapdict_storage_and_map(
             as *mut pyre_object::object_array::ItemsBlock;
         let old = pyre_object::gc_roots::shadow_stack_get(base + 3)
             as *mut pyre_object::object_array::ItemsBlock;
-        let block = if pyre_object::object_array::items_block_capacity(storage)
-            >= pyre_object::object_array::items_block_capacity(old)
-        {
+        let len = pyre_object::object_array::items_block_capacity(storage);
+        let cap = pyre_object::object_array::items_block_capacity(old);
+        let block = if len >= cap {
             storage
         } else {
-            let cap = pyre_object::object_array::items_block_capacity(old);
-            let map = pyre_object::gc_roots::shadow_stack_get(base + 1) as MapRef;
-            let needed = (*map).storage_needed();
-            let values: &[PyObjectRef] = if storage.is_null() || needed == 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(
-                    pyre_object::object_array::items_block_items_base(storage),
-                    needed,
-                )
-            };
-            let fresh = pyre_object::object_array::alloc_instance_items_block(values, cap);
+            let fresh = pyre_object::object_array::grow_list_items_block_gc(storage, cap, len);
             if pyre_object::gc_hook::gc_alloc_failed_pending() && fresh.is_null() {
                 return;
             }
@@ -6885,7 +6874,7 @@ pub unsafe fn instance_walk_boxed_storage(obj: PyObjectRef, f: &mut dyn FnMut(*m
 /// `_getusercls` layout (`typedef.py`), not on the builtin base.
 ///
 /// `storage` is a GC-managed `ItemsBlock` (`PY_OBJECT_ARRAY_GC_TYPE_ID`,
-/// nursery-born by `alloc_mapdict_storage_block`), so the collector reaches
+/// nursery-born by `ll_new_items_array`), so the collector reaches
 /// its slots through this trace and through the block's own array walk:
 /// [`instance_walk_boxed_storage`] forwards the `storage` reference itself and
 /// then every slot in `0..capacity` in place.  It consults no map — an
