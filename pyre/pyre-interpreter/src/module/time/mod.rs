@@ -22,28 +22,28 @@ crate::py_module! {
             pyre_object::w_str_new("UTC"),
         ]),
     },
-    functions: {
-        "time"         / 0 = t::time,
-        "time_ns"      / 0 = t::time_ns,
-        "monotonic"    / 0 = t::monotonic,
-        "monotonic_ns" / 0 = t::monotonic_ns,
-        "sleep"        / 1 = t::sleep,
-        "perf_counter" / 0 = t::perf_counter,
-        "perf_counter_ns" / 0 = t::perf_counter_ns,
-        "process_time" / 0 = t::process_time,
-        "process_time_ns" / 0 = t::process_time_ns,
-        "_get_time_info" / 2 = t::get_time_info,
-        "localtime"    / * = t::localtime,
-        "gmtime"       / * = t::gmtime,
-        "strftime"     / * = t::strftime,
-        "mktime"       / 1 = t::mktime,
-        "asctime"      / * = t::asctime,
-        "ctime"        / * = t::ctime,
+    interp2app: {
+        "time"            => t::time,
+        "time_ns"         => t::time_ns,
+        "monotonic"       => t::monotonic,
+        "monotonic_ns"    => t::monotonic_ns,
+        "sleep"           => t::sleep,
+        "perf_counter"    => t::perf_counter,
+        "perf_counter_ns" => t::perf_counter_ns,
+        "process_time"    => t::process_time,
+        "process_time_ns" => t::process_time_ns,
+        "_get_time_info"  => t::get_time_info,
+        "localtime"       => t::localtime,
+        "gmtime"          => t::gmtime,
+        "strftime"        => t::strftime,
+        "mktime"          => t::mktime,
+        "asctime"         => t::asctime,
+        "ctime"           => t::ctime,
         // `strptime`/`get_clock_info` are `app_time.py` app-level functions,
         // demoted here to non-binding module builtins: stored on a class they
         // do not bind, and they take positional arguments only.
-        "strptime"     / * = t::strptime,
-        "get_clock_info" / * = t::get_clock_info,
+        "strptime"        => t::strptime,
+        "get_clock_info"  => t::get_clock_info,
     },
     extra_init: |ns| {
         // POSIX clock identifiers + clock_gettime / clock_getres
@@ -52,17 +52,32 @@ crate::py_module! {
         #[cfg(all(unix, feature = "host_env"))]
         {
             if majit_rlib::rtime::HAS_CLOCK_GETTIME_RUNTIME {
-                crate::__pyre_store!(ns, "clock_gettime", crate::make_builtin_function_with_arity("clock_gettime", t::clock_gettime, 1));
-                crate::__pyre_store!(ns, "clock_gettime_ns", crate::make_builtin_function_with_arity("clock_gettime_ns", t::clock_gettime_ns, 1));
+                crate::__pyre_store!(ns, "clock_gettime", crate::gateway::with_module(
+                    "time",
+                    crate::interp2app!("clock_gettime", t::clock_gettime),
+                ));
+                crate::__pyre_store!(ns, "clock_gettime_ns", crate::gateway::with_module(
+                    "time",
+                    crate::interp2app!("clock_gettime_ns", t::clock_gettime_ns),
+                ));
                 #[cfg(not(target_os = "redox"))]
                 {
-                    crate::__pyre_store!(ns, "clock_getres", crate::make_builtin_function_with_arity("clock_getres", t::clock_getres, 1));
+                    crate::__pyre_store!(ns, "clock_getres", crate::gateway::with_module(
+                        "time",
+                        crate::interp2app!("clock_getres", t::clock_getres),
+                    ));
                     // clock_settime{,_ns} set the system clock (a privileged
                     // syscall that escapes mediation); omit them under sandbox.
                     #[cfg(not(feature = "sandbox"))]
                     {
-                        crate::__pyre_store!(ns, "clock_settime", crate::make_builtin_function_with_arity("clock_settime", t::clock_settime, 2));
-                        crate::__pyre_store!(ns, "clock_settime_ns", crate::make_builtin_function_with_arity("clock_settime_ns", t::clock_settime_ns, 2));
+                        crate::__pyre_store!(ns, "clock_settime", crate::gateway::with_module(
+                            "time",
+                            crate::interp2app!("clock_settime", t::clock_settime),
+                        ));
+                        crate::__pyre_store!(ns, "clock_settime_ns", crate::gateway::with_module(
+                            "time",
+                            crate::interp2app!("clock_settime_ns", t::clock_settime_ns),
+                        ));
                     }
                 }
                 // `Module` walks `rtime.ALL_DEFINED_CLOCKS` and wraps each.
@@ -85,8 +100,14 @@ crate::py_module! {
                 // `interp_time.HAS_THREAD_TIME` on POSIX:
                 // `HAS_CLOCK_GETTIME_RUNTIME and CLOCK_PROCESS_CPUTIME_ID is not None`.
                 if majit_rlib::rtime::CLOCK_PROCESS_CPUTIME_ID.is_some() {
-                    crate::__pyre_store!(ns, "thread_time", crate::make_builtin_function_with_arity("thread_time", t::thread_time, 0));
-                    crate::__pyre_store!(ns, "thread_time_ns", crate::make_builtin_function_with_arity("thread_time_ns", t::thread_time_ns, 0));
+                    crate::__pyre_store!(ns, "thread_time", crate::gateway::with_module(
+                        "time",
+                        crate::interp2app!("thread_time", t::thread_time),
+                    ));
+                    crate::__pyre_store!(ns, "thread_time_ns", crate::gateway::with_module(
+                        "time",
+                        crate::interp2app!("thread_time_ns", t::thread_time_ns),
+                    ));
                 }
             }
         }
@@ -102,7 +123,10 @@ crate::py_module! {
             // `_init_timezone` can collect. `with_roots!` reloads this
             // caller's `ns` after that call; the `tzset` store uses that word.
             pyre_object::with_roots!(ns => t::init_timezone(ns));
-            crate::__pyre_store!(ns, "tzset", crate::make_builtin_function_with_arity("tzset", t::tzset, 0));
+            crate::__pyre_store!(ns, "tzset", crate::gateway::with_module(
+                "time",
+                crate::interp2app!("tzset", t::tzset),
+            ));
         }
         // Windows `_init_timezone` calls `_tzset` then `_get_timezone` /
         // `_get_daylight` / `_get_tzname` from the same CRT.  `tzset` stays
@@ -118,8 +142,14 @@ crate::py_module! {
             // `GetThreadTimes` is unconditional on Windows, so `thread_time`
             // is published there for the same reason the Unix arm publishes
             // it wherever `CLOCK_THREAD_CPUTIME_ID` exists.
-            crate::__pyre_store!(ns, "thread_time", crate::make_builtin_function_with_arity("thread_time", t::thread_time, 0));
-            crate::__pyre_store!(ns, "thread_time_ns", crate::make_builtin_function_with_arity("thread_time_ns", t::thread_time_ns, 0));
+            crate::__pyre_store!(ns, "thread_time", crate::gateway::with_module(
+                "time",
+                crate::interp2app!("thread_time", t::thread_time),
+            ));
+            crate::__pyre_store!(ns, "thread_time_ns", crate::gateway::with_module(
+                "time",
+                crate::interp2app!("thread_time_ns", t::thread_time_ns),
+            ));
         }
         // localtime/mktime/ctime/strftime consult $TZ + /etc/localtime (and
         // the LC_TIME locale DB), reading host state outside the controller;

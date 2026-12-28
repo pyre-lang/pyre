@@ -300,16 +300,16 @@ fn time_impl(w_info: PyObjectRef) -> Result<std::time::Duration, crate::PyError>
 }
 
 /// time.time() → float (seconds since epoch)
-pub fn time(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn time() -> Result<PyObjectRef, crate::PyError> {
     Ok(floatobject::w_float_new(
         time_impl(pyre_object::PY_NULL)?.as_secs_f64(),
     ))
 }
 
 /// time.time_ns() → int (nanoseconds since epoch)
-pub fn time_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn time_ns() -> Result<PyObjectRef, crate::PyError> {
     Ok(w_int_new(time_impl(pyre_object::PY_NULL)?.as_nanos() as i64))
 }
 
@@ -320,8 +320,8 @@ pub fn time_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 /// platform's monotonic clock on every Rust target, so the fallback
 /// preserves `time.monotonic`'s non-decreasing guarantee even when the
 /// syscall is unavailable.
-pub fn monotonic(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn monotonic() -> Result<PyObjectRef, crate::PyError> {
     Ok(floatobject::w_float_new(monotonic_seconds()))
 }
 
@@ -334,14 +334,9 @@ pub fn monotonic(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 /// unconverted argument ↔ PyPy `time_sleep` raises none; evidence:
 /// `test_audit.py` `test_time` expects `("time.sleep", "0")`, `"0.0625"` and
 /// `"-1"`, and `test_time_fail` expects a failing hook to abort the call.
-pub fn sleep(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() != 1 {
-        return Err(crate::PyError::type_error(format!(
-            "sleep() takes exactly one argument ({} given)",
-            args.len()
-        )));
-    }
-    let mut w_secs = args[0];
+#[crate::pyre_function]
+pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
+    let mut w_secs = object;
     pyre_object::with_roots!(w_secs => {
         crate::module::sys::vm::audit("time.sleep", &[w_secs])
     })?;
@@ -464,8 +459,8 @@ pub fn sleep(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 /// Shares `monotonic_seconds()` with `time.monotonic`; the two clocks
 /// are nominally separate but pyre exposes the same monotonic source so
 /// that `perf_counter` is also non-decreasing across calls.
-pub fn perf_counter(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn perf_counter() -> Result<PyObjectRef, crate::PyError> {
     Ok(floatobject::w_float_new(monotonic_seconds()))
 }
 
@@ -490,16 +485,16 @@ pub(crate) fn monotonic_nanos() -> i128 {
 }
 
 /// time.monotonic_ns() → int
-pub fn monotonic_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn monotonic_ns() -> Result<PyObjectRef, crate::PyError> {
     Ok(w_int_new(monotonic_nanos() as i64))
 }
 
 /// time.perf_counter_ns() → int
 ///
 /// Shares the monotonic nanosecond source with `time.perf_counter`.
-pub fn perf_counter_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn perf_counter_ns() -> Result<PyObjectRef, crate::PyError> {
     Ok(w_int_new(monotonic_nanos() as i64))
 }
 
@@ -577,27 +572,18 @@ fn other_clock_info(name: &str) -> Result<(&'static str, bool, bool), crate::PyE
 /// `interp_time.py _get_time_info` — fill the app-level namespace
 /// used by `time.get_clock_info`.  The observable fields follow Python 3.14;
 /// all clocks exposed by pyre have nanosecond representation internally.
-pub fn get_time_info(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    // The registered arity is only a dispatch hint, so the positional count
-    // is enforced here rather than by the caller.
-    if args.len() != 2 {
-        let message = match args.len() {
-            0 => "_get_time_info() missing 2 required positional arguments: 'name' and 'info'"
-                .to_string(),
-            1 => "_get_time_info() missing 1 required positional argument: 'info'".to_string(),
-            n => format!("_get_time_info() takes 2 positional arguments but {n} were given"),
-        };
-        return Err(crate::PyError::type_error(message));
-    }
-    let name_obj = args[0];
-    let info = args[1];
-    if unsafe { !pyre_object::is_str(name_obj) } {
+#[crate::pyre_function]
+pub fn get_time_info(
+    name: PyObjectRef,
+    mut info: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { !pyre_object::is_str(name) } {
+        let ty = pyre_object::with_roots!(info => crate::type_methods::arg_type_name(name));
         return Err(crate::PyError::type_error(format!(
-            "time._get_time_info() argument 1 must be str, not {}",
-            crate::type_methods::arg_type_name(name_obj)
+            "time._get_time_info() argument 1 must be str, not {ty}"
         )));
     }
-    let name = unsafe { pyre_object::w_str_get_wtf8(name_obj) };
+    let name = unsafe { pyre_object::w_str_get_wtf8(name) };
     let name_str = name.as_str().unwrap_or_default();
     match name_str {
         "time" => {
@@ -851,29 +837,29 @@ fn thread_time_nanos() -> Result<i128, crate::PyError> {
 
 /// time.thread_time() → float
 #[cfg(all(windows, feature = "host_env"))]
-pub fn thread_time(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn thread_time() -> Result<PyObjectRef, crate::PyError> {
     Ok(floatobject::w_float_new(thread_time_nanos()? as f64 * 1e-9))
 }
 
 /// time.thread_time_ns() → int
 #[cfg(all(windows, feature = "host_env"))]
-pub fn thread_time_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn thread_time_ns() -> Result<PyObjectRef, crate::PyError> {
     Ok(w_int_new(thread_time_nanos()? as i64))
 }
 
 /// time.process_time() → float
 ///
 /// Process time for profiling: sum of the kernel and user-space CPU time.
-pub fn process_time(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn process_time() -> Result<PyObjectRef, crate::PyError> {
     process_time_impl(pyre_object::PY_NULL, false)
 }
 
 /// time.process_time_ns() → int
-pub fn process_time_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn process_time_ns() -> Result<PyObjectRef, crate::PyError> {
     process_time_impl(pyre_object::PY_NULL, true)
 }
 
@@ -911,32 +897,40 @@ fn thread_time_nanos() -> Result<i128, crate::PyError> {
 ///
 /// Thread time for profiling: sum of the kernel and user-space CPU time.
 #[cfg(all(unix, feature = "host_env"))]
-pub fn thread_time(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn thread_time() -> Result<PyObjectRef, crate::PyError> {
     Ok(floatobject::w_float_new(thread_time_nanos()? as f64 * 1e-9))
 }
 
 /// time.thread_time_ns() → int
 #[cfg(all(unix, feature = "host_env"))]
-pub fn thread_time_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn thread_time_ns() -> Result<PyObjectRef, crate::PyError> {
     Ok(w_int_new(thread_time_nanos()? as i64))
+}
+
+/// `clk_id='c_int'` of `clock_gettime` and `clock_gettime_ns`.
+///
+/// [3.15-spec] `time_clockid_converter` ↔ PyPy `c_int_w` — every failed
+/// conversion, an overflow and an error of `__index__` included, is the same
+/// TypeError. `builtin_gateway_argument_binding.py` asserts it.
+#[cfg(all(unix, feature = "host_env"))]
+fn clockid_w(mut w_clk_id: PyObjectRef) -> Result<majit_rlib::rffi::SIGNED, crate::PyError> {
+    match pyre_object::with_roots!(w_clk_id => crate::baseobjspace::getargs_int_w(w_clk_id)) {
+        Ok(id) => Ok(id as majit_rlib::rffi::SIGNED),
+        Err(_) => Err(crate::PyError::type_error(format!(
+            "clk_id should be integer, not {}",
+            crate::type_methods::arg_type_name(w_clk_id)
+        ))),
+    }
 }
 
 /// time.clock_gettime(clk_id) → float seconds
 #[cfg(all(unix, feature = "host_env"))]
-pub fn clock_gettime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.is_empty() {
-        return Err(crate::PyError::type_error(
-            "clock_gettime() missing argument",
-        ));
-    }
-    if !unsafe { is_int(args[0]) } {
-        return Err(crate::PyError::type_error("clock id must be an integer"));
-    }
-    let mut w_clk_id = args[0];
-    let id = unsafe { w_int_get_value(w_clk_id) } as majit_rlib::rffi::SIGNED;
-    let ts = pyre_object::with_roots!(w_clk_id => clock_gettime_timespec(id)).map_err(|errno| {
+#[crate::pyre_function]
+pub fn clock_gettime(clk_id: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
+    let id = clockid_w(clk_id)?;
+    let ts = clock_gettime_timespec(id).map_err(|errno| {
         crate::PyError::os_error_with_errno(
             errno,
             format!(
@@ -950,18 +944,10 @@ pub fn clock_gettime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
 
 /// time.clock_gettime_ns(clk_id) → int nanoseconds
 #[cfg(all(unix, feature = "host_env"))]
-pub fn clock_gettime_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.is_empty() {
-        return Err(crate::PyError::type_error(
-            "clock_gettime_ns() missing argument",
-        ));
-    }
-    if !unsafe { is_int(args[0]) } {
-        return Err(crate::PyError::type_error("clock id must be an integer"));
-    }
-    let mut w_clk_id = args[0];
-    let id = unsafe { w_int_get_value(w_clk_id) } as majit_rlib::rffi::SIGNED;
-    let ts = pyre_object::with_roots!(w_clk_id => clock_gettime_timespec(id)).map_err(|errno| {
+#[crate::pyre_function]
+pub fn clock_gettime_ns(clk_id: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
+    let id = clockid_w(clk_id)?;
+    let ts = clock_gettime_timespec(id).map_err(|errno| {
         crate::PyError::os_error_with_errno(
             errno,
             format!(
@@ -988,15 +974,14 @@ pub fn clock_gettime_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     not(target_os = "redox"),
     not(feature = "sandbox")
 ))]
-pub fn clock_settime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() != 2 {
-        return Err(crate::PyError::type_error(format!(
-            "clock_settime() takes exactly 2 arguments ({} given)",
-            args.len()
-        )));
-    }
-    let mut w_clk_id = args[0];
-    let mut w_when = args[1];
+#[crate::pyre_function]
+pub fn clock_settime(
+    clk_id: PyObjectRef,
+    time: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let mut w_clk_id = clk_id;
+    let mut w_when = time;
     let id = pyre_object::with_roots!(w_clk_id, w_when => {
         crate::baseobjspace::getargs_int_w(w_clk_id)
     })?;
@@ -1030,29 +1015,28 @@ pub fn clock_settime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     not(target_os = "redox"),
     not(feature = "sandbox")
 ))]
-pub fn clock_settime_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() < 2 {
-        return Err(crate::PyError::type_error(
-            "clock_settime_ns() requires 2 arguments",
-        ));
-    }
-    if !unsafe { is_int(args[0]) } || !unsafe { is_int(args[1]) } {
-        return Err(crate::PyError::type_error(
-            "clock_settime_ns: clock id and time must be integers",
-        ));
-    }
-    let mut w_clk_id = args[0];
-    let mut w_when = args[1];
-    let id = unsafe { w_int_get_value(w_clk_id) } as majit_rlib::rffi::SIGNED;
-    let ns = unsafe { w_int_get_value(w_when) };
+#[crate::pyre_function]
+pub fn clock_settime_ns(
+    clk_id: PyObjectRef,
+    time: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let mut w_when = time;
+    let id = pyre_object::with_roots!(w_when => crate::baseobjspace::getargs_int_w(clk_id))?;
+    let ns = match crate::baseobjspace::space_index(w_when).and_then(crate::baseobjspace::int_w) {
+        Err(err) if err.kind == crate::PyErrorKind::OverflowError => {
+            return Err(crate::PyError::overflow_error(
+                "Python int too large to convert to C int64_t",
+            ));
+        }
+        ns => ns?,
+    };
     // `tv_sec = ns // 10**9`, `tv_nsec = ns % 10**9` (Python floor div/mod,
     // so a negative `ns` normalises to a non-negative `tv_nsec`).
     let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
     ts.c_tv_sec = ns.div_euclid(1_000_000_000) as _;
     ts.c_tv_nsec = ns.rem_euclid(1_000_000_000) as _;
-    let ret = pyre_object::with_roots!(w_clk_id, w_when => unsafe {
-        majit_rlib::rtime::c_clock_settime(id as _, &mut ts)
-    });
+    let ret = unsafe { majit_rlib::rtime::c_clock_settime(id as _, &mut ts) };
     if ret != 0 {
         let errno = majit_rlib::rposix::get_saved_errno();
         return Err(crate::PyError::os_error_with_errno(
@@ -1068,21 +1052,11 @@ pub fn clock_settime_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
 
 /// time.clock_getres(clk_id) → float seconds
 #[cfg(all(unix, feature = "host_env", not(target_os = "redox")))]
-pub fn clock_getres(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.is_empty() {
-        return Err(crate::PyError::type_error(
-            "clock_getres() missing argument",
-        ));
-    }
-    if !unsafe { is_int(args[0]) } {
-        return Err(crate::PyError::type_error("clock id must be an integer"));
-    }
-    let mut w_clk_id = args[0];
-    let id = unsafe { w_int_get_value(w_clk_id) } as majit_rlib::rffi::SIGNED;
+#[crate::pyre_function]
+pub fn clock_getres(clk_id: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
+    let id = crate::baseobjspace::getargs_int_w(clk_id)?;
     let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
-    let ret = pyre_object::with_roots!(w_clk_id => unsafe {
-        majit_rlib::rtime::c_clock_getres(id as _, &mut ts)
-    });
+    let ret = unsafe { majit_rlib::rtime::c_clock_getres(id as _, &mut ts) };
     if ret != 0 {
         let errno = majit_rlib::rposix::get_saved_errno();
         return Err(crate::PyError::os_error_with_errno(
@@ -1734,8 +1708,8 @@ pub(crate) fn init_timezone(ns: PyObjectRef) {
 /// `interp_time.py tzset` — ask libc to reread `TZ`, then refresh
 /// the values installed by `_init_timezone`.
 #[cfg(unix)]
-pub fn tzset(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let _ = args;
+#[crate::pyre_function]
+pub fn tzset() -> Result<PyObjectRef, crate::PyError> {
     unsafe { majit_rlib::rtime::c_tzset() };
     if let Some(module) = crate::importing::get_sys_module("time") {
         let ns = unsafe { pyre_object::w_module_get_w_dict(module) };
@@ -1951,138 +1925,156 @@ fn _tm_to_tuple(tm: &c_tm) -> PyObjectRef {
     )
 }
 
-/// `interp_time.py _get_inttime` — extract integral epoch seconds
-/// from an optional real argument (None/absent means now), rejecting NaN and
-/// values that lose at least one second when cast to the platform time_t.
-fn _get_seconds(args: &[PyObjectRef]) -> Result<time_t, crate::PyError> {
-    if let Some(&arg) = args.first() {
-        unsafe {
-            if !is_none(arg) {
-                let seconds = crate::baseobjspace::float_w(arg)?;
-                if seconds.is_nan() {
-                    return Err(crate::PyError::value_error(
-                        "Invalid value Nan (not a number)",
-                    ));
-                }
-                // Rust's float-to-int cast saturates.  Guard the boundary
-                // explicitly, then retain PyPy's lost-whole-second check.
-                if seconds >= i64::MAX as f64 || seconds < i64::MIN as f64 {
-                    return Err(crate::PyError::overflow_error(
-                        "timestamp out of range for platform time_t",
-                    ));
-                }
-                let result = seconds as time_t;
-                let diff = seconds - result as f64;
-                if !(-1.0..=1.0).contains(&diff) || diff == -1.0 || diff == 1.0 {
-                    return Err(crate::PyError::overflow_error(
-                        "timestamp out of range for platform time_t",
-                    ));
-                }
-                return Ok(result);
-            }
-        }
+/// `interp_time.py _get_inttime` — integral epoch seconds from an optional
+/// argument; absent or None means now.
+///
+/// [3.15-spec] `_PyTime_ObjectToTime_t` ↔ PyPy `_get_inttime` — a non-float
+/// with `__index__` is read through it, and a float is rounded down, where
+/// PyPy takes `float_w` and truncates. `builtin_gateway_argument_binding.py`
+/// asserts both.
+fn _get_seconds(w_seconds: Option<PyObjectRef>) -> Result<time_t, crate::PyError> {
+    let out_of_range =
+        || crate::PyError::overflow_error("timestamp out of range for platform time_t");
+    let mut w_seconds = match w_seconds {
+        Some(w_seconds) if !unsafe { is_none(w_seconds) } => w_seconds,
+        _ => return Ok(duration_since_epoch().as_secs() as time_t),
+    };
+    if !unsafe { pyre_object::is_float(w_seconds) }
+        && pyre_object::with_roots!(w_seconds => unsafe { crate::builtins::index_check(w_seconds) })
+    {
+        return match crate::baseobjspace::space_index(w_seconds)
+            .and_then(crate::baseobjspace::int_w)
+        {
+            Err(err) if err.kind == crate::PyErrorKind::OverflowError => Err(out_of_range()),
+            seconds => Ok(seconds? as time_t),
+        };
     }
-    Ok(duration_since_epoch().as_secs() as time_t)
+    let seconds = crate::baseobjspace::float_w(w_seconds)?;
+    if seconds.is_nan() {
+        return Err(crate::PyError::value_error(
+            "Invalid value NaN (not a number)",
+        ));
+    }
+    // Rust's float-to-int cast saturates, so the range is checked first.
+    let seconds = seconds.floor();
+    if seconds >= i64::MAX as f64 || seconds < i64::MIN as f64 {
+        return Err(out_of_range());
+    }
+    Ok(seconds as time_t)
 }
 
-/// Extract a `c_tm` from a Python time tuple argument.
-/// interp_time.py: _gettmarg
-fn _gettmarg(args: &[PyObjectRef], default_now: bool) -> Result<c_tm, crate::PyError> {
-    let tup = if let Some(&arg) = args.first() {
-        if unsafe { is_none(arg) } {
-            if default_now {
-                return _c_localtime(_get_seconds(&[])?);
-            }
-            return Err(crate::PyError::type_error(
-                "Tuple or struct_time argument required",
-            ));
-        }
-        arg
-    } else if default_now {
-        return _c_localtime(_get_seconds(&[])?);
-    } else {
+/// `interp_time.py _gettmarg` — a `c_tm` from a time tuple; absent means the
+/// current local time.
+///
+/// [3.15-spec] `gettmarg` ↔ PyPy `_gettmarg` — only a tuple of nine items is
+/// accepted, None is not the current time, an item is read through
+/// `__index__`, and the zone comes from a `struct_time`; PyPy takes any
+/// sequence of nine or more items and reads the zone from items 9 and 10.
+/// `builtin_gateway_argument_binding.py` asserts these.
+fn _gettmarg(w_tup: Option<PyObjectRef>, func: &str) -> Result<c_tm, crate::PyError> {
+    let Some(mut w_tup) = w_tup else {
+        return _c_localtime(_get_seconds(None)?);
+    };
+    if !unsafe { is_tuple(w_tup) } {
         return Err(crate::PyError::type_error(
             "Tuple or struct_time argument required",
         ));
-    };
-
-    // `interp_time.py` — `space.fixedview(w_tup)` accepts any sequence
-    // (tuple, list, struct_time), not only an exact tuple.
-    let tup_w = unsafe { (*crate::baseobjspace::fixedview(tup, -1)?).as_slice() };
-    let len = tup_w.len();
-    let _roots = pyre_object::gc_roots::push_roots();
-    let tup_base = pyre_object::gc_roots::pin_roots(tup_w);
-    let tup_at = |i: usize| pyre_object::gc_roots::shadow_stack_get(tup_base + i);
-    unsafe {
-        if len < 9 {
-            return Err(crate::PyError::type_error(format!(
-                "argument must be sequence of at least length 9, not {len}"
-            )));
-        }
-        // `baseobjspace.py c_int_w` — int_w with a 32-bit range check;
-        // floats and non-integers raise rather than being truncated.
-        let c_int_w =
-            |i: usize| -> Result<i32, crate::PyError> { crate::baseobjspace::c_int_w(tup_at(i)) };
-        let y = c_int_w(0)?;
-        // A zero month / day / yday is normalized to 1 before the C-struct
-        // adjustment below.
-        let mut tm_mon = c_int_w(1)?;
-        if tm_mon == 0 {
-            tm_mon = 1;
-        }
-        let mut tm_mday = c_int_w(2)?;
-        if tm_mday == 0 {
-            tm_mday = 1;
-        }
-        let mut tm_yday = c_int_w(7)?;
-        if tm_yday == 0 {
-            tm_yday = 1;
-        }
-        let tm_hour = c_int_w(3)?;
-        let tm_min = c_int_w(4)?;
-        let tm_sec = c_int_w(5)?;
-        let tm_wday = c_int_w(6)?;
-        let tm_isdst = c_int_w(8)?;
-        let mut tm = c_tm {
-            tm_sec,
-            tm_min,
-            tm_hour,
-            tm_mday,
-            tm_mon,
-            tm_year: 0,
-            tm_wday,
-            tm_yday,
-            tm_isdst,
-            tm_gmtoff: 0,
-            tm_zone: String::new(),
-        };
-        // interp_time.py:830-841 — a sequence of length >=10 supplies
-        // `tm_zone` (idx 9, via `utf8_w`) and length >=11 supplies
-        // `tm_gmtoff` (idx 10).
-        if len >= 10 {
-            tm.tm_zone = crate::baseobjspace::utf8_w(tup_at(9))?.to_string();
-        }
-        if len >= 11 {
-            tm.tm_gmtoff = c_int_w(10)? as i64;
-        }
-        // Bounds checked before the final field adjustments.
-        if (y as i64) < i32::MIN as i64 + 1900 {
-            return Err(crate::PyError::overflow_error("year out of range"));
-        }
-        if tm_wday < -1 {
-            return Err(crate::PyError::value_error("day of week out of range"));
-        }
-        tm.tm_year = y - 1900;
-        tm.tm_mon = tm_mon - 1;
-        tm.tm_wday = (tm_wday + 1) % 7; // Python Monday=0 → C Sunday=0
-        tm.tm_yday = tm_yday - 1;
-        Ok(tm)
     }
+    if unsafe { w_tuple_len(w_tup) } != 9 {
+        return Err(crate::PyError::type_error(format!(
+            "{func}(): illegal time tuple argument"
+        )));
+    }
+    let mut fields = [0i32; 9];
+    let mut i = 0;
+    while i < 9 {
+        let w_item = unsafe { w_tuple_getitem(w_tup, i as i64) }.expect("the length was checked");
+        fields[i] = pyre_object::with_roots!(w_tup => crate::baseobjspace::getargs_int_w(w_item))?;
+        i += 1;
+    }
+    let [
+        y,
+        tm_mon,
+        tm_mday,
+        tm_hour,
+        tm_min,
+        tm_sec,
+        tm_wday,
+        tm_yday,
+        tm_isdst,
+    ] = fields;
+    // Bounds checked before the final field adjustments.
+    if (y as i64) < i32::MIN as i64 + 1900 {
+        return Err(crate::PyError::overflow_error("year out of range"));
+    }
+    if tm_wday < -1 {
+        return Err(crate::PyError::value_error("day of week out of range"));
+    }
+    // A zero month / day / yday is normalized to 1 before the C-struct
+    // adjustment.
+    let one_based = |value: i32| if value == 0 { 1 } else { value };
+    let (tm_zone, tm_gmtoff) = struct_time_zone(w_tup)?;
+    Ok(c_tm {
+        tm_sec,
+        tm_min,
+        tm_hour,
+        tm_mday: one_based(tm_mday),
+        tm_mon: one_based(tm_mon) - 1,
+        tm_year: y - 1900,
+        tm_wday: (tm_wday + 1) % 7, // Python Monday=0 → C Sunday=0
+        tm_yday: one_based(tm_yday) - 1,
+        tm_isdst,
+        tm_gmtoff,
+        tm_zone,
+    })
+}
+
+/// The `tm_zone` and `tm_gmtoff` of a `struct_time`; a plain tuple, and a
+/// field that is None, has none.
+#[cfg(not(windows))]
+fn struct_time_zone(mut w_tup: PyObjectRef) -> Result<(String, i64), crate::PyError> {
+    let is_struct_time = pyre_object::with_roots!(w_tup => {
+        let w_struct_time = struct_time_type();
+        crate::typedef::r#type(w_tup).is_some_and(|tp| std::ptr::eq(tp.as_ptr(), w_struct_time))
+    });
+    if !is_struct_time {
+        return Ok((String::new(), 0));
+    }
+    let w_zone =
+        pyre_object::with_roots!(w_tup => crate::baseobjspace::getattr_str(w_tup, "tm_zone"))?;
+    let tm_zone = if unsafe { is_none(w_zone) } {
+        String::new()
+    } else if unsafe { is_str(w_zone) } {
+        pyre_object::with_roots!(w_tup => {
+            crate::baseobjspace::utf8_w(w_zone).map(|zone| zone.to_string())
+        })?
+    } else {
+        return Err(crate::PyError::type_error(
+            "bad argument type for built-in operation",
+        ));
+    };
+    let w_gmtoff = crate::baseobjspace::getattr_str(w_tup, "tm_gmtoff")?;
+    let tm_gmtoff = if unsafe { is_none(w_gmtoff) } {
+        0
+    } else {
+        crate::baseobjspace::int_w(crate::baseobjspace::space_index(w_gmtoff)?)?
+    };
+    Ok((tm_zone, tm_gmtoff))
+}
+
+/// The MSVC `struct tm` has no zone fields.
+#[cfg(windows)]
+fn struct_time_zone(_w_tup: PyObjectRef) -> Result<(String, i64), crate::PyError> {
+    Ok((String::new(), 0))
 }
 
 /// time.localtime([seconds]) — interp_time.localtime
-pub fn localtime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let seconds = _get_seconds(args)?;
+#[crate::pyre_function]
+pub fn localtime(
+    seconds: Option<PyObjectRef>,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let seconds = _get_seconds(seconds)?;
     #[cfg_attr(not(windows), expect(unused_mut))]
     let mut tm = _c_localtime(seconds)?;
     #[cfg(windows)]
@@ -2091,8 +2083,9 @@ pub fn localtime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 }
 
 /// time.gmtime([seconds]) — interp_time.gmtime
-pub fn gmtime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let seconds = _get_seconds(args)?;
+#[crate::pyre_function]
+pub fn gmtime(seconds: Option<PyObjectRef>, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
+    let seconds = _get_seconds(seconds)?;
     #[cfg_attr(not(windows), expect(unused_mut))]
     let mut tm = _c_gmtime(seconds)?;
     // The Unix `struct tm` names UTC itself; the MSVC one has no zone fields
@@ -2132,26 +2125,27 @@ fn _checktm(tm: &c_tm) -> Result<(), crate::PyError> {
 }
 
 /// time.strftime(format[, tuple]) — interp_time.strftime
-pub fn strftime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let fmt = args
-        .first()
-        .copied()
-        .ok_or_else(|| crate::PyError::type_error("strftime() requires at least one argument"))?;
-
+#[crate::pyre_function]
+pub fn strftime(
+    format: PyObjectRef,
+    tuple: Option<PyObjectRef>,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
     // `unwrap_spec(format='text0')`: the format is unwrapped before
-    // `_gettmarg` runs.  `fixedview` there allocates and can run Python, so a
-    // collection may move the `str` wrapper, and `fmt` read afterwards would
-    // name its old address.  The text is copied out while it is still live.
+    // `_gettmarg` runs.  That one can run Python, so a collection may move the
+    // `str` wrapper, and `format` read afterwards would name its old address.
+    // The text is copied out while it is still live.
     let fmt_wtf8 = unsafe {
-        if !is_str(fmt) {
-            return Err(crate::PyError::type_error(
-                "strftime() argument 1 must be str",
-            ));
+        if !is_str(format) {
+            return Err(crate::PyError::type_error(format!(
+                "strftime() argument 1 must be str, not {}",
+                crate::type_methods::clinic_arg_type_name(format)
+            )));
         }
-        w_str_get_wtf8(fmt).to_owned()
+        w_str_get_wtf8(format).to_owned()
     };
 
-    let tm = _gettmarg(&args[1..], true)?;
+    let tm = _gettmarg(tuple, "strftime")?;
     _checktm(&tm)?;
 
     // The MSVC runtime accepts only [1; 9999] here and reports anything else
@@ -2200,6 +2194,15 @@ pub fn strftime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
     {
         let mut libc_tm = c_tm_to_libc_tm(&tm);
+        // `%Z` and `%z` name the zone the argument carries. An empty zone stays
+        // a null pointer, for which libc reads `tzname`.
+        let zone_end = tm.tm_zone.find('\0').unwrap_or(tm.tm_zone.len());
+        let c_zone = std::ffi::CString::new(&tm.tm_zone[..zone_end])
+            .expect("the zone was cut at its first NUL");
+        if !tm.tm_zone.is_empty() {
+            libc_tm.tm_zone = c_zone.as_ptr() as _;
+        }
+        libc_tm.tm_gmtoff = tm.tm_gmtoff as _;
         let mut render_segment = |segment: &[u8]| -> Result<Vec<u8>, crate::PyError> {
             if segment.is_empty() {
                 return Ok(Vec::new());
@@ -2345,20 +2348,21 @@ pub fn strftime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 }
 
 /// time.mktime(tuple) — interp_time.mktime
-pub fn mktime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+#[crate::pyre_function]
+pub fn mktime(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
     // One zone, and it is UTC, so the seconds a broken-down time names are the
     // ones `gmtime` would hand back for it.  `tm_isdst` names no second
     // reading here and is ignored the way it is on a platform with no DST rule.
     #[cfg(not(any(unix, windows)))]
     {
-        let mut tm = _gettmarg(args, false)?;
+        let mut tm = _gettmarg(Some(object), "mktime")?;
         let seconds = wasm_calendar::seconds_from(&mut tm)
             .ok_or_else(|| crate::PyError::overflow_error("mktime argument out of range"))?;
         Ok(floatobject::w_float_new(seconds as f64))
     }
     #[cfg(any(unix, windows))]
     {
-        let mut tm = _gettmarg(args, false)?;
+        let mut tm = _gettmarg(Some(object), "mktime")?;
         tm.tm_wday = -1;
 
         #[cfg(all(unix, feature = "host_env"))]
@@ -2403,8 +2407,9 @@ pub fn mktime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 }
 
 /// time.asctime([tuple]) — interp_time.asctime
-pub fn asctime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let tm = _gettmarg(args, true)?;
+#[crate::pyre_function]
+pub fn asctime(tuple: Option<PyObjectRef>, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
+    let tm = _gettmarg(tuple, "asctime")?;
     _checktm(&tm)?;
     _asctime_from_tm(&tm)
 }
@@ -2429,8 +2434,9 @@ fn _asctime_from_tm(tm: &c_tm) -> Result<PyObjectRef, crate::PyError> {
 }
 
 /// time.ctime([seconds]) — interp_time.ctime
-pub fn ctime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let seconds = _get_seconds(args)?;
+#[crate::pyre_function]
+pub fn ctime(seconds: Option<PyObjectRef>, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
+    let seconds = _get_seconds(seconds)?;
 
     // interp_time.py:ctime always delegates through localtime + _asctime.
     // Keep one result-allocation path on every target.
@@ -2442,25 +2448,17 @@ pub fn ctime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 /// the shared `_strptime` module.  A non-descriptor when stored on a class,
 /// and positional-only: the `app_time.py` definition binds its parameters by
 /// keyword, but the demoted module builtin takes none (`METH_VARARGS`).
-pub fn strptime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let positional = args;
-    if positional.is_empty() {
-        return Err(crate::PyError::type_error(
-            "strptime() missing 1 required positional argument: 'string'",
-        ));
-    }
-    if positional.len() > 2 {
-        return Err(crate::PyError::type_error(format!(
-            "strptime() takes from 1 to 2 positional arguments but {} were given",
-            positional.len()
-        )));
-    }
-    let string = positional[0];
+#[crate::pyre_function]
+pub fn strptime(
+    string: PyObjectRef,
+    format: Option<PyObjectRef>,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
     // `string` and an explicit `format` are already live; publish them
     // together.  The omitted-format default is minted after `string` is
     // published, then pinned onto the same set.
     let _roots = pyre_object::gc_roots::push_roots();
-    let (string_slot, format_slot) = match positional.get(1).copied() {
+    let (string_slot, format_slot) = match format {
         Some(format) => {
             let base = pyre_object::gc_roots::pin_roots(&[string, format]);
             (base, base + 1)
@@ -2497,15 +2495,14 @@ pub fn strptime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 /// `_get_time_info`.  A non-descriptor when stored on a class, and
 /// positional-only: the `app_time.py` definition binds `name` by keyword, but
 /// the demoted module builtin takes none (`METH_VARARGS`).
-pub fn get_clock_info(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let positional = args;
-    if positional.len() != 1 {
+#[crate::pyre_function]
+pub fn get_clock_info(name: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { !is_str(name) } {
         return Err(crate::PyError::type_error(format!(
-            "get_clock_info() takes exactly 1 argument ({} given)",
-            positional.len()
+            "get_clock_info() argument 1 must be str, not {}",
+            crate::type_methods::clinic_arg_type_name(name)
         )));
     }
-    let name = positional[0];
     let _roots = pyre_object::gc_roots::push_roots();
     let name_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(name);
@@ -2515,9 +2512,9 @@ pub fn get_clock_info(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     // `_get_time_info` overwrites implementation/monotonic/adjustable/resolution
     // on success and raises `ValueError("unknown clock")` otherwise, so the
     // app-level default fields are redundant.
-    get_time_info(&[
+    __get_time_info_impl(
         pyre_object::gc_roots::shadow_stack_get(name_slot),
         pyre_object::gc_roots::shadow_stack_get(info_slot),
-    ])?;
+    )?;
     Ok(pyre_object::gc_roots::shadow_stack_get(info_slot))
 }

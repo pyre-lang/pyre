@@ -495,6 +495,88 @@ def positional_only_signatures_word_the_count():
         )
 
 
+def time_argument_conversions():
+    import os
+    import time
+
+    class Index:
+        def __init__(self, value):
+            self.value = value
+
+        def __index__(self):
+            return self.value
+
+        def __float__(self):
+            return 100.0
+
+    class BadIndex:
+        def __index__(self):
+            raise KeyError("index")
+
+    assert time.gmtime(Index(9)).tm_sec == 9
+    assert time.gmtime(-0.5).tm_sec == 59
+    reject(lambda: time.gmtime("x"), "must be real number, not str")
+    reject(lambda: time.gmtime(seconds=0), "gmtime() takes no keyword arguments")
+    for convert in (time.gmtime, time.localtime, time.ctime):
+        for value, message in (
+            (float("nan"), "Invalid value NaN (not a number)"),
+            (2**70, "timestamp out of range for platform time_t"),
+        ):
+            try:
+                convert(value)
+            except (ValueError, OverflowError) as e:
+                assert str(e) == message, e
+            else:
+                raise AssertionError(value)
+        try:
+            convert(BadIndex())
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("the error of __index__ was replaced")
+
+    nine = (2020, 1, 1, 0, 0, 0, 0, 1, 0)
+    needs_tuple = "Tuple or struct_time argument required"
+    for name, convert in (
+        ("asctime", time.asctime),
+        ("mktime", time.mktime),
+        ("strftime", lambda t: time.strftime("%Y", t)),
+    ):
+        for value in (None, "x", 1, list(nine)):
+            reject(lambda: convert(value), needs_tuple)
+        for value in (nine[:8], nine + ("UTC",), nine + ("UTC", 0)):
+            reject(lambda: convert(value), f"{name}(): illegal time tuple argument")
+        reject(
+            lambda: convert((2020, 1.5) + nine[2:]),
+            "'float' object cannot be interpreted as an integer",
+        )
+        assert convert((Index(2020),) + nine[1:]) == convert(nine)
+    reject(lambda: time.strftime(None), "strftime() argument 1 must be str, not None")
+    reject(
+        lambda: time.get_clock_info(None),
+        "get_clock_info() argument 1 must be str, not None",
+    )
+    assert time.sleep.__text_signature__.endswith(", object, /)")
+
+    if os.name != "posix":
+        return
+    assert time.strftime("%Z", time.gmtime(0)) == "UTC"
+    local = tuple(time.localtime(0))
+    assert time.strftime("%Z", time.struct_time(local + ("ABC", 0))) == "ABC"
+    clock = time.CLOCK_REALTIME
+    assert time.clock_gettime.__text_signature__ == "($module, clk_id, /)"
+    assert time.clock_gettime(Index(clock)) > 0
+    assert time.clock_getres(Index(clock)) > 0
+    for read in (time.clock_gettime, time.clock_gettime_ns):
+        reject(lambda: read(None), "clk_id should be integer, not NoneType")
+        reject(lambda: read(2**70), "clk_id should be integer, not int")
+        reject(lambda: read(BadIndex()), "clk_id should be integer, not BadIndex")
+    reject(
+        lambda: time.clock_getres("x"),
+        "'str' object cannot be interpreted as an integer",
+    )
+
+
 missing_sre_compile_names_pattern()
 code_replace_explicit_none_is_supplied()
 code_replace_rejects_positionals()
@@ -529,4 +611,5 @@ omitted_set_asyncgen_hooks()
 contextvar_missing_name_is_exact_arity()
 positional_only_signatures_word_the_count()
 unicodedata_and_cmath_signatures()
+time_argument_conversions()
 print("OK")
