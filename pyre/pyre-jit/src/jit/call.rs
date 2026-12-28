@@ -166,6 +166,10 @@ pub struct CallControl {
     /// `HashMap` rehashes.
     pub jitcodes: HashMap<usize, std::sync::Arc<PyJitCode>>,
 
+    /// `incminimark.py old_objects_pointing_to_young` for the `w_code` field of
+    /// the payloads above, by key. The next minor walk empties it.
+    jitcodes_with_young_w_code: parking_lot::Mutex<Vec<usize>>,
+
     /// call.py `self.unfinished_graphs = []` — LIFO queue of graphs
     /// pending compilation. Populated by `get_jitcode()` when it sees a
     /// new graph and drained by `enum_pending_graphs()` inside
@@ -240,6 +244,7 @@ impl CallControl {
             cpu,
             jitdrivers_sd,
             jitcodes: HashMap::new(),
+            jitcodes_with_young_w_code: parking_lot::Mutex::new(Vec::new()),
             unfinished_graphs: Vec::new(),
             callinfocollection: CallInfoCollection::new(),
             graph_jit_shapes: FxHashMap::default(),
@@ -501,8 +506,29 @@ impl CallControl {
             self.unfinished_graphs.push(code_ptr);
         }
         let pyjit = std::sync::Arc::clone(self.jitcodes.get(&key).unwrap());
-        pyjit.stamp_w_code(roots.get(w_slot) as *const ());
+        self.stamp_w_code(&pyjit, code_ptr, roots.get(w_slot) as *const ());
         pyjit
+    }
+
+    /// `PyJitCode::stamp_w_code` on the payload cached for `code`, with its
+    /// write barrier.
+    pub(crate) fn stamp_w_code(
+        &self,
+        payload: &PyJitCode,
+        code: *const CodeObject,
+        w_code: *const (),
+    ) {
+        if payload.stamp_w_code(w_code) {
+            self.remember_w_code_write(Self::jitcode_key(code));
+        }
+    }
+
+    /// Write-barrier half of [`Self::jitcodes_with_young_w_code`].
+    fn remember_w_code_write(&self, key: usize) {
+        let mut pending = self.jitcodes_with_young_w_code.lock();
+        if !pending.contains(&key) {
+            pending.push(key);
+        }
     }
 
     /// Insert an empty skeleton for a freshly-registered graph — the state
@@ -533,6 +559,7 @@ impl CallControl {
             key,
             std::sync::Arc::new(PyJitCode::skeleton_with_w_code(code_ptr, w_code)),
         );
+        self.remember_w_code_write(key);
     }
 
     /// Publish the populated jitcode into `self.jitcodes[graph]`.
@@ -568,10 +595,13 @@ impl CallControl {
             unsafe {
                 slot.replace_with(pyjitcode);
             }
-            return std::sync::Arc::clone(slot);
+            let arc = std::sync::Arc::clone(slot);
+            self.remember_w_code_write(key);
+            return arc;
         }
         let arc = std::sync::Arc::new(pyjitcode);
         self.jitcodes.insert(key, arc);
+        self.remember_w_code_write(key);
         std::sync::Arc::clone(self.jitcodes.get(&key).unwrap())
     }
 
@@ -579,13 +609,25 @@ impl CallControl {
         code as usize
     }
 
-    /// Forward `payload.w_code` of every cached jitcode, including a
+    /// Forward `payload.w_code` of every cached jitcode on a major
+    /// collection, and of the remembered ones on a minor, including a
     /// skeleton queued by `get_jitcode` and not yet installed into
     /// `sd.jitcodes`. `walk_jitcode_code_roots_in` reaches this through
     /// `CallJitCallbacks.walk_writer_jitcode_code_roots`.
     pub fn walk_jitcode_code_roots(&self, visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-        for payload in self.jitcodes.values() {
-            pyre_jit_trace::state::walk_payload_w_code(payload, visitor);
+        if majit_gc::shadow_stack::extra_root_walk_kind()
+            == majit_gc::shadow_stack::ExtraRootWalkKind::Minor
+        {
+            let pending = std::mem::take(&mut *self.jitcodes_with_young_w_code.lock());
+            for key in pending {
+                if let Some(payload) = self.jitcodes.get(&key) {
+                    pyre_jit_trace::state::walk_payload_w_code(payload, visitor);
+                }
+            }
+        } else {
+            for payload in self.jitcodes.values() {
+                pyre_jit_trace::state::walk_payload_w_code(payload, visitor);
+            }
         }
     }
 }

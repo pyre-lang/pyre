@@ -93,6 +93,9 @@ struct MetaInterpStaticData {
     /// Its own lock: the root walk empties the list through a shared
     /// reference, while the mutators are stopped.
     jitcodes_with_young_constants: parking_lot::Mutex<Vec<usize>>,
+    /// The same remembered set for the `payload.w_code` field, which has its
+    /// own walker.
+    jitcodes_with_young_w_code: parking_lot::Mutex<Vec<usize>>,
     /// pyjitpl.py `self.liveness_info = "".join(asm.all_liveness)`.
     /// The assembler keeps appending, so each publish is [`SharedLiveness::set`]
     /// on this lock. The tracing `MetaInterp` adopts the same lock
@@ -175,6 +178,7 @@ impl MetaInterpStaticData {
         Self {
             jitcodes: Vec::new(),
             jitcodes_with_young_constants: parking_lot::Mutex::new(Vec::new()),
+            jitcodes_with_young_w_code: parking_lot::Mutex::new(Vec::new()),
             liveness_info: majit_metainterp::SharedLiveness::default(),
             finish_setup_done: false,
             insns_len: 0,
@@ -315,6 +319,22 @@ impl MetaInterpStaticData {
         payload.jitcode.set_index(idx as usize);
     }
 
+    /// Write barrier of a published `jitcodes` entry: the entry's reference
+    /// fields join the remembered set of their walker.
+    fn remember_jitcode_write(&self, index: usize) {
+        self.remember_jitcode_constants_write(index);
+        if self
+            .jitcodes
+            .get(index)
+            .is_some_and(|jitcode| jitcode.payload.w_code.get() != 0)
+        {
+            let mut pending = self.jitcodes_with_young_w_code.lock();
+            if !pending.contains(&index) {
+                pending.push(index);
+            }
+        }
+    }
+
     /// Write-barrier half of [`Self::jitcodes_with_young_constants`].
     ///
     /// The pool is immutable after publication except for GC forwarding, so
@@ -379,13 +399,13 @@ impl MetaInterpStaticData {
                     let index = self.jitcodes[pos].index;
                     Self::stamp_payload_index(index, &payload);
                     self.jitcodes[pos].payload = payload;
-                    self.remember_jitcode_constants_write(pos);
+                    self.remember_jitcode_write(pos);
                 }
                 _ => {
                     let index = self.jitcodes.len() as i32;
                     Self::stamp_payload_index(index, &payload);
                     self.jitcodes.push(Box::new(JitCode { index, payload }));
-                    self.remember_jitcode_constants_write(index as usize);
+                    self.remember_jitcode_write(index as usize);
                 }
             }
         }
@@ -445,7 +465,7 @@ impl MetaInterpStaticData {
                     let index = self.jitcodes[pos].index;
                     Self::stamp_payload_index(index, &payload);
                     self.jitcodes[pos].payload = payload;
-                    self.remember_jitcode_constants_write(pos);
+                    self.remember_jitcode_write(pos);
                 }
                 Some(payload) => {
                     // Re-spliced build of an already-populated entry:
@@ -454,7 +474,7 @@ impl MetaInterpStaticData {
                     Self::stamp_payload_index(index, &payload);
                     self.jitcodes.push(Box::new(JitCode { index, payload }));
                     let pos = self.jitcodes.len() - 1;
-                    self.remember_jitcode_constants_write(pos);
+                    self.remember_jitcode_write(pos);
                     return &*self.jitcodes[pos] as *const JitCode;
                 }
                 None => {}
@@ -479,7 +499,7 @@ impl MetaInterpStaticData {
         let jitcode = Box::new(JitCode { index, payload });
         let ptr = &*jitcode as *const JitCode;
         self.jitcodes.push(jitcode);
-        self.remember_jitcode_constants_write(index as usize);
+        self.remember_jitcode_write(index as usize);
         ptr
     }
 
@@ -955,7 +975,7 @@ pub fn install_build_time_jitcode_at(index: usize, payload: std::sync::Arc<crate
         } else {
             sd.jitcodes.push(slot);
         }
-        sd.remember_jitcode_constants_write(index);
+        sd.remember_jitcode_write(index);
     });
 }
 
@@ -1019,7 +1039,7 @@ pub fn install_codeless_jitcode(payload: std::sync::Arc<crate::PyJitCode>) -> i3
         let index = sd.jitcodes.len() as i32;
         MetaInterpStaticData::stamp_payload_index(index, &payload);
         sd.jitcodes.push(Box::new(JitCode { index, payload }));
-        sd.remember_jitcode_constants_write(index as usize);
+        sd.remember_jitcode_write(index as usize);
         index
     })
 }
@@ -1066,8 +1086,21 @@ fn walk_jitcode_code_roots_in(
     sd: &MetaInterpStaticData,
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
 ) {
-    for jc in sd.jitcodes.iter() {
-        walk_payload_w_code(&jc.payload, visitor);
+    // As in `walk_jitcode_constants_refs_in`: a minor collection visits the
+    // remembered entries, a major one visits every entry.
+    if majit_gc::shadow_stack::extra_root_walk_kind()
+        == majit_gc::shadow_stack::ExtraRootWalkKind::Minor
+    {
+        let pending = std::mem::take(&mut *sd.jitcodes_with_young_w_code.lock());
+        for index in pending {
+            if let Some(jc) = sd.jitcodes.get(index) {
+                walk_payload_w_code(&jc.payload, visitor);
+            }
+        }
+    } else {
+        for jc in sd.jitcodes.iter() {
+            walk_payload_w_code(&jc.payload, visitor);
+        }
     }
     if let Some(cb) = crate::callbacks::try_get() {
         (cb.walk_writer_jitcode_code_roots)(visitor);
@@ -21662,6 +21695,38 @@ mod indirectcalltargets_tests {
             }
         });
         assert_eq!(seen, 1);
+        assert_eq!(sd.jitcodes[0].payload.w_code.get(), 0x2000);
+    }
+
+    /// Publishing an entry remembers its `w_code` for the next minor walk
+    /// only. A major walk visits every entry.
+    #[test]
+    fn jitcode_w_code_minor_walk_consumes_publication_remembered_set() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
+
+        let mut sd = MetaInterpStaticData::new();
+        let pyjit = crate::PyJitCode::skeleton(std::ptr::null());
+        pyjit.w_code.set(0x1000);
+        sd.jitcodes.push(Box::new(super::JitCode {
+            index: 0,
+            payload: Arc::new(pyjit),
+        }));
+        sd.remember_jitcode_write(0);
+
+        let mut seen = 0;
+        let mut visit = |slot: &mut majit_ir::GcRef| {
+            if slot.0 == 0x1000 || slot.0 == 0x2000 {
+                seen += 1;
+                slot.0 = 0x2000;
+            }
+        };
+        set_extra_root_walk_kind(ExtraRootWalkKind::Minor);
+        walk_jitcode_code_roots_in(&sd, &mut visit);
+        walk_jitcode_code_roots_in(&sd, &mut visit);
+        set_extra_root_walk_kind(ExtraRootWalkKind::Major);
+        walk_jitcode_code_roots_in(&sd, &mut visit);
+        assert_eq!(seen, 2);
         assert_eq!(sd.jitcodes[0].payload.w_code.get(), 0x2000);
     }
 

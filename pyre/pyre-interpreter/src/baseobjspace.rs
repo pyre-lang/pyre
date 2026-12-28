@@ -6344,10 +6344,129 @@ fn setslice_sequence(value: PyObjectRef) -> PyResult {
     Ok(w_other)
 }
 
-/// `W_ListObject.setslice`: `strategy.setslice(w_list, start, step,
-/// slicelength, w_other)`. A trace calls it, because the strategy bodies
-/// loop over the items.
-pub(crate) fn list_setslice(
+/// `W_ListObject.setslice`: `self.strategy.setslice(self, start, step,
+/// slicelength, w_other)`.
+fn list_setslice(
+    obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    match unsafe { w_list_strategy(obj) } {
+        ListStrategy::Integer => integer_list_setslice(obj, start, step, slicelength, w_other),
+        ListStrategy::Float => float_list_setslice(obj, start, step, slicelength, w_other),
+        _ => list_base_setslice(obj, start, step, slicelength, w_other),
+    }
+}
+
+/// `IntegerListStrategy.setslice`.
+fn integer_list_setslice(
+    mut obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    mut w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    unsafe {
+        match w_list_strategy(w_other) {
+            ListStrategy::Range => {
+                w_other = pyre_object::with_roots!(obj, w_other => {
+                    pyre_object::listobject::w_list_range_as_integer(w_other)
+                });
+                if w_other.is_null() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+            }
+            ListStrategy::Float | ListStrategy::IntOrFloat => {
+                if pyre_object::with_roots!(obj, w_other => {
+                    pyre_object::listobject::integer_to_int_or_float(obj)
+                }) {
+                    return list_base_setslice(obj, start, step, slicelength, w_other);
+                }
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+            }
+            _ => {}
+        }
+    }
+    integer_base_setslice(obj, start, step, slicelength, w_other)
+}
+
+/// `FloatListStrategy.setslice`.
+fn float_list_setslice(
+    mut obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    mut w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    unsafe {
+        if matches!(
+            w_list_strategy(w_other),
+            ListStrategy::Integer | ListStrategy::IntOrFloat
+        ) {
+            if pyre_object::with_roots!(obj, w_other => {
+                pyre_object::listobject::float_to_int_or_float(obj)
+            }) {
+                return list_base_setslice(obj, start, step, slicelength, w_other);
+            }
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+        }
+    }
+    float_base_setslice(obj, start, step, slicelength, w_other)
+}
+
+/// `AbstractUnwrappedStrategy.setslice` as `import_from_mixin` copies it into
+/// one strategy (`_base_setslice`). The loop keeps it a call in a trace. This
+/// copy stores `delta == 0`; a donor of another type, a resize, an error and
+/// `items.reverse()` go to `list_base_setslice`.
+macro_rules! base_setslice {
+    ($name:ident, $strategy:path, $items:ident) => {
+        pub(crate) fn $name(
+            obj: PyObjectRef,
+            start: i64,
+            step: i64,
+            slicelength: i64,
+            w_other: PyObjectRef,
+        ) -> Result<(), PyError> {
+            unsafe {
+                let list = obj as *mut pyre_object::listobject::W_ListObject;
+                let other = w_other as *const pyre_object::listobject::W_ListObject;
+                let len2 = slicelength as usize;
+                if (*other).strategy != $strategy
+                    || (*other).$items.len() != len2
+                    || (step < 0 && std::ptr::eq(obj, w_other))
+                {
+                    return list_base_setslice(obj, start, step, slicelength, w_other);
+                }
+                let other_items = (*other).$items.as_slice().as_ptr();
+                let items = (*list).$items.as_mut_slice().as_mut_ptr();
+                // `start` is not read after the last item, where the addition
+                // may wrap.
+                let mut start = start;
+                let mut i = 0;
+                while i < len2 {
+                    *items.add(start as usize) = *other_items.add(i);
+                    start = start.wrapping_add(step);
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+    };
+}
+
+base_setslice!(integer_base_setslice, ListStrategy::Integer, int_items);
+base_setslice!(float_base_setslice, ListStrategy::Float, float_items);
+
+/// `AbstractUnwrappedStrategy.setslice` for every strategy, with the donor
+/// conversions of `IntOrFloatListStrategy.setslice`. The loop keeps it a call
+/// in a trace.
+pub(crate) fn list_base_setslice(
     mut obj: PyObjectRef,
     start: i64,
     step: i64,

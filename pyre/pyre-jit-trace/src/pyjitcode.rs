@@ -1234,11 +1234,15 @@ impl PyJitCode {
     /// Stamp the owner `PyCode` wrapper if this payload does not yet
     /// carry one. First write wins so a later assembler `from_parts`
     /// refill with a null slot cannot wipe a skeleton stamp.
-    pub fn stamp_w_code(&self, w_code: *const ()) {
+    ///
+    /// Returns whether it wrote. The table that owns this payload then
+    /// remembers the entry for the next minor collection.
+    pub fn stamp_w_code(&self, w_code: *const ()) -> bool {
         if w_code.is_null() || self.w_code.get() != 0 {
-            return;
+            return false;
         }
         self.w_code.set(w_code as i64);
+        true
     }
 
     /// Fill the cached payload without changing the outer `PyJitCode`

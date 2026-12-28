@@ -657,6 +657,34 @@ unsafe fn range_list_values(list: &W_ListObject) -> Vec<i64> {
         .collect()
 }
 
+/// The donor `IntegerListStrategy.setslice` builds from a
+/// `RangeListStrategy` list: `W_ListObject.from_storage_and_strategy(space,
+/// self.erase(w_other.getitems_int()), self)`. Null after a failed allocation.
+/// # Safety
+/// `w_list` is a live `RangeListStrategy` list.
+pub unsafe fn w_list_range_as_integer(w_list: PyObjectRef) -> PyObjectRef {
+    let list = &*(w_list as *const W_ListObject);
+    let length = range_list_length(list);
+    let mut items = Vec::with_capacity(length);
+    let mut index = 0;
+    while index < length {
+        items.push(range_list_item_unchecked(list, index));
+        index += 1;
+    }
+    let int_items = IntArray::from_vec(items);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return crate::PY_NULL;
+    }
+    w_list_from_storage_and_strategy(
+        ListStrategy::Integer,
+        Vec::new(),
+        int_items,
+        FloatArray::empty(),
+        BytesArray::empty(),
+        UnicodeArray::empty(),
+    )
+}
+
 impl W_ListObject {
     /// `_Py_atomic_load_ssize_relaxed(&ob_size)` on the Object-strategy length.
     ///
@@ -1595,7 +1623,7 @@ fn boxed_from_int_or_float(values: &[i64], we_are_jitted: bool) -> Vec<PyObjectR
 /// tears down the outgoing block, whose dealloc is a GC safepoint, so the
 /// installation stays out of traced code too.
 #[majit_macros::dont_look_inside]
-unsafe fn integer_to_int_or_float(obj: PyObjectRef) -> bool {
+pub unsafe fn integer_to_int_or_float(obj: PyObjectRef) -> bool {
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::shadow_stack_len();
     let obj = crate::gc_roots::pin_root(obj);
@@ -1630,7 +1658,7 @@ unsafe fn integer_to_int_or_float(obj: PyObjectRef) -> bool {
 /// and `FloatArray::install` tear down the outgoing blocks, whose dealloc is a
 /// GC safepoint, so the installation stays out of traced code too.
 #[majit_macros::dont_look_inside]
-unsafe fn float_to_int_or_float(obj: PyObjectRef) -> bool {
+pub unsafe fn float_to_int_or_float(obj: PyObjectRef) -> bool {
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::shadow_stack_len();
     let obj = crate::gc_roots::pin_root(obj);
@@ -10006,6 +10034,8 @@ unsafe fn w_list_setslice_inner(
                             return Err("MemoryError");
                         }
                         let (block, len) = fresh.into_raw_parts();
+                        // `from_vec` can collect.
+                        let obj = crate::gc_roots::shadow_stack_get(root_base);
                         W_ListObject::install_bytes_items(obj, block, len);
                         return Ok(());
                     }
@@ -10052,6 +10082,8 @@ unsafe fn w_list_setslice_inner(
                             return Err("MemoryError");
                         }
                         let (block, len) = fresh.into_raw_parts();
+                        // `from_vec` can collect.
+                        let obj = crate::gc_roots::shadow_stack_get(root_base);
                         W_ListObject::install_ascii_items(obj, block, len);
                         return Ok(());
                     }
