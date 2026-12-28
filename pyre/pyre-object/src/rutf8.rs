@@ -15,8 +15,8 @@
 //!   sources of truth for one invariant.  `unichr_as_utf8*` is
 //!   `CodePoint::encode_wtf8` / `Wtf8Buf::push`; `get_utf8_length` is
 //!   `codepoints_in_utf8`, which upstream also says to prefer; `check_ascii`
-//!   and `first_non_ascii_char` are `Wtf8::is_ascii` and a byte scan;
-//!   `has_surrogates` and `surrogate_in_utf8` are `Wtf8::as_str().is_err()`;
+//!   is a test of [`first_non_ascii_char`], which takes bytes not yet known
+//!   to be well formed and so stays here; `has_surrogates` and `surrogate_in_utf8` are `Wtf8::as_str().is_err()`;
 //!   `islinebreak`, `isspace` and `utf8_in_chars` are predicates over a
 //!   decoded `CodePoint`; `char_escape_helper`, `make_utf8_escape_function`
 //!   and `decode_latin_1` belong to `repr` and `_codecs`.
@@ -192,6 +192,21 @@ pub fn invalid_byte_2_of_3(ch1: u8, ch2: u8, allow_surrogates: bool) -> bool {
 #[inline]
 pub fn invalid_byte_2_of_4(ch1: u8, ch2: u8) -> bool {
     invalid_cont_byte(ch2) || (ch1 == 0xF0 && ch2 < 0x90) || (ch1 == 0xF4 && ch2 > 0x8F)
+}
+
+/// `first_non_ascii_char` (`rutf8.py`) — the position of the first byte above
+/// 0x7F, or -1 when `s` is ASCII.
+#[majit_macros::elidable]
+pub fn first_non_ascii_char(s: &[u8]) -> i64 {
+    let end = s.len() as i64;
+    let mut i = 0i64;
+    while i < end {
+        if s[i as usize] > 0x7F {
+            return i;
+        }
+        i += 1;
+    }
+    -1
 }
 
 /// `check_utf8` (`rutf8.py`) — the code point count of `s`, or the byte
@@ -512,6 +527,14 @@ impl Utf8StringBuilder {
 mod tests {
     use super::*;
     use rustpython_wtf8::{CodePoint, Wtf8Buf};
+
+    #[test]
+    fn first_non_ascii_char_reports_the_first_high_byte() {
+        assert_eq!(first_non_ascii_char(b""), -1);
+        assert_eq!(first_non_ascii_char(b"a\x00\x7f"), -1);
+        assert_eq!(first_non_ascii_char(b"\x80"), 0);
+        assert_eq!(first_non_ascii_char(b"ab\xffc\x80"), 2);
+    }
 
     #[test]
     fn check_utf8_counts_admits_surrogates_and_reports_position() {

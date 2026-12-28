@@ -4,6 +4,10 @@
 //! module supplies the `EncodeContext` / `DecodeContext` adapter and
 //! routes named / registered handlers through the same UnicodeError
 //! objects the rest of pyre already builds.
+//!
+//! The decoding loop of a `unicodehelper.py` decoder keeps its graph residual
+//! (`policy.py` `look_inside_graph`). Here that loop is in another crate, so
+//! the function that calls the engine carries `dont_look_inside` instead.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -332,12 +336,44 @@ pub fn encode_latin1(
     )
 }
 
+/// `data` as text. Upstream has one `str` type and returns `s` itself; the move
+/// from `Vec<u8>` to `Wtf8Buf` copies nothing.
+///
+/// # Safety
+/// `data` must be ASCII.
+#[majit_macros::dont_look_inside]
+unsafe fn ascii_into_text(data: Vec<u8>) -> Wtf8Buf {
+    Wtf8Buf::from_string(unsafe { String::from_utf8_unchecked(data) })
+}
+
+/// `unicodehelper.py` `str_decode_ascii`.
 pub fn decode_ascii(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
+    if pyre_object::rutf8::first_non_ascii_char(&data) < 0 {
+        // SAFETY: no byte is above 0x7F.
+        return Ok(unsafe { ascii_into_text(data) });
+    }
+    _str_decode_ascii_slowpath(data, errors)
+}
+
+/// `unicodehelper.py` `_str_decode_ascii_slowpath`.
+#[majit_macros::dont_look_inside]
+fn _str_decode_ascii_slowpath(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
     let ctx = PyreDecodeContext::new(encodings::ascii::ENCODING_NAME, data, Rc::new(Cell::new(0)));
     encodings::ascii::decode(ctx, &PyreErrors { errors }).map(|(text, _)| text)
 }
 
+/// `unicodehelper.py` `str_decode_latin_1`.
 pub fn decode_latin1(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
+    if pyre_object::rutf8::first_non_ascii_char(&data) < 0 {
+        // SAFETY: no byte is above 0x7F.
+        return Ok(unsafe { ascii_into_text(data) });
+    }
+    _str_decode_latin_1_slowpath(data, errors)
+}
+
+/// `unicodehelper.py` `_str_decode_latin_1_slowpath`.
+#[majit_macros::dont_look_inside]
+fn _str_decode_latin_1_slowpath(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
     let ctx = PyreDecodeContext::new(
         encodings::latin_1::ENCODING_NAME,
         data,
@@ -385,6 +421,7 @@ pub fn encode_utf32(
 /// Bare `utf-16` / `utf-32` still use native/BOM detection, but a
 /// `UnicodeDecodeError.encoding` names the effective `-le` / `-be`
 /// spelling the settled byte order selected.
+#[majit_macros::dont_look_inside]
 pub fn decode_utf16_32(
     data: &[u8],
     is32: bool,
@@ -404,6 +441,7 @@ pub fn decode_utf16_32(
     Ok((text, adjust_consumed(consumed, &pos_delta), byteorder))
 }
 
+#[majit_macros::dont_look_inside]
 pub fn decode_unicode_escape(
     data: Vec<u8>,
     errors: &str,
@@ -423,6 +461,7 @@ pub fn decode_unicode_escape(
     Ok((text, consumed, note))
 }
 
+#[majit_macros::dont_look_inside]
 pub fn decode_raw_unicode_escape(
     data: Vec<u8>,
     errors: &str,
@@ -442,6 +481,7 @@ pub fn decode_raw_unicode_escape(
     Ok((text, consumed))
 }
 
+#[majit_macros::dont_look_inside]
 pub fn decode_utf7(
     data: Vec<u8>,
     errors: &str,
