@@ -2213,36 +2213,14 @@ pub unsafe fn alloc_mro_block_young_gc(values: &[PyObjectRef]) -> *mut FixedObje
     unsafe { alloc_mro_block_gc_kind(values, true) }
 }
 
-/// `malloc_varsize` for a small `GcArray(OBJECTPTR)` whose holder is not a
-/// GC object (`argument.py` `Arguments` + `make_sure_not_resized`).
-///
-/// The array is born young and does not move, so a raw pointer kept on a
-/// stack `Arguments` stays valid across a later collection. `malloc_varsize`
-/// would put the same size in the nursery (`nonlarge_max`); a moving birth
-/// would leave a forwarded stub in that field. `malloc_varsize` does not
-/// ask `threshold_reached` — [`try_gc_alloc_young_nonmoving_no_collect_raw`]
-/// is that contract with a stable address.
-///
-/// The items come from `len` published root slots starting at `base`, read
-/// after the malloc.
-///
-/// # Safety
-/// `base..base + len` are live, normalized slots of this thread's root stack.
-/// Otherwise the contract of [`alloc_mro_block_gc`].
-pub unsafe fn alloc_mro_block_young_nonmoving_gc(base: usize, len: usize) -> *mut FixedObjectArray {
-    let payload = FIXED_ARRAY_ITEMS_OFFSET + len * std::mem::size_of::<PyObjectRef>();
-    let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
-        PY_OBJECT_ARRAY_GC_TYPE_ID,
-        payload,
-    );
-    unsafe { fill_mro_block_from_slot(base, len, raw) }
-}
-
 /// `rlist.py` `_ll_alloc_and_clear` (`@jit.oopspec("newlist_clear(count)")`) for a
-/// fixed argument list whose holder is not a GC object. Natively the array is born
-/// young and does not move (same contract as `alloc_mro_block_young_nonmoving_gc`),
-/// so a slice of it passed to a callee stays valid; the caller must root the array
-/// (`pin_root`) before any call that can collect. In a graph the oopspec lowers to
+/// fixed argument list whose holder is not a GC object (`argument.py` `Arguments`
+/// + `make_sure_not_resized`). Natively the array is born young and does not move,
+/// so a raw pointer kept on a stack `Arguments` and a slice of it passed to a callee
+/// stay valid across a later collection; `malloc_varsize` would put the same size in
+/// the nursery (`nonlarge_max`). [`crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw`]
+/// does not ask `threshold_reached`, as `malloc_varsize` does not. The caller must
+/// root the array (`pin_root`) before any call that can collect. In a graph the oopspec lowers to
 /// `new_array_clear`. Items are NULL. Null return with `gc_alloc_failed_pending()` is
 /// a refused allocation.
 ///
