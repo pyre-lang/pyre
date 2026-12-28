@@ -911,21 +911,21 @@ fn read_field_descrs(ct: &W_CType, w_fields: PyObjectRef) -> Result<Vec<FieldDes
     let roots = pyre_object::gc_roots::push_roots();
     let fields_slot = roots.base();
     let _ = roots.pin_root(w_fields);
-    let fields_w = pyre_interpreter::baseobjspace::fixedview(roots.get(fields_slot), -1)?;
-    let items_slot = pyre_object::gc_roots::shadow_stack_len();
-    for &w_field in &fields_w {
-        let _ = roots.pin_root(w_field);
-    }
-    let mut out = Vec::with_capacity(fields_w.len());
-    for i in 0..fields_w.len() {
-        let field_w = pyre_interpreter::baseobjspace::fixedview(roots.get(items_slot + i), -1)?;
+    let fields_w = unsafe {
+        (*pyre_interpreter::baseobjspace::fixedview(roots.get(fields_slot), -1)?).as_slice()
+    };
+    let n_fields = fields_w.len();
+    let items_slot = roots.pin_roots(fields_w);
+    let mut out = Vec::with_capacity(n_fields);
+    for i in 0..n_fields {
+        let field_w = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(roots.get(items_slot + i), -1)?).as_slice()
+        };
         if !(2..=4).contains(&field_w.len()) {
             return Err(PyError::type_error("bad field descr"));
         }
-        let part_slot = pyre_object::gc_roots::shadow_stack_len();
-        for &w_part in &field_w {
-            let _ = roots.pin_root(w_part);
-        }
+        let field_n = field_w.len();
+        let part_slot = roots.pin_roots(field_w);
         let fname = pyre_interpreter::baseobjspace::text_w(roots.get(part_slot))?.to_string();
         let w_ftype = roots.get(part_slot + 1);
         if ctypeobj::ctype_at(w_ftype).is_none() {
@@ -934,12 +934,12 @@ fn read_field_descrs(ct: &W_CType, w_fields: PyObjectRef) -> Result<Vec<FieldDes
                 ct.name()
             )));
         }
-        let fbitsize = if field_w.len() > 2 {
+        let fbitsize = if field_n > 2 {
             pyre_interpreter::baseobjspace::int_w(roots.get(part_slot + 2))?
         } else {
             -1
         };
-        let foffset = if field_w.len() > 3 {
+        let foffset = if field_n > 3 {
             pyre_interpreter::baseobjspace::int_w(roots.get(part_slot + 3))?
         } else {
             -1
@@ -966,17 +966,16 @@ pub fn new_enum_type(
     let roots = pyre_object::gc_roots::push_roots();
     let base_slot = roots.pin_roots(&[w_basectype, w_enumvalues]);
     let enumvalues_slot = base_slot + 1;
-    let enumerators_w = pyre_interpreter::baseobjspace::fixedview(w_enumerators, -1)?;
-    let names_slot = pyre_object::gc_roots::shadow_stack_len();
-    for &w in &enumerators_w {
-        let _ = roots.pin_root(w);
-    }
-    let enumvalues_w = pyre_interpreter::baseobjspace::fixedview(roots.get(enumvalues_slot), -1)?;
-    let values_slot = pyre_object::gc_roots::shadow_stack_len();
-    for &w in &enumvalues_w {
-        let _ = roots.pin_root(w);
-    }
-    if enumerators_w.len() != enumvalues_w.len() {
+    let enumerators_w =
+        unsafe { (*pyre_interpreter::baseobjspace::fixedview(w_enumerators, -1)?).as_slice() };
+    let n_enumerators = enumerators_w.len();
+    let names_slot = roots.pin_roots(enumerators_w);
+    let enumvalues_w = unsafe {
+        (*pyre_interpreter::baseobjspace::fixedview(roots.get(enumvalues_slot), -1)?).as_slice()
+    };
+    let n_enumvalues = enumvalues_w.len();
+    let values_slot = roots.pin_roots(enumvalues_w);
+    if n_enumerators != n_enumvalues {
         return Err(PyError::value_error("tuple args must have the same size"));
     }
     let basectype = ctypeobj::ctype_arg(roots.get(base_slot))?;
@@ -990,7 +989,7 @@ pub fn new_enum_type(
     // Writing each value through the base type is what detects an
     // out-of-range or badly typed one.
     let probe = super::cdataobj::raw_alloc(basectype.size, true)?;
-    for i in 0..enumvalues_w.len() {
+    for i in 0..n_enumvalues {
         let written = unsafe {
             ctypeobj::convert_from_object(
                 ctypeobj::ctype_arg(roots.get(base_slot))?,
@@ -1024,7 +1023,7 @@ pub fn new_enum_type(
     let _ = roots.pin_root(pyre_object::dictmultiobject::w_dict_new());
     // Walking backwards is what lets an earlier duplicate win, as upstream's
     // reversed fill does.
-    for i in (0..enumerators_w.len()).rev() {
+    for i in (0..n_enumerators).rev() {
         let w_name = roots.get(names_slot + i);
         let w_value = roots.get(values_slot + i);
         pyre_interpreter::baseobjspace::setitem(roots.get(e2v_slot), w_name, w_value)?;
@@ -1111,9 +1110,12 @@ pub fn new_function_type(
     let roots = pyre_object::gc_roots::push_roots();
     let result_slot = roots.base();
     let _ = roots.pin_root(w_fresult);
-    let args_w = pyre_interpreter::baseobjspace::fixedview(w_fargs, -1)?;
-    let mut fargs = Vec::with_capacity(args_w.len());
-    for w_farg in args_w {
+    let args_w = unsafe { (*pyre_interpreter::baseobjspace::fixedview(w_fargs, -1)?).as_slice() };
+    let n = args_w.len();
+    let args_base = roots.pin_roots(args_w);
+    let mut fargs = Vec::with_capacity(n);
+    for i in 0..n {
+        let w_farg = roots.get(args_base + i);
         let Some(farg) = ctypeobj::ctype_at(w_farg) else {
             return Err(PyError::type_error(
                 "first arg must be a tuple of ctype objects",

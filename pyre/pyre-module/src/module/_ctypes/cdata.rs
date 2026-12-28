@@ -388,7 +388,13 @@ fn unpickle(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyErr
         pyre_interpreter::baseobjspace::getattr_str(roots.get(obj_slot), "__setstate__")?;
     let setstate_slot = state_slot + 1;
     let _ = roots.pin_root(setstate);
-    let state_args = pyre_interpreter::baseobjspace::fixedview(roots.get(state_slot), -1)?;
+    // The callee reads its argument slice again after it ran Python, so the
+    // slice is a native copy and not the array of `fixedview`.
+    let state_args = unsafe {
+        (*pyre_interpreter::baseobjspace::fixedview(roots.get(state_slot), -1)?)
+            .as_slice()
+            .to_vec()
+    };
     pyre_interpreter::call::call_function_impl_result(roots.get(setstate_slot), &state_args)?;
     Ok(roots.get(obj_slot))
 }

@@ -873,17 +873,17 @@ fn fetch_external_struct_or_union(
     }
     let list_slot = ffi_slot + 1;
     let _ = roots.pin_root(ffi.included_ffis_libs);
-    let included = pyre_interpreter::baseobjspace::fixedview(roots.get(list_slot), -1)?;
-    let included_slot = pyre_object::gc_roots::shadow_stack_len();
-    for &item in &included {
-        let _ = roots.pin_root(item);
-    }
-    for i in 0..included.len() {
-        let pair = pyre_interpreter::baseobjspace::fixedview(roots.get(included_slot + i), 2)?;
-        let pair_slot = pyre_object::gc_roots::shadow_stack_len();
-        for &item in &pair {
-            let _ = roots.pin_root(item);
-        }
+    let included = unsafe {
+        (*pyre_interpreter::baseobjspace::fixedview(roots.get(list_slot), -1)?).as_slice()
+    };
+    let n = included.len();
+    let included_slot = roots.pin_roots(included);
+    for i in 0..n {
+        let pair = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(roots.get(included_slot + i), 2)?)
+                .as_slice()
+        };
+        let pair_slot = roots.pin_roots(pair);
         let w_ffi1 = roots.get(pair_slot);
         let ffi1 = ffi_arg(w_ffi1)?;
         let ctx1 = unsafe { &(*ffi1.ctxobj).ctx };

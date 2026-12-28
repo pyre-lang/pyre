@@ -2008,8 +2008,11 @@ fn _gettmarg(args: &[PyObjectRef], default_now: bool) -> Result<c_tm, crate::PyE
 
     // `interp_time.py` — `space.fixedview(w_tup)` accepts any sequence
     // (tuple, list, struct_time), not only an exact tuple.
-    let tup_w = crate::baseobjspace::fixedview(tup, -1)?;
+    let tup_w = unsafe { (*crate::baseobjspace::fixedview(tup, -1)?).as_slice() };
     let len = tup_w.len();
+    let _roots = pyre_object::gc_roots::push_roots();
+    let tup_base = pyre_object::gc_roots::pin_roots(tup_w);
+    let tup_at = |i: usize| pyre_object::gc_roots::shadow_stack_get(tup_base + i);
     unsafe {
         if len < 9 {
             return Err(crate::PyError::type_error(format!(
@@ -2019,7 +2022,7 @@ fn _gettmarg(args: &[PyObjectRef], default_now: bool) -> Result<c_tm, crate::PyE
         // `baseobjspace.py c_int_w` — int_w with a 32-bit range check;
         // floats and non-integers raise rather than being truncated.
         let c_int_w =
-            |i: usize| -> Result<i32, crate::PyError> { crate::baseobjspace::c_int_w(tup_w[i]) };
+            |i: usize| -> Result<i32, crate::PyError> { crate::baseobjspace::c_int_w(tup_at(i)) };
         let y = c_int_w(0)?;
         // A zero month / day / yday is normalized to 1 before the C-struct
         // adjustment below.
@@ -2057,7 +2060,7 @@ fn _gettmarg(args: &[PyObjectRef], default_now: bool) -> Result<c_tm, crate::PyE
         // `tm_zone` (idx 9, via `utf8_w`) and length >=11 supplies
         // `tm_gmtoff` (idx 10).
         if len >= 10 {
-            tm.tm_zone = crate::baseobjspace::utf8_w(tup_w[9])?.to_string();
+            tm.tm_zone = crate::baseobjspace::utf8_w(tup_at(9))?.to_string();
         }
         if len >= 11 {
             tm.tm_gmtoff = c_int_w(10)? as i64;

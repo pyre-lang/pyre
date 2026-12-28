@@ -105,7 +105,7 @@ macro_rules! rooted_arguments {
 
 /// `rlist.py` `ll_copy` (`keys_w[:]` of `KwargsDictStrategy.view_as_kwargs`):
 /// one allocation and one `ll_arraycopy`, traced like [`concat_arrays`].
-fn copy_array(l: &[PyObjectRef]) -> Result<*mut FixedObjectArray, crate::PyError> {
+pub(crate) fn copy_array(l: &[PyObjectRef]) -> Result<*mut FixedObjectArray, crate::PyError> {
     let length = l.len();
     let new_lst = new_args_list(length)?;
     unsafe {
@@ -555,10 +555,12 @@ pub fn combine_starargs_wrapped(
     let star_slot = pyre_object::gc_roots::publish_roots(&[w_stararg, w_function]);
     pyre_object::gc_roots::normalize_roots(args_slot, 3);
     match crate::baseobjspace::fixedview(pyre_object::gc_roots::shadow_stack_get(star_slot), -1) {
-        Ok(star_items) => {
+        Ok(star) => {
             let existing =
                 pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut FixedObjectArray;
-            concat_arrays(unsafe { (*existing).as_slice() }, &star_items)
+            concat_arrays(unsafe { (*existing).as_slice() }, unsafe {
+                (*star).as_slice()
+            })
         }
         Err(mut e) => {
             // [3.15-spec] `_Py_Check_ArgsIterable` formats

@@ -497,17 +497,16 @@ pub fn fetch_int_constant(w_ffi: PyObjectRef, name: &str) -> Result<Option<PyObj
     }
     let included_list_slot = ffi_slot + 1;
     let _ = roots.pin_root(ffi.included_ffis_libs);
-    let included = pyre_interpreter::baseobjspace::fixedview(roots.get(included_list_slot), -1)?;
-    let base = pyre_object::gc_roots::shadow_stack_len();
-    for &item in &included {
-        let _ = roots.pin_root(item);
-    }
-    for i in 0..included.len() {
-        let pair = pyre_interpreter::baseobjspace::fixedview(roots.get(base + i), 2)?;
-        let pair_slot = pyre_object::gc_roots::shadow_stack_len();
-        for &item in &pair {
-            let _ = roots.pin_root(item);
-        }
+    let included = unsafe {
+        (*pyre_interpreter::baseobjspace::fixedview(roots.get(included_list_slot), -1)?).as_slice()
+    };
+    let n = included.len();
+    let base = roots.pin_roots(included);
+    for i in 0..n {
+        let pair = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(roots.get(base + i), 2)?).as_slice()
+        };
+        let pair_slot = roots.pin_roots(pair);
         if let Some(result) = fetch_int_constant(roots.get(pair_slot), name)? {
             return Ok(Some(result));
         }

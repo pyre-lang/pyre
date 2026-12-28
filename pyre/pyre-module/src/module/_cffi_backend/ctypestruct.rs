@@ -386,14 +386,14 @@ pub unsafe fn convert_struct_from_object(
         return Ok(optvarsize);
     }
     if unsafe { pyre_object::pyobject::is_dict(roots.get(ob_slot)) } {
-        let keys = pyre_interpreter::baseobjspace::fixedview(roots.get(ob_slot), -1)?;
-        let keys_slot = pyre_object::gc_roots::shadow_stack_len();
-        for &key in &keys {
-            let _ = roots.pin_root(key);
-        }
+        let keys = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(roots.get(ob_slot), -1)?).as_slice()
+        };
+        let n = keys.len();
+        let keys_slot = roots.pin_roots(keys);
         let value_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = roots.pin_root(pyre_object::PY_NULL);
-        for i in 0..keys.len() {
+        for i in 0..n {
             let w_key = roots.get(keys_slot + i);
             let key = pyre_interpreter::baseobjspace::text_w(w_key)?;
             let Ok(field) = ctypeobj::getcfield(ct, key, "write") else {
@@ -478,13 +478,21 @@ fn fields_dict_items(ct: &W_CType) -> Result<Vec<(String, PyObjectRef)>, PyError
     if ct.fields_dict.is_null() {
         return Ok(Vec::new());
     }
-    let keys = pyre_interpreter::baseobjspace::fixedview(ct.fields_dict, -1)?;
-    let mut out = Vec::with_capacity(keys.len());
-    for mut w_key in keys {
+    let keys =
+        unsafe { (*pyre_interpreter::baseobjspace::fixedview(ct.fields_dict, -1)?).as_slice() };
+    let n = keys.len();
+    let _roots = pyre_object::gc_roots::push_roots();
+    let keys_base = pyre_object::gc_roots::pin_roots(keys);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut w_key = pyre_object::gc_roots::shadow_stack_get(keys_base + i);
         let name =
             pyre_object::with_roots!(w_key => pyre_interpreter::baseobjspace::text_w(w_key))?
                 .to_string();
-        let w_value = pyre_interpreter::baseobjspace::getitem(ct.fields_dict, w_key)?;
+        let w_value = pyre_interpreter::baseobjspace::getitem(
+            ct.fields_dict,
+            pyre_object::gc_roots::shadow_stack_get(keys_base + i),
+        )?;
         out.push((name, w_value));
     }
     Ok(out)

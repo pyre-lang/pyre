@@ -417,10 +417,17 @@ pub(crate) fn compat_map(
     // malformed value would otherwise hit in the downstream `__import__` /
     // `getattr`.
     if let Some(v) = pyre_interpreter::baseobjspace::finditem(w_name_map, key)? {
-        let pair = pyre_interpreter::baseobjspace::fixedview(v, 2)?;
+        let pair = unsafe { (*pyre_interpreter::baseobjspace::fixedview(v, 2)?).as_slice() };
+        let pair_base = pyre_object::gc_roots::pin_roots(pair);
         return Ok((
-            pyre_interpreter::baseobjspace::text_w(pair[0])?.to_string(),
-            pyre_interpreter::baseobjspace::text_w(pair[1])?.to_string(),
+            pyre_interpreter::baseobjspace::text_w(pyre_object::gc_roots::shadow_stack_get(
+                pair_base,
+            ))?
+            .to_string(),
+            pyre_interpreter::baseobjspace::text_w(pyre_object::gc_roots::shadow_stack_get(
+                pair_base + 1,
+            ))?
+            .to_string(),
         ));
     }
     let w_import_map = unsafe {

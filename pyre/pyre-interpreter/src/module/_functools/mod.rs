@@ -339,12 +339,15 @@ fn partial_call_impl(
     }
     let phcount = phcount as usize;
 
-    let pto_items = pyre_interpreter::baseobjspace::fixedview(
-        pyre_object::gc_roots::shadow_stack_get(pto_args_slot),
-        -1,
-    )?;
+    let pto_items = unsafe {
+        (*pyre_interpreter::baseobjspace::fixedview(
+            pyre_object::gc_roots::shadow_stack_get(pto_args_slot),
+            -1,
+        )?)
+        .as_slice()
+    };
     let pto_n = pto_items.len();
-    let pto_items_base = pyre_object::gc_roots::pin_roots(&pto_items);
+    let pto_items_base = pyre_object::gc_roots::pin_roots(pto_items);
     let mut concat = vec![pyre_object::PY_NULL; pto_n + nargs];
     pyre_object::gc_roots::shadow_stack_copy_range(pto_items_base, &mut concat[..pto_n]);
     if nargs > 0 {
@@ -362,12 +365,15 @@ fn partial_call_impl(
             &[pyre_object::gc_roots::shadow_stack_get(concat_tuple_slot)],
         )?;
         let merged_slot = pin_new(merged);
-        let merged_items = pyre_interpreter::baseobjspace::fixedview(
-            pyre_object::gc_roots::shadow_stack_get(merged_slot),
-            -1,
-        )?;
+        let merged_items = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(
+                pyre_object::gc_roots::shadow_stack_get(merged_slot),
+                -1,
+            )?)
+            .as_slice()
+        };
         let merged_n = merged_items.len();
-        let merged_items_base = pyre_object::gc_roots::pin_roots(&merged_items);
+        let merged_items_base = pyre_object::gc_roots::pin_roots(merged_items);
         let rest_n = nargs - phcount;
         let mut positional = vec![pyre_object::PY_NULL; merged_n + rest_n];
         pyre_object::gc_roots::shadow_stack_copy_range(

@@ -237,18 +237,18 @@ fn build_attr(w_lib: PyObjectRef, w_attr: PyObjectRef) -> Result<Option<PyObject
     let w_result = if index < 0 {
         let included_slot = ffi_slot + 1;
         let _ = roots.pin_root(ffi.included_ffis_libs);
-        let included = pyre_interpreter::baseobjspace::fixedview(roots.get(included_slot), -1)?;
-        let pair_roots = pyre_object::gc_roots::shadow_stack_len();
-        for &pair in &included {
-            let _ = roots.pin_root(pair);
-        }
+        let included = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(roots.get(included_slot), -1)?).as_slice()
+        };
+        let n = included.len();
+        let pair_roots = roots.pin_roots(included);
         let mut result = None;
-        for i in 0..included.len() {
-            let pair = pyre_interpreter::baseobjspace::fixedview(roots.get(pair_roots + i), 2)?;
-            let base = pyre_object::gc_roots::shadow_stack_len();
-            for &item in &pair {
-                let _ = roots.pin_root(item);
-            }
+        for i in 0..n {
+            let pair = unsafe {
+                (*pyre_interpreter::baseobjspace::fixedview(roots.get(pair_roots + i), 2)?)
+                    .as_slice()
+            };
+            let base = roots.pin_roots(pair);
             if !unsafe { pyre_object::pyobject::is_none(roots.get(base + 1)) } {
                 result = match get_attr_elidable(lib_arg(roots.get(base + 1))?, w_attr()) {
                     Ok(w_value) => Some(w_value),
