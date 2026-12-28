@@ -4590,9 +4590,9 @@ pub struct Constant {
     /// when `hash((type(value), value))` raises `TypeError`. For `List` /
     /// `Dict` that identity is the inner `Arc` (`Arc::ptr_eq`), the same
     /// convention `annotator/bookkeeper.rs` `ArcIdentity` / `ListArcIdentity`
-    /// use. `Graphs` and a `Tuple` containing an unhashable item still
-    /// hash and compare with this field: pyre's `Vec`-backed tuple and
-    /// `Graphs(Vec<usize>)` carry no shared object identity.
+    /// use, and so it is for a `Tuple` containing an unhashable item.
+    /// `Graphs` still hash and compare with this field: `Graphs(Vec<usize>)`
+    /// carries no shared object identity.
     pub id: u64,
     /// RPython `Hashable.value`.
     pub value: ConstValue,
@@ -4685,9 +4685,9 @@ impl Constant {
     /// are unhashable under Python's own rules (`list.__hash__ = None`,
     /// `dict.__hash__ = None`) or whose Rust container (`Graphs` is a
     /// `Vec<GraphId>`) has no meaningful value-identity. `PartialEq` /
-    /// `Hash` for `Constant` then use `Arc::ptr_eq` for `List`/`Dict`
-    /// (the Arc is `id(self.value)`) and `self.id` for `Graphs` / an
-    /// unhashable `Tuple`.
+    /// `Hash` for `Constant` then use `Arc::ptr_eq` for an unhashable
+    /// `Tuple`/`List`/`Dict` (the Arc is `id(self.value)`) and `self.id`
+    /// for `Graphs`.
     fn uses_hashable_identity_fallback(value: &ConstValue) -> bool {
         match value {
             ConstValue::List(_)
@@ -4831,20 +4831,20 @@ pub fn next_constant_id() -> u64 {
 
 impl PartialEq for Constant {
     /// `flowspace/model.py Hashable.__init__` / `Hashable.__eq__` compare
-    /// `self.key`. Unhashable `List`/`Dict` keys are `id(self.value)` —
-    /// the inner `Arc` — so two wrappers of the same object are equal.
+    /// `self.key`. The key of an unhashable `Tuple`/`List`/`Dict` is
+    /// `id(self.value)` — the inner `Arc` — so two wrappers of the same object are equal.
     fn eq(&self, other: &Self) -> bool {
         if Self::uses_hashable_identity_fallback(&self.value)
             || Self::uses_hashable_identity_fallback(&other.value)
         {
             match (&self.value, &other.value) {
-                (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
+                (ConstValue::Tuple(a), ConstValue::Tuple(b))
+                | (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
                 (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
                 (ConstValue::ModuleDict(a), ConstValue::ModuleDict(b)) => a == b,
-                // Vec-backed `Tuple` / `Graphs(Vec<usize>)` carry no shared object identity.
+                // `Graphs(Vec<usize>)` carries no shared object identity.
                 // `AddressAsInt` is a `Symbolic` (unhashable), keyed by `id(value)`.
                 (ConstValue::Graphs(_), ConstValue::Graphs(_))
-                | (ConstValue::Tuple(_), ConstValue::Tuple(_))
                 | (ConstValue::AddressAsInt(_), ConstValue::AddressAsInt(_)) => self.id == other.id,
                 _ => false,
             }
@@ -4858,13 +4858,15 @@ impl Eq for Constant {}
 
 impl Hash for Constant {
     /// `flowspace/model.py Hashable.__init__` / `Hashable.__hash__` hashes
-    /// `Hashable.key`. For `List`/`Dict` the key is `id(self.value)`, i.e.
-    /// the inner `Arc`'s address, consistent with the `Arc::ptr_eq` equality.
-    /// `Graphs` and an unhashable `Tuple` still hash `self.id`.
+    /// `Hashable.key`. For an unhashable `Tuple`/`List`/`Dict` the key is
+    /// `id(self.value)`, i.e. the inner `Arc`'s address, consistent with the
+    /// `Arc::ptr_eq` equality. `Graphs` still hash `self.id`.
     fn hash<H: Hasher>(&self, state: &mut H) {
         if Self::uses_hashable_identity_fallback(&self.value) {
             match &self.value {
-                ConstValue::List(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
+                ConstValue::Tuple(a) | ConstValue::List(a) => {
+                    (Arc::as_ptr(a) as *const () as usize).hash(state)
+                }
                 ConstValue::Dict(d) => (Arc::as_ptr(d) as *const () as usize).hash(state),
                 ConstValue::ModuleDict(d) => d.hash(state),
                 _ => self.id.hash(state),
@@ -7745,7 +7747,8 @@ mod tests {
         let b = Constant::new(ConstValue::tuple(vec![ConstValue::List(Arc::new(vec![
             ConstValue::Int(1),
         ]))]));
-        let c = a.clone();
+        // The key is the identity of the tuple, not of its wrapper.
+        let c = Constant::new(a.value.clone());
 
         let hash_of = |v: &Constant| {
             let mut h = DefaultHasher::new();

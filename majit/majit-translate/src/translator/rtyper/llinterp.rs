@@ -39,10 +39,11 @@ use crate::translator::rtyper::lltypesystem::llheap::{Heap, LLHeap};
 use crate::translator::rtyper::lltypesystem::llmemory;
 use crate::translator::rtyper::lltypesystem::lloperation::ll_operations;
 use crate::translator::rtyper::lltypesystem::lltype::{
-    _address, _func, _ptr, _ptr_obj, CastWhateverError, LowLevelType, LowLevelValue, MallocFlavor,
-    Ptr, PtrTarget, Struct, TruncatedInt, build_number, cast_opaque_ptr, cast_pointer,
-    f64_trunc_toward_zero, identityhash, isCompatibleType, length_of_simple_gcarray_from_opaque,
-    malloc, nullptr, signed_int_overflow_from_truncated, typeOf, typeOf_value,
+    _address, _func, _ptr, _ptr_obj, CastWhateverError, InteriorOffset, LowLevelType,
+    LowLevelValue, MallocFlavor, Ptr, PtrTarget, Struct, TruncatedInt, build_number,
+    cast_opaque_ptr, cast_pointer, f64_trunc_toward_zero, identityhash, isCompatibleType,
+    length_of_simple_gcarray_from_opaque, malloc, nullptr, signed_int_overflow_from_truncated,
+    typeOf, typeOf_value,
 };
 use crate::translator::rtyper::lltypesystem::opimpl;
 use crate::translator::rtyper::lltypesystem::rffi;
@@ -2357,6 +2358,8 @@ impl LLFrame {
             "cast_opaque_ptr" => return self.op_cast_opaque_ptr(vals),
             "getinteriorarraysize" => self.op_getinteriorarraysize(vals),
             "getinteriorfield" => self.op_getinteriorfield(vals),
+            "setinteriorfield" => self.op_setinteriorfield(vals),
+            "bare_setinteriorfield" => self.op_bare_setinteriorfield(vals),
             "direct_call" => return self.op_direct_call(vals),
             "int_xor" => Ok(LLValue::Int(
                 vals[0].as_i64(opname)? ^ vals[1].as_i64(opname)?,
@@ -2955,6 +2958,89 @@ impl LLFrame {
             });
         }
         lowlevel_to_llvalue(current, "getinteriorfield")
+    }
+
+    /// `LLFrame.getinneraddr` (`llinterp.py`): the address of
+    /// `obj.offsets[0]...` and the type there. The offsets are returned too,
+    /// in the form `heap.setinterior` takes.
+    #[allow(non_snake_case)]
+    fn getinneraddr(
+        obj: &_ptr,
+        offsets: &[LLValue],
+        opname: &str,
+    ) -> Result<(_address, LowLevelType, Vec<InteriorOffset>), TaskError> {
+        let error = |e: String| TaskError {
+            message: format!("{opname}: {e}"),
+        };
+        let mut TYPE: LowLevelType = obj._TYPE.TO.clone().into();
+        let mut addr = llmemory::cast_ptr_to_adr(obj);
+        let mut path = Vec::with_capacity(offsets.len());
+        for o in offsets {
+            if let LowLevelType::ForwardReference(fwd) = &TYPE {
+                TYPE = fwd
+                    .resolved()
+                    .ok_or_else(|| error("unresolved ForwardReference".to_string()))?;
+            }
+            let (offset, inner) = if let LLValue::Int(i) = o {
+                let of = match &TYPE {
+                    LowLevelType::Array(array) => array.OF.clone(),
+                    LowLevelType::FixedSizeArray(array) => array.OF.clone(),
+                    _ => return Err(error(format!("not an array: {TYPE:?}"))),
+                };
+                let index = usize::try_from(*i).map_err(|e| error(e.to_string()))?;
+                path.push(InteriorOffset::Index(index));
+                (llmemory::itemoffsetof(&TYPE, *i), of)
+            } else {
+                let name = field_name(o, opname)?;
+                let field = match &TYPE {
+                    LowLevelType::Struct(s) => s.getattr_field_type(&name),
+                    _ => None,
+                }
+                .ok_or_else(|| error(format!("{TYPE:?} has no field {name:?}")))?;
+                let offset = llmemory::offsetof(&TYPE, &name);
+                path.push(InteriorOffset::Field(name));
+                (offset, field)
+            };
+            addr = offset
+                .and_then(|offset| llmemory::fakeaddress_add(&addr, &offset))
+                .map_err(error)?;
+            TYPE = inner;
+        }
+        Ok((addr, TYPE, path))
+    }
+
+    /// `op_setinteriorfield(self, obj, *fieldnamesval)` (`llinterp.py`).
+    fn op_setinteriorfield(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
+        self.setinterior(vals, "setinteriorfield", &*self.heap)
+    }
+
+    /// `op_bare_setinteriorfield` (`llinterp.py`): not through `self.heap`.
+    fn op_bare_setinteriorfield(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
+        self.setinterior(vals, "bare_setinteriorfield", &LLHeap)
+    }
+
+    #[allow(non_snake_case)]
+    fn setinterior(
+        &self,
+        vals: &[LLValue],
+        opname: &str,
+        heap: &dyn Heap,
+    ) -> Result<LLValue, TaskError> {
+        let [obj, offsets @ .., fieldvalue] = vals else {
+            return Err(TaskError {
+                message: format!("{opname}: expected an object and a value"),
+            });
+        };
+        let obj = obj.as_ptr(opname)?;
+        let (inneraddr, FIELD, offsets) = Self::getinneraddr(obj, offsets, opname)?;
+        if FIELD != LowLevelType::Void {
+            let fieldvalue = llvalue_to_lowlevel_for_store(fieldvalue, &FIELD, opname)?;
+            heap.setinterior(obj, &inneraddr, &FIELD, fieldvalue, &offsets)
+                .map_err(|e| TaskError {
+                    message: format!("{opname}: {e}"),
+                })?;
+        }
+        Ok(LLValue::Void)
     }
 
     /// `LLFrame.op_jit_conditional_call` (`llinterp.py`): the jitted
@@ -4375,6 +4461,17 @@ mod tests {
                 self.0.borrow_mut().push("setarrayitem");
                 LLHeap.setarrayitem(p, index, newvalue)
             }
+            fn setinterior(
+                &self,
+                toplevelcontainer: &_ptr,
+                inneraddr: &_address,
+                INNERTYPE: &LowLevelType,
+                newvalue: LowLevelValue,
+                offsets: &[InteriorOffset],
+            ) -> Result<(), String> {
+                self.0.borrow_mut().push("setinterior");
+                LLHeap.setinterior(toplevelcontainer, inneraddr, INNERTYPE, newvalue, offsets)
+            }
             fn shrink_array(&self, p: &_ptr, smallersize: i64) -> bool {
                 self.0.borrow_mut().push("shrink_array");
                 LLHeap.shrink_array(p, smallersize)
@@ -4431,6 +4528,36 @@ mod tests {
         frame
             .getoperationhandler("setarrayitem", &[a, LLValue::Int(0), LLValue::Int(1)], None)
             .expect("setarrayitem");
+        // `s.chars[1] = c`: only the one that is not bare reaches the heap.
+        let string = frame
+            .getoperationhandler(
+                "malloc_varsize",
+                &[
+                    type_c(crate::translator::rtyper::lltypesystem::rstr::STR.clone()),
+                    flags("gc"),
+                    LLValue::Int(2),
+                ],
+                None,
+            )
+            .expect("malloc_varsize");
+        let chars = LLValue::Const(ConstValue::byte_str("chars"));
+        let char_ = |c: &str| LLValue::Str(c.to_string());
+        for (opname, index, c) in [
+            ("setinteriorfield", 1, "y"),
+            ("bare_setinteriorfield", 0, "x"),
+        ] {
+            let args = [string.clone(), chars.clone(), LLValue::Int(index), char_(c)];
+            frame
+                .getoperationhandler(opname, &args, None)
+                .expect(opname);
+        }
+        for (index, c) in [(0, 'x'), (1, 'y')] {
+            let args = [string.clone(), chars.clone(), LLValue::Int(index)];
+            let read = frame.getoperationhandler("getinteriorfield", &args, None);
+            let read = read.expect("getinteriorfield");
+            let read = llvalue_to_lowlevel_for_store(&read, &LowLevelType::Char, "read");
+            assert_eq!(read.expect("a Char"), LowLevelValue::Char(c));
+        }
         let raw = frame
             .getoperationhandler("malloc", &[type_c(struct_t), flags("raw")], None)
             .expect("malloc");
@@ -4450,6 +4577,8 @@ mod tests {
                 "setfield",
                 "malloc",
                 "setarrayitem",
+                "malloc",
+                "setinterior",
                 "malloc",
                 "free"
             ]

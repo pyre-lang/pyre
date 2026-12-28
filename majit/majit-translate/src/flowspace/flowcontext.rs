@@ -51,8 +51,8 @@ use rustpython_compiler_core::bytecode::oparg::VarNums;
 
 use super::argument::{CallShape, CallSpec};
 use super::bytecode::{
-    BinaryOperator, BytecodeCorruption, ComparisonOperator, ConstantData, ExceptionTableEntry,
-    HostCode, Instruction, MakeFunctionFlag,
+    BinaryOperator, BytecodeCorruption, ComparisonOperator, ExceptionTableEntry, HostCode,
+    Instruction, MakeFunctionFlag,
 };
 use super::framestate::{FrameState, StackElem};
 use super::model::{
@@ -853,6 +853,9 @@ pub enum FlowContextError {
     StopFlowing,
     BytecodeCorruption(BytecodeCorruption),
     Flowing(FlowingError),
+    /// A `RuntimeError` of the host that no `except` of the flow space covers,
+    /// like the one of the `%r` in `PureOperation.constfold`.
+    RuntimeError(String),
     Signal(Box<FlowSignal>),
 }
 
@@ -1641,9 +1644,7 @@ impl FlowContext {
                 "constant index {index} out of range"
             )))
         })?;
-        Ok(Hlvalue::Constant(Constant::new(Self::host_const_value(
-            constant,
-        )?)))
+        Ok(Hlvalue::Constant(Constant::new(constant.clone())))
     }
 
     pub fn getname_u(&self, index: usize) -> Result<&str, FlowContextError> {
@@ -1682,47 +1683,6 @@ impl FlowContext {
             other => Err(FlowContextError::Flowing(FlowingError::new(format!(
                 "CALL_KW expected tuple constant, got {other:?}"
             )))),
-        }
-    }
-
-    pub(crate) fn host_const_value(
-        constant: &ConstantData,
-    ) -> Result<ConstValue, FlowContextError> {
-        match constant {
-            ConstantData::Boolean { value } => Ok(ConstValue::Bool(*value)),
-            ConstantData::Integer { value } => {
-                let value = i64::try_from(value.clone()).map_err(|_| {
-                    FlowContextError::Flowing(FlowingError::new(format!(
-                        "integer constant does not fit in i64: {value}"
-                    )))
-                })?;
-                Ok(ConstValue::Int(value))
-            }
-            ConstantData::Float { value } => Ok(ConstValue::float(*value)),
-            ConstantData::None => Ok(ConstValue::None),
-            ConstantData::Str { value } => Ok(ConstValue::uni_str(value.to_string())),
-            ConstantData::Bytes { value } => Ok(ConstValue::byte_str(value)),
-            ConstantData::Tuple { elements } => {
-                let mut out = Vec::with_capacity(elements.len());
-                for element in elements {
-                    out.push(Self::host_const_value(element)?);
-                }
-                Ok(ConstValue::tuple(out))
-            }
-            ConstantData::Code { code } => {
-                Ok(ConstValue::Code(Box::new(HostCode::from_code(code))))
-            }
-            // upstream `Constant.value` can hold an arbitrary Python object.
-            // In the Rust port, variants other than bool / int / float / None /
-            // str / bytes / tuple / code (frozenset, complex, and so on) are
-            // not structurally converted yet, but the value must be kept, so
-            // it is wrapped with `HostObject::new_opaque`. Flowspace's
-            // structural-analysis path leaves the opaque object in the
-            // Constant, and the annotator can look at it again when needed.
-            other => {
-                let qualname = format!("opaque-{other:?}");
-                Ok(ConstValue::HostObject(HostObject::new_opaque(qualname)))
-            }
         }
     }
 
@@ -3564,7 +3524,9 @@ mod test {
             .constants
             .iter()
             .find_map(|constant| match constant {
-                ConstantData::Code { code } => Some((**code).clone()),
+                rustpython_compiler_core::bytecode::ConstantData::Code { code } => {
+                    Some((**code).clone())
+                }
                 _ => None,
             })
             .expect("source should contain a function body")
@@ -3615,6 +3577,24 @@ mod test {
             .make_recorder(),
         );
         ctx
+    }
+
+    #[test]
+    fn loads_of_one_constant_give_the_same_object() {
+        let ctx = flow_context("def f():\n    return (1, 2.5, 1 << 70)\n");
+        let load = |index| match ctx.getconstant_w(index).expect("a constant") {
+            Hlvalue::Constant(constant) => constant.value,
+            other => panic!("not a constant: {other:?}"),
+        };
+        let index = (0..ctx.pycode.consts.len())
+            .find(|&index| matches!(load(index), ConstValue::Tuple(_)))
+            .expect("the tuple");
+        assert!(load(index).object_is(&load(index)));
+        // An integer has no limit.
+        let ConstValue::Tuple(items) = load(index) else {
+            unreachable!()
+        };
+        assert_eq!(items[2], ConstValue::Int128(1 << 70));
     }
 
     #[test]

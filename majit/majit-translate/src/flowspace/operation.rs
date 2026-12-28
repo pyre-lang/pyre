@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use malachite_bigint::BigInt;
 
-use super::flowcontext::FlowingError;
+use super::flowcontext::{FlowContextError, FlowingError};
 use super::model::{
     ConstValue, Constant, Hlvalue, SpaceOperation, Variable, host_class_mro_lookup,
 };
@@ -1136,7 +1136,7 @@ impl HLOperation {
     /// realistic RPython inputs. Non-covered pure ops fall through to
     /// `None` (no fold attempted), which is a strict subset of upstream
     /// behaviour.
-    pub fn constfold(&self) -> Result<Option<Hlvalue>, FlowingError> {
+    pub fn constfold(&self) -> Result<Option<Hlvalue>, FlowContextError> {
         // Pure ops go through PureOperation.constfold (operation.py).
         // A few non-pure ops (`GetAttr`, `Iter`, `Next`) carry their own
         // `constfold()` override upstream and must be allowed past the
@@ -1148,7 +1148,7 @@ impl HLOperation {
             return Ok(None);
         }
         if self.kind == OpKind::GetAttr {
-            return self.constfold_getattr();
+            return Ok(self.constfold_getattr()?);
         }
         for arg in &self.args {
             match arg {
@@ -1197,7 +1197,8 @@ impl HLOperation {
                         "{}{args:?} always raises TypeError: takes {arity} arguments ({} given)",
                         self.kind.opname(),
                         args.len()
-                    )));
+                    ))
+                    .into());
                 }
             }
         }
@@ -2748,20 +2749,21 @@ fn float_repr(x: f64) -> String {
 
 /// The `FlowingError` of `PureOperation.constfold`:
 /// `"%s%r always raises %s: %s" % (self.opname, tuple(args), type(e), e)`.
-/// `reason` is the name of the exception class, `": "` and `str(e)`. When the
-/// arguments are too deep for `%r`, the `RuntimeError` of that is what is left.
-fn always_raises(kind: OpKind, args: &[&ConstValue], reason: &str) -> FlowingError {
+/// `reason` is the name of the exception class, `": "` and `str(e)`. The `%r`
+/// is outside of the `try`: when the arguments are too deep for it, its
+/// `RuntimeError` gets out.
+fn always_raises(kind: OpKind, args: &[&ConstValue], reason: &str) -> FlowContextError {
     let args = ConstValue::tuple(args.iter().map(|&arg| arg.clone()).collect());
     let (class, message) = reason
         .split_once(": ")
         .expect("an exception class and its message");
-    FlowingError::new(match const_repr(&args) {
-        Ok(args) => format!(
+    match const_repr(&args) {
+        Ok(args) => FlowContextError::Flowing(FlowingError::new(format!(
             "{}{args} always raises <type 'exceptions.{class}'>: {message}",
             kind.opname()
-        ),
-        Err(error) => error,
-    })
+        ))),
+        Err(error) => FlowContextError::RuntimeError(error),
+    }
 }
 
 /// `base ** exp`, or `pow(base, exp, modulus)`, for `exp >= 0`.
@@ -3085,7 +3087,7 @@ fn const_contains(args: &[&ConstValue]) -> PyFuncResult {
 /// type-error cases are documented in their pyfunc match arms as
 /// "decline" and continue to fall through to runtime emission until
 /// pyfunc itself surfaces an error channel.
-fn constfold_always_raises(kind: OpKind, args: &[&ConstValue]) -> Option<FlowingError> {
+fn constfold_always_raises(kind: OpKind, args: &[&ConstValue]) -> Option<FlowContextError> {
     let make_err = |reason: &str| always_raises(kind, args, reason);
     match (kind, args) {
         // ZeroDivisionError on int /, //, %. upstream
@@ -3913,6 +3915,13 @@ mod tests {
     use super::super::model::{ConstValue, Constant};
     use super::*;
 
+    fn flowing(error: FlowContextError) -> FlowingError {
+        match error {
+            FlowContextError::Flowing(error) => error,
+            other => panic!("not a FlowingError: {other:?}"),
+        }
+    }
+
     #[test]
     fn opname_matches_upstream_strings() {
         // A curated selection: one entry per upstream RPython string
@@ -4265,6 +4274,7 @@ mod tests {
         );
         let err = op
             .constfold()
+            .map_err(flowing)
             .expect_err("3-arg getattr must raise FlowingError");
         assert!(err.message.contains("three arguments not supported"));
     }
@@ -4384,6 +4394,7 @@ mod tests {
         );
         let err = op
             .constfold()
+            .map_err(flowing)
             .expect_err("missing class attribute must escalate to FlowingError");
         assert!(err.message.contains("always raises AttributeError"));
     }
@@ -4403,6 +4414,7 @@ mod tests {
         );
         let err = op
             .constfold()
+            .map_err(flowing)
             .expect_err("missing function attribute must escalate to FlowingError");
         assert!(err.message.contains("always raises AttributeError"));
     }
@@ -4636,6 +4648,7 @@ mod tests {
         let op = HLOperation::new(OpKind::LShift, vec![cu(1), cu(i64::MAX as u64 + 1)]);
         let err = op
             .constfold()
+            .map_err(flowing)
             .expect_err("unsigned lshift count > i64::MAX must raise OverflowError");
         assert!(
             err.message.contains("OverflowError") && err.message.contains("shift count too large"),
@@ -4696,7 +4709,10 @@ mod tests {
         // time would surface a hard-error divergence vs upstream.
         for kind in [OpKind::Div, OpKind::Mod, OpKind::FloorDiv] {
             let op = HLOperation::new(kind, vec![ci(1), ci(0)]);
-            let err = op.constfold().expect_err("Int(0) divisor must raise");
+            let err = op
+                .constfold()
+                .map_err(flowing)
+                .expect_err("Int(0) divisor must raise");
             assert!(
                 err.message.contains("ZeroDivisionError"),
                 "{kind:?} Int(0): {}",
@@ -4710,7 +4726,7 @@ mod tests {
             for (label, lhs) in [("Int(1)", ci(1)), ("Bool(true)", cb(true))] {
                 for (rhs_label, rhs) in [("Int(0)", ci(0)), ("Bool(false)", cb(false))] {
                     let op = HLOperation::new(kind, vec![lhs.clone(), rhs.clone()]);
-                    let err = op.constfold().expect_err(&format!(
+                    let err = op.constfold().map_err(flowing).expect_err(&format!(
                         "{kind:?} {label} / {rhs_label} must raise (bool ⊂ int)"
                     ));
                     assert!(
@@ -4725,6 +4741,7 @@ mod tests {
             let op = HLOperation::new(kind, vec![cb(false), cb(false)]);
             let err = op
                 .constfold()
+                .map_err(flowing)
                 .expect_err(&format!("{kind:?} Bool(false) / Bool(false) must raise"));
             assert!(err.message.contains("ZeroDivisionError"));
             // `r_uint // 0` raises ZeroDivisionError (`unsigned_int` /
@@ -4732,11 +4749,13 @@ mod tests {
             let op = HLOperation::new(kind, vec![cu(1), cu(0)]);
             let err = op
                 .constfold()
+                .map_err(flowing)
                 .expect_err(&format!("{kind:?} UInt(1) / UInt(0) must raise"));
             assert!(err.message.contains("ZeroDivisionError"));
             let op = HLOperation::new(kind, vec![cu(1), ci(0)]);
             let err = op
                 .constfold()
+                .map_err(flowing)
                 .expect_err(&format!("{kind:?} UInt(1) / Int(0) must raise"));
             assert!(err.message.contains("ZeroDivisionError"));
         }
@@ -4752,6 +4771,7 @@ mod tests {
         let op = HLOperation::new(OpKind::TrueDiv, vec![ci(1), ci(0)]);
         let err = op
             .constfold()
+            .map_err(flowing)
             .expect_err("truediv int zero divisor must raise");
         assert!(err.message.contains("ZeroDivisionError"));
         // TrueDiv with `Bool(false)` divisor: `1 / False` is
@@ -4760,11 +4780,13 @@ mod tests {
         let op = HLOperation::new(OpKind::TrueDiv, vec![ci(1), cb(false)]);
         let err = op
             .constfold()
+            .map_err(flowing)
             .expect_err("truediv Bool(false) divisor must raise (bool ⊂ int)");
         assert!(err.message.contains("ZeroDivisionError"));
         let op = HLOperation::new(OpKind::TrueDiv, vec![cf(1.0), cf(0.0)]);
         let err = op
             .constfold()
+            .map_err(flowing)
             .expect_err("truediv float zero divisor must raise");
         assert!(err.message.contains("ZeroDivisionError"));
         // TrueDiv with non-numeric lhs: upstream
@@ -4807,6 +4829,7 @@ mod tests {
             let op = HLOperation::new(*kind, vec![cf(7.0), cf(0.0)]);
             let err = op
                 .constfold()
+                .map_err(flowing)
                 .expect_err(&format!("{kind:?} Float(7.0) / Float(0.0) must raise"));
             assert!(
                 err.message.contains("ZeroDivisionError") && err.message.contains(expected_msg),
@@ -4817,6 +4840,7 @@ mod tests {
             let op = HLOperation::new(*kind, vec![cf(7.0), ci(0)]);
             let err = op
                 .constfold()
+                .map_err(flowing)
                 .expect_err(&format!("{kind:?} Float(7.0) / Int(0) must raise"));
             assert!(
                 err.message.contains("ZeroDivisionError") && err.message.contains(expected_msg),
@@ -4827,6 +4851,7 @@ mod tests {
             let op = HLOperation::new(*kind, vec![ci(7), cf(0.0)]);
             let err = op
                 .constfold()
+                .map_err(flowing)
                 .expect_err(&format!("{kind:?} Int(7) / Float(0.0) must raise"));
             assert!(
                 err.message.contains("ZeroDivisionError") && err.message.contains(expected_msg),
@@ -4837,6 +4862,7 @@ mod tests {
             let op = HLOperation::new(*kind, vec![cb(true), cf(0.0)]);
             let err = op
                 .constfold()
+                .map_err(flowing)
                 .expect_err(&format!("{kind:?} Bool(true) / Float(0.0) must raise"));
             assert!(
                 err.message.contains("ZeroDivisionError") && err.message.contains(expected_msg),
@@ -4851,6 +4877,7 @@ mod tests {
         let op = HLOperation::new(OpKind::Div, vec![cf(-7.0), cb(false)]);
         let err = op
             .constfold()
+            .map_err(flowing)
             .expect_err("Div Float(-7.0) / Bool(false) must raise float ZDE");
         assert!(
             err.message.contains("float division by zero"),
@@ -4963,7 +4990,7 @@ mod tests {
         // includes "float".
         let case = |kind, args, expected_substr: &str| {
             let op = HLOperation::new(kind, args);
-            let err = op.constfold().expect_err("must raise");
+            let err = op.constfold().map_err(flowing).expect_err("must raise");
             assert!(
                 err.message.contains("ZeroDivisionError") && err.message.contains(expected_substr),
                 "expected '{expected_substr}', got: {}",
@@ -4974,7 +5001,7 @@ mod tests {
         // Int / Int 0: generic message.
         case(OpKind::TrueDiv, vec![ci(1), ci(0)], "division by zero");
         let op = HLOperation::new(OpKind::TrueDiv, vec![ci(1), ci(0)]);
-        let err = op.constfold().expect_err("must raise");
+        let err = op.constfold().map_err(flowing).expect_err("must raise");
         assert!(
             !err.message.contains("float"),
             "Int/Int message must NOT mention float, got: {}",
@@ -5110,6 +5137,7 @@ mod tests {
             let op = HLOperation::new(kind, vec![ci(1), ci(-1)]);
             let err = op
                 .constfold()
+                .map_err(flowing)
                 .expect_err("negative shift count must raise ValueError");
             assert!(
                 err.message.contains("ValueError") && err.message.contains("negative shift count"),
@@ -5129,6 +5157,7 @@ mod tests {
                 let op = HLOperation::new(kind, args);
                 let err = op
                     .constfold()
+                    .map_err(flowing)
                     .expect_err("non-int shift operands must raise TypeError");
                 assert!(
                     err.message.contains("TypeError")
@@ -5536,6 +5565,7 @@ mod tests {
         let op = HLOperation::new(OpKind::TrueDiv, vec![cf(1.0), cf(0.0)]);
         let err = op
             .constfold()
+            .map_err(flowing)
             .expect_err("float zero divisor must raise FlowingError");
         assert!(err.message.contains("ZeroDivisionError"), "{}", err.message);
     }
@@ -5570,6 +5600,7 @@ mod tests {
         let op = HLOperation::new(OpKind::Lt, vec![ci(1), cs("a")]);
         let err = op
             .constfold()
+            .map_err(flowing)
             .expect_err("cross-type Lt must raise FlowingError");
         assert!(err.message.contains("TypeError"), "{}", err.message);
         // Eq/Ne tolerate cross-type — fold returns Bool(false)/Bool(true).
@@ -5622,7 +5653,10 @@ mod tests {
         // Cross-NON-numeric (Int vs UniStr) still raises FlowingError
         // via `cross_type_ordering` whitelist (sanity).
         let op = HLOperation::new(OpKind::Lt, vec![ci(1), cs("a")]);
-        let err = op.constfold().expect_err("Int < UniStr must raise");
+        let err = op
+            .constfold()
+            .map_err(flowing)
+            .expect_err("Int < UniStr must raise");
         assert!(err.message.contains("TypeError"), "{}", err.message);
     }
 
@@ -6180,6 +6214,7 @@ mod tests {
     fn assert_always_raises(kind: OpKind, args: Vec<Hlvalue>, exception: &str) {
         let err = HLOperation::new(kind, args.clone())
             .constfold()
+            .map_err(flowing)
             .expect_err("the operation always raises");
         let (class, message) = exception.split_once(':').unwrap_or((exception, ""));
         let expected = format!("always raises <type 'exceptions.{class}'>:{message}");
@@ -6436,7 +6471,11 @@ mod tests {
         assert_eq!(const_repr(&a).as_deref(), Ok("{'me': ({...},)}"));
         let missing = HLOperation::new(OpKind::GetItem, vec![c(a), cs("x")]);
         assert_eq!(
-            missing.constfold().expect_err("no such key").message,
+            missing
+                .constfold()
+                .map_err(flowing)
+                .expect_err("no such key")
+                .message,
             "getitem({'me': ({...},)}, 'x') always raises <type 'exceptions.KeyError'>: 'x'"
         );
 
@@ -6453,6 +6492,13 @@ mod tests {
             let operands = operands.map(|operand| &*Box::leak(Box::new(operand)));
             assert_eq!(const_eq(&operands), Err(recursion.to_string()));
             assert_eq!(const_repr(operands[0]), Err(recursion.to_string()));
+            // The error of the `%r` in the message is not a FlowingError.
+            let lt = HLOperation::new(OpKind::GetItem, vec![c(operands[0].clone()), cs("x")]);
+            let lt = Box::leak(Box::new(lt));
+            match lt.constfold() {
+                Err(FlowContextError::RuntimeError(error)) => assert_eq!(error, recursion),
+                other => panic!("{:?}", other.is_ok()),
+            }
             // An item that is the same object is not compared, and a lookup
             // does not read the values.
             let t = ConstValue::Bool(true);

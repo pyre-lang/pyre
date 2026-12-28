@@ -1588,13 +1588,13 @@ pub struct TupleRepr {
     /// RPython `self.lowleveltype = TUPLE_TYPE(self.lltypes)` (rtuple.py).
     lltype: LowLevelType,
     /// RPython `self.tuple_cache = {}` (rtuple.py). Caches the
-    /// instantiated `_ptr` per `Vec<ConstValue>` key. `convert_const`
+    /// instantiated `_ptr` per `tuple([Constant(item) for item in value])`. `convert_const`
     /// matches upstream rtuple.py — it instantiates, inserts
     /// the pointer into this cache BEFORE filling fields, and then
     /// mutates the cached entry via a brief `borrow_mut` per field
     /// write so recursive `r.convert_const(obj)` calls stay
     /// re-entrancy-safe.
-    tuple_cache: RefCell<HashMap<Arc<Vec<ConstValue>>, _ptr>>,
+    tuple_cache: RefCell<HashMap<Vec<Constant>, _ptr>>,
     state: ReprState,
 }
 
@@ -1692,7 +1692,7 @@ impl TupleRepr {
     /// Pyre returns a `Constant(None, Void)` carrier as the
     /// `dum_empty_tuple` analogue. Upstream's sentinel is a Python
     /// callable cached by identity in `tuple_cache`; the Rust port
-    /// cannot key the typed cache (`HashMap<Vec<ConstValue>, _ptr>`)
+    /// cannot key the typed cache (`HashMap<Vec<Constant>, _ptr>`)
     /// on a Void-typed value, so the structural parity is achieved
     /// by returning a deterministic `Constant(None, Void)` —
     /// `PartialEq`/`Hash` derive guarantees two emitted carriers
@@ -2327,7 +2327,7 @@ impl Repr for TupleRepr {
             // `dum_empty_tuple` (a Python sentinel function used as
             // a Void-typed PBC placeholder), and caches that
             // sentinel under the empty-tuple key in `tuple_cache`.
-            // Pyre's `tuple_cache` is `HashMap<Arc<Vec<ConstValue>>, _ptr>`
+            // Pyre's `tuple_cache` is `HashMap<Vec<Constant>, _ptr>`
             // — it cannot store a Void-typed sentinel because
             // `TUPLE_TYPE([]) == Void` and `_ptr` describes a Ptr
             // value. The structural parity is achieved by the
@@ -2340,8 +2340,11 @@ impl Repr for TupleRepr {
             // structural-equivalent.
             return Ok(self.instantiate_empty());
         }
+        // `key = tuple([Constant(item) for item in value])`: an item without a
+        // hash is compared by identity.
+        let key: Vec<Constant> = items.iter().cloned().map(Constant::new).collect();
         // Cache lookup — return the cached Constant if present.
-        if let Some(cached) = self.tuple_cache.borrow().get(items) {
+        if let Some(cached) = self.tuple_cache.borrow().get(&key) {
             return Ok(Constant::with_concretetype(
                 ConstValue::LLPtr(Box::new(cached.clone())),
                 self.lltype.clone(),
@@ -2356,7 +2359,7 @@ impl Repr for TupleRepr {
         // The `borrow_mut` is dropped between writes so recursive
         // `r.convert_const(obj)` calls below stay re-entrancy-safe.
         let p = self.instantiate()?;
-        self.tuple_cache.borrow_mut().insert(items.clone(), p);
+        self.tuple_cache.borrow_mut().insert(key.clone(), p);
         // upstream loop: `for obj, r, name in zip(value, items_r, fieldnames):
         //     if r.lowleveltype is not Void:
         //         setattr(p, name, r.convert_const(obj))`.
@@ -2372,7 +2375,7 @@ impl Repr for TupleRepr {
             let item_const = r.convert_const(obj)?;
             let llval = crate::translator::rtyper::rclass::constant_to_lowlevel_value(&item_const)?;
             let mut cache = self.tuple_cache.borrow_mut();
-            let p_in_cache = cache.get_mut(items).ok_or_else(|| {
+            let p_in_cache = cache.get_mut(&key).ok_or_else(|| {
                 TyperError::message("TupleRepr.convert_const: cached pointer disappeared mid-init")
             })?;
             p_in_cache
@@ -2384,7 +2387,7 @@ impl Repr for TupleRepr {
         let cached = self
             .tuple_cache
             .borrow()
-            .get(items)
+            .get(&key)
             .cloned()
             .ok_or_else(|| {
                 TyperError::message("TupleRepr.convert_const: cached pointer missing on return")
@@ -2622,6 +2625,13 @@ mod tests {
             panic!("expected LLPtr from both calls");
         };
         assert_eq!(pa._hashable_identity(), pb._hashable_identity());
+        // An equal tuple has the same key.
+        let equal = ConstValue::tuple(vec![ConstValue::Int(42)]);
+        let c = repr.convert_const(&equal).unwrap();
+        let ConstValue::LLPtr(pc) = &c.value else {
+            panic!("expected LLPtr");
+        };
+        assert_eq!(pa._hashable_identity(), pc._hashable_identity());
     }
 
     #[test]

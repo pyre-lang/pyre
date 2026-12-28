@@ -10,8 +10,7 @@
 
 use rustpython_compiler_core::bytecode::oparg::CommonConstant;
 
-use crate::flowspace::bytecode::{CoFlags, ConstantData, HostCode, Instruction, MakeFunctionFlag};
-use crate::flowspace::flowcontext::FlowContext;
+use crate::flowspace::bytecode::{CoFlags, HostCode, Instruction, MakeFunctionFlag};
 use crate::flowspace::model::{ConstValue, Constant, GraphFunc, HostObject, ModuleDict};
 
 /// RPython `sourcetools.render_docstr(func, indent_str='',
@@ -247,10 +246,8 @@ impl SourceModule {
             match instruction.deoptimize() {
                 Instruction::Resume { .. } | Instruction::Cache | Instruction::Nop => {}
                 Instruction::LoadConst { .. } => stack.push(match &module.consts[oparg as usize] {
-                    ConstantData::Code { code } => Value::Code(HostCode::from_code(code)),
-                    constant => Value::Const(
-                        FlowContext::host_const_value(constant).map_err(|e| format!("{e:?}"))?,
-                    ),
+                    ConstValue::Code(code) => Value::Code((**code).clone()),
+                    constant => Value::Const(constant.clone()),
                 }),
                 Instruction::LoadSmallInt { .. } => {
                     stack.push(Value::Const(ConstValue::Int(i64::from(oparg))));

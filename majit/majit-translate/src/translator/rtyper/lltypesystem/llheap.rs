@@ -10,7 +10,7 @@ pub use crate::translator::rtyper::lltypesystem::lltype::{
 };
 
 use crate::translator::rtyper::lltypesystem::lltype::{
-    self, _ptr, LowLevelType, LowLevelValue, typeOf_value,
+    self, _address, _ptr, InteriorOffset, LowLevelType, LowLevelValue, typeOf_value,
 };
 
 /// `LLInterpreter.heap`: "module or object that provides malloc, etc for
@@ -42,12 +42,22 @@ pub trait Heap {
         newvalue: LowLevelValue,
     ) -> Result<(), String>;
 
+    fn setinterior(
+        &self,
+        toplevelcontainer: &_ptr,
+        inneraddr: &_address,
+        INNERTYPE: &LowLevelType,
+        newvalue: LowLevelValue,
+        offsets: &[InteriorOffset],
+    ) -> Result<(), String>;
+
     fn shrink_array(&self, p: &_ptr, smallersize: i64) -> bool;
 }
 
 /// This module as the [`Heap`] of an `LLInterpreter`.
 pub struct LLHeap;
 
+#[allow(non_snake_case)]
 impl Heap for LLHeap {
     fn malloc(
         &self,
@@ -82,6 +92,23 @@ impl Heap for LLHeap {
         setarrayitem(p, index, newvalue)
     }
 
+    fn setinterior(
+        &self,
+        toplevelcontainer: &_ptr,
+        inneraddr: &_address,
+        INNERTYPE: &LowLevelType,
+        newvalue: LowLevelValue,
+        offsets: &[InteriorOffset],
+    ) -> Result<(), String> {
+        setinterior(
+            toplevelcontainer,
+            inneraddr,
+            INNERTYPE,
+            newvalue,
+            Some(offsets),
+        )
+    }
+
     fn shrink_array(&self, p: &_ptr, smallersize: i64) -> bool {
         shrink_array(p, smallersize)
     }
@@ -106,32 +133,26 @@ pub fn setarrayitem(p: &mut _ptr, index: usize, newvalue: LowLevelValue) -> Resu
     p.setitem(index, newvalue)
 }
 
-/// RPython `setinterior(...)` (`llheap.py`).
-///
-/// Upstream receives an address whose `ref()` is indexable and writes
-/// `inneraddr.ref()[0] = newvalue`. The Rust lltype model represents
-/// that ref as either a pointer to a single-element interior slot or an
-/// `_interior_ptr`; both expose `setitem(0, ...)`.
+/// RPython `setinterior(...)` (`llheap.py`):
+/// `inneraddr.ref()[0] = newvalue`.
 #[allow(non_snake_case)]
 pub fn setinterior(
-    _toplevelcontainer: &LowLevelValue,
-    inneraddr: &mut LowLevelValue,
+    _toplevelcontainer: &_ptr,
+    inneraddr: &_address,
     INNERTYPE: &LowLevelType,
     newvalue: LowLevelValue,
-    _offsets: Option<&[crate::translator::rtyper::lltypesystem::lltype::InteriorOffset]>,
+    _offsets: Option<&[InteriorOffset]>,
 ) -> Result<(), String> {
     let actual = typeOf_value(&newvalue);
     if &actual != INNERTYPE {
         return Err(format!(
-            "setinterior: expected {:?}, got {:?}",
-            INNERTYPE, actual
+            "setinterior: expected {INNERTYPE:?}, got {actual:?}"
         ));
     }
-    match inneraddr {
-        LowLevelValue::Ptr(p) => p.setitem(0, newvalue),
-        LowLevelValue::InteriorPtr(p) => p.setitem(0, newvalue),
-        other => Err(format!("setinterior: {:?} is not an interior ref", other)),
-    }
+    let _address::Fake(inner) = inneraddr else {
+        return Err("NullAddressError".to_string());
+    };
+    (**inner).clone().setitem(0, newvalue)
 }
 
 /// RPython `weakref_create_getlazy(objgetter)` (`llheap.py`).
@@ -210,30 +231,20 @@ mod tests {
 
     #[test]
     fn llheap_setinterior_writes_ref_slot_zero() {
+        use crate::translator::rtyper::lltypesystem::llmemory::{
+            cast_ptr_to_adr, fakeaddress_add, itemoffsetof,
+        };
+
         let array_t = LowLevelType::Array(Box::new(Array::new(LowLevelType::Signed)));
-        let array_p = malloc(array_t, Some(2), MallocFlavor::Raw, false).unwrap();
-        let mut items = LowLevelValue::Ptr(Box::new(array_p.clone()));
+        let array_p = malloc(array_t.clone(), Some(2), MallocFlavor::Raw, true).unwrap();
+        let offset = itemoffsetof(&array_t, 1).unwrap();
+        let inneraddr = fakeaddress_add(&cast_ptr_to_adr(&array_p), &offset).unwrap();
+        let set = |value| setinterior(&array_p, &inneraddr, &LowLevelType::Signed, value, None);
 
-        setinterior(
-            &LowLevelValue::Ptr(Box::new(array_p.clone())),
-            &mut items,
-            &LowLevelType::Signed,
-            LowLevelValue::Signed(33),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(array_p.getitem(0).unwrap(), LowLevelValue::Signed(33));
-        assert!(
-            setinterior(
-                &LowLevelValue::Ptr(Box::new(array_p)),
-                &mut items,
-                &LowLevelType::Signed,
-                LowLevelValue::Bool(false),
-                None,
-            )
-            .is_err()
-        );
+        set(LowLevelValue::Signed(33)).unwrap();
+        assert_eq!(array_p.getitem(0).unwrap(), LowLevelValue::Signed(0));
+        assert_eq!(array_p.getitem(1).unwrap(), LowLevelValue::Signed(33));
+        assert!(set(LowLevelValue::Bool(false)).is_err());
     }
 
     #[test]

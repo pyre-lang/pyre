@@ -32,7 +32,10 @@ pub use rustpython_compiler_core::bytecode::{
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use malachite_bigint::BigInt;
+
 use super::argument::Signature;
+use super::model::{ConstValue, HostObject};
 
 /// Error raised when the bytecode stream cannot be decoded.
 ///
@@ -117,7 +120,9 @@ pub struct HostCode {
     pub co_stacksize: u32,
     pub co_flags: u32,
     pub co_code: rustpython_compiler_core::bytecode::CodeUnits,
-    pub consts: Vec<ConstantData>,
+    /// The objects of `co_consts`: every `LOAD_CONST` of an index gives the
+    /// same one.
+    pub consts: Vec<ConstValue>,
     pub names: Vec<String>,
     pub co_varnames: Vec<String>,
     pub co_freevars: Vec<String>,
@@ -143,6 +148,29 @@ impl PartialEq for HostCode {
 
 impl Eq for HostCode {}
 
+/// The object that `constant` stands for.
+fn host_const_value(constant: &ConstantData) -> ConstValue {
+    match constant {
+        ConstantData::Boolean { value } => ConstValue::Bool(*value),
+        // The compiler can be built with another bigint than this crate.
+        ConstantData::Integer { value } => ConstValue::host_int_from_bigint(
+            BigInt::from_signed_bytes_le(&value.to_signed_bytes_le()),
+        ),
+        ConstantData::Float { value } => ConstValue::float(*value),
+        ConstantData::None => ConstValue::None,
+        ConstantData::Str { value } => ConstValue::uni_str(value.to_string()),
+        ConstantData::Bytes { value } => ConstValue::byte_str(value),
+        ConstantData::Tuple { elements } => {
+            ConstValue::tuple(elements.iter().map(host_const_value).collect())
+        }
+        ConstantData::Code { code } => ConstValue::Code(Box::new(HostCode::from_code(code))),
+        // `Constant.value` can hold any object. The kinds that have no variant
+        // (frozenset, complex, ...) are opaque: the flow space passes them on
+        // in the `Constant`, and the annotator can look at them.
+        other => ConstValue::HostObject(HostObject::new_opaque(format!("opaque-{other:?}"))),
+    }
+}
+
 static NEXT_HOST_CODE_ID: AtomicU64 = AtomicU64::new(1);
 
 impl HostCode {
@@ -167,7 +195,7 @@ impl HostCode {
         stacksize: u32,
         flags: u32,
         code: rustpython_compiler_core::bytecode::CodeUnits,
-        consts: Vec<ConstantData>,
+        consts: Vec<ConstValue>,
         names: Vec<String>,
         varnames: Vec<String>,
         filename: String,
@@ -220,7 +248,7 @@ impl HostCode {
             code.max_stackdepth,
             code.flags.bits(),
             code.instructions.clone(),
-            code.constants.iter().cloned().collect(),
+            code.constants.iter().map(host_const_value).collect(),
             code.names.as_slice().to_vec(),
             code.varnames.to_vec(),
             code.source_path.clone(),
