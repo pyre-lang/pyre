@@ -577,6 +577,41 @@ def time_argument_conversions():
     )
 
 
+def thread_function_arguments():
+    import _thread
+
+    make = _thread._make_thread_handle
+    reject(make, "_thread._make_thread_handle() takes exactly one argument (0 given)")
+    for value in (None, "x", 1.5):
+        reject(lambda: make(value), "ident must be an integer")
+    try:
+        make(-1)
+    except OverflowError:
+        pass
+    else:
+        raise AssertionError("a negative ident was accepted")
+
+    def nothing():
+        pass
+
+    start = _thread.start_joinable_thread
+    reject(lambda: start(1, 2), "thread function must be callable")
+    reject(lambda: start(nothing, 1), "'handle' must be a _ThreadHandle")
+    start(nothing).join()
+    start(function=nothing, handle=None, daemon=False).join()
+    reject(lambda: _thread.start_new_thread(nothing, 1), "2nd arg must be a tuple")
+    reject(
+        lambda: _thread.start_new_thread(nothing, (), None),
+        "optional 3rd arg must be a dictionary",
+    )
+    reject(lambda: _thread.stack_size(size=0), "stack_size() takes no keyword arguments")
+    reject(lambda: _thread._count(1), "_thread._count() takes no arguments (1 given)")
+    reject(
+        lambda: _thread._excepthook(1),
+        "_thread.excepthook argument type must be ExceptHookArgs",
+    )
+
+
 missing_sre_compile_names_pattern()
 code_replace_explicit_none_is_supplied()
 code_replace_rejects_positionals()
@@ -612,4 +647,5 @@ contextvar_missing_name_is_exact_arity()
 positional_only_signatures_word_the_count()
 unicodedata_and_cmath_signatures()
 time_argument_conversions()
+thread_function_arguments()
 print("OK")
