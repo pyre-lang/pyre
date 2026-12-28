@@ -14002,6 +14002,13 @@ fn assembled_struct_quasi_descrs_are_the_group_mutate_rows() {
             "mutate_gil_ready",
             crate::descr::gil_ready_descr,
         ),
+        // The second word of the same static, read by the object locks.
+        (
+            "GilReadyState",
+            "gil_disabled",
+            "mutate_gil_disabled",
+            crate::descr::gil_disabled_descr,
+        ),
         // `pycode.py PyCode._immutable_fields_` `w_globals?`.
         // `jtransform.py rewrite_op_getfield` emits `record_quasiimmut_field`
         // with mutate_field `mutate_w_globals`.
@@ -14023,7 +14030,11 @@ fn assembled_struct_quasi_descrs_are_the_group_mutate_rows() {
             expected_field,
             expected_mutate,
         );
-        let bank = if field == "gil_ready" { "idd" } else { "rdd" };
+        let bank = if struct_name == "GilReadyState" {
+            "idd"
+        } else {
+            "rdd"
+        };
         assert!(
             seen > 0,
             "translation must assemble at least one {struct_name}.{field}? /{bank} with {mutate_leaf}"

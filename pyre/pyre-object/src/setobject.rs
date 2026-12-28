@@ -2988,16 +2988,16 @@ static SET_LOCKS: crate::objlock::LockFamily = crate::objlock::LockFamily::new()
 type SetGuard = crate::objlock::ObjectLockGuard;
 
 /// PyPy runs every set operation under the GIL and has no per-set lock
-/// (`pypy/objspace/std/setobject.py`). `gil.py` `GILThreadLocals.gil_ready`
-/// (`_immutable_fields_ = ['gil_ready?']`) stays 0 until `setup_threads`, so
-/// while the process has no other thread the guard holds the zero word and
+/// (`pypy/objspace/std/setobject.py`). The quasi-immutable `gil_disabled`
+/// ([`crate::gil_ready`]) stays 0 in a process that has the GIL, and until
+/// `setup_threads` in one that has not, so the guard holds the zero word and
 /// its release does nothing: a traced body records no lock call. Publication
 /// fails the guard on the folded zero; the retrace calls
 /// [`w_set_lock_acquire`], whose stripe restores the indivisible operation
 /// boundary the GIL supplies. Same shape as `listobject::w_list_lock`.
 unsafe fn w_set_lock(obj: PyObjectRef) -> SetGuard {
-    let ready = crate::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = crate::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         w_set_lock_acquire(obj)
     } else {
         0
@@ -7819,7 +7819,7 @@ mod tests {
 
     #[test]
     fn set_lock_takes_stripe_after_thread_publication() {
-        crate::gil_ready::publish_gil_ready_for_test();
+        crate::gil_ready::publish_gil_disabled_for_test();
         let obj = w_set_new();
         unsafe {
             let guard = w_set_lock(obj);

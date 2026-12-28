@@ -95,7 +95,8 @@ pub(super) fn walk_action_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
 ///
 /// The flag itself is `pyre_object::gil_ready` (`gil_ready?`). This function
 /// still allocates before publishing, and the publish invalidates traces
-/// that folded the zero.
+/// that folded the zero. Without the GIL it publishes `gil_disabled` first,
+/// which turns the object locks (`pyre_object::objlock`) on.
 pub fn setup_threads(ec: &mut ExecutionContext) -> bool {
     debug_assert!(
         majit_gc::rgil::mutator_may_run(),
@@ -106,6 +107,9 @@ pub fn setup_threads(ec: &mut ExecutionContext) -> bool {
         crate::call::before_first_thread();
         // gil.py `setup_threads` allocates before publishing the flag.
         majit_gc::rgil::allocate();
+        if majit_gc::rgil::gil_disabled() {
+            pyre_object::gil_ready::publish_gil_disabled();
+        }
         pyre_object::gil_ready::publish_gil_ready();
     }
     initialize(ec);

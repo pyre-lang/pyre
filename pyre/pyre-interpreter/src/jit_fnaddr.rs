@@ -6635,6 +6635,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::gil_ready::gil_ready_word",
         pyre_object::gil_ready::gil_ready_word,
     );
+    p0!(
+        &mut entries,
+        "pyre_object::gil_ready::gil_disabled_word",
+        pyre_object::gil_ready::gil_disabled_word,
+    );
     cpa1!(
         &mut entries,
         "listobject::W_ListObject::live_len",
@@ -11106,7 +11111,7 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             "gc_hook::GC_ALLOC_STABLE_HOOK",
             pyre_object::gc_hook::gc_alloc_stable_hook_static_addr() as i64,
         ),
-        // `gil.py` `GILThreadLocals.gil_ready`. `static mut`, so the
+        // `gil.py` `GILThreadLocals.gil_ready` and `gil_disabled`. `static mut`, so the
         // address is the live cell: a translated field load must not
         // fold the initializer. `&raw const` — a shared reference to
         // `static mut` is rejected.
@@ -12895,6 +12900,7 @@ mod tests {
         let ascii_resize = ll_list_ascii_resize_ge_word as *const () as usize as i64;
         let obj_resize = ll_list_obj_resize_ge_word as *const () as usize as i64;
         let gil = pyre_object::gil_ready::gil_ready_word as *const () as usize as i64;
+        let gil_disabled = pyre_object::gil_ready::gil_disabled_word as *const () as usize as i64;
         let append_inner =
             pyre_object::listobject::w_list_append_inner as *const () as usize as i64;
         let append_pre =
@@ -12926,6 +12932,7 @@ mod tests {
             ("pyre_object::listobject::ll_list_obj_resize_ge", obj_resize),
             ("pyre_object::ll_list_obj_resize_ge", obj_resize),
             ("pyre_object::gil_ready::gil_ready_word", gil),
+            ("pyre_object::gil_ready::gil_disabled_word", gil_disabled),
             ("pyre_object::listobject::w_list_append_inner", append_inner),
             ("pyre_object::w_list_append_inner", append_inner),
             (

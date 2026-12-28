@@ -1449,10 +1449,10 @@ pub(crate) fn binary_slice_values_inner(
             // `__index__` may have resized this list, and the operand roots
             // above are what keep it alive across that call. The lock covers
             // only the copy, matching `list_iter_descr_next`: unpublished
-            // `gil_ready` is lock-free; once threads exist, `ll_listslice`
+            // `gil_disabled` is lock-free; without the GIL, `ll_listslice`
             // acquires, copies, and releases as one residual.
             let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            if pyre_object::gil_ready::gil_ready_word() != 0 {
+            if pyre_object::gil_ready::gil_disabled_word() != 0 {
                 return Ok(pyre_object::listobject::ll_listslice(obj, s, e));
             }
             return Ok(pyre_object::listobject::ll_listslice_inner(obj, s, e));

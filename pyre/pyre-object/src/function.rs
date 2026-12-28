@@ -392,10 +392,10 @@ pub unsafe fn w_staticmethod_current_w_function_qmut(
 // dropped the GIL. Keyed on instance_getclass: both wrappers move.
 static DESCR_DICT_LOCKS: crate::objlock::LockFamily = crate::objlock::LockFamily::new();
 
-/// The guard is the zero word while `gil_ready` is unpublished.
+/// The guard is the zero word while `gil_disabled` is unpublished.
 unsafe fn w_descr_dict_lock(obj: PyObjectRef) -> crate::objlock::ObjectLockGuard {
-    let ready = crate::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = crate::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         unsafe { w_descr_dict_lock_acquire(obj) }
     } else {
         0
@@ -778,8 +778,8 @@ mod tests {
     /// Two first readers of `staticmethod.__dict__` must install one identity.
     #[test]
     fn staticmethod_dict_has_one_identity_under_contention() {
-        // The stripe is skipped while `gil_ready` is 0; test threads do not hold the GIL.
-        crate::gil_ready::publish_gil_ready_for_test();
+        // The stripe is skipped while `gil_disabled` is 0; test threads do not hold the GIL.
+        crate::gil_ready::publish_gil_disabled_for_test();
         for i in 0..500 {
             let sm = w_staticmethod_new(PY_NULL);
             // `w_dict_new_instance` collects. Keep the receiver on this

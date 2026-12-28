@@ -46,16 +46,15 @@ static LIST_LOCKS: crate::objlock::LockFamily = crate::objlock::LockFamily::new(
 pub type ListGuard = crate::objlock::ObjectLockGuard;
 
 /// PyPy runs every list operation under the GIL and has no per-list lock
-/// (`pypy/objspace/std/listobject.py`). `gil.py` `GILThreadLocals.gil_ready`
-/// (`_immutable_fields_ = ['gil_ready?']`) stays 0 until `setup_threads`, so
-/// while the process has no other thread the guard holds the zero word and
+/// (`pypy/objspace/std/listobject.py`). The quasi-immutable `gil_disabled`
+/// ([`crate::gil_ready`]) stays 0 in a process that has the GIL, and until
+/// `setup_threads` in one that has not, so the guard holds the zero word and
 /// its release does nothing: a traced body records no lock call and a list
 /// the trace allocated stays virtual across it.  Publication fails the guard
-/// on the folded zero; the retrace calls [`w_list_lock_acquire`], which is
-/// still a no-op while the calling thread holds the GIL.
+/// on the folded zero; the retrace calls [`w_list_lock_acquire`].
 pub unsafe fn w_list_lock(obj: PyObjectRef) -> ListGuard {
-    let ready = crate::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = crate::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         w_list_lock_acquire(obj)
     } else {
         0
@@ -123,7 +122,7 @@ pub unsafe fn w_list_lock_acquire(obj: PyObjectRef) -> usize {
 /// # Safety
 /// `lock` must be an unreleased handle from w_list_lock_acquire on this thread.
 ///
-/// The zero word is the guard [`w_list_lock`] holds while `gil_ready` is
+/// The zero word is the guard [`w_list_lock`] holds while `gil_disabled` is
 /// unpublished; it releases nothing.
 pub unsafe fn w_list_lock_release(lock: usize) {
     unsafe { crate::objlock::object_lock_release(lock) };
@@ -3265,7 +3264,7 @@ pub fn w_list_new_with_strategy(items: Vec<PyObjectRef>, strategy: ListStrategy)
 
 /// `W_ListObject.clone`. Opaque: acquire, copy, and release finish inside
 /// this call, matching [`ll_listslice`]. Callers pick [`w_list_clone_inner`]
-/// while `gil_ready` is still unpublished.
+/// while `gil_disabled` is still unpublished.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`.
@@ -3280,11 +3279,11 @@ pub unsafe fn w_list_clone(obj: PyObjectRef) -> PyObjectRef {
 }
 
 /// [`w_list_clone`]'s body, run with the list's guard already held, or
-/// with `gil_ready` still unpublished.
+/// with `gil_disabled` still unpublished.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`. The caller holds
-/// `w_list_lock(obj)`, or no other thread can run (`gil_ready` is 0).
+/// `w_list_lock(obj)`, or no other mutator can run (`gil_disabled` is 0).
 pub unsafe fn w_list_clone_inner(obj: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
     let obj = crate::gc_roots::pin_root(obj);
@@ -3308,7 +3307,7 @@ pub unsafe fn w_list_clone_inner(obj: PyObjectRef) -> PyObjectRef {
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`. The caller holds
-/// `w_list_lock(obj)`, or no other thread can run (`gil_ready` is 0).
+/// `w_list_lock(obj)`, or no other mutator can run (`gil_disabled` is 0).
 pub unsafe fn w_list_clone_hint_inner(obj: PyObjectRef, sizehint: i64) -> PyObjectRef {
     if sizehint == 0 {
         return w_list_clone_inner(obj);
@@ -3415,7 +3414,7 @@ pub unsafe fn w_list_mul(obj: PyObjectRef, factor: i64) -> PyObjectRef {
 }
 
 /// [`w_list_mul`]'s body, run with the list's guard already held, or
-/// with `gil_ready` still unpublished.
+/// with `gil_disabled` still unpublished.
 ///
 /// A range takes `ListStrategy.mul`: clone, then
 /// `BaseRangeListStrategy.inplace_mul` switches the clone to Integer storage
@@ -3423,7 +3422,7 @@ pub unsafe fn w_list_mul(obj: PyObjectRef, factor: i64) -> PyObjectRef {
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`. The caller holds
-/// `w_list_lock(obj)`, or no other thread can run (`gil_ready` is 0).
+/// `w_list_lock(obj)`, or no other mutator can run (`gil_disabled` is 0).
 pub unsafe fn w_list_mul_inner(obj: PyObjectRef, factor: i64) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::shadow_stack_len();
@@ -3476,7 +3475,7 @@ pub unsafe fn w_list_mul_inner(obj: PyObjectRef, factor: i64) -> PyObjectRef {
 }
 
 /// Share Size / range `lstorage` onto a fresh header. The source list is
-/// already locked (or `gil_ready` is unpublished). Opaque: the header is
+/// already locked (or `gil_disabled` is unpublished). Opaque: the header is
 /// `w_list_new_with_strategy`, the same residual `clone_if_shared` uses.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
@@ -3552,7 +3551,7 @@ pub unsafe fn w_list_add(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
 }
 
 /// [`w_list_add`]'s body, run with both sources' guards already held, or
-/// with `gil_ready` still unpublished.
+/// with `gil_disabled` still unpublished.
 ///
 /// Empty left operand clones the right (`W_ListObject.descr_add`). Else the
 /// left is cloned with `sizehint = len1 + len2`, then the clone is extended.
@@ -3560,7 +3559,7 @@ pub unsafe fn w_list_add(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
 ///
 /// # Safety
 /// `a` and `b` must point to valid `W_ListObject`s. The caller holds
-/// `lock_lists(a, b)`, or no other thread can run (`gil_ready` is 0).
+/// `lock_lists(a, b)`, or no other mutator can run (`gil_disabled` is 0).
 pub unsafe fn w_list_add_inner(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
     let a_slot = crate::gc_roots::shadow_stack_len();
@@ -3637,7 +3636,7 @@ pub unsafe fn w_list_extend_from_list(list: PyObjectRef, other: PyObjectRef) {
 }
 
 /// [`w_list_extend_from_list`]'s body, run with both lists' guards already
-/// held, or with `gil_ready` still unpublished.
+/// held, or with `gil_disabled` still unpublished.
 ///
 /// `BaseRangeListStrategy.extend` materialises the receiver first, including
 /// an empty donor. An empty donor is then a no-op. Empty / Size receivers
@@ -3649,7 +3648,7 @@ pub unsafe fn w_list_extend_from_list(list: PyObjectRef, other: PyObjectRef) {
 ///
 /// # Safety
 /// `list` and `other` must point to valid `W_ListObject`s. The caller holds
-/// `lock_lists(list, other)`, or no other thread can run (`gil_ready` is 0).
+/// `lock_lists(list, other)`, or no other mutator can run (`gil_disabled` is 0).
 pub unsafe fn w_list_extend_from_list_inner(list: PyObjectRef, other: PyObjectRef) {
     let _roots = crate::gc_roots::push_roots();
     let list_slot = crate::gc_roots::shadow_stack_len();
@@ -3839,7 +3838,7 @@ unsafe fn copy_into_capacity(list: PyObjectRef, n: usize) -> usize {
 ///
 /// # Safety
 /// `list` and `other` are live lists. `list` is Empty or Size. The caller
-/// holds both lists' guards, or `gil_ready` is 0.
+/// holds both lists' guards, or `gil_disabled` is 0.
 #[inline(never)]
 pub unsafe fn copy_into(list: PyObjectRef, other: PyObjectRef) {
     let _roots = crate::gc_roots::push_roots();
@@ -4064,7 +4063,7 @@ fn w_list_getitems_iff(obj: PyObjectRef) -> bool {
 ///
 /// # Safety
 /// `obj` is a live list whose strategy is not Object. The caller holds its
-/// lock, or no other thread can run (`gil_ready` is 0).
+/// lock, or no other thread can run (`gil_disabled` is 0).
 #[majit_macros::look_inside_iff(w_list_getitems_iff)]
 pub unsafe fn w_list_getitems(obj: PyObjectRef) -> *mut ItemsBlock {
     let n = w_list_len(obj);
@@ -4113,7 +4112,7 @@ pub unsafe fn w_list_temporarily_as_objects(obj: PyObjectRef) -> PyObjectRef {
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`. `start`/`stop`/`step`/`length`
 /// are the `W_SliceObject.adjust_indices` result for its current length. The
-/// caller holds `w_list_lock(obj)`, or no other thread can run (`gil_ready`
+/// caller holds `w_list_lock(obj)`, or no other thread can run (`gil_disabled`
 /// is 0).
 #[inline(never)]
 pub unsafe fn w_list_getslice_inner(
@@ -5299,7 +5298,7 @@ pub unsafe fn ll_list_obj_resize_le(obj: PyObjectRef, newsize: usize, empty_clea
 /// strategy and bounds guards of [`w_list_getitem_inner`], then the release;
 /// a guard failing between the two resumes at the opcode boundary, which runs
 /// the whole subscript again and leaves the traced acquire unreleased.
-/// `getitem_list` calls the inner while `gil_ready` is still 0, and the
+/// `getitem_list` calls the inner while `gil_disabled` is still 0, and the
 /// BINARY_OP walker descends `getitem_list` (`getitem_list_jitcode`) so
 /// a guard inside this body still resumes through getitem_list's match.
 /// The locked iterator arm (`list_iter_getitem_locked`) is a separate
@@ -5456,8 +5455,8 @@ macro_rules! getitems_unroll_loop {
 ///
 /// `length` is the length the caller read. `we_are_jitted` is
 /// `jit.we_are_jitted()`: a trace wraps every item, the interpreter reuses the
-/// wrapper of an equal neighbour. While `gil_ready` is 0 no other thread
-/// exists and the items are read without the list lock.
+/// wrapper of an equal neighbour. While `gil_disabled` is 0 no other mutator
+/// can run and the items are read without the list lock.
 ///
 /// Null is a refused allocation, left pending, or a list another thread
 /// shortened after `length` was read.
@@ -5477,7 +5476,7 @@ pub unsafe fn w_list_getitems_unroll(
     if length == 0 {
         return items as *mut ItemsBlock;
     }
-    if crate::gil_ready::gil_ready_word() != 0 {
+    if crate::gil_ready::gil_disabled_word() != 0 {
         let mut index = 0usize;
         while index < length {
             let w_item = match crate::with_roots!(obj, items => w_list_getitem(obj, index as i64)) {
@@ -5657,8 +5656,9 @@ pub unsafe fn w_list_getitems_fixedsize(
 ) -> *mut ItemsBlock {
     let items = match (*(obj as *const W_ListObject)).strategy {
         ListStrategy::Object => {
-            // While `gil_ready` is 0 no other thread exists (`w_list_getitems_unroll`).
-            if crate::gil_ready::gil_ready_word() == 0 {
+            // While `gil_disabled` is 0 no other thread changes the list
+            // (`w_list_getitems_unroll`).
+            if crate::gil_ready::gil_disabled_word() == 0 {
                 let length = w_list_len(obj);
                 let dest =
                     crate::with_roots!(obj => ll_new_items_array(length as i64) as PyObjectRef);
@@ -5781,7 +5781,7 @@ pub unsafe fn w_list_iter_item(obj: PyObjectRef, index: i64) -> PyObjectRef {
 ///
 /// Opaque: acquire, copy, and release finish inside this call, matching
 /// `list_iter_getitem_locked`. The BINARY_SLICE descent walks
-/// [`ll_listslice_inner`] while `gil_ready` is still unpublished and
+/// [`ll_listslice_inner`] while `gil_disabled` is still unpublished and
 /// residualizes this wrapper once threads exist.
 #[majit_macros::dont_look_inside]
 pub unsafe fn ll_listslice(obj: PyObjectRef, start: usize, stop: usize) -> PyObjectRef {
@@ -5794,7 +5794,7 @@ pub unsafe fn ll_listslice(obj: PyObjectRef, start: usize, stop: usize) -> PyObj
 }
 
 /// [`ll_listslice`]'s body, run with the list's guard already held, or
-/// with `gil_ready` still unpublished (`list_iter_descr_next`).
+/// with `gil_disabled` still unpublished (`list_iter_descr_next`).
 ///
 /// Clamps `stop` as `rlist.py ll_listslice_startstop`, returns
 /// `make_empty_list` for a zero-length result, and otherwise
@@ -5802,7 +5802,7 @@ pub unsafe fn ll_listslice(obj: PyObjectRef, start: usize, stop: usize) -> PyObj
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`. The caller holds
-/// `w_list_lock(obj)`, or no other thread can run (`gil_ready` is 0).
+/// `w_list_lock(obj)`, or no other mutator can run (`gil_disabled` is 0).
 /// `start` and `stop` are already normalised machine bounds (a `stop`
 /// past the length is clamped).
 pub unsafe fn ll_listslice_inner(obj: PyObjectRef, start: usize, stop: usize) -> PyObjectRef {

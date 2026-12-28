@@ -267,10 +267,10 @@ impl W_BytesIO {
 // keyed on the class because the receiver can move.
 static BYTESIO_LOCKS: pyre_object::objlock::LockFamily = pyre_object::objlock::LockFamily::new();
 
-/// The guard is the zero word while `gil_ready` is unpublished.
+/// The guard is the zero word while `gil_disabled` is unpublished.
 fn bytesio_lock(obj: PyObjectRef) -> pyre_object::objlock::ObjectLockGuard {
-    let ready = pyre_object::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = pyre_object::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         bytesio_lock_acquire(obj)
     } else {
         0
@@ -782,8 +782,8 @@ mod tests {
 
     #[test]
     fn bytesio_concurrent_writes_keep_every_byte() {
-        // The stripe is skipped while `gil_ready` is 0; test threads do not hold the GIL.
-        pyre_object::gil_ready::publish_gil_ready();
+        // The stripe is skipped while `gil_disabled` is 0; test threads do not hold the GIL.
+        pyre_object::gil_ready::publish_gil_disabled();
         let obj = W_BytesIO::allocate_stable(W_BytesIO::default());
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = W_BytesIO::from_obj(obj).unwrap().pin_self();

@@ -22,10 +22,10 @@ static IDENTITY_DICT_LOCKS: pyre_object::objlock::LockFamily =
 
 type ObjectLockGuard = pyre_object::objlock::ObjectLockGuard;
 
-/// The guard is the zero word while `gil_ready` is unpublished.
+/// The guard is the zero word while `gil_disabled` is unpublished.
 unsafe fn w_identity_dict_lock(obj: PyObjectRef) -> ObjectLockGuard {
-    let ready = pyre_object::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = pyre_object::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         w_identity_dict_lock_acquire(obj)
     } else {
         0

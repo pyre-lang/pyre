@@ -235,7 +235,7 @@ impl<'a> QuasiImmutField<'a> {
     /// The native half of `jit_force_quasi_immutable` ahead of a store to this field
     /// (`warmspot.py rewrite_force_quasi_immutable` → `quasiimmut.py make_invalidation_function`).
     ///
-    /// When another mutator may run (`objlock::stripes_taken`: `gil_ready` and
+    /// When another mutator may run (`objlock::stripes_taken`: `gil_disabled` and
     /// this thread does not hold the GIL), [`Self::begin_store_locked`] takes
     /// the field lock, then unlinks and sweeps. The returned guard holds that
     /// lock until the caller's store is done, so a recorder cannot install a
@@ -553,7 +553,7 @@ mod tests {
     /// `objlock::stripes_taken`, and frees it on every way out of the store.
     #[test]
     fn quasi_immut_store_releases_the_field_lock() {
-        crate::gil_ready::publish_gil_ready_for_test();
+        crate::gil_ready::publish_gil_disabled_for_test();
         assert!(crate::objlock::stripes_taken());
         let is_free = |field: &QuasiImmutField<'_>| {
             let mutex = field.lock.load(Ordering::Acquire);

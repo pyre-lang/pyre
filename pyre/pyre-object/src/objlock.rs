@@ -1,7 +1,8 @@
 //! Address-striped reentrant locks standing in for operations PyPy runs
 //! atomically under its GIL (`pypy/objspace/std/listobject.py` has no per-list
-//! lock). One table per family, reset after fork. A thread that holds the GIL,
-//! or a process that has not published `gil_ready`, takes no stripe.
+//! lock). One table per family, reset after fork. A process takes a stripe only
+//! once it has published `gil_disabled` ([`crate::gil_ready`]): with the GIL, or
+//! without a second thread, no other mutator can run.
 //!
 //! Stripes are keyed on MiniMark `id` ([`crate::gc_hook::gc_id`],
 //! `id_or_identityhash`) because instances and heap types move; a raw
@@ -26,8 +27,8 @@ pub const fn stripe_index(key: usize) -> usize {
 ///
 /// listobject.py has no lock: PyPy serialises list ops with the GIL
 /// (`rgil.rs`: held for the whole stretch of pyre code, dropped only in
-/// `before_external_block`).  The stripe covers the complementary window —
-/// a mutator that has already dropped the GIL.  Taking it while still
+/// `before_external_block`).  The stripe stands in for the GIL in a process
+/// that runs without it.  Taking it while
 /// holding the GIL lets a later `Lock.acquire_timed` drop the GIL with the
 /// class-wide stripe held (one stripe for every `list`, because a nursery
 /// list can move).  `threading.Condition.wait` then deadlocks:
@@ -38,7 +39,7 @@ pub const fn stripe_index(key: usize) -> usize {
 /// The GIL holder is read through externals (`rgil.py` `gil_get_holder`), so the JIT calls this predicate instead of tracing into it.
 #[majit_macros::dont_look_inside_cannot_raise]
 pub fn stripes_taken() -> bool {
-    crate::gil_ready::gil_ready_word() != 0 && !majit_gc::rgil::am_i_holding_the_gil()
+    crate::gil_ready::gil_disabled_word() != 0 && !majit_gc::rgil::am_i_holding_the_gil()
 }
 
 /// Stripe index of `obj` under its GC identity hash.
@@ -222,7 +223,7 @@ pub unsafe fn object_lock_release_held(lock: usize) {
 ///
 /// A contended stripe wait leaves the running-mutator census, so a minor
 /// collection can move nursery objects while this thread waits. On the
-/// `gil_ready` branch every `$local` is pinned in one livevar set before the
+/// `gil_disabled` branch every `$local` is pinned in one livevar set before the
 /// acquire and assigned its forwarded word after it, as [`with_roots!`]
 /// does. While the GIL is on no stripe is taken and `$body` runs on the
 /// locals as they are.
@@ -235,7 +236,7 @@ pub unsafe fn object_lock_release_held(lock: usize) {
 #[macro_export]
 macro_rules! with_objlock {
     ($acquire:path; $($local:ident),+ $(,)? => $body:expr) => {{
-        if $crate::gil_ready::gil_ready_word() != 0 {
+        if $crate::gil_ready::gil_disabled_word() != 0 {
             let _scope = $crate::gc_roots::push_roots();
             let __roots_base = _scope.pin_roots(&[$($local),+]);
             #[allow(unused_unsafe)]
@@ -264,7 +265,7 @@ mod tests {
     /// new addresses map to one `id_or_identityhash` result.
     const STABLE: usize = 0x2222_00F0;
 
-    // Per-thread: once the GIL-ready word is published every other test
+    // Per-thread: once `gil_disabled` is published every other test
     // thread's striped acquire also goes through the registered hook, and
     // only this thread's calls are what the assertions count.
     thread_local! {
@@ -317,14 +318,14 @@ mod tests {
         let family: &'static LockFamily = Box::leak(Box::new(LockFamily::new()));
 
         reset_identity_hash_calls();
-        if crate::gil_ready::gil_ready_word() == 0 {
+        if crate::gil_ready::gil_disabled_word() == 0 {
             assert!(!stripes_taken());
             assert_eq!(family.acquire(OLD_ADDR), 0);
             assert_eq!(family.try_acquire(OLD_ADDR), Some(0));
             assert_eq!(identity_hash_calls(), 0);
         }
 
-        crate::gil_ready::publish_gil_ready_for_test();
+        crate::gil_ready::publish_gil_disabled_for_test();
 
         reset_identity_hash_calls();
         let _gil = {
