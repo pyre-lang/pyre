@@ -30121,9 +30121,7 @@ fn try_complex_special_method(mut obj: PyObjectRef) -> Result<Option<(f64, f64)>
             return Ok(Some((w_complex_get_real(res), w_complex_get_imag(res))));
         }
     }
-    Err(crate::PyError::type_error(
-        "__complex__() must return a complex number",
-    ))
+    Err(unsafe { crate::display::dunder_must_return(obj, "__complex__", res, "complex") })
 }
 
 /// `nb_float` or `nb_index`: an int, long, or float, including a subclass,

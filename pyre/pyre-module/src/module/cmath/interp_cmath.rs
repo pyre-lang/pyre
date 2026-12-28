@@ -2,18 +2,21 @@
 //!
 //! Complex math via `pymath::cmath` (the `rpython.rlib.rcomplex` role,
 //! with CPython's special-value tables).  Arguments are unpacked through
-//! `builtins::complex_coerce`, the `unpackcomplex` port, so `__complex__`,
-//! then `__index__`, then `__float__` are accepted like PyPy's
-//! `space.unpackcomplex`.
+//! `builtins::complex_as_ccomplex`.
 
 use num_complex::Complex64;
 use pymath::cmath as pmc;
 use pyre_object::*;
 
-/// `space.unpackcomplex(w_z)` — reuse the `complexobject.py unpackcomplex`
-/// port that `complex()` construction goes through.
+/// `space.unpackcomplex(w_z)`.
+///
+/// [3.15-spec] `__float__` runs before `__index__`, and a value that is not a
+/// number is reported as `must be real number, not <type>` ↔ PyPy
+/// `unpackcomplex` tries `__index__` first and names `complex()`; evidence:
+/// on 3.15.2, `isclose(x, 2)` is true for an `x` with `__float__` 2.0 and
+/// `__index__` 7.
 fn unpack(obj: PyObjectRef) -> Result<Complex64, pyre_interpreter::PyError> {
-    let (re, im) = pyre_interpreter::builtins::complex_coerce(obj)?;
+    let (re, im) = pyre_interpreter::builtins::complex_as_ccomplex(obj)?;
     Ok(Complex64::new(re, im))
 }
 
@@ -142,19 +145,19 @@ pub fn isclose(
     // `b` and the tolerances are read back after `a`'s `__complex__` ran.
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[a, b, rel_tol, abs_tol]);
-    let a = pyre_interpreter::builtins::complex_coerce(roots.get(base));
+    let a = unpack(roots.get(base));
     let w_b = roots.get(base + 1);
     let w_rel = roots.get(base + 2);
     let w_abs = roots.get(base + 3);
     drop(roots);
-    let (ar, ai) = a?;
+    let Complex64 { re: ar, im: ai } = a?;
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[w_b, w_rel, w_abs]);
-    let b = pyre_interpreter::builtins::complex_coerce(roots.get(base));
+    let b = unpack(roots.get(base));
     let w_rel = roots.get(base + 1);
     let w_abs = roots.get(base + 2);
     drop(roots);
-    let (br, bi) = b?;
+    let Complex64 { re: br, im: bi } = b?;
     // `abs_tol` is looked up after `rel_tol`'s `__float__` ran.
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[w_rel, w_abs]);

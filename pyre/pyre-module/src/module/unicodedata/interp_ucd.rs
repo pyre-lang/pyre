@@ -203,15 +203,8 @@ fn lookup_impl(db: &ucd_core::Ucd, name: PyObjectRef) -> Result<PyObjectRef, PyE
     Err(PyError::key_error(msg))
 }
 
-/// Parse the normalization-form argument (`NFC`/`NFKC`/`NFD`/`NFKD`).
-fn normalize_form(func: &str, obj: PyObjectRef) -> Result<NormalizeForm, PyError> {
-    if !unsafe { is_str(obj) } {
-        let ty = pyre_interpreter::baseobjspace::object_functionstr_type_name(obj);
-        return Err(PyError::type_error(format!(
-            "{func}() argument 1 must be str, not {ty}"
-        )));
-    }
-    let s = unsafe { w_str_get_wtf8(obj) };
+/// Parse the normalization form (`NFC`/`NFKC`/`NFD`/`NFKD`).
+fn normalize_form(s: &Wtf8) -> Result<NormalizeForm, PyError> {
     // `interp_ucd.py UCD.normalize` selects the four forms with an explicit
     // source-order string branch.  Keep that graph shape instead of routing
     // through Rust's generic `FromStr::from_str` + `Result::map_err`, which
@@ -230,12 +223,12 @@ fn normalize_form(func: &str, obj: PyObjectRef) -> Result<NormalizeForm, PyError
     }
 }
 
-/// Borrow the string argument to be normalized (`unistr`).
-fn normalize_text(func: &str, obj: PyObjectRef) -> Result<&'static Wtf8, PyError> {
+/// Borrow argument `argnum` of `normalize` / `is_normalized`, a string.
+fn normalize_text(func: &str, argnum: usize, obj: PyObjectRef) -> Result<&'static Wtf8, PyError> {
     if !unsafe { is_str(obj) } {
         let ty = pyre_interpreter::baseobjspace::object_functionstr_type_name(obj);
         return Err(PyError::type_error(format!(
-            "{func}() argument 2 must be str, not {ty}"
+            "{func}() argument {argnum} must be str, not {ty}"
         )));
     }
     Ok(unsafe { w_str_get_wtf8(obj) })
@@ -246,8 +239,10 @@ fn normalize_impl(
     form: PyObjectRef,
     unistr: PyObjectRef,
 ) -> Result<PyObjectRef, PyError> {
-    let form = normalize_form("normalize", form)?;
-    let text = normalize_text("normalize", unistr)?;
+    // The form is looked up only after both arguments are known to be strings.
+    let form = normalize_text("normalize", 1, form)?;
+    let text = normalize_text("normalize", 2, unistr)?;
+    let form = normalize_form(form)?;
     // interp_ucd.py returns `space.newutf8(content, strlen)` for
     // ASCII.  PyPy's W_UnicodeObject.is_w treats wrappers sharing that UTF-8
     // buffer as identical; returning the exact base str preserves that O(1)
@@ -266,8 +261,9 @@ fn is_normalized_impl(
     form: PyObjectRef,
     unistr: PyObjectRef,
 ) -> Result<PyObjectRef, PyError> {
-    let form = normalize_form("is_normalized", form)?;
-    let text = normalize_text("is_normalized", unistr)?;
+    let form = normalize_text("is_normalized", 1, form)?;
+    let text = normalize_text("is_normalized", 2, unistr)?;
+    let form = normalize_form(form)?;
     Ok(w_bool_from(db.is_normalized(form, text)))
 }
 

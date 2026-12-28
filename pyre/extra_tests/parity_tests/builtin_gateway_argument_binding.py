@@ -408,6 +408,12 @@ def unicodedata_and_cmath_signatures():
         reject(lambda: owner.digit(), "digit expected at least 1 argument, got 0")
         reject(lambda: owner.digit("1", 2, 3), "digit expected at most 2 arguments, got 3")
         reject(lambda: owner.normalize("NFC"), "normalize expected 2 arguments, got 1")
+        reject(lambda: owner.normalize("BAD", 1), "normalize() argument 2 must be str, not int")
+        reject(lambda: owner.normalize(1, 1), "normalize() argument 1 must be str, not int")
+        reject(
+            lambda: owner.is_normalized("BAD", 1),
+            "is_normalized() argument 2 must be str, not int",
+        )
         assert owner.digit("7") == 7
         assert owner.digit("x", None) is None
         assert owner.name("A") == "LATIN CAPITAL LETTER A"
@@ -419,6 +425,25 @@ def unicodedata_and_cmath_signatures():
     assert cmath.log(8, 2) == cmath.log(8) / cmath.log(2)
     assert cmath.isclose(1, 1 + 1e-10) and not cmath.isclose(1, 2)
     assert cmath.isclose(b=1, a=1.5, abs_tol=1)
+
+    class FloatAndIndex:
+        def __float__(self):
+            return 2.0
+
+        def __index__(self):
+            return 7
+
+    class BadComplex:
+        def __complex__(self):
+            return 3
+
+    assert cmath.isclose(FloatAndIndex(), 2)
+    reject(lambda: cmath.sqrt("x"), "must be real number, not str")
+    reject(lambda: cmath.isclose(1, None), "must be real number, not NoneType")
+    reject(
+        lambda: cmath.sqrt(BadComplex()),
+        f"{BadComplex.__qualname__}.__complex__() must return a complex, not int",
+    )
 
 
 def positional_only_signatures_word_the_count():
