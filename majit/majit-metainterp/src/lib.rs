@@ -327,9 +327,9 @@ pub fn green_key_from_code_ptr(code_ptr: usize, pc: usize) -> u64 {
 /// loop — `finish_and_compile` attaches a root trace ending in FINISH with no
 /// LABEL — and it is a whole-process figure besides, so any hot loop in the
 /// file moves it. The census answers the question directly: the arm says which
-/// of the five minted the trace, and the name comes from the JitDriver hook
-/// that already exists for it, `get_printable_location` (interp_jit.py), whose
-/// leading field is the code object's name.
+/// of the five minted the trace, and the name comes from
+/// `warmstate.py get_location_str(greenkey)`, which calls that driver's
+/// `get_printable_location` (`warmspot.py` `jd._get_printable_location_ptr`).
 ///
 /// Off by default and gated on a cached flag, so the production compile path
 /// pays one bool read and records nothing.
@@ -337,24 +337,7 @@ pub mod loop_census {
     use parking_lot::Mutex;
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    /// `get_printable_location(next_instr, is_being_profiled, bytecode)`
-    /// (interp_jit.py). `w_pycode` is that `bytecode` green as majit carries
-    /// it: the `w_code` object address (`green_key_raw: (w_code as usize,
-    /// pc)`), not the inner `CodeObject` — the front end casts it back and
-    /// dereferences it.
-    pub type LocationPrinter =
-        fn(next_instr: usize, is_being_profiled: bool, w_pycode: usize) -> String;
-
-    static PRINTER: OnceLock<LocationPrinter> = OnceLock::new();
-
-    /// Publish the front end's `get_printable_location`. Ported for parity in
-    /// `pyre-jit`'s `pypyjitdriver` but with no runtime consumer until now.
-    pub fn register_location_printer(printer: LocationPrinter) {
-        let _ = PRINTER.set(printer);
-    }
 
     static ARMED: AtomicBool = AtomicBool::new(false);
 
@@ -389,37 +372,19 @@ pub mod loop_census {
     }
 
     thread_local! {
-        /// green key -> printable location. Snapped at [`note_key`] while the
-        /// `W_Code` pin is live. Compile can collect; a stored wrapper
-        /// address would be a class-(c) copy (`gctransform/shadowstack.py`).
+        /// green key -> printable location. Snapped at [`note_formatted`]
+        /// while the live greens are still pinned. Compile can collect; a
+        /// stored wrapper address would be a class-(c) copy
+        /// (`gctransform/shadowstack.py`).
         static KEYS: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
     }
 
-    /// Remember what a green key hashes, so a later compile can be named.
+    /// Remember a driver's `get_location_str` text for a green key.
     ///
-    /// Called from `TraceCtx`'s two green-key setters rather than from the
-    /// tracing entry points: a root trace started by the force-tracing arm
-    /// never passes through `setup_tracing`, and a back-edge retarget replaces
-    /// the key a trace will compile under, so seeding at trace start alone
-    /// left the `root` arm's compiles printing `<unnamed>`.
-    ///
-    /// `get_printable_location` runs here, with the live wrapper, not at
-    /// `note_compiled` after the compiling alloc.
-    pub fn note_key(green_key: u64, green_key_raw: (usize, usize)) {
-        if !enabled() {
-            return;
-        }
-        // A key with no code pointer may already be named by
-        // `note_formatted`; there is nothing better to replace that with.
-        let (true, Some(printer)) = (green_key_raw.0 != 0, PRINTER.get()) else {
-            return;
-        };
-        let line = printer(green_key_raw.1, false, green_key_raw.0);
-        KEYS.with(|keys| keys.borrow_mut().insert(green_key, line));
-    }
-
-    /// Remember an already-formatted printable for a green key that is not
-    /// pypyjit-shaped (`sortkey_jmp` greens `strategy_type`, `tp`).
+    /// Called from the tracing entry points (`setup_tracing`,
+    /// `finish_force_start_tracing`) and from a CloseLoop retarget, so a
+    /// later compile can be named. `get_printable_location` runs there with
+    /// the live greens, not at `note_compiled` after the compiling alloc.
     pub fn note_formatted(green_key: u64, line: String) {
         if !enabled() {
             return;
@@ -447,9 +412,9 @@ pub mod loop_census {
     /// conflation it exists to undo, so the arm is part of the line and the
     /// reader decides what a given fixture is entitled to.
     ///
-    /// A key with no recorded pair or no registered printer still emits, with
-    /// the raw key in place of the name: silence here would read as "nothing
-    /// compiled", which is the one answer the census must never invent.
+    /// A key with no recorded pair still emits, with the raw key in place of
+    /// the name: silence here would read as "nothing compiled", which is the
+    /// one answer the census must never invent.
     pub fn note_compiled(green_key: u64, kind: &str) {
         if !enabled() {
             return;

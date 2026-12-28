@@ -1,5 +1,5 @@
 # pyre-check: selfcheck
-# pyre-check: selfcheck-compiles=loop:<unknown>,entry-bridge:tracer
+# pyre-check: selfcheck-compiles=loop:_compute_keys_for_sorting,entry-bridge:tracer
 # list.sort under sys.settrace. The tracer enters executioncontext::_trace,
 # which must lower Option::as_mut of the niche OperationError slot as
 # identity so the walk does not residualize an unbound as_mut.

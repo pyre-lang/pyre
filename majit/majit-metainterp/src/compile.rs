@@ -4262,7 +4262,6 @@ impl TraceCtx {
         let (code, fallback) = crate::trace_ctx::retain_code_ptr(raw.0);
         self.green_key_code = code;
         self.green_key_code_fallback = fallback;
-        crate::loop_census::note_key(key, self.live_green_key_raw());
     }
 
     /// Record the structured greenkey for the root trace. Called once
@@ -4278,7 +4277,6 @@ impl TraceCtx {
         let (root, root_fallback) = crate::trace_ctx::retain_code_ptr(raw.0);
         self.root_green_key_code = root;
         self.root_green_key_code_fallback = root_fallback;
-        crate::loop_census::note_key(self.green_key, self.live_green_key_raw());
     }
 
     /// pyjitpl.py:1396-1401 element-wise greenkey comparison against

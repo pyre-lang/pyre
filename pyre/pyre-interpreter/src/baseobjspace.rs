@@ -18778,9 +18778,27 @@ pub fn call_function_or_identity(obj: PyObjectRef, dunder: &str) -> PyObjectRef 
     obj
 }
 
-/// PyPy baseobjspace.py equivalent.
+/// `W_Root.iterator_greenkey_printable` / `W_TypeObject` / `PyCode.get_repr`.
+pub fn iterator_greenkey_printable(greenkey: PyObjectRef) -> String {
+    if greenkey.is_null() {
+        return "?".to_string();
+    }
+    unsafe {
+        if is_type(greenkey) {
+            pyre_object::w_type_get_name(greenkey).to_string()
+        } else if crate::pycode::is_code(greenkey) {
+            crate::pycode::get_repr(greenkey)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            "?".to_string()
+        }
+    }
+}
+
+/// baseobjspace.py `get_printable_location(greenkey)`.
 pub fn get_printable_location(greenkey: PyObjectRef) -> String {
-    format!("unpackiterable [{:?}]", greenkey)
+    format!("unpackiterable [{}]", iterator_greenkey_printable(greenkey))
 }
 
 /// PyPy baseobjspace.py equivalent.
@@ -18892,16 +18910,57 @@ pub fn unpackiterable(
 ///     return space.type(self)
 /// ```
 ///
-/// Default implementation returning `space.type(w_iterable)`.  Pyre's
-/// W_Root subclasses don't carry per-type overrides yet, so every
-/// caller hits this default — matching PyPy's
-/// `baseobjspace.py ObjSpace.iterator_greenkey` after the
-/// trivial `w_iterable.iterator_greenkey(self)` indirection.
+/// Default is `space.type(self)`. Overrides:
+/// `GeneratorOrCoroutine.iterator_greenkey`, `W_Map.iterator_greenkey`,
+/// `W_Zip.iterator_greenkey`, `W_ZipLongest.iterator_greenkey`.
 pub fn iterator_greenkey(w_iterable: PyObjectRef) -> PyObjectRef {
     if w_iterable.is_null() {
         return pyre_object::PY_NULL;
     }
+    unsafe {
+        if pyre_object::generator::is_generator_or_coroutine(w_iterable)
+            || pyre_object::generator::is_async_generator(w_iterable)
+        {
+            let pycode = pyre_object::generator::w_generator_get_pycode(w_iterable);
+            if !pycode.is_null() {
+                return pycode;
+            }
+        } else if pyre_object::functional::is_map(w_iterable) {
+            let w_fun = pyre_object::functional::w_map_get_fun(w_iterable);
+            if !w_fun.is_null() {
+                let w_res = try_fetch_pycode(w_fun);
+                if !w_res.is_null() {
+                    return w_res;
+                }
+                return crate::typedef::r#type(w_fun).map_or(pyre_object::PY_NULL, |p| p.as_ptr());
+            }
+            let w_iterators = pyre_object::functional::w_map_get_iterators(w_iterable);
+            return first_subiterator_greenkey(w_iterators);
+        } else if pyre_object::functional::is_zip(w_iterable) {
+            return first_subiterator_greenkey(pyre_object::functional::w_zip_get_iterators(
+                w_iterable,
+            ));
+        } else if pyre_object::interp_itertools::is_zip_longest(w_iterable) {
+            return first_subiterator_greenkey(
+                pyre_object::interp_itertools::w_zip_longest_get_iterators(w_iterable),
+            );
+        }
+    }
     crate::typedef::r#type(w_iterable).map_or(pyre_object::PY_NULL, |p| p.as_ptr())
+}
+
+/// First element of a map/zip/zip_longest iterators list, or `PY_NULL`.
+/// `W_Zip.next_w` / `W_Map.next_w` read that list with `w_list_getitem`.
+unsafe fn first_subiterator_greenkey(w_iterators: PyObjectRef) -> PyObjectRef {
+    unsafe {
+        if w_iterators.is_null() || pyre_object::w_list_len(w_iterators) == 0 {
+            return pyre_object::PY_NULL;
+        }
+        match pyre_object::w_list_getitem(w_iterators, 0) {
+            Some(first) if !first.is_null() => iterator_greenkey(first),
+            _ => pyre_object::PY_NULL,
+        }
+    }
 }
 
 /// `baseobjspace.py` `_try_fetch_pycode`.
@@ -28811,6 +28870,81 @@ mod tests {
         next(nonstrict).expect("non-strict still yields the first pair");
         let stop = next(nonstrict).expect_err("non-strict stops at the shorter slot");
         assert!(stop.matches_stop_iteration());
+    }
+
+    /// `W_Map.iterator_greenkey` / `W_Zip.iterator_greenkey` overrides.
+    #[test]
+    fn iterator_greenkey_follows_the_iterators_own_override() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let ns = crate::builtins::new_builtin_module_dict();
+        let roots = pyre_object::gc_roots::push_roots();
+        let ns_slot = roots.pin_roots(&[ns]);
+        let w_len = unsafe { pyre_object::w_dict_getitem_str(roots.get(ns_slot), "len") }
+            .expect("len builtin");
+        let len_slot = roots.pin_roots(&[w_len]);
+        let code = try_fetch_pycode(roots.get(len_slot));
+        assert!(!code.is_null(), "len builtin has a code object");
+        let code_slot = roots.pin_roots(&[code]);
+
+        let seq = w_tuple_new(vec![w_int_new(1)]);
+        let seq_slot = roots.pin_roots(&[seq]);
+        let it = iter(roots.get(seq_slot)).expect("tuple iter");
+        let it_slot = roots.pin_roots(&[it]);
+        let iterators = pyre_object::w_list_new_object(vec![roots.get(it_slot)]);
+        let iterators_slot = roots.pin_roots(&[iterators]);
+        let map_type = crate::typedef::gettypeobject(&pyre_object::functional::MAP_TYPE);
+        let map_type_slot = roots.pin_roots(&[map_type]);
+        let mapped = pyre_object::functional::w_map_new(
+            roots.get(len_slot),
+            roots.get(iterators_slot),
+            false,
+            roots.get(map_type_slot),
+        );
+        let map_slot = roots.pin_roots(&[mapped]);
+        assert!(
+            std::ptr::eq(iterator_greenkey(roots.get(map_slot)), roots.get(code_slot)),
+            "map over a builtin uses that function's code"
+        );
+
+        let zip_iters = pyre_object::w_list_new_object(vec![roots.get(map_slot)]);
+        let zip_iters_slot = roots.pin_roots(&[zip_iters]);
+        let zip_type = crate::typedef::gettypeobject(&pyre_object::functional::ZIP_TYPE);
+        let zip_type_slot = roots.pin_roots(&[zip_type]);
+        let zipped = pyre_object::functional::w_zip_new(
+            roots.get(zip_iters_slot),
+            false,
+            roots.get(zip_type_slot),
+        );
+        let zip_slot = roots.pin_roots(&[zipped]);
+        assert!(
+            std::ptr::eq(iterator_greenkey(roots.get(zip_slot)), roots.get(code_slot)),
+            "zip of that map has the same greenkey"
+        );
+
+        let empty_iters = pyre_object::w_list_new_object(Vec::new());
+        let empty_iters_slot = roots.pin_roots(&[empty_iters]);
+        let empty_zip = pyre_object::functional::w_zip_new(
+            roots.get(empty_iters_slot),
+            false,
+            roots.get(zip_type_slot),
+        );
+        let empty_zip_slot = roots.pin_roots(&[empty_zip]);
+        assert!(
+            iterator_greenkey(roots.get(empty_zip_slot)).is_null(),
+            "empty zip has PY_NULL"
+        );
+
+        let list = pyre_object::w_list_new(vec![w_int_new(1)]);
+        let list_slot = roots.pin_roots(&[list]);
+        let list_it = iter(roots.get(list_slot)).expect("list iter");
+        let list_it_slot = roots.pin_roots(&[list_it]);
+        let list_it_type = crate::typedef::r#type(roots.get(list_it_slot))
+            .map_or(pyre_object::PY_NULL, |p| p.as_ptr());
+        assert!(
+            std::ptr::eq(iterator_greenkey(roots.get(list_it_slot)), list_it_type),
+            "plain list iterator has its type"
+        );
     }
 
     #[test]

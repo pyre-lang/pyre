@@ -1147,6 +1147,7 @@ const RECOGNIZED_JITDRIVER_RECEIVER_ROOTS: &[&str] = &[
     "FilterJitDriver",
     "UnpackIntoJitDriver",
     "SortkeyJitDriver",
+    "UpdateSetJitDriver",
 ];
 
 /// The null-pointer builtins `HostEnv::bootstrap` registers
@@ -42961,6 +42962,12 @@ mod tests {
         let sortkey_merge = CallTarget::method("jit_merge_point", Some("SortkeyJitDriver".into()));
         assert_eq!(
             jit_marker_key_from_target(&sortkey_merge, &default_jitdriver_receiver_roots()),
+            Some(JitMarkerKey::JitMergePoint)
+        );
+        let update_set_merge =
+            CallTarget::method("jit_merge_point", Some("UpdateSetJitDriver".into()));
+        assert_eq!(
+            jit_marker_key_from_target(&update_set_merge, &default_jitdriver_receiver_roots()),
             Some(JitMarkerKey::JitMergePoint)
         );
 

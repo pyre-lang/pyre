@@ -1350,6 +1350,45 @@ fn real_main() {
                     split_portal: false,
                     extends: None,
                 },
+                majit_translate::JitDriverSpec {
+                    // `setobject.py` `update_set_driver`.
+                    // Upstream's greens are `['tp', 'strategy']`; `strategy`
+                    // is an Int here, and `decode_hp_hint_args` wants ints
+                    // first. reds='auto'.
+                    // The portal is the source-level split of
+                    // `_update_from_iterable` at `jit_merge_point`.
+                    portal: majit_translate::CallPath::from_segments([
+                        "objspace",
+                        "std",
+                        "setobject",
+                        "update_set_portal",
+                    ]),
+                    portal_runner: Some(majit_translate::CallPath::from_segments([
+                        "eval",
+                        "ll_update_set_portal_runner_shim",
+                    ])),
+                    greens: vec!["strategy".to_string(), "tp".to_string()],
+                    reds: vec![],
+                    green_kinds: vec![majit_ir::Type::Int, majit_ir::Type::Ref],
+                    red_kinds: vec![],
+                    autoreds: true,
+                    virtualizables: vec![],
+                    red_types: vec![],
+                    // `warmspot.py split_graph_and_record_jitdriver` copies
+                    // `_update_from_iterable` and cuts at `jit_merge_point`.
+                    // The registered jitcode is `update_set_portal_portal`.
+                    split_portal: true,
+                    // `_update_from_iterable` calls `update_set_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "update_set_portal_runner",
+                    ])),
+                },
             ],
             // pyre production registers no trait-dispatch families (#346).
             register_trait_families: Vec::new(),

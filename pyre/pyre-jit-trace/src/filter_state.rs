@@ -140,16 +140,18 @@ pub fn filter_green_hash(
 /// `warmstate.py JitCell.get_jitcell`: resolve the cell once for the door.
 ///
 /// `JitCell.get_jitcell(*greenargs)` compares the live greens in place, so
-/// this builds no [`GreenKey`].
+/// this builds no [`GreenKey`]. The caller hashes first and passes the greens
+/// re-read from their pin, because hashing a ref can collect
+/// (`incminimark.py _find_shadow`).
 #[inline]
 pub fn filter_resolve_jit_cell(
     warm: &majit_metainterp::warmstate::WarmEnterState,
+    hash: u64,
     reverse: i64,
     callable_greenkey: PyObjectRef,
     greenkey: PyObjectRef,
 ) -> majit_metainterp::warmstate::ResolvedJitCell {
     let greenargs = [reverse, callable_greenkey as i64, greenkey as i64];
-    let hash = filter_green_hash(reverse, callable_greenkey, greenkey);
     warm.resolve_jit_cell(hash, &greenargs, &FILTER_GREEN_TYPES)
 }
 
