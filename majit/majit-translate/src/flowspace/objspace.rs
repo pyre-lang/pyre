@@ -20,10 +20,10 @@
 //!   `PyGraph(func, code)` constructed. The Rust port re-exports
 //!   `ctx.graph` after `FlowContext::build_flow()` finishes.
 
-use super::bytecode::{ConstantData, HostCode};
+use super::bytecode::HostCode;
 use super::flowcontext::{FlowContext, FlowContextError, fixeggblocks};
 use super::generator::{make_generator_entry_graph, tweak_generator_graph};
-use super::model::{FunctionGraph, GraphFunc};
+use super::model::{ConstValue, FunctionGraph, GraphFunc};
 use super::pygraph::PyGraph;
 
 /// RPython `CO_NEWLOCALS` compile flag (0x0002). Used to verify that a
@@ -63,7 +63,7 @@ fn _assert_rpythonic(func: &GraphFunc) -> Result<(), FlowContextError> {
     //         func.__doc__.lstrip().startswith('NOT_RPYTHON'): raise`.
     // CPython stores the docstring at `co_consts[0]` when it is a bare
     // string literal.
-    if let Some(ConstantData::Str { value, .. }) = code.consts.first()
+    if let Some(ConstValue::UniStr(value)) = code.consts.first()
         && value.trim_start().starts_with("NOT_RPYTHON")
     {
         return Err(FlowContextError::Flowing(
@@ -146,7 +146,7 @@ pub fn build_flow(func: GraphFunc) -> Result<FunctionGraph, FlowContextError> {
 #[cfg(test)]
 mod tests {
     use super::super::bytecode::CoFlags;
-    use super::super::model::{ConstValue, Constant};
+    use super::super::model::Constant;
     use super::*;
 
     fn empty_globals() -> Constant {
@@ -169,9 +169,9 @@ mod tests {
         let mut docstring = GraphFunc::new("doc", empty_globals());
         let mut doc_code = make_empty_host_code();
         doc_code.co_flags = CoFlags::NEWLOCALS.bits();
-        doc_code.consts.push(ConstantData::Str {
-            value: "NOT_RPYTHON: skip me".to_string().into(),
-        });
+        doc_code
+            .consts
+            .push(ConstValue::uni_str("NOT_RPYTHON: skip me"));
         docstring.code = Some(Box::new(doc_code));
         let mut missing_newlocals = GraphFunc::new("toplevel", empty_globals());
         let mut bare_code = make_empty_host_code();

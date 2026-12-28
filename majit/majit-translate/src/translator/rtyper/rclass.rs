@@ -511,7 +511,8 @@ pub(crate) fn const_truthy(value: &ConstValue) -> bool {
         ConstValue::List(items) => !items.is_empty(),
         ConstValue::Dict(items) => !items.is_empty(),
         ConstValue::ModuleDict(dict) => dict.len() != 0,
-        ConstValue::LLAddress(addr) | ConstValue::AddressAsInt(addr) => addr.nonzero(),
+        ConstValue::LLAddress(addr) => addr.nonzero(),
+        ConstValue::AddressAsInt(addr) => addr.nonzero(),
         ConstValue::Atom(_)
         | ConstValue::Code(_)
         | ConstValue::Function(_)
@@ -2787,7 +2788,7 @@ impl InstanceRepr {
                 None => classtype_ptr._defl(),
             };
             pointer_table
-                .setitem(i, LowLevelValue::Ptr(Box::new(ptr)))
+                .setitem(i as i64, LowLevelValue::Ptr(Box::new(ptr)))
                 .map_err(TyperError::message)?;
         }
         let ptr_type = LowLevelType::Ptr(Box::new(
@@ -9009,7 +9010,7 @@ pub(crate) mod tests {
             panic!("enum class table must be LLPtr, got {:?}", table.value);
         };
         let LowLevelValue::Ptr(item_ptr) = table_ptr
-            .getitem(tag as usize)
+            .getitem(tag as i64)
             .expect("table item at variant tag")
         else {
             panic!("table[{tag}] must be a CLASSTYPE pointer");

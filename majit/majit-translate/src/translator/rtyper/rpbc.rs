@@ -1948,7 +1948,7 @@ where
                 .map(|g| GraphKey::of(&g.graph).as_usize())
                 .collect();
             graph_ids.sort_unstable();
-            ConstValue::Graphs(graph_ids)
+            ConstValue::graph_keys(graph_ids)
         };
         vlist.push(Hlvalue::Constant(
             crate::translator::rtyper::rtyper::HighLevelOp::inputconst(
@@ -4088,7 +4088,7 @@ impl Repr for SmallFunctionSetPBCRepr {
                 )));
             };
             pointer_table
-                .setitem(i, LowLevelValue::Ptr(ptr))
+                .setitem(i as i64, LowLevelValue::Ptr(ptr))
                 .map_err(TyperError::message)?;
         }
 
@@ -4863,7 +4863,7 @@ pub fn conversion_table(
                     "conversion_table: index {j} exceeds Char range (256)"
                 )));
             }
-            t.setitem(i, LowLevelValue::Char(char::from(*j as u8)))
+            t.setitem(i as i64, LowLevelValue::Char(char::from(*j as u8)))
                 .map_err(TyperError::message)?;
         }
         // else: leave the slot at the malloc default — upstream relies
@@ -6234,7 +6234,7 @@ pub fn adjust_shape(
             )));
         }
     };
-    let new_shape = ConstValue::Tuple(vec![bumped_cnt, items[1].clone(), items[2].clone()]);
+    let new_shape = ConstValue::tuple(vec![bumped_cnt, items[1].clone(), items[2].clone()]);
     // upstream: `c_shape = Constant(new_shape)` — Void-typed constant
     // (matches the encoding `bookkeeper::call_shape_from_const` reads).
     let c_shape = Hlvalue::Constant(FlowConstant::with_concretetype(
@@ -6926,7 +6926,7 @@ impl ClassesPBCRepr {
             graph_ids.push(GraphKey::of(&graph).as_usize());
         }
         let c_graphs =
-            HighLevelOp::inputconst(&LowLevelType::Void, &ConstValue::Graphs(graph_ids))?;
+            HighLevelOp::inputconst(&LowLevelType::Void, &ConstValue::graph_keys(graph_ids))?;
         let c_name =
             HighLevelOp::inputconst(&LowLevelType::Void, &ConstValue::byte_str("instantiate"))?;
         let instantiate_type = object_vtable_field_type("instantiate")?;

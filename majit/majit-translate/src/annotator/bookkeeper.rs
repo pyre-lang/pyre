@@ -12277,7 +12277,7 @@ fn call_shape_from_const(cv: &ConstValue) -> Result<CallShape, AnnotatorError> {
         }
     };
     let mut shape_keys = Vec::with_capacity(keys_tuple.len());
-    for k in keys_tuple {
+    for k in keys_tuple.iter() {
         if let Some(s) = k.as_text() {
             shape_keys.push(s.to_string());
         } else {
@@ -24390,7 +24390,7 @@ mod tests {
     fn immutablevalue_tuple_walks_items() {
         let bk = bk();
         let s = bk
-            .immutablevalue(&ConstValue::Tuple(vec![
+            .immutablevalue(&ConstValue::tuple(vec![
                 ConstValue::Int(1),
                 ConstValue::Bool(false),
             ]))
@@ -24833,7 +24833,7 @@ mod tests {
         let mut inner = IndexMap::new();
         inner.insert(
             ConstValue::HostObject(first_dk),
-            ConstValue::Tuple(vec![ConstValue::Int(10), ConstValue::HostObject(grow)]),
+            ConstValue::tuple(vec![ConstValue::Int(10), ConstValue::HostObject(grow)]),
         );
         r_dict
             .instance_set("_dict", ConstValue::Dict(Arc::new(inner)))

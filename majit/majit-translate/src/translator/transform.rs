@@ -996,7 +996,7 @@ fn canonical_dict_key(cv: ConstValue) -> ConstValue {
             }
         }
         ConstValue::Tuple(items) => {
-            ConstValue::Tuple(items.into_iter().map(canonical_dict_key).collect())
+            ConstValue::tuple(items.iter().cloned().map(canonical_dict_key).collect())
         }
         other => other,
     }
@@ -1794,7 +1794,7 @@ mod tests {
             ))));
         let result = Variable::new();
 
-        let nested = CV::Tuple(vec![CV::List(std::sync::Arc::new(vec![CV::Bool(true)]))]);
+        let nested = CV::tuple(vec![CV::List(std::sync::Arc::new(vec![CV::Bool(true)]))]);
         block.borrow_mut().operations.push(SpaceOperation::new(
             "newlist",
             vec![Hlvalue::Constant(C::new(nested))],
@@ -2012,14 +2012,14 @@ mod tests {
         // under test here.
         use crate::flowspace::model::ConstValue as CV;
 
-        let a = canonical_dict_key(CV::Tuple(vec![CV::Bool(true)]));
-        let b = canonical_dict_key(CV::Tuple(vec![CV::Int(1)]));
+        let a = canonical_dict_key(CV::tuple(vec![CV::Bool(true)]));
+        let b = canonical_dict_key(CV::tuple(vec![CV::Int(1)]));
         assert_eq!(
             a, b,
             "canonical_dict_key must recurse so (True,) and (1,) collapse"
         );
 
-        let c = canonical_dict_key(CV::Tuple(vec![CV::Float(1.0_f64.to_bits())]));
+        let c = canonical_dict_key(CV::tuple(vec![CV::Float(1.0_f64.to_bits())]));
         assert_eq!(
             a, c,
             "integral Float(1.0) inside a tuple must also canonicalise to Int(1)"
@@ -2163,8 +2163,8 @@ mod tests {
             CV::Int128(i128::MAX)
         );
         assert_eq!(
-            canonical_dict_key(CV::Tuple(vec![r_uchar_1.clone()])),
-            canonical_dict_key(CV::Tuple(vec![CV::Int(1)]))
+            canonical_dict_key(CV::tuple(vec![r_uchar_1.clone()])),
+            canonical_dict_key(CV::tuple(vec![CV::Int(1)]))
         );
 
         let items =

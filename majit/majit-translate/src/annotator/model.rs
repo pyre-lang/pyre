@@ -1369,7 +1369,7 @@ impl SomeTuple {
                 };
                 out.push(value);
             }
-            Some(ConstValue::Tuple(out))
+            Some(ConstValue::tuple(out))
         }
 
         let mut base = SomeObject::new(KnownType::Tuple, true);
@@ -4821,7 +4821,7 @@ mod tests {
         assert!(tuple_all_const.is_constant());
         assert_eq!(
             tuple_all_const.const_(),
-            Some(&super::super::super::flowspace::model::ConstValue::Tuple(
+            Some(&super::super::super::flowspace::model::ConstValue::tuple(
                 vec![super::super::super::flowspace::model::ConstValue::Int(7),]
             ))
         );
@@ -4831,7 +4831,7 @@ mod tests {
         assert!(tuple_empty.is_constant());
         assert_eq!(
             tuple_empty.const_(),
-            Some(&super::super::super::flowspace::model::ConstValue::Tuple(
+            Some(&super::super::super::flowspace::model::ConstValue::tuple(
                 vec![]
             ))
         );

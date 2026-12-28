@@ -929,7 +929,7 @@ mod tests {
                 SigArgType::Spec(AnnotationSpec::List(Box::new(AnnotationSpec::Const(int)))),
             ),
             (
-                ConstValue::Tuple(vec![ConstValue::Int(3), ConstValue::None]),
+                ConstValue::tuple(vec![ConstValue::Int(3), ConstValue::None]),
                 SigArgType::Spec(AnnotationSpec::Tuple(vec![
                     AnnotationSpec::Const(ConstValue::Int(3)),
                     AnnotationSpec::Const(ConstValue::None),
@@ -955,12 +955,12 @@ mod tests {
             );
         }
         // `annotation(i)` of an item precedes the read of the next item.
-        let t = ConstValue::Tuple(vec![class("C"), ConstValue::Int(3)]);
+        let t = ConstValue::tuple(vec![class("C"), ConstValue::Int(3)]);
         let err = annotation(&AnnotationSpec::from_const(&t).unwrap(), None).unwrap_err();
         assert!(err.0.contains('C'), "{err:?}");
         // `annotation(t)` computes `_annotation_key(t)` first, on the whole `t`.
         let two = list(vec![ConstValue::None, ConstValue::None]);
-        let t = AnnotationSpec::Const(ConstValue::Tuple(vec![class("C"), two]));
+        let t = AnnotationSpec::Const(ConstValue::tuple(vec![class("C"), two]));
         for (bookkeeper, error) in [
             (None, "AssertionError"),
             (Some(&bk()), "Annotation of type"),
@@ -974,7 +974,7 @@ mod tests {
             AnnotationSpec::from_const(&ConstValue::ModuleDict(module_dict)),
             Ok(AnnotationSpec::Dict(..))
         ));
-        let t = ConstValue::Tuple(vec![builtin("str"), ConstValue::None]);
+        let t = ConstValue::tuple(vec![builtin("str"), ConstValue::None]);
         assert_eq!(
             annotation(&AnnotationSpec::from_const(&t).unwrap(), None),
             annotation(

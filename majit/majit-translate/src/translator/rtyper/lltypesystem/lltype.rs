@@ -51,20 +51,6 @@ thread_local! {
 
     /// `TLS.seeing` of `saferecursive`: the calls that are running.
     static TLS_SEEING: RefCell<Vec<(&'static str, u64)>> = const { RefCell::new(Vec::new()) };
-
-    /// `_subarray._cache` (lltype.py) — keyed by the parent
-    /// container's identity and the `baseoffset_or_fieldname`, so two
-    /// derivations of the same interior pointer reuse one `_subarray` (and so
-    /// one container identity). Upstream uses a `WeakKeyDictionary` plus
-    /// `_cleanup_cache`; the cache holds each `_subarray` strongly, so a plain
-    /// strong map is the consistent adaptation.
-    static SUBARRAY_CACHE: RefCell<HashMap<(usize, ParentIndex), _subarray>> =
-        RefCell::new(HashMap::new());
-
-    /// `_arraylenref._cache` (lltype.py, 2091-2098) — the array
-    /// container's identity → its single length pseudo-reference.
-    static ARRAYLENREF_CACHE: RefCell<HashMap<usize, _arraylenref>> =
-        RefCell::new(HashMap::new());
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1488,7 +1474,14 @@ impl std::fmt::Debug for ForwardReference {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum InteriorOffset {
     Field(String),
-    Index(usize),
+    /// Signed as the operand of `LLFrame.getinneraddr`; the ones of a
+    /// `_interior_ptr` come from a `getitem` and are not negative.
+    Index(i64),
+}
+
+/// An index as `_array.getitem` takes it.
+fn array_index(index: i64) -> Result<usize, String> {
+    usize::try_from(index).map_err(|_| format!("array index out of bounds: {index}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2251,6 +2244,12 @@ pub enum WeakContainer {
     Struct(std::sync::Weak<StructCore>),
     Array(std::sync::Weak<ArrayCore>),
     Opaque(std::sync::Weak<OpaqueCore>),
+    /// The `_parentable` state is what the clones of a `_subarray` share.
+    Subarray {
+        identity: usize,
+        TYPE: FixedSizeArray,
+        parentable: std::sync::Weak<Parentable>,
+    },
 }
 
 impl WeakContainer {
@@ -2262,6 +2261,11 @@ impl WeakContainer {
             _ptr_obj::Struct(s) => Some(WeakContainer::Struct(Arc::downgrade(&s.0))),
             _ptr_obj::Array(a) => Some(WeakContainer::Array(Arc::downgrade(&a.0))),
             _ptr_obj::Opaque(o) => Some(WeakContainer::Opaque(Arc::downgrade(&o.0))),
+            _ptr_obj::Subarray(s) => Some(WeakContainer::Subarray {
+                identity: s._identity,
+                TYPE: s.TYPE.clone(),
+                parentable: Arc::downgrade(&s._parentable),
+            }),
             _ => None,
         }
     }
@@ -2273,7 +2277,68 @@ impl WeakContainer {
             WeakContainer::Struct(w) => w.upgrade().map(|c| _ptr_obj::Struct(_struct(c))),
             WeakContainer::Array(w) => w.upgrade().map(|c| _ptr_obj::Array(_array(c))),
             WeakContainer::Opaque(w) => w.upgrade().map(|c| _ptr_obj::Opaque(_opaque(c))),
+            WeakContainer::Subarray {
+                identity,
+                TYPE,
+                parentable,
+            } => parentable.upgrade().map(|parentable| {
+                _ptr_obj::Subarray(_subarray {
+                    _identity: *identity,
+                    TYPE: TYPE.clone(),
+                    _parentable: parentable,
+                })
+            }),
         }
+    }
+}
+
+/// `weakref.WeakKeyDictionary` with containers as keys, which compare by
+/// identity.
+///
+/// A `Weak` runs nothing when its target dies, so the entries of dead keys go
+/// at the next growth. An entry of a freed key goes then too, as in
+/// `_subarray._cleanup_cache`: every use of a freed container raises.
+pub(crate) struct WeakKeyDictionary<V> {
+    /// The `Weak` keeps the address that is the identity from being reused.
+    data: HashMap<usize, (WeakContainer, V)>,
+    /// The number of entries at which the dead ones are looked for.
+    limit: usize,
+}
+
+impl<V> Default for WeakKeyDictionary<V> {
+    fn default() -> Self {
+        WeakKeyDictionary {
+            data: HashMap::new(),
+            limit: 16,
+        }
+    }
+}
+
+impl<V> WeakKeyDictionary<V> {
+    /// `self.setdefault(key, make())`.
+    pub(crate) fn setdefault(&mut self, key: &_ptr_obj, make: impl FnOnce() -> V) -> &mut V {
+        let identity = match key {
+            _ptr_obj::Struct(s) => s.identity(),
+            _ptr_obj::Array(a) => a.identity(),
+            _ptr_obj::Subarray(s) => s._identity,
+            other => panic!("{other:?} is not the parent of an interior container"),
+        };
+        if self.data.len() >= self.limit && !self.data.contains_key(&identity) {
+            self.remove_dead();
+            self.limit = (self.data.len() * 2).max(16);
+        }
+        let entry = self.data.entry(identity).or_insert_with(|| {
+            let key = WeakContainer::downgrade(key).expect("a parent has a weak form");
+            (key, make())
+        });
+        &mut entry.1
+    }
+
+    fn remove_dead(&mut self) {
+        self.data.retain(|_, (key, _)| {
+            key.upgrade()
+                .is_some_and(|container| container._try_check().is_ok())
+        });
     }
 }
 
@@ -2539,10 +2604,7 @@ impl Parentable {
     /// `_parentable.__init__` (lltype.py) — fresh container,
     /// live storage, no parent.
     fn new() -> Arc<Self> {
-        Arc::new(Parentable {
-            storage_live: std::sync::atomic::AtomicBool::new(true),
-            parent: Mutex::new(None),
-        })
+        Arc::new(Self::new_inline())
     }
 
     /// Inline (non-Arc) ctor — the Core now owns the `Parentable` directly.
@@ -2624,7 +2686,7 @@ impl Parentable {
         parent_index: ParentIndex,
     ) {
         let wrparent = WeakContainer::downgrade(&parent_container)
-            .expect("a parent container is always Struct/Array/Opaque");
+            .expect("a parent container is always Struct/Array/Opaque/Subarray");
         // `_keepparent` (lltype.py:1697-1702): keep a strong ref only when the
         // parent is a Struct with names, this child is its first field
         // (`parentindex in (names[0], 0)`), and child and parent share the
@@ -2690,24 +2752,6 @@ impl Parentable {
         let parent = self.parentstructure(false);
         if let Some(link) = self.parent.lock().as_mut() {
             link.keepparent = parent;
-        }
-    }
-
-    /// True when this container's recorded weak parent still upgrades to
-    /// `candidate` (the same live container `Arc`). An interior container
-    /// memoized by the parent's `Arc::as_ptr` address fails this check once
-    /// the original parent is gone — the weak ref is dead (or, on a reused
-    /// address, points at a different `Arc`) — so the caller recomputes. This
-    /// emulates the `WeakKeyDictionary` eviction plus the `RuntimeError:
-    /// pointer comparison with a freed structure` retry that upstream
-    /// `_subarray._makeptr` performs (lltype.py).
-    fn parent_is(&self, candidate: &_ptr_obj) -> bool {
-        match self.parent.lock().as_ref() {
-            None => false,
-            Some(link) => match link.wrparent.upgrade() {
-                Some(parent) => parent.same_arc(candidate),
-                None => false,
-            },
         }
     }
 
@@ -2929,6 +2973,16 @@ fn build_array(type_: ArrayContainer, items: Vec<LowLevelValue>) -> _array {
     a
 }
 
+/// `_subarray._cache`: `TYPE -> weak{ parentarray -> {subarrays} }`.
+static SUBARRAY_CACHE: LazyLock<Mutex<HashMap<LowLevelType, WeakKeyDictionary<Subarrays>>>> =
+    LazyLock::new(Mutex::default);
+
+type Subarrays = HashMap<ParentIndex, _subarray>;
+
+/// `_arraylenref._cache`: `array -> _arraylenref`.
+static ARRAYLENREF_CACHE: LazyLock<Mutex<WeakKeyDictionary<_arraylenref>>> =
+    LazyLock::new(Mutex::default);
+
 impl _subarray {
     /// `_parentable._was_freed` (lltype.py) — delegates to the
     /// shared `_parentable`, which walks the parent chain.
@@ -2955,15 +3009,12 @@ impl _subarray {
         {
             ParentIndex::Field(_) => (0, 1),
             ParentIndex::Item(base) => {
-                let parent = self
+                let (start, stop) = self
                     ._parentable
                     .parentstructure(true)
-                    .expect("a _subarray always has a parent");
-                let _ptr_obj::Array(a) = parent else {
-                    panic!("_subarray over an array item expects an Array parent");
-                };
-                let (start, stop) = a.getbounds();
-                (start as i64 - base, stop as i64 - base)
+                    .and_then(|parent| parent.container_getbounds())
+                    .expect("the parent of a _subarray over an array item is an array");
+                (start - base, stop - base)
             }
         }
     }
@@ -2974,7 +3025,7 @@ impl _subarray {
     /// is the integer base) reads the parent item at `base + index`.
     pub fn getitem(
         &self,
-        index: usize,
+        index: i64,
         uninitialized_ok: UninitializedOk,
     ) -> Result<LowLevelValue, String> {
         let parent = self
@@ -2994,21 +3045,18 @@ impl _subarray {
                 // `getattr(parent, fieldname)` returns the cell unchecked.
                 s._getattr(&fieldname, true)
             }
-            ParentIndex::Item(base) => {
-                let _ptr_obj::Array(a) = parent else {
-                    panic!("_subarray over an array item expects an Array parent");
-                };
-                // `self._parentstructure().getitem(baseoffset + index)`
-                // (lltype.py). A backward `base` makes the effective index
-                // negative; `_ptr.__getitem__` already rejects such an index via
-                // `getbounds()` (`_subarray.getbounds` shifts the parent bounds
-                // by `-base`), so the `try_from` is a defensive backstop for a
-                // direct container access that bypassed the pointer check.
-                let effective = base + index as i64;
-                let effective =
-                    usize::try_from(effective).expect("out-of-bounds read of a backward _subarray");
-                a.getitem(effective, uninitialized_ok)
-            }
+            // `self._parentstructure().getitem(baseoffset + index)`: the index
+            // can be negative in a parent that is itself a `_subarray`.
+            // `_ptr.__getitem__` has checked it against `getbounds()`.
+            ParentIndex::Item(base) => match parent {
+                _ptr_obj::Array(a) => {
+                    let index = usize::try_from(base + index)
+                        .expect("out-of-bounds read of a backward _subarray");
+                    a.getitem(index, uninitialized_ok)
+                }
+                _ptr_obj::Subarray(s) => s.getitem(base + index, uninitialized_ok),
+                _ => panic!("_subarray over an array item expects an Array parent"),
+            },
         }
     }
 
@@ -3016,7 +3064,7 @@ impl _subarray {
     /// at `base + index`. A struct-field subarray (`_parent_index` a name)
     /// sets the field (index must be 0); an array subarray (`_parent_index`
     /// the integer base) sets the parent item at `base + index`.
-    pub fn setitem(&self, index: usize, value: LowLevelValue) -> bool {
+    pub fn setitem(&self, index: i64, value: LowLevelValue) -> bool {
         let parent = self
             ._parentable
             .parentstructure(true)
@@ -3033,18 +3081,16 @@ impl _subarray {
                 };
                 s._setattr(&fieldname, value)
             }
-            ParentIndex::Item(base) => {
-                let _ptr_obj::Array(a) = parent else {
-                    panic!("_subarray over an array item expects an Array parent");
-                };
-                // As in `getitem`, `_ptr.__setitem__`'s `getbounds()` check
-                // rejects a negative effective index first; the `try_from` is a
-                // backstop for direct container access.
-                let effective = base + index as i64;
-                let effective = usize::try_from(effective)
-                    .expect("out-of-bounds write of a backward _subarray");
-                a.setitem(effective, value)
-            }
+            // As in `getitem`.
+            ParentIndex::Item(base) => match parent {
+                _ptr_obj::Array(a) => {
+                    let index = usize::try_from(base + index)
+                        .expect("out-of-bounds write of a backward _subarray");
+                    a.setitem(index, value)
+                }
+                _ptr_obj::Subarray(s) => s.setitem(base + index, value),
+                _ => panic!("_subarray over an array item expects an Array parent"),
+            },
         }
     }
 
@@ -3053,27 +3099,20 @@ impl _subarray {
     /// (`direct_fieldptr`, `_parent_index` a name) or the parent array `OF`
     /// (`direct_arrayitems`/`direct_ptradd`, `_parent_index` an integer); the
     /// subarray `_TYPE` is `FixedSizeArray(ITEMTYPE, 1)`. The `_subarray` is
-    /// memoized per `(parent, baseoffset_or_fieldname)` through [`SUBARRAY_CACHE`]
+    /// memoized per `(parent, baseoffset_or_fieldname)` in [`SUBARRAY_CACHE`],
     /// so re-deriving the same interior pointer reuses one container identity.
     fn _makeptr(parent: &_ptr_obj, key: ParentIndex, solid: bool) -> Result<_ptr, String> {
-        // `_subarray._cache` is a `WeakKeyDictionary` keyed by the parent
-        // object (lltype.py). The keyed `Arc::as_ptr` address can be
-        // reused after a parent is dropped, so a cache hit is accepted only
-        // when the stored entry's weak `_wrparent` still upgrades to *this*
-        // parent (`parent_is`); a stale hit on a reused address recomputes,
-        // mirroring upstream's `except RuntimeError: _cleanup_cache(); retry`
-        // (lltype.py).
-        let parent_id = match parent {
-            _ptr_obj::Struct(s) => s.identity(),
-            _ptr_obj::Array(a) => a.identity(),
-            _ => return Err("_subarray._makeptr: parent must be a struct or array".into()),
-        };
-        let cache_key = (parent_id, key.clone());
-        let cached = SUBARRAY_CACHE
-            .with(|c| c.borrow().get(&cache_key).cloned())
-            .filter(|sub| sub._parentable.parent_is(parent));
-        let sub = match cached {
-            Some(sub) => sub,
+        if !matches!(
+            parent,
+            _ptr_obj::Struct(_) | _ptr_obj::Array(_) | _ptr_obj::Subarray(_)
+        ) {
+            return Err("_subarray._makeptr: parent must be a struct or array".into());
+        }
+        let mut caches = SUBARRAY_CACHE.lock();
+        let d = caches.entry(parent._container_type()).or_default();
+        let cache = d.setdefault(parent, HashMap::new);
+        let sub = match cache.get(&key) {
+            Some(sub) => sub.clone(),
             None => {
                 let item_type = match (&key, parent) {
                     (ParentIndex::Field(name), _ptr_obj::Struct(s)) => s
@@ -3086,6 +3125,7 @@ impl _subarray {
                         ArrayContainer::Array(t) => t.OF.clone(),
                         ArrayContainer::FixedSizeArray(t) => t.OF.clone(),
                     },
+                    (ParentIndex::Item(_), _ptr_obj::Subarray(s)) => s.TYPE.OF.clone(),
                     _ => return Err("_subarray._makeptr: parent/index kind mismatch".into()),
                 };
                 let arraytype = FixedSizeArray::new(item_type, 1);
@@ -3099,7 +3139,7 @@ impl _subarray {
                     &child_type,
                     parent.clone(),
                     parent._container_type(),
-                    key,
+                    key.clone(),
                 );
                 // `_subarray.__init__` (lltype.py): also keep the
                 // parent strongly when the top container is `raw` — the
@@ -3109,7 +3149,7 @@ impl _subarray {
                 if top_container(parent)._container_type()._gckind() == GcKind::Raw {
                     sub._parentable.force_keepparent();
                 }
-                SUBARRAY_CACHE.with(|c| c.borrow_mut().insert(cache_key, sub.clone()));
+                cache.insert(key, sub.clone());
                 sub
             }
         };
@@ -3128,9 +3168,6 @@ impl _subarray {
 /// implement `ArrayLengthOffset`. Its `_TYPE` is always `FixedSizeArray(Signed,
 /// 1)` and `getitem(0)` reads the parent array's current length.
 ///
-/// As with [`_subarray`] the weak `_cache` (array → `_arraylenref`) is
-/// modeled by the strong [`ARRAYLENREF_CACHE`] keyed on the parent array's
-/// container identity, so re-deriving a length pointer reuses one identity.
 /// `setitem` (in-place shrink, lltype.py) is ported in full.
 #[derive(Clone, Debug)]
 pub struct _arraylenref {
@@ -3196,24 +3233,18 @@ impl _arraylenref {
 
     /// `_arraylenref._makeptr(array, solid)` (lltype.py) —
     /// `_ptr(Ptr(FixedSizeArray(Signed, 1)), lenref, solid)`. The `lenref` is
-    /// memoized per array container identity through [`ARRAYLENREF_CACHE`], so
-    /// re-deriving the length pointer of one array reuses its identity.
+    /// memoized in [`ARRAYLENREF_CACHE`], so re-deriving the length pointer of
+    /// one array reuses its identity.
     pub(crate) fn _makeptr(array: Box<_array>, solid: bool) -> _ptr {
         let arraytype = FixedSizeArray::new(LowLevelType::Signed, 1);
-        // The cache value (`_arraylenref`) holds the parent array strongly
-        // through its `array: Box<_array>` field, so the parent `Arc` stays
-        // alive as long as this key lives — its `Arc::as_ptr` address cannot
-        // be reused while it remains a key, making the stored identity safe.
-        let array_id = array.identity();
-        let cached = ARRAYLENREF_CACHE.with(|c| c.borrow().get(&array_id).cloned());
-        let lenref = cached.unwrap_or_else(|| {
-            let lenref = _arraylenref {
+        let key = _ptr_obj::Array((*array).clone());
+        let lenref = ARRAYLENREF_CACHE
+            .lock()
+            .setdefault(&key, || _arraylenref {
                 _identity: fresh_low_level_container_identity(),
                 array,
-            };
-            ARRAYLENREF_CACHE.with(|c| c.borrow_mut().insert(array_id, lenref.clone()));
-            lenref
-        });
+            })
+            .clone();
         _ptr::new_with_solid(
             Ptr {
                 TO: PtrTarget::FixedSizeArray(arraytype),
@@ -3229,12 +3260,6 @@ impl _arraylenref {
 /// array. Its `_TYPE` is the array item struct type `A`; it carries a parent
 /// link back to the array at the end index but exposes no fields — every field
 /// access raises (`__getattr__`, lltype.py).
-///
-/// The weak `_end_markers` memo (array → endmarker, llmemory.py) is not
-/// modeled (the same value-model adaptation as [`_subarray`] /
-/// [`_arraylenref`]); the address-fold consumer threads a single derived
-/// pointer and never re-derives, so the cache's `is`-identity stability is
-/// unexercised.
 #[derive(Clone, Debug)]
 pub struct _endmarker {
     pub _identity: usize,
@@ -3264,18 +3289,10 @@ impl _endmarker {
         self._parentable.was_freed()
     }
 
-    /// True when this end marker's weak `_wrparent` still upgrades to `parent`
-    /// — used to reject a stale `_end_markers` cache hit on a reused
-    /// `Arc::as_ptr` address (see [`Parentable::parent_is`]).
-    pub(crate) fn parent_is(&self, parent: &_ptr_obj) -> bool {
-        self._parentable.parent_is(parent)
-    }
-
     /// `_endmarker_struct(A, parent=array, parentindex=index)`
     /// (llmemory.py) — the sentinel `_struct` linked to the parent array
-    /// at the end index. `A` is the array item struct type. Memoization per
-    /// array (`_end_markers`, llmemory.py) is the caller's responsibility,
-    /// matching upstream where the cache lives in `llmemory`.
+    /// at the end index. `A` is the array item struct type. The caller looks it
+    /// up in `_end_markers`, which is in `llmemory`.
     pub(crate) fn new(item_type: &Struct, parent: &_ptr_obj, index: usize) -> _endmarker {
         let endmarker = _endmarker {
             _identity: fresh_low_level_container_identity(),
@@ -3464,18 +3481,6 @@ impl Hash for _array {
 /// and its `_parent_index` is the parent field name (`direct_fieldptr`) or the
 /// item base offset (`direct_arrayitems`); `getitem(i)` redirects into the
 /// parent at `base + i`.
-///
-/// Upstream's `_subarray._cache` weak memo (lltype.py) is not
-/// modelled as a weak map. The `_subarray`'s `_setparentstructure` ports
-/// `_keepparent` (lltype.py) via the shared `_parentable`. The cache
-/// gives `is`-identity stability to independently re-derived interior
-/// pointers; without it two `direct_fieldptr(p, "f")` calls yield subarrays
-/// with distinct `_identity`. The sole consumer here (`AddressOffset::ref` →
-/// the address-fold table) threads a single derived pointer and never
-/// re-derives, so the stability difference is unexercised. A faithful
-/// weak-keyed cache would key on `Arc::as_ptr` (as `parent_id` already does)
-/// but drop the entry when the parent is reclaimed — requiring a weak-map
-/// structure not yet implemented.
 #[derive(Clone, Debug)]
 pub struct _subarray {
     pub _identity: usize,
@@ -3641,8 +3646,8 @@ impl _wref {
                     // un-hide an opaque and promote to the normalized
                     // container before `weakref.ref(obj)`. `weakref.ref`
                     // accepts any container; an `Arc<XCore>` referent
-                    // downgrades to a real `Weak`, while a not-yet-`Arc`
-                    // interior container (`_subarray`/`_arraylenref`/
+                    // downgrades to a real `Weak`, and so does a `_subarray`,
+                    // while a not-yet-`Arc` container (`_arraylenref`/
                     // `_endmarker`/`_wref`) has no weak form and is held
                     // `Strong` — the same fallback `_setobj` uses, never-free
                     // so observationally a live weakref.
@@ -3955,28 +3960,36 @@ pub struct _ptr {
 ///    and `_func.__eq__`'s structural dict comparison for Func).
 impl PartialEq for _ptr {
     fn eq(&self, other: &Self) -> bool {
-        let self_resolved = self._resolved_ptr();
-        let other_resolved = other._resolved_ptr();
-        if self_resolved._TYPE != other_resolved._TYPE {
-            panic!(
-                "comparing {:?} and {:?}",
-                self_resolved._TYPE, other_resolved._TYPE
-            );
-        }
-        // `self._obj == other._obj` (lltype.py): `_obj` is `_getobj(
-        // check=True)`, so the freed-storage `_check()` runs as part of the
-        // comparison. A `DelayedPointer` on either side falls back to `_ptr`
-        // identity (`return self is other`, lltype.py).
-        match (self_resolved._getobj(true), other_resolved._getobj(true)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => self._identity == other._identity,
-        }
+        self._try_eq(other)
+            .unwrap_or_else(|exception| panic!("{exception}"))
     }
 }
 
 impl Eq for _ptr {}
 
 impl _ptr {
+    /// `_abstract_ptr.__eq__`, with the name of the exception class, `": "`
+    /// and `str(e)` for what it raises.
+    pub(crate) fn _try_eq(&self, other: &Self) -> Result<bool, String> {
+        let self_resolved = self._resolved_ptr();
+        let other_resolved = other._resolved_ptr();
+        if self_resolved._TYPE != other_resolved._TYPE {
+            return Err(format!(
+                "TypeError: comparing {:?} and {:?}",
+                self_resolved._TYPE, other_resolved._TYPE
+            ));
+        }
+        // `self._obj == other._obj` (lltype.py): `_obj` is `_getobj(
+        // check=True)`, so the freed-storage `_check()` runs as part of the
+        // comparison. A `DelayedPointer` on either side falls back to `_ptr`
+        // identity (`return self is other`, lltype.py).
+        let obj = self_resolved._try_getobj(true)?;
+        Ok(match (obj, other_resolved._try_getobj(true)?) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => self._identity == other._identity,
+        })
+    }
+
     pub fn new(_TYPE: Ptr, _obj0: Result<Option<_ptr_obj>, DelayedPointer>) -> Self {
         Self::new_with_solid(_TYPE, _obj0, false)
     }
@@ -4033,9 +4046,9 @@ impl _ptr {
     /// Non-container raw targets (the tagged-int `IntCast` carrier, `Func`)
     /// have no weak form and stay `Strong`.
     ///
-    /// PRE-EXISTING-ADAPTATION (blocker: `_subarray`/`_arraylenref` not yet
+    /// PRE-EXISTING-ADAPTATION (blocker: `_arraylenref` not yet
     /// `Arc`-backed). Upstream `weakref.ref(pointing_to)` weakens any
-    /// `_parentable`, including the interior `_subarray`/`_arraylenref`
+    /// `_parentable`, including the interior `_arraylenref`
     /// containers; those are still `#[derive(Clone)]` value types keyed by a
     /// `_identity` counter, so `WeakContainer::downgrade` (which needs an
     /// `Arc<XCore>`) returns `None` and the `unwrap_or` keeps them `Strong`.
@@ -4052,9 +4065,9 @@ impl _ptr {
                 if solid || self._TYPE._gckind() != GcKind::Raw || is_func {
                     PtrObj::Strong(obj)
                 } else {
-                    // Struct/Array/Opaque downgrade to a real weak ref; the
-                    // not-yet-`Arc` interior containers (`_subarray`/
-                    // `_arraylenref`) and the non-container `IntCast`/`Func`
+                    // Struct/Array/Opaque/Subarray downgrade to a real weak
+                    // ref; the not-yet-`Arc` interior container
+                    // (`_arraylenref`) and the non-container `IntCast`/`Func`
                     // carriers have no weak form and stay `Strong`.
                     WeakContainer::downgrade(&obj)
                         .map(PtrObj::Weak)
@@ -4134,28 +4147,31 @@ impl _ptr {
     /// pointer is `Ok(None)`; a delayed pointer is `Err(DelayedPointer)`.
     /// The `_obj` property is `_getobj(check=True)`.
     fn _getobj(&self, check: bool) -> Result<Option<_ptr_obj>, DelayedPointer> {
+        self._try_getobj(check)
+            .unwrap_or_else(|exception| panic!("{exception}"))
+    }
+
+    /// [`Self::_getobj`] with the `RuntimeError` as a result.
+    fn _try_getobj(&self, check: bool) -> Result<Result<Option<_ptr_obj>, DelayedPointer>, String> {
         let resolved = self._resolved_ptr();
-        match resolved._obj0 {
-            PtrObj::Null => Ok(None),
-            PtrObj::Delayed(_) => Err(DelayedPointer),
-            PtrObj::Strong(obj) => {
-                if check {
-                    obj._check();
-                }
-                Ok(Some(obj))
-            }
+        let obj = match resolved._obj0 {
+            PtrObj::Null => return Ok(Ok(None)),
+            PtrObj::Delayed(_) => return Ok(Err(DelayedPointer)),
+            PtrObj::Strong(obj) => obj,
             // `obj = obj()` upgrades the weakref; a `None` upgrade is
             // `RuntimeError("accessing already garbage collected %r")`.
-            PtrObj::Weak(w) => match w.upgrade() {
-                None => panic!("accessing already garbage collected {:?}", resolved._TYPE),
-                Some(obj) => {
-                    if check {
-                        obj._check();
-                    }
-                    Ok(Some(obj))
-                }
-            },
+            PtrObj::Weak(w) => w.upgrade().ok_or_else(|| {
+                format!(
+                    "RuntimeError: accessing already garbage collected {:?}",
+                    resolved._TYPE
+                )
+            })?,
+        };
+        if check {
+            obj._try_check()
+                .map_err(|message| format!("RuntimeError: {message}"))?;
         }
+        Ok(Ok(Some(obj)))
     }
 
     /// The resolved `_obj0` in the old `Result<Option<_ptr_obj>,
@@ -4545,6 +4561,7 @@ impl _ptr {
         // (`_ptr.__getattr__`). `FixedSizeArray._first_struct` is
         // `(None, None)`.
         if let Some(index) = self._TYPE.TO.fixed_size_item_index(field_name) {
+            let index = index as i64;
             let obj = self._obj().map_err(|_| {
                 format!(
                     "delayed pointer {:?} has no field {:?}",
@@ -4552,8 +4569,7 @@ impl _ptr {
                 )
             })?;
             if let Some((start, stop)) = obj.container_getbounds() {
-                let i = index as i64;
-                if !(start <= i && i < stop) {
+                if !(start <= index && index < stop) {
                     return Err(self._TYPE._nofield(field_name));
                 }
             }
@@ -4589,7 +4605,7 @@ impl _ptr {
         }
     }
 
-    pub fn getitem(&self, index: usize) -> Result<LowLevelValue, String> {
+    pub fn getitem(&self, index: i64) -> Result<LowLevelValue, String> {
         if matches!(
             &self._TYPE.TO,
             PtrTarget::Array(_) | PtrTarget::FixedSizeArray(_)
@@ -4615,8 +4631,7 @@ impl _ptr {
             // `_subarray`, a non-zero `_arraylenref`) is an array-index error
             // rather than a container panic.
             if let Some((start, stop)) = obj.container_getbounds() {
-                let i = index as i64;
-                if !(start <= i && i < stop) {
+                if !(start <= index && index < stop) {
                     return Err(format!("array index out of bounds: {index}"));
                 }
             }
@@ -4630,7 +4645,7 @@ impl _ptr {
         // `itemN` is a field of `FixedSizeArray` (`FixedSizeArray.__init__`,
         // `_ptr.__setattr__`). The port's items live in the `_array`.
         if let Some(index) = self._TYPE.TO.fixed_size_item_index(field_name) {
-            return self.setitem(index, val);
+            return self.setitem(index as i64, val);
         }
         let struct_t = match &self._TYPE.TO {
             PtrTarget::Struct(struct_t) => Some(struct_t.clone()),
@@ -4707,7 +4722,7 @@ impl _ptr {
         Ok(())
     }
 
-    pub fn setitem(&mut self, index: usize, val: LowLevelValue) -> Result<(), String> {
+    pub fn setitem(&mut self, index: i64, val: LowLevelValue) -> Result<(), String> {
         let expected = match &self._TYPE.TO {
             PtrTarget::Array(array_t) => Some(array_t.OF.clone()),
             PtrTarget::FixedSizeArray(array_t) => Some(array_t.OF.clone()),
@@ -4740,8 +4755,7 @@ impl _ptr {
         // raise IndexError` (lltype.py) — bounds-check at the pointer
         // level before dispatching, mirroring `__getitem__`.
         if let Some((start, stop)) = obj.container_getbounds() {
-            let i = index as i64;
-            if !(start <= i && i < stop) {
+            if !(start <= index && index < stop) {
                 return Err(format!("array index out of bounds: {index}"));
             }
         }
@@ -4796,8 +4810,8 @@ impl _interior_ptr {
                 (InteriorOffset::Field(name), LowLevelValue::Struct(obj)) => obj
                     ._getattr(name, false)
                     .unwrap_or_else(|e| panic!("interior ptr: {e}")),
-                (InteriorOffset::Index(index), LowLevelValue::Array(obj)) => obj
-                    .getitem(*index, UninitializedOk::False)
+                (InteriorOffset::Index(index), LowLevelValue::Array(obj)) => array_index(*index)
+                    .and_then(|index| obj.getitem(index, UninitializedOk::False))
                     .unwrap_or_else(|e| panic!("interior ptr: {e}")),
                 (offset, other) => panic!("invalid interior ptr offset {offset:?} on {other:?}"),
             };
@@ -4924,7 +4938,7 @@ impl _interior_ptr {
             return Err(format!("{:?} instance is not an array", self._TYPE()));
         };
         let value = obj.getitem(index, UninitializedOk::False)?;
-        self._expose(InteriorOffset::Index(index), value)
+        self._expose(InteriorOffset::Index(index as i64), value)
     }
 
     pub fn setattr(&mut self, field_name: &str, val: LowLevelValue) -> Result<(), String> {
@@ -4991,7 +5005,7 @@ impl _interior_ptr {
                     descend(obj._getattr(name, false)?, &offsets[1..])
                 }
                 (InteriorOffset::Index(index), LowLevelValue::Array(obj)) => {
-                    let next = obj.getitem(*index, UninitializedOk::False)?;
+                    let next = obj.getitem(array_index(*index)?, UninitializedOk::False)?;
                     descend(next, &offsets[1..])
                 }
                 (offset, other) => Err(format!(
@@ -7240,11 +7254,11 @@ impl _ptr_obj {
     /// `_arraylenref` interior containers built by `direct_fieldptr` /
     /// `direct_arrayitems` / `ArrayLengthOffset`. Non-array containers (and an
     /// `_endmarker`, which exposes no items) have no such index.
-    fn container_getitem(&self, index: usize) -> Result<LowLevelValue, String> {
+    fn container_getitem(&self, index: i64) -> Result<LowLevelValue, String> {
         match self {
-            _ptr_obj::Array(a) => a.getitem(index, UninitializedOk::False),
+            _ptr_obj::Array(a) => a.getitem(array_index(index)?, UninitializedOk::False),
             _ptr_obj::Subarray(s) => s.getitem(index, UninitializedOk::False),
-            _ptr_obj::ArrayLenRef(l) => l.getitem(index, UninitializedOk::False),
+            _ptr_obj::ArrayLenRef(l) => l.getitem(array_index(index)?, UninitializedOk::False),
             _ => Err(format!("array index out of bounds: {index}")),
         }
     }
@@ -7252,11 +7266,12 @@ impl _ptr_obj {
     /// `self._obj.setitem(i, val)` (lltype.py). `_arraylenref.setitem` is
     /// the in-place length shrink (lltype.py); the field-less
     /// `_endmarker` exposes no items, so it declines.
-    fn container_setitem(&self, index: usize, value: LowLevelValue) -> bool {
-        match self {
-            _ptr_obj::Array(a) => a.setitem(index, value),
-            _ptr_obj::Subarray(s) => s.setitem(index, value),
-            _ptr_obj::ArrayLenRef(l) => l.setitem(index, value),
+    fn container_setitem(&self, index: i64, value: LowLevelValue) -> bool {
+        let at = array_index(index);
+        match (self, at) {
+            (_ptr_obj::Subarray(s), _) => s.setitem(index, value),
+            (_ptr_obj::Array(a), Ok(at)) => a.setitem(at, value),
+            (_ptr_obj::ArrayLenRef(l), Ok(at)) => l.setitem(at, value),
             _ => false,
         }
     }
@@ -7305,19 +7320,6 @@ impl _ptr_obj {
             }
             _ptr_obj::EndMarker(e) => LowLevelType::Struct(Box::new(e.TYPE.clone())),
             _ptr_obj::IntCast(_) => panic!("tagged-int pointer has no container type"),
-        }
-    }
-
-    /// `self is other` for two `Arc`-backed containers — same allocation,
-    /// compared by `Arc::as_ptr` identity. Only the `_struct`/`_array`/
-    /// `_opaque` parents an interior container memoizes against reach here;
-    /// other variants are never cache parents and compare unequal.
-    fn same_arc(&self, other: &_ptr_obj) -> bool {
-        match (self, other) {
-            (_ptr_obj::Struct(a), _ptr_obj::Struct(b)) => a.identity() == b.identity(),
-            (_ptr_obj::Array(a), _ptr_obj::Array(b)) => a.identity() == b.identity(),
-            (_ptr_obj::Opaque(a), _ptr_obj::Opaque(b)) => a.identity() == b.identity(),
-            _ => false,
         }
     }
 
@@ -8649,7 +8651,7 @@ mod tests {
             let T = LowLevelType::Array(Box::new(Array::new(OF)));
             let mut a = malloc(T, Some(n), MallocFlavor::Raw, false).unwrap();
             for (i, value) in values.iter().enumerate() {
-                a.setitem(i, value.clone()).unwrap();
+                a.setitem(i as i64, value.clone()).unwrap();
             }
             a
         };
@@ -8820,9 +8822,9 @@ mod tests {
             ("a", ConstValue::Float(1.0f64.to_bits())),
             (
                 "b",
-                ConstValue::Tuple(vec![ConstValue::byte_str("x"), list]),
+                ConstValue::tuple(vec![ConstValue::byte_str("x"), list]),
             ),
-            ("c", ConstValue::Tuple(vec![ConstValue::UInt(2)])),
+            ("c", ConstValue::tuple(vec![ConstValue::UInt(2)])),
             ("d", ConstValue::ModuleDict(module_dict)),
             ("e", ConstValue::Repr(string_repr)),
         ];
@@ -9187,7 +9189,7 @@ mod tests {
 
     #[test]
     fn signed_contains_address_offset_symbolic() {
-        let offset = ConstValue::AddressOffset(
+        let offset = ConstValue::address_offset(
             crate::translator::rtyper::lltypesystem::llmemory::AddressOffset::ItemOffset(
                 crate::translator::rtyper::lltypesystem::llmemory::ItemOffset {
                     TYPE: LowLevelType::Signed,
@@ -11400,6 +11402,68 @@ mod tests {
     }
 
     #[test]
+    fn interior_containers_are_shared_and_go_with_their_parent() {
+        let array_ty = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Signed)));
+        let mut arrayptr = malloc(array_ty, Some(3), MallocFlavor::Gc, true).unwrap();
+        arrayptr.setitem(0, LowLevelValue::Signed(7)).unwrap();
+        // A pointer that is not solid does not keep the subarray. The array
+        // does, also after the end of the thread that made the pointer.
+        let derive = |arrayptr: &_ptr| {
+            let array = arrayptr._obj().unwrap()._as_ptr(false);
+            let derived = std::thread::spawn(move || direct_arrayitems(&array).unwrap());
+            derived.join().unwrap()
+        };
+        let items = derive(&arrayptr);
+        assert!(!items._solid);
+        assert_eq!(items.getitem(0), Ok(LowLevelValue::Signed(7)));
+        assert_eq!(items._obj().unwrap(), derive(&arrayptr)._obj().unwrap());
+
+        let _ptr_obj::Array(array) = arrayptr._obj().unwrap() else {
+            panic!("array ptr must hold an Array container");
+        };
+        let lenref = |array: _array| _arraylenref::_makeptr(Box::new(array), true);
+        let other = array.clone();
+        let made = std::thread::spawn(move || lenref(other)).join().unwrap();
+        assert_eq!(made._obj().unwrap(), lenref(array)._obj().unwrap());
+
+        // The subarray goes with an array that nothing else keeps.
+        let array_ty = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Signed)));
+        let arrayptr = malloc(array_ty, Some(3), MallocFlavor::Gc, true).unwrap();
+        let items = direct_arrayitems(&arrayptr).unwrap()._obj().unwrap();
+        let weak = WeakContainer::downgrade(&items).unwrap();
+        drop(items);
+        assert!(weak.upgrade().is_some());
+        drop(arrayptr);
+        for d in SUBARRAY_CACHE.lock().values_mut() {
+            d.remove_dead();
+        }
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn weak_key_dictionary_drops_dead_and_freed_keys_when_it_grows() {
+        let array = |flavor| {
+            let array = match flavor {
+                MallocFlavor::Gc => Array::gc(LowLevelType::Signed),
+                MallocFlavor::Raw => Array::new(LowLevelType::Signed),
+            };
+            malloc(LowLevelType::Array(Box::new(array)), Some(1), flavor, true).unwrap()
+        };
+        let mut d = WeakKeyDictionary::default();
+        let kept = array(MallocFlavor::Gc);
+        let freed = array(MallocFlavor::Raw);
+        *d.setdefault(&kept._obj().unwrap(), || 0) = 7;
+        d.setdefault(&freed._obj().unwrap(), || 8);
+        free(&freed, "raw", true).unwrap();
+        for i in 0..1000 {
+            d.setdefault(&array(MallocFlavor::Gc)._obj().unwrap(), || i);
+            assert!(d.data.len() <= 16);
+        }
+        assert_eq!(*d.setdefault(&kept._obj().unwrap(), || 9), 7);
+        assert!(d.data.values().all(|(_, value)| *value != 8));
+    }
+
+    #[test]
     fn arraylenref_makeptr_memoizes_per_array() {
         // `_arraylenref._cache` (lltype.py): the length pointer of
         // one array is the same container on re-derivation.
@@ -11531,6 +11595,16 @@ mod tests {
         assert!(back.getitem(0).is_err());
         // index 1 reads the parent's item 0 (effective = -1 + 1 = 0).
         assert!(back.getitem(1).is_ok());
+        // The items of a pointer into the array are a `_subarray` of a
+        // `_subarray`: -1 in the outer one is item 0 of the array.
+        let second = direct_ptradd(&items, 1).unwrap();
+        let nested = direct_arrayitems(&second).unwrap();
+        let mut first = direct_ptradd(&nested, -1).unwrap();
+        first.setitem(0, LowLevelValue::Signed(5)).unwrap();
+        assert_eq!(arrayptr.getitem(0), Ok(LowLevelValue::Signed(5)));
+        assert_eq!(nested.getitem(0), arrayptr.getitem(1));
+        assert_eq!(first.getitem(2), arrayptr.getitem(2));
+        assert!(first.getitem(3).is_err());
     }
 
     #[test]
@@ -12244,8 +12318,8 @@ mod tests {
         let ConstValue::AddressAsInt(adr) = &got else {
             panic!("expected AddressAsInt, got {got:?}");
         };
-        assert_eq!(*adr, cast_ptr_to_adr(&live));
-        assert_eq!(cast_int_value_to_adr(&got).as_ref(), Some(adr));
+        assert_eq!(**adr, cast_ptr_to_adr(&live));
+        assert_eq!(cast_int_value_to_adr(&got).as_ref(), Some(&**adr));
     }
 
     #[test]

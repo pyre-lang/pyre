@@ -768,7 +768,7 @@ pub(crate) fn resolve_const_i_value(value: &ConstValue, callcontrol: Option<&Cal
         }
         ConstValue::ByteStr(bytes) if bytes.len() == 1 => bytes[0] as i64,
         ConstValue::SingleFloat(bits) => super::longlong::singlefloat2int(f32::from_bits(*bits)),
-        ConstValue::AddressAsInt(addr) => match addr {
+        ConstValue::AddressAsInt(addr) => match &**addr {
             crate::translator::rtyper::lltypesystem::lltype::_address::Null => 0,
             crate::translator::rtyper::lltypesystem::lltype::_address::IntCast(n) => *n,
             crate::translator::rtyper::lltypesystem::lltype::_address::Fake(_) => {
@@ -5910,8 +5910,12 @@ pub(crate) fn is_unsupported_const_for_emit(
             | ConstValue::RInt(_, _, _)
             | ConstValue::SingleFloat(_)
             | ConstValue::Vtable { .. }
-            | ConstValue::LLAddress(_address::Null | _address::IntCast(_))
-            | ConstValue::AddressAsInt(_address::Null | _address::IntCast(_)) => false,
+            | ConstValue::LLAddress(_address::Null | _address::IntCast(_)) => false,
+            ConstValue::AddressAsInt(addr)
+                if matches!(**addr, _address::Null | _address::IntCast(_)) =>
+            {
+                false
+            }
             ConstValue::ByteStr(bytes) if bytes.len() == 1 => false,
             ConstValue::LLPtr(ptr) => {
                 if !ptr.nonzero() {
@@ -14968,12 +14972,12 @@ mod tests {
     fn resolve_const_i_address_as_int_null_and_intcast() {
         use crate::translator::rtyper::lltypesystem::lltype::_address;
         assert_eq!(
-            Assembler::resolve_const_i_value(&ConstValue::AddressAsInt(_address::Null), None),
+            Assembler::resolve_const_i_value(&ConstValue::address_as_int(_address::Null), None),
             0
         );
         assert_eq!(
             Assembler::resolve_const_i_value(
-                &ConstValue::AddressAsInt(_address::IntCast(41)),
+                &ConstValue::address_as_int(_address::IntCast(41)),
                 None
             ),
             41
@@ -15010,7 +15014,7 @@ mod tests {
         )
         .unwrap();
         Assembler::resolve_const_i_value(
-            &ConstValue::AddressAsInt(_address::Fake(Box::new(live))),
+            &ConstValue::address_as_int(_address::Fake(Box::new(live))),
             None,
         );
     }

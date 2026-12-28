@@ -3563,7 +3563,7 @@ pub fn ll_clear_indexes(d: &mut _ptr, _n: usize) -> Result<(), TyperError> {
     // `rgc.ll_arrayclear`: the whole array, `n` is unused upstream too.
     for i in 0..indexes.len().map_err(TyperError::message)? {
         indexes
-            .setitem(i, zero.clone())
+            .setitem(i as i64, zero.clone())
             .map_err(TyperError::message)?;
     }
     Ok(())
@@ -11613,7 +11613,7 @@ fn dict_indexes_array(d: &_ptr) -> Result<_ptr, TyperError> {
 }
 
 fn indexes_signed_at(indexes: &_ptr, i: usize) -> Result<i64, TyperError> {
-    match indexes.getitem(i).map_err(TyperError::message)? {
+    match indexes.getitem(i as i64).map_err(TyperError::message)? {
         LowLevelValue::Unsigned(n) => Ok(n as i64),
         LowLevelValue::Signed(n) => Ok(n),
         LowLevelValue::Number(n, v) => Ok(crate::rlib::rarithmetic::rint_value(
@@ -11632,7 +11632,7 @@ fn _ll_write_indexes(d: &_ptr, i: usize, value: i64) -> Result<(), TyperError> {
     let t = type_for_fun(fun)?;
     let mut indexes = dict_indexes_array(d)?;
     indexes
-        .setitem(i, index_slot_host_value(&t, value)?)
+        .setitem(i as i64, index_slot_host_value(&t, value)?)
         .map_err(TyperError::message)
 }
 
@@ -11708,9 +11708,7 @@ fn ll_dict_lookup_t(
     let mut deletedslot: i64 = -1;
     if index >= VALID_OFFSET {
         let entry_i = index - VALID_OFFSET;
-        let entry = entries
-            .getitem(entry_i as usize)
-            .map_err(TyperError::message)?;
+        let entry = entries.getitem(entry_i).map_err(TyperError::message)?;
         let checkingkey = dict_entry_getattr(&entry, "key")?;
         if direct_compare && ll_direct_compare(&checkingkey, key) {
             return Ok(entry_i);
@@ -11749,9 +11747,7 @@ fn ll_dict_lookup_t(
             return Ok(-1);
         } else if index >= VALID_OFFSET {
             let entry_i = index - VALID_OFFSET;
-            let entry = entries
-                .getitem(entry_i as usize)
-                .map_err(TyperError::message)?;
+            let entry = entries.getitem(entry_i).map_err(TyperError::message)?;
             let checkingkey = dict_entry_getattr(&entry, "key")?;
             if direct_compare && ll_direct_compare(&checkingkey, key) {
                 return Ok(entry_i);
@@ -11806,9 +11802,7 @@ fn lookup_keyeq_match(
             return Ok(LookupEq::Restart);
         }
         let cur_key = dict_entry_getattr(
-            &entries
-                .getitem(entry_i as usize)
-                .map_err(TyperError::message)?,
+            &entries.getitem(entry_i).map_err(TyperError::message)?,
             "key",
         )?;
         if cur_key != *checkingkey {
@@ -11845,9 +11839,7 @@ pub fn ll_dict_getitem_with_hash(
                 "ll_dict_getitem: entries is not a pointer",
             ));
         };
-        let entry = entries
-            .getitem(index as usize)
-            .map_err(TyperError::message)?;
+        let entry = entries.getitem(index).map_err(TyperError::message)?;
         dict_entry_getattr(&entry, "value")
     } else {
         Err(TyperError::message("KeyError"))
@@ -11910,7 +11902,7 @@ pub fn _ll_dict_setitem_lookup_done(
 ) -> Result<(), TyperError> {
     if i >= 0 {
         let entries = dict_entries(d)?;
-        let entry = entries.getitem(i as usize).map_err(TyperError::message)?;
+        let entry = entries.getitem(i).map_err(TyperError::message)?;
         return write_dict_entry_value(entry, value);
     }
     let mut reindexed = false;
@@ -11946,9 +11938,7 @@ pub fn _ll_dict_setitem_lookup_done(
     set_dict_signed_field(d, "resize_counter", rc)?;
     let ever_used = dict_signed_field(d, "num_ever_used_items")?;
     let entries = dict_entries(d)?;
-    let entry = entries
-        .getitem(ever_used as usize)
-        .map_err(TyperError::message)?;
+    let entry = entries.getitem(ever_used).map_err(TyperError::message)?;
     let set_valid = dict_entry_has_field(d, "f_valid");
     let f_hash = dict_entry_has_field(d, "f_hash").then_some(hash);
     write_dict_entry_fields(entry, key, value, set_valid, f_hash)?;
@@ -11981,9 +11971,7 @@ pub fn _ll_dict_insert_no_index(
         ));
     };
     let ever_used = dict_signed_field(d, "num_ever_used_items")?;
-    let entry = entries
-        .getitem(ever_used as usize)
-        .map_err(TyperError::message)?;
+    let entry = entries.getitem(ever_used).map_err(TyperError::message)?;
     let set_valid = dict_entry_has_field(d, "f_valid");
     write_dict_entry_fields(entry, key, value, set_valid, None)?;
     set_dict_signed_field(d, "num_ever_used_items", ever_used + 1)?;
@@ -12093,7 +12081,7 @@ fn dict_indexes_is_null(d: &_ptr) -> Result<bool, TyperError> {
 }
 
 fn entries_valid(entries: &_ptr, i: usize) -> Result<bool, TyperError> {
-    let entry = entries.getitem(i).map_err(TyperError::message)?;
+    let entry = entries.getitem(i as i64).map_err(TyperError::message)?;
     match dict_entry_getattr(&entry, "f_valid") {
         Ok(LowLevelValue::Bool(b)) => Ok(b),
         Ok(other) => Err(TyperError::message(format!(
@@ -12104,7 +12092,7 @@ fn entries_valid(entries: &_ptr, i: usize) -> Result<bool, TyperError> {
 }
 
 fn entries_entry_hash(d: &_ptr, entries: &_ptr, i: usize) -> Result<i64, TyperError> {
-    let entry = entries.getitem(i).map_err(TyperError::message)?;
+    let entry = entries.getitem(i as i64).map_err(TyperError::message)?;
     if let Ok(LowLevelValue::Signed(h)) = dict_entry_getattr(&entry, "f_hash") {
         return Ok(h);
     }
@@ -12113,7 +12101,7 @@ fn entries_entry_hash(d: &_ptr, entries: &_ptr, i: usize) -> Result<i64, TyperEr
 }
 
 fn entries_mark_deleted(entries: &_ptr, i: usize) -> Result<(), TyperError> {
-    let entry = entries.getitem(i).map_err(TyperError::message)?;
+    let entry = entries.getitem(i as i64).map_err(TyperError::message)?;
     match entry {
         LowLevelValue::InteriorPtr(mut ip) => ip
             .setattr("f_valid", LowLevelValue::Bool(false))
@@ -12279,8 +12267,8 @@ pub fn ll_dict_grow(d: &mut _ptr) -> Result<bool, TyperError> {
     let old_len = entries.len().map_err(TyperError::message)?;
     let copy_hash = dict_entry_has_field(d, "f_hash");
     for i in 0..old_len {
-        let src = entries.getitem(i).map_err(TyperError::message)?;
-        let dst = newitems.getitem(i).map_err(TyperError::message)?;
+        let src = entries.getitem(i as i64).map_err(TyperError::message)?;
+        let dst = newitems.getitem(i as i64).map_err(TyperError::message)?;
         copy_dict_entry(src, dst, copy_hash)?;
     }
     set_dict_entries(d, newitems)?;
@@ -12302,8 +12290,8 @@ pub fn ll_dict_remove_deleted_items(d: &mut _ptr) -> Result<(), TyperError> {
     let mut idst = 0usize;
     for isrc in 0..isrclimit {
         if entries_valid(&entries, isrc)? {
-            let src = entries.getitem(isrc).map_err(TyperError::message)?;
-            let dst = newitems.getitem(idst).map_err(TyperError::message)?;
+            let src = entries.getitem(isrc as i64).map_err(TyperError::message)?;
+            let dst = newitems.getitem(idst as i64).map_err(TyperError::message)?;
             copy_dict_entry(src, dst, copy_hash)?;
             idst += 1;
         }
@@ -12316,7 +12304,7 @@ pub fn ll_dict_remove_deleted_items(d: &mut _ptr) -> Result<(), TyperError> {
     set_dict_signed_field(d, "num_ever_used_items", idst as i64)?;
     if entries._hashable_identity() == newitems._hashable_identity() {
         for i in idst..isrclimit {
-            let entry = newitems.getitem(i).map_err(TyperError::message)?;
+            let entry = newitems.getitem(i as i64).map_err(TyperError::message)?;
             if let Some(ptr_t) = entry_field_must_clear(d, "key") {
                 write_entry_named_field(
                     entry.clone(),
@@ -12411,7 +12399,7 @@ pub fn ll_dict_rehash_after_translation(d: &mut _ptr) -> Result<(), TyperError> 
                 "ll_dict_rehash_after_translation: deleted entry in prebuilt dict",
             ));
         }
-        let entry = entries.getitem(i as usize).map_err(TyperError::message)?;
+        let entry = entries.getitem(i).map_err(TyperError::message)?;
         let key = dict_entry_getattr(&entry, "key")?;
         let h = ll_keyhash(d, &key)?;
         if has_f_hash {
@@ -12458,9 +12446,7 @@ fn _ll_dict_del_entry(d: &mut _ptr, index: i64) -> Result<(), TyperError> {
     entries_mark_deleted(&entries, index as usize)?;
     let live = dict_signed_field(d, "num_live_items")?;
     set_dict_signed_field(d, "num_live_items", live - 1)?;
-    let entry = entries
-        .getitem(index as usize)
-        .map_err(TyperError::message)?;
+    let entry = entries.getitem(index).map_err(TyperError::message)?;
     if let Some(ptr_t) = entry_field_must_clear(d, "key") {
         write_entry_named_field(
             entry.clone(),
@@ -17218,7 +17204,7 @@ mod tests {
         let n = dict_signed_field(ptr, "num_ever_used_items").expect("ever") as usize;
         let mut keys = Vec::with_capacity(n);
         for i in 0..n {
-            let entry = entries.getitem(i).expect("entry");
+            let entry = entries.getitem(i as i64).expect("entry");
             let key = match entry {
                 LowLevelValue::InteriorPtr(ip) => ip.getattr("key").expect("key"),
                 LowLevelValue::Ptr(p) => p.getattr("key").expect("key"),
@@ -18127,7 +18113,7 @@ mod tests {
         let (repr, tuple_repr) = tuple_int_str_signed_ordered_dict_repr();
         let mut items = indexmap::IndexMap::new();
         items.insert(
-            ConstValue::Tuple(vec![ConstValue::Int(1), ConstValue::byte_str("a")]),
+            ConstValue::tuple(vec![ConstValue::Int(1), ConstValue::byte_str("a")]),
             ConstValue::Int(99),
         );
         let c = repr
@@ -18331,7 +18317,7 @@ mod tests {
     fn convert_const_empty_and_nested_empty_tuple_keys() {
         let repr = empty_tuple_signed_ordered_dict_repr();
         let mut items = indexmap::IndexMap::new();
-        items.insert(ConstValue::Tuple(vec![]), ConstValue::Int(11));
+        items.insert(ConstValue::tuple(vec![]), ConstValue::Int(11));
         let c = repr
             .convert_const(&ConstValue::Dict(Arc::new(items)))
             .expect("empty-tuple dict");
@@ -18347,7 +18333,7 @@ mod tests {
         let (repr, tuple_repr) = nested_empty_tuple_int_signed_ordered_dict_repr();
         let mut items = indexmap::IndexMap::new();
         items.insert(
-            ConstValue::Tuple(vec![ConstValue::Tuple(vec![]), ConstValue::Int(1)]),
+            ConstValue::tuple(vec![ConstValue::tuple(vec![]), ConstValue::Int(1)]),
             ConstValue::Int(22),
         );
         let c = repr
@@ -18358,8 +18344,8 @@ mod tests {
         x = 1000003i64.wrapping_mul(x) ^ 0x345678;
         x = 1000003i64.wrapping_mul(x) ^ 1;
         let key_const = tuple_repr
-            .convert_const(&ConstValue::Tuple(vec![
-                ConstValue::Tuple(vec![]),
+            .convert_const(&ConstValue::tuple(vec![
+                ConstValue::tuple(vec![]),
                 ConstValue::Int(1),
             ]))
             .expect("nested key");

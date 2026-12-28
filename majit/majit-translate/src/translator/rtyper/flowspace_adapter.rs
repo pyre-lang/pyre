@@ -6273,9 +6273,9 @@ pub fn translate_op(
                             .ok_or_else(|| {
                                 TyperError::message("lltype.malloc missing from HOST_ENV")
                             })?;
-                        let shape = ConstValue::Tuple(vec![
+                        let shape = ConstValue::tuple(vec![
                             ConstValue::Int(1),
-                            ConstValue::Tuple(vec![ConstValue::byte_str("flavor")]),
+                            ConstValue::tuple(vec![ConstValue::byte_str("flavor")]),
                             ConstValue::Bool(false),
                         ]);
                         return Ok(vec![FlowspaceOp::new(

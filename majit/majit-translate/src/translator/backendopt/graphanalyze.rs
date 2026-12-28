@@ -353,7 +353,7 @@ pub trait GraphAnalyzer<R: AnalyzerResult, I: GraphInfo>: Sized {
                 let graphs: Vec<GraphRef> = {
                     let trans_graphs = self.translator().graphs.borrow();
                     let mut graphs = Vec::with_capacity(keys.len());
-                    for key in keys {
+                    for key in keys.iter() {
                         let Some(graph) = trans_graphs
                             .iter()
                             .find(|g| GraphKey::of(g).as_usize() == *key)
@@ -584,7 +584,7 @@ where
     let graphs: Vec<GraphRef> = {
         let trans_graphs = analyzer.translator().graphs.borrow();
         let mut graphs = Vec::with_capacity(keys.len());
-        for key in keys {
+        for key in keys.iter() {
             let Some(graph) = trans_graphs
                 .iter()
                 .find(|g| GraphKey::of(g).as_usize() == *key)
@@ -746,7 +746,7 @@ mod tests {
             "indirect_call",
             vec![
                 Hlvalue::Variable(Variable::named("fnptr")),
-                Hlvalue::Constant(Constant::new(ConstValue::Graphs(vec![usize::MAX]))),
+                Hlvalue::Constant(Constant::new(ConstValue::graph_keys(vec![usize::MAX]))),
             ],
             Hlvalue::Variable(Variable::named("result")),
         );

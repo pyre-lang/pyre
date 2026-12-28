@@ -234,7 +234,7 @@ pub fn collect_called_graphs(
                             // the translator — upstream walks the
                             // tuple of graphs verbatim.
                             let trans_graphs = translator.graphs.borrow();
-                            for k in keys {
+                            for k in keys.iter() {
                                 if let Some(g) = trans_graphs
                                     .iter()
                                     .find(|g| GraphKey::of(g).as_usize() == *k)

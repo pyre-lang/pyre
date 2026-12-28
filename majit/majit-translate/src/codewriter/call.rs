@@ -52043,7 +52043,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52107,7 +52107,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52196,7 +52196,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52263,7 +52263,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52482,7 +52482,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(items_ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(items_ofs), LowLevelType::Signed),
             ],
             Hlvalue::Variable(result.clone()),
         ));
@@ -52493,7 +52493,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(field_ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(field_ofs), LowLevelType::Signed),
             ],
             Hlvalue::Variable(result.clone()),
         ));
@@ -52561,7 +52561,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52607,7 +52607,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52656,7 +52656,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52706,7 +52706,7 @@ mod tests {
                 crate::flowspace::model::Hlvalue::Variable(base),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -52754,7 +52754,7 @@ mod tests {
                     constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                     constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                     constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                    constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                    constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
                 ],
                 result,
             );
@@ -52853,7 +52853,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -53103,7 +53103,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -53130,7 +53130,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             result,
         );
@@ -53177,7 +53177,7 @@ mod tests {
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
                 constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
-                constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
             ],
             Hlvalue::Variable(void.clone()),
         ));

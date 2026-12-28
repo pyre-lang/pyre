@@ -1199,13 +1199,7 @@ fn constant_for_result(value: ConstValue, result: &Hlvalue) -> Constant {
 /// Upstream maps `getsubstruct`, `getarraysubstruct`, `direct_fieldptr`,
 /// and `direct_arrayitems` to `fixup_solid`, which pins the parent of
 /// the inlined sub-pointer so the parent keeps the inlined part alive
-/// (`constfold.py fixup_solid`). The four pointer-into-parent
-/// ops are not yet matched by [`eval_llop`] (verified by
-/// `rg '"getsubstruct"|"getarraysubstruct"|"direct_fieldptr"|
-/// "direct_arrayitems"' rtyper/lltypesystem/opimpl.rs` — zero
-/// matches), so the lookup routes every actual fold result through
-/// the identity arm.  The registry surface is in place for the day
-/// those ops grow opimpl coverage.
+/// (`constfold.py fixup_solid`).
 fn fixup_op_result(opname: &str, result: ConstValue) -> ConstValue {
     match opname {
         "getsubstruct" | "getarraysubstruct" | "direct_fieldptr" | "direct_arrayitems" => {
@@ -1684,6 +1678,71 @@ mod tests {
             None,
         );
         assert_eq!(r, Some(ConstValue::Int(0)));
+    }
+
+    /// Folds a block of `ops` over the constant `root` and evaluates what is
+    /// left with a `getarrayitem(p, 0)` at the end. Each operation takes the
+    /// result of the one before it and its own further argument.
+    fn fold_interior_pointer(root: lltype::_ptr, ops: &[(&str, Option<ConstValue>)]) -> ConstValue {
+        let pointer = |p| Hlvalue::Constant(Constant::new(ConstValue::LLPtr(Box::new(p))));
+        let mut current = pointer(root);
+        let block = Block::shared(vec![]);
+        for (opname, arg) in ops {
+            let mut args = vec![current];
+            args.extend(
+                arg.iter()
+                    .map(|a| Hlvalue::Constant(Constant::new(a.clone()))),
+            );
+            current = hv(&var("p"));
+            let op = SpaceOperation::new(*opname, args, current.clone());
+            block.borrow_mut().operations.push(op);
+        }
+        let index = Hlvalue::Constant(Constant::new(ConstValue::Int(0)));
+        let read = SpaceOperation::new("getarrayitem", vec![current, index], hv(&var("r")));
+        block.borrow_mut().operations.push(read);
+
+        constant_fold_block(&block);
+
+        let block = block.borrow();
+        let [read] = block.operations.as_slice() else {
+            panic!("only getarrayitem is left, not {:?}", block.operations);
+        };
+        assert_eq!(read.opname, "getarrayitem");
+        let Hlvalue::Constant(p) = &read.args[0] else {
+            panic!("the pointer is a constant");
+        };
+        let ConstValue::LLPtr(p) = &p.value else {
+            panic!("the constant is a pointer");
+        };
+        match p.getitem(0).expect("the parent is alive") {
+            lltype::LowLevelValue::Signed(n) => ConstValue::Int(n),
+            other => panic!("not a Signed: {other:?}"),
+        }
+    }
+
+    /// `test_constfold.py test_keepalive_const_fieldptr`.
+    #[test]
+    fn keepalive_const_fieldptr() {
+        let s1 = lltype::Struct::gc("S1", vec![("x".into(), LowLevelType::Signed)]);
+        let s1 = LowLevelType::Struct(Box::new(s1));
+        let mut s1 = lltype::malloc(s1, None, lltype::MallocFlavor::Gc, true).unwrap();
+        s1.setattr("x", lltype::LowLevelValue::Signed(1234))
+            .unwrap();
+        let ops = [("direct_fieldptr", Some(ConstValue::byte_str("x")))];
+        assert_eq!(fold_interior_pointer(s1, &ops), ConstValue::Int(1234));
+    }
+
+    /// `test_constfold.py test_keepalive_const_arrayitems`.
+    #[test]
+    fn keepalive_const_arrayitems() {
+        let a1 = LowLevelType::Array(Box::new(lltype::Array::gc(LowLevelType::Signed)));
+        let mut a1 = lltype::malloc(a1, Some(10), lltype::MallocFlavor::Gc, true).unwrap();
+        a1.setitem(6, lltype::LowLevelValue::Signed(1234)).unwrap();
+        let ops = [
+            ("direct_arrayitems", None),
+            ("direct_ptradd", Some(ConstValue::Int(6))),
+        ];
+        assert_eq!(fold_interior_pointer(a1, &ops), ConstValue::Int(1234));
     }
 
     /// `fixup_op_result` is identity for opnames not in upstream's

@@ -39,10 +39,11 @@ use crate::translator::rtyper::lltypesystem::llheap::{Heap, LLHeap};
 use crate::translator::rtyper::lltypesystem::llmemory;
 use crate::translator::rtyper::lltypesystem::lloperation::ll_operations;
 use crate::translator::rtyper::lltypesystem::lltype::{
-    _address, _func, _ptr, _ptr_obj, CastWhateverError, LowLevelType, LowLevelValue, MallocFlavor,
-    Ptr, PtrTarget, Struct, TruncatedInt, build_number, cast_opaque_ptr, cast_pointer,
-    f64_trunc_toward_zero, identityhash, isCompatibleType, length_of_simple_gcarray_from_opaque,
-    malloc, nullptr, signed_int_overflow_from_truncated, typeOf, typeOf_value,
+    _address, _func, _ptr, _ptr_obj, CastWhateverError, InteriorOffset, LowLevelType,
+    LowLevelValue, MallocFlavor, Ptr, PtrTarget, Struct, TruncatedInt, build_number,
+    cast_opaque_ptr, cast_pointer, f64_trunc_toward_zero, identityhash, isCompatibleType,
+    length_of_simple_gcarray_from_opaque, malloc, nullptr, signed_int_overflow_from_truncated,
+    typeOf, typeOf_value,
 };
 use crate::translator::rtyper::lltypesystem::opimpl;
 use crate::translator::rtyper::lltypesystem::rffi;
@@ -437,7 +438,7 @@ fn join_str_chars(name_lv: &LowLevelValue) -> Option<String> {
     let mut i = 0usize;
     loop {
         let item = match &chars_lv {
-            LowLevelValue::Ptr(p) => p.getitem(i).ok(),
+            LowLevelValue::Ptr(p) => p.getitem(i as i64).ok(),
             LowLevelValue::InteriorPtr(ip) => ip.getitem(i).ok(),
             _ => return None,
         };
@@ -810,7 +811,7 @@ fn call_wide_int_opimpl(opname: &str, vals: &[LLValue]) -> Result<LLValue, TaskE
         .iter()
         .map(|v| llvalue_to_constvalue(v, None))
         .collect();
-    let f = opimpl::lllong_op_impl(opname).ok_or_else(|| TaskError {
+    let f = opimpl::raising_op_impl(opname).ok_or_else(|| TaskError {
         message: format!(
             "llinterp.py:273 LLFrame.getoperationhandler — op_{opname} not yet ported"
         ),
@@ -2312,7 +2313,7 @@ impl LLFrame {
                     }
                     .into());
                 };
-                let index = vals[1].as_i64(opname)? as usize;
+                let index = vals[1].as_i64(opname)?;
                 let of = match &p._TYPE.TO {
                     PtrTarget::Array(arr) => arr.OF.clone(),
                     PtrTarget::FixedSizeArray(arr) => arr.OF.clone(),
@@ -2357,6 +2358,8 @@ impl LLFrame {
             "cast_opaque_ptr" => return self.op_cast_opaque_ptr(vals),
             "getinteriorarraysize" => self.op_getinteriorarraysize(vals),
             "getinteriorfield" => self.op_getinteriorfield(vals),
+            "setinteriorfield" => self.op_setinteriorfield(vals),
+            "bare_setinteriorfield" => self.op_bare_setinteriorfield(vals),
             "direct_call" => return self.op_direct_call(vals),
             "int_xor" => Ok(LLValue::Int(
                 vals[0].as_i64(opname)? ^ vals[1].as_i64(opname)?,
@@ -2663,12 +2666,7 @@ impl LLFrame {
         checkptr_ll(&vals[0], "getarrayitem")?;
         let p = vals[0].as_ptr("getarrayitem")?;
         let index = vals[1].as_i64("getarrayitem")?;
-        if index < 0 {
-            return Err(TaskError {
-                message: format!("getarrayitem: negative index {index}"),
-            });
-        }
-        let value = p.getitem(index as usize).map_err(|e| TaskError {
+        let value = p.getitem(index).map_err(|e| TaskError {
             message: format!("getarrayitem: {e}"),
         })?;
         lowlevel_to_llvalue(value, "getarrayitem")
@@ -2680,12 +2678,12 @@ impl LLFrame {
         match (&vals[0], &vals[1]) {
             (LLValue::Const(ConstValue::AddressOffset(off)), LLValue::Int(n))
             | (LLValue::Int(n), LLValue::Const(ConstValue::AddressOffset(off))) => {
-                let scaled = off.clone().mul(*n).ok_or_else(|| TaskError {
+                let scaled = (**off).clone().mul(*n).ok_or_else(|| TaskError {
                     message: format!(
                         "opimpl.py op_int_mul: ItemOffset.__mul__ declined for {off:?} * {n}"
                     ),
                 })?;
-                Ok(LLValue::Const(ConstValue::AddressOffset(scaled)))
+                Ok(LLValue::Const(ConstValue::address_offset(scaled)))
             }
             (a, b) => Ok(LLValue::Int(
                 a.as_i64("int_mul")?.wrapping_mul(b.as_i64("int_mul")?),
@@ -2882,28 +2880,24 @@ impl LLFrame {
         let mut current = llvalue_to_lowlevel(&vals[0], opname)?;
         for offset in &vals[1..] {
             current = match offset {
-                LLValue::Int(i) => {
-                    if *i < 0 {
+                LLValue::Int(i) => match current {
+                    LowLevelValue::Ptr(p) => p.getitem(*i).map_err(|e| TaskError {
+                        message: format!("{opname}: {e}"),
+                    })?,
+                    LowLevelValue::InteriorPtr(ip) => {
+                        let i = usize::try_from(*i).map_err(|_| TaskError {
+                            message: format!("{opname}: array index out of bounds: {i}"),
+                        })?;
+                        ip.getitem(i).map_err(|e| TaskError {
+                            message: format!("{opname}: {e}"),
+                        })?
+                    }
+                    other => {
                         return Err(TaskError {
-                            message: format!("{opname}: negative index {i}"),
+                            message: format!("{opname}: not an array at index: {other:?}"),
                         });
                     }
-                    match current {
-                        LowLevelValue::Ptr(p) => p.getitem(*i as usize).map_err(|e| TaskError {
-                            message: format!("{opname}: {e}"),
-                        })?,
-                        LowLevelValue::InteriorPtr(ip) => {
-                            ip.getitem(*i as usize).map_err(|e| TaskError {
-                                message: format!("{opname}: {e}"),
-                            })?
-                        }
-                        other => {
-                            return Err(TaskError {
-                                message: format!("{opname}: not an array at index: {other:?}"),
-                            });
-                        }
-                    }
-                }
+                },
                 other => {
                     let field = field_name(other, opname)?;
                     match current {
@@ -2955,6 +2949,88 @@ impl LLFrame {
             });
         }
         lowlevel_to_llvalue(current, "getinteriorfield")
+    }
+
+    /// `LLFrame.getinneraddr` (`llinterp.py`): the address of
+    /// `obj.offsets[0]...` and the type there. The offsets are returned too,
+    /// in the form `heap.setinterior` takes.
+    #[allow(non_snake_case)]
+    fn getinneraddr(
+        obj: &_ptr,
+        offsets: &[LLValue],
+        opname: &str,
+    ) -> Result<(_address, LowLevelType, Vec<InteriorOffset>), TaskError> {
+        let error = |e: String| TaskError {
+            message: format!("{opname}: {e}"),
+        };
+        let mut TYPE: LowLevelType = obj._TYPE.TO.clone().into();
+        let mut addr = llmemory::cast_ptr_to_adr(obj);
+        let mut path = Vec::with_capacity(offsets.len());
+        for o in offsets {
+            if let LowLevelType::ForwardReference(fwd) = &TYPE {
+                TYPE = fwd
+                    .resolved()
+                    .ok_or_else(|| error("unresolved ForwardReference".to_string()))?;
+            }
+            let (offset, inner) = if let LLValue::Int(i) = o {
+                let of = match &TYPE {
+                    LowLevelType::Array(array) => array.OF.clone(),
+                    LowLevelType::FixedSizeArray(array) => array.OF.clone(),
+                    _ => return Err(error(format!("not an array: {TYPE:?}"))),
+                };
+                path.push(InteriorOffset::Index(*i));
+                (llmemory::itemoffsetof(&TYPE, *i), of)
+            } else {
+                let name = field_name(o, opname)?;
+                let field = match &TYPE {
+                    LowLevelType::Struct(s) => s.getattr_field_type(&name),
+                    _ => None,
+                }
+                .ok_or_else(|| error(format!("{TYPE:?} has no field {name:?}")))?;
+                let offset = llmemory::offsetof(&TYPE, &name);
+                path.push(InteriorOffset::Field(name));
+                (offset, field)
+            };
+            addr = offset
+                .and_then(|offset| llmemory::fakeaddress_add(&addr, &offset))
+                .map_err(error)?;
+            TYPE = inner;
+        }
+        Ok((addr, TYPE, path))
+    }
+
+    /// `op_setinteriorfield(self, obj, *fieldnamesval)` (`llinterp.py`).
+    fn op_setinteriorfield(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
+        self.setinterior(vals, "setinteriorfield", &*self.heap)
+    }
+
+    /// `op_bare_setinteriorfield` (`llinterp.py`): not through `self.heap`.
+    fn op_bare_setinteriorfield(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
+        self.setinterior(vals, "bare_setinteriorfield", &LLHeap)
+    }
+
+    #[allow(non_snake_case)]
+    fn setinterior(
+        &self,
+        vals: &[LLValue],
+        opname: &str,
+        heap: &dyn Heap,
+    ) -> Result<LLValue, TaskError> {
+        let [obj, offsets @ .., fieldvalue] = vals else {
+            return Err(TaskError {
+                message: format!("{opname}: expected an object and a value"),
+            });
+        };
+        let obj = obj.as_ptr(opname)?;
+        let (inneraddr, FIELD, offsets) = Self::getinneraddr(obj, offsets, opname)?;
+        if FIELD != LowLevelType::Void {
+            let fieldvalue = llvalue_to_lowlevel_for_store(fieldvalue, &FIELD, opname)?;
+            heap.setinterior(obj, &inneraddr, &FIELD, fieldvalue, &offsets)
+                .map_err(|e| TaskError {
+                    message: format!("{opname}: {e}"),
+                })?;
+        }
+        Ok(LLValue::Void)
     }
 
     /// `LLFrame.op_jit_conditional_call` (`llinterp.py`): the jitted
@@ -4325,7 +4401,7 @@ mod tests {
             panic!("expected an array pointer return");
         };
         for (idx, expected) in [(0_usize, 'a'), (1, 'b'), (2, 'c')] {
-            match ptr.getitem(idx).expect("in-bounds read") {
+            match ptr.getitem(idx as i64).expect("in-bounds read") {
                 LowLevelValue::Char(c) => assert_eq!(c, expected, "char at {idx}"),
                 other => panic!("expected Char at {idx}, got {other:?}"),
             }
@@ -4369,11 +4445,22 @@ mod tests {
             fn setarrayitem(
                 &self,
                 p: &mut _ptr,
-                index: usize,
+                index: i64,
                 newvalue: LowLevelValue,
             ) -> Result<(), String> {
                 self.0.borrow_mut().push("setarrayitem");
                 LLHeap.setarrayitem(p, index, newvalue)
+            }
+            fn setinterior(
+                &self,
+                toplevelcontainer: &_ptr,
+                inneraddr: &_address,
+                INNERTYPE: &LowLevelType,
+                newvalue: LowLevelValue,
+                offsets: &[InteriorOffset],
+            ) -> Result<(), String> {
+                self.0.borrow_mut().push("setinterior");
+                LLHeap.setinterior(toplevelcontainer, inneraddr, INNERTYPE, newvalue, offsets)
             }
             fn shrink_array(&self, p: &_ptr, smallersize: i64) -> bool {
                 self.0.borrow_mut().push("shrink_array");
@@ -4429,8 +4516,58 @@ mod tests {
             )
             .expect("malloc_varsize");
         frame
-            .getoperationhandler("setarrayitem", &[a, LLValue::Int(0), LLValue::Int(1)], None)
+            .getoperationhandler(
+                "setarrayitem",
+                &[a.clone(), LLValue::Int(0), LLValue::Int(1)],
+                None,
+            )
             .expect("setarrayitem");
+        // `s.chars[1] = c`: only the one that is not bare reaches the heap.
+        let string = frame
+            .getoperationhandler(
+                "malloc_varsize",
+                &[
+                    type_c(crate::translator::rtyper::lltypesystem::rstr::STR.clone()),
+                    flags("gc"),
+                    LLValue::Int(2),
+                ],
+                None,
+            )
+            .expect("malloc_varsize");
+        let chars = LLValue::Const(ConstValue::byte_str("chars"));
+        let char_ = |c: &str| LLValue::Str(c.to_string());
+        for (opname, index, c) in [
+            ("setinteriorfield", 1, "y"),
+            ("bare_setinteriorfield", 0, "x"),
+        ] {
+            let args = [string.clone(), chars.clone(), LLValue::Int(index), char_(c)];
+            frame
+                .getoperationhandler(opname, &args, None)
+                .expect(opname);
+        }
+        for (index, c) in [(0, 'x'), (1, 'y')] {
+            let args = [string.clone(), chars.clone(), LLValue::Int(index)];
+            let read = frame.getoperationhandler("getinteriorfield", &args, None);
+            let read = read.expect("getinteriorfield");
+            let read = llvalue_to_lowlevel_for_store(&read, &LowLevelType::Char, "read");
+            assert_eq!(read.expect("a Char"), LowLevelValue::Char(c));
+        }
+        // An offset can go backward from a pointer into the array.
+        let LLValue::Ptr(array) = &a else {
+            panic!("not a pointer: {a:?}");
+        };
+        use crate::translator::rtyper::lltypesystem::lltype::{direct_arrayitems, direct_ptradd};
+        let second = direct_arrayitems(array).and_then(|p| direct_ptradd(&p, 1));
+        let second = LLValue::Ptr(Box::new(second.expect("a pointer to the second item")));
+        frame
+            .getoperationhandler(
+                "bare_setinteriorfield",
+                &[second, LLValue::Int(-1), LLValue::Int(7)],
+                None,
+            )
+            .expect("bare_setinteriorfield");
+        let first = array.getitem(0).expect("the first item");
+        assert_eq!(first, LowLevelValue::Signed(7));
         let raw = frame
             .getoperationhandler("malloc", &[type_c(struct_t), flags("raw")], None)
             .expect("malloc");
@@ -4450,6 +4587,8 @@ mod tests {
                 "setfield",
                 "malloc",
                 "setarrayitem",
+                "malloc",
+                "setinterior",
                 "malloc",
                 "free"
             ]
@@ -4529,7 +4668,7 @@ mod tests {
             };
             let mut s = String::new();
             let mut i = 0usize;
-            while let Ok(LowLevelValue::Char(c)) = chars.getitem(i) {
+            while let Ok(LowLevelValue::Char(c)) = chars.getitem(i as i64) {
                 s.push(c);
                 i += 1;
             }
@@ -4867,6 +5006,81 @@ mod tests {
         start.closeblock(vec![normal.into_ref(), handler.into_ref()]);
         assert!(start.borrow().canraise());
         graph
+    }
+
+    /// `test_lltype.py test_direct_arrayitems` and `test_direct_fieldptr`
+    /// through the operations.
+    #[test]
+    fn direct_pointers_read_and_write_through_their_parent() {
+        let mut frame = dummy_frame();
+        let mut op = |opname: &str, vals: &[LLValue]| {
+            let result = frame.getoperationhandler(opname, vals, None);
+            result.map_err(|e| format!("{e:?}"))
+        };
+        let int = |result: Result<LLValue, String>| result.unwrap().as_i64("test").unwrap();
+        let a = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Signed)));
+        let a = malloc(a, Some(5), MallocFlavor::Gc, true).unwrap();
+        let a = LLValue::Ptr(Box::new(a));
+        for i in 0..5 {
+            op(
+                "setarrayitem",
+                &[a.clone(), LLValue::Int(i), LLValue::Int(i * 10)],
+            )
+            .unwrap();
+        }
+        let b0 = op("direct_arrayitems", std::slice::from_ref(&a)).unwrap();
+        let b1 = op("direct_ptradd", &[b0.clone(), LLValue::Int(1)]).unwrap();
+        let b2 = op("direct_ptradd", &[b1.clone(), LLValue::Int(1)]).unwrap();
+        let b3 = op("direct_ptradd", &[b0.clone(), LLValue::Int(3)]).unwrap();
+        for (p, i, value) in [
+            (&b0, 0, 0),
+            (&b0, 4, 40),
+            (&b1, 1, 20),
+            (&b2, 0, 20),
+            (&b3, -2, 10),
+            (&b3, 1, 40),
+            (&b2, -2, 0),
+            (&b1, 3, 40),
+        ] {
+            assert_eq!(
+                int(op("getarrayitem", &[p.clone(), LLValue::Int(i)])),
+                value
+            );
+        }
+        op(
+            "setarrayitem",
+            &[b3.clone(), LLValue::Int(-1), LLValue::Int(23)],
+        )
+        .unwrap();
+        assert_eq!(int(op("getarrayitem", &[a.clone(), LLValue::Int(2)])), 23);
+        for (p, i) in [(&b0, -1), (&b3, 2), (&b1, 4), (&a, -1)] {
+            let error = op("getarrayitem", &[p.clone(), LLValue::Int(i)]).unwrap_err();
+            assert!(error.contains("array index out of bounds"), "{error}");
+        }
+
+        let s = Struct::gc(
+            "S",
+            vec![
+                ("x".into(), LowLevelType::Signed),
+                ("y".into(), LowLevelType::Signed),
+            ],
+        );
+        let s = LowLevelType::Struct(Box::new(s));
+        let s = LLValue::Ptr(Box::new(malloc(s, None, MallocFlavor::Gc, true).unwrap()));
+        let y = LLValue::Str("y".into());
+        let p = op("direct_fieldptr", &[s.clone(), y.clone()]).unwrap();
+        op(
+            "setarrayitem",
+            &[p.clone(), LLValue::Int(0), LLValue::Int(34)],
+        )
+        .unwrap();
+        assert_eq!(int(op("getfield", &[s.clone(), y])), 34);
+        assert!(op("getarrayitem", &[p.clone(), LLValue::Int(1)]).is_err());
+
+        let LLValue::Ptr(p) = p else { unreachable!() };
+        let null = LLValue::Ptr(Box::new(p._TYPE._defl()));
+        let error = op("direct_ptradd", &[null, LLValue::Int(1)]).unwrap_err();
+        assert!(error.contains("direct_ptradd on null pointer"), "{error}");
     }
 
     #[test]
@@ -5424,7 +5638,8 @@ mod tests {
         )
         .expect("list items");
         for (i, v) in items.iter().enumerate() {
-            arr.setitem(i, LowLevelValue::Signed(*v)).expect("setitem");
+            arr.setitem(i as i64, LowLevelValue::Signed(*v))
+                .expect("setitem");
         }
         header
             .setattr("length", LowLevelValue::Signed(items.len() as i64))
@@ -5445,7 +5660,7 @@ mod tests {
             other => panic!("items is Ptr, got {other:?}"),
         };
         (0..length)
-            .map(|i| match items.getitem(i).expect("getitem") {
+            .map(|i| match items.getitem(i as i64).expect("getitem") {
                 LowLevelValue::Signed(n) => n,
                 other => panic!("item is Signed, got {other:?}"),
             })
@@ -7450,7 +7665,7 @@ mod tests {
         .expect("chars");
         for (index, ch) in ['a', 'b', 'c'].into_iter().enumerate() {
             chars
-                .setitem(index, LowLevelValue::Char(ch))
+                .setitem(index as i64, LowLevelValue::Char(ch))
                 .expect("fill chars");
         }
         let interp = Rc::new(LLInterpreter::new(fixture_typer(), false, None));

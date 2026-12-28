@@ -5529,9 +5529,9 @@ pub(crate) fn decode_call_shape(
 /// Encode a `CallShape` as the `ConstValue::Tuple` payload expected by
 /// `call_args` — mirrors `flowcontext::build_call_shape_constant`.
 fn encode_call_shape(shape: &super::super::flowspace::argument::CallShape) -> ConstValue {
-    ConstValue::Tuple(vec![
+    ConstValue::tuple(vec![
         ConstValue::Int(shape.shape_cnt as i64),
-        ConstValue::Tuple(shape.shape_keys.iter().map(ConstValue::byte_str).collect()),
+        ConstValue::tuple(shape.shape_keys.iter().map(ConstValue::byte_str).collect()),
         ConstValue::Bool(shape.shape_star),
     ])
 }
@@ -6188,9 +6188,9 @@ mod tests {
         );
         // `f(*tup)` encodes as: call_args(f, shape, tup) where shape =
         // (shape_cnt=0, shape_keys=(), shape_star=True).
-        let shape_const = Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![
+        let shape_const = Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![
             ConstValue::Int(0),
-            ConstValue::Tuple(vec![]),
+            ConstValue::tuple(vec![]),
             ConstValue::Bool(true),
         ])));
         let hl = HLOperation::new(
@@ -6221,9 +6221,9 @@ mod tests {
         let ann = mk_ann();
         let mut v_func = Variable::named("f");
         ann.setbinding(&mut v_func, SomeValue::object());
-        let shape_const = Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![
+        let shape_const = Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![
             ConstValue::Int(0),
-            ConstValue::Tuple(vec![]),
+            ConstValue::tuple(vec![]),
             ConstValue::Bool(false),
         ])));
         let hl = HLOperation::new(

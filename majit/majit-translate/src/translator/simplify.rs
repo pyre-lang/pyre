@@ -3990,7 +3990,7 @@ mod tests {
             vec![
                 Hlvalue::Variable(runtime_funcptr),
                 Hlvalue::Variable(wrapper_arg.clone()),
-                Hlvalue::Constant(C::new(CV::Graphs(vec![
+                Hlvalue::Constant(C::new(CV::graph_keys(vec![
                     GraphKey::of(&callee_a).as_usize(),
                     GraphKey::of(&callee_b).as_usize(),
                 ]))),

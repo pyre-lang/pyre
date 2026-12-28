@@ -5024,7 +5024,7 @@ mod opname_spine_prejit_tests {
     };
     use crate::translator::rtyper::lltypesystem::rstr::{
         STRPTR, build_ll_mallocstr_helper_graph, build_ll_strconcat_helper_graph,
-        chars_array_ptr_lltype_from_strptr, direct_call_funcobjs,
+        direct_call_funcobjs,
     };
     use crate::translator::rtyper::rclass::{CLASSTYPE, OBJECTPTR};
     use crate::translator::rtyper::rlist::{
@@ -5719,7 +5719,6 @@ mod opname_spine_prejit_tests {
                 vec![STRINGBUILDERPTR.clone(), LowLevelType::Char],
                 LowLevelType::Void,
                 move |rtyper, _args, _result| {
-                    let chars_ptr = chars_array_ptr_lltype_from_strptr(&STRPTR)?;
                     let malloc = rtyper.lowlevel_helper_function_with_builder(
                         "mallocstr".to_string(),
                         vec![LowLevelType::Signed],
@@ -5749,7 +5748,6 @@ mod opname_spine_prejit_tests {
                         "ll_append_char",
                         STRINGBUILDERPTR.clone(),
                         LowLevelType::Char,
-                        chars_ptr,
                         STRPTR.clone(),
                         grow_by_fn,
                     )

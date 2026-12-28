@@ -60,6 +60,7 @@ use super::model::{
     union, unionof,
 };
 use crate::flowspace::model::ConstValue;
+use crate::translator::rtyper::debug;
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
 use crate::translator::rtyper::rclass::OBJECTPTR;
 
@@ -197,6 +198,8 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
         "rpython.rlib.objectmodel.r_dict" | "rpython.rlib.objectmodel.r_ordereddict" => {
             &["s_force_non_null", "s_simple_hash_eq"]
         }
+        // compute_result_annotation(self, s_x, s_msg) of `ll_assert`
+        "majit_rlib.debug.ll_assert" => &["s_x", "s_msg"],
         // ann_typeOf(s_val)
         "lltype.typeOf" => &["s_val"],
         // ann_malloc(s_T, s_n=None, s_flavor=None, ...)
@@ -838,7 +841,13 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     analyzer_for(
         &mut reg,
         "majit_rlib.debug.ll_assert_not_none",
-        rtyper_ll_assert_not_none,
+        debug::rtyper_ll_assert_not_none,
+    );
+    // `rtyper/debug.py` — `Entry(_about_=ll_assert).compute_result_annotation`.
+    analyzer_for_no_result(
+        &mut reg,
+        "majit_rlib.debug.ll_assert",
+        debug::rtyper_ll_assert,
     );
     // Rust primitive type conversion impls — all return `SomeInteger`.
     analyzer_for(&mut reg, "u32.from", primitive_integer_conversion);
@@ -1468,7 +1477,8 @@ pub fn builtin_bool(
             ConstValue::AddressOffset(_) => true,
             ConstValue::InheritanceId { .. } => true,
             ConstValue::Vtable { .. } => true,
-            ConstValue::LLAddress(addr) | ConstValue::AddressAsInt(addr) => addr.nonzero(),
+            ConstValue::LLAddress(addr) => addr.nonzero(),
+            ConstValue::AddressAsInt(addr) => addr.nonzero(),
             // Placeholder never appears in production flow; stay
             // conservative rather than crash.
             ConstValue::Placeholder => return Ok(SomeValue::Bool(r)),
@@ -3505,21 +3515,6 @@ fn rlib_check_not_access_directly(
         ));
     }
     Ok(s_arg.clone())
-}
-
-/// `rtyper/debug.py` `Entry(_about_=ll_assert_not_none).compute_result_annotation`:
-///
-/// ```python
-/// def compute_result_annotation(self, s_x):
-///     return s_x.nonnoneify()
-/// ```
-fn rtyper_ll_assert_not_none(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    _kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    let s_arg = arg_at(args_s, 0, "debug.ll_assert_not_none");
-    Ok(s_arg.nonnoneify())
 }
 
 /// Analyzer for the `majit_metainterp` crate's `pub fn -> bool` flag
@@ -6070,6 +6065,26 @@ mod tests {
 
     /// `rtyper/debug.py Entry.compute_result_annotation` is `s_x.nonnoneify()`.
     #[test]
+    fn ll_assert_has_no_result_and_needs_a_constant_message() {
+        let bk = Rc::new(Bookkeeper::new());
+        let s_x = Some(SomeValue::Bool(SomeBool::new()));
+        let s_msg = bk.immutablevalue(&ConstValue::byte_str("msg")).unwrap();
+        let s_variable_msg = SomeValue::String(SomeString::new(false, false));
+        let call = |args_s: &[Option<SomeValue>], kwds_s: &[(&str, &SomeValue)]| {
+            let kwds_s = kwds_s
+                .iter()
+                .map(|(name, s_arg)| (name.to_string(), Some((*s_arg).clone())))
+                .collect();
+            super::call_builtin(Some(&bk), "majit_rlib.debug.ll_assert", args_s, &kwds_s)
+        };
+        assert_eq!(call(&[s_x.clone(), Some(s_msg.clone())], &[]), Ok(None));
+        assert_eq!(call(&[s_x.clone()], &[("s_msg", &s_msg)]), Ok(None));
+        let error = call(&[s_x.clone(), Some(s_variable_msg)], &[]).unwrap_err();
+        assert!(error.to_string().contains("must be constant"), "{error}");
+        assert!(call(&[s_x], &[]).is_err());
+    }
+
+    #[test]
     fn rtyper_ll_assert_not_none_nonnoneifies_nullable_instance() {
         let bk = bk();
         let SomeValue::Instance(src) = instance_of(&bk, "PyFrame", false, &[]) else {
@@ -6080,7 +6095,7 @@ mod tests {
             true,
             std::collections::BTreeMap::new(),
         ));
-        let out = rtyper_ll_assert_not_none(&bk, &[Some(nullable)], &HashMap::new())
+        let out = debug::rtyper_ll_assert_not_none(&bk, &[Some(nullable)], &HashMap::new())
             .expect("ll_assert_not_none annotates");
         let SomeValue::Instance(inst) = out else {
             panic!("nonnoneify keeps the instance shape, got {out:?}")
