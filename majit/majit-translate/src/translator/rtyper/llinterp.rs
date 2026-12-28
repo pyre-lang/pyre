@@ -2987,8 +2987,7 @@ impl LLFrame {
                     LowLevelType::FixedSizeArray(array) => array.OF.clone(),
                     _ => return Err(error(format!("not an array: {TYPE:?}"))),
                 };
-                let index = usize::try_from(*i).map_err(|e| error(e.to_string()))?;
-                path.push(InteriorOffset::Index(index));
+                path.push(InteriorOffset::Index(*i));
                 (llmemory::itemoffsetof(&TYPE, *i), of)
             } else {
                 let name = field_name(o, opname)?;
@@ -4526,7 +4525,11 @@ mod tests {
             )
             .expect("malloc_varsize");
         frame
-            .getoperationhandler("setarrayitem", &[a, LLValue::Int(0), LLValue::Int(1)], None)
+            .getoperationhandler(
+                "setarrayitem",
+                &[a.clone(), LLValue::Int(0), LLValue::Int(1)],
+                None,
+            )
             .expect("setarrayitem");
         // `s.chars[1] = c`: only the one that is not bare reaches the heap.
         let string = frame
@@ -4558,6 +4561,22 @@ mod tests {
             let read = llvalue_to_lowlevel_for_store(&read, &LowLevelType::Char, "read");
             assert_eq!(read.expect("a Char"), LowLevelValue::Char(c));
         }
+        // An offset can go backward from a pointer into the array.
+        let LLValue::Ptr(array) = &a else {
+            panic!("not a pointer: {a:?}");
+        };
+        use crate::translator::rtyper::lltypesystem::lltype::{direct_arrayitems, direct_ptradd};
+        let second = direct_arrayitems(array).and_then(|p| direct_ptradd(&p, 1));
+        let second = LLValue::Ptr(Box::new(second.expect("a pointer to the second item")));
+        frame
+            .getoperationhandler(
+                "bare_setinteriorfield",
+                &[second, LLValue::Int(-1), LLValue::Int(7)],
+                None,
+            )
+            .expect("bare_setinteriorfield");
+        let first = array.getitem(0).expect("the first item");
+        assert_eq!(first, LowLevelValue::Signed(7));
         let raw = frame
             .getoperationhandler("malloc", &[type_c(struct_t), flags("raw")], None)
             .expect("malloc");

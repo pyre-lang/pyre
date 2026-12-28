@@ -1488,7 +1488,14 @@ impl std::fmt::Debug for ForwardReference {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum InteriorOffset {
     Field(String),
-    Index(usize),
+    /// Signed as the operand of `LLFrame.getinneraddr`; the ones of a
+    /// `_interior_ptr` come from a `getitem` and are not negative.
+    Index(i64),
+}
+
+/// The index of an `_interior_ptr` offset as `_array.getitem` takes it.
+fn array_index(index: i64) -> Result<usize, String> {
+    usize::try_from(index).map_err(|_| format!("array index out of bounds: {index}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2251,6 +2258,12 @@ pub enum WeakContainer {
     Struct(std::sync::Weak<StructCore>),
     Array(std::sync::Weak<ArrayCore>),
     Opaque(std::sync::Weak<OpaqueCore>),
+    /// The `_parentable` state is what the clones of a `_subarray` share.
+    Subarray {
+        identity: usize,
+        TYPE: FixedSizeArray,
+        parentable: std::sync::Weak<Parentable>,
+    },
 }
 
 impl WeakContainer {
@@ -2262,6 +2275,11 @@ impl WeakContainer {
             _ptr_obj::Struct(s) => Some(WeakContainer::Struct(Arc::downgrade(&s.0))),
             _ptr_obj::Array(a) => Some(WeakContainer::Array(Arc::downgrade(&a.0))),
             _ptr_obj::Opaque(o) => Some(WeakContainer::Opaque(Arc::downgrade(&o.0))),
+            _ptr_obj::Subarray(s) => Some(WeakContainer::Subarray {
+                identity: s._identity,
+                TYPE: s.TYPE.clone(),
+                parentable: Arc::downgrade(&s._parentable),
+            }),
             _ => None,
         }
     }
@@ -2273,6 +2291,17 @@ impl WeakContainer {
             WeakContainer::Struct(w) => w.upgrade().map(|c| _ptr_obj::Struct(_struct(c))),
             WeakContainer::Array(w) => w.upgrade().map(|c| _ptr_obj::Array(_array(c))),
             WeakContainer::Opaque(w) => w.upgrade().map(|c| _ptr_obj::Opaque(_opaque(c))),
+            WeakContainer::Subarray {
+                identity,
+                TYPE,
+                parentable,
+            } => parentable.upgrade().map(|parentable| {
+                _ptr_obj::Subarray(_subarray {
+                    _identity: *identity,
+                    TYPE: TYPE.clone(),
+                    _parentable: parentable,
+                })
+            }),
         }
     }
 }
@@ -2624,7 +2653,7 @@ impl Parentable {
         parent_index: ParentIndex,
     ) {
         let wrparent = WeakContainer::downgrade(&parent_container)
-            .expect("a parent container is always Struct/Array/Opaque");
+            .expect("a parent container is always Struct/Array/Opaque/Subarray");
         // `_keepparent` (lltype.py:1697-1702): keep a strong ref only when the
         // parent is a Struct with names, this child is its first field
         // (`parentindex in (names[0], 0)`), and child and parent share the
@@ -2955,15 +2984,12 @@ impl _subarray {
         {
             ParentIndex::Field(_) => (0, 1),
             ParentIndex::Item(base) => {
-                let parent = self
+                let (start, stop) = self
                     ._parentable
                     .parentstructure(true)
-                    .expect("a _subarray always has a parent");
-                let _ptr_obj::Array(a) = parent else {
-                    panic!("_subarray over an array item expects an Array parent");
-                };
-                let (start, stop) = a.getbounds();
-                (start as i64 - base, stop as i64 - base)
+                    .and_then(|parent| parent.container_getbounds())
+                    .expect("the parent of a _subarray over an array item is an array");
+                (start - base, stop - base)
             }
         }
     }
@@ -2974,7 +3000,7 @@ impl _subarray {
     /// is the integer base) reads the parent item at `base + index`.
     pub fn getitem(
         &self,
-        index: usize,
+        index: i64,
         uninitialized_ok: UninitializedOk,
     ) -> Result<LowLevelValue, String> {
         let parent = self
@@ -2994,21 +3020,18 @@ impl _subarray {
                 // `getattr(parent, fieldname)` returns the cell unchecked.
                 s._getattr(&fieldname, true)
             }
-            ParentIndex::Item(base) => {
-                let _ptr_obj::Array(a) = parent else {
-                    panic!("_subarray over an array item expects an Array parent");
-                };
-                // `self._parentstructure().getitem(baseoffset + index)`
-                // (lltype.py). A backward `base` makes the effective index
-                // negative; `_ptr.__getitem__` already rejects such an index via
-                // `getbounds()` (`_subarray.getbounds` shifts the parent bounds
-                // by `-base`), so the `try_from` is a defensive backstop for a
-                // direct container access that bypassed the pointer check.
-                let effective = base + index as i64;
-                let effective =
-                    usize::try_from(effective).expect("out-of-bounds read of a backward _subarray");
-                a.getitem(effective, uninitialized_ok)
-            }
+            // `self._parentstructure().getitem(baseoffset + index)`: the index
+            // can be negative in a parent that is itself a `_subarray`.
+            // `_ptr.__getitem__` has checked it against `getbounds()`.
+            ParentIndex::Item(base) => match parent {
+                _ptr_obj::Array(a) => {
+                    let index = usize::try_from(base + index)
+                        .expect("out-of-bounds read of a backward _subarray");
+                    a.getitem(index, uninitialized_ok)
+                }
+                _ptr_obj::Subarray(s) => s.getitem(base + index, uninitialized_ok),
+                _ => panic!("_subarray over an array item expects an Array parent"),
+            },
         }
     }
 
@@ -3016,7 +3039,7 @@ impl _subarray {
     /// at `base + index`. A struct-field subarray (`_parent_index` a name)
     /// sets the field (index must be 0); an array subarray (`_parent_index`
     /// the integer base) sets the parent item at `base + index`.
-    pub fn setitem(&self, index: usize, value: LowLevelValue) -> bool {
+    pub fn setitem(&self, index: i64, value: LowLevelValue) -> bool {
         let parent = self
             ._parentable
             .parentstructure(true)
@@ -3033,18 +3056,16 @@ impl _subarray {
                 };
                 s._setattr(&fieldname, value)
             }
-            ParentIndex::Item(base) => {
-                let _ptr_obj::Array(a) = parent else {
-                    panic!("_subarray over an array item expects an Array parent");
-                };
-                // As in `getitem`, `_ptr.__setitem__`'s `getbounds()` check
-                // rejects a negative effective index first; the `try_from` is a
-                // backstop for direct container access.
-                let effective = base + index as i64;
-                let effective = usize::try_from(effective)
-                    .expect("out-of-bounds write of a backward _subarray");
-                a.setitem(effective, value)
-            }
+            // As in `getitem`.
+            ParentIndex::Item(base) => match parent {
+                _ptr_obj::Array(a) => {
+                    let index = usize::try_from(base + index)
+                        .expect("out-of-bounds write of a backward _subarray");
+                    a.setitem(index, value)
+                }
+                _ptr_obj::Subarray(s) => s.setitem(base + index, value),
+                _ => panic!("_subarray over an array item expects an Array parent"),
+            },
         }
     }
 
@@ -3066,6 +3087,7 @@ impl _subarray {
         let parent_id = match parent {
             _ptr_obj::Struct(s) => s.identity(),
             _ptr_obj::Array(a) => a.identity(),
+            _ptr_obj::Subarray(s) => s._identity,
             _ => return Err("_subarray._makeptr: parent must be a struct or array".into()),
         };
         let cache_key = (parent_id, key.clone());
@@ -3086,6 +3108,7 @@ impl _subarray {
                         ArrayContainer::Array(t) => t.OF.clone(),
                         ArrayContainer::FixedSizeArray(t) => t.OF.clone(),
                     },
+                    (ParentIndex::Item(_), _ptr_obj::Subarray(s)) => s.TYPE.OF.clone(),
                     _ => return Err("_subarray._makeptr: parent/index kind mismatch".into()),
                 };
                 let arraytype = FixedSizeArray::new(item_type, 1);
@@ -3641,8 +3664,8 @@ impl _wref {
                     // un-hide an opaque and promote to the normalized
                     // container before `weakref.ref(obj)`. `weakref.ref`
                     // accepts any container; an `Arc<XCore>` referent
-                    // downgrades to a real `Weak`, while a not-yet-`Arc`
-                    // interior container (`_subarray`/`_arraylenref`/
+                    // downgrades to a real `Weak`, and so does a `_subarray`,
+                    // while a not-yet-`Arc` container (`_arraylenref`/
                     // `_endmarker`/`_wref`) has no weak form and is held
                     // `Strong` — the same fallback `_setobj` uses, never-free
                     // so observationally a live weakref.
@@ -4033,9 +4056,9 @@ impl _ptr {
     /// Non-container raw targets (the tagged-int `IntCast` carrier, `Func`)
     /// have no weak form and stay `Strong`.
     ///
-    /// PRE-EXISTING-ADAPTATION (blocker: `_subarray`/`_arraylenref` not yet
+    /// PRE-EXISTING-ADAPTATION (blocker: `_arraylenref` not yet
     /// `Arc`-backed). Upstream `weakref.ref(pointing_to)` weakens any
-    /// `_parentable`, including the interior `_subarray`/`_arraylenref`
+    /// `_parentable`, including the interior `_arraylenref`
     /// containers; those are still `#[derive(Clone)]` value types keyed by a
     /// `_identity` counter, so `WeakContainer::downgrade` (which needs an
     /// `Arc<XCore>`) returns `None` and the `unwrap_or` keeps them `Strong`.
@@ -4052,9 +4075,9 @@ impl _ptr {
                 if solid || self._TYPE._gckind() != GcKind::Raw || is_func {
                     PtrObj::Strong(obj)
                 } else {
-                    // Struct/Array/Opaque downgrade to a real weak ref; the
-                    // not-yet-`Arc` interior containers (`_subarray`/
-                    // `_arraylenref`) and the non-container `IntCast`/`Func`
+                    // Struct/Array/Opaque/Subarray downgrade to a real weak
+                    // ref; the not-yet-`Arc` interior container
+                    // (`_arraylenref`) and the non-container `IntCast`/`Func`
                     // carriers have no weak form and stay `Strong`.
                     WeakContainer::downgrade(&obj)
                         .map(PtrObj::Weak)
@@ -4621,7 +4644,7 @@ impl _ptr {
                 }
             }
             let value = obj.container_getitem(index)?;
-            return self._expose(InteriorOffset::Index(index), value);
+            return self._expose(InteriorOffset::Index(index as i64), value);
         }
         Err(format!("{:?} instance is not an array", self._TYPE))
     }
@@ -4796,8 +4819,8 @@ impl _interior_ptr {
                 (InteriorOffset::Field(name), LowLevelValue::Struct(obj)) => obj
                     ._getattr(name, false)
                     .unwrap_or_else(|e| panic!("interior ptr: {e}")),
-                (InteriorOffset::Index(index), LowLevelValue::Array(obj)) => obj
-                    .getitem(*index, UninitializedOk::False)
+                (InteriorOffset::Index(index), LowLevelValue::Array(obj)) => array_index(*index)
+                    .and_then(|index| obj.getitem(index, UninitializedOk::False))
                     .unwrap_or_else(|e| panic!("interior ptr: {e}")),
                 (offset, other) => panic!("invalid interior ptr offset {offset:?} on {other:?}"),
             };
@@ -4924,7 +4947,7 @@ impl _interior_ptr {
             return Err(format!("{:?} instance is not an array", self._TYPE()));
         };
         let value = obj.getitem(index, UninitializedOk::False)?;
-        self._expose(InteriorOffset::Index(index), value)
+        self._expose(InteriorOffset::Index(index as i64), value)
     }
 
     pub fn setattr(&mut self, field_name: &str, val: LowLevelValue) -> Result<(), String> {
@@ -4991,7 +5014,7 @@ impl _interior_ptr {
                     descend(obj._getattr(name, false)?, &offsets[1..])
                 }
                 (InteriorOffset::Index(index), LowLevelValue::Array(obj)) => {
-                    let next = obj.getitem(*index, UninitializedOk::False)?;
+                    let next = obj.getitem(array_index(*index)?, UninitializedOk::False)?;
                     descend(next, &offsets[1..])
                 }
                 (offset, other) => Err(format!(
@@ -7243,7 +7266,7 @@ impl _ptr_obj {
     fn container_getitem(&self, index: usize) -> Result<LowLevelValue, String> {
         match self {
             _ptr_obj::Array(a) => a.getitem(index, UninitializedOk::False),
-            _ptr_obj::Subarray(s) => s.getitem(index, UninitializedOk::False),
+            _ptr_obj::Subarray(s) => s.getitem(index as i64, UninitializedOk::False),
             _ptr_obj::ArrayLenRef(l) => l.getitem(index, UninitializedOk::False),
             _ => Err(format!("array index out of bounds: {index}")),
         }
@@ -7255,7 +7278,7 @@ impl _ptr_obj {
     fn container_setitem(&self, index: usize, value: LowLevelValue) -> bool {
         match self {
             _ptr_obj::Array(a) => a.setitem(index, value),
-            _ptr_obj::Subarray(s) => s.setitem(index, value),
+            _ptr_obj::Subarray(s) => s.setitem(index as i64, value),
             _ptr_obj::ArrayLenRef(l) => l.setitem(index, value),
             _ => false,
         }
@@ -7317,6 +7340,7 @@ impl _ptr_obj {
             (_ptr_obj::Struct(a), _ptr_obj::Struct(b)) => a.identity() == b.identity(),
             (_ptr_obj::Array(a), _ptr_obj::Array(b)) => a.identity() == b.identity(),
             (_ptr_obj::Opaque(a), _ptr_obj::Opaque(b)) => a.identity() == b.identity(),
+            (_ptr_obj::Subarray(a), _ptr_obj::Subarray(b)) => a == b,
             _ => false,
         }
     }
@@ -11531,6 +11555,16 @@ mod tests {
         assert!(back.getitem(0).is_err());
         // index 1 reads the parent's item 0 (effective = -1 + 1 = 0).
         assert!(back.getitem(1).is_ok());
+        // The items of a pointer into the array are a `_subarray` of a
+        // `_subarray`: -1 in the outer one is item 0 of the array.
+        let second = direct_ptradd(&items, 1).unwrap();
+        let nested = direct_arrayitems(&second).unwrap();
+        let mut first = direct_ptradd(&nested, -1).unwrap();
+        first.setitem(0, LowLevelValue::Signed(5)).unwrap();
+        assert_eq!(arrayptr.getitem(0), Ok(LowLevelValue::Signed(5)));
+        assert_eq!(nested.getitem(0), arrayptr.getitem(1));
+        assert_eq!(first.getitem(2), arrayptr.getitem(2));
+        assert!(first.getitem(3).is_err());
     }
 
     #[test]

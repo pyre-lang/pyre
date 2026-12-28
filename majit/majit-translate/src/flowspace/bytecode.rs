@@ -153,9 +153,12 @@ fn host_const_value(constant: &ConstantData) -> ConstValue {
     match constant {
         ConstantData::Boolean { value } => ConstValue::Bool(*value),
         // The compiler can be built with another bigint than this crate.
-        ConstantData::Integer { value } => ConstValue::host_int_from_bigint(
-            BigInt::from_signed_bytes_le(&value.to_signed_bytes_le()),
-        ),
+        // An integer of more than a machine word is a `long`: the types of
+        // `rarithmetic` are only made by their constructors.
+        ConstantData::Integer { value } => {
+            let value = BigInt::from_signed_bytes_le(&value.to_signed_bytes_le());
+            i64::try_from(&value).map_or(ConstValue::Long(value), ConstValue::Int)
+        }
         ConstantData::Float { value } => ConstValue::float(*value),
         ConstantData::None => ConstValue::None,
         ConstantData::Str { value } => ConstValue::uni_str(value.to_string()),

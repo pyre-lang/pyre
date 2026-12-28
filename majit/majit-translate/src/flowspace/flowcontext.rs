@@ -3590,11 +3590,15 @@ mod test {
             .find(|&index| matches!(load(index), ConstValue::Tuple(_)))
             .expect("the tuple");
         assert!(load(index).object_is(&load(index)));
-        // An integer has no limit.
+        // An integer beyond the machine word is a `long`, which the annotator
+        // rejects.
         let ConstValue::Tuple(items) = load(index) else {
             unreachable!()
         };
-        assert_eq!(items[2], ConstValue::Int128(1 << 70));
+        assert_eq!(
+            items[2],
+            ConstValue::Long(malachite_bigint::BigInt::from(1i128 << 70))
+        );
     }
 
     #[test]

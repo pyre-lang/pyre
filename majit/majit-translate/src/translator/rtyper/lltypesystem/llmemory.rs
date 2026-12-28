@@ -1064,7 +1064,7 @@ fn obj_getitem(
 ) -> Result<LowLevelValue, String> {
     match obj {
         _ptr_obj::Array(a) => a.getitem(i, uninitialized_ok),
-        _ptr_obj::Subarray(s) => s.getitem(i, uninitialized_ok),
+        _ptr_obj::Subarray(s) => s.getitem(i as i64, uninitialized_ok),
         other => Err(format!("{other:?} has no getitem")),
     }
 }
@@ -1072,7 +1072,7 @@ fn obj_getitem(
 fn obj_setitem(obj: &_ptr_obj, i: usize, val: LowLevelValue) -> bool {
     match obj {
         _ptr_obj::Array(a) => a.setitem(i, val),
-        _ptr_obj::Subarray(s) => s.setitem(i, val),
+        _ptr_obj::Subarray(s) => s.setitem(i as i64, val),
         _ => false,
     }
 }
@@ -1522,14 +1522,6 @@ pub fn extra_item_after_alloc(array_ty: &LowLevelType) -> i64 {
     }
 }
 
-/// `TYPE.OF` for an `Array` (llmemory.py `ItemOffset(TYPE.OF)`).
-fn array_of(array_ty: &LowLevelType) -> Result<LowLevelType, String> {
-    match array_ty {
-        LowLevelType::Array(arr) => Ok(arr.OF.clone()),
-        other => Err(format!("itemoffsetof: {other:?} is not an Array")),
-    }
-}
-
 /// `llmemory._sizeof_none(TYPE)` (llmemory.py) — `ItemOffset(TYPE)`,
 /// asserting `not TYPE._is_varsize()` (so an `Array` or a varsize `Struct`
 /// must be sized with an explicit `n`).
@@ -1563,7 +1555,7 @@ pub fn offsetof(struct_ty: &LowLevelType, fldname: &str) -> Result<AddressOffset
 pub fn itemoffsetof(array_ty: &LowLevelType, n: i64) -> Result<AddressOffset, String> {
     let result = AddressOffset::ArrayItemsOffset(ArrayItemsOffset(array_ty.clone()));
     if n != 0 {
-        let of = array_of(array_ty)?;
+        let of = array_of_type(array_ty)?;
         let item = AddressOffset::ItemOffset(ItemOffset {
             TYPE: of,
             repeat: 1,
@@ -1618,7 +1610,7 @@ fn sizeof_offset(ty: &LowLevelType, n: Option<i64>) -> Result<AddressOffset, Str
             LowLevelType::Array(_) => {
                 // `n += extra_item_after_alloc(TYPE)`
                 let n = n + extra_item_after_alloc(ty);
-                let of = array_of(ty)?;
+                let of = array_of_type(ty)?;
                 // `_sizeof_none(TYPE.OF) * n` — `_sizeof_none` asserts the
                 // element type is not itself varsize.
                 let item = sizeof_none(&of)?
