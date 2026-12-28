@@ -35,7 +35,13 @@ fn resume_py_public_encoding_uses_tagged_numbering() {
             ],
         }],
         virtuals: vec![VirtualInfo::VArray {
-            arraydescr: None,
+            arraydescr: std::sync::Arc::new(majit_ir::descr::SimpleArrayDescr::new(
+                0,
+                16,
+                8,
+                0,
+                majit_ir::Type::Int,
+            )),
             clear: false,
             items: vec![VirtualFieldSource::Constant(Const::Int(large_const))],
         }],
@@ -80,7 +86,7 @@ fn resume_py_public_roundtrip_recovers_virtualized_state() {
             ],
         }],
         virtuals: vec![VirtualInfo::VirtualObj {
-            descr: Some(expected_descr.clone()),
+            descr: expected_descr.clone(),
             type_id: 1,
             known_class: None,
             fields: vec![
@@ -164,7 +170,7 @@ fn resume_py_count_includes_virtual_and_pending_field_failargs() {
             ],
         }],
         virtuals: vec![VirtualInfo::VirtualObj {
-            descr: None,
+            descr: std::sync::Arc::new(majit_ir::descr::SimpleSizeDescr::new(1, 0, 0)),
             type_id: 1,
             known_class: None,
             fields: vec![(0, VirtualFieldSource::FailArg(1))],

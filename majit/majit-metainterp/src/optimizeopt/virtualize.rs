@@ -8876,24 +8876,11 @@ mod tests {
             );
             found[0]
         };
-        let (array_arraydescr, array_items) = match virtuals[array_idx].as_ref() {
-            majit_ir::RdVirtualInfo::VArrayInfoClear {
-                arraydescr,
-                fieldnums,
-                ..
-            }
-            | majit_ir::RdVirtualInfo::VArrayInfoNotClear {
-                arraydescr,
-                fieldnums,
-                ..
-            } => (arraydescr.clone(), fieldnums.clone()),
+        let array_items = match virtuals[array_idx].as_ref() {
+            majit_ir::RdVirtualInfo::VArrayInfoClear { fieldnums, .. }
+            | majit_ir::RdVirtualInfo::VArrayInfoNotClear { fieldnums, .. } => fieldnums.clone(),
             _ => unreachable!("filtered by the matches! above"),
         };
-        // The materializer dereferences the arraydescr unconditionally.
-        assert!(
-            array_arraydescr.is_some(),
-            "VArrayInfo must carry its live arraydescr"
-        );
         assert_eq!(
             array_items.len(),
             1,
@@ -8920,7 +8907,6 @@ mod tests {
             "the item's TAGVIRTUAL must name a slot other than the array's"
         );
         let majit_ir::RdVirtualInfo::VirtualInfo {
-            descr: item_descr,
             fielddescrs: item_fielddescrs,
             fieldnums: item_fieldnums,
             ..
@@ -8932,11 +8918,6 @@ mod tests {
                 virtuals[item_idx]
             )
         };
-        // A `None` size descr silently drops the whole nested materialization.
-        assert!(
-            item_descr.is_some(),
-            "nested VirtualInfo must carry its live SizeDescr"
-        );
         assert_eq!(
             item_fielddescrs.len(),
             item_fieldnums.len(),

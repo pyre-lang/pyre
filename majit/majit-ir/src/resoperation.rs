@@ -752,8 +752,8 @@ pub struct FieldDescrInfo {
 pub enum RdVirtualInfo {
     /// resume.py VirtualInfo(descr, fielddescrs).
     VirtualInfo {
-        /// resume.py:615 self.descr — live SizeDescr reference.
-        descr: Option<crate::DescrRef>,
+        /// resume.py VirtualInfo.__init__ stores self.descr.
+        descr: crate::DescrRef,
         /// descr.tid — GC type identifier for allocation dispatch.
         type_id: u32,
         known_class: Option<i64>,
@@ -763,8 +763,8 @@ pub enum RdVirtualInfo {
     },
     /// resume.py VStructInfo(typedescr, fielddescrs).
     VStructInfo {
-        /// resume.py:631 self.typedescr — live SizeDescr reference.
-        typedescr: Option<crate::DescrRef>,
+        /// resume.py VStructInfo.__init__ stores self.typedescr.
+        typedescr: crate::DescrRef,
         /// typedescr.tid — GC type identifier (cached for serialization).
         type_id: u32,
         fielddescrs: Vec<FieldDescrInfo>,
@@ -773,24 +773,24 @@ pub enum RdVirtualInfo {
     },
     /// resume.py: VArrayInfoClear (clear=True)
     VArrayInfoClear {
-        /// resume.py:646 self.arraydescr — live ArrayDescr reference.
-        arraydescr: Option<crate::DescrRef>,
+        /// resume.py AbstractVArrayInfo.__init__ asserts arraydescr is not None.
+        arraydescr: crate::DescrRef,
         /// resume.py:656: arraydescr element kind (ref/int/float).
         kind: u8, // 0=ref, 1=int, 2=float (ArrayDescr.flag parity)
         fieldnums: Vec<i16>,
     },
     /// resume.py: VArrayInfoNotClear (clear=False)
     VArrayInfoNotClear {
-        /// resume.py:646 self.arraydescr — live ArrayDescr reference.
-        arraydescr: Option<crate::DescrRef>,
+        /// resume.py AbstractVArrayInfo.__init__ asserts arraydescr is not None.
+        arraydescr: crate::DescrRef,
         /// resume.py:656: arraydescr element kind (ref/int/float).
         kind: u8, // 0=ref, 1=int, 2=float (ArrayDescr.flag parity)
         fieldnums: Vec<i16>,
     },
     /// resume.py: VArrayStructInfo
     VArrayStructInfo {
-        /// resume.py:739 self.arraydescr — live ArrayDescr reference.
-        arraydescr: Option<crate::DescrRef>,
+        /// resume.py VArrayStructInfo.__init__ stores self.arraydescr.
+        arraydescr: crate::DescrRef,
         size: usize,
         /// resume.py:740: self.fielddescrs — live InteriorFieldDescr objects.
         fielddescrs: Vec<crate::DescrRef>,
@@ -875,20 +875,14 @@ pub enum RdVirtualInfo {
     Empty,
 }
 
-/// `history.py:125` `id(descr)` parity — Option<Arc<dyn Descr>> identity
-/// compare.  Both `None` are equal (unset slots); two `Some` are equal
-/// iff their Arcs share the underlying object (`Arc::ptr_eq`).  Backs
-/// the `RdVirtualInfo` / `GuardPendingFieldEntry` `PartialEq` impls so
-/// resume-info canonicalisation matches PyPy's `descr is other_descr`
-/// rather than relying on the pyre-only `descr_index` serialization
-/// handle.
+/// history.py `AbstractDescr` defines no `__eq__`, so two descrs are equal
+/// iff their Arcs share the underlying object (`Arc::ptr_eq`).  Backs the
+/// `RdVirtualInfo` `PartialEq` impl so resume-info canonicalisation
+/// matches PyPy's `descr is other_descr` rather than relying on the
+/// pyre-only `descr_index` serialization handle.
 #[inline]
-fn opt_descr_ptr_eq(a: &Option<crate::DescrRef>, b: &Option<crate::DescrRef>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-        _ => false,
-    }
+fn descr_ptr_eq(a: &crate::DescrRef, b: &crate::DescrRef) -> bool {
+    std::sync::Arc::ptr_eq(a, b)
 }
 
 // `PartialEq/Eq` parity: compare resume-info structurally + descr Arc
@@ -915,7 +909,7 @@ impl PartialEq for RdVirtualInfo {
                     descr_size: b5,
                 },
             ) => {
-                opt_descr_ptr_eq(a_descr, b_descr)
+                descr_ptr_eq(a_descr, b_descr)
                     && a0 == b0
                     && a2 == b2
                     && a3 == b3
@@ -937,7 +931,7 @@ impl PartialEq for RdVirtualInfo {
                     fieldnums: b4,
                     descr_size: b5,
                 },
-            ) => opt_descr_ptr_eq(a_descr, b_descr) && a1 == b1 && a3 == b3 && a4 == b4 && a5 == b5,
+            ) => descr_ptr_eq(a_descr, b_descr) && a1 == b1 && a3 == b3 && a4 == b4 && a5 == b5,
             (
                 Self::VArrayInfoClear {
                     arraydescr: a_descr,
@@ -949,7 +943,7 @@ impl PartialEq for RdVirtualInfo {
                     kind: b2,
                     fieldnums: b3,
                 },
-            ) => opt_descr_ptr_eq(a_descr, b_descr) && a2 == b2 && a3 == b3,
+            ) => descr_ptr_eq(a_descr, b_descr) && a2 == b2 && a3 == b3,
             (
                 Self::VArrayInfoNotClear {
                     arraydescr: a_descr,
@@ -961,7 +955,7 @@ impl PartialEq for RdVirtualInfo {
                     kind: b2,
                     fieldnums: b3,
                 },
-            ) => opt_descr_ptr_eq(a_descr, b_descr) && a2 == b2 && a3 == b3,
+            ) => descr_ptr_eq(a_descr, b_descr) && a2 == b2 && a3 == b3,
             (
                 Self::VArrayStructInfo {
                     arraydescr: a_descr,
@@ -988,7 +982,7 @@ impl PartialEq for RdVirtualInfo {
                     fieldnums: b8,
                 },
             ) => {
-                opt_descr_ptr_eq(a_descr, b_descr)
+                descr_ptr_eq(a_descr, b_descr)
                     && a2 == b2
                     && a_fielddescrs.len() == b_fielddescrs.len()
                     && a_fielddescrs

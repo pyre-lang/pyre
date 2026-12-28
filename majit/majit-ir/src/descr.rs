@@ -14,11 +14,13 @@ use std::borrow::Cow;
 /// # Descr identity status (Unified-Descr Port follow-up)
 ///
 /// **Done.** `Op::descr` is `Option<DescrRef>` (resoperation.rs) and
-/// every resume-metadata variant that carries a descr now stores it as
-/// `Option<DescrRef>` rather than a `descr_index: u32` handle:
+/// every resume-metadata variant that carries a descr stores the
+/// `DescrRef` itself rather than a `descr_index: u32` handle:
 ///
-/// * `RdVirtualInfo` variants (resoperation.rs).  `PartialEq`
-///   (resoperation.rs) uses `opt_descr_ptr_eq` (Arc::ptr_eq),
+/// * `RdVirtualInfo` variants (resoperation.rs) hold their allocation
+///   descr as a required `DescrRef` (`resume.py VirtualInfo.__init__`,
+///   `VStructInfo.__init__`, `AbstractVArrayInfo.__init__`,
+///   `VArrayStructInfo.__init__`).  `PartialEq` uses `Arc::ptr_eq`,
 ///   matching `history.py:125 id(descr)`.
 /// * `ExitPendingFieldLayout` (`majit-backend/src/lib.rs`) compares
 ///   descrs via `opt_descr_ptr_eq` for the same reason.
