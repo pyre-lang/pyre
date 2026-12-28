@@ -336,41 +336,44 @@ pub fn encode_latin1(
     )
 }
 
-/// The text of `data` when `rutf8.check_ascii` accepts it.
-fn ascii_text(data: &[u8]) -> Option<Wtf8Buf> {
-    if pyre_object::rutf8::first_non_ascii_char(data) >= 0 {
-        return None;
-    }
-    // SAFETY: every byte is ASCII.
-    Some(unsafe { Wtf8::from_bytes_unchecked(data) }.to_wtf8_buf())
+/// `data` as text. Upstream has one `str` type and returns `s` itself; the move
+/// from `Vec<u8>` to `Wtf8Buf` copies nothing.
+///
+/// # Safety
+/// `data` must be ASCII.
+#[majit_macros::dont_look_inside]
+unsafe fn ascii_into_text(data: Vec<u8>) -> Wtf8Buf {
+    Wtf8Buf::from_string(unsafe { String::from_utf8_unchecked(data) })
 }
 
 /// `unicodehelper.py` `str_decode_ascii`.
 pub fn decode_ascii(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
-    match ascii_text(&data) {
-        Some(text) => Ok(text),
-        None => decode_ascii_slowpath(data, errors),
+    if pyre_object::rutf8::first_non_ascii_char(&data) < 0 {
+        // SAFETY: no byte is above 0x7F.
+        return Ok(unsafe { ascii_into_text(data) });
     }
+    _str_decode_ascii_slowpath(data, errors)
 }
 
 /// `unicodehelper.py` `_str_decode_ascii_slowpath`.
 #[majit_macros::dont_look_inside]
-fn decode_ascii_slowpath(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
+fn _str_decode_ascii_slowpath(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
     let ctx = PyreDecodeContext::new(encodings::ascii::ENCODING_NAME, data, Rc::new(Cell::new(0)));
     encodings::ascii::decode(ctx, &PyreErrors { errors }).map(|(text, _)| text)
 }
 
 /// `unicodehelper.py` `str_decode_latin_1`.
 pub fn decode_latin1(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
-    match ascii_text(&data) {
-        Some(text) => Ok(text),
-        None => decode_latin1_slowpath(data, errors),
+    if pyre_object::rutf8::first_non_ascii_char(&data) < 0 {
+        // SAFETY: no byte is above 0x7F.
+        return Ok(unsafe { ascii_into_text(data) });
     }
+    _str_decode_latin_1_slowpath(data, errors)
 }
 
 /// `unicodehelper.py` `_str_decode_latin_1_slowpath`.
 #[majit_macros::dont_look_inside]
-fn decode_latin1_slowpath(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
+fn _str_decode_latin_1_slowpath(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
     let ctx = PyreDecodeContext::new(
         encodings::latin_1::ENCODING_NAME,
         data,
