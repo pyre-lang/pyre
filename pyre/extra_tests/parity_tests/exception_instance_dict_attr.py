@@ -443,3 +443,119 @@ def object_user_layout():
     print("hot", hot(2000))
 object_user_layout()
 print("OK")
+
+
+def dict_owner_attributes():
+    # A function, a `staticmethod` and a `classmethod` own their dictionary in
+    # a field, like an exception. Reads and writes are compiled for each.
+    def owners():
+        def fn():
+            pass
+
+        return [fn, staticmethod(fn), classmethod(fn), E(), ValueError()]
+
+    def write_loop(o, values):
+        for v in values:
+            o.tag = v
+        return o.tag
+
+    for o in owners():
+        kind = type(o).__name__
+        assert write_loop(o, range(N)) == N - 1, kind
+        assert read_sum(o) == (N - 1) * N, kind
+        # The value changes type, so the slot leaves unboxed storage.
+        assert write_loop(o, ["s"] * N) == "s", kind
+        assert read_last(o) == "s", kind
+        assert o.__dict__["tag"] == "s", kind
+
+        # The dictionary is replaced while the site is compiled.
+        o.__dict__ = {"tag": 5, 1: 2}
+        assert read_sum(o) == 5 * N, kind
+        assert write_loop(o, range(N)) == N - 1, kind
+        assert o.__dict__ == {"tag": N - 1, 1: 2}, kind
+
+        # A name the type defines as a data descriptor is not read from the
+        # dictionary; any other type attribute is shadowed by it.
+        o.__dict__["__class__"] = 1
+        assert o.__class__ is type(o), kind
+        o.__dict__["__init__"] = 3
+        assert o.__init__ == 3, kind
+
+        del o.tag
+        for _ in range(2):
+            try:
+                read_last(o)
+            except AttributeError as e:
+                assert e.name == "tag" and e.obj is o, kind
+            else:
+                raise AssertionError(kind)
+
+
+def raising_key_reaches_the_reader():
+    # The dictionary probe compares against a stored key of the same hash.
+    class Key:
+        def __hash__(self):
+            return hash("tag")
+
+        def __eq__(self, other):
+            raise KeyError("eq")
+
+    def fn():
+        pass
+
+    fn.tag = 1
+    read_sum(fn)
+    fn.__dict__ = {Key(): 1}
+    for _ in range(50):
+        try:
+            fn.tag
+        except KeyError as e:
+            assert e.args == ("eq",)
+        else:
+            raise AssertionError("the key comparison did not raise")
+
+
+def metadata_names_of_builtin_receivers():
+    # Names answered by the type, not by the dictionary.
+    class Slotted:
+        __slots__ = ("a",)
+
+    for _ in range(50):
+        assert len.__reduce__() == "len"
+        assert len.__reduce_ex__(2) == "len"
+        assert Slotted.a.__doc__ is None
+        assert property(None, doc="d").__doc__ == "d"
+        assert (3).real == 3
+        assert (3).bit_length() == 2
+
+
+def getattribute_slot_does_not_run_the_hook():
+    # `object.__getattribute__` lets an AttributeError from a descriptor
+    # propagate; only the attribute lookup itself falls back to `__getattr__`.
+    for base in (object, tuple, property, Exception, int, list):
+
+        class A(base):
+            def __getattr__(self, name):
+                return "hook"
+
+            @property
+            def p(self):
+                raise AttributeError("inner")
+
+        a = A()
+        for _ in range(50):
+            assert a.p == "hook", base
+            for read in (object.__getattribute__, A.__getattribute__):
+                try:
+                    read(a, "p")
+                except AttributeError as e:
+                    assert str(e) == "inner", base
+                else:
+                    raise AssertionError(base)
+
+
+getattribute_slot_does_not_run_the_hook()
+dict_owner_attributes()
+raising_key_reaches_the_reader()
+metadata_names_of_builtin_receivers()
+print("OK dict owners")

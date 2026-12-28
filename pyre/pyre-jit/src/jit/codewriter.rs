@@ -8147,10 +8147,11 @@ fn filter_liveness_in_place(
                         if matches!(
                             &**descr,
                             super::flatten::DescrOperand::CallDescrStub(cd)
-                                if cd.as_call_descr().is_some_and(|call|
-                                    call.get_extra_info().runtime_helper
-                                        == majit_ir::RuntimeHelperKind::LoadAttr
-                                )
+                                if cd.as_call_descr().is_some_and(|call| matches!(
+                                    call.get_extra_info().runtime_helper,
+                                    majit_ir::RuntimeHelperKind::LoadAttr
+                                        | majit_ir::RuntimeHelperKind::ImportFrom
+                                ))
                         )
                 )
             });

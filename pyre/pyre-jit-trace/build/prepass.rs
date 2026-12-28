@@ -635,6 +635,13 @@ fn real_main() {
                     "baseobjspace",
                     "setattr",
                 ]),
+                // LOAD_ATTR residual `bh_load_attr_fn`, looked up the same way
+                // (`specialize.rs try_walker_orthodox_getattr`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "getattr",
+                ]),
                 // `W_FastListIterObject.descr_next` is residual `jit_next`.
                 // The portal never calls this split, so the descent looks the
                 // body up by this one graph key.
@@ -1033,9 +1040,7 @@ fn real_main() {
                     "newdict_empty",
                 ]),
                 // `mapdict.py AbstractAttribute.read` after `find_map_attr`.
-                // `instance_node_getdictvalue` is `dont_look_inside`, so the
-                // portal residual never names this split. LOAD_ATTR descends
-                // it by path (`specialize.rs ATTRIBUTE_READ_DESCENT` /
+                // LOAD_ATTR descends this split by path (`specialize.rs ATTRIBUTE_READ_DESCENT` /
                 // `ATTRIBUTE_READ_UNBOXED_DESCENT`).
                 majit_translate::CallPath::from_segments([
                     "pyre_interpreter",

@@ -2026,17 +2026,16 @@ fn local_type() -> PyObjectRef {
     tp
 }
 
-/// W_Root.getdict dispatch for `os_local.Local.getdict`.  `None` means the
-/// receiver is not a `_local`; `Some(Err(..))` is the app-level `__init__` the
-/// first access from a thread runs (`os_local.py create_new_dict`) raising.
+/// `os_local.py Local.getdict`. `obj` must be a `_local` ([`is_local`]). An
+/// error is the app-level `__init__` that the first access from a thread runs
+/// (`create_new_dict`).
 ///
-/// The typed downcast is a raw pointer cast the annotator residualizes
-/// (`cast_int_to_ptr`); `os_local.py Local.getdict` is not on the CALL_KW
-/// hot path, so the dispatch stays a residual.
+/// The lookup takes `state_lock` and can run Python, so it stays a residual.
 #[majit_macros::dont_look_inside]
-pub(crate) fn local_getdict(obj: PyObjectRef) -> Option<Result<PyObjectRef, crate::PyError>> {
-    let local = W_Local::from_obj(obj)?;
-    Some(local.current_dict())
+pub(crate) fn local_getdict(obj: PyObjectRef) -> crate::PyResult {
+    W_Local::from_obj(obj)
+        .expect("local_getdict on a receiver that is not a _local")
+        .current_dict()
 }
 
 /// True when `obj` is a `_thread._local`, the one receiver whose `getdict`

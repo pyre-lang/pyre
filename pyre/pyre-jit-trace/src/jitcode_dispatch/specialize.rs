@@ -6470,9 +6470,8 @@ pub(crate) struct HelperDescent {
 }
 
 /// mapdict.py `AbstractAttribute.read` after `find_map_attr` has found a
-/// boxed `PlainAttribute`. Seeded in `helper_graphs` because
-/// `instance_node_getdictvalue` is `dont_look_inside` and the portal residual
-/// never names this body.
+/// boxed `PlainAttribute`. Seeded in `helper_graphs`; the fold looks the body
+/// up by this path.
 const ATTRIBUTE_READ_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::objspace::std::mapdict::attribute_read",
     decline_tag: "ATTRIBUTE-READ-SUBWALK",
@@ -6610,6 +6609,13 @@ const SETATTR_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "SETATTR-SUBWALK",
 };
 
+/// LOAD_ATTR residual: walk `baseobjspace::getattr`, the load twin of
+/// [`SETATTR_DESCENT`]. Not a spec-fold row.
+const GETATTR_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::baseobjspace::getattr",
+    decline_tag: "GETATTR-SUBWALK",
+};
+
 /// Walk `binary_slice_values_inner` for `obj[start:stop]`. Declines when
 /// the body is missing or the walk does not finish; the residual stays.
 ///
@@ -6651,6 +6657,88 @@ pub(crate) fn try_walker_orthodox_binary_slice<Sym: WalkSym>(
     )
 }
 
+/// `co_names_w[namei]` (`pyopcode.py getname_w`) of an attribute residual
+/// whose code object and name index are both known.
+fn residual_attr_name<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    code_op: OpRef,
+    namei_op: OpRef,
+) -> Option<pyre_object::PyObjectRef> {
+    let (
+        Some(majit_ir::Value::Ref(majit_ir::GcRef(w_code_ptr))),
+        Some(majit_ir::Value::Int(namei)),
+    ) = (
+        ctx.trace_ctx.box_value(code_op),
+        ctx.trace_ctx.box_value(namei_op),
+    )
+    else {
+        return None;
+    };
+    if w_code_ptr == 0 || namei < 0 {
+        return None;
+    }
+    let namei = namei as usize;
+    let w_code_obj = w_code_ptr as pyre_object::PyObjectRef;
+    if !unsafe { pyre_interpreter::pycode::w_code_name_index_covered(w_code_obj, namei) } {
+        return None;
+    }
+    let w_name = unsafe { pyre_interpreter::pycode::w_code_getname_w(w_code_obj, namei) };
+    (!w_name.is_null()).then_some(w_name)
+}
+
+/// Walk `space.getattr` for LOAD_ATTR when the attribute folds declined.
+/// Declines when the body is missing or the walk does not finish; the
+/// residual stays.
+pub(crate) fn try_walker_orthodox_getattr<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    r_args: &[OpRef],
+    i_args: &[OpRef],
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
+        return Ok(None);
+    }
+    let (&[obj_op, code_op], Some(&namei_op)) = (r_args, i_args.first()) else {
+        return Ok(None);
+    };
+    let Some(obj) = walker_concrete_ref_object(ctx, obj_op) else {
+        return Ok(None);
+    };
+    let Some(w_name) = residual_attr_name(ctx, code_op, namei_op) else {
+        return Ok(None);
+    };
+    // `getattr` returns the LOAD_ATTR result unchanged
+    // (`blackhole.py _setup_return_value_r`), as `try_walker_orthodox_get_iter`
+    // does for GET_ITER. A descriptor's `__get__` can run Python, and its
+    // guards resume in the helper's own frame.
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &GETATTR_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
+    let name_const_op = ctx.trace_ctx.const_ref(w_name as i64);
+    run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
+        &[],
+        &[(obj_op, obj), (name_const_op, w_name)],
+        &[],
+        dst,
+        dst_bank,
+        &GETATTR_DESCENT,
+        None,
+    )
+}
+
 /// Walk `space.setattr` for STORE_ATTR when StoreAttrDirect declined
 /// (escaped add, re-add after `del`, shared unboxed slot). Declines when
 /// the body is missing or the walk does not finish; the residual stays.
@@ -6675,28 +6763,9 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
     let Some(value) = walker_concrete_ref_object(ctx, value_op) else {
         return Ok(None);
     };
-    let (
-        Some(majit_ir::Value::Ref(majit_ir::GcRef(w_code_ptr))),
-        Some(majit_ir::Value::Int(namei)),
-    ) = (
-        ctx.trace_ctx.box_value(code_op),
-        ctx.trace_ctx.box_value(namei_op),
-    )
-    else {
+    let Some(w_name) = residual_attr_name(ctx, code_op, namei_op) else {
         return Ok(None);
     };
-    if w_code_ptr == 0 || namei < 0 {
-        return Ok(None);
-    }
-    let namei = namei as usize;
-    let w_code_obj = w_code_ptr as pyre_object::PyObjectRef;
-    if !unsafe { pyre_interpreter::pycode::w_code_name_index_covered(w_code_obj, namei) } {
-        return Ok(None);
-    }
-    let w_name = unsafe { pyre_interpreter::pycode::w_code_getname_w(w_code_obj, namei) };
-    if w_name.is_null() {
-        return Ok(None);
-    }
     if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }

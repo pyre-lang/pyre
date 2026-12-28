@@ -14231,6 +14231,29 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
         }
     }
 
+    // IMPORT_FROM (`pyopcode.py import_from`): `space.getattr`, then the
+    // `sys.modules` lookup and the ImportError when that raises
+    // AttributeError.  A module-cell or mapdict-slot read cannot raise, so it
+    // stands for the whole call; every other shape keeps the residual.
+    if ctx.is_authoritative_executor
+        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::ImportFrom
+        && let (Some(&obj_opref), Some(&code_opref), Some(&namei_opref)) =
+            (r_args.first(), r_args.get(1), i_args.first())
+        && let (
+            Some(majit_ir::Value::Ref(majit_ir::GcRef(w_code_ptr))),
+            Some(majit_ir::Value::Int(namei)),
+        ) = (
+            ctx.trace_ctx.box_value(code_opref),
+            ctx.trace_ctx.box_value(namei_opref),
+        )
+        && let Some(attr_name) = walker_load_name_from_code(w_code_ptr, namei as usize)
+        && let Some(outcome) = spec_gate(SpecFold::LoadAttr, || {
+            try_walker_specialize_load_attr(ctx, op.pc, obj_opref, &attr_name, dst, dst_bank)
+        })?
+    {
+        return Ok((outcome, op.next_pc));
+    }
+
     // LoadAttr fold (`mapdict.py LOAD_ATTR_caching`): fold a
     // monomorphic plain instance-attribute read to `guard_class` +
     // `guard_value(map)` + `getfield(storage)` + `getarrayitem(C_index)`,
@@ -14448,6 +14471,13 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                     .is_some()
                 {
                     return Ok((DispatchOutcome::Continue, op.next_pc));
+                }
+                // Every other receiver: walk `space.getattr` itself.
+                if !next_op_is_load_method_self_for_attr(code, op, ctx, dst)
+                    && let Some(outcome) =
+                        try_walker_orthodox_getattr(ctx, op.pc, &r_args, &i_args, dst, dst_bank)?
+                {
+                    return Ok((outcome, op.next_pc));
                 }
             }
         }

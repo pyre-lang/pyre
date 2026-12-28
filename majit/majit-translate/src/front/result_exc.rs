@@ -4639,7 +4639,7 @@ fn is_jit_merge_point_option_payload(
 /// build. `return Ok(v)` / `return Err(e)` are rewritten by
 /// [`lower_result_exc_returns_for_sum`]; `return v` where `v` is the `Some` payload
 /// of `Option<Result<T, PyError>>` (`space.index_w`'s `as_index_value`
-/// fast path, `baseobjspace.getdict`'s `local_getdict`) never constructs a
+/// fast path) never constructs a
 /// ctor in this graph, so the returnblock keeps the `Result` aggregate.
 /// Every aggregate is `Ref`. For a scalar `T`, `graph_result_kind` then
 /// reports `r` against the `i64` `FUNC.RESULT` stamp
