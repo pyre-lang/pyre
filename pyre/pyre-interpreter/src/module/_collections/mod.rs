@@ -168,6 +168,12 @@ pub(crate) fn is_deque(obj: PyObjectRef) -> bool {
     W_Deque::from_obj(obj).is_some()
 }
 
+/// `typedef.py _install_shortcuts` `shortcut___iter__` of a deque
+/// (`W_Deque.iter`).
+pub(crate) fn deque_descr_iter(obj: PyObjectRef) -> PyObjectRef {
+    deque_iter::make(obj, 0)
+}
+
 /// `typedef.py _install_shortcuts` `shortcut___next__` for the exact deque
 /// iterators: whether `obj` is a deque (reverse) iterator, and its
 /// `descr_next`.
@@ -365,16 +371,15 @@ fn maxlen_obj(self_obj: PyObjectRef) -> PyObjectRef {
     }
 }
 
-// The two deque iterators are `.allocate()`-immortal `#[pyre_class]` wrappers
-// holding a traced `deque` edge the marker never scans; re-export so `build_gc`
-// can register their offsets with the immortal-root walker.
+// Re-exported so `build_gc` can register the traced fields of the two deque
+// iterators.
 pub use deque_iter::W_DequeIter;
 pub use deque_rev_iter::W_DequeRevIter;
 
 // `W_DequeIter`: the iterator owns the deque, current position, number
 // of remaining entries, and a snapshot of the deque mutation lock.
 pub mod deque_iter {
-    use super::{BLOCKLEN, W_Deque, block, block_get, checklock, getlock, instance_getclass};
+    use super::{BLOCKLEN, W_Deque, block, block_get, getlock, instance_getclass, lock_valid};
     use pyre_object::*;
 
     // `collections_exec` ADD_TYPEs dequeiter_spec as an immutable heap type.
@@ -431,9 +436,11 @@ pub mod deque_iter {
         }
 
         pub(crate) fn __next__(&mut self) -> Result<PyObjectRef, crate::PyError> {
-            if let Err(error) = checklock(self.deque, self.lock) {
+            if !lock_valid(self.deque, self.lock) {
                 self.counter = 0;
-                return Err(error);
+                return Err(crate::PyError::runtime_error(
+                    "deque mutated during iteration",
+                ));
             }
             if self.counter <= 0 {
                 return Err(crate::PyError::stop_iteration());
@@ -506,17 +513,19 @@ pub mod deque_iter {
         let deque_slot = pyre_object::gc_roots::pin_roots(&[deque, block_obj]);
         let block_slot = deque_slot + 1;
         let lock = getlock(pyre_object::gc_roots::shadow_stack_get(deque_slot));
-        W_DequeIter::allocate_stable(W_DequeIter {
+        // `malloc_typed_managed` does not collect; the iterator can move at the
+        // next minor collection, like every other sequence iterator.
+        lltype::malloc_typed_managed(W_DequeIter {
             ob: PyObject {
-                ob_type: std::ptr::null(),
-                w_class: std::ptr::null_mut(),
+                ob_type: &DEQUEITER_TYPE as *const PyType,
+                w_class: pyobject::get_instantiate(&DEQUEITER_TYPE),
             },
             deque: pyre_object::gc_roots::shadow_stack_get(deque_slot),
             block: pyre_object::gc_roots::shadow_stack_get(block_slot),
             index,
             counter,
             lock,
-        })
+        }) as PyObjectRef
     }
 
     pub fn public_type() -> PyObjectRef {
@@ -539,7 +548,7 @@ pub mod deque_iter {
 // PyPy `W_DequeRevIter`, with the same state shape and reverse indexing into
 // pyre's list-backed deque payload.
 pub mod deque_rev_iter {
-    use super::{BLOCKLEN, W_Deque, block, block_get, checklock, getlock, instance_getclass};
+    use super::{BLOCKLEN, W_Deque, block, block_get, getlock, instance_getclass, lock_valid};
     use pyre_object::*;
 
     // `collections_exec` ADD_TYPEs dequereviter_spec as an immutable heap type.
@@ -588,9 +597,11 @@ pub mod deque_rev_iter {
         }
 
         pub(crate) fn __next__(&mut self) -> Result<PyObjectRef, crate::PyError> {
-            if let Err(error) = checklock(self.deque, self.lock) {
+            if !lock_valid(self.deque, self.lock) {
                 self.counter = 0;
-                return Err(error);
+                return Err(crate::PyError::runtime_error(
+                    "deque mutated during iteration",
+                ));
             }
             if self.counter <= 0 {
                 return Err(crate::PyError::stop_iteration());
@@ -662,17 +673,19 @@ pub mod deque_rev_iter {
         let deque_slot = pyre_object::gc_roots::pin_roots(&[deque, block_obj]);
         let block_slot = deque_slot + 1;
         let lock = getlock(pyre_object::gc_roots::shadow_stack_get(deque_slot));
-        W_DequeRevIter::allocate_stable(W_DequeRevIter {
+        // `malloc_typed_managed` does not collect; the iterator can move at the
+        // next minor collection, like every other sequence iterator.
+        lltype::malloc_typed_managed(W_DequeRevIter {
             ob: PyObject {
-                ob_type: std::ptr::null(),
-                w_class: std::ptr::null_mut(),
+                ob_type: &DEQUEREVITER_TYPE as *const PyType,
+                w_class: pyobject::get_instantiate(&DEQUEREVITER_TYPE),
             },
             deque: pyre_object::gc_roots::shadow_stack_get(deque_slot),
             block: pyre_object::gc_roots::shadow_stack_get(block_slot),
             index,
             counter,
             lock,
-        })
+        }) as PyObjectRef
     }
 
     pub fn public_type() -> PyObjectRef {
