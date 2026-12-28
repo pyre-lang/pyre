@@ -314,23 +314,6 @@ pub(crate) fn build_semantic_program_from_llbcs_with_static_addrs_and_function_n
     })
 }
 
-#[allow(dead_code)]
-pub(crate) fn build_semantic_program_from_llbcs_with_static_addrs_and_module_paths<
-    L: std::borrow::Borrow<Llbc>,
->(
-    llbcs: &[L],
-    static_addrs: crate::HostStaticAddrs<'_>,
-    module_paths: &[&str],
-) -> Result<crate::front::semantic::SemanticProgram, LowerError> {
-    with_shared_link_write(llbcs.iter().map(std::borrow::Borrow::borrow), || {
-        crate::front::mir::build_semantic_program_from_llbcs_with_static_addrs_and_module_paths(
-            llbcs,
-            static_addrs,
-            module_paths,
-        )
-    })
-}
-
 pub(crate) fn corpus_ullbc() -> &'static Llbc {
     load_ullbc(artifacts::CHARON_CORPUS_ULLBC)
 }

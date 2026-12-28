@@ -3747,55 +3747,22 @@ mod tests {
         "/../../target/llbc/pyre-interpreter.ullbc"
     );
 
-    fn load_llbc_if_present(path: &str) -> Option<Llbc> {
-        crate::test_support::artifacts_present(&[path])
-            .then(|| Llbc::load(path).unwrap_or_else(|err| panic!("load {path}: {err}")))
+    fn load_llbc(path: &str) -> Llbc {
+        Llbc::load(path).unwrap_or_else(|err| {
+            panic!("{path} is missing or unreadable; run `python3 scripts/extract-llbc.py`: {err}")
+        })
     }
 
-    /// Functions of `pyre_object` declared by one provider and checked by the
-    /// helpers it calls.
+    /// Functions of `pyre_object` and `pyre_interpreter` declared by one
+    /// provider and checked by the helpers it calls.
     #[test]
-    fn object_provider_graphs() {
-        let Some(object) = load_llbc_if_present(OBJECT_LLBC) else {
-            return;
-        };
-        let mut provider = GraphBodyProvider::new(
-            crate::HostStaticAddrs::default(),
-            &[],
-            HashMap::new(),
-            FuncObjDeclarations::default(),
-            Default::default(),
-        );
-        let program = provider.lower_named_for_test(
-            object,
-            &[
-                "malloc_typed",
-                "malloc_typed_managed",
-                "malloc_typed_stable",
-                "getitem_str_hashed",
-                "view_as_kwargs",
-                "w_dict_lookup_int_strategy",
-                "w_dict_lookup_bytes_strategy",
-            ],
-        );
-        check_deferred_malloc_template_with_a_clause_size_is_not_look_inside(&provider, &program);
-        check_dict_lookups_call_typed_slots_and_narrow_their_receivers(&program);
-    }
-
-    /// Functions of `pyre_interpreter` declared by one provider and checked by
-    /// the helpers it calls.
-    #[test]
-    fn interpreter_provider_graphs() {
+    fn provider_graphs() {
         use crate::front::mir::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
         use crate::parse::CallPath;
         use majit_charon_reader::TypeDeclSrc;
 
-        let Some(mut object) = load_llbc_if_present(OBJECT_LLBC) else {
-            return;
-        };
-        let Some(interpreter) = load_llbc_if_present(INTERP_LLBC) else {
-            return;
-        };
+        let mut object = load_llbc(OBJECT_LLBC);
+        let interpreter = load_llbc(INTERP_LLBC);
         let impls = crate::front::mir::harvest_published_trait_impls(&interpreter);
         crate::front::mir::apply_published_trait_impls(&mut object, &impls);
 
@@ -3856,7 +3823,23 @@ mod tests {
             declarations.clone(),
             Default::default(),
         );
-        provider.lower_named_for_test(object, &[]);
+        let object_program = provider.lower_named_for_test(
+            object,
+            &[
+                "malloc_typed",
+                "malloc_typed_managed",
+                "malloc_typed_stable",
+                "getitem_str_hashed",
+                "view_as_kwargs",
+                "w_dict_lookup_int_strategy",
+                "w_dict_lookup_bytes_strategy",
+            ],
+        );
+        check_deferred_malloc_template_with_a_clause_size_is_not_look_inside(
+            &provider,
+            &object_program,
+        );
+        check_dict_lookups_call_typed_slots_and_narrow_their_receivers(&object_program);
         let program = provider.lower_named_for_test(interpreter, &names);
         check_capturing_closure_through_wrapper_is_regular_candidate(
             &program,

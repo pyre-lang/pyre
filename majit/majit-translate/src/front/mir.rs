@@ -973,7 +973,12 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
             Some(&acc.struct_ids),
         );
         acc.fnptr_field_families = fnptr_field_families;
-        if acc.residual_fn_catalog.is_empty() {
+        // Only the whole-program pipeline reads the catalog
+        // (`CallControl.residual_shim_targets`).
+        if function_filter.is_none()
+            && module_filter.is_none()
+            && acc.residual_fn_catalog.is_empty()
+        {
             for llbc in llbcs {
                 acc.residual_fn_catalog
                     .extend(crate::residual_shim::catalog_from_llbc(llbc));

@@ -3401,11 +3401,18 @@ mod tests {
         assert!(src.contains("residual_value_to_word"), "{src}");
     }
 
+    /// The catalog of the interpreter artefact, harvested once and checked by
+    /// the helpers it calls.
     #[test]
-    fn catalog_harvests_decode_instruction_forward_dispatch_from_llbc() {
+    fn interpreter_catalog_entries() {
         let llbc =
             crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
         let catalog = catalog_from_llbc(llbc);
+        check_catalog_harvests_decode_instruction_forward_dispatch(&catalog);
+        check_catalog_converts_object_gcarray_slice_of_object_refs(llbc, &catalog);
+    }
+
+    fn check_catalog_harvests_decode_instruction_forward_dispatch(catalog: &[LlbcFnCatalogEntry]) {
         let entry = catalog
             .iter()
             .find(|e| {
@@ -4001,12 +4008,10 @@ mod tests {
         assert!(!names.contains("pyre_module"));
     }
 
-    #[test]
-    fn catalog_converts_object_gcarray_slice_of_object_refs() {
-        let Some(llbc) = interpreter_llbc() else {
-            return;
-        };
-        let entries = catalog_from_llbc(llbc);
+    fn check_catalog_converts_object_gcarray_slice_of_object_refs(
+        llbc: &majit_charon_reader::Llbc,
+        entries: &[LlbcFnCatalogEntry],
+    ) {
         let entry = entries
             .iter()
             .find(|entry| {

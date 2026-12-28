@@ -338,22 +338,6 @@ pub fn build_semantic_program_from_llbcs_with_static_addrs_and_function_names<
     })
 }
 
-pub fn build_semantic_program_from_llbcs_with_static_addrs_and_module_paths<
-    L: std::borrow::Borrow<Llbc>,
->(
-    llbcs: &[L],
-    static_addrs: HostStaticAddrs<'_>,
-    module_paths: &[&str],
-) -> Result<SemanticProgram, LowerError> {
-    with_shared_link_write(llbcs.iter().map(std::borrow::Borrow::borrow), || {
-        majit_translate::front::mir::build_semantic_program_from_llbcs_with_static_addrs_and_module_paths(
-            llbcs,
-            static_addrs,
-            module_paths,
-        )
-    })
-}
-
 pub fn interpreter_llbc() -> &'static Llbc {
     load_llbc(INTERPRETER_LLBC)
 }

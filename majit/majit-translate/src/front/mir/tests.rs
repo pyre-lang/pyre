@@ -19872,10 +19872,10 @@ fn number_string_parser_str_formal_owns_strlen_directly() {
     );
 }
 
-/// The number-parser graphs of `rbigint`, lowered once from the five
-/// production artefacts and checked by the helpers below.
+/// The number-parser graphs of `rbigint` and the slot-store helpers, lowered
+/// once from the five production artefacts and checked by the helpers below.
 #[test]
-fn five_crate_number_parser_graphs() {
+fn five_crate_program_graphs() {
     use crate::runtime_names::artifacts;
 
     let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
@@ -19910,6 +19910,9 @@ fn five_crate_number_parser_graphs() {
             "_from_numberstring_parser",
             "new",
             "parse_string_from_binary_base",
+            "ll_dyn_meta_slot_store",
+            "ll_slice_len_slot_store",
+            "raw_write_ptr",
         ],
     )
     .expect("build five-crate rbigint graphs");
@@ -19917,6 +19920,7 @@ fn five_crate_number_parser_graphs() {
     check_parse_digit_string_five_crate_holder_fields_are_getfield(&program);
     check_parse_string_from_binary_base_checked_arith_is_ovf_op(&program);
     check_parse_string_from_binary_base_fieldless_err_payload_is_not_recast(&program);
+    check_ll_dyn_meta_slot_store_five_crate_cast_int_to_uint_before_raw_write(&program);
 }
 
 /// Five-crate two-phase annotate of `NumberStringParser::new`: a Wtf8
@@ -20261,47 +20265,18 @@ fn absorb_struct_field_rows_replaces_empty_opaque_identity_rows() {
 /// `cast_int_to_uint` of arg 1 before `raw_write_ptr`
 /// (`rint.py` `IntegerRepr.convert_from_to`). `ll_slice_len_slot_store`
 /// has no signedness cast.
-#[test]
-fn ll_dyn_meta_slot_store_five_crate_cast_int_to_uint_before_raw_write() {
+fn check_ll_dyn_meta_slot_store_five_crate_cast_int_to_uint_before_raw_write(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use std::collections::HashSet;
     use std::rc::Rc;
 
     use crate::model::{CallTarget, OpKind};
-    use crate::runtime_names::artifacts;
     use crate::translator::rtyper::call_registry::CallRegistry;
     use crate::translator::rtyper::cutover::{
         DualGateOutcome, dual_gate_outcome_from_cache, populate_call_registry_from_call_graphs,
         run_two_phase_prepass,
     };
-
-    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
-        return;
-    };
-    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
-        return;
-    };
-    let Some(interpreter) =
-        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
-    else {
-        return;
-    };
-    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
-        return;
-    };
-    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
-        return;
-    };
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter, module, jit],
-        crate::HostStaticAddrs::default(),
-        &[],
-        &[
-            "ll_dyn_meta_slot_store",
-            "ll_slice_len_slot_store",
-            "raw_write_ptr",
-        ],
-    )
-    .expect("build five-crate slot-store graphs");
 
     fn named<'a>(
         program: &'a crate::front::semantic::SemanticProgram,
@@ -20364,8 +20339,8 @@ fn ll_dyn_meta_slot_store_five_crate_cast_int_to_uint_before_raw_write() {
         crate::parse::CallPath::from_segments(segments)
     }
 
-    let dyn_store = named(&program, "ll_dyn_meta_slot_store");
-    let slice_store = named(&program, "ll_slice_len_slot_store");
+    let dyn_store = named(program, "ll_dyn_meta_slot_store");
+    let slice_store = named(program, "ll_slice_len_slot_store");
     let dyn_graph = dyn_store.graph();
     let slice_graph = slice_store.graph();
     let meta = input_named(dyn_graph, "meta");

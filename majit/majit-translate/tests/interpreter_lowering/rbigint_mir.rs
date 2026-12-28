@@ -9,15 +9,14 @@ use crate::common;
 
 use common::{
     INTERPRETER_LLBC, MODULE_LLBC,
-    build_semantic_program_from_llbcs_with_static_addrs_and_function_names,
-    build_semantic_program_from_llbcs_with_static_addrs_and_module_paths, load_llbc, lower_named,
+    build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc, lower_named,
     rbigint_llbcs,
 };
 use majit_charon_reader::Llbc;
 use majit_translate::{
     HostStaticAddrs,
     flowspace::model::ConstValue,
-    front::llbc_hints::harvest_hints_from_llbcs,
+    front::{llbc_hints::harvest_hints_from_llbcs, semantic::SemanticProgram},
     model::{CallTarget, ExitSwitch, OpKind, ValueType},
 };
 
@@ -942,16 +941,38 @@ fn rbigint_impl_methods_preserve_upstream_elidable_markers() {
     }
 }
 
+/// The leaf name of every function declared under one of `modules`, compared
+/// against the first path segment after the crate.
+fn module_function_names<'a>(llbcs: &[&'a Llbc], modules: &[&str]) -> Vec<&'a str> {
+    llbcs
+        .iter()
+        .flat_map(|llbc| llbc.iter_local_fns())
+        .filter_map(|fd| {
+            let (module, leaf) = fd.item_meta.name_path_stripped().rsplit_once("::")?;
+            let root = module.split("::").next()?;
+            modules.contains(&root).then_some(leaf)
+        })
+        .collect()
+}
+
+/// The `rbigint` module and its `pyre_object` consumers, lowered once and
+/// checked by the helpers below. The names come from the artefacts, so a
+/// function that must not have a graph is requested like every other one.
 #[test]
-fn rbigint_inherent_constructors_keep_their_owner_and_graph() {
+fn rbigint_program_graphs() {
     let llbcs = rbigint_llbcs();
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_module_paths(
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         llbcs,
         HostStaticAddrs::default(),
-        &["rbigint", "longobject"],
+        &["rbigint", "functional", "longobject"],
+        &module_function_names(llbcs, &["rbigint", "functional", "longobject"]),
     )
-    .expect("lower rbigint module");
+    .expect("lower rbigint and its pyre_object consumers");
+    check_rbigint_inherent_constructors_keep_their_owner_and_graph(&program);
+    check_rbigint_add_residual_calls_the_rbigint_add_body_once(&program);
+}
 
+fn check_rbigint_inherent_constructors_keep_their_owner_and_graph(program: &SemanticProgram) {
     assert_eq!(
         program.struct_fields.field_type("RBigInt", "_digits"),
         Some("[i64]"),
@@ -2254,16 +2275,7 @@ fn dependent_crate_rbigint_identity_retargets_opaque_llbc_declaration() {
     }
 }
 
-#[test]
-fn rbigint_add_residual_calls_the_rbigint_add_body_once() {
-    let llbcs = rbigint_llbcs();
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        llbcs,
-        HostStaticAddrs::default(),
-        &["longobject"],
-        &["jit_bigint_add", "w_long_from_i64", "box_bigint_constant"],
-    )
-    .expect("lower longobject::jit_bigint_add and w_long_from_i64");
+fn check_rbigint_add_residual_calls_the_rbigint_add_body_once(program: &SemanticProgram) {
     let wrapper = program
         .functions
         .iter()
@@ -2380,8 +2392,8 @@ fn rbigint_add_residual_calls_the_rbigint_add_body_once() {
 
     // A blackhole that resumes behind this call enters the residual, so it
     // must name a published pointer-ABI function.
-    let from_float = lower_named(llbcs[0], "RBigInt::fromfloat")
-        .or_else(|_| lower_named(llbcs[0], "fromfloat"))
+    let from_float = lower_named(rbigint_llbcs()[0], "RBigInt::fromfloat")
+        .or_else(|_| lower_named(rbigint_llbcs()[0], "fromfloat"))
         .expect("lower RBigInt::fromfloat");
     let from_float_leaves: Vec<&str> = from_float
         .blocks
