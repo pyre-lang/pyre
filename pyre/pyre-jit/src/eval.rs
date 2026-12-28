@@ -6430,56 +6430,27 @@ fn install_gc_into_backend() {
     majit_metainterp::install_active_backend_gc_standalone();
 }
 
-/// Non-destructive read of the active backend's `JIT_EXC_VALUE` cell for the
-/// GC root walker. Mirrors `install_gc_into_backend`'s backend-selection cfg
-/// (cranelift wins over dynasm when both features are on; wasm on wasm32).
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn jit_exc_value_peek_backend() -> i64 {
-    majit_backend_wasm::jit_exc_value_peek()
-}
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn jit_exc_value_peek_backend() -> i64 {
-    majit_metainterp::active_backend_jit_exc_value_peek()
-}
-#[cfg(not(any(target_arch = "wasm32", feature = "cranelift", feature = "dynasm")))]
-pub(crate) fn jit_exc_value_peek_backend() -> i64 {
-    0
-}
-
-/// Write the forwarded address of a moved pending exception back into the
-/// active backend's `JIT_EXC_VALUE` cell. Same backend selection as
-/// [`jit_exc_value_peek_backend`].
-#[cfg(target_arch = "wasm32")]
-fn jit_exc_value_forward_backend(old: i64, new: i64) {
-    majit_backend_wasm::jit_exc_value_forward(old, new)
-}
-#[cfg(not(target_arch = "wasm32"))]
-fn jit_exc_value_forward_backend(old: i64, new: i64) {
-    majit_metainterp::active_backend_jit_exc_value_forward(old, new)
-}
-#[cfg(not(any(target_arch = "wasm32", feature = "cranelift", feature = "dynasm")))]
-fn jit_exc_value_forward_backend(_old: i64, _new: i64) {}
-
-/// Root the pending compiled-trace raise held in the backend `JIT_EXC_VALUE`
-/// cell. A can-raise helper publishes the exception's raw pointer there
+/// Root the pending compiled-trace raise held in this thread's
+/// `pos_exc_value` word. A can-raise helper publishes the exception's raw pointer there
 /// (`store_jit_exception` / `publish_residual_call_exception`); between that
 /// store and the `GuardNoException` / bridge that drains it, the exception is
-/// reachable only through this raw `i64` static, invisible to the precise
-/// collector.
+/// reachable only through this raw `i64`, invisible to the precise
+/// collector. `PyFrameRootArea` reaches the word of every other thread.
 fn walk_jit_exc_value(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    let exc = jit_exc_value_peek_backend();
+    let slot = majit_gc::threadlocal::pos_exc_value();
+    let exc = unsafe { *slot };
     if exc == 0 {
         return;
     }
     // A GC-managed exception marked here has its registered child offsets
     // traced by the collector. A nursery exception (`alloc_exception_nursery`)
-    // moves in a minor, and the backend cell is not the slot the visitor
+    // moves in a minor, and the word is not the slot the visitor
     // rewrote, so the forwarded address is written back into it; the drain
     // (`GUARD_NO_EXCEPTION`, `jit_exc_value_raw`) then reads the live object.
     let mut gcref = majit_ir::GcRef(exc as usize);
     visitor(&mut gcref);
     if gcref.0 as i64 != exc {
-        jit_exc_value_forward_backend(exc, gcref.0 as i64);
+        unsafe { *slot = gcref.0 as i64 };
     }
     // An oldgen-stable or `malloc_typed` carrier does not move, so a minor
     // collection's root visitor no-ops on it and never reaches its fields
@@ -6633,22 +6604,17 @@ fn walk_rbigint_parts_cache(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
 /// double-walk the collecting thread. `rescan_major_nonstack_roots_and_drain`
 /// is the only caller.
 fn walk_rescan_tls_exception_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    walk_jit_exc_value(visitor);
     walk_bh_last_exc_value(visitor);
     walk_guard_exc_value(visitor);
     pyre_interpreter::stack_check::walk_jit_pending_exception(visitor);
 }
 
-/// Every exception parked outside GC discipline, as one root source.
+/// The exceptions no thread owns, as one root source.
 ///
-/// Each carrier below holds a `W_BaseException` in a cell the precise collector
-/// cannot reach — a backend static, a raw TLS `i64`, a `PyError` in flight, the
-/// active `PyreSym` — for the window between the store and whatever drains it.
-/// They share one registration rather than taking a registry slot apiece
-/// because they are one *kind* of root storage, which is the granularity
-/// `framework.py root_walker.walk_roots` registers at: a fixed set of sources,
-/// each enumerating its own population.
+/// The cells that belong to a thread (`pos_exc_value`, `BH_LAST_EXC_VALUE`,
+/// `GUARD_EXC_VALUE`) are in its `PyFrameRootArea`.
 fn walk_parked_exception_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    walk_jit_exc_value(visitor);
     // Children of the off-GC exception singletons, which no carrier and no
     // collection phase reaches on its own.
     walk_immortal_exception_singleton_roots(visitor);
@@ -7845,10 +7811,6 @@ impl majit_metainterp::JitHookInterface for PyPyJitHookInterface {
 /// build, so shutdown must not construct a driver just to read the flag.
 #[majit_macros::dont_look_inside]
 pub fn existing_driver_pair() -> Option<&'static JitDriverPair> {
-    // The JIT is off with the GIL disabled, so no driver exists.
-    if majit_gc::rgil::gil_disabled() {
-        return None;
-    }
     JIT_DRIVER.get()
 }
 
@@ -9115,9 +9077,6 @@ fn stack_almost_full() -> bool {
 /// `executioncontext.py:296-298 jit.set_param(None, name, value)` calls
 /// from `ExecutionContext::settrace` into the live `WarmState`.
 fn set_jit_param_via_warmstate(name: &str, value: i64) {
-    if majit_gc::rgil::gil_disabled() {
-        return;
-    }
     let (driver, _) = driver_pair();
     driver.shared_meta().set_param_all_drivers(name, value);
 }
@@ -9127,9 +9086,6 @@ fn set_jit_param_via_warmstate(name: &str, value: i64) {
 /// authoritative parser, so the positional-string form shares one code path
 /// with the `PYRE_JIT` env lever regardless of backend.
 fn set_jit_param_string_via_warmstate(text: &str) -> Result<(), ()> {
-    if majit_gc::rgil::gil_disabled() {
-        return Ok(());
-    }
     let (driver, _) = driver_pair();
     driver.shared_meta().set_user_param_all_drivers(text)
 }
@@ -9137,9 +9093,6 @@ fn set_jit_param_string_via_warmstate(text: &str) -> Result<(), ()> {
 /// `interp_jit.py` keyword `enable_opts`. `set_param_enable_opts` receives
 /// the keyword string unchanged.
 fn set_jit_param_enable_opts_via_warmstate(value: &str) {
-    if majit_gc::rgil::gil_disabled() {
-        return;
-    }
     let (driver, _) = driver_pair();
     driver
         .shared_meta()
@@ -16201,6 +16154,20 @@ fn install_build_time_liveness_before_trace(meta: &majit_metainterp::MetaInterpS
     });
 }
 
+/// `warmspot.py WarmRunnerDesc` finishes the setup of the JIT before the
+/// program runs. Here the first trace does it, and with the GIL on no other
+/// thread can come in meanwhile. Without the GIL a second thread would wait in
+/// a `Once` for this one, which can stop there for a collection that waits for
+/// the second thread. So the setup is done while there is one thread.
+fn finish_setup_before_first_thread() {
+    if !majit_gc::rgil::gil_disabled() || pyre_jit_env_disabled() || jit_is_off() {
+        return;
+    }
+    let (driver, _) = driver_pair();
+    publish_kind0_descrs_before_trace();
+    install_build_time_liveness_before_trace(driver.shared_meta());
+}
+
 /// Addresses of the current-exception accessors the portal interpret records
 /// as frame-state reads and writes. Only a trace reads them, and collecting
 /// them builds the whole function-address table.
@@ -16273,6 +16240,7 @@ pub fn init_jit_hooks() {
         ],
         pypyjit_jitlog_get_location,
     );
+    pyre_interpreter::call::register_first_thread_hook(finish_setup_before_first_thread);
     pyre_interpreter::call::register_set_jit_param_hook(set_jit_param_via_warmstate);
     pyre_interpreter::call::register_set_jit_param_string_hook(set_jit_param_string_via_warmstate);
     pyre_interpreter::call::register_set_jit_param_enable_opts_hook(
@@ -19455,13 +19423,13 @@ fn deliver_inflight_foriter_item(frame: &mut PyFrame) -> bool {
     true
 }
 
-/// `PYRE_NO_JIT` / `rgil::gil_disabled` off switch. `warmstate.py
+/// `PYRE_NO_JIT` off switch. `warmstate.py
 /// maybe_compile_and_run` returns before hashing when
 /// `increment_threshold == 0`; this is that same first test.
 #[inline]
 fn jit_is_off() -> bool {
     static NO_JIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NO_JIT.get_or_init(|| env_var_os("PYRE_NO_JIT").is_some()) || majit_gc::rgil::gil_disabled()
+    *NO_JIT.get_or_init(|| env_var_os("PYRE_NO_JIT").is_some())
 }
 
 /// `PYRE_JIT=0` disables compiled entry and the portal interpreter.
@@ -21366,10 +21334,7 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
     // `threshold` to -1; `rpython/jit/metainterp/counter.py`
     // `JitCounter.compute_threshold` then returns 0.0.
     static NO_JIT_FN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // JIT under `rgil::gil_disabled` is a later phase.
-    if *NO_JIT_FN.get_or_init(|| env_var_os("PYRE_NO_JIT").is_some())
-        || majit_gc::rgil::gil_disabled()
-    {
+    if *NO_JIT_FN.get_or_init(|| env_var_os("PYRE_NO_JIT").is_some()) {
         return None;
     }
     let code = unsafe { &*pyre_interpreter::pyframe_get_pycode(frame_root.frame()) };

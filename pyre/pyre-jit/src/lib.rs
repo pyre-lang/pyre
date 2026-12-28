@@ -218,7 +218,7 @@ mod tests {
         // really are the ones the cranelift / dynasm prologues invoke,
         // and `jit_publish_exception` has a raiser.
         crate::call_jit::install_jit_call_bridge();
-        clear_backend_exception_cells();
+        majit_backend::llmodel::jit_exc_clear();
 
         stack_check::reset_stack_base();
         assert!(
@@ -248,11 +248,11 @@ mod tests {
             stack_check::drain_jit_pending_exception().is_ok(),
             "pending slot stays empty"
         );
-        let value = backend_exception_value();
+        let value = majit_backend::llmodel::jit_exc_value_peek();
         assert_ne!(value, 0, "raiser must write pos_exc_value");
         let kind = unsafe { w_exception_kind_checked(value as pyre_object::PyObjectRef) };
         assert_eq!(kind, Some(ExcKind::RecursionError));
-        clear_backend_exception_cells();
+        majit_backend::llmodel::jit_exc_clear();
 
         // Restore defaults so the rest of the test binary sees a sane
         // budget. The synthetic high base above would make
@@ -261,35 +261,6 @@ mod tests {
         stack_check::reset_stack_base();
         stack_check::set_recursion_limit(stack_check::DEFAULT_RECURSION_LIMIT)
             .expect("default limit");
-    }
-
-    /// `pos_exc_value` the registered raiser wrote. Each backend keeps its
-    /// own cell; `store_jit_exception` writes every backend that this build
-    /// compiled in.
-    #[cfg(any(target_arch = "wasm32", feature = "dynasm", feature = "cranelift"))]
-    fn backend_exception_value() -> i64 {
-        #[cfg(target_arch = "wasm32")]
-        {
-            return majit_backend_wasm::jit_exc_value_peek();
-        }
-        #[cfg(feature = "dynasm")]
-        {
-            majit_backend_dynasm::jit_exc_value_peek()
-        }
-        #[cfg(all(feature = "cranelift", not(feature = "dynasm")))]
-        {
-            majit_backend_cranelift::jit_exc_value_peek()
-        }
-    }
-
-    #[cfg(any(target_arch = "wasm32", feature = "dynasm", feature = "cranelift"))]
-    fn clear_backend_exception_cells() {
-        #[cfg(target_arch = "wasm32")]
-        majit_backend_wasm::jit_exc_clear();
-        #[cfg(feature = "dynasm")]
-        majit_backend_dynasm::jit_exc_clear();
-        #[cfg(feature = "cranelift")]
-        majit_backend_cranelift::jit_exc_clear();
     }
 }
 

@@ -1029,15 +1029,16 @@ impl PyJitCodePayload {
 /// created by a future orthodox `inline_call_*` rewrite keeps pointing
 /// at the populated callee object after the drain.
 ///
-/// Production mutation is confined to the single-threaded codewriter
-/// publication path before runtime readers observe the populated object.
+/// Only the thread that holds the `CodeWriter` fills a payload, and it does so
+/// before `state::install_jitcode_for` puts the object into the jitcode table,
+/// which is where other threads find it.
 pub struct PyJitCode {
     payload: UnsafeCell<PyJitCodePayload>,
 }
 
-// SAFETY: `PyJitCode` payload replacement is restricted to the codewriter
-// publication path, which runs under pyre's single-threaded JIT setup before
-// the populated object is handed to runtime readers. Runtime-visible index
+// SAFETY: a payload is replaced only while it is a skeleton, by the thread that
+// holds the `CodeWriter`. Other threads reach the object through the lock of
+// the jitcode table, which does not return skeletons. Runtime-visible index
 // stamping uses atomics on the inner `RuntimeJitCode`, and the lazily
 // computed facts are `crate::memo` cells.
 unsafe impl Sync for PyJitCode {}

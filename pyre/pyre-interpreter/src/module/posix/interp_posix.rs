@@ -9498,6 +9498,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                     // operation can overlap the STW window, and so the child
                     // inherits the quiesce mutex from the thread that survives
                     // rather than from one that vanished.
+                    let compiling = majit_metainterp::compiler_owned::before_fork();
                     match majit_gc::gc_sync::fork_under_stw(|| {
                         // `rposix.c_fork` is `_nowrapper=True`. The live
                         // errno is read immediately, the way `rposix.fork`
@@ -9512,6 +9513,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                         }
                     }) {
                         Ok(0) => {
+                            // SAFETY: this is the only thread of the child.
+                            unsafe { compiling.after_fork_child() };
                             crate::module::thread::after_fork_child();
                             run_fork_callbacks("child");
                             crate::module::imp::interp_imp::after_fork_child();
@@ -9519,12 +9522,14 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                             Ok(pyre_object::w_int_new(0))
                         }
                         Ok(pid) => {
+                            drop(compiling);
                             run_fork_callbacks("parent");
                             crate::module::imp::interp_imp::after_fork_parent()?;
                             drop(fork_serial);
                             Ok(pyre_object::w_int_new(pid as i64))
                         }
                         Err(error) => {
+                            drop(compiling);
                             run_fork_callbacks("parent");
                             // interp_posix.py:1570-1575 keeps the original
                             // fork OSError if a parent hook also fails.
@@ -9563,6 +9568,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                     drop(blocked);
                     run_fork_callbacks("before");
                     crate::module::imp::interp_imp::before_fork();
+                    let compiling = majit_metainterp::compiler_owned::before_fork();
                     match majit_gc::gc_sync::fork_under_stw(|| {
                         // `rposix.c_forkpty` is `_nowrapper=True`. The
                         // master descriptor is the out-parameter;
@@ -9585,6 +9591,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                         }
                     }) {
                         Ok((0, master_fd)) => {
+                            // SAFETY: this is the only thread of the child.
+                            unsafe { compiling.after_fork_child() };
                             crate::module::thread::after_fork_child();
                             run_fork_callbacks("child");
                             crate::module::imp::interp_imp::after_fork_child();
@@ -9595,6 +9603,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                             Ok(pyre_object::w_tuple_new(fields.take()))
                         }
                         Ok((pid, master_fd)) => {
+                            drop(compiling);
                             run_fork_callbacks("parent");
                             crate::module::imp::interp_imp::after_fork_parent()?;
                             drop(fork_serial);
@@ -9604,6 +9613,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                             Ok(pyre_object::w_tuple_new(fields.take()))
                         }
                         Err(error) => {
+                            drop(compiling);
                             run_fork_callbacks("parent");
                             let _ = crate::module::imp::interp_imp::after_fork_parent();
                             drop(fork_serial);

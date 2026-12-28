@@ -1025,12 +1025,11 @@ pub(crate) fn emit_call_footer_raw(asm: &mut Assembler) {
 fn emit_failure_recovery(mc: &mut LocationCodeBuilder, exc: bool, withfloats: bool) {
     push_all_regs_to_jitframe_raw(mc, &[], withfloats, false);
     if exc {
-        let exc_value_addr = crate::jit_exc_value_addr() as i64;
-        let exc_type_addr = crate::jit_exc_type_addr() as i64;
         // We might have an exception pending.  Load it into ebx...
-        mc.MOV(crate::regloc::EBX, heap(exc_value_addr));
-        mc.MOV(heap(exc_type_addr), imm(0));
-        mc.MOV(heap(exc_value_addr), imm(0));
+        let base = load_threadlocal_base(mc, 2 * WORD as i32);
+        mc.MOV(crate::regloc::EBX, pos_exc_value(base));
+        mc.MOV(pos_exception(base), imm(0));
+        mc.MOV(pos_exc_value(base), imm(0));
         // save ebx into 'jf_guard_exc'
         rx86::mov_br(mc, JF_GUARD_EXC_OFS, rx86::EBX);
     }
@@ -1111,7 +1110,8 @@ pub(crate) fn build_propagate_exception_path(
     // `_store_and_reset_exception(self.mc, eax)`. On real OOM
     // pos_exc_value is typically already NULL — the propagate descr's
     // `handle_fail` raises MemoryError directly.
-    store_and_reset_exception(&mut asm, Some(crate::regloc::EAX), None, None);
+    let base = load_threadlocal_base(&mut asm, 0);
+    store_and_reset_exception(&mut asm, base, Some(crate::regloc::EAX), None, None);
     rx86::mov_br(&mut asm, JF_GUARD_EXC_OFS, rx86::EAX);
     asm.MOV(Operand::B(JF_DESCR_OFS), imm(propagate_descr));
     // assembler.py:342 `self._call_footer()` — restore callee-save,
@@ -1123,54 +1123,80 @@ pub(crate) fn build_propagate_exception_path(
     (buffer, ptr)
 }
 
+/// Load `threadlocal_addr` into r11 from the compiled frame's
+/// `THREADLOCAL_OFS` slot. `esp_delta` is how far `rsp` is below that frame.
+fn load_threadlocal_base(mc: &mut LocationCodeBuilder, esp_delta: i32) -> crate::regloc::RegLoc {
+    let base = crate::regloc::X86_64_SCRATCH_REG;
+    mc.MOV(base, Operand::S(THREADLOCAL_OFS as i32 + esp_delta));
+    base
+}
+
+/// `heap(self.cpu.pos_exc_value())`, off `threadlocal_addr`.
+fn pos_exc_value(base: crate::regloc::RegLoc) -> Operand {
+    Operand::M(
+        base.value,
+        majit_gc::threadlocal::TLFIELD_EXC_VALUE_OFS as i64,
+    )
+}
+
+/// `heap(self.cpu.pos_exception())`, off `threadlocal_addr`.
+fn pos_exception(base: crate::regloc::RegLoc) -> Operand {
+    Operand::M(
+        base.value,
+        majit_gc::threadlocal::TLFIELD_EXC_TYPE_OFS as i64,
+    )
+}
+
 /// `assembler.py _store_and_reset_exception(mc, excvalloc, exctploc,
 /// tmploc)`: move `pos_exc_value` into `excvalloc`, or through `tmploc` into
 /// `jf_guard_exc`, and `pos_exception` into `exctploc`; then clear both.
+///
+/// `base` holds `threadlocal_addr`.
 fn store_and_reset_exception(
     mc: &mut LocationCodeBuilder,
+    base: crate::regloc::RegLoc,
     excvalloc: Option<crate::regloc::RegLoc>,
     exctploc: Option<crate::regloc::RegLoc>,
     tmploc: Option<crate::regloc::RegLoc>,
 ) {
-    let exc_value_addr = crate::jit_exc_value_addr() as i64;
-    let exc_type_addr = crate::jit_exc_type_addr() as i64;
     if tmploc.is_none() {
         assert!(excvalloc.is_some());
     }
     if let Some(excvalloc) = excvalloc {
         assert!(!excvalloc.is_xmm);
-        mc.MOV(excvalloc, heap(exc_value_addr));
+        mc.MOV(excvalloc, pos_exc_value(base));
     } else if let Some(tmploc) = tmploc {
         // if both are None, just ignore
-        mc.MOV(tmploc, heap(exc_value_addr));
+        mc.MOV(tmploc, pos_exc_value(base));
         mc.MOV(Operand::B(JF_GUARD_EXC_OFS), tmploc);
     }
     if let Some(exctploc) = exctploc {
         assert!(!exctploc.is_xmm);
-        mc.MOV(exctploc, heap(exc_type_addr));
+        mc.MOV(exctploc, pos_exception(base));
     }
-    mc.MOV(heap(exc_type_addr), imm(0));
-    mc.MOV(heap(exc_value_addr), imm(0));
+    mc.MOV(pos_exception(base), imm(0));
+    mc.MOV(pos_exc_value(base), imm(0));
 }
 
 /// `assembler.py _restore_exception(mc, excvalloc, exctploc, tmploc)`.
+///
+/// `base` holds `threadlocal_addr`.
 fn restore_exception(
     mc: &mut LocationCodeBuilder,
+    base: crate::regloc::RegLoc,
     excvalloc: Option<crate::regloc::RegLoc>,
     exctploc: crate::regloc::RegLoc,
     tmploc: Option<crate::regloc::RegLoc>,
 ) {
-    let exc_value_addr = crate::jit_exc_value_addr() as i64;
-    let exc_type_addr = crate::jit_exc_type_addr() as i64;
     if let Some(excvalloc) = excvalloc {
-        mc.MOV(heap(exc_value_addr), excvalloc);
+        mc.MOV(pos_exc_value(base), excvalloc);
     } else {
         let tmploc = tmploc.expect("_restore_exception: tmploc is not None");
         mc.MOV(tmploc, Operand::B(JF_GUARD_EXC_OFS));
         rx86::mov_bi(mc, JF_GUARD_EXC_OFS, 0);
-        mc.MOV(heap(exc_value_addr), tmploc);
+        mc.MOV(pos_exc_value(base), tmploc);
     }
-    mc.MOV(heap(exc_type_addr), exctploc);
+    mc.MOV(pos_exception(base), exctploc);
 }
 /// `build_frame_realloc_slowpath`. The caller has executed
 /// `IncreaseStackSlowPath.generate_body`: depth at `[rsp + WORD]` (the
@@ -1190,10 +1216,13 @@ pub(crate) fn build_frame_realloc_slowpath(
     dynasm!(asm ; .arch x64 ; mov Rq(arg0), rbp);
     rx86::sub_ri(&mut asm, rx86::ESP, align);
     let ebx = crate::regloc::EBX;
-    store_and_reset_exception(&mut asm, None, Some(ebx), Some(tmpreg));
+    // The return address and `align` are below the compiled frame.
+    let base = load_threadlocal_base(&mut asm, WORD as i32 + align);
+    store_and_reset_exception(&mut asm, base, None, Some(ebx), Some(tmpreg));
     asm.CALL(imm(crate::runner::dynasm_realloc_frame as *const () as i64));
     dynasm!(asm ; .arch x64 ; mov rbp, rax);
-    restore_exception(&mut asm, None, ebx, Some(crate::regloc::ECX));
+    let base = load_threadlocal_base(&mut asm, WORD as i32 + align);
+    restore_exception(&mut asm, base, None, ebx, Some(crate::regloc::ECX));
     rx86::add_ri(&mut asm, rx86::ESP, align);
     // `_load_shadowstack_top_in_ebx` then `MOV [ebx - WORD], eax`.
     // `eax` still holds the new frame; restore ran before this store.
@@ -1240,7 +1269,8 @@ pub(crate) fn build_stack_check_slowpath(
     rx86::sub_ri(&mut asm, rx86::ESP, align);
     asm.CALL(imm(slowpath_addr as i64));
     rx86::add_ri(&mut asm, rx86::ESP, align);
-    asm.MOV(crate::regloc::EAX, heap(crate::jit_exc_type_addr() as i64));
+    let base = load_threadlocal_base(&mut asm, WORD as i32);
+    asm.MOV(crate::regloc::EAX, pos_exception(base));
     let overflow = asm.new_dynamic_label();
     dynasm!(asm
         ; .arch x64
@@ -1395,10 +1425,13 @@ pub(crate) fn build_wb_slowpath(
         rx86::sub_ri(&mut mc, rx86::ESP, add_to_esp);
         rx86::mov_sr(&mut mc, shadow_save + word, rx86::EAX);
         rx86::movsd_sx(&mut mc, shadow_save + 2 * word, 0);
-        dynasm!(mc ; .arch x64 ; mov Rq(arg0), rbp);
         rx86::mov_sr(&mut mc, shadow_save + 5 * word, exc0.value);
         rx86::mov_sr(&mut mc, shadow_save + 6 * word, exc1.value);
-        store_and_reset_exception(&mut mc, Some(exc0), Some(exc1), None);
+        // `reload_frame_if_necessary_at` leaves `threadlocal_addr` in ecx:
+        // the distance to the compiled frame differs between its callers.
+        rx86::mov_sr(&mut mc, shadow_save + 3 * word, rx86::ECX);
+        store_and_reset_exception(&mut mc, crate::regloc::ECX, Some(exc0), Some(exc1), None);
+        dynasm!(mc ; .arch x64 ; mov Rq(arg0), rbp);
     }
 
     mc.CALL(imm(func));
@@ -1422,7 +1455,8 @@ pub(crate) fn build_wb_slowpath(
     } else {
         rx86::movsd_xs(&mut mc, 0, shadow_save + 2 * word);
         rx86::mov_rs(&mut mc, rx86::EAX, shadow_save + word);
-        restore_exception(&mut mc, Some(exc0), exc1, None);
+        rx86::mov_rs(&mut mc, rx86::ECX, shadow_save + 3 * word);
+        restore_exception(&mut mc, crate::regloc::ECX, Some(exc0), exc1, None);
         rx86::mov_rs(&mut mc, exc0.value, shadow_save + 5 * word);
         rx86::mov_rs(&mut mc, exc1.value, shadow_save + 6 * word);
         rx86::lea_rs(&mut mc, rx86::ESP, add_to_esp);
@@ -3195,10 +3229,11 @@ impl<'a> Assembler386<'a> {
     fn reload_frame_if_necessary_at(&mut self, esp_delta: i32) {
         rx86::mov_rs(&mut self.mc, rx86::ECX, THREADLOCAL_OFS as i32 + esp_delta);
         dynasm!(self.mc ; .arch x64
-        ; mov rcx, [rcx + majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i32]
+        ; mov rbp, [rcx + majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i32]
         );
+        // rcx keeps `threadlocal_addr` for `wb_slowpath[4]`.
         dynasm!(self.mc ; .arch x64
-            ; mov rbp, [rcx - 8]        // rbp = *(top - WORD) = jf_ptr
+            ; mov rbp, [rbp - 8]        // rbp = *(top - WORD) = jf_ptr
         );
         // assembler.py:1378-1383 `_reload_frame_if_necessary` parity:
         //
@@ -5269,11 +5304,9 @@ impl<'a> Assembler386<'a> {
         let Loc::Reg(tmp) = tmp_loc else {
             return;
         };
-        // `MOV(loc1, heap(pos_exception))`: the address goes through
-        // `_addr_as_reg_offset`, so r11 stays known for the
-        // `_store_and_reset_exception` that follows the guard.
-        let exc_type_addr = crate::jit_exc_type_addr() as i64;
-        self.mc.MOV(*tmp, heap(exc_type_addr));
+        // `MOV(loc1, heap(pos_exception))`.
+        self.mc.MOV(*tmp, Operand::S(THREADLOCAL_OFS as i32));
+        self.mc.MOV(*tmp, pos_exception(*tmp));
         self.mc.CMP(*tmp, expected_loc);
     }
 
@@ -5309,14 +5342,14 @@ impl<'a> Assembler386<'a> {
     /// `_store_and_reset_exception`: result = pos_exc_value; clear both
     /// pos_exception and pos_exc_value on the success fallthrough.
     fn emit_store_and_reset_exception(&mut self, result_loc: Option<&Loc>) {
-        let exc_value_addr = crate::jit_exc_value_addr() as i64;
-        let exc_type_addr = crate::jit_exc_type_addr() as i64;
+        let base = load_threadlocal_base(&mut self.mc, 0);
         match result_loc {
-            Some(Loc::Reg(dst)) => self.mc.MOV(*dst, heap(exc_value_addr)),
+            Some(Loc::Reg(dst)) => self.mc.MOV(*dst, pos_exc_value(base)),
             Some(loc @ Loc::Frame(_)) => {
                 let tmploc = crate::regloc::X86_64_SCRATCH_REG;
-                self.mc.MOV(tmploc, heap(exc_value_addr));
+                self.mc.MOV(tmploc, pos_exc_value(base));
                 self.mc.MOV(loc, tmploc);
+                load_threadlocal_base(&mut self.mc, 0);
             }
             None => {}
             Some(other) => panic!(
@@ -5324,8 +5357,8 @@ impl<'a> Assembler386<'a> {
                 {other:?} — the exception value would be dropped"
             ),
         }
-        self.mc.MOV(heap(exc_type_addr), imm(0));
-        self.mc.MOV(heap(exc_value_addr), imm(0));
+        self.mc.MOV(pos_exception(base), imm(0));
+        self.mc.MOV(pos_exc_value(base), imm(0));
     }
 
     /// Hardware condition for `SET_ir` (`rx86.py` `Conditions`).
@@ -6874,8 +6907,8 @@ impl<'a> Assembler386<'a> {
     /// assembler.py generate_guard_no_exception:
     /// `CMP heap(self.cpu.pos_exception()), imm0` with success on zero.
     fn emit_guard_no_exception_check(&mut self) {
-        let exc_type_addr = crate::jit_exc_type_addr() as i64;
-        self.mc.CMP(heap(exc_type_addr), imm(0));
+        let base = load_threadlocal_base(&mut self.mc, 0);
+        self.mc.CMP(pos_exception(base), imm(0));
         self.guard_success_cc = Some(CC_E);
     }
 
@@ -7249,10 +7282,7 @@ impl<'a> Assembler386<'a> {
     /// emit `LEA r11, [r11+d]` from a stale cached immediate such as
     /// `get_root_stack_top_addr` from `_call_header_shadowstack`.
     fn load_threadlocal_base_to_scratch(&mut self) {
-        self.mc.MOV(
-            Operand::R(crate::regloc::X86_64_SCRATCH_REG.value),
-            Operand::S(THREADLOCAL_OFS as i32),
-        );
+        load_threadlocal_base(&mut self.mc, 0);
     }
 
     fn nursery_free_mem() -> Operand {
@@ -8381,12 +8411,12 @@ impl<'a> Assembler386<'a> {
     /// `MOV resloc, [pos_exception]`.  The regalloc always assigns the
     /// result a register (`consider_no_arg_result`).
     fn genop_save_exc_class(&mut self, result_loc: Option<&Loc>) {
-        let exc_type_addr = crate::jit_exc_type_addr() as i64;
+        let base = load_threadlocal_base(&mut self.mc, 0);
         match result_loc {
-            Some(Loc::Reg(dst)) => self.mc.MOV(*dst, heap(exc_type_addr)),
+            Some(Loc::Reg(dst)) => self.mc.MOV(*dst, pos_exception(base)),
             Some(loc @ Loc::Frame(_)) => {
                 let tmploc = crate::regloc::X86_64_SCRATCH_REG;
-                self.mc.MOV(tmploc, heap(exc_type_addr));
+                self.mc.MOV(tmploc, pos_exception(base));
                 self.mc.MOV(loc, tmploc);
             }
             None => {}
@@ -8405,16 +8435,9 @@ impl<'a> Assembler386<'a> {
         if arglocs.len() < 2 {
             return;
         }
-        self.mov_heap_loc(crate::jit_exc_value_addr() as i64, &arglocs[1]);
-        self.mov_heap_loc(crate::jit_exc_type_addr() as i64, &arglocs[0]);
-    }
-
-    /// `MOV(heap(addr), loc)` for a cell that does not fit a disp32:
-    /// `_addr_as_reg_offset` turns `'j'` into `'m'`. An immediate that fits
-    /// is `MOV_mi`; a wider one is `insn_with_64_bit_immediate`, which
-    /// `PUSH`es `find_unused_reg()` (eax), loads it, stores it and `POP`s.
-    fn mov_heap_loc(&mut self, addr: i64, loc: &Loc) {
-        self.mc.MOV(heap(addr), loc);
+        let base = load_threadlocal_base(&mut self.mc, 0);
+        self.mc.MOV(pos_exc_value(base), &arglocs[1]);
+        self.mc.MOV(pos_exception(base), &arglocs[0]);
     }
 
     // genop_* — extended integer arithmetic

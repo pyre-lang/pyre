@@ -806,17 +806,9 @@ extern "C" fn jit_call_user_function_from_frame(
 
 /// llmodel.py _store_exception: publish a `PyErrorObject` or legacy
 /// `W_BaseException` into the active backend's `_store_exception` cells so the
-/// GuardNoException after the call detects it. One arm per backend; the wasm
-/// backend keeps the pending exception in shared linear memory.
+/// GuardNoException after the call detects it.
 pub(crate) fn store_jit_exception(value: i64) {
-    #[cfg(feature = "cranelift")]
-    majit_backend_cranelift::jit_exc_raise(value);
-    #[cfg(feature = "dynasm")]
-    majit_backend_dynasm::jit_exc_raise(value);
-    #[cfg(target_arch = "wasm32")]
-    majit_backend_wasm::jit_exc_raise(value);
-    #[cfg(not(any(feature = "cranelift", feature = "dynasm", target_arch = "wasm32")))]
-    let _ = value;
+    majit_backend::llmodel::jit_exc_raise(value);
 }
 
 /// Backend bridge for pyre-interpreter's residual-call helpers, which
@@ -835,7 +827,7 @@ extern "C" fn jit_exc_clear_shim() {
 /// (`assembler.py` `_store_and_reset_exception`). A leftover
 /// `BH_LAST_EXC_VALUE` after that reset is not a pending raise.
 extern "C" fn jit_exc_peek_shim() -> i64 {
-    crate::eval::jit_exc_value_peek_backend()
+    majit_backend::llmodel::jit_exc_value_peek()
 }
 
 /// `exceptiontransform.py` `rpyexc_fetch_exception` / `rpyexc_clear`
@@ -845,7 +837,7 @@ extern "C" fn jit_exc_peek_shim() -> i64 {
 /// cell and `BH_LAST_EXC_VALUE` together
 /// ([`publish_residual_call_exception`]); the fetch clears both.
 extern "C" fn jit_exc_fetch_shim() -> i64 {
-    let value = crate::eval::jit_exc_value_peek_backend();
+    let value = majit_backend::llmodel::jit_exc_value_peek();
     drain_backend_jit_exc();
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
     value
@@ -922,7 +914,7 @@ struct ParkedResidualException {
 /// execution inside the call aliases the caller's.
 fn park_residual_call_exception() -> ParkedResidualException {
     let bh = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.get());
-    let backend = crate::eval::jit_exc_value_peek_backend();
+    let backend = majit_backend::llmodel::jit_exc_value_peek();
     if bh == 0 && backend == 0 {
         return ParkedResidualException {
             bh: None,
@@ -988,7 +980,7 @@ impl Drop for ResidualExceptionScope {
     fn drop(&mut self) {
         if self.dbg {
             let bh = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.get());
-            let backend = crate::eval::jit_exc_value_peek_backend();
+            let backend = majit_backend::llmodel::jit_exc_value_peek();
             if bh != 0 || backend != 0 {
                 eprintln!("[residual-exc-scope] discarding bh={bh:#x} backend={backend:#x}");
             }
@@ -1014,18 +1006,7 @@ impl Drop for ResidualExceptionScope {
 /// re-run, where compiled `GUARD_NO_EXCEPTION` reads it as a spurious
 /// pending exception.
 pub(crate) fn drain_backend_jit_exc() {
-    #[cfg(feature = "cranelift")]
-    if majit_backend_cranelift::jit_exc_is_pending() {
-        majit_backend_cranelift::jit_exc_clear();
-    }
-    #[cfg(feature = "dynasm")]
-    if majit_backend_dynasm::jit_exc_is_pending() {
-        majit_backend_dynasm::jit_exc_clear();
-    }
-    #[cfg(target_arch = "wasm32")]
-    if majit_backend_wasm::jit_exc_value_peek() != 0 {
-        majit_backend_wasm::jit_exc_clear();
-    }
+    majit_backend::llmodel::jit_exc_clear();
 }
 
 /// Clear the two pyre carriers for a residual-call exception after a compiled

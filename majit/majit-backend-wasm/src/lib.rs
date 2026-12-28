@@ -1040,15 +1040,6 @@ fn stamp_and_publish_label_targets(
     (label_descrs, published_descrs)
 }
 
-/// Process-wide pending-exception pair. `llmodel.py` `pos_exception` /
-/// `pos_exc_value`: the interpreter's current exception, which a residual
-/// raise publishes and the trace's `GuardNoException` / `GuardException`
-/// load by absolute address. A `must_save_exception` exit copies
-/// `pos_exc_value` into the frame's `jf_guard_exc` and clears both cells;
-/// `grab_exc_value` reads the frame, not this pair.
-static JIT_EXC_VALUE: AtomicI64 = AtomicI64::new(0);
-static JIT_EXC_TYPE: AtomicI64 = AtomicI64::new(0);
-
 /// Residual-call scratch shared by emitted wasm and the host trampoline.
 /// Trampoline use is strictly LIFO: the host materialises every argument
 /// before invoking the callee, and the guest loads the result immediately on
@@ -1057,64 +1048,21 @@ static JIT_EXC_TYPE: AtomicI64 = AtomicI64::new(0);
 static JIT_CALL_AREA: [AtomicI64; codegen::FrameGeometry::CALL_AREA_SLOTS] =
     [const { AtomicI64::new(0) }; codegen::FrameGeometry::CALL_AREA_SLOTS];
 
-/// llmodel.py _store_exception parity: set JIT exception state.
-/// `value` is a valid OBJECTPTR (or 0); the exception class is read from
-/// `value.typeptr` (offset 0).
-pub fn jit_exc_raise(value: i64) {
-    let exc_type = if value == 0 {
-        0
-    } else {
-        // `typeptr` is a machine pointer (32-bit on wasm32); read it at
-        // pointer width and zero-extend, so the high bits stay clear and
-        // `GuardException`'s type comparison matches the baked class pointer.
-        unsafe { *(value as *const usize) as i64 }
-    };
-    JIT_EXC_VALUE.store(value, Ordering::Relaxed);
-    JIT_EXC_TYPE.store(exc_type, Ordering::Relaxed);
-}
+pub use majit_backend::llmodel::{
+    jit_exc_clear, jit_exc_is_pending, jit_exc_raise, jit_exc_value_peek,
+    jit_exc_value_raw as jit_exc_take,
+};
 
-/// Check if an exception is currently pending.
-pub fn jit_exc_is_pending() -> bool {
-    JIT_EXC_VALUE.load(Ordering::Relaxed) != 0
-}
-
-/// grab_exc_value parity: read the pending exception value and clear both
-/// slots. Called host-side after a trace returns through a guard exit.
-pub fn jit_exc_take() -> i64 {
-    let value = JIT_EXC_VALUE.swap(0, Ordering::Relaxed);
-    JIT_EXC_TYPE.store(0, Ordering::Relaxed);
-    value
-}
-
-/// Non-destructive read of `JIT_EXC_VALUE` for the GC root walker (unlike
-/// `jit_exc_take`, which swaps the cell to 0).
-pub fn jit_exc_value_peek() -> i64 {
-    JIT_EXC_VALUE.load(Ordering::Relaxed)
-}
-
-/// Root-walker write-back for `JIT_EXC_VALUE`: a minor collection moved the
-/// pending exception from `old` to `new`. A compare-exchange, so a cell that
-/// no longer holds `old` is left alone.
-pub fn jit_exc_value_forward(old: i64, new: i64) {
-    let _ = JIT_EXC_VALUE.compare_exchange(old, new, Ordering::Relaxed, Ordering::Relaxed);
-}
-
-/// Clear both exception slots without reading the value.
-pub fn jit_exc_clear() {
-    JIT_EXC_VALUE.store(0, Ordering::Relaxed);
-    JIT_EXC_TYPE.store(0, Ordering::Relaxed);
-}
-
-/// Address of `JIT_EXC_VALUE`, embedded as an immediate in JIT-emitted wasm
+/// Address of `pos_exc_value`, embedded as an immediate in JIT-emitted wasm
 /// so the trace can load/store it over the shared linear memory
-/// (`_store_and_reset_exception` parity).
+/// (`_store_and_reset_exception`). The guest has one thread.
 pub fn jit_exc_value_addr() -> usize {
-    core::ptr::addr_of!(JIT_EXC_VALUE) as usize
+    majit_gc::threadlocal::pos_exc_value() as usize
 }
 
-/// Address of `JIT_EXC_TYPE`, embedded as an immediate in JIT-emitted wasm.
+/// Address of `pos_exception`, embedded as an immediate in JIT-emitted wasm.
 pub fn jit_exc_type_addr() -> usize {
-    core::ptr::addr_of!(JIT_EXC_TYPE) as usize
+    majit_gc::threadlocal::pos_exception() as usize
 }
 
 /// Address of `JIT_CALL_AREA`, embedded as an immediate in JIT-emitted wasm.

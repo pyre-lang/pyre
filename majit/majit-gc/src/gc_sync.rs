@@ -694,6 +694,16 @@ pub fn registered_threads() -> usize {
     REGISTERED_THREADS.load(Ordering::Acquire)
 }
 
+/// Whether this thread is a mutator that runs: it holds the GIL, or with the
+/// GIL disabled it is registered and not in an external block.
+pub fn this_thread_is_running_mutator() -> bool {
+    if crate::rgil::gil_disabled() {
+        GC_THREAD.with(|t| t.registered.get() && t.running.get())
+    } else {
+        crate::rgil::am_i_holding_the_gil()
+    }
+}
+
 /// Whether another registered mutator has ever existed in this process.
 ///
 /// Unlike [`stw_required`], this is sticky across unregister: a foreign

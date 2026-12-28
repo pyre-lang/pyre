@@ -398,7 +398,10 @@ impl MetaInterpStaticData {
                 Some(pos) if Self::slot_accepts_payload(&self.jitcodes[pos], &payload) => {
                     let index = self.jitcodes[pos].index;
                     Self::stamp_payload_index(index, &payload);
-                    self.jitcodes[pos].payload = payload;
+                    // Another thread can be reading an entry that has code.
+                    if self.jitcodes[pos].payload.is_skeleton() {
+                        self.jitcodes[pos].payload = payload;
+                    }
                     self.remember_jitcode_write(pos);
                 }
                 _ => {
@@ -464,7 +467,10 @@ impl MetaInterpStaticData {
                 Some(payload) if Self::slot_accepts_payload(&self.jitcodes[pos], &payload) => {
                     let index = self.jitcodes[pos].index;
                     Self::stamp_payload_index(index, &payload);
-                    self.jitcodes[pos].payload = payload;
+                    // Another thread can be reading an entry that has code.
+                    if self.jitcodes[pos].payload.is_skeleton() {
+                        self.jitcodes[pos].payload = payload;
+                    }
                     self.remember_jitcode_write(pos);
                 }
                 Some(payload) => {
