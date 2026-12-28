@@ -904,30 +904,16 @@ pub(in crate::front::mir) fn field_store_link_arg(value: LinkArg, ty: &ValueType
 pub(in crate::front::mir) fn zero_field_cur(ty: &ValueType) -> FieldCur {
     match ty {
         ValueType::Ref(_) | ValueType::Str | ValueType::StringBuilder => FieldCur::NullRef,
-        ValueType::Bool => FieldCur::Arg(LinkArg::Const(crate::flowspace::model::Constant::new(
-            ConstValue::Bool(false),
-        ))),
-        ValueType::Float => FieldCur::Arg(LinkArg::Const(crate::flowspace::model::Constant::new(
-            ConstValue::Float(0),
-        ))),
-        ValueType::Int128 => FieldCur::Arg(LinkArg::Const(crate::flowspace::model::Constant::new(
-            ConstValue::Int128(0),
-        ))),
-        ValueType::UInt128 => FieldCur::Arg(LinkArg::Const(
-            crate::flowspace::model::Constant::new(ConstValue::UInt128(0)),
-        )),
-        ValueType::Void => FieldCur::Arg(LinkArg::Const(crate::flowspace::model::Constant::new(
-            ConstValue::None,
-        ))),
-        ValueType::SingleFloat => FieldCur::Arg(LinkArg::Const(
-            crate::flowspace::model::Constant::new(ConstValue::Int(0)),
-        )),
-        ValueType::Unsigned => FieldCur::Arg(LinkArg::Const(
-            crate::flowspace::model::Constant::new(ConstValue::UInt(0)),
-        )),
-        ValueType::Int | ValueType::State | ValueType::Unknown => FieldCur::Arg(LinkArg::Const(
-            crate::flowspace::model::Constant::new(ConstValue::Int(0)),
-        )),
+        ValueType::Bool => FieldCur::Arg(LinkArg::from(ConstValue::Bool(false))),
+        ValueType::Float => FieldCur::Arg(LinkArg::from(ConstValue::Float(0))),
+        ValueType::Int128 => FieldCur::Arg(LinkArg::from(ConstValue::Int128(0))),
+        ValueType::UInt128 => FieldCur::Arg(LinkArg::from(ConstValue::UInt128(0))),
+        ValueType::Void => FieldCur::Arg(LinkArg::from(ConstValue::None)),
+        ValueType::SingleFloat => FieldCur::Arg(LinkArg::from(ConstValue::Int(0))),
+        ValueType::Unsigned => FieldCur::Arg(LinkArg::from(ConstValue::UInt(0))),
+        ValueType::Int | ValueType::State | ValueType::Unknown => {
+            FieldCur::Arg(LinkArg::from(ConstValue::Int(0)))
+        }
     }
 }
 

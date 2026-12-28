@@ -12804,7 +12804,7 @@ fn reconcile_elided_phi_inputargs(
                             Some(crate::model::LinkArg::Const(c)) => c
                                 .concretetype
                                 .clone()
-                                .map(|ty| (Hlvalue::Constant(c.clone()), Some(ty))),
+                                .map(|ty| (Hlvalue::Constant((**c).clone()), Some(ty))),
                             _ => None,
                         };
                         let Some((source, constant_type)) = source else {
@@ -23065,7 +23065,7 @@ mod tests {
             graph.block_mut(graph.startblock).exits = vec![
                 crate::model::Link::new_mixed(vec![LinkArg::Value(literal.clone())], join, None),
                 crate::model::Link::new_mixed(
-                    vec![LinkArg::Const(make_constant(right))],
+                    vec![LinkArg::from(make_constant(right))],
                     join,
                     None,
                 ),
@@ -24140,8 +24140,8 @@ mod tests {
             .push(cond.clone());
         setbinding(&cond, ValueType::Bool);
         graph.set_branch(graph.startblock, cond, pred1, vec![], pred2, vec![]);
-        graph.set_goto_mixed(pred1, join, vec![LinkArg::Const(Constant::new(left))]);
-        graph.set_goto_mixed(pred2, join, vec![LinkArg::Const(Constant::new(right))]);
+        graph.set_goto_mixed(pred1, join, vec![LinkArg::from(left)]);
+        graph.set_goto_mixed(pred2, join, vec![LinkArg::from(right)]);
         // `bool` of the phi keeps the join inputarg live for rtyping
         // (`MultipleFrozenPBCRepr.rtype_bool` / `CanBeNull.rtype_bool`).
         let _ = graph

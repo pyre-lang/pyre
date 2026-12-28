@@ -1813,7 +1813,7 @@ impl<'a> Lowering<'a> {
             kind: OpKind::InteriorFieldRead {
                 base,
                 index,
-                field,
+                field: Box::new(field),
                 item_ty,
                 array_type_id,
                 array,
@@ -2076,7 +2076,7 @@ impl<'a> Lowering<'a> {
             kind: OpKind::InteriorFieldWrite {
                 base,
                 index,
-                field,
+                field: Box::new(field),
                 value,
                 item_ty,
                 array_type_id: Some(alias.array_type_id.clone()),

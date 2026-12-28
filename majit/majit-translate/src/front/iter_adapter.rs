@@ -4803,9 +4803,7 @@ mod tests {
                 kind: OpKind::FieldWrite {
                     base: enumer.clone(),
                     field: FieldDescriptor::new("count", Some("Enumerate".into())),
-                    value: LinkArg::Const(crate::flowspace::model::Constant::new(ConstValue::Int(
-                        0,
-                    ))),
+                    value: LinkArg::from(ConstValue::Int(0)),
                     ty: ValueType::Unsigned,
                 },
             },

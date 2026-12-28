@@ -723,7 +723,7 @@ fn payload_enum_vec_deref_stays_residual() {
 /// not a `Vec` component and is not rewritten in place.
 #[test]
 fn fat_box_len_and_index_keep_the_field_read() {
-    use crate::flowspace::model::{ConstValue, Constant};
+    use crate::flowspace::model::ConstValue;
     use crate::model::{FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType, VecFieldPart};
 
     let mut graph = FunctionGraph::new("fat_box_field");
@@ -869,7 +869,7 @@ fn fat_box_len_and_index_keep_the_field_read() {
     other.set_goto_mixed(
         other.startblock,
         merge,
-        vec![LinkArg::Const(Constant::new(ConstValue::Int(1)))],
+        vec![LinkArg::from(ConstValue::Int(1))],
     );
     let dummy = other.alloc_value_var();
     assert!(

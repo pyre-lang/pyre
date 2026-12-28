@@ -78,7 +78,7 @@ pub struct Llbc {
     dedup_layout: DedupTable,
     /// Hash-consed span id → inline [`ullbc::SpanData`]. Built in the same
     /// scan as [`Self::dedup_body`]. A missing id is not a span.
-    span_bodies: Vec<(u64, ullbc::SpanData)>,
+    span_bodies: Vec<(u32, ullbc::SpanData)>,
     /// Qualified transparent-type path → scalar register shape learned from
     /// another LLBC in the same linked translation input. Dependency LLBCs
     /// retain layout attributes but may expose the type body as `Opaque`; the
@@ -640,7 +640,7 @@ impl Llbc {
         let mut dedup_trait: Vec<(u64, DedupBody)> = Vec::new();
         let mut dedup_const: Vec<(u64, DedupBody)> = Vec::new();
         let mut dedup_layout: Vec<(u64, DedupBody)> = Vec::new();
-        let mut span_bodies: Vec<(u64, ullbc::SpanData)> = Vec::new();
+        let mut span_bodies: Vec<(u32, ullbc::SpanData)> = Vec::new();
         collect_dedup_bodies(
             bytes,
             &mut dedup_adt,
@@ -664,6 +664,32 @@ impl Llbc {
         span_bodies.dedup_by_key(|p| p.0);
         let mut file: LlbcFile = serde_json::from_slice(bytes).map_err(SchemaError::Parse)?;
         ullbc::attach_promoted_inits(&mut file, &dedup_const);
+        dedup_adt.shrink_to_fit();
+        dedup_body.shrink_to_fit();
+        dedup_trait.shrink_to_fit();
+        dedup_const.shrink_to_fit();
+        dedup_layout.shrink_to_fit();
+        span_bodies.shrink_to_fit();
+        {
+            let t = &mut file.translated;
+            t.target_information.shrink_to_fit();
+            t.fun_decls.shrink_to_fit();
+            if let Some(v) = t.target_fun_decls.as_mut() {
+                v.shrink_to_fit();
+            }
+            if let Some(v) = t.target_integer_literals.as_mut() {
+                v.shrink_to_fit();
+            }
+            t.global_decls.shrink_to_fit();
+            t.type_decls.shrink_to_fit();
+            t.trait_decls.shrink_to_fit();
+            t.assoc_item_names.shrink_to_fit();
+            t.trait_impls.shrink_to_fit();
+            t.trait_impl_methods.shrink_to_fit();
+            t.trait_impl_generics.shrink_to_fit();
+            t.trait_impl_types.shrink_to_fit();
+            t.files.shrink_to_fit();
+        }
         Ok(Self {
             file,
             dedup_adt,
@@ -1268,7 +1294,8 @@ impl Llbc {
         match span {
             ullbc::SpanRef::Inline(data) => Some(data),
             ullbc::SpanRef::Deduplicated(id) => {
-                let i = self.span_bodies.binary_search_by_key(id, |p| p.0).ok()?;
+                let id = u32::try_from(*id).ok()?;
+                let i = self.span_bodies.binary_search_by_key(&id, |p| p.0).ok()?;
                 Some(&self.span_bodies[i].1)
             }
         }
@@ -2053,7 +2080,7 @@ fn collect_dedup_bodies(
     traits: &mut Vec<(u64, DedupBody)>,
     consts: &mut Vec<(u64, DedupBody)>,
     layouts: &mut Vec<(u64, DedupBody)>,
-    spans: &mut Vec<(u64, ullbc::SpanData)>,
+    spans: &mut Vec<(u32, ullbc::SpanData)>,
 ) {
     // The artefact is UTF-8 JSON; on the off chance it is not, there are
     // no Value entries to find and the typed parse will fail
@@ -2131,6 +2158,7 @@ fn collect_dedup_bodies(
                 if seen_span.insert(id)
                     && let Some(data) = ullbc::span_data_from_body(&raw)
                 {
+                    let id = u32::try_from(id).expect("span id exceeds u32");
                     spans.push((id, data));
                 }
             }

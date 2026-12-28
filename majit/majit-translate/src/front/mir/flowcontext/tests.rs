@@ -2946,9 +2946,7 @@ fn malloc_removal_reads_zero_for_an_unwritten_field() {
     let zero = graph.block(entry).exits[0].args.get(1).cloned();
     assert_eq!(
         zero,
-        Some(LinkArg::Const(crate::flowspace::model::Constant::new(
-            crate::flowspace::model::ConstValue::Int(0)
-        )))
+        Some(LinkArg::from(crate::flowspace::model::ConstValue::Int(0)))
     );
 }
 

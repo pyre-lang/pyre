@@ -870,8 +870,8 @@ fn root_scope_drop_is_classified_and_live() {
     );
     let impl_drop = crate::model::OpKind::Call {
         target: crate::model::CallTarget::function_path(["fixture", "Guard", "<Impl>", "drop"]),
-        args: vec![crate::model::LinkArg::Const(
-            crate::flowspace::model::Constant::new(crate::flowspace::model::ConstValue::Int(0)),
+        args: vec![crate::model::LinkArg::from(
+            crate::flowspace::model::ConstValue::Int(0),
         )],
         result_ty: crate::model::ValueType::Void,
     };
@@ -881,8 +881,8 @@ fn root_scope_drop_is_classified_and_live() {
     );
     let mem_drop = crate::model::OpKind::Call {
         target: crate::model::CallTarget::function_path(["core", "mem", "drop"]),
-        args: vec![crate::model::LinkArg::Const(
-            crate::flowspace::model::Constant::new(crate::flowspace::model::ConstValue::Int(0)),
+        args: vec![crate::model::LinkArg::from(
+            crate::flowspace::model::ConstValue::Int(0),
         )],
         result_ty: crate::model::ValueType::Void,
     };

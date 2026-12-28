@@ -2740,7 +2740,7 @@ fn emit_aggregate_ctor_splits_tagged_int_option_field() {
 /// sees disc 0 / payload 0; it does not getfield `__pos_0`.
 #[test]
 fn tagged_int_option_field_from_tuple_item_none_is_tag_zero() {
-    use crate::flowspace::model::{ConstValue, Constant};
+    use crate::flowspace::model::ConstValue;
     use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
 
     let mut graph = FunctionGraph::new("tagged_int_option_tuple_getitem");
@@ -2773,10 +2773,7 @@ fn tagged_int_option_field_from_tuple_item_none_is_tag_zero() {
             block,
             OpKind::Call {
                 target: CallTarget::method("getitem", None),
-                args: vec![
-                    LinkArg::Value(tup),
-                    LinkArg::Const(Constant::new(ConstValue::Int(1))),
-                ],
+                args: vec![LinkArg::Value(tup), LinkArg::from(ConstValue::Int(1))],
                 result_ty: ValueType::Ref(Some("core::option::Option<usize>".into())),
             },
             true,
@@ -3829,7 +3826,7 @@ fn nested_pair_items_use_the_inner_tuple_owner() {
 /// per arm carried past the `?`. Returns the graph and the `Ok` / `Err` /
 /// join / continue blocks.
 fn literal_result_question(result_owner: &str) -> (FunctionGraph, [crate::model::BlockId; 4]) {
-    use crate::flowspace::model::{ConstValue, Constant};
+    use crate::flowspace::model::ConstValue;
     use crate::model::{BlockId, FieldDescriptor, Link};
 
     const CONTROL_FLOW: &str = "core::ops::control_flow::ControlFlow";
@@ -3871,10 +3868,7 @@ fn literal_result_question(result_owner: &str) -> (FunctionGraph, [crate::model:
             )
             .expect("shell");
         let (value, ty) = if variant == "Ok" {
-            (
-                LinkArg::Const(Constant::new(ConstValue::Int(7))),
-                ValueType::Int,
-            )
+            (LinkArg::from(ConstValue::Int(7)), ValueType::Int)
         } else {
             (LinkArg::Value(carried.clone()), ValueType::Ref(None))
         };

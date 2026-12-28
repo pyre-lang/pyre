@@ -432,7 +432,7 @@ fn prepare_constant_fold_link(
         };
         let mut constant = Constant::new(value.clone());
         constant.concretetype = result.concretetype();
-        constants.insert(result.clone(), LinkArg::Const(constant));
+        constants.insert(result.clone(), LinkArg::from(constant));
         values.insert(result.clone(), value);
         position += 1;
     }
@@ -1175,8 +1175,7 @@ mod tests {
         }
         switch_on_flag(&mut graph, a, &a_args[0], other, b, a_args.clone());
         // A literal, not the switched value: nothing is diffused.
-        graph.block_mut(a).exits[1].args =
-            vec![LinkArg::Const(Constant::new(ConstValue::Bool(true)))];
+        graph.block_mut(a).exits[1].args = vec![LinkArg::from(ConstValue::Bool(true))];
         switch_on_flag(&mut graph, b, &b_args[0], other, done, vec![]);
         let exits = [(a, &flag), (a, &flag), (a, &unknown), (b, &unknown)];
         let exits = exits.into_iter().enumerate();

@@ -61,7 +61,7 @@
 //! makes the rtyper census Skip the graph (no regression vs the legacy
 //! walker).
 
-use crate::flowspace::model::{ConstValue, Constant, Variable};
+use crate::flowspace::model::{ConstValue, Variable};
 use crate::front::result_exc::{
     assert_block_pure_besides, assert_single_pred, back_substitute, collapse_pos0_read,
     field_read_named_of_image, follow_single_exit, op_operand_vars, split_diamond_exits,
@@ -798,11 +798,11 @@ fn split_niche_bool_exits(
 }
 
 fn int_const(i: i64) -> LinkArg {
-    LinkArg::Const(Constant::new(ConstValue::Int(i)))
+    LinkArg::from(ConstValue::Int(i))
 }
 
 fn bool_const(value: bool) -> LinkArg {
-    LinkArg::Const(Constant::new(ConstValue::Bool(value)))
+    LinkArg::from(ConstValue::Bool(value))
 }
 
 /// `true` iff the graph still holds a residual `slice::iter::{Iter,IterMut}::next`

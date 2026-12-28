@@ -1020,13 +1020,46 @@ fn rust_source_callable_path(path: &str) -> String {
         .join("::")
 }
 
+/// Ordinary ASCII idents skip `syn::parse_str` so they do not accumulate
+/// in proc-macro2's thread-local source map.
 fn rust_source_ident(seg: &str) -> String {
+    if is_plain_ascii_ident(seg) {
+        let ident = proc_macro2::Ident::new(seg, proc_macro2::Span::call_site());
+        let ts = proc_macro2::TokenStream::from(proc_macro2::TokenTree::Ident(ident));
+        return match syn::parse2::<syn::Ident>(ts) {
+            Ok(_) => seg.to_string(),
+            Err(_) => {
+                if matches!(seg, "_" | "crate" | "self" | "Self" | "super") {
+                    seg.to_string()
+                } else {
+                    format!("r#{seg}")
+                }
+            }
+        };
+    }
+    // ASCII that cannot be an ident, and has no span-bearing punctuation.
+    if seg.is_ascii()
+        && !seg
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'/' || b == b'#')
+    {
+        return seg.to_string();
+    }
     if syn::parse_str::<syn::Ident>(seg).is_ok() {
         return seg.to_string();
     }
     syn::parse_str::<syn::Ident>(&format!("r#{seg}"))
         .map(|ident| ident.to_string())
         .unwrap_or_else(|_| seg.to_string())
+}
+
+fn is_plain_ascii_ident(seg: &str) -> bool {
+    let mut bytes = seg.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Target `cfg` names Cargo exposes to a build script as `CARGO_CFG_*`.
@@ -2514,6 +2547,58 @@ mod tests {
     use super::*;
     use majit_ir::effectinfo::EffectInfo;
     use majit_ir::value::Type;
+
+    fn rust_source_ident_via_string_parse(seg: &str) -> String {
+        if syn::parse_str::<syn::Ident>(seg).is_ok() {
+            return seg.to_string();
+        }
+        syn::parse_str::<syn::Ident>(&format!("r#{seg}"))
+            .map(|ident| ident.to_string())
+            .unwrap_or_else(|_| seg.to_string())
+    }
+
+    #[test]
+    fn rust_source_ident_matches_the_string_parse() {
+        const STRICT: &[&str] = &[
+            "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+            "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+            "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+            "trait", "true", "type", "unsafe", "use", "where", "while",
+        ];
+        const RESERVED: &[&str] = &[
+            "abstract", "become", "box", "do", "final", "gen", "macro", "override", "priv", "try",
+            "typeof", "unsized", "virtual", "yield",
+        ];
+        const WEAK: &[&str] = &["macro_rules", "raw", "safe", "union", "'static"];
+        const EXTRA: &[&str] = &[
+            "_",
+            "foo",
+            "_x1",
+            "r#type",
+            "0",
+            "1a",
+            "<Impl>",
+            "<Self as Trait>",
+            "a b",
+            "",
+            "é",
+            "Vec<u8>",
+            "&str",
+        ];
+        for seg in STRICT
+            .iter()
+            .chain(RESERVED)
+            .chain(WEAK)
+            .chain(EXTRA)
+            .copied()
+        {
+            assert_eq!(
+                super::rust_source_ident(seg),
+                rust_source_ident_via_string_parse(seg),
+                "seg={seg:?}"
+            );
+        }
+    }
 
     fn sample_target() -> ResidualShimTarget {
         ResidualShimTarget {

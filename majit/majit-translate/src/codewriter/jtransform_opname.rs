@@ -1561,7 +1561,7 @@ fn transduce_op(
                 block,
                 OpKind::JitForceQuasiImmutable {
                     base: linkarg_from_hlvalue(&op.args[0]),
-                    mutate_field,
+                    mutate_field: Box::new(mutate_field),
                 },
                 false,
             );
@@ -2797,7 +2797,7 @@ fn emit_getinteriorfield(
         OpKind::InteriorFieldRead {
             base,
             index,
-            field,
+            field: Box::new(field),
             item_ty: value_type_of(&result),
             array_type_id: array_type_id_of(&array),
             array: Some(array),
@@ -2881,7 +2881,7 @@ fn emit_setinteriorfield(
         OpKind::InteriorFieldWrite {
             base,
             index,
-            field,
+            field: Box::new(field),
             value,
             item_ty: hlvalue_value_type(&op.args[3]),
             array_type_id: array_type_id_of(&array),
@@ -3579,7 +3579,7 @@ fn rename_void_hlvalue<'a>(
 fn linkarg_from_hlvalue(hlv: &Hlvalue) -> LinkArg {
     match hlv {
         Hlvalue::Variable(v) => LinkArg::Value(v.clone()),
-        Hlvalue::Constant(c) => LinkArg::Const(c.clone()),
+        Hlvalue::Constant(c) => LinkArg::from(c.clone()),
     }
 }
 
@@ -9483,7 +9483,7 @@ mod tests {
                     if opname == "ref_copy"
                         && matches!(
                             args.as_slice(),
-                            [LinkArg::Const(c)] if c == &leftover
+                            [LinkArg::Const(c)] if c.as_ref() == &leftover
                         )
             )),
             "leftover GcStruct Constant becomes ref_copy of that Constant: {ops:?}"

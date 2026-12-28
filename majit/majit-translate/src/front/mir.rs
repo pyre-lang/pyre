@@ -13649,7 +13649,7 @@ pub(crate) fn graph_identity_of_fun_decl_with_instance_args(
 
 fn source_file_of_span(llbc: &Llbc, span: &majit_charon_reader::ullbc::SpanRef) -> Option<String> {
     llbc.span_data(span)
-        .and_then(|span| llbc.file_path(span.file_id))
+        .and_then(|span| llbc.file_path(u64::from(span.file_id)))
         .map(|path| path.replace('\\', "/"))
 }
 

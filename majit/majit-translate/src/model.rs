@@ -10,7 +10,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::annotator::classdesc::ClassDef;
-use crate::flowspace::model::{ConstValue, Constant, HostObject, Variable};
+use crate::flowspace::model::{ConstValue, HostObject, Variable};
 use crate::front::repr_binding::{BindingKey, FieldInteriorDictKey};
 
 /// `binding(graph.getreturnvar())` after `recursivecall`, interned as the
@@ -341,7 +341,7 @@ pub enum CallTarget {
         fun_decl_id: Option<std::sync::Arc<CallTargetDecl>>,
         /// Set only on `Result::branch`. Resolved from the two type decls.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        branch_payloads: Option<ResultBranchPayloads>,
+        branch_payloads: Option<Box<ResultBranchPayloads>>,
     },
     FunctionPath {
         segments: Vec<String>,
@@ -578,7 +578,7 @@ impl CallTarget {
             branch_payloads, ..
         } = &mut self
         {
-            *branch_payloads = Some(payloads);
+            *branch_payloads = Some(Box::new(payloads));
         }
         self
     }
@@ -2054,7 +2054,7 @@ pub enum OpKind {
     InteriorFieldRead {
         base: crate::flowspace::model::Variable,
         index: crate::flowspace::model::Variable,
-        field: FieldDescriptor,
+        field: Box<FieldDescriptor>,
         item_ty: ValueType,
         array_type_id: Option<String>,
         /// ARRAY lltype (`rewrite_op_getinteriorfield`
@@ -2067,7 +2067,7 @@ pub enum OpKind {
     InteriorFieldWrite {
         base: crate::flowspace::model::Variable,
         index: crate::flowspace::model::Variable,
-        field: FieldDescriptor,
+        field: Box<FieldDescriptor>,
         /// RPython `setinteriorfield_gc(p, i, x, descr)` where `x` is an
         /// `AbstractValue` — either a `Variable` (register operand) or a
         /// `Constant` (inline literal).  `LinkArg::Value`/`Const` mirrors
@@ -2230,7 +2230,7 @@ pub enum OpKind {
         array_is_signed: bool,
         /// `jtransform.py rewrite_op_getarrayitem` arg `arraydescr`
         /// (`vinfo.array_descrs[arrayindex]`).
-        array_descr: Option<VableArrayDescr>,
+        array_descr: Option<Box<VableArrayDescr>>,
     },
     /// Virtualizable array write → writes to boxes.
     /// RPython: `setarrayitem_vable_i/r/f`. `rewrite_op_setarrayitem` passes
@@ -2248,7 +2248,7 @@ pub enum OpKind {
         array_is_signed: bool,
         /// `jtransform.py rewrite_op_setarrayitem` arg `arraydescr`
         /// (`vinfo.array_descrs[arrayindex]`).
-        array_descr: Option<VableArrayDescr>,
+        array_descr: Option<Box<VableArrayDescr>>,
     },
     /// Virtualizable array length → reads the length off the boxes.
     /// RPython: `arraylen_vable`.
@@ -2275,7 +2275,7 @@ pub enum OpKind {
         array_is_signed: bool,
         /// `jtransform.py rewrite_op_getarraysize` arg `arraydescr`
         /// (`vinfo.array_descrs[arrayindex]`).
-        array_descr: Option<VableArrayDescr>,
+        array_descr: Option<Box<VableArrayDescr>>,
     },
     /// Binary arithmetic/comparison operation.
     /// RPython: `int_add`, `int_lt`, etc.
@@ -2332,7 +2332,7 @@ pub enum OpKind {
     /// produced by rtype.
     CallElidable {
         funcptr: CallFuncPtr,
-        descriptor: crate::call::CallDescriptor,
+        descriptor: Box<crate::call::CallDescriptor>,
         args_i: Vec<crate::flowspace::model::Variable>,
         args_r: Vec<crate::flowspace::model::Variable>,
         args_f: Vec<crate::flowspace::model::Variable>,
@@ -2346,7 +2346,7 @@ pub enum OpKind {
     /// (`jtransform.py:547`).  `None` for direct-call lowering.
     CallResidual {
         funcptr: CallFuncPtr,
-        descriptor: crate::call::CallDescriptor,
+        descriptor: Box<crate::call::CallDescriptor>,
         args_i: Vec<crate::flowspace::model::Variable>,
         args_r: Vec<crate::flowspace::model::Variable>,
         args_f: Vec<crate::flowspace::model::Variable>,
@@ -2358,7 +2358,7 @@ pub enum OpKind {
     /// See `CallElidable` for `funcptr` semantics.
     CallMayForce {
         funcptr: CallFuncPtr,
-        descriptor: crate::call::CallDescriptor,
+        descriptor: Box<crate::call::CallDescriptor>,
         args_i: Vec<crate::flowspace::model::Variable>,
         args_r: Vec<crate::flowspace::model::Variable>,
         args_f: Vec<crate::flowspace::model::Variable>,
@@ -2474,7 +2474,7 @@ pub enum OpKind {
     ConditionalCall {
         condition: crate::flowspace::model::Variable,
         funcptr: CallTarget,
-        descriptor: crate::call::CallDescriptor,
+        descriptor: Box<crate::call::CallDescriptor>,
         args_i: Vec<crate::flowspace::model::Variable>,
         args_r: Vec<crate::flowspace::model::Variable>,
         args_f: Vec<crate::flowspace::model::Variable>,
@@ -2485,7 +2485,7 @@ pub enum OpKind {
     ConditionalCallValue {
         value: crate::flowspace::model::Variable,
         funcptr: CallTarget,
-        descriptor: crate::call::CallDescriptor,
+        descriptor: Box<crate::call::CallDescriptor>,
         args_i: Vec<crate::flowspace::model::Variable>,
         args_r: Vec<crate::flowspace::model::Variable>,
         args_f: Vec<crate::flowspace::model::Variable>,
@@ -2500,7 +2500,7 @@ pub enum OpKind {
         /// The known result value (arg 0 of the jit_record_known_result llop).
         result_value: crate::flowspace::model::Variable,
         funcptr: CallTarget,
-        descriptor: crate::call::CallDescriptor,
+        descriptor: Box<crate::call::CallDescriptor>,
         args_i: Vec<crate::flowspace::model::Variable>,
         args_r: Vec<crate::flowspace::model::Variable>,
         args_f: Vec<crate::flowspace::model::Variable>,
@@ -2523,7 +2523,7 @@ pub enum OpKind {
     RecordQuasiImmutField {
         base: crate::flowspace::model::Variable,
         field: FieldDescriptor,
-        mutate_field: FieldDescriptor,
+        mutate_field: Box<FieldDescriptor>,
     },
 
     /// `jtransform.py rewrite_op_jit_force_quasi_immutable` output: `jit_force_quasi_immutable(v_inst, descr1)`
@@ -2536,7 +2536,7 @@ pub enum OpKind {
     /// GC owner and `/id` for a raw address (`getkind` Signed / non-GC ptr).
     JitForceQuasiImmutable {
         base: crate::model::LinkArg,
-        mutate_field: FieldDescriptor,
+        mutate_field: Box<FieldDescriptor>,
     },
 
     /// Liveness marker — RPython `-live-` operation.
@@ -2996,7 +2996,7 @@ pub fn error_carrier_class_const() -> ConstValue {
 /// `flowcontext.py` `BlockRecorder.guessexception`: `last_exception` is
 /// `Constant(case)` for the carrier class.
 pub fn error_carrier_last_exception() -> LinkArg {
-    LinkArg::Const(Constant::new(error_carrier_class_const()))
+    LinkArg::from(error_carrier_class_const())
 }
 
 /// `flowcontext.py` `BlockRecorder.guessexception`: `last_exception` is
@@ -3011,10 +3011,10 @@ pub fn last_exception_for_exitcase(
         ExitCase::ErrorCarrier => error_carrier_last_exception(),
         ExitCase::Const(_) if *exitcase == exception_exitcase() => LinkArg::Value(fresh_variable()),
         ExitCase::Const(value) if matches!(value, ConstValue::HostObject(_)) => {
-            LinkArg::Const(Constant::new(value.clone()))
+            LinkArg::from(value.clone())
         }
         ExitCase::ExceptionClass(class) => {
-            LinkArg::Const(Constant::new(ConstValue::HostObject(class.host_object())))
+            LinkArg::from(ConstValue::HostObject(class.host_object()))
         }
         _ => LinkArg::Value(fresh_variable()),
     }
@@ -3047,7 +3047,8 @@ pub fn zerodivisionerror_exitcase() -> ExitCase {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LinkArg {
     Value(crate::flowspace::model::Variable),
-    Const(crate::flowspace::model::Constant),
+    /// Shared `Constant` object, as RPython link args share the Constant.
+    Const(std::rc::Rc<crate::flowspace::model::Constant>),
 }
 
 impl LinkArg {
@@ -3114,13 +3115,15 @@ impl From<ConstValue> for LinkArg {
     /// `Constant(value)` (`flowspace/model.py __init__`) where
     /// `concretetype` defaults to `None` until the rtyper sets it.
     fn from(value: ConstValue) -> Self {
-        Self::Const(crate::flowspace::model::Constant::new(value))
+        Self::Const(std::rc::Rc::new(crate::flowspace::model::Constant::new(
+            value,
+        )))
     }
 }
 
 impl From<crate::flowspace::model::Constant> for LinkArg {
     fn from(c: crate::flowspace::model::Constant) -> Self {
-        Self::Const(c)
+        Self::Const(std::rc::Rc::new(c))
     }
 }
 
@@ -3415,7 +3418,7 @@ pub struct Block {
     /// that block boundary; pyre stores the analogous "exit-time"
     /// snapshot here so cross-block reads in successors can derive
     /// `Link.args` retroactively.
-    pub framestate: Option<FrameState>,
+    pub framestate: Option<Box<FrameState>>,
 }
 
 /// Locals snapshot captured at a block boundary — see `Block.framestate`
@@ -4072,7 +4075,7 @@ pub(crate) fn hlvalue_to_linkarg(w: &crate::flowspace::model::Hlvalue) -> LinkAr
     use crate::flowspace::model::Hlvalue;
     match w {
         Hlvalue::Variable(v) => LinkArg::Value(v.clone()),
-        Hlvalue::Constant(c) => LinkArg::Const(c.clone()),
+        Hlvalue::Constant(c) => LinkArg::from(c.clone()),
     }
 }
 
@@ -10846,7 +10849,35 @@ impl FuncEffects {
 /// is the `specialize.py default_specialize` cache key: `AccessDirect` is
 /// `(AccessDirect, None)`, `Regular` is every other graph. Alias spellings
 /// of one source funcobj resolve to the same `GraphKey`.
-pub type GraphKey = (Option<String>, String, crate::parse::GraphSpecialization);
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct GraphKey {
+    parts: std::rc::Rc<(Option<String>, String, crate::parse::GraphSpecialization)>,
+}
+
+impl GraphKey {
+    pub fn new(
+        identity: Option<String>,
+        name: String,
+        specialization: crate::parse::GraphSpecialization,
+    ) -> Self {
+        Self {
+            parts: std::rc::Rc::new((identity, name, specialization)),
+        }
+    }
+}
+
+impl std::ops::Deref for GraphKey {
+    type Target = (Option<String>, String, crate::parse::GraphSpecialization);
+    fn deref(&self) -> &Self::Target {
+        self.parts.as_ref()
+    }
+}
+
+impl std::fmt::Debug for GraphKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
 
 /// [`GraphKey`] of a funcobj from the same components `FunctionGraph::graph_key`
 /// and `semantic_function_dedup_key` read: identity (`Bookkeeper.getdesc`),
@@ -10871,7 +10902,7 @@ pub(crate) fn graph_key_of(
     } else {
         display_name.to_string()
     };
-    (identity.map(str::to_string), name, specialization)
+    GraphKey::new(identity.map(str::to_string), name, specialization)
 }
 
 /// A funcobj's flow graph, built on first demand
@@ -11815,8 +11846,12 @@ impl FunctionGraph {
             .funcobj_identity
             .as_deref()
             .or(self.source_identity.as_deref());
-        let (id, name, spec) = graph_key_of(identity, &self.name, self.specialization);
-        (id.or_else(|| self.owner_root.clone()), name, spec)
+        let key = graph_key_of(identity, &self.name, self.specialization);
+        if key.0.is_some() || self.owner_root.is_none() {
+            key
+        } else {
+            GraphKey::new(self.owner_root.clone(), key.1.clone(), key.2)
+        }
     }
 
     /// Append one hint token and project a policy token onto `func`.
@@ -11964,7 +11999,7 @@ impl FunctionGraph {
             operations: Vec::new(),
             exitswitch: None,
             exits: Vec::new(),
-            framestate: Some(fs.clone()),
+            framestate: Some(Box::new(fs.clone())),
             dead: false,
         });
         id
@@ -13724,7 +13759,7 @@ impl FunctionGraph {
                 }
                 LinkArg::Value(var)
             }
-            None => LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+            None => LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
                 ConstValue::None,
                 crate::translator::rtyper::lltypesystem::lltype::VOID,
             )),
@@ -13802,14 +13837,15 @@ impl FunctionGraph {
     /// the "AssertionError shouldn't occur at run-time" assumption
     /// (`simplify.py:321-346`).
     pub fn set_raise_implicit(&mut self, block: BlockId, exc_name: &str) {
-        use crate::flowspace::model::{Constant, HOST_ENV, HostObject};
+        use crate::flowspace::model::{HOST_ENV, HostObject};
         let assert_err = HOST_ENV
             .lookup_builtin("AssertionError")
             .expect("HOST_ENV missing AssertionError");
         let msg = format!("implicit {exc_name} shouldn't occur");
-        let w_type = LinkArg::Const(Constant::new(ConstValue::HostObject(assert_err.clone())));
-        let w_value = LinkArg::Const(Constant::new(ConstValue::HostObject(
-            HostObject::new_instance(assert_err, vec![ConstValue::UniStr(msg)]),
+        let w_type = LinkArg::from(ConstValue::HostObject(assert_err.clone()));
+        let w_value = LinkArg::from(ConstValue::HostObject(HostObject::new_instance(
+            assert_err,
+            vec![ConstValue::UniStr(msg)],
         )));
         let link = Link::new_mixed(vec![w_type, w_value], self.exceptblock, None);
         self.set_control_flow_metadata(block, None, vec![link]);
@@ -14081,6 +14117,13 @@ pub(crate) fn assert_no_free_variables(graph: &FunctionGraph) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn operation_and_link_argument_sizes_stay_small() {
+        assert!(std::mem::size_of::<SpaceOperation>() <= 256);
+        assert!(std::mem::size_of::<LinkArg>() <= 16);
+    }
 
     fn field(
         base: &crate::flowspace::model::Variable,

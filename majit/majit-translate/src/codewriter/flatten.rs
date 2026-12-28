@@ -771,7 +771,7 @@ impl<'a> GraphFlattener<'a> {
     pub fn getoperand(&mut self, arg: &LinkArg) -> RegOrConst {
         match arg {
             LinkArg::Value(var) => RegOrConst::Reg(self.getcolor(var)),
-            LinkArg::Const(c) => RegOrConst::Const(c.clone()),
+            LinkArg::Const(c) => RegOrConst::Const((**c).clone()),
         }
     }
 
@@ -979,7 +979,7 @@ impl<'a> GraphFlattener<'a> {
     fn return_operand(&mut self, arg: &LinkArg, _expected_kind: RegKind) -> RegOrConst {
         match arg {
             LinkArg::Value(var) => RegOrConst::Reg(self.getcolor(var)),
-            LinkArg::Const(c) => RegOrConst::Const(c.clone()),
+            LinkArg::Const(c) => RegOrConst::Const((**c).clone()),
         }
     }
 
@@ -1085,7 +1085,7 @@ impl<'a> GraphFlattener<'a> {
             }
             let src = match v {
                 LinkArg::Value(var) => RegOrConst::Reg(self.getcolor(var)),
-                LinkArg::Const(c) => RegOrConst::Const(c.clone()),
+                LinkArg::Const(c) => RegOrConst::Const((**c).clone()),
             };
             let dst = self.getcolor(dst_var);
             // `flatten.py:314 if v == w: continue` — color-level
@@ -2987,7 +2987,7 @@ mod tests {
         let vars: Vec<crate::flowspace::model::Variable> = (0..3)
             .map(|_| graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed))
             .collect();
-        let last_exception = LinkArg::Const(Constant::new(ConstValue::builtin("OverflowError")));
+        let last_exception = LinkArg::from(ConstValue::builtin("OverflowError"));
         let other = LinkArg::Value(vars[1].clone());
         let link = Link::new_mixed(vec![last_exception.clone(), other], BlockId(0), None)
             .extravars(Some(last_exception), None);
@@ -3121,9 +3121,9 @@ mod tests {
             let const_b = Constant::new(value);
             assert_eq!(const_a, const_b);
             assert_ne!(const_a.id, const_b.id);
-            let extra = LinkArg::Const(const_a.clone());
+            let extra = LinkArg::from(const_a.clone());
             let link = Link::new_mixed(
-                vec![LinkArg::Const(const_a), LinkArg::Const(const_b)],
+                vec![LinkArg::from(const_a), LinkArg::from(const_b)],
                 BlockId(0),
                 None,
             )
@@ -3408,11 +3408,11 @@ mod tests {
             result: Some(tramp_result.clone()),
             kind: OpKind::CallResidual {
                 funcptr: CallFuncPtr::Target(CallTarget::function_path(["test", "trampoline"])),
-                descriptor: CallDescriptor::from_signature(
+                descriptor: Box::new(CallDescriptor::from_signature(
                     &[Type::Ref],
                     Type::Ref,
                     EffectInfo::default(),
-                ),
+                )),
                 args_i: vec![],
                 args_r: vec![obj_tramp.clone()],
                 args_f: vec![],

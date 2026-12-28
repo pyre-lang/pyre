@@ -2402,7 +2402,7 @@ impl<'a> Lowering<'a> {
             kind: OpKind::InteriorFieldRead {
                 base: words.array_ptr.clone(),
                 index: words.index.clone(),
-                field,
+                field: Box::new(field),
                 item_ty,
                 array_type_id: words.array_type_id.clone(),
                 array: words.array.clone(),
@@ -2427,7 +2427,7 @@ impl<'a> Lowering<'a> {
             kind: OpKind::InteriorFieldWrite {
                 base: words.array_ptr.clone(),
                 index: words.index.clone(),
-                field,
+                field: Box::new(field),
                 value,
                 item_ty,
                 array_type_id: words.array_type_id.clone(),

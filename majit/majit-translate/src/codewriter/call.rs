@@ -4442,7 +4442,9 @@ impl StoreCore {
         key: GraphKey,
         build: impl FnOnce() -> Option<FunctionGraph> + 'static,
     ) {
-        let (identity, name, specialization) = key;
+        let identity = key.0.clone();
+        let name = key.1.clone();
+        let specialization = key.2;
         let mut header = FunctionGraph::new(name);
         header.source_identity = identity;
         header.specialization = specialization;
@@ -25326,7 +25328,7 @@ fn effect_array_op_facts(
 fn effect_linkarg(hlv: &crate::flowspace::model::Hlvalue) -> LinkArg {
     match hlv {
         crate::flowspace::model::Hlvalue::Variable(v) => LinkArg::Value(v.clone()),
-        crate::flowspace::model::Hlvalue::Constant(c) => LinkArg::Const(c.clone()),
+        crate::flowspace::model::Hlvalue::Constant(c) => LinkArg::from(c.clone()),
     }
 }
 
@@ -26009,7 +26011,7 @@ fn effect_transduce_op(
                 OpKind::InteriorFieldRead {
                     base,
                     index,
-                    field: FieldDescriptor::new(field_name, owner_root),
+                    field: Box::new(FieldDescriptor::new(field_name, owner_root)),
                     item_ty: effect_value_type_of(&result),
                     array_type_id,
                     array,
@@ -26044,7 +26046,7 @@ fn effect_transduce_op(
                 OpKind::InteriorFieldWrite {
                     base,
                     index,
-                    field: FieldDescriptor::new(field_name, owner_root),
+                    field: Box::new(FieldDescriptor::new(field_name, owner_root)),
                     value,
                     item_ty,
                     array_type_id,
@@ -39459,13 +39461,13 @@ mod tests {
         let LowLevelType::Ptr(charp) = &*CCHARP else {
             panic!("CCHARP is a Ptr");
         };
-        let nullptr = LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+        let nullptr = LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
             ConstValue::LLPtr(Box::new(nullptr(charp.TO.clone().into()).unwrap())),
             (*CCHARP).clone(),
         ));
         let declared = CallTarget::function_path(["external"]).with_fun_decl_id(7);
         let null = || {
-            LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+            LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
                 ConstValue::Int(0),
                 (*CCHARP).clone(),
             ))
@@ -42557,7 +42559,7 @@ mod tests {
         let mut cc = CallControl::new();
         cc.function_graphs.insert_deferred(
             impl_path.clone(),
-            (None, "alloc_impl".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "alloc_impl".to_string(), GraphSpecialization::Regular),
             || None,
         );
 
@@ -46176,7 +46178,7 @@ mod tests {
 
     #[test]
     fn finish_rewrites_remaining_force_calls_and_drops_access_directly() {
-        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::flowspace::model::ConstValue;
         use crate::model::{CallTarget, OpKind, ValueType};
 
         let mut cc = CallControl::new();
@@ -46203,10 +46205,8 @@ mod tests {
                 target: CallTarget::function_path(["executioncontext", "jit_force_virtualizable"]),
                 args: vec![
                     crate::model::LinkArg::from(frame_var.clone()),
-                    crate::model::LinkArg::Const(Constant::new(ConstValue::byte_str("last_instr"))),
-                    crate::model::LinkArg::Const(Constant::new(ConstValue::Dict(
-                        std::sync::Arc::new(flags),
-                    ))),
+                    crate::model::LinkArg::from(ConstValue::byte_str("last_instr")),
+                    crate::model::LinkArg::from(ConstValue::Dict(std::sync::Arc::new(flags))),
                 ],
                 result_ty: ValueType::Void,
             },
@@ -46218,9 +46218,9 @@ mod tests {
                 target: CallTarget::function_path(["jit_force_virtualizable"]),
                 args: vec![
                     crate::model::LinkArg::from(frame_var),
-                    crate::model::LinkArg::Const(Constant::new(ConstValue::byte_str("pycode"))),
-                    crate::model::LinkArg::Const(Constant::new(ConstValue::Dict(
-                        std::sync::Arc::new(indexmap::IndexMap::new()),
+                    crate::model::LinkArg::from(ConstValue::byte_str("pycode")),
+                    crate::model::LinkArg::from(ConstValue::Dict(std::sync::Arc::new(
+                        indexmap::IndexMap::new(),
                     ))),
                 ],
                 result_ty: ValueType::Void,
@@ -46445,7 +46445,7 @@ mod tests {
         let mut lazy = handler_call_control();
         lazy.function_graphs.insert_deferred(
             lazy_path.clone(),
-            (None, "caller".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "caller".to_string(), GraphSpecialization::Regular),
             Box::new(|| Some(deferred_family_caller("caller"))),
         );
         for cc in [&mut cc, &mut lazy] {
@@ -46455,7 +46455,7 @@ mod tests {
         }
         assert!(
             lazy.function_graphs.graphs.borrow()
-                [&(None, "caller".to_string(), GraphSpecialization::Regular)]
+                [&GraphKey::new(None, "caller".to_string(), GraphSpecialization::Regular,)]
                 .graph
                 .get()
                 .is_none(),
@@ -46476,7 +46476,7 @@ mod tests {
         cc.materialize_deferred_indirect_families();
         cc.function_graphs.insert_deferred(
             path.clone(),
-            (None, "late".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "late".to_string(), GraphSpecialization::Regular),
             Box::new(|| Some(deferred_family_caller("late"))),
         );
         let kind = first_op_kind(&cc, &path);
@@ -46490,7 +46490,7 @@ mod tests {
         let mut cc = CallControl::new();
         cc.function_graphs.insert_deferred(
             path.clone(),
-            (None, "broken".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "broken".to_string(), GraphSpecialization::Regular),
             Box::new(|| None),
         );
         assert!(!cc.function_graphs.contains_key(&path));
@@ -46503,7 +46503,7 @@ mod tests {
     #[test]
     fn a_mark_on_an_unbuilt_funcobj_lands_on_its_graph() {
         let path = CallPath::from_segments(["pure"]);
-        let key = (None, "pure".to_string(), GraphSpecialization::Regular);
+        let key = GraphKey::new(None, "pure".to_string(), GraphSpecialization::Regular);
         let mut cc = CallControl::new();
         cc.function_graphs
             .insert_deferred(path.clone(), key.clone(), || {
@@ -46531,7 +46531,7 @@ mod tests {
         let mut cc = CallControl::new();
         cc.function_graphs.insert_deferred(
             path.clone(),
-            (None, "opaque".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "opaque".to_string(), GraphSpecialization::Regular),
             || None,
         );
         cc.mark_external_gc_effects(path.clone());
@@ -46635,7 +46635,7 @@ mod tests {
         let mut store = GraphStore::new();
         store.insert_deferred(
             path.clone(),
-            (None, "helper".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "helper".to_string(), GraphSpecialization::Regular),
             move || {
                 flag.set(true);
                 Some(FunctionGraph::new("helper"))
@@ -50464,14 +50464,14 @@ mod tests {
         for name in ["refused", "declared", "pure", "template", "force_vref"] {
             cc.function_graphs.insert_deferred(
                 CallPath::from_segments([name]),
-                (None, name.to_string(), GraphSpecialization::Regular),
+                GraphKey::new(None, name.to_string(), GraphSpecialization::Regular),
                 || None,
             );
         }
         let copy = "template__spec_deadbeefdeadbeef";
         cc.function_graphs.insert_deferred(
             CallPath::from_segments([copy]),
-            (None, copy.to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, copy.to_string(), GraphSpecialization::Regular),
             || None,
         );
         cc.mark_decorator_hints(
@@ -53006,7 +53006,7 @@ mod tests {
             OpKind::InteriorFieldWrite {
                 base,
                 index,
-                field: crate::model::FieldDescriptor::new("v", Some("x".into())),
+                field: Box::new(crate::model::FieldDescriptor::new("v", Some("x".into()))),
                 value: LinkArg::Value(value),
                 item_ty: ValueType::Int,
                 array_type_id: Some(array_type_id_of_lltype(&array)),
@@ -53596,12 +53596,12 @@ mod tests {
         cc.register_function_graph(eager.clone(), deferred_family_caller("eager"));
         cc.function_graphs.insert_deferred(
             built_lazy.clone(),
-            (None, "built_lazy".to_string(), GraphSpecialization::Regular),
+            GraphKey::new(None, "built_lazy".to_string(), GraphSpecialization::Regular),
             Box::new(|| Some(deferred_family_caller("built_lazy"))),
         );
         cc.function_graphs.insert_deferred(
             unbuilt_lazy.clone(),
-            (
+            GraphKey::new(
                 None,
                 "unbuilt_lazy".to_string(),
                 GraphSpecialization::Regular,
@@ -53620,10 +53620,10 @@ mod tests {
             "{built_lazy_kind}"
         );
         assert!(
-            cc.function_graphs.graphs.borrow()[&(
+            cc.function_graphs.graphs.borrow()[&GraphKey::new(
                 None,
                 "unbuilt_lazy".to_string(),
-                GraphSpecialization::Regular
+                GraphSpecialization::Regular,
             )]
                 .graph
                 .get()
@@ -53660,9 +53660,7 @@ mod tests {
                 specialization: GraphSpecialization::AccessDirect,
                 is_closure_body: false,
             },
-            args: vec![LinkArg::Const(crate::flowspace::model::Constant::new(
-                ConstValue::Int(0),
-            ))],
+            args: vec![LinkArg::from(ConstValue::Int(0))],
             result_ty: ValueType::Ref(None),
         };
         assert!(call_is_access_directly_identity(&ad_cast));

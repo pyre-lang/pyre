@@ -70,7 +70,7 @@
 //! callee makes the rtyper census Skip the graph (no regression vs the
 //! legacy walker).
 
-use crate::flowspace::model::{ConstValue, Constant, HOST_ENV, Variable};
+use crate::flowspace::model::{ConstValue, HOST_ENV, Variable};
 use crate::front::result_exc::{
     CarrierCatchKind, CarrierCombinatorSite, assert_block_pure_besides, assert_single_pred,
     back_substitute, collapse_pos0_read, collapse_trailing_recasts_onto, combinator_operands,
@@ -102,7 +102,7 @@ pub(crate) fn indexerror_exitcase() -> ExitCase {
 }
 
 fn int_const(i: i64) -> LinkArg {
-    LinkArg::Const(Constant::new(ConstValue::Int(i)))
+    LinkArg::from(ConstValue::Int(i))
 }
 
 /// Residual `alloc::vec::Vec::pop` / `vec::Vec::pop` FunctionPath — the

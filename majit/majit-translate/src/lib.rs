@@ -741,9 +741,9 @@ impl FunDeclSite {
         Some(Self {
             artifact: llbc.crate_name().to_string(),
             path: fd.item_meta.name_path(),
-            file: llbc.file_path(span.file_id)?.to_string(),
-            beg: (span.beg.line, span.beg.col),
-            end: (span.end.line, span.end.col),
+            file: llbc.file_path(u64::from(span.file_id))?.to_string(),
+            beg: (u64::from(span.beg.line), u64::from(span.beg.col)),
+            end: (u64::from(span.end.line), u64::from(span.end.col)),
         })
     }
 }

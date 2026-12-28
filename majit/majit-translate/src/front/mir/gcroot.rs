@@ -6872,7 +6872,7 @@ pub(in crate::front::mir) fn identity_span(llbc: &Llbc, fd: &FunDecl) -> String 
     let Some(data) = llbc.span_data(&fd.item_meta.span) else {
         return "?:?:?".to_string();
     };
-    let file = llbc.file_path(data.file_id).unwrap_or("?");
+    let file = llbc.file_path(u64::from(data.file_id)).unwrap_or("?");
     format!("{file}:{}:{}", data.beg.line, data.beg.col)
 }
 

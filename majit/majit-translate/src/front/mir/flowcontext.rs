@@ -6954,9 +6954,7 @@ impl<'a> Lowering<'a> {
                     // self-describing Int / Bool / Float `ConstValue`
                     // variant via `constant_kind` (`getkind` fallback), so
                     // the `setfield_gc_<kind>` opname is keyed correctly.
-                    Some(const_value) => {
-                        LinkArg::Const(crate::flowspace::model::Constant::new(const_value))
-                    }
+                    Some(const_value) => LinkArg::from(const_value),
                     None => {
                         let (op, value_var) = self.build_rvalue(mir_bb, rvalue, &dest_ty, None)?;
                         // If `build_rvalue` produced an op, emit it first

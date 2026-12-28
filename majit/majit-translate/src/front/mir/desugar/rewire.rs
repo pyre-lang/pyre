@@ -1129,9 +1129,7 @@ pub(in crate::front::mir) fn emit_fat_data_len_field_writes(
 }
 
 pub(in crate::front::mir) fn zero_len_link_arg() -> crate::model::LinkArg {
-    crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
-        crate::flowspace::model::ConstValue::Int(0),
-    ))
+    crate::model::LinkArg::from(crate::flowspace::model::ConstValue::Int(0))
 }
 
 /// Length of an F1 field write. Use `supplied` when the producer carried
@@ -1179,9 +1177,7 @@ fn fat_data_store_arg(
         crate::model::LinkArg::Value(var) => var_is_zero_word(graph, var),
     };
     if zero {
-        crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
-            crate::flowspace::model::ConstValue::None,
-        ))
+        crate::model::LinkArg::from(crate::flowspace::model::ConstValue::None)
     } else {
         data
     }
@@ -1647,9 +1643,11 @@ fn variable_const_int(graph: &FunctionGraph, v: &Variable) -> Option<i64> {
 fn linkarg_const_int(graph: &FunctionGraph, arg: &crate::model::LinkArg) -> Option<i64> {
     match arg {
         crate::model::LinkArg::Value(v) => variable_const_int(graph, v),
-        crate::model::LinkArg::Const(c) => match c.value {
-            crate::flowspace::model::ConstValue::Int(i) => Some(i),
-            crate::flowspace::model::ConstValue::UInt(u) if u <= i64::MAX as u64 => Some(u as i64),
+        crate::model::LinkArg::Const(c) => match &c.value {
+            crate::flowspace::model::ConstValue::Int(i) => Some(*i),
+            crate::flowspace::model::ConstValue::UInt(u) if *u <= i64::MAX as u64 => {
+                Some(*u as i64)
+            }
             _ => None,
         },
     }
@@ -4321,7 +4319,7 @@ pub(in crate::front::mir) fn lower_result_branch_to_control_flow(graph: &mut Fun
             &result,
             &result_owner,
             &result_ty,
-            payloads.as_ref(),
+            payloads.as_deref(),
         );
     }
 }
@@ -4782,7 +4780,7 @@ pub(in crate::front::mir) fn rewire_one_result_try_site(
         continue_specs.reserve(continue_link.args.len());
         for (i, arg) in continue_link.args.iter().enumerate() {
             match arg {
-                LinkArg::Const(cst) => continue_specs.push(ContinueArg::Const(cst.clone())),
+                LinkArg::Const(cst) => continue_specs.push(ContinueArg::Const((**cst).clone())),
                 LinkArg::Value(v) if *v == cf_c => {
                     continue_specs.push(ContinueArg::Payload);
                     payload_positions.push(i);
@@ -4834,7 +4832,7 @@ pub(in crate::front::mir) fn rewire_one_result_try_site(
         let ok_link_args = continue_specs
             .iter()
             .map(|spec| match spec {
-                ContinueArg::Const(cst) => Ok(LinkArg::Const(cst.clone())),
+                ContinueArg::Const(cst) => Ok(LinkArg::from(cst.clone())),
                 ContinueArg::Payload => Ok(LinkArg::Value(payload.clone())),
                 ContinueArg::Mapped(v_a) => map_source(&ok_sources, &ok_inputs, v_a)
                     .map(LinkArg::Value)
@@ -4888,7 +4886,7 @@ pub(in crate::front::mir) fn rewire_one_result_try_site(
     let err_link_args = err_specs
         .iter()
         .map(|spec| match spec {
-            ResultTryErrArg::Const(cst) => Ok(LinkArg::Const(cst.clone())),
+            ResultTryErrArg::Const(cst) => Ok(LinkArg::from(cst.clone())),
             ResultTryErrArg::Shell => Ok(LinkArg::Value(err_shell.clone())),
             ResultTryErrArg::Mapped(v_a) => map_source(&err_sources, &err_inputs, v_a)
                 .map(LinkArg::Value)
@@ -5646,7 +5644,7 @@ fn rewire_one_literal_result_question(
     let err_args: Vec<LinkArg> = err_specs
         .into_iter()
         .map(|spec| match spec {
-            ResultTryErrArg::Const(cst) => LinkArg::Const(cst),
+            ResultTryErrArg::Const(cst) => LinkArg::from(cst),
             ResultTryErrArg::Shell => LinkArg::Value(joined.clone()),
             ResultTryErrArg::Mapped(var) => LinkArg::Value(var),
         })
@@ -5857,7 +5855,7 @@ pub(in crate::front::mir) fn result_try_err_successor(
     let mut err_specs = Vec::with_capacity(e_exit.args.len());
     for arg in &e_exit.args {
         match arg {
-            LinkArg::Const(cst) => err_specs.push(ResultTryErrArg::Const(cst.clone())),
+            LinkArg::Const(cst) => err_specs.push(ResultTryErrArg::Const((**cst).clone())),
             LinkArg::Value(v) if v == residual_var => err_specs.push(ResultTryErrArg::Shell),
             LinkArg::Value(v) => {
                 let pos = graph.blocks[e_block]
@@ -5872,7 +5870,7 @@ pub(in crate::front::mir) fn result_try_err_successor(
                     })?;
                 match break_link.args.get(pos) {
                     Some(LinkArg::Const(cst)) => {
-                        err_specs.push(ResultTryErrArg::Const(cst.clone()));
+                        err_specs.push(ResultTryErrArg::Const((**cst).clone()));
                     }
                     Some(LinkArg::Value(cv)) => {
                         let v_a =

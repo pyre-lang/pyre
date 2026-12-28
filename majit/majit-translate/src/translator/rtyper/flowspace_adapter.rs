@@ -885,7 +885,7 @@ fn lookup_link_arg(
 ) -> Result<Hlvalue, TyperError> {
     match operand {
         LinkArg::Value(var) => lookup_operand(value_map, var, op, arg_role),
-        LinkArg::Const(c) => Ok(Hlvalue::Constant(c.clone())),
+        LinkArg::Const(c) => Ok(Hlvalue::Constant((**c).clone())),
     }
 }
 
@@ -1537,9 +1537,7 @@ fn tuple_aggregate_items(
         .map(|(item, spelling)| {
             item.or_else(|| {
                 (spelling == "()").then(|| {
-                    TupleAggregateItem::Value(crate::model::LinkArg::Const(Constant::new(
-                        ConstValue::None,
-                    )))
+                    TupleAggregateItem::Value(crate::model::LinkArg::from(ConstValue::None))
                 })
             })
         })
@@ -5495,7 +5493,7 @@ pub fn translate_op(
             // (carries its own value), mirroring `Hlvalue` directly.
             let value_hl = match value {
                 crate::model::LinkArg::Value(var) => lookup_operand(value_map, var, op, "value")?,
-                crate::model::LinkArg::Const(c) => Hlvalue::Constant(c.clone()),
+                crate::model::LinkArg::Const(c) => Hlvalue::Constant((**c).clone()),
             };
             let value_hl = intmask_unsigned_store(ty, &field.name, value_hl);
             let result = resolve_result_hlvalue(op, value_map)?;
@@ -5534,7 +5532,7 @@ pub fn translate_op(
             // (resolve through the SSA map) or an inline `Constant`.
             let value_hl = match value {
                 crate::model::LinkArg::Value(var) => lookup_operand(value_map, var, op, "value")?,
-                crate::model::LinkArg::Const(c) => Hlvalue::Constant(c.clone()),
+                crate::model::LinkArg::Const(c) => Hlvalue::Constant((**c).clone()),
             };
             let result = resolve_result_hlvalue(op, value_map)?;
             Ok(vec![FlowspaceOp::new(
@@ -5587,7 +5585,7 @@ pub fn translate_op(
             // (carries its own value), mirroring `Hlvalue` directly.
             let value_hl = match value {
                 crate::model::LinkArg::Value(var) => lookup_operand(value_map, var, op, "value")?,
-                crate::model::LinkArg::Const(c) => Hlvalue::Constant(c.clone()),
+                crate::model::LinkArg::Const(c) => Hlvalue::Constant((**c).clone()),
             };
             let result = resolve_result_hlvalue(op, value_map)?;
             let elem_var = Hlvalue::Variable(Variable::new());
@@ -7301,7 +7299,7 @@ fn link_arg_to_hlvalue(
         // `Constant` (id + value + concretetype) directly — no need
         // to round-trip through `constant_from_constvalue` and
         // mint a fresh id.
-        LinkArg::Const(cv) => Ok(Hlvalue::Constant(cv.clone())),
+        LinkArg::Const(cv) => Ok(Hlvalue::Constant((**cv).clone())),
         LinkArg::Value(var) => value_map
             .get(var)
             .cloned()
@@ -7356,7 +7354,7 @@ fn link_extravar_to_hlvalue(
         // `Constant` (id + value + concretetype) directly — no need
         // to round-trip through `constant_from_constvalue` and
         // mint a fresh id.
-        LinkArg::Const(cv) => Ok(Hlvalue::Constant(cv.clone())),
+        LinkArg::Const(cv) => Ok(Hlvalue::Constant((**cv).clone())),
     }
 }
 
@@ -20580,7 +20578,10 @@ mod tests {
             kind: OpKind::InteriorFieldRead {
                 base: vars[1].clone(),
                 index: vars[2].clone(),
-                field: crate::model::FieldDescriptor::new("x", Some("Point".into())),
+                field: Box::new(crate::model::FieldDescriptor::new(
+                    "x",
+                    Some("Point".into()),
+                )),
                 item_ty: ValueType::Int,
                 array_type_id: None,
                 array: None,
@@ -20724,7 +20725,10 @@ mod tests {
             kind: OpKind::InteriorFieldRead {
                 base: vars[2].clone(),
                 index: vars[4].clone(),
-                field: crate::model::FieldDescriptor::new("f_valid", Some("odictentry".into())),
+                field: Box::new(crate::model::FieldDescriptor::new(
+                    "f_valid",
+                    Some("odictentry".into()),
+                )),
                 item_ty: ValueType::Int,
                 array_type_id: None,
                 array: None,
@@ -20769,7 +20773,10 @@ mod tests {
         let interior = OpKind::InteriorFieldRead {
             base: Variable::new(),
             index: Variable::new(),
-            field: crate::model::FieldDescriptor::new("x", Some("Point".into())),
+            field: Box::new(crate::model::FieldDescriptor::new(
+                "x",
+                Some("Point".into()),
+            )),
             item_ty: ValueType::Int,
             array_type_id: None,
             array: None,
@@ -20840,7 +20847,10 @@ mod tests {
             kind: OpKind::InteriorFieldWrite {
                 base: vars[1].clone(),
                 index: vars[2].clone(),
-                field: crate::model::FieldDescriptor::new("y", Some("Point".into())),
+                field: Box::new(crate::model::FieldDescriptor::new(
+                    "y",
+                    Some("Point".into()),
+                )),
                 value: crate::model::LinkArg::Value(vars[3].clone()),
                 item_ty: ValueType::Int,
                 array_type_id: None,

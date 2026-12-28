@@ -2830,7 +2830,7 @@ impl<'a> Lowering<'a> {
     /// `Constant(bool, lltype.Bool)` for one `is_some` link slot.
     fn fn_niche_is_some_link_const(is_some: bool) -> crate::model::LinkArg {
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        crate::model::LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+        crate::model::LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
             crate::flowspace::model::ConstValue::Bool(is_some),
             LowLevelType::Bool,
         ))

@@ -4149,7 +4149,10 @@ fn copy_struct_item_of_str_key_is_interior_field_write_of_key() {
         .iter()
         .flat_map(|block| &block.operations)
         .any(|op| match &op.kind {
-            OpKind::FieldWrite { field, .. } | OpKind::InteriorFieldWrite { field, .. } => {
+            OpKind::FieldWrite { field, .. } => {
+                field.name == "key.__pos_0" || field.name == "__pos_0" || field.name.contains('.')
+            }
+            OpKind::InteriorFieldWrite { field, .. } => {
                 field.name == "key.__pos_0" || field.name == "__pos_0" || field.name.contains('.')
             }
             _ => false,
@@ -4291,7 +4294,10 @@ fn copy_struct_item_of_str_key_payload_field_is_interior_field_write_of_key() {
         .iter()
         .flat_map(|block| &block.operations)
         .any(|op| match &op.kind {
-            OpKind::FieldWrite { field, .. } | OpKind::InteriorFieldWrite { field, .. } => {
+            OpKind::FieldWrite { field, .. } => {
+                field.name == "key.__pos_0" || field.name == "__pos_0" || field.name.contains('.')
+            }
+            OpKind::InteriorFieldWrite { field, .. } => {
                 field.name == "key.__pos_0" || field.name == "__pos_0" || field.name.contains('.')
             }
             _ => false,
@@ -42547,9 +42553,10 @@ fn harvested_objectptr_field_load_cast<'a>(
     let mut field_res: Option<&'a Variable> = None;
     for op in ops {
         match &op.kind {
-            OpKind::FieldRead { field, .. } | OpKind::InteriorFieldRead { field, .. }
-                if field.name == field_name =>
-            {
+            OpKind::FieldRead { field, .. } if field.name == field_name => {
+                field_res = op.result.as_ref();
+            }
+            OpKind::InteriorFieldRead { field, .. } if field.name == field_name => {
                 field_res = op.result.as_ref();
             }
             OpKind::Call { args, .. } => {
@@ -42856,9 +42863,10 @@ fn harvested_entry_objectptr_field_shared_borrow_is_value_cast_not_gcref() {
     let value_reads: Vec<_> = ops
         .iter()
         .filter_map(|op| match &op.kind {
-            OpKind::FieldRead { field, .. } | OpKind::InteriorFieldRead { field, .. }
-                if field.name == "value" =>
-            {
+            OpKind::FieldRead { field, .. } if field.name == "value" => {
+                Some((op.result.as_ref()?, field.taken_by_address))
+            }
+            OpKind::InteriorFieldRead { field, .. } if field.name == "value" => {
                 Some((op.result.as_ref()?, field.taken_by_address))
             }
             _ => None,
@@ -43288,9 +43296,10 @@ fn harvested_entry_strptr_field_load_emits_hlstr_and_annotates_somestring() {
     let mut hlstr_arg: Option<&Variable> = None;
     for op in &ops {
         match &op.kind {
-            OpKind::FieldRead { field, .. } | OpKind::InteriorFieldRead { field, .. }
-                if field.name == "key" =>
-            {
+            OpKind::FieldRead { field, .. } if field.name == "key" => {
+                field_res = op.result.as_ref();
+            }
+            OpKind::InteriorFieldRead { field, .. } if field.name == "key" => {
                 field_res = op.result.as_ref();
             }
             OpKind::Call { args, .. } if is_hlstr(&op.kind) => {
@@ -43453,9 +43462,10 @@ fn harvested_field_read<'a>(
     field_name: &str,
 ) -> Option<(&'a Variable, bool)> {
     ops.iter().find_map(|op| match &op.kind {
-        OpKind::FieldRead { field, .. } | OpKind::InteriorFieldRead { field, .. }
-            if field.name == field_name =>
-        {
+        OpKind::FieldRead { field, .. } if field.name == field_name => {
+            Some((op.result.as_ref()?, field.taken_by_address))
+        }
+        OpKind::InteriorFieldRead { field, .. } if field.name == field_name => {
             Some((op.result.as_ref()?, field.taken_by_address))
         }
         _ => None,
@@ -103661,9 +103671,10 @@ fn gcarray_item_by_value_struct_pointer_leaf_is_item_cast() {
                 OpKind::InteriorFieldRead { field, .. } if !write => {
                     Some((field.name.clone(), field.owner_root.clone()))
                 }
-                OpKind::FieldWrite { field, .. } | OpKind::InteriorFieldWrite { field, .. }
-                    if write =>
-                {
+                OpKind::FieldWrite { field, .. } if write => {
+                    Some((field.name.clone(), field.owner_root.clone()))
+                }
+                OpKind::InteriorFieldWrite { field, .. } if write => {
                     Some((field.name.clone(), field.owner_root.clone()))
                 }
                 _ => None,
@@ -105211,9 +105222,8 @@ fn assert_store_targets_original_parent(graph: &FunctionGraph, parent: &Variable
         .iter()
         .flat_map(|block| &block.operations)
         .any(|op| match &op.kind {
-            OpKind::FieldWrite { field, .. } | OpKind::InteriorFieldWrite { field, .. } => {
-                field.name == "hash"
-            }
+            OpKind::FieldWrite { field, .. } => field.name == "hash",
+            OpKind::InteriorFieldWrite { field, .. } => field.name == "hash",
             _ => false,
         });
     assert!(

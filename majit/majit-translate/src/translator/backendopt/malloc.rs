@@ -1105,7 +1105,7 @@ pub(crate) fn alloc_field_var_ll(graph: &mut FunctionGraph, ll: &LowLevelType) -
 }
 
 pub(crate) fn zero_linkarg_from_lltype(ll: &LowLevelType) -> LinkArg {
-    LinkArg::Const(Constant::with_concretetype(
+    LinkArg::from(Constant::with_concretetype(
         const_value_from_defl(ll),
         ll.clone(),
     ))
@@ -1195,8 +1195,8 @@ fn zero_linkarg(ty: &ValueType) -> LinkArg {
         }
     };
     match value_type_to_lltype(ty) {
-        Some(ll) => LinkArg::Const(Constant::with_concretetype(value, ll)),
-        None => LinkArg::Const(Constant::new(value)),
+        Some(ll) => LinkArg::from(Constant::with_concretetype(value, ll)),
+        None => LinkArg::from(value),
     }
 }
 
@@ -1790,7 +1790,7 @@ mod tests {
             OpKind::FieldWrite {
                 base: p.clone(),
                 field: field_a(),
-                value: LinkArg::Const(Constant::new(ConstValue::ByteStr(b"x".to_vec()))),
+                value: LinkArg::from(ConstValue::ByteStr(b"x".to_vec())),
                 ty: ValueType::Str,
             },
             false,
@@ -2796,11 +2796,9 @@ mod tests {
         let wide_default = &graph.block(entry).exits[0].args[0];
         assert!(matches!(
             wide_default,
-            LinkArg::Const(Constant {
-                value: ConstValue::Int128(0),
-                concretetype: Some(LowLevelType::SignedLongLongLong),
-                ..
-            })
+            LinkArg::Const(c)
+                if matches!(&c.value, ConstValue::Int128(0))
+                    && c.concretetype == Some(LowLevelType::SignedLongLongLong)
         ));
     }
 

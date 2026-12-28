@@ -710,7 +710,7 @@ fn rewrite_one_store(
                 kind: OpKind::InteriorFieldWrite {
                     base: v_ptr,
                     index: v_index,
-                    field: FieldDescriptor::new(field, None),
+                    field: Box::new(FieldDescriptor::new(field, None)),
                     value: LinkArg::Value(value.clone()),
                     item_ty,
                     array_type_id,
@@ -810,7 +810,7 @@ fn rewrite_one_load(
                 kind: OpKind::InteriorFieldRead {
                     base: v_ptr,
                     index: v_index,
-                    field: FieldDescriptor::new(field, None),
+                    field: Box::new(FieldDescriptor::new(field, None)),
                     item_ty: crate::model::load_through_ptr_item_ty(raw),
                     array_type_id: array_type_id_from_parent(&ip.ll_ptrtype.PARENTTYPE),
                     array: parent_array(&ip.ll_ptrtype.PARENTTYPE),
@@ -932,7 +932,7 @@ fn rewrite_one_field_read(
             kind: OpKind::InteriorFieldRead {
                 base: v_ptr,
                 index: v_index,
-                field: field.clone(),
+                field: Box::new(field.clone()),
                 item_ty: ty.clone(),
                 array_type_id: parent.as_ref().and_then(array_type_id_from_parent),
                 array: parent.as_ref().and_then(parent_array),
@@ -991,7 +991,7 @@ fn rewrite_one_field_write(
             kind: OpKind::InteriorFieldWrite {
                 base: v_ptr,
                 index: v_index,
-                field: field.clone(),
+                field: Box::new(field.clone()),
                 value: value.clone(),
                 item_ty: ty.clone(),
                 array_type_id: parent.as_ref().and_then(array_type_id_from_parent),
@@ -2622,7 +2622,6 @@ mod tests {
     /// that constant.
     #[test]
     fn element_field_write_of_const_int_keeps_constant_operand() {
-        use crate::flowspace::model::Constant;
         use crate::model::FieldDescriptor;
 
         let mut graph = FunctionGraph::new("take_slot_const");
@@ -2666,7 +2665,7 @@ mod tests {
             OpKind::FieldWrite {
                 base: interior,
                 field: FieldDescriptor::new("value", Some("Entry".into())),
-                value: LinkArg::Const(Constant::new(ConstValue::Int(1))),
+                value: LinkArg::from(ConstValue::Int(1)),
                 ty: ValueType::Int,
             },
             false,
