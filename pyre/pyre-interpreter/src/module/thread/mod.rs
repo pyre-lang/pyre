@@ -327,9 +327,14 @@ pub fn call_external_function<R>(f: impl FnOnce() -> R) -> (R, i32) {
 }
 
 /// `interp_has_threads` (`pylifecycle.c`): a non-daemon thread started
-/// through `start_joinable_thread` that `_shutdown` has not joined yet.
+/// through `start_joinable_thread` is still running. Only `_shutdown` empties
+/// the list, and nothing calls it when `threading` was never imported, so a
+/// finished handle found here does not count.
 pub fn has_shutdown_handles() -> bool {
-    !SHUTDOWN_HANDLES.lock().is_empty()
+    SHUTDOWN_HANDLES.lock().iter().any(|&handle| {
+        W_ThreadHandle::from_obj(handle as PyObjectRef)
+            .is_some_and(|handle| !lock_state(&handle.state).done)
+    })
 }
 
 pub fn set_finalizing() {
