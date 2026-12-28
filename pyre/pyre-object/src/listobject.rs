@@ -9716,6 +9716,60 @@ pub unsafe fn w_list_install_ascii_items(
     true
 }
 
+/// `AbstractUnwrappedStrategy.setslice` where the source has `slicelength`
+/// items and both lists use one storage: `delta == 0`, so the receiver keeps
+/// its block and nothing here can collect. Answers `false`, with both lists
+/// untouched, when the strategies differ or the storage is not one of these.
+/// # Safety
+/// `obj` and `w_other` are live lists, `w_other` holds `slicelength` items,
+/// `step` is positive when they are the same list, and `start + i * step` is in range of `obj` for
+/// every `i < slicelength`.
+pub unsafe fn w_list_setslice_same_length(
+    obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    w_other: PyObjectRef,
+) -> bool {
+    let list = obj as *mut W_ListObject;
+    let other = w_other as *const W_ListObject;
+    if (*list).strategy != (*other).strategy {
+        return false;
+    }
+    let len2 = slicelength as usize;
+    // `items[start] = other_items[i]; start += step`. `start` is not read after
+    // the last item, where the addition may wrap.
+    let mut start = start;
+    match (*list).strategy {
+        ListStrategy::Integer | ListStrategy::IntOrFloat => {
+            let other_items = (*other).int_items.as_slice().as_ptr();
+            let items = (*list).int_items.as_mut_slice().as_mut_ptr();
+            for i in 0..len2 {
+                *items.add(start as usize) = *other_items.add(i);
+                start = start.wrapping_add(step);
+            }
+        }
+        ListStrategy::Float => {
+            let other_items = (*other).float_items.as_slice().as_ptr();
+            let items = (*list).float_items.as_mut_slice().as_mut_ptr();
+            for i in 0..len2 {
+                *items.add(start as usize) = *other_items.add(i);
+                start = start.wrapping_add(step);
+            }
+        }
+        ListStrategy::Object => {
+            list_write_barrier(obj);
+            for i in 0..len2 {
+                let item = crate::object_array::items_block_get_ref((*other).items, i);
+                items_block_set_ref((*list).items, start as usize, item);
+                start = start.wrapping_add(step);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// listobject.py setslice — strategy-preserving.
 ///
 /// When replacement is a list with the same strategy, operates on typed

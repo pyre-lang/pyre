@@ -1433,20 +1433,6 @@ pub(crate) fn walk_live_frame_keyed_undo_cells(
     }
 }
 
-/// Record the element a walked eager list store displaces, for rollback
-/// when the walk does not commit its end state.
-pub(crate) fn fbw_store_journal_push(
-    list: pyre_object::PyObjectRef,
-    key: pyre_object::PyObjectRef,
-    displaced: pyre_object::PyObjectRef,
-) {
-    fbw_store_journal_root(list, key, displaced);
-    // gh#467: a journaled store still mutated the heap this iteration; the
-    // forward-flush gate counts it so a callee sub-walk that appends/setitems
-    // cannot be committed-then-re-executed (a double).
-    fbw_bump_executed_effect("store_journal");
-}
-
 /// Root `[list, key, displaced]` so a collecting setitem sub-walk forwards
 /// the original element.  Does not bump the effect odometer; the caller
 /// bumps on a successful store or pops on decline.
@@ -1477,7 +1463,9 @@ pub(crate) fn fbw_list_journal_push_append(list: pyre_object::PyObjectRef, lengt
             length_before,
         })
     });
-    // gh#467: see `fbw_store_journal_push`.
+    // gh#467: a journaled effect still mutated the heap this iteration; the
+    // forward-flush gate counts it so a callee sub-walk that appends/setitems
+    // cannot be committed-then-re-executed (a double).
     fbw_bump_executed_effect("list_append");
 }
 
@@ -1616,7 +1604,7 @@ pub(crate) fn fbw_cell_store_journal_push(cell: pyre_object::PyObjectRef, intval
             before: intvalue_before,
         })
     });
-    // gh#467: see `fbw_store_journal_push`.
+    // gh#467: see `fbw_list_journal_push_append`.
     fbw_bump_executed_effect("cell_store_journal");
 }
 

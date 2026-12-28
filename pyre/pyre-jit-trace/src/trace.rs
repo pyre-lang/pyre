@@ -9279,8 +9279,9 @@ mod tests {
     /// a store-journal effect; no published continuation rolls it back.
     fn aborting_walk_list_after_journal(publish: bool) -> i64 {
         use crate::jitcode_dispatch::{
-            DispatchError, LatchedSingleFrameBlackhole, fbw_store_journal_push,
-            fbw_store_journal_reset, relatch_single_frame_blackhole, reset_single_frame_blackhole,
+            DispatchError, LatchedSingleFrameBlackhole, fbw_bump_executed_effect,
+            fbw_store_journal_reset, fbw_store_journal_root, relatch_single_frame_blackhole,
+            reset_single_frame_blackhole,
         };
         use crate::state::PyreSym;
         use majit_ir::OpRef;
@@ -9360,7 +9361,8 @@ mod tests {
         let stored = pyre_object::gc_roots::pin_root(w_int_new(99));
         assert!(unsafe { w_list_setitem(list, 0, stored) });
         fbw_store_journal_reset();
-        fbw_store_journal_push(list, key_box, displaced);
+        fbw_store_journal_root(list, key_box, displaced);
+        fbw_bump_executed_effect("store_journal");
 
         if publish {
             let latch_jc =

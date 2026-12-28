@@ -6195,7 +6195,8 @@ pub(crate) unsafe fn setitem_list(
     let mut index = index;
     let mut value = value;
     if is_slice(index) {
-        return setitem_list_slice(obj, index, value);
+        setitem_list_slice(obj, index, value)?;
+        return Ok(w_none());
     }
     // `descr_setitem`: getindex_w(index, IndexError, "list") — coercion
     // inlined for the same rtyper reason as `getitem_list`.
@@ -6244,140 +6245,132 @@ pub(crate) unsafe fn setitem_list(
     }
 }
 
+/// `listobject.py descr_setitem`, the `W_SliceObject` arm.
+///
+/// [3.15-spec] `list_ass_subscript_lock_held` (v3.15.0 Objects/listobject.c)
+/// unpacks the slice, materializes the source, and only then adjusts the
+/// bounds to the live length: reading the source can resize `obj`.
+/// listobject.py adjusts them before `listview`.
 #[inline(never)]
 pub unsafe fn setitem_list_slice(
-    obj: PyObjectRef,
-    index: PyObjectRef,
-    value: PyObjectRef,
-) -> PyResult {
-    // `STORE_SUBSCR` pops all three operands off the value stack before
-    // dispatching here, so the frame no longer roots any of them and each is a
-    // bare address. Every step below can collect — `slice_unpack` honors
-    // `__index__`, `collect_iterable` runs the iterable's own Python code, and
-    // both list constructors allocate — so publish the operands on the shadow
-    // stack first and read each one back after any step that can collect.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, value, index]);
-    let value_slot = obj_slot + 1;
-    let index_slot = obj_slot + 2;
-    // CPython 3.14 `list_ass_subscript_lock_held`: unpack the slice first,
-    // materialize the replacement next, and only then adjust the bounds
-    // against the list's live length. Materializing an arbitrary iterable may
-    // mutate `obj` (gh-120384), so using its earlier length is incorrect.
-    let index = pyre_object::gc_roots::shadow_stack_get(index_slot);
-    let (raw_start, raw_stop, step) = crate::sliceobject::slice_unpack(
-        w_slice_get_start(index),
-        w_slice_get_stop(index),
-        w_slice_get_step(index),
-    )?;
-    // PyPy listobject.py:709-714 wraps non-list iterables into a temporary
-    // W_ListObject so the strategy-aware setslice path sees a list operand.
-    // CPython additionally protects `a[::-1] = a` with a shallow copy.
-    let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    let value = pyre_object::gc_roots::shadow_stack_get(value_slot);
-    let w_other = if obj == value {
-        let items = pyre_object::listobject::w_list_items_copy_as_vec_mode(
-            value,
-            majit_metainterp::jit::we_are_jitted(),
-        );
-        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        crate::runtime_ops::obj_or_memory_error(pyre_object::listobject::w_list_new(items))?
-    } else if pyre_object::is_list(value) {
+    mut obj: PyObjectRef,
+    mut index: PyObjectRef,
+    mut value: PyObjectRef,
+) -> Result<(), PyError> {
+    let (start, stop, step) = pyre_object::with_roots!(obj, index, value => {
+        crate::sliceobject::slice_unpack(
+            w_slice_get_start(index),
+            w_slice_get_stop(index),
+            w_slice_get_step(index),
+        )
+    })?;
+    let w_other = if std::ptr::eq(obj, value) || pyre_object::pyobject::is_exact_list(value) {
         value
     } else {
-        let items = crate::builtins::collect_iterable(value)?;
-        crate::runtime_ops::obj_or_memory_error(pyre_object::listobject::w_list_new(items))?
+        pyre_object::with_roots!(obj, value => setslice_sequence(value))?
     };
-    let other_slot = pyre_object::gc_roots::shadow_stack_len();
-    let w_other = pyre_object::gc_roots::pin_root(w_other);
-    let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     let len = w_list_len(obj) as i64;
-    let (start, stop, step, slicelength) =
-        crate::sliceobject::slice_adjust_indices(raw_start, raw_stop, step, len);
-    if step == 1 {
-        let s_lo = start.max(0) as usize;
-        // listobject.py passes `(start, step, slicelength)` to `setslice`;
-        // its contiguous replacement range is therefore
-        // `start..start+slicelength`.  A normalized slice such as `5:2`
-        // has zero length and inserts/deletes at 5, rather than forming the
-        // invalid Rust range `5..2`.
-        let s_hi = stop.max(start).max(0) as usize;
-        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-        let w_other = pyre_object::gc_roots::shadow_stack_get(other_slot);
-        pyre_object::listobject::w_list_setslice_mode(
-            obj,
-            s_lo,
-            s_hi,
-            w_other,
-            majit_metainterp::jit::we_are_jitted(),
-        )
-        .map_err(|_| {
-            if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                crate::runtime_ops::fetch_memory_error()
-            } else {
-                panic!("w_other is always a valid list")
+    let (start, _stop, step, slicelength) =
+        crate::sliceobject::slice_adjust_indices(start, stop, step, len);
+    list_setslice(obj, start, step, slicelength, w_other)
+}
+
+/// `listobject.py descr_setitem`: `W_ListObject(space, space.listview(w_any))`.
+///
+/// [3.15-spec] `list_ass_subscript_lock_held` (v3.15.0 Objects/listobject.c)
+/// uses `PySequence_Fast`: a list or tuple subclass is read through its own
+/// `__iter__`, and a TypeError raised while obtaining the iterator is
+/// replaced. listobject.py reads every `W_ListObject` directly and keeps the
+/// error of `listview`.
+fn setslice_sequence(value: PyObjectRef) -> PyResult {
+    let mut w_iterable = if unsafe { pyre_object::pyobject::is_exact_tuple(value) } {
+        value
+    } else {
+        match iter(value) {
+            Ok(w_iter) => w_iter,
+            Err(e) if e.kind == PyErrorKind::TypeError => {
+                return Err(PyError::type_error(
+                    "must assign iterable to extended slice",
+                ));
             }
-        })?;
-        return Ok(w_none());
-    }
-    // Extended slice: `pypy/objspace/std/listobject.py
-    // W_ListObject.descr_setitem` enforces equal length
-    // ("attempt to assign sequence of size %d to extended
-    // slice of size %d") and writes positions in order.
-    let mut indices = Vec::with_capacity(slicelength as usize);
-    let mut i = start;
-    for n in 0..slicelength {
-        indices.push(i);
-        // Do not compute an unused successor: `step` may have been clamped
-        // from an arbitrarily large Python integer to i64::MAX.
-        if n + 1 < slicelength {
-            i += step;
+            Err(e) => return Err(e),
         }
+    };
+    let mut w_other = pyre_object::with_roots!(w_iterable => pyre_object::w_list_new_empty());
+    if w_other.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
     }
-    let w_other = pyre_object::gc_roots::shadow_stack_get(other_slot);
-    let other_len = pyre_object::w_list_len(w_other);
-    if other_len != indices.len() {
-        return Err(PyError::new(
-            PyErrorKind::ValueError,
-            format!(
-                "attempt to assign sequence of size {} to extended slice of size {}",
-                other_len,
-                indices.len()
-            ),
-        ));
-    }
-    // Walked by index rather than `.iter().enumerate()`: `Enumerate::next` is
-    // an unregistered foreign leaf that stops this graph, and the position is
-    // already needed as `k`.  `listobject.py setitem__List_ANY_ANY`'s extended
-    // arm spells the same walk as a plain `range` loop.
-    let mut k = 0usize;
-    while k < indices.len() {
-        let idx = indices[k];
-        // A store can switch the receiver's strategy, and that allocates, so
-        // both lists are re-read from their slots on every iteration and the
-        // item is published before the store that may collect. The item's slot
-        // is bracketed per iteration, or a long extended slice would push one
-        // root per element and never pop them.
-        let _item_roots = pyre_object::gc_roots::push_roots();
-        let w_other = pyre_object::gc_roots::shadow_stack_get(other_slot);
-        let item =
-            pyre_object::w_list_getitem(w_other, k as i64).expect("k < other_len by construction");
-        let item_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(item);
-        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-        let item = pyre_object::gc_roots::shadow_stack_get(item_slot);
-        if !pyre_object::w_list_setitem(obj, idx, item) {
-            return if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                Err(crate::runtime_ops::fetch_memory_error())
-            } else {
-                Err(PyError::index_error("list assignment index out of range"))
+    pyre_object::with_roots!(w_other, w_iterable => {
+        crate::type_methods::list_extend_items(w_other, w_iterable)
+    })?;
+    Ok(w_other)
+}
+
+/// `W_ListObject.setslice`: `strategy.setslice(w_list, start, step,
+/// slicelength, w_other)`. A trace calls it, because the strategy bodies
+/// loop over the items.
+pub(crate) fn list_setslice(
+    mut obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    mut w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    unsafe {
+        let len2 = w_list_len(w_other) as i64;
+        if len2 == slicelength {
+            if step < 0 && std::ptr::eq(obj, w_other) {
+                // `other_items is items and step is < 0`: `items.reverse()`.
+                pyre_object::listobject::w_list_reverse(obj);
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+                return Ok(());
+            }
+            if pyre_object::listobject::w_list_setslice_same_length(
+                obj,
+                start,
+                step,
+                slicelength,
+                w_other,
+            ) {
+                return Ok(());
+            }
+        } else if step != 1 {
+            // No resize for extended slices.
+            return Err(PyError::value_error(format!(
+                "attempt to assign sequence of size {len2} to extended slice of size {slicelength}"
+            )));
+        }
+        if step == 1 {
+            return pyre_object::listobject::w_list_setslice(
+                obj,
+                start as usize,
+                (start + slicelength) as usize,
+                w_other,
+            )
+            .map_err(|_| crate::runtime_ops::fetch_memory_error());
+        }
+        let mut i = 0;
+        while i < len2 {
+            // Wrapping an unboxed item allocates, and so does the store when
+            // it switches the strategy of the receiver.
+            let item = pyre_object::with_roots!(obj, w_other => w_list_getitem(w_other, i));
+            let stored = match item {
+                Some(mut item) if !item.is_null() => {
+                    pyre_object::with_roots!(obj, w_other, item => {
+                        w_list_setitem(obj, start + i * step, item)
+                    })
+                }
+                _ => false,
             };
+            if !stored {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            i += 1;
         }
-        k += 1;
+        Ok(())
     }
-    Ok(w_none())
 }
 
 /// Resolve a sequence subscript index (`getindex_w(index, IndexError, descr)`):
