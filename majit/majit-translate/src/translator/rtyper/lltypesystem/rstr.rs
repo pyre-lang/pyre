@@ -3828,7 +3828,7 @@ pub(crate) fn build_copy_contents_helper_graph(
     let sizeof_char = llmemory::sizeof(&char_tp, None).map_err(TyperError::message)?;
 
     let signed_offset = |off: llmemory::AddressOffset| {
-        constant_with_lltype(ConstValue::AddressOffset(off), LowLevelType::Signed)
+        constant_with_lltype(ConstValue::address_offset(off), LowLevelType::Signed)
     };
     let push = |block: &BlockRef, op: &str, args: Vec<Hlvalue>, result: Variable| {
         block.borrow_mut().operations.push(SpaceOperation::new(
@@ -4225,7 +4225,7 @@ fn build_copy_raw_to_string_helper_graph(
     );
 
     let signed_offset = |off: llmemory::AddressOffset| {
-        constant_with_lltype(ConstValue::AddressOffset(off), LowLevelType::Signed)
+        constant_with_lltype(ConstValue::address_offset(off), LowLevelType::Signed)
     };
     let genop = |op: &str, args: Vec<Hlvalue>, result: LowLevelType| {
         let v_result = variable_with_lltype("v", result);

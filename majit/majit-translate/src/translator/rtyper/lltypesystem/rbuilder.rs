@@ -562,7 +562,7 @@ fn build_ll_shrink_array_helper_graph(
         );
         for offset in &offsets {
             let c_offset = constant_with_lltype(
-                ConstValue::AddressOffset(offset.clone()),
+                ConstValue::address_offset(offset.clone()),
                 LowLevelType::Signed,
             );
             adr = genop(
@@ -5675,7 +5675,7 @@ fn build_ll_arrayclear_helper_graph_with_array(
         "adr_add",
         vec![
             Hlvalue::Variable(adr),
-            constant_with_lltype(ConstValue::AddressOffset(offset), LowLevelType::Signed),
+            constant_with_lltype(ConstValue::address_offset(offset), LowLevelType::Signed),
         ],
         Hlvalue::Variable(dest_addr.clone()),
     ));

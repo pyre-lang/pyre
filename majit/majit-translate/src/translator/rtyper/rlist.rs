@@ -8103,7 +8103,7 @@ fn emit_get_raw_buf(
         "adr_add",
         vec![
             Hlvalue::Variable(adr),
-            constant_with_lltype(ConstValue::AddressOffset(ofs), LowLevelType::Signed),
+            constant_with_lltype(ConstValue::address_offset(ofs), LowLevelType::Signed),
         ],
         Hlvalue::Variable(buf.clone()),
     ));

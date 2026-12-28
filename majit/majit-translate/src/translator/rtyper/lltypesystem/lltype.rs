@@ -3960,28 +3960,36 @@ pub struct _ptr {
 ///    and `_func.__eq__`'s structural dict comparison for Func).
 impl PartialEq for _ptr {
     fn eq(&self, other: &Self) -> bool {
-        let self_resolved = self._resolved_ptr();
-        let other_resolved = other._resolved_ptr();
-        if self_resolved._TYPE != other_resolved._TYPE {
-            panic!(
-                "comparing {:?} and {:?}",
-                self_resolved._TYPE, other_resolved._TYPE
-            );
-        }
-        // `self._obj == other._obj` (lltype.py): `_obj` is `_getobj(
-        // check=True)`, so the freed-storage `_check()` runs as part of the
-        // comparison. A `DelayedPointer` on either side falls back to `_ptr`
-        // identity (`return self is other`, lltype.py).
-        match (self_resolved._getobj(true), other_resolved._getobj(true)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => self._identity == other._identity,
-        }
+        self._try_eq(other)
+            .unwrap_or_else(|exception| panic!("{exception}"))
     }
 }
 
 impl Eq for _ptr {}
 
 impl _ptr {
+    /// `_abstract_ptr.__eq__`, with the name of the exception class, `": "`
+    /// and `str(e)` for what it raises.
+    pub(crate) fn _try_eq(&self, other: &Self) -> Result<bool, String> {
+        let self_resolved = self._resolved_ptr();
+        let other_resolved = other._resolved_ptr();
+        if self_resolved._TYPE != other_resolved._TYPE {
+            return Err(format!(
+                "TypeError: comparing {:?} and {:?}",
+                self_resolved._TYPE, other_resolved._TYPE
+            ));
+        }
+        // `self._obj == other._obj` (lltype.py): `_obj` is `_getobj(
+        // check=True)`, so the freed-storage `_check()` runs as part of the
+        // comparison. A `DelayedPointer` on either side falls back to `_ptr`
+        // identity (`return self is other`, lltype.py).
+        let obj = self_resolved._try_getobj(true)?;
+        Ok(match (obj, other_resolved._try_getobj(true)?) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => self._identity == other._identity,
+        })
+    }
+
     pub fn new(_TYPE: Ptr, _obj0: Result<Option<_ptr_obj>, DelayedPointer>) -> Self {
         Self::new_with_solid(_TYPE, _obj0, false)
     }
@@ -4139,28 +4147,31 @@ impl _ptr {
     /// pointer is `Ok(None)`; a delayed pointer is `Err(DelayedPointer)`.
     /// The `_obj` property is `_getobj(check=True)`.
     fn _getobj(&self, check: bool) -> Result<Option<_ptr_obj>, DelayedPointer> {
+        self._try_getobj(check)
+            .unwrap_or_else(|exception| panic!("{exception}"))
+    }
+
+    /// [`Self::_getobj`] with the `RuntimeError` as a result.
+    fn _try_getobj(&self, check: bool) -> Result<Result<Option<_ptr_obj>, DelayedPointer>, String> {
         let resolved = self._resolved_ptr();
-        match resolved._obj0 {
-            PtrObj::Null => Ok(None),
-            PtrObj::Delayed(_) => Err(DelayedPointer),
-            PtrObj::Strong(obj) => {
-                if check {
-                    obj._check();
-                }
-                Ok(Some(obj))
-            }
+        let obj = match resolved._obj0 {
+            PtrObj::Null => return Ok(Ok(None)),
+            PtrObj::Delayed(_) => return Ok(Err(DelayedPointer)),
+            PtrObj::Strong(obj) => obj,
             // `obj = obj()` upgrades the weakref; a `None` upgrade is
             // `RuntimeError("accessing already garbage collected %r")`.
-            PtrObj::Weak(w) => match w.upgrade() {
-                None => panic!("accessing already garbage collected {:?}", resolved._TYPE),
-                Some(obj) => {
-                    if check {
-                        obj._check();
-                    }
-                    Ok(Some(obj))
-                }
-            },
+            PtrObj::Weak(w) => w.upgrade().ok_or_else(|| {
+                format!(
+                    "RuntimeError: accessing already garbage collected {:?}",
+                    resolved._TYPE
+                )
+            })?,
+        };
+        if check {
+            obj._try_check()
+                .map_err(|message| format!("RuntimeError: {message}"))?;
         }
+        Ok(Ok(Some(obj)))
     }
 
     /// The resolved `_obj0` in the old `Result<Option<_ptr_obj>,
@@ -9178,7 +9189,7 @@ mod tests {
 
     #[test]
     fn signed_contains_address_offset_symbolic() {
-        let offset = ConstValue::AddressOffset(
+        let offset = ConstValue::address_offset(
             crate::translator::rtyper::lltypesystem::llmemory::AddressOffset::ItemOffset(
                 crate::translator::rtyper::lltypesystem::llmemory::ItemOffset {
                     TYPE: LowLevelType::Signed,

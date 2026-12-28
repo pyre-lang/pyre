@@ -45,9 +45,12 @@ use malachite_bigint::BigInt;
 
 use super::flowcontext::{FlowContextError, FlowingError};
 use super::model::{
-    ConstValue, Constant, Hlvalue, SpaceOperation, Variable, host_class_mro_lookup,
+    ConstValue, Constant, Hlvalue, SpaceOperation, Variable, const_value_variant_name,
+    host_class_mro_lookup,
 };
 use crate::rlib::rstack::stack_check;
+use crate::translator::rtyper::lltypesystem::llmemory::cast_int_to_adr;
+use crate::translator::rtyper::lltypesystem::lltype::_address;
 
 /// RPython `NOT_REALLY_CONST` (operation.py). Maps a module
 /// qualname to the set of attribute names that are *real* constants
@@ -2419,8 +2422,13 @@ fn eq_const(a: &ConstValue, b: &ConstValue) -> Result<bool, NoResult> {
             .and_then(|n| cmp_rint_float(n, f64::from_bits(bits)))
             .is_some_and(|o| o.is_eq())
     };
+    if may_define_eq(a) || may_define_eq(b) {
+        return Err(NoResult::UserMethod);
+    }
+    if let Some(equal) = lowlevel_eq(a, b) {
+        return equal.map_err(NoResult::Raises);
+    }
     match (a, b) {
-        _ if may_define_eq(a) || may_define_eq(b) => Err(NoResult::UserMethod),
         (C::Float(x), C::Float(y)) => Ok(f64::from_bits(*x) == f64::from_bits(*y)),
         (C::Float(bits), other) | (other, C::Float(bits)) => Ok(float_eq(*bits, other)),
         (C::ByteStr(s), u @ (C::UniStr(_) | C::UniChar(_)))
@@ -2439,6 +2447,77 @@ fn eq_const(a: &ConstValue, b: &ConstValue) -> Result<bool, NoResult> {
         (C::Dict(_) | C::ModuleDict(_), C::Dict(_) | C::ModuleDict(_)) => dict_eq_const(a, b),
         _ => Ok(a == b),
     }
+}
+
+/// `a == b` when one of them is a low-level pointer or a `Symbolic`; `None`
+/// when neither is. `Err` is the exception: the name of its class, `": "` and
+/// `str(e)`.
+pub(crate) fn lowlevel_eq(a: &ConstValue, b: &ConstValue) -> Option<Result<bool, String>> {
+    use ConstValue as C;
+    Some(match (a, b) {
+        // `LowLevelType.__eq__` has an answer for every object.
+        (C::LowLevelType(_), C::LLPtr(_) | C::AddressAsInt(_) | C::AddressOffset(_)) => Ok(false),
+        (C::LLPtr(x), C::LLPtr(y)) => x._try_eq(y),
+        (C::LLPtr(_), other) => Err(comparing_pointer_with(other)),
+        (C::AddressAsInt(x), other) | (other, C::AddressAsInt(x)) => {
+            cast_int_const_to_adr(other).map(|adr| adr.is_some_and(|adr| **x == adr))
+        }
+        (other, C::LLPtr(_)) => Err(comparing_pointer_with(other)),
+        (C::AddressOffset(_), _) if a.object_is(b) => Ok(true),
+        (C::AddressOffset(_), _) => Err(comparing_symbolics(a, b)),
+        (_, C::AddressOffset(_)) => Err(comparing_symbolics(b, a)),
+        _ => return None,
+    })
+}
+
+/// `type(v).__name__` for a message.
+fn type_name(v: &ConstValue) -> &'static str {
+    builtin_type_name(v).unwrap_or_else(|| const_value_variant_name(v))
+}
+
+/// `_abstract_ptr.__eq__` (`lltype.py`) with an object that is no pointer.
+fn comparing_pointer_with(other: &ConstValue) -> String {
+    format!(
+        "TypeError: comparing pointer with '{}' object",
+        type_name(other)
+    )
+}
+
+/// `Symbolic.__cmp__` (`rlib/objectmodel.py`) with another object.
+fn comparing_symbolics(symbolic: &ConstValue, other: &ConstValue) -> String {
+    let reprs = const_repr(symbolic).and_then(|a| Ok((a, const_repr(other)?)));
+    match reprs {
+        Ok((a, b)) => format!("TypeError: Symbolics cannot be compared! ({a}, {b})"),
+        Err(exception) => exception,
+    }
+}
+
+/// `cast_int_to_adr(v)` (`llmemory.py`). `None` is the address of an integer
+/// that no constant address holds.
+fn cast_int_const_to_adr(v: &ConstValue) -> Result<Option<_address>, String> {
+    if let ConstValue::AddressAsInt(adr) = v {
+        return Ok(Some((**adr).clone()));
+    }
+    // `oddint == 0`, then `oddint & 1` (`cast_int_to_ptr`).
+    let zero = ConstValue::Int(0);
+    let is_zero = match lowlevel_eq(v, &zero) {
+        Some(equal) => equal?,
+        None => v.python_eq(&zero),
+    };
+    if is_zero {
+        return Ok(Some(_address::Null));
+    }
+    let Some(n) = v.python_int_eq_key() else {
+        return Err(format!(
+            "TypeError: unsupported operand type(s) for &: '{}' and 'int'",
+            type_name(v)
+        ));
+    };
+    if !n.bit(0) {
+        // `ll2ctypes._int2obj[int]`
+        return Err(format!("KeyError: {n}"));
+    }
+    Ok(i64::try_from(&n).ok().and_then(cast_int_to_adr))
 }
 
 /// `space.eq_w` of two items of a container: `x is y or x == y`. Two floats
@@ -6322,7 +6401,7 @@ mod tests {
         assert_always_raises(OpKind::Contains, vec![latin(), ci(1)], "TypeError");
         let unhashable = c(ConstValue::List(Arc::new(items())));
         assert_always_raises(OpKind::Contains, vec![dict(), unhashable], "TypeError");
-        let symbolic = ConstValue::AddressOffset(
+        let symbolic = ConstValue::address_offset(
             crate::translator::rtyper::lltypesystem::llmemory::AddressOffset::ItemOffset(
                 crate::translator::rtyper::lltypesystem::llmemory::ItemOffset {
                     TYPE: crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
@@ -6335,6 +6414,76 @@ mod tests {
             const_contains(&args).unwrap_err(),
             "TypeError: Symbolics are not hashable! <ItemOffset <Signed> 1>"
         );
+    }
+
+    #[test]
+    fn low_level_pointers_and_symbolics_compare_as_their_eq_says() {
+        use crate::translator::rtyper::lltypesystem::llmemory::{
+            AddressOffset, ItemOffset, cast_ptr_to_adr,
+        };
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            _ptr, LowLevelType, MallocFlavor, Struct, malloc,
+        };
+        let new = |name: &str| {
+            let s = LowLevelType::Struct(Box::new(Struct::gc(name, vec![])));
+            malloc(s, None, MallocFlavor::Gc, true).unwrap()
+        };
+        let ptr = |p: &_ptr| ConstValue::LLPtr(Box::new(p.clone()));
+        let eq = |a: &ConstValue, b: &ConstValue| known(eq_const(a, b));
+        let raises = |a: &ConstValue, b: &ConstValue, message: &str| {
+            let exception = eq(a, b).unwrap_err();
+            assert!(exception.starts_with(message), "{exception}");
+        };
+        let int = ConstValue::Int;
+
+        // Another pointer to the same container is equal.
+        let p = new("s");
+        let again = _ptr::new(p._TYPE.clone(), Ok(Some(p._obj().unwrap())));
+        assert_ne!(p._hashable_identity(), again._hashable_identity());
+        assert_eq!(eq(&ptr(&p), &ptr(&again)), Ok(Some(true)));
+        let tuple = |v: &ConstValue| ConstValue::tuple(vec![v.clone()]);
+        assert_eq!(eq(&tuple(&ptr(&p)), &tuple(&ptr(&again))), Ok(Some(true)));
+        assert_eq!(eq(&ptr(&p), &ptr(&new("s"))), Ok(Some(false)));
+        raises(&ptr(&p), &ptr(&new("t")), "TypeError: comparing ");
+        let with_int = "TypeError: comparing pointer with 'int' object";
+        raises(&ptr(&p), &int(0), with_int);
+        raises(&int(0), &ptr(&p), with_int);
+        let signed = ConstValue::LowLevelType(Box::new(LowLevelType::Signed));
+        assert_eq!(eq(&signed, &ptr(&p)), Ok(Some(false)));
+
+        let offset = || {
+            ConstValue::address_offset(AddressOffset::ItemOffset(ItemOffset {
+                TYPE: LowLevelType::Signed,
+                repeat: 1,
+            }))
+        };
+        let (x, y) = (offset(), offset());
+        assert_eq!(eq(&x, &x.clone()), Ok(Some(true)));
+        assert_eq!(eq(&tuple(&x), &tuple(&x)), Ok(Some(true)));
+        let symbolics = "TypeError: Symbolics cannot be compared! (<ItemOffset <Signed> 1>, ";
+        raises(&x, &y, &format!("{symbolics}<ItemOffset <Signed> 1>)"));
+        raises(&tuple(&x), &tuple(&y), symbolics);
+        raises(&int(8), &x, &format!("{symbolics}8)"));
+
+        // `AddressAsInt.__eq__` casts the other operand to an address.
+        let null = ConstValue::address_as_int(_address::Null);
+        let adr = ConstValue::address_as_int(cast_ptr_to_adr(&p));
+        assert_eq!(eq(&null, &int(0)), Ok(Some(true)));
+        assert_eq!(eq(&ConstValue::Bool(false), &null), Ok(Some(true)));
+        assert_eq!(eq(&ConstValue::float(0.0), &null), Ok(Some(true)));
+        assert_eq!(eq(&null, &int(1)), Ok(Some(false)));
+        assert_eq!(eq(&adr, &int(0)), Ok(Some(false)));
+        assert_eq!(
+            eq(&adr, &ConstValue::address_as_int(cast_ptr_to_adr(&again))),
+            Ok(Some(true))
+        );
+        raises(&adr, &int(4), "KeyError: 4");
+        raises(
+            &adr,
+            &ConstValue::None,
+            "TypeError: unsupported operand type(s) for &: 'NoneType' and 'int'",
+        );
+        raises(&adr, &x, symbolics);
     }
 
     #[test]

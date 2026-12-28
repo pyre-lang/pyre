@@ -1611,7 +1611,7 @@ fn sizeof_offset(ty: &LowLevelType, n: Option<i64>) -> Result<AddressOffset, Str
 /// sizeof(TYPE))` accepts the result because `AddressOffset.lltype() ==
 /// Signed` (matching RPython's `typeOf(Symbolic) -> val.lltype()`).
 pub fn sizeof(ty: &LowLevelType, n: Option<i64>) -> Result<ConstValue, String> {
-    Ok(ConstValue::AddressOffset(sizeof_offset(ty, n)?))
+    Ok(ConstValue::address_offset(sizeof_offset(ty, n)?))
 }
 
 /// `llmemory.dead_wref` (llmemory.py) — `_wref(None)._as_ptr()`, the
@@ -2267,7 +2267,7 @@ mod tests {
         // llmemory.py `sizeof(TYPE) -> ItemOffset(TYPE)`.
         assert_eq!(
             sizeof(&LowLevelType::Signed, None),
-            Ok(ConstValue::AddressOffset(item(LowLevelType::Signed, 1)))
+            Ok(ConstValue::address_offset(item(LowLevelType::Signed, 1)))
         );
     }
 
@@ -2290,7 +2290,7 @@ mod tests {
         ]);
         assert_eq!(
             sizeof(&array_ty, Some(3)),
-            Ok(ConstValue::AddressOffset(expected))
+            Ok(ConstValue::address_offset(expected))
         );
     }
 
@@ -2375,7 +2375,7 @@ mod tests {
         ]);
         assert_eq!(
             sizeof(&chars, Some(3)),
-            Ok(ConstValue::AddressOffset(expected))
+            Ok(ConstValue::address_offset(expected))
         );
     }
 

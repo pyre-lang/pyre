@@ -2678,12 +2678,12 @@ impl LLFrame {
         match (&vals[0], &vals[1]) {
             (LLValue::Const(ConstValue::AddressOffset(off)), LLValue::Int(n))
             | (LLValue::Int(n), LLValue::Const(ConstValue::AddressOffset(off))) => {
-                let scaled = off.clone().mul(*n).ok_or_else(|| TaskError {
+                let scaled = (**off).clone().mul(*n).ok_or_else(|| TaskError {
                     message: format!(
                         "opimpl.py op_int_mul: ItemOffset.__mul__ declined for {off:?} * {n}"
                     ),
                 })?;
-                Ok(LLValue::Const(ConstValue::AddressOffset(scaled)))
+                Ok(LLValue::Const(ConstValue::address_offset(scaled)))
             }
             (a, b) => Ok(LLValue::Int(
                 a.as_i64("int_mul")?.wrapping_mul(b.as_i64("int_mul")?),

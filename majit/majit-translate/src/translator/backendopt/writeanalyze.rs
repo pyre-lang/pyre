@@ -758,7 +758,7 @@ mod tests {
                 Hlvalue::Variable(Variable::named("base")),
                 Hlvalue::Variable(Variable::named("idx")),
                 Hlvalue::Variable(Variable::named("scale")),
-                Hlvalue::Constant(Constant::new(ConstValue::AddressOffset(ofs))),
+                Hlvalue::Constant(Constant::new(ConstValue::address_offset(ofs))),
             ],
             Hlvalue::Variable(Variable::named("r")),
         );

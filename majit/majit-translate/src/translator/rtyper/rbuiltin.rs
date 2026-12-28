@@ -3571,7 +3571,7 @@ pub fn rtype_offsetof(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RT
     };
     let field = String::from_utf8_lossy(field);
     let offset = llmemory::offsetof(TYPE, &field).map_err(TyperError::message)?;
-    let c = HighLevelOp::inputconst(&LowLevelType::Signed, &ConstValue::AddressOffset(offset))?;
+    let c = HighLevelOp::inputconst(&LowLevelType::Signed, &ConstValue::address_offset(offset))?;
     Ok(Some(Hlvalue::Constant(c)))
 }
 
@@ -7057,13 +7057,14 @@ pub(crate) mod tests {
         // `hop.inputconst(lltype.Signed, ...)` — the carrier lltype is Signed.
         assert_eq!(c.concretetype, Some(LowLevelType::Signed));
         // The value is the symbolic `FieldOffset(rpy_string, 'chars')`.
-        match c.value {
-            ConstValue::AddressOffset(AddressOffset::FieldOffset(f)) => {
-                assert_eq!(f.fldname, "chars");
-                assert_eq!(f.TYPE, str_ty);
-            }
-            other => panic!("expected a FieldOffset, got {other:?}"),
-        }
+        let ConstValue::AddressOffset(offset) = &c.value else {
+            panic!("expected an AddressOffset, got {:?}", c.value);
+        };
+        let AddressOffset::FieldOffset(f) = &**offset else {
+            panic!("expected a FieldOffset, got {offset:?}");
+        };
+        assert_eq!(f.fldname, "chars");
+        assert_eq!(f.TYPE, str_ty);
     }
 
     #[test]

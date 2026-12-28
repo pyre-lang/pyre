@@ -1802,10 +1802,10 @@ pub fn op_adr_add(args: &[ConstValue]) -> Option<ConstValue> {
 pub fn op_adr_sub(args: &[ConstValue]) -> Option<ConstValue> {
     match args {
         [ConstValue::LLAddress(addr), ConstValue::AddressOffset(off)] => {
-            let neg = off.clone().neg()?;
+            let neg = (**off).clone().neg()?;
             op_adr_add(&[
                 ConstValue::LLAddress(addr.clone()),
-                ConstValue::AddressOffset(neg),
+                ConstValue::address_offset(neg),
             ])
         }
         // `fakeaddress.__sub__`: a plain `0` offset returns self
@@ -3150,7 +3150,7 @@ mod tests {
         // `arrayadr + ArrayItemsOffset(ARRAY)` → pointer to item 0.
         let arrayadr = ConstValue::LLAddress(_address::Fake(Box::new(arrayptr.clone())));
         let items_off =
-            ConstValue::AddressOffset(AddressOffset::ArrayItemsOffset(ArrayItemsOffset(array_ty)));
+            ConstValue::address_offset(AddressOffset::ArrayItemsOffset(ArrayItemsOffset(array_ty)));
         let Some(ConstValue::LLAddress(_address::Fake(item0ptr))) = f_add(&[arrayadr, items_off])
         else {
             panic!("ArrayItemsOffset fold must yield a fake address");
@@ -3158,7 +3158,7 @@ mod tests {
 
         // `firstitemadr + ItemOffset(ITEM, 1)` → pointer to item 1.
         let item0adr = ConstValue::LLAddress(_address::Fake(item0ptr));
-        let item_off = ConstValue::AddressOffset(AddressOffset::ItemOffset(ItemOffset {
+        let item_off = ConstValue::address_offset(AddressOffset::ItemOffset(ItemOffset {
             TYPE: item_ty,
             repeat: 1,
         }));
@@ -3181,7 +3181,7 @@ mod tests {
         assert_eq!(
             op_adr_add(&[
                 ConstValue::LLAddress(_address::Null),
-                ConstValue::AddressOffset(AddressOffset::ArrayItemsOffset(ArrayItemsOffset(
+                ConstValue::address_offset(AddressOffset::ArrayItemsOffset(ArrayItemsOffset(
                     LowLevelType::Signed,
                 ))),
             ]),
@@ -3238,7 +3238,7 @@ mod tests {
         // pointer to item 0 (a `_subarray`).
         let arrayadr = ConstValue::LLAddress(_address::Fake(Box::new(arrayptr)));
         let items_off =
-            ConstValue::AddressOffset(AddressOffset::ArrayItemsOffset(ArrayItemsOffset(array_ty)));
+            ConstValue::address_offset(AddressOffset::ArrayItemsOffset(ArrayItemsOffset(array_ty)));
         let Some(ConstValue::LLAddress(_address::Fake(item0ptr))) = f_add(&[arrayadr, items_off])
         else {
             panic!("ArrayItemsOffset fold must yield a fake address");
@@ -3246,7 +3246,7 @@ mod tests {
 
         // `firstitemadr + ItemOffset(Signed, 1)` → `direct_ptradd` to item 1.
         let item0adr = ConstValue::LLAddress(_address::Fake(item0ptr));
-        let item_off = ConstValue::AddressOffset(AddressOffset::ItemOffset(ItemOffset {
+        let item_off = ConstValue::address_offset(AddressOffset::ItemOffset(ItemOffset {
             TYPE: LowLevelType::Signed,
             repeat: 1,
         }));

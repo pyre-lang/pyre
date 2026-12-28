@@ -1052,9 +1052,10 @@ pub fn sizeof(tp: &LowLevelType) -> Result<ConstValue, TyperError> {
     match tp {
         LowLevelType::FixedSizeArray(a) => match sizeof(&a.OF)? {
             ConstValue::Int(n) if n >= 0 => Ok(ConstValue::Int(n * a.length as i64)),
-            ConstValue::AddressOffset(off) => off
+            ConstValue::AddressOffset(off) => (*off)
+                .clone()
                 .mul(a.length as i64)
-                .map(ConstValue::AddressOffset)
+                .map(ConstValue::address_offset)
                 .ok_or_else(|| TyperError::message(format!("sizeof({tp:?}): cannot scale offset"))),
             other => Err(TyperError::message(format!(
                 "sizeof({tp:?}): unexpected element size {other:?}"
@@ -1326,7 +1327,7 @@ pub(crate) fn build_ll_get_raw_address_of_string_helper_graph(
         vec![
             Hlvalue::Variable(adr),
             constant_with_lltype(
-                ConstValue::AddressOffset(offsetof_chars),
+                ConstValue::address_offset(offsetof_chars),
                 LowLevelType::Signed,
             ),
         ],
@@ -1339,7 +1340,7 @@ pub(crate) fn build_ll_get_raw_address_of_string_helper_graph(
         vec![
             Hlvalue::Variable(adr1),
             constant_with_lltype(
-                ConstValue::AddressOffset(itemoffset_chars),
+                ConstValue::address_offset(itemoffset_chars),
                 LowLevelType::Signed,
             ),
         ],
@@ -2006,7 +2007,7 @@ fn build_copy_string_to_raw_helper_graph(name: &str) -> Result<PyGraph, TyperErr
     let itemoffset_dst = llmemory::itemoffsetof(&dst_array_ty, 0).map_err(TyperError::message)?;
 
     let signed_offset = |off: llmemory::AddressOffset| {
-        constant_with_lltype(ConstValue::AddressOffset(off), LowLevelType::Signed)
+        constant_with_lltype(ConstValue::address_offset(off), LowLevelType::Signed)
     };
     let push = |block: &BlockRef, op: &str, args: Vec<Hlvalue>, result: Variable| {
         block.borrow_mut().operations.push(SpaceOperation::new(
@@ -2717,8 +2718,11 @@ pub(crate) mod tests {
         let ConstValue::AddressOffset(base) = expected else {
             panic!("llmemory::sizeof(S, None) is AddressOffset");
         };
-        let scaled = base.mul(3).expect("ItemOffset.__mul__ scales repeat");
-        assert_eq!(sizeof(&arr).unwrap(), ConstValue::AddressOffset(scaled));
+        let scaled = (*base)
+            .clone()
+            .mul(3)
+            .expect("ItemOffset.__mul__ scales repeat");
+        assert_eq!(sizeof(&arr).unwrap(), ConstValue::address_offset(scaled));
     }
 
     #[test]

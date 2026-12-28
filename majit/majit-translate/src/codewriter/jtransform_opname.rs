@@ -3116,7 +3116,7 @@ fn emit_getsubstruct(
         &field,
     )
     .unwrap_or_else(|err| panic!("jtransform_opname::lower_graph: offsetof: {err}"));
-    let c = Constant::with_concretetype(ConstValue::AddressOffset(ofs), LowLevelType::Signed);
+    let c = Constant::with_concretetype(ConstValue::address_offset(ofs), LowLevelType::Signed);
     let rhs = materialize(out, block, &Hlvalue::Constant(c));
     let result = expect_var(&op.result);
     out.push_op_with_result_var(
@@ -9403,7 +9403,7 @@ mod tests {
             Hlvalue::Variable(result.clone()),
         );
         let offset = constant_with_lltype(
-            ConstValue::AddressOffset(AddressOffset::ItemOffset(ItemOffset {
+            ConstValue::address_offset(AddressOffset::ItemOffset(ItemOffset {
                 TYPE: LowLevelType::Char,
                 repeat: 1,
             })),
@@ -9580,9 +9580,11 @@ mod tests {
                                 LinkArg::Const(c)
                                     if matches!(
                                         &c.value,
-                                        ConstValue::AddressOffset(
+                                        ConstValue::AddressOffset(ofs) if matches!(
+                                            &**ofs,
                                             crate::translator::rtyper::lltypesystem::llmemory::AddressOffset::FieldOffset(fo)
-                                        ) if fo.fldname == "b"
+                                                if fo.fldname == "b"
+                                        )
                                     )
                             ))
                     )

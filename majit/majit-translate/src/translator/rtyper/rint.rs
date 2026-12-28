@@ -1685,7 +1685,7 @@ mod tests {
         // rint.py:26-27 — `if isinstance(value, objectmodel.Symbolic):
         // return value`. llmemory address offsets carry through unchanged.
         let r = signed_repr();
-        let offset = ConstValue::AddressOffset(
+        let offset = ConstValue::address_offset(
             crate::translator::rtyper::lltypesystem::llmemory::AddressOffset::ItemOffset(
                 crate::translator::rtyper::lltypesystem::llmemory::ItemOffset {
                     TYPE: LowLevelType::Signed,

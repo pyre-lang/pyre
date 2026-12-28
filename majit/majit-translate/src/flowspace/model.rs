@@ -3600,7 +3600,8 @@ pub enum ConstValue {
     /// subclasses). `lltype()` is `Signed`; downstream `inputconst(Signed,
     /// sizeof(TYPE))` accepts this so concrete byte sizes are resolved
     /// only at code emission, not at rtyper time.
-    AddressOffset(crate::translator::rtyper::lltypesystem::llmemory::AddressOffset),
+    /// The `Arc` is the object: a `Symbolic` compares and hashes by identity.
+    AddressOffset(Arc<crate::translator::rtyper::lltypesystem::llmemory::AddressOffset>),
     /// Deviation from upstream (parity rule #1): RPython uses a Python
     /// class (`SpecTag`) whose identity is the instance's `id()`. Rust
     /// has no cross-session `id()`, so we materialise identity as an
@@ -3923,7 +3924,10 @@ impl Hash for OpaqueConst {
 /// same bits are the same object, and structural (bitwise) equality is the
 /// `is` test.
 fn python_seq_eq(a: &[ConstValue], b: &[ConstValue]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || x.python_eq(y))
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.object_is(y) || x.python_eq(y))
 }
 
 /// `dictmultiobject.py DictStrategy.eq` / `_eq`: equal lengths, then each
@@ -3938,7 +3942,9 @@ fn python_dict_eq(
             let w_rightval = b
                 .get(w_key)
                 .or_else(|| b.iter().find(|(k, _)| w_key.python_eq(k)).map(|(_, v)| v));
-            w_rightval.is_some_and(|w_rightval| w_val == w_rightval || w_val.python_eq(w_rightval))
+            w_rightval.is_some_and(|w_rightval| {
+                w_val.object_is(w_rightval) || w_val.python_eq(w_rightval)
+            })
         })
 }
 
@@ -4699,17 +4705,18 @@ impl Constant {
     /// are unhashable under Python's own rules (`list.__hash__ = None`,
     /// `dict.__hash__ = None`; `Graphs` is a list). `PartialEq` /
     /// `Hash` for `Constant` then use `Arc::ptr_eq` for an unhashable
-    /// `Tuple`/`List`/`Dict`/`Graphs`/`AddressAsInt` (the Arc is
-    /// `id(self.value)`).
+    /// value (the Arc is `id(self.value)`; an `LLPtr` has its own identity).
     fn uses_hashable_identity_fallback(value: &ConstValue) -> bool {
         match value {
             ConstValue::List(_)
             | ConstValue::Dict(_)
             | ConstValue::ModuleDict(_)
             | ConstValue::Graphs(_) => true,
-            // `AddressAsInt` is a `Symbolic` (`objectmodel.py`);
-            // `Hashable.__init__` falls back to `id(self.value)`.
-            ConstValue::AddressAsInt(_) => true,
+            // `Symbolic.__hash__` (`objectmodel.py`) and
+            // `_abstract_ptr.__hash__` (`lltype.py`) raise.
+            ConstValue::AddressAsInt(_) | ConstValue::AddressOffset(_) | ConstValue::LLPtr(_) => {
+                true
+            }
             ConstValue::Tuple(items) => items.iter().any(Self::uses_hashable_identity_fallback),
             _ => false,
         }
@@ -4796,7 +4803,7 @@ fn constant_trace_window() -> Option<&'static (u64, u64)> {
 }
 
 // Exists to localise prepass nondeterminism (gh#1139).
-fn const_value_variant_name(value: &ConstValue) -> &'static str {
+pub(crate) fn const_value_variant_name(value: &ConstValue) -> &'static str {
     match value {
         ConstValue::Atom(_) => "Atom",
         ConstValue::Placeholder => "Placeholder",
@@ -4858,10 +4865,19 @@ impl PartialEq for Constant {
                 (ConstValue::Graphs(a), ConstValue::Graphs(b)) => Arc::ptr_eq(a, b),
                 // A `Symbolic` has no hash.
                 (ConstValue::AddressAsInt(a), ConstValue::AddressAsInt(b)) => Arc::ptr_eq(a, b),
+                (ConstValue::AddressOffset(a), ConstValue::AddressOffset(b)) => Arc::ptr_eq(a, b),
+                (ConstValue::LLPtr(a), ConstValue::LLPtr(b)) => {
+                    a._hashable_identity() == b._hashable_identity()
+                }
                 _ => false,
             }
         } else {
-            self.value == other.value
+            match (&self.value, &other.value) {
+                // The keys are `(tuple, value)`: only the type of the tuple
+                // itself is compared, its items by `==`.
+                (ConstValue::Tuple(_), ConstValue::Tuple(_)) => self.value.python_eq(&other.value),
+                (a, b) => a == b,
+            }
         }
     }
 }
@@ -4883,8 +4899,12 @@ impl Hash for Constant {
                 ConstValue::ModuleDict(d) => d.hash(state),
                 ConstValue::Graphs(g) => (Arc::as_ptr(g) as *const () as usize).hash(state),
                 ConstValue::AddressAsInt(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
+                ConstValue::AddressOffset(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
+                ConstValue::LLPtr(p) => p._hashable_identity().hash(state),
                 other => unreachable!("{} has a hash", const_value_variant_name(other)),
             }
+        } else if let ConstValue::Tuple(_) = &self.value {
+            self.value.python_hash(state);
         } else {
             self.value.hash(state);
         }
@@ -4908,6 +4928,13 @@ impl ConstValue {
     /// A fresh `AddressAsInt(adr)` (`llmemory.py`).
     pub fn address_as_int(adr: crate::translator::rtyper::lltypesystem::lltype::_address) -> Self {
         ConstValue::AddressAsInt(Arc::new(adr))
+    }
+
+    /// A fresh `AddressOffset` (`llmemory.py`).
+    pub fn address_offset(
+        offset: crate::translator::rtyper::lltypesystem::llmemory::AddressOffset,
+    ) -> Self {
+        ConstValue::AddressOffset(Arc::new(offset))
     }
 
     /// A fresh list of graph keys.
@@ -4954,6 +4981,7 @@ impl ConstValue {
             (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
             (ConstValue::Graphs(a), ConstValue::Graphs(b)) => Arc::ptr_eq(a, b),
             (ConstValue::AddressAsInt(a), ConstValue::AddressAsInt(b)) => Arc::ptr_eq(a, b),
+            (ConstValue::AddressOffset(a), ConstValue::AddressOffset(b)) => Arc::ptr_eq(a, b),
             (ConstValue::RInt(_, _, a), ConstValue::RInt(_, _, b)) => a.is_same(*b),
             _ => self == other,
         }
@@ -4965,6 +4993,9 @@ impl ConstValue {
     pub fn python_eq(&self, other: &Self) -> bool {
         if let (Some(a), Some(b)) = (self.python_int_eq_key(), other.python_int_eq_key()) {
             return a == b;
+        }
+        if let Some(equal) = crate::flowspace::operation::lowlevel_eq(self, other) {
+            return equal.unwrap_or_else(|exception| panic!("{exception}"));
         }
         match (self, other) {
             // `float.__eq__`: by value, so NaN is unequal to itself.
@@ -5005,10 +5036,39 @@ impl ConstValue {
         }
     }
 
+    /// `hash(v)`: the same for all values that are [`Self::python_eq`].
+    fn python_hash<H: Hasher>(&self, state: &mut H) {
+        let integer = match self {
+            ConstValue::Float(bits) => {
+                let f = f64::from_bits(*bits);
+                (f.fract() == 0.0)
+                    .then(|| num_traits::FromPrimitive::from_f64(f))
+                    .flatten()
+            }
+            _ => self.python_int_eq_key(),
+        };
+        if let Some(n) = integer {
+            return n.hash(state);
+        }
+        match self {
+            // An ASCII `str` equals its `unicode`.
+            ConstValue::ByteStr(b) if b.is_ascii() => {
+                ConstValue::UniStr(String::from_utf8_lossy(b).into_owned()).hash(state)
+            }
+            ConstValue::Tuple(items) => {
+                items.len().hash(state);
+                for item in items.iter() {
+                    item.python_hash(state);
+                }
+            }
+            _ => self.hash(state),
+        }
+    }
+
     /// Every Python int carrier compares numerically: `bool`, the host
     /// ints, `long` (`rarithmetic.py is_valid_int` accepts a small long
     /// as a switch case) and `build_int` instances.
-    fn python_int_eq_key(&self) -> Option<BigInt> {
+    pub(crate) fn python_int_eq_key(&self) -> Option<BigInt> {
         use crate::rlib::rarithmetic::RIntValue;
         match self {
             ConstValue::Bool(b) => Some(BigInt::from(u8::from(*b))),
@@ -7312,6 +7372,57 @@ mod tests {
         assert_eq!(ha.finish(), hb.finish());
         let nan = ConstValue::LongFloat(f64::NAN.to_bits());
         assert_ne!(nan, nan);
+    }
+
+    #[test]
+    fn hashable_key_of_a_tuple_compares_its_items() {
+        use crate::translator::rtyper::lltypesystem::llmemory::{AddressOffset, ItemOffset};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelType, MallocFlavor, Struct, malloc,
+        };
+        let hash = |c: &Constant| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            c.hash(&mut h);
+            h.finish()
+        };
+        let c = |items: &[ConstValue]| Constant::new(ConstValue::tuple(items.to_vec()));
+        let same = |a: &[ConstValue], b: &[ConstValue]| {
+            let (a, b) = (c(a), c(b));
+            assert!(a != b || hash(&a) == hash(&b), "{a:?} {b:?}");
+            a == b
+        };
+        let (one, yes) = (ConstValue::Int(1), ConstValue::Bool(true));
+        // The type of the value itself is in the key, those of its items are not.
+        assert_ne!(Constant::new(one.clone()), Constant::new(yes.clone()));
+        assert!(same(&[one.clone()], &[yes.clone()]));
+        assert!(same(&[one.clone()], &[ConstValue::float(1.0)]));
+        assert!(same(&[ConstValue::float(0.0)], &[ConstValue::float(-0.0)]));
+        assert!(same(
+            &[ConstValue::byte_str("a")],
+            &[ConstValue::UniChar(97)]
+        ));
+        let nested = |v: &ConstValue| [ConstValue::tuple(vec![v.clone()])];
+        assert!(same(&nested(&one), &nested(&yes)));
+        assert!(!same(&[one.clone()], &[ConstValue::float(1.5)]));
+        assert!(!same(&[one.clone()], &[one.clone(), one.clone()]));
+
+        // A tuple with an item without a hash is compared by identity.
+        let s = LowLevelType::Struct(Box::new(Struct::gc("s", vec![])));
+        let ptr = ConstValue::LLPtr(Box::new(malloc(s, None, MallocFlavor::Gc, true).unwrap()));
+        let offset = || {
+            ConstValue::address_offset(AddressOffset::ItemOffset(ItemOffset {
+                TYPE: LowLevelType::Char,
+                repeat: 1,
+            }))
+        };
+        assert_ne!(Constant::new(offset()), Constant::new(offset()));
+        for item in [ptr, offset()] {
+            let made = c(&[item.clone()]);
+            assert_eq!(made, Constant::new(made.value.clone()));
+            assert_eq!(hash(&made), hash(&Constant::new(made.value.clone())));
+            assert_eq!(Constant::new(item.clone()), Constant::new(item.clone()));
+            assert!(!same(&[item.clone()], &[item]));
+        }
     }
 
     #[test]
