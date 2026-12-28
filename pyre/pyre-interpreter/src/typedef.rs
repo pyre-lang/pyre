@@ -33964,111 +33964,24 @@ fn set_method_eq(
 
 /// Whether the two sets share no element. Both must be sets.
 ///
-/// `setobject.py _isdisjoint_unwrapped` walks one storage as
-/// `(key, keyhash)` pairs and probes the other with `contains_with_hash`;
-/// `:1214-1215 isdisjoint` walks the shorter side.
+/// `setobject.py W_BaseSetObject.isdisjoint` dispatches on the set strategy.
 fn set_is_disjoint_from(
     w_set: pyre_object::PyObjectRef,
     w_other: pyre_object::PyObjectRef,
 ) -> Result<bool, crate::PyError> {
-    unsafe {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let set_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_set);
-        let other_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_other);
-        let (walk_slot, probe_slot) =
-            if pyre_object::w_set_len(pyre_object::gc_roots::shadow_stack_get(set_slot))
-                > pyre_object::w_set_len(pyre_object::gc_roots::shadow_stack_get(other_slot))
-            {
-                (other_slot, set_slot)
-            } else {
-                (set_slot, other_slot)
-            };
-        let mut i = 0;
-        while let Some(slot) =
-            pyre_object::w_set_next_slot(pyre_object::gc_roots::shadow_stack_get(walk_slot), i)
-        {
-            let walk = pyre_object::gc_roots::shadow_stack_get(walk_slot);
-            let key_obj = pyre_object::w_set_key_at(walk, slot);
-            if key_obj.is_null() {
-                break;
-            }
-            let _key_roots = pyre_object::gc_roots::push_roots();
-            let key_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(key_obj);
-            let walk = pyre_object::gc_roots::shadow_stack_get(walk_slot);
-            let hash = pyre_object::w_set_iterkey_hash_at(walk, slot);
-            let key = pyre_object::dictmultiobject::ObjectKey(
-                pyre_object::gc_roots::shadow_stack_get(key_slot),
-            );
-            if pyre_object::w_set_contains_key_checked(
-                pyre_object::gc_roots::shadow_stack_get(probe_slot),
-                key,
-                hash,
-            )
-            .map_err(|_| crate::baseobjspace::take_pending_hash_error())?
-            {
-                return Ok(false);
-            }
-            i = slot + 1;
-        }
-        Ok(true)
-    }
+    unsafe { pyre_object::w_set_isdisjoint(w_set, w_other) }
+        .map_err(|_| crate::baseobjspace::take_pending_hash_error())
 }
 
 /// Whether every element of `w_set` is in `w_other`. Both must be sets.
 ///
-/// `setobject.py _issubset_unwrapped` walks self's storage as
-/// `(key, keyhash)` pairs and probes with `contains_with_hash`, so a comparison
-/// re-hashes nothing.
+/// `setobject.py W_BaseSetObject.issubset` dispatches on the set strategy.
 pub(crate) fn set_is_subset_of(
     w_set: pyre_object::PyObjectRef,
     w_other: pyre_object::PyObjectRef,
 ) -> Result<bool, crate::PyError> {
-    // The probe compares with the digest each element was stored under, so the
-    // walk hashes nothing — but a bucket match still runs the elements'
-    // `__eq__`, which is a collection point.  Both operands are pinned here
-    // because a caller cannot be relied on to hold them: `COMPARE_OP` pops
-    // them, and `set_operand_as_set` hands over a set it has just minted.  The
-    // bodies relocate, so each step reloads them; `key` is re-read from the
-    // table after the probe.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let set_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_set);
-    let other_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_other);
-    unsafe {
-        let mut i = 0;
-        while let Some(slot) =
-            pyre_object::w_set_next_slot(pyre_object::gc_roots::shadow_stack_get(set_slot), i)
-        {
-            let w_set = pyre_object::gc_roots::shadow_stack_get(set_slot);
-            let key_obj = pyre_object::w_set_key_at(w_set, slot);
-            if key_obj.is_null() {
-                break;
-            }
-            let _key_roots = pyre_object::gc_roots::push_roots();
-            let key_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(key_obj);
-            let w_set = pyre_object::gc_roots::shadow_stack_get(set_slot);
-            let hash = pyre_object::w_set_iterkey_hash_at(w_set, slot);
-            let key = pyre_object::dictmultiobject::ObjectKey(
-                pyre_object::gc_roots::shadow_stack_get(key_slot),
-            );
-            if !pyre_object::w_set_contains_key_checked(
-                pyre_object::gc_roots::shadow_stack_get(other_slot),
-                key,
-                hash,
-            )
-            .map_err(|_| crate::baseobjspace::take_pending_hash_error())?
-            {
-                return Ok(false);
-            }
-            i = slot + 1;
-        }
-        Ok(true)
-    }
+    unsafe { pyre_object::w_set_issubset(w_set, w_other) }
+        .map_err(|_| crate::baseobjspace::take_pending_hash_error())
 }
 
 /// Remove each element `w_iterable` gives from `w_set`.
