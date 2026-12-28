@@ -3534,6 +3534,16 @@ impl SpaceActionFlag {
     }
 
     pub fn enable_gc_bytecode_counter(&mut self) {
+        // Every activation asks. The flag never goes back to false, so only the
+        // first ones take the lock that all threads share.
+        if self
+            .inner()
+            .base
+            .has_bytecode_counter
+            .load(Ordering::Relaxed)
+        {
+            return;
+        }
         let _action_lock = action_flag_lock();
         self.inner_mut().enable_gc_bytecode_counter();
     }
