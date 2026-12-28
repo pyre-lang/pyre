@@ -2,7 +2,6 @@
 //! low-level memory addresses.
 #![allow(non_camel_case_types, non_snake_case)]
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
 
@@ -32,16 +31,6 @@ pub struct NullAddressError;
 /// RPython `class DanglingPointerError(Exception)` (llmemory.py).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DanglingPointerError;
-
-thread_local! {
-    /// `_end_markers` (llmemory.py) — `<array of STRUCT>` identity →
-    /// its `_endmarker`. `ItemOffset.ref` memoizes the sentinel per parent
-    /// array so two references to one array's end share an identity.
-    /// Upstream uses a `WeakKeyDictionary`; the translator never frees these
-    /// containers, so a strong map keyed by identity is the consistent
-    /// adaptation (as for `_subarray._cache` / `_arraylenref._cache`).
-    static END_MARKERS: RefCell<HashMap<usize, _endmarker>> = RefCell::new(HashMap::new());
-}
 
 /// RPython `_fakeaccessor` (`llmemory.py`) and typed subclasses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -683,21 +672,7 @@ fn item_offset_ref(ty: &LowLevelType, repeat: i64, firstitemptr: &_ptr) -> Resul
                 "ItemOffset::ref end marker on non-struct item {ty:?}"
             ));
         };
-        // `_end_markers` is a `WeakKeyDictionary` keyed by the parent array
-        // (llmemory.py). The keyed `Arc::as_ptr` address can be reused
-        // after the array is dropped, so a cache hit is accepted only when the
-        // stored end marker's weak `_wrparent` still upgrades to *this* array
-        // (`parent_is`); a stale hit on a reused address recomputes, emulating
-        // the auto-evicting dictionary.
-        let array_id = arr.identity();
-        let cached = END_MARKERS
-            .with(|c| c.borrow().get(&array_id).cloned())
-            .filter(|e| e.parent_is(&parent));
-        let endmarker = cached.unwrap_or_else(|| {
-            let e = _endmarker::new(item_struct, &parent, index as usize);
-            END_MARKERS.with(|c| c.borrow_mut().insert(array_id, e.clone()));
-            e
-        });
+        let endmarker = _endmarker::of_array(item_struct, arr, index as usize);
         return Ok(endmarker._as_ptr(true));
     }
     // `parent.getitem(index)` (llmemory.py). A varsize `_array.getitem`
