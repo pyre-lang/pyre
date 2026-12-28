@@ -245,6 +245,23 @@ pub enum ExtRegistryEntry {
     ///
     /// ```python
     /// class Entry(ExtRegistryEntry):
+    ///     _about_ = record_exact_value
+    ///
+    ///     def compute_result_annotation(self, s_val, s_const_val):
+    ///         return annmodel.unionof(s_val, s_const_val)
+    ///
+    ///     def specialize_call(self, hop):
+    ///         r_common = hop.r_result
+    ///         v_inst = hop.inputarg(r_common, arg=0)
+    ///         v_const_inst = hop.inputarg(r_common, arg=1)
+    ///         hop.exception_is_here()
+    ///         return hop.gendirectcall(ll_record_exact_value, v_inst, v_const_inst)
+    /// ```
+    RecordExactValue,
+    /// Upstream `rpython/rlib/jit.py Entry`:
+    ///
+    /// ```python
+    /// class Entry(ExtRegistryEntry):
     ///     _about_ = we_are_jitted
     ///     def compute_result_annotation(self):
     ///         return annmodel.SomeInteger(nonneg=True)
@@ -523,6 +540,9 @@ pub enum ExtRegistryEntryKey {
     AssertNotNone,
     /// Singleton key for the `ll_assert` `_about_` entry (`rtyper/debug.py`).
     Assert,
+    /// Singleton key for the `record_exact_value` `_about_` entry
+    /// (`rlib/jit.py`). No per-instance identity.
+    RecordExactValue,
     HintAccessDirectly,
     HintFreshVirtualizable,
     HintNoAccessDirectly,
@@ -608,6 +628,7 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::NonConstant => ExtRegistryEntryKey::NonConstant,
             ExtRegistryEntry::AssertNotNone => ExtRegistryEntryKey::AssertNotNone,
             ExtRegistryEntry::Assert => ExtRegistryEntryKey::Assert,
+            ExtRegistryEntry::RecordExactValue => ExtRegistryEntryKey::RecordExactValue,
             ExtRegistryEntry::HintAccessDirectly => ExtRegistryEntryKey::HintAccessDirectly,
             ExtRegistryEntry::HintFreshVirtualizable => ExtRegistryEntryKey::HintFreshVirtualizable,
             ExtRegistryEntry::HintNoAccessDirectly => ExtRegistryEntryKey::HintNoAccessDirectly,
@@ -861,6 +882,11 @@ impl ExtRegistryEntry {
                 None,
                 Some("ll_assert".to_string()),
             ))),
+            ExtRegistryEntry::RecordExactValue => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                "majit_rlib.jit.record_exact_value",
+                None,
+                Some("record_exact_value".to_string()),
+            ))),
             // Annotation half is `BUILTIN_ANALYZERS`
             // (`jit_hint_access_directly` / `gc_root_reload_identity`).
             ExtRegistryEntry::HintAccessDirectly => Ok(SomeValue::Builtin(SomeBuiltin::new(
@@ -1072,6 +1098,14 @@ impl ExtRegistryEntry {
                 Ok(crate::annotator::model::not_const(one_arg("s_arg")?))
             }
             ExtRegistryEntry::AssertNotNone => Ok(one_arg("s_x")?.nonnoneify()),
+            // An error when the two types are incompatible.
+            ExtRegistryEntry::RecordExactValue => {
+                let [s_val, s_const_val] = bind_args(["s_val", "s_const_val"], args_s, kwds_s)?;
+                let s_val = read_arg("s_val", s_val)?;
+                let s_const_val = read_arg("s_const_val", s_const_val)?;
+                crate::annotator::model::unionof([s_val, s_const_val])
+                    .map_err(|e| AnnotatorError::new(e.to_string()))
+            }
             // The base method reads `self.s_result_annotation`, which these
             // entries do not define.
             ExtRegistryEntry::Ptr(_)
@@ -1207,6 +1241,10 @@ impl ExtRegistryEntry {
                 Ok(super::debug::rtype_ll_assert_not_none as BuiltinTyperFn)
             }
             ExtRegistryEntry::Assert => Ok(super::debug::rtype_ll_assert as BuiltinTyperFn),
+            // rlib/jit.py — `Entry(_about_=record_exact_value).specialize_call`.
+            ExtRegistryEntry::RecordExactValue => {
+                Ok(super::rbuiltin::rtype_record_exact_value as BuiltinTyperFn)
+            }
             ExtRegistryEntry::JitForceVirtualizable => {
                 Ok(super::rbuiltin::rtype_jit_force_virtualizable as BuiltinTyperFn)
             }
@@ -1722,6 +1760,10 @@ fn lookup_host_object(host: &HostObject) -> Option<ExtRegistryEntry> {
     }
     if host.qualname() == "majit_rlib.debug.ll_assert" {
         return Some(ExtRegistryEntry::Assert);
+    }
+    // `rlib/jit.py class Entry(ExtRegistryEntry): _about_ = record_exact_value`.
+    if host.qualname() == "majit_rlib.jit.record_exact_value" {
+        return Some(ExtRegistryEntry::RecordExactValue);
     }
     if host.qualname() == "majit_metainterp.jit.hint_access_directly" {
         return Some(ExtRegistryEntry::HintAccessDirectly);

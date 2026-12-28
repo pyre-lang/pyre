@@ -1092,6 +1092,12 @@ mod tests {
             assert!(by_keyword(name).is_ok());
             assert!(by_keyword("s_other").is_err());
         }
+        let record = |s_val: &SomeValue, s_const_val: &SomeValue| {
+            let args_s = [Some(s_val.clone()), Some(s_const_val.clone())];
+            Entry::RecordExactValue.compute_result_annotation(None, &args_s, &HashMap::new())
+        };
+        assert_eq!(record(&s_longlong, &s_longlong), Ok(s_longlong.clone()));
+        assert!(record(&s_longlong, &s_str).is_err());
         assert_eq!(
             result(&Entry::NonConstant, s_str.clone()),
             Ok(s_str.clone())

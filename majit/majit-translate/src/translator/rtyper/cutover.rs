@@ -3492,6 +3492,16 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     ) {
         return Some("skip-ll-assert-not-none-extregistry-entry");
     }
+    // `rlib/jit.py record_exact_value` is an `ExtRegistryEntry`, not a graph:
+    // one shared graph would merge the operands of every callsite into the
+    // same two slots.
+    if crate::flowspace::model::is_host_env_jit_path(canonical_strip)
+        && canonical_strip.last().is_some_and(|leaf| {
+            crate::front::clause_spec::template_callable_leaf(leaf) == "record_exact_value"
+        })
+    {
+        return Some("skip-record-exact-value-extregistry-entry");
+    }
     // `rlib/jit.py ConditionalCallEntry` is an ExtRegistry object
     // (`_about_ = _jit_conditional_call, _jit_conditional_call_value`),
     // not a graph. The residual `majit_rlib::jit::conditional_call*`
@@ -15470,6 +15480,23 @@ mod tests {
         )
         .expect("core.slice.raw.from_raw_parts_mut resolves in HOST_ENV");
         assert!(crate::annotator::builtin::is_registered(host.qualname()));
+    }
+
+    #[test]
+    fn record_exact_value_is_declined_for_its_extregistry_entry() {
+        for path in [
+            vec!["jit", "record_exact_value"],
+            vec!["majit_rlib", "jit", "record_exact_value"],
+            vec!["jit", "record_exact_value__spec_deadbeefdeadbeef"],
+        ] {
+            let path: Vec<String> = path.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                registration_decline(&path),
+                Some("skip-record-exact-value-extregistry-entry"),
+                "{path:?}"
+            );
+        }
+        assert_eq!(registration_decline(&["record_exact_value".into()]), None);
     }
 
     /// Residual `majit_rlib::jit::conditional_call*` bodies are

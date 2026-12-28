@@ -7285,8 +7285,9 @@ impl<'a> Transformer<'a> {
             // path from helper builders such as rstr.rs
             // `emit_record_exact_value_and_return`). The helper
             // `majit_rlib::jit::record_exact_value` is `rlib/jit.py
-            // record_exact_value`; pyre has no ExtRegistryEntry, so the
-            // helper arm inlines `Entry.specialize_call` here.
+            // record_exact_value`. This graph still names the call, so the
+            // helper arm does what `Entry.specialize_call`
+            // (`rbuiltin.rs rtype_record_exact_value`) does.
             OpKind::Call { target, args, .. } if is_jit_record_exact_value_llop(target) => {
                 self.rewrite_op_jit_record_exact_value(args, graph, graph_name, None)
             }

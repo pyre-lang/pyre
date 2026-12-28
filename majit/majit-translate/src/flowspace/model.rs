@@ -2556,6 +2556,11 @@ impl HostEnv {
             "isvirtual",
             HostObject::new_builtin_callable("majit_rlib.jit.isvirtual"),
         );
+        // `rlib/jit.py Entry` (`_about_ = record_exact_value`).
+        majit_rlib_jit.module_set(
+            "record_exact_value",
+            HostObject::new_builtin_callable("majit_rlib.jit.record_exact_value"),
+        );
         // `rlib/jit.py ConditionalCallEntry` (`_about_ =
         // _jit_conditional_call, _jit_conditional_call_value`). The
         // residual rlib bodies are interpreter fallbacks; populate
