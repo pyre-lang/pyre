@@ -429,7 +429,7 @@ pub struct UnrollOptimizer {
     pub persistent_snapshot_root_slots: Vec<usize>,
     /// `compile.py` `enable_opts` handed to `build_opt_chain` for each phase
     /// optimizer. Defaults to `ENABLE_ALL_OPTS`.
-    pub enable_opts: std::rc::Rc<[String]>,
+    pub enable_opts: std::sync::Arc<[String]>,
 }
 
 /// Withdraws the address `publish_short_preamble_producer` installed in
@@ -617,7 +617,7 @@ impl UnrollOptimizer {
             compile_resume_memos_slot: None,
             compile_short_preamble_producer_slot: None,
             persistent_snapshot_root_slots: Vec::new(),
-            enable_opts: std::rc::Rc::from(
+            enable_opts: std::sync::Arc::from(
                 crate::optimizeopt::optimizer::ENABLE_ALL_OPTS
                     .split(':')
                     .filter(|name| !name.is_empty())
@@ -3332,6 +3332,12 @@ impl Clone for ExportedState {
             const_ptr_root: None,
             shadow_stack_base: majit_gc::shadow_stack::depth(),
         }
+    }
+}
+
+impl crate::compiler_owned::Release for ExportedState {
+    fn release_thread_roots(&mut self) {
+        self.release_roots();
     }
 }
 

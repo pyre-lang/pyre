@@ -1789,7 +1789,7 @@ fn run_python_portal_abort_blackhole(
     env: &pyre_jit_trace::state::PyreEnv,
 ) -> Option<majit_metainterp::jitexc::PortalResume> {
     let per_frame = {
-        let attempt = driver.read_attempt();
+        let attempt = driver.read_attempt()?;
         let pending = attempt.pending_abort_blackhole()?;
         if let Some(banks) = pending.abort_banks.as_deref() {
             pyre_jit_trace::state::per_frame_vables_from_abort_banks(&pending.framestack, banks)
@@ -3157,7 +3157,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     rd_consts: &[majit_ir::Const],
     deadframe: majit_backend::FailArgSource<'df>,
     rd_guard_pendingfields: Option<&[majit_ir::GuardPendingFieldEntry]>,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     guard_exc: i64,
     // compile.py `vinfo = self.jitdriver_sd.virtualizable_info`: a novable
     // jitdriver (jd1 `unpackiterable_driver`) has `vinfo=None`, so its resume
@@ -4340,26 +4340,6 @@ impl Drop for BridgeNestedTraceGuard {
     }
 }
 
-/// Drain `last_quasi_immutable_deps` / `last_compiled_artifact_token`
-/// before restore, which would overwrite those slots with the parked
-/// outer attempt.
-fn consume_bridge_attempt_state(
-    descr_arc: &std::sync::Arc<dyn majit_ir::Descr>,
-    resolution: &BridgeResolution,
-) {
-    if matches!(resolution, BridgeResolution::ResumeBlackhole) {
-        let (driver, _) = crate::eval::driver_pair();
-        if !driver.read_attempt().last_quasi_immutable_deps.is_empty() {
-            majit_metainterp::mc_diag_bump(77);
-        }
-    }
-    // compile.py record_loop_or_bridge registers dependencies for every
-    // compiled bridge, independent of its next resolution.
-    if let Some(green_key) = bridge_source_green_key_from_descr(descr_arc) {
-        crate::eval::register_quasi_immutable_deps(green_key);
-    }
-}
-
 /// compile.py (_trace_and_compile_from_bridge):
 /// Called when a guard failure reaches the trace_eagerness threshold.
 /// Traces the alternative path from the guard failure point and compiles
@@ -4465,7 +4445,6 @@ pub fn trace_and_compile_from_bridge(
         }
         _ => None,
     };
-    consume_bridge_attempt_state(descr_arc, &resolution);
     drop(nested);
     if let Some(root) = &finish_root
         && let BridgeResolution::Finished(pyre_jit_trace::state::ConcreteValue::Ref(p))
@@ -4866,7 +4845,9 @@ fn trace_and_compile_from_bridge_body(
     }
     let exception_resume_prepared = {
         let (driver, _) = crate::eval::driver_pair();
-        driver.read_attempt().exception_resume_was_prepared()
+        driver
+            .read_attempt()
+            .is_some_and(|meta| meta.exception_resume_was_prepared())
     };
     if pending_exc && !route_exc_edge && !exception_resume_prepared {
         // Uncaught: `finishframe_exception` calls
@@ -5260,10 +5241,6 @@ fn trace_and_compile_from_bridge_body(
 /// compile.py `ResumeGuardForcedDescr.handle_fail` / `giveup` / `no_bridge`
 /// / `MAJIT_MAX_BRIDGES`. Shared by every jitdriver.
 fn bridge_compile_preflight(descr_arc: &std::sync::Arc<dyn majit_ir::Descr>) -> Option<u64> {
-    {
-        let (driver, _) = crate::eval::driver_pair();
-        driver.clear_last_compiled_artifact_token();
-    }
     if descr_arc.is_guard_forced() {
         return None;
     }
@@ -5302,7 +5279,7 @@ fn genentry_boxes_from_rebuilt_portal(
     }
     let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
     let (driver, _) = crate::eval::driver_pair();
-    let meta = driver.read_attempt();
+    let meta = driver.read_attempt()?;
     let framestack = meta.framestack.borrow();
     let frame = framestack
         .frames
@@ -5338,7 +5315,7 @@ fn portal_red_jump_args(
     }
     let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
     let (driver, _) = crate::eval::driver_pair();
-    let meta = driver.read_attempt();
+    let meta = driver.read_attempt()?;
     let framestack = meta.framestack.borrow();
     let frame = framestack
         .frames
@@ -5405,7 +5382,7 @@ enum ContinueArgs {
 /// concrete → `None` (the caller converts the live frames).
 fn live_red_values(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Value>> {
     let (driver, _) = crate::eval::driver_pair();
-    let meta = driver.read_attempt();
+    let meta = driver.read_attempt()?;
     let ctx = meta.trace_ctx_ref()?;
     jump_args
         .iter()
@@ -5425,7 +5402,9 @@ fn continue_live_args(
 
 fn framestack_ref_ops() -> Vec<majit_ir::OpRef> {
     let (driver, _) = crate::eval::driver_pair();
-    let meta = driver.read_attempt();
+    let Some(meta) = driver.read_attempt() else {
+        return Vec::new();
+    };
     meta.framestack
         .borrow()
         .frames
@@ -5516,7 +5495,7 @@ fn live_merge_point_args(
         return None;
     }
     let (driver, _) = crate::eval::driver_pair();
-    let meta = driver.read_attempt();
+    let meta = driver.read_attempt()?;
     let ctx = meta.trace_ctx_ref()?;
     let mut live = Vec::with_capacity(1 + jump_args.len());
     live.push(majit_ir::Value::Ref(majit_ir::GcRef(pycode as usize)));
@@ -6081,7 +6060,9 @@ fn tuple_hash_sym_from_rebuilt_portal(
     let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
     let (w_type_op, len_op, acc_op, i_op, obj_op) = {
         let (driver, _) = crate::eval::driver_pair();
-        let meta = driver.read_attempt();
+        let Some(meta) = driver.read_attempt() else {
+            return sym;
+        };
         let framestack = meta.framestack.borrow();
         let Some(frame) = framestack
             .frames
@@ -6201,7 +6182,7 @@ fn apply_tuple_hash_bridge_action(
         _ => {
             let stb = {
                 let (driver, _) = crate::eval::driver_pair();
-                crate::eval::interpret_abort_switch_to_blackhole(&driver.read_attempt())
+                crate::eval::interpret_abort_switch_to_blackhole(driver.read_attempt().as_deref())
             };
             cancel_tuple_hash_bridge_walk(stb)
         }
@@ -6237,7 +6218,7 @@ fn live_tuple_hash_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::V
         return None;
     }
     let (driver, _) = crate::eval::driver_pair();
-    let meta = driver.read_attempt();
+    let meta = driver.read_attempt()?;
     let ctx = meta.trace_ctx_ref()?;
     jump_args[..n]
         .iter()
@@ -6278,7 +6259,9 @@ fn compile_tuple_hash_bridge_close(
     };
     let (has_targets, has_partial_trace) = {
         let (driver, _) = crate::eval::driver_pair();
-        let meta = driver.read_attempt();
+        let meta = driver
+            .read_attempt()
+            .expect("a bridge walk traces on this thread's attempt");
         (
             meta.has_compiled_targets(green_key),
             meta.partial_trace().is_some(),
@@ -6531,7 +6514,9 @@ fn sortkey_sym_from_rebuilt_portal(
     );
     let (strategy_type_op, tp_op, red_ops) = {
         let (driver, _) = crate::eval::driver_pair();
-        let meta = driver.read_attempt();
+        let Some(meta) = driver.read_attempt() else {
+            return (PY_NULL, PY_NULL, sym);
+        };
         let framestack = meta.framestack.borrow();
         let Some(frame) = framestack
             .frames
@@ -6657,7 +6642,7 @@ fn apply_sortkey_bridge_action(
         _ => {
             let stb = {
                 let (driver, _) = crate::eval::driver_pair();
-                crate::eval::interpret_abort_switch_to_blackhole(&driver.read_attempt())
+                crate::eval::interpret_abort_switch_to_blackhole(driver.read_attempt().as_deref())
             };
             cancel_sortkey_bridge_walk(stb)
         }
@@ -6675,7 +6660,7 @@ fn live_sortkey_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Valu
         return None;
     }
     let (driver, _) = crate::eval::driver_pair();
-    let meta = driver.read_attempt();
+    let meta = driver.read_attempt()?;
     let ctx = meta.trace_ctx_ref()?;
     jump_args[..n]
         .iter()
@@ -6716,7 +6701,9 @@ fn compile_sortkey_bridge_close(
     };
     let (has_targets, has_partial_trace) = {
         let (driver, _) = crate::eval::driver_pair();
-        let meta = driver.read_attempt();
+        let meta = driver
+            .read_attempt()
+            .expect("a bridge walk traces on this thread's attempt");
         (
             meta.has_compiled_targets(green_key),
             meta.partial_trace().is_some(),
@@ -6919,7 +6906,7 @@ fn apply_bridge_interpret_action(
         _ => {
             let stb = {
                 let (driver, _) = crate::eval::driver_pair();
-                crate::eval::interpret_abort_switch_to_blackhole(&driver.read_attempt())
+                crate::eval::interpret_abort_switch_to_blackhole(driver.read_attempt().as_deref())
             };
             cancel_novable_bridge_walk(stb, continue_args)
         }

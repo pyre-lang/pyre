@@ -179,7 +179,7 @@ pub struct BhJitDriverSd {
     /// driver leaves [`BlackholeInterpreter::virtualizable_info`] unset;
     /// vable opcodes in an inlined callee still resolve through the first
     /// slot here that carries one (pypyjit's `PyFrame`).
-    pub virtualizable_info: *const crate::virtualizable::VirtualizableInfo,
+    pub virtualizable_info: Option<std::sync::Arc<crate::virtualizable::VirtualizableInfo>>,
 }
 
 /// How [`BlackholeInterpreter::run`]'s dispatch loop stopped.
@@ -243,6 +243,9 @@ pub enum DispatchError {
 ///   self.op_rvmprof_code = builder.op_rvmprof_code
 #[derive(Clone, Copy)]
 struct BlackholeCpuRef(*const (dyn majit_backend::Backend + 'static));
+
+// SAFETY: it names the one CPU, which every thread shares.
+unsafe impl Send for BlackholeCpuRef {}
 
 impl BlackholeCpuRef {
     /// Erase the borrow lifetime without manufacturing a long-lived Rust
@@ -497,6 +500,12 @@ pub struct BlackholeInterpreter {
     /// pooled object with the fields `__init__` already wrote).
     bound_gen: u32,
 }
+
+// SAFETY: only the pool of a `BlackholeInterpBuilder` passes an interpreter to
+// another thread. A pooled one runs nothing, and `acquire_interp` rebinds the
+// thread handles before it runs again (`bind_thread_handles`). The remaining
+// pointers name the shared CPU and the driver's `VirtualizableInfo`.
+unsafe impl Send for BlackholeInterpreter {}
 
 // blackhole.py: last exception value from a residual call.
 // Set by pyre call helpers (bh_call_fn_impl etc.) on error.
@@ -8457,7 +8466,7 @@ mod tests {
             let mut builder = BlackholeInterpBuilder::new();
             builder.set_cpu(&cpu);
             builder.setup_jitdrivers_sd(vec![super::BhJitDriverSd {
-                virtualizable_info: std::sync::Arc::as_ptr(&info),
+                virtualizable_info: Some(info),
                 ..Default::default()
             }]);
             let table: &'static [BhDescr; 1] =
@@ -14841,8 +14850,9 @@ fn bh_vable_type_info(
     let mut infos = bh
         .jitdrivers_sd
         .iter()
-        .filter(|jd| !jd.virtualizable_info.is_null())
-        .map(|jd| unsafe { &*jd.virtualizable_info });
+        .filter_map(|jd| jd.virtualizable_info.as_ref())
+        // SAFETY: the static data keeps the info alive with its driver row.
+        .map(|info| unsafe { &*std::sync::Arc::as_ptr(info) });
     if let Some(first) = infos.next() {
         // The jitcode index does not name its owning TYPE; the scan is
         // sound only while every registered vinfo is one VTYPE layout.

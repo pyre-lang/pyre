@@ -703,7 +703,7 @@ pub fn get_resumestorage(descr: &majit_ir::DescrRef) -> Option<Arc<ResumeStorage
 pub fn new_resume_storage(
     rd_numb: majit_ir::NumberingRef,
     rd_consts: Vec<Const>,
-    rd_virtuals: Vec<std::rc::Rc<majit_ir::RdVirtualInfo>>,
+    rd_virtuals: Vec<std::sync::Arc<majit_ir::RdVirtualInfo>>,
     rd_pendingfields: Vec<majit_ir::GuardPendingFieldEntry>,
 ) -> Arc<ResumeStorage> {
     let descr = crate::compile::make_resume_guard_descr_typed(vec![]);
@@ -844,9 +844,6 @@ pub fn outermost_frame_pc(rd_numb: &[u8]) -> Option<i32> {
     Some(reader.next_item())
 }
 
-// Pyre is single-threaded; UnsafeCell prevents auto-Send/Sync so
-// provide them explicitly (matches RPython's non-thread-safe
-// ResumeGuardDescr).
 /// resume.py: ResumeGuardDescr storage fields.
 ///
 /// `rd_numb` is a flat encoded numbering section (resume.py:466):
@@ -3315,7 +3312,7 @@ impl ResumeDataLoopMemo {
         num_env_virtuals: usize,
         numb_state: &NumberingState,
         env: &dyn majit_ir::BoxEnv,
-    ) -> Result<(Vec<std::rc::Rc<majit_ir::RdVirtualInfo>>, usize), TagOverflow> {
+    ) -> Result<(Vec<std::sync::Arc<majit_ir::RdVirtualInfo>>, usize), TagOverflow> {
         // resume.py: new_liveboxes = [None] * memo.num_cached_boxes()
         // then reverse + extend onto `liveboxes`. When this finish() saw no
         // field-walk boxes and no virtuals, that list is all holes — extend
@@ -3360,15 +3357,15 @@ impl ResumeDataLoopMemo {
 
         // resume.py:488-506: create rd_virtuals
         // resume.py: make_virtual_info(info, fieldnums) via BoxEnv dispatch
-        let mut rd_virtuals: Vec<std::rc::Rc<majit_ir::RdVirtualInfo>> = Vec::new();
+        let mut rd_virtuals: Vec<std::sync::Arc<majit_ir::RdVirtualInfo>> = Vec::new();
         if !virtual_fields.is_empty() {
             // resume.py: length = num_env_virtuals + memo.num_cached_virtuals()
             let length = num_env_virtuals + self.num_cached_virtuals();
             // resume.py `virtuals = [None] * length`. The inner
             // element is not Option because descr-side `rd_virtuals`
-            // is `Arc<[Rc<RdVirtualInfo>]>`; `RdVirtualInfo::Empty` /
+            // is `Arc<[std::sync::Arc<RdVirtualInfo>]>`; `RdVirtualInfo::Empty` /
             // `VirtualInfo::Empty` is that None.
-            rd_virtuals.resize(length, std::rc::Rc::new(majit_ir::RdVirtualInfo::Empty));
+            rd_virtuals.resize(length, std::sync::Arc::new(majit_ir::RdVirtualInfo::Empty));
             // resume.py:493-494: memo.nvirtuals += length; memo.nvholes += length - len(vfieldboxes)
             self.nvirtuals += length;
             self.nvholes += length - virtual_fields.len();
@@ -4044,7 +4041,7 @@ impl ResumeDataLoopMemo {
         (
             majit_ir::NumberingRef,
             Arc<majit_ir::SharedConstPool>,
-            Vec<std::rc::Rc<majit_ir::RdVirtualInfo>>,
+            Vec<std::sync::Arc<majit_ir::RdVirtualInfo>>,
             Vec<majit_ir::operand::Operand>,
         ),
         TagOverflow,
@@ -4505,7 +4502,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         let descr = majit_backend::make_resume_guard_descr_typed(vec![]);
         let fd = descr.as_fail_descr().expect("resume guard");
-        fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
+        fd.set_rd_virtuals(Some(vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VRawSliceInfo {
                 offset: 3,
                 fieldnums: vec![],
@@ -4520,7 +4517,7 @@ mod tests {
         ));
         drop(first);
         drop(second);
-        fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
+        fd.set_rd_virtuals(Some(vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VRawSliceInfo {
                 offset: 4,
                 fieldnums: vec![],

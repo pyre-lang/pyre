@@ -5936,15 +5936,15 @@ pub trait FailDescr: Descr {
     }
 
     /// resume.py:488 — virtual object field info referenced by `rd_numb`.
-    fn rd_virtuals(&self) -> Option<&[std::rc::Rc<RdVirtualInfo>]> {
+    fn rd_virtuals(&self) -> Option<&[std::sync::Arc<RdVirtualInfo>]> {
         None
     }
 
-    fn rd_virtuals_arc(&self) -> Option<std::sync::Arc<[std::rc::Rc<RdVirtualInfo>]>> {
+    fn rd_virtuals_arc(&self) -> Option<std::sync::Arc<[std::sync::Arc<RdVirtualInfo>]>> {
         None
     }
 
-    fn set_rd_virtuals(&self, _value: Option<Vec<std::rc::Rc<RdVirtualInfo>>>) {
+    fn set_rd_virtuals(&self, _value: Option<Vec<std::sync::Arc<RdVirtualInfo>>>) {
         panic!(
             "set_rd_virtuals invoked on a FailDescr that does not carry \
              rd_virtuals (compile.py:855 `_attrs_` only on \
@@ -5952,7 +5952,7 @@ pub trait FailDescr: Descr {
         );
     }
 
-    fn set_rd_virtuals_arc(&self, _value: Option<std::sync::Arc<[std::rc::Rc<RdVirtualInfo>]>>) {
+    fn set_rd_virtuals_arc(&self, _value: Option<std::sync::Arc<[std::sync::Arc<RdVirtualInfo>]>>) {
         panic!(
             "set_rd_virtuals_arc invoked on a FailDescr that does not \
              carry rd_virtuals (compile.py:855 `_attrs_` only on \
@@ -5971,8 +5971,8 @@ pub trait FailDescr: Descr {
     /// box back so the caller still owns it.
     fn cache_shaped_virtuals(
         &self,
-        value: Box<dyn std::any::Any>,
-    ) -> Result<(), Box<dyn std::any::Any>> {
+        value: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), Box<dyn std::any::Any + Send + Sync>> {
         Err(value)
     }
 
@@ -6226,10 +6226,9 @@ pub trait FailDescr: Descr {
         std::ptr::null_mut()
     }
 
-    /// Pyre-only cranelift bridge dispatch payload publish.  Atomic-
-    /// swaps `new_ptr` in and registers `drop_fn` for cleanup at
-    /// descr teardown.  Returns the previous payload so the caller
-    /// can reclaim.
+    /// Pyre-only cranelift bridge dispatch payload publish.  Stores
+    /// `new_ptr` and registers `drop_fn` for cleanup at descr teardown,
+    /// of this payload and of the ones it replaces.
     ///
     /// `drop_fn` is `unsafe fn` because it reconstructs an `Arc` from
     /// the raw pointer the caller published; the contract between the
@@ -6240,9 +6239,9 @@ pub trait FailDescr: Descr {
     /// (caller already transferred ownership by `Arc::into_raw`).
     /// Callers must gate by `is_resume_guard() ||
     /// is_resume_guard_copied()`.
-    fn bridge_dispatch_swap(&self, _new_ptr: *mut (), _drop_fn: unsafe fn(*mut ())) -> *mut () {
+    fn bridge_dispatch_store(&self, _new_ptr: *mut (), _drop_fn: unsafe fn(*mut ())) {
         panic!(
-            "bridge_dispatch_swap invoked on a FailDescr that does not \
+            "bridge_dispatch_store invoked on a FailDescr that does not \
              carry the per-emission bridge_dispatch_cell (only \
              ResumeGuardDescr / ResumeGuardCopiedDescr own it); the \
              silent default would leak the supplied new_ptr"
@@ -10311,8 +10310,8 @@ impl Clone for SimpleFailDescr {
     }
 }
 
-// Safety: JIT is single-threaded (RPython GIL equivalent). UnsafeCell
-// replaces Mutex for rd_vector_info — no concurrent access.
+// SAFETY: `rd_vector_info` is written by the thread that compiles, before the
+// descr is published.
 unsafe impl Send for SimpleFailDescr {}
 unsafe impl Sync for SimpleFailDescr {}
 

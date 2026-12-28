@@ -436,8 +436,8 @@ impl RuntimeBhDescr {
                     return None;
                 }
                 // SAFETY: a strong ref still owns this allocation (the
-                // owning edge in the jitcode table). The blackhole is
-                // single-threaded and does not drop that edge here.
+                // owning edge in the jitcode table), and that edge is not
+                // dropped while a blackhole runs.
                 Some(unsafe { &*weak.as_ptr() })
             }
             _ => None,
@@ -737,7 +737,7 @@ pub struct ReachableSymbolicResiduals {
 // SAFETY: `JitCallTarget` / `JitCallAssemblerTarget` carry `*const ()`
 // JIT-emitted code addresses; `RuntimeBhDescr::JitCode` carries
 // `Arc<JitCode>` which is itself Send+Sync.  The pool is mutated only
-// during `JitCodeBuilder::finish()` (single-threaded) and read
+// during `JitCodeBuilder::finish()`, before the jitcode is shared, and read
 // thereafter; matches RPython's translation-time blackhole-builder
 // publication flow.
 unsafe impl Send for JitCode {}

@@ -3056,7 +3056,7 @@ fn try_surface_inline_subloop_for_greenboxes<Sym: WalkSym>(
         .metainterp_sd()
         .with_jitdriver_sd(jdindex, |jd| jd.warmstate.clone())
         .flatten()
-        .map(|ws| ws.borrow().should_unroll_one_iteration(greens))
+        .map(|ws| ws.should_unroll_one_iteration(greens))
         .unwrap_or(false);
     surface_inline_subloop_after_back_edge(
         ctx.trace_ctx,
@@ -13670,7 +13670,7 @@ fn walker_record_getfield_gc_i_uncached<Sym: WalkSym>(
 ///
 /// `w_type_const` must already be pinned to the receiver's type — the caller
 /// guards `w_class` first, so the marker attaches to a constant the optimizer
-/// can hand to `register_quasi_immutable_deps` as the watched object.
+/// can hand to `record_loop_or_bridge` as the watched object.
 fn walker_pin_type_quasi_field_with_guard<Sym, F>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     w_type_const: OpRef,
@@ -15396,7 +15396,9 @@ fn inlined_should_unroll_one_iteration(code: &pyre_interpreter::CodeObject) -> b
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return false;
     };
-    let meta = driver.read_attempt();
+    let Some(meta) = driver.read_attempt() else {
+        return false;
+    };
     if meta.portal_call_depth.get() <= 0 {
         return false;
     }
@@ -15885,7 +15887,7 @@ fn trace_record_exact_value<Sym: WalkSym>(
                             .flatten()
                     });
                 match ws {
-                    Some(ws) => ws.borrow().get_location(green_key),
+                    Some(ws) => ws.get_location(green_key),
                     None => format!("<jit key 0x{green_key:x}>"),
                 }
             }

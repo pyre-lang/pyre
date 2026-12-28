@@ -36396,7 +36396,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "plain function cuts immediately"
     );
     {
-        let meta = pair.0.read_attempt();
+        let meta = pair.0.read_attempt().unwrap();
         assert_eq!(
             meta.framestack
                 .borrow()
@@ -36414,7 +36414,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "generator at portal_call_depth > 0 follows once"
     );
     {
-        let meta = pair.0.read_attempt();
+        let meta = pair.0.read_attempt().unwrap();
         assert_eq!(
             meta.framestack
                 .borrow()

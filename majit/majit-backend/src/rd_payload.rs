@@ -6,8 +6,7 @@
 //! storage to `majit-backend` lets backends instantiate the unified
 //! `ResumeGuardDescr` directly without depending on `majit-metainterp`.
 use std::cell::UnsafeCell;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use majit_ir::{Const, GuardPendingFieldEntry, NumberingRef, RdVirtualInfo, SharedConstPool};
 
@@ -30,7 +29,7 @@ use majit_ir::{Const, GuardPendingFieldEntry, NumberingRef, RdVirtualInfo, Share
 pub struct RdPayload {
     rd_numb: UnsafeCell<Option<NumberingRef>>,
     rd_consts: UnsafeCell<Option<Arc<SharedConstPool>>>,
-    rd_virtuals: UnsafeCell<Option<Arc<[Rc<RdVirtualInfo>]>>>,
+    rd_virtuals: UnsafeCell<Option<Arc<[Arc<RdVirtualInfo>]>>>,
     /// Guard pending-field list. Entries carry tagged numbers only once stored.
     rd_pendingfields: UnsafeCell<Option<Arc<[GuardPendingFieldEntry]>>>,
     /// Decoded `resume.py` `AbstractVirtualInfo` list for `rd_virtuals`.
@@ -43,11 +42,14 @@ pub struct RdPayload {
 
 /// Type-erased `VirtualInfo` list. `VirtualInfo` lives in this crate, while
 /// `FailDescr` lives in `majit-ir`, so the trait can only carry `Any`.
-struct ShapedVirtuals(UnsafeCell<Option<Box<dyn std::any::Any>>>);
+///
+/// Set by whichever thread first resumes from the guard. The outer cell is
+/// for `set_rd_virtuals`, which precedes the publication of the descr.
+struct ShapedVirtuals(UnsafeCell<OnceLock<Box<dyn std::any::Any + Send + Sync>>>);
 
 impl std::fmt::Debug for ShapedVirtuals {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let filled = unsafe { (*self.0.get()).is_some() };
+        let filled = unsafe { &*self.0.get() }.get().is_some();
         f.debug_struct("ShapedVirtuals")
             .field("filled", &filled)
             .finish()
@@ -56,16 +58,22 @@ impl std::fmt::Debug for ShapedVirtuals {
 
 impl ShapedVirtuals {
     fn empty() -> Self {
-        Self(UnsafeCell::new(None))
+        Self(UnsafeCell::new(OnceLock::new()))
     }
 }
 
-// Safety: single-threaded JIT (RPython GIL parity).  Rc<RdVirtualInfo>
-// is non-Send/Sync in general, but JIT readers never cross threads;
-// the unsafe impls here are part of the same RPython GIL contract that
-// every other UnsafeCell-bearing descr field relies on.
-unsafe impl Send for RdPayload {}
+// SAFETY: the slots are written by the thread that compiles the guard, before
+// the code that names the descr is published, and only read after that. The
+// collector forwards the constants while every mutator is stopped.
 unsafe impl Sync for RdPayload {}
+
+const fn assert_shared<T: Send + Sync>() {}
+const _: () = {
+    assert_shared::<NumberingRef>();
+    assert_shared::<SharedConstPool>();
+    assert_shared::<RdVirtualInfo>();
+    assert_shared::<GuardPendingFieldEntry>();
+};
 
 impl RdPayload {
     pub fn empty() -> Self {
@@ -84,7 +92,7 @@ impl RdPayload {
     pub fn from_arcs(
         rd_numb: Option<NumberingRef>,
         rd_consts: Option<Arc<SharedConstPool>>,
-        rd_virtuals: Option<Arc<[Rc<RdVirtualInfo>]>>,
+        rd_virtuals: Option<Arc<[Arc<RdVirtualInfo>]>>,
         rd_pendingfields: Option<Arc<[GuardPendingFieldEntry]>>,
     ) -> Self {
         Self {
@@ -118,26 +126,23 @@ impl RdPayload {
     }
 
     pub fn shaped_virtuals_any(&self) -> Option<&dyn std::any::Any> {
-        unsafe {
-            (*self.shaped_virtuals.0.get())
-                .as_ref()
-                .map(|boxed| boxed.as_ref() as &dyn std::any::Any)
-        }
+        unsafe { &*self.shaped_virtuals.0.get() }
+            .get()
+            .map(|boxed| boxed.as_ref() as &dyn std::any::Any)
     }
 
     pub fn cache_shaped_virtuals(
         &self,
-        value: Box<dyn std::any::Any>,
-    ) -> Result<(), Box<dyn std::any::Any>> {
-        unsafe {
-            *self.shaped_virtuals.0.get() = Some(value);
-        }
+        value: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), Box<dyn std::any::Any + Send + Sync>> {
+        // Another thread may have stored the same decoding first.
+        let _ = unsafe { &*self.shaped_virtuals.0.get() }.set(value);
         Ok(())
     }
 
     pub fn clear_shaped_virtuals(&self) {
         unsafe {
-            *self.shaped_virtuals.0.get() = None;
+            *self.shaped_virtuals.0.get() = OnceLock::new();
         }
     }
 
@@ -182,17 +187,17 @@ impl RdPayload {
         unsafe { *self.rd_consts.get() = value };
     }
 
-    pub fn rd_virtuals(&self) -> Option<&[Rc<RdVirtualInfo>]> {
+    pub fn rd_virtuals(&self) -> Option<&[Arc<RdVirtualInfo>]> {
         unsafe { (*self.rd_virtuals.get()).as_deref() }
     }
-    pub fn rd_virtuals_arc(&self) -> Option<Arc<[Rc<RdVirtualInfo>]>> {
+    pub fn rd_virtuals_arc(&self) -> Option<Arc<[Arc<RdVirtualInfo>]>> {
         unsafe { (*self.rd_virtuals.get()).clone() }
     }
-    pub fn set_rd_virtuals(&self, value: Option<Vec<Rc<RdVirtualInfo>>>) {
+    pub fn set_rd_virtuals(&self, value: Option<Vec<Arc<RdVirtualInfo>>>) {
         self.clear_shaped_virtuals();
         unsafe { *self.rd_virtuals.get() = value.map(Arc::from) }
     }
-    pub fn set_rd_virtuals_arc(&self, value: Option<Arc<[Rc<RdVirtualInfo>]>>) {
+    pub fn set_rd_virtuals_arc(&self, value: Option<Arc<[Arc<RdVirtualInfo>]>>) {
         self.clear_shaped_virtuals();
         unsafe { *self.rd_virtuals.get() = value }
     }

@@ -11,6 +11,7 @@
 /// `history.rs` as `impl TraceCtx`.  Pyre callers reach the recorder via
 /// `MetaInterp.history.record*` mirroring
 /// `pyjitpl.py+ self.history.record2(...)`.
+use crate::compiler_owned::CompilerOwned;
 use crate::opencoder::{Box as OcBox, TraceRecordBuffer};
 use majit_ir::operand::Operand;
 use majit_ir::{
@@ -377,7 +378,7 @@ pub struct Trace {
     /// Recorded operations. Stored as `Rc<Op>` so a single `Op` identity
     /// flows from the recorder through the `TreeLoop` handoff into the
     /// optimizer (`AbstractValue` object identity).
-    ops: Vec<OpRc>,
+    ops: CompilerOwned<Vec<OpRc>>,
     /// Input arguments to the trace (live variables at the loop header).
     /// `History.set_inputargs` stores the hole-filtered list: dead fail args
     /// are absent, and each live `InputArg` keeps its original TAGBOX
@@ -386,7 +387,7 @@ pub struct Trace {
     /// per input arg (`from_bound_inputarg` carries the `Rc<InputArg>`
     /// directly), and the same `Rc<InputArg>` flows through `into_parts` /
     /// `from_oprc` into `TreeLoop.inputargs` unchanged.
-    inputargs: Vec<InputArgRc>,
+    inputargs: CompilerOwned<Vec<InputArgRc>>,
     /// `opencoder.py Trace.__init__(max_num_inputargs)` reserved prefix.
     /// The byte stream's `_start` / `_count` / `_index` baseline; live
     /// `inputargs` may be shorter when a bridge drops dead fail args.
@@ -434,7 +435,7 @@ pub struct Trace {
     value_slots: Vec<ValueSlot>,
     /// Per-compile keepalive for the boxes this trace mints; `get_iter_for_optimizer` hands the same arena to the
     /// optimizer. `opencoder.py` boxes are GC objects; this arena is their owner here.
-    pub(crate) arena: Rc<CompileArena>,
+    pub(crate) arena: CompilerOwned<Rc<CompileArena>>,
     /// FrontendOp heapc records for inputargs at positions `0.._start`
     /// (`warmstate.py` `wrap` builds `RefFrontendOp(position, value)`).
     inputarg_heapc: Vec<majit_trace::heapcache::HeapcRecord>,
@@ -703,8 +704,8 @@ impl Trace {
         Trace {
             _gc_aliased: majit_ir::GcAliased::new(),
             snapshot_owner: Rc::new(()),
-            ops: Vec::new(),
-            inputargs: Vec::new(),
+            ops: Vec::new().into(),
+            inputargs: Vec::new().into(),
             max_num_inputargs: 0,
             op_count: 0,
             box_count: 0,
@@ -715,7 +716,7 @@ impl Trace {
             trb: None,
             slots: Vec::new(),
             value_slots: Vec::new(),
-            arena: CompileArena::new(),
+            arena: CompileArena::new().into(),
             inputarg_heapc: Vec::new(),
             young_ref_slots: RefCell::new(Vec::new()),
             young_inputarg_positions: RefCell::new(Vec::new()),
@@ -2527,7 +2528,7 @@ impl Trace {
         // stream, not a `Vec<Op>` that an earlier `materialize_into_ops`
         // may have filled before `close_loop` recorded JUMP.
         self.materialize_into_ops();
-        (self.inputargs, self.ops)
+        (self.inputargs.into_inner(), self.ops.into_inner())
     }
 
     /// Materialize the history's live input box list without consuming it.
@@ -2808,7 +2809,7 @@ impl Trace {
             vs.heapc.walk_const_ptr_refs(visitor);
         }
         if self.trb.is_none() {
-            for op in &self.ops {
+            for op in self.ops.iter() {
                 op.walk_const_ptr_refs_mut(visitor);
                 if let Some(descr) = op.getdescr()
                     && let Some(qd) = descr.as_quasi_immut_descr()
@@ -2921,7 +2922,7 @@ impl Trace {
     /// fill (`opencoder.py Trace.get_iter`).
     pub fn materialize_into_ops(&mut self) {
         if self.trb.is_some() && self.ops.len() != self.slots.len() {
-            self.ops = self.materialize_ops();
+            *self.ops = self.materialize_ops();
         }
     }
 

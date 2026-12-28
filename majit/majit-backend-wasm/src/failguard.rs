@@ -1489,11 +1489,10 @@ pub struct CompiledWasmLoop {
     pub ca_callers: RefCell<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
 }
 
-// Compiled loop metadata is transferred through the token's `Any + Send`
-// holder, but all access to its IR snapshot and cell arrays is confined to the
-// single wasm execution thread. The contained `RefCell`s enforce that runtime
-// ownership model; moving the holder does not permit concurrent access.
+// SAFETY: the token holds this as `Any + Send + Sync`. A wasm guest runs on a
+// single thread, so nothing reads the cells from another one.
 unsafe impl Send for CompiledWasmLoop {}
+unsafe impl Sync for CompiledWasmLoop {}
 
 impl CompiledWasmLoop {
     pub fn eager_func_handle(&self) -> u32 {

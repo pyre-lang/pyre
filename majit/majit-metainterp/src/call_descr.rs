@@ -1023,7 +1023,7 @@ pub fn make_call_assembler_descr_by_number(
     virtualizable_arg_index: Option<usize>,
 ) -> DescrRef {
     let tok = JitCellToken::new(target_number);
-    tok.virtualizable_arg_index.set(virtualizable_arg_index);
+    tok.set_virtualizable_arg_index(virtualizable_arg_index);
     make_call_assembler_descr(Arc::new(tok), arg_types, result_type)
 }
 

@@ -2378,7 +2378,7 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
         &self,
         box_: &Operand,
         fieldnums: Vec<i16>,
-    ) -> Option<std::rc::Rc<majit_ir::RdVirtualInfo>> {
+    ) -> Option<std::sync::Arc<majit_ir::RdVirtualInfo>> {
         box_.resolve_with_forwarded(false).with_ptr_info(|opt| {
             let info = opt?;
             // resume.py `ResumeDataVirtualAdder.make_virtual_info`
@@ -2386,14 +2386,14 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
                 && let Some(vinfo) = cache.borrow().as_ref()
                 && vinfo.equals(&fieldnums)
             {
-                return Some(std::rc::Rc::clone(vinfo));
+                return Some(std::sync::Arc::clone(vinfo));
             }
             let mut builder = RdVirtualInfoBuilder;
             let mut vinfo = info.visitor_dispatch_virtual_type(&mut builder)??;
             vinfo.set_content(fieldnums);
-            let shared = std::rc::Rc::new(vinfo);
+            let shared = std::sync::Arc::new(vinfo);
             if let Some(cache) = info.cached_vinfo() {
-                *cache.borrow_mut() = Some(std::rc::Rc::clone(&shared));
+                *cache.borrow_mut() = Some(std::sync::Arc::clone(&shared));
             }
             Some(shared)
         })
@@ -11927,14 +11927,14 @@ mod opt_box_env_tests {
         let first = env.make_virtual_info(&source_box, vec![1, 2]).unwrap();
         assert!(env.virtual_info_would_be_reused(&target_box, &[1, 2]));
         let same = env.make_virtual_info(&target_box, vec![1, 2]).unwrap();
-        assert!(std::rc::Rc::ptr_eq(&first, &same));
+        assert!(std::sync::Arc::ptr_eq(&first, &same));
         {
             let info = target_box.ptr_info().unwrap();
             let cached = info.cached_vinfo().unwrap().borrow();
-            assert!(std::rc::Rc::ptr_eq(cached.as_ref().unwrap(), &first));
+            assert!(std::sync::Arc::ptr_eq(cached.as_ref().unwrap(), &first));
         }
         let changed = env.make_virtual_info(&source_box, vec![2, 1]).unwrap();
-        assert!(!std::rc::Rc::ptr_eq(&first, &changed));
+        assert!(!std::sync::Arc::ptr_eq(&first, &changed));
         assert!(first.equals(&[1, 2]));
         assert!(env.virtual_info_would_be_reused(&target_box, &[2, 1]));
     }

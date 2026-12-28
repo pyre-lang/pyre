@@ -13,13 +13,12 @@
 
 use std::cell::UnsafeCell;
 use std::ptr::NonNull;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use smallvec::smallvec;
 
-use majit_backend::{Backend, BackendError, CompiledLoopToken, DeadFrame, JitCellToken};
+use majit_backend::{Backend, BackendError, DeadFrame, JitCellToken, RdLoopToken};
 use majit_ir::forwarding::ForwardingHost;
 use majit_ir::operand::Operand;
 use majit_ir::{
@@ -30,7 +29,7 @@ use majit_ir::{
 
 use crate::blackhole::ExceptionState;
 use crate::history::TreeLoop;
-use crate::pyjitpl::{BackendImpl, MetaInterp, MetaInterpStaticData};
+use crate::pyjitpl::{BackendImpl, MetaInterpStaticData};
 use crate::resume::ResumeStorage;
 use crate::trace_ctx::{InlineFrameEntry, MergePoint, TraceCtx};
 
@@ -941,7 +940,7 @@ pub fn compile_tmp_callback(
     green_key: u64,
     greenboxes: &[Value],
     red_arg_types: &[Type],
-    memory_manager: Option<&mut crate::memmgr::MemoryManager>,
+    memory_manager: Option<&crate::memmgr::MemoryManager>,
 ) -> Result<Arc<JitCellToken>, BackendError> {
     // Invariant: every `JitDriverStaticData` reaching
     // `compile_tmp_callback` must have `portal_runner_adr` AND `portal_calldescr`
@@ -989,17 +988,15 @@ pub fn compile_tmp_callback(
         std::sync::Arc::as_ptr(&jitcell_token) as *const () as u64,
         jitcell_token.number() as u64,
     );
-    // `green_key` / `virtualizable_arg_index` are interior-mutable (`Cell`),
-    // so they are written through the shared `Arc` directly.
-    jitcell_token.green_key.set(green_key);
+    // `green_key` / `virtualizable_arg_index` are interior-mutable, so they are
+    // written through the shared `Arc` directly.
+    jitcell_token.set_green_key(green_key);
     // Red-arg space, not entry space: this token's signature is `nb_red_args`
     // wide (asserted below), and `direct_assembler_call` selects the vable out
     // of a list of exactly that width. A driver whose compiled entry is a flat
     // state-field prefix numbers its virtualizable in the entry instead, and
     // that number would name the wrong red — or a red that is not there.
-    jitcell_token
-        .virtualizable_arg_index
-        .set(jitdriver_sd.red_arg_virtualizable_index());
+    jitcell_token.set_virtualizable_arg_index(jitdriver_sd.red_arg_virtualizable_index());
     //
     // `compile.py` `nb_red_args = jitdriver_sd.num_red_args`.
     let nb_red_args = jitdriver_sd.num_red_args();
@@ -1838,20 +1835,25 @@ pub(crate) fn must_compile(
     let status = descr.status.load(Ordering::Acquire);
     // `compile.py must_compile`: `get_value_direct` only when
     // type bits set and `ST_BUSY_FLAG` clear.
-    let guard_value_operand = if MetaInterp::<()>::status_reads_guard_value(status) {
-        let index = (status >> MetaInterp::<()>::ST_SHIFT) as usize;
+    let guard_value_operand = if crate::pyjitpl::MetaInterpShared::status_reads_guard_value(status)
+    {
+        let index = (status >> crate::pyjitpl::MetaInterpShared::ST_SHIFT) as usize;
         deadframe.map(|frame| cpu.get_value_direct(frame, index))
     } else {
         None
     };
-    let hash =
-        match MetaInterp::<()>::guard_status_hash(status, descr_addr, &[], guard_value_operand) {
-            Some(hash) => hash,
-            None => {
-                crate::mc_diag_bump(3);
-                return false;
-            }
-        };
+    let hash = match crate::pyjitpl::MetaInterpShared::guard_status_hash(
+        status,
+        descr_addr,
+        &[],
+        guard_value_operand,
+    ) {
+        Some(hash) => hash,
+        None => {
+            crate::mc_diag_bump(3);
+            return false;
+        }
+    };
     // compile.py AbstractResumeGuardDescr.must_compile /
     // warmspot.py WarmRunnerDesc.jitcounter: increment =
     // jitdriver_sd.warmstate.increment_trace_eagerness, then
@@ -1862,7 +1864,7 @@ pub(crate) fn must_compile(
         .with_jitdriver_sd(jitdriver_sd, |jd| {
             jd.warmstate
                 .as_ref()
-                .map(|ws| ws.borrow().increment_trace_eagerness())
+                .map(|ws| ws.increment_trace_eagerness())
         })
         .flatten()
         .expect("make_enter_function has not run for this jitdriver_sd");
@@ -1904,10 +1906,10 @@ pub fn make_fail_descr_with_index(fail_index: u32, num_live: usize) -> DescrRef 
         ])),
         payload: RdPayload::empty(),
         vector_info: UnsafeCell::new(None),
-        adr_jump_offset: UnsafeCell::new(0),
+        adr_jump_offset: AtomicUsize::new(0),
         rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
         status: AtomicU64::new(0),
-        rd_loop_token_clt: UnsafeCell::new(None),
+        rd_loop_token: RdLoopToken::default(),
         bridge_declined_terminally: AtomicBool::new(false),
         back_edge_poll: std::sync::atomic::AtomicBool::new(false),
         external_jump_target: OnceLock::new(),
@@ -1978,10 +1980,10 @@ pub fn make_resume_guard_descr_typed(types: Vec<Type>) -> DescrRef {
         types: UnsafeCell::new(ResumeGuardDescr::pack_fail_arg_types(types)),
         payload: RdPayload::empty(),
         vector_info: UnsafeCell::new(None),
-        adr_jump_offset: UnsafeCell::new(0),
+        adr_jump_offset: AtomicUsize::new(0),
         rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
         status: AtomicU64::new(0),
-        rd_loop_token_clt: UnsafeCell::new(None),
+        rd_loop_token: RdLoopToken::default(),
         bridge_declined_terminally: AtomicBool::new(false),
         back_edge_poll: std::sync::atomic::AtomicBool::new(false),
         external_jump_target: OnceLock::new(),
@@ -2047,10 +2049,6 @@ fn resume_guard_from_any(any: &dyn std::any::Any) -> Option<&ResumeGuardDescr> {
 pub struct ResumeAtPositionDescr {
     inner: ResumeGuardDescr,
 }
-
-// Safety: same as ResumeGuardDescr (single-threaded JIT).
-unsafe impl Send for ResumeAtPositionDescr {}
-unsafe impl Sync for ResumeAtPositionDescr {}
 
 impl majit_ir::Descr for ResumeAtPositionDescr {
     fn index(&self) -> u32 {
@@ -2152,16 +2150,16 @@ impl FailDescr for ResumeAtPositionDescr {
     fn set_rd_consts_arc(&self, value: Option<Arc<majit_ir::SharedConstPool>>) {
         self.inner.payload.set_rd_consts_arc(value)
     }
-    fn rd_virtuals(&self) -> Option<&[Rc<RdVirtualInfo>]> {
+    fn rd_virtuals(&self) -> Option<&[std::sync::Arc<RdVirtualInfo>]> {
         self.inner.payload.rd_virtuals()
     }
-    fn rd_virtuals_arc(&self) -> Option<Arc<[Rc<RdVirtualInfo>]>> {
+    fn rd_virtuals_arc(&self) -> Option<Arc<[std::sync::Arc<RdVirtualInfo>]>> {
         self.inner.payload.rd_virtuals_arc()
     }
-    fn set_rd_virtuals(&self, value: Option<Vec<Rc<RdVirtualInfo>>>) {
+    fn set_rd_virtuals(&self, value: Option<Vec<std::sync::Arc<RdVirtualInfo>>>) {
         self.inner.payload.set_rd_virtuals(value)
     }
-    fn set_rd_virtuals_arc(&self, value: Option<Arc<[Rc<RdVirtualInfo>]>>) {
+    fn set_rd_virtuals_arc(&self, value: Option<Arc<[std::sync::Arc<RdVirtualInfo>]>>) {
         self.inner.payload.set_rd_virtuals_arc(value)
     }
     fn shaped_virtuals_any(&self) -> Option<&dyn std::any::Any> {
@@ -2169,8 +2167,8 @@ impl FailDescr for ResumeAtPositionDescr {
     }
     fn cache_shaped_virtuals(
         &self,
-        value: Box<dyn std::any::Any>,
-    ) -> Result<(), Box<dyn std::any::Any>> {
+        value: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), Box<dyn std::any::Any + Send + Sync>> {
         self.inner.payload.cache_shaped_virtuals(value)
     }
     fn rd_pendingfields(&self) -> Option<&[GuardPendingFieldEntry]> {
@@ -2186,10 +2184,10 @@ impl FailDescr for ResumeAtPositionDescr {
         self.inner.payload.set_rd_pendingfields_arc(value)
     }
     fn adr_jump_offset(&self) -> usize {
-        unsafe { *self.inner.adr_jump_offset.get() }
+        self.inner.adr_jump_offset.load(Ordering::Acquire)
     }
     fn set_adr_jump_offset(&self, offset: usize) {
-        unsafe { *self.inner.adr_jump_offset.get() = offset };
+        self.inner.adr_jump_offset.store(offset, Ordering::Release);
     }
     fn rd_locs(&self) -> &[u16] {
         unsafe { &*self.inner.rd_locs.get() }
@@ -2220,14 +2218,10 @@ impl FailDescr for ResumeAtPositionDescr {
         self.inner.status.store(value, Ordering::Release);
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
-        let cell = unsafe { &*self.inner.rd_loop_token_clt.get() };
-        cell.as_ref().map(|weak| weak as &dyn std::any::Any)
+        self.inner.rd_loop_token.as_any()
     }
     fn set_rd_loop_token_clt(&self, clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
-        let typed: std::sync::Arc<CompiledLoopToken> = clt
-            .downcast::<CompiledLoopToken>()
-            .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.inner.rd_loop_token_clt.get() = Some(std::sync::Arc::downgrade(&typed)) };
+        self.inner.rd_loop_token.set(clt)
     }
     fn bridge_cache_addrs(&self) -> Option<(usize, usize)> {
         FailDescr::bridge_cache_addrs(&self.inner)
@@ -2241,8 +2235,8 @@ impl FailDescr for ResumeAtPositionDescr {
     fn bridge_dispatch_load(&self) -> *mut () {
         FailDescr::bridge_dispatch_load(&self.inner)
     }
-    fn bridge_dispatch_swap(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) -> *mut () {
-        FailDescr::bridge_dispatch_swap(&self.inner, new_ptr, drop_fn)
+    fn bridge_dispatch_store(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) {
+        FailDescr::bridge_dispatch_store(&self.inner, new_ptr, drop_fn)
     }
     fn is_external_jump(&self) -> bool {
         FailDescr::is_external_jump(&self.inner)
@@ -2264,10 +2258,10 @@ pub fn make_resume_at_position_descr_typed(types: Vec<Type>) -> DescrRef {
             types: UnsafeCell::new(ResumeGuardDescr::pack_fail_arg_types(types)),
             payload: RdPayload::empty(),
             vector_info: UnsafeCell::new(None),
-            adr_jump_offset: UnsafeCell::new(0),
+            adr_jump_offset: AtomicUsize::new(0),
             rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
             status: AtomicU64::new(0),
-            rd_loop_token_clt: UnsafeCell::new(None),
+            rd_loop_token: RdLoopToken::default(),
             bridge_declined_terminally: AtomicBool::new(false),
             back_edge_poll: std::sync::atomic::AtomicBool::new(false),
             external_jump_target: OnceLock::new(),
@@ -2425,9 +2419,6 @@ pub struct ResumeGuardForcedDescr {
     jitdriver_sd: usize,
 }
 
-unsafe impl Send for ResumeGuardForcedDescr {}
-unsafe impl Sync for ResumeGuardForcedDescr {}
-
 impl majit_ir::Descr for ResumeGuardForcedDescr {
     fn index(&self) -> u32 {
         self.inner.fail_index
@@ -2538,16 +2529,16 @@ impl FailDescr for ResumeGuardForcedDescr {
     fn set_rd_consts_arc(&self, value: Option<Arc<majit_ir::SharedConstPool>>) {
         self.inner.payload.set_rd_consts_arc(value)
     }
-    fn rd_virtuals(&self) -> Option<&[Rc<RdVirtualInfo>]> {
+    fn rd_virtuals(&self) -> Option<&[std::sync::Arc<RdVirtualInfo>]> {
         self.inner.payload.rd_virtuals()
     }
-    fn rd_virtuals_arc(&self) -> Option<Arc<[Rc<RdVirtualInfo>]>> {
+    fn rd_virtuals_arc(&self) -> Option<Arc<[std::sync::Arc<RdVirtualInfo>]>> {
         self.inner.payload.rd_virtuals_arc()
     }
-    fn set_rd_virtuals(&self, value: Option<Vec<Rc<RdVirtualInfo>>>) {
+    fn set_rd_virtuals(&self, value: Option<Vec<std::sync::Arc<RdVirtualInfo>>>) {
         self.inner.payload.set_rd_virtuals(value)
     }
-    fn set_rd_virtuals_arc(&self, value: Option<Arc<[Rc<RdVirtualInfo>]>>) {
+    fn set_rd_virtuals_arc(&self, value: Option<Arc<[std::sync::Arc<RdVirtualInfo>]>>) {
         self.inner.payload.set_rd_virtuals_arc(value)
     }
     fn shaped_virtuals_any(&self) -> Option<&dyn std::any::Any> {
@@ -2555,8 +2546,8 @@ impl FailDescr for ResumeGuardForcedDescr {
     }
     fn cache_shaped_virtuals(
         &self,
-        value: Box<dyn std::any::Any>,
-    ) -> Result<(), Box<dyn std::any::Any>> {
+        value: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), Box<dyn std::any::Any + Send + Sync>> {
         self.inner.payload.cache_shaped_virtuals(value)
     }
     fn rd_pendingfields(&self) -> Option<&[GuardPendingFieldEntry]> {
@@ -2572,10 +2563,10 @@ impl FailDescr for ResumeGuardForcedDescr {
         self.inner.payload.set_rd_pendingfields_arc(value)
     }
     fn adr_jump_offset(&self) -> usize {
-        unsafe { *self.inner.adr_jump_offset.get() }
+        self.inner.adr_jump_offset.load(Ordering::Acquire)
     }
     fn set_adr_jump_offset(&self, offset: usize) {
-        unsafe { *self.inner.adr_jump_offset.get() = offset };
+        self.inner.adr_jump_offset.store(offset, Ordering::Release);
     }
     fn rd_locs(&self) -> &[u16] {
         unsafe { &*self.inner.rd_locs.get() }
@@ -2606,14 +2597,10 @@ impl FailDescr for ResumeGuardForcedDescr {
         self.inner.status.store(value, Ordering::Release);
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
-        let cell = unsafe { &*self.inner.rd_loop_token_clt.get() };
-        cell.as_ref().map(|weak| weak as &dyn std::any::Any)
+        self.inner.rd_loop_token.as_any()
     }
     fn set_rd_loop_token_clt(&self, clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
-        let typed: std::sync::Arc<CompiledLoopToken> = clt
-            .downcast::<CompiledLoopToken>()
-            .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.inner.rd_loop_token_clt.get() = Some(std::sync::Arc::downgrade(&typed)) };
+        self.inner.rd_loop_token.set(clt)
     }
     fn bridge_cache_addrs(&self) -> Option<(usize, usize)> {
         FailDescr::bridge_cache_addrs(&self.inner)
@@ -2627,8 +2614,8 @@ impl FailDescr for ResumeGuardForcedDescr {
     fn bridge_dispatch_load(&self) -> *mut () {
         FailDescr::bridge_dispatch_load(&self.inner)
     }
-    fn bridge_dispatch_swap(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) -> *mut () {
-        FailDescr::bridge_dispatch_swap(&self.inner, new_ptr, drop_fn)
+    fn bridge_dispatch_store(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) {
+        FailDescr::bridge_dispatch_store(&self.inner, new_ptr, drop_fn)
     }
     fn is_external_jump(&self) -> bool {
         FailDescr::is_external_jump(&self.inner)
@@ -2650,10 +2637,10 @@ pub fn make_resume_guard_forced_descr_typed(types: Vec<Type>, jitdriver_sd: usiz
             types: UnsafeCell::new(ResumeGuardDescr::pack_fail_arg_types(types)),
             payload: RdPayload::empty(),
             vector_info: UnsafeCell::new(None),
-            adr_jump_offset: UnsafeCell::new(0),
+            adr_jump_offset: AtomicUsize::new(0),
             rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
             status: AtomicU64::new(0),
-            rd_loop_token_clt: UnsafeCell::new(None),
+            rd_loop_token: RdLoopToken::default(),
             bridge_declined_terminally: AtomicBool::new(false),
             back_edge_poll: std::sync::atomic::AtomicBool::new(false),
             external_jump_target: OnceLock::new(),
@@ -2671,9 +2658,6 @@ pub fn make_resume_guard_forced_descr_typed(types: Vec<Type>, jitdriver_sd: usiz
 pub struct ResumeGuardExcDescr {
     inner: ResumeGuardDescr,
 }
-
-unsafe impl Send for ResumeGuardExcDescr {}
-unsafe impl Sync for ResumeGuardExcDescr {}
 
 impl majit_ir::Descr for ResumeGuardExcDescr {
     fn index(&self) -> u32 {
@@ -2767,16 +2751,16 @@ impl FailDescr for ResumeGuardExcDescr {
     fn set_rd_consts_arc(&self, value: Option<Arc<majit_ir::SharedConstPool>>) {
         self.inner.payload.set_rd_consts_arc(value)
     }
-    fn rd_virtuals(&self) -> Option<&[Rc<RdVirtualInfo>]> {
+    fn rd_virtuals(&self) -> Option<&[std::sync::Arc<RdVirtualInfo>]> {
         self.inner.payload.rd_virtuals()
     }
-    fn rd_virtuals_arc(&self) -> Option<Arc<[Rc<RdVirtualInfo>]>> {
+    fn rd_virtuals_arc(&self) -> Option<Arc<[std::sync::Arc<RdVirtualInfo>]>> {
         self.inner.payload.rd_virtuals_arc()
     }
-    fn set_rd_virtuals(&self, value: Option<Vec<Rc<RdVirtualInfo>>>) {
+    fn set_rd_virtuals(&self, value: Option<Vec<std::sync::Arc<RdVirtualInfo>>>) {
         self.inner.payload.set_rd_virtuals(value)
     }
-    fn set_rd_virtuals_arc(&self, value: Option<Arc<[Rc<RdVirtualInfo>]>>) {
+    fn set_rd_virtuals_arc(&self, value: Option<Arc<[std::sync::Arc<RdVirtualInfo>]>>) {
         self.inner.payload.set_rd_virtuals_arc(value)
     }
     fn shaped_virtuals_any(&self) -> Option<&dyn std::any::Any> {
@@ -2784,8 +2768,8 @@ impl FailDescr for ResumeGuardExcDescr {
     }
     fn cache_shaped_virtuals(
         &self,
-        value: Box<dyn std::any::Any>,
-    ) -> Result<(), Box<dyn std::any::Any>> {
+        value: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), Box<dyn std::any::Any + Send + Sync>> {
         self.inner.payload.cache_shaped_virtuals(value)
     }
     fn rd_pendingfields(&self) -> Option<&[GuardPendingFieldEntry]> {
@@ -2801,10 +2785,10 @@ impl FailDescr for ResumeGuardExcDescr {
         self.inner.payload.set_rd_pendingfields_arc(value)
     }
     fn adr_jump_offset(&self) -> usize {
-        unsafe { *self.inner.adr_jump_offset.get() }
+        self.inner.adr_jump_offset.load(Ordering::Acquire)
     }
     fn set_adr_jump_offset(&self, offset: usize) {
-        unsafe { *self.inner.adr_jump_offset.get() = offset };
+        self.inner.adr_jump_offset.store(offset, Ordering::Release);
     }
     fn rd_locs(&self) -> &[u16] {
         unsafe { &*self.inner.rd_locs.get() }
@@ -2835,14 +2819,10 @@ impl FailDescr for ResumeGuardExcDescr {
         self.inner.status.store(value, Ordering::Release);
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
-        let cell = unsafe { &*self.inner.rd_loop_token_clt.get() };
-        cell.as_ref().map(|weak| weak as &dyn std::any::Any)
+        self.inner.rd_loop_token.as_any()
     }
     fn set_rd_loop_token_clt(&self, clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
-        let typed: std::sync::Arc<CompiledLoopToken> = clt
-            .downcast::<CompiledLoopToken>()
-            .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.inner.rd_loop_token_clt.get() = Some(std::sync::Arc::downgrade(&typed)) };
+        self.inner.rd_loop_token.set(clt)
     }
     fn bridge_cache_addrs(&self) -> Option<(usize, usize)> {
         FailDescr::bridge_cache_addrs(&self.inner)
@@ -2856,8 +2836,8 @@ impl FailDescr for ResumeGuardExcDescr {
     fn bridge_dispatch_load(&self) -> *mut () {
         FailDescr::bridge_dispatch_load(&self.inner)
     }
-    fn bridge_dispatch_swap(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) -> *mut () {
-        FailDescr::bridge_dispatch_swap(&self.inner, new_ptr, drop_fn)
+    fn bridge_dispatch_store(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) {
+        FailDescr::bridge_dispatch_store(&self.inner, new_ptr, drop_fn)
     }
     fn is_external_jump(&self) -> bool {
         FailDescr::is_external_jump(&self.inner)
@@ -2879,10 +2859,10 @@ pub fn make_resume_guard_exc_descr_typed(types: Vec<Type>) -> DescrRef {
             types: UnsafeCell::new(ResumeGuardDescr::pack_fail_arg_types(types)),
             payload: RdPayload::empty(),
             vector_info: UnsafeCell::new(None),
-            adr_jump_offset: UnsafeCell::new(0),
+            adr_jump_offset: AtomicUsize::new(0),
             rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
             status: AtomicU64::new(0),
-            rd_loop_token_clt: UnsafeCell::new(None),
+            rd_loop_token: RdLoopToken::default(),
             bridge_declined_terminally: AtomicBool::new(false),
             back_edge_poll: std::sync::atomic::AtomicBool::new(false),
             external_jump_target: OnceLock::new(),
@@ -2914,8 +2894,8 @@ pub struct ResumeGuardCopiedDescr {
     /// mutates `self.prev = other.prev` in place, preserving the
     /// receiver's identity (`fail_index` / status).  Pyre wraps it in
     /// `UnsafeCell` so the optimizer-side helper can swap the donor
-    /// pointer through `&self` without minting a new Arc — same
-    /// single-threaded contract used for the `rd_*` cells.
+    /// pointer through `&self` without minting a new Arc, before the
+    /// descr is published.
     prev: UnsafeCell<DescrRef>,
     /// history.py:125 `_attrs_ = ('adr_jump_offset', 'rd_locs',
     /// 'rd_loop_token', 'rd_vector_info')` — `rd_vector_info` lives on
@@ -2931,7 +2911,7 @@ pub struct ResumeGuardCopiedDescr {
     /// copied descr owns its own slot.  Same scoping as `vector_info`
     /// above (history.py:143 writes `self.rd_vector_info`, not
     /// `prev.rd_vector_info`).
-    adr_jump_offset: UnsafeCell<usize>,
+    adr_jump_offset: AtomicUsize,
     /// `history.py` `_attrs_` `rd_locs` — same per-fail scoping
     /// as `adr_jump_offset`.
     rd_locs: UnsafeCell<majit_ir::RdLocs>,
@@ -2951,7 +2931,7 @@ pub struct ResumeGuardCopiedDescr {
     /// `ResumeGuardCopiedDescr` — `_attrs_` lists `rd_loop_token`
     /// directly on `AbstractFailDescr` at history.py, owned by
     /// the receiver, not chased through `prev`).
-    rd_loop_token_clt: UnsafeCell<Option<std::sync::Weak<CompiledLoopToken>>>,
+    rd_loop_token: RdLoopToken,
     /// Pyre-only per-emission slot: GC-root classification for force-
     /// token producer slots.  PyPy bakes the equivalent GC map into
     /// machine code via `assembler.py:write_failure_recovery_description`
@@ -2978,19 +2958,20 @@ pub struct ResumeGuardCopiedDescr {
     pub external_jump_target: std::sync::OnceLock<DescrRef>,
 }
 
-unsafe impl Send for ResumeGuardCopiedDescr {}
+// SAFETY: as for `ResumeGuardDescr`: `prev`, `rd_locs` and `vector_info` are
+// written before the descr is published.
 unsafe impl Sync for ResumeGuardCopiedDescr {}
 
 impl ResumeGuardCopiedDescr {
     /// Read the current `prev` Arc.
     fn prev(&self) -> &DescrRef {
-        // Safety: single-threaded JIT, no concurrent writers.
+        // SAFETY: `set_prev` precedes the publication of the descr.
         unsafe { &*self.prev.get() }
     }
     /// `compile.py self.prev = other.prev` — overwrite the donor
     /// pointer in place. Identity (`fail_index` / subtype tag) stays.
     fn set_prev(&self, prev: DescrRef) {
-        // Safety: single-threaded JIT, no concurrent readers.
+        // SAFETY: the optimizer owns the descr until it is published.
         unsafe { *self.prev.get() = prev }
     }
 
@@ -3036,10 +3017,10 @@ impl majit_ir::Descr for ResumeGuardCopiedDescr {
             fail_index: alloc_fail_index(),
             prev: UnsafeCell::new(self.prev().clone()),
             vector_info: UnsafeCell::new(None),
-            adr_jump_offset: UnsafeCell::new(0),
+            adr_jump_offset: AtomicUsize::new(0),
             rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
             status: AtomicU64::new(0),
-            rd_loop_token_clt: UnsafeCell::new(None),
+            rd_loop_token: RdLoopToken::default(),
             bridge_declined_terminally: AtomicBool::new(false),
             back_edge_poll: std::sync::atomic::AtomicBool::new(false),
             bridge: std::sync::OnceLock::new(),
@@ -3140,10 +3121,10 @@ impl FailDescr for ResumeGuardCopiedDescr {
              upstream optimizer.py:728 only finalizes ResumeGuardDescr"
         );
     }
-    fn rd_virtuals(&self) -> Option<&[Rc<RdVirtualInfo>]> {
+    fn rd_virtuals(&self) -> Option<&[std::sync::Arc<RdVirtualInfo>]> {
         self.prev().as_fail_descr().and_then(|fd| fd.rd_virtuals())
     }
-    fn rd_virtuals_arc(&self) -> Option<Arc<[Rc<RdVirtualInfo>]>> {
+    fn rd_virtuals_arc(&self) -> Option<Arc<[std::sync::Arc<RdVirtualInfo>]>> {
         self.prev()
             .as_fail_descr()
             .and_then(|fd| fd.rd_virtuals_arc())
@@ -3155,14 +3136,14 @@ impl FailDescr for ResumeGuardCopiedDescr {
     }
     fn cache_shaped_virtuals(
         &self,
-        value: Box<dyn std::any::Any>,
-    ) -> Result<(), Box<dyn std::any::Any>> {
+        value: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), Box<dyn std::any::Any + Send + Sync>> {
         match self.prev().as_fail_descr() {
             Some(fd) => fd.cache_shaped_virtuals(value),
             None => Err(value),
         }
     }
-    fn set_rd_virtuals(&self, _value: Option<Vec<Rc<RdVirtualInfo>>>) {
+    fn set_rd_virtuals(&self, _value: Option<Vec<std::sync::Arc<RdVirtualInfo>>>) {
         panic!(
             "set_rd_virtuals invoked on a ResumeGuardCopiedDescr — \
              upstream optimizer.py:728 only finalizes ResumeGuardDescr"
@@ -3185,10 +3166,10 @@ impl FailDescr for ResumeGuardCopiedDescr {
         );
     }
     fn adr_jump_offset(&self) -> usize {
-        unsafe { *self.adr_jump_offset.get() }
+        self.adr_jump_offset.load(Ordering::Acquire)
     }
     fn set_adr_jump_offset(&self, offset: usize) {
-        unsafe { *self.adr_jump_offset.get() = offset };
+        self.adr_jump_offset.store(offset, Ordering::Release);
     }
     /// `store_info_on_descr` writes `guardtok.faildescr.rd_locs`
     /// (`llsupport/assembler.py`), so a backend that emits machine code for
@@ -3232,14 +3213,10 @@ impl FailDescr for ResumeGuardCopiedDescr {
         self.status.store(value, Ordering::Release);
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
-        let cell = unsafe { &*self.rd_loop_token_clt.get() };
-        cell.as_ref().map(|weak| weak as &dyn std::any::Any)
+        self.rd_loop_token.as_any()
     }
     fn set_rd_loop_token_clt(&self, clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
-        let typed: std::sync::Arc<CompiledLoopToken> = clt
-            .downcast::<CompiledLoopToken>()
-            .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.rd_loop_token_clt.get() = Some(std::sync::Arc::downgrade(&typed)) };
+        self.rd_loop_token.set(clt)
     }
     /// Per-emission, and deliberately NOT
     /// chased through `prev`: the classification describes this guard's own
@@ -3283,10 +3260,10 @@ impl FailDescr for ResumeGuardCopiedDescr {
             .get()
             .map_or(std::ptr::null_mut(), |cells| cells.dispatch_load())
     }
-    fn bridge_dispatch_swap(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) -> *mut () {
+    fn bridge_dispatch_store(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) {
         self.bridge
             .get_or_init(majit_backend::BridgeDispatchCells::new)
-            .dispatch_swap(new_ptr, drop_fn)
+            .dispatch_store(new_ptr, drop_fn)
     }
 
     /// Mirror `ResumeGuardDescr::is_external_jump`
@@ -3316,9 +3293,6 @@ pub struct ResumeGuardCopiedExcDescr {
     inner: ResumeGuardCopiedDescr,
 }
 
-unsafe impl Send for ResumeGuardCopiedExcDescr {}
-unsafe impl Sync for ResumeGuardCopiedExcDescr {}
-
 impl majit_ir::Descr for ResumeGuardCopiedExcDescr {
     fn index(&self) -> u32 {
         self.inner.fail_index
@@ -3347,10 +3321,10 @@ impl majit_ir::Descr for ResumeGuardCopiedExcDescr {
                 fail_index: alloc_fail_index(),
                 prev: UnsafeCell::new(self.inner.prev().clone()),
                 vector_info: UnsafeCell::new(None),
-                adr_jump_offset: UnsafeCell::new(0),
+                adr_jump_offset: AtomicUsize::new(0),
                 rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
                 status: AtomicU64::new(0),
-                rd_loop_token_clt: UnsafeCell::new(None),
+                rd_loop_token: RdLoopToken::default(),
                 bridge_declined_terminally: AtomicBool::new(false),
                 back_edge_poll: std::sync::atomic::AtomicBool::new(false),
                 bridge: std::sync::OnceLock::new(),
@@ -3416,13 +3390,13 @@ impl FailDescr for ResumeGuardCopiedExcDescr {
     fn set_rd_consts(&self, value: Option<Vec<Const>>) {
         self.inner.set_rd_consts(value)
     }
-    fn rd_virtuals(&self) -> Option<&[Rc<RdVirtualInfo>]> {
+    fn rd_virtuals(&self) -> Option<&[std::sync::Arc<RdVirtualInfo>]> {
         self.inner.rd_virtuals()
     }
-    fn rd_virtuals_arc(&self) -> Option<Arc<[Rc<RdVirtualInfo>]>> {
+    fn rd_virtuals_arc(&self) -> Option<Arc<[std::sync::Arc<RdVirtualInfo>]>> {
         self.inner.rd_virtuals_arc()
     }
-    fn set_rd_virtuals(&self, value: Option<Vec<Rc<RdVirtualInfo>>>) {
+    fn set_rd_virtuals(&self, value: Option<Vec<std::sync::Arc<RdVirtualInfo>>>) {
         self.inner.set_rd_virtuals(value)
     }
     fn shaped_virtuals_any(&self) -> Option<&dyn std::any::Any> {
@@ -3430,8 +3404,8 @@ impl FailDescr for ResumeGuardCopiedExcDescr {
     }
     fn cache_shaped_virtuals(
         &self,
-        value: Box<dyn std::any::Any>,
-    ) -> Result<(), Box<dyn std::any::Any>> {
+        value: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), Box<dyn std::any::Any + Send + Sync>> {
         FailDescr::cache_shaped_virtuals(&self.inner, value)
     }
     fn rd_pendingfields(&self) -> Option<&[GuardPendingFieldEntry]> {
@@ -3494,8 +3468,8 @@ impl FailDescr for ResumeGuardCopiedExcDescr {
     fn bridge_dispatch_load(&self) -> *mut () {
         self.inner.bridge_dispatch_load()
     }
-    fn bridge_dispatch_swap(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) -> *mut () {
-        self.inner.bridge_dispatch_swap(new_ptr, drop_fn)
+    fn bridge_dispatch_store(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) {
+        self.inner.bridge_dispatch_store(new_ptr, drop_fn)
     }
     fn is_external_jump(&self) -> bool {
         FailDescr::is_external_jump(&self.inner)
@@ -3539,10 +3513,10 @@ pub fn make_resume_guard_copied_descr(prev: DescrRef) -> DescrRef {
         fail_index: alloc_fail_index(),
         prev: UnsafeCell::new(prev),
         vector_info: UnsafeCell::new(None),
-        adr_jump_offset: UnsafeCell::new(0),
+        adr_jump_offset: AtomicUsize::new(0),
         rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
         status: AtomicU64::new(0),
-        rd_loop_token_clt: UnsafeCell::new(None),
+        rd_loop_token: RdLoopToken::default(),
         bridge_declined_terminally: AtomicBool::new(false),
         back_edge_poll: std::sync::atomic::AtomicBool::new(false),
         bridge: std::sync::OnceLock::new(),
@@ -3572,10 +3546,10 @@ pub fn make_resume_guard_copied_exc_descr(prev: DescrRef) -> DescrRef {
             fail_index: alloc_fail_index(),
             prev: UnsafeCell::new(prev),
             vector_info: UnsafeCell::new(None),
-            adr_jump_offset: UnsafeCell::new(0),
+            adr_jump_offset: AtomicUsize::new(0),
             rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
             status: AtomicU64::new(0),
-            rd_loop_token_clt: UnsafeCell::new(None),
+            rd_loop_token: RdLoopToken::default(),
             bridge_declined_terminally: AtomicBool::new(false),
             back_edge_poll: std::sync::atomic::AtomicBool::new(false),
             bridge: std::sync::OnceLock::new(),
@@ -3727,10 +3701,6 @@ pub struct CompileLoopVersionDescr {
     inner: ResumeGuardDescr,
 }
 
-// Safety: same as ResumeGuardDescr (single-threaded JIT).
-unsafe impl Send for CompileLoopVersionDescr {}
-unsafe impl Sync for CompileLoopVersionDescr {}
-
 impl majit_ir::Descr for CompileLoopVersionDescr {
     fn index(&self) -> u32 {
         self.inner.fail_index
@@ -3764,10 +3734,10 @@ impl majit_ir::Descr for CompileLoopVersionDescr {
                 types: UnsafeCell::new(unsafe { (&*self.inner.types.get()).clone() }),
                 payload: self.inner.payload.deep_clone(),
                 vector_info: UnsafeCell::new(unsafe { (&*self.inner.vector_info.get()).clone() }),
-                adr_jump_offset: UnsafeCell::new(0),
+                adr_jump_offset: AtomicUsize::new(0),
                 rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
                 status: AtomicU64::new(0),
-                rd_loop_token_clt: UnsafeCell::new(None),
+                rd_loop_token: RdLoopToken::default(),
                 bridge_declined_terminally: AtomicBool::new(false),
                 back_edge_poll: std::sync::atomic::AtomicBool::new(false),
                 external_jump_target: OnceLock::new(),
@@ -3844,16 +3814,16 @@ impl FailDescr for CompileLoopVersionDescr {
     fn set_rd_consts_arc(&self, value: Option<Arc<majit_ir::SharedConstPool>>) {
         self.inner.payload.set_rd_consts_arc(value)
     }
-    fn rd_virtuals(&self) -> Option<&[Rc<RdVirtualInfo>]> {
+    fn rd_virtuals(&self) -> Option<&[std::sync::Arc<RdVirtualInfo>]> {
         self.inner.payload.rd_virtuals()
     }
-    fn rd_virtuals_arc(&self) -> Option<Arc<[Rc<RdVirtualInfo>]>> {
+    fn rd_virtuals_arc(&self) -> Option<Arc<[std::sync::Arc<RdVirtualInfo>]>> {
         self.inner.payload.rd_virtuals_arc()
     }
-    fn set_rd_virtuals(&self, value: Option<Vec<Rc<RdVirtualInfo>>>) {
+    fn set_rd_virtuals(&self, value: Option<Vec<std::sync::Arc<RdVirtualInfo>>>) {
         self.inner.payload.set_rd_virtuals(value)
     }
-    fn set_rd_virtuals_arc(&self, value: Option<Arc<[Rc<RdVirtualInfo>]>>) {
+    fn set_rd_virtuals_arc(&self, value: Option<Arc<[std::sync::Arc<RdVirtualInfo>]>>) {
         self.inner.payload.set_rd_virtuals_arc(value)
     }
     fn shaped_virtuals_any(&self) -> Option<&dyn std::any::Any> {
@@ -3861,8 +3831,8 @@ impl FailDescr for CompileLoopVersionDescr {
     }
     fn cache_shaped_virtuals(
         &self,
-        value: Box<dyn std::any::Any>,
-    ) -> Result<(), Box<dyn std::any::Any>> {
+        value: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), Box<dyn std::any::Any + Send + Sync>> {
         self.inner.payload.cache_shaped_virtuals(value)
     }
     fn rd_pendingfields(&self) -> Option<&[GuardPendingFieldEntry]> {
@@ -3878,10 +3848,10 @@ impl FailDescr for CompileLoopVersionDescr {
         self.inner.payload.set_rd_pendingfields_arc(value)
     }
     fn adr_jump_offset(&self) -> usize {
-        unsafe { *self.inner.adr_jump_offset.get() }
+        self.inner.adr_jump_offset.load(Ordering::Acquire)
     }
     fn set_adr_jump_offset(&self, offset: usize) {
-        unsafe { *self.inner.adr_jump_offset.get() = offset };
+        self.inner.adr_jump_offset.store(offset, Ordering::Release);
     }
     fn rd_locs(&self) -> &[u16] {
         unsafe { &*self.inner.rd_locs.get() }
@@ -3912,14 +3882,10 @@ impl FailDescr for CompileLoopVersionDescr {
         self.inner.status.store(value, Ordering::Release);
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
-        let cell = unsafe { &*self.inner.rd_loop_token_clt.get() };
-        cell.as_ref().map(|weak| weak as &dyn std::any::Any)
+        self.inner.rd_loop_token.as_any()
     }
     fn set_rd_loop_token_clt(&self, clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
-        let typed: std::sync::Arc<CompiledLoopToken> = clt
-            .downcast::<CompiledLoopToken>()
-            .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.inner.rd_loop_token_clt.get() = Some(std::sync::Arc::downgrade(&typed)) };
+        self.inner.rd_loop_token.set(clt)
     }
     fn bridge_cache_addrs(&self) -> Option<(usize, usize)> {
         FailDescr::bridge_cache_addrs(&self.inner)
@@ -3933,8 +3899,8 @@ impl FailDescr for CompileLoopVersionDescr {
     fn bridge_dispatch_load(&self) -> *mut () {
         FailDescr::bridge_dispatch_load(&self.inner)
     }
-    fn bridge_dispatch_swap(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) -> *mut () {
-        FailDescr::bridge_dispatch_swap(&self.inner, new_ptr, drop_fn)
+    fn bridge_dispatch_store(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) {
+        FailDescr::bridge_dispatch_store(&self.inner, new_ptr, drop_fn)
     }
     fn is_external_jump(&self) -> bool {
         FailDescr::is_external_jump(&self.inner)
@@ -3954,10 +3920,10 @@ fn make_compile_loop_version_descr_with_payload(types: Vec<Type>, payload: RdPay
             types: UnsafeCell::new(ResumeGuardDescr::pack_fail_arg_types(types)),
             payload,
             vector_info: UnsafeCell::new(None),
-            adr_jump_offset: UnsafeCell::new(0),
+            adr_jump_offset: AtomicUsize::new(0),
             rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
             status: AtomicU64::new(0),
-            rd_loop_token_clt: UnsafeCell::new(None),
+            rd_loop_token: RdLoopToken::default(),
             bridge_declined_terminally: AtomicBool::new(false),
             back_edge_poll: std::sync::atomic::AtomicBool::new(false),
             external_jump_target: OnceLock::new(),
@@ -4594,10 +4560,10 @@ mod fail_descr_tests {
                 types: UnsafeCell::new(ResumeGuardDescr::pack_fail_arg_types(vec![Type::Int])),
                 payload: RdPayload::empty(),
                 vector_info: UnsafeCell::new(None),
-                adr_jump_offset: UnsafeCell::new(0),
+                adr_jump_offset: AtomicUsize::new(0),
                 rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
                 status: AtomicU64::new(0),
-                rd_loop_token_clt: UnsafeCell::new(None),
+                rd_loop_token: RdLoopToken::default(),
                 bridge_declined_terminally: AtomicBool::new(false),
                 back_edge_poll: std::sync::atomic::AtomicBool::new(false),
                 external_jump_target: OnceLock::new(),

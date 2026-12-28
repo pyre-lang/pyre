@@ -142,7 +142,7 @@ mod tests {
 
     fn compiled_token(tracker: &Arc<CpuTotalTracker>) -> Arc<JitCellToken> {
         let token = Arc::new(JitCellToken::new(1));
-        token.green_key.set(77);
+        token.set_green_key(77);
         let clt = token.compiled_loop_token_expect();
         clt.set_loop_token_wref(Arc::downgrade(&token));
         record_compiled_loop_token(tracker, &clt);

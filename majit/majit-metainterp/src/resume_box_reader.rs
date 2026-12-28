@@ -400,7 +400,7 @@ fn int_add_concrete(a: OpRef, b: OpRef) -> Option<majit_ir::Value> {
 pub fn decode_fieldnum(
     ctx: &mut crate::TraceCtx,
     tagged: i16,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     resume_data: &crate::jit_state::ResumeDataResult,
     cache: &mut BridgeVirtualCache<'_>,
 ) -> OpRef {
@@ -845,7 +845,7 @@ fn bridge_materialize_once(msg: &str) {
 pub fn materialize_bridge_virtual(
     ctx: &mut crate::TraceCtx,
     vidx: usize,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     resume_data: &crate::jit_state::ResumeDataResult,
     cache: &mut BridgeVirtualCache<'_>,
 ) -> OpRef {
@@ -912,7 +912,7 @@ pub fn materialize_bridge_virtual(
         fielddescrs: &[majit_ir::FieldDescrInfo],
         fieldnums: &[i16],
         parent_descr: majit_ir::DescrRef,
-        rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+        rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
         resume_data: &crate::jit_state::ResumeDataResult,
         cache: &mut BridgeVirtualCache<'_>,
     ) -> bool {
@@ -1692,7 +1692,7 @@ pub fn materialize_bridge_virtual(
 pub fn rebuilt_value_to_opref(
     ctx: &mut crate::TraceCtx,
     v: &majit_ir::resumedata::RebuiltValue,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     resume_data: &crate::jit_state::ResumeDataResult,
     cache: &mut BridgeVirtualCache<'_>,
 ) -> OpRef {
@@ -1873,7 +1873,7 @@ pub fn emit_pending_field_op(
 pub fn replay_pending_fields(
     ctx: &mut crate::TraceCtx,
     resume_data: &crate::jit_state::ResumeDataResult,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     cache: &mut BridgeVirtualCache<'_>,
 ) -> bool {
     let __diag = crate::bridge_diag_enabled();
@@ -2091,7 +2091,7 @@ fn pending_fields_cannot_apply(
 fn pending_field_can_apply(
     pending: &majit_ir::GuardPendingFieldEntry,
     rd_consts: &[majit_ir::Const],
-    virtuals: &[std::rc::Rc<majit_ir::RdVirtualInfo>],
+    virtuals: &[std::sync::Arc<majit_ir::RdVirtualInfo>],
     fail_arg_types: &[majit_ir::Type],
     num_failargs: i32,
 ) -> bool {
@@ -2152,7 +2152,7 @@ fn pending_field_can_apply(
 
 fn rebuilt_would_be_none(
     value: &majit_ir::resumedata::RebuiltValue,
-    virtuals: &[std::rc::Rc<majit_ir::RdVirtualInfo>],
+    virtuals: &[std::sync::Arc<majit_ir::RdVirtualInfo>],
 ) -> bool {
     let majit_ir::resumedata::RebuiltValue::Virtual(vidx) = value else {
         return false;
@@ -2167,7 +2167,7 @@ fn rebuilt_would_be_none(
 fn rebuilt_apply_type(
     value: &majit_ir::resumedata::RebuiltValue,
     rd_consts: &[majit_ir::Const],
-    virtuals: &[std::rc::Rc<majit_ir::RdVirtualInfo>],
+    virtuals: &[std::sync::Arc<majit_ir::RdVirtualInfo>],
 ) -> Option<majit_ir::Type> {
     use majit_ir::resumedata::RebuiltValue;
     match value {
@@ -2193,7 +2193,7 @@ fn rebuilt_apply_type(
 pub(crate) fn consume_virtualref_boxes(
     ctx: &mut crate::TraceCtx,
     resume_data: &crate::jit_state::ResumeDataResult,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     cache: &mut BridgeVirtualCache<'_>,
 ) -> Vec<(OpRef, usize)> {
     let vref_values = resume_data.virtualref_values.as_ref();
@@ -2289,7 +2289,7 @@ pub fn reconnect_virtualrefs(
 pub fn seed_bridge_virtualizable_boxes(
     ctx: &mut crate::TraceCtx,
     info: &std::sync::Arc<crate::virtualizable::VirtualizableInfo>,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     resume_data: &crate::jit_state::ResumeDataResult,
     cache: &mut BridgeVirtualCache<'_>,
     fail_values: &[i64],
@@ -2481,10 +2481,12 @@ mod tests {
         let mut ctx = crate::TraceCtx::for_test_types(&fail_arg_types);
         let resume_data = empty_resume_data(fail_arg_types);
         let mut cache = BridgeVirtualCache::new(1);
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VRawSliceInfo {
-            offset: 7,
-            fieldnums: vec![base],
-        })];
+        let virtuals = vec![std::sync::Arc::new(
+            majit_ir::RdVirtualInfo::VRawSliceInfo {
+                offset: 7,
+                fieldnums: vec![base],
+            },
+        )];
         let buffer =
             materialize_bridge_virtual(&mut ctx, 0, Some(&virtuals), &resume_data, &mut cache);
         let ops = ctx
@@ -2569,13 +2571,15 @@ mod tests {
         };
         let mut cache = BridgeVirtualCache::executing(1, &alloc, &[], &[]);
         let store_descr = majit_ir::make_array_descr(0, 8, Type::Int);
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VRawBufferInfo {
-            func: 0x1000,
-            size: 16,
-            offsets: vec![0],
-            descrs: vec![store_descr],
-            fieldnums: vec![tag_int(42)],
-        })];
+        let virtuals = vec![std::sync::Arc::new(
+            majit_ir::RdVirtualInfo::VRawBufferInfo {
+                func: 0x1000,
+                size: 16,
+                offsets: vec![0],
+                descrs: vec![store_descr],
+                fieldnums: vec![tag_int(42)],
+            },
+        )];
         let resume_data = empty_resume_data(Vec::new());
         let result =
             materialize_bridge_virtual(&mut ctx, 0, Some(&virtuals), &resume_data, &mut cache);
@@ -2779,7 +2783,7 @@ mod tests {
             num_failargs: 0,
             fail_arg_types: Vec::new().into(),
         };
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+        let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
             descr: Some(parent),
             type_id: 1,
             known_class: None,
@@ -2927,9 +2931,11 @@ mod tests {
             num_failargs: 0,
             fail_arg_types: Vec::new().into(),
         };
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VStrConcatInfo {
-            fieldnums: vec![tag0, tag1],
-        })];
+        let virtuals = vec![std::sync::Arc::new(
+            majit_ir::RdVirtualInfo::VStrConcatInfo {
+                fieldnums: vec![tag0, tag1],
+            },
+        )];
         let alloc = DummyAlloc;
         let mut cache = BridgeVirtualCache::executing(1, &alloc, &[], &[]);
         let result =
@@ -2995,9 +3001,11 @@ mod tests {
             num_failargs: 0,
             fail_arg_types: Vec::new().into(),
         };
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VStrConcatInfo {
-            fieldnums: vec![tag0, tag1],
-        })];
+        let virtuals = vec![std::sync::Arc::new(
+            majit_ir::RdVirtualInfo::VStrConcatInfo {
+                fieldnums: vec![tag0, tag1],
+            },
+        )];
         let seed = GcRef(0xFEED);
         let mut cache = BridgeVirtualCache::recording(1, &[Some(seed)], &[], &[]);
         CALLS.store(0, Ordering::SeqCst);
@@ -3029,7 +3037,7 @@ mod tests {
         let resume_data = empty_resume_data(Vec::new());
         let mut cache = BridgeVirtualCache::new(1);
         let descr = majit_ir::make_size_descr_with_vtable(0, 16, 0, 0x1000);
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+        let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
             descr: Some(descr),
             type_id: 0,
             known_class: Some(0x1000),
@@ -3053,7 +3061,7 @@ mod tests {
         let resume_data = empty_resume_data(Vec::new());
         let mut cache = BridgeVirtualCache::new(1);
         let descr = majit_ir::make_size_descr_full(0, 16, 0);
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VStructInfo {
+        let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VStructInfo {
             typedescr: Some(descr),
             type_id: 0,
             fielddescrs: Vec::new(),
@@ -3077,14 +3085,16 @@ mod tests {
         let resume_data = empty_resume_data(Vec::new());
         let mut cache = BridgeVirtualCache::new(1);
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VArrayInfoClear {
-            arraydescr: Some(arraydescr),
-            kind: 1,
-            fieldnums: vec![
-                majit_ir::resumedata::UNINITIALIZED_TAG,
-                majit_ir::resumedata::UNINITIALIZED_TAG,
-            ],
-        })];
+        let virtuals = vec![std::sync::Arc::new(
+            majit_ir::RdVirtualInfo::VArrayInfoClear {
+                arraydescr: Some(arraydescr),
+                kind: 1,
+                fieldnums: vec![
+                    majit_ir::resumedata::UNINITIALIZED_TAG,
+                    majit_ir::resumedata::UNINITIALIZED_TAG,
+                ],
+            },
+        )];
         let box_ =
             materialize_bridge_virtual(&mut ctx, 0, Some(&virtuals), &resume_data, &mut cache);
         let expected_len = ctx.const_int(2);
@@ -3103,11 +3113,13 @@ mod tests {
         let resume_data = empty_resume_data(Vec::new());
         let mut cache = BridgeVirtualCache::new(1);
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VArrayInfoClear {
-            arraydescr: Some(arraydescr.clone()),
-            kind: 1,
-            fieldnums: vec![tag_int(42), majit_ir::resumedata::UNINITIALIZED_TAG],
-        })];
+        let virtuals = vec![std::sync::Arc::new(
+            majit_ir::RdVirtualInfo::VArrayInfoClear {
+                arraydescr: Some(arraydescr.clone()),
+                kind: 1,
+                fieldnums: vec![tag_int(42), majit_ir::resumedata::UNINITIALIZED_TAG],
+            },
+        )];
         let box_ =
             materialize_bridge_virtual(&mut ctx, 0, Some(&virtuals), &resume_data, &mut cache);
         let idx0 = ctx.const_int(0);
@@ -3130,7 +3142,7 @@ mod tests {
         let mut cache = BridgeVirtualCache::new(1);
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let fielddescr = majit_ir::make_field_descr(0, 8, Type::Int, majit_ir::ArrayFlag::Signed);
-        let virtuals = vec![std::rc::Rc::new(
+        let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
                 arraydescr: Some(arraydescr),
                 size: 1,
@@ -3185,7 +3197,7 @@ mod tests {
         let mut cache = BridgeVirtualCache::executing(1, &allocator, &[], &[]);
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let fielddescr = majit_ir::make_field_descr(0, 8, Type::Int, majit_ir::ArrayFlag::Signed);
-        let virtuals = vec![std::rc::Rc::new(
+        let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
                 arraydescr: Some(arraydescr),
                 size: 1,
@@ -3234,7 +3246,7 @@ mod tests {
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
         let resume_data = empty_resume_data(Vec::new());
         let mut cache = BridgeVirtualCache::executing(1, &allocator, &[], &[]);
-        let virtuals = vec![std::rc::Rc::new(
+        let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
                 arraydescr: Some(arraydescr),
                 size: 1,
@@ -3272,7 +3284,7 @@ mod tests {
         let resume_data = empty_resume_data(Vec::new());
         let mut cache = BridgeVirtualCache::new(1);
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
-        let virtuals = vec![std::rc::Rc::new(
+        let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
                 arraydescr: Some(arraydescr),
                 size: 2,
@@ -3344,11 +3356,13 @@ mod tests {
     #[test]
     fn two_bridge_readers_reuse_the_live_varray_descr() {
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VArrayInfoClear {
-            arraydescr: Some(arraydescr.clone()),
-            kind: 1,
-            fieldnums: vec![majit_ir::resumedata::UNINITIALIZED_TAG],
-        })];
+        let virtuals = vec![std::sync::Arc::new(
+            majit_ir::RdVirtualInfo::VArrayInfoClear {
+                arraydescr: Some(arraydescr.clone()),
+                kind: 1,
+                fieldnums: vec![majit_ir::resumedata::UNINITIALIZED_TAG],
+            },
+        )];
         let resume_data = empty_resume_data(Vec::new());
         let descrs: Vec<_> = (0..2)
             .map(|_| {
@@ -3397,13 +3411,15 @@ mod tests {
             0,
         );
         let cic = Arc::new(cic);
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VRawBufferInfo {
-            func: 0x1000,
-            size: 16,
-            offsets: vec![0],
-            descrs: vec![store_descr.clone()],
-            fieldnums: vec![tag_int(42)],
-        })];
+        let virtuals = vec![std::sync::Arc::new(
+            majit_ir::RdVirtualInfo::VRawBufferInfo {
+                func: 0x1000,
+                size: 16,
+                offsets: vec![0],
+                descrs: vec![store_descr.clone()],
+                fieldnums: vec![tag_int(42)],
+            },
+        )];
         let resume_data = empty_resume_data(Vec::new());
         let mut ctx = crate::TraceCtx::for_test_types(&[]);
         ctx.callinfocollection = Some(cic);

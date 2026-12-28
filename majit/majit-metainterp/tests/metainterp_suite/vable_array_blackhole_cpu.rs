@@ -124,7 +124,7 @@ fn setarrayitem_vable_uses_type_vinfo_when_driver_vinfo_is_null() {
 
     let info = build_vinfo();
     builder.setup_jitdrivers_sd(vec![BhJitDriverSd {
-        virtualizable_info: &info,
+        virtualizable_info: Some(std::sync::Arc::new(info)),
         ..Default::default()
     }]);
 

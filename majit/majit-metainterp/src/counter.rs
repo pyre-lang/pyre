@@ -1,10 +1,9 @@
 //! RPython parity module for `rpython/jit/metainterp/counter.py`.
 
-use crate::warmstate::BaseJitCell;
+use crate::warmstate::{BaseJitCell, CellLink};
 use majit_ir::IndexMapExt;
-use std::cell::{Ref, RefCell};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// counter.py: JitCounter — float-based 5-way associative timetable.
 ///
@@ -28,54 +27,205 @@ static DECAY_GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 /// counter.py invoke_after_minor_collection
 ///
-/// This runs inside a minor collection, so it must remain allocation-free and
-/// must not touch the counter table or acquire a lock.
+/// This runs inside a minor collection, so it must not allocate a GC object,
+/// touch the counter table or acquire a lock whose holder can reach a
+/// safepoint.
 fn invoke_after_minor_collection() {
     let step = MINOR_COLLECTION_STEP.fetch_add(1, Ordering::Relaxed) + 1;
     if step == 32 {
         MINOR_COLLECTION_STEP.store(0, Ordering::Relaxed);
         DECAY_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
+    if majit_gc::rgil::gil_disabled() {
+        crate::memmgr::collect_evicted_loops();
+    }
+}
+
+/// A single-precision time kept in an atomic word. Loads and stores are relaxed: the timetable is lossy, so a
+/// tick that races with another one may be dropped.
+#[derive(Default)]
+struct AtomicF32(AtomicU32);
+
+impl AtomicF32 {
+    #[inline(always)]
+    fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    #[inline(always)]
+    fn set(&self, value: f32) {
+        self.0.store(value.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// One timetable entry: 5-way associative (time, subhash) pairs.
 /// counter.py ENTRY struct.
-#[derive(Clone)]
+#[derive(Default)]
 struct Entry {
     /// counter.py: times — f32 timing values, 0.0 to 1.0.
-    times: [f32; ASSOCIATIVITY],
+    times: [AtomicF32; ASSOCIATIVITY],
     /// counter.py: subhashes — lower 16 bits of the hash.
-    subhashes: [u16; ASSOCIATIVITY],
+    subhashes: [AtomicU16; ASSOCIATIVITY],
 }
 
-impl Default for Entry {
-    fn default() -> Self {
-        Entry {
-            times: [0.0; ASSOCIATIVITY],
-            subhashes: [0; ASSOCIATIVITY],
+impl Entry {
+    #[inline(always)]
+    fn subhash(&self, n: usize) -> u16 {
+        self.subhashes[n].load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn set_subhash(&self, n: usize, subhash: u16) {
+        self.subhashes[n].store(subhash, Ordering::Relaxed);
+    }
+
+    /// counter.py _swap
+    #[inline(always)]
+    fn _swap(&self, n: usize) -> usize {
+        let (a, b) = (self.times[n].get(), self.times[n + 1].get());
+        if a > b {
+            n + 1
+        } else {
+            self.times[n].set(b);
+            self.times[n + 1].set(a);
+            let (a, b) = (self.subhash(n), self.subhash(n + 1));
+            self.set_subhash(n, b);
+            self.set_subhash(n + 1, a);
+            n
+        }
+    }
+
+    /// counter.py _tick_slowpath
+    fn _tick_slowpath(&self, subhash: u16) -> usize {
+        if self.subhash(1) == subhash {
+            self._swap(0)
+        } else if self.subhash(2) == subhash {
+            self._swap(1)
+        } else if self.subhash(3) == subhash {
+            self._swap(2)
+        } else if self.subhash(4) == subhash {
+            self._swap(3)
+        } else {
+            let mut n = 4;
+            while n > 0 && self.times[n - 1].get() == 0.0 {
+                n -= 1;
+            }
+            self.set_subhash(n, subhash);
+            self.times[n].set(0.0);
+            n
+        }
+    }
+
+    /// counter.py tick, for the entry `_get_index` chose. A tick that fires
+    /// also does `self.reset(hash)`.
+    #[inline(always)]
+    fn tick(&self, subhash: u16, increment: f64) -> bool {
+        let n = if self.subhash(0) == subhash {
+            0
+        } else {
+            self._tick_slowpath(subhash)
+        };
+
+        // counter.py `JitCounter.tick`: counter = float(p_entry.times[n]) + increment
+        let counter: f64 = self.times[n].get() as f64 + increment;
+        if counter < 1.0 {
+            // counter.py `JitCounter.tick`: p_entry.times[n] = r_singlefloat(counter)
+            self.times[n].set(counter as f32);
+            false
+        } else {
+            self.reset(subhash);
+            true
+        }
+    }
+
+    /// counter.py reset, for the entry `_get_index` chose.
+    fn reset(&self, subhash: u16) {
+        for i in 0..ASSOCIATIVITY {
+            if self.subhash(i) == subhash {
+                self.times[i].set(0.0);
+            }
         }
     }
 }
 
+/// Values that were replaced while another thread could still be reading them.
+///
+/// Every reader is a running mutator that holds the reference across no
+/// safepoint, and a minor collection stops every running mutator. So a value
+/// can be dropped once a minor collection ended after it was replaced. RPython
+/// gets this from the values being GC objects.
+pub(crate) struct Retired<T>(Vec<(u64, T)>);
+
+impl<T> Default for Retired<T> {
+    fn default() -> Self {
+        Retired(Vec::new())
+    }
+}
+
+impl<T> Retired<T> {
+    pub(crate) fn push(&mut self, value: T) {
+        self.0.push((majit_gc::minor_epoch(), value));
+    }
+
+    /// Take out the values no thread can still be reading.
+    pub(crate) fn take_unread(&mut self) -> Vec<T> {
+        let now = majit_gc::minor_epoch();
+        // The oldest come first.
+        let unread = self.0.partition_point(|(epoch, _)| *epoch != now);
+        self.0.drain(..unread).map(|(_, value)| value).collect()
+    }
+}
+
+/// What the writers of the celltable share.
+#[derive(Default)]
+struct CellNames {
+    /// Minted cell keys → the raw bucket hash the cell lives in.
+    ///
+    /// Only cells that could not take their bucket's raw hash appear here, so
+    /// this map is empty for every workload that never chains a bucket, and
+    /// [`JitCounterInner::bucket_of`] short-circuits on
+    /// [`JitCounterInner::has_minted`]. The
+    /// invariant it maintains is: **`bucket_of(cell_key)` is the bucket the
+    /// cell lives in** — trivially `cell_key` itself for an unminted key,
+    /// because an unminted key is only ever assigned inside the bucket whose
+    /// hash it equals.
+    ///
+    /// Upstream has no such map: it hands the cell object itself on and never
+    /// re-derives it from a number. The `u64` cell-key currency pyre's callers
+    /// hold is what this and [`CellNames::mint_serial`] serve.
+    minted: crate::FxIndexMap<u64, u64>,
+    /// Serial feeding [`JitCounterInner::mint_cell_key`]'s candidate sequence.
+    mint_serial: u64,
+    /// Cells that are in no chain any more. A thread may still stand on one.
+    retired: Retired<Arc<BaseJitCell>>,
+}
+
 /// Timetable body of `counter.py JitCounter`.
-struct JitCounterInner {
+///
+/// Every thread ticks and walks chains without a lock. Chains are changed
+/// under [`Self::names`], whose holder reaches no safepoint.
+pub struct JitCounterInner {
     /// counter.py `JitCounter.__init__` `self.size`
     size: usize,
     /// counter.py `JitCounter.__init__` `self.shift`
     shift: u32,
     /// counter.py `JitCounter.__init__` `self.timetable`
-    timetable: Vec<Entry>,
+    timetable: Box<[Entry]>,
     /// counter.py `JitCounter.__init__` `self._nexthash`
-    _nexthash: u64,
-    /// counter.py `JitCounter.set_decay` `decay_by_mult` — f64 (Python float).
-    decay_by_mult: f64,
+    _nexthash: AtomicU64,
+    /// counter.py `JitCounter.set_decay` `decay_by_mult` — the bits of an f64
+    /// (Python float).
+    decay_by_mult: AtomicU64,
     /// Last `DECAY_GENERATION` this counter applied. Each counter tracks its
-    /// own, so one thread's tick cannot consume another counter's decay.
-    last_decay_generation: usize,
+    /// own, so a tick of one cannot consume another counter's decay.
+    last_decay_generation: AtomicUsize,
+    /// Held while the table is decayed. The holder reaches no safepoint.
+    decaying: parking_lot::Mutex<()>,
     /// counter.py `JitCounter.__init__` `self.celltable = [None] * size` —
     /// the table of JitCell entries, recording already-compiled loops.
     /// Each slot holds the HEAD of a linked list of cells; walk
-    /// `BaseJitCell::next` for the rest of a chain.
+    /// `BaseJitCell::next` for the rest of a chain. The table owns one
+    /// reference to each cell of a chain.
     ///
     /// The slot is `_get_index(hash)`, which "truncates the hash to 32 bits,
     /// and then keep the *highest* remaining bits" — the same call the
@@ -94,23 +244,10 @@ struct JitCounterInner {
     /// `cell.comparekey(*greenargs)` (warmstate.py), which needs the greens;
     /// a reader holding only a `u64` separates them with the cell key, because
     /// a cell key still carries the full hash the index truncation dropped.
-    celltable: Vec<Option<Rc<BaseJitCell>>>,
-    /// Minted cell keys → the raw bucket hash the cell lives in.
-    ///
-    /// Only cells that could not take their bucket's raw hash appear here, so
-    /// this map is empty for every workload that never chains a bucket, and
-    /// [`JitCounter::bucket_of`] short-circuits on `is_empty()`. The
-    /// invariant it maintains is: **`bucket_of(cell_key)` is the bucket the
-    /// cell lives in** — trivially `cell_key` itself for an unminted key,
-    /// because an unminted key is only ever assigned inside the bucket whose
-    /// hash it equals.
-    ///
-    /// Upstream has no such map: it hands the cell object itself on and never
-    /// re-derives it from a number. The `u64` cell-key currency pyre's callers
-    /// hold is what this and [`JitCounterInner::mint_serial`] serve.
-    minted: crate::FxIndexMap<u64, u64>,
-    /// Serial feeding [`JitCounterInner::mint_cell_key`]'s candidate sequence.
-    mint_serial: u64,
+    celltable: Box<[CellLink]>,
+    /// Whether [`CellNames::minted`] holds anything.
+    has_minted: AtomicBool,
+    names: parking_lot::Mutex<CellNames>,
 }
 
 /// counter.py JitCounter
@@ -120,12 +257,47 @@ struct JitCounterInner {
 /// `WarmEnterState` reads it (`warmstate.py` `_compute_threshold`).
 #[derive(Clone)]
 pub struct JitCounter {
-    inner: Rc<RefCell<JitCounterInner>>,
+    inner: Arc<JitCounterInner>,
 }
 
 impl std::fmt::Debug for JitCounter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JitCounter").finish_non_exhaustive()
+    }
+}
+
+impl std::ops::Deref for JitCounter {
+    type Target = JitCounterInner;
+
+    #[inline(always)]
+    fn deref(&self) -> &JitCounterInner {
+        &self.inner
+    }
+}
+
+impl JitCounter {
+    /// counter.py __init__(self, size=DEFAULT_SIZE, translator=None)
+    pub fn new(size: usize) -> Self {
+        JitCounter {
+            inner: Arc::new(JitCounterInner::new(size)),
+        }
+    }
+
+    /// True when `other` is the same timetable object.
+    /// `warmspot.py` `WarmRunnerDesc.jitcounter` is one object on the runner.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Drop for JitCounterInner {
+    fn drop(&mut self) {
+        for slot in &self.celltable {
+            let mut link = slot.take();
+            while let Some(cell) = link {
+                link = cell.next.take();
+            }
+        }
     }
 }
 
@@ -141,13 +313,16 @@ impl JitCounterInner {
         JitCounterInner {
             size,
             shift,
-            timetable: vec![Entry::default(); size],
-            _nexthash: 0,
-            decay_by_mult: 1.0,
-            last_decay_generation: DECAY_GENERATION.load(Ordering::Relaxed),
-            celltable: std::iter::repeat_with(|| None).take(size).collect(),
-            minted: crate::FxIndexMap::default(),
-            mint_serial: 0,
+            timetable: std::iter::repeat_with(Entry::default).take(size).collect(),
+            _nexthash: AtomicU64::new(0),
+            decay_by_mult: AtomicU64::new(1.0_f64.to_bits()),
+            last_decay_generation: AtomicUsize::new(DECAY_GENERATION.load(Ordering::Relaxed)),
+            decaying: parking_lot::Mutex::new(()),
+            celltable: std::iter::repeat_with(CellLink::default)
+                .take(size)
+                .collect(),
+            has_minted: AtomicBool::new(false),
+            names: parking_lot::Mutex::default(),
         }
     }
 
@@ -193,44 +368,16 @@ impl JitCounterInner {
     }
 
     /// counter.py fetch_next_hash
-    pub fn fetch_next_hash(&mut self) -> u64 {
-        let result = self._nexthash;
-        self._nexthash =
-            result.wrapping_add(1 | (1u64 << self.shift) | (1u64 << (self.shift - 16)));
-        result
+    pub fn fetch_next_hash(&self) -> u64 {
+        self._nexthash.fetch_add(
+            1 | (1u64 << self.shift) | (1u64 << (self.shift - 16)),
+            Ordering::Relaxed,
+        )
     }
 
-    /// counter.py _swap
     #[inline(always)]
-    fn _swap(entry: &mut Entry, n: usize) -> usize {
-        if entry.times[n] > entry.times[n + 1] {
-            n + 1
-        } else {
-            entry.times.swap(n, n + 1);
-            entry.subhashes.swap(n, n + 1);
-            n
-        }
-    }
-
-    /// counter.py _tick_slowpath
-    fn _tick_slowpath(entry: &mut Entry, subhash: u16) -> usize {
-        if entry.subhashes[1] == subhash {
-            Self::_swap(entry, 0)
-        } else if entry.subhashes[2] == subhash {
-            Self::_swap(entry, 1)
-        } else if entry.subhashes[3] == subhash {
-            Self::_swap(entry, 2)
-        } else if entry.subhashes[4] == subhash {
-            Self::_swap(entry, 3)
-        } else {
-            let mut n = 4;
-            while n > 0 && entry.times[n - 1] == 0.0 {
-                n -= 1;
-            }
-            entry.subhashes[n] = subhash;
-            entry.times[n] = 0.0;
-            n
-        }
+    fn decay_by_mult(&self) -> f64 {
+        f64::from_bits(self.decay_by_mult.load(Ordering::Relaxed))
     }
 
     /// Test-only read of what `tick` would answer, without counting.
@@ -238,21 +385,21 @@ impl JitCounterInner {
     pub fn would_tick_fire(&self, hash: u64, increment: f64) -> bool {
         let elapsed = DECAY_GENERATION
             .load(Ordering::Relaxed)
-            .wrapping_sub(self.last_decay_generation);
+            .wrapping_sub(self.last_decay_generation.load(Ordering::Relaxed));
         let index = self._get_index(hash);
         let subhash = Self::_get_subhash(hash);
         let entry = &self.timetable[index];
         for i in 0..ASSOCIATIVITY {
-            if entry.subhashes[i] == subhash {
-                // This predicate is &self, so decay-adjust the read instead of
-                // mutating the table to apply the pending generations. Step
+            if entry.subhash(i) == subhash {
+                // Decay-adjust the read instead of applying the pending
+                // generations to the table. Step
                 // through them one at a time rather than raising the multiplier
                 // to `elapsed`: every step rounds back to f32, and this answer
                 // has to be the one a `tick` would give once it drains the same
                 // generations. Narrow the multiplier the way decay_all_counters
                 // does, for the same reason.
-                let mult = self.decay_by_mult as f32;
-                let mut time = entry.times[i];
+                let mult = self.decay_by_mult() as f32;
+                let mut time = entry.times[i].get();
                 for _ in 0..elapsed {
                     time *= mult;
                 }
@@ -263,91 +410,57 @@ impl JitCounterInner {
     }
 
     /// counter.py tick(self, hash, increment)
+    ///
+    /// counter.py `invoke_after_minor_collection` applies the decay inside the
+    /// minor collection. The hook here is a plain function that every counter
+    /// shares, so each counter applies the elapsed intervals on its next
+    /// access. Every elapsed interval is applied before the access, so a value
+    /// written after a collection is not decayed for it.
     #[inline(always)]
-    pub fn tick(&mut self, hash: u64, increment: f64) -> bool {
-        // counter.py `invoke_after_minor_collection` applies the decay synchronously inside the minor
-        // collection, where the hook closes over the process's one JitCounter.
-        // pyre defers it to the next table access instead: the counter is
-        // reached through the `JIT_DRIVER` cell in eval.rs, whose accessor
-        // mints a `&'static mut JitDriverPair`, and a minor collection can be
-        // triggered by an allocation the metainterp makes while already holding
-        // one. Decaying from inside the collector would alias it.
-        //
-        // Each JitCounter keeps its own last-seen generation because JIT_DRIVER
-        // is thread-local, giving each mutator thread its own counter.
-        // Every elapsed interval is applied before every mutating table access.
-        // A value written after a collection is therefore not retro-decayed.
+    pub fn tick(&self, hash: u64, increment: f64) -> bool {
         self.apply_pending_decay();
-
-        let index = self._get_index(hash);
-        let subhash = Self::_get_subhash(hash);
-        let entry = &mut self.timetable[index];
-
-        let n = if entry.subhashes[0] == subhash {
-            0
-        } else {
-            Self::_tick_slowpath(entry, subhash)
-        };
-
-        // counter.py `JitCounter.tick`: counter = float(p_entry.times[n]) + increment
-        let counter: f64 = entry.times[n] as f64 + increment;
-        if counter < 1.0 {
-            // counter.py `JitCounter.tick`: p_entry.times[n] = r_singlefloat(counter)
-            entry.times[n] = counter as f32;
-            false
-        } else {
-            // counter.py: self.reset(hash); return True
-            self.reset(hash);
-            true
-        }
+        self.timetable[self._get_index(hash)].tick(Self::_get_subhash(hash), increment)
     }
 
     /// counter.py change_current_fraction(hash, new_fraction)
-    pub fn change_current_fraction(&mut self, hash: u64, new_fraction: f64) {
+    pub fn change_current_fraction(&self, hash: u64, new_fraction: f64) {
         self.apply_pending_decay();
 
         let index = self._get_index(hash);
         let subhash = Self::_get_subhash(hash);
-        let entry = &mut self.timetable[index];
+        let entry = &self.timetable[index];
 
         let mut n = 0;
-        while n < 4 && entry.subhashes[n] != subhash && entry.times[n] != 0.0 {
+        while n < 4 && entry.subhash(n) != subhash && entry.times[n].get() != 0.0 {
             n += 1;
         }
         while n > 0 {
             n -= 1;
-            entry.subhashes[n + 1] = entry.subhashes[n];
-            entry.times[n + 1] = entry.times[n];
+            entry.set_subhash(n + 1, entry.subhash(n));
+            entry.times[n + 1].set(entry.times[n].get());
         }
-        entry.subhashes[0] = subhash;
-        entry.times[0] = new_fraction as f32;
+        entry.set_subhash(0, subhash);
+        entry.times[0].set(new_fraction as f32);
     }
 
     /// counter.py reset(hash)
-    pub fn reset(&mut self, hash: u64) {
+    pub fn reset(&self, hash: u64) {
         self.apply_pending_decay();
-
-        let index = self._get_index(hash);
-        let subhash = Self::_get_subhash(hash);
-        let entry = &mut self.timetable[index];
-        for i in 0..ASSOCIATIVITY {
-            if entry.subhashes[i] == subhash {
-                entry.times[i] = 0.0;
-            }
-        }
+        self.timetable[self._get_index(hash)].reset(Self::_get_subhash(hash));
     }
 
     /// counter.py set_decay(decay)
-    pub fn set_decay(&mut self, decay: i32) {
+    pub fn set_decay(&self, decay: i32) {
         self.apply_pending_decay();
 
         let clamped = decay.clamp(0, 1000);
-        self.decay_by_mult = 1.0_f64 - (clamped as f64 * 0.001);
+        let mult = 1.0_f64 - (clamped as f64 * 0.001);
+        self.decay_by_mult.store(mult.to_bits(), Ordering::Relaxed);
     }
 
     /// Inverse of [`Self::set_decay`] for `set_param(None)` inherit.
     pub fn decay(&self) -> i32 {
-        ((1.0 - self.decay_by_mult) / 0.001).round() as i32
+        ((1.0 - self.decay_by_mult()) / 0.001).round() as i32
     }
 
     /// counter.py decay_all_counters()
@@ -358,11 +471,11 @@ impl JitCounterInner {
     /// rather than the product keeps those bits: widening the entry to f64,
     /// multiplying, and narrowing back rounds twice, and the two disagree
     /// whenever the exact product lands near an f32 tie.
-    pub fn decay_all_counters(&mut self) {
-        let mult = self.decay_by_mult as f32;
-        for entry in &mut self.timetable {
-            for time in &mut entry.times {
-                *time *= mult;
+    pub fn decay_all_counters(&self) {
+        let mult = self.decay_by_mult() as f32;
+        for entry in &self.timetable {
+            for time in &entry.times {
+                time.set(time.get() * mult);
             }
         }
     }
@@ -370,26 +483,50 @@ impl JitCounterInner {
     /// Apply every 32-collection interval that elapsed since this counter
     /// last looked. counter.py `invoke_after_minor_collection` decays inside the collection, so a
     /// pending decay must land before anything reads or writes the table —
-    /// otherwise it would decay values written after the collection.
-    fn apply_pending_decay(&mut self) {
+    /// otherwise it would decay values written after the collection. One
+    /// thread applies each interval, and the others wait for it.
+    #[inline(always)]
+    fn apply_pending_decay(&self) {
         let generation = DECAY_GENERATION.load(Ordering::Relaxed);
-        while self.last_decay_generation != generation {
-            self.last_decay_generation = self.last_decay_generation.wrapping_add(1);
-            self.decay_all_counters();
+        if self.last_decay_generation.load(Ordering::Acquire) != generation {
+            self.apply_decay_until(generation);
         }
     }
-    /// counter.py lookup_chain(hash)
+
+    #[cold]
+    #[inline(never)]
+    fn apply_decay_until(&self, generation: usize) {
+        let _decaying = self.decaying.lock();
+        loop {
+            let last = self.last_decay_generation.load(Ordering::Relaxed);
+            // Another thread may already be past `generation`.
+            if generation.wrapping_sub(last) as isize <= 0 {
+                return;
+            }
+            self.decay_all_counters();
+            // A thread that finds this generation finds the decayed times.
+            self.last_decay_generation
+                .store(last.wrapping_add(1), Ordering::Release);
+        }
+    }
+
+    /// counter.py lookup_chain(hash) — the head of the chain at `hash`'s
+    /// table slot; walk [`CellLink::get`] of `next` for the rest.
     ///
     /// ```text
     ///  def lookup_chain(self, hash):
     ///      return self.celltable[self._get_index(hash)]
     /// ```
     ///
-    /// One load of the slot. Callers that need an owned `Rc` clone it;
-    /// `warmstate.py maybe_compile_and_run` keeps the pointer.
+    /// One load of the slot.
+    ///
+    /// # Safety
+    ///
+    /// As [`CellLink::get`]: the caller reaches no safepoint while it uses the
+    /// cell. One that needs it longer takes [`BaseJitCell::to_arc`].
     #[inline(always)]
-    fn lookup_chain(&self, hash: u64) -> &Option<Rc<BaseJitCell>> {
-        &self.celltable[self._get_index(hash)]
+    pub(crate) unsafe fn lookup_chain(&self, hash: u64) -> Option<&BaseJitCell> {
+        unsafe { self.celltable[self._get_index(hash)].get() }
     }
 
     /// counter.py install_new_cell(hash, newcell)
@@ -408,41 +545,151 @@ impl JitCounterInner {
     ///      self.celltable[index] = keep
     /// ```
     ///
-    /// Before the relink, a new cell is named: it takes the bucket's raw hash
+    /// Relinking every kept cell would let a thread that walks the chain
+    /// meanwhile miss one of them. The cells to remove are unlinked where they
+    /// are instead, and the new one goes to the end, where the relinking puts
+    /// it too.
+    ///
+    /// Before that, a new cell is named: it takes the bucket's raw hash
     /// as its cell key when no live cell holds that key, and a minted one
     /// otherwise ([`Self::mint_cell_key`]). Upstream needs no equivalent
     /// because it hands the cell object itself on and never re-derives it
     /// from a number.
-    fn install_new_cell(&mut self, hash: u64, newcell: Option<Rc<BaseJitCell>>) {
+    pub fn install_new_cell(&self, hash: u64, newcell: Option<Arc<BaseJitCell>>) {
+        self.with_names(|names| self.install_new_cell_locked(names, hash, newcell));
+    }
+
+    /// Run `f` with the right to change chains. The cells it retires are
+    /// dropped after the lock is released.
+    fn with_names<R>(&self, f: impl FnOnce(&mut CellNames) -> R) -> R {
+        let mut names = self.names.lock();
+        let unread = names.retired.take_unread();
+        let result = f(&mut names);
+        self.has_minted
+            .store(!names.minted.is_empty(), Ordering::Release);
+        drop(names);
+        drop(unread);
+        result
+    }
+
+    fn install_new_cell_locked(
+        &self,
+        names: &mut CellNames,
+        hash: u64,
+        newcell: Option<Arc<BaseJitCell>>,
+    ) {
         if let Some(cell) = &newcell {
-            if cell.cell_key.get().is_none() {
-                let cell_key = if self.cell_by_key(cell.jitdriver_sd, hash).is_none() {
+            if cell.cell_key().is_none() {
+                // A minted key of another bucket can equal this raw hash.
+                let cell_key = if !names.minted.contains_key(&hash)
+                    // SAFETY: the holder of the lock reaches no safepoint.
+                    && unsafe { self.cell_in_bucket(hash, cell.jitdriver_sd, hash) }.is_none()
+                {
                     hash
                 } else {
-                    self.mint_cell_key(hash)
+                    self.mint_cell_key(names, hash)
                 };
-                cell.cell_key.set(Some(cell_key));
+                cell.set_cell_key(cell_key);
             }
             // The slot being filed IS the bucket, whichever of the two keys
             // above the cell ended up with. Only the newly filed cell gets it:
-            // the chain members relinked below keep their own, which is what
+            // the chain members kept below keep their own, which is what
             // the truncated index put them here in spite of.
-            cell.cell_bucket.set(hash);
+            cell.cell_bucket.store(hash, Ordering::Relaxed);
         }
-        let index = self._get_index(hash);
-        let mut cell = self.celltable[index].take();
-        let mut keep = newcell;
-        while let Some(c) = cell {
-            let nextcell = c.next.take();
-            if !c.should_remove_jitcell() {
-                *c.next.borrow_mut() = keep;
-                keep = Some(c);
+        let slot = &self.celltable[self._get_index(hash)];
+        let (_, end) = Self::unlink_removable(names, slot);
+        if let Some(cell) = newcell {
+            end.append(cell);
+        }
+    }
+
+    /// Unlink each cell of the chain whose `should_remove_jitcell` answers
+    /// true. Returns how many there were, and the link at the end of the chain.
+    fn unlink_removable<'a>(names: &mut CellNames, slot: &'a CellLink) -> (usize, &'a CellLink) {
+        let mut removed = 0;
+        let mut link = slot;
+        // SAFETY: the holder of the lock reaches no safepoint.
+        while let Some(cell) = unsafe { link.get() } {
+            if cell.should_remove_jitcell() {
+                removed += 1;
+                Self::forget_cell_key(names, cell);
+                names.retired.push(
+                    link.unlink()
+                        .expect("the holder of the lock changes chains alone"),
+                );
             } else {
-                self.forget_cell_key(&c);
+                link = &cell.next;
             }
-            cell = nextcell;
         }
-        self.celltable[index] = keep;
+        (removed, link)
+    }
+
+    /// The cell of `jitdriver_sd` for `live`, or `newcell` after filing it,
+    /// with `f` run on it before any other thread can remove it from its
+    /// chain. `None` when there is no such cell and no `newcell`.
+    ///
+    /// `warmstate.py ensure_jit_cell_at_key` looks a cell up and installs a
+    /// new one as one step under the GIL. Making the new cell can collect, so
+    /// the caller makes it first and this looks again.
+    pub fn update_cell<R>(
+        &self,
+        hash: u64,
+        jitdriver_sd: usize,
+        live: &majit_ir::GreenKey,
+        newcell: Option<Arc<BaseJitCell>>,
+        f: impl FnOnce(&Arc<BaseJitCell>) -> R,
+    ) -> Option<R> {
+        self.with_names(|names| {
+            // SAFETY: the holder of the lock reaches no safepoint.
+            let mut cell = unsafe { self.lookup_chain(hash) };
+            while let Some(c) = cell {
+                if c.jitdriver_sd == jitdriver_sd && c.comparekey_matches(live) {
+                    // SAFETY: the cell is in a chain and the lock is held.
+                    return Some(f(&unsafe { c.to_arc() }));
+                }
+                cell = unsafe { c.next.get() };
+            }
+            let newcell = newcell?;
+            self.install_new_cell_locked(names, hash, Some(Arc::clone(&newcell)));
+            Some(f(&newcell))
+        })
+    }
+
+    /// Run `f` on the cell of `jitdriver_sd` named by `cell_key` before any
+    /// other thread can change it here. `None` when there is no such cell.
+    pub fn update_cell_by_key<R>(
+        &self,
+        jitdriver_sd: usize,
+        cell_key: u64,
+        f: impl FnOnce(&BaseJitCell) -> R,
+    ) -> Option<R> {
+        self.with_names(|names| {
+            let bucket = names.minted.get(&cell_key).copied().unwrap_or(cell_key);
+            // SAFETY: the holder of the lock reaches no safepoint.
+            unsafe { self.cell_in_bucket(bucket, jitdriver_sd, cell_key) }.map(f)
+        })
+    }
+
+    /// Run `f` if `cell` is still in its chain. Another thread may have
+    /// removed it since the caller looked it up.
+    pub(crate) fn update_filed_cell<R>(
+        &self,
+        cell: &BaseJitCell,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.with_names(|_| {
+            let bucket = cell.cell_bucket.load(Ordering::Relaxed);
+            // SAFETY: the holder of the lock reaches no safepoint.
+            let mut link = unsafe { self.lookup_chain(bucket) };
+            while let Some(c) = link {
+                if std::ptr::eq(c, cell) {
+                    return Some(f());
+                }
+                link = unsafe { c.next.get() };
+            }
+            None
+        })
     }
 
     /// counter.py cleanup_chain(hash)
@@ -452,7 +699,7 @@ impl JitCounterInner {
     ///      self.reset(hash)
     ///      self.install_new_cell(hash, None)
     /// ```
-    fn cleanup_chain(&mut self, hash: u64) {
+    pub fn cleanup_chain(&self, hash: u64) {
         self.reset(hash);
         self.install_new_cell(hash, None);
     }
@@ -460,14 +707,15 @@ impl JitCounterInner {
     /// The bucket a cell key lives in.
     ///
     /// An unminted cell key IS its bucket's raw hash (it is only ever handed
-    /// out inside that bucket), so the common path costs one `is_empty()`
+    /// out inside that bucket), so the common path costs one flag
     /// test and no lookup at all.
     #[inline]
-    fn bucket_of(&self, cell_key: u64) -> u64 {
-        if self.minted.is_empty() {
+    pub fn bucket_of(&self, cell_key: u64) -> u64 {
+        if !self.has_minted.load(Ordering::Acquire) {
             return cell_key;
         }
-        self.minted.get(&cell_key).copied().unwrap_or(cell_key)
+        let names = self.names.lock();
+        names.minted.get(&cell_key).copied().unwrap_or(cell_key)
     }
 
     /// The cell of driver `jitdriver_sd` named by `cell_key`, or `None` if
@@ -477,33 +725,45 @@ impl JitCounterInner {
     /// together with the driver — `isinstance(cell, JitCell)` again. Two
     /// drivers may file a cell under the same raw hash; a minted key is
     /// unique across drivers ([`Self::mint_cell_key`]).
-    fn cell_by_key(&self, jitdriver_sd: usize, cell_key: u64) -> Option<Rc<BaseJitCell>> {
-        let head = self.lookup_chain(self.bucket_of(cell_key));
-        let mut cell: Option<&Rc<BaseJitCell>> = head.as_ref();
+    #[inline]
+    pub fn cell_by_key(&self, jitdriver_sd: usize, cell_key: u64) -> Option<Arc<BaseJitCell>> {
+        let bucket = self.bucket_of(cell_key);
+        // SAFETY: no safepoint is reached between the walk and `to_arc`.
+        unsafe {
+            self.cell_in_bucket(bucket, jitdriver_sd, cell_key)
+                .map(|cell| cell.to_arc())
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As [`Self::lookup_chain`].
+    unsafe fn cell_in_bucket(
+        &self,
+        bucket: u64,
+        jitdriver_sd: usize,
+        cell_key: u64,
+    ) -> Option<&BaseJitCell> {
+        let mut cell = unsafe { self.lookup_chain(bucket) };
         while let Some(c) = cell {
-            if c.jitdriver_sd == jitdriver_sd && c.cell_key.get() == Some(cell_key) {
-                return Some(Rc::clone(c));
+            if c.jitdriver_sd == jitdriver_sd && c.cell_key() == Some(cell_key) {
+                return Some(c);
             }
-            // SAFETY: `BaseJitCell.next` is only mutably borrowed in
-            // `install_new_cell` and `gc_cells` (`next.take` / `next.borrow_mut`);
-            // both take `&mut JitCounterInner`. This walk holds `&self` and
-            // has no callback, so those writers cannot run. The table is a
-            // `RefCell` (`!Sync`).
-            cell = unsafe { c.next.try_borrow_unguarded() }
-                .expect("jitcell chain relinked during lookup")
-                .as_ref();
+            cell = unsafe { c.next.get() };
         }
         None
     }
 
     /// Whether any driver's cell holds `cell_key`.
-    fn key_is_held(&self, cell_key: u64) -> bool {
-        let mut cell = self.lookup_chain(self.bucket_of(cell_key)).clone();
+    fn key_is_held(&self, names: &CellNames, cell_key: u64) -> bool {
+        let bucket = names.minted.get(&cell_key).copied().unwrap_or(cell_key);
+        // SAFETY: the holder of the lock reaches no safepoint.
+        let mut cell = unsafe { self.lookup_chain(bucket) };
         while let Some(c) = cell {
-            if c.cell_key.get() == Some(cell_key) {
+            if c.cell_key() == Some(cell_key) {
                 return true;
             }
-            cell = c.next.borrow().clone();
+            cell = unsafe { c.next.get() };
         }
         false
     }
@@ -515,9 +775,9 @@ impl JitCounterInner {
     /// hash may later be claimed by a green key, which then finds its raw
     /// hash taken, sees no typed match, and mints in turn, so the two stay
     /// distinct cells.
-    fn mint_cell_key(&mut self, bucket: u64) -> u64 {
+    fn mint_cell_key(&self, names: &mut CellNames, bucket: u64) -> u64 {
         loop {
-            self.mint_serial = self.mint_serial.wrapping_add(1);
+            names.mint_serial = names.mint_serial.wrapping_add(1);
             // The serial must reach the fold as the VALUE, not pre-mixed into
             // the accumulator: `green_uhash_step(bucket ^ serial, Int, serial)`
             // folds `(bucket ^ serial) ^ serial`, which is `bucket` again, so
@@ -529,13 +789,13 @@ impl JitCounterInner {
             let candidate = majit_ir::green_uhash_step(
                 bucket,
                 majit_ir::GreenType::Int,
-                self.mint_serial as i64,
+                names.mint_serial as i64,
             );
             if candidate != bucket
-                && !self.key_is_held(candidate)
-                && !self.minted.contains_key(&candidate)
+                && !self.key_is_held(names, candidate)
+                && !names.minted.contains_key(&candidate)
             {
-                self.minted.insert(candidate, bucket);
+                names.minted.insert(candidate, bucket);
                 return candidate;
             }
         }
@@ -547,172 +807,44 @@ impl JitCounterInner {
     /// Unminted keys need no retiring: they equal their bucket hash, so they
     /// are recomputable from greens and are re-taken by the next cell that
     /// installs into an empty bucket.
-    fn forget_cell_key(&mut self, cell: &BaseJitCell) {
-        if let Some(key) = cell.cell_key.get()
-            && !self.minted.is_empty()
+    fn forget_cell_key(names: &mut CellNames, cell: &BaseJitCell) {
+        if let Some(key) = cell.cell_key()
+            && !names.minted.is_empty()
         {
-            self.minted.swap_remove(&key);
+            names.minted.swap_remove(&key);
         }
     }
 
     /// `install_new_cell(hash, None)` over every slot: drop each cell whose
     /// `should_remove_jitcell` answers true. Returns how many were dropped.
-    fn gc_cells(&mut self) -> usize {
-        let mut removed = 0;
-        for index in 0..self.celltable.len() {
-            let mut cell = self.celltable[index].take();
-            let mut keep = None;
-            while let Some(c) = cell {
-                let nextcell = c.next.take();
-                if !c.should_remove_jitcell() {
-                    *c.next.borrow_mut() = keep;
-                    keep = Some(c);
-                } else {
-                    removed += 1;
-                    self.forget_cell_key(&c);
-                }
-                cell = nextcell;
-            }
-            self.celltable[index] = keep;
-        }
-        removed
-    }
-}
-
-impl JitCounter {
-    /// counter.py __init__(self, size=DEFAULT_SIZE, translator=None)
-    pub fn new(size: usize) -> Self {
-        JitCounter {
-            inner: Rc::new(RefCell::new(JitCounterInner::new(size))),
-        }
-    }
-
-    /// True when `other` is the same timetable object.
-    /// `warmspot.py` `WarmRunnerDesc.jitcounter` is one object on the runner.
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    /// counter.py compute_threshold
-    pub fn compute_threshold(&self, threshold: u32) -> f64 {
-        self.inner.borrow().compute_threshold(threshold)
-    }
-
-    /// counter.py `self.size = size`
-    #[inline(always)]
-    pub fn size(&self) -> usize {
-        self.inner.borrow().size()
-    }
-
-    /// counter.py _get_index
-    #[inline(always)]
-    pub fn _get_index(&self, hash: u64) -> usize {
-        self.inner.borrow()._get_index(hash)
-    }
-
-    /// counter.py fetch_next_hash
-    pub fn fetch_next_hash(&self) -> u64 {
-        self.inner.borrow_mut().fetch_next_hash()
-    }
-
-    /// counter.py _swap
-    #[inline(always)]
-    fn _swap(entry: &mut Entry, n: usize) -> usize {
-        JitCounterInner::_swap(entry, n)
-    }
-
-    /// Test-only read of what `tick` would answer, without counting.
-    #[cfg(test)]
-    pub fn would_tick_fire(&self, hash: u64, increment: f64) -> bool {
-        self.inner.borrow().would_tick_fire(hash, increment)
-    }
-
-    /// counter.py tick(self, hash, increment)
-    #[inline(always)]
-    pub fn tick(&self, hash: u64, increment: f64) -> bool {
-        self.inner.borrow_mut().tick(hash, increment)
-    }
-
-    /// counter.py change_current_fraction(hash, new_fraction)
-    pub fn change_current_fraction(&self, hash: u64, new_fraction: f64) {
-        self.inner
-            .borrow_mut()
-            .change_current_fraction(hash, new_fraction)
-    }
-
-    /// counter.py reset(hash)
-    pub fn reset(&self, hash: u64) {
-        self.inner.borrow_mut().reset(hash)
-    }
-
-    /// counter.py set_decay(decay)
-    pub fn set_decay(&self, decay: i32) {
-        self.inner.borrow_mut().set_decay(decay)
-    }
-
-    /// Inverse of [`Self::set_decay`] for `set_param(None)` inherit.
-    pub fn decay(&self) -> i32 {
-        self.inner.borrow().decay()
-    }
-
-    /// counter.py decay_all_counters()
-    pub fn decay_all_counters(&self) {
-        self.inner.borrow_mut().decay_all_counters()
-    }
-
-    /// counter.py lookup_chain(hash) — the head of the chain at `hash`'s
-    /// table slot; walk `.next` for the rest.
-    ///
-    /// A `Ref` of the table entry, matching the pointer load
-    /// `return self.celltable[self._get_index(hash)]`. The compiled portal
-    /// (`warmstate.py maybe_compile_and_run`) keeps that borrow; callers that
-    /// need an owned `Rc` clone it from the `Ref`.
-    #[inline(always)]
-    pub fn lookup_chain(&self, hash: u64) -> Option<Ref<'_, Rc<BaseJitCell>>> {
-        Ref::filter_map(self.inner.borrow(), |inner| {
-            inner.lookup_chain(hash).as_ref()
-        })
-        .ok()
-    }
-
-    /// counter.py install_new_cell(hash, newcell).
-    pub fn install_new_cell(&self, hash: u64, newcell: Option<Rc<BaseJitCell>>) {
-        self.inner.borrow_mut().install_new_cell(hash, newcell)
-    }
-
-    /// counter.py cleanup_chain(hash).
-    pub fn cleanup_chain(&self, hash: u64) {
-        self.inner.borrow_mut().cleanup_chain(hash)
-    }
-
-    /// The bucket a cell key lives in; see `JitCounterInner::bucket_of`.
-    #[inline]
-    pub fn bucket_of(&self, cell_key: u64) -> u64 {
-        self.inner.borrow().bucket_of(cell_key)
-    }
-
-    /// The cell of driver `jitdriver_sd` named by `cell_key`.
-    #[inline]
-    pub fn cell_by_key(&self, jitdriver_sd: usize, cell_key: u64) -> Option<Rc<BaseJitCell>> {
-        self.inner.borrow().cell_by_key(jitdriver_sd, cell_key)
-    }
-
-    /// Drop every cell whose `should_remove_jitcell` answers true.
     pub fn gc_cells(&self) -> usize {
-        self.inner.borrow_mut().gc_cells()
+        self.with_names(|names| {
+            self.celltable
+                .iter()
+                .map(|slot| Self::unlink_removable(names, slot).0)
+                .sum()
+        })
     }
 
-    /// Visit every cell of every chain. `f` runs under the table borrow, so
-    /// it must not reach back into this counter.
-    pub fn for_each_cell(&self, mut f: impl FnMut(&Rc<BaseJitCell>)) {
-        let inner = self.inner.borrow();
-        for slot in &inner.celltable {
-            let mut cur = slot.clone();
-            while let Some(cell) = cur {
-                f(&cell);
-                cur = cell.next.borrow().clone();
+    /// Visit every cell of every chain.
+    ///
+    /// # Safety
+    ///
+    /// `f` reaches no safepoint.
+    pub(crate) unsafe fn for_each_cell(&self, mut f: impl FnMut(&BaseJitCell)) {
+        for slot in &self.celltable {
+            let mut cell = unsafe { slot.get() };
+            while let Some(c) = cell {
+                f(c);
+                cell = unsafe { c.next.get() };
             }
         }
+    }
+
+    /// Whether no thread holds the lock of the chains.
+    #[cfg(test)]
+    pub(crate) fn chains_are_unlocked(&self) -> bool {
+        self.names.try_lock().is_some()
     }
 
     /// How many table slots hold a chain at all. The table is sized once, so
@@ -720,12 +852,7 @@ impl JitCounter {
     /// fixtures that assert "one bucket" mean one OCCUPIED slot.
     #[cfg(test)]
     pub(crate) fn occupied_buckets(&self) -> usize {
-        self.inner
-            .borrow()
-            .celltable
-            .iter()
-            .filter(|slot| slot.is_some())
-            .count()
+        self.celltable.iter().filter(|slot| !slot.is_end()).count()
     }
 }
 
@@ -777,47 +904,15 @@ impl DeterministicJitCounter {
         let key = Self::_get_index(hash);
         let subhash = Self::_get_subhash(hash);
         let entry = self.entries.entry_or_insert_with(key, Entry::default);
-
-        let n = if entry.subhashes[0] == subhash {
-            0
-        } else if entry.subhashes[1] == subhash {
-            JitCounter::_swap(entry, 0)
-        } else if entry.subhashes[2] == subhash {
-            JitCounter::_swap(entry, 1)
-        } else if entry.subhashes[3] == subhash {
-            JitCounter::_swap(entry, 2)
-        } else if entry.subhashes[4] == subhash {
-            JitCounter::_swap(entry, 3)
-        } else {
-            let mut n = 4;
-            while n > 0 && entry.times[n - 1] == 0.0 {
-                n -= 1;
-            }
-            entry.subhashes[n] = subhash;
-            entry.times[n] = 0.0;
-            n
-        };
-
-        let counter: f64 = entry.times[n] as f64 + increment;
-        if counter < 1.0 {
-            entry.times[n] = counter as f32;
-            false
-        } else {
-            self.reset(hash);
-            true
-        }
+        entry.tick(subhash, increment)
     }
 
     /// counter.py reset
     pub fn reset(&mut self, hash: u64) {
         let key = Self::_get_index(hash);
         let subhash = Self::_get_subhash(hash);
-        if let Some(entry) = self.entries.get_mut(&key) {
-            for i in 0..ASSOCIATIVITY {
-                if entry.subhashes[i] == subhash {
-                    entry.times[i] = 0.0;
-                }
-            }
+        if let Some(entry) = self.entries.get(&key) {
+            entry.reset(subhash);
         }
     }
 
@@ -842,13 +937,13 @@ mod tests {
     }
 
     fn counter_time(counter: &JitCounter, hash: u64) -> f32 {
-        let inner = counter.inner.borrow();
+        let inner = &counter.inner;
         let index = inner._get_index(hash);
         let subhash = JitCounterInner::_get_subhash(hash);
         let entry = &inner.timetable[index];
         for i in 0..ASSOCIATIVITY {
-            if entry.subhashes[i] == subhash {
-                return entry.times[i];
+            if entry.subhash(i) == subhash {
+                return entry.times[i].get();
             }
         }
         0.0
@@ -869,7 +964,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(3);
-        let shift = counter.inner.borrow().shift;
+        let shift = counter.shift;
         let h1 = 1u64 << shift;
         let h2 = 2u64 << shift;
         assert!(!counter.tick(h1, increment));
@@ -884,7 +979,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(3);
-        let h = 1u64 << counter.inner.borrow().shift;
+        let h = 1u64 << counter.shift;
         counter.tick(h, increment);
         counter.tick(h, increment);
         counter.reset(h);
@@ -898,7 +993,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(10);
-        let h = 1u64 << counter.inner.borrow().shift;
+        let h = 1u64 << counter.shift;
         for _ in 0..8 {
             counter.tick(h, increment);
         }
@@ -907,14 +1002,14 @@ mod tests {
         // time ≈ 8 * (1/10) = 0.8, decay by 0.96 → 0.768
         counter.decay_all_counters();
         // Verify via a tick that doesn't fire (need ~0.232 more to reach 1.0)
-        let inner = counter.inner.borrow();
+        let inner = &counter.inner;
         let index = inner._get_index(h);
         let subhash = JitCounterInner::_get_subhash(h);
         let entry = &inner.timetable[index];
         let mut time = 0.0f32;
         for i in 0..ASSOCIATIVITY {
-            if entry.subhashes[i] == subhash {
-                time = entry.times[i];
+            if entry.subhash(i) == subhash {
+                time = entry.times[i].get();
                 break;
             }
         }
@@ -927,7 +1022,7 @@ mod tests {
         let _generation_guard = DECAY_GENERATION_TEST_LOCK.lock();
         let counter = JitCounter::new(DEFAULT_SIZE);
         counter.set_decay(40);
-        let h = 3u64 << counter.inner.borrow().shift;
+        let h = 3u64 << counter.shift;
         counter.change_current_fraction(h, 0.5);
 
         advance_decay_generation(2);
@@ -948,7 +1043,7 @@ mod tests {
         let _generation_guard = DECAY_GENERATION_TEST_LOCK.lock();
         let counter = JitCounter::new(DEFAULT_SIZE);
         counter.set_decay(40);
-        let h = 4u64 << counter.inner.borrow().shift;
+        let h = 4u64 << counter.shift;
         counter.change_current_fraction(h, 0.5);
 
         advance_decay_generation(1);
@@ -966,7 +1061,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(3);
-        let h = 1u64 << counter.inner.borrow().shift;
+        let h = 1u64 << counter.shift;
         assert!(!counter.tick(h, increment));
         assert!(!counter.tick(h, increment));
         assert!(counter.tick(h, increment));
@@ -990,7 +1085,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(100);
-        let h = 1u64 << counter.inner.borrow().shift;
+        let h = 1u64 << counter.shift;
         counter.change_current_fraction(h, 0.98);
         // 0.98 + ~0.01 = ~0.99, not enough; two more ticks → ~1.0
         assert!(!counter.tick(h, increment));
@@ -1003,7 +1098,7 @@ mod tests {
         let counter = JitCounter::new(1024);
         assert_eq!(counter.size(), 1024);
         // 0xFFFFFFFF >> shift = 1023 → shift = 22
-        assert_eq!(counter.inner.borrow().shift, 22);
+        assert_eq!(counter.shift, 22);
     }
 
     #[test]

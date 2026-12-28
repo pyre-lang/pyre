@@ -30,10 +30,8 @@
 //! (`send_loop_to_backend`) and `compile.py`
 //! (`compile_tmp_callback`) are the two places upstream discharges it.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use majit_backend::JitCellToken;
 
@@ -66,11 +64,9 @@ struct MemoryManagerInner {
     /// `CompiledLoopToken`, which frees the code (`memmgr.py`
     /// `MemoryManager` docstring).
     ///
-    /// **Pointer-key soundness:** `*const JitCellToken` is used **only
-    /// as an associative-container key**. The Arc value held alongside guarantees the
-    /// pointee is alive for the lifetime of the entry, so pointer
-    /// identity is stable until removal.
-    alive_loops: indexmap::IndexMap<*const JitCellToken, Arc<JitCellToken>>,
+    /// The key is the token's address ([`token_key`]). The value keeps the
+    /// token alive, so the address is not reused while the entry exists.
+    alive_loops: indexmap::IndexMap<usize, Arc<JitCellToken>>,
 
     /// `warmstate.py` `set_param_retrace_limit` writes here.
     /// `unroll.py:215` reader.
@@ -86,13 +82,18 @@ struct MemoryManagerInner {
     max_unroll_recursion: u32,
 }
 
+/// `looptoken` as a dict key: its identity.
+fn token_key(looptoken: &Arc<JitCellToken>) -> usize {
+    Arc::as_ptr(looptoken) as usize
+}
+
 struct MemoryManagerShared {
     /// Mirror of `MemoryManagerInner::current_generation` outside the
-    /// `RefCell` so `keep_loop_alive` checks `looptoken.generation !=
+    /// lock so `keep_loop_alive` checks `looptoken.generation !=
     /// self.current_generation` (`memmgr.py keep_loop_alive`) without
-    /// borrowing the `RefCell` on the 99.99% steady-state entry path.
-    current_generation: Cell<i64>,
-    inner: RefCell<MemoryManagerInner>,
+    /// taking the lock on the 99.99% steady-state entry path.
+    current_generation: AtomicI64,
+    inner: parking_lot::Mutex<MemoryManagerInner>,
 }
 
 /// `memmgr.py` `class MemoryManager`.
@@ -104,7 +105,7 @@ struct MemoryManagerShared {
 /// `get_assembler_token`, `execute_assembler`).
 #[derive(Clone)]
 pub struct MemoryManager {
-    shared: Rc<MemoryManagerShared>,
+    shared: Arc<MemoryManagerShared>,
 }
 
 impl std::fmt::Debug for MemoryManager {
@@ -200,11 +201,12 @@ impl MemoryManagerInner {
     ///         self.alive_loops[looptoken] = None
     /// ```
     pub fn keep_loop_alive(&mut self, looptoken: &Arc<JitCellToken>) {
-        if looptoken.generation.get() != self.current_generation {
-            looptoken.generation.set(self.current_generation);
-            let key: *const JitCellToken = Arc::as_ptr(looptoken);
+        if looptoken.generation.load(Ordering::Relaxed) != self.current_generation {
+            looptoken
+                .generation
+                .store(self.current_generation, Ordering::Relaxed);
             self.alive_loops
-                .entry(key)
+                .entry(token_key(looptoken))
                 .or_insert_with(|| Arc::clone(looptoken));
         }
     }
@@ -273,7 +275,7 @@ impl MemoryManagerInner {
         // looptoken object). `try_to_free_some_loops` discards them.
         let mut evicted_tokens = Vec::new();
         self.alive_loops.retain(|_key, token| {
-            let token_gen = token.generation.get();
+            let token_gen = token.generation.load(Ordering::Relaxed);
             let invalidated = token.invalidated.load(Ordering::Relaxed);
             let evict = (0 <= token_gen && token_gen < max_generation) || invalidated;
             if evict {
@@ -281,11 +283,6 @@ impl MemoryManagerInner {
             }
             !evict
         });
-        // memmgr.py `_kill_old_loops_now` only deletes the `alive_loops`
-        // entry; a token still reachable from a live jumper through
-        // `_keepalive_jitcell_tokens` stays alive. Break only garbage
-        // `record_jump_to` cycles so `JitCellToken::drop` can run.
-        self.trial_delete_keepalive_tokens(&evicted_tokens);
         if log {
             let newtotal = self.alive_loops.len();
             crate::debug::debug_print(&format!("Loop tokens freed: {}", oldtotal - newtotal));
@@ -307,7 +304,7 @@ impl MemoryManagerInner {
         crate::debug::debug_print(&format!("Loop tokens cleared: {}", self.alive_loops.len()));
         // memmgr.py `release_all_loops` drops every `alive_loops` entry
         // and lets the GC free unreachable tokens. Drain first so the
-        // trial deletion below can tell a still-held token from garbage.
+        // `break_garbage_cycles` can tell a still-held token from garbage.
         // Return the drained Arcs; `next_generation` yields the same Vec
         // after `_kill_old_loops_now`. Callers that only need the drop
         // discard it (`memmgr.py release_all_loops` returns nothing).
@@ -315,7 +312,6 @@ impl MemoryManagerInner {
             .into_iter()
             .map(|(_, token)| token)
             .collect();
-        self.trial_delete_keepalive_tokens(&evicted_tokens);
         evicted_tokens
     }
 
@@ -330,45 +326,48 @@ impl MemoryManagerInner {
     /// through `_keepalive_jitcell_tokens` stays alive together with
     /// everything it reaches. Trial-delete the evicted set so a chain
     /// `C -> A -> B` with `C` still in `alive_loops` keeps A's hold on B.
-    fn trial_delete_keepalive_tokens(&self, evicted_tokens: &[Arc<JitCellToken>]) {
+    ///
+    /// Returns the garbage. The only other references to it are those in
+    /// `evicted_tokens`.
+    fn break_garbage_cycles(&self, evicted_tokens: &[Arc<JitCellToken>]) -> Vec<Arc<JitCellToken>> {
         let mut candidates: Vec<Arc<JitCellToken>> = Vec::new();
         for token in evicted_tokens {
-            let ptr = Arc::as_ptr(token);
-            if self.alive_loops.contains_key(&ptr) {
+            let key = token_key(token);
+            if self.alive_loops.contains_key(&key) {
                 continue;
             }
-            if candidates.iter().any(|t| Arc::as_ptr(t) == ptr) {
+            if candidates.iter().any(|t| token_key(t) == key) {
                 continue;
             }
             candidates.push(Arc::clone(token));
         }
         let mut i = 0;
         while i < candidates.len() {
-            let target_ptrs: Vec<*const JitCellToken> = candidates[i]
+            let targets: Vec<usize> = candidates[i]
                 .keepalive_tokens
                 .lock()
                 .iter()
-                .map(Arc::as_ptr)
+                .map(token_key)
                 .collect();
-            let mut new_ptrs = Vec::new();
-            for ptr in target_ptrs {
-                if self.alive_loops.contains_key(&ptr) {
+            let mut new_keys = Vec::new();
+            for key in targets {
+                if self.alive_loops.contains_key(&key) {
                     continue;
                 }
-                if candidates.iter().any(|t| Arc::as_ptr(t) == ptr) {
+                if candidates.iter().any(|t| token_key(t) == key) {
                     continue;
                 }
-                if new_ptrs.contains(&ptr) {
+                if new_keys.contains(&key) {
                     continue;
                 }
-                new_ptrs.push(ptr);
+                new_keys.push(key);
             }
-            if !new_ptrs.is_empty() {
+            if !new_keys.is_empty() {
                 let clones: Vec<Arc<JitCellToken>> = candidates[i]
                     .keepalive_tokens
                     .lock()
                     .iter()
-                    .filter(|t| new_ptrs.contains(&Arc::as_ptr(t)))
+                    .filter(|t| new_keys.contains(&token_key(t)))
                     .cloned()
                     .collect();
                 candidates.extend(clones);
@@ -378,24 +377,24 @@ impl MemoryManagerInner {
 
         let mut live = vec![false; candidates.len()];
         for (idx, token) in candidates.iter().enumerate() {
-            let ptr = Arc::as_ptr(token);
+            let key = token_key(token);
             let mut internal = 0usize;
             for held in evicted_tokens {
-                if Arc::as_ptr(held) == ptr {
+                if token_key(held) == key {
                     internal += 1;
                 }
             }
             for held in &candidates {
-                if Arc::as_ptr(held) == ptr {
+                if token_key(held) == key {
                     internal += 1;
                 }
             }
             for other in &candidates {
-                if Arc::as_ptr(other) == ptr {
+                if token_key(other) == key {
                     continue;
                 }
                 for kept in other.keepalive_tokens.lock().iter() {
-                    if Arc::as_ptr(kept) == ptr {
+                    if token_key(kept) == key {
                         internal += 1;
                     }
                 }
@@ -408,11 +407,15 @@ impl MemoryManagerInner {
         for token in self.alive_loops.values() {
             mark_keepalive_reachable_live(token, &candidates, &mut live);
         }
-        for (idx, token) in candidates.iter().enumerate() {
-            if !live[idx] {
-                token.keepalive_tokens.lock().clear();
-            }
+        let garbage: Vec<Arc<JitCellToken>> = candidates
+            .into_iter()
+            .zip(live)
+            .filter_map(|(token, live)| (!live).then_some(token))
+            .collect();
+        for token in &garbage {
+            token.keepalive_tokens.lock().clear();
         }
+        garbage
     }
 
     /// Number of loops currently tracked.  Test/debug accessor; no
@@ -424,7 +427,7 @@ impl MemoryManagerInner {
 
     /// Test/debug accessor — `looptoken in self.alive_loops` upstream.
     pub fn contains(&self, looptoken: &Arc<JitCellToken>) -> bool {
-        self.alive_loops.contains_key(&Arc::as_ptr(looptoken))
+        self.alive_loops.contains_key(&token_key(looptoken))
     }
 }
 
@@ -432,11 +435,11 @@ impl MemoryManager {
     /// `memmgr.py` `MemoryManager.__init__` + `set_max_age(max_age)`.
     pub fn new(max_age: i64) -> Self {
         let inner = MemoryManagerInner::new(max_age);
-        let current_generation = Cell::new(inner.current_generation);
+        let current_generation = AtomicI64::new(inner.current_generation);
         MemoryManager {
-            shared: Rc::new(MemoryManagerShared {
+            shared: Arc::new(MemoryManagerShared {
                 current_generation,
-                inner: RefCell::new(inner),
+                inner: parking_lot::Mutex::new(inner),
             }),
         }
     }
@@ -444,31 +447,33 @@ impl MemoryManager {
     /// True when `other` is the same manager object
     /// (`warmrunnerdesc.memory_manager` is one object on the runner).
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.shared, &other.shared)
+        Arc::ptr_eq(&self.shared, &other.shared)
     }
 
     /// `memmgr.py` `set_max_age(max_age, check_frequency=0)`.
-    pub fn set_max_age(&mut self, max_age: i64, check_frequency: i64) {
+    pub fn set_max_age(&self, max_age: i64, check_frequency: i64) {
         self.shared
             .inner
-            .borrow_mut()
+            .lock()
             .set_max_age(max_age, check_frequency)
     }
 
     /// `memmgr.py` `self.max_age`.
     pub fn max_age(&self) -> i64 {
-        self.shared.inner.borrow().max_age()
+        self.shared.inner.lock().max_age()
     }
 
     /// Pyre-only readback for `get_param("loop_longevity")`.
     pub fn loop_longevity_param(&self) -> i64 {
-        self.shared.inner.borrow().loop_longevity_param()
+        self.shared.inner.lock().loop_longevity_param()
     }
 
     /// `memmgr.py` `keep_loop_alive(looptoken)`.
     #[inline]
     pub fn keep_loop_alive(&self, looptoken: &Arc<JitCellToken>) {
-        if looptoken.generation.get() != self.shared.current_generation.get() {
+        if looptoken.generation.load(Ordering::Relaxed)
+            != self.shared.current_generation.load(Ordering::Relaxed)
+        {
             self.keep_loop_alive_slow(looptoken);
         }
     }
@@ -476,52 +481,91 @@ impl MemoryManager {
     #[cold]
     #[inline(never)]
     fn keep_loop_alive_slow(&self, looptoken: &Arc<JitCellToken>) {
-        self.shared.inner.borrow_mut().keep_loop_alive(looptoken)
+        self.shared.inner.lock().keep_loop_alive(looptoken)
     }
 
     /// `memmgr.py` `next_generation`; returns the evicted tokens (see
     /// [`MemoryManagerInner::next_generation`]).
-    pub fn next_generation(&mut self) -> Vec<Arc<JitCellToken>> {
-        let mut inner = self.shared.inner.borrow_mut();
-        let evicted = inner.next_generation();
-        self.shared.current_generation.set(inner.current_generation);
-        evicted
+    pub fn next_generation(&self) -> Vec<Arc<JitCellToken>> {
+        let evicted = {
+            let mut inner = self.shared.inner.lock();
+            let evicted = inner.next_generation();
+            self.shared
+                .current_generation
+                .store(inner.current_generation, Ordering::Relaxed);
+            evicted
+        };
+        self.free_garbage(evicted, majit_gc::rgil::gil_disabled())
+    }
+
+    /// `memmgr.py` `_kill_old_loops_now` only deletes the `alive_loops` entry;
+    /// a token still reachable from a live jumper through
+    /// `_keepalive_jitcell_tokens` stays alive. Break only garbage
+    /// `record_jump_to` cycles so `JitCellToken::drop` can run.
+    ///
+    /// No other thread may run between counting the references of the tokens
+    /// and breaking the cycles, it could take a reference
+    /// (`get_procedure_token`) to a token whose jump targets are going away.
+    /// The GIL excludes that. `with_collection` is for running without it: the
+    /// tokens wait for the next collection, as upstream ("It will soon be freed
+    /// by the GC"), see [`collect_evicted_loops`]. None is returned then.
+    fn free_garbage(
+        &self,
+        evicted: Vec<Arc<JitCellToken>>,
+        with_collection: bool,
+    ) -> Vec<Arc<JitCellToken>> {
+        if !with_collection {
+            if !evicted.is_empty() {
+                self.shared.inner.lock().break_garbage_cycles(&evicted);
+            }
+            return evicted;
+        }
+        let dead = {
+            let mut waiting = EVICTED.lock();
+            if !evicted.is_empty() {
+                waiting.evicted.push((self.clone(), evicted));
+            }
+            std::mem::take(&mut waiting.dead)
+        };
+        drop(dead);
+        Vec::new()
     }
 
     /// `memmgr.py` `release_all_loops`.
-    pub fn release_all_loops(&mut self) -> Vec<Arc<JitCellToken>> {
-        self.shared.inner.borrow_mut().release_all_loops()
+    pub fn release_all_loops(&self) -> Vec<Arc<JitCellToken>> {
+        let evicted = self.shared.inner.lock().release_all_loops();
+        self.free_garbage(evicted, majit_gc::rgil::gil_disabled())
     }
 
     /// `len(self.alive_loops)`.
     pub fn alive_count(&self) -> usize {
-        self.shared.inner.borrow().alive_count()
+        self.shared.inner.lock().alive_count()
     }
 
     /// `memmgr.py` `MemoryManager.current_generation`.
     #[inline]
     pub fn current_generation(&self) -> i64 {
-        self.shared.current_generation.get()
+        self.shared.current_generation.load(Ordering::Relaxed)
     }
 
     /// `memmgr.py` `MemoryManager.next_check`.
     pub fn next_check(&self) -> i64 {
-        self.shared.inner.borrow().next_check
+        self.shared.inner.lock().next_check
     }
 
     /// `looptoken in self.alive_loops`.
     pub fn contains(&self, looptoken: &Arc<JitCellToken>) -> bool {
-        self.shared.inner.borrow().contains(looptoken)
+        self.shared.inner.lock().contains(looptoken)
     }
 
     /// MiniMark traces `MemoryManager.alive_loops` dict values. Clone
-    /// the Arcs out of the `RefCell` borrow so the caller can re-enter
+    /// the Arcs out of the lock so the caller can re-enter
     /// the manager.
     pub fn for_each_alive(&self, mut f: impl FnMut(&Arc<JitCellToken>)) {
         let tokens: Vec<Arc<JitCellToken>> = self
             .shared
             .inner
-            .borrow()
+            .lock()
             .alive_loops
             .values()
             .cloned()
@@ -533,38 +577,68 @@ impl MemoryManager {
 
     /// `warmstate.py` `set_param_retrace_limit` target.
     pub fn retrace_limit(&self) -> u32 {
-        self.shared.inner.borrow().retrace_limit
+        self.shared.inner.lock().retrace_limit
     }
 
-    pub fn set_retrace_limit(&mut self, value: u32) {
-        self.shared.inner.borrow_mut().retrace_limit = value;
+    pub fn set_retrace_limit(&self, value: u32) {
+        self.shared.inner.lock().retrace_limit = value;
     }
 
     /// `warmstate.py` `set_param_max_retrace_guards` target.
     pub fn max_retrace_guards(&self) -> u32 {
-        self.shared.inner.borrow().max_retrace_guards
+        self.shared.inner.lock().max_retrace_guards
     }
 
-    pub fn set_max_retrace_guards(&mut self, value: u32) {
-        self.shared.inner.borrow_mut().max_retrace_guards = value;
+    pub fn set_max_retrace_guards(&self, value: u32) {
+        self.shared.inner.lock().max_retrace_guards = value;
     }
 
     /// `warmstate.py` `set_param_max_unroll_loops` target.
     pub fn max_unroll_loops(&self) -> u32 {
-        self.shared.inner.borrow().max_unroll_loops
+        self.shared.inner.lock().max_unroll_loops
     }
 
-    pub fn set_max_unroll_loops(&mut self, value: u32) {
-        self.shared.inner.borrow_mut().max_unroll_loops = value;
+    pub fn set_max_unroll_loops(&self, value: u32) {
+        self.shared.inner.lock().max_unroll_loops = value;
     }
 
     /// `warmstate.py` `set_param_max_unroll_recursion` target.
     pub fn max_unroll_recursion(&self) -> u32 {
-        self.shared.inner.borrow().max_unroll_recursion
+        self.shared.inner.lock().max_unroll_recursion
     }
 
-    pub fn set_max_unroll_recursion(&mut self, value: u32) {
-        self.shared.inner.borrow_mut().max_unroll_recursion = value;
+    pub fn set_max_unroll_recursion(&self, value: u32) {
+        self.shared.inner.lock().max_unroll_recursion = value;
+    }
+}
+
+/// Loops evicted while the GIL is disabled.
+struct EvictedLoops {
+    /// Out of `alive_loops`, not yet known to be garbage.
+    evicted: Vec<(MemoryManager, Vec<Arc<JitCellToken>>)>,
+    /// Garbage no weakref leads to any more. It is dropped outside of the
+    /// collection: dropping a token unregisters roots.
+    dead: Vec<JitCellToken>,
+}
+
+static EVICTED: parking_lot::Mutex<EvictedLoops> = parking_lot::Mutex::new(EvictedLoops {
+    evicted: Vec::new(),
+    dead: Vec::new(),
+});
+
+/// Decide which evicted loops are garbage. Runs at the end of a collection,
+/// while every other mutator is stopped. No thread stops while it holds one of
+/// the locks taken here.
+pub(crate) fn collect_evicted_loops() {
+    let mut waiting = EVICTED.lock();
+    let evicted = std::mem::take(&mut waiting.evicted);
+    for (manager, tokens) in evicted {
+        let garbage = manager.shared.inner.lock().break_garbage_cycles(&tokens);
+        drop(tokens);
+        // `into_inner` takes the last reference, and the weakrefs with it.
+        waiting
+            .dead
+            .extend(garbage.into_iter().filter_map(Arc::into_inner));
     }
 }
 
@@ -601,6 +675,40 @@ fn mark_keepalive_reachable_live(
 mod tests {
     use super::*;
 
+    #[test]
+    fn without_the_gil_evicted_cycles_wait_for_a_collection() {
+        let _test_gil = crate::test_gil();
+        let new = |n| Arc::new(JitCellToken::new(n));
+        let (a, b, kept, target) = (new(1), new(2), new(3), new(4));
+        a.record_jump_to(Arc::clone(&b));
+        b.record_jump_to(Arc::clone(&a));
+        kept.record_jump_to(Arc::clone(&target));
+        let weak = [&a, &b, &kept, &target].map(Arc::downgrade);
+        let mgr = MemoryManager::new(1);
+        for token in [&a, &b, &kept, &target] {
+            mgr.keep_loop_alive(token);
+        }
+        drop((a, b, kept, target));
+
+        let evicted = mgr.shared.inner.lock().release_all_loops();
+        assert_eq!(evicted.len(), 4);
+        assert!(mgr.free_garbage(evicted, true).is_empty());
+        // A thread enters one of them before the collection.
+        let kept = weak[2].upgrade().expect("evicted, not collected");
+        assert!(weak[0].upgrade().is_some());
+
+        collect_evicted_loops();
+        assert!(weak[0].upgrade().is_none());
+        assert!(weak[1].upgrade().is_none());
+        assert!(keepalive_holds(&kept, &weak[3].upgrade().unwrap()));
+        assert_eq!(EVICTED.lock().dead.len(), 2);
+
+        mgr.free_garbage(Vec::new(), true);
+        assert!(EVICTED.lock().dead.is_empty());
+        drop(kept);
+        assert!(weak[3].upgrade().is_none());
+    }
+
     fn keepalive_holds(jumper: &Arc<JitCellToken>, target: &Arc<JitCellToken>) -> bool {
         jumper
             .keepalive_tokens
@@ -616,7 +724,7 @@ mod tests {
         a.record_jump_to(Arc::clone(&b));
         b.record_jump_to(Arc::clone(&a));
 
-        let mut mgr = MemoryManager::new(1);
+        let mgr = MemoryManager::new(1);
         mgr.keep_loop_alive(&a);
         mgr.keep_loop_alive(&b);
 
@@ -647,7 +755,7 @@ mod tests {
 
         // max_age=2, check_frequency=1: first sweep keeps gen=1 tokens,
         // second sweep evicts them while a gen=2 token stays in alive_loops.
-        let mut mgr = MemoryManager::new(2);
+        let mgr = MemoryManager::new(2);
         mgr.keep_loop_alive(&a);
         mgr.keep_loop_alive(&b);
         assert!(mgr.next_generation().is_empty());
@@ -675,7 +783,7 @@ mod tests {
         let b = Arc::new(JitCellToken::new(2));
         a.record_jump_to(Arc::clone(&b));
 
-        let mut mgr = MemoryManager::new(1);
+        let mgr = MemoryManager::new(1);
         mgr.keep_loop_alive(&a);
         mgr.keep_loop_alive(&b);
 
@@ -703,7 +811,7 @@ mod tests {
         a.record_jump_to(Arc::clone(&b));
         b.record_jump_to(Arc::clone(&a));
 
-        let mut mgr = MemoryManager::new(1);
+        let mgr = MemoryManager::new(1);
         mgr.keep_loop_alive(&a);
         mgr.keep_loop_alive(&b);
         let weak_a = Arc::downgrade(&a);
@@ -717,7 +825,7 @@ mod tests {
         let held = Arc::new(JitCellToken::new(3));
         let target = Arc::new(JitCellToken::new(4));
         held.record_jump_to(Arc::clone(&target));
-        let mut mgr = MemoryManager::new(1);
+        let mgr = MemoryManager::new(1);
         mgr.keep_loop_alive(&held);
         mgr.keep_loop_alive(&target);
         let executing = Arc::clone(&held);
@@ -735,7 +843,7 @@ mod tests {
     fn release_all_loops_returns_every_alive_token() {
         let a = Arc::new(JitCellToken::new(1));
         let b = Arc::new(JitCellToken::new(2));
-        let mut mgr = MemoryManager::new(1);
+        let mgr = MemoryManager::new(1);
         mgr.keep_loop_alive(&a);
         mgr.keep_loop_alive(&b);
         let evicted = mgr.release_all_loops();

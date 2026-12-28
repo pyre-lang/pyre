@@ -21,7 +21,7 @@ use pyre_interpreter::{
 };
 use pyre_interpreter::{locals_w, locals_w_mut};
 use pyre_object::{PyObjectRef, gc_roots};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Deref;
 
@@ -6915,17 +6915,8 @@ pub fn init_gc_root_walkers() {
     INSTALL.call_once(install_gc_root_walkers);
 }
 
-static JIT_DRIVER: majit_gc::rgil::GilCell<OnceCell<JitDriverPair>> =
-    majit_gc::rgil::GilCell::new(OnceCell::new());
-
-/// The cell itself. `GilCell::with` bounds the reference by its closure, but
-/// the cell is a static that is written once, so a filled one stays shared.
-#[inline]
-fn jit_driver_cell() -> &'static OnceCell<JitDriverPair> {
-    // SAFETY: `GilCell::get` checks the GIL ownership contract; nothing takes
-    // an exclusive reference to the cell.
-    unsafe { &*JIT_DRIVER.get() }
-}
+/// `warmspot.py` builds the jitdrivers once, at translation time.
+static JIT_DRIVER: std::sync::OnceLock<JitDriverPair> = std::sync::OnceLock::new();
 
 /// `jit_hooks.stats_asmmemmgr_{allocated,used}` parity.  The upstream stats
 /// object reads the assembler memory manager of the single CPU an RPython
@@ -7020,6 +7011,14 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // before the entry function and `finish_setup`.
     let info = build_pyframe_virtualizable_info();
     let mut d = JitDriver::new(JIT_THRESHOLD);
+    // `warmspot.py` `split_graph_and_record_jitdriver`:
+    // jd.result_type = getkind(portal_graph.getreturnvar().concretetype)[0]
+    // PyPy dispatch() returns W_Root → Ref.
+    d.set_result_type(majit_ir::Type::Ref);
+    // `llmodel.py` parity: pyre's `Cpu` routes the optimizer's
+    // `protect_speculative_string` / `bh_strlen` / `bh_strgetitem` family
+    // through rstr `STR` `str_descr` (`pyre_cpu` module).
+    d.set_cpu(pyre_jit_trace::pyre_cpu::shared());
     d.set_virtualizable_info(info.clone());
     // info.py `ConstPtrInfo.getstrlen1(mode)` — install pyre's
     // `W_UnicodeObject` length reader so constant STRLEN / UNICODELEN ops
@@ -7091,13 +7090,6 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // disabled while is_main_jitcode() callers still assume it was
     // set, leaving the metadata internally inconsistent.
     d.set_is_recursive(true);
-    // warmspot.py:449 — jd.result_type = getkind(portal.getreturnvar().concretetype)[0]
-    // PyPy dispatch() returns W_Root → Ref.
-    d.set_result_type(majit_ir::Type::Ref);
-    // `llmodel.py` parity: pyre's `Cpu` routes the optimizer's
-    // `protect_speculative_string` / `bh_strlen` / `bh_strgetitem` family
-    // through rstr `STR` `str_descr` (`pyre_cpu` module).
-    d.set_cpu(pyre_jit_trace::pyre_cpu::shared());
     // `rlib/jit.py` / `pypy/module/pypyjit/hooks.py`: install the app-level
     // `PyPyJitIface` hook bridge on the shared staticdata table.
     d.set_jit_hook_interface(std::sync::Arc::new(PyPyJitHookInterface));
@@ -7683,7 +7675,11 @@ pub fn driver_pair() -> &'static JitDriverPair {
         return pair;
     }
     init_gc_subsystem();
-    jit_driver_cell().get_or_init(build_jit_driver_pair)
+    // The build allocates and can stop at a safepoint, so a second thread waits
+    // for it here and not in the `OnceLock`.
+    static BUILD: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _building = majit_gc::gc_sync::lock_across_safepoints(&BUILD);
+    JIT_DRIVER.get_or_init(build_jit_driver_pair)
 }
 
 /// `pypy/module/pypyjit/hooks.py` `PyPyJitIface` adapter registered on the
@@ -7771,7 +7767,7 @@ pub fn existing_driver_pair() -> Option<&'static JitDriverPair> {
     if majit_gc::rgil::gil_disabled() {
         return None;
     }
-    jit_driver_cell().get()
+    JIT_DRIVER.get()
 }
 
 /// framework.py `root_walker.walk_roots` hook for
@@ -7877,7 +7873,7 @@ fn compile_snapshot_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcRe
 /// shared. What the walkers rewrite lives in the attempts, whose structs carry
 /// `majit_ir::GcAliased`.
 fn jit_driver_pair_from_root_area() -> Option<&'static JitDriverPair> {
-    jit_driver_cell().get()
+    JIT_DRIVER.get()
 }
 
 unsafe fn pyre_object_root_walker_area(
@@ -8941,52 +8937,6 @@ pub fn make_green_key(code_ptr: *const (), pc: usize, is_being_profiled: bool) -
 // JIT_CALL_DEPTH removed — ExecutionContext::py_recursion_depth is the
 // single source of truth. call_depth() reads it.
 
-/// RPython compile.py (record_loop_or_bridge) parity:
-///
-/// ```text
-///  if loop.quasi_immutable_deps is not None:
-///      for qmut in loop.quasi_immutable_deps:
-///          qmut.register_loop_token(wref)
-/// ```
-///
-/// The set holds the `QuasiImmut` instances the recording resolved and the
-/// optimizer collected (`heap.py:821-823`), so this is the whole of upstream's
-/// loop. Registering on the recorded instance rather than on whatever the field
-/// publishes now is what makes the window between the optimizer's
-/// `is_still_valid_for` and this call safe without a GIL: an instance swept in
-/// that window reports the loop invalid instead of accepting a registration
-/// nothing will ever sweep again.
-///
-/// Lives here rather than in `record_loop_or_bridge` only because this layer
-/// owns the concrete interpreter-side `QuasiImmut` registration call.  The
-/// metainterp still supplies the exact `original_jitcell_token` that upstream
-/// places behind `wref`, including for an attached bridge.
-pub(crate) fn register_quasi_immutable_deps(_green_key: u64) {
-    let (driver, _) = driver_pair();
-    let deps = std::mem::take(
-        &mut driver
-            .tracing_session()
-            .meta_mut()
-            .last_quasi_immutable_deps,
-    );
-    if deps.is_empty() {
-        return;
-    }
-    let Some(token) = driver.last_compiled_artifact_token() else {
-        return;
-    };
-    // The registry keeps a weak reference and upgrades it on the thread that
-    // writes the watched field, so what it holds must be droppable there.
-    // `JitCellToken` is not -- `Arc<JitCellToken>` is `Send` only under the
-    // single-JIT-thread promise its `unsafe impl` states -- so register the
-    // token's invalidation projection, which owns nothing but atomics and
-    // stays alive exactly as long as the token does.
-    let token: std::sync::Arc<dyn majit_ir::QuasiImmutLoopToken> = token.quasi_immut_handle();
-    for qmut in deps {
-        qmut.register_loop_token(&token);
-    }
-}
-
 /// rpython/rlib/rstack.py `stack_almost_full` parity — delegates
 /// to [`pyre_interpreter::stack_check::stack_almost_full`], which reads
 /// the shared [`PYRE_STACKTOOBIG`](pyre_interpreter::stack_check::
@@ -9205,14 +9155,14 @@ impl majit_metainterp::JitCodeSym for PortalMetatraceSym {
 /// (`blackhole.py convert_and_run_from_pyjitpl`) rather than the exception
 /// `_run_forever` raises immediately.
 pub(crate) fn interpret_abort_switch_to_blackhole(
-    meta: &majit_metainterp::MetaInterp<PyreMeta>,
+    meta: Option<&majit_metainterp::MetaInterp<PyreMeta>>,
 ) -> majit_metainterp::SwitchToBlackhole {
     let reason = meta
-        .last_interpret_abort_reason
+        .and_then(|meta| meta.last_interpret_abort_reason)
         .unwrap_or(majit_metainterp::counters::ABORT_BAD_LOOP);
     majit_metainterp::SwitchToBlackhole {
         reason,
-        raising_exception: meta.last_exc_value.get() != 0
+        raising_exception: meta.is_some_and(|meta| meta.last_exc_value.get() != 0)
             && reason == majit_metainterp::counters::ABORT_ESCAPE,
     }
 }
@@ -9515,7 +9465,7 @@ fn drive_portal_metatrace(
             JitException::DoneWithThisFrameRef(value)
         }
         TraceAction::Abort | TraceAction::CloseLoop | TraceAction::CloseLoopWithArgs { .. } => {
-            let stb = interpret_abort_switch_to_blackhole(meta);
+            let stb = interpret_abort_switch_to_blackhole(Some(meta));
             run_blackhole_interp_to_cancel_tracing(meta, stb)
         }
         // `_compile_and_run_once` `except SwitchToBlackhole as stb: self.run_blackhole_interp_to_cancel_tracing(stb)`
@@ -12790,7 +12740,7 @@ fn cancel_merge_point_walk(
         }
         return None;
     }
-    let stb = carried.unwrap_or_else(|| interpret_abort_switch_to_blackhole(meta));
+    let stb = carried.unwrap_or_else(|| interpret_abort_switch_to_blackhole(Some(meta)));
     Some(run_blackhole_interp_to_cancel_tracing(meta, stb))
 }
 
@@ -15043,9 +14993,7 @@ fn publish_kind0_descrs_before_trace() {
 /// residual-call exception recognizes the following `live/` /
 /// `catch_exception/L`. Leaving the sentinel in place made that exception
 /// escape.
-fn install_build_time_liveness_before_trace(
-    meta: &majit_metainterp::MetaInterp<crate::jit::state::PyreMeta>,
-) {
+fn install_build_time_liveness_before_trace(meta: &majit_metainterp::MetaInterpShared) {
     meta.staticdata.finish_setup_once(|| {
         meta.install_liveness_from_build_parts(
             pyre_jit_trace::jitcode_runtime::insns_opname_to_byte(),
@@ -18360,7 +18308,7 @@ fn maybe_compile_and_run(
     // (`gctransform/shadowstack.py`); it is released with the decision, and
     // the arms below root the frame and pycode they use.
     // `warmstate.py maybe_compile_and_run` passes the cell it matched to
-    // `bound_reached(hash, cell, *args)`. Clone is one `Rc` bump on
+    // `bound_reached(hash, cell, *args)`. Clone is one `Arc` bump on
     // `ResolvedJitCell`; the original is the StartTracing arm's cell.
     let step = {
         let pycode_root = PortalPycodeRoot::pin(frame.pycode);
@@ -19462,7 +19410,7 @@ struct NestedTraceGuard<'a> {
     /// has started tracing so every exit (compile, abort, exception,
     /// unfinished walk) reaches `close_bound_reached_attempt`. The cell
     /// is the one the attempt marked.
-    close_attempt: Option<std::rc::Rc<majit_metainterp::warmstate::BaseJitCell>>,
+    close_attempt: Option<std::sync::Arc<majit_metainterp::warmstate::BaseJitCell>>,
 }
 
 /// `warmstate.py bound_reached` builds a fresh `MetaInterp`; pyre installs
@@ -19881,26 +19829,6 @@ fn compile_and_run_once(
             code.qualname, code.source_path
         );
     }
-    if tracing_finished {
-        // compile.py record_loop_or_bridge: register every compiled
-        // loop/bridge's quasi_immutable_deps against its token. The
-        // `!had_compiled` extra gate dropped deps on a replace compile,
-        // so a later mutated() never saw the new token.
-        if driver.has_compiled_loop(compiled_key) {
-            register_quasi_immutable_deps(compiled_key);
-        } else {
-            // `register_quasi_immutable_deps` is the only drain of
-            // `last_quasi_immutable_deps`. An attempt that produced no artifact
-            // to attach them to has to clear them anyway, or the next compile
-            // registers this trace's dependencies against its flag.
-            driver
-                .tracing_session()
-                .meta_mut()
-                .last_quasi_immutable_deps
-                .clear();
-        }
-    }
-
     if let Some(err) = propagated_exception {
         return Some(LoopResult::Done(Err(err)));
     }
@@ -20865,7 +20793,7 @@ fn decode_int(
     dead_frame: &[Value],
     num_failargs: i32,
     rd_consts: &[majit_ir::Const],
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     virtuals_cache: &mut DirectVirtualsCache,
     failarg_refs: Option<&[i64]>,
 ) -> i64 {
@@ -20929,7 +20857,7 @@ fn decode_ref(
     dead_frame: &[Value],
     num_failargs: i32,
     rd_consts: &[majit_ir::Const],
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     virtuals_cache: &mut DirectVirtualsCache,
     failarg_refs: Option<&[i64]>,
 ) -> majit_ir::GcRef {
@@ -21036,7 +20964,7 @@ fn materialize_virtual_from_rd(
     dead_frame: &[Value],
     num_failargs: i32,
     rd_consts: &[majit_ir::Const],
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     virtuals_cache: &mut DirectVirtualsCache,
     failarg_refs: Option<&[i64]>,
 ) -> Value {
@@ -22837,7 +22765,7 @@ fn decode_pending_value(
     dead_frame: &[Value],
     num_failargs: i32,
     rd_consts: &[majit_ir::Const],
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     virtuals_cache: &mut DirectVirtualsCache,
     failarg_refs: Option<&[i64]>,
 ) -> i64 {
@@ -24045,7 +23973,7 @@ mod tests {
             target_tagged: tagged_const(0),
             value_tagged: tagged_virtual(0),
         }];
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VStructInfo {
+        let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VStructInfo {
             typedescr: Some(size_descr),
             type_id: 1,
             fielddescrs: Vec::new(),
@@ -24112,7 +24040,7 @@ mod tests {
             target_tagged: tagged_box(0),
             value_tagged: tagged_virtual(0),
         }];
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VStructInfo {
+        let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VStructInfo {
             typedescr: Some(size_descr),
             type_id: 1,
             fielddescrs: Vec::new(),
@@ -24204,7 +24132,7 @@ mod tests {
         static LIVE_TYPE: pyre_object::pyobject::PyType = pyre_object::pyobject::new_pytype("live");
         let vtable = &LIVE_TYPE as *const _ as usize;
         let (descr, used) = live_size_descr(32, vtable);
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+        let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
             descr: Some(descr),
             type_id: 7,
             known_class: Some(vtable as i64),
@@ -24231,7 +24159,7 @@ mod tests {
         init_gc_subsystem();
         let _ = driver_pair();
         let (descr, used) = live_size_descr(24, 0);
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VStructInfo {
+        let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VStructInfo {
             typedescr: Some(descr),
             type_id: 7,
             fielddescrs: Vec::new(),
@@ -24321,11 +24249,13 @@ mod tests {
         init_gc_subsystem();
         let _ = driver_pair();
         let (descr, used) = live_array_descr();
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VArrayInfoClear {
-            arraydescr: Some(descr),
-            kind: 1,
-            fieldnums: Vec::new(),
-        })];
+        let virtuals = vec![std::sync::Arc::new(
+            majit_ir::RdVirtualInfo::VArrayInfoClear {
+                arraydescr: Some(descr),
+                kind: 1,
+                fieldnums: Vec::new(),
+            },
+        )];
         let mut cache = DirectVirtualsCache::new(1);
         let value = materialize_virtual_from_rd(0, &[], 0, &[], Some(&virtuals), &mut cache, None);
         match value {
@@ -24345,7 +24275,7 @@ mod tests {
         init_gc_subsystem();
         let _ = driver_pair();
         let (descr, used) = live_array_descr();
-        let virtuals = vec![std::rc::Rc::new(
+        let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
                 arraydescr: Some(descr),
                 size: 0,
@@ -24582,7 +24512,7 @@ mod tests {
         assert!(driver.is_tracing());
         assert!(driver.cell_is_tracing(outer));
         assert!(!driver.cell_is_tracing(inner));
-        driver.read_attempt().last_exc_value.set(0xA000);
+        driver.read_attempt().unwrap().last_exc_value.set(0xA000);
         driver.tracing_session().meta_mut().portal_call_depth.set(3);
 
         {
@@ -24613,7 +24543,7 @@ mod tests {
             );
             assert!(driver.is_tracing());
             assert!(driver.cell_is_tracing(inner));
-            driver.read_attempt().last_exc_value.set(0xDEAD);
+            driver.read_attempt().unwrap().last_exc_value.set(0xDEAD);
             driver.tracing_session().meta_mut().portal_call_depth.set(9);
             driver.arm_close_on_drop();
         }
@@ -24627,8 +24557,8 @@ mod tests {
             !driver.cell_is_tracing(inner),
             "inner close_bound_reached_attempt clears JC_TRACING"
         );
-        assert_eq!(driver.read_attempt().last_exc_value.get(), 0xA000);
-        assert_eq!(driver.read_attempt().portal_call_depth.get(), 3);
+        assert_eq!(driver.read_attempt().unwrap().last_exc_value.get(), 0xA000);
+        assert_eq!(driver.read_attempt().unwrap().portal_call_depth.get(), 3);
     }
 
     /// Residual wrote a new `debugdata` onto the live frame while the outer
