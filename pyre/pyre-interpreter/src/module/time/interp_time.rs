@@ -2518,3 +2518,18 @@ pub fn get_clock_info(name: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, c
     )?;
     Ok(pyre_object::gc_roots::shadow_stack_get(info_slot))
 }
+
+#[cfg(all(majit_fnaddr_fragments, not(target_arch = "wasm32")))]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module__time__interp_time.rs"
+    ));
+}
+
+#[cfg(all(majit_fnaddr_fragments, target_arch = "wasm32"))]
+pub(crate) mod __majit_fnaddr {
+    pub(crate) fn collected_rows() -> Vec<(&'static str, i64)> {
+        Vec::new()
+    }
+}
