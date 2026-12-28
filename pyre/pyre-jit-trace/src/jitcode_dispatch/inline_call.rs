@@ -8675,6 +8675,8 @@ struct MatchSignatureRefs {
     arg_concretes: Vec<ConcreteValue>,
     bound_method: Option<BoundMethodInline>,
     instance_call_pin: Option<ExceptionInlineReceiverGuard>,
+    /// The instance a class call passes to `__init__`.
+    instance: Option<pyre_object::PyObjectRef>,
     /// One entry per object of [`Self::objects`], in its order.
     roots: Vec<Option<majit_gc::shadow_stack::OwnerRootGuard>>,
 }
@@ -8707,6 +8709,7 @@ impl MatchSignatureRefs {
                 objects.push(expected);
             }
         }
+        objects.extend(&mut self.instance);
         objects
     }
 
@@ -8746,6 +8749,10 @@ struct MatchSignatureTail {
     self_op: OpRef,
     /// The function `parse_into_scope` names when the matcher raises.
     func_box: OpRef,
+    /// The operand the callee is pinned on.
+    callable_op: OpRef,
+    /// The box of [`MatchSignatureRefs::instance`].
+    instance: Option<OpRef>,
     scope_array: OpRef,
     rewind: SubWalkRewind,
 }
@@ -8808,6 +8815,18 @@ fn snapshots_hold_const_ptr<Sym: WalkSym>(ctx: &mut WalkContext<'_, '_, Sym>, ad
     })
 }
 
+/// The `__init__` half of `typeobject.py descr_call`, for a CALL_KW that names
+/// a class: `call_obj_args(w_newfunc's result, __args__)` binds the instance
+/// ahead of the arguments the CALL carries.
+struct ConstructorKwCall {
+    instance: OpRef,
+    concrete: pyre_object::PyObjectRef,
+    /// `__init__`, a constant under the class's version tag.
+    init: OpRef,
+    /// Where a declined bind cuts to: before the class pins and the instance.
+    floor: majit_metainterp::recorder::TracePosition,
+}
+
 /// Walk `_match_signature` into a recorded `NEW_ARRAY_CLEAR` of the callee's
 /// `nlocals` (`PyCode.funcrun` / `fresh_virtualizable` `locals_cells_stack_w`)
 /// and seed the inlined portal from recorded `GETARRAYITEM_GC` of that array.
@@ -8828,6 +8847,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     nparams: usize,
     has_closure: bool,
     mut instance_call_pin: Option<ExceptionInlineReceiverGuard>,
+    constructor: Option<ConstructorKwCall>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
     if live_frame_is_being_profiled(ctx) {
         return Ok(None);
@@ -8877,7 +8897,10 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     // Stored bound methods and instance `__call__` also set `method_form`
     // while leaving that operand the original NULL sentinel; their
     // receiver is the method's `w_instance` / the callable itself.
-    let mut receiver_obj = if let Some(bound) = bound_method {
+    // A class passes the instance `__new__` returned.
+    let mut receiver_obj = if let Some(ctor) = constructor.as_ref() {
+        Some(ctor.concrete)
+    } else if let Some(bound) = bound_method {
         Some(bound.receiver)
     } else if instance_call_pin.is_some() {
         Some(callable)
@@ -8921,13 +8944,14 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         )
     });
     let arg_pins = residual_call::owner_roots_for_concretes(&arg_concretes);
+    let callable_op = constructor.as_ref().map_or(r_args[0], |ctor| ctor.init);
     let Some(elig) = resolved_user_call_inline_eligible(
         ctx,
         op,
         w_code,
         nparams,
         resolved_callable,
-        r_args[0],
+        callable_op,
         if instance_call_pin.is_some() {
             callable
         } else {
@@ -9291,7 +9315,9 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         return Ok(None);
     }
 
-    let saved_pos = ctx.trace_ctx.get_trace_position();
+    let saved_pos = constructor
+        .as_ref()
+        .map_or_else(|| ctx.trace_ctx.get_trace_position(), |ctor| ctor.floor);
     // The cut rolls journaled seed/cell stores back to `saved_pos`
     // (`cut_declined_subwalk`), so only an unjournaled effect forbids
     // falling back to the residual call (`pyjitpl.py` `MIFrame.do_residual_call`).
@@ -9340,7 +9366,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     let Some(func_box) = call_kw_recorded_function_box(
         ctx,
         op.pc,
-        r_args[0],
+        callable_op,
         func,
         bound_method.as_ref(),
         instance_call_pin.is_some(),
@@ -9616,16 +9642,19 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         } else {
             pyre_object::PY_NULL
         };
-        let Some(recorded) = call_kw_recorded_receiver_box(
-            ctx,
-            op.pc,
-            r_args,
-            live_receiver,
-            method_form,
-            bound_method.as_ref(),
-            instance_call_pin.is_some(),
-        )?
-        else {
+        let recorded = match constructor.as_ref() {
+            Some(ctor) => Some(ctor.instance),
+            None => call_kw_recorded_receiver_box(
+                ctx,
+                op.pc,
+                r_args,
+                live_receiver,
+                method_form,
+                bound_method.as_ref(),
+                instance_call_pin.is_some(),
+            )?,
+        };
+        let Some(recorded) = recorded else {
             cut_declined_subwalk(ctx, saved_pos);
             return Ok(None);
         };
@@ -9684,6 +9713,15 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         cut_declined_subwalk(ctx, saved_pos);
         return Ok(None);
     };
+    // `descr_call` is on the framestack too, below `funcrun`: it returns the
+    // instance, not what `__init__` returned.
+    if let Some(ctor) = constructor.as_ref() {
+        let Some(descr_call) = super::ctor_continuation_parent_frame(ctor.instance) else {
+            cut_declined_subwalk(ctx, saved_pos);
+            return Ok(None);
+        };
+        prep.nested.push_parent(descr_call);
+    }
     prep.nested.push_parent(funcrun);
     prep.nested.hold_native_arguments(args_box.clone());
     // SAFETY: `prepare_orthodox_descent` rejected a null sym.
@@ -9723,6 +9761,9 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         arg_concretes,
         bound_method,
         instance_call_pin,
+        instance: receiver_obj
+            .filter(|_| constructor.is_some())
+            .map(|_| pyre_object::gc_roots::shadow_stack_get(pre_base + args_w_off)),
         roots: Vec::new(),
     };
     if let (Some(bound), Some((fn_off, recv_off))) = (refs.bound_method.as_mut(), pre_bound_offs) {
@@ -9753,6 +9794,8 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         args_box,
         self_op,
         func_box,
+        callable_op,
+        instance: constructor.as_ref().map(|ctor| ctor.instance),
         scope_array,
         rewind: binder_rewind,
     }));
@@ -9830,6 +9873,8 @@ fn finish_match_signature_after_walk<Sym: WalkSym>(
         args_box,
         self_op,
         func_box,
+        callable_op,
+        instance: instance_op,
         scope_array,
         rewind: binder_rewind,
         ..
@@ -9980,8 +10025,12 @@ fn finish_match_signature_after_walk<Sym: WalkSym>(
         mut arg_concretes,
         bound_method,
         instance_call_pin,
+        instance,
         ..
     } = refs;
+    let constructor_result = instance_op
+        .zip(instance)
+        .map(|(op, obj)| (op, ConcreteValue::Ref(obj)));
     for (index, (&arg, concrete)) in r_args.iter().zip(&mut arg_concretes).enumerate() {
         if index == 1 && !self_operand {
             continue;
@@ -10003,7 +10052,7 @@ fn finish_match_signature_after_walk<Sym: WalkSym>(
         dst_bank,
         dst,
         resolved_callable,
-        r_args[0],
+        callable_op,
         if instance_call_pin.is_some() {
             callable
         } else {
@@ -10020,7 +10069,7 @@ fn finish_match_signature_after_walk<Sym: WalkSym>(
         None,
         true,
         false,
-        None,
+        constructor_result,
         None,
         false,
         false,
@@ -10299,6 +10348,7 @@ pub(crate) fn try_walker_inline_user_call<Sym: WalkSym>(
             nparams,
             has_closure,
             instance_call_pin,
+            None,
         );
     }
     // Keyword-only locals this CallFn does not pass.  The cell fold needs
@@ -16788,7 +16838,11 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         // Same `setup_call` box-wins for the ctor-slot OpRef.
         let live = setup_call_ref_concrete(ctx, instance_op, obj);
         constructor_result = Some((instance_op, ConcreteValue::Ref(live)));
-        if let Some(slot) = callee_arg_concretes.first_mut() {
+        // A bound scope without a positional parameter has the `*args` tuple
+        // in slot 0, with the instance inside.
+        if let Some(slot) = callee_arg_concretes.first_mut()
+            && (nparams > 0 || !scope_already_bound)
+        {
             *slot = ConcreteValue::Ref(live);
         }
     }
@@ -19923,6 +19977,7 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
     op: &DecodedOp,
     code: &[u8],
     r_args: &[OpRef],
+    runtime_helper: majit_ir::RuntimeHelperKind,
     dst_bank: char,
     dst: usize,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
@@ -19945,7 +20000,13 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
         }
         return Ok(None);
     }
-    // `[callable, null_or_self, args...]`.  A method-form call (`null_or_self`
+    let is_call_kw = match runtime_helper {
+        majit_ir::RuntimeHelperKind::CallFn => false,
+        majit_ir::RuntimeHelperKind::CallKw => true,
+        _ => return Ok(None),
+    };
+    // `[callable, null_or_self, args...]`, with `kwnames` ahead of the
+    // arguments of a CALL_KW.  A method-form call (`null_or_self`
     // populated) never names a class as its callable.
     if r_args.len() < 2 {
         return Ok(None);
@@ -20060,6 +20121,9 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
     let obj_init = unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_object, "__init__") };
     let init_override = (tp_init != obj_init).then_some(tp_init).flatten();
     if tp_new != obj_new {
+        if is_call_kw {
+            return type_call_decline("keyword call of a class with its own __new__");
+        }
         return try_walker_inline_type_call_python_new(
             ctx,
             op,
@@ -20094,6 +20158,9 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
         },
         None => None,
     };
+    if is_call_kw && r_args.len() < 3 {
+        return Ok(None);
+    }
 
     let mut arg_concretes = vec![ConcreteValue::Ref(w_type), ConcreteValue::Null];
     let mut callee_arg_concretes = Vec::with_capacity(r_args.len() - 1);
@@ -20182,38 +20249,67 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
     let init_const = ctx.trace_ctx.const_ref(pinned_obj(&init_pin, init) as i64);
     let init = pinned_obj(&init_pin, init);
     let w_code = pinned_obj(&init_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    let concrete_instance = pyre_object::gc_roots::shadow_stack_get(ctor_slot);
     arg_pins.refresh(&mut arg_concretes);
     callee_arg_pins.refresh(&mut callee_arg_concretes);
-    let mut callee_args = vec![instance];
-    callee_args.extend_from_slice(&r_args[2..]);
-    callee_arg_concretes.insert(0, ConcreteValue::Ref(concrete_instance));
-    let inlined = try_walker_inline_resolved_user_call(
-        ctx,
-        op,
-        code,
-        dst_bank,
-        dst,
-        init,
-        // The class version pin fixes the lookup, so the callable is a Const.
-        // It is the function itself: its defaults are read off this operand.
-        init_const,
-        init,
-        arg_concretes,
-        callee_args,
-        callee_arg_concretes,
-        None,
-        w_code,
-        nparams,
-        has_closure,
-        None,
-        None,
-        true,
-        // `__init__` bodies are `self.x = ...` stores; the sub-walk folds them
-        // to slot writes on the fresh instance exactly as the property-setter
-        // route folds its own.
-        false,
-        Some((instance, ConcreteValue::Ref(concrete_instance))),
-    )?;
+    let inlined = if is_call_kw {
+        // `Arguments._match_signature` binds the keywords into the frame of
+        // `__init__`.
+        try_walker_descend_match_signature(
+            ctx,
+            op,
+            code,
+            r_args,
+            dst_bank,
+            dst,
+            init,
+            pinned_obj(&type_pin, w_type),
+            arg_concretes,
+            false,
+            None,
+            w_code,
+            nparams,
+            has_closure,
+            None,
+            Some(ConstructorKwCall {
+                instance,
+                concrete: concrete_instance,
+                init: init_const,
+                floor: pre_fold_pos,
+            }),
+        )?
+    } else {
+        let mut callee_args = vec![instance];
+        callee_args.extend_from_slice(&r_args[2..]);
+        callee_arg_concretes.insert(0, ConcreteValue::Ref(concrete_instance));
+        try_walker_inline_resolved_user_call(
+            ctx,
+            op,
+            code,
+            dst_bank,
+            dst,
+            init,
+            // The class version pin fixes the lookup, so the callable is a Const.
+            // It is the function itself: its defaults are read off this operand.
+            init_const,
+            init,
+            arg_concretes,
+            callee_args,
+            callee_arg_concretes,
+            None,
+            w_code,
+            nparams,
+            has_closure,
+            None,
+            None,
+            true,
+            // `__init__` bodies are `self.x = ...` stores; the sub-walk folds them
+            // to slot writes on the fresh instance exactly as the property-setter
+            // route folds its own.
+            false,
+            Some((instance, ConcreteValue::Ref(concrete_instance))),
+        )?
+    };
     if inlined.is_none() {
         // The `[type-call-inline]` line above is printed before this sub-walk is
         // attempted, because that is where the class and the `init` shape are

@@ -12463,13 +12463,26 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         if let Some(inlined) = try_walker_inline_hash_builtin(ctx, op, code, &r_args, dst)? {
             return Ok(inlined);
         }
-        // A class is not a `Function`, so the user-call route above declined it.
-        if let Some(inlined) = try_walker_inline_type_call(ctx, op, code, &r_args, dst_bank, dst)? {
-            apply_inlined_call_stack_effect_after_success(
-                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
-            );
-            return Ok(inlined);
-        }
+    }
+    // A class is not a `Function`, so the user-call route above declined it.
+    if let Some(inlined) = try_walker_inline_type_call(
+        ctx,
+        op,
+        code,
+        &r_args,
+        foldable_runtime_helper,
+        dst_bank,
+        dst,
+    )? {
+        apply_inlined_call_stack_effect_after_success(
+            ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+        );
+        return Ok(inlined);
+    }
+    if ctx.is_authoritative_executor
+        && dst_bank == 'r'
+        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
+    {
         // `float` subclass construction: `w_float_subclass_new` +
         // `tag_subclass_instance`. `try_walker_inline_type_call` takes
         // `object.__new__` and a Python `__new__` whose `__init__` is
@@ -13870,13 +13883,21 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     }
 
     // A class is not a `Function`, so the user-call route above declined it.
+    if let Some(inlined) = try_walker_inline_type_call(
+        ctx,
+        op,
+        code,
+        &r_args,
+        foldable_runtime_helper,
+        dst_bank,
+        dst,
+    )? {
+        apply_inlined_call_stack_effect_after_success(
+            ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
+        );
+        return Ok(inlined);
+    }
     if foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn {
-        if let Some(inlined) = try_walker_inline_type_call(ctx, op, code, &r_args, dst_bank, dst)? {
-            apply_inlined_call_stack_effect_after_success(
-                ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
-            );
-            return Ok(inlined);
-        }
         // `float` subclass construction: `w_float_subclass_new` +
         // `tag_subclass_instance`. `try_walker_inline_type_call` takes
         // `object.__new__` and a Python `__new__` whose `__init__` is
