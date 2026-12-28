@@ -12041,62 +12041,59 @@ fn setinteriorfield_concrete_from_tagged(
         .as_interior_field_descr()
         .expect("VArrayStructInfo: fielddescr is not an InteriorFieldDescr");
     let bh = majit_jitcode::jitcode::BhDescr::from_interior_field_descr(ifd);
-    match ifd.field_descr().field_type() {
-        Type::Ref => {
-            let value = decode_tagged_for_kind(
-                fieldnum,
-                Type::Ref,
-                rd_virtuals,
-                fail_values,
-                num_failargs,
-                storage,
-                backend,
-                callinfocollection,
-                cache,
-            );
-            let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
-            backend.bh_setinteriorfield_gc_r(
-                array_ptr,
-                index as i64,
-                majit_ir::GcRef(value as usize),
-                &bh,
-            );
-        }
-        Type::Float => {
-            let value = decode_tagged_for_kind(
-                fieldnum,
-                Type::Float,
-                rd_virtuals,
-                fail_values,
-                num_failargs,
-                storage,
-                backend,
-                callinfocollection,
-                cache,
-            );
-            let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
-            backend.bh_setinteriorfield_gc_f(
-                array_ptr,
-                index as i64,
-                f64::from_bits(value as u64),
-                &bh,
-            );
-        }
-        _ => {
-            let value = decode_tagged_for_kind(
-                fieldnum,
-                Type::Int,
-                rd_virtuals,
-                fail_values,
-                num_failargs,
-                storage,
-                backend,
-                callinfocollection,
-                cache,
-            );
-            let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
-            backend.bh_setinteriorfield_gc_i(array_ptr, index as i64, value, &bh);
-        }
+    let fd = ifd.field_descr();
+    if fd.is_pointer_field() {
+        let value = decode_tagged_for_kind(
+            fieldnum,
+            Type::Ref,
+            rd_virtuals,
+            fail_values,
+            num_failargs,
+            storage,
+            backend,
+            callinfocollection,
+            cache,
+        );
+        let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
+        backend.bh_setinteriorfield_gc_r(
+            array_ptr,
+            index as i64,
+            majit_ir::GcRef(value as usize),
+            &bh,
+        );
+    } else if fd.is_float_field() {
+        let value = decode_tagged_for_kind(
+            fieldnum,
+            Type::Float,
+            rd_virtuals,
+            fail_values,
+            num_failargs,
+            storage,
+            backend,
+            callinfocollection,
+            cache,
+        );
+        let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
+        backend.bh_setinteriorfield_gc_f(
+            array_ptr,
+            index as i64,
+            f64::from_bits(value as u64),
+            &bh,
+        );
+    } else {
+        let value = decode_tagged_for_kind(
+            fieldnum,
+            Type::Int,
+            rd_virtuals,
+            fail_values,
+            num_failargs,
+            storage,
+            backend,
+            callinfocollection,
+            cache,
+        );
+        let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
+        backend.bh_setinteriorfield_gc_i(array_ptr, index as i64, value, &bh);
     }
 }
 

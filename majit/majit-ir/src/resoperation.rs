@@ -777,26 +777,13 @@ pub enum RdVirtualInfo {
         kind: u8, // 0=ref, 1=int, 2=float (ArrayDescr.flag parity)
         fieldnums: Vec<i16>,
     },
-    /// resume.py: VArrayStructInfo
+    /// resume.py VArrayStructInfo
     VArrayStructInfo {
         /// resume.py VArrayStructInfo.__init__ stores self.arraydescr.
         arraydescr: crate::DescrRef,
         size: usize,
-        /// resume.py:740: self.fielddescrs — live InteriorFieldDescr objects.
+        /// resume.py VArrayStructInfo.__init__ stores self.fielddescrs.
         fielddescrs: Vec<crate::DescrRef>,
-        /// resume.py VArrayStructInfo.fielddescrs — per-field descriptor indices.
-        fielddescr_indices: Vec<u32>,
-        /// resume.py:757: fielddescrs[j].is_pointer_field/is_float_field dispatch.
-        /// Per-field type within each element: 0=ref, 1=int, 2=float.
-        field_types: Vec<u8>,
-        /// descr.py ArrayDescr.basesize — fixed header before array items.
-        base_size: usize,
-        /// llmodel.py bh_setinteriorfield_gc_i: arraydescr.itemsize — bytes per struct element.
-        item_size: usize,
-        /// llmodel.py:649: fielddescr.offset — per-field byte offset within struct.
-        field_offsets: Vec<usize>,
-        /// llmodel.py:649: fielddescr.field_size — per-field byte width.
-        field_sizes: Vec<usize>,
         fieldnums: Vec<i16>,
     },
     /// resume.py: VRawBufferInfo(func, size, offsets, descrs)
@@ -959,25 +946,13 @@ impl PartialEq for RdVirtualInfo {
                     arraydescr: a_descr,
                     size: a2,
                     fielddescrs: a_fielddescrs,
-                    fielddescr_indices: a3,
-                    field_types: a4,
-                    base_size: a4b,
-                    item_size: a5,
-                    field_offsets: a6,
-                    field_sizes: a7,
-                    fieldnums: a8,
+                    fieldnums: a3,
                 },
                 Self::VArrayStructInfo {
                     arraydescr: b_descr,
                     size: b2,
                     fielddescrs: b_fielddescrs,
-                    fielddescr_indices: b3,
-                    field_types: b4,
-                    base_size: b4b,
-                    item_size: b5,
-                    field_offsets: b6,
-                    field_sizes: b7,
-                    fieldnums: b8,
+                    fieldnums: b3,
                 },
             ) => {
                 descr_ptr_eq(a_descr, b_descr)
@@ -986,14 +961,8 @@ impl PartialEq for RdVirtualInfo {
                     && a_fielddescrs
                         .iter()
                         .zip(b_fielddescrs.iter())
-                        .all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+                        .all(|(a, b)| descr_ptr_eq(a, b))
                     && a3 == b3
-                    && a4 == b4
-                    && a4b == b4b
-                    && a5 == b5
-                    && a6 == b6
-                    && a7 == b7
-                    && a8 == b8
             }
             (
                 Self::VRawBufferInfo {

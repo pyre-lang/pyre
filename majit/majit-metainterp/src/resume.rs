@@ -6744,9 +6744,10 @@ impl BlackholeAllocator for LlmodelBlackholeAllocator {
     }
 
     fn bh_setfield_gc_i(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
-        if struct_ptr == 0 {
-            return;
-        }
+        assert!(
+            struct_ptr != 0,
+            "bh_setfield_gc_i: null struct; llmodel.py bh_setfield_gc_i writes via write_int_at_mem"
+        );
         let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
         unsafe {
             majit_backend::llmodel::write_int_at_mem(
@@ -6760,9 +6761,10 @@ impl BlackholeAllocator for LlmodelBlackholeAllocator {
     }
 
     fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
-        if struct_ptr == 0 {
-            return;
-        }
+        assert!(
+            struct_ptr != 0,
+            "bh_setfield_gc_r: null struct; llmodel.py bh_setfield_gc_r writes via write_ref_at_mem"
+        );
         let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
         // Barrier first: `gc_write_barrier` must run before the store so
         // a concurrent minor cannot miss the young referent.
@@ -6778,9 +6780,10 @@ impl BlackholeAllocator for LlmodelBlackholeAllocator {
     }
 
     fn bh_setfield_gc_f(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
-        if struct_ptr == 0 {
-            return;
-        }
+        assert!(
+            struct_ptr != 0,
+            "bh_setfield_gc_f: null struct; llmodel.py bh_setfield_gc_f writes via write_float_at_mem"
+        );
         let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
         unsafe {
             majit_backend::llmodel::write_float_at_mem(
