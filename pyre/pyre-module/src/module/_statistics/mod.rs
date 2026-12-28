@@ -116,7 +116,12 @@ fn normal_dist_inv_cdf_impl(p: f64, mu: f64, sigma: f64) -> Result<f64, pyre_int
 }
 
 #[pyre_interpreter::pyre_function]
-fn _normal_dist_inv_cdf(p: f64, mu: f64, sigma: f64) -> Result<f64, pyre_interpreter::PyError> {
+fn _normal_dist_inv_cdf(
+    p: f64,
+    mu: f64,
+    sigma: f64,
+    __slash__: (),
+) -> Result<f64, pyre_interpreter::PyError> {
     normal_dist_inv_cdf_impl(p, mu, sigma)
 }
 

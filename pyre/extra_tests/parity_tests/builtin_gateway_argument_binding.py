@@ -392,6 +392,60 @@ def contextvar_missing_name_is_exact_arity():
     )
 
 
+def unicodedata_and_cmath_signatures():
+    import cmath
+    import unicodedata
+
+    for owner, prefix in (
+        (unicodedata, "unicodedata"),
+        (unicodedata.ucd_3_2_0, "UCD"),
+    ):
+        reject(
+            lambda: owner.category(),
+            f"{prefix}.category() takes exactly one argument (0 given)",
+        )
+        reject(lambda: owner.category(chr="A"), f"{prefix}.category() takes no keyword arguments")
+        reject(lambda: owner.digit(), "digit expected at least 1 argument, got 0")
+        reject(lambda: owner.digit("1", 2, 3), "digit expected at most 2 arguments, got 3")
+        reject(lambda: owner.normalize("NFC"), "normalize expected 2 arguments, got 1")
+        reject(lambda: owner.normalize("BAD", 1), "normalize() argument 2 must be str, not int")
+        reject(lambda: owner.normalize(1, 1), "normalize() argument 1 must be str, not int")
+        reject(
+            lambda: owner.is_normalized("BAD", 1),
+            "is_normalized() argument 2 must be str, not int",
+        )
+        assert owner.digit("7") == 7
+        assert owner.digit("x", None) is None
+        assert owner.name("A") == "LATIN CAPITAL LETTER A"
+    assert [str(s) for s in unicodedata.iter_graphemes("abc", 1)] == ["b", "c"]
+    reject(lambda: cmath.sin(), "cmath.sin() takes exactly one argument (0 given)")
+    reject(lambda: cmath.log(), "log expected at least 1 argument, got 0")
+    reject(lambda: cmath.rect(1), "rect expected 2 arguments, got 1")
+    reject(lambda: cmath.isclose(1), "isclose() missing required argument 'b' (pos 2)")
+    assert cmath.log(8, 2) == cmath.log(8) / cmath.log(2)
+    assert cmath.isclose(1, 1 + 1e-10) and not cmath.isclose(1, 2)
+    assert cmath.isclose(b=1, a=1.5, abs_tol=1)
+
+    class FloatAndIndex:
+        def __float__(self):
+            return 2.0
+
+        def __index__(self):
+            return 7
+
+    class BadComplex:
+        def __complex__(self):
+            return 3
+
+    assert cmath.isclose(FloatAndIndex(), 2)
+    reject(lambda: cmath.sqrt("x"), "must be real number, not str")
+    reject(lambda: cmath.isclose(1, None), "must be real number, not NoneType")
+    reject(
+        lambda: cmath.sqrt(BadComplex()),
+        f"{BadComplex.__qualname__}.__complex__() must return a complex, not int",
+    )
+
+
 def positional_only_signatures_word_the_count():
     import _random
     import _thread
@@ -407,6 +461,16 @@ def positional_only_signatures_word_the_count():
     random = _random.Random()
     reject(lambda: random.getstate(1), "Random.getstate() takes no arguments (1 given)")
     items = deque()
+    reject(lambda: items.append(), "deque.append() takes exactly one argument (0 given)")
+    reject(lambda: items.append(1, 2), "deque.append() takes exactly one argument (2 given)")
+    reject(lambda: items.append(item=1), "deque.append() takes no keyword arguments")
+    reject(lambda: items.insert(1), "insert expected 2 arguments, got 1")
+    reject(lambda: items.rotate(1, 2), "rotate expected at most 1 argument, got 2")
+    reject(lambda: items.rotate(None), "'NoneType' object cannot be interpreted as an integer")
+    items.extend((1, 2, 3))
+    items.rotate()
+    assert list(items) == [3, 1, 2]
+    assert deque.rotate.__text_signature__ == "($self, n=1, /)"
     reject(lambda: bin(), "bin() takes exactly one argument (0 given)")
     reject(lambda: bin(1, 2), "bin() takes exactly one argument (2 given)")
     reject(lambda: items.clear(1), "deque.clear() takes no arguments (1 given)")
@@ -414,6 +478,10 @@ def positional_only_signatures_word_the_count():
     reject(lambda: binascii.crc_hqx(b""), "crc_hqx expected 2 arguments, got 1")
     reject(lambda: binascii.crc32(), "crc32 expected at least 1 argument, got 0")
     reject(lambda: binascii.crc32(b"", 0, 0), "crc32 expected at most 2 arguments, got 3")
+    reject(
+        lambda: binascii.crc32(b"", None),
+        "'NoneType' object cannot be interpreted as an integer",
+    )
     view = memoryview(bytearray(1))
     reject(
         lambda: view.__release_buffer__(),
@@ -460,4 +528,5 @@ omitted_sys_exit_defaults_to_none()
 omitted_set_asyncgen_hooks()
 contextvar_missing_name_is_exact_arity()
 positional_only_signatures_word_the_count()
+unicodedata_and_cmath_signatures()
 print("OK")
