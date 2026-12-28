@@ -84,6 +84,8 @@ pub fn run(module_path: &Path, source: &str, script: &Path) -> Result<i32, Strin
     // trap fires if exceeded) grown lazily, so generous values are cheap.
     config.set_max_recursion_depth(65536);
     config.set_max_stack_height(256 * 1024 * 1024);
+    // `jit_has_wide_arithmetic` promises the proposal to the trace compiler.
+    config.wasm_wide_arithmetic(true);
     let engine = Engine::new(&config);
 
     let bytes = std::fs::read(module_path)
@@ -369,6 +371,10 @@ fn build_linker(engine: &Engine) -> Result<Linker<Host>, String> {
                 caller.data_mut().traces.remove(&func_id);
             },
         )
+        .map_err(estr)?;
+
+    linker
+        .func_wrap("majit_host", "jit_has_wide_arithmetic", || -> u32 { 1 })
         .map_err(estr)?;
 
     // Residual-call trampoline for the recording / blackhole path; see the

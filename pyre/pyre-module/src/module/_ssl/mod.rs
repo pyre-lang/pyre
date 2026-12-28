@@ -2229,7 +2229,7 @@ mod ssl_socket_methods {
     }
 
     /// `_SSLSocket._write_with_length`.
-    fn write_with_length(
+    fn _write_with_length(
         socket: &W_SSLSocket,
         data: &[u8],
     ) -> Result<usize, pyre_interpreter::PyError> {
@@ -2250,7 +2250,7 @@ mod ssl_socket_methods {
     }
 
     /// `_SSLSocket._read_no_buf`.
-    fn read_no_buf(
+    fn _read_no_buf(
         socket: &W_SSLSocket,
         length: usize,
     ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
@@ -2266,7 +2266,7 @@ mod ssl_socket_methods {
     /// `_SSLSocket._read_buf`: the export ends after `_read_buf_mem`, and
     /// `__release_buffer__` can collect. The error has its slot below the
     /// bracket of the export.
-    fn read_buf(
+    fn _read_buf(
         socket: &W_SSLSocket,
         length: i64,
         w_buffer: PyObjectRef,
@@ -2280,7 +2280,7 @@ mod ssl_socket_methods {
                         "read() argument 2 must be a writable buffer",
                     )
                 })?;
-        let mut result = read_buf_mem(socket, length, &mut buffer);
+        let mut result = _read_buf_mem(socket, length, &mut buffer);
         if let Err(error) = &result {
             roots.set(base, error.as_gc_ref());
         }
@@ -2292,7 +2292,7 @@ mod ssl_socket_methods {
     }
 
     /// `_SSLSocket._read_buf_mem`.
-    fn read_buf_mem(
+    fn _read_buf_mem(
         socket: &W_SSLSocket,
         length: i64,
         buffer: &mut pyre_interpreter::builtins::WritableBuffer,
@@ -2867,7 +2867,7 @@ mod ssl_socket_methods {
                 .ok_or_else(|| {
                     pyre_interpreter::PyError::type_error("a bytes-like object is required")
                 })?;
-            let mut result = write_with_length(self, buffer.as_bytes());
+            let mut result = _write_with_length(self, buffer.as_bytes());
             if let Err(error) = &result {
                 roots.set(base, error.as_gc_ref());
             }
@@ -2906,9 +2906,9 @@ mod ssl_socket_methods {
                 ));
             }
             if w_buffer.is_null() {
-                read_no_buf(self, requested as usize)
+                _read_no_buf(self, requested as usize)
             } else {
-                Ok(w_int_new(read_buf(self, requested, w_buffer)? as i64))
+                Ok(w_int_new(_read_buf(self, requested, w_buffer)? as i64))
             }
         }
 

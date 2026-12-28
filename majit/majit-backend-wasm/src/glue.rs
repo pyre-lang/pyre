@@ -43,6 +43,7 @@ mod imports {
         pub(super) fn jit_replace_wasm(func_id: u32, bytes_ptr: u32, bytes_len: u32) -> u32;
         pub(super) fn jit_execute_wasm(func_id: u32, frame_ptr: u32) -> u32;
         pub(super) fn jit_free_wasm(func_id: u32);
+        pub(super) fn jit_has_wide_arithmetic() -> u32;
     }
 }
 
@@ -57,6 +58,7 @@ mod imports {
         pub(super) fn jit_replace_wasm(func_id: u32, bytes_ptr: u32, bytes_len: u32) -> u32;
         pub(super) fn jit_execute_wasm(func_id: u32, frame_ptr: u32) -> u32;
         pub(super) fn jit_free_wasm(func_id: u32);
+        pub(super) fn jit_has_wide_arithmetic() -> u32;
     }
 }
 
@@ -78,6 +80,21 @@ mod imports {
     }
     pub(super) unsafe fn jit_free_wasm(_func_id: u32) {
         panic!("{NO_BINDING}")
+    }
+    pub(super) unsafe fn jit_has_wide_arithmetic() -> u32 {
+        panic!("{NO_BINDING}")
+    }
+}
+
+/// Whether the host compiles modules that use the wide-arithmetic proposal.
+pub fn has_wide_arithmetic() -> bool {
+    #[cfg(feature = "web")]
+    {
+        imports::jit_has_wide_arithmetic() != 0
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        unsafe { imports::jit_has_wide_arithmetic() != 0 }
     }
 }
 
