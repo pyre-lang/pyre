@@ -53,20 +53,27 @@ pub fn alloc_args_array(n: usize) -> Result<*mut FixedObjectArray, crate::PyErro
     }
 }
 
-/// Copy `n` published root slots starting at `base` into a young
-/// non-moving GC array. Empty is `_ll_prebuilt_empty_array`. A refused
-/// malloc is MemoryError (`allocated_or_raise`).
-#[majit_macros::dont_look_inside]
-pub fn array_from_roots(base: usize, n: usize) -> Result<*mut FixedObjectArray, crate::PyError> {
+/// `[None] * n` for an argument list. `rlist.py` `ll_fixed_newlist` mallocs
+/// a list of length 0 too; an argument list has no identity a program can
+/// see and an empty one is never written, so all empty lists share one
+/// prebuilt array.
+fn new_args_list(n: usize) -> Result<*mut FixedObjectArray, crate::PyError> {
     if n == 0 {
-        return Ok(pyre_object::object_array::prebuilt_empty_object_array());
-    }
-    let arr = unsafe { pyre_object::object_array::alloc_mro_block_young_nonmoving_gc(base, n) };
-    if arr.is_null() {
-        Err(crate::runtime_ops::fetch_memory_error())
+        Ok(pyre_object::object_array::prebuilt_empty_object_array())
     } else {
-        Ok(arr)
+        alloc_args_array(n)
     }
+}
+
+/// `setarrayitem` into a rooted argument list: the `_parse` / `parse_into_scope`
+/// `scope_w` array and the output lists of `_do_combine_starstarargs_wrapped`.
+/// Reload from the root after every collecting call (`framework.py` `pop_roots`).
+macro_rules! scope_store {
+    ($scope_slot:expr, $index:expr, $value:expr) => {{
+        let arr = pyre_object::gc_roots::shadow_stack_get($scope_slot)
+            as *mut pyre_object::FixedObjectArray;
+        unsafe { (*arr).set_ref($index, $value) };
+    }};
 }
 
 /// Publish the three arrays of an `Arguments` (`shadowstack.py`
@@ -96,20 +103,22 @@ macro_rules! rooted_arguments {
     }};
 }
 
-/// Concatenate two non-null arrays (`self.arguments_w + args_w`,
-/// `self.keyword_names_w + keyword_names_w`).
-#[majit_macros::dont_look_inside]
+/// `rlist.py` `ll_concat` (`self.arguments_w + args_w`,
+/// `self.keyword_names_w + keyword_names_w`): one allocation, then one
+/// `ll_arraycopy` of each list. No oopspec and no hint, so it is traced. The
+/// native allocation does not collect, so both slices stay valid across it.
 fn concat_arrays(
-    a: *mut FixedObjectArray,
-    b: *mut FixedObjectArray,
+    l1: &[PyObjectRef],
+    l2: &[PyObjectRef],
 ) -> Result<*mut FixedObjectArray, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let n_a = unsafe { (*a).len() };
-    let n_b = unsafe { (*b).len() };
-    let a_base = pyre_object::gc_roots::publish_roots(unsafe { (*a).as_slice() });
-    let _ = pyre_object::gc_roots::publish_roots(unsafe { (*b).as_slice() });
-    pyre_object::gc_roots::normalize_roots(a_base, n_a + n_b);
-    array_from_roots(a_base, n_a + n_b)
+    let len1 = l1.len();
+    let len2 = l2.len();
+    let l = new_args_list(len1 + len2)?;
+    unsafe {
+        pyre_object::object_array::ll_arraycopy_fixed_array(l1, l, 0, 0, len1 as i64);
+        pyre_object::object_array::ll_arraycopy_fixed_array(l2, l, 0, len1 as i64, len2 as i64);
+    }
+    Ok(l)
 }
 
 /// The `%T` conversion `oefmt` applies, for the `*args` / `**kwargs` parity
@@ -388,13 +397,13 @@ pub fn check_not_duplicate_kwargs(
 /// `__getitem__` override runs.
 ///
 /// `keyword_names_w` / `keywords_w` are the caller's two output lists
-/// (`[None] * len(keys_w)` in `_combine_starstarargs_wrapped`), passed as
-/// shadow-stack base indices of GC-visible ranges the caller reserved.
+/// (`[None] * len(keys_w)` in `_combine_starstarargs_wrapped`). The lookups
+/// run Python, so the caller keeps both arrays rooted.
 pub fn do_combine_starstarargs_wrapped(
     keys_w: &[PyObjectRef],
     w_starstararg: PyObjectRef,
-    keyword_names_w: usize,
-    keywords_w: usize,
+    keyword_names_w: *mut FixedObjectArray,
+    keywords_w: *mut FixedObjectArray,
     existingkeywords_w: Option<&[PyObjectRef]>,
     values_w: Option<&[PyObjectRef]>,
     w_function: PyObjectRef,
@@ -403,12 +412,7 @@ pub fn do_combine_starstarargs_wrapped(
     // None, so every turn is a collection point.
     // `gctransform/framework.py push_roots` stores every live GCREF before
     // that call; `pop_roots` / `expand_pop_roots` writes each one back.
-    // `argument.py _do_combine_starstarargs_wrapped` writes
-    // `keyword_names_w[i] = w_key` / `keywords_w[i] = w_value` into GC lists
-    // the caller allocated and owns. Those lists are the two shadow-stack
-    // ranges whose bases are `keyword_names_w` / `keywords_w`; this helper
-    // fills slot `i` of each during the iteration and returns None. A stack
-    // `RDict` is not a GC object; `entries_gc_ptr` / `indexes` are published
+    // A stack `RDict` is not a GC object; `entries_gc_ptr` / `indexes` are published
     // there and restored before each use (`RDict::entries_gc_ptr`).
     let _roots = pyre_object::gc_roots::push_roots();
     let existing_len = existingkeywords_w.map_or(0, |existing| existing.len());
@@ -416,7 +420,14 @@ pub fn do_combine_starstarargs_wrapped(
     let has_values = values_w.is_some();
     let values_slice = values_w.unwrap_or(&[]);
     debug_assert!(!has_values || values_slice.len() == n);
-    let root_base = pyre_object::gc_roots::publish_roots(&[w_starstararg, w_function]);
+    let root_base = pyre_object::gc_roots::publish_roots(&[
+        w_starstararg,
+        w_function,
+        keyword_names_w as PyObjectRef,
+        keywords_w as PyObjectRef,
+    ]);
+    let names_slot = root_base + 2;
+    let keywords_slot = root_base + 3;
     let existing_base = pyre_object::gc_roots::publish_roots(existingkeywords_w.unwrap_or(&[]));
     let keys_base = pyre_object::gc_roots::publish_roots(keys_w);
     let values_base = pyre_object::gc_roots::publish_roots(values_slice);
@@ -424,7 +435,7 @@ pub fn do_combine_starstarargs_wrapped(
     let seen_indexes_slot = pyre_object::gc_roots::publish_roots(&[pyre_object::PY_NULL]);
     pyre_object::gc_roots::normalize_roots(
         root_base,
-        2 + existing_len + n + values_slice.len() + 2,
+        4 + existing_len + n + values_slice.len() + 2,
     );
     // `_do_combine_starstarargs_wrapped` `seen = {}` — RPython `{}` is
     // `SomeDict` of `text_w` (`_utf8`) → `None`. `StrKey` is that STR
@@ -482,7 +493,7 @@ pub fn do_combine_starstarargs_wrapped(
         // `seen.insert` can collect; the key is read back from its slot.
         let w_key = pyre_object::gc_roots::shadow_stack_get(keys_base + i);
         // argument.py — `keyword_names_w[i] = w_key`.
-        pyre_object::gc_roots::shadow_stack_set(keyword_names_w + i, w_key);
+        scope_store!(names_slot, i, w_key);
         // argument.py — `space.getitem` when `values_w` is None. A str subclass
         // is probed as `w_key`; the WTF-8 `seen` key is the wrong probe.
         let w_value = if has_values {
@@ -491,7 +502,7 @@ pub fn do_combine_starstarargs_wrapped(
             crate::baseobjspace::getitem(w_starstararg(), w_key)?
         };
         // argument.py — `keywords_w[i] = w_value`.
-        pyre_object::gc_roots::shadow_stack_set(keywords_w + i, w_value);
+        scope_store!(keywords_slot, i, w_value);
     }
     Ok(())
 }
@@ -532,13 +543,7 @@ pub fn combine_starargs_wrapped(
         Ok(star_items) => {
             let existing =
                 pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut FixedObjectArray;
-            let n_exist = unsafe { (*existing).len() };
-            let exist_base =
-                pyre_object::gc_roots::publish_roots(unsafe { (*existing).as_slice() });
-            let _ = pyre_object::gc_roots::publish_roots(&star_items);
-            let n_all = n_exist + star_items.len();
-            pyre_object::gc_roots::normalize_roots(exist_base, n_all);
-            array_from_roots(exist_base, n_all)
+            concat_arrays(unsafe { (*existing).as_slice() }, &star_items)
         }
         Err(mut e) => {
             // [3.15-spec] `_Py_Check_ArgsIterable` formats
@@ -640,21 +645,13 @@ pub fn combine_starstarargs_wrapped(
     if let Some(names) = fast_names {
         let values = fast_values
             .expect("baseobjspace.py view_as_kwargs returns matching Some/Some or None/None");
-        let n_new = names.len();
-        let names_base = pyre_object::gc_roots::publish_roots(&names);
-        let values_base = pyre_object::gc_roots::publish_roots(&values);
-        pyre_object::gc_roots::normalize_roots(names_base, n_new + values.len());
-        let new_names = array_from_roots(names_base, n_new)?;
-        let new_names_slot = pyre_object::gc_roots::publish_roots(&[new_names as PyObjectRef]);
-        pyre_object::gc_roots::normalize_roots(new_names_slot, 1);
-        let new_values = array_from_roots(values_base, values.len())?;
-        let new_values_slot = pyre_object::gc_roots::publish_roots(&[new_values as PyObjectRef]);
-        pyre_object::gc_roots::normalize_roots(new_values_slot, 1);
+        let new_names = list_from_slice(&names)?;
+        let new_values = list_from_slice(&values)?;
         return merge_keyword_arrays(
             pyre_object::gc_roots::shadow_stack_get(existing_slot) as *mut FixedObjectArray,
             pyre_object::gc_roots::shadow_stack_get(existing_slot + 1) as *mut FixedObjectArray,
-            pyre_object::gc_roots::shadow_stack_get(new_names_slot) as *mut FixedObjectArray,
-            pyre_object::gc_roots::shadow_stack_get(new_values_slot) as *mut FixedObjectArray,
+            new_names,
+            new_values,
             pyre_object::gc_roots::shadow_stack_get(root_base + 1),
             true,
         );
@@ -793,13 +790,9 @@ pub fn combine_starstarargs_wrapped(
         };
         crate::baseobjspace::unpackiterable(w_keys, -1)?
     };
-    // argument.py — the caller allocates both output lists
+    // argument.py `_combine_starstarargs_wrapped` allocates both output lists
     // (`keywords_w = [None] * len(keys_w)`, `keyword_names_w = [None] * len(keys_w)`)
-    // as GC-visible storage it owns, then `_do_combine_starstarargs_wrapped`
-    // fills them in place and returns None. The two buffers are contiguous
-    // ranges of nulls reserved inside this `push_roots` scope
-    // (`gctransform/framework.py push_roots` / `pop_roots`) and passed as
-    // base indices.
+    // and `_do_combine_starstarargs_wrapped` fills them in place.
     let existing_names =
         pyre_object::gc_roots::shadow_stack_get(existing_slot) as *mut FixedObjectArray;
     let existing: Option<&[PyObjectRef]> = if existing_names.is_null() {
@@ -807,30 +800,26 @@ pub fn combine_starstarargs_wrapped(
     } else {
         Some(unsafe { (*existing_names).as_slice() })
     };
-    let n = keys_w.len();
-    let nulls = vec![pyre_object::PY_NULL; n];
-    let new_names_slots = pyre_object::gc_roots::publish_roots(&nulls);
-    let new_values_slots = pyre_object::gc_roots::publish_roots(&nulls);
+    let new_values = new_args_list(keys_w.len())?;
+    let new_names = new_args_list(keys_w.len())?;
+    let new_slot = pyre_object::gc_roots::publish_roots(&[
+        new_names as PyObjectRef,
+        new_values as PyObjectRef,
+    ]);
     do_combine_starstarargs_wrapped(
         &keys_w,
         pyre_object::gc_roots::shadow_stack_get(root_base),
-        new_names_slots,
-        new_values_slots,
+        new_names,
+        new_values,
         existing,
         if is_dict { Some(&dict_values_w) } else { None },
         pyre_object::gc_roots::shadow_stack_get(root_base + 1),
     )?;
-    let new_names = array_from_roots(new_names_slots, n)?;
-    let new_names_slot = pyre_object::gc_roots::publish_roots(&[new_names as PyObjectRef]);
-    pyre_object::gc_roots::normalize_roots(new_names_slot, 1);
-    let new_values = array_from_roots(new_values_slots, n)?;
-    let new_values_slot = pyre_object::gc_roots::publish_roots(&[new_values as PyObjectRef]);
-    pyre_object::gc_roots::normalize_roots(new_values_slot, 1);
     merge_keyword_arrays(
         pyre_object::gc_roots::shadow_stack_get(existing_slot) as *mut FixedObjectArray,
         pyre_object::gc_roots::shadow_stack_get(existing_slot + 1) as *mut FixedObjectArray,
-        pyre_object::gc_roots::shadow_stack_get(new_names_slot) as *mut FixedObjectArray,
-        pyre_object::gc_roots::shadow_stack_get(new_values_slot) as *mut FixedObjectArray,
+        pyre_object::gc_roots::shadow_stack_get(new_slot) as *mut FixedObjectArray,
+        pyre_object::gc_roots::shadow_stack_get(new_slot + 1) as *mut FixedObjectArray,
         pyre_object::gc_roots::shadow_stack_get(root_base + 1),
         false,
     )
@@ -886,17 +875,13 @@ fn merge_keyword_arrays(
         pyre_object::gc_roots::shadow_stack_get(existing_slot + 2) as *mut FixedObjectArray;
     let new_values =
         pyre_object::gc_roots::shadow_stack_get(existing_slot + 3) as *mut FixedObjectArray;
-    let merged_names = concat_arrays(existing_names, new_names)?;
-    let merged_names_slot = pyre_object::gc_roots::publish_roots(&[merged_names as PyObjectRef]);
-    pyre_object::gc_roots::normalize_roots(merged_names_slot, 1);
-    let merged_values = concat_arrays(
-        pyre_object::gc_roots::shadow_stack_get(existing_slot + 1) as *mut FixedObjectArray,
-        pyre_object::gc_roots::shadow_stack_get(existing_slot + 3) as *mut FixedObjectArray,
-    )?;
-    Ok((
-        pyre_object::gc_roots::shadow_stack_get(merged_names_slot) as *mut FixedObjectArray,
-        merged_values,
-    ))
+    let merged_names = concat_arrays(unsafe { (*existing_names).as_slice() }, unsafe {
+        (*new_names).as_slice()
+    })?;
+    let merged_values = concat_arrays(unsafe { (*existing_values).as_slice() }, unsafe {
+        (*new_values).as_slice()
+    })?;
+    Ok((merged_names, merged_values))
 }
 
 /// The malloc and copy half of [`list_from_slice`]. Null is a refused
@@ -932,35 +917,6 @@ pub fn list_from_slice(
     let arr = copy_args_list(src);
     if arr.is_null() {
         return Err(crate::runtime_ops::fetch_memory_error());
-    }
-    Ok(arr)
-}
-
-/// `argument.py` `Arguments.prepend` `[w_firstarg] + self.arguments_w`: `rlist.py`
-/// `ll_concat`, one allocation, then `ll_arraycopy` of the old list.
-/// The malloc does not collect; only the MemoryError of a refused one is
-/// built by a call that can.
-#[pyre_macros::gc_roots]
-fn prepend_to_list(
-    arguments: &Arguments,
-    w_firstarg: PyObjectRef,
-) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
-    let n = arguments.args_slice().len();
-    let arr = unsafe {
-        pyre_object::object_array::alloc_object_array_young_nonmoving_clear((n + 1) as i64)
-    };
-    if arr.is_null() {
-        return Err(crate::runtime_ops::fetch_memory_error());
-    }
-    unsafe {
-        (*arr).set_ref(0, w_firstarg);
-        pyre_object::object_array::ll_arraycopy_fixed_array(
-            (*arguments.arguments_w).as_slice(),
-            arr,
-            0,
-            1,
-            n as i64,
-        );
     }
     Ok(arr)
 }
@@ -1068,16 +1024,6 @@ macro_rules! reload_arguments {
             as *mut pyre_object::FixedObjectArray;
         $args.keywords_w = pyre_object::gc_roots::shadow_stack_get($base + 3)
             as *mut pyre_object::FixedObjectArray;
-    }};
-}
-
-/// `setarrayitem` into the `_parse` / `parse_into_scope` `scope_w` array.
-/// Reload from the root after every collecting call (`framework.py` `pop_roots`).
-macro_rules! scope_store {
-    ($scope_slot:expr, $index:expr, $value:expr) => {{
-        let arr = pyre_object::gc_roots::shadow_stack_get($scope_slot)
-            as *mut pyre_object::FixedObjectArray;
-        unsafe { (*arr).set_ref($index, $value) };
     }};
 }
 
@@ -1573,7 +1519,7 @@ impl Arguments {
     ///     return self.replace_arguments([w_firstarg] + self.arguments_w)
     /// ```
     pub fn prepend(&self, w_firstarg: PyObjectRef) -> Result<Self, crate::PyError> {
-        self.replace_arguments(prepend_to_list(self, w_firstarg)?)
+        self.replace_arguments(concat_arrays(&[w_firstarg], self.args_slice())?)
     }
 
     /// pypy/interpreter/argument.py `_match_signature`.
@@ -3474,10 +3420,7 @@ mod tests {
     }
 
     fn test_array(items: &[PyObjectRef]) -> *mut FixedObjectArray {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let base = pyre_object::gc_roots::publish_roots(items);
-        pyre_object::gc_roots::normalize_roots(base, items.len());
-        array_from_roots(base, items.len()).expect("test array")
+        list_from_slice(items).expect("test array")
     }
 
     /// `argument.py raise_type_error`: `w_function is None` vs the
@@ -4656,11 +4599,11 @@ mod tests {
         }
     }
 
-    /// A refused `alloc_mro_block_gc` leaves MemoryError pending;
-    /// `array_from_roots` / `positional_only` return that error instead of
+    /// A refused `alloc_args_array` leaves MemoryError pending;
+    /// `list_from_slice` / `positional_only` return that error instead of
     /// a usable `Arguments` with a null list.
     #[test]
-    fn array_from_roots_returns_memory_error_when_gc_array_malloc_fails() {
+    fn list_from_slice_returns_memory_error_when_gc_array_malloc_fails() {
         use std::cell::Cell;
         let _hook_lock = pyre_object::gc_hook::hook_test_guard();
         // `fetch_memory_error` builds `OperationError(w_MemoryError, w_None)`;
@@ -4733,38 +4676,30 @@ mod tests {
     }
 
     #[test]
-    fn array_from_roots_copies_published_slots() {
-        let _roots = pyre_object::gc_roots::push_roots();
+    fn argument_list_copy_and_concat() {
         let a0 = pyre_object::w_int_new(11);
         let a1 = pyre_object::w_str_new("pos");
-        let k0 = pyre_object::w_str_new("kw");
-        let v0 = pyre_object::w_int_new(22);
+        let a2 = pyre_object::w_int_new(22);
 
-        let args_base = pyre_object::gc_roots::pin_roots(&[a0, a1]);
-        let names_base = pyre_object::gc_roots::pin_roots(&[k0]);
-        let values_base = pyre_object::gc_roots::pin_roots(&[v0]);
-
-        let args = array_from_roots(args_base, 2).expect("args array");
-        let names = array_from_roots(names_base, 1).expect("names array");
-        let values = array_from_roots(values_base, 1).expect("values array");
+        let copy = list_from_slice(&[a0, a1]).expect("copy");
+        let both = concat_arrays(&[a0, a1], &[a2]).expect("both");
+        let left = concat_arrays(&[a0], &[]).expect("left");
+        let right = concat_arrays(&[], &[a2]).expect("right");
         unsafe {
-            assert_eq!((*args).as_slice(), &[a0, a1]);
-            assert_eq!((*names).as_slice(), &[k0]);
-            assert_eq!((*values).as_slice(), &[v0]);
+            assert_eq!((*copy).as_slice(), &[a0, a1]);
+            assert_eq!((*both).as_slice(), &[a0, a1, a2]);
+            assert_eq!((*left).as_slice(), &[a0]);
+            assert_eq!((*right).as_slice(), &[a2]);
         }
-        let empty = array_from_roots(args_base, 0).expect("empty array");
-        unsafe {
-            assert_eq!((*empty).len(), 0);
-        }
+        let empty = pyre_object::object_array::prebuilt_empty_object_array();
+        assert_eq!(list_from_slice(&[]).expect("empty copy"), empty);
+        assert_eq!(concat_arrays(&[], &[]).expect("empty concat"), empty);
     }
 
     #[test]
     fn jit_trace_fnaddrs_binds_arguments_residual_methods() {
         let fnaddrs = crate::jit_fnaddr::jit_trace_fnaddrs();
-        for suffix in [
-            "::array_from_roots",
-            "::Arguments::call_function_with_kwargs",
-        ] {
+        for suffix in ["::Arguments::call_function_with_kwargs"] {
             let entry = fnaddrs
                 .iter()
                 .find(|(path, _)| path.ends_with(suffix))

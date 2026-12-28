@@ -196,6 +196,51 @@ fn call_arg_counts(graph: &FunctionGraph, leaf: &str) -> Vec<usize> {
         .collect()
 }
 
+/// `rlist.py` `ll_concat` is one `ll_newlist` and one `ll_arraycopy` per
+/// list, with no oopspec of its own: the graph names those two operations and
+/// no root-stack helper. `Arguments.prepend` is that concatenation of
+/// `[w_firstarg]` and `self.arguments_w`.
+#[test]
+fn argument_list_concat_is_an_allocation_and_two_copies() {
+    let llbc = interpreter_llbc();
+    with_shared_lowering(llbc, |context| {
+        let concat = lower_arguments_method(llbc, context, "concat_arrays");
+        assert_defined_link_args(&concat);
+        assert_eq!(
+            call_arg_counts(&concat, "new_args_list"),
+            [1],
+            "concat_arrays allocates one list\n{}",
+            concat.dump()
+        );
+        assert_eq!(
+            call_arg_counts(&concat, "ll_arraycopy_fixed_array"),
+            [5, 5],
+            "concat_arrays copies each source list once\n{}",
+            concat.dump()
+        );
+        assert_no_root_stack_calls(&concat, "concat_arrays");
+        let prepend = lower_arguments_method(llbc, context, "prepend");
+        assert_defined_link_args(&prepend);
+        assert_eq!(
+            call_arg_counts(&prepend, "concat_arrays").len(),
+            1,
+            "prepend is one concatenation\n{}",
+            prepend.dump()
+        );
+        assert_no_root_stack_calls(&prepend, "prepend");
+    });
+}
+
+fn assert_no_root_stack_calls(graph: &FunctionGraph, function: &str) {
+    for leaf in ["publish_roots", "normalize_roots", "shadow_stack_get"] {
+        assert!(
+            call_arg_counts(graph, leaf).is_empty(),
+            "{function} must not call {leaf}\n{}",
+            graph.dump()
+        );
+    }
+}
+
 /// L3: a `dont_look_inside` callee with a tagged `Option<*mut T>` formal
 /// is two startblock words. CALL sites (same crate) must splice the tag
 /// so `getcalldescr` sees matching `FUNC.ARGS`.

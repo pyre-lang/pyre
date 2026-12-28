@@ -2513,9 +2513,7 @@ fn call_function_ex_impl(
     // still carrying `profile_frame`.  A non-null `self_or_null` is the
     // pre-callable stack slot and prepends as arg0 before the stararg items.
     let args_arr = if !self_or_null().is_null() {
-        let first_slot = pyre_object::gc_roots::publish_roots(&[self_or_null()]);
-        pyre_object::gc_roots::normalize_roots(first_slot, 1);
-        crate::argument::array_from_roots(first_slot, 1)?
+        crate::argument::list_from_slice(&[self_or_null()])?
     } else {
         pyre_object::object_array::prebuilt_empty_object_array()
     };
