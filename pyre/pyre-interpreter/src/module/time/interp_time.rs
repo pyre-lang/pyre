@@ -583,8 +583,7 @@ pub fn get_time_info(
             "time._get_time_info() argument 1 must be str, not {ty}"
         )));
     }
-    let name = unsafe { pyre_object::w_str_get_wtf8(name) };
-    let name_str = name.as_str().unwrap_or_default();
+    let name_str = pyre_object::with_roots!(info => crate::baseobjspace::text0_w(name))?;
     match name_str {
         "time" => {
             time_impl(info)?;
@@ -913,7 +912,8 @@ pub fn thread_time_ns() -> Result<PyObjectRef, crate::PyError> {
 ///
 /// [3.15-spec] `time_clockid_converter` ↔ PyPy `c_int_w` — every failed
 /// conversion, an overflow and an error of `__index__` included, is the same
-/// TypeError. `builtin_gateway_argument_binding.py` asserts it.
+/// TypeError; evidence: v3.15.2 `Modules/timemodule.c`
+/// `time_clockid_converter`, which replaces any pending error.
 #[cfg(all(unix, feature = "host_env"))]
 fn clockid_w(mut w_clk_id: PyObjectRef) -> Result<majit_rlib::rffi::SIGNED, crate::PyError> {
     match pyre_object::with_roots!(w_clk_id => crate::baseobjspace::getargs_int_w(w_clk_id)) {
@@ -1023,7 +1023,8 @@ pub fn clock_settime_ns(
 ) -> Result<PyObjectRef, crate::PyError> {
     let mut w_when = time;
     let id = pyre_object::with_roots!(w_when => crate::baseobjspace::getargs_int_w(clk_id))?;
-    let ns = match crate::baseobjspace::space_index(w_when).and_then(crate::baseobjspace::int_w) {
+    // An OverflowError raised by `__index__` itself is not replaced.
+    let ns = match crate::baseobjspace::int_w(crate::baseobjspace::space_index(w_when)?) {
         Err(err) if err.kind == crate::PyErrorKind::OverflowError => {
             return Err(crate::PyError::overflow_error(
                 "Python int too large to convert to C int64_t",
@@ -1930,8 +1931,11 @@ fn _tm_to_tuple(tm: &c_tm) -> PyObjectRef {
 ///
 /// [3.15-spec] `_PyTime_ObjectToTime_t` ↔ PyPy `_get_inttime` — a non-float
 /// with `__index__` is read through it, and a float is rounded down, where
-/// PyPy takes `float_w` and truncates. `builtin_gateway_argument_binding.py`
-/// asserts both.
+/// PyPy takes `float_w` and truncates; evidence: v3.15.2
+/// `Modules/timemodule.c` `parse_time_t_args` passes `_PyTime_ROUND_FLOOR`,
+/// and `Python/pytime.c` `_PyTime_ObjectToTime_t` replaces every
+/// OverflowError of the integer conversion, one raised by `__index__`
+/// included.
 fn _get_seconds(w_seconds: Option<PyObjectRef>) -> Result<time_t, crate::PyError> {
     let out_of_range =
         || crate::PyError::overflow_error("timestamp out of range for platform time_t");
@@ -1967,10 +1971,13 @@ fn _get_seconds(w_seconds: Option<PyObjectRef>) -> Result<time_t, crate::PyError
 /// current local time.
 ///
 /// [3.15-spec] `gettmarg` ↔ PyPy `_gettmarg` — only a tuple of nine items is
-/// accepted, None is not the current time, an item is read through
+/// accepted, None is not the current time, the items are read in order through
 /// `__index__`, and the zone comes from a `struct_time`; PyPy takes any
 /// sequence of nine or more items and reads the zone from items 9 and 10.
-/// `builtin_gateway_argument_binding.py` asserts these.
+/// A zero month, day or yday and the weekday are left to `_checktm`, which
+/// `mktime` does not call. Evidence: v3.15.2 `Modules/timemodule.c`
+/// `gettmarg` parses the tuple with `"iiiiiiiii"` and reads the zone behind
+/// `Py_IS_TYPE(args, state->struct_time_type)`; `checktm` has the rest.
 fn _gettmarg(w_tup: Option<PyObjectRef>, func: &str) -> Result<c_tm, crate::PyError> {
     let Some(mut w_tup) = w_tup else {
         return _c_localtime(_get_seconds(None)?);
@@ -2003,26 +2010,19 @@ fn _gettmarg(w_tup: Option<PyObjectRef>, func: &str) -> Result<c_tm, crate::PyEr
         tm_yday,
         tm_isdst,
     ] = fields;
-    // Bounds checked before the final field adjustments.
     if (y as i64) < i32::MIN as i64 + 1900 {
         return Err(crate::PyError::overflow_error("year out of range"));
     }
-    if tm_wday < -1 {
-        return Err(crate::PyError::value_error("day of week out of range"));
-    }
-    // A zero month / day / yday is normalized to 1 before the C-struct
-    // adjustment.
-    let one_based = |value: i32| if value == 0 { 1 } else { value };
     let (tm_zone, tm_gmtoff) = struct_time_zone(w_tup)?;
     Ok(c_tm {
         tm_sec,
         tm_min,
         tm_hour,
-        tm_mday: one_based(tm_mday),
-        tm_mon: one_based(tm_mon) - 1,
+        tm_mday,
+        tm_mon: tm_mon.wrapping_sub(1),
         tm_year: y - 1900,
-        tm_wday: (tm_wday + 1) % 7, // Python Monday=0 → C Sunday=0
-        tm_yday: one_based(tm_yday) - 1,
+        tm_wday: tm_wday.wrapping_add(1) % 7, // Python Monday=0 → C Sunday=0
+        tm_yday: tm_yday.wrapping_sub(1),
         tm_isdst,
         tm_gmtoff,
         tm_zone,
@@ -2100,13 +2100,18 @@ pub fn gmtime(seconds: Option<PyObjectRef>, __slash__: ()) -> Result<PyObjectRef
 
 /// interp_time.py `_checktm` — guard the C-adjusted `struct tm`
 /// fields that strftime()/asctime() index, so a bad value raises a
-/// ValueError instead of letting libc index out of bounds.  Year and
-/// wday are already handled in `_gettmarg`.
-fn _checktm(tm: &c_tm) -> Result<(), crate::PyError> {
-    if !(0..=11).contains(&tm.tm_mon) {
+/// ValueError instead of letting libc index out of bounds.  A zero month,
+/// day or yday of the time tuple counts as 1.  The year is already handled in
+/// `_gettmarg`, and its `% 7` bounds the weekday from above.
+fn _checktm(tm: &mut c_tm) -> Result<(), crate::PyError> {
+    if tm.tm_mon == -1 {
+        tm.tm_mon = 0;
+    } else if !(0..=11).contains(&tm.tm_mon) {
         return Err(crate::PyError::value_error("month out of range"));
     }
-    if !(1..=31).contains(&tm.tm_mday) {
+    if tm.tm_mday == 0 {
+        tm.tm_mday = 1;
+    } else if !(1..=31).contains(&tm.tm_mday) {
         return Err(crate::PyError::value_error("day of month out of range"));
     }
     if !(0..=23).contains(&tm.tm_hour) {
@@ -2118,7 +2123,12 @@ fn _checktm(tm: &c_tm) -> Result<(), crate::PyError> {
     if !(0..=61).contains(&tm.tm_sec) {
         return Err(crate::PyError::value_error("seconds out of range"));
     }
-    if !(0..=365).contains(&tm.tm_yday) {
+    if tm.tm_wday < 0 {
+        return Err(crate::PyError::value_error("day of week out of range"));
+    }
+    if tm.tm_yday == -1 {
+        tm.tm_yday = 0;
+    } else if !(0..=365).contains(&tm.tm_yday) {
         return Err(crate::PyError::value_error("day of year out of range"));
     }
     Ok(())
@@ -2145,8 +2155,10 @@ pub fn strftime(
         w_str_get_wtf8(format).to_owned()
     };
 
-    let tm = _gettmarg(tuple, "strftime")?;
-    _checktm(&tm)?;
+    let mut tm = _gettmarg(tuple, "strftime")?;
+    _checktm(&mut tm)?;
+    // `tm_isdst` is normalised into [-1, 1] for a libc whose `%Z` assumes it.
+    tm.tm_isdst = tm.tm_isdst.clamp(-1, 1);
 
     // The MSVC runtime accepts only [1; 9999] here and reports anything else
     // through its invalid parameter handler, whose default action ends the
@@ -2409,8 +2421,8 @@ pub fn mktime(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::
 /// time.asctime([tuple]) — interp_time.asctime
 #[crate::pyre_function]
 pub fn asctime(tuple: Option<PyObjectRef>, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
-    let tm = _gettmarg(tuple, "asctime")?;
-    _checktm(&tm)?;
+    let mut tm = _gettmarg(tuple, "asctime")?;
+    _checktm(&mut tm)?;
     _asctime_from_tm(&tm)
 }
 

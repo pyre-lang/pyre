@@ -1110,6 +1110,11 @@ impl TargetCfg {
     }
 }
 
+/// Prefixes of the functions `#[pyre_function]` writes next to its item, with
+/// the item's `cfg`. `__<name>_impl` is the remaining form.
+const ATTRIBUTE_COPY_PREFIXES: [&str; 4] =
+    ["__fastfunc_", "__unwrap_", "__run_", "__pyre_activation_"];
+
 /// Crate and module paths `pyre-jit-trace` can name, from its Cargo.toml
 /// dependencies and the `pub mod` tree of collected sources.
 #[derive(Debug, Clone, Default)]
@@ -1119,6 +1124,9 @@ pub struct Nameability {
     /// `pub struct` / `enum` / `type` / `trait` paths from the same sources.
     /// Empty in unit-test fixtures that only populate modules.
     pub public_types: BTreeSet<String>,
+    /// Module-level functions whose every definition has a `cfg` that is
+    /// false for the target.
+    pub absent_functions: BTreeSet<String>,
 }
 
 impl Nameability {
@@ -1142,12 +1150,13 @@ impl Nameability {
         target_cfg: &TargetCfg,
     ) -> Self {
         let reachable_crates = rustc_dep_crate_names(cargo_toml, enabled_features);
-        let (public_modules, public_types) =
-            public_items_from_sources(source_paths, target_cfg, enabled_features);
+        let (public_modules, public_types, absent_functions) =
+            items_from_sources(source_paths, target_cfg, enabled_features);
         Self {
             reachable_crates,
             public_modules,
             public_types,
+            absent_functions,
         }
     }
 
@@ -1163,7 +1172,22 @@ impl Nameability {
                 && std_item_path_writable(self_ty)
                 && std_item_path_writable(trait_ty);
         }
-        self.can_name_item_path(&template)
+        !self.function_absent(&template) && self.can_name_item_path(&template)
+    }
+
+    /// `rust_path` is a function the target does not compile, or one that
+    /// `#[pyre_function]` generates from such a function.
+    fn function_absent(&self, rust_path: &str) -> bool {
+        let Some((module, name)) = rust_path.rsplit_once("::") else {
+            return false;
+        };
+        let source_name = ATTRIBUTE_COPY_PREFIXES
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .or_else(|| name.strip_prefix("__")?.strip_suffix("_impl"))
+            .unwrap_or(name);
+        self.absent_functions
+            .contains(&format!("{module}::{source_name}"))
     }
 
     fn can_name_item_path(&self, rust_path: &str) -> bool {
@@ -1282,13 +1306,17 @@ fn optional_dep_enabled(dep_name: &str, enabled_features: &BTreeSet<String>) -> 
     enabled_features.contains(dep_name) || enabled_features.contains(&dep_name.replace('-', "_"))
 }
 
-fn public_items_from_sources(
+/// The public modules, the public types and the absent functions of the
+/// collected sources.
+fn items_from_sources(
     source_paths: &[String],
     target_cfg: &TargetCfg,
     enabled_features: &BTreeSet<String>,
-) -> (BTreeSet<String>, BTreeSet<String>) {
+) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) {
     let mut public_modules = BTreeSet::new();
     let mut public_types = BTreeSet::new();
+    let mut present_functions = BTreeSet::new();
+    let mut absent_functions = BTreeSet::new();
     for path in source_paths {
         let Some(crate_name) = crate_name_from_source_path(path) else {
             continue;
@@ -1368,11 +1396,79 @@ fn public_items_from_sources(
                 {
                     public_types.insert(format!("{parent}::{}", item.ident));
                 }
+                syn::Item::Fn(item) => {
+                    let functions = if cfg_attrs_false_for_target(&item.attrs, target_cfg) {
+                        &mut absent_functions
+                    } else {
+                        &mut present_functions
+                    };
+                    functions.insert(format!("{parent}::{}", item.sig.ident));
+                }
                 _ => {}
             }
         }
     }
-    (public_modules, public_types)
+    absent_functions.retain(|function| !present_functions.contains(function));
+    (public_modules, public_types, absent_functions)
+}
+
+/// A `cfg` of the item is false for the target whatever the features are. The
+/// features of the crate that owns the item are not known here.
+fn cfg_attrs_false_for_target(attrs: &[syn::Attribute], target_cfg: &TargetCfg) -> bool {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg"))
+        .filter_map(|attr| attr.parse_args::<syn::Meta>().ok())
+        .any(|pred| target_cfg_value(&pred, target_cfg) == Some(false))
+}
+
+/// The value of `pred` as far as the target decides it; `None` when it also
+/// depends on a feature or another flag.
+fn target_cfg_value(pred: &syn::Meta, target_cfg: &TargetCfg) -> Option<bool> {
+    match pred {
+        syn::Meta::Path(path) => {
+            let name = path.get_ident()?.to_string();
+            matches!(name.as_str(), "unix" | "windows").then(|| target_cfg.has_flag(&name))
+        }
+        syn::Meta::NameValue(name_value) => {
+            let key = name_value.path.get_ident()?.to_string();
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(value),
+                ..
+            }) = &name_value.value
+            else {
+                return None;
+            };
+            key.starts_with("target_")
+                .then(|| target_cfg.value_matches(&key, &value.value()))
+        }
+        syn::Meta::List(list) => {
+            let nested = list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .ok()?;
+            let mut values = nested.iter().map(|pred| target_cfg_value(pred, target_cfg));
+            // `all` is decided by one false predicate, `any` by one true one.
+            let decisive = if list.path.is_ident("all") {
+                false
+            } else if list.path.is_ident("any") {
+                true
+            } else if list.path.is_ident("not") {
+                return values.next()?.map(|value| !value);
+            } else {
+                return None;
+            };
+            let mut result = Some(!decisive);
+            for value in values {
+                if value == Some(decisive) {
+                    return Some(decisive);
+                }
+                result = result.and(value);
+            }
+            result
+        }
+    }
 }
 
 fn public_item_cfg_holds(
@@ -3538,6 +3634,7 @@ mod tests {
             reachable_crates: BTreeSet::from(["pyre_interpreter".into()]),
             public_modules: BTreeSet::from(["pyre_interpreter::pyopcode".into()]),
             public_types: BTreeSet::new(),
+            absent_functions: BTreeSet::new(),
         };
         let (src, census) = emit_residual_shim_source(&[target], &nameability);
         assert_eq!(census.emitted, 1, "{census:?} {src}");
@@ -3802,6 +3899,7 @@ mod tests {
                 "pyre_object::pyobject".into(),
             ]),
             public_types: BTreeSet::new(),
+            absent_functions: BTreeSet::new(),
         };
         let (_src, census) = emit_residual_shim_source(
             &[generic, method, unnameable, unsupported, sample_target()],
@@ -3823,6 +3921,7 @@ mod tests {
             reachable_crates: BTreeSet::from(["pyre_interpreter".into()]),
             public_modules: BTreeSet::from(["pyre_interpreter::eval".into()]),
             public_types: BTreeSet::new(),
+            absent_functions: BTreeSet::new(),
         };
         let (_src, census) = emit_residual_shim_source(&[target], &nameability);
         assert_eq!(census.unnameable, 1);
@@ -3909,6 +4008,59 @@ mod tests {
     }
 
     #[test]
+    fn nameability_skips_a_function_whose_cfg_is_false_for_the_target() {
+        let dir = tempfile_dir();
+        let src_dir = dir.join("demo-crate").join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            src_dir.join("clock.rs"),
+            r#"
+            #[cfg(all(unix, feature = "host_env"))]
+            pub fn unix_only() {}
+            #[cfg(unix)]
+            pub fn everywhere() {}
+            #[cfg(not(unix))]
+            pub fn everywhere() {}
+            #[cfg(any(windows, feature = "extra"))]
+            pub fn by_feature() {}
+            "#,
+        )
+        .unwrap();
+        std::fs::write(src_dir.join("lib.rs"), "pub mod clock;\n").unwrap();
+        let sources = ["lib.rs", "clock.rs"]
+            .map(|name| src_dir.join(name).to_string_lossy().into_owned())
+            .to_vec();
+        let named = |target_cfg: TargetCfg| {
+            Nameability::from_cargo_sources_and_cfg(
+                "[dependencies]\ndemo-crate = { path = \"demo-crate\" }\n",
+                &BTreeSet::new(),
+                &sources,
+                &target_cfg,
+            )
+        };
+        let unix = named(TargetCfg::from_names(&["unix"]));
+        let wasm = named(TargetCfg::default());
+        for form in [
+            "unix_only",
+            "__fastfunc_unix_only",
+            "__unwrap_unix_only",
+            "__run_unix_only",
+            "__pyre_activation_unix_only",
+            "__unix_only_impl",
+        ] {
+            let path = format!("demo_crate::clock::{form}");
+            assert!(unix.can_name(&path, true), "{path}");
+            assert!(!wasm.can_name(&path, true), "{path}");
+        }
+        for name in ["everywhere", "by_feature", "__fastfunc_by_feature"] {
+            let path = format!("demo_crate::clock::{name}");
+            assert!(unix.can_name(&path, true), "{path}");
+            assert!(wasm.can_name(&path, true), "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn emit_instantiates_a_generic_callee_from_call_site_args() {
         let mut generic = sample_target();
         generic.is_generic = true;
@@ -3922,6 +4074,7 @@ mod tests {
                 "pyre_object::pyobject".into(),
             ]),
             public_types: BTreeSet::new(),
+            absent_functions: BTreeSet::new(),
         };
         let (src, census) = emit_residual_shim_source(&[generic], &nameability);
         assert_eq!(census.generic, 0);
@@ -3949,6 +4102,7 @@ mod tests {
             reachable_crates: BTreeSet::from(["pyre_object".into()]),
             public_modules: BTreeSet::from(["pyre_object::rordereddict_entries".into()]),
             public_types: BTreeSet::new(),
+            absent_functions: BTreeSet::new(),
         };
         let (src, census) = emit_residual_shim_source(&[generic], &nameability);
         assert_eq!(census.generic, 1);
@@ -3987,6 +4141,7 @@ mod tests {
                 "pyre_object::identitydict::IdentityKey".into(),
                 "pyre_object::pyobject::PyObject".into(),
             ]),
+            absent_functions: BTreeSet::new(),
         };
         let (_src, census) =
             emit_residual_shim_source(&[random_state, private_struct], &nameability);
@@ -4156,6 +4311,7 @@ mod tests {
             reachable_crates: ["a".to_string()].into(),
             public_modules: ["a".to_string(), "a::dict".to_string()].into(),
             public_types: BTreeSet::new(),
+            absent_functions: BTreeSet::new(),
         };
         assert!(nameability.can_name("a::dict::Dict::<a::Key, *mut a::Object>::clone", true));
         assert!(nameability.can_name("a::dict::Dict::<a::Key>::map::<u8>", true));

@@ -550,6 +550,27 @@ def time_argument_conversions():
             "'float' object cannot be interpreted as an integer",
         )
         assert convert((Index(2020),) + nine[1:]) == convert(nine)
+    # Only strftime and asctime check the ranges; mktime normalises the fields.
+    for day_of_week in (-5, 2**31 - 1):
+        odd = nine[:6] + (day_of_week,) + nine[7:]
+        for convert in (time.asctime, lambda t: time.strftime("%a", t)):
+            try:
+                convert(odd)
+            except ValueError as e:
+                assert str(e) == "day of week out of range", e
+            else:
+                raise AssertionError(day_of_week)
+        assert time.mktime(odd) == time.mktime(nine)
+    month_zero = (2020, 0) + nine[2:]
+    assert time.asctime(month_zero) == time.asctime(nine)
+    assert time.mktime(month_zero) == time.mktime((2019, 12) + nine[2:])
+    assert time.mktime(nine[:2] + (0,) + nine[3:]) == time.mktime((2019, 12, 31) + nine[3:])
+    try:
+        time.get_clock_info("time\0")
+    except ValueError as e:
+        assert str(e) == "embedded null character", e
+    else:
+        raise AssertionError("a NUL in the clock name was accepted")
     reject(lambda: time.strftime(None), "strftime() argument 1 must be str, not None")
     reject(
         lambda: time.get_clock_info(None),
@@ -559,7 +580,9 @@ def time_argument_conversions():
 
     if os.name != "posix":
         return
-    assert time.strftime("%Z", time.gmtime(0)) == "UTC"
+    # The C library names the zone of `gmtime`: "UTC" or "GMT".
+    utc = time.gmtime(0)
+    assert time.strftime("%Z", utc) == utc.tm_zone
     local = tuple(time.localtime(0))
     assert time.strftime("%Z", time.struct_time(local + ("ABC", 0))) == "ABC"
     clock = time.CLOCK_REALTIME
@@ -570,6 +593,19 @@ def time_argument_conversions():
         reject(lambda: read(None), "clk_id should be integer, not NoneType")
         reject(lambda: read(2**70), "clk_id should be integer, not int")
         reject(lambda: read(BadIndex()), "clk_id should be integer, not BadIndex")
+    if hasattr(time, "clock_settime_ns"):
+        # The error of the value's `__index__` is raised before the clock is set.
+        class Overflows:
+            def __index__(self):
+                raise error
+
+        error = OverflowError("own")
+        try:
+            time.clock_settime_ns(-1, Overflows())
+        except OverflowError as e:
+            assert e is error, e
+        else:
+            raise AssertionError("clock_settime_ns accepted the value")
     reject(
         lambda: time.clock_getres("x"),
         "'str' object cannot be interpreted as an integer",
