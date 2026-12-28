@@ -1917,11 +1917,10 @@ where
     );
 }
 
-/// `_ll_dict_resize_to` (rordereddict.py). Both callers reach it as a residual
-/// call: `ll_dict_resize` has an oopspec, and the function of a
+/// `_ll_dict_resize_to` (rordereddict.py). It carries no JIT hint:
+/// `ll_dict_resize` has an oopspec, and the function of a
 /// `jit.conditional_call` is never looked inside.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn _ll_dict_resize_to<K, V, S>(d: &mut RDict<K, V, S>, num_extra: usize)
 where
     K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,

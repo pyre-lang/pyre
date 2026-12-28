@@ -9944,12 +9944,6 @@ where
     );
     p2_inst!(
         entries,
-        "pyre_object::rordereddict::_ll_dict_resize_to",
-        pyre_object::rordereddict::_ll_dict_resize_to::<K, V, S>,
-        &kvs,
-    );
-    p2_inst!(
-        entries,
         "pyre_object::rordereddict::ll_dictnext_trampoline",
         pyre_object::rordereddict::ll_dictnext_trampoline::<K, V, S>,
         &kvs,
