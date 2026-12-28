@@ -14,18 +14,21 @@ pub(crate) fn descr_issubset(args: &[PyObjectRef]) -> Result<PyObjectRef, crate:
         "set.issubset"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
+    let mut w_self = args[0];
+    let mut w_other = args[1];
     // `setobject.py W_BaseSetObject.descr_issubset` — `space.is_w`
-    // short-circuits to True.
-    if crate::baseobjspace::is_w(args[0], args[1]) {
+    // short-circuits to True. `is_w` can normalize/collect on int/long, so
+    // root both operands across the call.
+    if pyre_object::with_roots!(w_self, w_other => crate::baseobjspace::is_w(w_self, w_other)) {
         return Ok(pyre_object::w_bool_from(true));
     }
-    let is_subset = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
+    let is_subset = if unsafe { pyre_object::is_set_or_frozenset(w_other) } {
         // `setobject.py descr_issubset` — a longer set is no subset, and no
         // element is compared to find that out.
-        let fits = unsafe { pyre_object::w_set_len(args[0]) <= pyre_object::w_set_len(args[1]) };
-        fits && crate::typedef::set_is_subset_of(args[0], args[1])?
+        let fits = unsafe { pyre_object::w_set_len(w_self) <= pyre_object::w_set_len(w_other) };
+        fits && crate::typedef::set_is_subset_of(w_self, w_other)?
     } else {
-        set_is_subset_of_iterable(args[0], args[1])?
+        set_is_subset_of_iterable(w_self, w_other)?
     };
     Ok(pyre_object::w_bool_from(is_subset))
 }
@@ -92,18 +95,21 @@ pub(crate) fn descr_issuperset(args: &[PyObjectRef]) -> Result<PyObjectRef, crat
         "set.issuperset"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
+    let mut w_self = args[0];
+    let mut w_other = args[1];
     // `setobject.py W_BaseSetObject.descr_issuperset` — `space.is_w`
-    // short-circuits to True.
-    if crate::baseobjspace::is_w(args[0], args[1]) {
+    // short-circuits to True. `is_w` can normalize/collect on int/long, so
+    // root both operands across the call.
+    if pyre_object::with_roots!(w_self, w_other => crate::baseobjspace::is_w(w_self, w_other)) {
         return Ok(pyre_object::w_bool_from(true));
     }
-    let contains_all = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
+    let contains_all = if unsafe { pyre_object::is_set_or_frozenset(w_other) } {
         // `setobject.py descr_issuperset` — the lengths are compared first,
         // then the subset test runs the other way round.
-        let fits = unsafe { pyre_object::w_set_len(args[0]) >= pyre_object::w_set_len(args[1]) };
-        fits && crate::typedef::set_is_subset_of(args[1], args[0])?
+        let fits = unsafe { pyre_object::w_set_len(w_self) >= pyre_object::w_set_len(w_other) };
+        fits && crate::typedef::set_is_subset_of(w_other, w_self)?
     } else {
-        !crate::typedef::set_find_membership(args[0], args[1], false)?
+        !crate::typedef::set_find_membership(w_self, w_other, false)?
     };
     Ok(pyre_object::w_bool_from(contains_all))
 }
@@ -130,11 +136,12 @@ pub(crate) fn descr_update(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
 /// element.
 #[majit_macros::look_inside_iff(_descr_update_iff)]
 fn _descr_update(w_self: PyObjectRef, others_w: &[PyObjectRef]) -> Result<(), crate::PyError> {
-    // Rooted as `set_method_union`, except that the operands merge into
-    // `w_self` itself: a raw Rust slice the collector cannot see either.
+    // Publish the receiver and every operand before normalizing once, so no
+    // raw Rust slice stays invisible across a GC safepoint.
     let _roots = pyre_object::gc_roots::push_roots();
-    let set_slot = pyre_object::gc_roots::pin_roots(&[w_self]);
-    let operand_base = pyre_object::gc_roots::pin_roots(others_w);
+    let set_slot = pyre_object::gc_roots::publish_roots(&[w_self]);
+    let operand_base = pyre_object::gc_roots::publish_roots(others_w);
+    pyre_object::gc_roots::normalize_roots(set_slot, 1 + others_w.len());
     for index in 0..others_w.len() {
         crate::typedef::set_update_from_operand(
             pyre_object::gc_roots::shadow_stack_get(set_slot),
