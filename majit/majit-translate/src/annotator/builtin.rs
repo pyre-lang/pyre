@@ -5260,6 +5260,20 @@ mod tests {
             };
             assert_eq!(bk.project_struct_field_type(item), *s_vec.s_item, "{item}");
         }
+        // `void *` needs no declaration. A type of another module that is
+        // named `c_void` is not `void`.
+        let undeclared = super::super::bookkeeper::Bookkeeper::new();
+        for (item, kind) in [
+            ("*mut core::ffi::c_void", majit_ir::rvec::VecItemKind::Int),
+            ("*mut obj::c_void", majit_ir::rvec::VecItemKind::Ref),
+        ] {
+            let Some(SomeValue::RustVec(s_vec)) =
+                undeclared.project_rust_vec(&format!("Vec<{item}>"))
+            else {
+                panic!("Vec<{item}> must be SomeRustVec");
+            };
+            assert_eq!(s_vec.item_kind(), Some(kind), "{item}");
+        }
         // A declared struct without fields is a Struct, not an opaque type.
         let Some(SomeValue::Ptr(s_empty)) = bk.raw_struct_ptr_annotation("mmap::Empty") else {
             panic!("a pointer to an empty raw struct is SomePtr");

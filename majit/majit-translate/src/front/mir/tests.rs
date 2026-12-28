@@ -7108,18 +7108,18 @@ fn two_phase_outcome_in(
         &program.exact_layouts,
         &provider,
     ) {
-        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
         let mut layout = entry.layout;
         let declared_gc = crate::front::mir::struct_id_is_declared_gc(
             &program.struct_fields.gc_struct_ids,
             entry.sid,
             &entry.spelling,
         );
-        layout.gckind = if declared_gc || layout.holds_gc_pointer() {
-            GcKind::Gc
-        } else {
-            GcKind::Raw
-        };
+        layout.gckind = program.struct_fields.layout_gckind(
+            &entry.spelling,
+            &layout,
+            declared_gc,
+            &program.raw_alloc_flavor_structs,
+        );
         layouts.set_struct_layout(entry.sid, layout);
     }
     registry.set_struct_layouts(layouts.struct_layouts_handle());

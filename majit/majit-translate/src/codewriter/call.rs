@@ -9139,13 +9139,24 @@ impl CallControl {
     /// Uses [`StructLayout::effective_gckind`]: a layout stored as `Raw`
     /// that still holds a `FLAG_POINTER` field is a GC owner, the same
     /// fact `new`'s Size descr defaults to and `declared_raw_adt_node`
-    /// records.
+    /// records. Declared raw storage stays `Raw` with such a field
+    /// ([`crate::front::StructFieldRegistry::layout_gckind`]).
     pub fn declared_gckind_for(
         &self,
         name: &str,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::GcKind> {
+        let declared_raw = self
+            .struct_fields
+            .names_raw_word_owner(majit_ir::descr::strip_pointer_markers(name));
+        let gckind = |layout: &StructLayout| {
+            if declared_raw {
+                layout.gckind
+            } else {
+                layout.effective_gckind()
+            }
+        };
         if let Some(layout) = self.struct_layout_for(name) {
-            return Some(layout.effective_gckind());
+            return Some(gckind(&layout));
         }
         // A generic TypeDecl instantiation may have no harvested layout
         // of its own; the template TypeDecl still carries the declared
@@ -9158,7 +9169,7 @@ impl CallControl {
         self.struct_layouts
             .borrow()
             .get(&template)
-            .map(|layout| layout.effective_gckind())
+            .map(|layout| gckind(layout))
     }
 
     /// Host layout of `owner`, when Charon recorded one.

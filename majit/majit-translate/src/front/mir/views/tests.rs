@@ -2247,10 +2247,20 @@ fn raw_struct_pointer_vec_item_keeps_the_pointee_identity() {
     use crate::translator::rtyper::rrustvec::rust_vec_lltype;
 
     let paths = ["a::ffi::S", "b::ffi::S"];
+    let params = |names: [&str; 2]| {
+        serde_json::json!({"types": [
+            {"index": 0, "name": names[0]}, {"index": 1, "name": names[1]}
+        ]})
+    };
+    let mut vec_decl = vec_decl_json();
+    vec_decl["generics"] = params(["T", "A"]);
+    let mut map_values =
+        type_decl_struct(10, &["std", "collections", "hash", "map", "Values"], vec![]);
+    map_values["generics"] = params(["K", "V"]);
     let file = mir_json::krate(
         "fixture",
         serde_json::json!({"type_decls": [
-            vec_decl_json(),
+            vec_decl,
             type_decl_struct(1, &["a", "ffi", "S"], vec![]),
             type_decl_struct(2, &["b", "ffi", "S"], vec![]),
             type_decl_struct(3, &["a", "ffi", "Slot"], vec![]),
@@ -2266,6 +2276,7 @@ fn raw_struct_pointer_vec_item_keeps_the_pointee_identity() {
                 0,
                 named_adt(1, vec![holder_type_var()]),
             ),
+            map_values,
         ]}),
     );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
@@ -2325,6 +2336,11 @@ fn raw_struct_pointer_vec_item_keeps_the_pointee_identity() {
                 vec![named_adt(7, vec![]), named_adt(7, vec![])],
             )],
             "a::ffi::S<alloc::vec::Vec<alloc::alloc::Global>>",
+        ),
+        (
+            1,
+            vec![named_adt(10, vec![usize_ty(), named_adt(7, vec![])])],
+            "a::ffi::S<std::collections::hash::map::Values<usize,alloc::alloc::Global>>",
         ),
         (1, vec![], "a::ffi::S<2>"),
         (1, vec![], "a::ffi::S<4>"),

@@ -24958,26 +24958,32 @@ pub(in crate::front::mir) fn render_adt_type_args<'a>(
 
 /// Drop the default allocator and hasher of a standard container.
 ///
-/// The allocator is the last type parameter of `Vec<T, A>`, `Box<T, A>` and
-/// `HashMap<K, V, S, A>`, and the hasher the one before it, or the last one of
-/// a declaration without an allocator. The same type in another position, or
-/// as the argument of any other declaration, tells two types apart
-/// (`lltype.py` `LowLevelType.__eq__`).
+/// The declaration names the two parameters: `Vec<T, A>`,
+/// `HashMap<K, V, S, A>`. The same type in another position, or as the
+/// argument of any other declaration, tells two types apart (`lltype.py`
+/// `LowLevelType.__eq__`).
 fn drop_std_default_args(
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &Llbc,
     args: &mut Vec<String>,
 ) {
-    let std_container = type_decl_ref_adt_id(adt)
-        .and_then(|id| llbc.type_by_id(id))
-        .and_then(|td| td.item_meta.name_path_str().split_once("::"))
-        .is_some_and(|(root, _)| matches!(root, "alloc" | "std" | "hashbrown"));
-    if !std_container {
+    let Some(td) = type_decl_ref_adt_id(adt).and_then(|id| llbc.type_by_id(id)) else {
+        return;
+    };
+    let root = td.item_meta.name_path_str().split("::").next();
+    if !matches!(root, Some("alloc" | "std")) {
         return;
     }
-    for default in ["alloc::alloc::Global", "std::hash::random::RandomState"] {
-        if args.len() > 1 {
-            args.pop_if(|last| last == default);
+    let mut slots = [
+        (td.param_counts.allocator, "alloc::alloc::Global"),
+        (td.param_counts.hasher, "std::hash::random::RandomState"),
+    ];
+    slots.sort_unstable_by_key(|(slot, _)| std::cmp::Reverse(*slot));
+    for (slot, default) in slots {
+        if let Some(slot) = slot
+            && args.get(slot).is_some_and(|arg| arg == default)
+        {
+            args.remove(slot);
         }
     }
 }

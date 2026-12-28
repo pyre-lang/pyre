@@ -984,7 +984,9 @@ pub(crate) fn raw_pointer_lltype(
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
     use crate::translator::rtyper::lltypesystem::lltype::GcKind;
 
-    let registry = registry?;
+    // `void *` is one type with or without declarations.
+    let undeclared = crate::front::StructFieldRegistry::default();
+    let registry = registry.unwrap_or(&undeclared);
     let pointer = crate::front::typestr::borrowed_pointer_word(pointer);
     let pointee = pointer
         .strip_prefix("*mut ")
@@ -2053,7 +2055,9 @@ fn field_spelling_lltype(
             return crate::translator::rtyper::lltypesystem::rffi::CCHARP.clone();
         }
         // `rffi.py` `VOIDP` / `VOIDPP`: a `void *` field is the same `Ptr`
-        // that a null or a cast of that type carries.
+        // that a null or a cast of that type carries. `*const c_void` is
+        // `VOIDP` too: Rust coerces `*mut T` to `*const T` without a cast,
+        // and `CONST_VOIDP` differs only in how C renders it.
         if is_c_void_leaf_spelling(&pointee) {
             return crate::translator::rtyper::lltypesystem::rffi::VOIDP.clone();
         }
@@ -3131,15 +3135,19 @@ fn lookup_immutable_fields_identity<'a>(
     None
 }
 
-/// Pointer-free `c_void` / `core::ffi::c_void` leaf (`rffi.py` VOIDP
-/// pointee). A VOIDPP spelling still ends with `::c_void` after one
-/// `*mut` peel.
+/// Pointer-free `c_void` (`rffi.py` VOIDP pointee): the leaf, or a full path
+/// that `core`, `std` or `libc` gives it. A type of another module named
+/// `c_void` is that type. A VOIDPP spelling still holds a
+/// pointer after one `*mut` peel.
 pub(crate) fn is_c_void_leaf_spelling(ty: &str) -> bool {
-    let t = ty.trim();
-    if t.contains('*') {
-        return false;
-    }
-    t == "c_void" || t.ends_with("::c_void")
+    matches!(
+        ty.trim(),
+        "c_void"
+            | "core::ffi::c_void"
+            | "std::ffi::c_void"
+            | "std::os::raw::c_void"
+            | "libc::c_void"
+    )
 }
 
 impl Bookkeeper {
