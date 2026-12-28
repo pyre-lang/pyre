@@ -2683,6 +2683,20 @@ mod tests {
         assert!(*passed == kept || raising.inputargs.contains(passed));
     }
 
+    /// Pass one argument in the call of `caller`.
+    fn pass_one(caller: &mut FunctionGraph) {
+        for op in &mut caller.blocks[caller.startblock.0].operations {
+            if let OpKind::Call { args, .. } = &mut op.kind {
+                args.push(crate::model::LinkArg::Const(
+                    crate::flowspace::model::Constant::new(
+                        crate::flowspace::model::ConstValue::Int(1),
+                    )
+                    .into(),
+                ));
+            }
+        }
+    }
+
     /// The callee takes some exceptions of a call that has no graph. Another
     /// one would leave the caller past its handler.
     #[test]
@@ -2699,15 +2713,7 @@ mod tests {
             cc.register_function_graph(CallPath::from_segments(["marked"]), callee);
             cc.find_all_graphs_for_tests();
             let (mut caller, ..) = guarded_caller("marked");
-            for op in &mut caller.blocks[caller.startblock.0].operations {
-                if let OpKind::Call { args, .. } = &mut op.kind {
-                    args.push(crate::model::LinkArg::Const(
-                        crate::flowspace::model::Constant::new(
-                            crate::flowspace::model::ConstValue::Int(1),
-                        ),
-                    ));
-                }
-            }
+            pass_one(&mut caller);
             let result = inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone());
             assert_eq!(result.is_err(), fails, "{result:?}");
         }
@@ -2735,6 +2741,7 @@ mod tests {
         cc.register_function_graph(CallPath::from_segments(["marked"]), callee);
         cc.find_all_graphs_for_tests();
         let (mut caller, ..) = guarded_caller("marked");
+        pass_one(&mut caller);
         assert_eq!(
             inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()).unwrap(),
             1
