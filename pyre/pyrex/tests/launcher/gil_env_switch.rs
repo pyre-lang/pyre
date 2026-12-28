@@ -255,25 +255,30 @@ import time
 
 ev = threading.Event()
 finalizer_started = False
+started = threading.Lock()
+started.acquire()
+main_waits = False
 finalizer_on_worker = False
 wait_result = None
 worker = None
-worker_ready = False
 
 class C:
     def __del__(self):
         global finalizer_started, finalizer_on_worker, wait_result
+        if finalizer_started:
+            return
         finalizer_on_worker = threading.current_thread() is worker
         finalizer_started = True
+        started.release()
         wait_result = ev.wait(30)
 
 def handle_usr1(signum, frame):
     ev.set()
 
 def run():
-    global worker_ready
     gc.collect()
-    worker_ready = True
+    while not main_waits:
+        time.sleep(0.001)
     time.sleep(0.1)
     while not finalizer_started:
         obj = C()
@@ -284,11 +289,9 @@ def run():
 signal.signal(signal.SIGUSR1, handle_usr1)
 worker = threading.Thread(target=run)
 worker.start()
-while not worker_ready:
-    time.sleep(0.001)
-time.sleep(2)
-while not finalizer_started:
-    time.sleep(0.001)
+# A thread blocked in acquire runs no bytecode, so no finalizer either.
+main_waits = True
+started.acquire()
 os.kill(os.getpid(), signal.SIGUSR1)
 worker.join()
 print(wait_result if finalizer_on_worker else "wrong-thread")
