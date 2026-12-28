@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::object_array::{
     TYPED_ITEMS_BLOCK_ITEMS_OFFSET, TypedItemsBlock, alloc_typed_items_block,
     dealloc_typed_items_block, gc_float_array_gc_type_id, grow_float_items_block,
-    try_alloc_typed_items_block, typed_items_block_capacity,
+    typed_items_block_capacity,
 };
 
 pub const FLOAT_ARRAY_INLINE_CAP: usize = 4;
@@ -91,38 +91,6 @@ impl FloatArray {
             std::ptr::copy_nonoverlapping(values.as_ptr(), arr.base(), len);
         }
         arr
-    }
-
-    /// `ll_mul` / `ll_mul_loop`: `erase(l * times)` into one items array.
-    /// `length == 1` is `ll_alloc_and_set`; otherwise the non-gcptr doubling
-    /// copy (`f64` items hold no GC pointers).
-    pub fn from_repeated(src: &[f64], times: usize) -> Option<Self> {
-        let length = src.len();
-        let resultlen = length.checked_mul(times)?;
-        if resultlen == 0 {
-            return Some(Self::empty());
-        }
-        let arr = Self {
-            block: unsafe { try_alloc_typed_items_block(resultlen, gc_float_array_gc_type_id())? },
-            len: crate::object_array::length_cell(resultlen),
-        };
-        unsafe {
-            if length == 1 {
-                std::slice::from_raw_parts_mut(arr.base(), resultlen).fill(src[0]);
-            } else {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), arr.base(), length);
-                let mut j = length;
-                while j < resultlen {
-                    let copy_length = std::cmp::min(resultlen - j, j);
-                    // `copy_length <= j`, so `res[0..copy_length]` and
-                    // `res[j..j + copy_length]` are disjoint.
-                    std::ptr::copy_nonoverlapping(arr.base(), arr.base().add(j), copy_length);
-                    j += copy_length;
-                }
-                debug_assert_eq!(j, resultlen);
-            }
-        }
-        Some(arr)
     }
 
     /// `AbstractUnwrappedStrategy.get_empty_storage(sizehint)` for floats.
@@ -389,22 +357,6 @@ impl IndexMut<usize> for FloatArray {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn from_repeated_matches_naive_repeat() {
-        for length in [2usize, 3] {
-            let src: Vec<f64> = (0..length as i64).map(|n| n as f64).collect();
-            for times in [0usize, 1, 2, 5, 7] {
-                let expected: Vec<f64> = src.repeat(times);
-                let arr = FloatArray::from_repeated(&src, times).unwrap();
-                assert_eq!(
-                    arr.as_slice(),
-                    expected.as_slice(),
-                    "length={length} times={times}"
-                );
-            }
-        }
-    }
 
     #[test]
     fn remove_shifts_tail_left() {

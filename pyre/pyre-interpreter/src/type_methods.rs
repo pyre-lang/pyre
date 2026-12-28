@@ -658,81 +658,18 @@ pub(crate) fn list_extend_items(
 }
 
 /// `listobject.py ListStrategy._extend_from_list`, a per-strategy storage
-/// copy (`l += ...`) the JIT calls rather than inlines.  The
-/// `dont_look_inside` call target gives that residual call a real fnaddr,
-/// which the descent scan of `descr_init` requires of every helper it can
-/// reach.
-#[majit_macros::dont_look_inside]
+/// copy (`l += ...`).
 fn extend_from_list(mut list: PyObjectRef, mut other: PyObjectRef) -> Result<(), crate::PyError> {
     unsafe {
-        // BaseRangeListStrategy.extend switches its receiver before even
-        // an empty donor is examined. Keep both operands rooted across
-        // that materialisation and the append loop it feeds.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let root_base = pyre_object::gc_roots::pin_roots(&[list, other]);
-        list = pyre_object::listobject::w_list_materialize_range(list);
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && list.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        other = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
-        let n = w_list_len(other);
-        // [3.15-spec] `list_extend_fast`: empty iterable is a no-op and does
-        // not go through `list_ass_slice_lock_held` / `list_clear`.
-        if n == 0 {
-            return Ok(());
-        }
-        // list_preallocate_exact sizes the emulated allocation for both arms.
-        pyre_object::listobject::w_list_reserve_for_extend(list, n);
-        // The reservation can allocate (the sizehint cell, a resized backing).
-        list = pyre_object::gc_roots::shadow_stack_get(root_base);
-        other = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
-        if matches!(
-            pyre_object::listobject::w_list_strategy(list),
-            pyre_object::listobject::ListStrategy::Empty
-                | pyre_object::listobject::ListStrategy::Size
-        ) {
-            // EmptyListStrategy._extend_from_list (SizeListStrategy inherits
-            // it): `w_other.copy_into(w_list)`.  The receiver adopts the
-            // donor's strategy with a copy of its storage -- a range donor
-            // shares its immutable erased tuple -- instead of appending the
-            // items one by one.
-            pyre_object::listobject::w_list_setslice_mode(
-                list,
-                0,
-                0,
-                other,
-                majit_metainterp::jit::we_are_jitted(),
-            )
-            .map_err(|_| {
-                if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                    crate::runtime_ops::fetch_memory_error()
-                } else {
-                    panic!("copy_into an empty list")
-                }
-            })?;
-            return Ok(());
-        }
-        for i in 0..n {
-            list = pyre_object::gc_roots::shadow_stack_get(root_base);
-            other = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
-            match w_list_getitem(other, i as i64) {
-                Some(item) => {
-                    if pyre_object::gc_hook::gc_alloc_failed_pending() && item.is_null() {
-                        return Err(crate::runtime_ops::fetch_memory_error());
-                    }
-                    pyre_object::listobject::w_list_append_preallocated(list, item);
-                    if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                        return Err(crate::runtime_ops::fetch_memory_error());
-                    }
-                }
-                None => {
-                    // `AbstractUnwrappedStrategy._extend_from_list` stops
-                    // when wrapping the next source item fails.
-                    if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                        return Err(crate::runtime_ops::fetch_memory_error());
-                    }
-                }
+        pyre_object::with_roots!(list, other => {
+            if pyre_object::gil_ready::gil_ready_word() != 0 {
+                pyre_object::listobject::w_list_extend_from_list(list, other)
+            } else {
+                pyre_object::listobject::w_list_extend_from_list_inner(list, other)
             }
+        });
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
         }
     }
     Ok(())
@@ -1163,32 +1100,14 @@ pub fn descr_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     arity_no_args(args, "copy")?;
     let mut list = args[0];
     unsafe {
-        if let Some(clone) = pyre_object::with_roots!(list =>
-            pyre_object::listobject::w_list_clone_if_shared_strategy(list)
-        ) {
-            return crate::runtime_ops::obj_or_memory_error(clone);
-        }
-        let n = w_list_len(list);
-        let _roots = pyre_object::gc_roots::push_roots();
-        let list_slot = pyre_object::gc_roots::pin_roots(&[list]);
-        let items_base = pyre_object::gc_roots::shadow_stack_len();
-        let mut fetched = 0usize;
-        for i in 0..n {
-            if let Some(item) =
-                w_list_getitem(pyre_object::gc_roots::shadow_stack_get(list_slot), i as i64)
-            {
-                let _ = pyre_object::gc_roots::pin_root(item);
-                fetched += 1;
+        let cloned = pyre_object::with_roots!(list => {
+            if pyre_object::gil_ready::gil_ready_word() != 0 {
+                pyre_object::listobject::w_list_clone(list)
+            } else {
+                pyre_object::listobject::w_list_clone_inner(list)
             }
-        }
-        let mut items = Vec::new();
-        items
-            .try_reserve_exact(fetched)
-            .map_err(|_| crate::builtins::reservation_failed())?;
-        for i in 0..fetched {
-            items.push(pyre_object::gc_roots::shadow_stack_get(items_base + i));
-        }
-        crate::runtime_ops::obj_or_memory_error(w_list_new(items))
+        });
+        crate::runtime_ops::obj_or_memory_error(cloned)
     }
 }
 

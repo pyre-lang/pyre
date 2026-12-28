@@ -17672,15 +17672,15 @@ fn handle<Sym: WalkSym>(
                             if tid == 0 || majit_ir::descr::array_tid_is_unresolved(tid) {
                                 None
                             } else {
+                                // A refused array leaves the result unbound;
+                                // the interpreter then raises MemoryError.
                                 let p = unsafe {
-                                    pyre_object::object_array::alloc_typed_items_block_nursery(
+                                    pyre_object::object_array::try_alloc_typed_items_block_nursery(
                                         cap, tid,
                                     )
                                 };
-                                if p.is_null() {
-                                    None
-                                } else {
-                                    // `alloc_typed_items_block_nursery` stores
+                                p.map(|p| {
+                                    // `try_alloc_typed_items_block_nursery` stores
                                     // `cap.max(1)` (other callers keep that).
                                     // `bh_new_array` / `execute_new_array_clear`
                                     // use the requested length; 0 stays 0.
@@ -17692,8 +17692,8 @@ fn handle<Sym: WalkSym>(
                                         }
                                         (*p).capacity = cap;
                                     }
-                                    Some(p as *mut u8)
-                                }
+                                    p as *mut u8
+                                })
                             }
                         }
                     } else {

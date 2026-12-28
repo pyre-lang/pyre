@@ -7937,6 +7937,16 @@ crate::builtin_wrapper_descriptor!(
     __majit_wrap_list_descr_len
 );
 
+/// `listobject.py W_ListObject.descr_copy`, exposed through `interp2app`.
+pub fn __majit_wrap_list_descr_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    crate::type_methods::descr_copy(args)
+}
+
+crate::builtin_wrapper_descriptor!(
+    __majit_builtin_wrapper_target_list_descr_copy,
+    __majit_wrap_list_descr_copy
+);
+
 /// `listobject.py W_ListObject.descr_extend` / `ListStrategy.extend`.
 /// `list.__init__` calls this after `clear`, so a traced `list(iterable)`
 /// only stays a residual when this dispatcher is missing from the PBC family.
@@ -8147,7 +8157,7 @@ fn init_list_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "copy",
-            make_builtin_function_with_arity("copy", crate::type_methods::descr_copy, 1)
+            make_builtin_function_with_arity("copy", __majit_wrap_list_descr_copy, 1)
         )
     };
     unsafe {

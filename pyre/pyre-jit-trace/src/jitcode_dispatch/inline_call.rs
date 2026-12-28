@@ -2497,8 +2497,7 @@ fn log_descent_unlowered_helper_blockers(jitcode_index: usize) {
 /// A body is walked at most once per entry-effect state rather than once per
 /// path reaching it.  Both are sound for a set, but re-walking runs this
 /// body-wide fixpoint once per path through the callee DAG, which does not
-/// terminate in practice: the whole-body census next door survives the same
-/// shape only because its per-body cost is one linear decode.
+/// terminate in practice.
 fn collect_descent_effect_aware_blockers(
     jitcode_index: usize,
     entry_effect: bool,
@@ -2582,6 +2581,8 @@ fn record_reachable_blocker(out: &mut Vec<(i64, bool)>, blocker: i64, effect: bo
 
 /// Collect the distinct symbolic funcboxes in a body's decoded byte stream and
 /// in the bodies named by its `inline_call_*` instructions, in byte order.
+/// The result is a set, so each body is decoded once however many paths of the
+/// callee DAG reach it.
 fn collect_descent_unlowered_helper_blockers(
     jitcode_index: usize,
     seen: &mut Vec<usize>,
@@ -2642,7 +2643,6 @@ fn collect_descent_unlowered_helper_blockers(
         }
         pc = d.next_pc;
     }
-    seen.pop();
     blockers
 }
 

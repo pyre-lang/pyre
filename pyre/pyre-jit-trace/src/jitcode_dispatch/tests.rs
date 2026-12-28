@@ -3709,6 +3709,37 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
     );
 }
 
+/// `list_concat` and `extend_from_list` enter `ll_extend` after `ll_copy` has
+/// already written storage. `numbered_helper_callee_must_residualize` then
+/// turns the call into a residual when any path of the body, the overflow arm
+/// included, reaches a call without an address.
+#[test]
+fn list_storage_bodies_do_not_reach_a_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _ = crate::jitcode_runtime::all_jitcodes();
+    crate::jitcode_runtime::install_global_build_descr_pool();
+    for name in [
+        "ll_extend_int",
+        "ll_extend_float",
+        "ll_extend_items",
+        "ll_mul_int",
+        "ll_mul_float",
+        "ll_mul_items",
+        "strategy_capacity",
+        "copy_into",
+        "copy_into_int",
+        "copy_into_float",
+        "copy_into_items",
+        "list_resize_target",
+    ] {
+        let jitcode = named_jitcode(name).unwrap_or_else(|| panic!("jitcode {name}"));
+        assert!(
+            !super::inline_call::helper_resume_reaches_blocker(jitcode.index(), 0, None),
+            "{name} must not reach a blocker",
+        );
+    }
+}
+
 /// `os_lock.py acquire_timed` is a nameable graph (`call.py getfunctionptr`).
 /// `W_RLock::acquire` residuals that wait as `bhimpl_residual_call_*` on a
 /// real funcptr, so a numbered after-poll resume (`acquire@` trailing live)
