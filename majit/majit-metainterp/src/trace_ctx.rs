@@ -7646,7 +7646,8 @@ impl TraceCtx {
                 0,
             );
             self.heapcache_getfield_now_known(vable_opref, field_index, op);
-            return (op, live);
+            // The record can move the loaded object; the box follows it.
+            return (op, self.box_value(op));
         }
         // pyjitpl.py:1170,1177,1184,1228 — the reader asserts the shadow is
         // coherent; it never repairs it.
@@ -7915,7 +7916,6 @@ impl TraceCtx {
         fdescr: DescrRef,
         adescr: DescrRef,
     ) -> (OpRef, Option<Value>) {
-        let concrete = self.concrete_of_opref(vable_opref);
         if nonstandard {
             // arraybox = self.opimpl_getfield_gc_r(box, fdescr)
             // return self.opimpl_getarrayitem_gc_i(arraybox, indexbox, adescr)
@@ -7954,7 +7954,8 @@ impl TraceCtx {
             None,
             0,
         );
-        self.stamp_vable_array_base(array_opref, concrete, &fdescr);
+        let vable_concrete = self.concrete_of_opref(vable_opref);
+        self.stamp_vable_array_base(array_opref, vable_concrete, &fdescr);
         let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
         if let Ok(item_index) = usize::try_from(index_runtime_value) {
             self.vable_getarrayitem_int_vable(array_opref, &fdescr, item_index, adescr)
@@ -8137,7 +8138,6 @@ impl TraceCtx {
         fdescr: DescrRef,
         adescr: DescrRef,
     ) -> (OpRef, Option<Value>) {
-        let concrete = self.concrete_of_opref(vable_opref);
         if nonstandard {
             // `_do_getarrayitem_gc_any` returns the heapcache box on a hit and
             // records nothing. A fresh `GetarrayitemGcR` is what
@@ -8213,7 +8213,8 @@ impl TraceCtx {
             None,
             0,
         );
-        self.stamp_vable_array_base(array_opref, concrete, &fdescr);
+        let vable_concrete = self.concrete_of_opref(vable_opref);
+        self.stamp_vable_array_base(array_opref, vable_concrete, &fdescr);
         let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
         let result = if let Ok(item_index) = usize::try_from(index_runtime_value) {
             self.vable_getarrayitem_ref_vable(array_opref, &fdescr, item_index, adescr)
@@ -8273,7 +8274,6 @@ impl TraceCtx {
         fdescr: DescrRef,
         adescr: DescrRef,
     ) -> (OpRef, Option<Value>) {
-        let concrete = self.concrete_of_opref(vable_opref);
         if nonstandard {
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             self.stamp_nonstandard_vable_array_base_if_missing(vable_opref, array_opref, &fdescr);
@@ -8304,7 +8304,8 @@ impl TraceCtx {
             None,
             0,
         );
-        self.stamp_vable_array_base(array_opref, concrete, &fdescr);
+        let vable_concrete = self.concrete_of_opref(vable_opref);
+        self.stamp_vable_array_base(array_opref, vable_concrete, &fdescr);
         let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
         if let Ok(item_index) = usize::try_from(index_runtime_value) {
             self.vable_getarrayitem_float_vable(array_opref, &fdescr, item_index, adescr)
@@ -8732,14 +8733,13 @@ impl TraceCtx {
             _ => None,
         };
         let array_ptr = array_ptr.or_else(|| {
-            let frame_ptr = if vable_struct_ptr != 0 {
-                Some(vable_struct_ptr)
-            } else {
-                match self.concrete_of_opref(vable_opref) {
-                    Some(Value::Ref(r)) => live_gc_ptr(r),
-                    _ => None,
-                }
-            }?;
+            // The array read above may have been recorded after the caller read
+            // `vable_struct_ptr`; the box follows a frame that moved.
+            let frame_ptr = match self.concrete_of_opref(vable_opref) {
+                Some(Value::Ref(r)) => live_gc_ptr(r),
+                _ => None,
+            }
+            .or((vable_struct_ptr != 0).then_some(vable_struct_ptr))?;
             let record_descr = self.vable_array_record_descr(fdescr);
             match self.field_sanity_load(frame_ptr, &record_descr, Type::Ref) {
                 Some(Value::Ref(r)) => live_gc_ptr(r),

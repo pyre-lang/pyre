@@ -69,6 +69,9 @@ def once(i):
     f = open(path, 'r', encoding='utf-8', newline='\n')
     line = f.readline()
     pos = f.tell()
+    tells = [f.tell() for _ in range(40)]
+    if tells != [pos] * 40:
+        raise SystemExit('textio tell %r %r' % (pos, tells))
     f.seek(0)
     allt = f.read()
     f.close()
@@ -123,5 +126,11 @@ fn default_nursery_io_file_read_seek() {
 
 #[test]
 fn small_nursery_io_file_read_seek() {
-    assert_eq!(run("64k", &[("PYPY_GC_NURSERY", "64K")]), "80");
+    assert_eq!(
+        run(
+            "64k",
+            &[("PYPY_GC_NURSERY", "64K"), ("MAJIT_GC_NURSERY_POISON", "1")]
+        ),
+        "80"
+    );
 }

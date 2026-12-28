@@ -67,6 +67,21 @@ impl CanonicalCallArgs {
     }
 }
 
+/// The Ref arguments of a call, read from their boxes when the call is made
+/// (`executor.execute_varargs` reads `box.getref_base()`).
+/// `vable_and_vrefs_before_residual_call` records the force token, and
+/// recording can move an object whose address was read before it.
+fn live_ref_args(ctx: &TraceCtx, args: &[OpRef], arg_types: &[Type]) -> CallI64s {
+    args.iter()
+        .zip(arg_types)
+        .filter(|&(_, &ty)| ty == Type::Ref)
+        .map(|(&arg, _)| {
+            ctx.box_bits(arg)
+                .expect("jitcode concrete ref argument was uninitialized")
+        })
+        .collect()
+}
+
 /// One `pyjitpl.py` `_get_opimpl_method` handler.
 /// `MetaInterpStaticData.opcode_implementations` is a table of these,
 /// filled by `setup_insns`.
@@ -4838,7 +4853,22 @@ where
         self.clear_exception();
         // pyjitpl.py — vrefs walk + vinfo stamp before the call.
         ctx.vrefs_before_residual_call();
+        // The greens have no box here; hold them while the force token is recorded.
+        let green_refs: Vec<_> = green_values
+            .get(n_green_i..n_green_i + n_green_r)
+            .unwrap_or_default()
+            .iter()
+            .map(|&addr| (addr, crate::opencoder::pin_gc_addr(addr as usize)))
+            .collect();
         let active_vable = self.prepare_standard_virtualizable_before_residual_call(ctx);
+        if use_portal_reds {
+            portal_raw_r.clear();
+            portal_raw_r.extend(green_refs.iter().map(|(addr, pin)| match pin {
+                Some(pin) => pin.get().0 as i64,
+                None => *addr,
+            }));
+            portal_raw_r.extend(live_ref_args(ctx, &args, &arg_types));
+        }
         // Concrete: opcode reds call `portal_runner_adr` through the same
         // `bh_call_*_by_classes` the `BC_RESIDUAL_CALL_*` handlers use
         // (`do_residual_call` / `cpu.bh_call_*`). Greens-only keeps the

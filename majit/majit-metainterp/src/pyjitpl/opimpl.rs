@@ -489,11 +489,10 @@ where
         else {
             return TraceAction::Abort;
         };
-        // Concrete struct pointer for pyjitpl.py MIFrame._nonstandard_virtualizable
-        // cache-hit sanity check (plumbing;
-        // wires the check itself).
-        let vable_struct_ptr = self.read_ref_reg(ctx, vable_reg).1;
         let nonstandard = self.nonstandard_virtualizable(ctx, opcode_pc, vable_opref, &fielddescr);
+        // `executor.execute` reads `box.getref_base()`. The decision above
+        // records, and recording can move the frame, so read the address here.
+        let vable_struct_ptr = self.read_ref_reg(ctx, vable_reg).1;
         let (opref, value) = ctx.vable_getfield_int_checked(
             nonstandard,
             self.cpu.as_ref(),
@@ -524,8 +523,8 @@ where
         else {
             return TraceAction::Abort;
         };
-        let vable_struct_ptr = self.read_ref_reg(ctx, vable_reg).1;
         let nonstandard = self.nonstandard_virtualizable(ctx, opcode_pc, vable_opref, &fielddescr);
+        let vable_struct_ptr = self.read_ref_reg(ctx, vable_reg).1;
         let (opref, value) = ctx.vable_getfield_ref_checked(
             nonstandard,
             self.cpu.as_ref(),
@@ -556,8 +555,8 @@ where
         else {
             return TraceAction::Abort;
         };
-        let vable_struct_ptr = self.read_ref_reg(ctx, vable_reg).1;
         let nonstandard = self.nonstandard_virtualizable(ctx, opcode_pc, vable_opref, &fielddescr);
+        let vable_struct_ptr = self.read_ref_reg(ctx, vable_reg).1;
         let (opref, value) = ctx.vable_getfield_float_checked(
             nonstandard,
             self.cpu.as_ref(),
@@ -1934,8 +1933,9 @@ where
         else {
             return TraceAction::Abort;
         };
-        let (value, concrete) = self.read_ref_reg(ctx, src);
         let nonstandard = self.nonstandard_virtualizable(ctx, opcode_pc, vable_opref, &fielddescr);
+        // Read after the decision: recording it can move the stored object.
+        let (value, concrete) = self.read_ref_reg(ctx, src);
         let _write = ctx.vable_setfield_checked(
             nonstandard,
             vable_opref,
@@ -3398,8 +3398,8 @@ where
         else {
             return TraceAction::Abort;
         };
-        let vable_struct_ptr = self.read_ref_reg(ctx, vable_reg).1;
         let nonstandard = self.nonstandard_virtualizable(ctx, opcode_pc, vable_opref, &fdescr);
+        let vable_struct_ptr = self.read_ref_reg(ctx, vable_reg).1;
         let result = ctx.vable_arraylen_vable_checked(
             nonstandard,
             self.cpu.as_ref(),
@@ -6636,6 +6636,7 @@ where
             } else {
                 None
             };
+            let raw_r = live_ref_args(ctx, args, arg_types);
             // 2. concrete execute (RPython `executor.execute_varargs`
             //    → `cpu.bh_call_v`).  llmodel.py bh_call_v: a
             //    genuinely void C callee returns nothing, so route
@@ -6981,6 +6982,7 @@ where
             } else {
                 None
             };
+            let raw_r = live_ref_args(ctx, args, arg_types);
             // Concrete execute via `bh_call_i_with_descr` — RPython
             // `executor.execute_varargs` → `cpu.bh_call_i(..., descr)`.
             // The null target already returned.
@@ -7367,6 +7369,7 @@ where
             } else {
                 None
             };
+            let raw_r = live_ref_args(ctx, args, arg_types);
             let concrete = unsafe {
                 majit_backend::call_stub::bh_call_i_by_classes(
                     concrete_ptr as usize,
@@ -7668,6 +7671,7 @@ where
             } else {
                 None
             };
+            let raw_r = live_ref_args(ctx, args, arg_types);
             let concrete = unsafe {
                 majit_backend::call_stub::bh_call_f_by_classes(
                     concrete_ptr as usize,
@@ -7875,6 +7879,7 @@ where
         //    the virtualizable.
         ctx.vrefs_before_residual_call();
         let active_vable = self.prepare_standard_virtualizable_before_residual_call(ctx);
+        let raw_r = live_ref_args(ctx, &args, &arg_types);
         // 3. execute, tp == 'v'. The null target already returned.
         unsafe {
             majit_backend::call_stub::bh_call_v_by_classes(
@@ -8513,6 +8518,7 @@ where
         };
         ctx.vrefs_before_residual_call();
         let active_vable = self.prepare_standard_virtualizable_before_residual_call(ctx);
+        let raw_r = live_ref_args(ctx, &args, &arg_types);
         let concrete = unsafe {
             majit_backend::call_stub::bh_call_i_by_classes(
                 concrete_ptr as usize,
@@ -8653,6 +8659,7 @@ where
         };
         ctx.vrefs_before_residual_call();
         let active_vable = self.prepare_standard_virtualizable_before_residual_call(ctx);
+        let raw_r = live_ref_args(ctx, &args, &arg_types);
         // tp == 'r' — leftover wrappers use `bh_call_i_by_classes`.
         let concrete = unsafe {
             majit_backend::call_stub::bh_call_i_by_classes(
@@ -8917,6 +8924,7 @@ where
         };
         ctx.vrefs_before_residual_call();
         let active_vable = self.prepare_standard_virtualizable_before_residual_call(ctx);
+        let raw_r = live_ref_args(ctx, &args, &arg_types);
         // tp == 'f' — leftover wrappers return packed bits via `bh_call_i`.
         let concrete = unsafe {
             majit_backend::call_stub::bh_call_i_by_classes(
@@ -9578,7 +9586,9 @@ where
             );
         }
         self.last_exception_box = Some(opref);
-        self.last_exception_value = concrete;
+        // `exc_value_box.getref_base()`: read after the guard, whose record
+        // can move the exception.
+        self.last_exception_value = self.read_ref_reg(ctx, src).1;
         self.class_of_last_exc_is_const = true;
         // `pyjitpl.py opimpl_raise` pops then `finishframe_exception`.
         // That pop is for a helper whose `raise` is `exceptblock` (no

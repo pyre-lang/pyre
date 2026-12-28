@@ -5145,7 +5145,7 @@ pub fn funccall_valuestack(
         // temporary array lowers as `newlist` and the annotator then casts
         // the list to RootScope. `make_arguments` and `dropvalues` do not
         // allocate, and `funcrun_obj` publishes the rest before its first
-        // collecting call, so the argument Vec needs no loop here
+        // collecting call, so the argument array needs no loop here
         // (`function.py funccall_valuestack` has none; a pin loop in this
         // graph is `loop-without-unroll_safe` under `access_directly`).
         let pair_base = pyre_object::gc_roots::shadow_stack_len();
@@ -5164,7 +5164,7 @@ pub fn funccall_valuestack(
         return crate::gateway::BuiltinCodePassThroughArguments1::funcrun_obj(
             code,
             w_obj,
-            args.arguments_w,
+            args.arguments_w_gc,
         );
     }
 

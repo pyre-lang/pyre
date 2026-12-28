@@ -9102,6 +9102,11 @@ impl<M: Clone> MetaInterp<M> {
         self.with_ctx_and_frames(|ctx, frames| {
             let nonstandard =
                 Self::nonstandard_on_frames(ctx, frames, pc, vable_opref, &fielddescr);
+            // The decision records, and recording can move the frame.
+            let vable_struct_ptr = ctx
+                .box_bits(vable_opref)
+                .filter(|_| vable_struct_ptr != 0)
+                .unwrap_or(vable_struct_ptr);
             ctx.vable_getfield_int_checked(
                 nonstandard,
                 cpu.as_ref(),
@@ -9124,6 +9129,11 @@ impl<M: Clone> MetaInterp<M> {
         self.with_ctx_and_frames(|ctx, frames| {
             let nonstandard =
                 Self::nonstandard_on_frames(ctx, frames, pc, vable_opref, &fielddescr);
+            // The decision records, and recording can move the frame.
+            let vable_struct_ptr = ctx
+                .box_bits(vable_opref)
+                .filter(|_| vable_struct_ptr != 0)
+                .unwrap_or(vable_struct_ptr);
             ctx.vable_getfield_ref_checked(
                 nonstandard,
                 cpu.as_ref(),
@@ -9146,6 +9156,11 @@ impl<M: Clone> MetaInterp<M> {
         self.with_ctx_and_frames(|ctx, frames| {
             let nonstandard =
                 Self::nonstandard_on_frames(ctx, frames, pc, vable_opref, &fielddescr);
+            // The decision records, and recording can move the frame.
+            let vable_struct_ptr = ctx
+                .box_bits(vable_opref)
+                .filter(|_| vable_struct_ptr != 0)
+                .unwrap_or(vable_struct_ptr);
             ctx.vable_getfield_float_checked(
                 nonstandard,
                 cpu.as_ref(),

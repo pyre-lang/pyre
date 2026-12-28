@@ -245,7 +245,7 @@ impl Drop for TraceOpsBuf {
     }
 }
 
-fn pin_gc_addr(addr: usize) -> Option<majit_gc::shadow_stack::OwnerRootGuard> {
+pub(crate) fn pin_gc_addr(addr: usize) -> Option<majit_gc::shadow_stack::OwnerRootGuard> {
     let addr = majit_gc::gc_current_object_address(addr);
     (addr != 0 && majit_gc::gc_owns_object(addr))
         .then(|| majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(addr)))

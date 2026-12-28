@@ -1039,27 +1039,31 @@ impl Arguments {
         names_is_some: bool,
         values_is_some: bool,
     ) -> Result<(), crate::PyError> {
-        self.arguments_w_gc = freeze_one_gc_array(args_base, n_args);
-        if self.arguments_w_gc.is_null() {
+        let arguments_w_gc = freeze_one_gc_array(args_base, n_args);
+        if arguments_w_gc.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
         let args_gc_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::publish_roots(&[self.arguments_w_gc as PyObjectRef]);
-        self.keyword_names_w_gc = freeze_one_gc_array(names_base, n_names);
-        if self.keyword_names_w_gc.is_null() {
+        let _ = pyre_object::gc_roots::publish_roots(&[arguments_w_gc as PyObjectRef]);
+        let keyword_names_w_gc = freeze_one_gc_array(names_base, n_names);
+        if keyword_names_w_gc.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
         let names_gc_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::publish_roots(&[self.keyword_names_w_gc as PyObjectRef]);
-        self.keywords_w_gc = freeze_one_gc_array(values_base, n_values);
-        if self.keywords_w_gc.is_null() {
+        let _ = pyre_object::gc_roots::publish_roots(&[keyword_names_w_gc as PyObjectRef]);
+        let keywords_w_gc = freeze_one_gc_array(values_base, n_values);
+        if keywords_w_gc.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
         let keywords_gc_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::publish_roots(&[self.keywords_w_gc as PyObjectRef]);
+        let _ = pyre_object::gc_roots::publish_roots(&[keywords_w_gc as PyObjectRef]);
         // Each header was published before the next `alloc_mro_block_gc`;
         // one `normalize_published_run` before the slot reads.
         pyre_object::gc_roots::normalize_roots(args_gc_slot, 3);
+        // A trace passes an `Arguments` that is a GC object and may be old, and the arrays are young.
+        pyre_object::gc_hook::gc_store_write_barrier_if_owned(
+            self as *mut Self as pyre_object::gc_hook::GCREF,
+        );
         self.arguments_w_gc = gcarray_from_slot(args_gc_slot);
         self.keyword_names_w_gc = gcarray_from_slot(names_gc_slot);
         self.keywords_w_gc = gcarray_from_slot(keywords_gc_slot);
@@ -1124,6 +1128,26 @@ impl Arguments {
         )
     }
 
+    /// A minor collection updates the array and not the words of the `Vec`, so
+    /// code that a trace calls reads the array; the caller roots the array if
+    /// it keeps the slice across a collecting call.
+    #[inline(always)]
+    pub fn args_slice(&self) -> &[PyObjectRef] {
+        unsafe { (*self.arguments_w_gc).as_slice() }
+    }
+
+    /// Keyword names from the GC array.
+    #[inline(always)]
+    pub fn keyword_names_slice(&self) -> &[PyObjectRef] {
+        unsafe { (*self.keyword_names_w_gc).as_slice() }
+    }
+
+    /// Keyword values from the GC array.
+    #[inline(always)]
+    pub fn keywords_slice(&self) -> &[PyObjectRef] {
+        unsafe { (*self.keywords_w_gc).as_slice() }
+    }
+
     /// Dispatch keyword-bearing `Arguments` through `call_with_kwargs_in_ctx_impl`
     /// from Rust so look-inside traces do not emit sequential
     /// `gcarray_from_pyobject_vec` calls over unrooted raw Vecs.
@@ -1134,17 +1158,38 @@ impl Arguments {
         &self,
         func: PyObjectRef,
     ) -> Result<PyObjectRef, crate::PyError> {
-        let names = self.keyword_names_w.as_deref().unwrap_or(&[]);
-        let values = self.keywords_w.as_deref().unwrap_or(&[]);
+        let methodcall = self.methodcall;
+        let _roots = pyre_object::gc_roots::push_roots();
+        let base = pyre_object::gc_roots::publish_roots(&[
+            func,
+            self.arguments_w_gc as PyObjectRef,
+            self.keyword_names_w_gc as PyObjectRef,
+            self.keywords_w_gc as PyObjectRef,
+        ]);
+        pyre_object::gc_roots::normalize_roots(base, 4);
+        // The struct can move here and is not read again; the roots keep
+        // the arrays alive while the callee uses the slices.
         crate::call::call_with_kwargs_in_ctx_impl(
             crate::call::getexecutioncontext(),
-            func,
-            &self.arguments_w,
-            names,
-            values,
+            pyre_object::gc_roots::shadow_stack_get(base),
+            unsafe {
+                (*(pyre_object::gc_roots::shadow_stack_get(base + 1)
+                    as *mut pyre_object::FixedObjectArray))
+                    .as_slice()
+            },
+            unsafe {
+                (*(pyre_object::gc_roots::shadow_stack_get(base + 2)
+                    as *mut pyre_object::FixedObjectArray))
+                    .as_slice()
+            },
+            unsafe {
+                (*(pyre_object::gc_roots::shadow_stack_get(base + 3)
+                    as *mut pyre_object::FixedObjectArray))
+                    .as_slice()
+            },
             true,
             std::ptr::null_mut(),
-            self.methodcall,
+            methodcall,
         )
     }
 
@@ -1415,7 +1460,7 @@ impl Arguments {
     /// ```
     #[inline]
     pub fn firstarg(&self) -> Option<PyObjectRef> {
-        match self.arguments_w.first() {
+        match self.args_slice().first() {
             Some(&w) if !w.is_null() => Some(w),
             _ => None,
         }
@@ -1536,8 +1581,14 @@ impl Arguments {
     /// Star expansion cannot fail; a refused twin malloc still raises
     /// MemoryError.
     pub fn replace_arguments(&self, args_w: Vec<PyObjectRef>) -> Result<Self, crate::PyError> {
-        let keyword_names_w = self.keyword_names_w.clone();
-        let keywords_w = self.keywords_w.clone();
+        let keyword_names_w = self
+            .keyword_names_w
+            .as_ref()
+            .map(|_| self.keyword_names_slice().to_vec());
+        let keywords_w = self
+            .keywords_w
+            .as_ref()
+            .map(|_| self.keywords_slice().to_vec());
         // argument.py `replace_arguments` builds a new `Arguments`
         // through `__init__`, which recomputes `_jit_few_keywords`.
         let jit_few_keywords = match keyword_names_w.as_deref() {
@@ -1557,9 +1608,9 @@ impl Arguments {
     /// Residual: rtyping the copied `GCREF` words has no primitive repr.
     #[majit_macros::dont_look_inside]
     pub fn prepend(&self, w_firstarg: PyObjectRef) -> Result<Self, crate::PyError> {
-        let mut args_w = Vec::with_capacity(self.arguments_w.len() + 1);
+        let mut args_w = Vec::with_capacity(self.args_slice().len() + 1);
         args_w.push(w_firstarg);
-        args_w.extend_from_slice(&self.arguments_w);
+        args_w.extend_from_slice(self.args_slice());
         self.replace_arguments(args_w)
     }
 

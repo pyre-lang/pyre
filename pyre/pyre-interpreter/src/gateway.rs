@@ -515,7 +515,8 @@ impl BuiltinCodePassThroughArguments1 {
     /// gateway.py `BuiltinCodePassThroughArguments1.funcrun_obj`: call the
     /// builtin with `[w_obj] + args_w`.
     ///
-    /// `args` is a native Vec no root walker updates. Publish `[code]`,
+    /// `args` is the GC array of `Arguments`; its items are published here
+    /// before any collecting call. Publish `[code]`,
     /// `[w_obj]`, and `args` before any collecting call, then one
     /// `normalize` of the whole run (`RootScope::publish` /
     /// `normalize`; sequential `pin_root` queries after the first write
@@ -530,14 +531,15 @@ impl BuiltinCodePassThroughArguments1 {
     pub fn funcrun_obj(
         code: PyObjectRef,
         w_obj: PyObjectRef,
-        args: Vec<PyObjectRef>,
+        args: *mut pyre_object::FixedObjectArray,
     ) -> PyObjectRef {
+        let args = unsafe { (*args).as_slice() };
         let n_rest = args.len();
         let roots = pyre_object::gc_roots::push_roots();
         let root_base = roots.base();
         let _ = roots.publish(&[code]);
         let _ = roots.publish(&[w_obj]);
-        let args_base = roots.publish(&args);
+        let args_base = roots.publish(args);
         roots.normalize(root_base, 2 + n_rest);
         let mut live = vec![pyre_object::PY_NULL; 1 + n_rest];
         live[0] = roots.get(root_base + 1);

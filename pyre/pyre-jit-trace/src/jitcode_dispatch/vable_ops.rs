@@ -1473,7 +1473,6 @@ pub(crate) fn setfield_vable_via_metainterp<Sym: WalkSym>(
         _ => unreachable!("value_bank must be 'i', 'r' or 'f'"),
     };
     let descr = vable_static_field_descr_from_jitcode(code, op, 2, ctx)?;
-    let captured = vable_value_concrete(code, op, 1, ctx, value_bank, value).unwrap_or(Value::Void);
     let inline_field_index = ctx
         .trace_ctx
         .virtualizable_info()
@@ -1496,6 +1495,8 @@ pub(crate) fn setfield_vable_via_metainterp<Sym: WalkSym>(
     let nonstandard = with_replace_frames(ctx, |ctx| {
         walker_nonstandard_virtualizable(ctx, op.pc, obj, &descr)
     })?;
+    // Read after the decision: recording it can move the stored object.
+    let captured = vable_value_concrete(code, op, 1, ctx, value_bank, value).unwrap_or(Value::Void);
     if !nonstandard && let Some(err) = vable_store_unreconstructable(op.pc, value, captured) {
         return Err(err);
     }

@@ -1994,14 +1994,16 @@ impl W_TextIOWrapper {
             }
             Ok(value) => {
                 let _roots = pyre_object::gc_roots::push_roots();
-                let value = pyre_object::gc_roots::pin_root(value);
+                let value_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(value);
                 match super::call_method_result(
                     pyre_object::gc_roots::shadow_stack_get(decoder_slot),
                     "setstate",
                     &[pyre_object::gc_roots::shadow_stack_get(saved_slot)],
                 ) {
                     Err(error) => Err(error),
-                    Ok(_) => Ok(value),
+                    // setstate can collect, so the result is read back from its slot.
+                    Ok(_) => Ok(pyre_object::gc_roots::shadow_stack_get(value_slot)),
                 }
             }
         }
