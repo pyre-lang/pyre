@@ -5264,7 +5264,8 @@ pub unsafe fn w_list_getitems_unroll(
                     return std::ptr::null_mut();
                 }
                 items_block_set_ref(items as *mut ItemsBlock, n, w_item);
-                i += step;
+                // `i` is not read after the last item; `i += step` may wrap there.
+                i = i.wrapping_add(step);
                 n += 1;
             }
         }
@@ -10455,6 +10456,14 @@ mod tests {
             assert_eq!(w_list_physical_size(simple), None);
             assert!(w_list_resize_hint(simple, 100));
             assert_eq!(w_list_len(simple), 4);
+
+            let last = w_list_new_range(i64::MAX - 1, 2, 1);
+            let items = w_list_getitems_unroll(last, 1, false);
+            assert!(!items.is_null());
+            assert_eq!(
+                w_int_get_value(crate::object_array::items_block_get_ref(items, 0)),
+                i64::MAX - 1
+            );
         }
     }
 
