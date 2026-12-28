@@ -2742,7 +2742,7 @@ fn interrupt_main(
         ));
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if ec.is_null() || unsafe { (*ec).check_signal_action.is_none() } {
+    if ec.is_null() || unsafe { (*ec).check_signal_action.is_null() } {
         let cls = crate::builtins::lookup_exc_class("KeyboardInterrupt")
             .expect("KeyboardInterrupt must be installed");
         return Err(crate::PyError::from_type_and_value(
