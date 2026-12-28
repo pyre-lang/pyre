@@ -12382,9 +12382,8 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     // `descr_call` on a class whose `__new__` is a builtin gateway: the class
     // is the wrapper's receiver.  See `resolve_type_call_builtin_new`.
     let mut type_call_class = None;
-    // When `__init__` is also a builtin gateway (`list.__init__`) or a Python
-    // function, walk it after `__new__` and keep the instance —
-    // `typeobject.py descr_call`.
+    // When `__init__` is also a builtin gateway (`list.__init__`), walk it
+    // after `__new__` and keep the instance — `typeobject.py descr_call`.
     let mut type_call_init = None;
     // A type-dict `__call__` installed from a `BuiltinCode` is a slot wrapper:
     // the same `Function` carrier under `SLOT_WRAPPER_TYPE`, so the carrier
@@ -12453,12 +12452,7 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
                     // a later decline cannot rewind the instance.
                     if let Some(init) = tp_init {
                         let init_items = 1 + r_args.len().saturating_sub(2);
-                        // A Python `__init__` is entered as its own frame
-                        // (`MetaInterp.perform_call`), not as a gateway body.
-                        if unsafe { resolve_inlinable_callee(init) }.is_none()
-                            && let Some(why) =
-                                builtin_gateway_undescendable_reason(init, init_items)
-                        {
+                        if let Some(why) = builtin_gateway_undescendable_reason(init, init_items) {
                             if fbw_inline_diag_enabled() {
                                 eprintln!(
                                     "[builtin-inline-decline] pc={} why=type.__call__ __init__ not descendable class={} detail={}",
@@ -12478,8 +12472,8 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
             },
         }
     };
-    // An exception class reaches here only as `descr_call` with a builtin
-    // `__new__` and a resolved `__init__`; every other shape is the residual's.
+    // An exception class reaches here only as `descr_call` with both halves
+    // resolved to builtin gateways; every other shape is the residual's.
     if exception_type_call && (type_call_class.is_none() || type_call_init.is_none()) {
         return Ok(None);
     }
@@ -13050,8 +13044,7 @@ pub(crate) struct BuiltinWrapperCallSite {
     pub(crate) call_site_active: Vec<OpRef>,
 }
 
-/// `typeobject.py descr_call`'s `__init__` half, walked after `__new__`: a
-/// builtin gateway or a Python function.
+/// `typeobject.py descr_call`'s `__init__` half, walked after `__new__`.
 pub(crate) struct BuiltinWrapperTypeCallInit<'a> {
     tp_init: pyre_object::PyObjectRef,
     r_args: &'a [OpRef],
@@ -13639,29 +13632,13 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
                     // their pins before the `__init__` half uses them.
                     let mut init_arg_concretes = init.arg_concretes.to_vec();
                     refresh_pinned_concretes(&mut init_arg_concretes, init.arg_pins);
-                    let tp_init = pinned_obj(&tp_init_pin, init.tp_init);
-                    if let Some(resolved) = unsafe { resolve_inlinable_callee(tp_init) } {
-                        return try_walker_inline_type_call_python_init(
-                            ctx,
-                            op,
-                            code,
-                            init.r_args,
-                            dst,
-                            tp_init,
-                            resolved,
-                            value,
-                            concrete,
-                            init_arg_concretes,
-                            rewind,
-                        );
-                    }
                     let inlined = try_walker_inline_type_call_builtin_init(
                         ctx,
                         op,
                         code,
                         init.r_args,
                         dst,
-                        tp_init,
+                        pinned_obj(&tp_init_pin, init.tp_init),
                         value,
                         concrete,
                         &init_arg_concretes,
@@ -13805,104 +13782,6 @@ fn builtin_gateway_undescendable_reason(
         return Some("un-lowered helper");
     }
     None
-}
-
-/// `typeobject.py descr_call`'s `__init__` half after a builtin `__new__`
-/// already ran, for an `__init__` that is a Python function: enter it as the
-/// frame `MetaInterp.perform_call` pushes, with the instance as `self`.
-/// `constructor_result` keeps the instance as the CALL result.
-///
-/// A decline follows the rule of [`try_walker_inline_type_call_builtin_init`]:
-/// cut the whole CALL back when nothing but `__new__`'s allocation happened,
-/// and abort the walk otherwise.
-#[allow(clippy::too_many_arguments)]
-fn try_walker_inline_type_call_python_init<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op: &DecodedOp,
-    code: &[u8],
-    r_args: &[OpRef],
-    dst: usize,
-    tp_init: pyre_object::PyObjectRef,
-    (w_code, nparams, has_closure): (*const (), usize, bool),
-    instance: OpRef,
-    instance_concrete: ConcreteValue,
-    mut arg_concretes: Vec<ConcreteValue>,
-    rewind: SubWalkRewind,
-) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    let inlined = match (
-        instance_concrete,
-        walker_concrete_ref_object(ctx, r_args[0]),
-    ) {
-        // `descr_call` looks `__init__` up on the type of the new object; the
-        // one resolved for the CALL is that of the called class.
-        (ConcreteValue::Ref(instance_obj), Some(w_type))
-            if std::ptr::eq(
-                unsafe {
-                    pyre_interpreter::objspace::std::mapdict::instance_getclass(instance_obj)
-                },
-                w_type,
-            ) =>
-        {
-            arg_concretes[0] = ConcreteValue::Ref(w_type);
-            arg_concretes[1] = ConcreteValue::Null;
-            let mut callee_args = vec![instance];
-            callee_args.extend_from_slice(&r_args[2..]);
-            let mut callee_arg_concretes = vec![instance_concrete];
-            callee_arg_concretes.extend_from_slice(&arg_concretes[2..]);
-            if fbw_inline_diag_enabled() {
-                eprintln!(
-                    "[type-call-init] pc={} class={} init=Python",
-                    op.pc,
-                    unsafe { pyre_object::w_type_get_name(w_type) },
-                );
-            }
-            let init_pin = residual_call::owner_root_if_gc(tp_init as usize);
-            let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
-            let init_const = ctx.trace_ctx.const_ref(tp_init as i64);
-            let tp_init = pinned_obj(&init_pin, tp_init);
-            let w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
-            try_walker_inline_resolved_user_call(
-                ctx,
-                op,
-                code,
-                'r',
-                dst,
-                tp_init,
-                // The function itself: its defaults are read off this operand.
-                init_const,
-                tp_init,
-                arg_concretes,
-                callee_args,
-                callee_arg_concretes,
-                None,
-                w_code,
-                nparams,
-                has_closure,
-                None,
-                None,
-                true,
-                false,
-                Some((instance, instance_concrete)),
-            )?
-        }
-        _ => None,
-    };
-    if inlined.is_some() {
-        return Ok(inlined);
-    }
-    if fbw_inline_diag_enabled() {
-        eprintln!(
-            "[type-call-rewind] pc={} why=Python __init__ after a builtin __new__ declined",
-            op.pc
-        );
-    }
-    if rewind.nothing_unrewindable_applied() && !abort_blackhole_latched() {
-        rewind.cut(ctx);
-        return Ok(None);
-    }
-    Err(super::fbw_state::fbw_decline_inline_callee(
-        ctx, op.pc, None,
-    ))
 }
 
 /// `typeobject.py descr_call`'s `__init__` half after a builtin `__new__`
@@ -15285,23 +15164,6 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                 let (value, concrete_for_shadow) = if state.operator_tail
                     == Some(crate::operator_continuation::OperatorTail::TypeCallNew)
                 {
-                    if let Some(caller) = operator_tail_caller.as_ref()
-                        && let Some(w_call_box) = state.format_receiver
-                        && let Some(inlined) = try_walker_inline_type_call_init_after_new(
-                            ctx,
-                            op,
-                            code,
-                            state.dst,
-                            value,
-                            concrete_for_shadow,
-                            w_call_box,
-                            caller,
-                        )?
-                    {
-                        return Ok(Some(inlined));
-                    }
-                    let concrete_for_shadow =
-                        live_box_concrete(&*ctx.trace_ctx, value, concrete_for_shadow);
                     // Keep the `__new__` result only when `objectobject.py
                     // descr__init__` is a no-op: the looked-up `__init__` is
                     // `object.__init__` (or there is no init type), surplus
@@ -15608,29 +15470,6 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                         ConcreteValue::Ref(obj) if unsafe { pyre_object::is_none(obj) })
                         {
                             return Err(DispatchError::callee_inline_unsupported(op.pc));
-                        }
-                        // `if not space.is_w(w_result, space.w_None)`: only a
-                        // constant result keeps that answer. The guard resumes
-                        // in `descr_call`'s tail with the result, which raises
-                        // the TypeError.
-                        if !value.is_constant() {
-                            let w_none = ctx.trace_ctx.const_ref(pyre_object::w_none() as i64);
-                            let is_none = ctx.trace_ctx.record_op(OpCode::PtrEq, &[value, w_none]);
-                            ctx.trace_ctx
-                                .set_opref_concrete(is_none, majit_ir::Value::Int(1));
-                            ctx.trace_ctx.record_guard(OpCode::GuardTrue, &[is_none]);
-                            walker_capture_snapshot_for_last_guard_scoped(
-                                ctx,
-                                op.pc,
-                                GuardCaptureScope {
-                                    constructor_assembler: Some((
-                                        instance_op,
-                                        value,
-                                        constructor_assembler_caller.clone(),
-                                    )),
-                                    ..GuardCaptureScope::default()
-                                },
-                            )?;
                         }
                         let live = if let Some(pin) = &state.constructor_pin {
                             ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef)
@@ -18844,8 +18683,6 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     }
     // The callee frame that owns the FOR_ITER items its own loops consume.
     let caller_inflight_owner = InflightForiterOwner::current(ctx.session);
-    // From here a guard numbers the callee's own frame.
-    ctx.session.borrow_mut().call_entry_tail = None;
     let (walk_result, mut state) = {
         {
             let parent_state = ctx.frame_state.borrow();
@@ -19488,193 +19325,22 @@ fn type_call_decline(reason: &str) -> Result<Option<(DispatchOutcome, usize)>, D
     Ok(None)
 }
 
-/// `typeobject.py descr_call`'s `__init__` half after an inlined Python
-/// `__new__` returned `value`, for an `__init__` that is a Python function:
-/// enter it as the frame `MetaInterp.perform_call` pushes, with the instance
-/// as `self` and as the CALL result (`constructor_result`).
-///
-/// `w_call_box` is the `(w_type, *args)` tuple and `caller` the frame paused
-/// past the CALL. `Ok(None)` leaves the `__init__` half to the caller, with
-/// `__new__`'s result standing.
-#[allow(clippy::too_many_arguments)]
-fn try_walker_inline_type_call_init_after_new<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op: &DecodedOp,
-    code: &[u8],
-    dst: usize,
-    value: OpRef,
-    concrete: ConcreteValue,
-    w_call_box: OpRef,
-    caller: &InlineParentFrame,
-) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    let tail = crate::operator_continuation::OperatorTail::TypeCallNew;
-    let ConcreteValue::Ref(instance) = concrete else {
-        return Ok(None);
-    };
-    if instance.is_null()
-        || (pyre_object::tagged_int::CAN_BE_TAGGED
-            && pyre_object::tagged_int::is_tagged_int(instance))
-    {
-        return Ok(None);
-    }
-    let Some(w_call) = walker_concrete_ref_object(ctx, w_call_box) else {
-        return Ok(None);
-    };
-    if w_call.is_null() || unsafe { !pyre_object::is_tuple(w_call) } {
-        return Ok(None);
-    }
-    let w_call_items = unsafe { pyre_object::w_tuple_items_copy_as_vec(w_call) };
-    let Some((&w_type, args)) = w_call_items.split_first() else {
-        return Ok(None);
-    };
-    // `space.isinstance_w(w_newobject, self)`, then `space.lookup(w_newobject,
-    // '__init__')`.
-    let Some(w_insttype) = pyre_interpreter::call::type_call_init_type(instance, w_type) else {
-        return Ok(None);
-    };
-    let Some(init) =
-        (unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_insttype, "__init__") })
-    else {
-        return Ok(None);
-    };
-    let Some((w_code, nparams, has_closure)) = (unsafe { resolve_inlinable_callee(init) }) else {
-        return Ok(None);
-    };
-    // The class pin does not cover an in-place store into a cell.
-    if unsafe { type_attr_is_cell_backed(w_insttype, "__init__") }
-        || unsafe { pyre_object::typeobject::w_type_get_version_tag(w_insttype) } == 0
-    {
-        return Ok(None);
-    }
-
-    let init_pin = residual_call::owner_root_if_gc(init as usize);
-    let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
-    let mut callee_arg_concretes = vec![concrete];
-    callee_arg_concretes.extend(args.iter().map(|&arg| ConcreteValue::Ref(arg)));
-    let mut callee_arg_pins = residual_call::PinnedConcretes::new(&callee_arg_concretes);
-    let pinned = super::specialize::walker_pin_stamped_instance_class_with_guard(
-        ctx,
-        value,
-        instance,
-        w_insttype,
-        |ctx, opcode, args| {
-            walker_emit_operator_tail_result_guard(
-                ctx,
-                op.pc,
-                tail,
-                caller,
-                value,
-                opcode,
-                args,
-                Some(w_call_box),
-            )
-        },
-    )?;
-    if pinned.is_none() {
-        return Ok(None);
-    }
-
-    let pre_call_pos = ctx.trace_ctx.get_trace_position();
-    let items = crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        w_call_box,
-        crate::descr::tuple_wrappeditems_descr(),
-    );
-    let mut callee_args = vec![value];
-    for index in 1..callee_arg_concretes.len() {
-        let index_op = ctx.trace_ctx.const_int(index as i64);
-        let arg = crate::state::trace_items_block_getitem_value(ctx.trace_ctx, items, index_op);
-        callee_arg_pins.refresh(&mut callee_arg_concretes);
-        if walker_concrete_ref_object(ctx, arg).is_none()
-            && let ConcreteValue::Ref(obj) = callee_arg_concretes[index]
-        {
-            ctx.trace_ctx
-                .set_opref_concrete(arg, majit_ir::Value::Ref(majit_ir::GcRef(obj as usize)));
-        }
-        callee_args.push(arg);
-    }
-    let init_const = ctx.trace_ctx.const_ref(pinned_obj(&init_pin, init) as i64);
-    callee_arg_pins.refresh(&mut callee_arg_concretes);
-    let init = pinned_obj(&init_pin, init);
-    let w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
-    let instance_concrete = callee_arg_concretes[0];
-    let mut arg_concretes = vec![ConcreteValue::Ref(init), ConcreteValue::Null];
-    arg_concretes.extend_from_slice(&callee_arg_concretes[1..]);
-    if fbw_inline_diag_enabled() {
-        eprintln!(
-            "[type-call-init] pc={} class={} init=Python after new=Python",
-            op.pc,
-            unsafe { pyre_object::w_type_get_name(w_insttype) },
-        );
-    }
-
-    // `__new__` has run, so a guard of this call must not resume at the CALL.
-    ctx.session.borrow_mut().call_entry_tail = Some(CallEntryTail {
-        tail,
-        caller: caller.clone(),
-        result: value,
-        receiver: w_call_box,
-    });
-    let inlined = try_walker_inline_resolved_user_call(
-        ctx,
-        op,
-        code,
-        'r',
-        dst,
-        init,
-        init_const,
-        init,
-        arg_concretes,
-        callee_args,
-        callee_arg_concretes,
-        None,
-        w_code,
-        nparams,
-        has_closure,
-        None,
-        None,
-        true,
-        false,
-        Some((value, instance_concrete)),
-    );
-    let entered = ctx.session.borrow_mut().call_entry_tail.take().is_none();
-    match inlined {
-        Ok(None) => {
-            cut_declined_subwalk(ctx, pre_call_pos);
-            Ok(None)
-        }
-        // The frame of `__init__` was never opened, so nothing else holds
-        // `__new__`'s result.
-        Err(error) if !entered && !matches!(error, DispatchError::SubWalkSuspended { .. }) => {
-            abort_operator_tail_after_return(
-                ctx,
-                op.pc,
-                Some(caller),
-                tail,
-                value,
-                Some(w_call_box),
-            )
-        }
-        inlined => inlined,
-    }
-}
-
-/// Inline `type.__call__` when `__new__` is a Python function.
+/// Inline `type.__call__` when `__new__` is a Python function and `__init__`
+/// is `object.__init__`.
 ///
 /// `typeobject.py W_TypeObject.descr_call` / `_type_call` does
 /// `w_newobject = space.call_obj_args(w_newfunc, w_type, __args__)`, then
 /// looks up `__init__` on `space.type(w_newobject)` only when
 /// `space.isinstance_w(w_newobject, w_type)`. The inlined `__new__` is an
 /// ordinary `MetaInterp.perform_call` frame; the post-`__new__` half is
-/// `OperatorTail::TypeCallNew`, so a class-pin failure resumes into
-/// `bh_type_call_new_tail` and never replays `__new__`. After the return, a
-/// Python `__init__` is entered as a second frame
-/// ([`try_walker_inline_type_call_init_after_new`]), `object.__init__` is a
-/// no-op, and any other `__init__` is the `bh_type_call_new_tail` residual.
+/// `OperatorTail::TypeCallNew`, so a class-pin failure or a subclass that
+/// defines `__init__` resumes into `bh_type_call_new_tail` and never replays
+/// `__new__`.
 ///
-/// `constructor_result` stays `None`: the instance is what this callee
-/// returns, so `ctor_continuation_parent_frame`, which discards the callee
-/// return, belongs to the `__init__` frame. `descr_call` begins with
+/// `constructor_result` stays `None`: the callee return *is* the call result
+/// when `__init__` is a no-op, and `ctor_continuation_parent_frame` is not
+/// installed — that tail discards the callee return in favour of a
+/// pre-allocated instance this arm does not have. `descr_call` begins with
 /// `promote(self)`, which is the GuardValue + replace_box of the callable
 /// onto the class constant.
 #[allow(clippy::too_many_arguments)]
@@ -19687,8 +19353,12 @@ fn try_walker_inline_type_call_python_new<Sym: WalkSym>(
     dst: usize,
     w_type: pyre_object::PyObjectRef,
     tp_new: Option<pyre_object::PyObjectRef>,
+    init_override: Option<pyre_object::PyObjectRef>,
     metaclass_to_pin: Option<pyre_object::PyObjectRef>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    if init_override.is_some() {
+        return type_call_decline("__init__ overridden beside a Python __new__");
+    }
     if unsafe { type_attr_is_cell_backed(w_type, "__new__") }
         || unsafe { type_attr_is_cell_backed(w_type, "__init__") }
     {
@@ -20024,6 +19694,7 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
             dst,
             w_type,
             tp_new,
+            init_override,
             metaclass_to_pin,
         );
     }
@@ -20134,9 +19805,9 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
         return Ok(Some((DispatchOutcome::Continue, op.next_pc)));
     };
 
-    let init_const = ctx.trace_ctx.const_ref(pinned_obj(&init_pin, init) as i64);
     let init = pinned_obj(&init_pin, init);
     let w_code = pinned_obj(&init_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    let w_type = pinned_obj(&type_pin, w_type);
     arg_pins.refresh(&mut arg_concretes);
     callee_arg_pins.refresh(&mut callee_arg_concretes);
     let mut callee_args = vec![instance];
@@ -20149,10 +19820,11 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
         dst_bank,
         dst,
         init,
-        // The class version pin fixes the lookup, so the callable is a Const.
-        // It is the function itself: its defaults are read off this operand.
-        init_const,
-        init,
+        // The class was promoted above; `MetaInterp.replace_box` (pyjitpl.py)
+        // swaps the box for the constant in every frame, so the callee sees a
+        // Const callable.
+        type_const,
+        w_type,
         arg_concretes,
         callee_args,
         callee_arg_concretes,
@@ -30744,19 +30416,10 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
         };
         let mut handed = None;
         let (delta, after, resume_cont) = {
-            let (parent, ancestors) = self
+            let parent = self
                 .frames
-                .split_last_mut()
+                .last_mut()
                 .expect("resolved user call lost its caller");
-            // `descr_call` opens `__init__` after `__new__` returned. That
-            // callee numbers the paused frames below, as it does from a step
-            // of `parent`.
-            self.exchange.ancestor_frames = ancestors.as_ptr();
-            self.exchange.ancestor_len = ancestors.len();
-            self.exchange.active_caller_pc = parent.caller_pc;
-            self.exchange.active_frame_id = parent.id;
-            self.exchange.active_registers_r =
-                &parent.registers_r as *const RegisterBank as *const ();
             let mut walk_ctx = subwalk_frame_walk_ctx(parent, trace_ctx);
             let after = finish_resolved_user_call_after_walk(
                 &mut walk_ctx,
@@ -30791,8 +30454,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 }
             }
         };
-        self.exchange.ancestor_len = 0;
-        self.exchange.ancestor_frames = std::ptr::null();
         write_walk_ctx_parent_delta(
             self.frames
                 .last_mut()
