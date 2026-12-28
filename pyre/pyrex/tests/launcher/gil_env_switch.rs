@@ -304,6 +304,60 @@ print(wait_result if finalizer_on_worker else "wrong-thread")
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn pyre_gil_zero_call_entry_survives_collections_of_other_threads() {
+    // Every call takes the action lock at entry, and the signals keep that
+    // lock busy, so calls wait for it while the workers collect.
+    let source = r#"
+import gc
+import os
+import signal
+import threading
+import time
+
+stop = False
+
+def callee(a, b):
+    return a + b
+
+def handle(signum, frame):
+    pass
+
+def collect():
+    while not stop:
+        gc.collect_step()
+
+def poke():
+    while not stop:
+        os.kill(os.getpid(), signal.SIGUSR1)
+        time.sleep(0.0002)
+
+signal.signal(signal.SIGUSR1, handle)
+workers = [threading.Thread(target=f) for f in (collect, collect, poke)]
+for w in workers:
+    w.start()
+deadline = time.monotonic() + 3
+total = 0
+while time.monotonic() < deadline:
+    for i in range(200):
+        total = callee(i, 1)
+stop = True
+for w in workers:
+    w.join()
+print(total)
+"#;
+    assert_eq!(
+        stdout_of_source_timeout(
+            "gil_env_switch_call_entry_collections.py",
+            source,
+            &[("PYRE_GIL", "0"), ("PYPY_GC_NURSERY", "256k")],
+            60,
+        ),
+        "200"
+    );
+}
+
 #[test]
 fn pyre_gil_zero_workers_run_finalizers_concurrently() {
     // Plain flags polled with `time.sleep`, not `threading.Event`: a finalizer
