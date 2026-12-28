@@ -39,6 +39,24 @@ pub enum MapClass {
 /// downcast (`cast_pointer`) keeps this address.
 pub type MapRef = *const AbstractAttribute;
 
+/// The map `MapdictStorageMixin.user_setup` gives a new instance of
+/// `w_subtype` (`mapdict.py` `_mapdict_init_empty(w_subtype.terminator)`).
+/// Null while the type has no terminator yet, and for the non-type class word
+/// of single-crate tests.
+///
+/// # Safety
+/// `w_subtype` must be null or a live object.
+#[inline]
+pub unsafe fn user_setup_map(w_subtype: PyObjectRef) -> MapRef {
+    unsafe {
+        if !w_subtype.is_null() && crate::typeobject::is_type(w_subtype) {
+            crate::typeobject::w_type_get_terminator(w_subtype)
+        } else {
+            std::ptr::null()
+        }
+    }
+}
+
 /// mapdict.py `AbstractAttribute` — the shared prefix of every map node.
 ///
 /// Never allocated on its own. [`Terminator`] and [`PlainAttribute`] inline

@@ -3525,7 +3525,7 @@ fn alloc_set_object(set_type: &'static PyType) -> PyObjectRef {
 }
 
 /// `allocate_instance(W_SetObjectUser, w_class)`: empty set or frozenset,
-/// with `map`/`storage` at the `MapdictStorageMixin` initial state.
+/// with `map`/`storage` as `MapdictStorageMixin.user_setup` leaves them.
 /// `frozen` selects `FROZENSET_USER_TYPE`.
 ///
 /// `#[dont_look_inside]` for the same nursery-allocation reason as
@@ -3555,7 +3555,9 @@ pub fn w_set_user_new_empty(w_class: PyObjectRef, frozen: bool) -> PyObjectRef {
             hash: -1,
             lifeline: PY_NULL,
         },
-        map: std::ptr::null(),
+        map: unsafe {
+            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
+        },
         storage: std::ptr::null_mut(),
     };
     if !raw.is_null() {

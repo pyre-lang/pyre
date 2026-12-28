@@ -324,8 +324,7 @@ pub unsafe fn install_type_terminator(w_type: PyObjectRef) {
     // First install is construction; a second run is `set_type_hasdict`
     // after the constructor (`py_class!`, `init_typeobjects`, cpyext
     // `tp_dictoffset`). Instances must not have copied the old word yet
-    // (`_getusercls` stamps a null map until [`ensure_mapdict_initialized`];
-    // `alloc_instance_object` copies at alloc, after this flip).
+    // (the allocators copy it at allocation, after this flip).
     unsafe { pyre_object::w_type_set_terminator(w_type, term) };
 }
 
@@ -362,9 +361,9 @@ pub unsafe fn user_setup(obj: PyObjectRef, w_subtype: PyObjectRef) {
 /// `typeobject.py W_TypeObject.__init__` stores that terminator after layout).
 /// Like `user_setup`, this reads the completed type's terminator; allocating
 /// one here would move type initialization into a JIT-visible instance read.
-/// `_getusercls` allocators stamp a null map (`pyre-object` cannot call this
-/// layer), so the null-map check stays: copy the type's terminator into the
-/// instance before any `node_read`/`node_write`/`node_delete`.
+/// The allocators copy the terminator at allocation
+/// (`pyre_object::mapdict::user_setup_map`, [`user_setup`]). The null-map
+/// check covers an instance allocated before its type had one.
 ///
 /// Returns `obj`. The terminator is a GC map node; `_set_mapdict_map`
 /// barriers the store. Callers that collect after this returns pin the
@@ -1250,9 +1249,7 @@ pub unsafe fn mapdict_strategy_repr(obj: PyObjectRef) -> Option<rustpython_wtf8:
     }
     // `user_setup` installs the type's terminator as part of building the
     // instance, so an object carrying the mixin never holds a null map and
-    // `strategy()` always has one to describe.  pyre installs it on first
-    // touch instead, which would otherwise make an untouched instance report
-    // nothing and raise `TypeError` for the caller.
+    // `strategy()` always has one to describe.
     let obj = unsafe { ensure_mapdict_initialized(obj) };
     let map = unsafe { mapdict_carrier(obj) }._get_mapdict_map();
     if map.is_null() {
@@ -9166,6 +9163,43 @@ mod tests {
             assert_eq!(instance_get_weakref_slot(obj), Some(lifeline));
             delweakref(obj);
             assert_eq!(instance_get_weakref_slot(obj), None);
+        }
+    }
+
+    #[test]
+    fn subclass_allocators_store_the_terminator_map() {
+        // `objspace.py allocate_instance` runs `user_setup` before the
+        // instance is returned: `_mapdict_init_empty(w_subtype.terminator)`.
+        unsafe {
+            let w_class =
+                pyre_object::w_type_new("NativeSub", pyre_object::PY_NULL, std::ptr::null_mut());
+            install_type_terminator(w_class);
+            let term = pyre_object::w_type_get_terminator(w_class);
+            assert!(!term.is_null());
+            let wtf8 = |text: &str| rustpython_wtf8::Wtf8Buf::from_string(text.to_owned());
+            for obj in [
+                pyre_object::listobject::w_list_user_new_empty(w_class),
+                pyre_object::tupleobject::w_tuple_subclass_new_array_backed(
+                    vec![pyre_object::w_none()],
+                    w_class,
+                ),
+                pyre_object::setobject::w_set_user_new_empty(w_class, false),
+                pyre_object::setobject::w_set_user_new_empty(w_class, true),
+                pyre_object::unicodeobject::w_str_subclass_from_wtf8(wtf8("a"), w_class),
+                pyre_object::bytesobject::w_bytes_subclass_from_bytes(b"a", w_class),
+                pyre_object::bytearrayobject::w_bytearray_subclass_from_bytes(b"a", w_class),
+                pyre_object::interp_array::w_array_user_new(b'i', 4, w_class),
+                pyre_object::module::w_module_user_new(w_class),
+                pyre_object::weakref::w_weakref_user_new(
+                    pyre_object::PY_NULL,
+                    pyre_object::PY_NULL,
+                    pyre_object::PY_NULL,
+                    w_class,
+                ),
+            ] {
+                assert_eq!(instance_map_word(obj), term, "{}", (*(*obj).ob_type).name);
+                assert_eq!(instance_getclass(obj), w_class);
+            }
         }
     }
 

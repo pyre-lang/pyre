@@ -396,8 +396,9 @@ pub unsafe fn layout_base(tp: *const PyType) -> *const PyType {
 /// (`user_setup` / `_mapdict_init_empty`). A null `map` is an incomplete
 /// type (`w_type_new` before terminator install, or a non-type sentinel);
 /// keep `python_class` so `getclass` still answers until the map exists.
-/// Generated `_getusercls` allocators stamp a null map in their own
-/// constructors, then the interpreter copies `w_subtype.terminator`.
+/// A `_getusercls` allocator that is not given the subclass (int, float,
+/// complex) leaves the map null, then the interpreter's `user_setup` copies
+/// `w_subtype.terminator`.
 ///
 /// # Safety
 /// `layout` must be null or a live `PyType`.

@@ -635,7 +635,9 @@ fn w_tuple_new_array_backed_impl(
                     hash: AtomicI64::new(TUPLE_HASH_UNSET),
                     wrappeditems: items_block,
                 },
-                map: std::ptr::null(),
+                map: unsafe {
+                    crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
+                },
                 storage: std::ptr::null_mut(),
             }) as PyObjectRef
         }
@@ -670,7 +672,7 @@ unsafe fn write_tuple_layout(
                         hash: AtomicI64::new(TUPLE_HASH_UNSET),
                         wrappeditems,
                     },
-                    map: std::ptr::null(),
+                    map: crate::mapdict::user_setup_map(w_class),
                     storage: std::ptr::null_mut(),
                 },
             )

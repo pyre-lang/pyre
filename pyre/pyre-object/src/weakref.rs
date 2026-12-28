@@ -175,8 +175,8 @@ pub fn w_weakref_object_new(
     })
 }
 
-/// `allocate_instance(W_WeakrefUser, w_class)`: `map` / `storage` at the
-/// `MapdictStorageMixin` initial state. The header is non-moving, the same
+/// `allocate_instance(W_WeakrefUser, w_class)`: `map` / `storage` as
+/// `MapdictStorageMixin.user_setup` leaves them. The header is non-moving, the same
 /// allocator `W_Weakref::allocate_stable` uses.
 pub fn w_weakref_user_new(
     w_obj_weak: PyObjectRef,
@@ -200,7 +200,7 @@ pub fn w_weakref_user_new(
             w_callable: crate::gc_roots::shadow_stack_get(base + 1),
             w_hash: crate::gc_roots::shadow_stack_get(base + 2),
         },
-        map: std::ptr::null(),
+        map: unsafe { crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(base + 3)) },
         storage: std::ptr::null_mut(),
     };
     if raw.is_null() {

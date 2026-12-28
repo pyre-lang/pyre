@@ -246,9 +246,8 @@ fn alloc_instance_object(w_class: PyObjectRef) -> PyObjectRef {
     // `_mapdict_init_empty(w_subtype.terminator)`). The type owns that
     // word from `typeobject.py W_TypeObject.__init__`.
     //
-    // Null stays legal: `_getusercls` allocators stamp a null map because
-    // `pyre-object` cannot call the interpreter mapdict layer. First
-    // attribute access copies `w_subtype.terminator`. The `is_type` test
+    // Null stays legal: a type under construction has no terminator yet, and
+    // the first attribute access copies it. The `is_type` test
     // keeps the sentinel used by single-crate tests from being dereferenced
     // as a type.
     // `gct_fv_gc_malloc` bracket (`framework.py`): `w_class` is a live
