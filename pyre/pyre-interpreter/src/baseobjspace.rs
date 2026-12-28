@@ -29763,8 +29763,10 @@ mod tests {
             unsafe { pyre_object::object_array::items_block_capacity(items) },
             2
         );
+        // Once `gil_ready` is published the list is read item by item. The
+        // word never returns to 0, so 0 here means it was 0 during the unpack.
         assert!(
-            std::ptr::eq(item(0), item(1)),
+            pyre_object::gil_ready::gil_ready_is_set() || std::ptr::eq(item(0), item(1)),
             "exact-list arm must reuse the storage wrapper"
         );
     }
