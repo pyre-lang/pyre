@@ -103,6 +103,17 @@ macro_rules! rooted_arguments {
     }};
 }
 
+/// `rlist.py` `ll_copy` (`keys_w[:]` of `KwargsDictStrategy.view_as_kwargs`):
+/// one allocation and one `ll_arraycopy`, traced like [`concat_arrays`].
+fn copy_array(l: &[PyObjectRef]) -> Result<*mut FixedObjectArray, crate::PyError> {
+    let length = l.len();
+    let new_lst = new_args_list(length)?;
+    unsafe {
+        pyre_object::object_array::ll_arraycopy_fixed_array(l, new_lst, 0, 0, length as i64);
+    }
+    Ok(new_lst)
+}
+
 /// `rlist.py` `ll_concat` (`self.arguments_w + args_w`,
 /// `self.keyword_names_w + keyword_names_w`): one allocation, then one
 /// `ll_arraycopy` of each list. No oopspec and no hint, so it is traced. The
@@ -113,7 +124,11 @@ fn concat_arrays(
 ) -> Result<*mut FixedObjectArray, crate::PyError> {
     let len1 = l1.len();
     let len2 = l2.len();
-    let l = new_args_list(len1 + len2)?;
+    let Some(newlength) = (len1 as i64).checked_add(len2 as i64) else {
+        majit_gc::raise_memory_error();
+        return Err(crate::runtime_ops::fetch_memory_error());
+    };
+    let l = new_args_list(newlength as usize)?;
     unsafe {
         pyre_object::object_array::ll_arraycopy_fixed_array(l1, l, 0, 0, len1 as i64);
         pyre_object::object_array::ll_arraycopy_fixed_array(l2, l, 0, len1 as i64, len2 as i64);
@@ -645,8 +660,8 @@ pub fn combine_starstarargs_wrapped(
     if let Some(names) = fast_names {
         let values = fast_values
             .expect("baseobjspace.py view_as_kwargs returns matching Some/Some or None/None");
-        let new_names = list_from_slice(&names)?;
-        let new_values = list_from_slice(&values)?;
+        let new_names = copy_array(&names)?;
+        let new_values = copy_array(&values)?;
         return merge_keyword_arrays(
             pyre_object::gc_roots::shadow_stack_get(existing_slot) as *mut FixedObjectArray,
             pyre_object::gc_roots::shadow_stack_get(existing_slot + 1) as *mut FixedObjectArray,
@@ -4682,17 +4697,20 @@ mod tests {
         let a2 = pyre_object::w_int_new(22);
 
         let copy = list_from_slice(&[a0, a1]).expect("copy");
+        let list_copy = copy_array(&[a0, a1]).expect("list copy");
         let both = concat_arrays(&[a0, a1], &[a2]).expect("both");
         let left = concat_arrays(&[a0], &[]).expect("left");
         let right = concat_arrays(&[], &[a2]).expect("right");
         unsafe {
             assert_eq!((*copy).as_slice(), &[a0, a1]);
+            assert_eq!((*list_copy).as_slice(), &[a0, a1]);
             assert_eq!((*both).as_slice(), &[a0, a1, a2]);
             assert_eq!((*left).as_slice(), &[a0]);
             assert_eq!((*right).as_slice(), &[a2]);
         }
         let empty = pyre_object::object_array::prebuilt_empty_object_array();
         assert_eq!(list_from_slice(&[]).expect("empty copy"), empty);
+        assert_eq!(copy_array(&[]).expect("empty list copy"), empty);
         assert_eq!(concat_arrays(&[], &[]).expect("empty concat"), empty);
     }
 
