@@ -55,7 +55,10 @@ struct RunningGuard {
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        cur(self.self_slot).running = false;
+        let me = cur(self.self_slot);
+        me.running = false;
+        // Breaks the cycle a bound method of this unpickler makes.
+        me.w_pers_load_func = pyre_object::PY_NULL;
     }
 }
 
@@ -98,6 +101,8 @@ pub struct W_Unpickler {
     /// `persistent_load` callable set on the instance, or `PY_NULL` when unset
     /// (a subclass may instead override the `persistent_load` method).
     w_persistent_load: PyObjectRef,
+    /// `persistent_load` as `load` read it at its start; `PY_NULL` outside `load`.
+    w_pers_load_func: PyObjectRef,
     /// CPython `_pickle.c:692` `running`: guards `__init__` and `load`
     /// against re-entering the same unpickler from a reducer or stream.
     running: bool,
@@ -142,6 +147,7 @@ impl W_Unpickler {
                 errors: String::from("strict"),
                 w_buffers: pyre_object::w_none(),
                 w_persistent_load: pyre_object::PY_NULL,
+                w_pers_load_func: pyre_object::PY_NULL,
                 running: false,
             },
             cls,
@@ -213,6 +219,27 @@ impl W_Unpickler {
         let fix_imports = pyre_interpreter::baseobjspace::is_true(
             pyre_object::gc_roots::shadow_stack_get(fix_imports_slot),
         )?;
+        // [3.15-spec] only a repeated `__init__` clears the previous state, so
+        // a `persistent_load` assigned before `super().__init__()` stays;
+        // evidence: v3.15.0 `Modules/_pickle.c _pickle_Unpickler___init___impl`
+        // (`Unpickler_clear` when `read` is set).
+        let current = cur(self_slot);
+        if !unsafe { pyre_object::is_none(current.w_file_read) } {
+            current.w_file_read = pyre_object::w_none();
+            current.w_file_readline = pyre_object::w_none();
+            current.w_persistent_load = pyre_object::PY_NULL;
+        }
+        // [3.15-spec] the optional `peek` and `readinto` are read first, and an
+        // error of their getters propagates <-> `interp_pickle.py` does not read
+        // them; evidence: v3.15.0 `Modules/_pickle.c _Unpickler_SetInputStream`.
+        // The stream is read through `read` and `readline` alone, so the values
+        // are not kept.
+        for name in ["peek", "readinto"] {
+            pyre_interpreter::baseobjspace::findattr_result(
+                pyre_object::gc_roots::shadow_stack_get(file_slot),
+                name,
+            )?;
+        }
         // `file` must expose both `read` and `readline`; a missing either is a
         // TypeError, not the bare AttributeError a direct `getattr` surfaces
         // (`_Unpickler_SetInputStream`). Store `read` before resolving
@@ -267,7 +294,6 @@ impl W_Unpickler {
         current.frame_index = 0;
         current.proto = 0;
         current.w_buffers = w_buffers;
-        current.w_persistent_load = pyre_object::PY_NULL;
         pyre_object::gc_hook::try_gc_write_barrier(pyre_object::gc_roots::shadow_stack_get(
             self_slot,
         ) as pyre_object::gc_hook::GCREF);
@@ -339,6 +365,18 @@ impl W_Unpickler {
         me.w_frame = pyre_object::w_none();
         me.frame_index = 0;
         me.proto = 0;
+
+        // [3.15-spec] `persistent_load` is read once, before the first opcode. The
+        // base type has the method, so an AttributeError is the getter's own <->
+        // `interp_pickle.py` reads it at each PERSID / BINPERSID and hides the
+        // errors; evidence: v3.15.0 `Modules/_pickle.c load` (`PyObject_GetAttr`).
+        let w_pers_load_func = pyre_interpreter::baseobjspace::getattr_str(
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            "persistent_load",
+        )?;
+        let me = cur(slot);
+        me.w_pers_load_func = w_pers_load_func;
+        unpickler_write_barrier(me as *mut W_Unpickler as PyObjectRef);
 
         loop {
             let opcode = read_opcode(slot)?;
@@ -2231,25 +2269,9 @@ fn escape_decode(data: &[u8]) -> Result<Vec<u8>, PyError> {
     Ok(out)
 }
 
-/// Resolve and invoke `self.persistent_load(pid)` (PERSID / BINPERSID).
+/// Call the hook `load` read with a pid (PERSID / BINPERSID).
 fn persistent_load(slot: usize, w_pid: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    // `w_pid` was just popped from the stack / freshly built for the opcode and
-    // is not in a GC-walked container; resolving the bound `persistent_load`
-    // allocates and can move the nursery, so pin it across the lookup.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let _ = pyre_object::gc_roots::pin_root(w_pid);
-    let pid_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let self_obj = pyre_object::gc_roots::shadow_stack_get(slot);
-    // `findattr_result` propagates a descriptor's own error instead of panicking;
-    // an explicit `persistent_load = None` is kept as the hook so `call_fn(None,
-    // pid)` raises `TypeError: 'NoneType' object is not callable` (only an absent
-    // attribute disables the hook).
-    match pyre_interpreter::baseobjspace::findattr_result(self_obj, "persistent_load")? {
-        Some(f) => call_fn(f, &[pyre_object::gc_roots::shadow_stack_get(pid_slot)]),
-        None => Err(unpickling_error(
-            "A load persistent id instruction was encountered, but no persistent_load function was specified.",
-        )),
-    }
+    call_fn(cur(slot).w_pers_load_func, &[w_pid])
 }
 
 /// `_instantiate` — build an old-style INST / OBJ instance. With args, or a

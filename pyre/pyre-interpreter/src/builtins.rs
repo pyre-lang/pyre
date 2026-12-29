@@ -7675,14 +7675,19 @@ fn type_create_new_type(
         // advertising `__mro_entries__` gets the dedicated diagnostic before
         // metaclass calculation; class statements resolve it earlier in
         // `__build_class__` and therefore never reach this branch.
-        let bases = pyre_object::gc_roots::shadow_stack_get(bases_slot);
-        let n_bases = unsafe { w_tuple_len(bases) };
+        // [3.15-spec] the base itself is asked: an instance attribute counts and an
+        // error of the getter propagates <-> `_create_new_type` uses `space.lookup`;
+        // evidence: v3.15.0 `Objects/typeobject.c type_new_get_bases`
+        // (`PyObject_HasAttrWithError`).
+        let n_bases = unsafe { w_tuple_len(pyre_object::gc_roots::shadow_stack_get(bases_slot)) };
         for index in 0..n_bases {
+            // The lookup runs Python; read the tuple again each time.
+            let bases = pyre_object::gc_roots::shadow_stack_get(bases_slot);
             let Some(base) = (unsafe { pyre_object::w_tuple_getitem(bases, index as i64) }) else {
                 continue;
             };
             if !unsafe { pyre_object::is_type(base) }
-                && unsafe { crate::baseobjspace::lookup(base, "__mro_entries__") }.is_some()
+                && crate::baseobjspace::findattr(base, "__mro_entries__")?.is_some()
             {
                 return Err(crate::PyError::type_error(
                     "type() doesn't support MRO entry resolution; use types.new_class()",
