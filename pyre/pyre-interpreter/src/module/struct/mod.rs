@@ -2470,7 +2470,7 @@ crate::py_module! {
         let mut ns = ns;
         let mut error = pyre_object::with_roots!(ns, base => crate::builtins::new_exception_class(
             "struct.error",
-            crate::builtins::exc_exception_new,
+            crate::builtins::__majit_wrap_exc_exception_new,
             base,
         ));
         crate::__pyre_store!(ns, "error", error);

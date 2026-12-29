@@ -3740,6 +3740,52 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
     );
 }
 
+/// The `__new__` and `__init__` gateways of the exception classes. One without
+/// a jitcode is not an error anywhere: the type call only declines the inline
+/// and stays residual.
+#[test]
+fn every_exception_constructor_gateway_has_a_jitcode() {
+    let missing: Vec<_> = [
+        "__majit_wrap_exc_arithmetic_error_new",
+        "__majit_wrap_exc_assertion_error_new",
+        "__majit_wrap_exc_attribute_error_init",
+        "__majit_wrap_exc_attribute_error_new",
+        "__majit_wrap_exc_base_exception_new",
+        "__majit_wrap_exc_eof_error_new",
+        "__majit_wrap_exc_exception_new",
+        "__majit_wrap_exc_generator_exit_new",
+        "__majit_wrap_exc_import_error_init",
+        "__majit_wrap_exc_import_error_new",
+        "__majit_wrap_exc_index_error_new",
+        "__majit_wrap_exc_key_error_new",
+        "__majit_wrap_exc_lookup_error_new",
+        "__majit_wrap_exc_memory_error_new",
+        "__majit_wrap_exc_name_error_init",
+        "__majit_wrap_exc_name_error_new",
+        "__majit_wrap_exc_not_implemented_error_new",
+        "__majit_wrap_exc_overflow_error_new",
+        "__majit_wrap_exc_recursion_error_new",
+        "__majit_wrap_exc_reference_error_new",
+        "__majit_wrap_exc_runtime_error_new",
+        "__majit_wrap_exc_stop_async_iteration_new",
+        "__majit_wrap_exc_stop_iteration_init",
+        "__majit_wrap_exc_stop_iteration_new",
+        "__majit_wrap_exc_syntax_error_init",
+        "__majit_wrap_exc_syntax_error_new",
+        "__majit_wrap_exc_system_error_new",
+        "__majit_wrap_exc_system_exit_init",
+        "__majit_wrap_exc_system_exit_new",
+        "__majit_wrap_exc_type_error_new",
+        "__majit_wrap_exc_unicode_error_new",
+        "__majit_wrap_exc_value_error_new",
+        "__majit_wrap_exc_zero_division_new",
+    ]
+    .into_iter()
+    .filter(|name| named_jitcode(name).is_none())
+    .collect();
+    assert!(missing.is_empty(), "no jitcode for {missing:?}");
+}
+
 /// `list_concat` and `extend_from_list` enter `ll_extend` after `ll_copy` has
 /// already written storage. `numbered_helper_callee_must_residualize` then
 /// turns the call into a residual when any path of the body, the overflow arm

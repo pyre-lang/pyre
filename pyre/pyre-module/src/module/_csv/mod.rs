@@ -1366,7 +1366,7 @@ pyre_interpreter::py_module! {
         let mut ns = ns;
         let mut w_error = pyre_object::with_roots!(ns => pyre_interpreter::builtins::make_exc_type(
             "_csv.Error",
-            pyre_interpreter::builtins::exc_exception_new,
+            pyre_interpreter::builtins::__majit_wrap_exc_exception_new,
             pyre_interpreter::builtins::lookup_exc_class("Exception")
                 .expect("Exception must be installed before _csv init"),
         ));

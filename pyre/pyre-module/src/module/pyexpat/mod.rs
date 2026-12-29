@@ -3376,7 +3376,7 @@ fn pyexpat_error(msg: String, code: i64, lineno: i64, offset: i64) -> pyre_inter
         return pyre_interpreter::PyError::value_error(msg);
     };
     let args = [cls, w_str_new_managed(&msg)];
-    let Ok(exc) = pyre_interpreter::builtins::exc_exception_new(&args) else {
+    let Ok(exc) = pyre_interpreter::builtins::__majit_wrap_exc_exception_new(&args) else {
         return pyre_interpreter::PyError::value_error(msg);
     };
     let roots = pyre_object::gc_roots::push_roots();
@@ -4071,7 +4071,7 @@ pyre_interpreter::py_module! {
         let mut ns = ns;
         let mut err = pyre_object::with_roots!(ns => pyre_interpreter::builtins::new_exception_class(
             EXPAT_ERROR_NAME,
-            pyre_interpreter::builtins::exc_exception_new,
+            pyre_interpreter::builtins::__majit_wrap_exc_exception_new,
             pyre_interpreter::builtins::lookup_exc_class("Exception")
                 .expect("Exception must be installed before pyexpat init"),
         ));

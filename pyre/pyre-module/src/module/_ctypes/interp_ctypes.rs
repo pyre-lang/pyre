@@ -447,7 +447,7 @@ fn register_host_ctypes(ns: pyre_object::PyObjectRef) {
         .expect("Exception must be installed before _ctypes init");
     let mut argument_error = pyre_object::with_roots!(ns, w_exception => pyre_interpreter::builtins::new_exception_class(
         "ArgumentError",
-        pyre_interpreter::builtins::exc_exception_new,
+        pyre_interpreter::builtins::__majit_wrap_exc_exception_new,
         w_exception,
     ));
     // Both CPython's module exception and PyPy's app-level ArgumentError are
@@ -853,7 +853,7 @@ fn register_windows_loader(mut ns: pyre_object::PyObjectRef) {
     let mut comerror = pyre_object::with_roots!(ns, w_exception => pyre_interpreter::builtins::make_exc_type_with_init(
         "_ctypes.COMError",
         Some("Raised when a COM method call failed."),
-        pyre_interpreter::builtins::exc_exception_new,
+        pyre_interpreter::builtins::__majit_wrap_exc_exception_new,
         Some(comerror_init),
         None,
         w_exception,

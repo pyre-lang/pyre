@@ -489,7 +489,7 @@ pub fn ffi_error() -> PyObjectRef {
             .expect("Exception must be installed before _cffi_backend init");
         pyre_interpreter::builtins::make_exc_type(
             "ffi.error",
-            pyre_interpreter::builtins::exc_exception_new,
+            pyre_interpreter::builtins::__majit_wrap_exc_exception_new,
             w_exception,
         )
     })

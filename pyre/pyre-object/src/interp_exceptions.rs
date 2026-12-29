@@ -1490,6 +1490,94 @@ pub fn w_exception_new_empty_builtin_user(kind: ExcKind, w_class: PyObjectRef) -
     }
 }
 
+/// `objspace.py allocate_instance` for a class that uses `typedef.py
+/// _getusercls` of a realbase with instance fields (`W_StopIteration`,
+/// `W_OSError`, ...). Every such class shares one USER type word, so the malloc
+/// is a constant cluster as in [`w_exception_new_empty_builtin_user`].
+#[inline(never)]
+pub fn w_exception_new_empty_extended_user(kind: ExcKind, w_class: PyObjectRef) -> PyObjectRef {
+    let roots = crate::gc_roots::push_roots();
+    let class_slot = roots.pin_roots(&[w_class]);
+    let map = unsafe { crate::typeobject::w_type_get_terminator(roots.get(class_slot)) };
+    let map_slot = roots.pin_roots(&[map as PyObjectRef]);
+    let header_class = unsafe {
+        layout_header_class(
+            &EXCEPTION_EXTENDED_USER_TYPE,
+            roots.get(class_slot),
+            roots.get(map_slot) as crate::mapdict::MapRef,
+        )
+    };
+    let header_slot = roots.pin_roots(&[header_class]);
+    let obj = crate::lltype::malloc_typed_managed(W_ExceptionExtendedUser {
+        base: W_ExceptionExtended {
+            base: W_BaseException {
+                ob_header: PyObject {
+                    ob_type: &EXCEPTION_EXTENDED_USER_TYPE,
+                    w_class: roots.get(header_slot),
+                },
+                kind,
+                args_w: std::ptr::null_mut(),
+                w_cause: PY_NULL,
+                w_context: PY_NULL,
+                w_traceback: PY_NULL,
+                suppress_context: false,
+                w_dict: PY_NULL,
+            },
+            w_object: PY_NULL,
+            w_start: PY_NULL,
+            w_end: PY_NULL,
+            w_reason: PY_NULL,
+            w_encoding: PY_NULL,
+            w_errno: PY_NULL,
+            w_winerror: PY_NULL,
+            w_strerror: PY_NULL,
+            w_filename: PY_NULL,
+            w_filename2: PY_NULL,
+            written: -1,
+            w_code: PY_NULL,
+            w_value: PY_NULL,
+            w_exc_name: PY_NULL,
+            w_attr_obj: PY_NULL,
+            w_import_path: PY_NULL,
+            w_import_name_from: PY_NULL,
+            w_import_msg: PY_NULL,
+            w_syntax_msg: PY_NULL,
+            w_syntax_filename: PY_NULL,
+            w_syntax_lineno: PY_NULL,
+            w_syntax_offset: PY_NULL,
+            w_syntax_text: PY_NULL,
+            w_syntax_end_lineno: PY_NULL,
+            w_syntax_end_offset: PY_NULL,
+            w_syntax_print_file_and_line: PY_NULL,
+            w_syntax_metadata: PY_NULL,
+            w_group_message: PY_NULL,
+            w_group_exceptions: PY_NULL,
+            w_group_exceptions_repr: PY_NULL,
+        },
+        map: std::ptr::null(),
+        storage: std::ptr::null_mut(),
+    });
+    if obj.is_null() {
+        return PY_NULL;
+    }
+    let obj_slot = roots.pin_roots(&[obj as PyObjectRef]);
+    // `mapdict.py MapdictStorageMixin._mapdict_init_empty`: restore the
+    // rooted terminator after malloc, then store the map and null storage.
+    // The barrier covers a managed malloc that spilled into old generation.
+    let obj = roots.get(obj_slot) as *mut W_ExceptionExtendedUser;
+    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
+    unsafe {
+        (*obj).map = roots.get(map_slot) as crate::mapdict::MapRef;
+        (*obj).storage = std::ptr::null_mut();
+    }
+    // `objspace.py allocate_instance` registers only `hasuserdel` classes.
+    if unsafe { crate::typeobject::w_type_get_hasuserdel(roots.get(class_slot)) } {
+        register_user_finalizer(roots.get(obj_slot))
+    } else {
+        roots.get(obj_slot)
+    }
+}
+
 /// Per-`ExcKind` class-pointer registry. Populated by
 /// `pyre-interpreter::builtins::register_exc_class` during
 /// `install_default_builtins`; consumed by `w_exception_new` so each
@@ -2042,14 +2130,11 @@ pub fn w_base_exception_setup_empty(kind: ExcKind, w_class: PyObjectRef) -> PyOb
 pub fn w_exception_setup_empty(kind: ExcKind, w_class: PyObjectRef) -> PyObjectRef {
     if exc_instance_is_user_layout(kind, w_class) {
         // `objspace.py allocate_instance` USER arm: `_getusercls` plus
-        // `user_setup`. Slim fieldless classes are the looked-inside
-        // `malloc_typed_managed` cluster; extended USER stays on
-        // `allocate_exception` until that layout has a constant-type-word
-        // graph of its own.
-        if !exc_kind_uses_extended_layout(kind) {
-            return w_exception_new_empty_builtin_user(kind, w_class);
+        // `user_setup`. The two USER layouts have one type word each.
+        if exc_kind_uses_extended_layout(kind) {
+            return w_exception_new_empty_extended_user(kind, w_class);
         }
-        return allocate_exception(kind, w_class, false, false, None);
+        return w_exception_new_empty_builtin_user(kind, w_class);
     }
     match kind {
         ExcKind::StopIteration => w_stop_iteration_setup_empty(w_class),
@@ -2754,8 +2839,9 @@ pub unsafe fn w_exception_get_code(obj: PyObjectRef) -> PyObjectRef {
 #[inline]
 pub unsafe fn w_exception_set_code(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        // Same barrier spelling as [`w_exception_set_args`].
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_ExceptionExtended)).w_code = value;
-        exception_write_barrier(obj);
     }
 }
 
@@ -2777,8 +2863,9 @@ pub unsafe fn w_exception_get_value(obj: PyObjectRef) -> PyObjectRef {
 #[inline]
 pub unsafe fn w_exception_set_value(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        // Same barrier spelling as [`w_exception_set_args`].
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_ExceptionExtended)).w_value = value;
-        exception_write_barrier(obj);
     }
 }
 
@@ -2800,8 +2887,9 @@ pub unsafe fn w_exception_get_name(obj: PyObjectRef) -> PyObjectRef {
 #[inline]
 pub unsafe fn w_exception_set_name(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        // Same barrier spelling as [`w_exception_set_args`].
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_ExceptionExtended)).w_exc_name = value;
-        exception_write_barrier(obj);
     }
 }
 
@@ -2821,8 +2909,9 @@ pub unsafe fn w_exception_get_attr_obj(obj: PyObjectRef) -> PyObjectRef {
 #[inline]
 pub unsafe fn w_exception_set_attr_obj(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        // Same barrier spelling as [`w_exception_set_args`].
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_ExceptionExtended)).w_attr_obj = value;
-        exception_write_barrier(obj);
     }
 }
 
@@ -2843,8 +2932,9 @@ pub unsafe fn w_exception_get_import_path(obj: PyObjectRef) -> PyObjectRef {
 #[inline]
 pub unsafe fn w_exception_set_import_path(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        // Same barrier spelling as [`w_exception_set_args`].
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_ExceptionExtended)).w_import_path = value;
-        exception_write_barrier(obj);
     }
 }
 
@@ -2864,8 +2954,9 @@ pub unsafe fn w_exception_get_import_name_from(obj: PyObjectRef) -> PyObjectRef 
 #[inline]
 pub unsafe fn w_exception_set_import_name_from(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        // Same barrier spelling as [`w_exception_set_args`].
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_ExceptionExtended)).w_import_name_from = value;
-        exception_write_barrier(obj);
     }
 }
 
@@ -2887,8 +2978,9 @@ pub unsafe fn w_exception_get_import_msg(obj: PyObjectRef) -> PyObjectRef {
 #[inline]
 pub unsafe fn w_exception_set_import_msg(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        // Same barrier spelling as [`w_exception_set_args`].
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_ExceptionExtended)).w_import_msg = value;
-        exception_write_barrier(obj);
     }
 }
 
@@ -2992,8 +3084,9 @@ pub unsafe fn w_exception_get_syntax_msg(obj: PyObjectRef) -> PyObjectRef {
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_exception_set_syntax_msg(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
+        // Same barrier spelling as [`w_exception_set_args`].
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         (*(obj as *mut W_ExceptionExtended)).w_syntax_msg = value;
-        exception_write_barrier(obj);
     }
 }
 
