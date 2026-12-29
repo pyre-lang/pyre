@@ -9477,9 +9477,11 @@ impl Bookkeeper {
             };
             results.push(r);
         }
-        // Draining one member can reflow the caller's block, or widen a
-        // member that answered before it. The reflow left its union on
-        // `op.result`, which `setbinding` must not narrow.
+        // `RPythonAnnotator.recursivecall` answers with the current return
+        // value of a member; `self.notify` reflows the caller when that value
+        // widens. Draining a member spends the reflow in here, before this
+        // call returns. The union it left on `op.result` is newer than
+        // `s_previous_result`, and `setbinding` must not narrow it.
         if family_path
             && let Some(position) = &op_key
             && let Some(s_result) = self.op_result_annotation(position)
@@ -9555,22 +9557,16 @@ impl Bookkeeper {
         };
         let guard = annotator.enter_subject_scope();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let pycall = || {
-                if let Some(md) = fe.as_memo() {
-                    md.borrow()
-                        .pycall(whence.clone(), args, s_previous_result, op_key.clone())
-                } else {
-                    fd.borrow()
-                        .pycall(whence.clone(), args, s_previous_result, op_key.clone())
-                }
+            let result = if let Some(md) = fe.as_memo() {
+                md.borrow()
+                    .pycall(whence.clone(), args, s_previous_result, op_key.clone())?
+            } else {
+                fd.borrow()
+                    .pycall(whence.clone(), args, s_previous_result, op_key.clone())?
             };
-            pycall()?;
             annotator.complete_pending_blocks_and_specializations()?;
             annotator.raise_if_subject_blocked()?;
-            // `recursivecall` answers with the current return value, and
-            // `self.notify` reflows the caller when that value widens. The
-            // drain above already spent that reflow, so ask again.
-            pycall()
+            Ok::<SomeValue, AnnotatorError>(result)
         }));
         // Restored before the substitution, whose own error leaves through `?`
         // (`Bookkeeper.at_position` restores in a `finally`).
