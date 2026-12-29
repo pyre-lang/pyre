@@ -47420,6 +47420,76 @@ fn non_reflexive_from_fn_item_const_is_not_identity_spec() {
     );
 }
 
+/// `i64::from` of an `i32` / `u8` as a value (`opt.map_or(-1, i64::from)`):
+/// the constant names a registered graph per impl, whose body is the
+/// conversion a direct call lowers to.
+#[test]
+fn int_from_fn_item_const_registers_its_conversion() {
+    let signed = |width: &str| serde_json::json!({"Scalar": {"Integer": {"Signed": width}}});
+    let unsigned = |width: &str| serde_json::json!({"Scalar": {"Integer": {"Unsigned": width}}});
+    for (src, casts) in [(signed("I32"), 0), (unsigned("U8"), 1)] {
+        let i64_ty = interior_i64();
+        let fn_ty = serde_json::json!({
+            "FnDef": {"kind": {"Fun": 1}, "generics": mir_json::no_generics()}
+        });
+        let from = interior_opaque(
+            1,
+            &["core", "convert", "num", "<Impl>", "from"],
+            vec![src],
+            i64_ty,
+        );
+        let caller = interior_caller(
+            "take_from_item",
+            0,
+            vec![],
+            fn_ty.clone(),
+            vec![interior_local(0, None, &fn_ty)],
+            vec![interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &fn_ty),
+                    serde_json::json!({"Use": [{"Const": [fn_ty.clone(), fn_ty.clone()]}, "No"]}),
+                )],
+                interior_return(),
+            )],
+        );
+        let llbc = llbc_with_types("fixture", vec![], vec![caller, from]);
+        let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+            .expect("build semantic program for an integer From fn-item");
+        let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+        let graph = |name: &str| {
+            program
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("no {name}, functions={names:?}"))
+                .graph()
+        };
+        let tails = fn_const_tails(graph("take_from_item"));
+        assert_eq!(tails.len(), 1, "functions={names:?}");
+        let leaf = tails[0].last().expect("fn-const leaf");
+        assert!(leaf.starts_with("from__spec_"), "{leaf}");
+        let calls: Vec<Vec<String>> = graph(leaf)
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => Some(segments.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), casts, "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .all(|path| path.last().map(String::as_str) == Some("intmask")),
+            "{calls:?}"
+        );
+    }
+}
+
 /// `Map<I, add::<i64>>::collect` into `Vec`: F is a `FnDef` TYPE carrying
 /// the instantiation generics. Capture must enqueue `FunctionDesc.cachedgraph`
 /// (`description.py` `specialize`) rather than harvest the unspecialized

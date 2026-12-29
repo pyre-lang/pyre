@@ -6336,6 +6336,15 @@ impl<'l> CrateLowering<'l> {
                 body = crate::front::clause_spec::identity_unstructured(&ty);
             }
         }
+        if fun_decl_is_widening_int_from(llbc, fd)
+            && let Some(src) = fd.signature.inputs.first()
+        {
+            body = crate::front::clause_spec::opaque_call_unstructured(
+                fd.def_id,
+                src,
+                &fd.signature.output,
+            );
+        }
         if to_string_instantiation_is_string_str(llbc, fd, &req.types, &req.const_generics) {
             // `<T as ToString>::to_string` of a string-family T is
             // `str(s)`: `unaryop.py` `SomeObject.str` annotates a fresh
@@ -6360,7 +6369,7 @@ impl<'l> CrateLowering<'l> {
                     &req.types,
                     &req.const_generics,
                 );
-                body = crate::front::clause_spec::to_string_str_unstructured(
+                body = crate::front::clause_spec::opaque_call_unstructured(
                     fd.def_id, &arg_ty, &dest_ty,
                 );
             }

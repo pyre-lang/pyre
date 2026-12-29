@@ -12316,13 +12316,16 @@ impl<'a> Lowering<'a> {
     /// `FunctionDesc.cachedgraph` (`description.py` `specialize` /
     /// `getuniquegraph`); a miss — unreadable args, no spec queue, an
     /// Opaque template — is `None`, never the unspecialized harvest.
-    /// Non-generic items harvest (`fundecl_fn_item_segments`).
+    /// Non-generic items harvest (`fundecl_fn_item_segments`), except a
+    /// numeric `From`, whose graph `declare_spec` builds.
     pub(in crate::front::mir) fn fn_item_segments_from_instantiation(
         &self,
         fd: &FunDecl,
         generics: &serde_json::Value,
     ) -> Result<Option<Vec<String>>, LowerError> {
-        if crate::front::clause_spec::decl_is_generic(fd) {
+        if crate::front::clause_spec::decl_is_generic(fd)
+            || fun_decl_is_widening_int_from(self.llbc, fd)
+        {
             self.generic_fn_item_segments(fd, generics)
         } else {
             let segments = fundecl_fn_item_segments(self.llbc, fd);

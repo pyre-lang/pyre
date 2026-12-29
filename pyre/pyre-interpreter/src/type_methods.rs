@@ -293,15 +293,23 @@ pub(crate) fn require_list_receiver(
         return Err(crate::PyError::type_error(message));
     };
     if !unsafe { pyre_object::is_list(receiver) } {
-        let received = crate::baseobjspace::object_functionstr_type_name(receiver);
-        let message = if method_descriptor {
-            format!("descriptor '{name}' for 'list' objects doesn't apply to a '{received}' object")
-        } else {
-            format!("descriptor '{name}' requires a 'list' object but received a '{received}'")
-        };
-        return Err(crate::PyError::type_error(message));
+        return Err(list_receiver_type_error(receiver, name, method_descriptor));
     }
     Ok(receiver)
+}
+
+pub(crate) fn list_receiver_type_error(
+    receiver: PyObjectRef,
+    name: &str,
+    method_descriptor: bool,
+) -> crate::PyError {
+    let received = crate::baseobjspace::object_functionstr_type_name(receiver);
+    let message = if method_descriptor {
+        format!("descriptor '{name}' for 'list' objects doesn't apply to a '{received}' object")
+    } else {
+        format!("descriptor '{name}' requires a 'list' object but received a '{received}'")
+    };
+    crate::PyError::type_error(message)
 }
 
 /// The receiver check supplied by PyPy's
@@ -614,6 +622,16 @@ fn list_method_extend_slow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
     arity_exact(args, "extend", 1)?;
     list_extend_items(args[0], args[1])?;
     Ok(w_none())
+}
+
+/// `listobject.py W_ListObject.descr_inplace_add`: `self.extend(w_iterable)`,
+/// then the list itself.
+pub(crate) fn list_descr_inplace_add(
+    mut list: PyObjectRef,
+    mut other: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    pyre_object::with_roots!(list, other => list_extend_items(list, other))?;
+    Ok(list)
 }
 
 /// `ListStrategy.extend` without the gateway arity/receiver checks.

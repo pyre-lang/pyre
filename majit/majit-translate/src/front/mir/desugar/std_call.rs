@@ -15577,15 +15577,7 @@ impl<'a> Lowering<'a> {
         let Some(fd) = self.llbc.fn_by_id(*id) else {
             return false;
         };
-        if fd.item_meta.name_path_str() != "core::convert::num::<Impl>::from" {
-            return false;
-        }
-        let Some(src) = fd.signature.inputs.first() else {
-            return false;
-        };
-        let register_int =
-            |ty: &TyRef| matches!(self.value_type_of(ty), ValueType::Int | ValueType::Unsigned);
-        register_int(src) && register_int(&fd.signature.output)
+        fun_decl_is_widening_int_from(self.llbc, fd)
     }
 
     /// Lower `core::convert::num::<Impl>::from` between register integers.

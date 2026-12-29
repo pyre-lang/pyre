@@ -4038,6 +4038,11 @@ pub unsafe fn copy_into_items(list: PyObjectRef, other: PyObjectRef) {
 /// `getitems_copy = jit.look_inside_iff(lambda self, w_list:
 /// w_list._unrolling_heuristic())(getitems_copy)`. A range list's `getitems`
 /// is `_getitems_range`, a loop without a hint, so it stays a residual call.
+///
+/// `AbstractUnwrappedStrategy._unrolling_heuristic` asks about
+/// `w_list.lstorage`, the RPython list. The length and the items pointer of
+/// that list are fields of [`W_ListObject`] here, so the list object is the
+/// struct `isvirtual` reports on.
 fn w_list_getitems_iff(obj: PyObjectRef) -> bool {
     unsafe {
         let list = &*(obj as *const W_ListObject);

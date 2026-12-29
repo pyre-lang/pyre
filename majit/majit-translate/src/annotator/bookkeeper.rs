@@ -2871,6 +2871,15 @@ fn flexible_gcarray_erased_byte_tail(items_ty: &str) -> bool {
     matches!(item, "u8" | "i8")
 }
 
+/// [`flexible_gcarray_block_annotation`] of an ARRAY identity
+/// (`GcArray<i64>`). The front names the class root of a pointer to a
+/// declared scalar block by its ARRAY
+/// (`type_decl_scalar_flexible_gcarray_array_type_id`).
+fn gcarray_identity_annotation(root: &str) -> Option<SomeValue> {
+    let item = root.strip_prefix("GcArray<")?.strip_suffix('>')?;
+    flexible_gcarray_block_annotation(&format!("[{item}; 0]"))
+}
+
 /// `SomePtr(GcArray(ITEM))` for a scalar `_arrayfld` block
 /// (`lltype.py` `GcArray`, `llannotation.py` `lltype_to_annotation`).
 fn flexible_gcarray_block_annotation(items_ty: &str) -> Option<SomeValue> {
@@ -9002,6 +9011,9 @@ impl Bookkeeper {
         // the declared two-field wrapper replaces the owner. Shape
         // alone is not a `GcArray`. The tail field is read from the
         // declared rows, not from an owner-leaf allowlist.
+        if let Some(s_ptr) = gcarray_identity_annotation(stripped) {
+            return s_ptr;
+        }
         let items_field = {
             let guard = self.struct_fields.borrow();
             gcarray_wrapper_items_field(gcarray_root, guard.as_deref())
@@ -9534,9 +9546,11 @@ impl Bookkeeper {
             };
             results.push(r);
         }
-        // Draining one member can reflow the caller's block, or widen a
-        // member that answered before it. The reflow left its union on
-        // `op.result`, which `setbinding` must not narrow.
+        // `RPythonAnnotator.recursivecall` answers with the current return
+        // value of a member; `self.notify` reflows the caller when that value
+        // widens. Draining a member spends the reflow in here, before this
+        // call returns. The union it left on `op.result` is newer than
+        // `s_previous_result`, and `setbinding` must not narrow it.
         if family_path
             && let Some(position) = &op_key
             && let Some(s_result) = self.op_result_annotation(position)
@@ -9612,22 +9626,16 @@ impl Bookkeeper {
         };
         let guard = annotator.enter_subject_scope();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let pycall = || {
-                if let Some(md) = fe.as_memo() {
-                    md.borrow()
-                        .pycall(whence.clone(), args, s_previous_result, op_key.clone())
-                } else {
-                    fd.borrow()
-                        .pycall(whence.clone(), args, s_previous_result, op_key.clone())
-                }
+            let result = if let Some(md) = fe.as_memo() {
+                md.borrow()
+                    .pycall(whence.clone(), args, s_previous_result, op_key.clone())?
+            } else {
+                fd.borrow()
+                    .pycall(whence.clone(), args, s_previous_result, op_key.clone())?
             };
-            pycall()?;
             annotator.complete_pending_blocks_and_specializations()?;
             annotator.raise_if_subject_blocked()?;
-            // `recursivecall` answers with the current return value, and
-            // `self.notify` reflows the caller when that value widens. The
-            // drain above already spent that reflow, so ask again.
-            pycall()
+            Ok::<SomeValue, AnnotatorError>(result)
         }));
         // Restored before the substitution, whose own error leaves through `?`
         // (`Bookkeeper.at_position` restores in a `finally`).
@@ -11356,6 +11364,7 @@ pub(crate) fn struct_root_refuses_classdef_intern(
     registry: Option<&crate::front::StructFieldRegistry>,
 ) -> bool {
     is_gcref_type_spelling(root)
+        || gcarray_identity_annotation(root).is_some()
         || struct_root_is_string_family(root)
         || is_owner_root_handle(root)
         || struct_root_is_core_option_or_result(root, registry)
@@ -11390,6 +11399,7 @@ fn struct_root_refuses_classdef_new(
     registry: Option<&crate::front::StructFieldRegistry>,
 ) -> bool {
     is_gcref_type_spelling(root)
+        || gcarray_identity_annotation(root).is_some()
         || struct_root_is_string_family(root)
         || struct_root_is_core_option_or_result_template(root, registry)
         || (struct_root_is_gcarray_ptr_wrapper(root, registry)
@@ -18628,6 +18638,55 @@ mod tests {
                 ),
                 other => panic!("{spelling} must be Ptr(GcArray), got {other:?}"),
             }
+        }
+    }
+
+    /// The front names a `*mut TypedItemsBlock` / `*mut FloatItemsBlock` value
+    /// by the ARRAY behind it. `lltype.py` `GcArray` has no ClassDef, so that
+    /// name reads as the `SomePtr` of the declared block does.
+    #[test]
+    fn gcarray_identity_projects_to_the_ptr_of_its_declared_block() {
+        use crate::annotator::model::SomeValue;
+        use crate::front::StructFieldRegistry;
+
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        for (owner, items) in [
+            ("lltypesystem::rlist::TypedItemsBlock", "[i64; 0]"),
+            ("object_array::FloatItemsBlock", "[f64; 0]"),
+        ] {
+            reg.fields.insert(
+                owner.to_string(),
+                vec![
+                    ("capacity".to_string(), "usize".to_string()),
+                    ("items".to_string(), items.to_string()),
+                ],
+            );
+            note_declared_gc(&mut reg, &[owner]);
+        }
+        bk.set_struct_fields(Rc::new(reg));
+
+        for (identity, owner) in [
+            (
+                majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY,
+                "lltypesystem::rlist::TypedItemsBlock",
+            ),
+            (
+                majit_jitcode::codewriter::jtransform::LIST_FLOAT_ITEMS_ARRAY,
+                "object_array::FloatItemsBlock",
+            ),
+        ] {
+            let declared = bk.project_struct_field_type(owner);
+            assert!(matches!(declared, SomeValue::Ptr(_)), "got {declared:?}");
+            assert_eq!(bk.project_struct_field_type(identity), declared);
+            assert_eq!(
+                bk.project_struct_field_type(&format!("*mut {identity}")),
+                declared
+            );
+            assert!(
+                bk.getuniqueclassdef_for_struct_root(identity).is_err(),
+                "{identity} must not intern a ClassDef"
+            );
         }
     }
 
