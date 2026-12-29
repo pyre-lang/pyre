@@ -20975,10 +20975,7 @@ pub fn fixedview(
                 }
             }
             let items = pyre_object::with_roots!(w_obj => {
-                pyre_object::listobject::w_list_getitems_fixedsize(
-                    w_obj,
-                    majit_metainterp::jit::we_are_jitted(),
-                )
+                pyre_object::listobject::w_list_getitems_fixedsize(w_obj)
             });
             if items.is_null() {
                 return Err(crate::runtime_ops::fetch_memory_error());
@@ -21027,11 +21024,7 @@ pub fn fixedview_unroll(
                 let _ = majit_metainterp::jit::promote(length);
             }
             let items = pyre_object::with_roots!(w_obj => {
-                pyre_object::listobject::w_list_getitems_unroll(
-                    w_obj,
-                    length,
-                    majit_metainterp::jit::we_are_jitted(),
-                )
+                pyre_object::listobject::w_list_getitems_unroll(w_obj, length)
             });
             if items.is_null() {
                 if pyre_object::gc_hook::gc_alloc_failed_pending() {
