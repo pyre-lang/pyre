@@ -200,7 +200,7 @@ pub enum ResumeVirtualLayoutSummary {
         /// info.py:318 _known_class — vtable pointer.
         known_class: Option<i64>,
         fields: Vec<(u32, ResumeValueLayoutSummary)>,
-        fielddescrs: Vec<crate::FieldDescrInfo>,
+        fielddescrs: Vec<crate::DescrRef>,
         descr_size: usize,
     },
     Struct {
@@ -208,7 +208,7 @@ pub enum ResumeVirtualLayoutSummary {
         typedescr: crate::DescrRef,
         type_id: u32,
         fields: Vec<(u32, ResumeValueLayoutSummary)>,
-        fielddescrs: Vec<crate::FieldDescrInfo>,
+        fielddescrs: Vec<crate::DescrRef>,
         descr_size: usize,
     },
     /// resume.py AbstractVArrayInfo

@@ -26395,6 +26395,7 @@ mod portal_resume_rebuild_tests {
         let field: std::sync::Arc<dyn majit_ir::FieldDescr> = std::sync::Arc::new(
             majit_ir::descr::SimpleFieldDescr::new(0, 0, 8, majit_ir::Type::Ref, false),
         );
+        let field_descr: majit_ir::DescrRef = field.clone() as majit_ir::DescrRef;
         let size_descr: majit_ir::DescrRef = std::sync::Arc::new(
             majit_ir::descr::SimpleSizeDescr::new(0, 16, 0).with_all_fielddescrs(vec![field]),
         );
@@ -26406,12 +26407,7 @@ mod portal_resume_rebuild_tests {
                 descr: size_descr,
                 type_id: 0,
                 known_class: None,
-                fielddescrs: vec![majit_ir::FieldDescrInfo {
-                    index: 0,
-                    offset: 0,
-                    field_type: majit_ir::Type::Ref,
-                    field_size: 8,
-                }],
+                fielddescrs: vec![field_descr],
                 fieldnums: vec![majit_ir::resumedata::NULLREF],
                 descr_size: 16,
             })],

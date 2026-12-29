@@ -22733,14 +22733,15 @@ fn materialize_virtual_from_rd(
             debug_assert!(false, "fielddescrs missing for field {}", i);
             continue;
         };
+        let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
         // Skip vtable slot (offset 0) for Instance — already set by allocate_with_vtable.
-        if descr.offset == 0 && is_instance {
+        if fd.offset() == 0 && is_instance {
             continue;
         }
         // resume.py ResumeDataDirectReader.setfield: kind from descr
         // (is_pointer_field -> decode_ref; is_float_field ->
         // decode_float; else decode_int).
-        match descr.field_type {
+        if fd.is_pointer_field() {
             // Pointer-width store: 4 bytes on wasm32. A fixed
             // 8-byte write runs past the object whenever the ref
             // is the struct's last field, and the high half of a
@@ -22748,66 +22749,62 @@ fn materialize_virtual_from_rd(
             // are zeroed. Same width contract as
             // `VirtualizableInfo::write_field` and
             // `bh_setfield_gc_r`.
-            majit_ir::Type::Ref => {
-                let p = decode_ref(
-                    tagged,
-                    dead_frame,
-                    num_failargs,
-                    rd_consts,
-                    rd_virtuals,
-                    virtuals_cache,
-                    failarg_refs,
-                );
-                // `resume.py` `setfields`: re-read `virtuals_cache` after
-                // decode (`getvirtual_ptr` / `abstract_virtual_struct_info_setfields`).
-                let obj_ptr = virtuals_cache.live_ptr(vidx);
-                unsafe {
-                    let addr = (obj_ptr as *mut u8).add(descr.offset);
-                    // `resume.py ResumeDataDirectReader.setfield` reaches
-                    // this store through `cpu.bh_setfield_gc_r`, whose
-                    // `write_ref_at_mem` (llmodel.py) carries the
-                    // framework GC transformer's barrier. This
-                    // materializer writes the field itself, so it owes
-                    // the same barrier: `allocate_with_vtable` /
-                    // `allocate_struct` build the virtual straight in
-                    // the non-moving old generation, so a young `p` is
-                    // an old -> young edge that reaches
-                    // `old_objects_pointing_to_young` only from here.
-                    // Per store, not once per object — decoding a later
-                    // field can materialize a nested virtual, and the
-                    // collection that runs there drains the remembered
-                    // set and restores `TRACK_YOUNG_PTRS`.
-                    write_barrier_after_ref_store(obj_ptr as i64);
-                    std::ptr::write(addr as *mut usize, p.0);
-                }
+            let p = decode_ref(
+                tagged,
+                dead_frame,
+                num_failargs,
+                rd_consts,
+                rd_virtuals,
+                virtuals_cache,
+                failarg_refs,
+            );
+            // `resume.py` `setfields`: re-read `virtuals_cache` after
+            // decode (`getvirtual_ptr` / `abstract_virtual_struct_info_setfields`).
+            let obj_ptr = virtuals_cache.live_ptr(vidx);
+            unsafe {
+                let addr = (obj_ptr as *mut u8).add(fd.offset());
+                // `resume.py ResumeDataDirectReader.setfield` reaches
+                // this store through `cpu.bh_setfield_gc_r`, whose
+                // `write_ref_at_mem` (llmodel.py) carries the
+                // framework GC transformer's barrier. This
+                // materializer writes the field itself, so it owes
+                // the same barrier: `allocate_with_vtable` /
+                // `allocate_struct` build the virtual straight in
+                // the non-moving old generation, so a young `p` is
+                // an old -> young edge that reaches
+                // `old_objects_pointing_to_young` only from here.
+                // Per store, not once per object — decoding a later
+                // field can materialize a nested virtual, and the
+                // collection that runs there drains the remembered
+                // set and restores `TRACK_YOUNG_PTRS`.
+                write_barrier_after_ref_store(obj_ptr as i64);
+                std::ptr::write(addr as *mut usize, p.0);
             }
-            majit_ir::Type::Float => {
-                let bits = decode_float(tagged, dead_frame, num_failargs, rd_consts).to_bits();
-                let obj_ptr = virtuals_cache.live_ptr(vidx);
-                unsafe {
-                    let addr = (obj_ptr as *mut u8).add(descr.offset);
-                    std::ptr::write(addr as *mut u64, bits);
-                }
+        } else if fd.is_float_field() {
+            let bits = decode_float(tagged, dead_frame, num_failargs, rd_consts).to_bits();
+            let obj_ptr = virtuals_cache.live_ptr(vidx);
+            unsafe {
+                let addr = (obj_ptr as *mut u8).add(fd.offset());
+                std::ptr::write(addr as *mut u64, bits);
             }
-            _ => {
-                let raw = decode_int(
-                    tagged,
-                    dead_frame,
-                    num_failargs,
-                    rd_consts,
-                    rd_virtuals,
-                    virtuals_cache,
-                    failarg_refs,
-                );
-                let obj_ptr = virtuals_cache.live_ptr(vidx);
-                unsafe {
-                    let addr = (obj_ptr as *mut u8).add(descr.offset);
-                    match descr.field_size {
-                        1 => std::ptr::write(addr, raw as u8),
-                        2 => std::ptr::write(addr as *mut u16, raw as u16),
-                        4 => std::ptr::write(addr as *mut u32, raw as u32),
-                        _ => std::ptr::write(addr as *mut i64, raw),
-                    }
+        } else {
+            let raw = decode_int(
+                tagged,
+                dead_frame,
+                num_failargs,
+                rd_consts,
+                rd_virtuals,
+                virtuals_cache,
+                failarg_refs,
+            );
+            let obj_ptr = virtuals_cache.live_ptr(vidx);
+            unsafe {
+                let addr = (obj_ptr as *mut u8).add(fd.offset());
+                match fd.field_size() {
+                    1 => std::ptr::write(addr, raw as u8),
+                    2 => std::ptr::write(addr as *mut u16, raw as u16),
+                    4 => std::ptr::write(addr as *mut u32, raw as u32),
+                    _ => std::ptr::write(addr as *mut i64, raw),
                 }
             }
         }
@@ -24202,22 +24199,23 @@ fn write_barrier_after_ref_store(container: i64) {
 ///
 /// The width dispatch is the CPU model's, not this object model's, so
 /// it is not repeated here.
-fn bh_setfield_gc_int_write(struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
+fn bh_setfield_gc_int_write(struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
     // `llmodel.py bh_setfield_gc_i` → `write_int_at_mem` writes
     // unconditionally. A null struct is UB in Rust, so assert rather
     // than skip.
+    let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
     assert!(
         struct_ptr != 0,
         "bh_setfield_gc_i: null struct; llmodel.py bh_setfield_gc_i writes via write_int_at_mem"
     );
-    majit_gc::bh_probe_note_store(struct_ptr as usize, descr_info.offset, 8);
+    majit_gc::bh_probe_note_store(struct_ptr as usize, fd.offset(), 8);
     // SAFETY: `struct_ptr` is a materialized virtual; offset and size come
     // from the field descriptor that described the store being replayed.
     unsafe {
         majit_backend::llmodel::write_int_at_mem(
             struct_ptr as usize,
-            descr_info.offset,
-            descr_info.field_size,
+            fd.offset(),
+            fd.field_size(),
             value,
             false,
         )
@@ -24299,14 +24297,15 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
         }
     }
 
-    fn bh_setfield_gc_i(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
-        bh_setfield_gc_int_write(struct_ptr, value, descr_info);
+    fn bh_setfield_gc_i(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
+        bh_setfield_gc_int_write(struct_ptr, value, descr);
     }
 
-    fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
+    fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
         // `llmodel.py bh_setfield_gc_r` → `write_ref_at_mem` writes
         // unconditionally. A null struct is UB in Rust, so assert rather
         // than skip.
+        let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
         assert!(
             struct_ptr != 0,
             "bh_setfield_gc_r: null struct; llmodel.py bh_setfield_gc_r writes via write_ref_at_mem"
@@ -24322,12 +24321,12 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
         // collection reclaims the payload while the materialized struct still
         // points at it, and the following major mark reads a dangling header.
         majit_gc::gc_write_barrier(majit_ir::GcRef(struct_ptr as usize));
-        majit_gc::bh_probe_note_store(struct_ptr as usize, descr_info.offset, 7);
+        majit_gc::bh_probe_note_store(struct_ptr as usize, fd.offset(), 7);
         // SAFETY: see `bh_setfield_gc_int_write`.
         unsafe {
             majit_backend::llmodel::write_ref_at_mem(
                 struct_ptr as usize,
-                descr_info.offset,
+                fd.offset(),
                 value as usize,
                 false,
             )
@@ -24337,16 +24336,17 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
         write_barrier_after_ref_store(struct_ptr);
     }
 
-    fn bh_setfield_gc_f(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
+    fn bh_setfield_gc_f(&self, struct_ptr: i64, value: i64, descr: &majit_ir::DescrRef) {
         // `llmodel.py bh_setfield_gc_f` → `write_float_at_mem` writes
         // unconditionally. A null struct is UB in Rust, so assert rather
         // than skip.
+        let fd = descr.as_field_descr().expect("setfield: not a FieldDescr");
         assert!(
             struct_ptr != 0,
             "bh_setfield_gc_f: null struct; llmodel.py bh_setfield_gc_f writes via write_float_at_mem"
         );
-        majit_gc::bh_probe_note_store(struct_ptr as usize, descr_info.offset, 8);
-        // `resume.py:1515` → `llmodel.py bh_setfield_gc_f`, which
+        majit_gc::bh_probe_note_store(struct_ptr as usize, fd.offset(), 8);
+        // `resume.py ResumeDataDirectReader.setfield` → `llmodel.py bh_setfield_gc_f`, which
         // unpacks only the offset: float fields are excluded from the size
         // table, so this store takes the storage width and no `field_size`.
         // `value` carries the FLOATSTORAGE bits, the deadframe's untyped form.
@@ -24354,7 +24354,7 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
         unsafe {
             majit_backend::llmodel::write_float_at_mem(
                 struct_ptr as usize,
-                descr_info.offset,
+                fd.offset(),
                 f64::from_bits(value as u64),
             )
         };

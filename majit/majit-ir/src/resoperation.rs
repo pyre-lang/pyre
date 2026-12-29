@@ -735,18 +735,6 @@ impl AbstractValue {
     }
 }
 
-/// resume.py AbstractVirtualInfo: virtual object serialization for rd_virtuals.
-///
-/// Each variant corresponds to a concrete virtual type in RPython's
-/// resume.py AbstractVirtualStructInfo.fielddescrs parity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FieldDescrInfo {
-    pub index: u32,
-    pub offset: usize,
-    pub field_type: Type,
-    pub field_size: usize,
-}
-
 /// AbstractVirtualInfo hierarchy (VirtualInfo, VStructInfo, VArrayInfo, etc.).
 #[derive(Clone, Debug)]
 pub enum RdVirtualInfo {
@@ -757,7 +745,8 @@ pub enum RdVirtualInfo {
         /// descr.tid — GC type identifier for allocation dispatch.
         type_id: u32,
         known_class: Option<i64>,
-        fielddescrs: Vec<FieldDescrInfo>,
+        /// resume.py VirtualInfo.__init__ stores descr.get_all_fielddescrs().
+        fielddescrs: Vec<crate::DescrRef>,
         fieldnums: Vec<i16>,
         descr_size: usize,
     },
@@ -767,7 +756,8 @@ pub enum RdVirtualInfo {
         typedescr: crate::DescrRef,
         /// typedescr.tid — GC type identifier (cached for serialization).
         type_id: u32,
-        fielddescrs: Vec<FieldDescrInfo>,
+        /// resume.py VStructInfo.__init__ stores typedescr.get_all_fielddescrs().
+        fielddescrs: Vec<crate::DescrRef>,
         fieldnums: Vec<i16>,
         descr_size: usize,
     },
@@ -912,7 +902,8 @@ impl PartialEq for RdVirtualInfo {
                 descr_ptr_eq(a_descr, b_descr)
                     && a0 == b0
                     && a2 == b2
-                    && a3 == b3
+                    && a3.len() == b3.len()
+                    && a3.iter().zip(b3.iter()).all(|(a, b)| descr_ptr_eq(a, b))
                     && a4 == b4
                     && a5 == b5
             }
@@ -931,7 +922,14 @@ impl PartialEq for RdVirtualInfo {
                     fieldnums: b4,
                     descr_size: b5,
                 },
-            ) => descr_ptr_eq(a_descr, b_descr) && a1 == b1 && a3 == b3 && a4 == b4 && a5 == b5,
+            ) => {
+                descr_ptr_eq(a_descr, b_descr)
+                    && a1 == b1
+                    && a3.len() == b3.len()
+                    && a3.iter().zip(b3.iter()).all(|(a, b)| descr_ptr_eq(a, b))
+                    && a4 == b4
+                    && a5 == b5
+            }
             (
                 Self::VArrayInfoClear {
                     arraydescr: a_descr,

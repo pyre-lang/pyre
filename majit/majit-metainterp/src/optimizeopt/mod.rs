@@ -2483,43 +2483,6 @@ fn virtual_field_oprefs_for_descrs(
         .collect()
 }
 
-/// Snapshot a live field descr the way `setfield` classifies it:
-/// `is_pointer_field` → Ref, `is_float_field` → Float, else `field_type()`.
-/// A FLAG_POINTER field whose IR type is Int (raw `*mut`) still decodes as
-/// Ref. Unwraps `as_interior_field_descr().field_descr()` when
-/// `as_field_descr()` is None (`visit_varraystruct` does the same unwrap).
-fn snapshot_field_descr_info(descr: &majit_ir::DescrRef) -> majit_ir::FieldDescrInfo {
-    let fd = descr
-        .as_field_descr()
-        .or_else(|| descr.as_interior_field_descr().map(|ifd| ifd.field_descr()));
-    match fd {
-        Some(fd) => {
-            let field_type = if fd.is_pointer_field() {
-                majit_ir::Type::Ref
-            } else if fd.is_float_field() {
-                majit_ir::Type::Float
-            } else {
-                fd.field_type()
-            };
-            majit_ir::FieldDescrInfo {
-                index: descr.index(),
-                offset: fd.offset(),
-                field_type,
-                field_size: fd.field_size(),
-            }
-        }
-        None => majit_ir::FieldDescrInfo {
-            index: descr.index(),
-            offset: 0,
-            field_type: majit_ir::Type::Int,
-            // The fallback pairs with `Type::Int` above, whose storage is
-            // `i64` on every target — only a `Ref` field follows the target
-            // word.
-            field_size: crate::jitcode::scalar_size(majit_ir::Type::Int),
-        },
-    }
-}
-
 impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
     type VInfo = Option<majit_ir::RdVirtualInfo>;
 
@@ -2536,13 +2499,6 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
         _fielddescr_indices: &[u32],
         fielddescrs: &[majit_ir::DescrRef],
     ) -> Self::VInfo {
-        // `FieldDescrInfo.index` must carry the stable descriptor index
-        // (tagged offset) so resume-data readers can identify the field by
-        // byte offset. Previously stored `fi as u32` (iteration counter),
-        // which made `extract_runtime_field_offset` always fail for virtuals
-        // being materialized on bridge entry.
-        let built_fielddescrs: Vec<majit_ir::FieldDescrInfo> =
-            fielddescrs.iter().map(snapshot_field_descr_info).collect();
         let sd = descr.as_size_descr();
         Some(majit_ir::RdVirtualInfo::VirtualInfo {
             descr: descr.clone(),
@@ -2551,7 +2507,7 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
             // vtable is derived from descr; majit mirrors by reading it
             // off the SizeDescr when the descr carries class info.
             known_class: sd.map(|s| s.vtable() as i64).filter(|&v| v != 0),
-            fielddescrs: built_fielddescrs,
+            fielddescrs: fielddescrs.to_vec(),
             fieldnums: Vec::new(),
             descr_size: sd.map(|s| s.size()).unwrap_or(0),
         })
@@ -2564,15 +2520,11 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
         _fielddescr_indices: &[u32],
         fielddescrs: &[majit_ir::DescrRef],
     ) -> Self::VInfo {
-        // See `visit_virtual` — index must be the stable descriptor index,
-        // not the iteration counter.
-        let built_fielddescrs: Vec<majit_ir::FieldDescrInfo> =
-            fielddescrs.iter().map(snapshot_field_descr_info).collect();
         let sd = typedescr.as_size_descr();
         Some(majit_ir::RdVirtualInfo::VStructInfo {
             typedescr: typedescr.clone(),
             type_id: sd.map(|s| s.type_id()).unwrap_or(0),
-            fielddescrs: built_fielddescrs,
+            fielddescrs: fielddescrs.to_vec(),
             fieldnums: Vec::new(),
             descr_size: sd.map(|s| s.size()).unwrap_or(0),
         })
@@ -2621,11 +2573,30 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
         let mut fs = Vec::new();
         let mut ft = Vec::new();
         for fd in &canonical_fielddescrs {
-            let info = snapshot_field_descr_info(fd);
-            fo.push(info.offset);
-            fs.push(info.field_size);
+            let field = fd
+                .as_field_descr()
+                .or_else(|| fd.as_interior_field_descr().map(|ifd| ifd.field_descr()));
+            let (offset, field_size, field_type) = match field {
+                Some(f) => {
+                    let field_type = if f.is_pointer_field() {
+                        majit_ir::Type::Ref
+                    } else if f.is_float_field() {
+                        majit_ir::Type::Float
+                    } else {
+                        f.field_type()
+                    };
+                    (f.offset(), f.field_size(), field_type)
+                }
+                None => (
+                    0,
+                    crate::jitcode::scalar_size(majit_ir::Type::Int),
+                    majit_ir::Type::Int,
+                ),
+            };
+            fo.push(offset);
+            fs.push(field_size);
             // resume.py setinteriorfield: is_pointer_field / is_float_field.
-            ft.push(match info.field_type {
+            ft.push(match field_type {
                 majit_ir::Type::Float => 2u8,
                 majit_ir::Type::Int => 1u8,
                 _ => 0u8,
@@ -11126,15 +11097,16 @@ mod rd_virtual_info_builder_tests {
             panic!("expected VirtualInfo");
         };
 
-        assert_eq!(fielddescrs[0].index, field0.index());
-        assert_eq!(fielddescrs[1].index, field1.index());
+        assert_eq!(fielddescrs[0].index(), field0.index());
+        assert_eq!(fielddescrs[1].index(), field1.index());
     }
 
     #[test]
     fn visit_virtual_classifies_pointer_field_by_is_pointer_field() {
         // `setfield` / `is_pointer_field`: FLAG_POINTER is independent of
-        // `field_type()`. A GC pointer whose IR type is Int still snapshots
-        // as Ref so `visit_vstruct` / `visit_virtual` decode via decode_ref.
+        // `field_type()`. A GC pointer whose IR type is Int still classifies
+        // as a pointer field so `visit_vstruct` / `visit_virtual` decode via
+        // decode_ref.
         let mut builder = RdVirtualInfoBuilder;
         let size_descr: DescrRef = Arc::new(TestSizeDescr {
             index: 0x3000_0002,
@@ -11168,22 +11140,34 @@ mod rd_virtual_info_builder_tests {
         ) else {
             panic!("expected VirtualInfo");
         };
-        assert_eq!(fielddescrs[0].field_type, Type::Ref);
-        assert_eq!(fielddescrs[0].offset, 24);
-        assert_eq!(fielddescrs[0].field_size, 8);
-        assert_eq!(fielddescrs[1].field_type, Type::Int);
-        assert_eq!(fielddescrs[1].offset, 16);
+        let fd0 = fielddescrs[0]
+            .as_field_descr()
+            .expect("visitor field 0 is a FieldDescr");
+        let fd1 = fielddescrs[1]
+            .as_field_descr()
+            .expect("visitor field 1 is a FieldDescr");
+        assert!(fd0.is_pointer_field());
+        assert_eq!(fd0.offset(), 24);
+        assert_eq!(fd0.field_size(), 8);
+        assert!(!fd1.is_pointer_field());
+        assert_eq!(fd1.offset(), 16);
 
         let Some(majit_ir::RdVirtualInfo::VStructInfo { fielddescrs, .. }) =
             builder.visit_vstruct(&struct_descr, &[], &[pointer_as_int, true_int])
         else {
             panic!("expected VStructInfo");
         };
-        assert_eq!(fielddescrs[0].field_type, Type::Ref);
-        assert_eq!(fielddescrs[0].offset, 24);
-        assert_eq!(fielddescrs[0].field_size, 8);
-        assert_eq!(fielddescrs[1].field_type, Type::Int);
-        assert_eq!(fielddescrs[1].offset, 16);
+        let fd0 = fielddescrs[0]
+            .as_field_descr()
+            .expect("visitor field 0 is a FieldDescr");
+        let fd1 = fielddescrs[1]
+            .as_field_descr()
+            .expect("visitor field 1 is a FieldDescr");
+        assert!(fd0.is_pointer_field());
+        assert_eq!(fd0.offset(), 24);
+        assert_eq!(fd0.field_size(), 8);
+        assert!(!fd1.is_pointer_field());
+        assert_eq!(fd1.offset(), 16);
     }
 
     // Parent SizeDescr list and visitor all_fielddescrs in different
@@ -11472,8 +11456,18 @@ mod rd_virtual_info_builder_tests {
         else {
             panic!("expected VirtualInfo");
         };
-        assert_eq!(fielddescrs[0].field_type, Type::Int);
-        assert_eq!(fielddescrs[1].field_type, Type::Ref);
+        assert!(
+            !fielddescrs[0]
+                .as_field_descr()
+                .expect("visitor field 0 is a FieldDescr")
+                .is_pointer_field()
+        );
+        assert!(
+            fielddescrs[1]
+                .as_field_descr()
+                .expect("visitor field 1 is a FieldDescr")
+                .is_pointer_field()
+        );
         assert_eq!(vf.field_boxes[0].type_(), Type::Int);
         assert_eq!(vf.field_boxes[1].type_(), Type::Ref);
     }
@@ -11485,8 +11479,8 @@ mod rd_virtual_info_builder_tests {
         // classifies by is_pointer_field; decode_box asserts
         // box.type == kind. A FLAG_POINTER field's SETFIELD value is
         // already a Ref box (descr.py get_type_flag maps a GC Ptr to
-        // FLAG_POINTER). snapshot_field_descr_info writes that same
-        // split, so the snapshot kind and the stored opref type agree.
+        // FLAG_POINTER). The stored field descr carries that flag, so
+        // the kind and the stored opref type agree.
         let (_parent, _int_fd, ref_fd) = reversed_parent_int_ref_fields();
         assert!(ref_fd.is_pointer_field());
 
@@ -11530,12 +11524,13 @@ mod rd_virtual_info_builder_tests {
         else {
             panic!("expected VirtualInfo");
         };
-        assert_eq!(fielddescrs[0].field_type, Type::Ref);
-        assert_eq!(vf.field_boxes[0].type_(), Type::Ref);
-        assert_eq!(
-            super::snapshot_field_descr_info(&(ref_fd as DescrRef)).field_type,
-            Type::Ref
+        assert!(
+            fielddescrs[0]
+                .as_field_descr()
+                .expect("visitor field 0 is a FieldDescr")
+                .is_pointer_field()
         );
+        assert_eq!(vf.field_boxes[0].type_(), Type::Ref);
     }
 
     #[test]
@@ -11723,8 +11718,18 @@ mod rd_virtual_info_builder_tests {
         else {
             panic!("expected VirtualInfo");
         };
-        assert_eq!(fielddescrs[0].field_type, Type::Int);
-        assert_eq!(fielddescrs[1].field_type, Type::Ref);
+        assert!(
+            !fielddescrs[0]
+                .as_field_descr()
+                .expect("visitor field 0 is a FieldDescr")
+                .is_pointer_field()
+        );
+        assert!(
+            fielddescrs[1]
+                .as_field_descr()
+                .expect("visitor field 1 is a FieldDescr")
+                .is_pointer_field()
+        );
         assert_eq!(vf.field_boxes[0].type_(), Type::Int);
         assert_eq!(vf.field_boxes[1].type_(), Type::Ref);
     }

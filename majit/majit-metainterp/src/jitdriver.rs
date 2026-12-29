@@ -23493,12 +23493,7 @@ mod tests {
         last_value: Arc<std::sync::atomic::AtomicI64>,
     }
     impl crate::resume::BlackholeAllocator for PendingSetfieldCounter {
-        fn bh_setfield_gc_i(
-            &self,
-            struct_ptr: i64,
-            value: i64,
-            _descr_info: &majit_ir::FieldDescrInfo,
-        ) {
+        fn bh_setfield_gc_i(&self, struct_ptr: i64, value: i64, _descr: &majit_ir::DescrRef) {
             if struct_ptr == 0 {
                 return;
             }
@@ -24047,22 +24042,12 @@ mod tests {
             fn allocate_with_vtable(&self, _descr: &majit_ir::DescrRef, _vtable: usize) -> i64 {
                 Box::leak(Box::new([0u8; 32])).as_mut_ptr() as i64
             }
-            fn bh_setfield_gc_i(
-                &self,
-                struct_ptr: i64,
-                _value: i64,
-                _descr_info: &majit_ir::FieldDescrInfo,
-            ) {
+            fn bh_setfield_gc_i(&self, struct_ptr: i64, _value: i64, _descr: &majit_ir::DescrRef) {
                 if struct_ptr != 0 {
                     self.writes.fetch_add(1, Ordering::SeqCst);
                 }
             }
-            fn bh_setfield_gc_r(
-                &self,
-                struct_ptr: i64,
-                _value: i64,
-                _descr_info: &majit_ir::FieldDescrInfo,
-            ) {
+            fn bh_setfield_gc_r(&self, struct_ptr: i64, _value: i64, _descr: &majit_ir::DescrRef) {
                 if struct_ptr != 0 {
                     self.writes.fetch_add(1, Ordering::SeqCst);
                 }
