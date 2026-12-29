@@ -546,12 +546,6 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // is harvested ⊆ reviewed.
     ("action_dispatcher", "executioncontext.py action_dispatcher"),
     ("match_signature", "argument.py _match_signature"),
-    // `starargs_w = args_w[args_left:]` + `space.newtuple(starargs_w)`
-    // step of `_match_signature`, split out of the `match_signature` graph.
-    (
-        "starargs_newtuple",
-        "argument.py _match_signature starargs / space.newtuple",
-    ),
     // `baseobjspace.py call_function` `list(args_w)` and `pyframe.py
     // popvalues` (`@jit.unroll_safe`): copy n items into a
     // `make_sure_not_resized` list. n is the call site's argument count.

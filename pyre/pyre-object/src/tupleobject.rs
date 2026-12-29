@@ -327,86 +327,24 @@ pub fn w_tuple_new_one(mut a: PyObjectRef) -> PyObjectRef {
 }
 
 /// `W_TupleObject.__init__` after `ll_newlist` allocated `wrappeditems`.
-/// Shared by [`w_tuple_new_one`]: the array size stays a literal so
-/// `do_fixed_newlist` records `new_array_clear`.
+/// Shared by [`w_tuple_new_one`] and [`wraptuple`]. The array is not copied.
 #[inline]
-fn w_tuple_from_object_items_block(block: PyObjectRef) -> PyObjectRef {
+fn w_tuple_from_object_items_block(mut block: PyObjectRef) -> PyObjectRef {
+    // `get_instantiate` can allocate the class.
+    let w_class = crate::with_roots!(block => get_instantiate(&TUPLE_TYPE));
     crate::lltype::malloc_typed_managed(W_TupleObject {
         ob_header: PyObject {
             ob_type: &TUPLE_TYPE as *const PyType,
-            w_class: get_instantiate(&TUPLE_TYPE),
+            w_class,
         },
         hash: AtomicI64::new(TUPLE_HASH_UNSET),
         wrappeditems: block as *mut ItemsBlock,
     }) as PyObjectRef
 }
 
-/// `W_TupleObject.__init__` when `wrappeditems` is already
-/// `make_sure_not_resized`. The header is new; the array is not copied.
-///
-/// `space.newtuple` shares that list for every length other than 2.
-/// Length 2 goes through `makespecialisedtuple` instead.
-///
-/// # Safety
-/// `block` must be a live exact-size items array (`ll_fixed_newlist`).
-#[majit_macros::dont_look_inside]
-pub unsafe fn w_tuple_adopt_fixed_items(block: *mut ItemsBlock) -> PyObjectRef {
-    debug_assert!(!block.is_null());
-    let _roots = crate::gc_roots::push_roots();
-    let block_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(block as PyObjectRef);
-    // `get_instantiate` can allocate the class. The array is already pinned.
-    let w_class = get_instantiate(&TUPLE_TYPE);
-    let class_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(w_class);
-    let ob_type: *const PyType = &TUPLE_TYPE;
-    let header = || PyObject {
-        ob_type,
-        w_class: crate::gc_roots::shadow_stack_get(class_slot),
-    };
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(W_TUPLE_GC_TYPE_ID, W_TUPLE_OBJECT_SIZE);
-    if !raw.is_null() {
-        let header_now = header();
-        unsafe {
-            write_tuple_layout(
-                raw,
-                header_now.ob_type,
-                header_now.w_class,
-                std::ptr::null_mut(),
-                false,
-            );
-        }
-        // Publish the header before any later safepoint. The trace hook
-        // returns early while `wrappeditems` is null.
-        let _ = crate::gc_roots::pin_root(raw as PyObjectRef);
-        let raw_slot = crate::gc_roots::shadow_stack_len() - 1;
-        let raw = crate::gc_roots::shadow_stack_get(raw_slot) as crate::gc_hook::GCREF;
-        let block = crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock;
-        // Barrier, then the field. The barrier is not a collection point.
-        crate::gc_hook::try_gc_write_barrier_managed(raw as crate::gc_hook::GCREF);
-        let header_now = header();
-        unsafe {
-            write_tuple_layout(raw, header_now.ob_type, header_now.w_class, block, false);
-        }
-        return raw as PyObjectRef;
-    }
-    let block = crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock;
-    // No collector hook: `malloc_typed` is `alloc_with_gc_header`, so
-    // `grey_child` can read `header_of` (`IncrementalMiniMarkGC.visit`).
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        crate::PY_NULL
-    } else {
-        crate::lltype::malloc_typed(W_TupleObject {
-            ob_header: header(),
-            hash: AtomicI64::new(TUPLE_HASH_UNSET),
-            wrappeditems: block,
-        }) as PyObjectRef
-    }
-}
-
 /// `tupleobject.py wraptuple`. Length 2 is `wraptuple2`. Every other
 /// length stores this exact-size array on a new `W_TupleObject`
-/// (`w_tuple_adopt_fixed_items`).
+/// ([`w_tuple_from_object_items_block`]).
 ///
 /// The array is not freed. Length 2 copies the two references out and
 /// leaves the block with the caller; a shared exception `args_w` stays
@@ -423,7 +361,7 @@ pub unsafe fn wraptuple(block: *mut ItemsBlock) -> PyObjectRef {
         let second = *base.add(1);
         return wraptuple2(first, second);
     }
-    w_tuple_adopt_fixed_items(block)
+    w_tuple_from_object_items_block(block as PyObjectRef)
 }
 
 /// tupleobject.py `wraptuple2`, the body of `space.newtuple2`.

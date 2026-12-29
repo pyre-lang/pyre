@@ -18,8 +18,8 @@ use crate::dictmultiobject::DictStrategyMethods;
 use crate::object_array::items_block_items_base;
 use crate::pyobject::{PY_NULL, PyObjectRef};
 use crate::rlist::{
-    RList, ll_append, ll_copy, ll_getitem_fast, ll_items_to_vec, ll_length, ll_newemptylist,
-    ll_pop_default, ll_setitem_fast,
+    RList, ll_append, ll_copy, ll_copy_fixed, ll_getitem_fast, ll_items_to_vec, ll_length,
+    ll_newemptylist, ll_pop_default, ll_setitem_fast,
 };
 use rustpython_wtf8::Wtf8;
 
@@ -673,17 +673,21 @@ impl DictStrategyMethods for KwargsDictStrategy {
         crate::dictmultiobject::dict_write_barrier(w_dict);
     }
 
-    /// `kwargsdict.py view_as_kwargs` — copy parallel arrays
-    /// to non-resizable slices for the `**kwargs` fast unpack.
+    /// `kwargsdict.py view_as_kwargs` — `return keys_w[:], values_w[:]`.
     unsafe fn view_as_kwargs(
         &self,
         w_dict: PyObjectRef,
-    ) -> (Option<Vec<PyObjectRef>>, Option<Vec<PyObjectRef>>) {
+    ) -> (*mut crate::FixedObjectArray, *mut crate::FixedObjectArray) {
         let (keys_w, values_w) = *kwargs_storage(w_dict);
-        (
-            Some(ll_items_to_vec(keys_w)),
-            Some(ll_items_to_vec(values_w)),
-        )
+        let keys = ll_copy_fixed(keys_w);
+        if keys.is_null() {
+            return (std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        let values = ll_copy_fixed(values_w);
+        if values.is_null() {
+            return (std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        (keys, values)
     }
 
     /// Each list, its items array, then the items: a caller that walks an

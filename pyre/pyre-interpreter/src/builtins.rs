@@ -11707,9 +11707,9 @@ fn exc_system_exit_descr_init(
         }
     } else if npos > 2 {
         // `space.newtuple(args_w)` shares that list for every length other
-        // than 2. Adopt `args_w` as `w_code`, then store the same array.
+        // than 2. `w_code` takes `args_w`, then the same array is stored.
         let code = unsafe {
-            pyre_object::tupleobject::w_tuple_adopt_fixed_items(
+            pyre_object::tupleobject::wraptuple(
                 roots.get(args_slot) as *mut pyre_object::object_array::ItemsBlock
             )
         };

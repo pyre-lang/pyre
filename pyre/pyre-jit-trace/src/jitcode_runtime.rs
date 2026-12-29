@@ -8795,5 +8795,12 @@ mod tests {
             !bind.calldescr().arg_classes.is_empty(),
             "match_signature binder must have an ABI"
         );
+        let combine = pathed_jitcode_cached("argument::call_function_ex_arguments_w")
+            .expect("seeded argument::call_function_ex_arguments_w");
+        assert_eq!(
+            combine.calldescr().arg_classes.as_str(),
+            "rrr",
+            "call_function_ex_arguments_w zip-splits mixed args by this ABI"
+        );
     }
 }

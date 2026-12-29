@@ -20770,76 +20770,21 @@ fn unpack_length_error(w_iterable: PyObjectRef, expected: usize, got: usize) -> 
     })
 }
 
-/// pypy/interpreter/baseobjspace.py:1159-1163 base default + the
-/// `StdObjSpace` override at `pypy/objspace/std/objspace.py`.
-///
-/// ```python
-/// # baseobjspace.py:1159-1163 (base default)
-/// def view_as_kwargs(self, w_dict):
-///     """ if w_dict is a kwargs-dict, return two lists, one of unwrapped
-///     strings and one of wrapped values. otherwise return (None, None)
-///     """
-///     return (None, None)
-///
-/// # objspace.py (StdObjSpace override)
-/// def view_as_kwargs(self, w_dict):
-///     # ... it never fails for dict subclasses; this emulates CPython's
-///     # behavior which often won't call custom __iter__() or keys()
-///     # methods in dict subclasses.
-///     if isinstance(w_dict, W_DictObject):
-///         return w_dict.view_as_kwargs()
-///     return (None, None)
-///
-/// # dictmultiobject.py (W_DictObject.view_as_kwargs)
-/// def view_as_kwargs(self):
-///     if not self.user_overridden_class:
-///         return self.get_strategy().view_as_kwargs(self)
-///     return None, None
-///
-/// # dictmultiobject.py (kwargs strategy)
-/// def view_as_kwargs(self, w_dict):
-///     d = self.unerase(w_dict.dstorage)
-///     l = len(d)
-///     keys, values = [None] * l, [None] * l
-///     i = 0
-///     for w_key, val in d.iteritems():
-///         keys[i] = w_key
-///         values[i] = val
-///         i += 1
-///     return keys, values
-/// ```
-///
-/// Pyre's `W_DictObject` does not carry the multi-strategy dispatch
-/// (Object/Bytes/Int/Unicode/Kwargs), so the strategy-level
-/// `view_as_kwargs` is open-coded here: walk the entries vector and
-/// require every key to be a unicode string for the fast path to
-/// apply, otherwise return `(None, None)` so callers fall through to
-/// the slow `keys()` iteration arm at `argument.py:121-150`.
-///
-/// `user_overridden_class` (typeobject.py term for "type is exact
-/// dict, not a subclass") corresponds to pyre's `is_dict(w_dict)` —
-/// pyre dict subclasses live as `W_ObjectObject` with a backing
-/// dict (`typedef.rs`'s `dict_descr_new`), so an exact-type check on
-/// the wrapper rules out user subclasses.  Both tuple slots are
-/// `Option` so callers distinguish "no fast path" (None) from "fast
-/// path with zero entries" (Some(empty)).
-pub fn view_as_kwargs(w_dict: PyObjectRef) -> (Option<Vec<PyObjectRef>>, Option<Vec<PyObjectRef>>) {
+/// `objspace.py` `StdObjSpace.view_as_kwargs`. An exact dict dispatches to
+/// `get_strategy().view_as_kwargs(self)`; anything else is `(None, None)`.
+/// The pair is two fixed-size GC arrays. `(null, null)` is `(None, None)`.
+/// An empty dict answers two zero-length arrays, never null.
+pub fn view_as_kwargs(
+    w_dict: PyObjectRef,
+) -> (
+    *mut pyre_object::FixedObjectArray,
+    *mut pyre_object::FixedObjectArray,
+) {
     if w_dict.is_null() || !unsafe { pyre_object::is_any_dict(w_dict) } {
-        return (None, None);
+        return (std::ptr::null_mut(), std::ptr::null_mut());
     }
     // `dictmultiobject.py W_DictMultiObject.view_as_kwargs`:
-    //
-    // ```python
-    // def view_as_kwargs(self):
-    //     return self.get_strategy().view_as_kwargs(self)
-    // ```
-    //
-    // Polymorphic dispatch via `w_dict_get_strategy(obj).view_as_kwargs`:
-    // UnicodeDictStrategy and KwargsDictStrategy override to return
-    // parallel arrays directly (`:1323-1334`, `kwargsdict.py`);
-    // every other strategy returns `(None, None)` from the trait
-    // default (`:568-569`), forcing the slow `keys()` path in
-    // `argument.py:121-150`.
+    // `return self.get_strategy().view_as_kwargs(self)`
     unsafe { pyre_object::dictmultiobject::w_dict_get_strategy(w_dict).view_as_kwargs(w_dict) }
 }
 
@@ -21243,10 +21188,7 @@ pub fn fixedview(
                 }
             }
             let items = pyre_object::with_roots!(w_obj => {
-                pyre_object::listobject::w_list_getitems_fixedsize(
-                    w_obj,
-                    majit_metainterp::jit::we_are_jitted(),
-                )
+                pyre_object::listobject::w_list_getitems_fixedsize(w_obj)
             });
             if items.is_null() {
                 return Err(crate::runtime_ops::fetch_memory_error());
@@ -21295,11 +21237,7 @@ pub fn fixedview_unroll(
                 let _ = majit_metainterp::jit::promote(length);
             }
             let items = pyre_object::with_roots!(w_obj => {
-                pyre_object::listobject::w_list_getitems_unroll(
-                    w_obj,
-                    length,
-                    majit_metainterp::jit::we_are_jitted(),
-                )
+                pyre_object::listobject::w_list_getitems_unroll(w_obj, length)
             });
             if items.is_null() {
                 if pyre_object::gc_hook::gc_alloc_failed_pending() {
@@ -30317,25 +30255,70 @@ mod tests {
     }
 
     /// `objspace.py` / `dictmultiobject.py view_as_kwargs`: empty exact
-    /// dict, non-string keys, and a non-dict.
+    /// dict, non-string keys, a non-dict, unicode insertion order, and
+    /// kwargs copies that are not the dict's own storage.
     #[test]
     fn view_as_kwargs_empty_int_key_and_non_dict() {
+        crate::test_hooks::install_hash_hook();
         let empty = pyre_object::dictmultiobject::w_dict_new();
         let (names, values) = view_as_kwargs(empty);
-        assert_eq!(names.as_ref().map(|v| v.len()), Some(0));
-        assert_eq!(values.as_ref().map(|v| v.len()), Some(0));
+        assert!(!names.is_null());
+        assert!(!values.is_null());
+        assert_eq!(unsafe { (*names).len() }, 0);
+        assert_eq!(unsafe { (*values).len() }, 0);
+        assert_ne!(names, values);
 
         unsafe {
             let d = pyre_object::dictmultiobject::w_dict_new();
             pyre_object::dictmultiobject::w_dict_store(d, w_int_new(1), w_int_new(2));
             let (names, values) = view_as_kwargs(d);
-            assert!(names.is_none());
-            assert!(values.is_none());
+            assert!(names.is_null());
+            assert!(values.is_null());
         }
 
         let (names, values) = view_as_kwargs(w_int_new(42));
-        assert!(names.is_none());
-        assert!(values.is_none());
+        assert!(names.is_null());
+        assert!(values.is_null());
+
+        unsafe {
+            let ka = pyre_object::w_str_new("a");
+            let kb = pyre_object::w_str_new("b");
+            let kc = pyre_object::w_str_new("c");
+            let va = w_int_new(1);
+            let vb = w_int_new(2);
+            let vc = w_int_new(3);
+            let d = pyre_object::dictmultiobject::w_dict_new();
+            pyre_object::dictmultiobject::w_dict_store(d, ka, va);
+            pyre_object::dictmultiobject::w_dict_store(d, kb, vb);
+            pyre_object::dictmultiobject::w_dict_store(d, kc, vc);
+            let (names, values) = view_as_kwargs(d);
+            assert_eq!((*names).len(), 3);
+            assert_eq!((*values).len(), 3);
+            assert_eq!((*names).as_slice(), &[ka, kb, kc]);
+            assert_eq!((*values).as_slice(), &[va, vb, vc]);
+
+            pyre_object::dictmultiobject::w_dict_delitem(d, kb);
+            let (names, values) = view_as_kwargs(d);
+            assert_eq!((*names).len(), 2);
+            assert_eq!((*values).len(), 2);
+            assert_eq!((*names).as_slice(), &[ka, kc]);
+            assert_eq!((*values).as_slice(), &[va, vc]);
+
+            let kd = pyre_object::w_str_new("a");
+            let vd = w_int_new(1);
+            let kwargs = pyre_object::dictmultiobject::w_dict_new_kwargs();
+            pyre_object::dictmultiobject::w_dict_store(kwargs, kd, vd);
+            let (names, values) = view_as_kwargs(kwargs);
+            assert_eq!((*names).len(), 1);
+            assert_eq!((*values).len(), 1);
+            assert_eq!((*names).as_slice()[0], kd);
+            assert_eq!((*values).as_slice()[0], vd);
+            (*names).set_ref(0, w_int_new(99));
+            assert_eq!(
+                pyre_object::dictmultiobject::w_dict_lookup(kwargs, kd),
+                Some(vd)
+            );
+        }
     }
 
     /// pypy/interpreter/baseobjspace.py `object_functionstr`

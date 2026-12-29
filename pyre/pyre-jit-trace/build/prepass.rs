@@ -954,6 +954,18 @@ fn real_main() {
                     "Arguments",
                     "match_signature",
                 ]),
+                // CALL_FUNCTION_EX walker descends `call_function_ex_arguments_w`
+                // (`argument.py` `Arguments.__init__`;
+                // `COMBINE_STARARGS_DESCENT`). Flatten residualizes the
+                // opcode to `bh_call_function_ex_fn`; the portal never
+                // names this graph (`call.py`
+                // `CallControl.register_helper_graph` /
+                // `grab_initial_jitcodes`). Path is the crate-stripped
+                // owner (`argument::call_function_ex_arguments_w`).
+                majit_translate::CallPath::from_segments([
+                    "argument",
+                    "call_function_ex_arguments_w",
+                ]),
                 // Seeded so `BuiltinCode.funcrun_obj` (`gateway.py`) and
                 // the `BuiltinActivation.run` family get jitcodes: the
                 // portal never names this graph (`call.py`

@@ -7383,113 +7383,50 @@ fn call_kw_kwnames_is_constant_tuple(r_args: &[OpRef], arg_concretes: &[Concrete
         )
 }
 
-/// `PYRE_FBW_INLINE_DIAG`: whether a specialised pair's `value0` / `value1`
-/// were still in the heap cache at the star-call. A miss leaves the call
-/// residual; the line is the only signal, because the unpack itself returns
-/// `None` without a decline reason.
-fn diag_spec_tuple_cache(kind: &str, hit: bool) {
-    if fbw_inline_diag_enabled() {
-        eprintln!(
-            "[inline-spec-tuple] {kind} {}",
-            if hit { "hit" } else { "miss" }
-        );
+/// The `**` mapping operand of `bh_call_function_ex_fn`. `ConcreteValue::Null`
+/// is an untracked box, not the checked `PY_NULL` sentinel.
+enum CallFunctionExKwargs {
+    Absent,
+    Present(pyre_object::PyObjectRef),
+    Unknown,
+}
+
+fn call_function_ex_kwargs_operand<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    r_args: &[OpRef],
+    arg_concretes: &[ConcreteValue],
+) -> CallFunctionExKwargs {
+    if r_args.len() < 4 || arg_concretes.len() < 4 {
+        return CallFunctionExKwargs::Unknown;
+    }
+    match arg_concretes[3] {
+        ConcreteValue::Ref(kwargs) if kwargs.is_null() || kwargs == pyre_object::PY_NULL => {
+            CallFunctionExKwargs::Absent
+        }
+        ConcreteValue::Ref(kwargs) => CallFunctionExKwargs::Present(kwargs),
+        ConcreteValue::Null => match ctx.trace_ctx.box_value(r_args[3]) {
+            Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE => {
+                let obj = r.as_usize() as pyre_object::PyObjectRef;
+                if obj.is_null() || obj == pyre_object::PY_NULL {
+                    CallFunctionExKwargs::Absent
+                } else {
+                    CallFunctionExKwargs::Present(obj)
+                }
+            }
+            _ => CallFunctionExKwargs::Unknown,
+        },
+        _ => CallFunctionExKwargs::Unknown,
     }
 }
 
-/// Read a trace-local `W_SpecialisedTupleObject_ii` / `_oo` into the two
-/// positional boxes `w_tuple_getitem` would hand `call_function_ex`.
-///
-/// A traced `setfield_gc` of `value0` / `value1` — `w_specialised_tuple_ii_new`
-/// for an `ii` pair, `emit_specialised_tuple_oo_inline` for an `oo` pair —
-/// leaves those slots in the heap cache. `specialisedtupleobject.py
-/// tolist` / `getitem` box an `ii` slot through `wraps` (`w_int_new`) and
-/// return an `oo` slot unchanged. `ObjSpace.fixedview` takes that `tolist`
-/// for a tuple whose iterator is the builtin one. A pair this trace did not
-/// just build has no cached fields and declines. `Cls_ff` has no producer
-/// (`w_tuple_new` keeps a float pair as `Cls_oo`), so it is not a third arm.
-fn fbw_unpack_specialised_tuple_pair<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    starargs_obj: pyre_object::PyObjectRef,
-    starargs: OpRef,
-) -> Option<(Vec<OpRef>, Vec<ConcreteValue>)> {
-    if unsafe { pyre_object::specialisedtupleobject::is_specialised_tuple_ii(starargs_obj) } {
-        let Some(raw0) = ctx.trace_ctx.heapcache_getfield_cached(
-            starargs,
-            crate::descr::specialised_tuple_ii_value0_descr().index(),
-        ) else {
-            diag_spec_tuple_cache("ii", false);
-            return None;
-        };
-        let Some(raw1) = ctx.trace_ctx.heapcache_getfield_cached(
-            starargs,
-            crate::descr::specialised_tuple_ii_value1_descr().index(),
-        ) else {
-            diag_spec_tuple_cache("ii", false);
-            return None;
-        };
-        diag_spec_tuple_cache("ii", true);
-        // Copy both payloads before `w_int_new`. That constructor can collect,
-        // and the concrete pair from `malloc_typed_managed` may sit in the
-        // nursery, so a later read through `starargs_obj` would see a moved
-        // address. The raw field OpRefs stay the machine-code inputs.
-        let value0 = unsafe {
-            pyre_object::specialisedtupleobject::w_specialised_tuple_ii_getvalue(starargs_obj, 0)
-        };
-        let value1 = unsafe {
-            pyre_object::specialisedtupleobject::w_specialised_tuple_ii_getvalue(starargs_obj, 1)
-        };
-        let mut args = Vec::with_capacity(2);
-        let mut concretes = Vec::with_capacity(2);
-        for (raw, value) in [(raw0, value0), (raw1, value1)] {
-            // `walker_box_int` records `wrapint` and can minor-collect.
-            // `w_int_new` / `box_int_concrete` also allocate. Previous boxes
-            // live only in `concretes`; pin them across that whole sequence
-            // (`specialisedtupleobject.py` `tolist` stores each wrapped item
-            // before wrapping the next).
-            let (boxed, gcref) = with_arg_refs_pinned(&mut concretes, |_| {
-                let boxed = walker_box_int(ctx, op_pc, raw, value).ok()?;
-                let boxed_ptr = pyre_object::intobject::w_int_new(value);
-                let concrete = box_int_concrete(value, boxed_ptr as i64);
-                ctx.trace_ctx.set_opref_concrete(boxed, concrete);
-                let majit_ir::Value::Ref(gcref) = concrete else {
-                    return None;
-                };
-                Some((boxed, gcref))
-            })?;
-            args.push(boxed);
-            concretes.push(ConcreteValue::Ref(
-                gcref.as_usize() as pyre_object::PyObjectRef
-            ));
+/// `ObjSpace.fixedview` reads storage only for an exact tuple (specialised
+/// pairs included) or an exact list (`is_exact_type(w_obj, &LIST_TYPE)`).
+fn call_function_ex_starargs_is_fixedview_exact(starargs: pyre_object::PyObjectRef) -> bool {
+    !starargs.is_null()
+        && unsafe {
+            pyre_object::is_exact_tuple(starargs)
+                || pyre_object::is_exact_type(starargs, &pyre_object::LIST_TYPE)
         }
-        return Some((args, concretes));
-    }
-    if unsafe { pyre_object::specialisedtupleobject::is_specialised_tuple_oo(starargs_obj) } {
-        let Some(elem0) = ctx.trace_ctx.heapcache_getfield_cached(
-            starargs,
-            crate::descr::specialised_tuple_oo_value0_descr().index(),
-        ) else {
-            diag_spec_tuple_cache("oo", false);
-            return None;
-        };
-        let Some(elem1) = ctx.trace_ctx.heapcache_getfield_cached(
-            starargs,
-            crate::descr::specialised_tuple_oo_value1_descr().index(),
-        ) else {
-            diag_spec_tuple_cache("oo", false);
-            return None;
-        };
-        diag_spec_tuple_cache("oo", true);
-        let mut args = Vec::with_capacity(2);
-        let mut concretes = Vec::with_capacity(2);
-        for elem in [elem0, elem1] {
-            let concrete = walker_concrete_ref_object(ctx, elem)?;
-            args.push(elem);
-            concretes.push(ConcreteValue::Ref(concrete));
-        }
-        return Some((args, concretes));
-    }
-    None
 }
 
 /// A `f(*args)` star tuple whose elements the resolved half reads off the
@@ -7530,20 +7467,18 @@ struct StarKwargsInline {
 /// or `None` to leave the call a residual.
 ///
 /// When the star tuple is virtual at the call — the `args = (...)` /
-/// `f(*args)` pair the walker just recorded, whose `wrappeditems` block and
-/// per-index stores are still cached (`try_walker_specialize_newtuple_object`),
-/// or whose `value0` / `value1` fields are cached on a specialised pair
-/// (`fbw_unpack_specialised_tuple_pair`) — the elements come out of the heap
-/// cache and the tuple keeps no consumer. Any other exact tuple is read the
-/// way `space.fixedview` reads it; those reads are recorded by the resolved
-/// half, so the argument boxes returned here are the tuple itself as a
-/// placeholder and the [`StarArgsInline`] names what replaces them.
+/// `f(*args, **mapping)` pair the walker just recorded, whose `wrappeditems`
+/// block and per-index stores are still cached
+/// (`try_walker_specialize_newtuple_object`) — the elements come out of the
+/// heap cache and the tuple keeps no consumer. Any other exact tuple is read
+/// the way `space.fixedview` reads it; those reads are recorded by the
+/// resolved half, so the argument boxes returned here are the tuple itself as
+/// a placeholder and the [`StarArgsInline`] names what replaces them.
 ///
 /// The star tuple fills a prefix of the parameters and a `**` mapping binds
 /// the rest by name ([`fbw_bind_star_kwargs`]); a parameter neither fills is
-/// left as a hole for the caller to fill from `defs_w`. What the tuple holds
-/// past the last parameter goes to the callee's `*args`, if it has one and
-/// there is no mapping.
+/// left as a hole for the caller to fill from `defs_w`. A call with no
+/// mapping walks `call_function_ex_arguments_w` instead of this unpack.
 ///
 /// `bound` parameters are filled already: the receiver `call_obj_args`
 /// prepends. The vectors returned here start at the parameter after them.
@@ -7564,30 +7499,15 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
     if r_args.len() < 4 || arg_concretes.len() < 4 || nparams < bound {
         return None;
     }
-    let has_vararg = fbw_callee_vararg_slot(w_code).is_some();
-    // `kwargs_or_null` is absent only when the concrete is the checked
-    // `PY_NULL` sentinel. `ConcreteValue::Null` means the box is untracked,
-    // not that the runtime pointer is that sentinel. An opaque mapping
-    // (`f(*(1,), **mapping)`) must stay residual: treating it as no mapping
-    // would run the call as `f(1)` and skip duplicate-key and keyword binding.
-    let kwargs = match arg_concretes[3] {
-        ConcreteValue::Ref(kwargs) if kwargs.is_null() || kwargs == pyre_object::PY_NULL => None,
-        ConcreteValue::Ref(kwargs) => Some(kwargs),
-        ConcreteValue::Null => match ctx.trace_ctx.box_value(r_args[3]) {
-            Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE => {
-                let obj = r.as_usize() as pyre_object::PyObjectRef;
-                if obj.is_null() || obj == pyre_object::PY_NULL {
-                    None
-                } else {
-                    Some(obj)
-                }
-            }
-            _ => return None,
-        },
-        _ => return None,
+    // A call with no mapping walks `call_function_ex_arguments_w`. Unknown stays
+    // residual: treating an opaque mapping as absent would skip keyword bind.
+    let CallFunctionExKwargs::Present(kwargs) =
+        call_function_ex_kwargs_operand(ctx, r_args, arg_concretes)
+    else {
+        return None;
     };
     let nfree = nparams - bound;
-    let arity_fits = |npos: usize| npos <= nfree || (has_vararg && kwargs.is_none());
+    let arity_fits = |npos: usize| npos <= nfree;
     // `wrappeditems` resolves to a structural field index (offset / size /
     // type), so an object whose slot 0 happens to match — a list's backing
     // store, say — would hit the same cache entry and be unpacked as if its
@@ -7605,21 +7525,8 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
         return None;
     }
     let starargs = r_args[2];
-    // A pair unpack that declines may already have boxed an element.
     let starargs_pin = residual_call::owner_root_if_gc(starargs_obj as usize);
     let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
-    // `fixedview` on a specialised pair is `tolist` / `getitem`, not
-    // `wrappeditems`. Only an arity-2 callee with no `**` mapping matches
-    // that layout: the two fields already fill every parameter. A mapping
-    // still has to run `fbw_bind_star_kwargs`, which reports a duplicate or
-    // unexpected key.
-    if kwargs.is_none()
-        && nfree == 2
-        && let Some(unpacked) =
-            fbw_unpack_specialised_tuple_pair(ctx, op_pc, starargs_obj, starargs)
-    {
-        return Some((unpacked.0, unpacked.1, None, None));
-    }
     let starargs_obj = pinned_obj(&starargs_pin, starargs_obj);
     let w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
     let items_descr = crate::descr::tuple_wrappeditems_descr();
@@ -7632,12 +7539,9 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
     // there relocates the next pointer before it is published. `w_code` is
     // read again after `w_tuple_getitem`, which boxes and can collect.
     let code_obj = w_code as pyre_object::PyObjectRef;
-    let (tuple_slot, kwargs_slot, code_slot) = if let Some(obj) = kwargs {
-        let base = extract_roots.pin_roots(&[starargs_obj, obj, code_obj]);
-        (base, Some(base + 1), base + 2)
-    } else {
-        let base = extract_roots.pin_roots(&[starargs_obj, code_obj]);
-        (base, None, base + 1)
+    let (tuple_slot, kwargs_slot, code_slot) = {
+        let base = extract_roots.pin_roots(&[starargs_obj, kwargs, code_obj]);
+        (base, base + 1, base + 2)
     };
     let mut extracted_base: Option<usize> = None;
     let (mut args, mut concretes, mut star) = if let Some(block) = ctx
@@ -7713,16 +7617,7 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
     } else {
         None
     };
-    let Some(kwargs) = kwargs else {
-        if let Some(base) = extracted_base {
-            rehome_extracted_star(&extract_roots, base, &mut concretes, star.as_mut());
-        }
-        rehome_cached_star(&extract_roots, cached_pin, &mut concretes);
-        return Some((args, concretes, star, None));
-    };
-    let kwargs_live = kwargs_slot
-        .map(|slot| extract_roots.get(slot))
-        .unwrap_or(kwargs);
+    let kwargs_live = extract_roots.get(kwargs_slot);
     let w_code = extract_roots.get(code_slot) as *const ();
     let mut star_kwargs = unsafe {
         fbw_bind_star_kwargs(r_args[3], kwargs_live, w_code, bound + args.len(), nparams)
@@ -8184,6 +8079,17 @@ const MATCH_SIGNATURE_DESCENT: super::specialize::HelperDescent =
     super::specialize::HelperDescent {
         path: "argument::Arguments::match_signature",
         decline_tag: "MATCH-SIGNATURE-SUBWALK",
+    };
+
+/// `argument.py Arguments.__init__` of a CALL_FUNCTION_EX: the positional
+/// operand, then `_combine_starargs_wrapped`. Path is the crate-stripped
+/// owner (`argument::call_function_ex_arguments_w`). Seeded in `helper_graphs`
+/// so `pathed_jitcode_cached` finds a graph: CALL_FUNCTION_EX residualizes
+/// to `bh_call_function_ex_fn` and the portal never names this body.
+const COMBINE_STARARGS_DESCENT: super::specialize::HelperDescent =
+    super::specialize::HelperDescent {
+        path: "argument::call_function_ex_arguments_w",
+        decline_tag: "COMBINE-STARARGS-SUBWALK",
     };
 
 /// `gateway.py BuiltinCode.funcrun_obj` after `args.parse_obj`:
@@ -8923,16 +8829,58 @@ fn snapshots_hold_const_ptr<Sym: WalkSym>(ctx: &mut WalkContext<'_, '_, Sym>, ad
     })
 }
 
-/// The `__init__` half of `typeobject.py descr_call`, for a CALL_KW that names
-/// a class: `call_obj_args(w_newfunc's result, __args__)` binds the instance
-/// ahead of the arguments the CALL carries.
-struct ConstructorKwCall {
+/// How `_match_signature` reads the CALL's operands.
+enum MatchSignatureOperands {
+    /// CALL_KW: values on the operand stack, names in the constant tuple.
+    CallKw,
+    /// CALL_FUNCTION_EX: `*args` still to be unpacked.
+    CallFunctionEx,
+}
+
+/// The `__init__` half of `typeobject.py descr_call`, for a CALL_KW or a
+/// CALL_FUNCTION_EX that names a class: `call_obj_args(w_newfunc's result,
+/// __args__)` binds the instance as `w_firstarg`.
+struct ConstructorCall {
     instance: OpRef,
     concrete: pyre_object::PyObjectRef,
     /// `__init__`, a constant under the class's version tag.
     init: OpRef,
     /// Where a declined bind cuts to: before the class pins and the instance.
     floor: majit_metainterp::recorder::TracePosition,
+}
+
+/// Walk `call_function_ex_arguments_w` into the box of its array. `Ok(None)`
+/// is a decline. An exception stays a `SubRaise`: it leaves the CALL as it
+/// leaves `Arguments.__init__` (`pyjitpl.py finishframe_exception`).
+///
+/// The arguments are operands of the CALL. The driver cuts what this step
+/// recorded before it enters the helper, so a box recorded here could not be
+/// one.
+fn walk_call_function_ex_arguments_w<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    prep: super::specialize::OrthodoxDescentPrep<Sym>,
+    self_or_null: (OpRef, pyre_object::PyObjectRef),
+    starargs: (OpRef, pyre_object::PyObjectRef),
+    callable: (OpRef, pyre_object::PyObjectRef),
+    arguments_w: &mut Option<OpRef>,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    let walked = super::specialize::run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
+        &[],
+        &[self_or_null, starargs, callable],
+        &[],
+        0,
+        'v',
+        &COMBINE_STARARGS_DESCENT,
+        Some(arguments_w),
+    )?;
+    if let Some(DispatchOutcome::Continue) = walked {
+        helper_blackhole_after_no_driver_finishframe(ctx, op_pc, op_pc)?;
+    }
+    Ok(walked)
 }
 
 /// Walk `_match_signature` into a recorded `NEW_ARRAY_CLEAR` of the callee's
@@ -8955,12 +8903,18 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     nparams: usize,
     has_closure: bool,
     mut instance_call_pin: Option<ExceptionInlineReceiverGuard>,
-    constructor: Option<ConstructorKwCall>,
+    operands: MatchSignatureOperands,
+    constructor: Option<ConstructorCall>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
     if live_frame_is_being_profiled(ctx) {
         return Ok(None);
     }
-    if r_args.len() < 3 || arg_concretes.len() != r_args.len() {
+    let is_call_function_ex = matches!(operands, MatchSignatureOperands::CallFunctionEx);
+    if is_call_function_ex {
+        if r_args.len() < 4 || arg_concretes.len() != r_args.len() {
+            return Ok(None);
+        }
+    } else if r_args.len() < 3 || arg_concretes.len() != r_args.len() {
         return Ok(None);
     }
     if matches!(arg_concretes[2], ConcreteValue::Null)
@@ -8970,12 +8924,29 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     {
         arg_concretes[2] = ConcreteValue::Ref(r.as_usize() as pyre_object::PyObjectRef);
     }
-    let ConcreteValue::Ref(mut kwnames) = arg_concretes[2] else {
-        return Ok(None);
+    let (mut kwnames, mut starargs_obj) = if is_call_function_ex {
+        if !matches!(
+            call_function_ex_kwargs_operand(ctx, r_args, &arg_concretes),
+            CallFunctionExKwargs::Absent
+        ) {
+            return Ok(None);
+        }
+        let ConcreteValue::Ref(star) = arg_concretes[2] else {
+            return Ok(None);
+        };
+        if !call_function_ex_starargs_is_fixedview_exact(star) {
+            return Ok(None);
+        }
+        (pyre_object::PY_NULL, Some(star))
+    } else {
+        let ConcreteValue::Ref(kwnames) = arg_concretes[2] else {
+            return Ok(None);
+        };
+        if kwnames.is_null() || unsafe { !pyre_object::is_tuple(kwnames) } {
+            return Ok(None);
+        }
+        (kwnames, None)
     };
-    if kwnames.is_null() || unsafe { !pyre_object::is_tuple(kwnames) } {
-        return Ok(None);
-    }
     let Some(kwonly_count) = fbw_callee_kwonly_count(w_code) else {
         return Ok(None);
     };
@@ -8995,12 +8966,16 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     }
     let nlocals = unsafe { (&(*raw).varnames).len() };
     let nlocals = nlocals.max(seeded);
-    let nkw = unsafe { pyre_object::w_tuple_len(kwnames) };
-    let nargs = r_args.len() - 3;
-    if nkw > nargs {
-        return Ok(None);
-    }
-    let n_pos = nargs - nkw;
+    let (nkw, n_pos) = if is_call_function_ex {
+        (0, 0)
+    } else {
+        let nkw = unsafe { pyre_object::w_tuple_len(kwnames) };
+        let nargs = r_args.len() - 3;
+        if nkw > nargs {
+            return Ok(None);
+        }
+        (nkw, nargs - nkw)
+    };
     // `arguments_from_call_kw`: a non-null `self_or_null` prepends as arg0.
     // Stored bound methods and instance `__call__` also set `method_form`
     // while leaving that operand the original NULL sentinel; their
@@ -9020,6 +8995,13 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     if method_form && receiver_obj.is_none() {
         return Ok(None);
     }
+    let firstarg_is_receiver = is_call_function_ex
+        && (constructor.is_some() || bound_method.is_some() || instance_call_pin.is_some());
+    let include_receiver_in_args_w = if is_call_function_ex {
+        method_form && !firstarg_is_receiver
+    } else {
+        receiver_obj.is_some()
+    };
     // Binder effects (`finditem_str` on `w_kw_defs`, `eq_w` in
     // `_check_not_duplicate_kwargs`) run during the `_match_signature`
     // descent. Eligibility that does not need that bind must refuse here
@@ -9031,6 +9013,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     let callable_pin = residual_call::owner_root_if_gc(callable as usize);
     let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
     let kwnames_pin = residual_call::owner_root_if_gc(kwnames as usize);
+    let starargs_pin = starargs_obj.and_then(|star| residual_call::owner_root_if_gc(star as usize));
     let receiver_obj_pin =
         receiver_obj.and_then(|receiver| residual_call::owner_root_if_gc(receiver as usize));
     let bound_pins = bound_method.as_ref().map(|bound| {
@@ -9087,6 +9070,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     callable = pinned_obj(&callable_pin, callable);
     w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
     kwnames = pinned_obj(&kwnames_pin, kwnames);
+    starargs_obj = starargs_obj.map(|star| pinned_obj(&starargs_pin, star));
     receiver_obj = receiver_obj.map(|receiver| pinned_obj(&receiver_obj_pin, receiver));
     if let (Some(bound), Some((function_pin, receiver_pin))) =
         (bound_method.as_mut(), bound_pins.as_ref())
@@ -9111,8 +9095,8 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     if take_operator_residual_decline::<Sym>(op.pc) {
         return Ok(None);
     }
-    let mut arguments_w = Vec::with_capacity(n_pos + usize::from(receiver_obj.is_some()));
-    if let Some(receiver) = receiver_obj {
+    let mut arguments_w = Vec::with_capacity(n_pos + usize::from(include_receiver_in_args_w));
+    if include_receiver_in_args_w && let Some(receiver) = receiver_obj {
         arguments_w.push(receiver);
     }
     for i in 0..n_pos {
@@ -9140,9 +9124,9 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     // objects after it. One `pin_roots` for this group; a second
     // `push_roots` scope must not close before the reloaded values are used.
     let _bind_roots = pyre_object::gc_roots::push_roots();
-    let recv_in_args = usize::from(receiver_obj.is_some());
+    let recv_in_args = usize::from(include_receiver_in_args_w);
     let mut early =
-        Vec::with_capacity(10 + arguments_w.len() + keywords_w.len() + keyword_name_objs.len());
+        Vec::with_capacity(12 + arguments_w.len() + keywords_w.len() + keyword_name_objs.len());
     early.push(kwnames);
     early.push(resolved_callable);
     early.push(callable);
@@ -9180,52 +9164,66 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     early.extend_from_slice(&keywords_w);
     let kw_name_pin = early.len();
     early.extend_from_slice(&keyword_name_objs);
+    let starargs_early = if let Some(star) = starargs_obj {
+        early.push(star);
+        Some(early.len() - 1)
+    } else {
+        None
+    };
     let early_base = _bind_roots.pin_roots(&early);
 
-    let mut live_pos = Vec::with_capacity(recv_in_args + n_pos);
-    if let Some(off) = receiver_pin {
-        live_pos.push(pyre_object::gc_roots::shadow_stack_get(early_base + off));
-    }
-    for i in 0..n_pos {
-        live_pos.push(pyre_object::gc_roots::shadow_stack_get(
-            early_base + pos_pin + i,
-        ));
-    }
-    let mut live_names = Vec::with_capacity(nkw);
-    let mut live_vals = Vec::with_capacity(nkw);
-    for i in 0..nkw {
-        live_vals.push(pyre_object::gc_roots::shadow_stack_get(
-            early_base + kw_val_pin + i,
-        ));
-        live_names.push(pyre_object::gc_roots::shadow_stack_get(
-            early_base + kw_name_pin + i,
-        ));
-    }
-    // The keyword arrays are present also when they are empty: the trace seeds
-    // these fields with recorded arrays, never with a null.
-    let parsed =
-        match pyre_interpreter::argument::Arguments::with_kw(&live_pos, &live_names, &live_vals) {
+    let mut args_box: Option<std::rc::Rc<pyre_interpreter::argument::Arguments>> = None;
+    let mut arrays_base = 0usize;
+    let mut combine_pos_array: Option<OpRef> = None;
+    if !is_call_function_ex {
+        let mut live_pos = Vec::with_capacity(recv_in_args + n_pos);
+        if let Some(off) = receiver_pin {
+            live_pos.push(pyre_object::gc_roots::shadow_stack_get(early_base + off));
+        }
+        for i in 0..n_pos {
+            live_pos.push(pyre_object::gc_roots::shadow_stack_get(
+                early_base + pos_pin + i,
+            ));
+        }
+        let mut live_names = Vec::with_capacity(nkw);
+        let mut live_vals = Vec::with_capacity(nkw);
+        for i in 0..nkw {
+            live_vals.push(pyre_object::gc_roots::shadow_stack_get(
+                early_base + kw_val_pin + i,
+            ));
+            live_names.push(pyre_object::gc_roots::shadow_stack_get(
+                early_base + kw_name_pin + i,
+            ));
+        }
+        // The keyword arrays are present also when they are empty: the trace seeds
+        // these fields with recorded arrays, never with a null.
+        let parsed = match pyre_interpreter::argument::Arguments::with_kw(
+            &live_pos,
+            &live_names,
+            &live_vals,
+        ) {
             Ok(parsed) => parsed,
             Err(err) => {
                 crate::trace::set_walk_end_propagated_exception(err);
                 return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
             }
         };
-    // `keyword_names_w is None or jit.isconstant(len(keyword_names_w))`:
-    // the length comes from the constant names tuple of this CALL_KW.
-    let args_box = std::rc::Rc::new(pyre_interpreter::argument::Arguments {
-        jit_few_keywords: true,
-        ..parsed
-    });
-    let args_ptr = std::rc::Rc::as_ptr(&args_box) as usize;
-    // One `pin_roots` for the three `make_sure_not_resized` arrays
-    // (`framework.py push_roots`); sequential `pin_root` would query
-    // after the first write and leave later arrays invisible.
-    let arrays_base = _bind_roots.pin_roots(&[
-        args_box.arguments_w as pyre_object::PyObjectRef,
-        args_box.keyword_names_w as pyre_object::PyObjectRef,
-        args_box.keywords_w as pyre_object::PyObjectRef,
-    ]);
+        // `keyword_names_w is None or jit.isconstant(len(keyword_names_w))`:
+        // the length comes from the constant names tuple of this CALL_KW.
+        args_box = Some(std::rc::Rc::new(pyre_interpreter::argument::Arguments {
+            jit_few_keywords: true,
+            ..parsed
+        }));
+        let args_box = args_box.as_ref().expect("CALL_KW Arguments");
+        // One `pin_roots` for the three `make_sure_not_resized` arrays
+        // (`framework.py push_roots`); sequential `pin_root` would query
+        // after the first write and leave later arrays invisible.
+        arrays_base = _bind_roots.pin_roots(&[
+            args_box.arguments_w as pyre_object::PyObjectRef,
+            args_box.keyword_names_w as pyre_object::PyObjectRef,
+            args_box.keywords_w as pyre_object::PyObjectRef,
+        ]);
+    }
 
     let resolved_callable = pyre_object::gc_roots::shadow_stack_get(early_base + 1);
     let defs_obj = unsafe { pyre_interpreter::function_get_defaults(resolved_callable) }
@@ -9262,6 +9260,9 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     let resolved_callable = pyre_object::gc_roots::shadow_stack_get(early_base + 1);
     callable = pyre_object::gc_roots::shadow_stack_get(early_base + 2);
     w_code = pyre_object::gc_roots::shadow_stack_get(early_base + 3) as *const ();
+    if let Some(off) = starargs_early {
+        starargs_obj = Some(pyre_object::gc_roots::shadow_stack_get(early_base + off));
+    }
     if let (Some(bound), Some((fn_pin, recv_pin))) = (bound_method.as_mut(), early_bound_pins) {
         bound.function = pyre_object::gc_roots::shadow_stack_get(early_base + fn_pin);
         bound.receiver = pyre_object::gc_roots::shadow_stack_get(early_base + recv_pin);
@@ -9279,7 +9280,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     let receiver_obj =
         receiver_pin.map(|off| pyre_object::gc_roots::shadow_stack_get(early_base + off));
     let mut live_arguments_w = Vec::with_capacity(recv_in_args + n_pos);
-    if let Some(receiver) = receiver_obj {
+    if include_receiver_in_args_w && let Some(receiver) = receiver_obj {
         live_arguments_w.push(receiver);
     }
     for i in 0..n_pos {
@@ -9355,9 +9356,28 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     pre.extend_from_slice(&keyword_name_objs);
     let args_w_off = pre.len();
     pre.extend_from_slice(&live_arguments_w);
-    pre.extend_from_slice(args_box.keyword_names_slice());
+    if let Some(args_box) = args_box.as_ref() {
+        pre.extend_from_slice(args_box.keyword_names_slice());
+    }
     let keywords_w_off = pre.len();
     pre.extend_from_slice(&live_keywords_w);
+    let ctor_instance_off = if is_call_function_ex {
+        // `receiver_obj` is the instance, re-read after every collection above.
+        receiver_obj
+            .filter(|_| constructor.is_some())
+            .map(|instance| {
+                pre.push(instance);
+                pre.len() - 1
+            })
+    } else {
+        None
+    };
+    let starargs_off = if let Some(star) = starargs_obj {
+        pre.push(star);
+        Some(pre.len() - 1)
+    } else {
+        None
+    };
     let pre_base = _bind_roots.pin_roots(&pre);
 
     let Some(scope_block) =
@@ -9422,6 +9442,16 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     if !prep.nested.is_numbered() {
         return Ok(None);
     }
+    let combine_prep = if is_call_function_ex {
+        let Some(prep) =
+            super::specialize::prepare_orthodox_descent(ctx, op.pc, &COMBINE_STARARGS_DESCENT)
+        else {
+            return Ok(None);
+        };
+        Some(prep)
+    } else {
+        None
+    };
 
     let saved_pos = constructor
         .as_ref()
@@ -9435,6 +9465,68 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         fbw_unjournaled_counts(),
         ctx.session.borrow().crossed_inline_subwalk,
     );
+    if let Some(combine_prep) = combine_prep {
+        if let Some(off) = starargs_off {
+            starargs_obj = Some(pyre_object::gc_roots::shadow_stack_get(pre_base + off));
+        }
+        let self_or_null = if include_receiver_in_args_w {
+            pyre_object::gc_roots::shadow_stack_get(pre_base + args_w_off)
+        } else {
+            pyre_object::PY_NULL
+        };
+        let Some(star) = starargs_off
+            .map(|off| pyre_object::gc_roots::shadow_stack_get(pre_base + off))
+            .or(starargs_obj)
+        else {
+            cut_declined_subwalk(ctx, saved_pos);
+            return Ok(None);
+        };
+        let callable_now = pyre_object::gc_roots::shadow_stack_get(pre_base + callable_off);
+        let mut pos_array = None;
+        match walk_call_function_ex_arguments_w(
+            ctx,
+            op.pc,
+            combine_prep,
+            (r_args[1], self_or_null),
+            (r_args[2], star),
+            (r_args[0], callable_now),
+            &mut pos_array,
+        )? {
+            Some(DispatchOutcome::Continue) => {}
+            Some(raised @ DispatchOutcome::SubRaise { .. }) => {
+                return Ok(Some((raised, op.next_pc)));
+            }
+            Some(_) => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op.pc }),
+            None => {
+                cut_declined_subwalk(ctx, saved_pos);
+                return Ok(None);
+            }
+        }
+        let pos_array = pos_array.ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op.pc })?;
+        let Some(walked) = walker_concrete_ref_object(ctx, pos_array) else {
+            cut_declined_subwalk(ctx, saved_pos);
+            return Ok(None);
+        };
+        arrays_base = _bind_roots.pin_roots(&[walked, std::ptr::null_mut(), std::ptr::null_mut()]);
+        let arguments_w = pyre_object::gc_roots::shadow_stack_get(arrays_base)
+            as *mut pyre_object::FixedObjectArray;
+        args_box = Some(std::rc::Rc::new(pyre_interpreter::argument::Arguments {
+            arguments_w,
+            keyword_names_w: std::ptr::null_mut(),
+            keywords_w: std::ptr::null_mut(),
+            jit_few_keywords: true,
+            methodcall: false,
+        }));
+        ctx.trace_ctx.try_set_opref_concrete(
+            pos_array,
+            majit_ir::Value::Ref(majit_ir::GcRef(pyre_object::gc_roots::shadow_stack_get(
+                arrays_base,
+            ) as usize)),
+        );
+        combine_pos_array = Some(pos_array);
+    }
+    let mut args_box = args_box.expect("match_signature Arguments");
+    let args_ptr = std::rc::Rc::as_ptr(&args_box) as usize;
     let array_descr = crate::state::pyobject_gcarray_descr();
     let scope_len_op = ctx.trace_ctx.const_int(nlocals as i64);
     let scope_array = ctx.trace_ctx.record_op_with_descr(
@@ -9452,7 +9544,12 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         majit_ir::Value::Ref(majit_ir::GcRef(scope_block as usize)),
     );
     let self_op = ctx.trace_ctx.const_ref(args_ptr as i64);
-    let first_op = ctx.trace_ctx.const_ref(0);
+    let mut first_op = if firstarg_is_receiver {
+        OpRef::NONE
+    } else {
+        ctx.trace_ctx.const_ref(0)
+    };
+    let mut first_concrete = pyre_object::PY_NULL;
     let sig_op = ctx.trace_ctx.const_int(sig as usize as i64);
     // `pycode.py PyCode.funcrun` passes `func.defs_w` and `func.w_kw_defs`
     // into `parse_into_scope`. Both are quasi-immutable
@@ -9675,12 +9772,65 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         scope_array,
         majit_ir::Value::Ref(majit_ir::GcRef(scope_block as usize)),
     );
+    if firstarg_is_receiver {
+        if let (Some(bound), Some((fn_off, recv_off))) = (bound_method.as_mut(), pre_bound_offs) {
+            bound.function = pyre_object::gc_roots::shadow_stack_get(pre_base + fn_off);
+            bound.receiver = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
+        }
+        if let (Some(inst), Some((recv_off, cls_off, _))) =
+            (instance_call_pin.as_mut(), pre_inst_offs)
+        {
+            inst.1 = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
+            inst.2 = pyre_object::gc_roots::shadow_stack_get(pre_base + cls_off);
+        }
+        let live_receiver = if let Some(off) = ctor_instance_off {
+            pyre_object::gc_roots::shadow_stack_get(pre_base + off)
+        } else if let Some(bound) = bound_method.as_ref() {
+            bound.receiver
+        } else if let Some(inst) = instance_call_pin.as_ref() {
+            inst.1
+        } else {
+            pyre_object::PY_NULL
+        };
+        let recorded = match constructor.as_ref() {
+            Some(ctor) => Some(ctor.instance),
+            None => call_kw_recorded_receiver_box(
+                ctx,
+                op.pc,
+                r_args,
+                live_receiver,
+                method_form,
+                bound_method.as_ref(),
+                instance_call_pin.is_some(),
+            )?,
+        };
+        let Some(recorded) = recorded else {
+            cut_declined_subwalk(ctx, saved_pos);
+            return Ok(None);
+        };
+        if let (Some(bound), Some((_, recv_off))) = (bound_method.as_mut(), pre_bound_offs) {
+            bound.receiver = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
+        }
+        if let (Some(inst), Some((recv_off, _, _))) = (instance_call_pin.as_mut(), pre_inst_offs) {
+            inst.1 = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
+        }
+        first_op = recorded;
+        first_concrete = if let Some(off) = ctor_instance_off {
+            pyre_object::gc_roots::shadow_stack_get(pre_base + off)
+        } else if let Some(bound) = bound_method.as_ref() {
+            bound.receiver
+        } else if let Some(inst) = instance_call_pin.as_ref() {
+            inst.1
+        } else {
+            live_receiver
+        };
+    }
     let mixed: [(OpRef, ConcreteValue); 7] = [
         (
             self_op,
             ConcreteValue::Ref(args_ptr as pyre_object::PyObjectRef),
         ),
-        (first_op, ConcreteValue::Ref(pyre_object::PY_NULL)),
+        (first_op, ConcreteValue::Ref(first_concrete)),
         (
             scope_array,
             ConcreteValue::Ref(scope_block as pyre_object::PyObjectRef),
@@ -9719,73 +9869,91 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     }
     // The receiver box, the arrays and the constants below can minor-collect.
     let ref_concrete_pins = residual_call::owner_roots_for_concretes(&ref_concretes);
-    let mut pos_ops = Vec::new();
-    if receiver_obj.is_some() {
-        // The recorded array is the matcher's `arguments_w`; it must
-        // carry the same receiver `arguments_w` already prepended
-        // (`Method.call_args` / `descroperation.py call_args` /
-        // `arguments_from_call_kw`). Decline rather than seed a null
-        // `self_or_null` sentinel, which would shift every later slot.
-        let gc = pyre_object::gc_roots::shadow_stack_get(arrays_base)
-            as *mut pyre_object::FixedObjectArray;
-        if gc.is_null() {
-            cut_declined_subwalk(ctx, saved_pos);
-            return Ok(None);
+    let pos_array = if let Some(op) = combine_pos_array {
+        ctx.trace_ctx.try_set_opref_concrete(
+            op,
+            majit_ir::Value::Ref(majit_ir::GcRef(pyre_object::gc_roots::shadow_stack_get(
+                arrays_base,
+            ) as usize)),
+        );
+        op
+    } else {
+        let mut pos_ops = Vec::new();
+        if receiver_obj.is_some() {
+            // The recorded array is the matcher's `arguments_w`; it must
+            // carry the same receiver `arguments_w` already prepended
+            // (`Method.call_args` / `descroperation.py call_args` /
+            // `arguments_from_call_kw`). Decline rather than seed a null
+            // `self_or_null` sentinel, which would shift every later slot.
+            let gc = pyre_object::gc_roots::shadow_stack_get(arrays_base)
+                as *mut pyre_object::FixedObjectArray;
+            if gc.is_null() {
+                cut_declined_subwalk(ctx, saved_pos);
+                return Ok(None);
+            }
+            let array = unsafe { &*gc };
+            if array.is_empty() {
+                cut_declined_subwalk(ctx, saved_pos);
+                return Ok(None);
+            }
+            if array[0].is_null() || array[0] == pyre_object::PY_NULL {
+                cut_declined_subwalk(ctx, saved_pos);
+                return Ok(None);
+            }
+            if let (Some(bound), Some((fn_off, recv_off))) = (bound_method.as_mut(), pre_bound_offs)
+            {
+                bound.function = pyre_object::gc_roots::shadow_stack_get(pre_base + fn_off);
+                bound.receiver = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
+            }
+            let live_receiver = if receiver_obj.is_some() {
+                pyre_object::gc_roots::shadow_stack_get(pre_base + args_w_off)
+            } else {
+                pyre_object::PY_NULL
+            };
+            let recorded = match constructor.as_ref() {
+                Some(ctor) => Some(ctor.instance),
+                None => call_kw_recorded_receiver_box(
+                    ctx,
+                    op.pc,
+                    r_args,
+                    live_receiver,
+                    method_form,
+                    bound_method.as_ref(),
+                    instance_call_pin.is_some(),
+                )?,
+            };
+            let Some(recorded) = recorded else {
+                cut_declined_subwalk(ctx, saved_pos);
+                return Ok(None);
+            };
+            pos_ops.push(recorded);
         }
-        let array = unsafe { &*gc };
-        if array.is_empty() {
-            cut_declined_subwalk(ctx, saved_pos);
-            return Ok(None);
+        for i in 0..n_pos {
+            pos_ops.push(r_args[3 + i]);
         }
-        if array[0].is_null() || array[0] == pyre_object::PY_NULL {
-            cut_declined_subwalk(ctx, saved_pos);
-            return Ok(None);
+        // Recording an array can minor-collect, so each list is built right
+        // before its own array.
+        record_live_object_array(ctx, &pos_ops, &array_descr)
+    };
+    let (kw_array, names_array) = if is_call_function_ex {
+        (ctx.trace_ctx.const_ref(0), ctx.trace_ctx.const_ref(0))
+    } else {
+        let mut kw_ops = Vec::with_capacity(nkw);
+        for i in 0..nkw {
+            kw_ops.push(r_args[3 + n_pos + i]);
         }
-        if let (Some(bound), Some((fn_off, recv_off))) = (bound_method.as_mut(), pre_bound_offs) {
-            bound.function = pyre_object::gc_roots::shadow_stack_get(pre_base + fn_off);
-            bound.receiver = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
-        }
-        let live_receiver = if receiver_obj.is_some() {
-            pyre_object::gc_roots::shadow_stack_get(pre_base + args_w_off)
-        } else {
-            pyre_object::PY_NULL
-        };
-        let recorded = match constructor.as_ref() {
-            Some(ctor) => Some(ctor.instance),
-            None => call_kw_recorded_receiver_box(
-                ctx,
-                op.pc,
-                r_args,
-                live_receiver,
-                method_form,
-                bound_method.as_ref(),
-                instance_call_pin.is_some(),
-            )?,
-        };
-        let Some(recorded) = recorded else {
-            cut_declined_subwalk(ctx, saved_pos);
-            return Ok(None);
-        };
-        pos_ops.push(recorded);
-    }
-    for i in 0..n_pos {
-        pos_ops.push(r_args[3 + i]);
-    }
-    // Recording an array can minor-collect, so each list is built right
-    // before its own array.
-    let pos_array = record_live_object_array(ctx, &pos_ops, &array_descr);
-    let mut kw_ops = Vec::with_capacity(nkw);
-    for i in 0..nkw {
-        kw_ops.push(r_args[3 + n_pos + i]);
-    }
-    let kw_array = record_live_object_array(ctx, &kw_ops, &array_descr);
-    let name_ops: Vec<OpRef> = (0..nkw)
-        .map(|i| {
-            let name = pyre_object::gc_roots::shadow_stack_get(pre_base + names_off + i);
-            ctx.trace_ctx.const_ref(name as i64)
-        })
-        .collect();
-    let names_array = record_live_object_array(ctx, &name_ops, &array_descr);
+        let kw_array = record_live_object_array(ctx, &kw_ops, &array_descr);
+        let name_ops: Vec<OpRef> = (0..nkw)
+            .map(|i| {
+                let name = pyre_object::gc_roots::shadow_stack_get(pre_base + names_off + i);
+                ctx.trace_ctx.const_ref(name as i64)
+            })
+            .collect();
+        (
+            kw_array,
+            record_live_object_array(ctx, &name_ops, &array_descr),
+        )
+    };
     let few_kw_op = ctx
         .trace_ctx
         .const_int(i64::from(args_box.jit_few_keywords));
@@ -9831,6 +9999,13 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         prep.nested.push_parent(descr_call);
     }
     prep.nested.push_parent(funcrun);
+    let args = std::rc::Rc::get_mut(&mut args_box).expect("no other holder yet");
+    args.arguments_w =
+        pyre_object::gc_roots::shadow_stack_get(arrays_base) as *mut pyre_object::FixedObjectArray;
+    args.keyword_names_w = pyre_object::gc_roots::shadow_stack_get(arrays_base + 1)
+        as *mut pyre_object::FixedObjectArray;
+    args.keywords_w = pyre_object::gc_roots::shadow_stack_get(arrays_base + 2)
+        as *mut pyre_object::FixedObjectArray;
     prep.nested.hold_native_arguments(args_box.clone());
     // SAFETY: `prepare_orthodox_descent` rejected a null sym.
     let sym = unsafe { &*prep.sym_ptr };
@@ -9845,9 +10020,16 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
             pre_base + args_w_off,
         ));
     }
-    arg_concretes[2] = ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
-        pre_base + kwnames_off,
-    ));
+    if is_call_function_ex {
+        if let Some(off) = starargs_off {
+            arg_concretes[2] =
+                ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(pre_base + off));
+        }
+    } else {
+        arg_concretes[2] = ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
+            pre_base + kwnames_off,
+        ));
+    }
     for i in 0..n_pos {
         arg_concretes[3 + i] = ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
             pre_base + args_w_off + recv_in_args + i,
@@ -9869,9 +10051,17 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         arg_concretes,
         bound_method,
         instance_call_pin,
-        instance: receiver_obj
-            .filter(|_| constructor.is_some())
-            .map(|_| pyre_object::gc_roots::shadow_stack_get(pre_base + args_w_off)),
+        instance: if constructor.is_some() {
+            if is_call_function_ex {
+                ctor_instance_off.map(|off| pyre_object::gc_roots::shadow_stack_get(pre_base + off))
+            } else {
+                Some(pyre_object::gc_roots::shadow_stack_get(
+                    pre_base + args_w_off,
+                ))
+            }
+        } else {
+            None
+        },
         roots: Vec::new(),
     };
     if let (Some(bound), Some((fn_off, recv_off))) = (refs.bound_method.as_mut(), pre_bound_offs) {
@@ -10456,6 +10646,35 @@ pub(crate) fn try_walker_inline_user_call<Sym: WalkSym>(
             nparams,
             has_closure,
             instance_call_pin,
+            MatchSignatureOperands::CallKw,
+            None,
+        );
+    }
+    if is_call_function_ex
+        && matches!(
+            call_function_ex_kwargs_operand(ctx, r_args, &arg_concretes),
+            CallFunctionExKwargs::Absent
+        )
+    {
+        // `call_function_ex_impl` unpacks `*` through
+        // `call_function_ex_arguments_w`, then `_match_signature`.
+        return try_walker_descend_match_signature(
+            ctx,
+            op,
+            code,
+            r_args,
+            dst_bank,
+            dst,
+            resolved_callable,
+            callable,
+            arg_concretes.into_vec(),
+            method_form,
+            bound_method,
+            w_code,
+            nparams,
+            has_closure,
+            instance_call_pin,
+            MatchSignatureOperands::CallFunctionEx,
             None,
         );
     }
@@ -20748,9 +20967,15 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
     let concrete_instance = pyre_object::gc_roots::shadow_stack_get(ctor_slot);
     arg_pins.refresh(&mut arg_concretes);
     callee_arg_pins.refresh(&mut callee_arg_concretes);
-    let inlined = if is_call_kw {
+    let inlined = if is_call_kw
+        || (is_call_function_ex
+            && matches!(
+                call_function_ex_kwargs_operand(ctx, r_args, &arg_concretes),
+                CallFunctionExKwargs::Absent
+            )) {
         // `Arguments._match_signature` binds the keywords into the frame of
-        // `__init__`.
+        // `__init__`. CALL_FUNCTION_EX without a mapping walks
+        // `call_function_ex_arguments_w` first.
         try_walker_descend_match_signature(
             ctx,
             op,
@@ -20767,7 +20992,12 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
             nparams,
             has_closure,
             None,
-            Some(ConstructorKwCall {
+            if is_call_kw {
+                MatchSignatureOperands::CallKw
+            } else {
+                MatchSignatureOperands::CallFunctionEx
+            },
+            Some(ConstructorCall {
                 instance,
                 concrete: concrete_instance,
                 init: init_const,

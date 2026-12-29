@@ -3679,7 +3679,7 @@ pub unsafe fn w_list_getitems(obj: PyObjectRef) -> *mut ItemsBlock {
     if n == 0 {
         return crate::object_array::ll_prebuilt_empty_items_block();
     }
-    w_list_getitems_unroll(obj, n, majit_rlib::jit::we_are_jitted())
+    w_list_getitems_unroll(obj, n)
 }
 
 /// `W_ListObject._temporarily_as_objects`: an Object list returns itself.
@@ -5030,13 +5030,13 @@ pub unsafe fn w_list_getitem_inner(obj: PyObjectRef, index: i64) -> Option<PyObj
 
 /// The loop of `AbstractUnwrappedStrategy.getitems_copy` over one strategy's
 /// storage: `prevvalue` / `w_item` carry the last wrapped item, and an equal
-/// neighbour reuses the wrapper unless `$we_are_jitted`.
+/// neighbour reuses the wrapper unless `jit.we_are_jitted()`.
 ///
 /// `W_ListObject` holds the storage's words, so an item is read through `$obj`.
 /// `$root` is `prevvalue` for a storage of GC pointers.
 macro_rules! getitems_unroll_loop {
     (
-        $obj:ident, $items:ident, $length:ident, $we_are_jitted:ident,
+        $obj:ident, $items:ident, $length:ident,
         roots($($root:ident)?), $prevvalue:ident,
         getitem($l:ident, $index:ident) $getitem:expr,
         quick_cmp($item:ident) $quick_cmp:expr,
@@ -5058,7 +5058,7 @@ macro_rules! getitems_unroll_loop {
                 let $l = &*($obj as *const W_ListObject);
                 $getitem
             };
-            if $we_are_jitted || !$quick_cmp {
+            if majit_rlib::jit::we_are_jitted() || !$quick_cmp {
                 $prevvalue = $item;
                 w_item = crate::with_roots!($obj, $items $(, $root)? => $wrap);
                 if w_item.is_null() {
@@ -5074,10 +5074,9 @@ macro_rules! getitems_unroll_loop {
 /// `W_ListObject.getitems_unroll`: "Returns a fixed-size list of all items
 /// after wrapping them. The JIT will fully unroll this function."
 ///
-/// `length` is the length the caller read. `we_are_jitted` is
-/// `jit.we_are_jitted()`: a trace wraps every item, the interpreter reuses the
-/// wrapper of an equal neighbour. While `gil_ready` is 0 no other thread
-/// exists and the items are read without the list lock.
+/// `length` is the length the caller read. A trace wraps every item, the
+/// interpreter reuses the wrapper of an equal neighbour. While `gil_ready` is
+/// 0 no other thread exists and the items are read without the list lock.
 ///
 /// Null is a refused allocation, left pending, or a list another thread
 /// shortened after `length` was read.
@@ -5085,11 +5084,7 @@ macro_rules! getitems_unroll_loop {
 /// # Safety
 /// `obj` must point to a valid `W_ListObject` of `length` items.
 #[majit_macros::unroll_safe]
-pub unsafe fn w_list_getitems_unroll(
-    mut obj: PyObjectRef,
-    length: usize,
-    we_are_jitted: bool,
-) -> *mut ItemsBlock {
+pub unsafe fn w_list_getitems_unroll(mut obj: PyObjectRef, length: usize) -> *mut ItemsBlock {
     let mut items = crate::with_roots!(obj => ll_new_items_array(length as i64) as PyObjectRef);
     if items.is_null() {
         return std::ptr::null_mut();
@@ -5153,13 +5148,13 @@ pub unsafe fn w_list_getitems_unroll(
             }
         }
         ListStrategy::Integer => getitems_unroll_loop!(
-            obj, items, length, we_are_jitted, roots(), prevvalue,
+            obj, items, length, roots(), prevvalue,
             getitem(l, index) ll_list_int_getitem_fast(l, index),
             quick_cmp(item) (item == prevvalue),
             wrap w_int_new(prevvalue)
         ),
         ListStrategy::IntOrFloat => getitems_unroll_loop!(
-            obj, items, length, we_are_jitted, roots(), prevvalue,
+            obj, items, length, roots(), prevvalue,
             getitem(l, index) ll_list_int_getitem_fast(l, index),
             quick_cmp(item) (item == prevvalue),
             wrap if int_or_float_is_int(prevvalue) {
@@ -5169,19 +5164,19 @@ pub unsafe fn w_list_getitems_unroll(
             }
         ),
         ListStrategy::Float => getitems_unroll_loop!(
-            obj, items, length, we_are_jitted, roots(), prevvalue,
+            obj, items, length, roots(), prevvalue,
             getitem(l, index) ll_list_float_getitem_fast(l, index),
             quick_cmp(item) (item.to_bits() == prevvalue.to_bits()),
             wrap w_float_new(prevvalue)
         ),
         ListStrategy::Bytes => getitems_unroll_loop!(
-            obj, items, length, we_are_jitted, roots(prevvalue), prevvalue,
+            obj, items, length, roots(prevvalue), prevvalue,
             getitem(l, index) ll_list_bytes_getitem_fast(l, index) as PyObjectRef,
             quick_cmp(item) std::ptr::eq(item, prevvalue),
             wrap w_bytes_from_block(prevvalue as *const _)
         ),
         ListStrategy::Ascii => getitems_unroll_loop!(
-            obj, items, length, we_are_jitted, roots(prevvalue), prevvalue,
+            obj, items, length, roots(prevvalue), prevvalue,
             getitem(l, index) ll_list_ascii_getitem_fast(l, index) as PyObjectRef,
             quick_cmp(item) std::ptr::eq(item, prevvalue),
             wrap w_str_from_storage(prevvalue as *mut _)
@@ -5192,7 +5187,7 @@ pub unsafe fn w_list_getitems_unroll(
 
 /// `W_ListObject._unrolling_heuristic` for
 /// `AbstractUnwrappedStrategy.getitems_fixedsize`.
-fn w_list_getitems_fixedsize_unwrapped_iff(obj: PyObjectRef, _we_are_jitted: bool) -> bool {
+fn w_list_getitems_fixedsize_unwrapped_iff(obj: PyObjectRef) -> bool {
     unsafe {
         let list = &*(obj as *const W_ListObject);
         match list.strategy {
@@ -5215,34 +5210,25 @@ fn w_list_getitems_fixedsize_unwrapped_iff(obj: PyObjectRef, _we_are_jitted: boo
 /// `@jit.look_inside_iff(lambda self, w_list: w_list._unrolling_heuristic())`,
 /// body `return self.getitems_unroll(w_list)`.
 #[majit_macros::look_inside_iff(w_list_getitems_fixedsize_unwrapped_iff)]
-unsafe fn w_list_getitems_fixedsize_unwrapped(
-    obj: PyObjectRef,
-    we_are_jitted: bool,
-) -> *mut ItemsBlock {
+unsafe fn w_list_getitems_fixedsize_unwrapped(obj: PyObjectRef) -> *mut ItemsBlock {
     let length = w_list_len(obj);
-    w_list_getitems_unroll(obj, length, we_are_jitted)
+    w_list_getitems_unroll(obj, length)
 }
 
 /// `BaseRangeListStrategy.getitems_fixedsize` (`@jit.dont_look_inside`).
 #[majit_macros::dont_look_inside]
-unsafe fn w_list_getitems_fixedsize_range(
-    obj: PyObjectRef,
-    we_are_jitted: bool,
-) -> *mut ItemsBlock {
+unsafe fn w_list_getitems_fixedsize_range(obj: PyObjectRef) -> *mut ItemsBlock {
     let length = w_list_len(obj);
-    w_list_getitems_unroll(obj, length, we_are_jitted)
+    w_list_getitems_unroll(obj, length)
 }
 
 /// Another thread changed the length after it was read, so the length is
 /// read again.
 #[majit_macros::dont_look_inside]
-unsafe fn w_list_getitems_fixedsize_retry(
-    mut obj: PyObjectRef,
-    we_are_jitted: bool,
-) -> *mut ItemsBlock {
+unsafe fn w_list_getitems_fixedsize_retry(mut obj: PyObjectRef) -> *mut ItemsBlock {
     loop {
         let length = w_list_len(obj);
-        let items = crate::with_roots!(obj => w_list_getitems_unroll(obj, length, we_are_jitted));
+        let items = crate::with_roots!(obj => w_list_getitems_unroll(obj, length));
         if !items.is_null() || crate::gc_hook::gc_alloc_failed_pending() {
             return items;
         }
@@ -5262,10 +5248,7 @@ unsafe fn w_list_getitems_fixedsize_retry(
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`.
-pub unsafe fn w_list_getitems_fixedsize(
-    mut obj: PyObjectRef,
-    we_are_jitted: bool,
-) -> *mut ItemsBlock {
+pub unsafe fn w_list_getitems_fixedsize(mut obj: PyObjectRef) -> *mut ItemsBlock {
     let items = match (*(obj as *const W_ListObject)).strategy {
         ListStrategy::Object => {
             // While `gil_ready` is 0 no other thread exists (`w_list_getitems_unroll`).
@@ -5282,20 +5265,20 @@ pub unsafe fn w_list_getitems_fixedsize(
                 }
             } else {
                 crate::with_roots!(obj => {
-                    w_list_getitems_fixedsize_unwrapped(obj, we_are_jitted)
+                    w_list_getitems_fixedsize_unwrapped(obj)
                 })
             }
         }
         ListStrategy::Empty | ListStrategy::Size => ll_new_items_array(0),
         ListStrategy::SimpleRange | ListStrategy::Range => crate::with_roots!(obj => {
-            w_list_getitems_fixedsize_range(obj, we_are_jitted)
+            w_list_getitems_fixedsize_range(obj)
         }),
         _ => crate::with_roots!(obj => {
-            w_list_getitems_fixedsize_unwrapped(obj, we_are_jitted)
+            w_list_getitems_fixedsize_unwrapped(obj)
         }),
     };
     if items.is_null() && !crate::gc_hook::gc_alloc_failed_pending() {
-        return w_list_getitems_fixedsize_retry(obj, we_are_jitted);
+        return w_list_getitems_fixedsize_retry(obj);
     }
     items
 }
@@ -10343,7 +10326,7 @@ mod tests {
             assert_eq!(w_list_len(simple), 4);
 
             let last = w_list_new_range(i64::MAX - 1, 2, 1);
-            let items = w_list_getitems_unroll(last, 1, false);
+            let items = w_list_getitems_unroll(last, 1);
             assert!(!items.is_null());
             assert_eq!(
                 w_int_get_value(crate::object_array::items_block_get_ref(items, 0)),
