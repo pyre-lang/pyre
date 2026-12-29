@@ -92,7 +92,7 @@ pub const FLAG_STORE: i64 = 1;
 /// `DICT_INITSIZE` (rordereddict.py).
 const DICT_INITSIZE: usize = 16;
 /// `PERTURB_SHIFT` (rordereddict.py).
-const PERTURB_SHIFT: u32 = 5;
+pub const PERTURB_SHIFT: u32 = 5;
 
 /// `n` is a nonzero power of two. Spelled as the bit test RPython code
 /// uses for index-table sizes (`rordereddict.py` sizes are powers of two;
@@ -1136,7 +1136,7 @@ impl<K, V, S> RDict<K, V, S> {
     /// `GcArray` behind `d.indexes` (`getarrayitem_gc`). [`FREE`],
     /// [`DELETED`], and `slot + VALID_OFFSET` all fit in `u32`.
     #[inline]
-    fn index_at(&self, i: usize) -> u32 {
+    pub fn index_at(&self, i: usize) -> u32 {
         debug_assert!(i < self.index_len());
         unsafe { *(typed_items_block_items_base(self.indexes) as *const i64).add(i) as u32 }
     }
@@ -1144,7 +1144,7 @@ impl<K, V, S> RDict<K, V, S> {
     /// `_ll_write_indexes`: `indexes[i] = rffi.cast(T, value)` on the
     /// `DICTINDEX_LONG` `GcArray` (`setarrayitem_gc`).
     #[inline]
-    fn set_index_at(&mut self, i: usize, value: u32) {
+    pub fn set_index_at(&mut self, i: usize, value: u32) {
         debug_assert!(i < self.index_len());
         unsafe {
             *(typed_items_block_items_base(self.indexes) as *mut i64).add(i) = i64::from(value)
@@ -1378,7 +1378,7 @@ impl<K, V, S> RDict<K, V, S> {
     }
 
     #[inline]
-    fn probe_next(i: usize, perturb: u64, mask: usize) -> usize {
+    pub fn probe_next(i: usize, perturb: u64, mask: usize) -> usize {
         // `i = (i << 2) + i + perturb + 1` on r_uint (rordereddict.py:1104).
         (i.wrapping_shl(2))
             .wrapping_add(i)
