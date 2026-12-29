@@ -227,7 +227,8 @@ pub(super) fn collect_step() -> Result<PyObjectRef, pyre_interpreter::PyError> {
 }
 
 /// `interp_gc.py enable`.
-pub(super) fn enable(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn enable() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     pyre_object::gc_hook::try_gc_set_enabled(true);
     GC_ENABLED.store(true, Ordering::Relaxed);
     if let Some(uda) = user_del_action()
@@ -240,7 +241,8 @@ pub(super) fn enable(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpre
 }
 
 /// `interp_gc.py disable`.
-pub(super) fn disable(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn disable() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     pyre_object::gc_hook::try_gc_set_enabled(false);
     GC_ENABLED.store(false, Ordering::Relaxed);
     if let Some(uda) = user_del_action()
@@ -253,7 +255,8 @@ pub(super) fn disable(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpr
 }
 
 /// `interp_gc.py isenabled`.
-pub(super) fn isenabled(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn isenabled() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let enabled = match user_del_action() {
         Some(action) => action.enabled_at_app_level,
         None => GC_ENABLED.load(Ordering::Relaxed),
@@ -323,39 +326,38 @@ pub(super) fn disable_finalizers() {
     }
 }
 
-// `set_threshold(threshold0, threshold1=None, threshold2=None)` — the
-// optional tail leaves no single natural arity, so the body enforces
-// the count itself.
+// [3.15-spec] `gc.set_threshold(threshold0, [threshold1, [threshold2]])`:
+// the optional groups have no `__text_signature__` (test_inspect
+// `test_gc_module_has_signatures`) and a wrong count has its own wording
+// (`gc_set_threshold`, v3.15.2), so the function takes `*args`.
+#[pyre_interpreter::pyre_function]
 pub(super) fn set_threshold(
     args: &[PyObjectRef],
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let positional = args;
-    // CPython 3.14 `gc.set_threshold(threshold0[, threshold1[,
-    // threshold2]])` writes only the positions it was given, and
-    // parses every argument before writing any of them.
-    if positional.is_empty() || positional.len() > 3 {
+    let count = args.len();
+    if !(1..=3).contains(&count) {
         return Err(pyre_interpreter::PyError::type_error(
             "gc.set_threshold requires 1 to 3 arguments",
         ));
     }
-    // Read every value before storing any, so a non-integer in the
-    // tail leaves the previous thresholds untouched.  An omitted
-    // trailing value keeps the threshold it already had.
-    let mut given = Vec::with_capacity(positional.len());
-    for &w_value in positional {
-        // The index protocol, so an object carrying only `__int__` is
-        // a TypeError rather than a silent conversion.
-        given.push(pyre_interpreter::builtins::space_index_w(w_value)?);
+    // Convert every given value before storing any, so a failed conversion
+    // leaves the previous thresholds. An omitted trailing value is kept.
+    // The conversion can run `__index__`, so the values stay pinned.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let first = pyre_object::gc_roots::pin_roots(args);
+    let mut given = [0i64; 3];
+    for (index, value) in given.iter_mut().enumerate().take(count) {
+        let w_value = pyre_object::gc_roots::shadow_stack_get(first + index);
+        *value = i64::from(pyre_interpreter::baseobjspace::getargs_int_w(w_value)?);
     }
-    for (slot, value) in GC_THRESHOLD.iter().zip(given) {
+    for (slot, &value) in GC_THRESHOLD.iter().zip(&given[..count]) {
         slot.store(value, Ordering::Relaxed);
     }
     Ok(w_none())
 }
 
-pub(super) fn get_threshold(
-    _args: &[PyObjectRef],
-) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn get_threshold() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     Ok(w_tuple_new(
         GC_THRESHOLD
             .iter()
@@ -392,7 +394,8 @@ pub(super) fn get_threshold(
 // code allocates without passing any counter site, and a virtualized
 // allocation is removed outright.  Counting by walking instead is what
 // `gc.get_objects` costs, four orders of magnitude above this call.
-pub(super) fn get_count(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn get_count() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let mut fields = pyre_object::gc_roots::RootedItems::new();
     fields.push(w_int_new(0));
     fields.push(w_int_new(
@@ -402,42 +405,52 @@ pub(super) fn get_count(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_inter
     Ok(w_tuple_new(fields.take()))
 }
 
-pub(super) fn get_debug(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn get_debug() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     Ok(w_int_new(GC_DEBUG.load(Ordering::Relaxed)))
 }
 
-pub(super) fn set_debug(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn set_debug(
+    flags: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     // `gc_set_debug_impl` parses a C int through the index protocol.
     // Convert before storing so a failed conversion leaves the old
     // process-wide word untouched.
-    let flags = pyre_interpreter::baseobjspace::c_int_w(
-        pyre_interpreter::baseobjspace::space_index(args[0])?,
-    )?;
+    let flags = pyre_interpreter::baseobjspace::index_c_int_w(flags)?;
     GC_DEBUG.store(flags as i64, Ordering::Relaxed);
     Ok(w_none())
 }
 
-pub(super) fn is_tracked(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn is_tracked(
+    obj: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     // CPython 3.14 `PyObject_GC_IsTracked` first requires
     // `_PyObject_IS_GC`, then asks the collector's tracked state. Host
     // fallback objects are outside MiniMark and retain their type-level
     // answer; managed objects must not bypass `GCBase.is_tracked`.
-    let eligible = pyre_interpreter::typedef::cpython_object_is_gc(args[0]);
-    let tracked = !majit_gc::gc_owns_object(args[0] as usize)
-        || majit_gc::is_tracked(majit_ir::GcRef(args[0] as usize));
+    let eligible = pyre_interpreter::typedef::cpython_object_is_gc(obj);
+    let tracked = !majit_gc::gc_owns_object(obj as usize)
+        || majit_gc::is_tracked(majit_ir::GcRef(obj as usize));
     Ok(w_bool_from(eligible && tracked))
 }
 
-pub(super) fn is_finalized(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    Ok(w_bool_from(majit_gc::gc_finalizer_has_run(
-        args[0] as usize,
-    )))
+#[pyre_interpreter::pyre_function]
+pub(super) fn is_finalized(
+    obj: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+    Ok(w_bool_from(majit_gc::gc_finalizer_has_run(obj as usize)))
 }
 
 // 3.15t observable: `get_freeze_count() > 0` after freeze, `== 0` after
 // unfreeze, and frozen objects survive later collections. Engineered as
 // an extra root list like incminimark.py `prebuilt_root_objects`.
-pub(super) fn freeze(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn freeze() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     pyre_object::gc_hook::try_gc_freeze();
     Ok(w_none())
 }
@@ -445,7 +458,8 @@ pub(super) fn freeze(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpre
 // 3.15t observable: `get_freeze_count() > 0` after freeze, `== 0` after
 // unfreeze, and frozen objects survive later collections. Engineered as
 // an extra root list like incminimark.py `prebuilt_root_objects`.
-pub(super) fn unfreeze(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn unfreeze() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     pyre_object::gc_hook::try_gc_unfreeze();
     Ok(w_none())
 }
@@ -453,8 +467,7 @@ pub(super) fn unfreeze(_args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interp
 // 3.15t observable: `get_freeze_count() > 0` after freeze, `== 0` after
 // unfreeze, and frozen objects survive later collections. Engineered as
 // an extra root list like incminimark.py `prebuilt_root_objects`.
-pub(super) fn get_freeze_count(
-    _args: &[PyObjectRef],
-) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn get_freeze_count() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     Ok(w_int_new(pyre_object::gc_hook::try_gc_freeze_count()))
 }

@@ -651,6 +651,65 @@ def thread_function_arguments():
     )
 
 
+def gc_function_arguments():
+    import gc
+
+    assert gc.set_threshold.__text_signature__ is None
+    assert gc.isenabled.__text_signature__ == "($module, /)"
+    assert gc.set_debug.__text_signature__ == "($module, flags, /)"
+    assert gc.is_tracked.__text_signature__ == "($module, obj, /)"
+    assert gc.is_finalized.__text_signature__ == "($module, obj, /)"
+    reject(lambda: gc.isenabled(1), "gc.isenabled() takes no arguments (1 given)")
+    reject(lambda: gc.get_count(x=1), "gc.get_count() takes no keyword arguments")
+    reject(gc.is_tracked, "gc.is_tracked() takes exactly one argument (0 given)")
+    reject(lambda: gc.is_tracked(obj=1), "gc.is_tracked() takes no keyword arguments")
+    reject(lambda: gc.set_debug(flags=0), "gc.set_debug() takes no keyword arguments")
+    reject(lambda: gc.get_referents(x=1), "gc.get_referents() takes no keyword arguments")
+
+    class Threshold:
+        def __init__(self, value):
+            self.value = value
+
+        def __index__(self):
+            gc.collect()
+            return self.value
+
+    old = gc.get_threshold()
+    try:
+        gc.set_threshold(*map(Threshold, (700, 11, 12)))
+        assert gc.get_threshold() == (700, 11, 12)
+        gc.set_threshold(701)
+        assert gc.get_threshold() == (701, 11, 12)
+        count_error = "gc.set_threshold requires 1 to 3 arguments"
+        reject(gc.set_threshold, count_error)
+        reject(lambda: gc.set_threshold(1, 2, 3, 4), count_error)
+        reject(lambda: gc.set_threshold(threshold0=1))
+        reject(
+            lambda: gc.set_threshold(1, None),
+            "'NoneType' object cannot be interpreted as an integer",
+        )
+        for value in (2**31, 2**70):
+            try:
+                gc.set_threshold(1, value)
+            except OverflowError:
+                pass
+            else:
+                raise AssertionError(value)
+        assert gc.get_threshold() == (701, 11, 12)
+    finally:
+        gc.set_threshold(*old)
+
+    debug = gc.get_debug()
+    for value in (2**31, 2**70):
+        try:
+            gc.set_debug(value)
+        except OverflowError as err:
+            assert str(err) == "Python int too large to convert to C int", err
+        else:
+            raise AssertionError(value)
+    assert gc.get_debug() == debug
+
+
 missing_sre_compile_names_pattern()
 code_replace_explicit_none_is_supplied()
 code_replace_rejects_positionals()
@@ -687,4 +746,5 @@ positional_only_signatures_word_the_count()
 unicodedata_and_cmath_signatures()
 time_argument_conversions()
 thread_function_arguments()
+gc_function_arguments()
 print("OK")
