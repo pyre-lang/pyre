@@ -70,6 +70,39 @@
 //! `bh_funcrun_argerr` always raises, so the handler's `ref_return` is never
 //! reached.
 //!
+//! Getattr has no call on the normal path. A returned value is the answer; an
+//! exception goes to the handler, which runs `__getattr__` for an
+//! AttributeError and names the receiver and attribute in one that leaves:
+//!
+//! ```text
+//!   0:          inline_call_r_r <placeholder> -> r0
+//!   resume_pc:  -live-                        [r0, r1 = (w_obj, w_type, w_name)]
+//!               catch_exception    handler
+//!               ref_return         r0
+//!   handler:    last_exc_value     -> r0
+//!               residual_call_r_r  bh_getattr_except(r1, r0) -> r0
+//!               -live-                        [r0]
+//!               ref_return         r0
+//! ```
+//!
+//! GetattrHook is `descroperation.py get_and_call_function` after `space.get`
+//! of a `__getattr__` hook, under `getattr`. The returned object is called
+//! with the name. An exception of either one goes out with the receiver and
+//! the name. Two frames are left and this level stands for both:
+//!
+//! ```text
+//!   0:          inline_call_r_r <placeholder> -> r0
+//!   resume_pc:  -live-                        [r0, r1 = (w_obj, w_type, w_name)]
+//!               catch_exception    handler
+//!               residual_call_r_r  bh_getattr_hook_tail(r0, r1) -> r0
+//!               -live-                        [r0]
+//!               ref_return         r0
+//!   handler:    last_exc_value     -> r0
+//!               residual_call_r_r  bh_getattr_except(r1, r0) -> r0
+//!               -live-                        [r0]
+//!               ref_return         r0
+//! ```
+//!
 //! Pushed as a paused parent level under the caller (`InlineFrame::parents`,
 //! outermost-first), so the chain is `caller -> tail -> __len__ -> ...` and
 //! the tail keeps its own depth when the dunder body inlines a callee of its
@@ -98,7 +131,9 @@
 //! stays until the walker can enter those generated graphs.  FuncRun is the
 //! same gap for `pycode.py PyCode.funcrun`: it stays until the walker can
 //! enter `call::funcrun_obj`'s generated graph, with `parse_into_scope` below
-//! it and the callee's own frame above it.  The blocker is
+//! it and the callee's own frame above it.  Getattr stays until the walker can
+//! enter `getattr`'s own graph.  GetattrHook stays until the walker can enter
+//! `getattr`'s own graph.  The blocker is
 //! documented on `try_walker_orthodox_descent`: a mid-descent decline does
 //! not rewind an effect the sub-walk already executed.
 
@@ -143,10 +178,20 @@ pub(crate) enum OperatorTail {
     /// It retires when the walker enters `call::funcrun_obj`'s graph instead
     /// of `_match_signature`'s.
     FuncRun,
+    /// `descroperation.py getattr` after the accessor: a returned value is the
+    /// answer; an exception goes to the handler, which runs `__getattr__` for
+    /// an AttributeError and names the receiver and attribute in one that
+    /// leaves.
+    Getattr,
+    /// `descroperation.py get_and_call_function` after `space.get` of a
+    /// `__getattr__` hook, under `getattr`. The returned object is called
+    /// with the name. An exception of either one goes out with the receiver
+    /// and the name. Two frames are left and this level stands for both.
+    GetattrHook,
 }
 
 impl OperatorTail {
-    const ALL: [OperatorTail; 7] = [
+    const ALL: [OperatorTail; 9] = [
         OperatorTail::Len,
         OperatorTail::Truth,
         OperatorTail::Format,
@@ -154,6 +199,8 @@ impl OperatorTail {
         OperatorTail::BinopLast,
         OperatorTail::Bool,
         OperatorTail::FuncRun,
+        OperatorTail::Getattr,
+        OperatorTail::GetattrHook,
     ];
 
     fn slot(self) -> usize {
@@ -165,6 +212,8 @@ impl OperatorTail {
             OperatorTail::BinopLast => 4,
             OperatorTail::Bool => 5,
             OperatorTail::FuncRun => 6,
+            OperatorTail::Getattr => 7,
+            OperatorTail::GetattrHook => 8,
         }
     }
 
@@ -177,76 +226,99 @@ impl OperatorTail {
             OperatorTail::BinopLast => "binop_last_tail",
             OperatorTail::Bool => "bool_tail",
             OperatorTail::FuncRun => "funcrun_tail",
+            OperatorTail::Getattr => "getattr_tail",
+            OperatorTail::GetattrHook => "getattr_hook_tail",
         }
     }
 
     /// Refs the resume `-live-` names next to the returned value in r0. In r1:
     /// Format's formatted value, TypeCallNew's `(w_type, *args)` tuple,
-    /// BinopLast's `(lhs, rhs, w_op_tag)` operand tuple. In r1 and r2:
-    /// FuncRun's function and its scope array. In r3: the function's code, read
-    /// before the arguments are bound.
+    /// BinopLast's `(lhs, rhs, w_op_tag)` operand tuple, Getattr's
+    /// `(w_obj, w_type, w_name)` lookup tuple (`w_type` is None when no
+    /// `__getattr__` applies), GetattrHook's same tuple (`w_type` is always
+    /// None). In r1 and r2: FuncRun's function and its scope
+    /// array. In r3: the function's code, read before the arguments are bound.
     pub(crate) fn extra_refs(self) -> usize {
         match self {
             OperatorTail::Len | OperatorTail::Truth | OperatorTail::Bool => 0,
-            OperatorTail::Format | OperatorTail::TypeCallNew | OperatorTail::BinopLast => 1,
+            OperatorTail::Format
+            | OperatorTail::TypeCallNew
+            | OperatorTail::BinopLast
+            | OperatorTail::Getattr
+            | OperatorTail::GetattrHook => 1,
             OperatorTail::FuncRun => 3,
         }
     }
 
     /// Argument registers of the tail's helper. FuncRun does not read r0: the
-    /// matcher's return says only that the scope is bound.
+    /// matcher's return says only that the scope is bound. Getattr has no call
+    /// on the normal path. GetattrHook calls the bound object with the name.
     fn call_args(self) -> &'static [u16] {
         match self {
             OperatorTail::Len | OperatorTail::Truth | OperatorTail::Bool => &[DUNDER_RESULT_REG],
-            OperatorTail::Format | OperatorTail::TypeCallNew | OperatorTail::BinopLast => {
-                &[DUNDER_RESULT_REG, RECEIVER_REG]
-            }
+            OperatorTail::Format
+            | OperatorTail::TypeCallNew
+            | OperatorTail::BinopLast
+            | OperatorTail::GetattrHook => &[DUNDER_RESULT_REG, RECEIVER_REG],
             OperatorTail::FuncRun => &[RECEIVER_REG, SCOPE_REG, CODE_REG],
+            OperatorTail::Getattr => &[],
         }
     }
 
-    /// The helper the level runs when its callee raised, with the function in
-    /// [`RECEIVER_REG`] and the exception as arguments, and its effects. It
-    /// always raises.
+    /// The helper the level runs when its callee raised, with
+    /// [`RECEIVER_REG`] and the exception as arguments, and its effects.
+    /// FuncRun's helper always raises, and so does GetattrHook's, whose
+    /// `w_type` is None; Getattr's may return the answer of `__getattr__`.
     pub(crate) fn except_call(self) -> Option<(i64, majit_ir::EffectInfo)> {
-        (self == OperatorTail::FuncRun).then(|| {
-            let helper = pyre_interpreter::residual_word_addr!(2, bh_funcrun_argerr) as i64;
-            (helper, can_raise_effect())
-        })
+        match self {
+            OperatorTail::FuncRun => {
+                let helper = pyre_interpreter::residual_word_addr!(2, bh_funcrun_argerr) as i64;
+                Some((helper, can_raise_effect()))
+            }
+            OperatorTail::Getattr | OperatorTail::GetattrHook => {
+                let helper = pyre_interpreter::residual_word_addr!(2, bh_getattr_except) as i64;
+                Some((helper, majit_ir::EffectInfo::MOST_GENERAL))
+            }
+            _ => None,
+        }
     }
 
-    /// The host function the level's residual call runs, and the result bank
-    /// its `*_return` and the caller's call-result register share.
-    pub(crate) fn tail_call(self) -> (i64, char) {
+    /// The host function the level's residual call runs, or `None` when the
+    /// level has no call on the normal path.
+    pub(crate) fn tail_call(self) -> Option<i64> {
         match self {
-            OperatorTail::Len => (
-                pyre_interpreter::residual_word_addr!(1, bh_len_tail) as i64,
-                'r',
-            ),
-            OperatorTail::Truth => (
-                pyre_interpreter::residual_word_addr!(1, bh_truth_bool_tail) as i64,
-                'i',
-            ),
-            OperatorTail::Format => (
-                pyre_interpreter::residual_word_addr!(2, bh_format_tail) as i64,
-                'r',
-            ),
-            OperatorTail::TypeCallNew => (
-                pyre_interpreter::residual_word_addr!(2, bh_type_call_new_tail) as i64,
-                'r',
-            ),
-            OperatorTail::BinopLast => (
-                pyre_interpreter::residual_word_addr!(2, bh_binop_last_tail) as i64,
-                'r',
-            ),
-            OperatorTail::Bool => (
-                pyre_interpreter::residual_word_addr!(1, bh_bool_tail) as i64,
-                'r',
-            ),
-            OperatorTail::FuncRun => (
-                pyre_interpreter::residual_word_addr!(3, bh_funcrun_tail) as i64,
-                'r',
-            ),
+            OperatorTail::Len => Some(pyre_interpreter::residual_word_addr!(1, bh_len_tail) as i64),
+            OperatorTail::Truth => {
+                Some(pyre_interpreter::residual_word_addr!(1, bh_truth_bool_tail) as i64)
+            }
+            OperatorTail::Format => {
+                Some(pyre_interpreter::residual_word_addr!(2, bh_format_tail) as i64)
+            }
+            OperatorTail::TypeCallNew => {
+                Some(pyre_interpreter::residual_word_addr!(2, bh_type_call_new_tail) as i64)
+            }
+            OperatorTail::BinopLast => {
+                Some(pyre_interpreter::residual_word_addr!(2, bh_binop_last_tail) as i64)
+            }
+            OperatorTail::Bool => {
+                Some(pyre_interpreter::residual_word_addr!(1, bh_bool_tail) as i64)
+            }
+            OperatorTail::FuncRun => {
+                Some(pyre_interpreter::residual_word_addr!(3, bh_funcrun_tail) as i64)
+            }
+            OperatorTail::GetattrHook => {
+                Some(pyre_interpreter::residual_word_addr!(2, bh_getattr_hook_tail) as i64)
+            }
+            OperatorTail::Getattr => None,
+        }
+    }
+
+    /// The result bank the level's `*_return` and the caller's call-result
+    /// register share.
+    pub(crate) fn result_bank(self) -> char {
+        match self {
+            OperatorTail::Truth => 'i',
+            _ => 'r',
         }
     }
 
@@ -256,13 +328,16 @@ impl OperatorTail {
     /// can call arbitrary Python. These tails can
     /// force frames and read or write any field, as
     /// `CallControl.getcalldescr`'s random-effects analysis records.
-    /// The other tails only validate their result or raise an error.
+    /// Getattr has no call on the normal path. GetattrHook calls the bound
+    /// object. The other tails only validate their result or raise an error.
     pub(crate) fn effect_info(self) -> majit_ir::EffectInfo {
         match self {
             OperatorTail::Len
             | OperatorTail::TypeCallNew
             | OperatorTail::Bool
-            | OperatorTail::FuncRun => majit_ir::EffectInfo::MOST_GENERAL,
+            | OperatorTail::FuncRun
+            | OperatorTail::Getattr
+            | OperatorTail::GetattrHook => majit_ir::EffectInfo::MOST_GENERAL,
             _ => can_raise_effect(),
         }
     }
@@ -287,7 +362,10 @@ const DUNDER_RESULT_REG: u16 = 0;
 /// not %T`. TypeCallNew: the `(w_type, *args)` tuple `descr_call` keeps
 /// across `__init__`. BinopLast: the `(lhs, rhs, w_op_tag)` tuple
 /// `descroperation.py binop_impl` keeps for the unsupported-operand TypeError.
-/// FuncRun: the function being called.
+/// Getattr: the `(w_obj, w_type, w_name)` tuple `descroperation.py getattr`
+/// keeps for `__getattr__` and `enrich_attribute_error`. GetattrHook: the
+/// same tuple, with `w_type` always None. FuncRun: the function
+/// being called.
 const RECEIVER_REG: u16 = 1;
 
 /// FuncRun's second extra ref: the array `_match_signature` binds the
@@ -299,7 +377,7 @@ const SCOPE_REG: u16 = 2;
 /// `__eq__` that assigns `func.__code__`.
 const CODE_REG: u16 = 3;
 
-/// The operator's finished answer, in whichever bank [`OperatorTail::tail_call`]
+/// The operator's finished answer, in whichever bank [`OperatorTail::result_bank`]
 /// names.
 const ANSWER_REG: u16 = 0;
 
@@ -502,6 +580,66 @@ pub extern "C" fn bh_funcrun_argerr(
     0
 }
 
+/// `descroperation.py getattr` after the accessor: a returned value is the
+/// answer; an exception goes to the handler, which runs `__getattr__` for an
+/// AttributeError and names the receiver and attribute in one that leaves.
+pub extern "C" fn bh_getattr_except(
+    w_lookup: pyre_object::PyObjectRef,
+    exc: pyre_object::PyObjectRef,
+) -> i64 {
+    use majit_ir::helper_fnaddr::ResidualError;
+    if w_lookup.is_null() || unsafe { !pyre_object::is_tuple(w_lookup) } {
+        pyre_interpreter::PyError::from_raw(exc).publish_residual();
+        return 0;
+    }
+    let items = unsafe { pyre_object::w_tuple_items_copy_as_vec(w_lookup) };
+    if items.len() != 3 {
+        pyre_interpreter::PyError::from_raw(exc).publish_residual();
+        return 0;
+    }
+    let w_obj = items[0];
+    let w_type = items[1];
+    let w_name = items[2];
+    let w_type = if w_type.is_null() || unsafe { pyre_object::is_none(w_type) } {
+        pyre_object::PY_NULL
+    } else {
+        w_type
+    };
+    let err = pyre_interpreter::PyError::from_raw(exc);
+    match pyre_interpreter::baseobjspace::getattr_except(w_obj, w_type, w_name, err) {
+        Ok(v) => v as i64,
+        Err(err) => {
+            err.publish_residual();
+            0
+        }
+    }
+}
+
+/// `descroperation.py get_and_call_function` after `space.get` of a
+/// `__getattr__` hook, under `getattr`. The returned object is called with
+/// the name. An exception of either one goes out with the receiver and the
+/// name.
+pub extern "C" fn bh_getattr_hook_tail(
+    w_impl: pyre_object::PyObjectRef,
+    w_lookup: pyre_object::PyObjectRef,
+) -> i64 {
+    if w_lookup.is_null() || unsafe { !pyre_object::is_tuple(w_lookup) } {
+        return w_impl as i64;
+    }
+    let items = unsafe { pyre_object::w_tuple_items_copy_as_vec(w_lookup) };
+    if items.len() != 3 {
+        return w_impl as i64;
+    }
+    match pyre_interpreter::baseobjspace::getattr_hook_after_get(w_impl, items[0], items[2]) {
+        Ok(value) => value as i64,
+        Err(err) => {
+            use majit_ir::helper_fnaddr::ResidualError;
+            err.publish_residual();
+            0
+        }
+    }
+}
+
 static LEVELS: [Memo<Option<(i32, usize, usize)>>; OperatorTail::ALL.len()] =
     [const { Memo::new() }; OperatorTail::ALL.len()];
 
@@ -515,9 +653,10 @@ pub(crate) fn prepare_test_levels() {
 /// `(jitcode index, resume pc, after-call live pc)` of `tail`'s shared level,
 /// built on first use.
 ///
-/// The third word is the residual's
-/// exception-guard `-live-` (empty live), the coordinate a raising
-/// `bh_len_tail` resumes at.
+/// The third word is the residual's exception-guard `-live-`, the coordinate
+/// a raising tail helper resumes at. Getattr has no call on the normal path,
+/// so that word is the handler's own after-call `-live-`: it is the only call
+/// of the level.
 fn level(tail: OperatorTail) -> Option<(i32, usize, usize)> {
     // A second thread may build the level too. Its jitcode stays in the table
     // without a user: every caller gets the level that was stored first.
@@ -534,7 +673,8 @@ pub(crate) fn resume_pc(tail: OperatorTail) -> Option<usize> {
     level(tail).map(|(_, pc, _)| pc)
 }
 
-/// The residual's exception-guard `-live-`, immediately after the tail helper.
+/// The residual's exception-guard `-live-`, immediately after the tail helper,
+/// or after the handler's helper when the level has no call on the normal path.
 pub(crate) fn after_call_pc(tail: OperatorTail) -> Option<usize> {
     level(tail).map(|(_, _, pc)| pc)
 }
@@ -585,11 +725,15 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
     // keeps r1 live, the `(w_type, *args)` tuple `descr_call` names for
     // `__init__`. BinopLast keeps r1 live, the `(lhs, rhs, w_op_tag)` tuple
     // `descroperation.py binop_impl` names for the unsupported-operand
-    // TypeError. FuncRun keeps r1 to r3 live, the function, its scope and its
-    // code, for the call and the handler. An in-dunder abort still fills r0
-    // through `_setup_return_value_r` (`blackhole.py`). The residual's trailing
-    // `-live-` keeps its answer for the return: `MIFrame.make_result_of_lastop`
-    // writes it before `generate_guard` captures resumedata (pyjitpl.py).
+    // TypeError. Getattr keeps r1 live, the `(w_obj, w_type, w_name)` tuple
+    // `descroperation.py getattr` names for `__getattr__` and
+    // `enrich_attribute_error`. GetattrHook keeps the same r1 live, with
+    // `w_type` always None. FuncRun keeps r1 to r3 live, the function,
+    // its scope and its code, for the call and the handler. An in-dunder abort
+    // still fills r0 through `_setup_return_value_r` (`blackhole.py`). The
+    // residual's trailing `-live-` keeps its answer for the return:
+    // `MIFrame.make_result_of_lastop` writes it before `generate_guard`
+    // captures resumedata (pyjitpl.py).
     let live_at_resume = crate::state::intern_liveness(&[], resume_live_r(tail), &[])?;
     let live_patch = builder.live_placeholder();
     builder.patch_live_offset(live_patch, live_at_resume);
@@ -603,43 +747,50 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
         label
     });
 
-    let (funcptr, result_type) = tail.tail_call();
-    let args = ref_call_args(tail.call_args());
-    let calldescr = majit_jitcode::codewriter::jitcode::BhCallDescr {
-        // Len / Truth / Bool: one `Ref` argument, the box the dunder returned.
-        // Format: that box and the formatted receiver (`descroperation.py
-        // format`). TypeCallNew: that box and the `(w_type, *args)` tuple
-        // (`typeobject.py descr_call`). BinopLast: that box and the
-        // `(lhs, rhs, w_op_tag)` tuple (`descroperation.py binop_impl`).
-        // FuncRun: the function, the scope array and the code
-        // (`pycode.py funcrun`).
-        // The result bank is the caller's own call-result register.
-        arg_classes: "r".repeat(args.len()),
-        result_type,
-        extra_info: tail.effect_info(),
-        ..Default::default()
-    };
-    let after_call_pc = match result_type {
-        'r' => {
-            builder.residual_call_ref_canonical_typed_args(funcptr, &args, calldescr, ANSWER_REG);
-            let after_call_pc = builder.current_pos();
-            let after_call = builder.live_placeholder();
-            let live_answer = crate::state::intern_liveness(&[], &[ANSWER_REG as u8], &[])?;
-            builder.patch_live_offset(after_call, live_answer);
-            builder.ref_return(ANSWER_REG);
-            after_call_pc
+    let mut after_call_pc = None;
+    if let Some(funcptr) = tail.tail_call() {
+        let result_type = tail.result_bank();
+        let args = ref_call_args(tail.call_args());
+        let calldescr = majit_jitcode::codewriter::jitcode::BhCallDescr {
+            // Len / Truth / Bool: one `Ref` argument, the box the dunder returned.
+            // Format: that box and the formatted receiver (`descroperation.py
+            // format`). TypeCallNew: that box and the `(w_type, *args)` tuple
+            // (`typeobject.py descr_call`). BinopLast: that box and the
+            // `(lhs, rhs, w_op_tag)` tuple (`descroperation.py binop_impl`).
+            // GetattrHook: that box and the `(w_obj, w_type, w_name)` tuple
+            // (`descroperation.py get_and_call_function` under `getattr`).
+            // FuncRun: the function, the scope array and the code
+            // (`pycode.py funcrun`).
+            // The result bank is the caller's own call-result register.
+            arg_classes: "r".repeat(args.len()),
+            result_type,
+            extra_info: tail.effect_info(),
+            ..Default::default()
+        };
+        match result_type {
+            'r' => {
+                builder
+                    .residual_call_ref_canonical_typed_args(funcptr, &args, calldescr, ANSWER_REG);
+                after_call_pc = Some(builder.current_pos());
+                let after_call = builder.live_placeholder();
+                let live_answer = crate::state::intern_liveness(&[], &[ANSWER_REG as u8], &[])?;
+                builder.patch_live_offset(after_call, live_answer);
+                builder.ref_return(ANSWER_REG);
+            }
+            'i' => {
+                builder
+                    .residual_call_int_canonical_typed_args(funcptr, &args, calldescr, ANSWER_REG);
+                after_call_pc = Some(builder.current_pos());
+                let after_call = builder.live_placeholder();
+                let live_answer = crate::state::intern_liveness(&[ANSWER_REG as u8], &[], &[])?;
+                builder.patch_live_offset(after_call, live_answer);
+                builder.int_return(ANSWER_REG);
+            }
+            _ => return None,
         }
-        'i' => {
-            builder.residual_call_int_canonical_typed_args(funcptr, &args, calldescr, ANSWER_REG);
-            let after_call_pc = builder.current_pos();
-            let after_call = builder.live_placeholder();
-            let live_answer = crate::state::intern_liveness(&[ANSWER_REG as u8], &[], &[])?;
-            builder.patch_live_offset(after_call, live_answer);
-            builder.int_return(ANSWER_REG);
-            after_call_pc
-        }
-        _ => return None,
-    };
+    } else {
+        builder.ref_return(DUNDER_RESULT_REG);
+    }
 
     if let Some(((funcptr, extra_info), label)) = except_call.zip(handler) {
         builder.mark_label(label);
@@ -652,11 +803,16 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
         };
         let args = ref_call_args(&[RECEIVER_REG, ANSWER_REG]);
         builder.residual_call_ref_canonical_typed_args(funcptr, &args, calldescr, ANSWER_REG);
+        let handler_after_call_pc = builder.current_pos();
         let after_call = builder.live_placeholder();
         let live_answer = crate::state::intern_liveness(&[], &[ANSWER_REG as u8], &[])?;
         builder.patch_live_offset(after_call, live_answer);
         builder.ref_return(ANSWER_REG);
+        if after_call_pc.is_none() {
+            after_call_pc = Some(handler_after_call_pc);
+        }
     }
+    let after_call_pc = after_call_pc?;
 
     // `try_finish` carries the builder's own `startpoints`, which every emit
     // helper above has already populated through `start_instr`.  The set is
@@ -688,7 +844,7 @@ mod tests {
                 index,
                 after_call_pc as i32,
             );
-            match tail.tail_call().1 {
+            match tail.result_bank() {
                 'r' => {
                     assert_eq!(banks.ref_, vec![u32::from(ANSWER_REG)]);
                     assert!(banks.int.is_empty());
@@ -755,8 +911,14 @@ mod tests {
             // not only the entry one: `inline_call`, `-live-`,
             // `residual_call`, the guard's `-live-`, the return. A level with
             // a handler adds `catch_exception`, `last_exc_value` and the
-            // handler's own call, `-live-` and return.
-            let ops = if tail.except_call().is_some() { 10 } else { 5 };
+            // handler's own call, `-live-` and return. Getattr has no call on
+            // the normal path, so it is those handler ops without the tail
+            // residual. GetattrHook has both the tail residual and the handler.
+            let ops = match tail {
+                OperatorTail::Getattr => 8,
+                OperatorTail::FuncRun | OperatorTail::GetattrHook => 10,
+                _ => 5,
+            };
             assert_eq!(
                 startpoints.len(),
                 ops,
@@ -808,10 +970,10 @@ mod tests {
     }
 
     /// `blackhole.py handle_exception_in_frame` reads the handler behind the
-    /// `-live-` the level resumes at. Only FuncRun handles an exception of its
-    /// callee, and no level handles one of its own helper.
+    /// `-live-` the level resumes at. FuncRun, Getattr and GetattrHook handle
+    /// an exception of their callee, and no level handles one of its own helper.
     #[test]
-    fn only_funcrun_handles_an_exception_of_its_callee() {
+    fn funcrun_and_getattr_handle_an_exception_of_their_callee() {
         let _test_gil = crate::TestGilGuard::acquire();
         for tail in OperatorTail::ALL {
             let (index, resume_pc, after_call_pc) = level(tail).expect("tail jitcode");
@@ -821,7 +983,10 @@ mod tests {
             let handler = |pc: usize| crate::jitcode_dispatch::find_catch_for_exc_resume(code, pc);
             assert_eq!(
                 handler(resume_pc).is_some(),
-                tail == OperatorTail::FuncRun,
+                matches!(
+                    tail,
+                    OperatorTail::FuncRun | OperatorTail::Getattr | OperatorTail::GetattrHook
+                ),
                 "{tail:?}: handler behind the resume `-live-`",
             );
             assert_eq!(handler(after_call_pc), None, "{tail:?}: after its own call");
@@ -831,7 +996,9 @@ mod tests {
     /// Every tail's resume `-live-` names r0 so a post-return guard can
     /// carry the dunder result. Format also names r1, the formatted
     /// receiver. TypeCallNew names r1, the `(w_type, *args)` tuple.
-    /// BinopLast names r1, the `(lhs, rhs, w_op_tag)` operand tuple. FuncRun
+    /// BinopLast names r1, the `(lhs, rhs, w_op_tag)` operand tuple. Getattr
+    /// names r1, the `(w_obj, w_type, w_name)` lookup tuple. GetattrHook names
+    /// the same r1, with `w_type` always None. FuncRun
     /// names r1 to r3, the function, its scope and its code. An in-dunder abort
     /// still fills r0 through `_setup_return_value_r`.
     #[test]
@@ -953,6 +1120,125 @@ mod tests {
             0,
             "a non-str must publish the TypeError where the residual's \
              exception guard reads it",
+        );
+        cell.with(|c| c.set(0));
+    }
+
+    /// An AttributeError that leaves the accessor gets `name` and `obj`. A
+    /// ValueError leaves as the same object.
+    #[test]
+    fn the_getattr_handler_names_the_attribute_or_reraises() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::typedef::init_typeobjects();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
+        cell.with(|c| c.set(0));
+
+        let roots = pyre_object::gc_roots::push_roots();
+        let w_obj = pyre_object::w_int_new(0);
+        let w_name = pyre_object::w_str_new("attr");
+        let base = pyre_object::gc_roots::pin_roots(&[w_obj, w_name]);
+        let w_lookup = pyre_object::w_tuple_new(vec![
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::w_none(),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
+        ]);
+        let lookup_slot = pyre_object::gc_roots::pin_roots(&[w_lookup]);
+
+        let mut attr_err = pyre_interpreter::PyError::attribute_error("missing");
+        let err_base = attr_err.pin(&roots);
+        let instance = attr_err.to_exc_object();
+        attr_err.reload(&roots, err_base);
+        let inst_slot = pyre_object::gc_roots::pin_roots(&[instance]);
+        let instance = pyre_object::gc_roots::shadow_stack_get(inst_slot);
+        assert!(
+            unsafe { pyre_object::interp_exceptions::w_exception_get_name(instance) }.is_null(),
+            "the instance starts without a name",
+        );
+        assert!(
+            unsafe { pyre_object::interp_exceptions::w_exception_get_attr_obj(instance) }.is_null(),
+            "the instance starts without an obj",
+        );
+        let attr_raw = attr_err.as_raw() as pyre_object::PyObjectRef;
+        assert_eq!(
+            bh_getattr_except(
+                pyre_object::gc_roots::shadow_stack_get(lookup_slot),
+                attr_raw
+            ),
+            0
+        );
+        attr_err.reload(&roots, err_base);
+        let published = cell.with(|c| c.get()) as pyre_object::PyObjectRef;
+        assert_eq!(
+            published,
+            attr_err.as_raw() as pyre_object::PyObjectRef,
+            "the helper publishes the same exception object",
+        );
+        let instance = pyre_object::gc_roots::shadow_stack_get(inst_slot);
+        assert_eq!(
+            unsafe { pyre_object::interp_exceptions::w_exception_get_name(instance) },
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
+        );
+        assert_eq!(
+            unsafe { pyre_object::interp_exceptions::w_exception_get_attr_obj(instance) },
+            pyre_object::gc_roots::shadow_stack_get(base),
+        );
+
+        cell.with(|c| c.set(0));
+        let mut value_err = pyre_interpreter::PyError::value_error("bad");
+        let value_base = value_err.pin(&roots);
+        let _ = value_err.to_exc_object();
+        value_err.reload(&roots, value_base);
+        let value_raw = value_err.as_raw() as pyre_object::PyObjectRef;
+        assert_eq!(
+            bh_getattr_except(
+                pyre_object::gc_roots::shadow_stack_get(lookup_slot),
+                value_raw
+            ),
+            0
+        );
+        value_err.reload(&roots, value_base);
+        let published = cell.with(|c| c.get()) as pyre_object::PyObjectRef;
+        assert_eq!(
+            published,
+            value_err.as_raw() as pyre_object::PyObjectRef,
+            "a ValueError leaves as the same object",
+        );
+        cell.with(|c| c.set(0));
+    }
+
+    /// A `w_impl` that is not callable publishes the TypeError the residual's
+    /// exception guard reads, and returns 0.
+    #[test]
+    fn the_getattr_hook_tail_calls_the_bound_object() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::typedef::init_typeobjects();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
+        cell.with(|c| c.set(0));
+
+        let _roots = pyre_object::gc_roots::push_roots();
+        let w_obj = pyre_object::w_int_new(0);
+        let w_name = pyre_object::w_str_new("attr");
+        let base = pyre_object::gc_roots::pin_roots(&[w_obj, w_name]);
+        let w_lookup = pyre_object::w_tuple_new(vec![
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::w_none(),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
+        ]);
+        let lookup_slot = pyre_object::gc_roots::pin_roots(&[w_lookup]);
+        let impl_slot = pyre_object::gc_roots::pin_roots(&[pyre_object::w_int_new(0)]);
+        assert_eq!(
+            bh_getattr_hook_tail(
+                pyre_object::gc_roots::shadow_stack_get(impl_slot),
+                pyre_object::gc_roots::shadow_stack_get(lookup_slot),
+            ),
+            0
+        );
+        assert_ne!(
+            cell.with(|c| c.get()),
+            0,
+            "a non-callable w_impl must publish where `handler_residual_call_r_r` reads it",
         );
         cell.with(|c| c.set(0));
     }

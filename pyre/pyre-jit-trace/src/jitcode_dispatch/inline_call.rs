@@ -15427,6 +15427,22 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                     }
                     returned
                 }
+                Some((raised @ DispatchOutcome::SubRaise { .. }, _))
+                    if matches!(
+                        state.operator_tail,
+                        Some(
+                            crate::operator_continuation::OperatorTail::Getattr
+                                | crate::operator_continuation::OperatorTail::GetattrHook
+                        )
+                    ) =>
+                {
+                    fbw_bump_executed_effect("loop_callee_portal");
+                    fbw_bump_heap_writing_effect("loop_callee_portal");
+                    if let Some(caller) = operator_tail_caller.as_mut() {
+                        super::resume_snapshot::refresh_paused_parent_concretes(ctx, caller);
+                    }
+                    raised
+                }
                 finished => return Ok(finished),
             }
         }
@@ -16028,8 +16044,60 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                     // means the callee attempt cannot be discarded and re-executed
                     // without risking a double".  Abort rather than decline so
                     // `convert_and_run_from_pyjitpl` (`blackhole.py`) resumes
-                    // the live framestack past the call.
+                    // the live framestack past the call. GetattrHook records the
+                    // rest of the read as that level's helper instead: `space.get`
+                    // has already returned, and `bh_getattr_hook_tail` makes the
+                    // call.
                     if fbw_executed_effect_count() != state.executed_effects_before {
+                        if state.operator_tail
+                            == Some(crate::operator_continuation::OperatorTail::GetattrHook)
+                        {
+                            let Some(w_lookup) = state.format_receiver else {
+                                return Err(DispatchError::callee_inline_unsupported(op.pc));
+                            };
+                            match super::residual_call::record_operator_tail_residual(
+                                ctx,
+                                op,
+                                state.dst,
+                                state.dst_bank,
+                                crate::operator_continuation::OperatorTail::GetattrHook,
+                                value,
+                                w_lookup,
+                            )? {
+                                super::residual_call::OperatorTailResidual::Raised(raised) => {
+                                    return Ok(Some(raised));
+                                }
+                                super::residual_call::OperatorTailResidual::Returned(returned) => {
+                                    let concrete_for_shadow =
+                                        concrete_from_recorded_opref(ctx, returned);
+                                    write_ref_reg(
+                                        ctx,
+                                        op.pc,
+                                        state.dst,
+                                        returned,
+                                        concrete_for_shadow,
+                                    )?;
+                                    residual_call::note_residual_dest_populated(
+                                        ctx,
+                                        state.dst_bank == 'v'
+                                            || residual_call::dest_concrete_is_reconstructable(
+                                                concrete_for_shadow,
+                                            ),
+                                    );
+                                    return Ok(Some((DispatchOutcome::Continue, op.next_pc)));
+                                }
+                                super::residual_call::OperatorTailResidual::NotRun => {
+                                    return abort_operator_tail_after_return(
+                                        ctx,
+                                        op.pc,
+                                        operator_tail_caller.as_ref(),
+                                        crate::operator_continuation::OperatorTail::GetattrHook,
+                                        value,
+                                        state.format_receiver,
+                                    );
+                                }
+                            }
+                        }
                         return Err(DispatchError::callee_inline_unsupported(op.pc));
                     }
                     *result = Some((value, concrete_for_shadow));
@@ -16062,7 +16130,7 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
             }
         },
         DispatchOutcome::SubRaise {
-            exc,
+            mut exc,
             mut exc_concrete,
         } => {
             // `SubRaise.exc_concrete` is a Copy word. The live exception is
@@ -16072,7 +16140,7 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
             if let ConcreteValue::Ref(_) = ctx.last_exc_value_concrete() {
                 exc_concrete = ctx.last_exc_value_concrete();
             }
-            let exc_pin = match exc_concrete {
+            let mut exc_pin = match exc_concrete {
                 ConcreteValue::Ref(ptr) => super::residual_call::owner_root_if_gc(ptr as usize),
                 _ => None,
             };
@@ -16080,6 +16148,80 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                 && let ConcreteValue::Ref(ptr) = &mut exc_concrete
             {
                 *ptr = pin.get().0 as pyre_object::PyObjectRef;
+            }
+            if state.operator_tail == Some(crate::operator_continuation::OperatorTail::Getattr)
+                && state.attribute_error_context.is_none()
+            {
+                let residual = match (operator_tail_caller.as_ref(), state.format_receiver) {
+                    (Some(caller), Some(receiver)) => {
+                        super::residual_call::record_operator_tail_except_residual_r(
+                            ctx,
+                            op,
+                            state.dst,
+                            state.dst_bank,
+                            crate::operator_continuation::OperatorTail::Getattr,
+                            receiver,
+                            exc,
+                            caller,
+                        )?
+                    }
+                    _ => super::residual_call::OperatorTailResidual::NotRun,
+                };
+                match residual {
+                    super::residual_call::OperatorTailResidual::Returned(result) => {
+                        ctx.clear_last_exc_value();
+                        let concrete_for_shadow = concrete_from_recorded_opref(ctx, result);
+                        match state.dst_bank {
+                            'r' => {
+                                write_ref_reg(ctx, op.pc, state.dst, result, concrete_for_shadow)?
+                            }
+                            'i' => {
+                                write_int_reg(ctx, op.pc, state.dst, result, concrete_for_shadow)?
+                            }
+                            'v' => {}
+                            _ => return Ok(None),
+                        }
+                        residual_call::note_residual_dest_populated(
+                            ctx,
+                            state.dst_bank == 'v'
+                                || residual_call::dest_concrete_is_reconstructable(
+                                    concrete_for_shadow,
+                                ),
+                        );
+                        return Ok(Some((DispatchOutcome::Continue, op.next_pc)));
+                    }
+                    super::residual_call::OperatorTailResidual::Raised((
+                        DispatchOutcome::SubRaise {
+                            exc: new_exc,
+                            exc_concrete: new_concrete,
+                        },
+                        _,
+                    )) => {
+                        exc = new_exc;
+                        exc_concrete = new_concrete;
+                        exc_pin = match exc_concrete {
+                            ConcreteValue::Ref(ptr) => {
+                                super::residual_call::owner_root_if_gc(ptr as usize)
+                            }
+                            _ => None,
+                        };
+                        if let Some(pin) = &exc_pin
+                            && let ConcreteValue::Ref(ptr) = &mut exc_concrete
+                        {
+                            *ptr = pin.get().0 as pyre_object::PyObjectRef;
+                        }
+                    }
+                    super::residual_call::OperatorTailResidual::NotRun
+                    | super::residual_call::OperatorTailResidual::Raised(_) => {
+                        return abort_operator_tail_after_raise(
+                            ctx,
+                            op.pc,
+                            operator_tail_caller.as_ref(),
+                            crate::operator_continuation::OperatorTail::Getattr,
+                            state.format_receiver,
+                        );
+                    }
+                }
             }
             // Ahead of the traceback nodes, matching the interpreter order:
             // `getattr_str` enriches as the error leaves the attribute
@@ -16160,6 +16302,8 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // formatted value from `callee_args[0]`; TypeCallNew passes the
     // `(w_type, *args)` tuple here because that box is not a callee argument.
     // BinopLast passes the `(lhs, rhs, w_op_tag)` operand tuple the same way.
+    // Getattr and GetattrHook pass the `(w_obj, w_type, w_name)` lookup tuple
+    // the same way.
     operator_tail_receiver: Option<OpRef>,
     varkw_extra: &[VarkwExtra],
     scope_already_bound: bool,
@@ -16690,10 +16834,13 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // TypeCallNew threads the `(w_type, *args)` tuple `descr_call` keeps
     // for `__init__`. BinopLast threads the `(lhs, rhs, w_op_tag)` tuple
     // `descroperation.py binop_impl` keeps for the unsupported-operand TypeError.
+    // Getattr and GetattrHook thread the `(w_obj, w_type, w_name)` lookup tuple.
     let format_receiver = match operator_tail {
         Some(crate::operator_continuation::OperatorTail::Format) => callee_args.first().copied(),
         Some(crate::operator_continuation::OperatorTail::TypeCallNew) => operator_tail_receiver,
         Some(crate::operator_continuation::OperatorTail::BinopLast) => operator_tail_receiver,
+        Some(crate::operator_continuation::OperatorTail::Getattr) => operator_tail_receiver,
+        Some(crate::operator_continuation::OperatorTail::GetattrHook) => operator_tail_receiver,
         _ => None,
     };
     if let Some(tail) = operator_tail
@@ -16797,62 +16944,163 @@ pub(crate) fn try_walker_inline_resolved_user_call<Sym: WalkSym>(
     )
 }
 
-/// Inline the `__get__` (or `property` getter) that `space.getattr` calls for
-/// an attribute read. `baseobjspace::getattr` passes an `AttributeError` that
-/// leaves the call through `enrich_attribute_error`; `attribute` is the pair
-/// it fills in.
-#[allow(clippy::too_many_arguments)]
-fn try_walker_inline_descriptor_getter<Sym: WalkSym>(
+/// An accessor call under an attribute read. The read resumes in `tail`,
+/// which finishes `space.getattr` when the accessor raises. `Getattr` is the
+/// accessor itself; `GetattrHook` is the call after `space.get` of a
+/// `__getattr__` hook. `intermediate_result` hands the callee's return back
+/// without writing the opcode destination, so the caller can make the
+/// following call.
+fn try_walker_inline_accessor_call<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: &DecodedOp,
     code: &[u8],
+    dst_bank: char,
     dst: usize,
-    getter: pyre_object::PyObjectRef,
-    getter_const: OpRef,
-    arg_concretes: Vec<ConcreteValue>,
+    mut callable: pyre_object::PyObjectRef,
+    callable_guard_op: OpRef,
+    mut callable_guard_value: pyre_object::PyObjectRef,
+    mut arg_concretes: Vec<ConcreteValue>,
     callee_args: Vec<OpRef>,
-    callee_arg_concretes: Vec<ConcreteValue>,
-    w_code: *const (),
+    mut callee_arg_concretes: Vec<ConcreteValue>,
+    mut bound_method: Option<BoundMethodInline>,
+    mut w_code: *const (),
     nparams: usize,
     has_closure: bool,
-    receiver_guard: Option<ExceptionInlineReceiverGuard>,
-    attribute: AttributeErrorInlineContext,
+    mut exception_receiver_guard: Option<ExceptionInlineReceiverGuard>,
+    mut arg_class_guard: Option<ArgClassGuard>,
+    entry_is_call_boundary: bool,
+    mut lookup: AttributeErrorInlineContext,
+    mut hook_type: Option<pyre_object::PyObjectRef>,
+    tail: crate::operator_continuation::OperatorTail,
+    intermediate_result: Option<&mut Option<(OpRef, ConcreteValue)>>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    let mut arg_pins = residual_call::PinnedConcretes::new(&arg_concretes);
+    let mut callee_arg_pins = residual_call::PinnedConcretes::new(&callee_arg_concretes);
+    let callable_pin = residual_call::owner_root_if_gc(callable as usize);
+    let guard_value_pin = residual_call::owner_root_if_gc(callable_guard_value as usize);
+    let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
+    let receiver_guard_pins = exception_receiver_guard
+        .as_ref()
+        .map(ReceiverGuardPins::new);
+    let bound_pins = bound_method.as_ref().map(|bound| {
+        (
+            residual_call::owner_root_if_gc(bound.function as usize),
+            residual_call::owner_root_if_gc(bound.receiver as usize),
+        )
+    });
+    let arg_class_pins = arg_class_guard.as_ref().map(|(_, concrete, expected)| {
+        (
+            residual_call::owner_root_if_gc(*concrete as usize),
+            residual_call::owner_root_if_gc(*expected as usize),
+        )
+    });
+    let lookup_obj_pin = residual_call::owner_root_if_gc(lookup.obj_concrete as usize);
+    let lookup_name_pin = residual_call::owner_root_if_gc(lookup.name_concrete as usize);
+    let hook_pin = hook_type.and_then(|t| residual_call::owner_root_if_gc(t as usize));
+    let w_type_or_none = hook_type.unwrap_or_else(pyre_object::w_none);
+    let w_lookup = pyre_object::w_tuple_new_array_backed(vec![
+        lookup.obj_concrete,
+        w_type_or_none,
+        lookup.name_concrete,
+    ]);
+    if w_lookup.is_null() {
+        return Ok(None);
+    }
+    let w_lookup_pin = residual_call::owner_root_if_gc(w_lookup as usize);
+    arg_pins.refresh(&mut arg_concretes);
+    callee_arg_pins.refresh(&mut callee_arg_concretes);
+    callable = pinned_obj(&callable_pin, callable);
+    callable_guard_value = pinned_obj(&guard_value_pin, callable_guard_value);
+    w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    if let Some(pins) = &receiver_guard_pins
+        && let Some(guard) = exception_receiver_guard.as_mut()
+    {
+        pins.refresh(guard);
+    }
+    if let Some(bound) = bound_method.as_mut()
+        && let Some((function_pin, receiver_pin)) = &bound_pins
+    {
+        bound.function = pinned_obj(function_pin, bound.function);
+        bound.receiver = pinned_obj(receiver_pin, bound.receiver);
+    }
+    if let Some((_, concrete, expected)) = arg_class_guard.as_mut()
+        && let Some((concrete_pin, expected_pin)) = &arg_class_pins
+    {
+        *concrete = pinned_obj(concrete_pin, *concrete);
+        *expected = pinned_obj(expected_pin, *expected);
+    }
+    lookup.obj_concrete = pinned_obj(&lookup_obj_pin, lookup.obj_concrete);
+    lookup.name_concrete = pinned_obj(&lookup_name_pin, lookup.name_concrete);
+    hook_type = hook_type.map(|t| pinned_obj(&hook_pin, t));
+    let type_or_none_const = ctx
+        .trace_ctx
+        .const_ref(hook_type.unwrap_or_else(pyre_object::w_none) as i64);
+    let tuple_op = crate::helpers::emit_object_tuple_inline(
+        ctx.trace_ctx,
+        &[lookup.obj, type_or_none_const, lookup.name],
+    );
+    ctx.trace_ctx.set_opref_concrete(
+        tuple_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(pinned_obj(&w_lookup_pin, w_lookup) as usize)),
+    );
+    if !super::residual_call::operator_tail_resume_image_capturable(ctx, tail, Some(tuple_op)) {
+        return Ok(None);
+    }
+    arg_pins.refresh(&mut arg_concretes);
+    callee_arg_pins.refresh(&mut callee_arg_concretes);
+    callable = pinned_obj(&callable_pin, callable);
+    callable_guard_value = pinned_obj(&guard_value_pin, callable_guard_value);
+    w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    if let Some(pins) = &receiver_guard_pins
+        && let Some(guard) = exception_receiver_guard.as_mut()
+    {
+        pins.refresh(guard);
+    }
+    if let Some(bound) = bound_method.as_mut()
+        && let Some((function_pin, receiver_pin)) = &bound_pins
+    {
+        bound.function = pinned_obj(function_pin, bound.function);
+        bound.receiver = pinned_obj(receiver_pin, bound.receiver);
+    }
+    if let Some((_, concrete, expected)) = arg_class_guard.as_mut()
+        && let Some((concrete_pin, expected_pin)) = &arg_class_pins
+    {
+        *concrete = pinned_obj(concrete_pin, *concrete);
+        *expected = pinned_obj(expected_pin, *expected);
+    }
+    lookup.obj_concrete = pinned_obj(&lookup_obj_pin, lookup.obj_concrete);
+    lookup.name_concrete = pinned_obj(&lookup_name_pin, lookup.name_concrete);
+    let attribute_error_context = hook_type.is_none().then_some(lookup);
     try_walker_inline_resolved_user_call_inner(
         ctx,
         op,
         code,
-        'r',
+        dst_bank,
         dst,
-        getter,
-        getter_const,
-        getter,
+        callable,
+        callable_guard_op,
+        callable_guard_value,
         arg_concretes,
         callee_args,
         callee_arg_concretes,
-        None,
+        bound_method,
         w_code,
         nparams,
         has_closure,
-        receiver_guard,
-        None,
-        // LOAD_ATTR is not a CALL either, but this entry is left admitted
-        // as it was: only the subscript one has a witness.
-        true,
-        // Getter bodies commonly read `self._slot` — a LOAD_ATTR the method-form
-        // support gate would otherwise reject; the sub-walk folds it to a slot
-        // read (same allowance the exception `__str__`/`__repr__` override uses).
+        exception_receiver_guard,
+        arg_class_guard,
+        entry_is_call_boundary,
         false,
         None,
-        None,
+        intermediate_result,
         false,
         false,
-        Some(attribute),
-        None,
+        attribute_error_context,
+        Some(tail),
         None,
         Vec::new(),
         None,
-        None,
+        Some(tuple_op),
         false,
     )
 }
@@ -16980,6 +17228,8 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // formatted value from `callee_args[0]`; TypeCallNew passes the
     // `(w_type, *args)` tuple here because that box is not a callee argument.
     // BinopLast passes the `(lhs, rhs, w_op_tag)` operand tuple the same way.
+    // Getattr and GetattrHook pass the `(w_obj, w_type, w_name)` lookup tuple
+    // the same way.
     operator_tail_receiver: Option<OpRef>,
     // The scope vector is already the frame `_match_signature` wrote.
     // Defaults, the vararg pack, and the kwargs dict stay as those slots.
@@ -21490,6 +21740,7 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
 
     // The guards and the slot pin below append to `opencoder.py Trace._ops`
     // and can minor-collect; the inlined call takes the forwarded words.
+    let proxy_pin = residual_call::owner_root_if_gc(concrete_proxy as usize);
     let code_pin = residual_call::owner_root_if_gc(w_code as usize);
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
     let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
@@ -21523,16 +21774,22 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
     )?;
     let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
+    // Interned name can collect, so it comes before the re-reads.
+    let interned_name = pyre_object::unicodeobject::box_str_constant(Wtf8::new(name));
+    let interned_name_pin = residual_call::owner_root_if_gc(interned_name as usize);
+    let name_const = ctx.trace_ctx.const_ref(interned_name as i64);
     let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
     let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    let interned_name = pinned_obj(&interned_name_pin, interned_name);
+    let concrete_proxy = pinned_obj(&proxy_pin, concrete_proxy);
     let arg_concretes = vec![
         ConcreteValue::Ref(fget),
         ConcreteValue::Null,
         ConcreteValue::Ref(concrete_self),
     ];
 
-    let inlined = try_walker_inline_resolved_user_call(
+    let inlined = try_walker_inline_accessor_call(
         ctx,
         op,
         code,
@@ -21551,7 +21808,14 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         None,
         None,
         true,
-        false,
+        AttributeErrorInlineContext {
+            obj: proxy,
+            obj_concrete: concrete_proxy,
+            name: name_const,
+            name_concrete: interned_name,
+        },
+        None,
+        crate::operator_continuation::OperatorTail::Getattr,
         None,
     )?;
     if inlined.is_none() {
@@ -21685,12 +21949,22 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     // then answers an exact metaclass `property` by calling `fget(cls)`.
     // The tuple is the same shape either way: `w_type` is the class whose
     // version tag pins the lookup (the instance's class, or the metaclass).
-    let Some((w_type, version_tag, w_descr, fget)) = (unsafe {
+    let instance_hit = unsafe {
         pyre_interpreter::objspace::std::mapdict::property_get_fast_path_wtf8(concrete_obj, name)
-    })
-    .or_else(|| unsafe {
-        pyre_interpreter::objspace::std::mapdict::type_property_get_fast_path(concrete_obj, name)
-    }) else {
+    };
+    let Some((w_type, version_tag, w_descr, fget, instance_receiver)) =
+        (if let Some(hit) = instance_hit {
+            Some((hit.0, hit.1, hit.2, hit.3, true))
+        } else {
+            unsafe {
+                pyre_interpreter::objspace::std::mapdict::type_property_get_fast_path(
+                    concrete_obj,
+                    name,
+                )
+            }
+            .map(|hit| (hit.0, hit.1, hit.2, hit.3, false))
+        })
+    else {
         return Ok(None);
     };
     let Some((w_code, nparams, has_closure)) = (unsafe { resolve_inlinable_callee(fget) }) else {
@@ -21756,10 +22030,20 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         pinned_obj(&descr_pin, w_descr),
         crate::descr::property_fget_descr(),
     )?;
+    // The hook lookup can collect, so it comes before the re-reads.
+    let has_hook = instance_receiver
+        && unsafe {
+            pyre_interpreter::baseobjspace::lookup_in_type_where(
+                pinned_obj(&type_pin, w_type),
+                "__getattr__",
+            )
+        }
+        .is_some();
     let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
     let w_type = pinned_obj(&type_pin, w_type);
     let fget = pinned_obj(&fget_pin, fget);
     let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    let hook_type = has_hook.then_some(w_type);
     // `[fget, <self-placeholder>, obj]`: the method-form call header the inline
     // plumbing expects (`callable`, unused self slot, then the receiver).
     let arg_concretes = vec![
@@ -21768,26 +22052,34 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         ConcreteValue::Ref(concrete_obj),
     ];
     let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
-    let inlined = try_walker_inline_descriptor_getter(
+    let inlined = try_walker_inline_accessor_call(
         ctx,
         op,
         code,
+        'r',
         dst,
         fget,
         fget_const,
+        fget,
         arg_concretes,
         vec![obj],
         vec![ConcreteValue::Ref(concrete_obj)],
+        None,
         w_code,
         nparams,
         has_closure,
         Some((obj, concrete_obj, w_type, version_tag, None)),
+        None,
+        true,
         AttributeErrorInlineContext {
             obj,
             obj_concrete: concrete_obj,
             name: attr_name_op,
             name_concrete: attr_name,
         },
+        hook_type,
+        crate::operator_continuation::OperatorTail::Getattr,
+        None,
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -21845,6 +22137,7 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     }
 
     let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
+    let type_pin = residual_call::owner_root_if_gc(w_type as usize);
     let get_const = ctx.trace_ctx.const_ref(w_get as i64);
     let descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
     let type_const = ctx.trace_ctx.const_ref(w_type as i64);
@@ -21864,10 +22157,20 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     let w_descr = shape.concrete_obj;
     let _descr_type = shape.w_type;
     let _descr_map = shape.map;
+    // The hook lookup can collect, so it comes before the re-reads.
+    let has_hook = unsafe {
+        pyre_interpreter::baseobjspace::lookup_in_type_where(
+            pinned_obj(&type_pin, w_type),
+            "__getattr__",
+        )
+    }
+    .is_some();
     let concrete_obj = super::specialize::live_box_ref(ctx, obj, concrete_obj);
     let w_type = walker_concrete_ref_object(ctx, type_const).unwrap_or(w_type);
     let w_get = walker_concrete_ref_object(ctx, get_const).unwrap_or(w_get);
+    let w_descr = super::specialize::live_box_ref(ctx, descr_const, w_descr);
     let w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    let hook_type = has_hook.then_some(w_type);
     let arg_concretes = vec![
         ConcreteValue::Ref(w_get),
         ConcreteValue::Null,
@@ -21876,13 +22179,15 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
         ConcreteValue::Ref(w_type),
     ];
     let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
-    let inlined = try_walker_inline_descriptor_getter(
+    let inlined = try_walker_inline_accessor_call(
         ctx,
         op,
         code,
+        'r',
         dst,
         w_get,
         get_const,
+        w_get,
         arg_concretes,
         vec![descr_const, obj, type_const],
         vec![
@@ -21890,16 +22195,22 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
             ConcreteValue::Ref(concrete_obj),
             ConcreteValue::Ref(w_type),
         ],
+        None,
         w_code,
         nparams,
         has_closure,
         Some((obj, concrete_obj, w_type, version_tag, None)),
+        None,
+        true,
         AttributeErrorInlineContext {
             obj,
             obj_concrete: concrete_obj,
             name: attr_name_op,
             name_concrete: attr_name,
         },
+        hook_type,
+        crate::operator_continuation::OperatorTail::Getattr,
+        None,
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -21927,7 +22238,7 @@ fn diag_nondatadescr_miss(pc: usize, name: &str, obj: pyre_object::PyObjectRef) 
     } else {
         unsafe { pyre_interpreter::baseobjspace::w_type_version_tag(w_type) }
     };
-    let getattr = !w_type.is_null()
+    let getattr = is_type
         && unsafe { pyre_interpreter::baseobjspace::lookup_in_type_where(w_type, "__getattr__") }
             .is_some();
     let looked = if w_type.is_null() {
@@ -22014,6 +22325,7 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     }
 
     let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
+    let owner_pin = residual_call::owner_root_if_gc(pins.w_owner as usize);
     let get_const = ctx.trace_ctx.const_ref(pins.w_get as i64);
     let descr_const = ctx.trace_ctx.const_ref(pins.w_descr as i64);
     let owner_const = ctx.trace_ctx.const_ref(pins.w_owner as i64);
@@ -22077,10 +22389,21 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     w_descr = shape.concrete_obj;
     let _descr_type = shape.w_type;
     let _descr_map = shape.map;
+    // The hook lookup can collect, so it comes before the re-reads.
+    let has_hook = !pins.class_access
+        && unsafe {
+            pyre_interpreter::baseobjspace::lookup_in_type_where(
+                pinned_obj(&owner_pin, pins.w_owner),
+                "__getattr__",
+            )
+        }
+        .is_some();
     let w_get = walker_concrete_ref_object(ctx, get_const).unwrap_or(pins.w_get);
     instance_concrete = super::specialize::live_box_ref(ctx, instance_op, instance_concrete);
     w_owner = super::specialize::live_box_ref(ctx, owner_const, w_owner);
+    let w_descr = super::specialize::live_box_ref(ctx, descr_const, w_descr);
     let w_code = pinned_obj(&w_code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    let hook_type = has_hook.then_some(w_owner);
     let arg_concretes = vec![
         ConcreteValue::Ref(w_get),
         ConcreteValue::Null,
@@ -22096,13 +22419,15 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
         (instance_op, instance_concrete)
     };
     let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
-    let inlined = try_walker_inline_descriptor_getter(
+    let inlined = try_walker_inline_accessor_call(
         ctx,
         op,
         code,
+        'r',
         dst,
         w_get,
         get_const,
+        w_get,
         arg_concretes,
         vec![descr_const, instance_op, owner_const],
         vec![
@@ -22110,16 +22435,22 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
             ConcreteValue::Ref(instance_concrete),
             ConcreteValue::Ref(w_owner),
         ],
+        None,
         w_code,
         nparams,
         has_closure,
         None,
+        None,
+        true,
         AttributeErrorInlineContext {
             obj: receiver_op,
             obj_concrete: receiver,
             name: attr_name_op,
             name_concrete: attr_name,
         },
+        hook_type,
+        crate::operator_continuation::OperatorTail::Getattr,
+        None,
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -22508,7 +22839,7 @@ pub(crate) fn try_walker_inline_getattribute_hook<Sym: WalkSym>(
         arg_concretes.push(ConcreteValue::Ref(name_obj));
         callee_args.push(name_const);
         callee_arg_concretes.push(ConcreteValue::Ref(name_obj));
-        let inlined = try_walker_inline_resolved_user_call_inner(
+        let inlined = try_walker_inline_accessor_call(
             ctx,
             op,
             code,
@@ -22527,30 +22858,15 @@ pub(crate) fn try_walker_inline_getattribute_hook<Sym: WalkSym>(
             None,
             None,
             true,
-            false,
-            None,
-            None,
-            false,
-            false,
-            // pyre's `getattr_str` (`baseobjspace.rs`) enriches the whole
-            // `__getattribute__` / `__getattr__` chain, so the `load_attr_fn`
-            // residual this route replaces filled the pair in here as well.
-            // `StdObjSpace.getattr` (`objspace/std/objspace.py`) returns
-            // through `_handle_getattribute` without enriching, so the interpreter
-            // this trace has to agree with is ahead of upstream on this arm; the
-            // difference is the interpreter's to settle, not the trace's.
-            Some(AttributeErrorInlineContext {
+            AttributeErrorInlineContext {
                 obj,
                 obj_concrete: concrete_obj,
                 name: name_const,
                 name_concrete: name_obj,
-            }),
+            },
             None,
+            crate::operator_continuation::OperatorTail::Getattr,
             None,
-            Vec::new(),
-            None,
-            None,
-            false,
         )?;
         if inlined.is_none() {
             cut_declined_subwalk(ctx, pre_fold_pos);
@@ -22765,7 +23081,7 @@ pub(crate) fn try_walker_inline_getattr_hook<Sym: WalkSym>(
     arg_concretes.push(ConcreteValue::Ref(name_obj));
     callee_args.push(name_const);
     callee_arg_concretes.push(ConcreteValue::Ref(name_obj));
-    let inlined = try_walker_inline_resolved_user_call_inner(
+    let inlined = try_walker_inline_accessor_call(
         ctx,
         op,
         code,
@@ -22787,27 +23103,15 @@ pub(crate) fn try_walker_inline_getattr_hook<Sym: WalkSym>(
         None,
         // The same LOAD_ATTR entry [`try_walker_inline_property_get`] admits.
         true,
-        false,
-        None,
-        None,
-        false,
-        false,
-        // `StdObjSpace.getattr` (`objspace/std/objspace.py`) wraps
-        // the `__getattr__` fallback call in `enrich_attribute_error`, which
-        // the `load_attr_fn` residual this route replaces reached through
-        // `getattr_str`.
-        Some(AttributeErrorInlineContext {
+        AttributeErrorInlineContext {
             obj,
             obj_concrete: concrete_obj,
             name: name_const,
             name_concrete: name_obj,
-        }),
+        },
         None,
+        crate::operator_continuation::OperatorTail::Getattr,
         None,
-        Vec::new(),
-        None,
-        None,
-        false,
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -22825,9 +23129,9 @@ pub(crate) fn try_walker_inline_getattr_hook<Sym: WalkSym>(
 /// recording only `__get__` would publish the bound callable where the hook
 /// returns the call's value.
 ///
-/// `__get__` is handed off through `intermediate_result` and then called.
-/// That hand-off aborts when `__get__` committed an effect, because a later
-/// decline would re-enter this `LOAD_ATTR` and run the effect again.
+/// A guard that fails inside `__get__` resumes in
+/// `OperatorTail::GetattrHook`, which makes the call. When `__get__` had a
+/// side effect, the call is recorded as that level's helper.
 #[allow(clippy::too_many_arguments)]
 fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -22854,13 +23158,7 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
     if nparams != 3 {
         return Ok(None);
     }
-    // A guard that fails inside `__get__` resumes after this `LOAD_ATTR` with
-    // the bound callable as the result: no resume level performs the call that
-    // follows `space.get`. A branch makes that failure ordinary, so the body
-    // must be straight-line until such a level exists.
-    if !sub_jitcode_body_facts_for_code(w_code)
-        .is_some_and(|facts| facts.exc_override_straight_line)
-    {
+    if sub_jitcode_body_facts_for_code(w_code).is_none_or(|facts| facts.owns_loop_header) {
         return Ok(None);
     }
 
@@ -22928,7 +23226,7 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
         });
     }
     let mut handed: Option<(OpRef, ConcreteValue)> = None;
-    let got = match try_walker_inline_resolved_user_call_inner(
+    let got = match try_walker_inline_accessor_call(
         ctx,
         op,
         code,
@@ -22951,18 +23249,10 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
         None,
         None,
         true,
-        false,
+        attr_ctx,
         None,
+        crate::operator_continuation::OperatorTail::GetattrHook,
         Some(&mut handed),
-        false,
-        false,
-        Some(attr_ctx),
-        None,
-        None,
-        Vec::new(),
-        None,
-        None,
-        false,
     ) {
         Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
         other => {
@@ -23000,11 +23290,16 @@ fn finish_getattr_hook_through_get_after_inline<Sym: WalkSym>(
     };
     // `__get__` raised, or the opcode otherwise finished. That outcome is
     // the attribute access; calling a return value that does not exist
-    // would drop it.
+    // would drop it. `handed == None` with `Continue` means the opcode is
+    // finished: the helper wrote the destination, or a handler in this
+    // frame caught the raise.
     if !matches!(outcome, DispatchOutcome::Continue) {
         return Ok(Some((outcome, next_pc)));
     }
-    let Some((bound_op, ConcreteValue::Ref(bound_fn))) = handed else {
+    let Some((bound_op, bound_concrete)) = handed else {
+        return Ok(Some((outcome, next_pc)));
+    };
+    let ConcreteValue::Ref(bound_fn) = bound_concrete else {
         cut_declined_subwalk(ctx, pre_fold_pos);
         return Ok(None);
     };
@@ -23026,7 +23321,7 @@ fn finish_getattr_hook_through_get_after_inline<Sym: WalkSym>(
     }
     let name_obj = attr_ctx.name_concrete;
     let name_const = attr_ctx.name;
-    let called = try_walker_inline_resolved_user_call_inner(
+    let called = try_walker_inline_accessor_call(
         ctx,
         op,
         code,
@@ -23049,18 +23344,10 @@ fn finish_getattr_hook_through_get_after_inline<Sym: WalkSym>(
         None,
         None,
         true,
-        false,
+        attr_ctx,
         None,
+        crate::operator_continuation::OperatorTail::Getattr,
         None,
-        false,
-        false,
-        Some(attr_ctx),
-        None,
-        None,
-        Vec::new(),
-        None,
-        None,
-        false,
     )?;
     if called.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -23634,6 +23921,29 @@ fn abort_operator_tail_after_return<Sym: WalkSym>(
     // the returned box having no concrete value to stamp into the tail, or a
     // caller the session no longer holds. No image is published then, so
     // the abort recovers as an entry replay; the census row counts it.
+    crate::jitcode_dispatch::census_record("OperatorTailLatchFailed");
+    let _ = ctx.session.borrow_mut().claim_abort_coordinate(true);
+    Err(DispatchError::callee_inline_abort(op_pc, true))
+}
+
+/// Latch caller + operator tail after the dunder has raised, then abort.
+///
+/// `_inline_frame` has already dropped, so without this latch the abort
+/// recovers as an entry replay and re-runs the dunder. `raising_exception`
+/// is set so `convert_and_run_from_pyjitpl` (`blackhole.py`) continues in
+/// the tail's `catch_exception` rather than as a return.
+fn abort_operator_tail_after_raise<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    caller: Option<&InlineParentFrame>,
+    tail: crate::operator_continuation::OperatorTail,
+    receiver: Option<OpRef>,
+) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    if let Some(caller) = caller
+        && super::residual_call::latch_operator_tail_raise(ctx, caller, tail, receiver)
+    {
+        return Err(DispatchError::callee_inline_abort(op_pc, true));
+    }
     crate::jitcode_dispatch::census_record("OperatorTailLatchFailed");
     let _ = ctx.session.borrow_mut().claim_abort_coordinate(true);
     Err(DispatchError::callee_inline_abort(op_pc, true))

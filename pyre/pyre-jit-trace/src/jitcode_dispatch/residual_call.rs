@@ -3824,6 +3824,35 @@ pub(crate) fn latch_operator_tail_return<Sym: WalkSym>(
     true
 }
 
+/// Latch the enclosing frames, the immediate caller, and the operator tail
+/// after the dunder has already raised.
+///
+/// `_inline_frame` has dropped, so the session framestack no longer holds
+/// the tail. `convert_and_run_from_pyjitpl` (`blackhole.py`) copies every
+/// frame with `raising_exception` set, so `handle_exception_in_frame` finds
+/// the tail's `catch_exception` and runs the handler. Getattr's handler is
+/// `bh_getattr_except`.
+pub(crate) fn latch_operator_tail_raise<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    caller: &InlineParentFrame,
+    tail: crate::operator_continuation::OperatorTail,
+    receiver: Option<OpRef>,
+) -> bool {
+    let Some(mut image) = prepare_operator_tail_latch(ctx, Some(caller), tail, None, receiver)
+    else {
+        return false;
+    };
+    image.raising_exception = true;
+    FBW_MULTI_FRAME_BLACKHOLE.with(|slot| {
+        *slot.borrow_mut() = Some(image);
+    });
+    census_record("OperatorTailRaiseLatched");
+    if fbw_debug_abort_enabled() {
+        eprintln!("[operator-tail-raise-latched] tail={}", tail.name());
+    }
+    true
+}
+
 fn prepare_operator_tail_latch<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     caller: Option<&InlineParentFrame>,
@@ -10458,7 +10487,10 @@ pub(crate) fn record_operator_tail_residual<Sym: WalkSym>(
     value: OpRef,
     receiver: OpRef,
 ) -> Result<OperatorTailResidual, DispatchError> {
-    let call = (tail.tail_call().0, tail.effect_info());
+    let call = (
+        tail.tail_call().expect("the tail has a helper"),
+        tail.effect_info(),
+    );
     record_operator_tail_residual_inner(ctx, op, dst, dst_bank, call, &[value, receiver], None)
 }
 
@@ -10477,6 +10509,26 @@ pub(crate) fn record_operator_tail_except_residual<Sym: WalkSym>(
     record_operator_tail_residual_inner(ctx, op, 0, 'v', call, &[w_func, exc], None)
 }
 
+/// Returning sibling of [`record_operator_tail_except_residual`]: the
+/// handler ([`crate::operator_continuation::OperatorTail::except_call`]) on
+/// `(receiver, exc)` writes `dst`. Getattr's helper may return the answer of
+/// `__getattr__`. Exception guards resume at the handler's own after-call
+/// `-live-`.
+pub(crate) fn record_operator_tail_except_residual_r<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op: &DecodedOp,
+    dst: usize,
+    dst_bank: char,
+    tail: crate::operator_continuation::OperatorTail,
+    receiver: OpRef,
+    exc: OpRef,
+    caller: &InlineParentFrame,
+) -> Result<OperatorTailResidual, DispatchError> {
+    let call = tail.except_call().expect("the level catches exceptions");
+    let after_call = Some((tail, caller));
+    record_operator_tail_residual_inner(ctx, op, dst, dst_bank, call, &[receiver, exc], after_call)
+}
+
 /// One-arg sibling of [`record_operator_tail_residual`]: `bh_len_tail` on the
 /// dunder result (`descroperation.py` `len` after `_len`: `index` then
 /// `_check_len_result`). Exception guards resume at the tail's after-call
@@ -10490,7 +10542,10 @@ pub(crate) fn record_operator_tail_residual_r<Sym: WalkSym>(
     value: OpRef,
     caller: &InlineParentFrame,
 ) -> Result<OperatorTailResidual, DispatchError> {
-    let call = (tail.tail_call().0, tail.effect_info());
+    let call = (
+        tail.tail_call().expect("the tail has a helper"),
+        tail.effect_info(),
+    );
     let after_call = Some((tail, caller));
     record_operator_tail_residual_inner(ctx, op, dst, dst_bank, call, &[value], after_call)
 }

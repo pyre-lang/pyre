@@ -803,6 +803,8 @@ fn every_continuation_parent_carries_the_pending_result_placeholder() {
         crate::operator_continuation::OperatorTail::Truth,
         crate::operator_continuation::OperatorTail::Bool,
         crate::operator_continuation::OperatorTail::FuncRun,
+        crate::operator_continuation::OperatorTail::Getattr,
+        crate::operator_continuation::OperatorTail::GetattrHook,
     ] {
         let parent = operator_continuation_parent_frame(tail, &[]).expect("tail installs");
         assert_eq!(

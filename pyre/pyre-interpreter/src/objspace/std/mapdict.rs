@@ -2671,9 +2671,7 @@ unsafe fn property_descr_fast_path_wtf8(
 /// residual.  Returns `None` (leave the residual) for a write-only property or
 /// any shape [`property_descr_fast_path`] declines.  A custom
 /// `__getattribute__` owns the read (mapdict.py), so it declines to
-/// the residual.  A `__getattr__` on the type declines too, because an
-/// `AttributeError` from `fget` has to reach that hook, which the direct
-/// inline does not encode.
+/// the residual.
 ///
 /// The property object is part of the answer because `fget` alone cannot be
 /// baked: `descriptor.py` declares the slot `w_fget?`, so the fold owes it
@@ -2702,8 +2700,6 @@ pub unsafe fn property_get_fast_path_wtf8(
     let type_at = roots.pin_roots(&[w_type, w_descr]);
     let descr_at = type_at + 1;
     if unsafe { crate::baseobjspace::getattribute_if_not_from_object(roots.get(type_at)) }.is_some()
-        || unsafe { crate::baseobjspace::lookup_in_type_where(roots.get(type_at), "__getattr__") }
-            .is_some()
     {
         return None;
     }
@@ -2787,11 +2783,8 @@ pub unsafe fn type_property_get_fast_path(
 /// corresponding receiver-type, descriptor-type and descriptor-map guards
 /// before entering the Python frame.
 ///
-/// A receiver with `__getattr__` declines: an `AttributeError` raised anywhere
-/// in the inlined getter would otherwise have to re-enter the outer
-/// `_handle_getattribute` fallback, which this direct LOAD_ATTR sub-walk does
-/// not yet encode.  Builtin descriptors and descriptor objects without
-/// mapdict storage likewise stay on the complete residual protocol.
+/// Builtin descriptors and descriptor objects without mapdict storage stay
+/// on the complete residual protocol.
 ///
 /// # Safety
 /// `w_obj` must be a live object.
@@ -2814,7 +2807,6 @@ pub unsafe fn data_descriptor_get_fast_path(
     let w_type = unsafe { map_terminator_w_cls(receiver_map) };
     if w_type.is_null()
         || unsafe { crate::baseobjspace::getattribute_if_not_from_object(w_type) }.is_some()
-        || unsafe { crate::baseobjspace::lookup_in_type_where(w_type, "__getattr__") }.is_some()
     {
         return None;
     }
@@ -2947,10 +2939,10 @@ pub unsafe fn python_descr_get_pins(
 /// class-MRO value with `space.w_None` once a metatype data descriptor has
 /// lost. Both are the call this returns pins for.
 ///
-/// A receiver with `__getattr__` declines, matching
-/// [`data_descriptor_get_fast_path`]: an `AttributeError` from the inlined
-/// getter has to reach `_handle_getattribute`'s fallback, which this direct
-/// sub-walk does not encode. A devolved map cannot prove the instance miss
+/// A type receiver with a metaclass `__getattr__` declines: an
+/// `AttributeError` from the inlined getter has to reach
+/// `descr_getattribute`'s fallback, which this direct sub-walk does not
+/// encode. A devolved map cannot prove the instance miss
 /// (`mapdict.py` `DevolvedDictTerminator`).
 ///
 /// # Safety
@@ -2988,8 +2980,6 @@ unsafe fn nondatadescr_instance_get_fast_path(
     let roots = pyre_object::gc_roots::push_roots();
     let type_at = roots.pin_roots(&[w_type]);
     if unsafe { crate::baseobjspace::getattribute_if_not_from_object(roots.get(type_at)) }.is_some()
-        || unsafe { crate::baseobjspace::lookup_in_type_where(roots.get(type_at), "__getattr__") }
-            .is_some()
     {
         return None;
     }
