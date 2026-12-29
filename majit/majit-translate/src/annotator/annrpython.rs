@@ -147,6 +147,10 @@ pub struct RPythonAnnotator {
     /// subject's `ListDef`. `setbinding` then sees two lists that do
     /// not `contains` each other. `None` outside a scope.
     class_attr_journal: RefCell<Option<ClassAttrJournal>>,
+    /// Keys an active added-blocks scope added to or removed from
+    /// `annotated`, each with whether `annotated` held it before the first
+    /// change ([`Self::note_annotated_change`]). `None` outside a scope.
+    annotated_journal: RefCell<Option<rustc_hash::FxHashMap<BlockKey, bool>>>,
     /// Calltable rows recorded while an added-blocks scope is active.
     /// `None` outside a scope.
     pub(super) calltable_journal: RefCell<Option<CallTableJournal>>,
@@ -447,7 +451,7 @@ impl Drop for DrainBlocksScope<'_> {
 /// In the dual-gate per-subject driver the guard additionally enforces
 /// session isolation: a subject that fails (and is Skipped to the legacy
 /// walker) must leave the shared annotator exactly as it found it.
-/// `annotated_at_entry` snapshots the `annotated` keyset at scope open;
+/// `annotated_journal` records how the scope changes the `annotated` keyset;
 /// unless [`commit`](Self::commit) marks the drive successful, the drop
 /// evicts every block this subject added from `annotated` / `all_blocks`
 /// / `blocked_blocks`, except blocks whose graph is still in
@@ -477,7 +481,7 @@ pub(crate) struct AddedBlocksGuard<'a> {
     saved_class_attr_journal: Option<Option<ClassAttrJournal>>,
     saved_calltable_journal: Option<Option<CallTableJournal>>,
     saved_immutable_cache_journal: Option<Option<Vec<ImmutableCacheKey>>>,
-    annotated_at_entry: rustc_hash::FxHashSet<BlockKey>,
+    saved_annotated_journal: Option<Option<rustc_hash::FxHashMap<BlockKey, bool>>>,
     /// Length of the append-only `links_followed` `IndexMap` at scope entry.
     /// `flowin` records a link only after the block's ops bind
     /// (`annrpython.py` `flowin`: a `BlockedInference` on `simple_call`
@@ -559,6 +563,20 @@ impl<'a> AddedBlocksGuard<'a> {
 
 impl<'a> Drop for AddedBlocksGuard<'a> {
     fn drop(&mut self) {
+        let journal = self
+            .ann
+            .annotated_journal
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut journal| journal.take())
+            .unwrap_or_default();
+        // The changes are changes of the enclosing scope as well; its own
+        // earlier record of a key stands.
+        if let Some(Some(outer)) = self.saved_annotated_journal.as_mut() {
+            for (k, was_annotated) in &journal {
+                outer.entry(k.clone()).or_insert(*was_annotated);
+            }
+        }
         if self.committed.get() && self.parked_pending.is_some() {
             self.join_enclosing_scope();
         } else if self.committed.get() {
@@ -700,13 +718,18 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
             ) {
                 // Drop only keys this subject added to `annotated`.
                 // `all_blocks` / `blocked_blocks` also hold blocks other
-                // subjects already committed; a blanket retain against
-                // `annotated_at_entry` would evict those too.
+                // subjects already committed.
                 // `IndexMap::shift_remove` is O(n) per key, so one retain
                 // pass is the same rollback as the per-key loop.
-                let had_new = annotated
-                    .keys()
-                    .any(|k| !self.annotated_at_entry.contains(k));
+                let is_new = |k: &BlockKey, annotated: &IndexMap<BlockKey, Option<GraphRef>>| {
+                    !journal
+                        .get(k)
+                        .copied()
+                        .unwrap_or_else(|| annotated.contains_key(k))
+                };
+                let had_new = journal
+                    .iter()
+                    .any(|(k, was_annotated)| !was_annotated && annotated.contains_key(k));
                 if had_new {
                     // `addpendingblock` keeps `fixed_graphs` because those
                     // graphs already hold low-level operations. Drop must
@@ -716,51 +739,37 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                     // `specialize_block` later validates against those
                     // annotations). `unpoison_failed_subject_callees`
                     // is the single unfix.
-                    let still_fixed: rustc_hash::FxHashSet<BlockKey> =
-                        match self.ann.fixed_graphs.try_borrow() {
-                            Ok(fixed) => annotated
-                                .iter()
-                                .filter_map(|(k, g)| {
-                                    if self.annotated_at_entry.contains(k) {
-                                        return None;
-                                    }
-                                    g.as_ref().and_then(|gr| {
-                                        fixed.contains_key(&GraphKey::of(gr)).then(|| k.clone())
-                                    })
-                                })
-                                .collect(),
-                            Err(_) => annotated
-                                .keys()
-                                .filter(|k| !self.annotated_at_entry.contains(*k))
-                                .cloned()
-                                .collect(),
-                        };
-                    all_blocks.retain(|k, block| {
-                        if self.annotated_at_entry.contains(k) || !annotated.contains_key(k) {
-                            return true;
-                        }
-                        if !still_fixed.is_empty() && still_fixed.contains(k) {
-                            return true;
-                        }
-                        clear_block_bindings(block);
-                        false
-                    });
-                    blocked_blocks.retain(|k, _| {
-                        self.annotated_at_entry.contains(k)
-                            || !annotated.contains_key(k)
-                            || (!still_fixed.is_empty() && still_fixed.contains(k))
-                    });
-                    annotated.retain(|k, _| {
-                        self.annotated_at_entry.contains(k)
-                            || (!still_fixed.is_empty() && still_fixed.contains(k))
-                    });
+                    let fixed_graphs = self.ann.fixed_graphs.try_borrow();
+                    let evicted: rustc_hash::FxHashSet<&BlockKey> = journal
+                        .iter()
+                        .filter(|(_, was_annotated)| !**was_annotated)
+                        .map(|(k, _)| k)
+                        .filter(|k| match (annotated.get(*k), &fixed_graphs) {
+                            (None, _) | (Some(_), Err(_)) => false,
+                            (Some(None), Ok(_)) => true,
+                            (Some(Some(graph)), Ok(fixed)) => {
+                                !fixed.contains_key(&GraphKey::of(graph))
+                            }
+                        })
+                        .collect();
+                    if !evicted.is_empty() {
+                        all_blocks.retain(|k, block| {
+                            let keep = !evicted.contains(k);
+                            if !keep {
+                                clear_block_bindings(block);
+                            }
+                            keep
+                        });
+                        blocked_blocks.retain(|k, _| !evicted.contains(k));
+                        annotated.retain(|k, _| !evicted.contains(k));
+                    }
                     // Subject scopes restore the parked queue exactly
                     // below; this retain is only for helper scopes.
                     if self.parked_pending.is_none()
                         && let Ok(mut pending) = self.ann.genpendingblocks.try_borrow_mut()
                     {
                         for g in pending.iter_mut() {
-                            g.retain(|k, _| self.annotated_at_entry.contains(k));
+                            g.retain(|k, _| !is_new(k, &annotated));
                         }
                     }
                 }
@@ -783,6 +792,11 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
         }
         if let Some(saved) = self.saved_annotation_snapshots.take() {
             *self.ann.subject_annotation_snapshots.borrow_mut() = saved;
+        }
+        if let Some(saved) = self.saved_annotated_journal.take()
+            && let Ok(mut journal) = self.ann.annotated_journal.try_borrow_mut()
+        {
+            *journal = saved;
         }
         if let Some(saved) = self.saved_listitem_journal.take()
             && let Ok(mut journal) = self.ann.listitem_journal.try_borrow_mut()
@@ -952,6 +966,7 @@ impl RPythonAnnotator {
                 subject_annotation_snapshots: RefCell::new(None),
                 listitem_journal: RefCell::new(None),
                 class_attr_journal: RefCell::new(None),
+                annotated_journal: RefCell::new(None),
                 calltable_journal: RefCell::new(None),
                 links_followed: RefCell::new(IndexMap::new()),
                 notify: RefCell::new(IndexMap::new()),
@@ -1322,6 +1337,10 @@ impl RPythonAnnotator {
             .calltable_journal
             .borrow_mut()
             .replace(CallTableJournal::new());
+        let saved_annotated_journal = self
+            .annotated_journal
+            .borrow_mut()
+            .replace(Default::default());
         let saved_immutable_cache_journal = self
             .bookkeeper
             .immutable_cache_journal
@@ -1340,7 +1359,7 @@ impl RPythonAnnotator {
             saved_class_attr_journal: Some(saved_class_attr_journal),
             saved_calltable_journal: Some(saved_calltable_journal),
             saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
-            annotated_at_entry: rustc_hash::FxHashSet::default(),
+            saved_annotated_journal: Some(saved_annotated_journal),
             links_followed_len_at_entry: 0,
             committed: std::cell::Cell::new(true),
             parked_pending: None,
@@ -1937,6 +1956,23 @@ impl RPythonAnnotator {
         DrainBlocksScope { ann: self, saved }
     }
 
+    /// `self.annotated[block] = graph`, or `= False` for `None`. Every key
+    /// enters `annotated` here, so an uncommitted scope can evict it.
+    pub(crate) fn set_annotated(&self, bkey: &BlockKey, graph: Option<GraphRef>) {
+        let previous = self.annotated.borrow_mut().insert(bkey.clone(), graph);
+        if previous.is_none() {
+            self.note_annotated_change(bkey, false);
+        }
+    }
+
+    /// Record that `annotated` gains or loses `bkey`. `was_annotated` says
+    /// whether it held the key before the change.
+    pub(crate) fn note_annotated_change(&self, bkey: &BlockKey, was_annotated: bool) {
+        if let Some(journal) = self.annotated_journal.borrow_mut().as_mut() {
+            journal.entry(bkey.clone()).or_insert(was_annotated);
+        }
+    }
+
     pub(crate) fn enter_added_blocks_scope(&self) -> AddedBlocksGuard<'_> {
         let saved = self.added_blocks.borrow_mut().replace(IndexMap::new());
         let saved_annotation_snapshots = self
@@ -1955,20 +1991,15 @@ impl RPythonAnnotator {
             .calltable_journal
             .borrow_mut()
             .replace(CallTableJournal::new());
+        let saved_annotated_journal = self
+            .annotated_journal
+            .borrow_mut()
+            .replace(Default::default());
         let saved_immutable_cache_journal = self
             .bookkeeper
             .immutable_cache_journal
             .borrow_mut()
             .replace(Vec::new());
-        let annotated_at_entry: rustc_hash::FxHashSet<BlockKey> = {
-            let annotated = self.annotated.borrow();
-            let mut set = rustc_hash::FxHashSet::with_capacity_and_hasher(
-                annotated.len(),
-                Default::default(),
-            );
-            set.extend(annotated.keys().cloned());
-            set
-        };
         let links_followed_len_at_entry = self.links_followed.borrow().len();
         AddedBlocksGuard {
             ann: self,
@@ -1978,7 +2009,7 @@ impl RPythonAnnotator {
             saved_class_attr_journal: Some(saved_class_attr_journal),
             saved_calltable_journal: Some(saved_calltable_journal),
             saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
-            annotated_at_entry,
+            saved_annotated_journal: Some(saved_annotated_journal),
             links_followed_len_at_entry,
             committed: std::cell::Cell::new(false),
             parked_pending: None,
@@ -2101,7 +2132,9 @@ impl RPythonAnnotator {
             if is_fixed && matches!(annotated.get(bkey), Some(Some(_))) {
                 continue;
             }
-            annotated.shift_remove(bkey);
+            if annotated.shift_remove(bkey).is_some() {
+                self.note_annotated_change(bkey, true);
+            }
             if let Some(block) = all_blocks.shift_remove(bkey) {
                 clear_block_bindings(&block);
             }
@@ -2303,7 +2336,7 @@ impl RPythonAnnotator {
             self.annotated.borrow().contains_key(&bkey),
             "reflowpendingblock: block not yet annotated"
         );
-        self.annotated.borrow_mut().insert(bkey.clone(), None);
+        self.set_annotated(&bkey, None);
         self.all_blocks
             .borrow_mut()
             .insert(bkey.clone(), Rc::clone(block));
@@ -2731,7 +2764,7 @@ impl RPythonAnnotator {
             }
         }
         let bkey = BlockKey::of(block);
-        self.annotated.borrow_mut().insert(bkey.clone(), None);
+        self.set_annotated(&bkey, None);
         self.all_blocks
             .borrow_mut()
             .insert(bkey.clone(), Rc::clone(block));
@@ -3638,9 +3671,7 @@ impl RPythonAnnotator {
         PROCESSBLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
         let bkey = BlockKey::of(block);
         // upstream: `self.annotated[block] = graph`.
-        self.annotated
-            .borrow_mut()
-            .insert(bkey.clone(), Some(Rc::clone(graph)));
+        self.set_annotated(&bkey, Some(Rc::clone(graph)));
         self.all_blocks
             .borrow_mut()
             .insert(bkey.clone(), Rc::clone(block));
@@ -3665,7 +3696,7 @@ impl RPythonAnnotator {
         match self.flowin(graph, block) {
             Ok(()) => {}
             Err(FlowinError::Blocked(e)) => {
-                self.annotated.borrow_mut().insert(bkey.clone(), None);
+                self.set_annotated(&bkey, None);
                 self.blocked_blocks.borrow_mut().insert(
                     bkey.clone(),
                     (Rc::clone(block), Rc::clone(graph), e.opindex),
@@ -4998,6 +5029,73 @@ mod tests {
         assert!(!ann.links_followed.borrow().contains_key(&LinkKey::of(&l2)));
     }
 
+    /// A block bound in a committed inner scope is new to the outer one. A
+    /// block the outer scope found annotated is not, even when an inner scope
+    /// evicts it and binds it again.
+    #[test]
+    fn outer_scope_evicts_the_blocks_a_committed_inner_scope_bound() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let int = || [Some(SomeValue::Integer(SomeInteger::default()))];
+        let block_of = |name: &str| {
+            let graph = mk_graph(name, 1);
+            let start = graph.borrow().startblock.clone();
+            let key = BlockKey::of(&start);
+            (graph, start, key)
+        };
+        let (known, known_start, known_key) = block_of("known");
+        let (inner_graph, inner_start, inner_key) = block_of("inner");
+        ann.addpendingblock(&known, &known_start, &int());
+        ann.annotated
+            .borrow_mut()
+            .insert(known_key.clone(), Some(Rc::clone(&known)));
+        for subject in [false, true] {
+            let outer = ann.enter_subject_scope();
+            ann.reflowpendingblock(&known, &known_start);
+            {
+                let inner = if subject {
+                    ann.enter_subject_scope()
+                } else {
+                    ann.enter_added_blocks_scope()
+                };
+                ann.addpendingblock(&inner_graph, &inner_start, &int());
+                // The second visit takes a snapshot of a block that is new.
+                ann.reflowpendingblock(&inner_graph, &inner_start);
+                ann.annotated.borrow_mut().shift_remove(&known_key);
+                ann.note_annotated_change(&known_key, true);
+                clear_block_bindings(&known_start);
+                ann.bindinputargs(&known, &known_start, &int());
+                inner.commit();
+            }
+            assert!(ann.annotated.borrow().contains_key(&inner_key));
+            drop(outer);
+            assert!(!ann.annotated.borrow().contains_key(&inner_key));
+            assert!(!ann.all_blocks.borrow().contains_key(&inner_key));
+            assert!(matches!(
+                ann.annotated.borrow().get(&known_key),
+                Some(Some(graph)) if Rc::ptr_eq(graph, &known)
+            ));
+            assert!(ann.annotated_journal.borrow().is_none());
+        }
+    }
+
+    /// `processblock` adds the key of a pending block that was evicted. An
+    /// uncommitted scope takes it away again.
+    #[test]
+    fn uncommitted_scope_evicts_a_block_processblock_added() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let graph = mk_graph("evicted", 1);
+        let start = graph.borrow().startblock.clone();
+        let key = BlockKey::of(&start);
+        {
+            let _scope = ann.enter_subject_scope();
+            let _ = ann.processblock(&graph, &start);
+            assert!(ann.annotated.borrow().contains_key(&key));
+        }
+        assert!(!ann.annotated.borrow().contains_key(&key));
+        assert!(!ann.all_blocks.borrow().contains_key(&key));
+        assert!(!ann.blocked_blocks.borrow().contains_key(&key));
+    }
+
     #[test]
     fn uncommitted_scope_evicts_only_this_subjects_new_annotated_keys() {
         let ann = RPythonAnnotator::new(None, None, None, false);
@@ -5025,16 +5123,11 @@ mod tests {
         let added_key = BlockKey::of(&added);
         {
             let _scope = ann.enter_added_blocks_scope();
+            ann.bindinputargs(&added_graph, &added, &[]);
+            assert!(ann.blocked_blocks.borrow().contains_key(&added_key));
             ann.annotated
                 .borrow_mut()
                 .insert(added_key.clone(), Some(Rc::clone(&added_graph)));
-            ann.all_blocks
-                .borrow_mut()
-                .insert(added_key.clone(), added.clone());
-            ann.blocked_blocks.borrow_mut().insert(
-                added_key.clone(),
-                (added.clone(), Rc::clone(&added_graph), None),
-            );
             ann.genpendingblocks.borrow_mut()[0]
                 .insert(added_key.clone(), (added.clone(), Rc::clone(&added_graph)));
         }

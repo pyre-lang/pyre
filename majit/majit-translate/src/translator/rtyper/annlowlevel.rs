@@ -1665,9 +1665,7 @@ impl MixLevelHelperAnnotator {
             {
                 let returnblock = graph.graph.borrow().returnblock.clone();
                 let returnblock_key = BlockKey::of(&returnblock);
-                ann.annotated
-                    .borrow_mut()
-                    .insert(returnblock_key.clone(), Some(graph.graph.clone()));
+                ann.set_annotated(&returnblock_key, Some(graph.graph.clone()));
                 ann.all_blocks
                     .borrow_mut()
                     .insert(returnblock_key, returnblock);

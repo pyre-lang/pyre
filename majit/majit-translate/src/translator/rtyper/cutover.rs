@@ -654,7 +654,10 @@ fn unpoison_failed_subject_callees(
             .collect();
         for block in &stale_blocks {
             let bkey = crate::flowspace::model::BlockKey::of(block);
-            annotator.annotated.borrow_mut().shift_remove(&bkey);
+            let previous = annotator.annotated.borrow_mut().shift_remove(&bkey);
+            if previous.is_some() {
+                annotator.note_annotated_change(&bkey, true);
+            }
             annotator.all_blocks.borrow_mut().shift_remove(&bkey);
             annotator.blocked_blocks.borrow_mut().shift_remove(&bkey);
             annotator.failed_blocks.borrow_mut().shift_remove(&bkey);
@@ -5272,10 +5275,7 @@ fn mark_returnblock_annotated(
 ) {
     let returnblock = graph.borrow().returnblock.clone();
     let bkey = crate::flowspace::model::BlockKey::of(&returnblock);
-    annotator
-        .annotated
-        .borrow_mut()
-        .insert(bkey.clone(), Some(graph.clone()));
+    annotator.set_annotated(&bkey, Some(graph.clone()));
     annotator.all_blocks.borrow_mut().insert(bkey, returnblock);
 }
 
@@ -8615,10 +8615,7 @@ fn drive_lifted_subject(
     }
     {
         let bkey = crate::flowspace::model::BlockKey::of(&exceptblock);
-        annotator
-            .annotated
-            .borrow_mut()
-            .insert(bkey.clone(), Some(graph.clone()));
+        annotator.set_annotated(&bkey, Some(graph.clone()));
         annotator
             .all_blocks
             .borrow_mut()
@@ -14345,6 +14342,27 @@ mod tests {
     use crate::test_support::rtyping::typed_var;
     use crate::translator::rtyper::legacy_annotator::setbinding;
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    /// `mark_returnblock_annotated` inside a failed subject scope: the
+    /// return block leaves `annotated` with the subject.
+    #[test]
+    fn uncommitted_scope_evicts_a_returnblock_marked_annotated() {
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let graph = std::rc::Rc::new(std::cell::RefCell::new(
+            crate::flowspace::model::FunctionGraph::new(
+                "marked",
+                crate::flowspace::model::Block::shared(vec![]),
+            ),
+        ));
+        let key = crate::flowspace::model::BlockKey::of(&graph.borrow().returnblock);
+        {
+            let _scope = ann.enter_subject_scope();
+            super::mark_returnblock_annotated(&ann, &graph);
+            assert!(ann.annotated.borrow().contains_key(&key));
+        }
+        assert!(!ann.annotated.borrow().contains_key(&key));
+        assert!(!ann.all_blocks.borrow().contains_key(&key));
+    }
 
     #[test]
     fn frozen_leftovers_wait_for_supplied_inputs_independently_of_prebuilt_count() {

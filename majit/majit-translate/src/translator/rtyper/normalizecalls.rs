@@ -895,10 +895,7 @@ pub fn normalize_calltable_row_signature(
 
         checkgraph(&graph.graph.borrow());
         let new_key = BlockKey::of(&newblock);
-        annotator
-            .annotated
-            .borrow_mut()
-            .insert(new_key.clone(), old_annotated.clone());
+        annotator.set_annotated(&new_key, old_annotated.clone());
         annotator.all_blocks.borrow_mut().insert(new_key, newblock);
         did_something = true;
     }
@@ -1008,10 +1005,7 @@ pub fn normalize_calltable_row_annotation(
             graph.graph.borrow_mut().startblock = newblock.clone();
             checkgraph(&graph.graph.borrow());
             let new_key = BlockKey::of(&newblock);
-            annotator
-                .annotated
-                .borrow_mut()
-                .insert(new_key.clone(), old_annotated.clone());
+            annotator.set_annotated(&new_key, old_annotated.clone());
             annotator.all_blocks.borrow_mut().insert(new_key, newblock);
         }
         let fg = graph.graph.borrow_mut();
@@ -1133,10 +1127,7 @@ pub fn create_instantiate_function(
     // `perform_normalizations` / `specialize_more_blocks` can resurface
     // the block from the key alone.
     let block_key = BlockKey::of(&block);
-    annotator
-        .annotated
-        .borrow_mut()
-        .insert(block_key.clone(), Some(graph_rc.clone()));
+    annotator.set_annotated(&block_key, Some(graph_rc.clone()));
     annotator
         .all_blocks
         .borrow_mut()
