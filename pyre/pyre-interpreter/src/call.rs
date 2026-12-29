@@ -2220,9 +2220,7 @@ pub fn builtin_code_call_positional(
             // positional or an unknown keyword, and a `*args` signature would
             // bind an absent receiver. The owner layout test lives in the
             // generated `__fastfunc_*` body; a failed bind still reports a
-            // foreign receiver first (`builtin_code_binding_error`). Pin the
-            // Function first so `funcrun_obj`'s `func.defs_w` / `func.w_kw_defs`
-            // stay live across that check and `_parse`.
+            // foreign receiver first (`builtin_code_binding_error`).
             let n_args = current_args.len();
             let roots = pyre_object::gc_roots::push_roots();
             let fn_slot = roots.publish(&[current_callable]);
@@ -2238,44 +2236,16 @@ pub fn builtin_code_call_positional(
                     &args_for_check,
                 )
             }?;
-            let callable_now = roots.get(fn_slot);
-            let code_now = unsafe { crate::getcode(callable_now) } as PyObjectRef;
-            let args_for_bind: Vec<PyObjectRef> =
+            let args_now: Vec<PyObjectRef> =
                 (0..n_args).map(|i| roots.get(args_base + i)).collect();
-            let fname = unsafe {
-                crate::gateway::builtin_code_call_name(code_now, args_for_bind.first().copied())
-            };
-            let bound =
-                match bind_from_callable(callable_now, sig, &fname, &args_for_bind, &[], &[]) {
-                    Ok(bound) => bound,
-                    Err(err) => {
-                        let code_now = unsafe { crate::getcode(roots.get(fn_slot)) } as PyObjectRef;
-                        let args_now: Vec<PyObjectRef> =
-                            (0..n_args).map(|i| roots.get(args_base + i)).collect();
-                        return Err(unsafe {
-                            crate::gateway::builtin_code_binding_error(
-                                code_now,
-                                sig,
-                                &args_now,
-                                &[],
-                                function_num_defaults(roots.get(fn_slot)),
-                                err,
-                            )
-                        });
-                    }
-                };
-            // `funcrun_obj` hands `activation._run` the `_parse` array.
-            // Pin it before the gateway; stamped fastfunc codes take the
-            // look-inside `run` path, unstamped / wrapper / passthrough
-            // stay on `builtin_code_call_scope`.
-            let bound_slot = {
-                let n = pyre_object::gc_roots::shadow_stack_len();
-                let _ = roots.pin_root(bound);
-                n
-            };
-            let code_now = unsafe { crate::getcode(roots.get(fn_slot)) } as PyObjectRef;
+            let arguments =
+                crate::rooted_arguments!(crate::argument::Arguments::positional_only(&args_now)?);
             return unsafe {
-                crate::gateway::builtin_code_funcrun_obj(code_now, roots.get(bound_slot))
+                crate::gateway::builtin_code_funcrun_obj(
+                    roots.get(fn_slot),
+                    pyre_object::PY_NULL,
+                    &arguments,
+                )
             };
         }
     }
@@ -3783,7 +3753,7 @@ pub fn call_callable_inline_residual(
 
 /// Text of a wrapped keyword name (`Arguments.unpack` applies `text_w` at
 /// the use). The buffer is a host copy; the name object stays the key.
-fn keyword_name_text(w_name: PyObjectRef) -> Wtf8Buf {
+pub(crate) fn keyword_name_text(w_name: PyObjectRef) -> Wtf8Buf {
     debug_assert!(unsafe { pyre_object::is_str(w_name) });
     unsafe { pyre_object::w_str_get_wtf8(w_name) }.to_owned()
 }
@@ -3821,97 +3791,36 @@ unsafe fn store_collected_keyword(
     })
 }
 
-fn function_defaults_vec(func: PyObjectRef) -> Option<Vec<PyObjectRef>> {
-    let defaults = unsafe { crate::function_get_defaults(func) };
-    let n = unsafe { crate::function::function_list_len(defaults) };
-    if n == 0 {
-        return None;
+/// The items of a rooted `FixedObjectArray`; none for a null one.
+pub(crate) fn fixed_array_items(array: PyObjectRef) -> Vec<PyObjectRef> {
+    if array.is_null() {
+        return Vec::new();
     }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        out.push(unsafe { crate::function::function_list_getitem(defaults, i) });
-    }
-    Some(out)
+    unsafe { (*(array as *const pyre_object::FixedObjectArray)).as_slice() }.to_vec()
 }
 
-/// `len(func.defs_w)`.
-fn function_num_defaults(func: PyObjectRef) -> usize {
-    unsafe { crate::function::function_list_len(crate::function_get_defaults(func)) }
-}
-
-fn bind_from_callable(
-    callable: PyObjectRef,
-    sig: &crate::Signature,
-    fname: &str,
-    pos_args: &[PyObjectRef],
-    keyword_names_w: &[PyObjectRef],
-    keywords_w: &[PyObjectRef],
-) -> Result<PyObjectRef, crate::PyError> {
-    let defaults = function_defaults_vec(callable);
-    let w_kw_defs = unsafe { crate::function_get_kwdefaults(callable) };
-    parse_builtin_signature(
-        sig,
-        fname,
-        pos_args,
-        keyword_names_w,
-        keywords_w,
-        defaults.as_deref(),
-        w_kw_defs,
-    )
-}
-
-/// `Arguments.parse_obj` for a builtin, with `Function.defs_w` / `w_kw_defs`
-/// when registration has filled them (`interp2app` `_getdefaults`).
+/// `Arguments.parse_obj` for a builtin, with the 3.15 texts of the argument
+/// errors. `defaults_w` and `w_kw_defs` are `Function.defs_w` and `w_kw_defs`,
+/// which registration has filled (`interp2app` `_getdefaults`). A required slot
+/// is absent from them, so `_match_signature` raises `ArgErrMissing`.
+///
+/// The inputs are the caller's current words, and nothing before `_parse`
+/// collects; `_parse` roots them.
 pub fn parse_builtin_signature(
     sig: &crate::Signature,
     fname: &str,
-    pos_args: &[PyObjectRef],
-    keyword_names_w: &[PyObjectRef],
-    keywords_w: &[PyObjectRef],
-    defaults_w: Option<&[PyObjectRef]>,
+    w_firstarg: PyObjectRef,
+    arguments: &crate::argument::Arguments,
+    defaults_w: &[PyObjectRef],
     w_kw_defs: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    // `Arguments::new` allocates. `ShadowStackFrameworkGCTransformer.push_roots`
-    // writes the whole livevar set before that call; `pin_roots` / `pin_root`
-    // would query after the first write and leave later groups unpublished.
-    // Publish every group (`publish_roots`), then one `normalize_roots` over
-    // the contiguous run (`pop_roots`). `w_kw_defs` is already on the Function
-    // (`interp2app` `_getdefaults`).
-    let npos = pos_args.len();
-    let nkw = keyword_names_w.len();
-    let defaults_slice = defaults_w.unwrap_or(&[]);
-    let ndef = defaults_slice.len();
-    let _roots = pyre_object::gc_roots::push_roots();
-    let pos_base = pyre_object::gc_roots::publish_roots(pos_args);
-    let names_base = pyre_object::gc_roots::publish_roots(keyword_names_w);
-    let values_base = pyre_object::gc_roots::publish_roots(keywords_w);
-    let defaults_base = pyre_object::gc_roots::publish_roots(defaults_slice);
-    let kw_defs_slot = pyre_object::gc_roots::publish_roots(&[w_kw_defs]);
-    pyre_object::gc_roots::normalize_roots(pos_base, npos + nkw + nkw + ndef + 1);
-    let pos_now: Vec<PyObjectRef> = (0..npos)
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(pos_base + i))
-        .collect();
-    let names_now: Vec<PyObjectRef> = (0..nkw)
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(names_base + i))
-        .collect();
-    let values_now: Vec<PyObjectRef> = (0..nkw)
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(values_base + i))
-        .collect();
-    let arguments = if nkw == 0 {
-        crate::argument::Arguments::positional_only(&pos_now)?
-    } else {
-        crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?
-    };
-    let arguments = crate::rooted_arguments!(arguments);
-    // `interp2app._getdefaults` → `Function.defs_w`. Required slots stay
-    // absent so `_match_signature` raises `ArgErrMissing` (`argument.py`).
-    // `Arguments::new` allocates, so the defaults are read after it
-    // (`pop_roots`). `Function.w_kw_defs` is filled at registration
-    // (`with_registered_kwonly_defaults` / `interp2app` `_getdefaults`).
-    let defaults: Vec<PyObjectRef> = (0..ndef)
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
-        .collect();
-    let w_kw_defs = pyre_object::gc_roots::shadow_stack_get(kw_defs_slot);
+    let npos = unsafe { (*arguments.arguments_w).len() } + usize::from(!w_firstarg.is_null());
+    let nkw = arguments.keyword_names_slice().len();
+    let ndef = defaults_w.len();
+    let roots = pyre_object::gc_roots::push_roots();
+    // Published for the error texts. `normalize` can collect while another
+    // thread runs, and `_parse` has not rooted the other inputs yet.
+    let names_slot = roots.publish(&[arguments.keyword_names_w as PyObjectRef]);
     // Clinic `_PyArg_UnpackKeywords` names a method by its function, not
     // `Type.function`.  All-posonly descriptors keep the qualified
     // parse_obj spelling (`dict.get() takes no keyword arguments`).
@@ -3958,12 +3867,10 @@ pub fn parse_builtin_signature(
         let npos_user = npos.saturating_sub(skip);
         crate::builtins::clinic_arity(fname, npos_user, nkw, 0, n, 0)?;
     }
-    let scope_w = match arguments._parse(pyre_object::PY_NULL, sig, &defaults, w_kw_defs, 0) {
+    let scope_w = match arguments._parse(w_firstarg, sig, defaults_w, w_kw_defs, 0) {
         Ok(scope) => scope,
         Err(err) => {
-            let names_now: Vec<PyObjectRef> = (0..nkw)
-                .map(|i| pyre_object::gc_roots::shadow_stack_get(names_base + i))
-                .collect();
+            let names_now = fixed_array_items(roots.get(names_slot));
             // Clinic `_PyArg_UnpackKeywords` reports the first empty required
             // slot even when the call also passed an unknown or duplicate
             // keyword (`traceback(None, frame, 0, spam=1)`).
@@ -4211,59 +4118,42 @@ fn call_passthrough_wrapper(
     call_args(slot, w_obj, arguments)
 }
 
-/// `baseobjspace.py call_args_and_c_profile` around a passthrough body.
-/// Keyword passthrough used to return from `funcrun` without the `c_call`
-/// the positional slice ABI still emits, so `profile.Profile` never saw
-/// `max([0], key=int)` as `:0(max)`.
-fn call_passthrough_maybe_profile(
+/// `baseobjspace.py call_args_and_c_profile` around the `call_args` of a
+/// builtin that has keywords. `args` is made once, before `c_call_trace`, and
+/// serves the call and both traces.
+fn call_args_maybe_c_profile(
     profile_frame: *mut PyFrame,
     current_callable: impl Fn() -> PyObjectRef,
-    make_args: impl Fn() -> Result<crate::argument::Arguments, crate::PyError>,
+    make_args: impl FnOnce() -> Result<crate::argument::Arguments, crate::PyError>,
     body: impl FnOnce(&crate::argument::Arguments) -> PyResult,
 ) -> PyResult {
     let frame_ptr = c_profile_frame(profile_frame);
+    let _roots = pyre_object::gc_roots::push_roots();
     if frame_ptr.is_null() {
-        let arguments = make_args()?;
-        let _roots = pyre_object::gc_roots::push_roots();
-        let arguments = crate::rooted_arguments!(arguments);
+        let arguments = crate::rooted_arguments!(make_args()?);
         return body(&arguments);
     }
-    let _roots = pyre_object::gc_roots::push_roots();
     let frame_anchor = unsafe { crate::eval::FrameAnchor::from_raw(frame_ptr) };
     let ec = getexecutioncontext() as *mut crate::PyExecutionContext;
-    let arguments = make_args()?;
-    let arguments = crate::rooted_arguments!(arguments);
+    let arguments = crate::rooted_arguments!(make_args()?);
     if !ec.is_null() {
-        unsafe {
-            (*ec).c_call_trace(frame_anchor.live(), current_callable(), Some(&arguments))?;
-        }
+        unsafe { (*ec).c_call_trace(frame_anchor.live(), current_callable(), Some(&arguments)) }?;
     }
-    let arguments = make_args()?;
-    let arguments = crate::rooted_arguments!(arguments);
     match body(&arguments) {
         Ok(w_res) => {
             let result_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(w_res);
             if !ec.is_null() {
-                let arguments = make_args()?;
-                let arguments = crate::rooted_arguments!(arguments);
                 unsafe {
-                    (*ec).c_return_trace(
-                        frame_anchor.live(),
-                        current_callable(),
-                        Some(&arguments),
-                    )?;
-                }
+                    (*ec).c_return_trace(frame_anchor.live(), current_callable(), Some(&arguments))
+                }?;
             }
             Ok(pyre_object::gc_roots::shadow_stack_get(result_slot))
         }
-        Err(err) => {
-            let mut err = err;
+        Err(mut err) => {
             let err_slot = err.pin(&_roots);
             if !ec.is_null() {
-                unsafe {
-                    (*ec).c_exception_trace(frame_anchor.live(), current_callable())?;
-                }
+                unsafe { (*ec).c_exception_trace(frame_anchor.live(), current_callable()) }?;
             }
             err.reload(&_roots, err_slot);
             Err(err)
@@ -4605,7 +4495,7 @@ pub fn call_with_kwargs_in_ctx_impl(
             if let Some((slot, call_args)) =
                 unsafe { crate::gateway::builtin_code_wrapper_call_args(code_obj) }
             {
-                return call_passthrough_maybe_profile(
+                return call_args_maybe_c_profile(
                     profile_anchor.live(),
                     current_callable,
                     || {
@@ -4621,7 +4511,7 @@ pub fn call_with_kwargs_in_ctx_impl(
             }
             if let Some(func_args) = unsafe { crate::gateway::builtin_code_passthrough0(code_obj) }
             {
-                return call_passthrough_maybe_profile(
+                return call_args_maybe_c_profile(
                     profile_anchor.live(),
                     current_callable,
                     || {
@@ -4635,7 +4525,7 @@ pub fn call_with_kwargs_in_ctx_impl(
             }
             if let Some(func_args) = unsafe { crate::gateway::builtin_code_passthrough1(code_obj) }
             {
-                return call_passthrough_maybe_profile(
+                return call_args_maybe_c_profile(
                     profile_anchor.live(),
                     current_callable,
                     || {
@@ -4650,177 +4540,27 @@ pub fn call_with_kwargs_in_ctx_impl(
             // Signature-bearing builtins bind keywords into positional
             // order via their declared Signature.  A null sig refuses
             // keywords the way a fixed-arity builtin does.
-            if let Some(sig) =
-                unsafe { crate::builtin_code_get_signature(code as pyre_object::PyObjectRef) }
+            if unsafe { crate::builtin_code_get_signature(code as pyre_object::PyObjectRef) }
+                .is_some()
             {
-                let code =
-                    unsafe { crate::getcode(current_callable()) } as pyre_object::PyObjectRef;
-                let pos_now = rooted_pos();
-                let fname = unsafe {
-                    crate::gateway::builtin_code_call_name(code, pos_now.first().copied())
-                };
-                // `call_args_and_c_profile` emits `c_call_trace` before
-                // `call_args` binds. A profiled signature builtin therefore
-                // binds once, after that trace, and passes the flat slice to
-                // `builtin_code_call`. Routing that slice through
-                // `call_function` binds again and reads a keyword-only slot as
-                // a positional: `list.sort($self, /, *, key, reverse)` then
-                // raises "sort() takes no positional arguments" for
-                // `scales.sort(reverse=True)`.
-                let frame_ptr = c_profile_frame(profile_anchor.live());
-                if !frame_ptr.is_null() {
-                    // The wrapped names are already pinned at entry
-                    // (`current_kw_name` / `keyword_names_w`). The trace runs
-                    // application code, so the profiled frame is read back
-                    // from the anchor and the bind reloads those slots.
-                    let frame_anchor = unsafe { crate::eval::FrameAnchor::from_raw(frame_ptr) };
-                    let ec = getexecutioncontext() as *mut crate::PyExecutionContext;
-                    if !ec.is_null() {
-                        let pos_now = rooted_pos();
-                        let names_now = rooted_names();
-                        let values_now = rooted_values();
-                        let arguments = crate::rooted_arguments!(
-                            crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?
-                        );
-                        unsafe {
-                            (*ec).c_call_trace(
-                                frame_anchor.live(),
-                                current_callable(),
-                                Some(&arguments),
-                            )
-                        }?;
-                    }
-                    // The trace runs application code. Reload, then bind once.
-                    let pos_now = rooted_pos();
-                    let names_now = rooted_names();
-                    let values_now = rooted_values();
-                    let bound = match bind_from_callable(
-                        current_callable(),
-                        sig,
-                        &fname,
-                        &pos_now,
-                        &names_now,
-                        &values_now,
-                    ) {
-                        Ok(bound) => bound,
-                        Err(err) => {
-                            let code = unsafe { crate::getcode(current_callable()) }
-                                as pyre_object::PyObjectRef;
-                            let pos_now = rooted_pos();
-                            let kw_names: Vec<Wtf8Buf> = (0..nkw)
-                                .map(|index| keyword_name_text(current_kw_name(index)))
-                                .collect();
-                            let err = unsafe {
-                                crate::gateway::builtin_code_binding_error(
-                                    code,
-                                    sig,
-                                    &pos_now,
-                                    &kw_names,
-                                    function_num_defaults(current_callable()),
-                                    err,
-                                )
-                            };
-                            let _roots = pyre_object::gc_roots::push_roots();
-                            let mut err = err;
-                            let err_slot = err.pin(&_roots);
-                            if !ec.is_null() {
-                                unsafe {
-                                    (*ec).c_exception_trace(frame_anchor.live(), current_callable())
-                                }?;
-                            }
-                            err.reload(&_roots, err_slot);
-                            return Err(err);
-                        }
-                    };
-                    // `c_return_trace` runs application code. Pin the bound
-                    // `_parse` array; `BuiltinCode.funcrun_obj` hands it to `_run`.
-                    let bound_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let _ = pyre_object::gc_roots::pin_root(bound);
-                    let called = unsafe {
-                        let current_code = crate::getcode(current_callable());
-                        crate::gateway::builtin_code_funcrun_obj(
-                            current_code as pyre_object::PyObjectRef,
-                            pyre_object::gc_roots::shadow_stack_get(bound_slot),
+                return call_args_maybe_c_profile(
+                    profile_anchor.live(),
+                    current_callable,
+                    || {
+                        crate::argument::Arguments::with_kw(
+                            &rooted_pos(),
+                            &rooted_names(),
+                            &rooted_values(),
                         )
-                    };
-                    let w_res = match called {
-                        Ok(w_res) => w_res,
-                        Err(err) => {
-                            let _roots = pyre_object::gc_roots::push_roots();
-                            let mut err = err;
-                            let err_slot = err.pin(&_roots);
-                            if !ec.is_null() {
-                                unsafe {
-                                    (*ec).c_exception_trace(frame_anchor.live(), current_callable())
-                                }?;
-                            }
-                            err.reload(&_roots, err_slot);
-                            return Err(err);
-                        }
-                    };
-                    let result_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let _ = pyre_object::gc_roots::pin_root(w_res);
-                    if !ec.is_null() {
-                        let pos_now = rooted_pos();
-                        let names_now = rooted_names();
-                        let values_now = rooted_values();
-                        let arguments = crate::rooted_arguments!(
-                            crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?
-                        );
-                        unsafe {
-                            (*ec).c_return_trace(
-                                frame_anchor.live(),
-                                current_callable(),
-                                Some(&arguments),
-                            )
-                        }?;
-                    }
-                    return Ok(pyre_object::gc_roots::shadow_stack_get(result_slot));
-                }
-                let pos_now = rooted_pos();
-                let names_now = rooted_names();
-                let values_now = rooted_values();
-                let bound = match bind_from_callable(
-                    current_callable(),
-                    sig,
-                    &fname,
-                    &pos_now,
-                    &names_now,
-                    &values_now,
-                ) {
-                    Ok(bound) => bound,
-                    Err(err) => {
-                        let code = unsafe { crate::getcode(current_callable()) }
-                            as pyre_object::PyObjectRef;
-                        let pos_now = rooted_pos();
-                        let kw_names: Vec<Wtf8Buf> = (0..nkw)
-                            .map(|index| keyword_name_text(current_kw_name(index)))
-                            .collect();
-                        return Err(unsafe {
-                            crate::gateway::builtin_code_binding_error(
-                                code,
-                                sig,
-                                &pos_now,
-                                &kw_names,
-                                function_num_defaults(current_callable()),
-                                err,
-                            )
-                        });
-                    }
-                };
-                // `bound` is the `_parse` array (positional slots plus packed
-                // `*args` / `**kwargs` tail). `BuiltinCode.funcrun_obj` hands
-                // that array to `_run`. Routing through `call_callable` would
-                // re-enter `call_builtin_code_positional` and pack the tail
-                // a second time.
-                let bound_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(bound);
-                return unsafe {
-                    crate::gateway::builtin_code_funcrun_obj(
-                        crate::getcode(current_callable()) as pyre_object::PyObjectRef,
-                        pyre_object::gc_roots::shadow_stack_get(bound_slot),
-                    )
-                };
+                    },
+                    |arguments| unsafe {
+                        crate::gateway::builtin_code_funcrun_obj(
+                            current_callable(),
+                            pyre_object::PY_NULL,
+                            arguments,
+                        )
+                    },
+                );
             }
             if nkw > 0 {
                 let receiver = if npos == 0 {

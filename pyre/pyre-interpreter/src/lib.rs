@@ -1264,7 +1264,7 @@ pub use gateway::{
     builtin_code_new, builtin_code_new_passthrough0, builtin_code_new_passthrough1,
     builtin_code_new_with_arity, builtin_code_new_with_signature,
     builtin_code_no_keyword_arguments, builtin_code_passthrough0, builtin_code_passthrough1,
-    function_set_kwonly_default_pair, function_set_kwonly_default_pairs,
+    builtin_code_run_scope, function_set_kwonly_default_pair, function_set_kwonly_default_pairs,
     function_set_null_positional_defaults, function_set_positional_defaults, is_builtin_code,
     make_builtin_function, make_builtin_function_as_builtin_passthrough1,
     make_builtin_function_as_builtin_with_fast_arity_and_signature,

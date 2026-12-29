@@ -130,9 +130,9 @@ fn option_rust_vec_shared_receiver_uses_overlay_word_kind() {
         .find(|fd| {
             fd.item_meta
                 .name_path_str()
-                .ends_with("call::function_defaults_vec")
+                .ends_with("error::exception_group_item_slots")
         })
-        .expect("function_defaults_vec");
+        .expect("exception_group_item_slots");
     let ty = &decl.signature.output;
     assert_eq!(
         super::option_nonzero_word_kind(ty, llbc),

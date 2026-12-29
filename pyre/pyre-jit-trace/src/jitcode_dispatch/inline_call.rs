@@ -8089,14 +8089,14 @@ const COMBINE_STARARGS_DESCENT: super::specialize::HelperDescent =
         decline_tag: "COMBINE-STARARGS-SUBWALK",
     };
 
-/// `gateway.py BuiltinCode.funcrun_obj` after `args.parse_obj`:
+/// `gateway.py BuiltinCode.funcrun_obj` after its `args.parse_obj`:
 /// `activation._run(space, scope_w)`. Path is the crate-stripped owner
-/// (`gateway::builtin_code_funcrun_obj`). Seeded in `helper_graphs` so
+/// (`gateway::builtin_code_run_scope`). Seeded in `helper_graphs` so
 /// `pathed_jitcode_cached` finds a graph: CALL residualizes to
 /// `bh_call_fn` and CALL_KW to `bh_call_kw`; the portal never names
 /// `funcrun_obj` / `__run_*`.
 const FUNCRUN_OBJ_DESCENT: super::specialize::HelperDescent = super::specialize::HelperDescent {
-    path: "gateway::builtin_code_funcrun_obj",
+    path: "gateway::builtin_code_run_scope",
     decline_tag: "FUNCRUN-OBJ-SUBWALK",
 };
 
@@ -8246,7 +8246,7 @@ mod funcrun_obj_descent_tests {
     #[test]
     fn funcrun_obj_path_is_the_seeded_helper() {
         let jc = crate::jitcode_runtime::pathed_jitcode_cached(super::FUNCRUN_OBJ_DESCENT.path)
-            .expect("seeded gateway::builtin_code_funcrun_obj");
+            .expect("seeded gateway::builtin_code_run_scope");
         assert_eq!(
             jc.calldescr().arg_classes.as_str(),
             "rr",
@@ -11798,7 +11798,7 @@ pub(crate) fn try_walker_inline_exception_type_call<Sym: WalkSym>(
 }
 
 /// Bind a non-exact CALL to a stamped builtin through `_match_signature`,
-/// then descend `gateway::builtin_code_funcrun_obj` so the immutable
+/// then descend `gateway::builtin_code_run_scope` so the immutable
 /// `activation` load and `__run_*` call record. Exact-arity wrap hits stay
 /// on `walk_translated_builtin_wrapper`. CALL_KW wrap-permute misses
 /// (`builtin_call_kw_bind_signature` None, a missing default slot, or no
