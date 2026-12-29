@@ -112505,28 +112505,20 @@ fn builtin_array_index_mut_join_reassignment_keeps_capture() {
     let OpKind::ArrayWrite { index, .. } = &store.kind else {
         unreachable!("filtered ArrayWrite");
     };
-    let store_bb = graph.block(store_block);
-    let slot = store_bb
-        .inputargs
-        .iter()
-        .position(|v| v.id() == index.id())
-        .expect("captured index is an inputarg after SSA_to_SSI");
-    let incoming = incoming_link_vars(&graph, store_block, slot);
+    // Both links into the join carry i=0, so `constant_diffuse` makes it a
+    // constant of the block.
     assert_eq!(
-        incoming.len(),
-        2,
-        "join has two incomings; incoming={incoming:?} graph={}",
+        ssa_const_uint(&graph, store_block, index),
+        Some(0),
+        "store index origin is i=0 on both paths, not the later i=1; graph={}",
         graph.dump()
     );
-    for (pred, var) in &incoming {
-        assert_eq!(
-            ssa_const_uint(&graph, *pred, var),
-            Some(0),
-            "both join incomings carry i=0; pred={} graph={}",
-            pred.0,
-            graph.dump()
-        );
-    }
+    assert!(
+        graph.variable_defined_in_block(store_block, index)
+            && !graph.block(store_block).inputargs.contains(index),
+        "the constant is defined in the join; graph={}",
+        graph.dump()
+    );
 }
 
 /// A value-used `w_none` function item is the function PBC passed by the caller.

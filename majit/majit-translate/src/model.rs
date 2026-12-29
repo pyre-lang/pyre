@@ -4139,6 +4139,8 @@ pub fn eliminate_empty_blocks(graph: &mut FunctionGraph) {
         let block_id = BlockId(block_id_idx);
         let exit_count = graph.block(block_id).exits.len();
         for exit_idx in 0..exit_count {
+            // The empty blocks this link was sent past.
+            let mut passed: Vec<BlockId> = Vec::new();
             // upstream: `while not link.target.operations:` — walk
             // through the dead-block chain.
             loop {
@@ -4171,6 +4173,12 @@ pub fn eliminate_empty_blocks(graph: &mut FunctionGraph) {
                     "the graph contains an empty infinite loop: {:?}",
                     target
                 );
+                // A ring of several empty blocks is `loop {}` behind switches
+                // that were folded.  The upstream loop has no end on one.
+                if passed.contains(&target) {
+                    break;
+                }
+                passed.push(target);
                 // upstream: `subst = dict(zip(block1.inputargs,
                 // link.args))`.
                 let link_args = graph.block(block_id).exits[exit_idx].args.clone();

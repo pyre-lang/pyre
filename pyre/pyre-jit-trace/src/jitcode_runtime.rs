@@ -6109,9 +6109,10 @@ mod tests {
     /// once `return_trace` has run, and `finally: leave(self, w_exitvalue,
     /// got_exception)`. The try body is inline in
     /// `eval_frame_plain_with_resume`, so `got_exception` is one int
-    /// register: every `ExecutionContext::leave` call takes it, and that
-    /// register is written `1` and later `0`, not left at the value it
-    /// had before the body ran.
+    /// register: every `ExecutionContext::leave` call takes it. A path that
+    /// does not run `return_trace` passes `1`, and `0` comes only from a path
+    /// that does. The test follows the jumps, because `constfold.py` puts the
+    /// constants on the links and the order of the blocks says nothing.
     ///
     /// `ExecutionContext.leave` has no `@jit.dont_look_inside`;
     /// `policy.look_inside_graph` looks inside it, so the call is an
@@ -6134,14 +6135,12 @@ mod tests {
             .expect("expected a Regular eval_frame_plain_with_resume jitcode");
         let jc = get_jitcode_by_index(idx).expect("eval_frame_plain_with_resume jitcode");
         let runtime = get_runtime_jitcode_by_index(idx);
-        let leave_consts: std::collections::HashSet<usize> = jc
+        let fnaddr_consts: std::collections::HashMap<usize, String> = jc
             .reloc_consts_i
             .iter()
             .filter_map(|desc| match &desc.kind {
-                ConstIRelocKind::FnAddr { path, .. }
-                    if path.ends_with("ExecutionContext::leave") =>
-                {
-                    Some(desc.constants_i_index)
+                ConstIRelocKind::FnAddr { path, .. } => {
+                    Some((desc.constants_i_index, path.to_string()))
                 }
                 _ => None,
             })
@@ -6163,7 +6162,7 @@ mod tests {
                     _ => None,
                 })
         };
-        let leave_callee_path = |op: &DecodedOp| -> Option<String> {
+        let inline_callee_path = |op: &DecodedOp| -> Option<String> {
             let callee = inline_callee_index(op)?;
             jitcode_index()
                 .paths
@@ -6211,50 +6210,48 @@ mod tests {
             );
             ints[0].0
         };
+        let callee_path = |i: usize| -> Option<String> {
+            let op = &ops[i];
+            if op.decoded.opname.starts_with("inline_call") {
+                return inline_callee_path(&op.decoded);
+            }
+            if !op.decoded.opname.starts_with("residual_call") {
+                return None;
+            }
+            let Some(ResolvedOperand::IntReg { reg: fnaddr, .. }) = op.operands.first() else {
+                return None;
+            };
+            let constant = |reg: u8| {
+                fnaddr_consts
+                    .get(&(reg.checked_sub(n_i)? as usize))
+                    .cloned()
+            };
+            if *fnaddr >= n_i {
+                return constant(*fnaddr);
+            }
+            let copy = ops[..i].iter().rev().find(
+                |prev| matches!(prev.result, Some(ResolvedResult::Int { reg }) if reg == *fnaddr),
+            )?;
+            match copy.operands.first() {
+                Some(ResolvedOperand::IntReg { reg, .. }) if copy.decoded.opname == "int_copy" => {
+                    constant(*reg)
+                }
+                _ => None,
+            }
+        };
         let mut got_exception_regs = std::collections::HashSet::new();
         let mut leave_sites: Vec<(usize, &'static str, String)> = Vec::new();
+        let mut return_trace_sites = std::collections::HashSet::new();
         for (i, op) in ops.iter().enumerate() {
-            if op.decoded.opname.starts_with("residual_call") {
-                let Some(ResolvedOperand::IntReg {
-                    reg: fnaddr_reg, ..
-                }) = op.operands.first()
-                else {
-                    continue;
-                };
-                let fnaddr_is_leave = ops[..i].iter().rev().find_map(|prev| match prev.result {
-                    Some(ResolvedResult::Int { reg }) if reg == *fnaddr_reg => Some(
-                        prev.decoded.opname == "int_copy"
-                            && matches!(
-                                prev.operands.first(),
-                                Some(ResolvedOperand::IntReg { reg, .. })
-                                    if *reg >= n_i
-                                        && leave_consts.contains(&((*reg - n_i) as usize))
-                            ),
-                    ),
-                    _ => None,
-                });
-                if fnaddr_is_leave != Some(true) {
-                    continue;
-                }
-                got_exception_regs.insert(take_got_exception(op));
-                leave_sites.push((
-                    op.decoded.pc,
-                    op.decoded.opname,
-                    "ExecutionContext::leave".to_string(),
-                ));
-                continue;
-            }
-            if !op.decoded.opname.starts_with("inline_call") {
-                continue;
-            }
-            let Some(path) = leave_callee_path(&op.decoded) else {
+            let Some(path) = callee_path(i) else {
                 continue;
             };
-            if !path.ends_with("ExecutionContext::leave") {
-                continue;
+            if path.ends_with("ExecutionContext::return_trace") {
+                return_trace_sites.insert(op.decoded.pc);
+            } else if path.ends_with("ExecutionContext::leave") {
+                got_exception_regs.insert(take_got_exception(op));
+                leave_sites.push((op.decoded.pc, op.decoded.opname, path));
             }
-            got_exception_regs.insert(take_got_exception(op));
-            leave_sites.push((op.decoded.pc, op.decoded.opname, path));
         }
         if leave_sites.is_empty() {
             let inline_callees: Vec<(usize, &str, Option<String>)> = ops
@@ -6264,7 +6261,7 @@ mod tests {
                     (
                         op.decoded.pc,
                         op.decoded.opname,
-                        leave_callee_path(&op.decoded),
+                        inline_callee_path(&op.decoded),
                     )
                 })
                 .collect();
@@ -6296,33 +6293,69 @@ mod tests {
              register, got {got_exception_regs:?} sites={leave_sites:?}"
         );
         let got_exception = *got_exception_regs.iter().next().unwrap();
-        let writes: Vec<(usize, Option<i64>)> = ops
-            .iter()
-            .filter(|op| {
-                matches!(op.result, Some(ResolvedResult::Int { reg }) if reg == got_exception)
-                    && op.decoded.opname == "int_copy"
-            })
-            .map(|op| (op.decoded.pc, op.operands.first().and_then(int_const)))
-            .collect();
-        let set_true = writes
-            .iter()
-            .find(|(_, value)| *value == Some(1))
-            .map(|(pc, _)| *pc);
-        let set_false = writes
-            .iter()
-            .find(|(_, value)| *value == Some(0))
-            .map(|(pc, _)| *pc);
-        match (set_true, set_false) {
-            (Some(t), Some(f)) => assert!(
-                t < f,
-                "got_exception %i{got_exception} must be cleared after it is set: \
-                 writes={writes:?} sites={leave_sites:?}"
-            ),
-            _ => panic!(
-                "got_exception %i{got_exception} must be written 1 and then 0 before \
-                 leave; writes={writes:?} sites={leave_sites:?}"
-            ),
-        }
+        assert!(
+            !return_trace_sites.is_empty(),
+            "eval_frame_plain_with_resume must call ExecutionContext::return_trace"
+        );
+        let by_pc: std::collections::HashMap<usize, &ResolvedOp> =
+            ops.iter().map(|op| (op.decoded.pc, op)).collect();
+        // The values of `got_exception` that reach a `leave` call; `None` is
+        // a value other than a constant.
+        let values_at_leave = |through_return_trace: bool| {
+            let mut values = std::collections::BTreeSet::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut work = vec![(0usize, None::<i64>)];
+            while let Some((pc, mut value)) = work.pop() {
+                if pc >= jc.code.len() || !seen.insert((pc, value)) {
+                    continue;
+                }
+                if !through_return_trace && return_trace_sites.contains(&pc) {
+                    continue;
+                }
+                if leave_sites.iter().any(|(site, ..)| *site == pc) {
+                    values.insert(value);
+                }
+                let op = by_pc[&pc];
+                if matches!(op.result, Some(ResolvedResult::Int { reg }) if reg == got_exception) {
+                    value = (op.decoded.opname == "int_copy")
+                        .then(|| op.operands.first().and_then(int_const))
+                        .flatten();
+                }
+                for operand in &op.operands {
+                    if let ResolvedOperand::Label { target } = operand {
+                        work.push((*target, value));
+                    }
+                }
+                match op.decoded.opname {
+                    "goto" | "int_return" | "ref_return" | "float_return" | "void_return"
+                    | "abort" | "abort_permanent" => {}
+                    "raise" | "reraise" => {
+                        let handler = landing_catch_handler_pc(&jc.code, op.decoded.next_pc)
+                            .expect("a whole catch_exception");
+                        work.extend(handler.map(|handler| (handler, value)));
+                    }
+                    opname => {
+                        if opname == "switch" {
+                            let arms = switch_resume_arm_targets(&jc.code, &op.decoded)
+                                .expect("the arms of a switch");
+                            work.extend(arms.into_iter().map(|arm| (arm, value)));
+                        }
+                        work.push((op.decoded.next_pc, value));
+                    }
+                }
+            }
+            values
+        };
+        assert_eq!(
+            values_at_leave(false),
+            [Some(1)].into(),
+            "a path without return_trace must pass got_exception = 1; sites={leave_sites:?}"
+        );
+        assert_eq!(
+            values_at_leave(true),
+            [Some(0), Some(1)].into(),
+            "return_trace clears got_exception on the normal path only; sites={leave_sites:?}"
+        );
     }
 
     #[test]

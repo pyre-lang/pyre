@@ -6,30 +6,34 @@
 //! The MIR front needs the folding on its own graphs before annotation: a
 //! constant arm can hold operations the annotator has no lowering for.
 //!
-//! Three differences follow from the representation:
+//! Four differences follow from the representation:
 //!
-//! - A constant is the result of a `Const*` operation here, not a
-//!   `Constant` operand.  [`fold_block`] reads those operations, so
-//!   `constant_fold_block` and `constant_diffuse` add to a table of constants
-//!   instead of replacing operands.  The operations
-//!   that are left unread go with the other dead variables
-//!   (`transform_dead_op_vars`).
-//! - The operations are the high-level ones, so [`fold_op`] evaluates
-//!   `flowspace/operation.py`'s `pyfunc` instead of a `llop`.
+//! - A constant operand is a Variable here that a `Const*` operation of the
+//!   same block defines.  A folded operation becomes such an operation if
+//!   another one reads its result.  A link gets the `Constant` itself.
+//! - The operations are the high-level ones.  [`fold_op`] evaluates the `llop`
+//!   that the rtyper makes of one for operands of these types.  It leaves out
+//!   `ptr_eq(x, x)` and `int_eq(x, x)`: `eq` does not say here that `x` is not
+//!   a float.
 //! - The front's graphs may read a variable below its block without passing it
 //!   on a link.  Rewiring needs every block to read its own inputargs, so
 //!   [`ssa_to_ssi`] runs before the first block or link is folded.
+//! - `join_blocks` is not run between the rounds: the passes behind this one
+//!   expect the block that the front ends at each call.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::flowspace::model::{ConstValue, Constant, Variable};
-use crate::flowspace::operation;
+use crate::inline::op_variable_refs;
 use crate::model::{
-    BlockId, ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, ValueType,
+    Block, BlockId, ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, SpaceOperation,
+    ValueType,
 };
 use crate::model_ssa::{is_ssi, iterblocks_of_all_entries, iterlinks_of_all_entries, ssa_to_ssi};
+use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+use crate::translator::rtyper::lltypesystem::opimpl::get_op_impl;
 
-/// The value of every Variable that is a constant on all paths.
+/// The Variables that are a `Constant` to upstream, with their values.
 type KnownConstants = HashMap<Variable, ConstValue>;
 
 /// The constants a switch or an integer operation can be decided by.
@@ -41,11 +45,115 @@ fn foldable(value: &ConstValue) -> Option<ConstValue> {
     .then(|| value.clone())
 }
 
+/// The operation that defines a constant operand.
+fn constant_op(value: &ConstValue) -> OpKind {
+    match value {
+        ConstValue::Bool(flag) => OpKind::ConstBool(*flag),
+        ConstValue::Int(n) => OpKind::ConstInt(*n),
+        ConstValue::UInt(n) => OpKind::ConstUInt(*n),
+        _ => unreachable!("not a foldable constant: {value:?}"),
+    }
+}
+
+/// `Constant(value, concretetype)`, as the operation of [`constant_op`] is
+/// read by the rtyper's adapter.
+fn constant_arg(value: &ConstValue) -> LinkArg {
+    let concretetype = match value {
+        ConstValue::Bool(_) => LowLevelType::Bool,
+        ConstValue::Int(_) => LowLevelType::Signed,
+        ConstValue::UInt(_) => LowLevelType::Unsigned,
+        _ => unreachable!("not a foldable constant: {value:?}"),
+    };
+    LinkArg::from(Constant::with_concretetype(value.clone(), concretetype))
+}
+
+/// The constant that `arg` is, if it is one.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn constant_of(arg: &LinkArg, known: &KnownConstants) -> Option<ConstValue> {
+    match arg {
+        LinkArg::Const(c) => foldable(&c.value),
+        LinkArg::Value(v) => known.get(v).cloned(),
+    }
+}
+
+/// `op(RESTYPE, *args)`
+fn llop(opname: &str, args: &[ConstValue]) -> Option<ConstValue> {
+    get_op_impl(opname)?(args)
+}
+
+/// The low-level operation of `UnaryOp { op, .. }` on this operand.
+fn fold_unary(op: &str, operand: ConstValue) -> Option<ConstValue> {
+    let unsigned = matches!(operand, ConstValue::UInt(_));
+    match op {
+        "same_as" => Some(operand),
+        "bool" => match operand {
+            ConstValue::Bool(_) => Some(operand),
+            _ if unsigned => llop("uint_is_true", &[operand]),
+            _ => llop("int_is_true", &[operand]),
+        },
+        // `IntegerRepr.rtype_neg`: `0 - x` for an unsigned x.
+        "neg" if unsigned => llop("uint_sub", &[ConstValue::UInt(0), operand]),
+        "neg" => llop("int_neg", &[operand]),
+        "invert" if unsigned => llop("uint_invert", &[operand]),
+        "invert" => llop("int_invert", &[operand]),
+        "cast_int_to_uint" | "cast_uint_to_int" => llop(op, &[operand]),
+        _ => None,
+    }
+}
+
+/// The low-level operation of `BinOp { op, .. }` on these operands, which are
+/// converted as `rint.py` converts them.
+fn fold_binary(op: &str, lhs: ConstValue, rhs: ConstValue) -> Option<ConstValue> {
+    let name = match op {
+        "eq" | "ne" | "lt" | "le" | "gt" | "ge" => op,
+        // `canonical_binop_label` spells a MIR operation `bit*`; the front's
+        // own expansions use the bare name.
+        "and" | "bitand" => "and",
+        "or" | "bitor" => "or",
+        "xor" | "bitxor" => "xor",
+        "add" | "sub" | "mul" | "lshift" | "rshift" => op,
+        // The front spells the machine operations with these names; the `llop`
+        // truncates as they do.
+        "floordiv" | "mod" => op,
+        _ => return None,
+    };
+    let is_shift = matches!(name, "lshift" | "rshift");
+    let is_unsigned = |value: &ConstValue| matches!(value, ConstValue::UInt(_));
+    let unsigned = is_unsigned(&lhs) || (!is_shift && is_unsigned(&rhs));
+    if unsigned && matches!(name, "eq" | "ne" | "lt" | "le" | "gt" | "ge") {
+        // `_rtype_compare_template` compares a signed operand with an unsigned
+        // one only if it is known to be nonnegative.
+        let negative = |value: &ConstValue| matches!(value, ConstValue::Int(n) if *n < 0);
+        if negative(&lhs) || negative(&rhs) {
+            return None;
+        }
+    }
+    let on_bools = matches!((&lhs, &rhs), (ConstValue::Bool(_), ConstValue::Bool(_)));
+    let convert = |value: ConstValue, unsigned: bool| match (value, unsigned) {
+        (value @ ConstValue::Bool(_), true) => llop("cast_bool_to_uint", &[value]),
+        (value @ ConstValue::Bool(_), false) => llop("cast_bool_to_int", &[value]),
+        (value @ ConstValue::Int(_), true) => llop("cast_int_to_uint", &[value]),
+        (value @ ConstValue::UInt(_), false) => llop("cast_uint_to_int", &[value]),
+        (value, _) => Some(value),
+    };
+    // `_rtype_template`: the count of a shift is a Signed.
+    let args = [
+        convert(lhs, unsigned)?,
+        convert(rhs, unsigned && !is_shift)?,
+    ];
+    let prefix = if unsigned { "uint" } else { "int" };
+    let result = llop(&format!("{prefix}_{name}"), &args)?;
+    if on_bools && matches!(name, "and" | "or" | "xor") {
+        return llop("int_is_true", &[result]);
+    }
+    Some(result)
+}
+
 /// The evaluation step of `fold_op_list`: the result of `kind` when every
 /// operand is a constant.
-///
-/// `floordiv`, `mod` and the shifts are absent: the front spells the
-/// truncating machine operations with those names, and `pyfunc` rounds down.
 fn fold_op(
     kind: &OpKind,
     value_of: impl Fn(&Variable) -> Option<ConstValue>,
@@ -59,38 +167,13 @@ fn fold_op(
             op,
             operand,
             result_ty,
-        } if op == "bool" => (
-            operation::pyfunc(operation::OpKind::Bool, &[&value_of(operand)?])?,
-            result_ty,
-        ),
+        } => (fold_unary(op, value_of(operand)?)?, result_ty),
         OpKind::BinOp {
             op,
             lhs,
             rhs,
             result_ty,
-        } => {
-            let op = match op.as_str() {
-                "eq" => operation::OpKind::Eq,
-                "ne" => operation::OpKind::Ne,
-                "lt" => operation::OpKind::Lt,
-                "le" => operation::OpKind::Le,
-                "gt" => operation::OpKind::Gt,
-                "ge" => operation::OpKind::Ge,
-                // `canonical_binop_label` spells a MIR operation `bit*`; the
-                // front's own expansions use the bare name.
-                "and" | "bitand" => operation::OpKind::And,
-                "or" | "bitor" => operation::OpKind::Or,
-                "xor" | "bitxor" => operation::OpKind::Xor,
-                "add" => operation::OpKind::Add,
-                "sub" => operation::OpKind::Sub,
-                "mul" => operation::OpKind::Mul,
-                _ => return None,
-            };
-            (
-                operation::pyfunc(op, &[&value_of(lhs)?, &value_of(rhs)?])?,
-                result_ty,
-            )
-        }
+        } => (fold_binary(op, value_of(lhs)?, value_of(rhs)?)?, result_ty),
         _ => return None,
     };
     let typed = match result_ty {
@@ -104,37 +187,149 @@ fn fold_op(
     typed.then_some(result)
 }
 
-/// The first half of `constant_diffuse`: after `exitswitch vexit`, `vexit` is
-/// the exit's own case on that exit.
-fn diffused_exitcase(
-    exitswitch: &Option<ExitSwitch>,
-    link: &Link,
-    v: &Variable,
-) -> Option<ConstValue> {
-    if !matches!(exitswitch, Some(ExitSwitch::Value(vexit)) if vexit == v) {
+/// What `fold_ovf_op` says about an operation on constants.
+enum FoldedOvf {
+    Result(ConstValue),
+    AlwaysOverflows,
+}
+
+/// `fold_ovf_op`, or None if `kind` is not an `_ovf` operation on constants.
+fn fold_ovf_op(
+    kind: &OpKind,
+    value_of: impl Fn(&Variable) -> Option<ConstValue>,
+) -> Option<FoldedOvf> {
+    let OpKind::BinOp { op, lhs, rhs, .. } = kind else {
         return None;
-    }
-    match link.exitcase.as_ref()? {
-        ExitCase::Bool(flag) => Some(ConstValue::Bool(*flag)),
-        ExitCase::Const(value) => foldable(value),
-        _ => None,
+    };
+    let ovfcheck = match op.as_str() {
+        "add_ovf" => i64::checked_add,
+        "sub_ovf" => i64::checked_sub,
+        "mul_ovf" => i64::checked_mul,
+        _ => return None,
+    };
+    let (ConstValue::Int(a), ConstValue::Int(b)) = (value_of(lhs)?, value_of(rhs)?) else {
+        return None;
+    };
+    Some(match ovfcheck(a, b) {
+        Some(n) => FoldedOvf::Result(ConstValue::Int(n)),
+        None => FoldedOvf::AlwaysOverflows,
+    })
+}
+
+/// The exit that an `_ovf` operation with this outcome takes, if `block` has
+/// the exits of one.  The exception is not raised then, so the exit cannot be
+/// taken if it passes on `last_exception` or `last_exc_value`.
+fn exit_for_ovf(block: &Block, folded: &FoldedOvf) -> Option<usize> {
+    let [normal, overflow] = block.exits.as_slice() else {
+        return None;
+    };
+    let is_exception = |v: &Variable| {
+        [&overflow.last_exception, &overflow.last_exc_value]
+            .into_iter()
+            .flatten()
+            .any(|extra| extra.as_variable() == Some(v))
+    };
+    match folded {
+        FoldedOvf::Result(_) => normal.exitcase.is_none().then_some(0),
+        FoldedOvf::AlwaysOverflows => {
+            let mut args = overflow.args.iter().filter_map(LinkArg::as_variable);
+            (!args.any(is_exception)).then_some(1)
+        }
     }
 }
 
-/// The constant `link` passes in position `slot`, if it passes one.
-fn link_constant(
+/// `vexit.concretetype`, from the operation that defines `vexit` or from what
+/// all links into `block` pass for it.  None if it is not a type of a foldable
+/// constant.
+fn exitswitch_type(
     graph: &FunctionGraph,
-    known: &KnownConstants,
-    source: BlockId,
-    link: &Link,
-    slot: usize,
-) -> Option<ConstValue> {
-    match link.args.get(slot)? {
-        LinkArg::Const(c) => foldable(&c.value),
-        LinkArg::Value(v) => known
-            .get(v)
-            .cloned()
-            .or_else(|| diffused_exitcase(&graph.block(source).exitswitch, link, v)),
+    entries: &[Vec<(BlockId, usize)>],
+    block: BlockId,
+    vexit: &Variable,
+) -> Option<ValueType> {
+    let mut found = None;
+    let mut seen = HashSet::new();
+    let mut pending = vec![(block, vexit.clone())];
+    while let Some((block, v)) = pending.pop() {
+        if !seen.insert((block, v.id())) {
+            continue;
+        }
+        let body = graph.block(block);
+        let defined = body
+            .operations
+            .iter()
+            .find(|op| op.result.as_ref() == Some(&v));
+        let ty = match defined.map(|op| &op.kind) {
+            Some(OpKind::UnaryOp { op, .. }) if op == "bool" => ValueType::Bool,
+            Some(OpKind::BinOp { op, .. })
+                if matches!(op.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "is_") =>
+            {
+                ValueType::Bool
+            }
+            Some(OpKind::ConstBool(_)) => ValueType::Bool,
+            Some(OpKind::ConstInt(_)) => ValueType::Int,
+            Some(OpKind::ConstUInt(_)) => ValueType::Unsigned,
+            Some(
+                OpKind::Input { ty, .. }
+                | OpKind::FieldRead { ty, .. }
+                | OpKind::ArrayRead { item_ty: ty, .. }
+                | OpKind::InteriorFieldRead { item_ty: ty, .. }
+                | OpKind::RawLoad { item_ty: ty, .. }
+                | OpKind::BinOp { result_ty: ty, .. }
+                | OpKind::UnaryOp { result_ty: ty, .. }
+                | OpKind::Call { result_ty: ty, .. }
+                | OpKind::IndirectCall { result_ty: ty, .. },
+            ) => ty.clone(),
+            Some(_) => return None,
+            None => {
+                let slot = body.inputargs.iter().position(|arg| *arg == v)?;
+                if entries[block.0].is_empty() {
+                    return None;
+                }
+                for &(source, exit) in &entries[block.0] {
+                    match &graph.block(source).exits[exit].args[slot] {
+                        LinkArg::Value(passed) => pending.push((source, passed.clone())),
+                        LinkArg::Const(c) => {
+                            let ty = match foldable(&c.value)? {
+                                ConstValue::Bool(_) => ValueType::Bool,
+                                ConstValue::UInt(_) => ValueType::Unsigned,
+                                _ => ValueType::Int,
+                            };
+                            if found.get_or_insert_with(|| ty.clone()) != &ty {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+        if !matches!(ty, ValueType::Bool | ValueType::Int | ValueType::Unsigned)
+            || found.get_or_insert_with(|| ty.clone()) != &ty
+        {
+            return None;
+        }
+    }
+    found
+}
+
+/// `Constant(link.llexitcase, vexit.concretetype)` for an exit of a switch on a
+/// variable of type `ty`.  A `SwitchInt` case has the signedness of the MIR
+/// scalar, which is not that of `vexit` where a fieldless enum is a Signed.
+/// Only a Bool is switched on with `ExitCase::Bool` (`set_branch`).
+fn exitcase_constant(link: &Link, ty: Option<&ValueType>) -> Option<ConstValue> {
+    let case = match link.exitcase.as_ref()? {
+        ExitCase::Bool(flag) => return Some(ConstValue::Bool(*flag)),
+        ExitCase::Const(ConstValue::Bool(flag)) => i64::from(*flag),
+        ExitCase::Const(ConstValue::Int(n)) => *n,
+        ExitCase::Const(ConstValue::UInt(n)) => *n as i64,
+        _ => return None,
+    };
+    match ty? {
+        ValueType::Bool => Some(ConstValue::Bool(case != 0)),
+        ValueType::Int => Some(ConstValue::Int(case)),
+        ValueType::Unsigned => Some(ConstValue::UInt(case as u64)),
+        _ => None,
     }
 }
 
@@ -149,59 +344,143 @@ fn entry_links(graph: &FunctionGraph) -> Vec<Vec<(BlockId, usize)>> {
     entries
 }
 
-/// `constant_fold_block`, up to its exitswitch: the results of `block` that
-/// are constants.
+/// `constant_fold_block`, up to its exits: the operations of `block` that have
+/// a constant result become that constant.  Adds their results to `constants`.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn fold_block(graph: &FunctionGraph, known: &mut KnownConstants, block: BlockId) {
-    for op in &graph.block(block).operations {
+fn fold_block(
+    graph: &mut FunctionGraph,
+    known: &mut KnownConstants,
+    block: BlockId,
+    constants: &mut Vec<Variable>,
+) {
+    let block = graph.block_mut(block);
+    let mut operations = block.operations.as_mut_slice();
+    if matches!(block.exitswitch, Some(ExitSwitch::LastException))
+        && let [before @ .., _raising] = operations
+    {
+        operations = before;
+    }
+    for op in operations {
         if let Some(result) = &op.result
             && !known.contains_key(result)
             && let Some(value) = fold_op(&op.kind, |v| known.get(v).cloned())
         {
+            let constant = constant_op(&value);
+            if op.kind != constant {
+                op.kind = constant;
+                constants.push(result.clone());
+            }
             known.insert(result.clone(), value);
         }
     }
 }
 
-/// The second half of `constant_diffuse` for one block: its inputargs that
-/// are the same constant on all `links`.  Returns whether there is a new one.
+/// The end of `constant_fold_block`: `[constants.get(v, v) for v in link.args]`
+/// for the exits of `block`.  A constant that nothing reads then is not an
+/// operand of the block, so its operation goes.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn diffuse_into_block(
-    graph: &FunctionGraph,
-    known: &mut KnownConstants,
-    links: &[(BlockId, usize)],
+fn pass_constants(
+    graph: &mut FunctionGraph,
+    known: &KnownConstants,
     block: BlockId,
-) -> bool {
-    if block == graph.startblock || links.is_empty() {
-        return false;
+    constants: &[Variable],
+) {
+    if constants.is_empty() {
+        return;
     }
-    let mut diffuse = Vec::new();
-    for (slot, inputarg) in graph.block(block).inputargs.iter().enumerate() {
-        if known.contains_key(inputarg) {
-            continue;
-        }
-        let mut constants = links.iter().map(|&(source, exit)| {
-            let link = &graph.block(source).exits[exit];
-            link_constant(graph, known, source, link, slot)
-        });
-        if let Some(Some(first)) = constants.next()
-            && constants.all(|other| other.as_ref() == Some(&first))
+    let block = graph.block_mut(block);
+    for arg in block.exits.iter_mut().flat_map(|link| &mut link.args) {
+        if let LinkArg::Value(v) = arg
+            && constants.contains(v)
         {
-            diffuse.push((inputarg.clone(), first));
+            *arg = constant_arg(&known[v]);
         }
     }
-    let found = !diffuse.is_empty();
-    known.extend(diffuse);
-    found
+    let mut read: HashSet<Variable> = block
+        .operations
+        .iter()
+        .flat_map(|op| op_variable_refs(&op.kind))
+        .collect();
+    let passed = block.exits.iter().flat_map(|link| &link.args);
+    read.extend(passed.filter_map(LinkArg::as_variable).cloned());
+    if let Some(ExitSwitch::Value(vexit)) = &block.exitswitch {
+        read.insert(vexit.clone());
+    }
+    block.operations.retain(|op| match &op.result {
+        Some(result) => read.contains(result) || !known.contains_key(result),
+        None => true,
+    });
 }
 
-/// Every constant of the graph, to a fixpoint.
+/// `same_as [value]` at the beginning of `block`, whose inputarg `v` was
+/// removed.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn define_constant(
+    graph: &mut FunctionGraph,
+    known: &mut KnownConstants,
+    block: BlockId,
+    v: Variable,
+    value: ConstValue,
+) {
+    let kind = constant_op(&value);
+    known.insert(v.clone(), value);
+    let operations = &mut graph.block_mut(block).operations;
+    // An inputarg may have an `OpKind::Input` for its type.
+    match operations
+        .iter_mut()
+        .find(|op| op.result.as_ref() == Some(&v))
+    {
+        Some(input) => input.kind = kind,
+        None => operations.insert(
+            0,
+            SpaceOperation {
+                result: Some(v),
+                kind,
+            },
+        ),
+    }
+}
+
+/// The positions of `block`'s inputargs that are the same constant on all
+/// `links`, with it.  `constant` is what a link passes there.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn constant_inputargs(
+    graph: &FunctionGraph,
+    links: &[(BlockId, usize)],
+    block: BlockId,
+    constant: impl Fn(BlockId, &Link, usize) -> Option<ConstValue>,
+) -> Vec<(usize, ConstValue)> {
+    if block == graph.startblock || links.is_empty() {
+        return Vec::new();
+    }
+    let same_constant = |slot: usize| {
+        let mut constants = links
+            .iter()
+            .map(|&(source, exit)| constant(source, &graph.block(source).exits[exit], slot));
+        let first = constants.next()??;
+        constants
+            .all(|other| other.as_ref() == Some(&first))
+            .then_some((slot, first))
+    };
+    (0..graph.block(block).inputargs.len())
+        .filter_map(same_constant)
+        .collect()
+}
+
+/// Every constant of the graph, to a fixpoint, without writing them into it.
+/// This also reads a graph that is not in SSI form.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -212,8 +491,28 @@ fn known_constants(graph: &FunctionGraph) -> KnownConstants {
     loop {
         let before = known.len();
         for block in &graph.blocks {
-            diffuse_into_block(graph, &mut known, &entries[block.id.0], block.id);
-            fold_block(graph, &mut known, block.id);
+            let passed = |source: BlockId, link: &Link, slot: usize| {
+                let arg = &link.args[slot];
+                constant_of(arg, &known).or_else(|| match &graph.block(source).exitswitch {
+                    Some(ExitSwitch::Value(vexit)) if arg.as_variable() == Some(vexit) => {
+                        let ty = exitswitch_type(graph, &entries, source, vexit);
+                        exitcase_constant(link, ty.as_ref())
+                    }
+                    _ => None,
+                })
+            };
+            let same = constant_inputargs(graph, &entries[block.id.0], block.id, passed);
+            for (slot, value) in same {
+                known.entry(block.inputargs[slot].clone()).or_insert(value);
+            }
+            for op in &block.operations {
+                if let Some(result) = &op.result
+                    && !known.contains_key(result)
+                    && let Some(value) = fold_op(&op.kind, |v| known.get(v).cloned())
+                {
+                    known.insert(result.clone(), value);
+                }
+            }
         }
         if known.len() == before {
             return known;
@@ -221,45 +520,75 @@ fn known_constants(graph: &FunctionGraph) -> KnownConstants {
     }
 }
 
-/// `constant_diffuse`, one pass over the blocks.  Returns whether it found a
-/// constant.
-///
-/// Upstream writes a constant into the link or the block, so it finds each
-/// one once.  The front's graphs have no `concretetype` for the `Constant`
-/// yet: an inputarg that upstream removes is added to `known` instead, and
-/// `diffused_exits` has the exits on which it replaces `vexit`.
+/// `constant_diffuse`.  Returns whether it diffused a constant.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn constant_diffuse(
-    graph: &FunctionGraph,
-    known: &mut KnownConstants,
-    diffused_exits: &mut HashSet<(BlockId, usize)>,
-) -> bool {
+fn constant_diffuse(graph: &mut FunctionGraph, known: &mut KnownConstants) -> bool {
     let mut found = false;
     let blocks = iterblocks_of_all_entries(graph);
+    // After `exitswitch vexit`, replace `vexit` with the corresponding
+    // constant if it also appears on the outgoing links.
+    let entries = entry_links(graph);
     for &source in &blocks {
         let block = graph.block(source);
-        for (exit, link) in block.exits.iter().enumerate() {
-            let passes_vexit = link.args.iter().any(|arg| {
-                matches!(arg, LinkArg::Value(v)
-                    if diffused_exitcase(&block.exitswitch, link, v).is_some())
-            });
-            if passes_vexit {
-                found |= diffused_exits.insert((source, exit));
+        let Some(ExitSwitch::Value(vexit)) = &block.exitswitch else {
+            continue;
+        };
+        let mut passed = block.exits.iter().flat_map(|link| &link.args);
+        if !passed.any(|arg| arg.as_variable() == Some(vexit)) {
+            continue;
+        }
+        let ty = exitswitch_type(graph, &entries, source, vexit);
+        let block = graph.block_mut(source);
+        let Some(ExitSwitch::Value(vexit)) = &block.exitswitch else {
+            continue;
+        };
+        for link in &mut block.exits {
+            let Some(value) = exitcase_constant(link, ty.as_ref()) else {
+                continue;
+            };
+            for arg in &mut link.args {
+                if arg.as_variable() == Some(vexit) {
+                    *arg = constant_arg(&value);
+                    found = true;
+                }
             }
         }
     }
-    let entries = entry_links(graph);
+    // If the same constants appear at the same positions in all links into a
+    // block remove them from the links, remove the corresponding inputargs and
+    // define them at the beginning of the block.
+    let mut folded = Vec::new();
     for block in blocks {
         if graph.block(block).exits.is_empty() {
             continue;
         }
-        if diffuse_into_block(graph, known, &entries[block.0], block) {
-            fold_block(graph, known, block);
-            found = true;
+        let links = &entries[block.0];
+        let diffuse = constant_inputargs(graph, links, block, |_, link, slot| {
+            constant_of(&link.args[slot], known)
+        });
+        if diffuse.is_empty() {
+            continue;
         }
+        let mut constants = Vec::new();
+        for (slot, value) in diffuse.into_iter().rev() {
+            for &(source, exit) in links {
+                graph.block_mut(source).exits[exit].args.remove(slot);
+            }
+            let v = graph.block_mut(block).inputargs.remove(slot);
+            constants.push(v.clone());
+            define_constant(graph, known, block, v, value);
+        }
+        fold_block(graph, known, block, &mut constants);
+        pass_constants(graph, known, block, &constants);
+        folded.push((block, constants));
+        found = true;
+    }
+    // The entry map still has the exits that a folded switch drops.
+    for (block, mut constants) in folded {
+        fold_exits(graph, known, block, &mut constants);
     }
     found
 }
@@ -314,6 +643,17 @@ fn exit_for_switch_constant(
     }
 }
 
+/// `block.recloseblock(link)` with the link of an exit that is always taken.
+fn close_with_exit(block: &mut Block, exit: usize) {
+    let mut taken = block.exits.swap_remove(exit);
+    taken.exitcase = None;
+    taken.llexitcase = None;
+    taken.last_exception = None;
+    taken.last_exc_value = None;
+    block.exits = vec![taken];
+    block.exitswitch = None;
+}
+
 /// The exitswitch half of `constant_fold_block`: a block whose switch is a
 /// constant keeps the exit it selects, as an unconditional link.  The
 /// disconnected arms are left to
@@ -321,33 +661,77 @@ fn exit_for_switch_constant(
 /// Returns the number of folded switches.
 pub fn fold_constant_exitswitch(graph: &mut FunctionGraph) -> usize {
     let known = known_constants(graph);
-    fold_known_exitswitches(graph, &known)
+    let blocks = 0..graph.blocks.len();
+    blocks
+        .filter(|&block| fold_switch(graph, &known, BlockId(block)))
+        .count()
 }
 
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn fold_known_exitswitches(graph: &mut FunctionGraph, known: &KnownConstants) -> usize {
-    let mut folded = 0;
-    for idx in 0..graph.blocks.len() {
-        let block = &graph.blocks[idx];
-        let Some(ExitSwitch::Value(vexit)) = &block.exitswitch else {
-            continue;
-        };
-        let Some(value) = known.get(vexit) else {
-            continue;
-        };
-        let Some(chosen) = exit_for_switch_constant(graph, block.id, value) else {
-            continue;
-        };
-        let block = &mut graph.blocks[idx];
-        let mut taken = block.exits.swap_remove(chosen);
-        taken.exitcase = None;
-        taken.llexitcase = None;
-        block.exits = vec![taken];
-        block.exitswitch = None;
-        folded += 1;
+fn fold_switch(graph: &mut FunctionGraph, known: &KnownConstants, block: BlockId) -> bool {
+    let Some(ExitSwitch::Value(vexit)) = &graph.block(block).exitswitch else {
+        return false;
+    };
+    let chosen = known
+        .get(vexit)
+        .and_then(|value| exit_for_switch_constant(graph, block, value));
+    if let Some(chosen) = chosen {
+        close_with_exit(graph.block_mut(block), chosen);
+    }
+    chosen.is_some()
+}
+
+/// `fold_op_list` for an `_ovf` operation that ends `block`: the operation
+/// goes, and so does the exit that is not taken.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn fold_ovf_exit(
+    graph: &mut FunctionGraph,
+    known: &mut KnownConstants,
+    block: BlockId,
+    constants: &mut Vec<Variable>,
+) -> bool {
+    let block = graph.block_mut(block);
+    if !matches!(block.exitswitch, Some(ExitSwitch::LastException)) {
+        return false;
+    }
+    let Some(op) = block.operations.last() else {
+        return false;
+    };
+    let Some(folded) = fold_ovf_op(&op.kind, |v| known.get(v).cloned()) else {
+        return false;
+    };
+    let Some(exit) = exit_for_ovf(block, &folded) else {
+        return false;
+    };
+    if let (FoldedOvf::Result(value), Some(result)) = (folded, op.result.clone()) {
+        constants.push(result.clone());
+        known.insert(result, value);
+    }
+    block.operations.pop();
+    close_with_exit(block, exit);
+    true
+}
+
+/// The exits of `block` once its operations are folded.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn fold_exits(
+    graph: &mut FunctionGraph,
+    known: &mut KnownConstants,
+    block: BlockId,
+    constants: &mut Vec<Variable>,
+) -> bool {
+    let folded = fold_switch(graph, known, block) || fold_ovf_exit(graph, known, block, constants);
+    if folded {
+        pass_constants(graph, known, block, constants);
     }
     folded
 }
@@ -356,7 +740,7 @@ fn fold_known_exitswitches(graph: &mut FunctionGraph, known: &KnownConstants) ->
 enum FoldedLink {
     /// `rewire_link_for_known_exitswitch`: `link.target` does nothing but
     /// switch on a constant of the link, so the link goes to this target with
-    /// these args.
+    /// these args.  The same for a lone `_ovf` operation on constants.
     Rewire(BlockId, Vec<LinkArg>),
     /// They decide the operations before this position.
     Split(usize, HashMap<Variable, LinkArg>),
@@ -394,9 +778,7 @@ fn prepare_constant_fold_link(
     let block = graph.block(link.target);
     let mut values = KnownConstants::new();
     for (slot, inputarg) in block.inputargs.iter().enumerate() {
-        if !known.contains_key(inputarg)
-            && let Some(value) = link_constant(graph, known, source, link, slot)
-        {
+        if let Some(value) = constant_of(&link.args[slot], known) {
             values.insert(inputarg.clone(), value);
         }
     }
@@ -408,8 +790,12 @@ fn prepare_constant_fold_link(
 
     // `fold_op_list(block, constants, exit_early=True)`
     let mut operations = block.operations.as_slice();
-    if matches!(block.exitswitch, Some(ExitSwitch::LastException)) {
-        operations = &operations[..operations.len() - 1];
+    let mut raising = None;
+    if matches!(block.exitswitch, Some(ExitSwitch::LastException))
+        && let [before @ .., last] = operations
+    {
+        operations = before;
+        raising = Some(last);
     }
     let mut folded_count = 0;
     let mut position = 0;
@@ -417,8 +803,8 @@ fn prepare_constant_fold_link(
         let Some(result) = &op.result else {
             break;
         };
-        // An operation that is constant on every link is an operand to
-        // upstream; passing over it folds nothing.
+        // The definition of a constant is an operand to upstream; passing over
+        // it folds nothing.
         let value = match known.get(result) {
             Some(value) => value.clone(),
             None => {
@@ -430,9 +816,7 @@ fn prepare_constant_fold_link(
                 value
             }
         };
-        let mut constant = Constant::new(value.clone());
-        constant.concretetype = result.concretetype();
-        constants.insert(result.clone(), LinkArg::from(constant));
+        constants.insert(result.clone(), constant_arg(&value));
         values.insert(result.clone(), value);
         position += 1;
     }
@@ -440,14 +824,26 @@ fn prepare_constant_fold_link(
     if folded_count > 0 {
         return Some(FoldedLink::Split(position, constants));
     }
-    // Nothing to fold: only an exitswitch is left to try.
-    let Some(ExitSwitch::Value(vexit)) = &block.exitswitch else {
-        return None;
-    };
-    if position < block.operations.len() {
+    // Nothing to fold: only the exits are left to try.
+    if position < operations.len() {
         return None;
     }
-    let next = &block.exits[exit_for_switch_constant(graph, block.id, values.get(vexit)?)?];
+    let exit = match (&block.exitswitch, raising) {
+        (Some(ExitSwitch::Value(vexit)), _) => {
+            exit_for_switch_constant(graph, block.id, values.get(vexit)?)?
+        }
+        (_, Some(op)) => {
+            let value_of = |v: &Variable| values.get(v).or_else(|| known.get(v)).cloned();
+            let folded = fold_ovf_op(&op.kind, value_of)?;
+            let exit = exit_for_ovf(block, &folded)?;
+            if let (FoldedOvf::Result(value), Some(result)) = (folded, &op.result) {
+                constants.insert(result.clone(), constant_arg(&value));
+            }
+            exit
+        }
+        _ => return None,
+    };
+    let next = &block.exits[exit];
     complete_constants(graph, link, &mut constants);
     Some(FoldedLink::Rewire(
         next.target,
@@ -474,7 +870,7 @@ type Split = (usize, (BlockId, usize), HashMap<Variable, LinkArg>);
 
 /// What one round of [`constant_fold_links`] did.
 struct FoldedLinks {
-    /// A link was sent past a switch.
+    /// A link was sent past a switch or an `_ovf` operation.
     rewired: bool,
     /// `splitblocks` was not empty: an operation was folded.
     split: bool,
@@ -486,11 +882,7 @@ struct FoldedLinks {
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn constant_fold_links(
-    graph: &mut FunctionGraph,
-    known: &mut KnownConstants,
-    diffused_exits: &mut HashSet<(BlockId, usize)>,
-) -> FoldedLinks {
+fn constant_fold_links(graph: &mut FunctionGraph, known: &mut KnownConstants) -> FoldedLinks {
     let mut rewired = false;
     let mut split = false;
     let mut splitblocks: Vec<(BlockId, Vec<Split>)> = Vec::new();
@@ -514,13 +906,13 @@ fn constant_fold_links(
             }
         }
     }
-    rewire_links(graph, known, diffused_exits, splitblocks);
+    rewire_links(graph, known, splitblocks);
     FoldedLinks { rewired, split }
 }
 
 /// `rewire_links`: the incoming links of a block may split it at different
-/// positions, so it is split gradually, from the end.  What was diffused into
-/// a block goes with the part it is split into.
+/// positions, so it is split gradually, from the end.  Both parts have the
+/// constants of the block as operands, so none is passed between them.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -528,7 +920,6 @@ fn constant_fold_links(
 fn rewire_links(
     graph: &mut FunctionGraph,
     known: &mut KnownConstants,
-    diffused_exits: &mut HashSet<(BlockId, usize)>,
     splitblocks: Vec<(BlockId, Vec<Split>)>,
 ) {
     // A split moves the exits of a block to its second part.
@@ -540,19 +931,17 @@ fn rewire_links(
             if position < current.operations.len() || current.exitswitch.is_some() {
                 let rest = crate::unsimplify::split_block(graph, block, position, None);
                 moved.entry(block).or_insert(rest);
-                for exit in 0..graph.block(rest).exits.len() {
-                    if diffused_exits.remove(&(block, exit)) {
-                        diffused_exits.insert((rest, exit));
+                let mut constants = Vec::new();
+                for slot in (0..graph.block(rest).inputargs.len()).rev() {
+                    let passed = &mut graph.block_mut(block).exits[0].args;
+                    if let Some(value) = constant_of(&passed[slot], known) {
+                        passed.remove(slot);
+                        let v = graph.block_mut(rest).inputargs.remove(slot);
+                        constants.push(v.clone());
+                        define_constant(graph, known, rest, v, value);
                     }
                 }
-                let passed = &graph.block(block).exits[0].args;
-                for (arg, inputarg) in passed.iter().zip(&graph.block(rest).inputargs) {
-                    if let LinkArg::Value(v) = arg
-                        && let Some(value) = known.get(v).cloned()
-                    {
-                        known.insert(inputarg.clone(), value);
-                    }
-                }
+                pass_constants(graph, known, rest, &constants);
             }
             // The exits of a block that was itself split are in the part that
             // the first split took off its end.
@@ -572,9 +961,9 @@ fn rewire_links(
 }
 
 /// `constant_fold_graph`: fold inside the blocks, then along the links, until
-/// a round neither diffuses a constant nor folds an operation.  A switch that
-/// a link was sent past does not start another round.  Returns whether
-/// anything changed.
+/// a round neither diffuses a constant nor folds an operation.  A link that was
+/// sent past the exits of a block does not start another round.  Returns
+/// whether anything was folded.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -594,8 +983,7 @@ pub fn constant_fold_graph(graph: &mut FunctionGraph) -> bool {
         changed = true;
     }
     while !ssi {
-        let known = known_constants(graph);
-        if fold_known_exitswitches(graph, &known) == 0 {
+        if fold_constant_exitswitch(graph) == 0 {
             return changed;
         }
         changed = true;
@@ -605,18 +993,17 @@ pub fn constant_fold_graph(graph: &mut FunctionGraph) -> bool {
     }
     let mut known = KnownConstants::new();
     for block in iterblocks_of_all_entries(graph) {
-        fold_block(graph, &mut known, block);
+        let mut constants = Vec::new();
+        fold_block(graph, &mut known, block, &mut constants);
+        pass_constants(graph, &known, block, &constants);
+        changed |= !constants.is_empty();
+        changed |= fold_exits(graph, &mut known, block, &mut constants);
     }
-    if fold_known_exitswitches(graph, &known) > 0 {
-        changed = true;
-        remove_folded_paths(graph);
-    }
-    let mut diffused_exits = HashSet::new();
+    remove_folded_paths(graph);
     loop {
-        let diffused = constant_diffuse(graph, &mut known, &mut diffused_exits);
-        let switches = fold_known_exitswitches(graph, &known);
-        let links = constant_fold_links(graph, &mut known, &mut diffused_exits);
-        if switches > 0 || links.rewired || links.split {
+        let diffused = constant_diffuse(graph, &mut known);
+        let links = constant_fold_links(graph, &mut known);
+        if diffused || links.rewired || links.split {
             changed = true;
             remove_folded_paths(graph);
         }
@@ -859,20 +1246,24 @@ mod tests {
             assert_eq!(graph.block(ok).exits[0].target, drop_block);
             assert_eq!(graph.block(err).exits[0].target, graph.returnblock);
             let block = graph.block(drop_block);
-            let operand = block
+            let defined = block
                 .operations
                 .iter()
-                .find(|op| op.result.as_ref() == Some(&used))
-                .and_then(|op| match &op.kind {
-                    OpKind::UnaryOp { operand, .. } => Some(operand),
-                    _ => None,
-                })
-                .unwrap();
-            let slot = block.inputargs.iter().position(|v| v == operand).unwrap();
-            match &graph.block(ok).exits[0].args[slot] {
-                LinkArg::Value(v) => assert!(!read_the_bool && *v == ok_value),
-                LinkArg::Const(c) => assert!(read_the_bool && c.value == ConstValue::Bool(true)),
+                .find(|op| op.result.as_ref() == Some(&used));
+            if read_the_bool {
+                // The one link into the block passes a constant.
+                assert_eq!(defined, None, "nothing reads the folded result");
+                assert_eq!(block.inputargs.len(), 1);
+                continue;
             }
+            let Some(OpKind::UnaryOp { operand, .. }) = defined.map(|op| &op.kind) else {
+                panic!("the read is not folded");
+            };
+            let slot = block.inputargs.iter().position(|v| v == operand).unwrap();
+            assert_eq!(
+                graph.block(ok).exits[0].args[slot],
+                LinkArg::Value(ok_value)
+            );
         }
     }
 
@@ -943,17 +1334,19 @@ mod tests {
     /// An exit that passes the switched value on gets the folded value.
     #[test]
     fn a_folded_operation_is_passed_on_as_a_constant() {
-        let (mut graph, [ok, err], join, _, _) = drop_flag_join();
+        let (mut graph, [ok, err], join, drop_block, _) = drop_flag_join();
         let truth = graph.block(join).operations[0].result.clone().unwrap();
         for exit in &mut graph.block_mut(join).exits {
             exit.args = vec![LinkArg::Value(truth.clone())];
         }
         assert!(constant_fold_graph(&mut graph));
-        for (arm, expected) in [(ok, true), (err, false)] {
-            let [LinkArg::Const(passed)] = graph.block(arm).exits[0].args.as_slice() else {
-                panic!("the folded bool is passed as a constant");
-            };
-            assert_eq!(passed.value, ConstValue::Bool(expected));
+        // The one link into the drop block passes true, so that is a constant
+        // of the block.
+        assert_eq!(graph.block(ok).exits[0].target, drop_block);
+        assert!(graph.block(ok).exits[0].args.is_empty());
+        for (block, expected) in [(drop_block, true), (err, false)] {
+            let passed = &graph.block(block).exits[0].args;
+            assert_eq!(*passed, vec![constant_arg(&ConstValue::Bool(expected))]);
         }
     }
 
@@ -1033,19 +1426,177 @@ mod tests {
         assert_eq!(passed.value, ConstValue::Int(4));
     }
 
-    /// The front's `floordiv` truncates, which `pyfunc` does not.
+    /// Every operation is evaluated as the `llop` the rtyper makes of it.
     #[test]
-    fn a_truncating_division_is_not_folded() {
+    fn an_operation_is_evaluated_as_its_llop() {
+        use ConstValue::{Bool, Int, UInt};
+        for (op, lhs, rhs, expected) in [
+            // `intmask` and `r_uint` wrap.
+            ("add", Int(i64::MAX), Int(1), Some(Int(i64::MIN))),
+            ("sub", UInt(0), UInt(1), Some(UInt(u64::MAX))),
+            ("mul", Int(i64::MIN), Int(-1), Some(Int(i64::MIN))),
+            // The machine division truncates.
+            ("floordiv", Int(-7), Int(2), Some(Int(-3))),
+            ("mod", Int(-7), Int(2), Some(Int(-1))),
+            (
+                "floordiv",
+                UInt(u64::MAX),
+                UInt(2),
+                Some(UInt(u64::MAX / 2)),
+            ),
+            ("floordiv", Int(1), Int(0), None),
+            ("mod", UInt(1), UInt(0), None),
+            ("floordiv", Int(i64::MIN), Int(-1), None),
+            // A MIR shift count has its own type.
+            ("lshift", UInt(1), Int(63), Some(UInt(1 << 63))),
+            ("rshift", Int(-8), UInt(1), Some(Int(-4))),
+            ("rshift", UInt(u64::MAX), Int(63), Some(UInt(1))),
+            ("lshift", Int(1), Int(-1), None),
+            ("bitand", Bool(true), Bool(false), Some(Bool(false))),
+            ("bitxor", Bool(true), Bool(false), Some(Bool(true))),
+            ("eq", Bool(true), Bool(true), Some(Bool(true))),
+            ("lt", UInt(1), UInt(u64::MAX), Some(Bool(true))),
+            ("lt", UInt(1), Int(2), Some(Bool(true))),
+            ("lt", UInt(1), Int(-1), None),
+            ("add_ovf", Int(1), Int(1), None),
+        ] {
+            let label = format!("{op} {lhs:?} {rhs:?}");
+            assert_eq!(fold_binary(op, lhs, rhs), expected, "{label}");
+        }
+        for (op, operand, expected) in [
+            ("bool", Int(2), Some(Bool(true))),
+            ("bool", UInt(0), Some(Bool(false))),
+            ("neg", Int(i64::MIN), Some(Int(i64::MIN))),
+            ("neg", UInt(1), Some(UInt(u64::MAX))),
+            ("invert", Int(0), Some(Int(-1))),
+            ("invert", UInt(0), Some(UInt(u64::MAX))),
+            ("invert", Bool(true), None),
+            ("cast_int_to_uint", Int(-1), Some(UInt(u64::MAX))),
+            ("cast_uint_to_int", UInt(u64::MAX), Some(Int(-1))),
+        ] {
+            let label = format!("{op} {operand:?}");
+            assert_eq!(fold_unary(op, operand), expected, "{label}");
+        }
+    }
+
+    /// End `block` with `op(lhs, rhs)` and the exits of an `_ovf` operation:
+    /// the result goes to the returnblock, `overflow` gets no argument.
+    fn close_with_ovf(
+        graph: &mut FunctionGraph,
+        block: BlockId,
+        op: &str,
+        lhs: &Variable,
+        rhs: &Variable,
+        overflow: BlockId,
+    ) {
+        let result = push(graph, block, binop(op, lhs, rhs, ValueType::Int));
+        let case = ExitCase::Const(ConstValue::builtin("OverflowError"));
+        let exits = vec![
+            Link::from_variables(graph, vec![result], graph.returnblock, None),
+            Link::from_variables(graph, vec![], overflow, Some(case)),
+        ];
+        graph.set_control_flow_metadata(block, Some(ExitSwitch::LastException), exits);
+    }
+
+    /// `test_fold_ovf` (`test_constfold.py`): the operation goes and one exit
+    /// is left, in the block itself and along one path into it.
+    #[test]
+    fn an_overflow_check_of_constants_takes_one_exit() {
+        for (op, operand, expected) in [
+            ("add_ovf", 4, Some(7)),
+            ("sub_ovf", 4, Some(-1)),
+            ("mul_ovf", 4, Some(12)),
+            ("add_ovf", i64::MAX, None),
+        ] {
+            for along_one_path in [false, true] {
+                let (mut graph, [known, unknown], join, arg) = integer_join();
+                if !along_one_path {
+                    let three = push(&mut graph, unknown, OpKind::ConstInt(3));
+                    graph.block_mut(unknown).exits[0].args = vec![LinkArg::Value(three)];
+                }
+                let overflow = graph.create_block();
+                let failed = push(&mut graph, overflow, effect());
+                graph.set_goto(overflow, graph.returnblock, vec![failed]);
+                let operand = push(&mut graph, join, OpKind::ConstInt(operand));
+                close_with_ovf(&mut graph, join, op, &arg, &operand, overflow);
+                assert!(constant_fold_graph(&mut graph));
+                let [exit] = graph.block(known).exits.as_slice() else {
+                    panic!("one exit");
+                };
+                match expected {
+                    Some(n) => {
+                        assert_eq!(exit.target, graph.returnblock);
+                        assert_eq!(exit.args, vec![constant_arg(&ConstValue::Int(n))]);
+                    }
+                    None => assert_eq!((exit.target, exit.args.len()), (overflow, 0)),
+                }
+                assert!(exit.exitcase.is_none() && exit.last_exception.is_none());
+                assert_eq!(graph.block(join).exits.is_empty(), !along_one_path);
+            }
+        }
+    }
+
+    /// An exit that passes the exception on needs it to be raised.
+    #[test]
+    fn an_overflow_exit_that_reads_the_exception_is_kept() {
         let (mut graph, [known, _], join, arg) = integer_join();
-        let two = push(&mut graph, join, OpKind::ConstInt(2));
-        let half = push(
+        let (overflow, _) = graph.create_block_with_arg_vars(1);
+        let failed = push(&mut graph, overflow, effect());
+        graph.set_goto(overflow, graph.returnblock, vec![failed]);
+        let max = push(&mut graph, join, OpKind::ConstInt(i64::MAX));
+        let etype = graph.alloc_value_var();
+        let result = push(
             &mut graph,
             join,
-            binop("floordiv", &arg, &two, ValueType::Int),
+            binop("add_ovf", &arg, &max, ValueType::Int),
         );
-        graph.set_goto(join, graph.returnblock, vec![half]);
+        let case = ExitCase::Const(ConstValue::builtin("OverflowError"));
+        let mut raised = Link::from_variables(&graph, vec![etype.clone()], overflow, Some(case));
+        raised.last_exception = Some(LinkArg::Value(etype));
+        let normal = Link::from_variables(&graph, vec![result], graph.returnblock, None);
+        graph.set_control_flow_metadata(
+            join,
+            Some(ExitSwitch::LastException),
+            vec![normal, raised],
+        );
         assert!(!constant_fold_graph(&mut graph));
         assert_eq!(graph.block(known).exits[0].target, join);
+        assert_eq!(graph.block(join).exits.len(), 2);
+    }
+
+    /// `constant_diffuse` removes the inputarg and its link args.  The block
+    /// has an operation for the constant only if an operation reads it.
+    #[test]
+    fn a_diffused_constant_is_not_an_inputarg() {
+        for read in [false, true] {
+            let (mut graph, [known, unknown], join, arg) = integer_join();
+            let three = push(&mut graph, unknown, OpKind::ConstInt(3));
+            graph.block_mut(unknown).exits[0].args = vec![LinkArg::Value(three)];
+            if read {
+                push(
+                    &mut graph,
+                    join,
+                    binop("concat", &arg, &arg, ValueType::Int),
+                );
+            } else {
+                push(&mut graph, join, effect());
+            }
+            graph.set_goto(join, graph.returnblock, vec![arg.clone()]);
+            assert!(constant_fold_graph(&mut graph));
+            assert!(is_ssi(&graph));
+            assert!(graph.block(join).inputargs.is_empty());
+            for arm in [known, unknown] {
+                assert!(graph.block(arm).exits[0].args.is_empty());
+            }
+            let defined = graph
+                .block(join)
+                .operations
+                .iter()
+                .any(|op| op.result.as_ref() == Some(&arg) && op.kind == OpKind::ConstInt(3));
+            assert_eq!(defined, read);
+            let passed = &graph.block(join).exits[0].args;
+            assert_eq!(*passed, vec![constant_arg(&ConstValue::Int(3))]);
+        }
     }
 
     /// `loop {}` over a constant flag has no exit to go to.
@@ -1251,8 +1802,8 @@ mod tests {
         assert_eq!(graph.block(entry).exits[constant_path].target, done);
     }
 
-    /// The part a block is split into gets new names for what was already
-    /// diffused into the block; that is not another constant.
+    /// Both parts of a split block have what was diffused into it; that is not
+    /// another constant.
     #[test]
     fn a_split_does_not_diffuse_again() {
         let mut graph = FunctionGraph::new("split");
@@ -1273,19 +1824,26 @@ mod tests {
             .collect();
         graph.set_control_flow_metadata(entry, Some(ExitSwitch::Value(selector)), exits);
         push(&mut graph, join, binop("add", &x, &x, ValueType::Int));
-        push(&mut graph, join, binop("floordiv", &k, &k, ValueType::Int));
+        push(&mut graph, join, binop("concat", &k, &x, ValueType::Int));
         let exits = (0..2)
             .map(|n| case(&graph, n, graph.returnblock, vec![vexit.clone()]))
             .collect();
         graph.set_control_flow_metadata(join, Some(ExitSwitch::Value(vexit)), exits);
 
         let mut known = KnownConstants::new();
-        let mut diffused_exits = HashSet::new();
-        fold_block(&graph, &mut known, entry);
-        assert!(constant_diffuse(&graph, &mut known, &mut diffused_exits));
+        fold_block(&mut graph, &mut known, entry, &mut Vec::new());
+        assert!(constant_diffuse(&mut graph, &mut known));
         assert_eq!(known.get(&k), Some(&ConstValue::Int(7)));
-        assert!(constant_fold_links(&mut graph, &mut known, &mut diffused_exits).split);
-        assert!(!constant_diffuse(&graph, &mut known, &mut diffused_exits));
+        assert!(constant_fold_links(&mut graph, &mut known).split);
+        let rest = graph.block(join).exits[0].target;
+        assert!(
+            graph
+                .block(rest)
+                .operations
+                .iter()
+                .any(|op| op.kind == OpKind::ConstInt(7))
+        );
+        assert!(!constant_diffuse(&mut graph, &mut known));
     }
 
     /// The steps of a counter are not followed to the exit of its loop: the
@@ -1386,5 +1944,46 @@ mod tests {
         assert!(!constant_fold_graph(&mut graph));
         assert_eq!(graph.block(entry).exits[0].target, empty);
         assert_eq!(graph.block(empty).inputargs, args);
+    }
+
+    /// The constant that `user` gets for a variable of type `ty` which is
+    /// switched on with an unsigned case and passed on.
+    fn switched_field(ty: ValueType) -> Option<ConstValue> {
+        let mut graph = FunctionGraph::new("switched_field");
+        graph.block_mut(graph.returnblock).inputargs.clear();
+        let entry = graph.startblock;
+        let v = push(&mut graph, entry, OpKind::input("strategy", ty));
+        let (user, user_args) = graph.create_block_with_arg_vars(1);
+        let (other, _) = graph.create_block_with_arg_vars(1);
+        for block in [user, other] {
+            push(&mut graph, block, effect());
+            graph.set_goto(block, graph.returnblock, vec![]);
+        }
+        let args = vec![v.clone()];
+        graph.set_branch(entry, v.clone(), user, args.clone(), other, args);
+        graph.block_mut(entry).exitswitch = Some(ExitSwitch::Value(v));
+        for exit in &mut graph.block_mut(entry).exits {
+            exit.exitcase = Some(ExitCase::Const(match exit.exitcase {
+                Some(ExitCase::Bool(true)) => ConstValue::UInt(3),
+                _ => ConstValue::uni_str("default"),
+            }));
+        }
+        let read = known_constants(&graph).get(&user_args[0]).cloned();
+        let mut known = KnownConstants::new();
+        constant_diffuse(&mut graph, &mut known);
+        let written = known.get(&user_args[0]).cloned();
+        assert_eq!(read, written);
+        written
+    }
+
+    #[test]
+    fn an_exit_case_has_the_type_of_the_switched_variable() {
+        assert_eq!(switched_field(ValueType::Int), Some(ConstValue::Int(3)));
+        assert_eq!(
+            switched_field(ValueType::Unsigned),
+            Some(ConstValue::UInt(3))
+        );
+        // Without a type there is no `Constant(llexitcase, concretetype)`.
+        assert_eq!(switched_field(ValueType::Unknown), None);
     }
 }
