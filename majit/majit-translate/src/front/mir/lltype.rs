@@ -27715,6 +27715,10 @@ pub(in crate::front::mir) fn field_row_lltype(
         {
             return Some((*GCREF).clone());
         }
+        // Same row as `field_spelling_lltype`.
+        if let Some(array) = crate::annotator::bookkeeper::raw_number_array_ptr_lltype(t) {
+            return Some(array);
+        }
         // Shared scalar mapping (`scalar_lltype`); a raw pointer to that
         // scalar is the address word (`pointer_field_lltype`).
         if crate::annotator::bookkeeper::scalar_lltype(pointee).is_some() {

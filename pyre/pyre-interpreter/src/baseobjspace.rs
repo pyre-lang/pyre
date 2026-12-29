@@ -6336,10 +6336,64 @@ pub unsafe fn setitem_list_slice(
     } else {
         pyre_object::with_roots!(obj, value => setslice_sequence(value))?
     };
+    // As in `getitem_list`: once threads exist, one call locks, reads the
+    // length, stores, and releases.
+    if pyre_object::gil_ready::gil_ready_word() != 0 {
+        return setslice_locked(obj, start, stop, step, w_other);
+    }
     let len = w_list_len(obj) as i64;
     let (start, _stop, step, slicelength) =
         crate::sliceobject::slice_adjust_indices(start, stop, step, len);
     list_setslice(obj, start, step, slicelength, w_other)
+}
+
+/// The slice arm of `W_ListObject.descr_setitem` once threads exist, as
+/// [`getslice_locked`]. The guards cover both lists: the source can be a list
+/// other threads change too.
+///
+/// # Safety
+/// `obj` and `w_other` must point to valid lists. `start`, `stop` and `step`
+/// are the result of `W_SliceObject.unpack`.
+#[majit_macros::dont_look_inside]
+pub(crate) unsafe fn setslice_locked(
+    obj: PyObjectRef,
+    start: i64,
+    stop: i64,
+    step: i64,
+    w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.publish(&[obj, w_other]);
+    roots.normalize(base, 2);
+    let _list_guards = pyre_object::listobject::lock_lists(roots.get(base), roots.get(base + 1));
+    let len = w_list_len(roots.get(base)) as i64;
+    let (start, _stop, step, slicelength) =
+        crate::sliceobject::slice_adjust_indices(start, stop, step, len);
+    list_setslice(
+        roots.get(base),
+        start,
+        step,
+        slicelength,
+        roots.get(base + 1),
+    )
+}
+
+/// The slice arm of `W_ListObject.descr_delitem` once threads exist, as
+/// [`getslice_locked`].
+///
+/// # Safety
+/// `obj` must point to a valid list. `start`, `stop` and `step` are the
+/// result of `W_SliceObject.unpack`.
+#[majit_macros::dont_look_inside]
+pub(crate) unsafe fn deleteslice_locked(obj: PyObjectRef, start: i64, stop: i64, step: i64) {
+    let roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = roots.base();
+    let obj = roots.pin_root(obj);
+    let _list_guard = pyre_object::listobject::w_list_lock(obj);
+    let len = w_list_len(roots.get(obj_slot)) as i64;
+    let (start, _stop, step, slicelength) =
+        crate::sliceobject::slice_adjust_indices(start, stop, step, len);
+    pyre_object::listobject::w_list_deleteslice(roots.get(obj_slot), start, step, slicelength);
 }
 
 /// `listobject.py descr_setitem`: `W_ListObject(space, space.listview(w_any))`.
@@ -28928,12 +28982,16 @@ pub(crate) fn list_descr_delitem(obj: PyObjectRef, index: PyObjectRef) -> Result
                 obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
                 unpacked
             };
-            let len = w_list_len(obj) as i64;
-            let (start, _stop, step, slicelength) =
-                crate::sliceobject::slice_adjust_indices(raw_start, raw_stop, step, len);
-            // `W_ListObject.descr_delitem` → `self.deleteslice` for every
-            // slice, including `step == 1`.
-            pyre_object::listobject::w_list_deleteslice(obj, start, step, slicelength);
+            if pyre_object::gil_ready::gil_ready_word() != 0 {
+                deleteslice_locked(obj, raw_start, raw_stop, step);
+            } else {
+                let len = w_list_len(obj) as i64;
+                let (start, _stop, step, slicelength) =
+                    crate::sliceobject::slice_adjust_indices(raw_start, raw_stop, step, len);
+                // `W_ListObject.descr_delitem` → `self.deleteslice` for every
+                // slice, including `step == 1`.
+                pyre_object::listobject::w_list_deleteslice(obj, start, step, slicelength);
+            }
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
