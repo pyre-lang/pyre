@@ -284,8 +284,8 @@ fn heapcache_index_for_split_part(
 /// incoming field. Coverage uses the group builder's merge identity:
 /// `make_simple_descr_group_keyed_with_headerless` interns through
 /// `get_field_descr`, and `find_index_in_parent` locates a listed field
-/// by `field_key`. Several classes share one layout
-/// (`W_ExceptionExtended`); the builder keeps the requested allocation
+/// by `field_key`. Several classes can share one
+/// layout; the builder keeps the requested allocation
 /// vtable so `pyjitpl.py execute_new_with_vtable` executes and records
 /// the same descr. Incoming vtable 0 is first-write wins: a later
 /// jitcode parent must not remint a complete raw entry as GC.
@@ -8970,7 +8970,7 @@ mod tests {
         );
     }
 
-    /// Several classes share one layout (`W_ExceptionExtended`) and one
+    /// Several classes can share one layout and one
     /// STRUCT key. The group builder keeps the requested allocation
     /// vtable so `pyjitpl.py execute_new_with_vtable` executes and
     /// records the same descr.

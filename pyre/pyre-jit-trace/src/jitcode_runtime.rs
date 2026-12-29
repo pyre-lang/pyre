@@ -5438,6 +5438,46 @@ mod tests {
         );
     }
 
+    /// Every exception realbase allocates its own STRUCT, so the size descr
+    /// of its `new_with_vtable` stamps that realbase's type word
+    /// (`descr.py get_size_descr`).
+    #[test]
+    fn each_exception_realbase_allocation_carries_its_own_type_word() {
+        use majit_jitcode::jitcode::BhDescr;
+        use pyre_object::interp_exceptions::{
+            ExcKind, W_EXCEPTION_EXTENDED_SIZE, exc_realbase_pytype,
+        };
+
+        let _test_gil = crate::TestGilGuard::acquire();
+        materialize_gccache_owned_descrs();
+        let allocated: std::collections::HashSet<usize> = (0..descr_count())
+            .filter(|&index| {
+                matches!(
+                    get_descr_by_index(index),
+                    Some(BhDescr::Size { size, .. }) if *size == W_EXCEPTION_EXTENDED_SIZE
+                )
+            })
+            .filter_map(|index| Some(descr_ref_at(index)?.as_size_descr()?.vtable()))
+            .collect();
+        for kind in [
+            ExcKind::OSError,
+            ExcKind::StopIteration,
+            ExcKind::AttributeError,
+            ExcKind::SyntaxError,
+            ExcKind::SystemExit,
+            ExcKind::UnicodeEncodeError,
+            ExcKind::UnicodeDecodeError,
+            ExcKind::UnicodeTranslateError,
+            ExcKind::ImportError,
+            ExcKind::NameError,
+        ] {
+            assert!(
+                allocated.contains(&(exc_realbase_pytype(kind) as *const _ as usize)),
+                "no size descr allocates {kind:?} with its own type word",
+            );
+        }
+    }
+
     /// A `new_with_vtable` size descr resolves its runtime type word in
     /// one of two ways:
     /// - Spine B (`jtransform.py` `rewrite_op_malloc` -> `heaptracker.py`
