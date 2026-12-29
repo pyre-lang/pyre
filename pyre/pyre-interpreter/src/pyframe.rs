@@ -4793,54 +4793,42 @@ impl PyFrame {
         PY_NULL
     }
 
-    /// pyframe.py:213-218 — bind the locals namespace of code that is not
-    /// `OPTIMIZED`.  A class body gets a fresh namespace mapping; anything
-    /// else (module-level code, and the same code reached through
-    /// `FunctionType(co, globals)`) aliases its globals, so `STORE_NAME` /
-    /// `LOAD_NAME` / `DELETE_NAME` and `locals()` land there.  Optimized code
-    /// keeps its fast-locals array and binds nothing.
+    /// `pyframe.py initialize_frame_scopes`: bind the locals namespace of code
+    /// without `CO_OPTIMIZED` (module-level code and class bodies) to its
+    /// globals, so `STORE_NAME` / `LOAD_NAME` / `DELETE_NAME` and `locals()`
+    /// land there.  `build_class` and a two-mapping `exec` replace the binding
+    /// through `setdictscope`.  Optimized code keeps its fast-locals array and
+    /// binds nothing.
     ///
     /// The binding is the canonical `W_DictObject`, not the raw `DictStorage`
     /// proxy, so those opcodes route through the object.
     ///
     /// `pyframe.py initialize_frame_scopes` reads `flags = code.co_flags`
     /// off the `PyCode` argument (`pycode.py` `_immutable_fields_ co_flags`).
+    ///
+    /// [3.15-spec] `CO_NEWLOCALS` is not read ↔ `initialize_frame_scopes`
+    /// binds `space.newdict(module=True)` for it — `locals() is globals()` in
+    /// `FunctionType(code.replace(co_flags=CO_NEWLOCALS), g)()`; evidence:
+    /// `Objects/call.c _PyFunction_Vectorcall` @ v3.15.2, which passes
+    /// `func_globals` for all code without `CO_OPTIMIZED`.
     fn bind_unoptimized_locals_scope(&mut self, code: PyObjectRef) -> Result<(), crate::PyError> {
         let flags = unsafe { (*(code as *const crate::pycode::PyCode)).co_flags };
         if flags & crate::astcompiler::consts::CO_OPTIMIZED != 0 {
             return Ok(());
         }
-        // `space.newdict` / `getorcreatedebug` collect. Pin the frame
+        // `getorcreatedebug` collects. Pin the frame
         // (`shadowstack.py` `push_roots` / `pop_roots`) and store through
         // the reloaded address (`pyframe.py` `initialize_frame_scopes`).
         let roots = pyre_object::gc_roots::push_roots();
         let frame_slot = roots.base();
         let _ = roots.pin_root(self as *mut PyFrame as PyObjectRef);
-        if flags & crate::astcompiler::consts::CO_NEWLOCALS != 0 {
-            // `build_class` replaces this with the `__prepare__` namespace via
-            // `setdictscope`; an orphan NEWLOCALS frame still has a usable
-            // mapping.  `newdict(module=True)` — the mapping a class body binds
-            // names in carries `ModuleDictStrategy.version?`.
-            let w_locals = pyre_object::w_module_dict_new();
-            if pyre_object::gc_hook::gc_alloc_failed_pending() && w_locals.is_null() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            let locals_slot = frame_slot + 1;
-            let _ = roots.pin_root(w_locals);
-            unsafe {
-                (*(roots.get(frame_slot) as *mut PyFrame))
-                    .getorcreate_debug_data(-1)?
-                    .w_locals = roots.get(locals_slot);
-            }
-        } else {
-            let w_globals = unsafe { (*(roots.get(frame_slot) as *mut PyFrame)).get_w_globals() };
-            let globals_slot = frame_slot + 1;
-            let _ = roots.pin_root(w_globals);
-            unsafe {
-                (*(roots.get(frame_slot) as *mut PyFrame))
-                    .getorcreate_debug_data(-1)?
-                    .w_locals = roots.get(globals_slot);
-            }
+        let w_globals = unsafe { (*(roots.get(frame_slot) as *mut PyFrame)).get_w_globals() };
+        let globals_slot = frame_slot + 1;
+        let _ = roots.pin_root(w_globals);
+        unsafe {
+            (*(roots.get(frame_slot) as *mut PyFrame))
+                .getorcreate_debug_data(-1)?
+                .w_locals = roots.get(globals_slot);
         }
         Ok(())
     }

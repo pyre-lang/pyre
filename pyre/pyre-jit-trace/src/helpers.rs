@@ -1516,15 +1516,13 @@ enum InlineFrameDebugdata {
     Null,
     /// The globals override alone.
     Globals,
-    /// `initialize_frame_scopes` of code without `CO_OPTIMIZED` and
-    /// `CO_NEWLOCALS`: the locals mapping is the globals.
+    /// `initialize_frame_scopes` of code without `CO_OPTIMIZED`: the locals
+    /// mapping is the globals.
     GlobalsAndLocals,
 }
 
 /// `None` when either operand is not a constant Ref, so the namespace check
-/// cannot be decided, and for `CO_NEWLOCALS` without `CO_OPTIMIZED`, whose
-/// `space.newdict(module=True)` is not recorded here. The compiler gives no
-/// code object that combination: a module and a class body have neither flag.
+/// cannot be decided.
 fn inline_frame_debugdata_kind(
     ctx: &TraceCtx,
     pycode: OpRef,
@@ -1540,8 +1538,7 @@ fn inline_frame_debugdata_kind(
     }
     let flags = unsafe { (*(code.as_usize() as *const pyre_interpreter::pycode::PyCode)).co_flags };
     if flags & pyre_interpreter::astcompiler::consts::CO_OPTIMIZED == 0 {
-        return (flags & pyre_interpreter::astcompiler::consts::CO_NEWLOCALS == 0)
-            .then_some(InlineFrameDebugdata::GlobalsAndLocals);
+        return Some(InlineFrameDebugdata::GlobalsAndLocals);
     }
     let published = unsafe {
         pyre_interpreter::w_code_get_w_globals(code.as_usize() as pyre_object::PyObjectRef)

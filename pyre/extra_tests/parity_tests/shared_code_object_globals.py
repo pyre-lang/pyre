@@ -1,3 +1,5 @@
+# pyre-check: pypy-diverges[AssertionError]: the last case pins that `CO_NEWLOCALS` is not
+# read; pypy3 gives such a function a locals mapping of its own.
 # CPython-suite gap: exec tests reuse a code object across namespaces but never
 # make either copy hot enough to be compiled.
 # parity-tests reason: this guards pyre's LOAD_GLOBAL module-cell fold, which
@@ -132,6 +134,30 @@ if class_code.co_argcount == 0:
             namespace = {"n": 0, "__name__": "body"}
             driver(function_type(class_code, namespace))
             assert (namespace["n"], namespace["m"]) == (400, 800), (driver.__name__, namespace)
+
+# `CO_NEWLOCALS` does not give a function without `CO_OPTIMIZED` a locals
+# mapping of its own.  A mapping that the caller passes stays separate.
+CO_NEWLOCALS = 0x0002
+module_code = compile(
+    "n = n + 1\nsame = locals() is globals()\n"
+    "if n % 5 == 0:\n    a = n\nelse:\n    b = n\n",
+    "<module code>",
+    "exec",
+)
+module_code = module_code.replace(co_flags=module_code.co_flags | CO_NEWLOCALS)
+namespace, mapping = {"n": 0}, {}
+exec(module_code, namespace, mapping)
+assert (namespace["n"], mapping) == (0, {"n": 1, "same": False, "b": 1}), (namespace, mapping)
+namespace = {"n": 0}
+exec(module_code, namespace)
+assert (namespace["n"], namespace["same"]) == (1, True), namespace
+for driver in (drive, drive_nested):
+    for _ in range(2):
+        namespace = {"n": 0}
+        driver(function_type(module_code, namespace))
+        namespace.pop("__builtins__", None)
+        expected = {"n": 400, "same": True, "a": 400, "b": 399}
+        assert namespace == expected, ("CO_NEWLOCALS", driver.__name__, namespace)
 
 if pypyjit is not None:
     pypyjit.set_param("default")

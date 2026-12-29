@@ -16078,17 +16078,17 @@ impl CodeWriter {
                             // `eval_lazy_import_name` when flags bit 2 is
                             // clear. That helper then checks
                             // `is_module_level_frame` (`globals is
-                            // locals`). `CO_NEWLOCALS` frames (functions,
-                            // class bodies) bind a distinct mapping
+                            // locals`). `CO_OPTIMIZED` frames (functions)
+                            // bind no mapping
                             // (`pyframe.py initialize_frame_scopes`) so
                             // they cannot go lazy — keep the `__import__`
-                            // / `_gcd_import` descent. A `!CO_NEWLOCALS`
+                            // / `_gcd_import` descent. A `!CO_OPTIMIZED`
                             // code object *can* run as module-level
                             // (`exec` with one dict) or not (`exec` with
                             // two); the residual repeats the interpreter
                             // decision at run time.
                             let can_go_lazy = (import_flags & 2) == 0
-                                && !code.flags.contains(CodeFlags::NEWLOCALS);
+                                && !code.flags.contains(CodeFlags::OPTIMIZED);
                             if can_go_lazy {
                                 let result_value = residual_call!(
                                     eval_lazy_import_name_fn_idx,
