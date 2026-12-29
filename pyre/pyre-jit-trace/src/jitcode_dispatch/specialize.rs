@@ -15746,6 +15746,7 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
 
     let is_canonical = pyre_object::interp_exceptions::is_canonical_exc_class(concrete_callable);
     let mut subclass_lookups = None;
+    let mut metaclass_to_pin = None;
     let subclass_version_tag = if is_canonical {
         None
     } else if heap_exc_class_mixes_layouts(concrete_callable) {
@@ -15769,6 +15770,23 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         if version_tag == 0 {
             return Ok(None);
         }
+        // `objspace.py allocate_instance` registers a finalizer for such an
+        // instance, and the emitted allocation does not.
+        if unsafe { pyre_object::typeobject::w_type_get_hasuserdel(concrete_callable) } {
+            return Ok(None);
+        }
+        // A metaclass `__call__` runs instead of `type.__call__`.
+        let Ok(metaclass) =
+            (unsafe { super::inline_call::default_type_call_metaclass(concrete_callable) })
+        else {
+            return Ok(None);
+        };
+        metaclass_to_pin = metaclass.map(|w_metaclass| {
+            (
+                residual_call::owner_root_if_gc(w_metaclass as usize),
+                w_metaclass,
+            )
+        });
         // Both answers are baked under `version_tag`, and an in-place
         // `write_cell` store moves no tag: a `__new__` rebound inside its cell
         // would run user Python where this proof admitted only `descr_new`.
@@ -15877,24 +15895,22 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
     let fills_os_error_slots = is_os_error_family && (2..=5).contains(&args.len());
 
     // Admit the kind exactly when the concretely built instance left its extra
-    // slots defaulted — the slot-content test [`try_walker_trace_raise_bare_class`]
-    // already runs, in place of a per-kind tag that rejected a whole kind on
-    // faith and so kept `AttributeError(msg)` / `NameError(msg)` /
-    // `StopIteration()` on the opaque constructor residual.  A `NULL` slot needs
-    // no store; a `None` one takes an explicit `SetfieldGc` below.
+    // slots defaulted — a slot-content census, in place of a per-kind tag that
+    // rejected a whole kind on faith and so kept `AttributeError(msg)` /
+    // `NameError(msg)` / `StopIteration()` on the opaque constructor residual.
+    // A `NULL` slot needs no store; a `None` one takes an explicit `SetfieldGc`
+    // below.
     //
-    // The bare-class sibling censuses an instance built with NO arguments, so
-    // every slot it sees is a trace-time constant.  Here the instance is built
-    // from the runtime operands `args`, which nothing pins — only the callable
-    // is guarded.  A slot that reads `None` because an ARGUMENT was `None`
-    // would therefore be emitted as a constant `None` store while `args_w`
-    // keeps the live operand: `StopIteration(x)` traced with `x is None` would
-    // answer `e.value is None` for every later `x`.  Each of these
-    // constructors fills a slot with either a constant default or one of the
-    // passed values, so requiring every argument to be non-`None` makes a
-    // `None` slot provably a default.  The check is read only once a defaulted
-    // slot is actually found, leaving the all-`NULL` kinds this fold already
-    // admitted on their existing path.
+    // The instance is built from the runtime operands `args`, which nothing
+    // pins — only the callable is guarded.  A slot that reads `None` because
+    // an ARGUMENT was `None` would therefore be emitted as a constant `None`
+    // store while `args_w` keeps the live operand: `StopIteration(x)` traced
+    // with `x is None` would answer `e.value is None` for every later `x`.
+    // Each of these constructors fills a slot with either a constant default
+    // or one of the passed values, so requiring every argument to be
+    // non-`None` makes a `None` slot provably a default.  The check is read
+    // only once a defaulted slot is actually found, leaving the all-`NULL`
+    // kinds this fold already admitted on their existing path.
     //
     // OSError / SystemExit fill their slots from the arguments, and the emit
     // tail writes them from the argument OpRefs; they skip the census.
@@ -16025,6 +16041,12 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         // subclass tags (`typeobject.py`), so mutating this class or a
         // base revokes the loop before the folded constructor is reused.
         walker_pin_type_version_tag(ctx, op.pc, class_const)?;
+    }
+    if let Some((pin, w_metaclass)) = metaclass_to_pin {
+        let metaclass_const = ctx
+            .trace_ctx
+            .const_ref(pinned_obj(&pin, w_metaclass) as i64);
+        walker_pin_type_version_tag(ctx, op.pc, metaclass_const)?;
     }
 
     if fills_os_error_slots && exact_os_error {
@@ -16400,20 +16422,22 @@ pub(crate) fn try_walker_specialize_exception_reduce<Sym: WalkSym>(
     Ok(Some(()))
 }
 
-/// `raise X` without `from` lowers the cause operand to const `PY_NULL`.
-/// A live non-null Ref is an explicit cause and stays on the residual,
-/// which also writes `__cause__` and `__suppress_context__`.
-fn raise_varargs_cause_is_absent<Sym: WalkSym>(
+/// A `RAISE_VARARGS` residual ref operand that lowers to const `PY_NULL`.
+/// Index 2 is the cause (`raise X` without `from`); index 3 is `w_type`
+/// when the raised value was already an instance. A live non-null Ref
+/// stays on the residual.
+fn raise_varargs_ref_operand_is_absent<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     code: &[u8],
     op: &DecodedOp,
-    cause_op: OpRef,
+    index: usize,
+    operand: OpRef,
 ) -> bool {
-    let cause_concrete = read_ref_var_list_concrete(code, op, 1, ctx);
-    match cause_concrete.get(2) {
+    let concretes = read_ref_var_list_concrete(code, op, 1, ctx);
+    match concretes.get(index) {
         Some(ConcreteValue::Ref(p)) => p.is_null(),
         Some(ConcreteValue::Null) | None => matches!(
-            ctx.trace_ctx.box_value(cause_op),
+            ctx.trace_ctx.box_value(operand),
             Some(majit_ir::Value::Ref(majit_ir::GcRef(0)))
         ),
         _ => false,
@@ -16439,8 +16463,9 @@ fn raise_normalization_keeps_instance(exc: pyre_object::PyObjectRef) -> bool {
 /// `chain_exceptions` skips the write when `space.is_w(w_value, w_context)`.
 ///
 /// `except E as e: raise e` raises the instance already being handled.
-/// `bh_normalize_raise_varargs_with_frame` is `MayForce` because its other arm calls
-/// the exception class; this arm never does. `sys_exc_value` only ever holds
+/// `bh_normalize_raise_varargs_with_frame` is `MayForce` because a null
+/// `w_type` still calls a class operand and a non-null cause still calls
+/// a cause class; this arm never does. `sys_exc_value` only ever holds
 /// an exception instance, so guarding it against the raised box proves the
 /// class call is not needed; any other operand side-exits to that residual.
 /// The class is promoted for `normalize_exception`; a class whose metaclass is
@@ -16452,8 +16477,14 @@ fn try_trace_reraise_of_handled_instance<Sym: WalkSym>(
     r_args: &[OpRef],
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
+    let Some(&w_type_op) = r_args.get(3) else {
+        return Ok(None);
+    };
+    if !raise_varargs_ref_operand_is_absent(ctx, code, op, 3, w_type_op) {
+        return Ok(None);
+    }
     let exc_op = r_args[1];
-    if !raise_varargs_cause_is_absent(ctx, code, op, r_args[2]) {
+    if !raise_varargs_ref_operand_is_absent(ctx, code, op, 2, r_args[2]) {
         return Ok(None);
     }
     let arg_concretes = read_ref_var_list_concrete(code, op, 1, ctx);
@@ -16496,12 +16527,12 @@ fn try_trace_reraise_of_handled_instance<Sym: WalkSym>(
 
 /// Walker-native RAISE_VARARGS inline-built-exception fast path. The
 /// `RaiseVarargs` residual is `bh_normalize_raise_varargs_with_frame(frame, exc,
-/// cause)` — `r_args = [frame, exc, cause]`.  When `exc` was built inline by
-/// [`try_walker_trace_exception_new`] (∈ [`FBW_BUILT_EXC`]) and there is
-/// no explicit `from` cause (concrete `cause` is `PY_NULL`), skip the
-/// residual publish + its `GUARD_NOT_FORCED` / `GUARD_NO_EXCEPTION`.  The
-/// normalized result is the same instance, so the inline-built `exc` OpRef is
-/// written straight to the dst that feeds the following `raise/r`.
+/// cause, w_type)` — `r_args = [frame, exc, cause, w_type]`.  When `exc` was
+/// built inline by [`try_walker_trace_exception_new`] (∈ [`FBW_BUILT_EXC`])
+/// and there is no explicit `from` cause (concrete `cause` is `PY_NULL`),
+/// skip the residual publish + its `GUARD_NOT_FORCED` / `GUARD_NO_EXCEPTION`.
+/// The normalized result is the same instance, so the inline-built `exc`
+/// OpRef is written straight to the dst that feeds the following `raise/r`.
 ///
 /// `pyopcode.py RAISE_VARARGS` does not chain: `__context__` is written by
 /// `OperationError.record_context` in `PyFrame.handle_bytecode`, which the
@@ -16516,7 +16547,7 @@ pub(crate) fn try_walker_trace_raise_builtin<Sym: WalkSym>(
     r_args: &[OpRef],
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
-    if r_args.len() != 3 {
+    if r_args.len() != 4 {
         return Ok(None);
     }
     let exc_op = r_args[1];
@@ -16532,14 +16563,43 @@ pub(crate) fn try_walker_trace_raise_builtin<Sym: WalkSym>(
     // through the residual (the marker was consumed above).
     // So does a class whose metaclass may override `__subclasscheck__`. The
     // construct fold already guarded the class.
-    let keeps_instance = match read_ref_var_list_concrete(code, op, 1, ctx).get(1) {
+    let arg_concretes = read_ref_var_list_concrete(code, op, 1, ctx);
+    let exc = match arg_concretes.get(1) {
         Some(ConcreteValue::Ref(exc)) if !exc.is_null() => Some(*exc),
         _ => walker_concrete_ref_object(ctx, exc_op),
-    }
-    .is_some_and(raise_normalization_keeps_instance);
-    if !keeps_instance || !raise_varargs_cause_is_absent(ctx, code, op, r_args[2]) {
+    };
+    let keeps_instance = exc.is_some_and(raise_normalization_keeps_instance);
+    if !keeps_instance || !raise_varargs_ref_operand_is_absent(ctx, code, op, 2, r_args[2]) {
         fbw_built_exc_insert(exc_op);
         return Ok(None);
+    }
+    if !raise_varargs_ref_operand_is_absent(ctx, code, op, 3, r_args[3]) {
+        // Non-null `w_type`: `exc` is the result of calling that class.
+        // The construct fold already guarded the callable, which is the
+        // same OpRef as `w_type`.
+        let w_type = match arg_concretes.get(3) {
+            Some(ConcreteValue::Ref(p)) if !p.is_null() => *p,
+            _ => match ctx.trace_ctx.box_value(r_args[3]) {
+                Some(majit_ir::Value::Ref(majit_ir::GcRef(p))) if p != 0 => {
+                    p as pyre_object::PyObjectRef
+                }
+                _ => {
+                    fbw_built_exc_insert(exc_op);
+                    return Ok(None);
+                }
+            },
+        };
+        let Some(exc) = exc else {
+            fbw_built_exc_insert(exc_op);
+            return Ok(None);
+        };
+        if !std::ptr::eq(
+            pyre_interpreter::baseobjspace::exception_getclass(exc),
+            w_type,
+        ) {
+            fbw_built_exc_insert(exc_op);
+            return Ok(None);
+        }
     }
 
     // The normalized publish result is the same flat builtin instance;
@@ -16547,144 +16607,6 @@ pub(crate) fn try_walker_trace_raise_builtin<Sym: WalkSym>(
     // to the dst that feeds the following `raise/r`.
     fbw_built_exc_insert(exc_op);
     write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', exc_op)?;
-    Ok(Some(()))
-}
-
-/// Walker-native fold for a bare-class `raise Type`
-/// (no call parentheses).  Unlike `raise Type()`, a bare class has no
-/// preceding `CallFn` construct residual — `bh_normalize_raise_varargs_with_frame`
-/// instantiates the class itself — so no virtualizable `NewWithVtable`
-/// exists and `try_walker_trace_raise_builtin` declines it to the residual
-/// (a per-iteration heap alloc + may-force).
-///
-/// `do_raise` instantiates a raised class with no arguments, so a bare
-/// `raise ValueError` is `raise ValueError()`.  When the operand is a
-/// canonical builtin exception class whose concrete zero-argument instance
-/// can be reproduced exactly and with no explicit `from` cause, build it
-/// inline using the `try_walker_trace_exception_new` Empty-args shape, so the
-/// whole exception virtualizes and DCEs when it never escapes.  A subclass or
-/// an instance carrying any other pointer-slot value declines to the residual.
-///
-/// Returns `None` (fall through to the generic residual) for any
-/// non-matching shape.
-pub(crate) fn try_walker_trace_raise_bare_class<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    code: &[u8],
-    op: &DecodedOp,
-    r_args: &[OpRef],
-    dst: usize,
-) -> Result<Option<()>, DispatchError> {
-    if r_args.len() != 3 {
-        return Ok(None);
-    }
-    let class_op = r_args[1];
-    // The residual arg concretes are `[frame, exc, cause]`.  Recover the live
-    // exception operand (index 1) from the residual list rather than the opref
-    // shadow: a bare class comes straight from `LOAD_GLOBAL`, not the inline
-    // construct fold, so its shadow is not stamped.
-    let arg_concretes = read_ref_var_list_concrete(code, op, 1, ctx);
-    let Some(ConcreteValue::Ref(concrete_class)) = arg_concretes.get(1).copied() else {
-        return Ok(None);
-    };
-    // The operand must be a canonical builtin exception CLASS.  An already
-    // built instance (`raise ValueError()`) is not in the class registry and
-    // is handled by `try_walker_trace_raise_builtin`; a non-exception operand
-    // (`raise obj`) also declines here.
-    if concrete_class.is_null()
-        || !pyre_object::interp_exceptions::is_canonical_exc_class(concrete_class)
-    {
-        return Ok(None);
-    }
-
-    // Explicit `raise X from Y` keeps the residual: `prepare_raised_value` sets
-    // `__cause__` and `__suppress_context__`.  The cause operand is a const
-    // `PY_NULL` (or a `Null` / `Ref(null)` shadow) when there is no cause; any
-    // concrete non-null Ref is an explicit cause.
-    let cause_op = r_args[2];
-    let cause_is_null = match arg_concretes.get(2) {
-        Some(ConcreteValue::Ref(p)) => p.is_null(),
-        Some(ConcreteValue::Null) | None => matches!(
-            ctx.trace_ctx.box_value(cause_op),
-            Some(majit_ir::Value::Ref(majit_ir::GcRef(0)))
-        ),
-        _ => false,
-    };
-    if !cause_is_null {
-        return Ok(None);
-    }
-
-    // Build the exception concretely on the plain eval loop (no tracer
-    // re-entry) to read its kind and confirm a flat builtin instance.  A
-    // canonical class has the builtin `descr_new` / `descr_init`, so a
-    // zero-argument construction runs no user code.  Trace-time only.
-    let exc = {
-        let _plain_guard = pyre_interpreter::call::force_plain_eval();
-        pyre_interpreter::call::call_function_impl_result(concrete_class, &[])
-    };
-    let Ok(exc) = exc else { return Ok(None) };
-    let kind = unsafe {
-        if !pyre_object::is_exception(exc) {
-            return Ok(None);
-        }
-        pyre_object::interp_exceptions::w_exception_get_kind(exc)
-    };
-    if pyre_object::interp_exceptions::lookup_exc_class_for_kind(kind) != concrete_class {
-        return Ok(None);
-    }
-    let Some(user) = walker_exc_canonical_layout(exc, kind) else {
-        return Ok(None);
-    };
-
-    let w_none = pyre_object::w_none();
-    let mut w_none_slot_descrs = Vec::new();
-    for (offset, value) in
-        unsafe { pyre_object::interp_exceptions::w_exception_traced_construction_slots(exc) }
-    {
-        if value.is_null() {
-            continue;
-        }
-        if !std::ptr::eq(value, w_none) {
-            return Ok(None);
-        }
-        let Some(descr) = crate::descr::w_exception_slot_descr_for(kind, offset, user) else {
-            return Ok(None);
-        };
-        w_none_slot_descrs.push(descr);
-    }
-
-    // commit: pin the class identity, emit the construction + raise
-    // Guard the class operand so the trace-time kind / vtable stay valid
-    // across iterations (`implement_guard_value`).
-    // The emit appends to `opencoder.py Trace._ops` and can minor-collect.
-    // Pin the oracle instance (`walker_emit_canonical_message_raise`) and
-    // re-read the slot before the stamp.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(exc);
-    walker_guard_fold_callable(ctx, op.pc, class_op, concrete_class)?;
-
-    let args_list = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &[]);
-
-    let new_op =
-        crate::helpers::emit_exception_new_inline(ctx.trace_ctx, kind, class_op, args_list, user);
-    let w_none_const = ctx.trace_ctx.const_ref(w_none as i64);
-    for descr in w_none_slot_descrs {
-        let descr_index = descr.index();
-        ctx.trace_ctx
-            .record_op_with_descr(OpCode::SetfieldGc, &[new_op, w_none_const], descr);
-        ctx.trace_ctx
-            .heapcache_setfield_cached(new_op, descr_index, w_none_const);
-    }
-    ctx.trace_ctx.heap_cache_mut().class_now_known(new_op);
-    let exc = pyre_object::gc_roots::shadow_stack_get(exc_slot);
-    ctx.trace_ctx
-        .set_opref_concrete(new_op, majit_ir::Value::Ref(majit_ir::GcRef(exc as usize)));
-
-    // Mark the inline-built instance FBW-built so the following
-    // `RaiseVarargs` residual takes the instance fast path
-    // (`try_walker_trace_raise_builtin`) instead of residualizing.
-    fbw_built_exc_insert(new_op);
-    write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', new_op)?;
     Ok(Some(()))
 }
 

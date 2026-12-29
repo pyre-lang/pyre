@@ -40737,6 +40737,94 @@ fn exception_string_override_straight_line_accepts_load_fast_unbound_check() {
         "goto src must be the getarrayitem_vable_r dest"
     );
 }
+
+fn raise_class_test_body(descr: u16, goto_src: u8) -> Vec<u8> {
+    let call = *insns_opname_to_byte()
+        .get("inline_call_r_i/dR>i")
+        .expect("`inline_call_r_i/dR>i` must be in insns table");
+    let goto = *insns_opname_to_byte()
+        .get("goto_if_not/iL")
+        .expect("`goto_if_not/iL` must be in insns table");
+    let ret = *insns_opname_to_byte()
+        .get("int_return/i")
+        .expect("`int_return/i` must be in insns table");
+    // pc 0: inline_call_r_i descr R=[0] >i=1
+    // pc 6: goto_if_not iL -> 13
+    // pc 11: int_return i1
+    // pc 13: int_return i1
+    vec![
+        call,
+        descr as u8,
+        (descr >> 8) as u8,
+        1,
+        0,
+        1,
+        goto,
+        goto_src,
+        13,
+        0,
+        0,
+        ret,
+        1,
+        ret,
+        1,
+    ]
+}
+
+#[test]
+fn exception_string_override_straight_line_accepts_raise_class_test_goto() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let void_ret = vec![
+        *insns_opname_to_byte()
+            .get("void_return/")
+            .expect("`void_return/` must be in insns table"),
+    ];
+    let class_test = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::baseobjspace::exception_is_valid_obj_as_class_w",
+    )
+    .map(|jc| jc.index())
+    .unwrap_or_else(|| {
+        install_named_helper_jitcode(
+            "pyre_interpreter::baseobjspace::exception_is_valid_obj_as_class_w",
+            void_ret.clone(),
+            [0usize],
+            0,
+            1,
+        )
+    });
+    let other = crate::jitcode_runtime::list_append_jitcode()
+        .map(|jc| jc.index())
+        .unwrap_or_else(|| {
+            install_named_helper_jitcode("other_inline_call_callee", void_ret, [0usize], 0, 1)
+        });
+    let descrs = vec![make_jitcode_descr(class_test)];
+    let body = raise_class_test_body(0, 1);
+    let call = crate::jitcode_runtime::decode_op_at(&body, 0).expect("call");
+    assert!(
+        call.opname.starts_with("inline_call_r_i"),
+        "class test starts with inline_call_r_i"
+    );
+    let goto = crate::jitcode_runtime::decode_op_at(&body, call.next_pc).expect("goto");
+    assert!(
+        goto.opname.starts_with("goto_if_not"),
+        "class test goto starts with goto_if_not"
+    );
+    assert!(
+        exception_string_override_straight_line(&body, &descrs, None),
+        "RAISE_VARARGS class test is operand dispatch"
+    );
+    let other_descrs = vec![make_jitcode_descr(other)];
+    assert!(
+        !exception_string_override_straight_line(&body, &other_descrs, None),
+        "the same goto after another jitcode's inline_call_r_i is app-level"
+    );
+    let mismatched = raise_class_test_body(0, 2);
+    assert!(
+        !exception_string_override_straight_line(&mismatched, &descrs, None),
+        "goto src must be the inline_call_r_i dest"
+    );
+}
+
 /// `fbw_strict_fold_frame_reg` still writes the live frame / callee shadow,
 /// but `_opimpl_setfield_vable` (`pyjitpl.py`) always stores
 /// `virtualizable_boxes[index] = valuebox` for the standard virtualizable.

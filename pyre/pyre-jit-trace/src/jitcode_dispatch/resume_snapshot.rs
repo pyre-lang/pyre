@@ -3155,13 +3155,15 @@ enum CallerOperandSlots {
     Empty,
 }
 
-/// `do_residual_or_indirect_call` (`pyjitpl.py`) sits on a `residual_call_*`
-/// whose Python operands already left the stack
-/// (`handle_residual_call` / `emit_live_before_residual_call`). The parent
-/// image is leftover-stack only — the same Empty `LOAD_GLOBAL` uses.
-fn residual_call_parent_has_empty_operand_region(code: &[u8], call_jitcode_pc: usize) -> bool {
-    crate::jitcode_runtime::decode_op_at(code, call_jitcode_pc)
-        .is_some_and(|op| op.opname.starts_with("residual_call"))
+/// `do_residual_or_indirect_call` / `opimpl_inline_call_*` (`pyjitpl.py`) sit
+/// on a `residual_call_*` or `inline_call_*` whose Python operands already
+/// left the stack (`handle_residual_call` / `emit_live_before_residual_call`).
+/// The parent image is leftover-stack only — the same Empty `LOAD_GLOBAL`
+/// uses.
+fn call_parent_has_empty_operand_region(code: &[u8], call_jitcode_pc: usize) -> bool {
+    crate::jitcode_runtime::decode_op_at(code, call_jitcode_pc).is_some_and(|op| {
+        op.opname.starts_with("residual_call") || op.opname.starts_with("inline_call")
+    })
 }
 
 /// Absolute frame slots proving the operand region at `call_jitcode_pc`, for a
@@ -3300,17 +3302,16 @@ fn caller_operand_slots<Sym: WalkSym>(
         });
     }
     let Some(operand_count) = caller_non_call_operand_count(instruction, op_arg) else {
-        // `do_residual_or_indirect_call` (`pyjitpl.py`) `perform_call`s a
-        // generated helper when `bytecode_for_address` hits. The parent
-        // `MIFrame` stays at the residual's trailing `-live-`
+        // `do_residual_or_indirect_call` / `opimpl_inline_call_*` (`pyjitpl.py`)
+        // `perform_call`s a generated helper when `bytecode_for_address` hits.
+        // The parent `MIFrame` stays at the call's trailing `-live-`
         // (`handle_residual_call`); `emit_popvalue` already ran
-        // (`emit_live_before_residual_call`). That parent is not a
-        // Python CALL, so there is no operand region to prove. Empty is
+        // (`emit_live_before_residual_call`). An unlisted opcode that popped
+        // its operands before the `residual_call_*` or `inline_call_*` is not
+        // a Python CALL, so there is no operand region to prove. Empty is
         // the leftover-stack-only image `LOAD_GLOBAL` uses.
-        if residual_call_parent_has_empty_operand_region(
-            jc.payload.jitcode.code.as_slice(),
-            call_jitcode_pc,
-        ) {
+        if call_parent_has_empty_operand_region(jc.payload.jitcode.code.as_slice(), call_jitcode_pc)
+        {
             return Some(CallerOperandSlots::Empty);
         }
         if fbw_debug_abort_enabled() {

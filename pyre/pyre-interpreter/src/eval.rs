@@ -1896,26 +1896,50 @@ pub fn prepare_raised_value(
             pyre_object::gc_roots::shadow_stack_get(value_slot),
         )
     };
-    let w_inst = if is_class {
-        instantiate_raised_class(pyre_object::gc_roots::shadow_stack_get(value_slot))?
+    let (w_type, w_inst) = if is_class {
+        let w_inst = call_exception_class(pyre_object::gc_roots::shadow_stack_get(value_slot))?;
+        (pyre_object::gc_roots::shadow_stack_get(value_slot), w_inst)
     } else {
-        pyre_object::gc_roots::shadow_stack_get(value_slot)
+        (
+            pyre_object::PY_NULL,
+            pyre_object::gc_roots::shadow_stack_get(value_slot),
+        )
     };
+    let w_cause = pyre_object::gc_roots::shadow_stack_get(value_slot + 1);
+    prepare_raised_instance(w_type, w_inst, w_cause)
+}
+
+/// Steps of `RAISE_VARARGS` after the class call: check the constructor
+/// result, attach the cause, and `normalize_exception`.
+///
+/// `w_type` is the class whose call produced `w_inst`, or `PY_NULL` when
+/// the raised value was already an instance.
+pub fn prepare_raised_instance(
+    w_type: PyObjectRef,
+    w_inst: PyObjectRef,
+    w_cause: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let slot = pyre_object::gc_roots::pin_roots(&[w_type, w_inst, w_cause]);
+    if !pyre_object::gc_roots::shadow_stack_get(slot).is_null() {
+        check_called_exception(
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            pyre_object::gc_roots::shadow_stack_get(slot + 1),
+        )?;
+    }
+    let w_inst = pyre_object::gc_roots::shadow_stack_get(slot + 1);
     if !unsafe { pyre_object::is_exception(w_inst) } {
         return Err(PyError::type_error(
             "exceptions must derive from BaseException",
         ));
     }
-    let inst_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_inst);
-    if !pyre_object::gc_roots::shadow_stack_get(value_slot + 1).is_null() {
-        let w_cause =
-            normalize_raise_cause(pyre_object::gc_roots::shadow_stack_get(value_slot + 1))?;
-        set_raise_cause(pyre_object::gc_roots::shadow_stack_get(inst_slot), w_cause);
+    if !pyre_object::gc_roots::shadow_stack_get(slot + 2).is_null() {
+        let w_cause = normalize_raise_cause(pyre_object::gc_roots::shadow_stack_get(slot + 2))?;
+        set_raise_cause(pyre_object::gc_roots::shadow_stack_get(slot + 1), w_cause);
     }
-    let w_inst = pyre_object::gc_roots::shadow_stack_get(inst_slot);
-    let w_type = if is_class {
-        pyre_object::gc_roots::shadow_stack_get(value_slot)
+    let w_inst = pyre_object::gc_roots::shadow_stack_get(slot + 1);
+    let w_type = if !pyre_object::gc_roots::shadow_stack_get(slot).is_null() {
+        pyre_object::gc_roots::shadow_stack_get(slot)
     } else {
         crate::baseobjspace::exception_getclass(w_inst)
     };
@@ -1924,9 +1948,8 @@ pub fn prepare_raised_value(
     operror.normalize_exception(pyre_object::w_none())
 }
 
-/// `space.call_function(w_type)` on an exception class, with the check that it
-/// answered an exception instance.
-fn instantiate_raised_class(mut w_type: PyObjectRef) -> Result<PyObjectRef, PyError> {
+/// `space.call_function(w_type)` on an exception class.
+fn call_exception_class(mut w_type: PyObjectRef) -> Result<PyObjectRef, PyError> {
     // `pyopcode.py RAISE_VARARGS` keeps the exception class live across
     // `space.call_function` so the wrong-result diagnostic can still name it.
     let result = pyre_object::with_roots!(w_type => unsafe {
@@ -1938,10 +1961,23 @@ fn instantiate_raised_class(mut w_type: PyObjectRef) -> Result<PyObjectRef, PyEr
         return Err(crate::call::take_call_error()
             .unwrap_or_else(|| PyError::type_error("exceptions must derive from BaseException")));
     }
-    if !unsafe { pyre_object::is_exception(result) } {
-        return Err(crate::error::exception_from_call_type_error(w_type, result));
-    }
     Ok(result)
+}
+
+/// The constructor result must be an exception instance.
+fn check_called_exception(w_type: PyObjectRef, w_inst: PyObjectRef) -> Result<(), PyError> {
+    if !unsafe { pyre_object::is_exception(w_inst) } {
+        return Err(crate::error::exception_from_call_type_error(w_type, w_inst));
+    }
+    Ok(())
+}
+
+/// `space.call_function(w_type)` on an exception class, with the check that it
+/// answered an exception instance.
+fn instantiate_raised_class(mut w_type: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let w_inst = pyre_object::with_roots!(w_type => call_exception_class(w_type))?;
+    check_called_exception(w_type, w_inst)?;
+    Ok(w_inst)
 }
 
 /// The `from` operand as the `__cause__` to store: a class is called, and

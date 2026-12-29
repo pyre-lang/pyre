@@ -9138,6 +9138,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::exception_is_valid_class_w",
         crate::baseobjspace::exception_is_valid_class_w,
     );
+    upa1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::exception_is_valid_obj_as_class_w",
+        "pyre_interpreter::exception_is_valid_obj_as_class_w",
+        crate::baseobjspace::exception_is_valid_obj_as_class_w,
+    );
     pa3!(
         &mut entries,
         "pyre_interpreter::call::call_type_one_arg",

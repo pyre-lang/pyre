@@ -13304,18 +13304,17 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }
 
-    // A `raise Type(args)` of a canonical
-    // builtin exception class arrives as two residuals — a `CallFn` that
-    // constructs the exception, and a `RaiseVarargs`
-    // (`bh_normalize_raise_varargs_with_frame`) that publishes it.  The construct fold
-    // (`try_walker_trace_exception_new`) emits the inline virtualizable
-    // `NewWithVtable` + SetField shape instead of the opaque `bh_call_fn`
-    // constructor call (mirrors the retired trait-side constructor fold); the
-    // raise fold (`try_walker_trace_raise_builtin`) then skips the residual
-    // publish for a freshly-built exception with no `from` cause.
-    // Together they drop the two may-force calls (construct + normalize) so
-    // the exception virtualizes and DCEs.  Any non-matching shape falls
-    // through to the generic residual (SAFE).
+    // A `raise Type` / `raise Type(args)` of a canonical builtin exception
+    // class arrives as a `CallFn` that constructs the exception, and a
+    // `RaiseVarargs` (`bh_normalize_raise_varargs_with_frame`) that publishes
+    // it.  The construct fold (`try_walker_trace_exception_new`) emits the
+    // inline virtualizable `NewWithVtable` + SetField shape instead of the
+    // opaque `bh_call_fn` constructor call (mirrors the retired trait-side
+    // constructor fold); the raise fold (`try_walker_trace_raise_builtin`)
+    // then skips the residual publish for a freshly-built exception with no
+    // `from` cause. Together they drop the two may-force calls (construct +
+    // normalize) so the exception virtualizes and DCEs.  Any non-matching
+    // shape falls through to the generic residual (SAFE).
     if ctx.is_authoritative_executor
         && dst_bank == 'r'
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
@@ -13372,16 +13371,6 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         && dst_bank == 'r'
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::RaiseVarargs
         && try_walker_trace_raise_builtin(ctx, code, op, &r_args, dst)?.is_some()
-    {
-        return Ok((DispatchOutcome::Continue, op.next_pc));
-    }
-    // A bare-class `raise Type` has no construct residual to fold; synthesize
-    // the zero-argument instance at the raise itself when the operand is a
-    // canonical builtin exception class.
-    if ctx.is_authoritative_executor
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::RaiseVarargs
-        && try_walker_trace_raise_bare_class(ctx, code, op, &r_args, dst)?.is_some()
     {
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }

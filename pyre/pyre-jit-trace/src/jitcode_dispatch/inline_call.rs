@@ -1570,6 +1570,96 @@ fn is_load_fast_unbound_check_goto(
     dst == src
 }
 
+/// `pyopcode.py RAISE_VARARGS`'s own operand dispatch, as flatten emits it:
+/// `inline_call_r_i` of `exception_is_valid_obj_as_class_w`, then
+/// `goto_if_not*` on that Int. The walk takes one arm and records a guard,
+/// and both arms raise, so this is not app-level control flow.
+fn is_raise_class_test_goto(
+    body_code: &[u8],
+    descr_refs: &[DescrRef],
+    last_non_live: Option<&crate::jitcode_runtime::DecodedOp>,
+    goto: &crate::jitcode_runtime::DecodedOp,
+) -> bool {
+    let Some(prev) = last_non_live else {
+        return false;
+    };
+    if !prev.opname.starts_with("inline_call_r_i") {
+        return false;
+    }
+    if !goto.opname.starts_with("goto_if_not") {
+        return false;
+    }
+    let Some(&dst) = body_code.get(prev.next_pc.wrapping_sub(1)) else {
+        return false;
+    };
+    let Some(&src) = body_code.get(goto.pc + 1) else {
+        return false;
+    };
+    if dst != src {
+        return false;
+    }
+    inline_call_callee_is_exception_class_test(body_code, descr_refs, prev)
+}
+
+/// The JitCode `walk_descent_body` follows for an `inline_call_*`: descr
+/// operand → JitCode descr → jitcode, compared by `fnaddr` when the jitcode
+/// carries one, otherwise by the name's last path segment.
+fn inline_call_callee_is_exception_class_test(
+    body_code: &[u8],
+    descr_refs: &[DescrRef],
+    call: &crate::jitcode_runtime::DecodedOp,
+) -> bool {
+    let descr_index = body_code.get(call.pc + 1).copied().unwrap_or(0) as usize
+        | ((body_code.get(call.pc + 2).copied().unwrap_or(0) as usize) << 8);
+    let Some(descr) = body_descr_at(descr_refs, descr_index) else {
+        return false;
+    };
+    let Some(index) = descr.as_jitcode_descr().map(|jc| jc.jitcode_index()) else {
+        return false;
+    };
+    if let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) {
+        return jitcode_is_exception_class_test(jc.fnaddr, &jc.name);
+    }
+    if let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(index as i32) {
+        return jitcode_is_exception_class_test(pjc.jitcode.fnaddr, pjc.jitcode.name());
+    }
+    false
+}
+
+fn jitcode_is_exception_class_test(fnaddr: i64, name: &str) -> bool {
+    let target = pyre_interpreter::jit_trace_fnaddr_by_path(
+        "pyre_interpreter::baseobjspace::exception_is_valid_obj_as_class_w",
+    );
+    if fnaddr != 0 {
+        Some(fnaddr) == target
+    } else {
+        name.rsplit("::").next() == Some("exception_is_valid_obj_as_class_w")
+    }
+}
+
+/// Per-fn pools stamp `make_jitcode_descr(slot)` (`sub_descr_pool_for_payload`),
+/// so `as_jitcode_descr().jitcode_index()` is the slot. The callee JitCode
+/// lives on `RuntimeBhDescr::JitCode`; rewrite those slots to the callee's
+/// all-jitcodes index so a body scan can follow `inline_call_*` the way
+/// `walk_descent_body` does through descr_refs.
+fn descr_refs_with_inline_call_callees(
+    descr_refs: &[DescrRef],
+    perfn_descrs: &[majit_metainterp::jitcode::RuntimeBhDescr],
+) -> Vec<DescrRef> {
+    descr_refs
+        .iter()
+        .enumerate()
+        .map(|(i, descr)| {
+            perfn_descrs
+                .get(i)
+                .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_jitcode_owned)
+                .and_then(|jc| jc.try_index())
+                .map(crate::descr::make_jitcode_descr)
+                .unwrap_or_else(|| descr.clone())
+        })
+        .collect()
+}
+
 /// Whether running a straight-line callee body before deciding to keep it can
 /// have no app-visible effect: no branch, no live-heap write, and no residual
 /// outside `pure_helpers`.  Portal-frame vable traffic and constant/int boxing
@@ -1780,6 +1870,10 @@ pub(crate) fn index_inline_sample_safe(
 /// The bounded builtin-dispatch route only admits a straight-line app-level
 /// override. A control-flow-bearing method stays on the original residual
 /// dispatch path, where the interpreter owns its frame and branch semantics.
+///
+/// `pyopcode.py RAISE_VARARGS`'s class test is that opcode's own operand
+/// dispatch, not app-level control flow: the walk takes one arm and records a
+/// guard, and both arms raise.
 pub(crate) fn exception_string_override_straight_line(
     body_code: &[u8],
     descr_refs: &[DescrRef],
@@ -1792,6 +1886,7 @@ pub(crate) fn exception_string_override_straight_line(
         is_dispatch_loop_next_instr_switch(&ops, idx, dispatch_switch_pc)
             || !(d.opname.starts_with("goto_if_not") || d.opname.starts_with("switch"))
             || is_load_fast_unbound_check_goto(body_code, previous_non_live_op(&ops, idx), d)
+            || is_raise_class_test_goto(body_code, descr_refs, previous_non_live_op(&ops, idx), d)
     })
 }
 
@@ -8032,18 +8127,20 @@ pub(crate) fn sub_jitcode_body_facts_for_code(
     // Pin and re-read (`gctransform/shadowstack.py` `push_roots`).
     let pin = majit_metainterp::GreenRefPin::pin_one(code as usize);
     let body = crate::state::sub_jitcode_body_for_code(pin.get() as *const ())?;
-    let (descr_refs, _, _) = crate::state::sub_jitcode_descr_pool_for_code(pin.get() as *const ())?;
+    let (descr_refs, perfn_descrs, _) =
+        crate::state::sub_jitcode_descr_pool_for_code(pin.get() as *const ())?;
     // Resolved after the two lookups above so that a code object without an
     // installed body never caches a verdict computed from an absent one.
     let pjc = crate::state::pyjitcode_for_code(pin.get() as *const ())?;
     Some(*pjc.inline_body_facts.get_or_init(|| {
+        let inline_call_descr_refs = descr_refs_with_inline_call_callees(descr_refs, perfn_descrs);
         crate::pyjitcode::InlineBodyFacts {
             contains_raise: callee_body_contains_raise(body.code, descr_refs),
             has_abort_permanent: decoded_ops_on_fresh_frame(body.code, descr_refs)
                 .is_some_and(|ops| ops.iter().any(|op| op.opname == "abort_permanent")),
             exc_override_straight_line: exception_string_override_straight_line(
                 body.code,
-                descr_refs,
+                &inline_call_descr_refs,
                 pjc.metadata.dispatch_switch_pc,
             ),
             exc_override_sample_safe: exception_string_override_sample_safe(
@@ -19987,6 +20084,57 @@ fn try_walker_inline_type_call_python_new<Sym: WalkSym>(
     Ok(inlined)
 }
 
+/// The metaclass whose version tag pins "calling `w_type` runs `type.__call__`".
+///
+/// `Ok(None)` when the metaclass is `type` itself, `Err(reason)` when the
+/// call may run something else or the answer cannot be pinned.
+///
+/// # Safety
+/// `w_type` must be a live type object.
+pub(super) unsafe fn default_type_call_metaclass(
+    w_type: pyre_object::PyObjectRef,
+) -> Result<Option<pyre_object::PyObjectRef>, &'static str> {
+    let w_metatype = pyre_interpreter::typedef::w_type();
+    // What follows is `type.__call__`.  A metaclass that overrides `__call__`
+    // runs instead of it and may return anything at all, so it stays residual.
+    //
+    // The question is which `__call__` the metatype resolves to, not whether it
+    // is `type` itself: `ABCMeta` supplies `__instancecheck__`,
+    // `__subclasscheck__` and `register` and leaves `__call__` alone, so every
+    // class that registers with a `numbers` / `collections.abc` ABC — which is
+    // every `Fraction`, `Decimal` and `deque` construction — resolves to the
+    // same `type.__call__` a plain class does.  Comparing the metatype's
+    // identity refused all of them.
+    // Metaclass is `space.type(C)` (`BaseUserClassMapdict.getclass`),
+    // not header `w_class` (`layout_header_class` / `gettypefor(typeptr)`).
+    let w_metaclass =
+        unsafe { pyre_interpreter::objspace::std::mapdict::instance_getclass(w_type) };
+    Ok(if std::ptr::eq(w_metaclass, w_metatype) {
+        None
+    } else {
+        let meta_call =
+            unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_metaclass, "__call__") };
+        let type_call =
+            unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_metatype, "__call__") };
+        if meta_call != type_call {
+            return Err("metaclass overrides __call__");
+        }
+        // The answer is a lookup, so a metaclass `__call__` parked in a cell
+        // could be rebound in place after this comparison without moving the
+        // tag that is about to pin it.
+        if unsafe { type_attr_is_cell_backed(w_metaclass, "__call__") } {
+            return Err("metaclass __call__ is in a mutable cell");
+        }
+        // The answer above is a dict lookup, so it needs the same pin the
+        // `__new__` / `__init__` answers get.  A metaclass whose dict changes
+        // are untracked cannot supply one.
+        if unsafe { pyre_object::typeobject::w_type_get_version_tag(w_metaclass) } == 0 {
+            return Err("metaclass has no version tag");
+        }
+        Some(w_metaclass)
+    })
+}
+
 /// Instantiate a user-defined class inside the trace instead of leaving `P()`
 /// an opaque `bh_call_fn` residual that re-enters `type_descr_call_impl`,
 /// `object.__new__` and an interpreted `__init__` frame every iteration.
@@ -20084,43 +20232,9 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
             "type(name, bases, dict) is descr__new__"
         });
     }
-    // What follows is `type.__call__`.  A metaclass that overrides `__call__`
-    // runs instead of it and may return anything at all, so it stays residual.
-    //
-    // The question is which `__call__` the metatype resolves to, not whether it
-    // is `type` itself: `ABCMeta` supplies `__instancecheck__`,
-    // `__subclasscheck__` and `register` and leaves `__call__` alone, so every
-    // class that registers with a `numbers` / `collections.abc` ABC — which is
-    // every `Fraction`, `Decimal` and `deque` construction — resolves to the
-    // same `type.__call__` a plain class does.  Comparing the metatype's
-    // identity refused all of them.
-    // Metaclass is `space.type(C)` (`BaseUserClassMapdict.getclass`),
-    // not header `w_class` (`layout_header_class` / `gettypefor(typeptr)`).
-    let w_metaclass =
-        unsafe { pyre_interpreter::objspace::std::mapdict::instance_getclass(w_type) };
-    let metaclass_to_pin = if std::ptr::eq(w_metaclass, w_metatype) {
-        None
-    } else {
-        let meta_call =
-            unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_metaclass, "__call__") };
-        let type_call =
-            unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_metatype, "__call__") };
-        if meta_call != type_call {
-            return type_call_decline("metaclass overrides __call__");
-        }
-        // The answer is a lookup, so a metaclass `__call__` parked in a cell
-        // could be rebound in place after this comparison without moving the
-        // tag that is about to pin it.
-        if unsafe { type_attr_is_cell_backed(w_metaclass, "__call__") } {
-            return type_call_decline("metaclass __call__ is in a mutable cell");
-        }
-        // The answer above is a dict lookup, so it needs the same pin the
-        // `__new__` / `__init__` answers get.  A metaclass whose dict changes
-        // are untracked cannot supply one.
-        if unsafe { pyre_object::typeobject::w_type_get_version_tag(w_metaclass) } == 0 {
-            return type_call_decline("metaclass has no version tag");
-        }
-        Some(w_metaclass)
+    let metaclass_to_pin = match unsafe { default_type_call_metaclass(w_type) } {
+        Ok(metaclass) => metaclass,
+        Err(reason) => return type_call_decline(reason),
     };
     // A version tag of 0 is a type whose dict changes are not tracked, so the
     // `__new__` / `__init__` / `__del__` lookups below cannot be pinned.
@@ -21125,10 +21239,7 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
     if nparams != 1 {
         return Ok(None);
     }
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -21297,10 +21408,7 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
     if nparams != 1 {
         return Ok(None);
     }
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -21515,15 +21623,9 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     if nparams != 1 {
         return Ok(None);
     }
-    // A branch still needs the bounded property-entry control-flow port.  A
-    // nested call does not: the ordinary sub-walk handles it, including the
-    // exception-constructor call in a raising getter.
     // Decided once per callee on its jitcode payload; `None` means no body or
     // descr pool, which this route declines on either way.
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
     // Every guard and the slot pin below can minor-collect.
@@ -21658,10 +21760,7 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     if nparams != 3 {
         return Ok(None);
     }
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -21829,10 +21928,7 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     if nparams != 3 {
         return Ok(None);
     }
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -22670,10 +22766,13 @@ fn try_walker_inline_getattr_hook_through_get<Sym: WalkSym>(
     if nparams != 3 {
         return Ok(None);
     }
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if !body_facts.exc_override_straight_line {
+    // A guard that fails inside `__get__` resumes after this `LOAD_ATTR` with
+    // the bound callable as the result: no resume level performs the call that
+    // follows `space.get`. A branch makes that failure ordinary, so the body
+    // must be straight-line until such a level exists.
+    if !sub_jitcode_body_facts_for_code(w_code)
+        .is_some_and(|facts| facts.exc_override_straight_line)
+    {
         return Ok(None);
     }
 
@@ -23035,9 +23134,6 @@ pub(crate) fn try_walker_inline_property_set<Sym: WalkSym>(
     let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
         return Ok(None);
     };
-    if !body_facts.exc_override_straight_line {
-        return Ok(None);
-    }
     let Some(_) = crate::state::sub_jitcode_descr_pool_for_code(w_code) else {
         return Ok(None);
     };

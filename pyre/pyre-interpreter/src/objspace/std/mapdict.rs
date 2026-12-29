@@ -2684,7 +2684,9 @@ unsafe fn property_descr_fast_path_wtf8(
 /// residual.  Returns `None` (leave the residual) for a write-only property or
 /// any shape [`property_descr_fast_path`] declines.  A custom
 /// `__getattribute__` owns the read (mapdict.py), so it declines to
-/// the residual.
+/// the residual.  A `__getattr__` on the type declines too, because an
+/// `AttributeError` from `fget` has to reach that hook, which the direct
+/// inline does not encode.
 ///
 /// The property object is part of the answer because `fget` alone cannot be
 /// baked: `descriptor.py` declares the slot `w_fget?`, so the fold owes it
@@ -2709,6 +2711,9 @@ pub unsafe fn property_get_fast_path_wtf8(
 ) -> Option<(PyObjectRef, u64, PyObjectRef, PyObjectRef)> {
     let (w_type, version_tag, w_descr) = unsafe { property_descr_fast_path_wtf8(w_obj, name) }?;
     if unsafe { crate::baseobjspace::getattribute_if_not_from_object(w_type) }.is_some() {
+        return None;
+    }
+    if unsafe { crate::baseobjspace::lookup_in_type_where(w_type, "__getattr__") }.is_some() {
         return None;
     }
     let fget = unsafe { pyre_object::descriptor::w_property_get_fget(w_descr) };

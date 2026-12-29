@@ -2845,8 +2845,8 @@ pub fn graph_op_can_raise(op: &super::flow::SpaceOperation) -> bool {
         return true;
     }
     // `load_method_self` lowers with `PlainCannotRaise` and
-    // `store_deref_value` names a body that raises nothing; both are
-    // intentionally absent.
+    // `store_deref_value` / `exception_is_valid_obj_as_class_w` name bodies
+    // that raise nothing; all three are intentionally absent.
     matches!(
         opname,
         "bool"
@@ -5408,7 +5408,7 @@ where
 /// Shared shape constructor for `(Ref, Ref, ..., Ref) → Ref` HLOp
 /// / helper families that lower to a uniform `residual_call_r_r`
 /// Insn shape.  Today: CALL (`call_fn_N` for nargs ∈ 0..=8,
-/// MayForce, ≥1 Refs), normalize_raise_varargs (MayForce, fixed 2
+/// MayForce, ≥1 Refs), normalize_raise_varargs (MayForce, fixed 4
 /// Refs), get_current_exception (PlainCannotRaiseNoHeap, 0 Refs).
 /// `arg_kinds = vec![Kind::Ref; ref_operands.len()]`, ResKind = Ref
 /// → kinds `"r"` + reskind `'r'` → opname `"residual_call_r_r"`.
@@ -5465,12 +5465,14 @@ fn build_residual_call_r_r_insn_with_effect_info(
 /// edge instead).
 ///
 /// `normalize_raise_varargs_fn` has signature `(frame: Ref, exc: Ref,
-/// cause: Ref) → Ref` with `CallFlavor::MayForce` (per
+/// cause: Ref, w_type: Ref) → Ref` with `CallFlavor::MayForce` (per
 /// `register_helper_fn_pointers` — `bh_normalize_raise_varargs_with_frame`
 /// instantiates user `__init__` and may observe virtualizables;
 /// matches `EF_FORCES_VIRTUAL_OR_VIRTUALIZABLE`).  The frame operand
 /// is the active portal red variable (`portal_frame_reg`), matching
-/// PyPy's `RAISE_VARARGS(self, ...)` receiver.
+/// PyPy's `RAISE_VARARGS(self, ...)` receiver.  `w_type` is the class
+/// whose call produced `exc`, or `PY_NULL` when `exc` is already the
+/// raised value.
 ///
 /// The `cause` operand is polymorphic at the callsite: when the
 /// RAISE_VARARGS opcode arrives with `argc=2` the cause is a
@@ -5480,7 +5482,7 @@ fn build_residual_call_r_r_insn_with_effect_info(
 /// `Kind::Ref` so the bucket lands in `args_r` regardless and the
 /// produced shape is `residual_call_r_r` — same opname as the CALL
 /// family (`build_call_fn_residual_call_r_r_insn`), distinguished
-/// only by carrying 3 ref operands (frame, exc, cause) vs CALL's
+/// only by carrying 4 ref operands (frame, exc, cause, w_type) vs CALL's
 /// variable arity.
 ///
 /// The shared shape constructor
@@ -5493,6 +5495,7 @@ pub fn build_normalize_raise_varargs_fn_residual_call_r_r_insn(
     frame_reg: u16,
     exc_reg: u16,
     cause: Operand,
+    w_type: Operand,
     dst_reg: u16,
 ) -> Insn {
     build_residual_call_r_r_insn_from_operands(
@@ -5501,6 +5504,7 @@ pub fn build_normalize_raise_varargs_fn_residual_call_r_r_insn(
             Operand::Register(Register::new(Kind::Ref, frame_reg)),
             Operand::Register(Register::new(Kind::Ref, exc_reg)),
             cause,
+            w_type,
         ],
         CallFlavor::MayForce,
         majit_ir::RuntimeHelperKind::None,
@@ -6058,6 +6062,9 @@ where
         return Some(insn);
     }
     if let Some(insn) = lower_match_class_hlop_to_insn(op, ctx, get_register, lower_constant) {
+        return Some(insn);
+    }
+    if let Some(insn) = lower_exception_class_test_hlop_to_insn(op, get_register, lower_constant) {
         return Some(insn);
     }
     if let Some(insn) = lower_unary_not_hlop_to_insn(op, ctx, get_register, lower_constant) {
@@ -6783,6 +6790,9 @@ pub(crate) mod inline_call_targets {
     pub const POS: &str = "pyre_interpreter::objspace::descroperation::pos";
     /// UNARY_NOT — `lower_unary_not_hlop_to_insn`.
     pub const NOT: &str = "pyre_interpreter::baseobjspace::not_";
+    /// RAISE_VARARGS class test — `lower_exception_class_test_hlop_to_insn`.
+    pub const EXCEPTION_IS_VALID_OBJ_AS_CLASS_W: &str =
+        "pyre_interpreter::baseobjspace::exception_is_valid_obj_as_class_w";
     /// BOOL / POP_JUMP_IF_* — `lower_bool_hlop_to_insn`.
     pub const TRUTH_VALUE: &str = "pyre_interpreter::opcode_ops::truth_value";
     /// IS_OP — `lower_compare_op_hlop_to_insn`.
@@ -7301,6 +7311,38 @@ where
         majit_ir::RuntimeHelperKind::None,
         dst_reg,
     ))
+}
+
+/// Lower the RAISE_VARARGS class test
+/// `exception_is_valid_obj_as_class_w(value)` → `result: Int` to
+/// `inline_call_r_i(JitCode, ListR([value])) → int_reg`. There is no
+/// residual fallback: the codewriter only records the op when the body is
+/// fully bound.
+///
+/// Returns `None` for a non-`exception_is_valid_obj_as_class_w` opname or
+/// unexpected arity so the caller can fall through to other lowering arms.
+pub fn lower_exception_class_test_hlop_to_insn<F, LC>(
+    op: &super::flow::SpaceOperation,
+    get_register: &mut F,
+    lower_constant: &mut LC,
+) -> Option<Insn>
+where
+    F: FnMut(super::flow::Variable) -> Register,
+    LC: FnMut(&Constant) -> Operand,
+{
+    if op.opname != "exception_is_valid_obj_as_class_w" || op.args.len() != 1 {
+        return None;
+    }
+    let value = operand_for_value_arg(&op.args[0], get_register, lower_constant)?;
+    let dst_reg = match &op.result {
+        Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
+        _ => return None,
+    };
+    build_orthodox_inline_call_r_i(
+        inline_call_targets::EXCEPTION_IS_VALID_OBJ_AS_CLASS_W,
+        value,
+        dst_reg,
+    )
 }
 
 /// Lower the UNARY_NOT object-space op `not_(value)` → `result: Ref`
@@ -12161,12 +12203,16 @@ mod tests {
     #[test]
     fn build_normalize_raise_varargs_fn_residual_call_r_r_insn_with_reg_cause() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // `(frame:Ref, exc:Ref, cause:Ref) → Ref` MayForce.  Argc=2
+        // `(frame:Ref, exc:Ref, cause:Ref, w_type:Ref) → Ref` MayForce.  Argc=2
         // callsite uses `Operand::Register(Ref, cause_reg)` for the
         // cause arg.
         let cause = Operand::Register(Register::new(Kind::Ref, 4));
         let insn = build_normalize_raise_varargs_fn_residual_call_r_r_insn(
-            /* fn_idx */ 25, /* frame_reg */ 2, /* exc_reg */ 3, cause,
+            /* fn_idx */ 25,
+            /* frame_reg */ 2,
+            /* exc_reg */ 3,
+            cause,
+            Operand::ConstRef(0),
             /* dst_reg */ 3,
         );
         match insn {
@@ -12185,7 +12231,7 @@ mod tests {
                 }
                 if let Operand::ListOfKind(list) = &args[1] {
                     assert_eq!(list.kind, Kind::Ref);
-                    assert_eq!(list.content.len(), 3);
+                    assert_eq!(list.content.len(), 4);
                     assert!(matches!(
                         &list.content[0],
                         Operand::Register(Register {
@@ -12207,6 +12253,7 @@ mod tests {
                             index: 4
                         })
                     ));
+                    assert!(matches!(&list.content[3], Operand::ConstRef(0)));
                 } else {
                     panic!("expected ListOfKind(Ref) at args[1]");
                 }
@@ -12214,7 +12261,7 @@ mod tests {
                     if let DescrOperand::CallDescrStub(stub) = &**rc {
                         assert_eq!(
                             call_descr_arg_kinds(stub.as_call_descr().unwrap()),
-                            vec![Kind::Ref, Kind::Ref, Kind::Ref]
+                            vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Ref]
                         );
                         assert_eq!(
                             stub.as_call_descr().unwrap().get_extra_info().clone(),
@@ -12236,12 +12283,19 @@ mod tests {
         let _test_gil = crate::TestGilGuard::acquire();
         // argc=1 callsite passes `Operand::ConstRef(PY_NULL)` for the
         // cause arg.  ConstRef has Kind::Ref so the Insn shape stays
-        // `residual_call_r_r` with arg_kinds=[Ref, Ref, Ref].
+        // `residual_call_r_r` with arg_kinds=[Ref, Ref, Ref, Ref].
         let cause = Operand::ConstRef(0); // PY_NULL stand-in
-        let insn = build_normalize_raise_varargs_fn_residual_call_r_r_insn(25, 2, 3, cause, 3);
+        let insn = build_normalize_raise_varargs_fn_residual_call_r_r_insn(
+            25,
+            2,
+            3,
+            cause,
+            Operand::ConstRef(0),
+            3,
+        );
         if let Insn::Op { args, .. } = &insn {
             if let Operand::ListOfKind(list) = &args[1] {
-                assert_eq!(list.content.len(), 3);
+                assert_eq!(list.content.len(), 4);
                 assert!(matches!(
                     &list.content[0],
                     Operand::Register(Register {
@@ -12257,6 +12311,7 @@ mod tests {
                     })
                 ));
                 assert!(matches!(&list.content[2], Operand::ConstRef(0)));
+                assert!(matches!(&list.content[3], Operand::ConstRef(0)));
             } else {
                 panic!("expected ListOfKind(Ref) at args[1]");
             }

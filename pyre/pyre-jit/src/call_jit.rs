@@ -10052,17 +10052,21 @@ fn raise_varargs_operation_error_cell(obj: PyObjectRef) -> PyObjectRef {
 /// callers normalize `raise Type` and `raise X from Y` through this helper
 /// before emitting `raise/r`.
 ///
-/// `(frame: Ref, exc: Ref, cause: Ref) → Ref`.  The frame pointer is
-/// emitted explicitly by `Instruction::RaiseVarargs` (codewriter.rs)
-/// via `portal_frame_reg`, mirroring `bh_load_global_fn`'s frame-as-arg
-/// ABI. `pyopcode.py RAISE_VARARGS` runs inside an opcode
-/// dispatch where `frame` and the current execution context are always
-/// valid, so `frame_ptr == 0` here signals a wiring bug — fail fast
-/// at entry rather than degrade silently to a `RuntimeError`.
+/// `(frame: Ref, exc: Ref, cause: Ref, w_type: Ref) → Ref`.  The frame
+/// pointer is emitted explicitly by `Instruction::RaiseVarargs`
+/// (codewriter.rs) via `portal_frame_reg`, mirroring `bh_load_global_fn`'s
+/// frame-as-arg ABI. When `w_type` is non-null, `exc` is the instance from
+/// calling that class and this helper runs `prepare_raised_instance`; when
+/// it is null, `prepare_raised_value` still performs the class test and
+/// call. `pyopcode.py RAISE_VARARGS` runs inside an opcode dispatch where
+/// `frame` and the current execution context are always valid, so
+/// `frame_ptr == 0` here signals a wiring bug — fail fast at entry rather
+/// than degrade silently to a `RuntimeError`.
 pub extern "C" fn bh_normalize_raise_varargs_with_frame(
     parent_frame_ptr: *const PyFrame,
     exc: PyObjectRef,
     raw_cause: PyObjectRef,
+    w_type: PyObjectRef,
 ) -> PyObjectRef {
     assert!(
         !parent_frame_ptr.is_null(),
@@ -10088,7 +10092,11 @@ pub extern "C" fn bh_normalize_raise_varargs_with_frame(
     // interpreter path so blackhole re-entry cannot re-enter the tracer.
     let result = {
         let _plain_guard = pyre_interpreter::call::force_plain_eval();
-        pyre_interpreter::eval::prepare_raised_value(exc, raw_cause)
+        if !w_type.is_null() {
+            pyre_interpreter::eval::prepare_raised_instance(w_type, exc, raw_cause)
+        } else {
+            pyre_interpreter::eval::prepare_raised_value(exc, raw_cause)
+        }
     };
     pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
     match result {
@@ -11019,6 +11027,7 @@ mod tests_bh_normalize_raise {
         let result = bh_normalize_raise_varargs_with_frame(
             frame_ptr,
             roots.get(callable_slot),
+            pyre_object::PY_NULL,
             pyre_object::PY_NULL,
         );
         let err = unsafe { pyre_interpreter::PyError::from_exc_object(result) };

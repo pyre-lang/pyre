@@ -13140,10 +13140,9 @@ impl CodeWriter {
 
                         // pyopcode.py RAISE_VARARGS: argc=0 reraise,
                         // argc=1 normalize+raise, argc=2 pop cause + normalize+raise.
-                        // `normalize_raise_varargs_fn` residual performs the
-                        // exception_is_valid_obj_as_class_w instantiation and
-                        // set_cause attachment at runtime so the shadow graph's
-                        // exception edge always carries a normalized instance.
+                        // A bound class test splits `raise Type` so the class
+                        // call is a `simple_call`; the residual then attaches
+                        // the cause and runs `normalize_exception`.
                         Instruction::RaiseVarargs { argc } => {
                             let n = argc.get(op_arg) as i64;
                             if n >= 1 {
@@ -13198,48 +13197,142 @@ impl CodeWriter {
                                 // NEW FlowValue representing the normalized result.
                                 let exc_fv = pop_ref_or_fresh(&mut current_state, &mut graph);
                                 let exc_reg = emit_popvalue_ref!(current_depth, py_pc);
-                                // pyopcode.py:711 `exception_is_valid_obj_as_class_w`
-                                // + `space.call_function` + `OperationError`.
-                                // Residual `bh_normalize_raise_varargs_with_frame`
-                                // (`CallFlavor::MayForce`): the class call
-                                // runs user `__init__`, and `force_plain_eval`
-                                // keeps that constructor off the portal.
-                                // Looking the helper inside residualizes it
-                                // as `CallMayForce` without that guard, and
-                                // the constructor re-enters the portal.
-                                let normalized_var = residual_call!(
-                                    normalize_raise_varargs_fn_idx,
-                                    CallFlavor::MayForce,
-                                    majit_ir::RuntimeHelperKind::RaiseVarargs,
-                                    vec![],
-                                    vec![frame_var.into(), exc_fv.into(), cause_fv.into()],
-                                    vec![],
-                                    vec![Kind::Ref, Kind::Ref, Kind::Ref],
-                                    ResKind::Ref,
-                                    py_pc as i64,
-                                );
-                                let normalized_exc_fv = normalized_var
-                                    .map(super::flow::FlowValue::from)
-                                    .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                                // The normalize residual is itself can-raise.
-                                // Close that call with its own catch + split
-                                // before recording `raise`, so blackhole
-                                // `handle_exception_in_frame` sees
-                                // `catch_exception` immediately after the
-                                // residual `-live-` rather than the `raise/r`.
-                                emit_handle_bytecode_except_and_split!(
-                                    catch_for_pc.get(py_pc).copied().flatten(),
-                                    py_pc,
-                                    [normalized_exc_fv.clone()],
-                                    true
-                                );
-                                // RAISE_VARARGS argc>=1: explicit
-                                // `raise X` source form. When inside
-                                // a try/except range, `catch_for_pc`
-                                // is consulted to emit
-                                // `catch_exception/L` adjacent to
-                                // `raise/r`.
-                                emit_raise!(exc_reg, normalized_exc_fv, py_pc as i64, true, true);
+                                // The class call is a `simple_call`, so it is
+                                // traced like CALL; the remaining steps
+                                // (cause, `normalize_exception`) are still one
+                                // residual because
+                                // `ExceptionNormalization::normalize_exception`
+                                // does not lower yet; a build without the
+                                // bound class test keeps the class call inside
+                                // that residual.
+                                macro_rules! normalize_and_raise {
+                                    ($w_value:expr, $w_type:expr) => {{
+                                        let normalized_var = residual_call!(
+                                            normalize_raise_varargs_fn_idx,
+                                            CallFlavor::MayForce,
+                                            majit_ir::RuntimeHelperKind::RaiseVarargs,
+                                            vec![],
+                                            vec![
+                                                frame_var.into(),
+                                                $w_value,
+                                                cause_fv.clone(),
+                                                $w_type
+                                            ],
+                                            vec![],
+                                            vec![Kind::Ref, Kind::Ref, Kind::Ref, Kind::Ref],
+                                            ResKind::Ref,
+                                            py_pc as i64,
+                                        );
+                                        let normalized_exc_fv = normalized_var
+                                            .map(super::flow::FlowValue::from)
+                                            .unwrap_or_else(|| fresh_ref_value(&mut graph));
+                                        // The normalize residual is itself can-raise.
+                                        // Close that call with its own catch + split
+                                        // before recording `raise`, so blackhole
+                                        // `handle_exception_in_frame` sees
+                                        // `catch_exception` immediately after the
+                                        // residual `-live-` rather than the `raise/r`.
+                                        emit_handle_bytecode_except_and_split!(
+                                            catch_for_pc.get(py_pc).copied().flatten(),
+                                            py_pc,
+                                            [normalized_exc_fv.clone()],
+                                            true
+                                        );
+                                        // RAISE_VARARGS argc>=1: explicit
+                                        // `raise X` source form. When inside
+                                        // a try/except range, `catch_for_pc`
+                                        // is consulted to emit
+                                        // `catch_exception/L` adjacent to
+                                        // `raise/r`.
+                                        emit_raise!(
+                                            exc_reg,
+                                            normalized_exc_fv,
+                                            py_pc as i64,
+                                            true,
+                                            true
+                                        );
+                                    }};
+                                }
+                                let no_type: super::flow::FlowValue =
+                                    super::flow::Constant::none().into();
+                                if fully_bound_callee_body(
+                                    inline_call_targets::EXCEPTION_IS_VALID_OBJ_AS_CLASS_W,
+                                )
+                                .is_some()
+                                {
+                                    emit_after_pop_live!(py_pc, [exc_fv.clone(), cause_fv.clone()]);
+                                    let is_class = emit_graph_op_with_result(
+                                        &mut graph,
+                                        &current_block.block(),
+                                        "exception_is_valid_obj_as_class_w",
+                                        vec![exc_fv.clone().into()],
+                                        Kind::Int,
+                                        py_pc as i64,
+                                    );
+                                    current_block.block().borrow_mut().exitswitch =
+                                        Some(super::flow::ExitSwitch::Value(is_class.into()));
+                                    macro_rules! raise_class_test_successor {
+                                        ($taken:expr) => {{
+                                            let mut state = current_state.clone();
+                                            state.next_offset = py_pc;
+                                            state.blocklist = frame_blocks_for_offset(code, py_pc);
+                                            let block = SpamBlockRef::new(
+                                                graph.new_block(Vec::new()),
+                                                Some(state.clone()),
+                                            );
+                                            let mut inputargs = state.getvariables();
+                                            for fv in [&exc_fv, &cause_fv] {
+                                                if let Some(variable) = fv.as_variable() {
+                                                    let threaded =
+                                                        super::flow::FlowValue::from(variable);
+                                                    if !inputargs.iter().any(|arg| arg == &threaded)
+                                                    {
+                                                        inputargs.push(threaded);
+                                                    }
+                                                }
+                                            }
+                                            block.block().borrow_mut().inputargs =
+                                                inputargs.clone();
+                                            all_walker_blocks.push(block.clone());
+                                            append_exit(
+                                                &current_block.block(),
+                                                super::flow::Link::new(
+                                                    inputargs,
+                                                    Some(block.block()),
+                                                    None,
+                                                )
+                                                .into_ref(),
+                                            );
+                                            set_last_bool_exitcase(&current_block.block(), $taken);
+                                            (block, state)
+                                        }};
+                                    }
+                                    let (class_block, class_state) =
+                                        raise_class_test_successor!(true);
+                                    let (instance_block, instance_state) =
+                                        raise_class_test_successor!(false);
+                                    current_block = class_block;
+                                    current_state = class_state;
+                                    let w_inst: super::flow::FlowValue = emit_frontend_simple_call(
+                                        &mut graph,
+                                        &current_block.block(),
+                                        exc_fv.clone(),
+                                        super::flow::Constant::none().into(),
+                                        vec![],
+                                        py_pc as i64,
+                                    )
+                                    .into();
+                                    emit_handle_bytecode_except_and_split!(
+                                        catch_for_pc.get(py_pc).copied().flatten(),
+                                        py_pc,
+                                        [w_inst.clone(), exc_fv.clone(), cause_fv.clone()],
+                                        true
+                                    );
+                                    normalize_and_raise!(w_inst, exc_fv.clone());
+                                    current_block = instance_block;
+                                    current_state = instance_state;
+                                }
+                                normalize_and_raise!(exc_fv.clone(), no_type);
                                 exception_edge_handled = true;
                             } else {
                                 // Bare `raise` (argc==0): re-raise the active
@@ -20548,9 +20641,11 @@ pub fn register_portal_jitdriver(code: &pyre_interpreter::CodeObject, w_code: *c
 ///     callees share the same shape).  A non-null `null_or_self` is the
 ///     method receiver the helper prepends as arg0 (`eval.rs`'s
 ///     `PyFrame::call`).
-///   * `bh_normalize_raise_varargs_with_frame(frame_ptr, exc, cause)` —
+///   * `bh_normalize_raise_varargs_with_frame(frame_ptr, exc, cause, w_type)` —
 ///     `frame_ptr` non-null asserted; pins
 ///     the current activation's execution context for normalization.
+///     `w_type` is the class whose call produced `exc`, or `PY_NULL`
+///     when `exc` is already the raised value.
 ///     Same migration shape as `bh_call_fn_*`. Not yet migrated.
 ///
 /// Today the un-migrated emit sites are latent for non-portal callees:

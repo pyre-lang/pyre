@@ -721,10 +721,12 @@ pub struct Cpu {
         pyre_object::PyObjectRef,
     ) -> pyre_object::PyObjectRef,
     /// `RAISE_VARARGS` normalization helper used before `raise/r`.
-    /// `(frame: Ref, exc: Ref, cause: Ref) → Ref` — normalization reads the
-    /// current activation's execution context, as `space.getexecutioncontext()`.
+    /// `(frame: Ref, exc: Ref, cause: Ref, w_type: Ref) → Ref` —
+    /// normalization reads the current activation's execution context, as
+    /// `space.getexecutioncontext()`.
     pub normalize_raise_varargs_fn: extern "C" fn(
         *const pyre_interpreter::PyFrame,
+        pyre_object::PyObjectRef,
         pyre_object::PyObjectRef,
         pyre_object::PyObjectRef,
     ) -> pyre_object::PyObjectRef,
@@ -1047,7 +1049,7 @@ impl Cpu {
             unpack_ex_fn: cpu_word!(3, crate::call_jit::bh_unpack_ex_fn),
             build_slice_fn: cpu_word!(4, crate::call_jit::bh_build_slice_fn),
             normalize_raise_varargs_fn: cpu_word!(
-                3,
+                4,
                 crate::call_jit::bh_normalize_raise_varargs_with_frame
             ),
             get_current_exception_fn: cpu_word!(0, crate::call_jit::bh_get_current_exception),
