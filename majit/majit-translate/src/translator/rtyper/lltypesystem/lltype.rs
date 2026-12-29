@@ -6286,6 +6286,120 @@ impl Hash for ForwardReference {
     }
 }
 
+/// Hash of `array` that is the same in every process. It reads the fields
+/// `LowLevelType.__hash__` reads, to the same nesting depth, except the ones
+/// that are identities of this process: an ADT method or a hint object counts
+/// by its name, and a `_runtime_type_info` by its presence.
+pub(crate) fn hash_array_across_processes<H: Hasher>(array: &Array, state: &mut H) {
+    hash_array_fields_across_processes(array, 0, state);
+}
+
+fn hash_array_fields_across_processes<H: Hasher>(array: &Array, level: u32, state: &mut H) {
+    hash_lltype_across_processes(&array.OF, level, state);
+    hash_extras_across_processes(&array._adtmeths, state);
+    hash_extras_across_processes(&array._hints, state);
+    array._gckind.hash(state);
+    array._anonym_struct.hash(state);
+}
+
+fn hash_extras_across_processes<H: Hasher>(extras: &frozendict<ConstValue>, state: &mut H) {
+    let mut items: Vec<(&String, &ConstValue)> = extras.iter().collect();
+    items.sort_by_key(|(key, _)| *key);
+    items.len().hash(state);
+    for (key, value) in items {
+        key.hash(state);
+        std::mem::discriminant(value).hash(state);
+        if matches!(
+            value,
+            ConstValue::Int(_)
+                | ConstValue::UInt(_)
+                | ConstValue::Bool(_)
+                | ConstValue::ByteStr(_)
+                | ConstValue::UniStr(_)
+        ) {
+            value.hash(state);
+        }
+    }
+}
+
+fn hash_lltype_across_processes<H: Hasher>(t: &LowLevelType, level: u32, state: &mut H) {
+    if let LowLevelType::ForwardReference(fwd) = t {
+        let resolved = fwd
+            .resolved()
+            .expect("ForwardReference object is not hashable");
+        hash_lltype_across_processes(&resolved, level, state);
+        return;
+    }
+    if level >= MAX_NESTED_HASH_LEVEL {
+        0_u8.hash(state);
+        return;
+    }
+    std::mem::discriminant(t).hash(state);
+    match t {
+        LowLevelType::Func(f) => {
+            f.args.len().hash(state);
+            for arg in &f.args {
+                hash_lltype_across_processes(arg, level + 1, state);
+            }
+            hash_lltype_across_processes(&f.result, level + 1, state);
+        }
+        LowLevelType::Struct(s) => {
+            s._name.hash(state);
+            s._names.hash(state);
+            for name in &s._names {
+                if let Some(field_type) = s._flds.get(name) {
+                    hash_lltype_across_processes(field_type, level + 1, state);
+                }
+            }
+            hash_extras_across_processes(&s._adtmeths, state);
+            hash_extras_across_processes(&s._hints, state);
+            s._arrayfld.hash(state);
+            s._gckind.hash(state);
+            s._runtime_type_info.is_some().hash(state);
+        }
+        LowLevelType::Array(a) => {
+            hash_array_fields_across_processes(a, level + 1, state);
+        }
+        LowLevelType::FixedSizeArray(a) => {
+            hash_lltype_across_processes(&a.OF, level + 1, state);
+            a.length.hash(state);
+            hash_extras_across_processes(&a._hints, state);
+            a._gckind.hash(state);
+        }
+        LowLevelType::Opaque(o) => {
+            o.hash(state);
+        }
+        LowLevelType::Ptr(p) => {
+            hash_lltype_across_processes(&LowLevelType::from(p.TO.clone()), level + 1, state);
+        }
+        LowLevelType::InteriorPtr(p) => {
+            hash_lltype_across_processes(&p.PARENTTYPE, level + 1, state);
+            hash_lltype_across_processes(&p.TO, level + 1, state);
+            p.offsets.hash(state);
+        }
+        LowLevelType::Number(n) => {
+            n._name.hash(state);
+            n._type.sign.hash(state);
+            n._type.bits.hash(state);
+        }
+        LowLevelType::ForwardReference(_) => unreachable!("hashed as the resolved container"),
+        LowLevelType::Void
+        | LowLevelType::Signed
+        | LowLevelType::Unsigned
+        | LowLevelType::SignedLongLong
+        | LowLevelType::SignedLongLongLong
+        | LowLevelType::UnsignedLongLong
+        | LowLevelType::UnsignedLongLongLong
+        | LowLevelType::Bool
+        | LowLevelType::Float
+        | LowLevelType::SingleFloat
+        | LowLevelType::LongFloat
+        | LowLevelType::Char
+        | LowLevelType::UniChar
+        | LowLevelType::Address => {}
+    }
+}
+
 impl LowLevelType {
     pub fn is_container_type(&self) -> bool {
         matches!(

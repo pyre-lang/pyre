@@ -10842,18 +10842,6 @@ pub fn discover_stack_leaves_above_fns(llbc: &Llbc) -> Vec<String> {
     discover_stack_fn_effects(llbc).1
 }
 
-/// Local bodies that index the shadow stack through a parameter.
-pub fn discover_stack_param_slots_fns(llbc: &Llbc) -> Vec<(String, Vec<u8>)> {
-    discover_stack_fn_effects(llbc).2
-}
-
-/// Local bodies whose every reachable return is an own index relative
-/// to entry. Harvested in link order like
-/// [`discover_stack_sensitive_fns`].
-pub fn discover_stack_returns_index_fns(llbc: &Llbc) -> Vec<String> {
-    discover_stack_fn_effects(llbc).3
-}
-
 /// Sensitive, leaves-above, param-slots, returns-index, observes, and
 /// depth-neutral sets from one fixpoint, so harvest does not recompute
 /// the body walks.
@@ -11103,13 +11091,6 @@ fn discover_stack_effects(
         observes,
         neutrals,
     )
-}
-
-/// Local bodies proven depth-neutral under the same assignment
-/// [`discover_stack_effects`] publishes: `effect().is_none() && saw_open`.
-/// Keys are [`super::scope_owner_identity`] (`GraphAnalyzer` keys by graph).
-pub fn discover_depth_neutral_fns(llbc: &Llbc) -> Vec<String> {
-    discover_stack_effects(llbc).5
 }
 
 /// Classify `llbc`'s own functions and mark its set complete, for a caller

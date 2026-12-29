@@ -28609,4 +28609,4 @@ pub(in crate::front::mir) fn host_lltype_cast_is_int_identity(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -12700,7 +12700,7 @@ impl Drop for PositionGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::model::{SomeChar, SomeFloat, SomeValue};
@@ -17562,8 +17562,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn production_dictentry_item_is_someptr_not_classdef() {
+    pub(crate) fn check_production_dictentry_item_is_someptr_not_classdef(
+        program: &crate::front::semantic::SemanticProgram,
+    ) {
         // Production harvest of `rordereddict.py` `DICTENTRY` /
         // `DICTENTRYARRAY`. The fixture above seeds two-field `GcEntries`
         // rows by hand; Charon may add a header field, which would make
@@ -17572,19 +17573,6 @@ mod tests {
         // (`mergeinputargs` Instance ∪ Ptr on `RDict::get_slot`).
         use crate::annotator::model::SomeValue;
         use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
-
-        let Some(object) = crate::test_support::load_ullbc_if_present(
-            crate::runtime_names::artifacts::OBJECT_ULLBC,
-        ) else {
-            return;
-        };
-        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-            &[object],
-            crate::HostStaticAddrs::default(),
-            &[],
-            &["get_slot"],
-        )
-        .expect("lower rordereddict get_slot");
 
         let dump_owner = |needle: &str| -> String {
             let mut lines: Vec<String> = program
@@ -17730,8 +17718,14 @@ mod tests {
             &fields.gc_struct_ids,
             "rordereddict_entries::Entry",
         );
+        let get_slots: Vec<_> = program
+            .functions
+            .iter()
+            .filter(|function| function.name.contains("get_slot"))
+            .collect();
+        assert!(!get_slots.is_empty(), "the program holds RDict::get_slot");
         let mut item_casts = Vec::new();
-        for function in &program.functions {
+        for function in get_slots {
             for (bi, block) in function.graph().blocks.iter().enumerate() {
                 for (oi, op) in block.operations.iter().enumerate() {
                     let Some(root) = crate::model::cast_instance_root(&op.kind) else {

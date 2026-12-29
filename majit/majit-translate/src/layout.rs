@@ -515,8 +515,10 @@ fn field_rows_cover_exact(
         .all(|name| rows.iter().any(|row| row.name == *name))
 }
 
-/// Every registry spelling that has a STRUCT identity, with its rows, ordered by identity and,
-/// within one identity, in registry iteration order.
+/// Every registry spelling that has a STRUCT identity, with its rows, ordered
+/// by identity; within one identity the spelling it is minted from comes first
+/// and the aliases follow by name, so the choice between spellings with
+/// different rows does not depend on the registry's map order.
 fn spellings_by_struct_id(
     struct_fields: &crate::front::semantic::StructFieldRegistry,
 ) -> Vec<(
@@ -531,8 +533,13 @@ fn spellings_by_struct_id(
             majit_ir::descr::struct_id_for_name(name).map(|sid| (sid, name.as_str(), &rows[..]))
         })
         .collect();
-    // Stable: spellings of one identity keep registry order.
-    out.sort_by_key(|(sid, _, _)| *sid);
+    out.sort_by_cached_key(|(sid, name, _)| {
+        (
+            *sid,
+            majit_ir::descr::StructId::from_canonical_spelling(name) != *sid,
+            name.to_string(),
+        )
+    });
     out
 }
 
@@ -607,14 +614,11 @@ pub(crate) fn program_struct_layouts(
             layout,
         });
     }
-    for (struct_name, rows) in struct_fields.fields.iter() {
-        let Some(sid) = majit_ir::descr::struct_id_for_name(struct_name) else {
-            continue;
-        };
-        if !installed.insert(sid) {
+    for (sid, struct_name, rows) in &by_struct_id {
+        if !installed.insert(*sid) {
             continue;
         }
-        let exact = exact_layouts.get(&sid);
+        let exact = exact_layouts.get(sid);
         let probe = if exact.is_some_and(|layout| !layout.field_offsets.is_empty()) {
             None
         } else {
@@ -636,8 +640,8 @@ pub(crate) fn program_struct_layouts(
             continue;
         };
         out.push(ProgramStructLayout {
-            spelling: struct_name.clone(),
-            sid,
+            spelling: struct_name.to_string(),
+            sid: *sid,
             exact: exact.cloned().or(probe),
             layout,
         });
@@ -1112,6 +1116,54 @@ mod tests {
             !installed.contains(&orphan),
             "orphan exact layout must not borrow OtherStruct rows"
         );
+    }
+
+    /// The spelling an identity is minted from is chosen even when
+    /// aliases with different rows appear first in the registry map.
+    #[test]
+    fn a_layout_comes_from_the_spelling_that_mints_the_identity() {
+        use crate::front::semantic::{FieldRow, StructFieldRegistry};
+        use crate::test_support::register_struct_ids_serialized;
+
+        let identity = "demo::Wrapper";
+        let sid = majit_ir::descr::StructId::from_canonical(identity);
+        for _ in 0..16 {
+            let mut fields = StructFieldRegistry::default();
+            fields.fields.insert(
+                identity.to_string(),
+                vec![FieldRow::named("a", "i64"), FieldRow::named("b", "i64")],
+            );
+            fields
+                .fields
+                .insert("Wrapper".to_string(), vec![FieldRow::named("a", "i64")]);
+            fields.fields.insert(
+                "krate::demo::Wrapper".to_string(),
+                vec![
+                    FieldRow::named("a", "i64"),
+                    FieldRow::named("b", "i64"),
+                    FieldRow::named("c", "i64"),
+                ],
+            );
+            let _registry = register_struct_ids_serialized(HashMap::from([
+                (identity.to_string(), Some(sid)),
+                ("Wrapper".to_string(), Some(sid)),
+                ("krate::demo::Wrapper".to_string(), Some(sid)),
+            ]));
+            let pair_fields: HashMap<String, Vec<(String, String)>> = fields.fields.clone().into();
+            let provider = HeuristicLayoutProvider::from_struct_fields(
+                &pair_fields,
+                &HashSet::new(),
+                &HashMap::new(),
+                &HashSet::new(),
+            );
+            let installed: Vec<_> = program_struct_layouts(&fields, &HashMap::new(), &provider)
+                .into_iter()
+                .filter(|entry| entry.sid == sid)
+                .collect();
+            assert_eq!(installed.len(), 1);
+            assert_eq!(installed[0].spelling, identity);
+            assert_eq!(installed[0].layout.size, 16);
+        }
     }
 
     #[test]

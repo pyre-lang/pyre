@@ -941,16 +941,16 @@ fn rbigint_impl_methods_preserve_upstream_elidable_markers() {
     }
 }
 
-/// The leaf name of every function declared under one of `modules`, compared
-/// against the first path segment after the crate.
-fn module_function_names<'a>(llbcs: &[&'a Llbc], modules: &[&str]) -> Vec<&'a str> {
+/// The crate-relative path of every function declared under one of `modules`
+fn module_function_paths<'a>(llbcs: &[&'a Llbc], modules: &[&str]) -> Vec<&'a str> {
     llbcs
         .iter()
         .flat_map(|llbc| llbc.iter_local_fns())
         .filter_map(|fd| {
-            let (module, leaf) = fd.item_meta.name_path_stripped().rsplit_once("::")?;
+            let path = fd.item_meta.name_path_stripped();
+            let module = path.rsplit_once("::")?.0;
             let root = module.split("::").next()?;
-            modules.contains(&root).then_some(leaf)
+            modules.contains(&root).then_some(path)
         })
         .collect()
 }
@@ -965,7 +965,7 @@ fn rbigint_program_graphs() {
         llbcs,
         HostStaticAddrs::default(),
         &["rbigint", "functional", "longobject"],
-        &module_function_names(llbcs, &["rbigint", "functional", "longobject"]),
+        &module_function_paths(llbcs, &["rbigint", "functional", "longobject"]),
     )
     .expect("lower rbigint and its pyre_object consumers");
     check_rbigint_inherent_constructors_keep_their_owner_and_graph(&program);

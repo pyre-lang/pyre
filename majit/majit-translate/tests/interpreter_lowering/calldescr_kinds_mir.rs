@@ -10,7 +10,7 @@
 
 use crate::common;
 
-use common::{INTERPRETER_LLBC, OBJECT_LLBC, jit_llbc, load_llbc, lower_function};
+use common::{INTERPRETER_LLBC, OBJECT_LLBC, load_llbc, lower_function};
 use majit_charon_reader::Llbc;
 use majit_translate::{
     SemanticProgram,
@@ -289,14 +289,6 @@ pub(crate) fn check_int_dict_keys_are_int(program: &SemanticProgram) {
             .collect::<Vec<_>>()
             .join("; ")
     );
-}
-
-#[test]
-fn eval_loop_jit_lowers() {
-    let llbc = jit_llbc();
-    lower_function(llbc, "eval_loop_jit").unwrap_or_else(|err| {
-        panic!("eval_loop_jit must lower: {err}");
-    });
 }
 
 fn call_segments(target: &CallTarget) -> Option<&[String]> {

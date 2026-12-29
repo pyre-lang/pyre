@@ -7131,23 +7131,24 @@ fn nested_struct_name_keys(type_str: &str) -> Vec<String> {
 /// `core::option::Option`) so an instantiated field still finds the
 /// template's registered rows.
 fn nested_struct_field_rows<'a>(
-    type_str: &str,
+    spellings: &[String],
     nested_fields: &'a std::collections::HashMap<String, Vec<(String, String)>>,
 ) -> Option<&'a [(String, String)]> {
-    for key in nested_struct_name_keys(type_str) {
-        if let Some(fields) = nested_fields.get(&key) {
+    for key in spellings {
+        if let Some(fields) = nested_fields.get(key) {
             return Some(fields.as_slice());
         }
     }
     None
 }
 
-/// True when `key` is a variant subclass of `type_str` (`LoopResult::Done`,
-/// `pyre_jit::eval::LoopResult::Done`). The enum base's own rows are only
+/// True when `key` is a variant subclass of the type named by `spellings`
+/// ([`nested_struct_name_keys`]): `LoopResult::Done`,
+/// `pyre_jit::eval::LoopResult::Done`. The enum base's own rows are only
 /// the tag; payload FLAG_POINTER fields live on the variant keys.
-fn nested_fields_key_is_variant_of(key: &str, type_str: &str) -> bool {
-    for prefix in nested_struct_name_keys(type_str) {
-        let rest = match key.strip_prefix(&prefix) {
+fn nested_fields_key_is_variant_of(key: &str, spellings: &[String]) -> bool {
+    for prefix in spellings {
+        let rest = match key.strip_prefix(prefix.as_str()) {
             Some(rest) => rest,
             None => continue,
         };
@@ -7306,7 +7307,8 @@ fn type_str_holds_gc_pointer(
             visiting,
         )
     });
-    let rows = nested_struct_field_rows(type_str, nested_fields);
+    let spellings = nested_struct_name_keys(type_str);
+    let rows = nested_struct_field_rows(&spellings, nested_fields);
     let rows_hold = rows.into_iter().flatten().any(|(name, nested_ty)| {
         name != "typeptr"
             && !name.starts_with("c__pad")
@@ -7321,7 +7323,7 @@ fn type_str_holds_gc_pointer(
     });
     let mut saw_variant = false;
     let variants_hold = nested_fields.iter().any(|(key, variant_rows)| {
-        if !nested_fields_key_is_variant_of(key, type_str) {
+        if !nested_fields_key_is_variant_of(key, &spellings) {
             return false;
         }
         saw_variant = true;
@@ -24825,9 +24827,9 @@ fn try_array_type_id_of_lltype(
 /// `path_hash` of `LIST_INT_ITEMS_ARRAY` / `LIST_FLOAT_ITEMS_ARRAY` /
 /// `LIST_OBJ_ITEMS_ARRAY` so `state.rs` `int_gcarray_descr` /
 /// `float_gcarray_descr` / `pyobject_gcarray_descr` share the slot.
-/// Every other ARRAY is the 64-bit `Hash` of the interned `Array`
-/// (`lltype.py` `LowLevelType.__hash__`) through `DefaultHasher::new()`,
-/// with 0 reserved (`array_identity_hash`).
+/// Every other ARRAY is `hash_array_across_processes` of the interned
+/// `Array`, because the key is written into the generated files and must
+/// not contain an address, with 0 reserved (`array_identity_hash`).
 pub(crate) fn interned_array_gccache_key_of(
     arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
 ) -> u64 {
@@ -24874,9 +24876,9 @@ fn is_canonical_list_obj_array(
 fn interned_array_lltype_hash_key(
     arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
 ) -> u64 {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    arr.hash(&mut hasher);
+    crate::translator::rtyper::lltypesystem::lltype::hash_array_across_processes(arr, &mut hasher);
     match hasher.finish() {
         0 => 1,
         h => h,
@@ -29325,6 +29327,41 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
         let a = Array::gc(LowLevelType::Char);
         let b = Array::gc(LowLevelType::Char);
+        assert_eq!(
+            interned_array_gccache_key_of(&a),
+            interned_array_gccache_key_of(&b)
+        );
+    }
+
+    /// Two interned ARRAYs that differ only by process identities in
+    /// nested `_adtmeths` (fresh `HostObject` allocations) share the
+    /// `_cache_array` key (`hash_array_across_processes`).
+    #[test]
+    fn interned_array_gccache_key_ignores_process_identities() {
+        use crate::flowspace::model::{ConstValue, HostObject};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        fn gcarray_of_ptr_to_adtmeth_struct(host: HostObject) -> Array {
+            let inner = Struct::gc_with_adtmeths_and_hints(
+                "Inner",
+                vec![],
+                vec![("malloc".into(), ConstValue::HostObject(host))],
+                vec![],
+            );
+            Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+                "Item",
+                vec![(
+                    "p".into(),
+                    LowLevelType::Ptr(Box::new(Ptr {
+                        TO: PtrTarget::Struct(inner),
+                    })),
+                )],
+            ))))
+        }
+        let a = gcarray_of_ptr_to_adtmeth_struct(HostObject::new_opaque("malloc_a"));
+        let b = gcarray_of_ptr_to_adtmeth_struct(HostObject::new_opaque("malloc_b"));
+        assert_ne!(a, b);
         assert_eq!(
             interned_array_gccache_key_of(&a),
             interned_array_gccache_key_of(&b)

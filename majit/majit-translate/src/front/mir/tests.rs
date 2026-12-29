@@ -19736,45 +19736,10 @@ fn object_set_strategy_canonical_dyn_and_w_set_items_use_pair_abi() {
 /// `DYN_IMPL_ObjectSetStrategy_canonical_dyn` and `w_set_items`
 /// use the dyn-meta helpers (`rtuple.py` `TupleRepr`; `rclass.py`
 /// `ClassRepr.getvtable`).
-#[test]
-fn real_llbc_slice_len_slot_and_dyn_meta_slot_store_word_kinds() {
+fn check_real_llbc_slice_len_slot_and_dyn_meta_slot_store_word_kinds(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::model::{CallTarget, OpKind, ValueType};
-
-    let Some(object) =
-        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
-    else {
-        return;
-    };
-    let Some(interpreter) = crate::test_support::load_ullbc_if_present(
-        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
-    ) else {
-        return;
-    };
-    let Some(rlib) = crate::test_support::load_ullbc_if_present(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/majit-rlib.ullbc"
-    )) else {
-        return;
-    };
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[object, interpreter, rlib],
-        crate::HostStaticAddrs::default(),
-        &[],
-        &[
-            "as_bytes",
-            "as_mut_slice",
-            "as_slice",
-            "code_constants",
-            "code_locations",
-            "digits",
-            "object_items_as_slice",
-            "full_data",
-            "remaining_data",
-            "DYN_IMPL_ObjectSetStrategy_canonical_dyn",
-            "w_set_items",
-        ],
-    )
-    .expect("build all real slice-return and dyn-metadata pair producers");
 
     fn store_sites(
         program: &crate::front::semantic::SemanticProgram,
@@ -19828,8 +19793,8 @@ fn real_llbc_slice_len_slot_and_dyn_meta_slot_store_word_kinds() {
         sites
     }
 
-    let slice_sites = store_sites(&program, "ll_slice_len_slot_store");
-    let dyn_sites = store_sites(&program, "ll_dyn_meta_slot_store");
+    let slice_sites = store_sites(program, "ll_slice_len_slot_store");
+    let dyn_sites = store_sites(program, "ll_dyn_meta_slot_store");
     if slice_sites.is_empty() && dyn_sites.is_empty() {
         let calls: Vec<_> = program
             .functions
@@ -19906,7 +19871,7 @@ fn number_string_parser_str_formal_owns_strlen_directly() {
         &[rlib],
         crate::HostStaticAddrs::default(),
         &["rbigint"],
-        &["new"],
+        &["rbigint::<Impl>::new"],
     )
     .expect("build linked rbigint new graphs");
     let function = program
@@ -20035,7 +20000,7 @@ fn five_crate_program_graphs() {
         &[
             "parse_digit_string",
             "_from_numberstring_parser",
-            "new",
+            "rbigint::<Impl>::new",
             "parse_string_from_binary_base",
             "ll_dyn_meta_slot_store",
             "ll_slice_len_slot_store",
@@ -68087,6 +68052,7 @@ fn error_carrier_program_graphs() {
             &[
                 "gai_strerror",
                 "oefmt",
+                // Its body instantiates the checked `unwrap_or_else(w_none)`.
                 "sys_displayhook",
                 "unwrap_or_else",
                 "w_none",
@@ -80102,25 +80068,50 @@ fn sre_engine_marks_clear_truncates_int_marks() {
     }
 }
 
-/// Interpreter functions lowered once with the default addresses and checked
-/// by the helpers it calls.
+/// Rlib, object and interpreter functions lowered once with the default
+/// addresses and checked by the helpers it calls.
 #[test]
 fn default_address_program_graphs() {
-    let Some(llbc) = crate::test_support::load_ullbc_if_present(
-        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
-    ) else {
-        return;
-    };
+    use crate::runtime_names::artifacts;
+
+    let llbcs = [
+        crate::test_support::load_ullbc(artifacts::OBJECT_ULLBC),
+        crate::test_support::load_ullbc(artifacts::INTERPRETER_ULLBC),
+        crate::test_support::load_ullbc(artifacts::MAJIT_RLIB_ULLBC),
+    ];
     let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc],
+        &llbcs,
         crate::HostStaticAddrs::default(),
-        &["executioncontext", "rustpython_sre_engine"],
-        &["_trace", "try_from_primitive"],
+        &[],
+        &[
+            "DYN_IMPL_ObjectSetStrategy_canonical_dyn",
+            "_trace",
+            "as_bytes",
+            "as_mut_slice",
+            "as_slice",
+            "code_constants",
+            "code_locations",
+            "digits",
+            "full_data",
+            "get_slot",
+            "object_items_as_slice",
+            "remaining_data",
+            "try_from_primitive",
+            "w_code_get_ptr",
+            "w_set_items",
+        ],
     )
     .expect("lower the default-address program");
     check_sre_try_from_primitive_err_payload_keeps_specialized_error_class(&program);
     check_try_from_primitive_error_instantiation_resolves_primitive_field(&program);
     check_trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin(&program);
+    check_real_llbc_slice_len_slot_and_dyn_meta_slot_store_word_kinds(&program);
+    crate::front::mir::lltype::tests::check_w_code_get_ptr_header_is_a_raw_pointer(&program);
+    crate::annotator::bookkeeper::tests::check_production_dictentry_item_is_someptr_not_classdef(
+        &program,
+    );
+    // It takes the program's struct tables, so it is last.
+    crate::translator::rtyper::rclass::tests::check_real_llbc_immutable_fields_lists_parse(program);
 }
 
 /// `SreOpcode::try_from_primitive` stores a `TryFromPrimitiveError<SreOpcode>` into the `Err` payload; the payload projection interns that instantiation, not the bare template (`bookkeeper.py` `getuniqueclassdef`).

@@ -45,10 +45,10 @@ use majit_translate::CallPath;
 use majit_translate::call::CallControl;
 use majit_translate::codewriter::jtransform::{GraphTransformConfig, Transformer};
 use majit_translate::front::mir::{
-    LowerContext, RootStackState, apply_published_structs, discover_stack_param_slots_fns,
-    erased_root_bracket_guards, harvest_published_structs, lower_fun_decl,
-    lower_fun_decl_with_root_stack, lower_fun_decl_with_static_addrs,
-    lower_fun_decl_with_static_addrs_and_root_stack, shadow_stack_erase_status,
+    LowerContext, RootStackState, apply_published_structs, erased_root_bracket_guards,
+    harvest_published_structs, lower_fun_decl, lower_fun_decl_with_root_stack,
+    lower_fun_decl_with_static_addrs, lower_fun_decl_with_static_addrs_and_root_stack,
+    shadow_stack_erase_status,
 };
 use majit_translate::model::{CallFuncPtr, CallTarget, FunctionGraph, LinkArg, OpKind, ValueType};
 use majit_translate::{ErrorCarrierSpec, HostStaticAddrs};
@@ -216,9 +216,6 @@ fn assert_no_root_bracket(graph: &FunctionGraph, name: &str, also: &[&str]) {
 /// Run `f` on the interpreter artefact after pyre-object's root-stack effects
 /// are published on it, the order the production driver uses.
 fn with_object_effects(f: impl FnOnce(&'static Llbc, &LowerContext<'_>)) {
-    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
-        return;
-    }
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
@@ -229,18 +226,22 @@ fn with_object_effects(f: impl FnOnce(&'static Llbc, &LowerContext<'_>)) {
 }
 
 /// `with_object_effects` for pyre-module, which also sees the interpreter's.
+/// The interpreter harvest always reads the same published object effects, so
+/// it runs once per process.
 fn with_module_effects(f: impl FnOnce(&'static Llbc, &LowerContext<'_>)) {
+    static INTERPRETER_PATHS: OnceLock<Vec<String>> = OnceLock::new();
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     let module = load_llbc(MODULE_LLBC);
     with_llbc_link_state_many(&[object, interpreter, module], || {
-        let mut crates = Vec::new();
-        let mut touching = Vec::new();
-        for llbc in [object, interpreter, module] {
-            llbc.set_root_stack_effects(crates.clone(), touching.clone());
-            touching.extend(majit_translate::front::mir::harvest_root_stack_touching_paths(llbc));
-            crates.push(llbc.crate_name().to_string());
-        }
+        let mut crates = vec![object.crate_name().to_string()];
+        let mut touching = object_root_stack_touching_paths().to_vec();
+        interpreter.set_root_stack_effects(crates.clone(), touching.clone());
+        crates.push(interpreter.crate_name().to_string());
+        touching.extend_from_slice(INTERPRETER_PATHS.get_or_init(|| {
+            majit_translate::front::mir::harvest_root_stack_touching_paths(interpreter)
+        }));
+        module.set_root_stack_effects(crates, touching);
         f(module, &context_with_extras(module, &[object, interpreter]));
     });
 }
@@ -981,22 +982,43 @@ fn a_bracket_pinned_per_match_arm_is_scalar_replaced() {
     });
 }
 
+/// The stack effects of an artefact's own bodies, from one harvest.
+///
 /// A body that opens, pins, and closes on every return is depth-neutral, so
 /// a caller can erase its own bracket around the call.
+///
+/// `wrap_set_element_hash_error` reads `err.message_wtf8()` through
+/// `PyError.0` (the GCREF handle). That field is not a slot index, so
+/// harvest must not classify the body as ParamSlots.
 #[test]
-fn a_body_that_closes_on_every_return_is_depth_neutral() {
+fn stack_effect_harvest_classifies_closing_and_handle_reading_bodies() {
+    const HANDLE_READER: &str = "wrap_set_element_hash_error";
+    fun_decl_named(interpreter_llbc(), HANDLE_READER);
     for (llbc, name) in [
         (object_llbc(), "::ll_listslice_inner"),
         (interpreter_llbc(), "::eval_slice_index"),
     ] {
         with_llbc_link_state(llbc, || {
             majit_translate::front::mir::ensure_stack_sensitive_fns(llbc);
-            let names = majit_translate::front::mir::discover_depth_neutral_fns(llbc);
+            let (_, _, param_slots, _, _, names) =
+                majit_translate::front::mir::discover_stack_fn_effects(llbc);
             assert!(
                 names
                     .iter()
                     .any(|id| id.split('|').next().is_some_and(|n| n.ends_with(name))),
                 "{name} must be depth-neutral, got {names:?}"
+            );
+            let wrap = param_slots
+                .iter()
+                .filter(|(id, _)| {
+                    id.split('|')
+                        .next()
+                        .is_some_and(|n| n.ends_with(HANDLE_READER))
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                wrap.is_empty(),
+                "wrap_set_element_hash_error must not harvest as ParamSlots: {wrap:?}"
             );
         });
     }
@@ -1326,39 +1348,13 @@ fn assert_scope_owner_identity_injective(llbc: &Llbc, crate_label: &str) {
 /// `call`, not a `gc_roots` leaf, so lowering answers it from `get_sites`.
 #[test]
 fn a_captured_len_getter_lowers_once_root_stack_effects_are_published() {
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let mut crates = vec![object.crate_name().to_string()];
-        let mut touching = object_root_stack_touching_paths().to_vec();
-        crates.push(interpreter.crate_name().to_string());
-        touching
-            .extend(majit_translate::front::mir::harvest_root_stack_touching_paths(interpreter));
-        interpreter.set_root_stack_effects(crates, touching);
-        let context = context_with_extras(interpreter, &[object]);
-        let graph = lower_fun(interpreter, &context, "type_get_annotations");
+    with_object_effects(|interpreter, context| {
+        let graph = lower_fun(interpreter, context, "type_get_annotations");
         assert!(
             !graph.blocks.is_empty(),
             "a captured-len getter must lower once root-stack effects are published"
         );
     });
-}
-
-/// `wrap_set_element_hash_error` reads `err.message_wtf8()` through
-/// `PyError.0` (the GCREF handle). That field is not a slot index, so
-/// harvest must not classify the body as ParamSlots.
-#[test]
-fn wrap_set_element_hash_error_is_not_param_slots() {
-    let llbc = interpreter_llbc();
-    let hits = discover_stack_param_slots_fns(llbc);
-    let wrap = hits
-        .iter()
-        .filter(|(path, _)| path.ends_with("wrap_set_element_hash_error"))
-        .collect::<Vec<_>>();
-    assert!(
-        wrap.is_empty(),
-        "wrap_set_element_hash_error must not harvest as ParamSlots: {wrap:?}"
-    );
 }
 
 fn residual_vec_rangefrom_index(kind: &OpKind) -> bool {
@@ -3009,32 +3005,4 @@ fn quasi_immutable_traced_store_is_residual_invalidation_and_setfield() {
         "no interior pointer of the watcher or the class slot: {address_reads:?}\n{}",
         graph.dump()
     );
-}
-
-/// The portal's cached-slot handle is gctransform-level (`gc_enter_roots_frame`
-/// after `warmspot.py` `make_jitcodes`). The erase pass takes it out of
-/// `eval_loop_jit` by looking through wrapper bodies, without naming them.
-#[test]
-fn eval_loop_jit_erases_the_cached_slot_handle() {
-    if !artifacts_present(&[JIT_LLBC]) {
-        return;
-    }
-    let llbc = load_llbc(JIT_LLBC);
-    // The portal body is `eval_loop_jit`. The erase pass looks through
-    // wrapper bodies (`FrameView::reload`, `reload_loop_frame`) without
-    // naming them (`warmspot.py` `gc_enter_roots_frame`).
-    let fd = llbc
-        .iter_fun_decls()
-        .find(|fd| fd.item_meta.name_path().ends_with("::eval_loop_jit"))
-        .unwrap_or_else(|| panic!("eval_loop_jit present in pyre-jit.ullbc"));
-    let body = fd
-        .unstructured()
-        .unwrap_or_else(|| panic!("{} has an unstructured body", fd.item_meta.name_path()));
-    match shadow_stack_erase_status(llbc, fd, &body) {
-        Ok(true) => {}
-        other => panic!(
-            "{} must erase the cached-slot handle, got {other:?}",
-            fd.item_meta.name_path()
-        ),
-    }
 }

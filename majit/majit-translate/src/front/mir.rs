@@ -1384,7 +1384,7 @@ fn collect_ref_enum_instantiations(
             }
             let (module_path, name) = decl_module_path_and_name(fd);
             if !should_lower_module(module_filter, &module_path)
-                || !should_lower_function(function_filter, &name)
+                || !should_lower_function(function_filter, &name, fd.item_meta.name_path_stripped())
             {
                 continue;
             }
@@ -5765,7 +5765,7 @@ impl<'l> CrateLowering<'l> {
         if !should_lower_module(module_filter, &module_path) {
             return false;
         }
-        if !should_lower_function(function_filter, &name) {
+        if !should_lower_function(function_filter, &name, fd.item_meta.name_path_stripped()) {
             return false;
         }
         // `rlib/jit.py` `ConditionalCallEntry` is an ExtRegistry object, not
@@ -7717,11 +7717,15 @@ fn should_lower_module(
 /// `None` lowers every name the module gate admitted — the production
 /// pipeline's shape, where the entry-point closure rather than a name list
 /// decides what matters.
+/// An entry is either a leaf name, which admits that leaf in every admitted
+/// module, or the crate-relative path `name_path_stripped` spells, which
+/// admits only that path.
 fn should_lower_function(
     function_filter: Option<&std::collections::HashSet<String>>,
     name: &str,
+    path: &str,
 ) -> bool {
-    function_filter.is_none_or(|names| names.contains(name))
+    function_filter.is_none_or(|names| names.contains(name) || names.contains(path))
 }
 
 /// The `__pos_N` rows and attribute shells of the positional aggregate
@@ -13354,8 +13358,7 @@ pub use shadow_stack_erase::census as shadow_stack_erase_census;
 pub use shadow_stack_erase::erase_named as shadow_stack_erase_named;
 pub(crate) use shadow_stack_erase::retype_paired_raw_owned_root_guard_fields;
 pub use shadow_stack_erase::{
-    discover_depth_neutral_fns, discover_stack_fn_effects, discover_stack_leaves_above_fns,
-    discover_stack_param_slots_fns, discover_stack_returns_index_fns, discover_stack_sensitive_fns,
+    discover_stack_fn_effects, discover_stack_leaves_above_fns, discover_stack_sensitive_fns,
     ensure_stack_sensitive_fns,
 };
 

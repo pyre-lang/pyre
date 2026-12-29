@@ -15,10 +15,12 @@ use common::{
 };
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, TermKind};
+use majit_translate::front::llbc_hints::fun_decl_for_name;
 use majit_translate::front::mir::{
-    RootStackState, apply_published_structs, erased_root_bracket_guards, fn_returns_owned_scope,
-    harvest_published_structs, harvest_root_stack_touching_paths, harvest_scope_owning_identities,
-    lower_function, mark_foreign_scope_owners, scope_owner_identity,
+    LowerContext, PublishedStructBody, RootStackState, apply_published_structs,
+    erased_root_bracket_guards, fn_returns_owned_scope, harvest_published_structs,
+    harvest_root_stack_touching_paths, harvest_scope_owning_identities, lower_fun_decl,
+    mark_foreign_scope_owners, scope_owner_identity,
 };
 use majit_translate::model::OpKind;
 
@@ -201,13 +203,27 @@ fn a_bodyless_rooted_items_new_returns_the_scope_its_defining_crate_published() 
     );
 }
 
+/// pyre-module with the struct fields of the crates it imports published,
+/// in link order. One loaded artefact and one context serve both checks.
 #[test]
-fn an_opaque_pyerror_object_field_reads_the_defining_crates_field() {
-    // `PyError` is a one-field tuple over the raised value. The named
-    // fields live on `PyErrorObject`, which `Deref` exposes. `parse_filter_spec`
-    // reads `error.kind` as that struct's field.
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    let fields = harvest_published_structs(interpreter);
+fn an_importing_crate_reads_the_published_struct_fields() {
+    let mut published = harvest_published_structs(load_llbc(OBJECT_LLBC));
+    let interpreter_structs = harvest_published_structs(load_llbc(INTERPRETER_LLBC));
+    check_pyerror_object_publishes_its_kind_field(&interpreter_structs);
+    published.extend(interpreter_structs);
+    let mut module = Llbc::load(MODULE_LLBC).expect("load pyre-module");
+    let opaque = module.iter_type_decls().any(|td| {
+        td.item_meta.name_path_str().ends_with("::PyErrorObject")
+            && matches!(td.kind, majit_charon_reader::ullbc::TypeDeclKind::Opaque)
+    });
+    assert!(opaque, "pyre-module sees PyErrorObject as an opaque struct");
+    apply_published_structs(&mut module, &published);
+    let context = LowerContext::new(&module);
+    check_an_opaque_pyerror_object_field_reads_the_defining_crates_field(&module, &context);
+    check_imported_class_header_construction_keeps_the_defining_fields(&module, &context);
+}
+
+fn check_pyerror_object_publishes_its_kind_field(fields: &[PublishedStructBody]) {
     let pyerror_object = fields
         .iter()
         .find(|body| body.path.ends_with("::PyErrorObject"))
@@ -224,20 +240,23 @@ fn an_opaque_pyerror_object_field_reads_the_defining_crates_field() {
             .map(|field| field.name.as_deref())
             .collect::<Vec<_>>()
     );
-    let mut module = Llbc::load(MODULE_LLBC).expect("load pyre-module");
-    let opaque = module.iter_type_decls().any(|td| {
-        td.item_meta.name_path_str().ends_with("::PyErrorObject")
-            && matches!(td.kind, majit_charon_reader::ullbc::TypeDeclKind::Opaque)
-    });
-    assert!(opaque, "pyre-module sees PyErrorObject as an opaque struct");
-    apply_published_structs(&mut module, &fields);
+}
+
+/// `PyError` is a one-field tuple over the raised value. The named
+/// fields live on `PyErrorObject`, which `Deref` exposes. `parse_filter_spec`
+/// reads `error.kind` as that struct's field.
+fn check_an_opaque_pyerror_object_field_reads_the_defining_crates_field(
+    module: &Llbc,
+    context: &LowerContext<'_>,
+) {
     assert!(
         module.iter_type_decls().any(|td| {
             td.item_meta.name_path_str().ends_with("::PyErrorObject") && td.published_struct_copy
         }),
         "PyErrorObject's copied fields stay an import, not a second class"
     );
-    let graph = lower_function(&module, "parse_filter_spec")
+    let fd = fun_decl_for_name(module, "parse_filter_spec").expect("parse_filter_spec declaration");
+    let graph = lower_fun_decl(context, fd)
         .expect("parse_filter_spec lowers once PyErrorObject.kind is a field");
     let saw = graph.blocks.iter().any(|block| {
         block.operations.iter().any(|op| {
@@ -260,12 +279,10 @@ fn an_opaque_pyerror_object_field_reads_the_defining_crates_field() {
 
 /// `rclass.py InstanceRepr.new_instance` / `setfield`: an imported class
 /// keeps the defining owner's fields when constructing an inline header.
-#[test]
-fn imported_class_header_construction_keeps_the_defining_fields() {
-    let object = load_llbc(OBJECT_LLBC);
-    let fields = harvest_published_structs(object);
-    let mut module = Llbc::load(MODULE_LLBC).expect("load pyre-module");
-    apply_published_structs(&mut module, &fields);
+fn check_imported_class_header_construction_keeps_the_defining_fields(
+    module: &Llbc,
+    context: &LowerContext<'_>,
+) {
     assert!(module.iter_type_decls().any(|td| {
         td.item_meta.name_path_str() == "pyre_object::pyobject::PyObject"
             && td.published_struct_copy
@@ -277,11 +294,8 @@ fn imported_class_header_construction_keeps_the_defining_fields() {
             path.contains("::_ssl::memory_bio_methods::") && path.ends_with("::__new__")
         })
         .expect("MemoryBIO.__new__ declaration");
-    let graph = majit_translate::front::mir::lower_fun_decl(
-        &majit_translate::front::mir::LowerContext::new(&module),
-        fd,
-    )
-    .expect("lower MemoryBIO.__new__ with published PyObject fields");
+    let graph = lower_fun_decl(context, fd)
+        .expect("lower MemoryBIO.__new__ with published PyObject fields");
     for op in graph.blocks.iter().flat_map(|block| &block.operations) {
         if let OpKind::FieldWrite { field, .. } | OpKind::FieldRead { field, .. } = &op.kind {
             assert_ne!(

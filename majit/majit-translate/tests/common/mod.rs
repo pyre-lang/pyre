@@ -350,10 +350,6 @@ pub fn module_llbc() -> &'static Llbc {
     load_llbc(MODULE_LLBC)
 }
 
-pub fn jit_llbc() -> &'static Llbc {
-    load_llbc(JIT_LLBC)
-}
-
 pub fn rlib_llbc() -> &'static Llbc {
     load_llbc(RLIB_LLBC)
 }

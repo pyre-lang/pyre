@@ -7066,3 +7066,24 @@ fn gc_root_scope_path_predicates_match_expected_shapes() {
         "other::RootScope::set"
     ));
 }
+
+/// The portal's cached-slot handle is gctransform-level (`gc_enter_roots_frame`
+/// after `warmspot.py` `make_jitcodes`). The erase pass takes it out of
+/// `eval_loop_jit` by looking through wrapper bodies (`FrameView::reload`,
+/// `reload_loop_frame`), without naming them.
+#[test]
+fn eval_loop_jit_erases_the_cached_slot_handle() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::JIT_ULLBC);
+    let fd = llbc
+        .iter_fun_decls()
+        .find(|fd| fd.item_meta.name_path().ends_with("::eval_loop_jit"))
+        .expect("eval_loop_jit present in pyre-jit.ullbc");
+    let body = fd
+        .unstructured()
+        .expect("eval_loop_jit has an unstructured body");
+    assert_eq!(
+        super::shadow_stack_erase_status(llbc, fd, &body),
+        Ok(true),
+        "eval_loop_jit must erase the cached-slot handle"
+    );
+}

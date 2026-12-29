@@ -36154,14 +36154,12 @@ fn live_w_code_get_ptr_result_kind() {
         ValueType::Int => {}
         other => panic!("front dest of *const CodeObject is Ref or Int; got {other:?}"),
     }
+}
 
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc],
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["w_code_get_ptr"],
-    )
-    .expect("header of w_code_get_ptr");
+/// The harvested header of `w_code_get_ptr` stamps the same raw pointer.
+pub(crate) fn check_w_code_get_ptr_header_is_a_raw_pointer(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let func = program
         .functions
         .iter()
