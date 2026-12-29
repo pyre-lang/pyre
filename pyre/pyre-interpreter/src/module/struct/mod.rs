@@ -1330,7 +1330,8 @@ fn do_pack_into(
     {
         Ok(export) => export,
         Err(err) => {
-            return Err(crate::builtins::WritableBuffer::pack_into_rejected(
+            return Err(crate::builtins::WritableBuffer::acquire_rejected(
+                "pack_into",
                 _roots.get(buf_slot),
                 buffer_argn,
                 err,

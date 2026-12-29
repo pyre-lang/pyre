@@ -143,6 +143,16 @@ pub enum PollWait {
     Failed(i32),
 }
 
+/// When an operation that starts now and may take `timeout` seconds has to end.
+/// A deadline that the clock cannot hold is further away than any wait lasts.
+pub fn deadline_after(timeout: f64) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    std::time::Duration::try_from_secs_f64(timeout)
+        .ok()
+        .and_then(|timeout| now.checked_add(timeout))
+        .unwrap_or_else(|| now + std::time::Duration::from_secs(i32::MAX as u64))
+}
+
 /// `RSocket.wait_for_data` against one absolute deadline.
 ///
 /// `poll(fd, for_writing, timeout_ms)` is one `_select`. [`PollWait::Ready`]

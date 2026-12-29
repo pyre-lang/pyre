@@ -18380,7 +18380,7 @@ fn unicode_error_position_w(value: PyObjectRef) -> Result<PyObjectRef, crate::Py
     // the object it arrived in: reading `start` back gives a plain `int` even
     // where a `bool` or an `int` subclass was assigned, and a value the word
     // cannot hold is refused here rather than surfacing later in `descr_str`.
-    let position = crate::builtins::unicode_error_index_w(value)?;
+    let position = crate::builtins::index_ssize_w(value)?;
     Ok(pyre_object::w_int_new(position))
 }
 

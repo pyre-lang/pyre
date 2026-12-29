@@ -3305,23 +3305,42 @@ pub(crate) fn socket_wait_for_data(
     fd: rffi::Socket,
     for_writing: bool,
 ) -> Result<bool, pyre_interpreter::PyError> {
-    let Some(timeout) = socket_positive_timeout(obj) else {
-        return Ok(false);
-    };
+    match socket_deadline(obj) {
+        Some(deadline) => socket_wait_until(fd, for_writing, deadline, "timed out").map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// When a call that starts now has to end, for a socket with a positive
+/// timeout.
+#[cfg(any(unix, windows))]
+pub(crate) fn socket_deadline(obj: pyre_object::PyObjectRef) -> Option<std::time::Instant> {
     // A handled signal restarts the wait, so the deadline is computed once:
     // reusing the full duration on every EINTR would let a steady signal
-    // stream extend a finite timeout without bound.  poll carries its timeout
-    // in milliseconds as a c_int, which bounds how long a single wait can ask
-    // for however long the caller requested.
-    let capped = timeout.min(i32::MAX as f64 / 1000.0);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(capped);
-    map_wait(majit_rlib::rsocket::wait_for_data(
+    // stream extend a finite timeout without bound.
+    socket_positive_timeout(obj).map(majit_rlib::rsocket::deadline_after)
+}
+
+/// Wait for `fd` until `deadline`, which raises `TimeoutError(message)`.
+#[cfg(any(unix, windows))]
+pub(crate) fn socket_wait_until(
+    fd: rffi::Socket,
+    for_writing: bool,
+    deadline: std::time::Instant,
+    message: &str,
+) -> Result<(), pyre_interpreter::PyError> {
+    match majit_rlib::rsocket::wait_for_data(
         fd,
         for_writing,
         deadline,
         poll_socket,
         pyre_interpreter::module::signal::interp_signal::checksignals_now,
-    ))
+    ) {
+        Err(majit_rlib::rsocket::WaitError::Timeout) => {
+            Err(socket_converted_error("timeout", None, message))
+        }
+        result => map_wait(result).map(|_| ()),
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -3432,8 +3451,7 @@ fn socket_connect_wait(
     if !rffi::error_is_connect_in_progress(errno) {
         return Err(SocketConnectFailure::Errno(errno));
     }
-    let capped = timeout.min(i32::MAX as f64 / 1000.0);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(capped);
+    let deadline = majit_rlib::rsocket::deadline_after(timeout);
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -3447,11 +3465,9 @@ fn socket_connect_wait(
         if ready > 0 {
             break;
         }
+        // One `poll` can be shorter than what is left until the deadline.
         if ready == 0 {
-            #[cfg(unix)]
-            return Err(SocketConnectFailure::Timeout(libc::EWOULDBLOCK));
-            #[cfg(windows)]
-            return Err(SocketConnectFailure::Timeout(rffi::WSAEWOULDBLOCK));
+            continue;
         }
         if !rffi::error_is_interrupted(poll_errno) {
             return Err(SocketConnectFailure::Errno(poll_errno));
@@ -6212,11 +6228,7 @@ fn init_socket_type(ns: pyre_object::PyObjectRef) {
             // The public 3.14 sendall timeout is one operation-wide deadline;
             // PyPy's `RSocket.wait_for_data(True)` supplies the writable wait.
             // Compute it once so handled EINTR cannot restart the full period.
-            let deadline =
-                pyre_object::with_roots!(obj => socket_positive_timeout(obj)).map(|timeout| {
-                    std::time::Instant::now()
-                        + std::time::Duration::from_secs_f64(timeout.min(i32::MAX as f64 / 1000.0))
-                });
+            let deadline = pyre_object::with_roots!(obj => socket_deadline(obj));
             let buf = data.as_slice();
             let mut off = 0usize;
             while off < buf.len() {

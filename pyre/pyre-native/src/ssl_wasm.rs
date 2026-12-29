@@ -595,11 +595,18 @@ pub unsafe fn connection_is_handshaking(_connection: *const TlsConnection) -> bo
 pub unsafe fn connection_wants_read(_connection: *const TlsConnection) -> bool {
     false
 }
-pub unsafe fn connection_write_plain(
+pub unsafe fn connection_write_record(
     _connection: *mut TlsConnection,
     _data: &[u8],
-) -> TlsResult<usize> {
+) -> TlsResult<()> {
     Err((TLS_ERROR_SSL, UNAVAILABLE.to_string()))
+}
+pub unsafe fn connection_record_is_pending(_connection: *const TlsConnection) -> bool {
+    false
+}
+
+pub unsafe fn connection_record_written(_connection: *mut TlsConnection, _length: usize) -> bool {
+    true
 }
 pub unsafe fn connection_read_plain(
     _connection: *mut TlsConnection,

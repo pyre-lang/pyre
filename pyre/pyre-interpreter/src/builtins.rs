@@ -10705,9 +10705,8 @@ fn exc_unicode_encode_error(
     ))
 }
 
-/// Convert a Unicode error bound through `__index__` and enforce the
-/// platform's `Py_ssize_t` range before storing it as a plain integer.
-pub(crate) fn unicode_error_index_w(w_value: PyObjectRef) -> Result<i64, crate::PyError> {
+/// Convert through `__index__` and enforce the platform's `Py_ssize_t` range.
+pub fn index_ssize_w(w_value: PyObjectRef) -> Result<i64, crate::PyError> {
     let value = space_index_w(w_value).map_err(|err| {
         if err.kind == crate::PyErrorKind::OverflowError
             && err.message_text() == "int too large to convert to int"
@@ -10790,8 +10789,8 @@ fn exc_unicode_translate_error_descr_init(
             return Err(unicode_error_str_argument(1, slot(1)));
         }
     }
-    let start = unicode_error_index_w(slot(2))?;
-    let end = unicode_error_index_w(slot(3))?;
+    let start = index_ssize_w(slot(2))?;
+    let end = index_ssize_w(slot(3))?;
     unsafe {
         if !crate::baseobjspace::isinstance_str_w(slot(4)) {
             return Err(unicode_error_str_argument(4, slot(4)));
@@ -10858,8 +10857,8 @@ fn exc_unicode_decode_error_descr_init(
             return Err(unicode_error_str_argument(1, slot(1)));
         }
     }
-    let start = unicode_error_index_w(slot(3))?;
-    let end = unicode_error_index_w(slot(4))?;
+    let start = index_ssize_w(slot(3))?;
+    let end = index_ssize_w(slot(4))?;
     unsafe {
         if !crate::baseobjspace::isinstance_str_w(slot(5)) {
             return Err(unicode_error_str_argument(5, slot(5)));
@@ -10937,8 +10936,8 @@ fn exc_unicode_encode_error_descr_init(
             return Err(unicode_error_str_argument(2, slot(2)));
         }
     }
-    let start = unicode_error_index_w(slot(3))?;
-    let end = unicode_error_index_w(slot(4))?;
+    let start = index_ssize_w(slot(3))?;
+    let end = index_ssize_w(slot(4))?;
     unsafe {
         if !crate::baseobjspace::isinstance_str_w(slot(5)) {
             return Err(unicode_error_str_argument(5, slot(5)));
@@ -11233,7 +11232,7 @@ pub fn __majit_wrap_exc_unicode_translate_error_descr_new_args(
 }
 
 /// An exact `int` (or `bool`) whose value is in `Py_ssize_t` range: the bound
-/// `unicode_error_index_w` returns without a Python-level `__index__`.
+/// `index_ssize_w` returns without a Python-level `__index__`.
 #[inline]
 unsafe fn unicode_error_index_is_plain(w_value: PyObjectRef) -> bool {
     if !(is_exact_builtin_instance(w_value) && is_int(w_value)) {
@@ -26417,10 +26416,11 @@ impl WritableBuffer {
         })
     }
 
-    /// `w*` converter wording for `_struct.pack_into`.  `obj` is the
+    /// `w*` converter wording for argument `argn` of `fname`.  `obj` is the
     /// exporter reloaded from the caller's root slot after `acquire`
     /// returned (`do_pack_into`).
-    pub(crate) fn pack_into_rejected(
+    pub fn acquire_rejected(
+        fname: &str,
         obj: PyObjectRef,
         argn: i32,
         err: crate::PyError,
@@ -26429,7 +26429,7 @@ impl WritableBuffer {
             crate::PyErrorKind::TypeError | crate::PyErrorKind::BufferError => {
                 let type_name = crate::type_methods::clinic_arg_type_name(obj);
                 crate::PyError::type_error(format!(
-                    "pack_into() argument {argn} must be read-write bytes-like object, not {type_name}"
+                    "{fname}() argument {argn} must be read-write bytes-like object, not {type_name}"
                 ))
             }
             _ => err,
@@ -26533,7 +26533,7 @@ pub unsafe fn try_acquire_readbuf<'a>(
     }
 }
 
-fn bytes_like_required(obj: PyObjectRef) -> crate::PyError {
+pub fn bytes_like_required(obj: PyObjectRef) -> crate::PyError {
     crate::PyError::type_error(format!(
         "a bytes-like object is required, not '{}'",
         crate::baseobjspace::object_functionstr_type_name(obj)
