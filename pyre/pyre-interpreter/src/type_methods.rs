@@ -1029,12 +1029,14 @@ pub fn descr_insert(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
         crate::baseobjspace::getindex_w_index(pyre_object::gc_roots::shadow_stack_get(base + 1))?
     };
     unsafe {
-        pyre_object::listobject::w_list_insert(
-            pyre_object::gc_roots::shadow_stack_get(base),
-            index,
-            pyre_object::gc_roots::shadow_stack_get(base + 2),
-        )
-    };
+        let obj = pyre_object::gc_roots::shadow_stack_get(base);
+        let w_item = pyre_object::gc_roots::shadow_stack_get(base + 2);
+        if pyre_object::gil_ready::gil_ready_word() != 0 {
+            pyre_object::listobject::w_list_insert_locked(obj, index, w_item);
+        } else {
+            pyre_object::listobject::w_list_insert(obj, index, w_item);
+        }
+    }
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return Err(crate::runtime_ops::fetch_memory_error());
     }
@@ -1133,7 +1135,13 @@ pub fn descr_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 pub fn descr_reverse(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     require_list_receiver(args, "reverse", true)?;
     arity_no_args(args, "reverse")?;
-    unsafe { pyre_object::listobject::w_list_reverse(args[0]) };
+    unsafe {
+        if pyre_object::gil_ready::gil_ready_word() != 0 {
+            pyre_object::listobject::w_list_reverse_locked(args[0]);
+        } else {
+            pyre_object::listobject::w_list_reverse(args[0]);
+        }
+    }
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return Err(crate::runtime_ops::fetch_memory_error());
     }

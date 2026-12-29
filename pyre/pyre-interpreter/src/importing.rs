@@ -3727,7 +3727,7 @@ pub fn add_sys_path_0() {
     if !unsafe { pyre_object::is_list(w_path) } {
         return;
     }
-    unsafe { pyre_object::listobject::w_list_insert(w_path, 0, shadow_stack_get(slot)) };
+    unsafe { pyre_object::listobject::w_list_insert_locked(w_path, 0, shadow_stack_get(slot)) };
 }
 
 // ── check_sys_modules ────────────────────────────────────────────────
@@ -5890,7 +5890,11 @@ fn install_importlib_bootstrap(
         let w_path_hooks =
             crate::baseobjspace::getattr_str(shadow_stack_get(sys_slot), "path_hooks")?;
         unsafe {
-            pyre_object::w_list_insert(w_path_hooks, 0, shadow_stack_get(zipimporter_slot));
+            pyre_object::listobject::w_list_insert_locked(
+                w_path_hooks,
+                0,
+                shadow_stack_get(zipimporter_slot),
+            );
         }
     }
     crate::baseobjspace::setattr_str(

@@ -3505,7 +3505,7 @@ pub unsafe fn w_list_share_lstorage(obj: PyObjectRef) -> PyObjectRef {
 
 /// Lock two lists in stripe order; a shared stripe is acquired once.
 /// Keys are computed before the first wait because a wait can move either list or its class.
-unsafe fn lock_lists(a: PyObjectRef, b: PyObjectRef) -> (ListGuard, ListGuard) {
+pub unsafe fn lock_lists(a: PyObjectRef, b: PyObjectRef) -> (ListGuard, ListGuard) {
     if !crate::objlock::stripes_taken() {
         return (w_list_lock(a), w_list_lock(b));
     }
@@ -8499,6 +8499,20 @@ unsafe fn temporarily_as_objects(list: &W_ListObject, we_are_jitted: bool) -> Ve
     }
 }
 
+/// [`w_list_insert`] once threads exist: the list's guard covers the whole
+/// operation, so that no other thread replaces or frees the storage it uses.
+///
+/// # Safety
+/// `obj` must point to a valid `W_ListObject`, and `value` be a live object.
+#[majit_macros::dont_look_inside]
+pub unsafe fn w_list_insert_locked(obj: PyObjectRef, index: i64, value: PyObjectRef) {
+    let roots = crate::gc_roots::push_roots();
+    let base = roots.publish(&[obj, value]);
+    roots.normalize(base, 2);
+    let _list_guard = w_list_lock(roots.get(base));
+    w_list_insert(roots.get(base), index, roots.get(base + 1));
+}
+
 fn normalize_insert_index(index: i64, len: usize) -> usize {
     if index < 0 {
         (index + len as i64).max(0) as usize
@@ -9459,6 +9473,19 @@ pub unsafe fn w_list_switch_to_strategy_for(obj: PyObjectRef, value: PyObjectRef
 }
 
 /// `rlist.py ll_reverse`: `@jit.look_inside_iff(lambda l: jit.isvirtual(l) and jit.isconstant(l.ll_length()))`.
+/// [`w_list_reverse`] once threads exist, as [`w_list_insert_locked`].
+///
+/// # Safety
+/// `obj` must point to a valid `W_ListObject`.
+#[majit_macros::dont_look_inside]
+pub unsafe fn w_list_reverse_locked(obj: PyObjectRef) {
+    let roots = crate::gc_roots::push_roots();
+    let obj_slot = roots.base();
+    let obj = roots.pin_root(obj);
+    let _list_guard = w_list_lock(obj);
+    w_list_reverse(roots.get(obj_slot));
+}
+
 fn w_list_reverse_iff(obj: PyObjectRef) -> bool {
     unsafe {
         majit_rlib::jit::isvirtual(&*(obj as *const W_ListObject))
