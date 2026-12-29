@@ -114427,6 +114427,9 @@ fn sre_get_code_window_of_a_raw_field_has_no_cast_ptr_to_int() {
 /// `for raw in c_bases(w_type)` walks a `Vec` by value and returns from
 /// inside the loop. It is a list iterator (`rlist.py` `ListIteratorRepr`),
 /// so no `vec::IntoIter::next` call is left.
+///
+/// `cpyext` is compiled on these two systems only.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn by_value_vec_loop_with_an_early_return_is_a_list_iterator() {
     let Some(interpreter) = crate::test_support::load_ullbc_if_present(
@@ -114457,6 +114460,9 @@ fn by_value_vec_loop_with_an_early_return_is_a_list_iterator() {
 /// `Vec<*mut CPyTypeObject>` stores addresses of a raw struct: `history.py`
 /// `getkind` of that `Ptr` is `'int'`, so `c_bases` builds and appends
 /// through the `_i` helpers. `Vec<PyObjectRef>` stays `'ref'`.
+///
+/// `cpyext` is compiled on these two systems only.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn vec_of_raw_struct_pointers_has_int_items() {
     let Some(interpreter) = crate::test_support::load_ullbc_if_present(

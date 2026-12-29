@@ -626,6 +626,9 @@ fn check_len_result_returns_the_tail_call_payload() {
 /// class painted GcRef on the CFG return against `FUNC.RESULT=i`
 /// (`call.py` `get_jitcode_calldescr`). The Err arm must raise; the Ok
 /// payload keeps the raw-pointer int kind.
+///
+/// `cpyext` is compiled on these two systems only.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn literal_err_arm_does_not_join_the_raw_pointer_return() {
     use majit_translate::model::{ConcreteType, FunctionGraph, LinkArg};

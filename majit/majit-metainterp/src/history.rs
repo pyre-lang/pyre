@@ -2783,8 +2783,23 @@ impl TraceCtx {
         self.heap_cache_mut().replace_box(oldbox, newbox);
     }
 
+    /// The `heapcache.invalidate_caches(opnum, descr, *argboxes)` that
+    /// `MetaInterp._record_helper` (`pyjitpl.py`) runs before it records a
+    /// store. `mark_escaped` passes the pair to `_escape_from_write`: the
+    /// value escapes with its container, so a later residual call on the
+    /// container drops the value's cached fields too.
+    ///
+    /// Callers of the other opcodes invalidate through
+    /// `heapcache_invalidate_caches{,_varargs}`.
+    fn escape_stored_value(&mut self, opcode: OpCode, args: &[OpRef]) {
+        if matches!(opcode, OpCode::SetfieldGc | OpCode::SetarrayitemGc) {
+            self.heap_cache_mut().mark_escaped(opcode, None, args);
+        }
+    }
+
     /// Record a regular IR operation.
     pub fn record_op(&mut self, opcode: OpCode, args: &[OpRef]) -> OpRef {
+        self.escape_stored_value(opcode, args);
         Self::do_record_op(&mut self.recorder, opcode, args)
     }
 
@@ -2796,6 +2811,7 @@ impl TraceCtx {
         args: &[OpRef],
         value: Option<Value>,
     ) -> OpRef {
+        self.escape_stored_value(opcode, args);
         self.recorder.record_op_with_value(opcode, args, value)
     }
 
@@ -2819,6 +2835,7 @@ impl TraceCtx {
         args: &[OpRef],
         descr: DescrRef,
     ) -> OpRef {
+        self.escape_stored_value(opcode, args);
         Self::do_record_op_with_descr(&mut self.recorder, opcode, args, descr)
     }
 
@@ -2829,6 +2846,7 @@ impl TraceCtx {
         descr: DescrRef,
         value: Option<Value>,
     ) -> OpRef {
+        self.escape_stored_value(opcode, args);
         self.recorder
             .record_op_with_descr_value(opcode, args, descr, value)
     }

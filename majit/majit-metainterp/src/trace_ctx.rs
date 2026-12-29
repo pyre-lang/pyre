@@ -9957,6 +9957,32 @@ mod tests {
         assert_eq!(ctx.heapcache_getfield_cached(obj, field), None);
     }
 
+    /// `heapcache.py _escape_from_write`: a value stored into an unescaped
+    /// container escapes when the container does, and a plain residual call
+    /// then drops its cached fields (`invalidate_unescaped`).
+    #[test]
+    fn a_stored_value_escapes_with_its_container() {
+        let _test_gil = crate::test_gil();
+        for store in [OpCode::SetfieldGc, OpCode::SetarrayitemGc] {
+            let mut ctx = TraceCtx::for_test_types(&[]);
+            let container = ctx.record_op(OpCode::New, &[]);
+            ctx.heap_cache_mut().new_object(container);
+            let value = ctx.record_op(OpCode::New, &[]);
+            ctx.heap_cache_mut().new_object(value);
+            let zero = ctx.const_int(0);
+            ctx.heapcache_getfield_now_known(value, 1, zero);
+            if store == OpCode::SetfieldGc {
+                ctx.record_op(store, &[container, value]);
+            } else {
+                ctx.record_op(store, &[container, zero, value]);
+            }
+            assert!(ctx.heap_cache().is_unescaped(value));
+            ctx.heapcache_invalidate_caches_varargs(OpCode::CallN, None, &[zero, container]);
+            assert!(!ctx.heap_cache().is_unescaped(value), "{store:?}");
+            assert_eq!(ctx.heapcache_getfield_cached(value, 1), None, "{store:?}");
+        }
+    }
+
     /// `test_pyjitpl.py test_remove_consts_and_duplicates` — the upstream
     /// vector, verbatim: `[b1, b2, b1, c3]` leaves the first sighting of each
     /// box alone and replaces the repeat AND the constant with fresh `SAME_AS`

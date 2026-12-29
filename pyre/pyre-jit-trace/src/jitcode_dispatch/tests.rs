@@ -30177,7 +30177,10 @@ fn helper_residual_replay_checks_the_limit_after_the_child_returns() {
         super::sub_jitcode_body_by_index(child_index).is_some(),
         "the child body must resolve through sub_jitcode_body_by_index"
     );
-    let child_fnaddr = pyre_object::w_bool_from as *const () as i64;
+    // `word_funcptr` replaces a constant function address by its word-ABI entry
+    // before the lookup.
+    let child_fnaddr =
+        majit_ir::helper_fnaddr::word_entry(pyre_object::w_bool_from as *const () as i64);
     assert!(
         child_fnaddr != 0 && !majit_jitcode::codewriter::call::is_symbolic_fnaddr(child_fnaddr),
         "w_bool_from fnaddr must be a runtime address, got {child_fnaddr:#x}"
