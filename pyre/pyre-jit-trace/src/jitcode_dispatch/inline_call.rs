@@ -26299,48 +26299,24 @@ fn generator_resume_seed_pc(pjc: &crate::pyjitcode::PyJitCode, resume_marker: us
     }
 }
 
-/// Portal-frame register seeds for a generator resume.
+/// Seed every Ref color live at a portal body's entry from the slot it holds.
 ///
-/// `MetaInterp.newframe` / `MIFrame.setup_call` write the call's argument
-/// boxes into the new frame's registers before `_interpret` continues.
-/// `_send_ex` (`GeneratorOrCoroutine._send_ex`) then `execute_frame`
-/// (`PyFrame.execute_frame`) reads locals and the operand stack off that
-/// frame. Direct (`run_sub_jitcode_walk_from`) and nested
-/// (`SubWalkDriver::push_frame`) resumes share this so the child bank is
-/// filled once, before either walk.
-fn generator_resume_entry_seeds<Sym: WalkSym>(
+/// A walk that enters at the `jit_merge_point` skips the startblock copies
+/// that bind the other colors live there. Such a color is a local or an
+/// operand-stack slot of the frame red (`pcdep_trivia_at`), so it is read out
+/// of `frame_box`, whose object is rooted at `frame_root`. The portal reds
+/// are the caller's to seed.
+pub(crate) fn seed_portal_entry_ref_slots<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     pjc: &crate::pyjitcode::PyJitCode,
-    body: &SubJitCodeBody,
-    resume_marker: usize,
-    resume_py_pc: usize,
+    entry_pc: usize,
     frame_box: OpRef,
     frame_root: usize,
-    ec_box: OpRef,
-) -> (
-    Vec<(usize, OpRef, ConcreteValue)>,
-    Vec<(usize, OpRef, ConcreteValue)>,
+    seeds: &mut Vec<(usize, OpRef, ConcreteValue)>,
 ) {
     let portal_frame_reg = pjc.metadata.portal_frame_reg;
     let portal_ec_reg = pjc.metadata.portal_ec_reg;
-    let mut extra_ref_seeds: Vec<(usize, OpRef, ConcreteValue)> = Vec::new();
-    if portal_frame_reg != u16::MAX {
-        extra_ref_seeds.push((
-            portal_frame_reg as usize,
-            frame_box,
-            ConcreteValue::Ref(live_generator_frame(frame_root) as pyre_object::PyObjectRef),
-        ));
-    }
-    if portal_ec_reg != u16::MAX {
-        extra_ref_seeds.push((
-            portal_ec_reg as usize,
-            ec_box,
-            ConcreteValue::Ref(
-                pyre_interpreter::call::getexecutioncontext() as pyre_object::PyObjectRef
-            ),
-        ));
-    }
-    let seed_pc = generator_resume_seed_pc(pjc, resume_marker);
+    let seed_pc = generator_resume_seed_pc(pjc, entry_pc);
     let pcdep = crate::state::pcdep_trivia_at(pjc.jitcode.index() as i32, seed_pc as i32)
         .unwrap_or_default();
     let live_r = crate::state::frame_liveness_reg_indices_by_bank_from_pc(
@@ -26391,9 +26367,60 @@ fn generator_resume_entry_seeds<Sym: WalkSym>(
             // GETARRAYITEM can minor-collect; the box is the forwarded
             // slot, the locals copy is the pre-move address.
             let value = walker_concrete_ref_object(ctx, opref).unwrap_or(value);
-            extra_ref_seeds.push((color as usize, opref, ConcreteValue::Ref(value)));
+            seeds.push((color as usize, opref, ConcreteValue::Ref(value)));
         }
     }
+}
+
+/// Portal-frame register seeds for a generator resume.
+///
+/// `MetaInterp.newframe` / `MIFrame.setup_call` write the call's argument
+/// boxes into the new frame's registers before `_interpret` continues.
+/// `_send_ex` (`GeneratorOrCoroutine._send_ex`) then `execute_frame`
+/// (`PyFrame.execute_frame`) reads locals and the operand stack off that
+/// frame. Direct (`run_sub_jitcode_walk_from`) and nested
+/// (`SubWalkDriver::push_frame`) resumes share this so the child bank is
+/// filled once, before either walk.
+fn generator_resume_entry_seeds<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    pjc: &crate::pyjitcode::PyJitCode,
+    body: &SubJitCodeBody,
+    resume_marker: usize,
+    resume_py_pc: usize,
+    frame_box: OpRef,
+    frame_root: usize,
+    ec_box: OpRef,
+) -> (
+    Vec<(usize, OpRef, ConcreteValue)>,
+    Vec<(usize, OpRef, ConcreteValue)>,
+) {
+    let portal_frame_reg = pjc.metadata.portal_frame_reg;
+    let portal_ec_reg = pjc.metadata.portal_ec_reg;
+    let mut extra_ref_seeds: Vec<(usize, OpRef, ConcreteValue)> = Vec::new();
+    if portal_frame_reg != u16::MAX {
+        extra_ref_seeds.push((
+            portal_frame_reg as usize,
+            frame_box,
+            ConcreteValue::Ref(live_generator_frame(frame_root) as pyre_object::PyObjectRef),
+        ));
+    }
+    if portal_ec_reg != u16::MAX {
+        extra_ref_seeds.push((
+            portal_ec_reg as usize,
+            ec_box,
+            ConcreteValue::Ref(
+                pyre_interpreter::call::getexecutioncontext() as pyre_object::PyObjectRef
+            ),
+        ));
+    }
+    seed_portal_entry_ref_slots(
+        ctx,
+        pjc,
+        resume_marker,
+        frame_box,
+        frame_root,
+        &mut extra_ref_seeds,
+    );
     // A later slot read can minor-collect; each seed's box holds the
     // forwarded copy. The frame seed is baked from the root after the same
     // window.
@@ -35571,7 +35598,8 @@ pub(crate) fn run_driver_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
 /// pyre FBW traces per-fn jitcodes (`walk_generator_resume`), so the
 /// recursive portal is that callee `PyCode`, not `eval_loop_jit_portal`.
 /// Empty call-args + `extra_ref_seeds` for `portal_frame_reg` /
-/// `portal_ec_reg` (`interp_jit.py` reds = `['frame', 'ec']`). Nested
+/// `portal_ec_reg` (`interp_jit.py` reds = `['frame', 'ec']`) and for the
+/// frame slots live at the entry (`seed_portal_entry_ref_slots`). Nested
 /// `jit_merge_point` follows `opimpl_jit_merge_point`'s
 /// `portal_call_depth` branch.
 pub(crate) fn run_recursive_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
@@ -35867,8 +35895,8 @@ fn recursive_portal_frame_seed(
 ///
 /// Generator resume fills `frame_box` from `generator_resume` and then
 /// seeds live locals from `extra_ref_seeds` via pcdep.
-/// `_opimpl_recursive_call` seeds only the portal frame/ec reds; those
-/// are not locals, so the pcdep loop does not run. `fold_frame_reg`
+/// `_opimpl_recursive_call` takes the frame from its red; the pcdep loop
+/// does not run for it. `fold_frame_reg`
 /// stays `u16::MAX` (`_nonstandard_virtualizable`).
 fn python_portal_callee_shadow<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -35905,9 +35933,7 @@ fn python_portal_callee_shadow<Sym: WalkSym>(
     if concrete_frame == 0 {
         return shadow;
     }
-    // Recursive `perform_call` extra_ref_seeds are frame/ec only. The
-    // pcdep local-color loop below is generator-resume: those seeds also
-    // carry every live local at the merge point.
+    // The pcdep local-color loop below is generator-resume only.
     if resume.is_none() {
         return shadow;
     }
