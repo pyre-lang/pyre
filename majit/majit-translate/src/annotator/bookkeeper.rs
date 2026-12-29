@@ -3768,6 +3768,27 @@ impl Bookkeeper {
         self.immutablevalue(&ConstValue::HostObject(host))
     }
 
+    /// Declared field row: exact harvest key, then [`Self::intern_class_key`].
+    pub(crate) fn struct_field_row(
+        &self,
+        owner: &str,
+        field: &str,
+    ) -> Option<crate::front::semantic::FieldRow> {
+        let owner_key = self.intern_class_key(owner);
+        let guard = self.struct_fields.borrow();
+        let registry = guard.as_ref()?;
+        registry
+            .field_rows(owner)
+            .or_else(|| registry.field_rows(&owner_key))
+            .and_then(|rows| rows.iter().find(|row| row.name == field))
+            .cloned()
+    }
+
+    /// Declared field type spelling from [`Self::struct_field_row`].
+    pub(crate) fn struct_field_type(&self, owner: &str, field: &str) -> Option<String> {
+        self.struct_field_row(owner, field).map(|row| row.ty)
+    }
+
     /// Intern the live object stored in `owner.field` using the field's
     /// declared class (`classdesc.py` `InstanceSource.s_get_value` calls
     /// `immutablevalue(getattr(obj, name))`). Unknown field types have no
@@ -3779,18 +3800,7 @@ impl Bookkeeper {
         owner: &str,
         field: &str,
     ) -> Result<Option<ConstValue>, AnnotatorError> {
-        let owner_key = self.intern_class_key(owner);
-        let field_row = {
-            let guard = self.struct_fields.borrow();
-            let Some(registry) = guard.as_ref() else {
-                return Ok(None);
-            };
-            registry
-                .field_rows(owner)
-                .or_else(|| registry.field_rows(&owner_key))
-                .and_then(|rows| rows.iter().find(|row| row.name == field))
-                .cloned()
-        };
+        let field_row = self.struct_field_row(owner, field);
         let Some(field_row) = field_row else {
             return Ok(None);
         };

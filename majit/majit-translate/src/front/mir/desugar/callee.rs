@@ -19,8 +19,7 @@ pub(in crate::front::mir) enum FnPtrFamily {
     /// plus `family_key = FnPtrField { gateway::BuiltinCode, fastfunc_2 }`
     /// is the marker `rpbc::lower_indirect_calls` fills from the registered
     /// `__majit_fastfunc_2_*` graphs.  The slice `BuiltinWrapper` family
-    /// must not own this pointer: the signatures differ. Harvest does not
-    /// see `Option<fn>`, so this is not a `discover_fnptr_field_families` row.
+    /// must not own this pointer: the signatures differ.
     BuiltinFastFunc2,
     /// The candidate set is not recoverable from the LLBC: the pointer is
     /// installed at runtime (a host-registered callback, a settable hook),

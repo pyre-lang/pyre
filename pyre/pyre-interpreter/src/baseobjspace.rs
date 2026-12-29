@@ -16647,8 +16647,7 @@ fn is_exception_typedef_getset(descr: PyObjectRef) -> bool {
     if descr.is_null() || !unsafe { crate::typedef::is_getset_property(descr) } {
         return false;
     }
-    let fget = unsafe { crate::typedef::w_getset_get_fget(descr) };
-    !fget.is_null() && crate::builtins::is_exception_canonical_fget(fget)
+    crate::builtins::is_exception_canonical_fget(descr)
 }
 
 /// The member-descriptor half of [`is_exception_typedef_getset`].

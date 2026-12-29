@@ -1392,18 +1392,33 @@ impl CallRegistry {
                     }
                 }
             }
-            for func_host in hosts {
+            // `classdesc.py InstanceSource.s_get_value` answers
+            // `immutablevalue(None)` = `s_None` for a prebuilt instance whose
+            // accessor is absent; it unions into the family PBC as
+            // `can_be_None`.
+            let absent = self
+                .bookkeeper
+                .struct_field_type(&struct_path, &field)
+                .is_some_and(|ty| Self::harvested_fnptr_field_is_nullable(&ty))
+                .then_some(ConstValue::None);
+            for value in hosts.into_iter().map(ConstValue::HostObject).chain(absent) {
                 let inst = HostObject::new_instance(host.clone(), Vec::new());
-                if inst
-                    .instance_set(field.clone(), ConstValue::HostObject(func_host))
-                    .is_err()
-                {
+                if inst.instance_set(field.clone(), value).is_err() {
                     continue;
                 }
                 let source = AttrSource::Instance(InstanceSource::new(&self.bookkeeper, inst));
                 let _ = ClassDef::add_source_for_attribute(&cd, &field, source);
             }
         }
+    }
+
+    /// Declared `Option<fn(..)>` / `Option<fn-alias>`: the family PBC is
+    /// nullable. `spelling_is_fn_ptr_alias` peels `Option`, so a bare alias
+    /// must not reach this path.
+    fn harvested_fnptr_field_is_nullable(ty: &str) -> bool {
+        crate::annotator::bookkeeper::is_option_fn_type_spelling(ty)
+            || (majit_ir::descr::option_payload_spelling(ty).is_some()
+                && majit_ir::descr::spelling_is_fn_ptr_alias(ty))
     }
 
     /// FnPtr-field families that leftover `pbc_call` substituted a failed
@@ -4351,6 +4366,91 @@ mod tests {
             matches!(s_value, SomeValue::PBC(_)),
             "recorded FORCE Integer of any flags must yield to the family PBC, got {s_value:?}"
         );
+    }
+
+    /// A harvested `Option<fn>` field annotates as a SomePBC with
+    /// `can_be_None`; the same family on a bare `fn` field does not.
+    #[test]
+    fn seed_fnptr_field_pbc_attrs_option_fn_can_be_none() {
+        use crate::annotator::model::SomeValue;
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "access::NullableHook".to_string(),
+            vec![crate::front::semantic::FieldRow::named(
+                "hook",
+                "Option<fn(*mut u8) -> *mut u8>",
+            )],
+        );
+        fields.fields.insert(
+            "access::RequiredHook".to_string(),
+            vec![crate::front::semantic::FieldRow::named(
+                "hook",
+                "fn(*mut u8) -> *mut u8",
+            )],
+        );
+        let registry = CallRegistry::new(bk);
+        registry.set_struct_fields(Rc::new(fields));
+        registry.get_or_register(
+            FunctionPathKey::from_segments(["access", "hook_a"]),
+            signature(&["obj"]),
+        );
+        registry.get_or_register(
+            FunctionPathKey::from_segments(["access", "hook_b"]),
+            signature(&["obj"]),
+        );
+        let members = vec![
+            CallPath::from_segments(["access", "hook_a"]),
+            CallPath::from_segments(["access", "hook_b"]),
+        ];
+        let mut families = std::collections::HashMap::new();
+        families.insert(
+            ("access::NullableHook".to_string(), "hook".to_string()),
+            members.clone(),
+        );
+        families.insert(
+            ("access::RequiredHook".to_string(), "hook".to_string()),
+            members,
+        );
+        registry.seed_fnptr_field_pbc_attrs(&families);
+
+        let nullable_host = registry
+            .bookkeeper()
+            .intern_class_by_qualname("access::NullableHook");
+        let nullable_cd = registry
+            .bookkeeper()
+            .getuniqueclassdef(&nullable_host)
+            .expect("NullableHook classdef");
+        let nullable = crate::annotator::classdesc::ClassDef::s_getattr(
+            &nullable_cd,
+            "hook",
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("getattr of harvested Option<fn> field");
+        let SomeValue::PBC(pbc) = nullable else {
+            panic!("harvested Option<fn> field getattr must be SomePBC, got {nullable:?}");
+        };
+        assert!(pbc.can_be_none, "Option<fn> family PBC must be nullable");
+        assert_eq!(pbc.descriptions.len(), 2);
+
+        let required_host = registry
+            .bookkeeper()
+            .intern_class_by_qualname("access::RequiredHook");
+        let required_cd = registry
+            .bookkeeper()
+            .getuniqueclassdef(&required_host)
+            .expect("RequiredHook classdef");
+        let required = crate::annotator::classdesc::ClassDef::s_getattr(
+            &required_cd,
+            "hook",
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("getattr of harvested fn field");
+        let SomeValue::PBC(pbc) = required else {
+            panic!("harvested fn field getattr must be SomePBC, got {required:?}");
+        };
+        assert!(!pbc.can_be_none, "bare fn family PBC must not be nullable");
+        assert_eq!(pbc.descriptions.len(), 2);
     }
 
     fn cloned_attr(
