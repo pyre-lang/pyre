@@ -17,6 +17,18 @@
 # `reraise` covers the bare-`raise` spelling, which must preserve the node the
 # original raise attached rather than adding one of its own, and the callee
 # case pins the two-frame chain the same run has to keep producing.
+#
+# `decay=0`: every 32nd minor collection runs `decay_all_counters`
+# (`counter.py` `invoke_after_minor_collection`).  Where it lands inside the
+# 200 failures a guard counts before its bridge follows how much the process
+# allocated before the loop, and moved guard_failures from 603 to 615.
+try:
+    import pypyjit
+
+    pypyjit.set_param("decay=0")
+except ImportError:
+    pass
+
 N = 40000
 
 
