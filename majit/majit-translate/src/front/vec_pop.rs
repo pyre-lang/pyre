@@ -601,47 +601,58 @@ fn block_is_panic_or_abort_sink(graph: &FunctionGraph, target: crate::model::Blo
             .all(|op| crate::inline::can_remove_op(&op.kind))
 }
 
-/// True when every slot of `link` that carries `var` lands on a target
-/// inputarg that is never read: no op operand or exitswitch reads it in a
-/// block reachable from the target, and every link that forwards it on
-/// lands on an equally dead inputarg.  A forward into the return or except
-/// block is a read (the value escapes the graph).
-fn link_forwards_only_dead(graph: &FunctionGraph, link: &Link, var: &Variable) -> bool {
+/// `true` when the value `var` holds on `link` is not read past the link: not
+/// as an op operand, not as an exitswitch, and not as the returned or raised
+/// value.
+///
+/// A link renames its arguments to the target's inputargs (`simplify.py`
+/// `eliminate_empty_blocks`, `dict(zip(block1.inputargs, link.args))`), so
+/// each renamed slot is followed. The graph has not been through
+/// `ssa.py` `SSA_to_SSI`, so a later block may also read a variable that no
+/// link carries; a name is followed until a block that defines it again.
+pub(crate) fn link_forwards_only_dead(graph: &FunctionGraph, link: &Link, var: &Variable) -> bool {
+    let defines = |bi: usize, name: &Variable| {
+        let block = &graph.blocks[bi];
+        block.inputargs.contains(name)
+            || block
+                .operations
+                .iter()
+                .any(|op| op.result.as_ref() == Some(name))
+    };
     let mut pending: Vec<(usize, Variable)> = Vec::new();
     if !push_forwarded_slots(graph, link, var, &mut pending) {
         return false;
     }
+    if !defines(link.target.0, var) {
+        pending.push((link.target.0, var.clone()));
+    }
     let mut checked: Vec<(usize, Variable)> = Vec::new();
-    while let Some((start, slot)) = pending.pop() {
-        if checked.contains(&(start, slot.clone())) {
+    while let Some((bi, name)) = pending.pop() {
+        if checked.contains(&(bi, name.clone())) {
             continue;
         }
-        checked.push((start, slot.clone()));
-        let mut visited = vec![false; graph.blocks.len()];
-        let mut stack = vec![start];
-        while let Some(bi) = stack.pop() {
-            if bi >= graph.blocks.len() || visited[bi] {
-                continue;
-            }
-            visited[bi] = true;
-            let block = &graph.blocks[bi];
-            if block
-                .operations
-                .iter()
-                .any(|op| crate::front::result_exc::op_operand_vars(&op.kind).contains(&slot))
-            {
+        let block = &graph.blocks[bi];
+        if block
+            .operations
+            .iter()
+            .any(|op| crate::front::result_exc::op_operand_vars(&op.kind).contains(&name))
+        {
+            return false;
+        }
+        match &block.exitswitch {
+            Some(ExitSwitch::Value(v)) if *v == name => return false,
+            Some(ExitSwitch::Fused { args, .. }) if args.contains(&name) => return false,
+            _ => {}
+        }
+        for exit in &block.exits {
+            if !push_forwarded_slots(graph, exit, &name, &mut pending) {
                 return false;
             }
-            if matches!(&block.exitswitch, Some(ExitSwitch::Value(v)) if *v == slot) {
-                return false;
-            }
-            for exit in &block.exits {
-                if !push_forwarded_slots(graph, exit, &slot, &mut pending) {
-                    return false;
-                }
-                stack.push(exit.target.0);
+            if !defines(exit.target.0, &name) {
+                pending.push((exit.target.0, name.clone()));
             }
         }
+        checked.push((bi, name));
     }
     true
 }
@@ -706,7 +717,7 @@ fn rewire_discarded_vec_pop(
         }
         (link.args.clone(), link.target)
     };
-    if crate::front::checked_arith::var_read_in_reachable(graph, original_target, opt) {
+    if !link_forwards_only_dead(graph, &graph.blocks[a].exits[0], opt) {
         return Err(format!(
             "{name}: discarded Vec::pop result is read from successor {} — unsupported",
             original_target.0
@@ -1267,6 +1278,50 @@ pub(crate) mod tests {
         );
     }
 
+    /// A read through a renamed inputarg, a read with no link carrying the
+    /// value, and a returned value are reads; a slot nothing reads is dead,
+    /// and so is a name that the target block defines again.
+    #[test]
+    fn link_forwards_only_dead_follows_renames_and_unthreaded_reads() {
+        for case in ["renamed", "unthreaded", "returned", "dead", "redefined"] {
+            let mut g = FunctionGraph::new("test_link_forwards_only_dead");
+            let a = g.startblock;
+            let value = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
+            let (b, b_args) = g.create_block_with_arg_vars(1);
+            let (c, c_args) = g.create_block_with_arg_vars(1);
+            let read = match case {
+                "renamed" => Some(c_args[0].clone()),
+                "unthreaded" => Some(value.clone()),
+                _ => None,
+            };
+            if let Some(operand) = read {
+                g.push_op_var(
+                    c,
+                    OpKind::UnaryOp {
+                        op: "neg".to_string(),
+                        operand,
+                        result_ty: ValueType::Int,
+                    },
+                    true,
+                );
+            }
+            if case == "redefined" {
+                // The loop back into the start block computes `value` anew.
+                g.set_goto(c, a, vec![]);
+            } else {
+                g.set_return(c, (case == "returned").then(|| c_args[0].clone()));
+            }
+            g.set_goto(b, c, vec![b_args[0].clone()]);
+            g.set_goto(a, b, vec![value.clone()]);
+            let link = g.blocks[a.0].exits[0].clone();
+            assert_eq!(
+                link_forwards_only_dead(&g, &link, &value),
+                matches!(case, "dead" | "redefined"),
+                "{case}"
+            );
+        }
+    }
+
     /// A discarded Option that is still read from the successor is not
     /// `except IndexError: pass` — decline and leave the residual call.
     #[test]
@@ -1734,9 +1789,14 @@ pub(crate) mod tests {
                     let Some(res) = op.result.as_ref() else {
                         return None;
                     };
-                    let start = crate::model::BlockId(bi);
-                    crate::front::checked_arith::var_read_in_reachable(graph, start, res)
-                        .then(|| (bi, op.kind.clone()))
+                    let read_in_block = b.operations.iter().any(|op| {
+                        crate::front::result_exc::op_operand_vars(&op.kind).contains(res)
+                    });
+                    let read_later = b
+                        .exits
+                        .iter()
+                        .any(|link| !link_forwards_only_dead(graph, link, res));
+                    (read_in_block || read_later).then(|| (bi, op.kind.clone()))
                 })
             })
             .collect()

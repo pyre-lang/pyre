@@ -232,7 +232,7 @@ fn complete_pending_blocks(
                         .or_else(|| someinstance_fieldread_incoming(bookkeeper, result, &op.kind))
                         .or_else(|| fn_const_incoming(bookkeeper, &op.kind))
                         .or_else(|| fn_ptr_annotation_incoming(bookkeeper, result, &op.kind))
-                        .or_else(|| raw_ptr_annotation_incoming(result, &op.kind))
+                        .or_else(|| raw_ptr_annotation_incoming(bookkeeper, result, &op.kind))
                         .or_else(|| type_someobject_incoming(&op.kind))
                         .or_else(|| jit_marker_none_incoming(&op.kind))
                         .or_else(|| bool_and_none_compare_incoming(&op.kind))
@@ -2180,20 +2180,28 @@ fn typed_null_raw_incoming(bookkeeper: Option<&Rc<Bookkeeper>>, kind: &OpKind) -
 /// `*mut u8` / `*const u8` is `SomePtr(CCHARP)` (`rffi.py` `CCHARP`),
 /// never `SomeInteger`. `infer_op_type` still reports the JIT bank
 /// (`history.py` `getkind` of a raw `Ptr` is `'int'`).
-fn raw_ptr_annotation_incoming(result: &Variable, kind: &OpKind) -> Option<Incoming> {
+fn raw_ptr_annotation_incoming(
+    bookkeeper: Option<&Rc<Bookkeeper>>,
+    result: &Variable,
+    kind: &OpKind,
+) -> Option<Incoming> {
     match kind {
         OpKind::RawMalloc { owner, TYPE, .. } => {
             // Str-family TYPE/owner stays Flat so `infer_op_type` `Str`
             // wins (`rstr.py` `mallocstr` / `SomeString`). `ann_malloc` of
             // a typed container is `SomePtr(Ptr(s_T.const))`; a TYPE-less
-            // byte buffer is `raw_alloc_ptr_somevalue` → `SomePtr(CCHARP)`.
+            // registered raw STRUCT is `raw_struct_ptr_annotation`; a
+            // TYPE-less byte buffer is `raw_alloc_ptr_somevalue` →
+            // `SomePtr(CCHARP)`.
             if crate::front::mir::is_str_family_class_root(owner)
                 || crate::front::mir::is_rstr_str_layout_declaration(owner)
             {
                 return None;
             }
             Some(Incoming::Annotation(Rc::new(someptr_from_raw_malloc_type(
+                owner,
                 TYPE.as_ref(),
+                bookkeeper.map(|bk| bk.as_ref()),
             ))))
         }
         // A raw struct pointer is its bank here, as a field read, an input
@@ -2295,17 +2303,22 @@ fn ccharp_someptr_incoming() -> Incoming {
 }
 
 /// `lltype.py` `ann_malloc`: `SomePtr(Ptr(s_T.const))` when TYPE is the
-/// allocated Struct/Array (`Ptr::from_container_type`). `TYPE: None` is
-/// a front-end scalar spill / `std::alloc` byte buffer
-/// (`builtin.rs` `raw_alloc_ptr_somevalue` → `SomePtr(CCHARP)`).
+/// allocated Struct/Array (`Ptr::from_container_type`). `TYPE: None` of a
+/// registered raw STRUCT is that layout's `SomePtr`. A TYPE-less spill /
+/// `std::alloc` byte buffer is `raw_alloc_ptr_somevalue` → `SomePtr(CCHARP)`.
 #[allow(non_snake_case)]
 fn someptr_from_raw_malloc_type(
+    owner: &str,
     TYPE: Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
+    bookkeeper: Option<&Bookkeeper>,
 ) -> SomeValue {
-    let Some(t) = TYPE else {
-        return ccharp_someptr();
-    };
-    crate::translator::rtyper::llannotation::ann_malloc_result_annotation(t.clone())
+    if let Some(t) = TYPE {
+        return crate::translator::rtyper::llannotation::ann_malloc_result_annotation(t.clone());
+    }
+    if let Some(sv) = bookkeeper.and_then(|bk| bk.raw_struct_ptr_annotation(owner)) {
+        return sv;
+    }
+    ccharp_someptr()
 }
 
 /// `history.py` `getkind` of a raw `Ptr` is `'int'`. `resolve_types`

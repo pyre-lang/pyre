@@ -37846,6 +37846,126 @@ fn repr_c_struct_is_raw_storage() {
     );
 }
 
+/// An inline `[T; N]` field is `rffi.CFixedArray(T, N)`: raw storage when
+/// its item is, so `termios.c_cc` does not make `termios` a GC struct.
+#[test]
+fn repr_c_struct_with_a_fixed_array_field_is_raw_storage() {
+    let array_of = |item: serde_json::Value| serde_json::json!({"Array": [item, {"Scalar": {"Unsigned": ["Usize", "4"]}}, null]});
+    let gc =
+        std::collections::HashSet::from([majit_ir::descr::StructId::from_canonical("gcobj::Obj")]);
+    let c_struct = |id: u64, name: &str, item: serde_json::Value| {
+        interior_c_struct(
+            id,
+            &["fixture", "gcobj", name],
+            &[("head", interior_i64()), ("items", item)],
+            40,
+            &[0, 8],
+            false,
+        )
+    };
+    let gc_ptr = interior_raw_mut(named_adt(0, vec![]));
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            interior_struct(
+                0,
+                &["fixture", "gcobj", "Obj"],
+                &[("w", interior_i64())],
+                8,
+                &[0],
+                false,
+            ),
+            c_struct(1, "termios", array_of(interior_i64())),
+            c_struct(2, "nested", array_of(array_of(interior_i64()))),
+            c_struct(3, "objects", array_of(gc_ptr)),
+        ],
+        vec![],
+    );
+    let raw = |id| {
+        adt_def_is_raw_storage(
+            id,
+            &llbc,
+            &gc,
+            no_immutable_fields(),
+            no_raw_alloc_flavor(),
+            &mut Vec::new(),
+        )
+    };
+    assert!(raw(1), "[i64; 4] is raw storage");
+    assert!(raw(2), "[[i64; 4]; 4] is raw storage");
+    assert!(!raw(3), "[*mut Obj; 4] of a GC struct is not raw storage");
+}
+
+/// A `repr(transparent)` wrapper of `MaybeUninit<T>` is the padding of a C
+/// struct: storage of `T`, whatever `T` the field names.
+#[test]
+fn repr_c_struct_with_uninitialised_padding_is_raw_storage() {
+    let bound = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let pair = serde_json::json!({"Array": [interior_i64(), {"Scalar": {"Unsigned": ["Usize", "2"]}}, null]});
+    let gc_ptr = interior_raw_mut(named_adt(0, vec![]));
+    let stat = |id: u64, name: &str, pad: serde_json::Value| {
+        interior_c_struct(
+            id,
+            &["fixture", name],
+            &[
+                ("st_size", interior_i64()),
+                ("pad", named_adt(2, vec![pad])),
+            ],
+            24,
+            &[0, 8],
+            false,
+        )
+    };
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            interior_struct(
+                0,
+                &["fixture", "gcobj", "Obj"],
+                &[("w", interior_i64())],
+                8,
+                &[0],
+                false,
+            ),
+            serde_json::json!({
+                "def_id": 1,
+                "item_meta": interior_meta(&["core", "mem", "maybe_uninit", "MaybeUninit"], false),
+                "kind": "Opaque",
+            }),
+            interior_struct(
+                2,
+                &["fixture", "Padding"],
+                &[("_0", named_adt(1, vec![bound]))],
+                8,
+                &[0],
+                true,
+            ),
+            stat(3, "word_pad", interior_i64()),
+            stat(4, "array_pad", pair),
+            stat(5, "object_pad", gc_ptr),
+        ],
+        vec![],
+    );
+    let gc =
+        std::collections::HashSet::from([majit_ir::descr::StructId::from_canonical("gcobj::Obj")]);
+    let raw = |id| {
+        adt_def_is_raw_storage(
+            id,
+            &llbc,
+            &gc,
+            no_immutable_fields(),
+            no_raw_alloc_flavor(),
+            &mut Vec::new(),
+        )
+    };
+    assert!(raw(3), "Padding<i64> is raw storage");
+    assert!(raw(4), "Padding<[i64; 2]> is raw storage");
+    assert!(
+        !raw(5),
+        "Padding<*mut Obj> of a GC struct is not raw storage"
+    );
+}
+
 /// A fieldless enum is the discriminant integer, including under Rust repr.
 #[test]
 fn fieldless_enum_stays_raw_storage() {

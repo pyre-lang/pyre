@@ -1553,7 +1553,14 @@ fn embeds_started_owner(
             return false;
         }
         let concrete = instantiate_field_spelling(registry, name, &row.ty);
-        let concrete = concrete.trim();
+        let mut concrete = concrete.trim();
+        // A raw struct inlines the items of its `[T; N]`
+        // ([`fixed_array_field_lltype`]).
+        if gckind == crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw {
+            while let Some((item, _)) = fixed_array_item_and_length(concrete) {
+                concrete = item;
+            }
+        }
         field_spelling_is_by_value(registry, layouts, concrete)
             && embeds_started_owner(registry, layouts, concrete, building, seen)
     })
@@ -2081,6 +2088,15 @@ fn field_spelling_lltype(
     if let Some(scalar) = scalar_lltype(spelling) {
         return scalar;
     }
+    // An inline `[T; N]` of a C struct is `rffi.CFixedArray(T, N)`
+    // (`termios.c_cc`). The array attribute of an instance is a list and
+    // stays on `project_struct_field_type`.
+    if parent_gckind == GcKind::Raw
+        && let Some(array) =
+            fixed_array_field_lltype(registry, layouts, spelling, field_index, building)
+    {
+        return array;
+    }
     // `Option<NonZeroUsize>` is the niche word, not an Option container.
     if let Some(niche) = niche_word_lltype(spelling) {
         return niche;
@@ -2143,6 +2159,47 @@ fn field_spelling_is_by_value(
         && niche_word_lltype(spelling).is_none()
         && option_raw_word_payload_pointee(registry, spelling).is_none()
         && payload_enum_layout_intern(registry, layouts, lookup).is_none()
+}
+
+/// `(T, N)` of a `[T; N]` spelling whose length is a literal.
+fn fixed_array_item_and_length(spelling: &str) -> Option<(&str, usize)> {
+    let inner = spelling.strip_prefix('[')?.strip_suffix(']')?;
+    let sep = crate::front::typestr::depth0_sep(inner, ';')?;
+    let length = inner[sep + 1..].trim().parse::<usize>().ok()?;
+    Some((inner[..sep].trim(), length))
+}
+
+/// `FixedSizeArray(T, N)` (`rffi.py` `CFixedArray`) of an inline
+/// `[T; N]` field of a raw struct. `None` when `spelling` is not one, its
+/// length is not a literal, or its item is a container that cannot be
+/// inlined in raw storage. A sub-word integer item is its C storage type
+/// ([`raw_array_item_lltype`]).
+fn fixed_array_field_lltype(
+    registry: &crate::front::StructFieldRegistry,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+    spelling: &str,
+    field_index: usize,
+    building: &mut PendingContainers,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::lltype::{FixedSizeArray, GcKind, LowLevelType};
+
+    let (item_spelling, length) = fixed_array_item_and_length(spelling)?;
+    let item = raw_array_item_lltype(item_spelling).unwrap_or_else(|| {
+        field_spelling_lltype(
+            registry,
+            layouts,
+            item_spelling,
+            GcKind::Raw,
+            field_index,
+            building,
+        )
+    });
+    if item.is_container_type() && item._gckind() != GcKind::Raw {
+        return None;
+    }
+    Some(LowLevelType::FixedSizeArray(Box::new(FixedSizeArray::new(
+        item, length,
+    ))))
 }
 
 /// Payload pointee of `Option<T>` when `T` is a harvested raw-word owner.
@@ -12914,6 +12971,66 @@ mod tests {
         assert_eq!(st._immutable_field("scratch"), ImmutableField::False);
     }
 
+    /// `getattr` of an inline `[u8; 20]` field of a C struct is the interior
+    /// `Ptr(FixedSizeArray)` (`rffi.py` `CFixedArray`).
+    #[test]
+    fn raw_struct_fixed_array_field_is_a_fixed_size_array() {
+        use crate::annotator::model::{SomeString, SomeValue};
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::{FixedSizeArray, GcKind, PtrTarget};
+        use crate::translator::rtyper::lltypesystem::rffi;
+
+        let owner = "CTermiosFixedArrayOwner";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _ids = crate::test_support::register_struct_ids_serialized(HashMap::from([(
+            owner.to_string(),
+            Some(owner_id),
+        )]));
+        let mut registry = StructFieldRegistry::default();
+        registry.fields.insert(
+            owner.to_string(),
+            vec![
+                ("c_iflag".into(), "u64".into()),
+                ("c_cc".into(), "[u8; 20]".into()),
+            ],
+        );
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            crate::call::StructLayout {
+                size: 32,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![],
+                host: None,
+                ll_struct: RefCell::new(None),
+                ll_struct_by_args: RefCell::new(HashMap::new()),
+            },
+        );
+        let bk = bk();
+        bk.set_struct_fields(Rc::new(registry));
+        bk.set_struct_layouts(cc.struct_layouts_handle());
+
+        let Some(SomeValue::Ptr(s_ptr)) = bk.raw_struct_ptr_annotation(owner) else {
+            panic!("a registered raw struct is SomePtr");
+        };
+        let mut s_attr = SomeString::new(false, false);
+        s_attr.inner.base.const_box = Some(crate::flowspace::model::Constant::new(
+            crate::flowspace::model::ConstValue::byte_str("c_cc"),
+        ));
+        let s_array = s_ptr
+            .getattr(&SomeValue::String(s_attr))
+            .expect("getattr of the array field");
+        let SomeValue::Ptr(s_array) = s_array else {
+            panic!("the array field is an interior pointer, got {s_array:?}");
+        };
+        assert_eq!(
+            s_array.ll_ptrtype.TO,
+            PtrTarget::FixedSizeArray(FixedSizeArray::new((*rffi::UCHAR).clone(), 20))
+        );
+    }
+
     #[test]
     fn owner_ll_container_uncached_gckind_rebuilds_equal_structs() {
         use crate::front::StructFieldRegistry;
@@ -22573,6 +22690,48 @@ mod tests {
         embedded_header_cycle_is_order_independent(
             crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
         );
+    }
+
+    /// `Node.table -> Table`, and the raw `Table` inlines two `Node` items
+    /// (`FixedSizeArray(Node, 2)`): both types are the same whichever is
+    /// asked first.
+    #[test]
+    fn raw_array_items_embedded_behind_their_own_pointer_are_order_independent() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            FixedSizeArray, GcKind, LowLevelType,
+        };
+
+        let [node, table] = ["fixture::Node", "fixture::Table"];
+        let mut reg = crate::front::StructFieldRegistry::default();
+        for (owner, field, ty) in [
+            (node, "table", "*mut fixture::Table"),
+            (table, "nodes", "[fixture::Node; 2]"),
+        ] {
+            reg.fields
+                .insert(owner.to_string(), vec![(field.into(), ty.into())]);
+        }
+        let build = |order: [&str; 2]| {
+            let (layouts, _ids) =
+                crate::test_support::layout_table_for(&[node, table], GcKind::Raw);
+            let mut container = |owner: &str| {
+                owner_ll_container(&reg, &layouts, owner, &mut PendingContainers::default())
+                    .unwrap_or_else(|| panic!("{owner} has a container"))
+            };
+            order.map(&mut container);
+            [node, table].map(container)
+        };
+        let expected = build([table, node]);
+        let LowLevelType::Struct(st) = &expected[1] else {
+            panic!("Table is a Struct, got {:?}", expected[1]);
+        };
+        assert_eq!(
+            st.getattr_field_type("nodes"),
+            Some(LowLevelType::FixedSizeArray(Box::new(FixedSizeArray::new(
+                expected[0].clone(),
+                2
+            ))))
+        );
+        assert!(build([node, table]) == expected);
     }
 
     #[test]

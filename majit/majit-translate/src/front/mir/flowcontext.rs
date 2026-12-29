@@ -2552,6 +2552,9 @@ impl<'a> Lowering<'a> {
         let mut cell_plan = collect_cell_scalar_locals(
             llbc,
             gc_struct_ids,
+            immutable_fields,
+            raw_alloc_flavor_structs,
+            tombstoned_leaves,
             body,
             arg_count,
             &forward_reached,
@@ -2948,6 +2951,14 @@ impl<'a> Lowering<'a> {
                             is_item_signed,
                         );
                     }
+                    local_var[local] = Some(LocalValue::One(ptr));
+                }
+                Some(CellDescr::RawStruct { owner, zero, .. }) => {
+                    if cell_plan.has_storage_live.contains(local) {
+                        continue;
+                    }
+                    let start = graph.startblock;
+                    let ptr = emit_raw_struct_cell_malloc(&mut graph, start, owner, zero);
                     local_var[local] = Some(LocalValue::One(ptr));
                 }
                 None => {}
@@ -5040,9 +5051,9 @@ impl<'a> Lowering<'a> {
     ) -> Result<(), LowerError> {
         match kind {
             // `StorageLive` carries no IR except for a scoped Char-varsize
-            // cell (`lltype.py` `ScopedAlloc.__enter__`). `StorageDead` of
-            // a window pair plants `objectmodel.keepalive_until_here` on
-            // the GC owner after the last use of the window local; a cell
+            // cell or a raw C-struct cell (`lltype.py` `ScopedAlloc.__enter__`).
+            // `StorageDead` of a window pair plants `objectmodel.keepalive_until_here`
+            // on the GC owner after the last use of the window local; a cell
             // local is `raw_free`'d (`ScopedAlloc.__exit__`).
             StmtKind::StorageLive(local) => {
                 let local = local as usize;
@@ -6801,6 +6812,19 @@ impl<'a> Lowering<'a> {
                 if self.apply_scalar_address_rvalue(dest_local, &rvalue)? {
                     self.positional_aggregate_locals.remove(&dest_local);
                     return Ok(());
+                }
+                if self.is_raw_struct_cell_local(dest_local) {
+                    match rvalue {
+                        Rvalue::Aggregate(_, operands) => {
+                            self.emit_raw_struct_cell_aggregate(mir_bb, dest_local, operands)?;
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(LowerError::Unsupported(format!(
+                                "bb{mir_bb}: raw struct cell {dest_local} whole-value assignment is not an aggregate"
+                            )));
+                        }
+                    }
                 }
                 if self.is_cell_local(dest_local) {
                     let (op, result_var) =

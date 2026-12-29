@@ -347,6 +347,15 @@ impl<'a> Lowering<'a> {
         )?;
         self.clear_atomic_slots(dest_local);
         self.open_assigned_cell(dest_local);
+        if self.is_raw_struct_cell_local(dest_local) && call_is_mem_zeroed(self.llbc, &call) {
+            // The cell malloc already zeroed the STRUCT (`lltype.py`
+            // `scoped_alloc` with `zero=True`). The `mem::zeroed` call
+            // is that allocation; emit nothing.
+            let target_bb = self.block_id[target];
+            let link_args = self.edge_args(mir_bb, target)?;
+            self.graph.set_goto(bb_id, target_bb, link_args);
+            return Ok(());
+        }
         // `FromResidual::from_residual` of remaining-pointer
         // `Option<&mut V>` is `None` (`option.rs` `from_residual`).
         // None is `lltype.nullptr` of `InteriorPtrRepr.lowleveltype`

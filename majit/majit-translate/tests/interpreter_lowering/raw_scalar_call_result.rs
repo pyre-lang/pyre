@@ -10772,3 +10772,114 @@ fn instance_getclass_live_before_guard_value_includes_guarded_register() {
         );
     });
 }
+
+fn struct_cell_mallocs(graph: &FunctionGraph) -> Vec<&SpaceOperation> {
+    raw_ops(graph, |kind| {
+        matches!(
+            kind,
+            OpKind::RawMalloc {
+                owner,
+                length: None,
+                ..
+            } if owner != "Tuple<i64>"
+        )
+    })
+}
+
+fn residual_mem_zeroed(graph: &FunctionGraph) -> bool {
+    ops(graph).any(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => matches!(
+            segments
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["core", "mem", "zeroed"] | ["std", "mem", "zeroed"]
+        ),
+        _ => false,
+    })
+}
+
+fn assert_no_new_of_owner(graph: &FunctionGraph, owner: &str) {
+    let leftover: Vec<_> = ops(graph)
+        .filter(|op| match &op.kind {
+            OpKind::New { owner: o, .. } | OpKind::NewWithVtable { owner: o, .. } => o == owner,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } => name == owner,
+            _ => false,
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "no New/SyntheticTransparentCtor of {owner}; leftover={leftover:?}\n{}",
+        op_lines(graph)
+    );
+}
+
+fn assert_scoped_c_struct_cell(graph: &FunctionGraph, zero: bool) {
+    let mallocs = struct_cell_mallocs(graph);
+    assert_eq!(
+        mallocs.len(),
+        1,
+        "one scoped raw struct cell\n{}",
+        op_lines(graph)
+    );
+    match &mallocs[0].kind {
+        OpKind::RawMalloc {
+            owner,
+            zero: z,
+            length: None,
+            TYPE: None,
+            ..
+        } if *z == zero => {
+            assert_no_new_of_owner(graph, owner);
+            for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+                if let OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } = &op.kind
+                    && field.owner_root.as_ref() == Some(owner)
+                {
+                    assert_eq!(
+                        field.owner_declared_gc,
+                        Some(false),
+                        "a field of the malloc'd C struct is raw storage: {op:?}"
+                    );
+                }
+            }
+        }
+        other => panic!(
+            "struct cell is RawMalloc TYPE=None length=None zero={zero}, got {other:?}\n{}",
+            op_lines(graph)
+        ),
+    }
+    assert!(
+        !residual_mem_zeroed(graph),
+        "mem::zeroed is the malloc, not a residual call\n{}",
+        op_lines(graph)
+    );
+}
+
+/// `sem_deadline` `timeval` local is `scoped_alloc` of the STRUCT.
+#[test]
+fn sem_deadline_timeval_is_scoped_raw_malloc() {
+    let graph = lower_named(
+        load_llbc(MODULE_LLBC),
+        "pyre_module::module::_multiprocessing::sem_deadline",
+    )
+    .unwrap_or_else(|err| panic!("lower sem_deadline: {err}"));
+    assert_scoped_c_struct_cell(&graph, false);
+}
+
+/// `mmap_file_size` `stat` local is `scoped_alloc` with `zero=True`.
+#[test]
+fn mmap_file_size_stat_is_zeroed_scoped_raw_malloc() {
+    let graph = lower_named(
+        load_llbc(MODULE_LLBC),
+        "pyre_module::module::mmap::interp_mmap::mmap_file_size",
+    )
+    .unwrap_or_else(|err| panic!("lower mmap_file_size: {err}"));
+    assert_scoped_c_struct_cell(&graph, true);
+}

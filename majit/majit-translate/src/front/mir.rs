@@ -37,7 +37,9 @@
 //!     side-effectful `FieldWrite` / `ArrayWrite` / `__deref_write`.
 //!   - `StorageLive` / `StorageDead` — honoured for address-taken
 //!     primitive scalar locals that live in a scoped Char-varsize cell
-//!     (`scoped_alloc`). `StorageDead` of a window local emits
+//!     (`scoped_alloc`) and for by-value raw C-struct locals that live
+//!     in a scoped `lltype.malloc(STRUCT, flavor='raw')` (`scoped_alloc`
+//!     / `ScopedAlloc`). `StorageDead` of a window local emits
 //!     `objectmodel.keepalive_until_here` (`rtype_keepalive_until_here`).
 //!     Other locals still skip them. `PlaceMention` — skipped.
 //!   - `Assert` — stripped (overflow asserts collapse into success
@@ -13377,6 +13379,7 @@ mod simplify;
 mod strformat;
 mod views;
 
+pub(crate) use self::address::is_raw_scalar_spill_owner;
 use self::address::*;
 use self::consteval::*;
 pub(in crate::front::mir) use self::desugar::std_call::regular_call_is_fn_family;
@@ -13428,8 +13431,8 @@ pub(crate) use self::desugar::callee::{
 };
 pub use self::desugar::callee::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
 pub(crate) use self::desugar::rewire::{
-    AggregateCtor, AggregateShape, emit_aggregate_value, emit_enum_disc_read, f1_len_or_null,
-    is_core_clone_impls_clone_path, is_core_default_path, link_arg_is_zero_word,
+    AggregateCtor, AggregateShape, emit_aggregate_value, emit_enum_disc_read, emit_niche_null,
+    f1_len_or_null, is_core_clone_impls_clone_path, is_core_default_path, link_arg_is_zero_word,
     operand_is_null_word,
 };
 #[cfg(test)]

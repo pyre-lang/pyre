@@ -15880,6 +15880,8 @@ fn value_type_from_param_concretetype(
 /// `call.py CallControl.getcalldescr` reads the actual FUNC.ARGS.
 /// A committed Void or supplied singleton FrozenPBC can erase a slot;
 /// known prebuilt instances elsewhere do not describe this argument.
+/// The front declares a borrow of a raw struct as `Ref`; the rtyper gives
+/// the parameter `Ptr` of that struct, whose `getkind` is `'int'`.
 fn leftover_func_arg_ty(
     declared: crate::model::ValueType,
     var: &crate::flowspace::model::Variable,
@@ -15901,6 +15903,11 @@ fn leftover_func_arg_ty(
         } else {
             declared
         };
+    }
+    if matches!(declared, crate::model::ValueType::Ref(_))
+        && crate::model::FunctionGraph::concretetype_of(var) == crate::model::ConcreteType::Signed
+    {
+        return crate::model::ValueType::Int;
     }
     declared
 }
@@ -38316,6 +38323,45 @@ mod tests {
         // An actual single-descriptor annotation still wins over the class union.
         *var.annotation.borrow_mut() = Some(Rc::new(single));
         assert_eq!(leftover_func_arg_ty(declared, &var), ValueType::Void);
+    }
+
+    /// `&self` of a `repr(C)` struct is declared `Ref` and rtyped as a raw
+    /// `Ptr`. `FUNC.ARGS` is the concretetype, so its class is `'i'`; a
+    /// graph the rtyper has not reached keeps the declared class.
+    #[test]
+    fn raw_struct_borrow_parameter_is_an_int_func_arg() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            GcKind, LowLevelType, Ptr, PtrTarget, Struct,
+        };
+
+        let mut cc = CallControl::new();
+        let mut register = |name: &str, concretetype: Option<LowLevelType>| {
+            let mut graph = FunctionGraph::new(name);
+            let formal = graph.alloc_value_var();
+            formal.set_concretetype(concretetype);
+            graph.push_inputarg_var(graph.startblock, formal.clone());
+            graph.push_op_with_result_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "self".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: Some("host::Words".into()),
+                    param: None,
+                },
+                formal,
+            );
+            graph.set_return(graph.startblock, None);
+            let path = CallPath::from_segments([name]);
+            cc.register_function_graph(path.clone(), graph);
+            cc.declared_non_void_arg_classes(&path)
+        };
+        let raw = Struct::new("Words", vec![("word".into(), LowLevelType::Unsigned)]);
+        assert_eq!(raw._gckind, GcKind::Raw);
+        let raw_ptr = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(raw),
+        }));
+        assert_eq!(register("rtyped", Some(raw_ptr)).as_deref(), Some("i"));
+        assert_eq!(register("not_rtyped", None).as_deref(), Some("r"));
     }
 
     #[test]

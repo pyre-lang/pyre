@@ -3665,7 +3665,7 @@ impl<'a> Lowering<'a> {
         }
         // Container shape, captured before `inner` is consumed below —
         // the write-side counterpart of the `resolve_place` Field arm.
-        let base_is_deref = inner.is_deref_projection();
+        let base_is_deref = self.field_access_base_is_deref(&inner);
         let _interior_dest = match &inner.kind {
             PlaceKind::Projection(pre, ProjectionElem::Atom(name)) if name == "Deref" => {
                 match pre.kind {
@@ -3699,6 +3699,8 @@ impl<'a> Lowering<'a> {
                     &self.raw_alloc_flavor_structs,
                     self.struct_fields,
                 ));
+        let inline_array_item =
+            matches!(elem, ProjectionElem::Tagged(_)) && self.place_is_raw_inline_array(&inner);
         // `(*p).field = v` now projects `{"Field": [null, index]}` (or
         // `[variant, index]`). The read side resolves that index through
         // the base type; capture the type before `inner` is consumed.
@@ -4385,10 +4387,15 @@ impl<'a> Lowering<'a> {
                     } else {
                         self.value_type_of(dest_ty)
                     };
+                    let value = if inline_array_item {
+                        self.cast_to_raw_item(bb_id, value, dest_ty)
+                    } else {
+                        value
+                    };
                     OpKind::ArrayWrite {
                         base,
                         index: idx_var,
-                        value: value.clone(),
+                        value,
                         item_ty,
                         gckind: crate::front::typestr::gckind_from_array_type_id(
                             projection_array_type_id.as_deref(),
@@ -7550,8 +7557,11 @@ impl<'a> Lowering<'a> {
                     // A shared `&bool` is the Bool scalar (`tyref_cell_pointer_lltype`
                     // answers None), so the borrow reads the cell: `p[0]` of the
                     // `rffi.CArrayPtr` (`rptr.py` `PtrRepr.rtype_getitem`).
+                    // A raw C-struct cell is the pointer itself (`&local` /
+                    // `&mut local` / `&raw mut local`).
                     if !borrow_kind_is_exclusive(&kind)
                         && tyref_cell_pointer_lltype(dest_ty, self.llbc).is_none()
+                        && !self.is_raw_struct_cell_local(cell)
                     {
                         return Ok((None, self.emit_cell_load(mir_bb, cell)?));
                     }
@@ -11053,8 +11063,7 @@ impl<'a> Lowering<'a> {
     /// Overlay dest `as *const T` (`rbuiltin.py` `gen_cast`). A GC `'ref'`
     /// source is `lltype.cast_pointer` (`jtransform.py`
     /// `rewrite_op_cast_pointer` → `same_as`); the overlay `Ptr`'s `_gckind`
-    /// is the source pointee's (`lltype.py` `castable`). A flavor-raw `Ref`
-    /// (`flavor_raw_pointer_class_root`) stays Raw. A raw `Ptr` ORIG
+    /// is the source pointee's ([`overlay_source_gckind`]). A raw `Ptr` ORIG
     /// (`rffi.CCHARP`) is Ptr → Ptr (`rffi.cast`). An `Address` is
     /// `cast_adr_to_ptr`. A Primitive is 2-arg `cast_int_to_ptr` of a raw
     /// overlay (`ann_cast_int_to_ptr`).
@@ -11072,7 +11081,8 @@ impl<'a> Lowering<'a> {
                 src_kind,
                 src_ty,
                 self.llbc,
-                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                self.immutable_fields,
                 &self.raw_alloc_flavor_structs,
             );
             let ptr_ty = self.dest_overlay_ptr_lltype(dest_ty, gckind)?;
@@ -12854,11 +12864,10 @@ impl<'a> Lowering<'a> {
         let PlaceKind::Projection(inner, ProjectionElem::Tagged(elem)) = &place.kind else {
             return Ok(None);
         };
-        let PlaceKind::Projection(_, ProjectionElem::Atom(deref)) = &inner.kind else {
-            return Ok(None);
-        };
-        if deref != "Deref" {
-            return Ok(None);
+        match &inner.kind {
+            PlaceKind::Projection(_, ProjectionElem::Atom(deref)) if deref == "Deref" => {}
+            PlaceKind::Local(id) if self.is_raw_struct_cell_local(*id as usize) => {}
+            _ => return Ok(None),
         }
         let Some(payload) = elem.as_object().and_then(|m| m.get("Field")) else {
             return Ok(None);
@@ -13701,7 +13710,12 @@ impl<'a> Lowering<'a> {
         {
             return Ok(Some(self.resolve_place(mir_bb, clone_place(ptr_place))?));
         }
-        let base = self.resolve_place(mir_bb, clone_place(inner))?;
+        let base = match &inner.kind {
+            PlaceKind::Local(id) if self.is_raw_struct_cell_local(*id as usize) => {
+                self.defined_local(mir_bb, *id as usize)?
+            }
+            _ => self.resolve_place(mir_bb, clone_place(inner))?,
+        };
         if offset == 0 {
             return Ok(Some(base));
         }
@@ -14165,7 +14179,7 @@ impl<'a> Lowering<'a> {
             if let Some((owner, name, ty, word)) =
                 self.opaque_scalar_field(&inner.ty, place_ty, field_payload)?
             {
-                let base_is_deref = inner.is_deref_projection();
+                let base_is_deref = self.field_access_base_is_deref(inner);
                 let bb_id = self.emit_bb(mir_bb);
                 let res = self
                     .graph
@@ -14296,7 +14310,7 @@ impl<'a> Lowering<'a> {
         // a *raw-pointer* deref whose pointee class resolves —
         // a `&self` deref leaves it `None`, so it cannot stand
         // in for this test.
-        let base_is_deref = inner.is_deref_projection();
+        let base_is_deref = self.field_access_base_is_deref(inner);
         let first_struct_parent_root = self.gc_instance_first_struct_parent_root(
             &field_ty,
             &place_ty,
@@ -14813,7 +14827,7 @@ impl<'a> Lowering<'a> {
             return self.emit_error_carrier_word_store(mir_bb, bb_id, inner, value);
         }
         let field_base_ty = clone_tyref(&inner.ty);
-        let base_is_deref = inner.is_deref_projection();
+        let base_is_deref = self.field_access_base_is_deref(inner);
         let interior_dest = match &inner.kind {
             PlaceKind::Projection(pre, ProjectionElem::Atom(name)) if name == "Deref" => {
                 match pre.kind {
@@ -16353,7 +16367,11 @@ impl<'a> Lowering<'a> {
                 )))
             }
             PlaceKind::Local(i) if self.is_cell_local(i as usize) => {
-                self.emit_cell_load(mir_bb, i as usize)
+                if self.projection_base_depth > 0 && self.is_raw_struct_cell_local(i as usize) {
+                    self.defined_local(mir_bb, i as usize)
+                } else {
+                    self.emit_cell_load(mir_bb, i as usize)
+                }
             }
             // Escape ABI until later commits inherit the interior through
             // calls / aggregates / residual `&mut Scalar`: getattr of the
@@ -20226,26 +20244,15 @@ impl<'a> Lowering<'a> {
         // capture key the env with [`closure_env_class_identity`] — the
         // same spelling [`tyref_input_class_root`] intern's. Identify by
         // `TypeDeclSrc::Closure`.
-        let owner_base = class_identity_spelling(&name_path, self.tombstoned_leaves);
         let owner_root = if type_decl_is_closure_env(td) {
             closure_env_class_identity(td, self.tombstoned_leaves)
         } else {
-            match inst_adt.and_then(|adt| {
-                adt_head_instantiation_suffix(adt, self.llbc, self.tombstoned_leaves)
-            }) {
-                Some(suffix) => majit_ir::descr::with_instantiation_suffix(&owner_base, &suffix),
-                None => match struct_instantiation_suffix(
-                    &name_path,
-                    inst_adt.unwrap_or(head),
-                    self.llbc,
-                    self.tombstoned_leaves,
-                ) {
-                    Some(suffix) => {
-                        majit_ir::descr::with_instantiation_suffix(&owner_base, &suffix)
-                    }
-                    None => owner_base,
-                },
-            }
+            adt_use_class_root(
+                &name_path,
+                inst_adt.unwrap_or(head),
+                self.llbc,
+                self.tombstoned_leaves,
+            )
         };
         if variant_idx.is_none()
             && let Some(fields) = type_decl_struct_fields(td, self.llbc)
@@ -20984,21 +20991,16 @@ impl<'a> Lowering<'a> {
         arg: Variable,
     ) -> Option<(OpKind, Variable)> {
         use crate::flowspace::model::ConstValue;
-        use crate::translator::rtyper::lltypesystem::rffi;
         let ((src_size, false), (dst_size, true)) = (src, dst) else {
             return None;
         };
         if src_size != dst_size || src_size >= crate::layout::target_signed_size() as u64 {
             return None;
         }
-        let (src_ty, dst_ty) = match src_size {
-            1 => (&rffi::SIGNEDCHAR, &rffi::UCHAR),
-            2 => (&rffi::SHORT, &rffi::USHORT),
-            4 => (&rffi::INT, &rffi::UINT),
-            _ => return None,
-        };
-        let restype = |ty: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType| {
-            crate::model::LinkArg::from(ConstValue::LowLevelType(Box::new(ty.clone())))
+        let src_ty = sub_word_c_int(src)?;
+        let dst_ty = sub_word_c_int(dst)?;
+        let restype = |ty: crate::translator::rtyper::lltypesystem::lltype::LowLevelType| {
+            crate::model::LinkArg::from(ConstValue::LowLevelType(Box::new(ty)))
         };
         let res = self
             .graph
@@ -21020,6 +21022,66 @@ impl<'a> Lowering<'a> {
             },
             res,
         ))
+    }
+
+    /// Whether `place` is an inline `[T; N]` field of a raw struct, or an
+    /// item array of one: its TYPE is `FixedSizeArray(T, N)`
+    /// (`rffi.py` `CFixedArray`), whose `OF` is the C storage type.
+    fn place_is_raw_inline_array(&self, place: &Place) -> bool {
+        let mut place = place;
+        loop {
+            if tyref_array_length(&place.ty, self.llbc).is_none() {
+                return false;
+            }
+            let PlaceKind::Projection(base, elem) = &place.kind else {
+                return false;
+            };
+            if elem.field_payload().is_some() {
+                return container_declared_gc(
+                    &base.ty,
+                    self.llbc,
+                    self.gc_struct_ids,
+                    self.immutable_fields,
+                    &self.raw_alloc_flavor_structs,
+                ) == Some(false);
+            }
+            place = base;
+        }
+    }
+
+    /// `rffi.cast(ARRAY.OF, v)` of a value stored into a raw array whose
+    /// items are narrower than a word. `lltype.py` `_array.setitem` takes
+    /// a value of exactly `OF`, and a sub-word integer is `Signed` /
+    /// `Unsigned` outside the array.
+    fn cast_to_raw_item(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        value: LinkArg,
+        item_ty: &TyRef,
+    ) -> LinkArg {
+        use crate::flowspace::model::ConstValue;
+        let Some(of) = int_cast_size_and_sign(item_ty, self.llbc).and_then(sub_word_c_int) else {
+            return value;
+        };
+        let result = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let result_ty = self.value_type_of(item_ty);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(result.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path([
+                    "rpython",
+                    "rtyper",
+                    "lltypesystem",
+                    "rffi",
+                    "cast",
+                ]),
+                args: vec![LinkArg::from(ConstValue::LowLevelType(Box::new(of))), value],
+                result_ty,
+            },
+        });
+        LinkArg::Value(result)
     }
 
     /// `jtransform.py` `_int_to_int_cast` / `rewrite_op_cast_primitive`.
@@ -23477,3 +23539,24 @@ pub(in crate::front::mir) fn push_ptr_to_unsigned_cast(
 
 #[cfg(test)]
 mod tests;
+
+/// C type of an integer of `(size, unsigned)` that is narrower than a word
+/// (`rffi.py` `SIGNEDCHAR`, `UCHAR`, `SHORT`, ...).
+fn sub_word_c_int(
+    (size, unsigned): (u64, bool),
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::rffi;
+    if size >= crate::layout::target_signed_size() as u64 {
+        return None;
+    }
+    let ty = match (size, unsigned) {
+        (1, false) => &rffi::SIGNEDCHAR,
+        (1, true) => &rffi::UCHAR,
+        (2, false) => &rffi::SHORT,
+        (2, true) => &rffi::USHORT,
+        (4, false) => &rffi::INT,
+        (4, true) => &rffi::UINT,
+        _ => return None,
+    };
+    Some((**ty).clone())
+}

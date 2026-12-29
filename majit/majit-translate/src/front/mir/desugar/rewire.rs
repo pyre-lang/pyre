@@ -4034,7 +4034,7 @@ pub(in crate::front::mir) fn emit_niche_some_tag(
     disc
 }
 
-pub(in crate::front::mir) fn emit_niche_null(
+pub(crate) fn emit_niche_null(
     graph: &mut FunctionGraph,
     block: BlockId,
     int_null: Option<&crate::model::NicheIntNull>,

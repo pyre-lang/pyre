@@ -157,6 +157,29 @@ pub(in crate::front::mir) fn emit_raw_cell_malloc(
     ptr
 }
 
+/// Fixed-size `lltype.malloc(STRUCT, flavor='raw')` for a by-value C
+/// struct local (`lltype.py` `scoped_alloc` / `ScopedAlloc`). TYPE is
+/// left empty so the annotator looks up the registered STRUCT; length
+/// is absent so `_rewrite_raw_malloc` takes the fixed-size owner path.
+pub(in crate::front::mir) fn emit_raw_struct_cell_malloc(
+    graph: &mut FunctionGraph,
+    bb: BlockId,
+    owner: String,
+    zero: bool,
+) -> Variable {
+    let ptr = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+    graph.block_mut(bb).operations.push(SpaceOperation {
+        result: Some(ptr.clone()),
+        kind: OpKind::raw_malloc_with_flags(owner, None, zero, true, false, Vec::new(), None),
+    });
+    ptr
+}
+
+/// Spill `Tuple<i64>` owner used when TYPE is absent on a per-call cell.
+pub(crate) fn is_raw_scalar_spill_owner(owner: &str) -> bool {
+    owner == RAW_SCALAR_SPILL_OWNER
+}
+
 pub(in crate::front::mir) fn emit_raw_cell_store(
     graph: &mut FunctionGraph,
     bb: BlockId,
@@ -328,6 +351,14 @@ pub(in crate::front::mir) enum CellDescr {
     },
     /// One-field GC cell holding a reference; `root` is the `MutRef<..>` class root.
     GcRef { root: String },
+    /// By-value raw C struct whose address is passed to C
+    /// (`lltype.py` `scoped_alloc` of a STRUCT). `owner` / `owner_id`
+    /// are the same spellings field ops of this type already use.
+    RawStruct {
+        owner: String,
+        owner_id: majit_ir::descr::StructId,
+        zero: bool,
+    },
 }
 
 /// What one assignment of a `&mut` GC local borrows, shared by
@@ -714,6 +745,9 @@ fn residual_scalar_ref_callee(
 pub(in crate::front::mir) fn collect_cell_scalar_locals(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    tombstoned_leaves: &std::collections::HashSet<String>,
     body: &Unstructured,
     arg_count: usize,
     forward: &[bool],
@@ -972,6 +1006,18 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
             }
         }
     }
+    collect_raw_struct_cells(
+        llbc,
+        gc_struct_ids,
+        immutable_fields,
+        raw_alloc_flavor_structs,
+        tombstoned_leaves,
+        body,
+        arg_count,
+        forward,
+        &mut locals,
+        &mut descr,
+    );
     let mut has_storage_live = bit_set::BitSet::with_capacity(n_locals);
     for block in body.body() {
         for stmt in &block.statements {
@@ -989,6 +1035,419 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
         descr,
         has_storage_live,
     }
+}
+
+/// By-value raw C struct whose `RawPtr` is passed to C, or which is moved
+/// into a call as its address (`lltype.py` `scoped_alloc` of a STRUCT).
+/// All of (a)–(e) must hold; otherwise the local keeps today's lowering.
+fn collect_raw_struct_cells(
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    tombstoned_leaves: &std::collections::HashSet<String>,
+    body: &Unstructured,
+    arg_count: usize,
+    forward: &[bool],
+    locals: &mut bit_set::BitSet,
+    descr: &mut [Option<CellDescr>],
+) {
+    let n_locals = body.locals.locals.len();
+    let mut candidates = bit_set::BitSet::with_capacity(n_locals);
+    for (bb_idx, block) in body.body().iter().enumerate() {
+        if !forward.get(bb_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        for stmt in &block.statements {
+            let Ok(StmtKind::Assign(_, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let Rvalue::RawPtr { place, .. } = rvalue else {
+                continue;
+            };
+            let peeled = body_concrete_borrow_place(body, forward, clone_place(place));
+            let PlaceKind::Local(id) = peeled.kind else {
+                continue;
+            };
+            candidates.insert(id as usize);
+        }
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        for arg in &call.args {
+            if let Operand::Move(place) = arg
+                && let PlaceKind::Local(id) = place.kind
+                && struct_argument_is_its_address(&place.ty, llbc)
+            {
+                candidates.insert(id as usize);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let loop_headers = mir_cfg_loop_headers(llbc, body);
+    let need_dom = loop_headers.iter().any(|&h| h);
+    let dom = need_dom.then(|| block_dominators(llbc, body));
+    let mut storage_lives = vec![Vec::new(); n_locals];
+    for (bb, block) in body.body().iter().enumerate() {
+        for stmt in &block.statements {
+            if let Ok(StmtKind::StorageLive(id)) = stmt.stmt_kind_ref() {
+                let id = *id as usize;
+                if id < n_locals {
+                    storage_lives[id].push(bb);
+                }
+            }
+        }
+    }
+    for id in &candidates {
+        if locals.contains(id) {
+            continue;
+        }
+        if id == 0 || id <= arg_count {
+            continue;
+        }
+        let Some(decl) = body.locals.locals.get(id) else {
+            continue;
+        };
+        // The malloc and every field access through it are of one STRUCT, so
+        // they have one `_gckind`.
+        if !tyref_is_raw_struct_value(&decl.ty, llbc, gc_struct_ids)
+            || container_declared_gc(
+                &decl.ty,
+                llbc,
+                gc_struct_ids,
+                immutable_fields,
+                raw_alloc_flavor_structs,
+            ) != Some(false)
+        {
+            continue;
+        }
+        let Some(zero) = raw_struct_cell_zero_flag(
+            llbc,
+            body,
+            forward,
+            id,
+            &loop_headers,
+            dom.as_deref(),
+            &storage_lives[id],
+        ) else {
+            continue;
+        };
+        let Some((owner, owner_id)) = raw_struct_cell_owner(&decl.ty, llbc, tombstoned_leaves)
+        else {
+            continue;
+        };
+        locals.insert(id);
+        descr[id] = Some(CellDescr::RawStruct {
+            owner,
+            owner_id,
+            zero,
+        });
+    }
+}
+
+/// Class root and layout identity of a cell's STRUCT. `ScopedAlloc`
+/// allocates exactly `T`: a generic instance whose class root does not
+/// name its arguments has no TYPE to look up, and is no cell.
+fn raw_struct_cell_owner(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<(String, majit_ir::descr::StructId)> {
+    let node = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc))?;
+    let node = type_node_peel_aliases(node, llbc)?;
+    let head = node.get("Adt")?.as_object()?;
+    let td = llbc.type_by_id(type_decl_ref_adt_id(head)?)?;
+    let name_path = td.item_meta.name_path_str();
+    let adt = concrete_instantiation_adt(Some(head), tyref_adt_map(ty, llbc), llbc)?;
+    let owner = adt_use_class_root(&name_path, adt, llbc, tombstoned);
+    let template =
+        majit_ir::descr::StructId::from_canonical(&decl_path_for_tombstone(&name_path, tombstoned));
+    let owner_id = concrete_adt_struct_id(template, Some(adt), llbc, tombstoned);
+    if owner_id != template && owner == class_identity_spelling(&name_path, tombstoned) {
+        return None;
+    }
+    Some((owner, owner_id))
+}
+
+/// A struct wider than two words is passed to a call as the address of the
+/// caller's storage.
+fn struct_argument_is_its_address(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_node(ty, llbc)
+        .and_then(|node| json_ty_byte_size(node, llbc))
+        .is_some_and(|size| size > 2 * crate::layout::target_word_size() as i64)
+}
+
+/// `N` of a `[T; N]` whose length is a literal.
+pub(in crate::front::mir) fn tyref_array_length(ty: &TyRef, llbc: &Llbc) -> Option<usize> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    let length = node.get("Array")?.as_array()?.get(1)?;
+    charon_array_len_to_string(length, llbc).parse().ok()
+}
+
+/// `ty` is `[T; N]`, or a by-value struct that inlines one at any depth.
+fn tyref_holds_inline_array(ty: &TyRef, llbc: &Llbc) -> bool {
+    if tyref_array_item(ty, llbc).is_some() {
+        return true;
+    }
+    tyref_node(ty, llbc)
+        .and_then(|node| type_node_peel_aliases(node, llbc))
+        .and_then(adt_node_def_id)
+        .and_then(|id| llbc.type_by_id(id))
+        .and_then(|td| type_decl_struct_fields(td, llbc))
+        .is_some_and(|fields| {
+            fields.iter().any(|field| {
+                tyref_holds_inline_array(&tyref_subst_bound_typevar(&field.ty, ty, llbc), llbc)
+            })
+        })
+}
+
+/// `core::mem::zeroed`: `lltype.malloc(STRUCT, flavor='raw', zero=True)`
+/// when it is the unique whole-value assignment of a raw struct cell.
+pub(in crate::front::mir) fn call_is_mem_zeroed(llbc: &Llbc, call: &CallPayload) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    regular_call_name_path(reg, llbc)
+        .is_some_and(|path| matches!(path.as_str(), "core::mem::zeroed" | "std::mem::zeroed"))
+}
+
+fn operand_is_whole_local(op: &Operand, id: usize) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => {
+            matches!(p.kind, PlaceKind::Local(i) if i as usize == id)
+        }
+        Operand::Const(_) => false,
+    }
+}
+
+fn rvalue_reads_whole_local(rvalue: &Rvalue, id: usize) -> bool {
+    match rvalue {
+        Rvalue::Use(op, _) => operand_is_whole_local(op, id),
+        Rvalue::Aggregate(_, ops) => ops.iter().any(|op| operand_is_whole_local(op, id)),
+        Rvalue::BinaryOp(_, a, b) => operand_is_whole_local(a, id) || operand_is_whole_local(b, id),
+        Rvalue::UnaryOp(_, op) | Rvalue::Cast(_, op, _) | Rvalue::ShallowInitBox(op, _) => {
+            operand_is_whole_local(op, id)
+        }
+        Rvalue::Repeat { operand, .. } => operand_is_whole_local(operand, id),
+        Rvalue::Ref { .. }
+        | Rvalue::RawPtr { .. }
+        | Rvalue::Len(_)
+        | Rvalue::Discriminant(_)
+        | Rvalue::NullaryOp(_, _)
+        | Rvalue::Unknown => false,
+    }
+}
+
+fn rvalue_is_candidate_address(
+    body: &Unstructured,
+    forward: &[bool],
+    rvalue: &Rvalue,
+    candidate: usize,
+    address_locals: &bit_set::BitSet,
+) -> bool {
+    if let Some(place) = borrowed_place_referent(rvalue) {
+        let peeled = body_concrete_borrow_place(body, forward, place);
+        if matches!(peeled.kind, PlaceKind::Local(i) if i as usize == candidate) {
+            return true;
+        }
+    }
+    match rvalue {
+        Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
+            operand_local(Some(op)).is_some_and(|l| address_locals.contains(l))
+        }
+        Rvalue::UnaryOp(_, operand) => {
+            operand_local(Some(operand)).is_some_and(|l| address_locals.contains(l))
+        }
+        _ => false,
+    }
+}
+
+fn dest_escapes_cell_scope(dest: &Place) -> bool {
+    match &dest.kind {
+        PlaceKind::Local(0) => true,
+        PlaceKind::Local(_) => false,
+        PlaceKind::Global { .. } | PlaceKind::Projection(..) | PlaceKind::Unknown => true,
+    }
+}
+
+/// Unique whole-value assignment is `Aggregate` or `mem::zeroed`, not
+/// inside a loop that `StorageLive` sits outside of, and the local is
+/// never copied as a whole value and its address does not escape. A move
+/// into a call that takes the address is no copy.
+fn raw_struct_cell_zero_flag(
+    llbc: &Llbc,
+    body: &Unstructured,
+    forward: &[bool],
+    id: usize,
+    loop_headers: &[bool],
+    dom: Option<&[bit_set::BitSet]>,
+    storage_lives: &[usize],
+) -> Option<bool> {
+    let mut n_allowed = 0usize;
+    let mut zero = false;
+    let mut assign_bb = None;
+    let mut other_whole = false;
+    let mut whole_read = false;
+    let mut address_locals = bit_set::BitSet::with_capacity(body.locals.locals.len());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb_idx, block) in body.body().iter().enumerate() {
+            if !forward.get(bb_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            for stmt in &block.statements {
+                let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                if !rvalue_is_candidate_address(body, forward, rvalue, id, &address_locals) {
+                    continue;
+                }
+                let PlaceKind::Local(n) = dest.kind else {
+                    continue;
+                };
+                if n as usize != 0 && address_locals.insert(n as usize) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    let mut address_escapes = false;
+    for (bb_idx, block) in body.body().iter().enumerate() {
+        if !forward.get(bb_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        for stmt in &block.statements {
+            let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            if rvalue_reads_whole_local(rvalue, id) {
+                whole_read = true;
+            }
+            if dest_escapes_cell_scope(dest)
+                && rvalue_is_candidate_address(body, forward, rvalue, id, &address_locals)
+            {
+                address_escapes = true;
+            }
+            let PlaceKind::Local(dest_id) = dest.kind else {
+                continue;
+            };
+            if dest_id as usize != id {
+                continue;
+            }
+            match rvalue {
+                Rvalue::Aggregate(_, _) => {
+                    n_allowed += 1;
+                    assign_bb = Some(bb_idx);
+                }
+                _ => other_whole = true,
+            }
+        }
+        match block.term_ref(llbc) {
+            Ok(TermKind::Call { call, .. }) => {
+                for arg in &call.args {
+                    if operand_is_whole_local(arg, id)
+                        && !matches!(arg, Operand::Move(place)
+                            if struct_argument_is_its_address(&place.ty, llbc))
+                    {
+                        whole_read = true;
+                    }
+                }
+                if let PlaceKind::Local(dest_id) = call.dest.kind
+                    && dest_id as usize == id
+                {
+                    if call_is_mem_zeroed(llbc, call) {
+                        n_allowed += 1;
+                        zero = true;
+                        assign_bb = Some(bb_idx);
+                    } else {
+                        other_whole = true;
+                    }
+                }
+            }
+            Ok(TermKind::Switch { discr, .. }) => {
+                if operand_is_whole_local(discr, id) {
+                    whole_read = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if n_allowed != 1 || other_whole || whole_read || address_escapes {
+        return None;
+    }
+    let assign_bb = assign_bb?;
+    if zero && raw_struct_cell_used_before(llbc, body, forward, id, assign_bb) {
+        return None;
+    }
+    let live_blocks: Vec<usize> = if storage_lives.is_empty() {
+        vec![0]
+    } else {
+        storage_lives.to_vec()
+    };
+    if let Some(dom) = dom {
+        for (h, is_header) in loop_headers.iter().enumerate() {
+            if !*is_header {
+                continue;
+            }
+            let header_doms_assign = dom.get(assign_bb).is_some_and(|d| d.contains(h));
+            let header_doms_live = live_blocks
+                .iter()
+                .all(|&l| dom.get(l).is_some_and(|d| d.contains(h)));
+            if header_doms_assign && !header_doms_live {
+                return None;
+            }
+        }
+    }
+    Some(zero)
+}
+
+/// Some path from the storage of local `id` to the terminator of
+/// `assign_bb` names the local. The malloc is then not the place of a
+/// `mem::zeroed` assignment: `llmemory.py` `raw_memclear` clears what was
+/// written before it.
+fn raw_struct_cell_used_before(
+    llbc: &Llbc,
+    body: &Unstructured,
+    forward: &[bool],
+    id: usize,
+    assign_bb: usize,
+) -> bool {
+    let watched: bit_set::BitSet = std::iter::once(id).collect();
+    let mut preds = vec![Vec::new(); body.body().len()];
+    for bb in (0..body.body().len()).filter(|&bb| forward.get(bb).copied().unwrap_or(false)) {
+        for succ in block_normal_successors(llbc, body, bb) {
+            preds[succ].push(bb);
+        }
+    }
+    let mut seen = bit_set::BitSet::with_capacity(body.body().len());
+    let mut work = vec![assign_bb];
+    while let Some(bb) = work.pop() {
+        if !seen.insert(bb) {
+            continue;
+        }
+        let block = &body.body()[bb];
+        if bb != assign_bb && mentions_local(block.terminator.kind_value(), &watched) {
+            return true;
+        }
+        let mut stored = false;
+        for stmt in block.statements.iter().rev() {
+            if matches!(stmt.stmt_kind_ref(), Ok(StmtKind::StorageLive(live)) if *live as usize == id)
+            {
+                stored = true;
+                break;
+            }
+            if mentions_local(stmt.kind_value(), &watched) {
+                return true;
+            }
+        }
+        if !stored {
+            work.extend(preds[bb].iter().copied());
+        }
+    }
+    false
 }
 
 fn bind_function_local_primitive_cell(
@@ -1357,7 +1816,7 @@ pub(in crate::front::mir) fn cell_scope_extra_live(
     let is_raw = |local: usize| {
         matches!(
             plan.descr.get(local).and_then(Option::as_ref),
-            Some(CellDescr::Raw { .. })
+            Some(CellDescr::Raw { .. } | CellDescr::RawStruct { .. })
         )
     };
     let need_dom = plan
@@ -1789,13 +2248,30 @@ impl<'a> Lowering<'a> {
     }
 
     pub(in crate::front::mir) fn is_raw_cell_local(&self, local: usize) -> bool {
-        matches!(self.cell_descr(local), Some(CellDescr::Raw { .. }))
+        matches!(
+            self.cell_descr(local),
+            Some(CellDescr::Raw { .. } | CellDescr::RawStruct { .. })
+        )
+    }
+
+    pub(in crate::front::mir) fn is_raw_struct_cell_local(&self, local: usize) -> bool {
+        matches!(self.cell_descr(local), Some(CellDescr::RawStruct { .. }))
+    }
+
+    pub(in crate::front::mir) fn field_access_base_is_deref(&self, inner: &Place) -> bool {
+        if inner.is_deref_projection() {
+            return true;
+        }
+        match inner.kind {
+            PlaceKind::Local(id) if self.is_raw_struct_cell_local(id as usize) => true,
+            _ => false,
+        }
     }
 
     pub(in crate::front::mir) fn gc_cell_root(&self, local: usize) -> Option<&str> {
         match self.cell_descr(local)? {
             CellDescr::GcRef { root } => Some(root.as_str()),
-            CellDescr::Raw { .. } => None,
+            CellDescr::Raw { .. } | CellDescr::RawStruct { .. } => None,
         }
     }
 
@@ -2146,15 +2622,23 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         local: usize,
     ) -> Result<(), LowerError> {
-        let Some(CellDescr::Raw { itemsize, .. }) = self.cell_descr(local).cloned() else {
-            return Err(LowerError::Unsupported(format!(
-                "bb{mir_bb}: cell local {local} has no scalar descr"
-            )));
-        };
-        let bb = self.emit_bb(mir_bb);
-        let ptr = emit_raw_cell_malloc(&mut self.graph, bb, itemsize);
-        self.local_var[local] = Some(LocalValue::One(ptr));
-        Ok(())
+        match self.cell_descr(local).cloned() {
+            Some(CellDescr::Raw { itemsize, .. }) => {
+                let bb = self.emit_bb(mir_bb);
+                let ptr = emit_raw_cell_malloc(&mut self.graph, bb, itemsize);
+                self.local_var[local] = Some(LocalValue::One(ptr));
+                Ok(())
+            }
+            Some(CellDescr::RawStruct { owner, zero, .. }) => {
+                let bb = self.emit_bb(mir_bb);
+                let ptr = emit_raw_struct_cell_malloc(&mut self.graph, bb, owner, zero);
+                self.local_var[local] = Some(LocalValue::One(ptr));
+                Ok(())
+            }
+            _ => Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: cell local {local} has no raw-cell descr"
+            ))),
+        }
     }
 
     /// Bind `value` to `local` (`flowcontext.py` `STORE_FAST`). A cell local keeps its cell pointer; the cell
@@ -2213,6 +2697,11 @@ impl<'a> Lowering<'a> {
                 );
                 Ok(())
             }
+            Some(CellDescr::RawStruct {
+                owner, owner_id, ..
+            }) => Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: whole-value store of raw struct cell {local} ({owner} {owner_id:?})"
+            ))),
             None => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: cell local {local} has no scalar descr"
             ))),
@@ -2249,10 +2738,115 @@ impl<'a> Lowering<'a> {
                     Ok(loaded)
                 }
             }
+            // [`raw_struct_cell_zero_flag`] leaves one whole-value use, the
+            // call argument, and that is the address.
+            Some(CellDescr::RawStruct { .. }) => self.defined_local(mir_bb, local),
             None => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: cell local {local} has no scalar descr"
             ))),
         }
+    }
+
+    /// Store each aggregate field through the raw struct cell pointer
+    /// (`(*p).field = v`), the same op `p: *mut STRUCT` already emits.
+    pub(in crate::front::mir) fn emit_raw_struct_cell_aggregate(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+        operands: Vec<Operand>,
+    ) -> Result<(), LowerError> {
+        let dest_ty = self.mir_local_ty(local).ok_or_else(|| {
+            LowerError::Unsupported(format!(
+                "bb{mir_bb}: raw struct cell {local} has no declared type"
+            ))
+        })?;
+        for (i, op) in operands.into_iter().enumerate() {
+            let payload = serde_json::json!([null, i]);
+            let field_ty = match self.resolve_adt_field(&dest_ty, &payload)? {
+                Some((_, _, ty, _, _)) => ty,
+                None => {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: raw struct cell {local} field {i} has no Adt field"
+                    )));
+                }
+            };
+            let inner = Place {
+                kind: PlaceKind::Local(local as u64),
+                ty: clone_tyref(&dest_ty),
+            };
+            let elem = ProjectionElem::Tagged(serde_json::json!({"Field": [null, i]}).into());
+            // `rffi.py` `_get_structcopy_fn` recurses into a container field;
+            // `rptr.py` `PtrRepr.rtype_setattr` has no store of one.
+            if let Some(item_ty) = tyref_array_item(&field_ty, self.llbc) {
+                let array = Place {
+                    kind: PlaceKind::Projection(Box::new(inner), elem),
+                    ty: clone_tyref(&field_ty),
+                };
+                self.emit_inline_array_item_stores(mir_bb, array, &item_ty, op)?;
+                continue;
+            }
+            if tyref_holds_inline_array(&field_ty, self.llbc) {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: raw struct cell {local} field {i} initialises an inline array"
+                )));
+            }
+            let value = self.resolve_operand(mir_bb, op)?;
+            self.emit_projection_write(
+                mir_bb,
+                inner,
+                elem,
+                crate::model::LinkArg::Value(value),
+                &field_ty,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `array[i] = value[i]` for each item of the inline array `array`
+    /// (`lltype.py` `FixedSizeArray` is a `Struct` of `item0`, `item1`, ..).
+    fn emit_inline_array_item_stores(
+        &mut self,
+        mir_bb: usize,
+        array: Place,
+        item_ty: &TyRef,
+        value: Operand,
+    ) -> Result<(), LowerError> {
+        let (Some(length), Operand::Copy(value) | Operand::Move(value), true) = (
+            tyref_array_length(&array.ty, self.llbc),
+            value,
+            tyref_is_primitive_scalar(item_ty, self.llbc),
+        ) else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: inline array initialiser is not a local array of scalars"
+            )));
+        };
+        for i in 0..length {
+            let index = serde_json::json!([
+                {"Integer": {"Unsigned": ["Usize", i.to_string()]}},
+                {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+            ]);
+            let item = || {
+                ProjectionElem::Tagged(
+                    serde_json::json!({"Index": {"offset": {"Const": index}, "from_end": false}})
+                        .into(),
+                )
+            };
+            let read = Place {
+                kind: PlaceKind::Projection(Box::new(clone_place(&value)), item()),
+                ty: clone_tyref(item_ty),
+            };
+            let word = self.resolve_place(mir_bb, read)?;
+            self.emit_projection_write(
+                mir_bb,
+                clone_place(&array),
+                item(),
+                crate::model::LinkArg::Value(word),
+                item_ty,
+                None,
+            )?;
+        }
+        Ok(())
     }
 
     pub(in crate::front::mir) fn emit_cell_free(

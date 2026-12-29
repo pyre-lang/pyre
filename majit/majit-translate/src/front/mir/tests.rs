@@ -3257,6 +3257,115 @@ fn int_as_raw_c_struct_ptr_emits_dest_overlay_cast() {
     }
 }
 
+/// `&storage as *const sockaddr`: `lltype.py` `castable` refuses a cast that
+/// changes `_gckind`, so the result points at a raw struct exactly when the
+/// source does, although the front banks both borrows as `Ref`.
+#[test]
+fn cast_of_a_borrow_keeps_the_gckind_of_its_pointee() {
+    use crate::model::{CallTarget, LinkArg, OpKind};
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+    let adt = |id: u64| {
+        serde_json::json!({
+            "Adt": {"id": id, "generics": mir_json::no_generics(), "builtin": null},
+        })
+    };
+    let c_struct = |id: u64, name: &str| {
+        let mut decl = struct_decl(
+            id,
+            ident_path(&["fixture", "ws", name]),
+            serde_json::json!([{
+                "name": "family",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "U16"}}},
+                "attr_info": null
+            }]),
+            false,
+        );
+        decl["layout"] = c_layout();
+        decl
+    };
+    let span = fixture_span();
+    let dest = serde_json::json!({"RawPtr": [adt(0), "Shared"]});
+    let raw_source = c_struct(1, "Storage");
+    let gc_source = struct_decl(
+        1,
+        ident_path(&["fixture", "ws", "Storage"]),
+        serde_json::json!([{
+            "name": "family",
+            "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+            "attr_info": null
+        }]),
+        false,
+    );
+    for (source, gckind) in [(raw_source, GcKind::Raw), (gc_source, GcKind::Gc)] {
+        let borrow = serde_json::json!({"Ref": ["Erased", adt(1), "Shared"]});
+        let fun = serde_json::json!({
+            "def_id": 0,
+            "item_meta": fixture_item_meta(ident_path(&["fixture", "as_sockaddr"])),
+            "signature": {"is_unsafe": true, "inputs": [borrow.clone()], "output": dest.clone()},
+            "body": {"Unstructured": {
+                "span": span,
+                "locals": {"arg_count": 1, "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": dest.clone()},
+                    {"index": 1, "name": "storage", "span": span, "ty": borrow.clone()}
+                ]},
+                "body": [{
+                    "statements": [{
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(0, &dest),
+                            {"UnaryOp": [
+                                {"Cast": {"RawPtr": [borrow.clone(), dest.clone()]}},
+                                {"Move": place(1, &borrow)}
+                            ]}
+                        ]}
+                    }],
+                    "terminator": {"span": span, "kind": "Return"}
+                }]
+            }}
+        });
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({
+                "type_decls": [c_struct(0, "sockaddr"), source],
+                "fun_decls": [fun]
+            }),
+        );
+        let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("fixture Llbc parses");
+        let graph = crate::test_support::lower_function(&llbc, "as_sockaddr")
+            .unwrap_or_else(|e| panic!("lower as_sockaddr: {e}"));
+        let ptr_ty = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().map(String::as_str) == Some("cast_pointer") => {
+                    match &args[0] {
+                        LinkArg::Const(c) => match &c.value {
+                            crate::flowspace::model::ConstValue::LowLevelType(ty) => {
+                                Some((**ty).clone())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            });
+        let Some(LowLevelType::Ptr(ptr)) = ptr_ty else {
+            panic!("no typed cast_pointer; graph={}", graph.dump());
+        };
+        let PtrTarget::Struct(st) = &ptr.TO else {
+            panic!("overlay TO is Struct, got {:?}", ptr.TO);
+        };
+        assert_eq!(st._gckind, gckind, "graph={}", graph.dump());
+    }
+}
+
 /// `usize as *mut i64` stays in the int bank (`history.py` `getkind` of a
 /// raw Ptr is `'int'`). Overlay / VOIDP already returned; the unsigned
 /// source still takes `rarithmetic.intmask` so the dest is Signed.
@@ -43356,6 +43465,10 @@ fn harvested_entry_strptr_field_load_emits_hlstr_and_annotates_somestring() {
 
 fn interior_mut_ref_rvalue(place: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"Ref": {"place": place, "kind": "Mut", "ptr_metadata": null}})
+}
+
+fn interior_raw_ptr_rvalue(place: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"RawPtr": {"place": place, "kind": "Mut", "ptr_metadata": null}})
 }
 
 fn interior_shared_ref_rvalue(place: serde_json::Value) -> serde_json::Value {
@@ -89143,6 +89256,952 @@ fn assert_cell_freed_on_every_path_to_exit(
         label,
     );
     assert!(reached, "{label} successor does not reach {exit:?}");
+}
+
+fn ctimeval_decl() -> serde_json::Value {
+    let i64_ty = interior_i64();
+    interior_c_struct(
+        0,
+        &["fixture", "CTimeval"],
+        &[("sec", i64_ty.clone()), ("usec", i64_ty)],
+        16,
+        &[0, 8],
+        false,
+    )
+}
+
+fn ctimeval_ty() -> serde_json::Value {
+    interior_adt(0)
+}
+
+fn ctimeval_ptr_ty() -> serde_json::Value {
+    interior_raw_mut(ctimeval_ty())
+}
+
+fn ctimeval_sink_at(def_id: u64) -> serde_json::Value {
+    interior_opaque(
+        def_id,
+        &["fixture", "sink"],
+        vec![ctimeval_ptr_ty()],
+        interior_unit(),
+    )
+}
+
+fn mem_zeroed_opaque(def_id: u64, output: serde_json::Value) -> serde_json::Value {
+    interior_opaque(def_id, &["core", "mem", "zeroed"], vec![], output)
+}
+
+fn is_struct_cell_malloc(kind: &OpKind) -> bool {
+    match kind {
+        OpKind::RawMalloc {
+            owner,
+            length: None,
+            ..
+        } if owner != super::address::RAW_SCALAR_SPILL_OWNER => true,
+        _ => false,
+    }
+}
+
+fn assert_one_raw_struct_cell<'a>(graph: &'a FunctionGraph, zero: bool) -> (&'a Variable, &'a str) {
+    let ops = graph_ops(graph);
+    let dump = dump_graph_ops(graph);
+    let mallocs: Vec<_> = ops
+        .iter()
+        .copied()
+        .filter(|op| is_struct_cell_malloc(&op.kind))
+        .collect();
+    assert_eq!(mallocs.len(), 1, "one scoped raw struct cell; ops=\n{dump}");
+    let ptr = mallocs[0].result.as_ref().expect("RawMalloc result");
+    match &mallocs[0].kind {
+        OpKind::RawMalloc {
+            owner,
+            zero: z,
+            length: None,
+            TYPE: None,
+            ..
+        } if *z == zero => (ptr, owner.as_str()),
+        other => panic!(
+            "struct cell is RawMalloc TYPE=None length=None zero={zero}, got {other:?}\n{dump}"
+        ),
+    }
+}
+
+fn assert_no_new_of_owner(ops: &[&SpaceOperation], owner: &str, dump: &str) {
+    let leftover: Vec<_> = ops
+        .iter()
+        .filter(|op| match &op.kind {
+            OpKind::New { owner: o, .. } | OpKind::NewWithVtable { owner: o, .. } => o == owner,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } => name == owner,
+            _ => false,
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "no New/SyntheticTransparentCtor of {owner}; leftover={leftover:?}\n{dump}"
+    );
+}
+
+fn residual_mem_zeroed(ops: &[&SpaceOperation]) -> bool {
+    ops.iter().any(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => matches!(
+            segments
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["core", "mem", "zeroed"] | ["std", "mem", "zeroed"]
+        ),
+        _ => false,
+    })
+}
+
+fn field_ops_through_cell<'a>(
+    graph: &'a FunctionGraph,
+    cell: &Variable,
+    write: bool,
+) -> Vec<&'a str> {
+    graph_ops(graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { base, field, .. }
+                if write && aliases_scoped_raw_cell(graph, base, cell) =>
+            {
+                Some(field.name.as_str())
+            }
+            OpKind::FieldRead { base, field, .. }
+                if !write && aliases_scoped_raw_cell(graph, base, cell) =>
+            {
+                Some(field.name.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn call_takes_cell(graph: &FunctionGraph, cell: &Variable, leaf: &str) -> bool {
+    graph_ops(graph).iter().any(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments.last().map(String::as_str) == Some(leaf) => args.iter().any(|arg| {
+            arg.as_variable()
+                .is_some_and(|v| aliases_scoped_raw_cell(graph, v, cell))
+        }),
+        _ => false,
+    })
+}
+
+/// Aggregate-initialised C struct whose raw pointer goes to a call:
+/// one `scoped_alloc` of the STRUCT (`lltype.py` `scoped_alloc`).
+#[test]
+fn raw_struct_cell_aggregate_init_is_scoped_raw_malloc() {
+    let st_ty = ctimeval_ty();
+    let ptr_ty = ctimeval_ptr_ty();
+    let i64_ty = interior_i64();
+    let unit = interior_unit();
+    let caller = interior_caller(
+        "write_now",
+        0,
+        vec![],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("now"), &st_ty),
+            interior_local(2, Some("p"), &ptr_ty),
+            interior_local(3, Some("sec"), &i64_ty),
+            interior_local(4, None, &unit),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_storage_live(1),
+                    interior_assign(
+                        interior_place(1, &st_ty),
+                        interior_adt_aggregate(
+                            0,
+                            vec![
+                                interior_const_i64("0", &i64_ty),
+                                interior_const_i64("1", &i64_ty),
+                            ],
+                        ),
+                    ),
+                    interior_assign(
+                        interior_place(2, &ptr_ty),
+                        interior_raw_ptr_rvalue(interior_place(1, &st_ty)),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &ptr_ty))],
+                    interior_place(4, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &i64_ty),
+                        interior_use(interior_local_field(1, &st_ty, &i64_ty, 0)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &i64_ty),
+                        interior_use(interior_place(3, &i64_ty)),
+                    ),
+                    interior_storage_dead(1),
+                ],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![ctimeval_decl()],
+        vec![caller, ctimeval_sink_at(1)],
+    );
+    let graph = lower_interior(&llbc, "write_now");
+    let dump = dump_graph_ops(&graph);
+    let (cell, owner) = assert_one_raw_struct_cell(&graph, false);
+    let ops = graph_ops(&graph);
+    assert_no_new_of_owner(&ops, owner, &dump);
+    let writes = field_ops_through_cell(&graph, cell, true);
+    assert!(
+        writes.contains(&"sec") && writes.contains(&"usec"),
+        "aggregate stores fields through the cell; writes={writes:?}\n{dump}"
+    );
+    assert!(
+        call_takes_cell(&graph, cell, "sink"),
+        "the call takes the malloc result\n{dump}"
+    );
+    let reads = field_ops_through_cell(&graph, cell, false);
+    assert!(
+        reads.contains(&"sec"),
+        "reads after the call go through the cell; reads={reads:?}\n{dump}"
+    );
+    let start = graph
+        .blocks
+        .iter()
+        .position(|b| b.id == graph.startblock)
+        .expect("start block");
+    assert_cell_freed_on_every_path_to_exit(
+        &graph,
+        start,
+        graph.returnblock,
+        cell,
+        "aggregate cell",
+    );
+}
+
+/// `mem::zeroed` of a C struct is `scoped_alloc` with `zero=True`; the
+/// `zeroed` call itself is the allocation.
+#[test]
+fn raw_struct_cell_mem_zeroed_is_zeroed_scoped_raw_malloc() {
+    let st_ty = ctimeval_ty();
+    let ptr_ty = ctimeval_ptr_ty();
+    let i64_ty = interior_i64();
+    let unit = interior_unit();
+    let caller = interior_caller(
+        "zeroed_now",
+        0,
+        vec![],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("now"), &st_ty),
+            interior_local(2, Some("p"), &ptr_ty),
+            interior_local(3, Some("sec"), &i64_ty),
+            interior_local(4, None, &unit),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_storage_live(1)],
+                interior_call(1, vec![], interior_place(1, &st_ty), 1, 2),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(2, &ptr_ty),
+                    interior_raw_ptr_rvalue(interior_place(1, &st_ty)),
+                )],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(2, &ptr_ty))],
+                    interior_place(4, &unit),
+                    3,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &i64_ty),
+                        interior_use(interior_local_field(1, &st_ty, &i64_ty, 0)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &i64_ty),
+                        interior_use(interior_place(3, &i64_ty)),
+                    ),
+                    interior_storage_dead(1),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![ctimeval_decl()],
+        vec![caller, mem_zeroed_opaque(1, st_ty), ctimeval_sink_at(2)],
+    );
+    let graph = lower_interior(&llbc, "zeroed_now");
+    let dump = dump_graph_ops(&graph);
+    let (cell, owner) = assert_one_raw_struct_cell(&graph, true);
+    let ops = graph_ops(&graph);
+    assert_no_new_of_owner(&ops, owner, &dump);
+    assert!(
+        !residual_mem_zeroed(&ops),
+        "mem::zeroed is the malloc, not a residual call; ops=\n{dump}"
+    );
+    assert!(
+        call_takes_cell(&graph, cell, "sink"),
+        "the call takes the malloc result\n{dump}"
+    );
+    let start = graph
+        .blocks
+        .iter()
+        .position(|b| b.id == graph.startblock)
+        .expect("start block");
+    assert_cell_freed_on_every_path_to_exit(&graph, start, graph.returnblock, cell, "zeroed cell");
+}
+
+/// `mem::zeroed` clears what C wrote before it (`llmemory.py`
+/// `raw_memclear`), so a local whose address is used before the assignment
+/// is not one zeroed malloc, and the graph is declined.
+#[test]
+fn raw_struct_cell_declines_a_use_before_mem_zeroed() {
+    let st_ty = ctimeval_ty();
+    let ptr_ty = ctimeval_ptr_ty();
+    let unit = interior_unit();
+    let caller = interior_caller(
+        "clear_now",
+        0,
+        vec![],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("now"), &st_ty),
+            interior_local(2, Some("p"), &ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_storage_live(1),
+                    interior_assign(
+                        interior_place(2, &ptr_ty),
+                        interior_raw_ptr_rvalue(interior_place(1, &st_ty)),
+                    ),
+                ],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(2, &ptr_ty))],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![],
+                interior_call(1, vec![], interior_place(1, &st_ty), 3, 2),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![interior_storage_dead(1)], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![ctimeval_decl()],
+        vec![caller, mem_zeroed_opaque(1, st_ty), ctimeval_sink_at(2)],
+    );
+    let err = crate::test_support::lower_function(&llbc, "clear_now")
+        .expect_err("the local has no storage before its assignment");
+    assert!(
+        format!("{err:?}").contains("read of MIR local 1 before any Assign"),
+        "{err:?}"
+    );
+}
+
+fn struct_cell_malloc_count(graph: &FunctionGraph) -> usize {
+    graph_ops(graph)
+        .iter()
+        .filter(|op| is_struct_cell_malloc(&op.kind))
+        .count()
+}
+
+/// A whole-value copy of the local keeps today's lowering.
+#[test]
+fn raw_struct_cell_declines_whole_value_read() {
+    let st_ty = ctimeval_ty();
+    let ptr_ty = ctimeval_ptr_ty();
+    let i64_ty = interior_i64();
+    let unit = interior_unit();
+    let caller = interior_caller(
+        "copy_now",
+        0,
+        vec![],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("now"), &st_ty),
+            interior_local(2, Some("p"), &ptr_ty),
+            interior_local(3, Some("copy"), &st_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_storage_live(1),
+                    interior_assign(
+                        interior_place(1, &st_ty),
+                        interior_adt_aggregate(
+                            0,
+                            vec![
+                                interior_const_i64("0", &i64_ty),
+                                interior_const_i64("0", &i64_ty),
+                            ],
+                        ),
+                    ),
+                    interior_assign(
+                        interior_place(2, &ptr_ty),
+                        interior_raw_ptr_rvalue(interior_place(1, &st_ty)),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &ptr_ty))],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &st_ty),
+                        interior_use(interior_place(1, &st_ty)),
+                    ),
+                    interior_storage_dead(1),
+                ],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![ctimeval_decl()],
+        vec![caller, ctimeval_sink_at(1)],
+    );
+    let graph = lower_interior(&llbc, "copy_now");
+    let dump = dump_graph_ops(&graph);
+    assert_eq!(
+        struct_cell_malloc_count(&graph),
+        0,
+        "a whole-value read is not a cell; ops=\n{dump}"
+    );
+    assert!(
+        graph_ops(&graph).iter().any(|op| matches!(
+            &op.kind,
+            OpKind::New { owner, .. } | OpKind::NewWithVtable { owner, .. }
+                if owner == "CTimeval" || owner.ends_with("CTimeval")
+        )),
+        "today's lowering still News the struct; ops=\n{dump}"
+    );
+}
+
+/// An aggregate initialises an inline array item by item (`rffi.py`
+/// `_get_structcopy_fn` recurses into a container field); `rptr.py`
+/// `PtrRepr.rtype_setattr` has no store of the whole array.
+#[test]
+fn raw_struct_cell_stores_each_inline_array_item() {
+    let st_ty = interior_adt(0);
+    let ptr_ty = interior_raw_mut(st_ty.clone());
+    let array_ty = interior_u8_array16();
+    let i64_ty = interior_i64();
+    let unit = interior_unit();
+    let decl = interior_c_struct(
+        0,
+        &["fixture", "CWords"],
+        &[("head", i64_ty.clone()), ("items", array_ty.clone())],
+        24,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "write_words",
+        1,
+        vec![array_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("items"), &array_ty),
+            interior_local(2, Some("words"), &st_ty),
+            interior_local(3, Some("p"), &ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_storage_live(2),
+                    interior_assign(
+                        interior_place(2, &st_ty),
+                        interior_adt_aggregate(
+                            0,
+                            vec![
+                                interior_const_i64("0", &i64_ty),
+                                interior_copy(interior_place(1, &array_ty)),
+                            ],
+                        ),
+                    ),
+                    interior_assign(
+                        interior_place(3, &ptr_ty),
+                        interior_raw_ptr_rvalue(interior_place(2, &st_ty)),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(3, &ptr_ty))],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![interior_storage_dead(2)], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let sink = interior_opaque(1, &["fixture", "sink"], vec![ptr_ty], unit);
+    let llbc = llbc_with_types("fixture", vec![decl], vec![caller, sink]);
+    let graph = lower_interior(&llbc, "write_words");
+    assert_inline_array_item_stores(&graph, "CWords");
+}
+
+/// One raw cell of `owner` with 16 item stores and no store of its array.
+fn assert_inline_array_item_stores(graph: &FunctionGraph, owner: &str) {
+    let dump = dump_graph_ops(graph);
+    let ops = graph_ops(graph);
+    assert_eq!(struct_cell_malloc_count(graph), 1, "ops=\n{dump}");
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op.kind, OpKind::ArrayWrite { .. }))
+            .count(),
+        16,
+        "one store for each item; ops=\n{dump}"
+    );
+    // `_array.setitem` (`lltype.py`) takes a value of exactly `ARRAY.OF`.
+    for op in &ops {
+        let OpKind::ArrayWrite { value, .. } = &op.kind else {
+            continue;
+        };
+        let item = value.as_variable().expect("a stored item is a Variable");
+        let cast = ops
+            .iter()
+            .find(|op| op.result.as_ref() == Some(item))
+            .expect("a stored item has a producer");
+        assert!(
+            matches!(
+                &cast.kind,
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, args, .. }
+                    if segments.ends_with(&["rffi".to_string(), "cast".to_string()])
+                        && matches!(
+                            &args[0],
+                            LinkArg::Const(c)
+                                if c.value == ConstValue::LowLevelType(Box::new(
+                                    (*crate::translator::rtyper::lltypesystem::rffi::UCHAR).clone()
+                                ))
+                        )
+            ),
+            "each item is `rffi.cast(UCHAR, v)`; ops=\n{dump}"
+        );
+    }
+    assert!(
+        !ops.iter().any(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } => field.name == "items",
+            OpKind::New { owner: root, .. } => root.ends_with(owner),
+            _ => false,
+        }),
+        "no whole-array store and no GC struct; ops=\n{dump}"
+    );
+}
+
+/// A struct wider than two words moved into a call is the address of the
+/// caller's storage: a raw cell, freed after the call.
+#[test]
+fn raw_struct_moved_into_a_call_is_a_raw_cell() {
+    let st_ty = interior_adt(0);
+    let array_ty = interior_u8_array16();
+    let i64_ty = interior_i64();
+    let unit = interior_unit();
+    let decl = interior_c_struct(
+        0,
+        &["fixture", "CWords"],
+        &[("head", i64_ty.clone()), ("items", array_ty.clone())],
+        24,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "pass_words",
+        1,
+        vec![array_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("items"), &array_ty),
+            interior_local(2, Some("words"), &st_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_storage_live(2),
+                    interior_assign(
+                        interior_place(2, &st_ty),
+                        interior_adt_aggregate(
+                            0,
+                            vec![
+                                interior_const_i64("0", &i64_ty),
+                                interior_copy(interior_place(1, &array_ty)),
+                            ],
+                        ),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![serde_json::json!({"Move": interior_place(2, &st_ty)})],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![interior_storage_dead(2)], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let sink = interior_opaque(1, &["fixture", "sink"], vec![st_ty], unit);
+    let llbc = llbc_with_types("fixture", vec![decl], vec![caller, sink]);
+    let graph = lower_interior(&llbc, "pass_words");
+    assert_inline_array_item_stores(&graph, "CWords");
+    let (cell, _) = assert_one_raw_struct_cell(&graph, false);
+    assert!(
+        call_takes_cell(&graph, cell, "sink"),
+        "the call takes the cell pointer\n{}",
+        dump_graph_ops(&graph)
+    );
+    let start = graph
+        .blocks
+        .iter()
+        .position(|b| b.id == graph.startblock)
+        .expect("start block");
+    assert_cell_freed_on_every_path_to_exit(&graph, start, graph.returnblock, cell, "moved cell");
+}
+
+/// The fields of a generic `repr(C)` struct are classed per declaration, so
+/// `CSlot<T>` is no raw STRUCT and an instance of it is no scoped cell.
+#[test]
+fn raw_struct_cell_declines_a_generic_instance() {
+    let _roots = crate::local_crates::push_local_crate_roots(["fixture".to_string()]);
+    let i64_ty = interior_i64();
+    let u8_ty = interior_u8();
+    let unit = interior_unit();
+    let wide = interior_adt_with(0, vec![i64_ty.clone()]);
+    let narrow = interior_adt_with(0, vec![u8_ty.clone()]);
+    let wide_ptr = interior_raw_mut(wide.clone());
+    let narrow_ptr = interior_raw_mut(narrow.clone());
+    let decl = interior_c_struct(
+        0,
+        &["fixture", "CSlot"],
+        &[("value", serde_json::json!({"TypeVar": {"Bound": [0, 0]}}))],
+        8,
+        &[0],
+        false,
+    );
+    let init = |local: u64, ty: &serde_json::Value, arg: &serde_json::Value| {
+        interior_assign(
+            interior_place(local, ty),
+            interior_adt_aggregate_with(0, vec![arg.clone()], vec![interior_const_i64("1", arg)]),
+        )
+    };
+    let caller = interior_caller(
+        "write_slots",
+        0,
+        vec![],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("wide"), &wide),
+            interior_local(2, Some("narrow"), &narrow),
+            interior_local(3, None, &wide_ptr),
+            interior_local(4, None, &narrow_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_storage_live(1),
+                    interior_storage_live(2),
+                    init(1, &wide, &i64_ty),
+                    init(2, &narrow, &u8_ty),
+                    interior_assign(
+                        interior_place(3, &wide_ptr),
+                        interior_raw_ptr_rvalue(interior_place(1, &wide)),
+                    ),
+                    interior_assign(
+                        interior_place(4, &narrow_ptr),
+                        interior_raw_ptr_rvalue(interior_place(2, &narrow)),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(3, &wide_ptr)),
+                        interior_copy(interior_place(4, &narrow_ptr)),
+                    ],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![interior_storage_dead(2), interior_storage_dead(1)],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let sink = interior_opaque(1, &["fixture", "sink"], vec![wide_ptr, narrow_ptr], unit);
+    let llbc = llbc_with_types("fixture", vec![decl], vec![caller, sink]);
+    let graph = lower_interior(&llbc, "write_slots");
+    let dump = dump_graph_ops(&graph);
+    let ops = graph_ops(&graph);
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op.kind, OpKind::RawMalloc { .. })),
+        "no scoped cell; ops=\n{dump}"
+    );
+    let owners: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::New { owner, .. } => Some(owner.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        owners,
+        ["fixture::CSlot<i64>", "fixture::CSlot<u8>"],
+        "each instance keeps its own class; ops=\n{dump}"
+    );
+}
+
+/// An argument local is caller storage, not a scoped cell.
+#[test]
+fn raw_struct_cell_declines_argument_local() {
+    let st_ty = ctimeval_ty();
+    let ptr_ty = ctimeval_ptr_ty();
+    let unit = interior_unit();
+    let caller = interior_caller(
+        "pass_arg",
+        1,
+        vec![st_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("now"), &st_ty),
+            interior_local(2, Some("p"), &ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(2, &ptr_ty),
+                    interior_raw_ptr_rvalue(interior_place(1, &st_ty)),
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &ptr_ty))],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![ctimeval_decl()],
+        vec![caller, ctimeval_sink_at(1)],
+    );
+    let graph = lower_interior(&llbc, "pass_arg");
+    let dump = dump_graph_ops(&graph);
+    assert_eq!(
+        struct_cell_malloc_count(&graph),
+        0,
+        "an argument local is not a cell; ops=\n{dump}"
+    );
+}
+
+/// A plain `&mut` passed to a Rust function, with no raw pointer, keeps
+/// today's lowering.
+#[test]
+fn raw_struct_cell_declines_plain_mut_ref_to_rust() {
+    let st_ty = ctimeval_ty();
+    let mut_ty = mut_ref(&st_ty);
+    let i64_ty = interior_i64();
+    let unit = interior_unit();
+    let caller = interior_caller(
+        "borrow_now",
+        0,
+        vec![],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("now"), &st_ty),
+            interior_local(2, Some("r"), &mut_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_storage_live(1),
+                    interior_assign(
+                        interior_place(1, &st_ty),
+                        interior_adt_aggregate(
+                            0,
+                            vec![
+                                interior_const_i64("0", &i64_ty),
+                                interior_const_i64("0", &i64_ty),
+                            ],
+                        ),
+                    ),
+                    interior_assign(
+                        interior_place(2, &mut_ty),
+                        interior_mut_ref_rvalue(interior_place(1, &st_ty)),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &mut_ty))],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![interior_storage_dead(1)], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let bump = interior_opaque(1, &["fixture", "bump"], vec![mut_ty], unit);
+    let llbc = llbc_with_types("fixture", vec![ctimeval_decl()], vec![caller, bump]);
+    let graph = lower_interior(&llbc, "borrow_now");
+    let dump = dump_graph_ops(&graph);
+    assert_eq!(
+        struct_cell_malloc_count(&graph),
+        0,
+        "a plain &mut to a Rust function is not a cell; ops=\n{dump}"
+    );
+    assert!(
+        graph_ops(&graph).iter().any(|op| matches!(
+            &op.kind,
+            OpKind::New { owner, .. } | OpKind::NewWithVtable { owner, .. }
+                if owner == "CTimeval" || owner.ends_with("CTimeval")
+        )),
+        "today's lowering still News the struct; ops=\n{dump}"
+    );
+}
+
+/// An early return between malloc and `StorageDead` still `raw_free`s
+/// (`lltype.py` `ScopedAlloc.__exit__`).
+#[test]
+fn raw_struct_cell_early_return_frees_once() {
+    let st_ty = ctimeval_ty();
+    let ptr_ty = ctimeval_ptr_ty();
+    let i64_ty = interior_i64();
+    let unit = interior_unit();
+    let bool_ty = interior_bool();
+    let caller = interior_caller(
+        "maybe_now",
+        1,
+        vec![bool_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("flag"), &bool_ty),
+            interior_local(2, Some("now"), &st_ty),
+            interior_local(3, Some("p"), &ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(0, &unit),
+                        serde_json::json!({"Aggregate": ["Tuple", []]}),
+                    ),
+                    interior_storage_live(2),
+                    interior_assign(
+                        interior_place(2, &st_ty),
+                        interior_adt_aggregate(
+                            0,
+                            vec![
+                                interior_const_i64("0", &i64_ty),
+                                interior_const_i64("0", &i64_ty),
+                            ],
+                        ),
+                    ),
+                    interior_assign(
+                        interior_place(3, &ptr_ty),
+                        interior_raw_ptr_rvalue(interior_place(2, &st_ty)),
+                    ),
+                ],
+                interior_switch_if(interior_copy(interior_place(1, &bool_ty)), 1, 3),
+            ),
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(3, &ptr_ty))],
+                    interior_place(0, &unit),
+                    4,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![interior_storage_dead(2)], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![ctimeval_decl()],
+        vec![caller, ctimeval_sink_at(1)],
+    );
+    let graph = lower_interior(&llbc, "maybe_now");
+    let dump = dump_graph_ops(&graph);
+    let (cell, owner) = assert_one_raw_struct_cell(&graph, false);
+    assert_no_new_of_owner(&graph_ops(&graph), owner, &dump);
+    let start = graph
+        .blocks
+        .iter()
+        .position(|b| b.id == graph.startblock)
+        .expect("start block");
+    assert_cell_freed_on_every_path_to_exit(
+        &graph,
+        start,
+        graph.returnblock,
+        cell,
+        "early-return cell",
+    );
 }
 
 /// Specialized `f(&mut *const u8)`: ScalarAddress(Raw) input, pointer-word

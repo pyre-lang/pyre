@@ -4516,8 +4516,14 @@ fn adt_fields_are_raw_storage_in(
         {
             return true;
         }
+        // `[T; N]` is an inline `rffi.CFixedArray` (`termios.c_cc`). It
+        // is raw storage when its item is, at any nesting.
+        let mut item = clone_tyref(&ty);
+        while let Some(inner) = tyref_array_item(&item, llbc) {
+            item = inner;
+        }
         if field_ty_is_raw_word(
-            &ty,
+            &item,
             llbc,
             gc_struct_ids,
             immutable_fields,
@@ -5140,6 +5146,22 @@ pub(in crate::front::mir) fn field_ty_is_raw_word(
             );
         }
     }
+    // `MaybeUninit<T>` is Opaque in Charon and is the storage of one `T`:
+    // the padding of a C struct, which `rffi_platform.py`
+    // `Struct.build_result` lays out as `_pad` bytes.
+    if let Some(mut stored) = tyref_maybe_uninit_payload(ty, llbc) {
+        while let Some(item) = tyref_array_item(&stored, llbc) {
+            stored = item;
+        }
+        return field_ty_is_raw_word(
+            &stored,
+            llbc,
+            gc_struct_ids,
+            immutable_fields,
+            raw_alloc_flavor_structs,
+            stack,
+        );
+    }
     if let Some(pointee) = one_level_pointer_pointee(node, llbc) {
         return pointee_is_raw_word(
             pointee.as_ref(),
@@ -5166,8 +5188,13 @@ pub(in crate::front::mir) fn field_ty_is_raw_word(
         // def_id by value. `lltype.py` `Struct._first_struct` classifies
         // by the declared field types; the pointer-cycle `stack` is only
         // for an actual pointer cycle in `adt_def_is_raw_storage_at`.
+        // A `repr(transparent)` struct has no tag: it is its one stored
+        // field at every instantiation.
         if !adt_node_type_subst(node, llbc).is_empty() {
-            if adt_node_type_subst_names_an_adt(node, llbc) {
+            let transparent_struct = llbc.type_by_id(def_id).is_some_and(|td| {
+                td.is_repr_transparent() && matches!(td.kind, TypeDeclKind::Struct(_))
+            });
+            if transparent_struct || adt_node_type_subst_names_an_adt(node, llbc) {
                 return adt_def_is_raw_storage_at(
                     def_id,
                     Some(node),
@@ -5742,37 +5769,46 @@ pub(in crate::front::mir) fn flavor_raw_pointer_class_root(
     adt_node_class_root_with(pointee, llbc, tombstoned)
 }
 
-/// Overlay `Ptr._gckind` from the source (`lltype.py` `castable`).
-/// A flavor-raw `Ref` (`flavor_raw_pointer_class_root` /
-/// `rclass.py getgcflavor`) stays Raw; any other Ref is Gc. The
-/// class-root leaf on `ValueType::Ref(Some(root))` is not the harvest
-/// intern key; the source type is the declared flavor fact.
+/// Overlay `Ptr._gckind` from the source: `lltype.py` `castable` refuses a
+/// cast that changes it. A source that points at a flavor-raw class
+/// (`rclass.py getgcflavor`) or at a declared raw struct
+/// ([`declared_raw_adt_node`]) is Raw; any other is Gc. The front banks a
+/// borrow of either as `Ref`, so the source type decides, not its bank. The class-root leaf on `ValueType::Ref(Some(root))` is not the
+/// harvest intern key.
 pub(in crate::front::mir) fn overlay_source_gckind(
     src_kind: Option<&ValueType>,
     src_ty: Option<&TyRef>,
     llbc: &Llbc,
-    _tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
 ) -> crate::translator::rtyper::lltypesystem::lltype::GcKind {
     use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-    if !matches!(src_kind, Some(ValueType::Ref(_))) {
-        return GcKind::Gc;
-    }
-    if let Some(ty) = src_ty
-        && flavor_raw_pointer_class_root(ty, llbc, _tombstoned, raw_alloc_flavor_structs).is_some()
-    {
-        return GcKind::Raw;
-    }
-    match src_kind {
+    let points_at_raw = src_ty
+        .and_then(|ty| tyref_node(ty, llbc))
+        .and_then(|node| strip_ty_indirections(node, llbc))
+        .and_then(|node| one_word_pointer_pointee(node, llbc))
+        .is_some_and(|pointee| {
+            let pointee = strip_ty_indirections(&pointee, llbc).unwrap_or(&pointee);
+            flavor_raw_adt_node(pointee, llbc, raw_alloc_flavor_structs)
+                || declared_raw_adt_node(
+                    pointee,
+                    llbc,
+                    gc_struct_ids,
+                    immutable_fields,
+                    raw_alloc_flavor_structs,
+                )
+                .is_some()
+        });
+    let root_is_raw = matches!(
+        src_kind,
         Some(ValueType::Ref(Some(root)))
-            if crate::front::llbc_hints::alloc_flavor_raw_contains(
-                raw_alloc_flavor_structs,
-                root,
-            ) =>
-        {
-            GcKind::Raw
-        }
-        _ => GcKind::Gc,
+            if crate::front::llbc_hints::alloc_flavor_raw_contains(raw_alloc_flavor_structs, root)
+    );
+    if points_at_raw || root_is_raw {
+        GcKind::Raw
+    } else {
+        GcKind::Gc
     }
 }
 
@@ -13227,6 +13263,20 @@ pub(in crate::front::mir) fn tyref_std_cell_payload_value_type(
 /// Declaration path of `ManuallyDrop`, the `repr(transparent)` wrapper.
 pub(in crate::front::mir) const MANUALLY_DROP_PATH: &str = "core::mem::manually_drop::ManuallyDrop";
 
+/// Declaration path of `MaybeUninit`, the `repr(transparent)` union.
+const MAYBE_UNINIT_PATH: &str = "core::mem::maybe_uninit::MaybeUninit";
+
+/// `T` of a by-value `MaybeUninit<T>`. A dependency artefact keeps the decl
+/// `Opaque`, so `T` reads off `Adt.generics.types[0]`.
+fn tyref_maybe_uninit_payload(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    let meta = &llbc.type_by_id(adt_node_def_id(node)?)?.item_meta;
+    if meta.name_path_str() != MAYBE_UNINIT_PATH {
+        return None;
+    }
+    tyref_adt_generics_type_arg(ty, 0, llbc)
+}
+
 /// Bank of `T` for a `core::mem::ManuallyDrop<T>` (or a borrow of one).
 ///
 /// `ManuallyDrop<T>` is `repr(transparent)` over `T`; RPython has no such
@@ -16040,6 +16090,24 @@ pub(in crate::front::mir) fn struct_instantiation_suffix(
             entry_family_holder_struct_instantiation_suffix(name_path, adt, llbc, tombstoned)
         })
         .or_else(|| local_generic_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
+}
+
+/// Class root of one use of the struct or enum `name_path`: its identity
+/// spelling, plus the instantiation suffix when that generic splits per
+/// instance. Allocation and field access name the same STRUCT.
+pub(in crate::front::mir) fn adt_use_class_root(
+    name_path: &str,
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> String {
+    let base = class_identity_spelling(name_path, tombstoned);
+    match adt_head_instantiation_suffix(adt, llbc, tombstoned)
+        .or_else(|| struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
+    {
+        Some(suffix) => majit_ir::descr::with_instantiation_suffix(&base, &suffix),
+        None => base,
+    }
 }
 
 pub(in crate::front::mir) fn split_struct_instantiation_suffix(

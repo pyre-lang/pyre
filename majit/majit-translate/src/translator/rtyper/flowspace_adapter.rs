@@ -1141,6 +1141,50 @@ fn raw_malloc_type_const(owner: &str, TYPE: &Option<LowLevelType>) -> LowLevelTy
     }
 }
 
+/// TYPE of `lltype.malloc` for a frontend `RawMalloc`. A typed emit
+/// already carries the container. A TYPE-less owner that is a registered
+/// raw STRUCT uses that layout (`raw_struct_ptr_annotation`), and the
+/// per-call scalar spill (`Tuple<i64>`) is its one-item Struct. Any
+/// other owner has no container to allocate, which is a typed error.
+#[allow(non_snake_case)]
+fn raw_malloc_type_for_op(
+    owner: &str,
+    TYPE: &Option<LowLevelType>,
+    bookkeeper: &crate::annotator::bookkeeper::Bookkeeper,
+) -> Result<LowLevelType, TyperError> {
+    if let Some(ty) = TYPE {
+        return Ok(ty.clone());
+    }
+    if let Some(sv) = bookkeeper.raw_struct_ptr_annotation(owner) {
+        return struct_container_from_raw_struct_ptr(owner, sv);
+    }
+    if crate::front::mir::is_raw_scalar_spill_owner(owner) {
+        return Ok(raw_malloc_type_const(owner, &None));
+    }
+    Err(TyperError::message(format!(
+        "RawMalloc owner `{owner}` has no registered layout"
+    )))
+}
+
+fn struct_container_from_raw_struct_ptr(
+    owner: &str,
+    sv: crate::annotator::model::SomeValue,
+) -> Result<LowLevelType, TyperError> {
+    use crate::annotator::model::SomeValue;
+    use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
+    match sv {
+        SomeValue::Ptr(p) => match p.ll_ptrtype.TO {
+            PtrTarget::Struct(st) => Ok(LowLevelType::Struct(Box::new(st))),
+            other => Err(TyperError::message(format!(
+                "raw_struct_ptr_annotation({owner}) is not Ptr(Struct), got {other:?}"
+            ))),
+        },
+        other => Err(TyperError::message(format!(
+            "raw_struct_ptr_annotation({owner}) is not SomePtr, got {other:?}"
+        ))),
+    }
+}
+
 /// `op.args[1].value` flags dict `_rewrite_raw_malloc` pops. Flavor is
 /// always `raw` on [`OpKind::RawMalloc`]. Default `zero` / `track_allocation`
 /// / `add_memory_pressure` are omitted the way `rtype_malloc` only stores
@@ -6573,7 +6617,7 @@ pub fn translate_op(
             extra_flags,
             length,
         } => {
-            let malloc_type = raw_malloc_type_const(owner, TYPE);
+            let malloc_type = raw_malloc_type_for_op(owner, TYPE, call_registry.bookkeeper())?;
             let type_hl = Hlvalue::Constant(Constant::new(ConstValue::LowLevelType(Box::new(
                 malloc_type.clone(),
             ))));
@@ -14248,6 +14292,80 @@ mod tests {
                 assert_eq!(p.ll_ptrtype, expected);
             }
             other => panic!("RawMalloc must seed SomePtr(Ptr(TYPE)), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn translate_op_raw_malloc_struct_cell_uses_layout_annotation() {
+        // Fixed-size STRUCT cell: TYPE=None, owner from the layout table.
+        // `raw_struct_ptr_annotation` is the same SomePtr a `*mut STRUCT`
+        // C parameter has (`lltype.py` `ann_malloc`).
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let owner = "CTimeval";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            owner.to_string(),
+            vec![("sec".into(), "i64".into()), ("usec".into(), "i64".into())],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            crate::call::StructLayout {
+                size: 16,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        bk.set_struct_layouts(cc.struct_layouts_handle());
+        let registry = CallRegistry::new(bk);
+
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("raw_struct_cell_malloc_ann");
+        let vars = mint_vars(&mut graph, 2);
+        value_map.insert(vars[1].clone(), Hlvalue::Variable(Variable::new()));
+        let op = SpaceOperation {
+            result: Some(vars[1].clone()),
+            kind: OpKind::raw_malloc_with_flags(owner, None, false, true, false, Vec::new(), None),
+        };
+        let translated =
+            translate_op(&op, &value_map, &registry).expect("struct-cell RawMalloc must lower");
+        assert_eq!(translated.len(), 1);
+        let Hlvalue::Variable(result) = &translated[0].result else {
+            panic!("malloc result must be a Variable");
+        };
+        let expected = registry
+            .bookkeeper()
+            .raw_struct_ptr_annotation(owner)
+            .expect("registered CTimeval layout yields SomePtr");
+        let got = result.annotation.borrow().as_ref().map(|rc| (**rc).clone());
+        assert_eq!(
+            got.as_ref(),
+            Some(&expected),
+            "malloc result annotation equals raw_struct_ptr_annotation"
+        );
+        match expected {
+            SomeValue::Ptr(p) => {
+                let ptr_ll = LowLevelType::Ptr(Box::new(p.ll_ptrtype.clone()));
+                assert_eq!(
+                    crate::model::getkind(&ptr_ll),
+                    crate::model::ConcreteType::Signed,
+                    "getkind of a raw Ptr is int"
+                );
+            }
+            other => panic!("raw_struct_ptr_annotation must be SomePtr, got {other:?}"),
         }
     }
 

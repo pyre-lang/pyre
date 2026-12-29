@@ -328,6 +328,19 @@ pub(crate) fn authoritative_result_types(
             let Some(var) = op.result.as_ref() else {
                 continue;
             };
+            // A parameter is `graph.getargs()`, which the rewrite does not
+            // retype. The front declares a borrow of a raw struct as `Ref`;
+            // the rtyper made it a raw `Ptr`, whose `getkind` is `'int'`.
+            if matches!(
+                op.kind,
+                OpKind::Input {
+                    ty: ValueType::Ref(_),
+                    ..
+                }
+            ) && FunctionGraph::concretetype_of(var) == ConcreteType::Signed
+            {
+                continue;
+            }
             if let Some(concrete) =
                 authoritative_result_type_from_op(&op.kind, raw_alloc_flavor_structs)
             {
@@ -2789,6 +2802,26 @@ mod tests {
             !field_owner_is_gc(&unstamped, Some(&cc)),
             "getgcflavor raw is STRUCT._gckind when the producer left None"
         );
+    }
+
+    /// The declared `Ref` of a borrow of a raw struct does not retype the
+    /// parameter the rtyper made a raw `Ptr`. A parameter the rtyper has not
+    /// reached, or typed as a GC pointer, takes the declared class.
+    #[test]
+    fn declared_ref_keeps_a_raw_struct_parameter_int() {
+        let mut graph = FunctionGraph::new("borrow");
+        let mut param = |ty: ConcreteType| {
+            let var = push_input(&mut graph, "self", ValueType::Ref(None));
+            FunctionGraph::set_concretetype_of_inline(&var, ty);
+            var
+        };
+        let raw = param(ConcreteType::Signed);
+        let gc = param(ConcreteType::GcRef);
+        let untyped = param(ConcreteType::Unknown);
+        let types = authoritative_result_types(&graph, &HashSet::new());
+        assert_eq!(types.get(&raw), None);
+        assert_eq!(types.get(&gc), Some(&ConcreteType::GcRef));
+        assert_eq!(types.get(&untyped), Some(&ConcreteType::GcRef));
     }
 
     /// `promote_gc_field_bases` must not `cast_int_to_ptr` a flavor-raw

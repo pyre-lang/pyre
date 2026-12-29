@@ -2331,7 +2331,12 @@ fn emit_find_option_result(
 ) -> Variable {
     if site.niche {
         match payload {
-            None => graph.push_niche_null(block, site.niche_null_cast.as_ref()),
+            None => crate::front::mir::emit_niche_null(
+                graph,
+                block,
+                site.int_null.as_ref(),
+                &site.niche_null_cast,
+            ),
             Some(v) => emit_narrow(graph, block, v, &site.payload_narrow_root),
         }
     } else {
@@ -7041,6 +7046,39 @@ mod tests {
     }
 
     /// A user function named `find_map` stays a residual Call.
+    /// The exhausted arm of an address-niche dest builds the same typed null
+    /// the `Some` test compares with (`lltype.py` `nullptr(T)`).
+    #[test]
+    fn rewrite_lowers_iterator_find_map_address_niche_to_its_typed_null() {
+        let (mut g, opt) = build_iterator_find_map_two_blocks();
+        let mut site = iterator_find_map_site(opt, true);
+        let int_null = crate::model::NicheIntNull::RawAddress(None);
+        site.int_null = Some(int_null.clone());
+        assert_eq!(rewire_iterator_find_sites(&mut g, &[site]).len(), 1);
+
+        let mut expected = FunctionGraph::new("expected_null");
+        let start = expected.startblock;
+        int_null.push(&mut expected, start);
+        let shape = |ops: &[crate::model::SpaceOperation]| {
+            ops.iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::Call {
+                        target, result_ty, ..
+                    } => Some(format!("{target:?} {result_ty:?}")),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let wanted = shape(&expected.blocks[start.0].operations);
+        assert!(!wanted.is_empty(), "the typed null is a call");
+        let exhausted = g
+            .blocks
+            .iter()
+            .filter(|block| block.exits.len() == 1 && shape(&block.operations) == wanted)
+            .count();
+        assert_eq!(exhausted, 1, "one arm builds exactly the typed null");
+    }
+
     #[test]
     fn user_fn_named_find_map_is_not_recognised() {
         assert!(

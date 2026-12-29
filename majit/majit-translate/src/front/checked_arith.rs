@@ -261,80 +261,6 @@ fn int_const(i: i64) -> LinkArg {
     LinkArg::from(ConstValue::Int(i))
 }
 
-/// `_ovf2long` (`_int_add_ovf` and twins) is a `dont_look_inside`
-/// residual that returns a wrapped long and does not raise
-/// (`intobject.py` `_make_ovf2long`). `result_exc` stamps
-/// `LastException` on every Result tail-forward
-/// (`exceptiontransform.py` `create_exception_handling`), which would
-/// put that residual's undefined etype/evalue in the overflow `-live-`
-/// list (`flatten.py` `catch_exception`). Collapse the dead exception
-/// edge so the overflow handler is the residual call + return.
-fn collapse_dead_overflow_tail_forward_exception(
-    graph: &mut FunctionGraph,
-    none_target: crate::model::BlockId,
-) {
-    if !matches!(
-        graph.blocks[none_target.0].exitswitch,
-        Some(ExitSwitch::LastException)
-    ) {
-        return;
-    }
-    let none_block = &graph.blocks[none_target.0];
-    let Some(normal) = none_block
-        .exits
-        .iter()
-        .find(|link| link.exitcase.is_none())
-        .cloned()
-    else {
-        return;
-    };
-    if !none_block
-        .exits
-        .iter()
-        .any(|link| link.exitcase.is_some() && link.target == graph.exceptblock)
-    {
-        return;
-    }
-    graph.set_control_flow_metadata(none_target, None, vec![normal]);
-}
-
-/// `true` iff `var` is read — as an op operand or an `ExitSwitch::Value`
-/// discriminator — by any block reachable from `start` (inclusive).
-/// Forwarding `var` in a `Link.args` slot is NOT a read: framestate
-/// threading reuses the same `Variable` identity for a loop-/branch-carried
-/// local, so a value that is only *forwarded* through the subgraph is
-/// dead-threaded and may be safely substituted.  Used to admit a dead
-/// `opt` thread through the overflow arm (`rewire_one_checked_arith_site`).
-pub(crate) fn var_read_in_reachable(
-    graph: &FunctionGraph,
-    start: crate::model::BlockId,
-    var: &Variable,
-) -> bool {
-    let mut visited = vec![false; graph.blocks.len()];
-    let mut stack = vec![start.0];
-    while let Some(bi) = stack.pop() {
-        if bi >= graph.blocks.len() || visited[bi] {
-            continue;
-        }
-        visited[bi] = true;
-        let b = &graph.blocks[bi];
-        for op in &b.operations {
-            if crate::front::result_exc::op_operand_vars(&op.kind).contains(var) {
-                return true;
-            }
-        }
-        if let Some(ExitSwitch::Value(v)) = &b.exitswitch
-            && v == var
-        {
-            return true;
-        }
-        for link in &b.exits {
-            stack.push(link.target.0);
-        }
-    }
-    false
-}
-
 /// Rewrite every recorded `checked_{add,sub,mul}()` call site into the
 /// `*_ovf` op + OverflowError handler shape.  Fail-safe: a site whose
 /// surrounding `Option` match does not fit the overflow-fallback shape is
@@ -546,7 +472,8 @@ fn rewire_one_checked_arith_site(
     // defined before the op: it satisfies the link's defined-arg
     // requirement, is never the raising result, and is dropped unread in
     // the overflow subgraph.
-    let opt_dead_in_overflow_arm = !var_read_in_reachable(graph, none_link.target, &opt_c);
+    let opt_dead_in_overflow_arm =
+        crate::front::vec_pop::link_forwards_only_dead(graph, &none_link, &opt_c);
     let mut none_args: Vec<LinkArg> = Vec::with_capacity(none_link.args.len());
     for arg in &none_link.args {
         match arg {
@@ -578,7 +505,6 @@ fn rewire_one_checked_arith_site(
     for pos in payload_positions {
         let _ = collapse_pos0_read(graph, some_target, pos, &name)?;
     }
-    collapse_dead_overflow_tail_forward_exception(graph, none_target);
 
     // Replace A's residual `checked_*()` call with the native `_ovf`
     // BinOp: the two operands, `opt` reused as the sum.  The
@@ -1288,7 +1214,7 @@ mod tests {
         g.set_return(some_t, None);
 
         // None target (overflow): a leaf block that never reads `opt`.
-        let none_t = g.create_block();
+        let (none_t, _none_args) = g.create_block_with_arg_vars(1);
         g.set_return(none_t, None);
 
         // Close A → C, threading `opt`.
@@ -1377,12 +1303,11 @@ mod tests {
     }
 
     /// `_int_add`'s None arm is `return _int_add_ovf(...)`: a Result
-    /// tail-forward that `result_exc` stamps `LastException` on. The
-    /// residual does not raise (`intobject.py` `_make_ovf2long`); the
-    /// overflow handler must be that call + return, not a live list
-    /// carrying undefined etype/evalue.
+    /// tail-forward that `result_exc` stamps `LastException` on. The call
+    /// allocates the long, so it may raise, and the overflow handler keeps
+    /// its exception edge.
     #[test]
-    fn rewrite_strips_lastexception_from_the_ovf2long_tail_forward() {
+    fn rewrite_keeps_the_exception_edge_of_the_ovf2long_tail_forward() {
         let mut g = FunctionGraph::new("test_checked_add_ovf2long");
         let a = g.startblock;
         let va = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
@@ -1477,11 +1402,15 @@ mod tests {
         assert_eq!(rewritten.total, 1);
         assert_eq!(g.blocks[a.0].exits[1].target, none_t);
         assert!(
-            g.blocks[none_t.0].exitswitch.is_none(),
-            "ovf2long tail-forward must not keep LastException"
+            matches!(
+                g.blocks[none_t.0].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
+            "the overflow call may raise, so its exception edge stays"
         );
-        assert_eq!(g.blocks[none_t.0].exits.len(), 1);
+        assert_eq!(g.blocks[none_t.0].exits.len(), 2);
         assert_eq!(g.blocks[none_t.0].exits[0].target, g.returnblock);
+        assert_eq!(g.blocks[none_t.0].exits[1].target, g.exceptblock);
     }
 
     #[test]
@@ -1536,7 +1465,7 @@ mod tests {
             true,
         );
         g.set_return(some_t, None);
-        let none_t = g.create_block();
+        let (none_t, _none_args) = g.create_block_with_arg_vars(1);
         g.set_return(none_t, None);
         g.set_goto(a, c, vec![narrowed.clone()]);
         g.block_mut(c).exitswitch = Some(ExitSwitch::Value(disc));
@@ -2110,7 +2039,7 @@ mod tests {
         // None target READS opt via a FieldRead — disqualifies the specific
         // match rewrite.  Model framestate reuse: the target's inputarg IS
         // `opt_c` (the same identity the None link forwards), as the
-        // production framestate threading produces, so `var_read_in_reachable`
+        // production framestate threading produces, so `link_forwards_only_dead`
         // sees the read.
         let none_t = g.create_block();
         g.push_inputarg_var(none_t, opt_c.clone());
@@ -2443,7 +2372,7 @@ mod tests {
             true,
         );
         g.set_return(some_t, None);
-        let none_t = g.create_block();
+        let (none_t, _none_args) = g.create_block_with_arg_vars(1);
         g.set_return(none_t, None);
         g.set_goto(a, c, vec![opt.clone()]);
         g.block_mut(c).exitswitch = Some(ExitSwitch::Value(disc));
