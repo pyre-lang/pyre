@@ -967,7 +967,14 @@ impl BufferView {
     /// The backing [`Buffer`]'s `w_obj` must point to a live object of its
     /// tagged kind.
     pub unsafe fn gather(&self) -> Vec<u8> {
-        unsafe { self.gather_order(false) }
+        unsafe {
+            // `SimpleView.as_str` is `self.data.as_str()`, and the wrappers
+            // forward to it; the other views walk their elements.
+            match self.as_contiguous_bytes() {
+                Some(bytes) => bytes.to_vec(),
+                None => self.gather_order(false),
+            }
+        }
     }
 
     /// Borrow the live byte run when this view already has the `BUF_SIMPLE`

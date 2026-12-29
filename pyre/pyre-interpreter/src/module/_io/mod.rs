@@ -1105,7 +1105,7 @@ fn iobase_readline(args: &[PyObjectRef]) -> crate::PyResult {
             break;
         }
     }
-    Ok(pyre_object::bytesobject::w_bytes_from_bytes(&output))
+    unsafe { crate::builtins::newbytes_collecting(&output) }
 }
 
 /// `interp_iobase.py:W_IOBase.readlines_w` — consume the stream iterator,
@@ -1465,7 +1465,7 @@ fn rawiobase_read(args: &[PyObjectRef]) -> crate::PyResult {
     crate::baseobjspace::delitem(pyre_object::gc_roots::shadow_stack_get(sp + 1), w_slice)?;
     let buffer = pyre_object::gc_roots::shadow_stack_get(sp + 1);
     let data = unsafe { pyre_object::bytearrayobject::w_bytearray_data(buffer) };
-    Ok(pyre_object::bytesobject::w_bytes_from_bytes(data))
+    unsafe { crate::builtins::newbytes_collecting(data) }
 }
 
 /// `interp_iobase.py:rawiobase_readall_w` — repeatedly invoke the virtual
@@ -1511,7 +1511,7 @@ fn rawiobase_readall(args: &[PyObjectRef]) -> crate::PyResult {
         }
         output.extend_from_slice(chunk);
     }
-    Ok(pyre_object::bytesobject::w_bytes_from_bytes(&output))
+    unsafe { crate::builtins::newbytes_collecting(&output) }
 }
 
 fn init_rawiobase_type(ns: PyObjectRef) {

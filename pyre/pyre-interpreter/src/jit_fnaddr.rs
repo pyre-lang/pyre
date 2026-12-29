@@ -975,6 +975,16 @@ pub(crate) extern "C" fn w_bytes_from_bytes_word(ptr: i64, len: i64) -> i64 {
     pyre_object::bytesobject::w_bytes_from_bytes(bytes) as usize as i64
 }
 
+/// Word-ABI residual for `w_bytes_from_raw_collecting`. Rebuilds the `&[u8]`
+/// from the pointer and length words a residual call passes, then calls the
+/// slice entry.
+#[inline(never)]
+pub(crate) extern "C" fn w_bytes_from_raw_collecting_word(ptr: i64, len: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::w_bytes_from_raw_collecting_word");
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as usize as *const u8, len as usize) };
+    unsafe { pyre_object::bytesobject::w_bytes_from_raw_collecting(bytes) as usize as i64 }
+}
+
 /// One-word residual ABI for `dict_entries_key_obj_at`.
 fn dict_entries_key_obj_at_word(
     entries: &pyre_object::ObjectDictStorage,
@@ -4716,6 +4726,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::bytesobject::w_bytes_from_bytes",
         "pyre_object::w_bytes_from_bytes",
         w_bytes_from_bytes_word,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_object::bytesobject::w_bytes_from_raw_collecting",
+        "pyre_object::w_bytes_from_raw_collecting",
+        w_bytes_from_raw_collecting_word,
     );
     pa1!(
         &mut entries,
@@ -11006,6 +11022,11 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             "boolobject::FALSE_SINGLETON",
             pyre_object::w_bool_from(false) as usize as i64,
         ),
+        // `W_UnicodeObject.EMPTY`.
+        (
+            "unicodeobject::EMPTY_SINGLETON",
+            pyre_object::unicodeobject::w_str_empty() as usize as i64,
+        ),
         // `rlist.py _ll_prebuilt_empty_array`: the empty `items` block, read
         // through `ll_prebuilt_empty_items_block` the way the singletons
         // above are read through their accessors.
@@ -14509,6 +14530,10 @@ mod tests {
             pyre_object::lowlevel_string::emptystrfun() as i64
         );
         assert_eq!(
+            bindings["unicodeobject::EMPTY_SINGLETON"],
+            pyre_object::unicodeobject::w_str_empty() as i64
+        );
+        assert_eq!(
             bindings["objspace::std::classdict::CLASS_DICT_STRATEGY_REF"],
             crate::objspace::std::classdict::class_dict_strategy_ref() as *const _ as i64
         );
@@ -15721,6 +15746,19 @@ mod tests {
         );
         assert_eq!(bindings["pyre_object::w_bytes_from_bytes"], expected);
         let obj = w_bytes_from_bytes_word(1, 0) as usize as pyre_object::PyObjectRef;
+        unsafe {
+            assert_eq!(pyre_object::bytesobject::w_bytes_len(obj), 0);
+        }
+        let expected = w_bytes_from_raw_collecting_word as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_object::bytesobject::w_bytes_from_raw_collecting"],
+            expected
+        );
+        assert_eq!(
+            bindings["pyre_object::w_bytes_from_raw_collecting"],
+            expected
+        );
+        let obj = w_bytes_from_raw_collecting_word(1, 0) as usize as pyre_object::PyObjectRef;
         unsafe {
             assert_eq!(pyre_object::bytesobject::w_bytes_len(obj), 0);
         }

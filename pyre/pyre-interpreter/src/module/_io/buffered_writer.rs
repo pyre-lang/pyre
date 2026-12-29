@@ -225,35 +225,16 @@ impl W_BufferedWriter {
     }
 
     fn raw_write(&mut self, data: &[u8]) -> Result<usize, crate::PyError> {
-        // `w_bytes_from_bytes` and the raw `write` each allocate. Pin
-        // before the first of those (`interp_bufferedio.py` `_write`) so
-        // `abs_pos` is stored on the live object.
+        // The raw `write` can collect, so `abs_pos` is stored on the object
+        // reloaded from its root.
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let bytes = pyre_object::bytesobject::w_bytes_from_bytes(data);
-        let bytes_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(bytes);
-        let raw_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(Self::from_slot(slot).w_raw);
-        let result = super::call_method_result(
-            pyre_object::gc_roots::shadow_stack_get(raw_slot),
-            "write",
-            &[pyre_object::gc_roots::shadow_stack_get(bytes_slot)],
-        )?;
-        if unsafe { pyre_object::is_none(result) } {
-            return Err(make_write_blocking_error(0));
-        }
-        let written = crate::builtins::space_index_w(result)?;
-        if written < 0 || written as usize > data.len() {
-            return Err(crate::PyError::os_error(
-                "raw write() returned invalid length",
-            ));
-        }
+        let written = super::interp_bufferedio::raw_write(|| Self::from_slot(slot).w_raw, data)?;
         let this = Self::from_slot(slot);
         if this.abs_pos != -1 {
-            this.abs_pos += written;
+            this.abs_pos += written as i64;
         }
-        Ok(written as usize)
+        Ok(written)
     }
 
     fn writer_flush_unlocked(&mut self) -> Result<(), crate::PyError> {

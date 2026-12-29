@@ -2323,11 +2323,8 @@ unsafe fn sequence_repeat(seq: PyObjectRef, count: PyObjectRef) -> PyResult {
 
 /// unicodeobject.py descr_mul
 pub unsafe fn str_repeat(s: PyObjectRef, n: PyObjectRef) -> PyResult {
-    // Repeat at the WTF-8 byte level — a repetition of valid WTF-8 is valid
-    // WTF-8 — so a surrogate-bearing string repeats without going through
-    // `w_str_get_value`.
-    let bytes = w_str_get_wtf8(s).as_bytes();
-    let count = repeat_count(n)?;
+    let mut s = s;
+    let count = pyre_object::with_roots!(s => repeat_count(n))?;
     if count == 1 {
         return Ok(crate::type_methods::str_result_unchanged(s));
     }
@@ -2343,22 +2340,22 @@ pub unsafe fn str_repeat(s: PyObjectRef, n: PyObjectRef) -> PyResult {
             "repeated string is too long",
         ));
     }
-    let Some(total) = bytes.len().checked_mul(count) else {
-        return Err(PyError::new(PyErrorKind::MemoryError, ""));
-    };
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(total)
-        .map_err(|_| PyError::new(PyErrorKind::MemoryError, ""))?;
-    // `unicode_repeat` answers a receiver of no characters before it copies,
-    // so an empty one never walks the count as a trip count.
-    if !bytes.is_empty() {
-        for _ in 0..count {
-            out.extend_from_slice(bytes);
-        }
+    if count == 0 {
+        return Ok(pyre_object::unicodeobject::w_str_empty());
     }
-    let buf = Wtf8Buf::from_bytes(out).expect("repetition of WTF-8 is WTF-8");
-    // Repetition churns fresh dynamic strings; make the result collectable.
-    Ok(w_str_from_wtf8_managed(buf))
+    let bytes = w_str_get_wtf8(s).as_bytes();
+    let out = if bytes.len() == 1 {
+        pyre_object::lowlevel_string::jit_ll_char_mul(bytes[0] as i64, count as i64)
+    } else {
+        pyre_object::lowlevel_string::jit_ll_str_mul(w_str_storage(s), count as i64)
+    };
+    if out.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    crate::runtime_ops::fresh_alloc_or_memory_error!(w_str_from_storage_and_length(
+        out,
+        char_len * count,
+    ))
 }
 
 pub(crate) unsafe fn bytes_concat(a: PyObjectRef, b: PyObjectRef) -> PyResult {
@@ -2387,9 +2384,11 @@ pub(crate) unsafe fn bytes_concat(a: PyObjectRef, b: PyObjectRef) -> PyResult {
         if out.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        return Ok(pyre_object::bytesobject::w_bytes_from_block(
-            out as *const pyre_object::bytesobject::BytesBlock,
-        ));
+        return crate::runtime_ops::fresh_alloc_or_memory_error!(
+            pyre_object::bytesobject::w_bytes_from_block(
+                out as *const pyre_object::bytesobject::BytesBlock,
+            )
+        );
     }
     bytes_concat_mixed(a, b_src)
 }
@@ -2471,7 +2470,7 @@ unsafe fn bytes_repeat_bytes(s: PyObjectRef, count: usize) -> PyResult {
     if out.is_null() {
         return Err(crate::runtime_ops::fetch_memory_error());
     }
-    Ok(pyre_object::bytesobject::w_bytes_from_block(
+    crate::runtime_ops::fresh_alloc_or_memory_error!(pyre_object::bytesobject::w_bytes_from_block(
         out as *const pyre_object::bytesobject::BytesBlock,
     ))
 }

@@ -29841,7 +29841,11 @@ fn bytes_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
             };
             out.extend_from_slice(unsafe { pyre_object::bytesobject::bytes_like_data(src) });
         }
-        Ok(new_bytes_like(recv(), &out))
+        if unsafe { pyre_object::bytearrayobject::is_bytearray(recv()) } {
+            Ok(pyre_object::bytearrayobject::w_bytearray_from_bytes(&out))
+        } else {
+            unsafe { crate::builtins::newbytes_collecting(&out) }
+        }
     })();
     if acquired_export {
         unsafe { crate::builtins::buffer_export_decref(recv()) };
@@ -31600,7 +31604,9 @@ pub(crate) fn descr_decode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
         _ => "strict".to_string(),
     };
     let s = decode_bytes_to_wtf8(&data, &encoding, &errors)?;
-    Ok(pyre_object::w_str_from_wtf8_managed(s))
+    crate::runtime_ops::obj_or_memory_error(unsafe {
+        pyre_object::w_str_from_wtf8_managed_collecting(s)
+    })
 }
 
 /// `unicode_check_encoding_errors` — the name check `PyUnicode_Decode` runs
@@ -31811,7 +31817,7 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
                 "strict"
             };
             let encoded = crate::type_methods::encode_object(arg, encoding, errors)?;
-            return Ok(pyre_object::bytesobject::w_bytes_from_bytes(&encoded));
+            return crate::builtins::newbytes_collecting(&encoded);
         }
         if has_codec {
             let which = if w_encoding.is_some() {
@@ -31862,12 +31868,14 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
             if !pyre_object::bytesobject::bytes_length_fits(count) {
                 return Err(crate::PyError::overflow_error("byte string is too large"));
             }
-            // The block is the only copy: `w_bytes_from_bytes` would allocate
-            // a second one of the same size, and it ends the process rather
-            // than raising when that one cannot be met.
-            let block = pyre_object::bytesobject::try_alloc_bytes_block_zeroed(count)
-                .ok_or_else(crate::builtins::reservation_failed)?;
-            return Ok(pyre_object::bytesobject::w_bytes_from_block(block));
+            // newbytesdata_w_tail: `'\0' * count` is `LLHelpers.ll_char_mul`.
+            let block = pyre_object::lowlevel_string::jit_ll_char_mul(0, count as i64);
+            if block.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            return crate::runtime_ops::fresh_alloc_or_memory_error!(
+                pyre_object::bytesobject::w_bytes_from_block(block)
+            );
         }
         // `_convert_from_buffer_or_iterable`: acquire a read-only buffer
         // before trying the iterable path.  This includes Python 3.14's
@@ -31878,7 +31886,7 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
             crate::baseobjspace::full_ro_buffer_bytes(arg)
                 .map(|buffer| buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes)))?
         {
-            return Ok(new_bytes_like(_cls_root.get(cls_slot), &data));
+            return crate::builtins::newbytes_collecting(&data);
         }
     }
     // `_from_byte_sequence_loop`: iterate the source, coercing each element
@@ -31914,7 +31922,7 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
                 }
             }
         }
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(&buf))
+        crate::builtins::newbytes_collecting(&buf)
     }
 }
 

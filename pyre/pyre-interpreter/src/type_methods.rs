@@ -4935,11 +4935,8 @@ pub fn str_method_encode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     } else {
         Some(errors_buf.as_str())
     };
-    Ok(pyre_object::w_bytes_from_bytes(&encode_object_with_errors(
-        reload(0),
-        &encoding,
-        errors,
-    )?))
+    let encoded = encode_object_with_errors(reload(0), &encoding, errors)?;
+    unsafe { crate::builtins::newbytes_collecting(&encoded) }
 }
 
 /// `unicodeobject.py W_UnicodeObject.descr_encode` → `encode_object`.
@@ -4961,6 +4958,19 @@ fn encode_object_with_errors(
     encoding: &str,
     errors: Option<&str>,
 ) -> Result<Vec<u8>, crate::PyError> {
+    // `encode_object`'s fast path: only ascii, since the other cases can
+    // reach the error handler.
+    if matches!(errors, None | Some("strict"))
+        && matches!(
+            encoding,
+            "utf-8" | "utf8" | "UTF-8" | "latin1" | "latin-1" | "ascii"
+        )
+        && unsafe {
+            pyre_object::is_str(w_object) && pyre_object::unicodeobject::w_str_is_ascii(w_object)
+        }
+    {
+        return Ok(unsafe { w_str_get_wtf8(w_object) }.as_bytes().to_vec());
+    }
     let errors_s = errors.unwrap_or("strict");
     // The name is matched with case folded and `_` read as `-`.  Every caller
     // inside the runtime, and `str.encode`'s own default, already spells it

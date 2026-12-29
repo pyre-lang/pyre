@@ -4406,12 +4406,18 @@ pub(crate) unsafe fn walk_process_import_roots(visitor: &mut dyn FnMut(&mut PyOb
 /// cannot spell arrives as the surrogate escape rather than being rejected or
 /// replaced. The arguments stay in the host's own spelling until here for that
 /// reason: a Rust `String` cannot hold the escape.
+///
+/// Each decoded argument is freshly allocated and the next decode allocates
+/// again, so they are pinned as they arrive (`build_list_storage`).
 pub fn set_sys_argv(args: &[std::ffi::OsString]) {
-    let items: Vec<pyre_object::PyObjectRef> = args
-        .iter()
-        .map(|s| crate::gateway::fsdecode_os_str(s))
-        .collect();
-    let argv = pyre_object::w_list_new(items);
+    let mut items = pyre_object::gc_roots::RootedItems::new();
+    for arg in args {
+        items.push(crate::gateway::fsdecode_os_str(arg));
+    }
+    let argv = pyre_object::w_list_new(items.take());
+    // Young `sys.argv` list into a walked process slot
+    // (`incminimark.py remember_young_pointer_from_prebuilt`).
+    pyre_object::gc_roots::mark_prebuilt_roots_dirty();
     SYS_ARGV_PENDING.with(|p| p.set(argv));
 }
 
