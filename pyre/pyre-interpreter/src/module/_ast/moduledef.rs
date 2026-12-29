@@ -673,10 +673,10 @@ fn ast_init_from(positional: &[PyObjectRef], kwargs: Option<PyObjectRef>) -> cra
     let _ = roots.pin_root(fields_obj);
     // PyPy `W_AST_init` uses `space.fixedview`, and CPython uses the sequence
     // protocol; user subclasses may therefore replace the generated tuple.
-    let fields = crate::baseobjspace::fixedview(roots.get(fields_obj_slot), -1)?;
-    let fields_base = roots.publish(&fields);
-    roots.normalize(fields_base, fields.len());
+    let fields =
+        unsafe { (*crate::baseobjspace::fixedview(roots.get(fields_obj_slot), -1)?).as_slice() };
     let num_fields = fields.len();
+    let fields_base = roots.pin_roots(fields);
     if values.len() > num_fields {
         return Err(crate::PyError::type_error(format!(
             "{} constructor takes at most {} positional argument{}",
@@ -887,17 +887,17 @@ fn ast_replace_from(zelf: PyObjectRef, kwargs: Option<PyObjectRef>) -> crate::Py
     });
 
     let fields = match fields_slot {
-        Some(slot) => crate::baseobjspace::fixedview(roots.get(slot), -1)?,
-        None => Vec::new(),
+        Some(slot) => unsafe { (*crate::baseobjspace::fixedview(roots.get(slot), -1)?).as_slice() },
+        None => &[],
     };
-    let fields_base = roots.publish(&fields);
-    roots.normalize(fields_base, fields.len());
+    let n_fields = fields.len();
+    let fields_base = roots.pin_roots(fields);
     let attributes = match attributes_slot {
-        Some(slot) => crate::baseobjspace::fixedview(roots.get(slot), -1)?,
-        None => Vec::new(),
+        Some(slot) => unsafe { (*crate::baseobjspace::fixedview(roots.get(slot), -1)?).as_slice() },
+        None => &[],
     };
-    let attributes_base = roots.publish(&attributes);
-    roots.normalize(attributes_base, attributes.len());
+    let n_attributes = attributes.len();
+    let attributes_base = roots.pin_roots(attributes);
 
     let keyword_entries = match kwargs_slot {
         Some(slot) => unsafe { pyre_object::w_dict_items(roots.get(slot)) },
@@ -914,10 +914,7 @@ fn ast_replace_from(zelf: PyObjectRef, kwargs: Option<PyObjectRef>) -> crate::Py
     let payload_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(pyre_object::w_dict_new());
     if let Some(dict_slot) = dict_slot {
-        for (base, len) in [
-            (fields_base, fields.len()),
-            (attributes_base, attributes.len()),
-        ] {
+        for (base, len) in [(fields_base, n_fields), (attributes_base, n_attributes)] {
             for index in 0..len {
                 if let Some(value) =
                     crate::baseobjspace::finditem(roots.get(dict_slot), roots.get(base + index))?

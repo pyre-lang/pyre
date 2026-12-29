@@ -2262,23 +2262,20 @@ fn unpack_ex_slots(
     let _ = pyre_object::gc_roots::pin_root(value);
     let value = || pyre_object::gc_roots::shadow_stack_get(value_slot);
     let elements = match crate::baseobjspace::fixedview(value(), -1) {
-        Ok(items) => items,
+        Ok(items) => unsafe { (*items).as_slice() },
         Err(e) => return Err(unpack_iterable_error(value(), e)),
     };
     let min_expected = before + after;
-    if elements.len() < min_expected {
+    let n = elements.len();
+    if n < min_expected {
         return Err(PyError::value_error(format!(
             "not enough values to unpack (expected at least {}, got {})",
-            min_expected,
-            elements.len()
+            min_expected, n
         )));
     }
-    let elements_base = pyre_object::gc_roots::shadow_stack_len();
-    for &item in &elements {
-        let _ = pyre_object::gc_roots::pin_root(item);
-    }
+    let elements_base = pyre_object::gc_roots::pin_roots(elements);
     let element = |index: usize| pyre_object::gc_roots::shadow_stack_get(elements_base + index);
-    let middle_len = elements.len() - min_expected;
+    let middle_len = n - min_expected;
     let mut middle = Vec::with_capacity(middle_len);
     for index in before..before + middle_len {
         middle.push(element(index));
@@ -2290,7 +2287,7 @@ fn unpack_ex_slots(
     let mut slots = Vec::with_capacity(before + 1 + after);
     slots.extend((0..before).map(element));
     slots.push(pyre_object::gc_roots::shadow_stack_get(middle_slot));
-    slots.extend((before + middle_len..elements.len()).map(element));
+    slots.extend((before + middle_len..n).map(element));
     Ok(slots)
 }
 

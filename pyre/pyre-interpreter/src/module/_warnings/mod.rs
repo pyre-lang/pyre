@@ -417,13 +417,19 @@ pub fn get_filter(
     // PyPy `space.fixedview(w_filters)` snapshots any iterable before the
     // loop because user code may mutate `warnings.filters` while matching.
     // `pin_roots` publishes that snapshot as one set (`push_roots(hop)`).
-    let items =
-        crate::baseobjspace::fixedview(pyre_object::gc_roots::shadow_stack_get(filters_slot), -1)?;
-    let items_base = pyre_object::gc_roots::pin_roots(&items);
-    for i in 0..items.len() {
+    let items = unsafe {
+        (*crate::baseobjspace::fixedview(
+            pyre_object::gc_roots::shadow_stack_get(filters_slot),
+            -1,
+        )?)
+        .as_slice()
+    };
+    let n = items.len();
+    let items_base = pyre_object::gc_roots::pin_roots(items);
+    for i in 0..n {
         let item = pyre_object::gc_roots::shadow_stack_get(items_base + i);
-        let fields = crate::baseobjspace::fixedview(item, 5)?;
-        let fields_base = pyre_object::gc_roots::pin_roots(&fields);
+        let fields = unsafe { (*crate::baseobjspace::fixedview(item, 5)?).as_slice() };
+        let fields_base = pyre_object::gc_roots::pin_roots(fields);
         let filter_lineno =
             crate::baseobjspace::int_w(pyre_object::gc_roots::shadow_stack_get(fields_base + 4))?;
         // `interp_warnings.py get_filter` tests the category with
@@ -1081,15 +1087,37 @@ crate::py_module! {
                         crate::type_methods::clinic_arg_type_name(skip_file_prefixes),
                     )));
                 }
+                let items = unsafe {
+                    (*pyre_object::with_roots!(category, message, source => {
+                        crate::baseobjspace::fixedview(skip_file_prefixes, -1)
+                    })?)
+                    .as_slice()
+                };
+                let n = items.len();
+                let roots = pyre_object::gc_roots::push_roots();
+                let prefix_base = roots.publish(items);
+                let live_base = roots.publish(&[category, message, source]);
+                roots.normalize(prefix_base, n + 3);
+                category = roots.get(live_base);
+                message = roots.get(live_base + 1);
+                source = roots.get(live_base + 2);
                 let mut prefixes = Vec::new();
-                for prefix in pyre_object::with_roots!(category, message, source => crate::baseobjspace::fixedview(skip_file_prefixes, -1))? {
+                for i in 0..n {
+                    let mut prefix = pyre_object::gc_roots::shadow_stack_get(prefix_base + i);
                     if unsafe { !pyre_object::is_str(prefix) } {
                         return Err(PyError::type_error(format!(
                             "Found non-str '{}' in skip_file_prefixes.",
-                            crate::baseobjspace::object_functionstr_type_name(prefix),
+                            crate::baseobjspace::object_functionstr_type_name(
+                                pyre_object::gc_roots::shadow_stack_get(prefix_base + i),
+                            ),
                         )));
                     }
-                    prefixes.push(pyre_object::with_roots!(category, message, source => crate::baseobjspace::text_w(prefix))?.to_string());
+                    prefixes.push(
+                        pyre_object::with_roots!(category, message, source, prefix => {
+                            crate::baseobjspace::text_w(prefix)
+                        })?
+                        .to_string(),
+                    );
                 }
                 prefixes
             };

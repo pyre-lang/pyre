@@ -17652,33 +17652,14 @@ pub unsafe fn exception_attr_slot_fold(
 /// def descr_setargs(self, space, w_newargs):
 ///     self.args_w = space.fixedview(w_newargs)
 /// ```
-///
-/// `StdObjSpace.fixedview` on a tuple whose `__iter__` is still the
-/// tuple one calls `tolist`. `W_TupleObject.tolist` returns
-/// `wrappeditems` itself, so that array is stored with no second copy.
-/// Arity-2 `Cls_*` `tolist` allocates a new list, and every other
-/// iterable goes through `fixedview` into `ll_fixed_newlist`.
 unsafe fn coerce_to_list_for_args(
     value: PyObjectRef,
 ) -> Result<*mut pyre_object::FixedObjectArray, PyError> {
     if value.is_null() {
         return Ok(pyre_object::interp_exceptions::w_exception_args_new(vec![]));
     }
-    // `builtin_iter_replacement` can allocate the method cache. Reload
-    // the tuple after it, the way `fixedview_impl` pins before the same
-    // check.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(value);
-    let current = || pyre_object::gc_roots::shadow_stack_get(slot);
-    if is_tuple(current())
-        && builtin_iter_replacement(current(), &pyre_object::TUPLE_TYPE).is_none()
-        && let Some(block) = unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(current()) }
-    {
-        return Ok(block as *mut pyre_object::FixedObjectArray);
-    }
-    let items = fixedview(current(), -1)?;
-    Ok(pyre_object::interp_exceptions::w_exception_args_new(items))
+    // `W_BaseException.descr_setargs`: `self.args_w = space.fixedview(w_newargs)`.
+    fixedview(value, -1)
 }
 
 /// baseobjspace.py W_Root.setdictvalue (default).
@@ -20961,27 +20942,58 @@ pub fn is_iterable(obj: PyObjectRef) -> bool {
     false
 }
 
-/// pypy/interpreter/baseobjspace.py `fixedview`.
+/// pypy/objspace/std/objspace.py `StdObjSpace.fixedview`.
 ///
-/// ```python
-/// def fixedview(self, w_iterable, expected_length=-1):
-///     """ A fixed list view of w_iterable. Don't modify the result """
-///     return make_sure_not_resized(self.unpackiterable(w_iterable,
-///                                                      expected_length)[:])
-///
-/// fixedview_unroll = fixedview
-/// ```
-///
-/// Pyre returns a `Vec<PyObjectRef>` directly; the
-/// `make_sure_not_resized` annotation is an RPython JIT hint with no
-/// runtime effect that translates to "treat the result as immutable
-/// at the callsite", which Rust enforces via `&[PyObjectRef]` once
-/// the caller binds the return value.
+/// The result is the fixed-size array itself. The caller must not write to
+/// it, because a tuple answers its own `wrappeditems`. The array is a GC
+/// object: a slice of it is valid only until the next call that can collect.
 pub fn fixedview(
-    w_iterable: PyObjectRef,
+    mut w_obj: PyObjectRef,
     expected_length: isize,
-) -> Result<Vec<PyObjectRef>, crate::PyError> {
-    fixedview_impl(w_iterable, expected_length)
+) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
+    unsafe {
+        if is_tuple(w_obj)
+            && pyre_object::with_roots!(w_obj => {
+                builtin_iter_replacement(w_obj, &pyre_object::TUPLE_TYPE)
+            })
+            .is_none()
+        {
+            let items = pyre_object::with_roots!(w_obj => {
+                pyre_object::tupleobject::w_tuple_tolist(w_obj)
+            });
+            if items.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            let length = w_tuple_len(w_obj) as isize;
+            if expected_length != -1 && length != expected_length {
+                return Err(fixedview_length_error(expected_length, length));
+            }
+            return Ok(items as *mut pyre_object::FixedObjectArray);
+        }
+        if is_exact_type(w_obj, &pyre_object::LIST_TYPE) {
+            let length = pyre_object::listobject::w_list_len(w_obj) as isize;
+            if expected_length >= 0 {
+                if length != expected_length {
+                    return Err(fixedview_length_error(expected_length, length));
+                }
+                if majit_rlib::jit::isconstant(&expected_length) {
+                    let _ = majit_metainterp::jit::promote(length);
+                }
+            }
+            let items = pyre_object::with_roots!(w_obj => {
+                pyre_object::listobject::w_list_getitems_fixedsize(
+                    w_obj,
+                    majit_metainterp::jit::we_are_jitted(),
+                )
+            });
+            if items.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            return Ok(items as *mut pyre_object::FixedObjectArray);
+        }
+    }
+    let items = unpackiterable(w_obj, expected_length)?;
+    crate::argument::copy_array(&items)
 }
 
 /// pypy/objspace/std/objspace.py `fixedview_unroll`:
@@ -21048,58 +21060,6 @@ fn fixedview_length_error(expected: isize, got: isize) -> crate::PyError {
             "not enough values to unpack (expected {expected}, got {got})"
         ))
     }
-}
-
-/// `StdObjSpace.fixedview` specialized (`@specialize.arg(3)`) on
-/// `unroll=False`: tuple `tolist`, exact-list `getitems_fixedsize`, then
-/// `unpackiterable`. A constant expected length
-/// promotes the list length (`jit.isconstant` / `jit.promote`). `tolist` and
-/// `getitems_*` are the existing storage snapshots; `make_sure_not_resized`
-/// is the returned `Vec`.
-fn fixedview_impl(
-    w_obj: PyObjectRef,
-    expected_length: isize,
-) -> Result<Vec<PyObjectRef>, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_obj);
-    let current = || pyre_object::gc_roots::shadow_stack_get(slot);
-    unsafe {
-        if is_tuple(current())
-            && builtin_iter_replacement(current(), &pyre_object::TUPLE_TYPE).is_none()
-        {
-            let items = pyre_object::tupleobject::w_tuple_items_copy_as_vec(current());
-            if expected_length != -1 && items.len() as isize != expected_length {
-                return Err(fixedview_length_error(
-                    expected_length,
-                    items.len() as isize,
-                ));
-            }
-            return Ok(items);
-        }
-        if is_exact_type(current(), &pyre_object::LIST_TYPE) {
-            let length = pyre_object::listobject::w_list_len(current()) as isize;
-            if expected_length >= 0 && length != expected_length {
-                return Err(fixedview_length_error(expected_length, length));
-            }
-            if majit_rlib::jit::isconstant(&expected_length) {
-                let _ = majit_metainterp::jit::promote(length);
-            }
-            // `getitems_fixedsize` snapshots storage.
-            // `AbstractUnwrappedStrategy.getitems_copy` skips wrapper reuse
-            // while `jit.we_are_jitted()`. Wrap failure stays pending and the
-            // snapshot is empty; fetch before treating that as a real empty list.
-            let items = pyre_object::listobject::w_list_items_copy_as_vec_mode(
-                current(),
-                majit_metainterp::jit::we_are_jitted(),
-            );
-            if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            return Ok(items);
-        }
-    }
-    unpackiterable(current(), expected_length)
 }
 
 /// `pypy/objspace/std/objspace.py` `StdObjSpace.listview_no_unpack`.
@@ -29716,13 +29676,79 @@ mod tests {
     /// storage; anything else goes through `unpackiterable`.
     #[test]
     fn fixedview_delegates_to_unpackiterable() {
+        crate::typedef::init_typeobjects();
         let lst = w_list_new(vec![w_int_new(7), w_int_new(8)]);
         let items = fixedview(lst, 2).expect("fixedview should succeed");
-        assert_eq!(items.len(), 2);
         unsafe {
-            assert_eq!(w_int_get_value(items[0]), 7);
-            assert_eq!(w_int_get_value(items[1]), 8);
+            assert_eq!((*items).len(), 2);
+            assert_eq!(w_int_get_value((*items).as_slice()[0]), 7);
+            assert_eq!(w_int_get_value((*items).as_slice()[1]), 8);
         }
+
+        let tup = w_tuple_new(vec![w_int_new(1), w_int_new(2), w_int_new(3)]);
+        let view = fixedview(tup, -1).expect("3-tuple");
+        unsafe {
+            assert_eq!(
+                view,
+                pyre_object::tupleobject::w_tuple_wrappeditems(tup).unwrap()
+                    as *mut pyre_object::FixedObjectArray
+            );
+        }
+
+        let ints = w_list_new(vec![w_int_new(4), w_int_new(5)]);
+        let view = fixedview(ints, -1).expect("int list");
+        unsafe {
+            assert_eq!((*view).len(), 2);
+            assert_eq!(w_int_get_value((*view).as_slice()[0]), 4);
+            assert_eq!(w_int_get_value((*view).as_slice()[1]), 5);
+        }
+
+        let objects = w_list_new(vec![w_none(), w_int_new(9)]);
+        let view = fixedview(objects, -1).expect("object list");
+        unsafe {
+            assert_eq!((*view).len(), 2);
+            assert!(pyre_object::is_none((*view).as_slice()[0]));
+            assert_eq!(w_int_get_value((*view).as_slice()[1]), 9);
+        }
+
+        let empty = w_list_new(vec![]);
+        let view = fixedview(empty, -1).expect("empty list");
+        unsafe {
+            assert_eq!((*view).len(), 0);
+        }
+
+        let range = w_list_new_range(0, 1, 3);
+        let view = fixedview(range, -1).expect("range list");
+        unsafe {
+            assert_eq!((*view).len(), 3);
+            assert_eq!(w_int_get_value((*view).as_slice()[0]), 0);
+            assert_eq!(w_int_get_value((*view).as_slice()[1]), 1);
+            assert_eq!(w_int_get_value((*view).as_slice()[2]), 2);
+        }
+
+        let stepped = w_list_new_range(5, 2, 3);
+        let view = fixedview(stepped, -1).expect("stepped range list");
+        unsafe {
+            assert_eq!((*view).len(), 3);
+            assert_eq!(w_int_get_value((*view).as_slice()[0]), 5);
+            assert_eq!(w_int_get_value((*view).as_slice()[1]), 7);
+            assert_eq!(w_int_get_value((*view).as_slice()[2]), 9);
+        }
+
+        let too_few = fixedview(w_list_new(vec![w_int_new(1)]), 2).expect_err("too few");
+        assert_eq!(
+            too_few.message_text(),
+            "not enough values to unpack (expected 2, got 1)"
+        );
+        let too_many = fixedview(
+            w_list_new(vec![w_int_new(1), w_int_new(2), w_int_new(3)]),
+            2,
+        )
+        .expect_err("too many");
+        assert_eq!(
+            too_many.message_text(),
+            "too many values to unpack (expected 2)"
+        );
     }
 
     /// `IntegerListStrategy.getitems_*` reuses one wrapper for a repeated

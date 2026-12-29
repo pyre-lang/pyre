@@ -198,8 +198,9 @@ fn call_arg_counts(graph: &FunctionGraph, leaf: &str) -> Vec<usize> {
 
 /// `rlist.py` `ll_concat` is one `ll_newlist` and one `ll_arraycopy` per
 /// list, with no oopspec of its own: the graph names those two operations and
-/// no root-stack helper. `Arguments.prepend` is that concatenation of
-/// `[w_firstarg]` and `self.arguments_w`.
+/// no root-stack helper. `ll_copy` is the same with one list.
+/// `Arguments.prepend` is the concatenation of `[w_firstarg]` and
+/// `self.arguments_w`.
 #[test]
 fn argument_list_concat_is_an_allocation_and_two_copies() {
     let llbc = interpreter_llbc();
@@ -219,6 +220,21 @@ fn argument_list_concat_is_an_allocation_and_two_copies() {
             concat.dump()
         );
         assert_no_root_stack_calls(&concat, "concat_arrays");
+        let copy = lower_arguments_method(llbc, context, "copy_array");
+        assert_defined_link_args(&copy);
+        assert_eq!(
+            call_arg_counts(&copy, "new_args_list"),
+            [1],
+            "copy_array allocates one list\n{}",
+            copy.dump()
+        );
+        assert_eq!(
+            call_arg_counts(&copy, "ll_arraycopy_fixed_array"),
+            [5],
+            "copy_array copies the list once\n{}",
+            copy.dump()
+        );
+        assert_no_root_stack_calls(&copy, "copy_array");
         let prepend = lower_arguments_method(llbc, context, "prepend");
         assert_defined_link_args(&prepend);
         assert_eq!(

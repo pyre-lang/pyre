@@ -92,12 +92,12 @@ pub fn copy_map(w_dict: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let _ = roots.pin_root(w_copy);
     let dict_slot = copy_slot + 1;
     let _ = roots.pin_root(w_dict);
-    let keys = pyre_interpreter::baseobjspace::fixedview(roots.get(dict_slot), -1)?;
-    let keys_slot = pyre_object::gc_roots::shadow_stack_len();
-    for &key in &keys {
-        let _ = roots.pin_root(key);
-    }
-    for i in 0..keys.len() {
+    let keys = unsafe {
+        (*pyre_interpreter::baseobjspace::fixedview(roots.get(dict_slot), -1)?).as_slice()
+    };
+    let n = keys.len();
+    let keys_slot = roots.pin_roots(keys);
+    for i in 0..n {
         let w_value = pyre_interpreter::baseobjspace::getitem(
             roots.get(dict_slot),
             roots.get(keys_slot + i),

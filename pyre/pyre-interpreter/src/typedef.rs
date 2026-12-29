@@ -26943,11 +26943,15 @@ fn abstract_instantiation_error(cls: PyObjectRef) -> crate::PyError {
         Err(error) => return error,
     };
     let items = match crate::baseobjspace::fixedview(w_abstracts, -1) {
-        Ok(items) => items,
+        Ok(items) => unsafe { (*items).as_slice() },
         Err(error) => return error,
     };
+    let n = items.len();
+    let _roots = pyre_object::gc_roots::push_roots();
+    let items_base = pyre_object::gc_roots::pin_roots(items);
     let mut methods: Vec<String> = Vec::new();
-    for item in items {
+    for i in 0..n {
+        let item = pyre_object::gc_roots::shadow_stack_get(items_base + i);
         if unsafe { pyre_object::is_str(item) }
             && let Ok(s) = unsafe { pyre_object::w_str_get_wtf8(item) }.as_str()
         {

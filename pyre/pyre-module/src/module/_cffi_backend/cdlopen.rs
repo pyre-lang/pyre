@@ -198,17 +198,16 @@ pub fn ffiobj_init(
     }
 
     if !is_none_or_null(roots.get(ffi_slot + 1)) {
-        let globals = pyre_interpreter::baseobjspace::fixedview(roots.get(ffi_slot + 1), -1)?;
+        let globals = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(roots.get(ffi_slot + 1), -1)?).as_slice()
+        };
         if !globals.len().is_multiple_of(2) {
             return Err(PyError::value_error(
                 "CFFI packed globals must contain string/value pairs",
             ));
         }
-        let base = pyre_object::gc_roots::shadow_stack_len();
-        for &item in &globals {
-            let _ = roots.pin_root(item);
-        }
         let n = globals.len() / 2;
+        let base = roots.pin_roots(globals);
         #[repr(C)]
         struct CdlIntConst {
             value: u64,
@@ -242,28 +241,27 @@ pub fn ffiobj_init(
     }
 
     if !is_none_or_null(roots.get(ffi_slot + 2)) {
-        let struct_unions = pyre_interpreter::baseobjspace::fixedview(roots.get(ffi_slot + 2), -1)?;
-        let base = pyre_object::gc_roots::shadow_stack_len();
-        for &item in &struct_unions {
-            let _ = roots.pin_root(item);
-        }
+        let struct_unions = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(roots.get(ffi_slot + 2), -1)?).as_slice()
+        };
         let n = struct_unions.len();
+        let base = roots.pin_roots(struct_unions);
         let mut nftot = 0usize;
         for i in 0..n {
-            nftot += pyre_interpreter::baseobjspace::fixedview(roots.get(base + i), -1)?
-                .len()
-                .saturating_sub(1);
+            nftot += unsafe {
+                (*pyre_interpreter::baseobjspace::fixedview(roots.get(base + i), -1)?).len()
+            }
+            .saturating_sub(1);
         }
         let nstructs = allocate_array::<parse_c_type::StructUnionS>(roots.get(ffi_slot), n)?;
         let nfields = allocate_array::<parse_c_type::FieldS>(roots.get(ffi_slot), nftot)?;
         let mut nf = 0usize;
         for i in 0..n {
-            let desc = pyre_interpreter::baseobjspace::fixedview(roots.get(base + i), -1)?;
-            let desc_base = pyre_object::gc_roots::shadow_stack_len();
-            for &item in &desc {
-                let _ = roots.pin_root(item);
-            }
+            let desc = unsafe {
+                (*pyre_interpreter::baseobjspace::fixedview(roots.get(base + i), -1)?).as_slice()
+            };
             let nf1 = desc.len().saturating_sub(1);
+            let desc_base = roots.pin_roots(desc);
             let packed_slot = desc_base;
             let _ = packed_bytes(roots.get(packed_slot))?;
             let mut decoder = StringDecoder::from_packed(ffi_slot, packed_slot);
@@ -314,12 +312,11 @@ pub fn ffiobj_init(
     }
 
     if !is_none_or_null(roots.get(ffi_slot + 3)) {
-        let enums = pyre_interpreter::baseobjspace::fixedview(roots.get(ffi_slot + 3), -1)?;
-        let base = pyre_object::gc_roots::shadow_stack_len();
-        for &item in &enums {
-            let _ = roots.pin_root(item);
-        }
+        let enums = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(roots.get(ffi_slot + 3), -1)?).as_slice()
+        };
         let n = enums.len();
+        let base = roots.pin_roots(enums);
         let nenums = allocate_array::<parse_c_type::EnumS>(roots.get(ffi_slot), n)?;
         for i in 0..n {
             let packed_slot = base + i;
@@ -339,12 +336,11 @@ pub fn ffiobj_init(
     }
 
     if !is_none_or_null(roots.get(ffi_slot + 4)) {
-        let typenames = pyre_interpreter::baseobjspace::fixedview(roots.get(ffi_slot + 4), -1)?;
-        let base = pyre_object::gc_roots::shadow_stack_len();
-        for &item in &typenames {
-            let _ = roots.pin_root(item);
-        }
+        let typenames = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(roots.get(ffi_slot + 4), -1)?).as_slice()
+        };
         let n = typenames.len();
+        let base = roots.pin_roots(typenames);
         let ntypenames = allocate_array::<parse_c_type::TypenameS>(roots.get(ffi_slot), n)?;
         for i in 0..n {
             let packed_slot = base + i;
@@ -362,14 +358,14 @@ pub fn ffiobj_init(
     }
 
     if !is_none_or_null(roots.get(ffi_slot + 5)) {
-        let includes = pyre_interpreter::baseobjspace::fixedview(roots.get(ffi_slot + 5), -1)?;
-        let base = pyre_object::gc_roots::shadow_stack_len();
-        for &item in &includes {
-            let _ = roots.pin_root(item);
-        }
+        let includes = unsafe {
+            (*pyre_interpreter::baseobjspace::fixedview(roots.get(ffi_slot + 5), -1)?).as_slice()
+        };
+        let n = includes.len();
+        let base = roots.pin_roots(includes);
         let list_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = roots.pin_root(ffi_obj::ffi_arg(roots.get(ffi_slot))?.included_ffis_libs);
-        for i in 0..includes.len() {
+        for i in 0..n {
             let _ = ffi_obj::ffi_arg(roots.get(base + i))?;
             let pair = pyre_object::w_tuple_new(vec![roots.get(base + i), pyre_object::w_none()]);
             unsafe { pyre_object::listobject::w_list_append(roots.get(list_slot), pair) };

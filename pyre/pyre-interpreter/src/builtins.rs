@@ -8842,15 +8842,17 @@ fn exc_syntax_error_descr_init(
         }
     }
     if npos == 2 {
-        let details = crate::baseobjspace::fixedview(
-            unsafe {
+        let details = unsafe {
+            (*crate::baseobjspace::fixedview(
                 (*(pyre_object::gc_roots::shadow_stack_get(args_slot)
                     as *mut pyre_object::FixedObjectArray))
-                    .as_slice()[1]
-            },
-            -1,
-        )?;
+                    .as_slice()[1],
+                -1,
+            )?)
+            .as_slice()
+        };
         let n = details.len();
+        let details_base = pyre_object::gc_roots::pin_roots(details);
         match n {
             // `descr_init` stops at six. `"OOOO|OOO"` accepts seven: the last
             // optional is `_metadata`, which `traceback.py` reads back as
@@ -8858,27 +8860,33 @@ fn exc_syntax_error_descr_init(
             // `end_offset` check runs after the stores.
             4..=7 => {
                 let w_self = pyre_object::gc_roots::shadow_stack_get(self_slot);
+                let detail =
+                    |index: usize| pyre_object::gc_roots::shadow_stack_get(details_base + index);
                 unsafe {
                     pyre_object::interp_exceptions::w_exception_set_syntax_filename(
-                        w_self, details[0],
+                        w_self,
+                        detail(0),
                     );
                     pyre_object::interp_exceptions::w_exception_set_syntax_lineno(
-                        w_self, details[1],
+                        w_self,
+                        detail(1),
                     );
                     pyre_object::interp_exceptions::w_exception_set_syntax_offset(
-                        w_self, details[2],
+                        w_self,
+                        detail(2),
                     );
-                    pyre_object::interp_exceptions::w_exception_set_syntax_text(w_self, details[3]);
+                    pyre_object::interp_exceptions::w_exception_set_syntax_text(w_self, detail(3));
                     // `Py_XSETREF` of an omitted `|OOO` slot clears it. A
                     // repeated `__init__` with a shorter details form clears
                     // both end positions and `_metadata`. A call that supplies
                     // no details form at all does not reach here and keeps
                     // all three.
                     let optional = |index: usize| {
-                        details
-                            .get(index)
-                            .copied()
-                            .unwrap_or_else(pyre_object::w_none)
+                        if index < n {
+                            detail(index)
+                        } else {
+                            pyre_object::w_none()
+                        }
                     };
                     pyre_object::interp_exceptions::w_exception_set_syntax_end_lineno(
                         w_self,
@@ -12972,12 +12980,12 @@ pub fn exception_group_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
         let _ = pyre_object::gc_roots::pin_root(rendered);
         Some(pyre_object::gc_roots::shadow_stack_len() - 1)
     };
-    let exceptions =
-        crate::baseobjspace::fixedview(pyre_object::gc_roots::shadow_stack_get(base + 2), -1)?;
-    // `fixedview` returns an untraced Vec and the membership checks below run
-    // Python, so publish every element before walking them.
-    let items = pyre_object::gc_roots::pin_roots(&exceptions);
+    let exceptions = unsafe {
+        (*crate::baseobjspace::fixedview(pyre_object::gc_roots::shadow_stack_get(base + 2), -1)?)
+            .as_slice()
+    };
     let exception_count = exceptions.len();
+    let items = pyre_object::gc_roots::pin_roots(exceptions);
     if exception_count == 0 {
         return Err(crate::PyError::value_error(
             "second argument (exceptions) must be a non-empty sequence",
@@ -13262,14 +13270,16 @@ fn exception_group_derive_and_copy_attrs(
         let notes_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(notes);
         if crate::baseobjspace::issequence_w(pyre_object::gc_roots::shadow_stack_get(notes_slot)) {
-            let items = crate::baseobjspace::fixedview(
-                pyre_object::gc_roots::shadow_stack_get(notes_slot),
-                -1,
-            )?;
-            // `fixedview` returns an untraced Vec and `w_list_new` allocates,
-            // so publish every element and build the list from those slots.
-            let items_base = pyre_object::gc_roots::pin_roots(&items);
-            let items: Vec<_> = (0..items.len())
+            let items = unsafe {
+                (*crate::baseobjspace::fixedview(
+                    pyre_object::gc_roots::shadow_stack_get(notes_slot),
+                    -1,
+                )?)
+                .as_slice()
+            };
+            let n = items.len();
+            let items_base = pyre_object::gc_roots::pin_roots(items);
+            let items: Vec<_> = (0..n)
                 .map(|i| pyre_object::gc_roots::shadow_stack_get(items_base + i))
                 .collect();
             let notes_list_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -13696,16 +13706,15 @@ pub fn exception_group_prep_reraise_star(
     let _ = pyre_object::gc_roots::pin_root(w_orig);
     let list_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_exc_list);
-    let exceptions =
-        crate::baseobjspace::fixedview(pyre_object::gc_roots::shadow_stack_get(list_slot), -1)?;
+    let exceptions = unsafe {
+        (*crate::baseobjspace::fixedview(pyre_object::gc_roots::shadow_stack_get(list_slot), -1)?)
+            .as_slice()
+    };
     if exceptions.is_empty() {
         return Ok(pyre_object::w_none());
     }
-    let exc_base = pyre_object::gc_roots::shadow_stack_len();
-    for &w_exc in &exceptions {
-        let _ = pyre_object::gc_roots::pin_root(w_exc);
-    }
     let n = exceptions.len();
+    let exc_base = pyre_object::gc_roots::pin_roots(exceptions);
     let exc_at = |i: usize| pyre_object::gc_roots::shadow_stack_get(exc_base + i);
     let base_group = lookup_exc_class("BaseExceptionGroup").unwrap();
     if !crate::baseobjspace::isinstance(
