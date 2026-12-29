@@ -4721,11 +4721,13 @@ impl PyFrame {
                 (*(roots.get(frame_slot) as *mut PyFrame)).set_w_globals(roots.get(globals_slot))?
             };
         }
-        // The compiler `CodeObject` is not a GC object.
-        let code_ref =
-            unsafe { &*(crate::w_code_get_ptr(roots.get(code_slot)) as *const CodeObject) };
-        let stackstart = code_ref.varnames.len() + ncells(code_ref);
-        let size = stackstart + code_ref.max_stackdepth as usize;
+        let frame = majit_metainterp::jit::hint_fresh_virtualizable(
+            majit_metainterp::jit::hint_access_directly(roots.get(frame_slot) as *mut PyFrame),
+        );
+        let stackstart = unsafe { (*frame).stack_base() };
+        let co_stacksize =
+            unsafe { (*(roots.get(code_slot) as *const crate::pycode::PyCode)).co_stacksize };
+        let size = stackstart + co_stacksize as usize;
         // | local vars | cells | stack |
         let locals_cells_stack_w = unsafe { alloc_frame_locals_array_clear(size as i64) };
         if pyre_object::gc_hook::gc_alloc_failed_pending() && locals_cells_stack_w.is_null() {
@@ -7007,14 +7009,16 @@ impl PyFrame {
     ///
     /// `resume.py` `VirtualInfo.allocate`, then `setfields`: the object and its
     /// locals array are allocated and no constructor runs. The caller stores
-    /// every local, cell and operand from the resume data.
+    /// every local, cell and operand from the resume data. `w_locals` is
+    /// `debugdata.w_locals`, null for a frame whose code is `CO_OPTIMIZED`.
     #[majit_macros::dont_look_inside]
     pub fn allocate_for_resume(
         code: *const (),
         w_globals: PyObjectRef,
+        w_locals: PyObjectRef,
     ) -> Result<FrameBox, crate::PyError> {
         let roots = pyre_object::gc_roots::push_roots();
-        let base = roots.pin_roots(&[code as PyObjectRef, w_globals]);
+        let base = roots.pin_roots(&[code as PyObjectRef, w_globals, w_locals]);
         let mut frame = Self::instantiate()?;
         // The compiler `CodeObject` is not a GC object.
         let code_ref = unsafe { &*(crate::w_code_get_ptr(roots.get(base)) as *const CodeObject) };
@@ -7033,6 +7037,11 @@ impl PyFrame {
         }
         if unsafe { crate::w_code_frame_stores_global(roots.get(base), roots.get(base + 1)) } {
             frame.set_w_globals(roots.get(base + 1))?;
+        }
+        if !roots.get(base + 2).is_null() {
+            // `getorcreate_debug_data` allocates: read the slot after it.
+            let debug = frame.getorcreate_debug_data(-1)?;
+            debug.w_locals = roots.get(base + 2);
         }
         Ok(frame)
     }

@@ -21050,9 +21050,23 @@ pub(crate) fn setup_reconstructed_callee_frame(
             let value = reconstructed_stack_slot_value(captured, orig_value)?;
             let _ = pyre_object::gc_roots::pin_root(value);
         }
+        // `debugdata.w_locals`, as `emit_reconstructed_callee_pyframe` stored it
+        // into `frame_vable`: the globals for unoptimized code. Code
+        // with `CO_NEWLOCALS` alone has no recorded frame to rebuild
+        // (`inline_frame_debugdata_kind`).
+        let w_globals = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
+        let w_locals = if code_ref
+            .flags
+            .contains(pyre_interpreter::CodeFlags::OPTIMIZED)
+        {
+            pyre_object::PY_NULL
+        } else {
+            w_globals
+        };
         let mut concrete_frame = match pyre_interpreter::PyFrame::allocate_for_resume(
             pyre_object::gc_roots::shadow_stack_get(root_base) as *const (),
-            pyre_object::gc_roots::shadow_stack_get(root_base + 1),
+            w_globals,
+            w_locals,
         ) {
             Ok(frame) => frame,
             Err(err) => {
@@ -21114,6 +21128,9 @@ pub(crate) fn setup_reconstructed_callee_frame(
             frame_vable,
             majit_ir::Value::Ref(majit_ir::GcRef(concrete_frame_ptr as usize)),
         );
+        unsafe {
+            crate::helpers::stamp_inline_frame_debugdata(ctx, frame_vable, concrete_frame_ptr)
+        };
         // Pins sit at `slot_root+k`. Later
         // `stack_slot_root + (k - stack_base)` therefore equals `slot_root+k`
         // for every live register, locals included.

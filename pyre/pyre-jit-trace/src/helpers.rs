@@ -1393,12 +1393,8 @@ pub fn emit_box_float_inline(
 /// of the body are cleared by the GC rewriter, exactly as they are initialized
 /// in a frame the interpreter builds.
 ///
-/// `None` when `w_globals` is not a constant Ref, so the namespace check
-/// cannot be decided. A published match (or unpublished / null operands)
-/// stores PY_NULL into `debugdata` and `get_w_globals` reads the code
-/// object's namespace. A published mismatch stores a `FrameDebugData`
-/// whose `w_globals` is this operand (`createframe_obj` /
-/// `set_w_globals`).
+/// `None` when [`inline_frame_debugdata_kind`] cannot tell what
+/// `PyFrame.__init__` stores into `debugdata`.
 pub fn emit_new_pyframe_inline_with_params(
     ctx: &mut TraceCtx,
     param_boxes: &[OpRef],
@@ -1520,7 +1516,8 @@ pub fn emit_new_pyframe_inline_with_params(
     ctx.heapcache_setfield_cached(new_frame, last_instr_idx, neg_one);
 
     // `pyframe.py` leaves `debugdata` unset unless `frame_stores_global`
-    // installs the rare namespace override. Store PY_NULL or a New
+    // installs the rare namespace override or `initialize_frame_scopes`
+    // binds the locals mapping of unoptimized code. Store PY_NULL or a New
     // `FrameDebugData` so a `getfield_vable_r` of that slot on this virtual
     // folds to the constructor value (`dispatch_bytecode`'s jitted arm).
     store_inline_frame_debugdata(ctx, new_frame, pycode, w_globals, debugdata_kind);
@@ -1569,7 +1566,13 @@ fn store_inline_frame_debugdata(
 ) {
     let debugdata = match kind {
         InlineFrameDebugdata::Null => ctx.const_ref(0),
-        InlineFrameDebugdata::Override => emit_new_frame_debug_data_inline(ctx, pycode, w_globals),
+        InlineFrameDebugdata::Globals => {
+            let w_locals = ctx.const_ref(0);
+            emit_new_frame_debug_data_inline(ctx, pycode, w_globals, w_locals)
+        }
+        InlineFrameDebugdata::GlobalsAndLocals => {
+            emit_new_frame_debug_data_inline(ctx, pycode, w_globals, w_globals)
+        }
     };
     let debugdata_descr = crate::descr::pyframe_debugdata_descr();
     let debugdata_idx = debugdata_descr.index();
@@ -1586,11 +1589,12 @@ fn store_debugdata_field(ctx: &mut TraceCtx, obj: OpRef, descr: DescrRef, value:
 /// Trace-allocate a `FrameDebugData` whose fields match `FrameDebugData::init`
 /// (`pyframe.py FrameDebugData.__init__`) with `init_lineno = -1` (the
 /// lineno `set_w_globals` / `createframe_obj` pass to `getorcreatedebug`),
-/// except `w_globals` is `w_globals_op`.
+/// except `w_globals` is `w_globals_op` and `w_locals` is `w_locals_op`.
 pub fn emit_new_frame_debug_data_inline(
     ctx: &mut TraceCtx,
     _w_code: OpRef,
     w_globals_op: OpRef,
+    w_locals_op: OpRef,
 ) -> OpRef {
     use crate::descr::{
         frame_debug_data_alloc_size_descr, frame_debug_data_f_lineno_descr,
@@ -1615,7 +1619,7 @@ pub fn emit_new_frame_debug_data_inline(
         frame_debug_data_w_globals_descr(),
         w_globals_op,
     );
-    store_debugdata_field(ctx, new_op, frame_debug_data_w_locals_descr(), null_ref);
+    store_debugdata_field(ctx, new_op, frame_debug_data_w_locals_descr(), w_locals_op);
     store_debugdata_field(
         ctx,
         new_op,
@@ -1653,14 +1657,48 @@ pub fn emit_new_frame_debug_data_inline(
     new_op
 }
 
-/// Whether this frame stores PY_NULL `debugdata` or a `FrameDebugData`
-/// override for `w_globals`. `None` when either operand is not a constant
-/// Ref, so the namespace check cannot be decided.
-enum InlineFrameDebugdata {
-    Null,
-    Override,
+/// Pair the `debugdata` box recorded for `frame` with the block that its
+/// concrete frame holds.
+///
+/// # Safety
+/// `concrete` is null or a live frame.
+pub(crate) unsafe fn stamp_inline_frame_debugdata(
+    ctx: &mut TraceCtx,
+    frame: OpRef,
+    concrete: *const pyre_interpreter::PyFrame,
+) {
+    if concrete.is_null() {
+        return;
+    }
+    let debugdata = unsafe { (*concrete).debugdata };
+    let descr_idx = crate::descr::pyframe_debugdata_descr().index();
+    if let Some(op) = ctx.heapcache_getfield_cached(frame, descr_idx)
+        && !debugdata.is_null()
+        && !op.is_constant()
+    {
+        ctx.try_set_opref_concrete(
+            op,
+            majit_ir::Value::Ref(majit_ir::GcRef(debugdata as usize)),
+        );
+    }
 }
 
+/// What `PyFrame.__init__` stores into `debugdata`.
+enum InlineFrameDebugdata {
+    /// `code.frame_stores_global(w_globals)` is false and the code is
+    /// `CO_OPTIMIZED`: the class-level `None`.
+    Null,
+    /// The globals override alone.
+    Globals,
+    /// `initialize_frame_scopes` of code without `CO_OPTIMIZED` and
+    /// `CO_NEWLOCALS`: the locals mapping is the globals.
+    GlobalsAndLocals,
+}
+
+/// `None` when either operand is not a constant Ref, so the namespace check
+/// cannot be decided, and for `CO_NEWLOCALS` without `CO_OPTIMIZED`, whose
+/// `space.newdict(module=True)` is not recorded here. The compiler gives no
+/// code object that combination: a module and a class body have neither flag.
 fn inline_frame_debugdata_kind(
     ctx: &TraceCtx,
     pycode: OpRef,
@@ -1674,13 +1712,18 @@ fn inline_frame_debugdata_kind(
     if code.as_usize() == 0 || globals.as_usize() == 0 {
         return Some(InlineFrameDebugdata::Null);
     }
+    let flags = unsafe { (*(code.as_usize() as *const pyre_interpreter::pycode::PyCode)).co_flags };
+    if flags & pyre_interpreter::astcompiler::consts::CO_OPTIMIZED == 0 {
+        return (flags & pyre_interpreter::astcompiler::consts::CO_NEWLOCALS == 0)
+            .then_some(InlineFrameDebugdata::GlobalsAndLocals);
+    }
     let published = unsafe {
         pyre_interpreter::w_code_get_w_globals(code.as_usize() as pyre_object::PyObjectRef)
     };
     if published.is_null() || published as usize == globals.as_usize() {
         Some(InlineFrameDebugdata::Null)
     } else {
-        Some(InlineFrameDebugdata::Override)
+        Some(InlineFrameDebugdata::Globals)
     }
 }
 
