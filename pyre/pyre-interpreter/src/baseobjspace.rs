@@ -2003,12 +2003,9 @@ pub fn isinstance(obj: PyObjectRef, classinfo: PyObjectRef) -> Result<bool, PyEr
         // `space.lookup(w_klass_or_tuple, "__instancecheck__")`, which
         // is a metaclass-MRO lookup (`lookup_in_type(type(cls), …)`),
         // not `getattr(cls, …)`. The distinction matters for the
-        // weakproxy proxy_typedef_dict row: pyre's `getattr` runs the
-        // `force()` fast path at entry and would dereference the proxy
-        // before the typedef row ever gets a chance to fire. Going
-        // through `lookup_in_type` on `type(classinfo)` keeps the
-        // proxy's typedef wrapper installed via `proxy_typedef_dict`
-        // visible. For a real type object the metaclass is `type`, which
+        // weakproxy proxy_typedef_dict row: `getattr` on the proxy reads the
+        // referent, while `lookup_in_type` on `type(classinfo)` finds the
+        // wrapper `proxy_typedef_dict` installs. For a real type object the metaclass is `type`, which
         // carries an `__instancecheck__` slot, so an ordinary `isinstance(x,
         // C)` takes the descriptor call here rather than the
         // `p_recursive_isinstance_w` fall-through below; that slot is the one
@@ -16661,8 +16658,7 @@ pub fn setattr_str(obj: PyObjectRef, name: &str, value: PyObjectRef) -> PyResult
 /// not just this call, but on every later call with the same `(obj,
 /// name)` pair.
 ///
-/// The raise-path decision consults, in order: the weakref-proxy
-/// `force` (identity for a type receiver), the metaclass
+/// The raise-path decision consults, in order: the metaclass
 /// `__setattr__` / `__delattr__` resolution, the metaclass-MRO data
 /// descriptor walk for `name`, and finally `is_heaptype`.  Each input
 /// is frozen once the conditions below hold:
@@ -17811,25 +17807,38 @@ pub(crate) fn raiseattrerror(
     // `_PyObject_GenericSetAttrWithDict` appends the suffix on the store and
     // delete paths, where a receiver with no dict slot could not have held the
     // name, and only when `tp->tp_setattro == PyObject_GenericSetAttr`; a type
-    // with its own `__setattr__` (`setattr_if_not_from_object` is Some) gets
-    // the plain message. A read reports the plain form.
-    let no_dict_suffix = if site != AttrErrorSite::Get && no_dict_slot {
-        let generic_setattro = pyre_object::with_roots!(obj => {
-            match crate::typedef::r#type(obj) {
-                Some(w_type) => unsafe { setattr_if_not_from_object(w_type.as_ptr()) }.is_none(),
-                None => true,
-            }
-        });
-        if generic_setattro {
-            " and no __dict__ for setting new attributes"
-        } else {
-            ""
-        }
+    // with its own `__setattr__` or `__delattr__` gets the plain message. A
+    // read reports the plain form.
+    let has_suffix = site != AttrErrorSite::Get
+        && no_dict_slot
+        && (site == AttrErrorSite::Namespace
+            || pyre_object::with_roots!(obj => has_generic_setattro(obj)));
+    let no_dict_suffix = if has_suffix {
+        " and no __dict__ for setting new attributes"
     } else {
         ""
     };
     let message = format!("{subject} has no attribute '{name}'{no_dict_suffix}");
     PyError::attribute_error_with_context(message, obj, name)
+}
+
+/// `Py_TYPE(obj)->tp_setattro == PyObject_GenericSetAttr`: the type overrides
+/// neither `__setattr__` nor `__delattr__`, the two names that fill the slot.
+fn has_generic_setattro(obj: PyObjectRef) -> bool {
+    let Some(w_type) = crate::typedef::r#type(obj) else {
+        return true;
+    };
+    let w_type = w_type.as_ptr();
+    unsafe {
+        setattr_if_not_from_object(w_type).is_none()
+            && match (
+                lookup_in_type(w_type, "__delattr__"),
+                lookup_in_type(crate::typedef::w_object(), "__delattr__"),
+            ) {
+                (Some(own), Some(default)) => std::ptr::eq(own, default),
+                _ => true,
+            }
+    }
 }
 
 fn missing_attribute_subject(obj: PyObjectRef) -> String {
