@@ -11419,24 +11419,7 @@ impl CraneliftBackend {
 
 impl CraneliftMut {
     /// llmodel.py read_int_at_mem(gcref, ofs, size, sign).
-    ///
-    /// TODO: RPython's `llop.raw_load(STYPE, gcref, ofs)`
-    /// segfaults on a null `gcref`; the JIT relies on emitted guards
-    /// (`guard_nonnull`, `guard_class`, etc.) to filter null inputs
-    /// before reaching the helper. Cranelift currently calls this helper
-    /// from sites that occasionally pass `addr == 0` (fannkuch fails
-    /// when the guard is removed; dynasm's identical helper is null-
-    /// agnostic and works because dynasm's call sites always guard).
-    /// The convergence path is to audit cranelift's call sites and
-    /// either add the missing `addr != 0` guard at emit time or migrate
-    /// to a guarded helper variant; until then, the silent-zero return
-    /// shadows the missing guard. dynasm parity
-    /// (`runner.rs`'s `dynasm_typeid_subclass_range`) is
-    /// already RPython-orthodox.
     fn read_int_at_mem(addr: i64, offset: i64, size: usize, sign: bool, acquire: bool) -> i64 {
-        if addr == 0 {
-            return 0;
-        }
         unsafe {
             majit_backend::llmodel::read_int_at_mem(
                 addr as usize,
@@ -11449,12 +11432,7 @@ impl CraneliftMut {
     }
 
     /// llmodel.py write_int_at_mem(gcref, ofs, size, newvalue).
-    /// TODO: see `read_int_at_mem` above for the
-    /// null-guard rationale (cranelift call-site auditing required).
     fn write_int_at_mem(addr: i64, offset: i64, size: usize, newvalue: i64, release: bool) {
-        if addr == 0 {
-            return;
-        }
         unsafe {
             majit_backend::llmodel::write_int_at_mem(
                 addr as usize,
@@ -11467,23 +11445,13 @@ impl CraneliftMut {
     }
 
     /// llmodel.py read_float_at_mem(gcref, ofs).
-    /// TODO: see `read_int_at_mem` above for the
-    /// null-guard rationale.
     fn read_float_at_mem(addr: i64, offset: i64) -> f64 {
-        if addr == 0 {
-            return 0.0;
-        }
         let ptr = (addr as usize).wrapping_add(offset as usize);
         unsafe { (ptr as *const f64).read_unaligned() }
     }
 
     /// llmodel.py write_float_at_mem(gcref, ofs, newvalue).
-    /// TODO: see `read_int_at_mem` above for the
-    /// null-guard rationale.
     fn write_float_at_mem(addr: i64, offset: i64, newvalue: f64) {
-        if addr == 0 {
-            return;
-        }
         let ptr = (addr as usize).wrapping_add(offset as usize);
         unsafe { (ptr as *mut f64).write_unaligned(newvalue) }
     }
