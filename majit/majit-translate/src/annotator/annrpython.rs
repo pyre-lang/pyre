@@ -14,6 +14,7 @@
 use indexmap::{IndexMap, IndexSet};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -76,6 +77,129 @@ pub(crate) struct NotifyEntry {
     positions: IndexSet<PositionKey>,
 }
 
+/// Keys added and removed while one `annotated` scope is open.
+struct AnnotatedScope {
+    added: IndexSet<BlockKey>,
+    removed: IndexSet<BlockKey>,
+}
+
+/// `annotated` map plus the open scope's added/removed record.
+///
+/// Writes go through [`insert`](Self::insert), [`shift_remove`](Self::shift_remove)
+/// and [`evict`](Self::evict) so an open scope cannot miss a change.
+pub struct AnnotatedBlocks {
+    blocks: IndexMap<BlockKey, Option<GraphRef>>,
+    scope: Option<AnnotatedScope>,
+}
+
+impl AnnotatedBlocks {
+    pub fn new() -> Self {
+        Self {
+            blocks: IndexMap::new(),
+            scope: None,
+        }
+    }
+
+    /// True when `key` was in `annotated` at the current scope's entry.
+    pub fn was_annotated_at_entry(&self, key: &BlockKey) -> bool {
+        let Some(scope) = self.scope.as_ref() else {
+            return self.blocks.contains_key(key);
+        };
+        scope.removed.contains(key) || (self.blocks.contains_key(key) && !scope.added.contains(key))
+    }
+
+    pub fn insert(&mut self, key: BlockKey, value: Option<GraphRef>) -> Option<Option<GraphRef>> {
+        let absent = !self.blocks.contains_key(&key);
+        if absent
+            && let Some(scope) = self.scope.as_mut()
+            && !scope.removed.swap_remove(&key)
+        {
+            scope.added.insert(key.clone());
+        }
+        self.blocks.insert(key, value)
+    }
+
+    pub fn shift_remove(&mut self, key: &BlockKey) -> Option<Option<GraphRef>> {
+        let old = self.blocks.shift_remove(key);
+        if old.is_some()
+            && let Some(scope) = self.scope.as_mut()
+            && !scope.added.swap_remove(key)
+        {
+            scope.removed.insert(key.clone());
+        }
+        old
+    }
+
+    /// Install an empty scope and return the previous one.
+    fn open_scope(&mut self) -> Option<AnnotatedScope> {
+        self.scope.replace(AnnotatedScope {
+            added: IndexSet::new(),
+            removed: IndexSet::new(),
+        })
+    }
+
+    /// Restore `saved` and, when it is a scope, note this closed scope's
+    /// added keys as insertions and removed keys as removals in it.
+    ///
+    /// Runs for committed and uncommitted scopes alike: an outer scope
+    /// covers the changes made inside this one.
+    fn close_scope(&mut self, saved: Option<AnnotatedScope>) {
+        let closed = self.scope.take();
+        self.scope = saved;
+        if let Some(outer) = self.scope.as_mut()
+            && let Some(closed) = closed
+        {
+            for key in closed.added {
+                if !outer.removed.swap_remove(&key) {
+                    outer.added.insert(key);
+                }
+            }
+            for key in closed.removed {
+                if !outer.added.swap_remove(&key) {
+                    outer.removed.insert(key);
+                }
+            }
+        }
+    }
+
+    /// Remove `keys`, keep the order of the others, and note the removals.
+    pub fn evict(&mut self, keys: &IndexSet<BlockKey>) {
+        for key in keys {
+            if !self.blocks.contains_key(key) {
+                continue;
+            }
+            if let Some(scope) = self.scope.as_mut()
+                && !scope.added.swap_remove(key)
+            {
+                scope.removed.insert(key.clone());
+            }
+        }
+        shift_remove_present_keys(&mut self.blocks, keys);
+    }
+}
+
+impl Deref for AnnotatedBlocks {
+    type Target = IndexMap<BlockKey, Option<GraphRef>>;
+    fn deref(&self) -> &Self::Target {
+        &self.blocks
+    }
+}
+
+/// Remove a small key set from `map` without walking all of it.
+///
+/// Finds the lowest index of a present key, splits there, and extends
+/// with the kept tail entries in order. Does nothing when no key is present.
+fn shift_remove_present_keys<K, V>(map: &mut IndexMap<K, V>, keys: &IndexSet<K>)
+where
+    K: Eq + std::hash::Hash,
+{
+    let Some(start) = keys.iter().filter_map(|k| map.get_index_of(k)).min() else {
+        return;
+    };
+    let tail = map.split_off(start);
+    map.extend(tail.into_iter().filter(|(k, _)| !keys.contains(k)));
+}
+
 /// RPython `class RPythonAnnotator(object)` (annrpython.py).
 ///
 /// "Block annotator for RPython."
@@ -110,7 +234,7 @@ pub struct RPythonAnnotator {
     ///   * `self.annotated[block] == graph`: done.
     ///     Rust port models the two non-absent states as
     ///     `Option<GraphRef>`: `None = False`, `Some = graph`.
-    pub annotated: RefCell<IndexMap<BlockKey, Option<GraphRef>>>,
+    pub annotated: RefCell<AnnotatedBlocks>,
     /// Rust-side identity→BlockRef index. Upstream's `self.annotated`
     /// dict keys ARE the Python `Block` objects, so iterating the dict
     /// yields block references directly. The Rust `BlockKey` identity
@@ -447,7 +571,7 @@ impl Drop for DrainBlocksScope<'_> {
 /// In the dual-gate per-subject driver the guard additionally enforces
 /// session isolation: a subject that fails (and is Skipped to the legacy
 /// walker) must leave the shared annotator exactly as it found it.
-/// `annotated_at_entry` snapshots the `annotated` keyset at scope open;
+/// `annotated` records the keys added and removed while the scope is open;
 /// unless [`commit`](Self::commit) marks the drive successful, the drop
 /// evicts every block this subject added from `annotated` / `all_blocks`
 /// / `blocked_blocks`, except blocks whose graph is still in
@@ -477,7 +601,10 @@ pub(crate) struct AddedBlocksGuard<'a> {
     saved_class_attr_journal: Option<Option<ClassAttrJournal>>,
     saved_calltable_journal: Option<Option<CallTableJournal>>,
     saved_immutable_cache_journal: Option<Option<Vec<ImmutableCacheKey>>>,
-    annotated_at_entry: rustc_hash::FxHashSet<BlockKey>,
+    /// Previous `annotated` scope parked by
+    /// [`RPythonAnnotator::enter_added_blocks_scope`]. `None` for
+    /// [`RPythonAnnotator::complete_helpers`], which opens no scope.
+    saved_annotated_scope: Option<Option<AnnotatedScope>>,
     /// Length of the append-only `links_followed` `IndexMap` at scope entry.
     /// `flowin` records a link only after the block's ops bind
     /// (`annrpython.py` `flowin`: a `BlockedInference` on `simple_call`
@@ -700,13 +827,12 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
             ) {
                 // Drop only keys this subject added to `annotated`.
                 // `all_blocks` / `blocked_blocks` also hold blocks other
-                // subjects already committed; a blanket retain against
-                // `annotated_at_entry` would evict those too.
-                // `IndexMap::shift_remove` is O(n) per key, so one retain
-                // pass is the same rollback as the per-key loop.
+                // subjects already committed; evicting every key that was
+                // not present at entry would take those too.
                 let had_new = annotated
-                    .keys()
-                    .any(|k| !self.annotated_at_entry.contains(k));
+                    .scope
+                    .as_ref()
+                    .is_some_and(|s| !s.added.is_empty());
                 if had_new {
                     // `addpendingblock` keeps `fixed_graphs` because those
                     // graphs already hold low-level operations. Drop must
@@ -716,51 +842,41 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                     // `specialize_block` later validates against those
                     // annotations). `unpoison_failed_subject_callees`
                     // is the single unfix.
-                    let still_fixed: rustc_hash::FxHashSet<BlockKey> =
-                        match self.ann.fixed_graphs.try_borrow() {
-                            Ok(fixed) => annotated
-                                .iter()
-                                .filter_map(|(k, g)| {
-                                    if self.annotated_at_entry.contains(k) {
-                                        return None;
-                                    }
-                                    g.as_ref().and_then(|gr| {
-                                        fixed.contains_key(&GraphKey::of(gr)).then(|| k.clone())
+                    let evicted: IndexSet<BlockKey> = match self.ann.fixed_graphs.try_borrow() {
+                        Ok(fixed) => annotated
+                            .scope
+                            .as_ref()
+                            .map(|s| {
+                                s.added
+                                    .iter()
+                                    .filter(|k| {
+                                        !annotated
+                                            .blocks
+                                            .get(*k)
+                                            .and_then(Option::as_ref)
+                                            .is_some_and(|gr| fixed.contains_key(&GraphKey::of(gr)))
                                     })
-                                })
-                                .collect(),
-                            Err(_) => annotated
-                                .keys()
-                                .filter(|k| !self.annotated_at_entry.contains(*k))
-                                .cloned()
-                                .collect(),
-                        };
-                    all_blocks.retain(|k, block| {
-                        if self.annotated_at_entry.contains(k) || !annotated.contains_key(k) {
-                            return true;
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        Err(_) => IndexSet::new(),
+                    };
+                    for k in &evicted {
+                        if let Some(block) = all_blocks.get(k) {
+                            clear_block_bindings(block);
                         }
-                        if !still_fixed.is_empty() && still_fixed.contains(k) {
-                            return true;
-                        }
-                        clear_block_bindings(block);
-                        false
-                    });
-                    blocked_blocks.retain(|k, _| {
-                        self.annotated_at_entry.contains(k)
-                            || !annotated.contains_key(k)
-                            || (!still_fixed.is_empty() && still_fixed.contains(k))
-                    });
-                    annotated.retain(|k, _| {
-                        self.annotated_at_entry.contains(k)
-                            || (!still_fixed.is_empty() && still_fixed.contains(k))
-                    });
+                    }
+                    shift_remove_present_keys(&mut all_blocks, &evicted);
+                    shift_remove_present_keys(&mut blocked_blocks, &evicted);
+                    annotated.evict(&evicted);
                     // Subject scopes restore the parked queue exactly
                     // below; this retain is only for helper scopes.
                     if self.parked_pending.is_none()
                         && let Ok(mut pending) = self.ann.genpendingblocks.try_borrow_mut()
                     {
                         for g in pending.iter_mut() {
-                            g.retain(|k, _| self.annotated_at_entry.contains(k));
+                            g.retain(|k, _| annotated.was_annotated_at_entry(k));
                         }
                     }
                 }
@@ -777,6 +893,11 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                     *calls = parked_calls;
                 }
             }
+        }
+        if let Some(saved) = self.saved_annotated_scope.take()
+            && let Ok(mut annotated) = self.ann.annotated.try_borrow_mut()
+        {
+            annotated.close_scope(saved);
         }
         if let Some(saved) = self.saved.take() {
             *self.ann.added_blocks.borrow_mut() = saved;
@@ -946,7 +1067,7 @@ impl RPythonAnnotator {
             RPythonAnnotator {
                 translator: Rc::clone(&translator),
                 genpendingblocks: RefCell::new(vec![IndexMap::new()]),
-                annotated: RefCell::new(IndexMap::new()),
+                annotated: RefCell::new(AnnotatedBlocks::new()),
                 all_blocks: RefCell::new(IndexMap::new()),
                 added_blocks: RefCell::new(None),
                 subject_annotation_snapshots: RefCell::new(None),
@@ -1331,7 +1452,8 @@ impl RPythonAnnotator {
         // `finally` only restores `added_blocks` (annrpython.py),
         // never evicting blocks.  Pre-commit so the guard's
         // subject-isolation eviction (used by the dual-gate driver) stays
-        // inert here.
+        // inert here. Its blocks are charged to the enclosing annotated
+        // scope; this guard opens none.
         let _guard = AddedBlocksGuard {
             ann: self,
             saved: Some(saved),
@@ -1340,7 +1462,7 @@ impl RPythonAnnotator {
             saved_class_attr_journal: Some(saved_class_attr_journal),
             saved_calltable_journal: Some(saved_calltable_journal),
             saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
-            annotated_at_entry: rustc_hash::FxHashSet::default(),
+            saved_annotated_scope: None,
             links_followed_len_at_entry: 0,
             committed: std::cell::Cell::new(true),
             parked_pending: None,
@@ -1960,15 +2082,7 @@ impl RPythonAnnotator {
             .immutable_cache_journal
             .borrow_mut()
             .replace(Vec::new());
-        let annotated_at_entry: rustc_hash::FxHashSet<BlockKey> = {
-            let annotated = self.annotated.borrow();
-            let mut set = rustc_hash::FxHashSet::with_capacity_and_hasher(
-                annotated.len(),
-                Default::default(),
-            );
-            set.extend(annotated.keys().cloned());
-            set
-        };
+        let saved_annotated_scope = Some(self.annotated.borrow_mut().open_scope());
         let links_followed_len_at_entry = self.links_followed.borrow().len();
         AddedBlocksGuard {
             ann: self,
@@ -1978,7 +2092,7 @@ impl RPythonAnnotator {
             saved_class_attr_journal: Some(saved_class_attr_journal),
             saved_calltable_journal: Some(saved_calltable_journal),
             saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
-            annotated_at_entry,
+            saved_annotated_scope,
             links_followed_len_at_entry,
             committed: std::cell::Cell::new(false),
             parked_pending: None,
@@ -3749,6 +3863,7 @@ mod tests {
     use super::super::super::flowspace::model::{Block, ConstValue, FunctionGraph};
     use super::super::model::SomeInteger;
     use super::*;
+    use indexmap::{IndexMap, IndexSet};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -5066,6 +5181,92 @@ mod tests {
             !ann.genpendingblocks.borrow()[0].contains_key(&added_key),
             "this subject's pending key must be evicted"
         );
+    }
+
+    #[test]
+    fn annotated_scope_record_matches_a_key_snapshot() {
+        fn lcg(state: &mut u32) -> u32 {
+            *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *state
+        }
+
+        let holders: Vec<BlockRef> = (0..12)
+            .map(|i| Block::shared(vec![Hlvalue::Variable(Variable::named(format!("k{i}")))]))
+            .collect();
+        let keys: Vec<BlockKey> = holders.iter().map(BlockKey::of).collect();
+        let mut map = AnnotatedBlocks::new();
+        let mut model: IndexMap<BlockKey, Option<GraphRef>> = IndexMap::new();
+        let mut saved_scopes: Vec<Option<AnnotatedScope>> = Vec::new();
+        let mut snapshots: Vec<IndexSet<BlockKey>> = Vec::new();
+        let mut state = 1u32;
+
+        for _ in 0..240 {
+            let op = lcg(&mut state) % 5;
+            let ki = (lcg(&mut state) as usize) % keys.len();
+            match op {
+                0 => {
+                    let key = keys[ki].clone();
+                    map.insert(key.clone(), None);
+                    model.insert(key, None);
+                }
+                1 => {
+                    let key = &keys[ki];
+                    map.shift_remove(key);
+                    model.shift_remove(key);
+                }
+                2 => {
+                    let n = (lcg(&mut state) as usize) % 3 + 1;
+                    let mut evict = IndexSet::new();
+                    for j in 0..n {
+                        evict.insert(keys[(ki + j) % keys.len()].clone());
+                    }
+                    map.evict(&evict);
+                    for k in &evict {
+                        model.shift_remove(k);
+                    }
+                }
+                3 => {
+                    if saved_scopes.len() < 3 {
+                        snapshots.push(map.keys().cloned().collect());
+                        saved_scopes.push(map.open_scope());
+                    }
+                }
+                _ => {
+                    if let Some(saved) = saved_scopes.pop() {
+                        snapshots.pop();
+                        map.close_scope(saved);
+                    }
+                }
+            }
+
+            assert_eq!(
+                map.keys().cloned().collect::<Vec<_>>(),
+                model.keys().cloned().collect::<Vec<_>>(),
+            );
+            if let Some(snap) = snapshots.last() {
+                for key in &keys {
+                    assert_eq!(
+                        map.was_annotated_at_entry(key),
+                        snap.contains(key),
+                        "was_annotated_at_entry mismatch after op={op}"
+                    );
+                }
+            }
+        }
+
+        while let Some(saved) = saved_scopes.pop() {
+            snapshots.pop();
+            map.close_scope(saved);
+            assert_eq!(
+                map.keys().cloned().collect::<Vec<_>>(),
+                model.keys().cloned().collect::<Vec<_>>(),
+            );
+            if let Some(snap) = snapshots.last() {
+                for key in &keys {
+                    assert_eq!(map.was_annotated_at_entry(key), snap.contains(key));
+                }
+            }
+        }
     }
 
     #[test]
