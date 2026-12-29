@@ -24355,29 +24355,18 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
         value: i64,
         descr: &majit_ir::DescrRef,
     ) {
-        if array != 0 {
-            let (fo, fs, ft) = extract_interior_field_info(descr);
-            let is = descr
-                .as_interior_field_descr()
-                .map(|ifd| ifd.array_descr())
-                .map(|ad| ad.item_size())
-                .unwrap_or(fo + fs);
-            // `llmodel.py bh_setinteriorfield_gc_i` adds `arraydescr.basesize`.
-            let items_base = descr
-                .as_interior_field_descr()
-                .map(|ifd| ifd.array_descr().base_size())
-                .unwrap_or(0);
-            pyre_object::setinteriorfield(
-                array as *mut _,
-                items_base,
-                index,
-                fo,
-                fs,
-                is,
-                ft,
-                value,
-            );
-        }
+        assert!(
+            array != 0,
+            "bh_setinteriorfield_gc_i: null array; llmodel.py bh_setinteriorfield_gc_i writes unconditionally"
+        );
+        let (fo, fs, ft) = extract_interior_field_info(descr);
+        let ifd = descr
+            .as_interior_field_descr()
+            .expect("bh_setinteriorfield_gc_i: not an InteriorFieldDescr");
+        let is = ifd.array_descr().item_size();
+        // `llmodel.py bh_setinteriorfield_gc_i` adds `arraydescr.basesize`.
+        let items_base = ifd.array_descr().base_size();
+        pyre_object::setinteriorfield(array as *mut _, items_base, index, fo, fs, is, ft, value);
     }
 
     fn bh_setinteriorfield_gc_r(
@@ -24390,9 +24379,11 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
         // Same barrier obligation as `bh_setfield_gc_r` above: the `_i`
         // helper is a bare store, and the blackhole has no inline
         // `TRACK_YOUNG_PTRS` test in front of it.
-        if array != 0 {
-            majit_gc::gc_write_barrier(majit_ir::GcRef(array as usize));
-        }
+        assert!(
+            array != 0,
+            "bh_setinteriorfield_gc_r: null array; llmodel.py bh_setinteriorfield_gc_r writes unconditionally"
+        );
+        majit_gc::gc_write_barrier(majit_ir::GcRef(array as usize));
         self.bh_setinteriorfield_gc_i(array, index, value, descr);
         // llmodel.py `bh_setinteriorfield_gc_r` → :495
         // `write_ref_at_mem`: the ref store carries an implied write barrier

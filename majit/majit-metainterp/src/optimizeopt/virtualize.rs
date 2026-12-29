@@ -436,20 +436,20 @@ impl OptVirtualize {
                 if is_struct {
                     // virtualize.py:31: assert clear
                     debug_assert!(matches!(op.opcode, OpCode::NewArrayClear));
-                    // info.py:645: lgt = len(descr.get_all_fielddescrs())
-                    let fielddescrs: Vec<DescrRef> = descr
+                    // info.py ArrayStructInfo: lgt = len(descr.get_all_fielddescrs())
+                    let fielddescrs = descr
                         .as_array_descr()
                         .and_then(|ad| ad.get_all_interiorfielddescrs())
-                        .map(|fds| fds.to_vec())
-                        .unwrap_or_default();
+                        .expect(
+                            "ArrayStructInfo: array-of-structs descr without all_interiorfielddescrs",
+                        );
                     let lgt = fielddescrs.len();
-                    // info.py:648: self._items = [None] * (size * lgt)
+                    // info.py ArrayStructInfo: self._items = [None] * (size * lgt)
                     let element_fields = (0..size as usize)
                         .map(|_| (0..lgt as u32).map(|j| (j, Operand::None)).collect())
                         .collect();
                     let vinfo = ArrayStructInfo {
                         descr: (*descr).clone(),
-                        fielddescrs,
                         element_fields,
                         last_guard_pos: -1,
                         avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),

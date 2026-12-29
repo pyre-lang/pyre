@@ -2310,7 +2310,7 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
                     // Same list `visit_varraystruct` snapshots: ArrayDescr
                     // `get_all_fielddescrs` is `all_interiorfielddescrs`
                     // (`info.py ArrayStructInfo.visitor_dispatch_virtual_type`).
-                    let fielddescrs = varraystruct_visitor_fielddescrs(&vi.descr, &vi.fielddescrs);
+                    let fielddescrs = vi.all_fielddescrs();
                     Some(majit_ir::VirtualFieldsInfo {
                         descr: Some(vi.descr.clone()),
                         known_class: None,
@@ -2426,20 +2426,6 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
 /// itself.
 struct RdVirtualInfoBuilder;
 
-/// `info.py ArrayStructInfo.visitor_dispatch_virtual_type` hands
-/// `descr.get_all_fielddescrs()` (ArrayDescr: `all_interiorfielddescrs`)
-/// to `visit_varraystruct`. Fall back to the cached list when the array
-/// descr has not published interiors yet.
-fn varraystruct_visitor_fielddescrs<'a>(
-    arraydescr: &'a majit_ir::DescrRef,
-    fallback: &'a [majit_ir::DescrRef],
-) -> &'a [majit_ir::DescrRef] {
-    arraydescr
-        .as_array_descr()
-        .and_then(|ad| ad.get_all_interiorfielddescrs())
-        .unwrap_or(fallback)
-}
-
 /// Storage slot for a visitor fielddescr. `visit_varraystruct` unwraps
 /// `InteriorFieldDescr`; SETFIELD / SETINTERIORFIELD key `_fields` by
 /// `parent_list_slot` of that inner `FieldDescr`.
@@ -2496,7 +2482,6 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
     fn visit_virtual(
         &mut self,
         descr: &majit_ir::DescrRef,
-        _fielddescr_indices: &[u32],
         fielddescrs: &[majit_ir::DescrRef],
     ) -> Self::VInfo {
         let sd = descr.as_size_descr();
@@ -2517,7 +2502,6 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
     fn visit_vstruct(
         &mut self,
         typedescr: &majit_ir::DescrRef,
-        _fielddescr_indices: &[u32],
         fielddescrs: &[majit_ir::DescrRef],
     ) -> Self::VInfo {
         let sd = typedescr.as_size_descr();
@@ -2561,18 +2545,12 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
         &mut self,
         arraydescr: &majit_ir::DescrRef,
         length: usize,
-        _fielddescr_indices: &[u32],
         fielddescrs: &[majit_ir::DescrRef],
     ) -> Self::VInfo {
-        // info.py ArrayStructInfo.visitor_dispatch_virtual_type hands
-        // descr.get_all_fielddescrs() (all_interiorfielddescrs); fall
-        // back to the variant's cached fielddescrs when descr lacks it.
-        let canonical_fielddescrs: Vec<majit_ir::DescrRef> =
-            varraystruct_visitor_fielddescrs(arraydescr, fielddescrs).to_vec();
         Some(majit_ir::RdVirtualInfo::VArrayStructInfo {
             arraydescr: arraydescr.clone(),
             size: length,
-            fielddescrs: canonical_fielddescrs,
+            fielddescrs: fielddescrs.to_vec(),
             fieldnums: Vec::new(),
         })
     }
@@ -11048,7 +11026,7 @@ mod rd_virtual_info_builder_tests {
         });
 
         let Some(majit_ir::RdVirtualInfo::VirtualInfo { fielddescrs, .. }) =
-            builder.visit_virtual(&size_descr, &[], &[field0.clone(), field1.clone()])
+            builder.visit_virtual(&size_descr, &[field0.clone(), field1.clone()])
         else {
             panic!("expected VirtualInfo");
         };
@@ -11089,11 +11067,9 @@ mod rd_virtual_info_builder_tests {
             is_pointer: false,
         });
 
-        let Some(majit_ir::RdVirtualInfo::VirtualInfo { fielddescrs, .. }) = builder.visit_virtual(
-            &size_descr,
-            &[],
-            &[pointer_as_int.clone(), true_int.clone()],
-        ) else {
+        let Some(majit_ir::RdVirtualInfo::VirtualInfo { fielddescrs, .. }) =
+            builder.visit_virtual(&size_descr, &[pointer_as_int.clone(), true_int.clone()])
+        else {
             panic!("expected VirtualInfo");
         };
         let fd0 = fielddescrs[0]
@@ -11109,7 +11085,7 @@ mod rd_virtual_info_builder_tests {
         assert_eq!(fd1.offset(), 16);
 
         let Some(majit_ir::RdVirtualInfo::VStructInfo { fielddescrs, .. }) =
-            builder.visit_vstruct(&struct_descr, &[], &[pointer_as_int, true_int])
+            builder.visit_vstruct(&struct_descr, &[pointer_as_int, true_int])
         else {
             panic!("expected VStructInfo");
         };
@@ -11408,7 +11384,7 @@ mod rd_virtual_info_builder_tests {
             vec![int_fd.clone() as DescrRef, ref_fd.clone() as DescrRef];
         let mut builder = RdVirtualInfoBuilder;
         let Some(majit_ir::RdVirtualInfo::VirtualInfo { fielddescrs, .. }) =
-            builder.visit_virtual(&visitor, &[], &visitor_descrs)
+            builder.visit_virtual(&visitor, &visitor_descrs)
         else {
             panic!("expected VirtualInfo");
         };
@@ -11476,7 +11452,7 @@ mod rd_virtual_info_builder_tests {
         let mut builder = RdVirtualInfoBuilder;
         let visitor_descrs: Vec<DescrRef> = vec![ref_fd.clone() as DescrRef];
         let Some(majit_ir::RdVirtualInfo::VirtualInfo { fielddescrs, .. }) =
-            builder.visit_virtual(&visitor, &[], &visitor_descrs)
+            builder.visit_virtual(&visitor, &visitor_descrs)
         else {
             panic!("expected VirtualInfo");
         };
@@ -11521,7 +11497,6 @@ mod rd_virtual_info_builder_tests {
             &virtual_box,
             PtrInfo::VirtualArrayStruct(crate::optimizeopt::info::ArrayStructInfo {
                 descr: arraydescr.clone(),
-                fielddescrs: vec![int_ifd.clone(), ref_ifd.clone()],
                 element_fields: vec![elem],
                 last_guard_pos: -1,
                 avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
@@ -11538,7 +11513,7 @@ mod rd_virtual_info_builder_tests {
 
         let mut builder = RdVirtualInfoBuilder;
         let Some(majit_ir::RdVirtualInfo::VArrayStructInfo { fielddescrs, .. }) =
-            builder.visit_varraystruct(&arraydescr, 1, &[], &[int_ifd, ref_ifd])
+            builder.visit_varraystruct(&arraydescr, 1, &[int_ifd, ref_ifd])
         else {
             panic!("expected VArrayStructInfo");
         };
@@ -11677,7 +11652,7 @@ mod rd_virtual_info_builder_tests {
         ];
         let mut builder = RdVirtualInfoBuilder;
         let Some(majit_ir::RdVirtualInfo::VirtualInfo { fielddescrs, .. }) =
-            builder.visit_virtual(&visitor, &[], &visitor_descrs)
+            builder.visit_virtual(&visitor, &visitor_descrs)
         else {
             panic!("expected VirtualInfo");
         };

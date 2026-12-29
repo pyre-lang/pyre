@@ -1141,27 +1141,14 @@ impl OptRewrite {
             }
             // rewrite.py:628-629: all_fdescrs = arraydescr.get_all_fielddescrs()
             // → all_interiorfielddescrs in descr.py.
-            let all_fdescr_indices: Vec<u32> = arraydescr
+            let Some(all_fdescrs) = arraydescr
                 .as_array_descr()
                 .and_then(|ad| ad.get_all_interiorfielddescrs())
-                .map(|fds| fds.iter().map(|d| d.index()).collect())
-                .or_else(|| {
-                    // Fallback: get from virtual's metadata
-                    ctx.peek_ptr_info(&source_b).and_then(|info| match info {
-                        crate::optimizeopt::info::PtrInfo::VirtualArrayStruct(v) => {
-                            if v.fielddescrs.is_empty() {
-                                None
-                            } else {
-                                Some(v.fielddescrs.iter().map(|d| d.index()).collect())
-                            }
-                        }
-                        _ => None,
-                    })
-                })
-                .unwrap_or_default();
-            if all_fdescr_indices.is_empty() {
+            else {
+                // rewrite.py: `if all_fdescrs is None: return False`
                 return false;
-            }
+            };
+            let all_fdescr_indices: Vec<u32> = all_fdescrs.iter().map(|d| d.index()).collect();
             // rewrite.py: copy interior fields element by element.
             // `source_info.getinteriorfield_virtual` reads the stored box,
             // including `None` for a cleared slot, and

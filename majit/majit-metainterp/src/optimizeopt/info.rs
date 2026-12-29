@@ -1047,30 +1047,22 @@ impl PtrInfoExt for PtrInfo {
             // the visitor now rebuilds the full descriptor-order slot list so
             // resume.py can pair `fielddescrs` and `fieldnums` 1:1 again.
             PtrInfo::Virtual(info) => {
-                let indices: Vec<u32> = info.fields.iter().map(|(fi, _)| *fi).collect();
                 let fielddescrs = self.all_fielddescrs_from_descr();
-                Some(visitor.visit_virtual(&info.descr, &indices, &fielddescrs))
+                Some(visitor.visit_virtual(&info.descr, &fielddescrs))
             }
             // info.py StructPtrInfo.visitor_dispatch_virtual_type
             PtrInfo::VirtualStruct(info) => {
-                let indices: Vec<u32> = info.fields.iter().map(|(fi, _)| *fi).collect();
                 let fielddescrs = self.all_fielddescrs_from_descr();
-                Some(visitor.visit_vstruct(&info.descr, &indices, &fielddescrs))
+                Some(visitor.visit_vstruct(&info.descr, &fielddescrs))
             }
             // info.py ArrayPtrInfo.visitor_dispatch_virtual_type
             PtrInfo::VirtualArray(info) => Some(visitor.visit_varray(&info.descr, info.clear)),
             // info.py ArrayStructInfo.visitor_dispatch_virtual_type.
-            // The visitor consumes the canonical `fielddescrs` ordering; the
-            // compatibility indices are the same descriptor-order slot numbers.
-            PtrInfo::VirtualArrayStruct(info) => {
-                let indices: Vec<u32> = (0..info.fielddescrs.len()).map(|i| i as u32).collect();
-                Some(visitor.visit_varraystruct(
-                    &info.descr,
-                    info.element_fields.len(),
-                    &indices,
-                    &info.fielddescrs,
-                ))
-            }
+            PtrInfo::VirtualArrayStruct(info) => Some(visitor.visit_varraystruct(
+                &info.descr,
+                info.element_fields.len(),
+                info.all_fielddescrs(),
+            )),
             // info.py RawBufferPtrInfo.visitor_dispatch_virtual_type
             PtrInfo::VirtualRawBuffer(info) => Some(visitor.visit_vrawbuffer(
                 info.func,
@@ -1656,14 +1648,10 @@ fn force_box_emit(
             // at this box must see the non-virtual array.
             ctx.set_ptr_info(&Operand::from_bound_op(&alloc_rc), preserved);
 
-            // info.py:672: fielddescrs = op.getdescr().get_all_fielddescrs()
-            let fielddescrs: Vec<majit_ir::DescrRef> = vinfo
-                .descr
-                .as_array_descr()
-                .and_then(|ad| ad.get_all_interiorfielddescrs())
-                .map(|fds| fds.to_vec())
-                .unwrap_or_else(|| vinfo.fielddescrs.clone());
+            // info.py ArrayStructInfo._force_elements:
+            // fielddescrs = op.getdescr().get_all_fielddescrs()
             let element_fields = std::mem::take(&mut vinfo.element_fields);
+            let fielddescrs = vinfo.all_fielddescrs();
             // info.py:673-684:
             //   for index in range(self.length):
             //       for fielddescr in fielddescrs:
@@ -2407,18 +2395,22 @@ mod tests {
     fn test_force_virtual_array_struct_keeps_array_info() {
         let descr = byte_array_descr(true);
         let length = 2usize;
+        let field: DescrRef = Arc::new(ForceFieldDescr {
+            offset: 0,
+            field_size: 8,
+            field_type: Type::Int,
+            name: "real",
+        });
+        descr
+            .as_array_descr()
+            .expect("byte_array_descr is an ArrayDescr")
+            .set_all_interiorfielddescrs(vec![field]);
         let mut info = PtrInfo::VirtualArrayStruct(ArrayStructInfo {
             descr: descr.clone(),
             element_fields: vec![
                 majit_ir::ptr_info::VirtualFieldList::new(),
                 majit_ir::ptr_info::VirtualFieldList::new(),
             ],
-            fielddescrs: vec![Arc::new(ForceFieldDescr {
-                offset: 0,
-                field_size: 8,
-                field_type: Type::Int,
-                name: "real",
-            })],
             last_guard_pos: -1,
             avpi: AbstractVirtualPtrInfo::new(),
         });

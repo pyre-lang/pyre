@@ -346,13 +346,20 @@ pub struct ArrayStructInfo {
     pub descr: DescrRef,
     /// Per-element fields: outer Vec = elements, inner list = (field_descr_index, value_opref).
     pub element_fields: Vec<VirtualFieldList>,
-    /// resume.py VArrayStructInfo.fielddescrs — InteriorFieldDescr per field.
-    /// Used by _number_virtuals to extract item_size/field_offset/field_size.
-    pub fielddescrs: Vec<DescrRef>,
     /// info.py:91-92
     pub last_guard_pos: i32,
     /// info.py `_cached_vinfo` — see AbstractVirtualPtrInfo.
     pub avpi: AbstractVirtualPtrInfo,
+}
+
+impl ArrayStructInfo {
+    /// info.py ArrayStructInfo: self.descr.get_all_fielddescrs()
+    pub fn all_fielddescrs(&self) -> &[DescrRef] {
+        self.descr
+            .as_array_descr()
+            .and_then(|ad| ad.get_all_interiorfielddescrs())
+            .expect("ArrayStructInfo: array-of-structs descr without all_interiorfielddescrs")
+    }
 }
 
 /// info.py:RawSlicePtrInfo — alias view into a parent virtual raw buffer.
