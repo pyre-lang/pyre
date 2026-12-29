@@ -14560,13 +14560,14 @@ fn lower_unstructured_body(
                 &lo.checked_arith_ok_or_else_sites,
             )
         };
-        // The unsigned checked-arith rewrite (`front::checked_arith_uint`) runs
-        // AFTER `checked_arith`: a signed match-shape site the first pass
-        // already rewrote is now a `*_ovf` BinOp producer (skipped by the "the
-        // producer must still be the `Call`" gate), so the two passes never
-        // fight over a site.  It replaces each residual in place with native
-        // `uint_mul_high` / `uint_lt` overflow tests and a Some/None diamond.
-        // The existing reachability-sweep gate covers the new arm edges.
+        // The unsigned and narrow-signed checked-arith rewrite
+        // (`front::checked_arith_uint`) runs AFTER `checked_arith`: a signed
+        // match-shape site the first pass already rewrote is now a `*_ovf`
+        // BinOp producer (skipped by the "the producer must still be the
+        // `Call`" gate), so the two passes never fight over a site.  It
+        // replaces each residual in place with native overflow tests and a
+        // Some/None diamond.  The existing reachability-sweep gate covers the
+        // new arm edges.
         let checked_arith_uint_rewritten = if lo.checked_arith_uint_sites.is_empty() {
             0
         } else {

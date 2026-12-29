@@ -12760,10 +12760,12 @@ impl<'a> Lowering<'a> {
         }
         // Capture UNSIGNED `checked_{add,sub,mul}()` results (`Option<T>`)
         // for the native-overflow rewiring pass (`front::checked_arith_uint`).
-        // Signed arithmetic stays on `front::checked_arith` (→ `*_ovf` +
-        // OverflowError); unsigned has no signed-overflow op, so it lowers
-        // to `uint_mul_high` / `uint_lt` (bank) or `uint_gt(result, max)`
-        // (narrower than the JIT int bank) + a virtualized `Option`.  The
+        // Signed arithmetic of the bank's width stays on
+        // `front::checked_arith` (→ `*_ovf` + OverflowError); unsigned has
+        // no signed-overflow op, so it lowers to `uint_mul_high` /
+        // `uint_lt` (bank) or `uint_gt(result, max)` (narrower than the JIT
+        // int bank) + a virtualized `Option`.  A signed atom narrower than
+        // the bank joins it with an `int_signext` test.  The
         // operand-signedness gate lives here because the operand types are
         // only in hand at the call site.
         //
@@ -12790,34 +12792,44 @@ impl<'a> Lowering<'a> {
                 crate::front::result_exc::tyref_option_payload(dest_class_ty, self.llbc).or_else(
                     || crate::front::result_exc::tyref_option_payload(&call.dest.ty, self.llbc),
                 );
-            let dest_atom = dest_payload
-                .as_ref()
-                .and_then(|ty| self.tyref_literal_uint_atom(ty));
             let peel0 = first_arg_ty
                 .as_ref()
                 .and_then(|ty| self.tyref_peel_ref_to_pointee(ty));
             let peel1 = second_arg_ty
                 .as_ref()
                 .and_then(|ty| self.tyref_peel_ref_to_pointee(ty));
-            let op0 = first_arg_ty
+            // Each operand's own type, then its pointee.
+            let operands = [
+                [first_arg_ty.as_ref(), peel0.as_ref()],
+                [second_arg_ty.as_ref(), peel1.as_ref()],
+            ];
+            let dest_uint = dest_payload
                 .as_ref()
-                .and_then(|ty| self.tyref_literal_uint_atom(ty))
-                .or_else(|| {
-                    peel0
-                        .as_ref()
-                        .and_then(|ty| self.tyref_literal_uint_atom(ty))
-                });
-            let op1 = second_arg_ty
+                .and_then(|ty| self.tyref_literal_uint_atom(ty));
+            let uint_operands = operands.map(|tys| {
+                tys.into_iter()
+                    .flatten()
+                    .find_map(|ty| self.tyref_literal_uint_atom(ty))
+            });
+            let dest_int = dest_payload
                 .as_ref()
-                .and_then(|ty| self.tyref_literal_uint_atom(ty))
-                .or_else(|| {
-                    peel1
-                        .as_ref()
-                        .and_then(|ty| self.tyref_literal_uint_atom(ty))
-                });
-            if let Some(bits) =
-                crate::front::checked_arith_uint::checked_uint_atom(dest_atom, [op0, op1])
-            {
+                .and_then(|ty| self.tyref_literal_int_atom(ty));
+            let int_operands = operands.map(|tys| {
+                tys.into_iter()
+                    .flatten()
+                    .find_map(|ty| self.tyref_literal_int_atom(ty))
+            });
+            let width =
+                crate::front::checked_arith_uint::checked_uint_atom(dest_uint, uint_operands)
+                    .map(|bits| (bits, false))
+                    .or_else(|| {
+                        crate::front::checked_arith_uint::checked_narrow_sint_atom(
+                            dest_int,
+                            int_operands,
+                        )
+                        .map(|bits| (bits, true))
+                    });
+            if let Some((bits, signed)) = width {
                 if let Some(option) = self.resolve_checked_arith_option(
                     dest_class_ty,
                     dest_payload.as_ref(),
@@ -12828,6 +12840,7 @@ impl<'a> Lowering<'a> {
                             opt: result_var.clone(),
                             option,
                             bits,
+                            signed,
                         },
                     );
                 }
