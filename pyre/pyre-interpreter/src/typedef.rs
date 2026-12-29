@@ -24305,60 +24305,68 @@ fn int_as_plain_int(args: &[PyObjectRef]) -> PyObjectRef {
 // type-slot computations, not the operator-level dispatch — a slot wired
 // to the operator would re-enter it when the other operand is a numeric
 // subclass that overrides the special method, and recurse without bound.
-macro_rules! int_binop_fwd {
-    ($name:ident, $op:path) => {
-        fn $name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-            crate::type_methods::arity_slot(args, 1)?;
-            if unsafe { pyre_object::pyobject::is_int_or_long(args[1]) } {
-                $op(args[0], args[1])
-            } else {
-                Ok(pyre_object::w_not_implemented())
+
+/// A `descr_*` binop of `intobject.py W_AbstractIntObject`, `floatobject.py
+/// W_FloatObject` or `complexobject.py W_ComplexObject`: the
+/// `BuiltinCode2.fastfunc_2` body with its unwrap_spec receiver check, and the
+/// argument-array entry in front of it.
+macro_rules! number_binop {
+    (
+        $name:ident, $ty:literal, $dunder:literal,
+        |$w_self:ident, $w_other:ident| $is_self:expr, $is_operand:expr => $result:expr
+    ) => {
+        paste::paste! {
+            pub fn [<__majit_fastfunc_2_ $name>](
+                $w_self: PyObjectRef,
+                $w_other: PyObjectRef,
+            ) -> Result<PyObjectRef, crate::PyError> {
+                if !$is_self {
+                    return crate::gateway::receiver_mismatch($ty, $dunder, Some($w_self));
+                }
+                if $is_operand {
+                    $result
+                } else {
+                    Ok(pyre_object::w_not_implemented())
+                }
             }
+
+            fn $name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+                crate::type_methods::arity_slot(args, 1)?;
+                [<__majit_fastfunc_2_ $name>](args[0], args[1])
+            }
+
+            crate::builtin_fastfunc_2_descriptor!(
+                [<__majit_builtin_fastfunc_2_target_ $name>],
+                [<__majit_fastfunc_2_ $name>]
+            );
         }
+    };
+}
+macro_rules! int_binop_fwd {
+    ($name:ident, $dunder:literal, $op:path) => {
+        number_binop!(
+            $name,
+            "int",
+            $dunder,
+            |w_self, w_other| unsafe { pyre_object::pyobject::is_int_or_long(w_self) }, unsafe { pyre_object::pyobject::is_int_or_long(w_other) } => $op(w_self, w_other)
+        );
     };
 }
 macro_rules! int_binop_rev {
-    ($name:ident, $op:path) => {
-        fn $name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-            crate::type_methods::arity_slot(args, 1)?;
-            if unsafe { pyre_object::pyobject::is_int_or_long(args[1]) } {
-                $op(args[1], args[0])
-            } else {
-                Ok(pyre_object::w_not_implemented())
-            }
-        }
+    ($name:ident, $dunder:literal, $op:path) => {
+        number_binop!(
+            $name,
+            "int",
+            $dunder,
+            |w_self, w_other| unsafe { pyre_object::pyobject::is_int_or_long(w_self) }, unsafe { pyre_object::pyobject::is_int_or_long(w_other) } => $op(w_other, w_self)
+        );
     };
 }
-macro_rules! float_binop_fwd {
-    ($name:ident, $op:path) => {
-        fn $name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-            crate::type_methods::arity_slot(args, 1)?;
-            let b = args[1];
-            if unsafe {
-                pyre_object::pyobject::is_float(b) || pyre_object::pyobject::is_int_or_long(b)
-            } {
-                $op(args[0], b)
-            } else {
-                Ok(pyre_object::w_not_implemented())
-            }
-        }
-    };
+/// The operands `W_FloatObject._to_float` converts.
+fn float_binop_operand(b: PyObjectRef) -> bool {
+    unsafe { pyre_object::pyobject::is_float(b) || pyre_object::pyobject::is_int_or_long(b) }
 }
-macro_rules! float_binop_rev {
-    ($name:ident, $op:path) => {
-        fn $name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-            crate::type_methods::arity_slot(args, 1)?;
-            let b = args[1];
-            if unsafe {
-                pyre_object::pyobject::is_float(b) || pyre_object::pyobject::is_int_or_long(b)
-            } {
-                $op(b, args[0])
-            } else {
-                Ok(pyre_object::w_not_implemented())
-            }
-        }
-    };
-}
+/// The operands `W_ComplexObject._to_complex` converts.
 fn complex_binop_operand(b: PyObjectRef) -> bool {
     unsafe {
         pyre_object::is_complex(b)
@@ -24367,73 +24375,132 @@ fn complex_binop_operand(b: PyObjectRef) -> bool {
             || pyre_object::is_bool(b)
     }
 }
+macro_rules! float_binop_fwd {
+    ($name:ident, $dunder:literal, $op:path) => {
+        number_binop!(
+            $name,
+            "float",
+            $dunder,
+            |w_self, w_other| unsafe { pyre_object::pyobject::is_float(w_self) }, float_binop_operand(w_other) => $op(w_self, w_other)
+        );
+    };
+}
+macro_rules! float_binop_rev {
+    ($name:ident, $dunder:literal, $op:path) => {
+        number_binop!(
+            $name,
+            "float",
+            $dunder,
+            |w_self, w_other| unsafe { pyre_object::pyobject::is_float(w_self) }, float_binop_operand(w_other) => $op(w_other, w_self)
+        );
+    };
+}
 macro_rules! complex_binop_fwd {
-    ($name:ident, $op:path) => {
-        fn $name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-            crate::type_methods::arity_slot(args, 1)?;
-            if complex_binop_operand(args[1]) {
-                $op(args[0], args[1])
-            } else {
-                Ok(pyre_object::w_not_implemented())
-            }
-        }
+    ($name:ident, $dunder:literal, $op:path) => {
+        number_binop!(
+            $name,
+            "complex",
+            $dunder,
+            |w_self, w_other| unsafe { pyre_object::is_complex(w_self) }, complex_binop_operand(w_other) => $op(w_self, w_other)
+        );
     };
 }
 macro_rules! complex_binop_rev {
-    ($name:ident, $op:path) => {
-        fn $name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-            crate::type_methods::arity_slot(args, 1)?;
-            if complex_binop_operand(args[1]) {
-                $op(args[1], args[0])
-            } else {
-                Ok(pyre_object::w_not_implemented())
-            }
+    ($name:ident, $dunder:literal, $op:path) => {
+        number_binop!(
+            $name,
+            "complex",
+            $dunder,
+            |w_self, w_other| unsafe { pyre_object::is_complex(w_self) }, complex_binop_operand(w_other) => $op(w_other, w_self)
+        );
+    };
+}
+
+/// Install [`number_binop!`] methods. Each `fastfunc_2` is stored as a function
+/// constant, so the annotator sees every member of that field's function set.
+macro_rules! put_number_binops {
+    ($ns_slot:ident, $make:path, $(($dunder:literal, $name:ident)),+ $(,)?) => {
+        paste::paste! {
+            $(
+                let method = $make($dunder, $name, 2);
+                crate::gateway::builtin_function_set_fastfunc_2(
+                    method,
+                    [<__majit_fastfunc_2_ $name>],
+                );
+                unsafe { crate::__pyre_put_new!($ns_slot, $dunder, method) };
+            )+
         }
     };
 }
 
-int_binop_fwd!(int_dunder_add, crate::objspace::descroperation::add_builtin);
-int_binop_rev!(
-    int_dunder_radd,
+int_binop_fwd!(
+    int_dunder_add,
+    "__add__",
     crate::objspace::descroperation::add_builtin
 );
-int_binop_fwd!(int_dunder_sub, crate::objspace::descroperation::sub_builtin);
 int_binop_rev!(
-    int_dunder_rsub,
+    int_dunder_radd,
+    "__radd__",
+    crate::objspace::descroperation::add_builtin
+);
+int_binop_fwd!(
+    int_dunder_sub,
+    "__sub__",
     crate::objspace::descroperation::sub_builtin
 );
-int_binop_fwd!(int_dunder_mul, crate::objspace::descroperation::mul_builtin);
+int_binop_rev!(
+    int_dunder_rsub,
+    "__rsub__",
+    crate::objspace::descroperation::sub_builtin
+);
+int_binop_fwd!(
+    int_dunder_mul,
+    "__mul__",
+    crate::objspace::descroperation::mul_builtin
+);
 int_binop_rev!(
     int_dunder_rmul,
+    "__rmul__",
     crate::objspace::descroperation::mul_builtin
 );
 int_binop_fwd!(
     int_dunder_truediv,
+    "__truediv__",
     crate::objspace::descroperation::truediv_builtin
 );
 int_binop_rev!(
     int_dunder_rtruediv,
+    "__rtruediv__",
     crate::objspace::descroperation::truediv_builtin
 );
 int_binop_fwd!(
     int_dunder_floordiv,
+    "__floordiv__",
     crate::objspace::descroperation::floordiv_builtin
 );
 int_binop_rev!(
     int_dunder_rfloordiv,
+    "__rfloordiv__",
     crate::objspace::descroperation::floordiv_builtin
 );
-int_binop_fwd!(int_dunder_mod, crate::objspace::descroperation::mod_builtin);
+int_binop_fwd!(
+    int_dunder_mod,
+    "__mod__",
+    crate::objspace::descroperation::mod_builtin
+);
 int_binop_rev!(
     int_dunder_rmod,
+    "__rmod__",
     crate::objspace::descroperation::mod_builtin
 );
 int_binop_fwd!(
     int_dunder_divmod,
+    "__divmod__",
     crate::objspace::descroperation::divmod_builtin
 );
 int_binop_rev!(
     int_dunder_rdivmod,
+    "__rdivmod__",
     crate::objspace::descroperation::divmod_builtin
 );
 /// `int.__rpow__(self, base[, mod])` — the reflected slot accepts an
@@ -24460,30 +24527,52 @@ fn int_dunder_rpow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
 }
 int_binop_fwd!(
     int_dunder_lshift,
+    "__lshift__",
     crate::objspace::descroperation::lshift_builtin
 );
 int_binop_rev!(
     int_dunder_rlshift,
+    "__rlshift__",
     crate::objspace::descroperation::lshift_builtin
 );
 int_binop_fwd!(
     int_dunder_rshift,
+    "__rshift__",
     crate::objspace::descroperation::rshift_builtin
 );
 int_binop_rev!(
     int_dunder_rrshift,
+    "__rrshift__",
     crate::objspace::descroperation::rshift_builtin
 );
-int_binop_fwd!(int_dunder_and, crate::objspace::descroperation::and_builtin);
-int_binop_rev!(
-    int_dunder_rand,
+int_binop_fwd!(
+    int_dunder_and,
+    "__and__",
     crate::objspace::descroperation::and_builtin
 );
-int_binop_fwd!(int_dunder_or, crate::objspace::descroperation::or_builtin);
-int_binop_rev!(int_dunder_ror, crate::objspace::descroperation::or_builtin);
-int_binop_fwd!(int_dunder_xor, crate::objspace::descroperation::xor_builtin);
+int_binop_rev!(
+    int_dunder_rand,
+    "__rand__",
+    crate::objspace::descroperation::and_builtin
+);
+int_binop_fwd!(
+    int_dunder_or,
+    "__or__",
+    crate::objspace::descroperation::or_builtin
+);
+int_binop_rev!(
+    int_dunder_ror,
+    "__ror__",
+    crate::objspace::descroperation::or_builtin
+);
+int_binop_fwd!(
+    int_dunder_xor,
+    "__xor__",
+    crate::objspace::descroperation::xor_builtin
+);
 int_binop_rev!(
     int_dunder_rxor,
+    "__rxor__",
     crate::objspace::descroperation::xor_builtin
 );
 
@@ -24524,58 +24613,72 @@ fn int_dunder_pow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 
 float_binop_fwd!(
     float_dunder_add,
+    "__add__",
     crate::objspace::descroperation::add_builtin
 );
 float_binop_rev!(
     float_dunder_radd,
+    "__radd__",
     crate::objspace::descroperation::add_builtin
 );
 float_binop_fwd!(
     float_dunder_sub,
+    "__sub__",
     crate::objspace::descroperation::sub_builtin
 );
 float_binop_rev!(
     float_dunder_rsub,
+    "__rsub__",
     crate::objspace::descroperation::sub_builtin
 );
 float_binop_fwd!(
     float_dunder_mul,
+    "__mul__",
     crate::objspace::descroperation::mul_builtin
 );
 float_binop_rev!(
     float_dunder_rmul,
+    "__rmul__",
     crate::objspace::descroperation::mul_builtin
 );
 float_binop_fwd!(
     float_dunder_truediv,
+    "__truediv__",
     crate::objspace::descroperation::truediv_builtin
 );
 float_binop_rev!(
     float_dunder_rtruediv,
+    "__rtruediv__",
     crate::objspace::descroperation::truediv_builtin
 );
 float_binop_fwd!(
     float_dunder_floordiv,
+    "__floordiv__",
     crate::objspace::descroperation::floordiv_builtin
 );
 float_binop_rev!(
     float_dunder_rfloordiv,
+    "__rfloordiv__",
     crate::objspace::descroperation::floordiv_builtin
 );
 float_binop_fwd!(
     float_dunder_mod,
+    "__mod__",
     crate::objspace::descroperation::mod_builtin
 );
 float_binop_rev!(
     float_dunder_rmod,
+    "__rmod__",
     crate::objspace::descroperation::mod_builtin
 );
 float_binop_fwd!(
     float_dunder_divmod,
+    "__divmod__",
     crate::objspace::descroperation::divmod_builtin
 );
 float_binop_rev!(
     float_dunder_rdivmod,
+    "__rdivmod__",
     crate::objspace::descroperation::divmod_builtin
 );
 /// floatobject.py — a float `__pow__`/`__rpow__` rejects a ternary
@@ -24633,34 +24736,42 @@ fn float_dunder_rpow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
 
 complex_binop_fwd!(
     complex_dunder_add,
+    "__add__",
     crate::objspace::descroperation::add_builtin
 );
 complex_binop_rev!(
     complex_dunder_radd,
+    "__radd__",
     crate::objspace::descroperation::add_builtin
 );
 complex_binop_fwd!(
     complex_dunder_sub,
+    "__sub__",
     crate::objspace::descroperation::sub_builtin
 );
 complex_binop_rev!(
     complex_dunder_rsub,
+    "__rsub__",
     crate::objspace::descroperation::sub_builtin
 );
 complex_binop_fwd!(
     complex_dunder_mul,
+    "__mul__",
     crate::objspace::descroperation::mul_builtin
 );
 complex_binop_rev!(
     complex_dunder_rmul,
+    "__rmul__",
     crate::objspace::descroperation::mul_builtin
 );
 complex_binop_fwd!(
     complex_dunder_truediv,
+    "__truediv__",
     crate::objspace::descroperation::truediv_builtin
 );
 complex_binop_rev!(
     complex_dunder_rtruediv,
+    "__rtruediv__",
     crate::objspace::descroperation::truediv_builtin
 );
 /// complexobject.py — a complex `__pow__`/`__rpow__` rejects a ternary
@@ -25743,8 +25854,10 @@ fn init_int_type(ns: PyObjectRef) {
         )
     };
     // Binary arithmetic / bitwise dunders (forward + reflected).
-    for (name, func) in [
-        ("__add__", int_dunder_add as DunderFn),
+    put_number_binops!(
+        ns_slot,
+        crate::make_slot_wrapper_with_arity,
+        ("__add__", int_dunder_add),
         ("__radd__", int_dunder_radd),
         ("__sub__", int_dunder_sub),
         ("__rsub__", int_dunder_rsub),
@@ -25768,15 +25881,7 @@ fn init_int_type(ns: PyObjectRef) {
         ("__ror__", int_dunder_ror),
         ("__xor__", int_dunder_xor),
         ("__rxor__", int_dunder_rxor),
-    ] {
-        unsafe {
-            crate::__pyre_put_new!(
-                ns_slot,
-                name,
-                crate::make_slot_wrapper_with_arity(name, func, 2)
-            )
-        };
-    }
+    );
     // `__pow__` and `__rpow__` take an optional modulus, so they are variadic.
     // A variadic wrapper has no arity to derive a signature from, so stamp the
     // one `inspect.signature` reports.
@@ -26190,8 +26295,10 @@ fn init_complex_type(ns: PyObjectRef) {
     // Installed post-registration by `patch_complex_realimag_descriptors`
     // because the required-class check needs the complex type object, which
     // does not exist yet while this namespace is being filled.
-    for (name, func) in [
-        ("__add__", complex_dunder_add as DunderFn),
+    put_number_binops!(
+        ns_slot,
+        make_builtin_function_with_arity,
+        ("__add__", complex_dunder_add),
         ("__radd__", complex_dunder_radd),
         ("__sub__", complex_dunder_sub),
         ("__rsub__", complex_dunder_rsub),
@@ -26199,15 +26306,7 @@ fn init_complex_type(ns: PyObjectRef) {
         ("__rmul__", complex_dunder_rmul),
         ("__truediv__", complex_dunder_truediv),
         ("__rtruediv__", complex_dunder_rtruediv),
-    ] {
-        unsafe {
-            crate::__pyre_put_new!(
-                ns_slot,
-                name,
-                make_builtin_function_with_arity(name, func, 2)
-            )
-        };
-    }
+    );
     // `__pow__` and `__rpow__` take an optional modulus, so they are variadic.
     for (name, func) in [
         ("__pow__", complex_dunder_pow as DunderFn),
@@ -26657,8 +26756,10 @@ fn init_float_type(ns: PyObjectRef) {
     };
     // Binary arithmetic dunders (forward + reflected).  float has no
     // bitwise ops.
-    for (name, func) in [
-        ("__add__", float_dunder_add as DunderFn),
+    put_number_binops!(
+        ns_slot,
+        make_builtin_function_with_arity,
+        ("__add__", float_dunder_add),
         ("__radd__", float_dunder_radd),
         ("__sub__", float_dunder_sub),
         ("__rsub__", float_dunder_rsub),
@@ -26672,15 +26773,7 @@ fn init_float_type(ns: PyObjectRef) {
         ("__rmod__", float_dunder_rmod),
         ("__divmod__", float_dunder_divmod),
         ("__rdivmod__", float_dunder_rdivmod),
-    ] {
-        unsafe {
-            crate::__pyre_put_new!(
-                ns_slot,
-                name,
-                make_builtin_function_with_arity(name, func, 2)
-            )
-        };
-    }
+    );
     // A float rejects a non-`None` modulus, but still accepts the argument,
     // so `__pow__` and `__rpow__` are variadic.
     for (name, func) in [
