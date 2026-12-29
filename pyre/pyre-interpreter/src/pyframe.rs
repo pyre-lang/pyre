@@ -7007,14 +7007,16 @@ impl PyFrame {
     ///
     /// `resume.py` `VirtualInfo.allocate`, then `setfields`: the object and its
     /// locals array are allocated and no constructor runs. The caller stores
-    /// every local, cell and operand from the resume data.
+    /// every local, cell and operand from the resume data. `w_locals` is
+    /// `debugdata.w_locals`, null for a frame whose code is `CO_OPTIMIZED`.
     #[majit_macros::dont_look_inside]
     pub fn allocate_for_resume(
         code: *const (),
         w_globals: PyObjectRef,
+        w_locals: PyObjectRef,
     ) -> Result<FrameBox, crate::PyError> {
         let roots = pyre_object::gc_roots::push_roots();
-        let base = roots.pin_roots(&[code as PyObjectRef, w_globals]);
+        let base = roots.pin_roots(&[code as PyObjectRef, w_globals, w_locals]);
         let mut frame = Self::instantiate()?;
         // The compiler `CodeObject` is not a GC object.
         let code_ref = unsafe { &*(crate::w_code_get_ptr(roots.get(base)) as *const CodeObject) };
@@ -7033,6 +7035,11 @@ impl PyFrame {
         }
         if unsafe { crate::w_code_frame_stores_global(roots.get(base), roots.get(base + 1)) } {
             frame.set_w_globals(roots.get(base + 1))?;
+        }
+        if !roots.get(base + 2).is_null() {
+            // `getorcreate_debug_data` allocates: read the slot after it.
+            let debug = frame.getorcreate_debug_data(-1)?;
+            debug.w_locals = roots.get(base + 2);
         }
         Ok(frame)
     }

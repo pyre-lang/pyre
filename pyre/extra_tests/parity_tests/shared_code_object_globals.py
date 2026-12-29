@@ -56,4 +56,84 @@ m1.G = 10
 assert m1.hot() == 600000, m1.hot()
 assert m2.hot() == 120000, m2.hot()
 
+
+# Module-level code called as a function: its locals mapping is its globals
+# (`initialize_frame_scopes`), so every name it stores lands in the mapping of
+# the function that ran.  A small threshold makes the caller inline the callee,
+# and the branches leave the inlined body and resume it after a guard failure.
+try:
+    import pypyjit
+except ImportError:
+    pypyjit = None
+else:
+    pypyjit.set_param("threshold=5,function_threshold=7,trace_eagerness=2")
+
+function_type = type(lambda: None)
+
+
+def helper(v):
+    if v % 7 == 0:
+        return v // 7
+    return v + 1
+
+
+def drive(f):
+    for _ in range(400):
+        f()
+
+
+def step(f):
+    f()
+
+
+def drive_nested(f):
+    for _ in range(400):
+        step(f)
+
+
+UNOPTIMIZED = {
+    "m = n * 2\n": {"m": 800},
+    "if n % 5 == 0:\n    a = n\nelse:\n    b = n\n": {"a": 400, "b": 399},
+    "for k in range(6):\n"
+    "    if (k + n) % 4 == 0:\n        a = k + n\n    else:\n        b = k\n": {
+        "a": 404,
+        "b": 5,
+        "k": 5,
+    },
+    "try:\n    if n % 5 == 0:\n        raise ValueError\n    a = n\n"
+    "except ValueError:\n    b = n\n": {"a": 399, "b": 400},
+    "x = helper(n)\ny = helper(x)\nif x % 3 == 0:\n    z = x\n": {
+        "x": 401,
+        "y": 402,
+        "z": 57,
+    },
+    "v = n if n % 9 else 1.5\nw = v + 1\n": {"v": 400, "w": 401},
+    "tmp = n\nif n % 4 == 0:\n    q = tmp\ndel tmp\n": {"q": 400},
+}
+for source, stored in UNOPTIMIZED.items():
+    for driver in (drive, drive_nested):
+        # The first namespace is the one the code object publishes; the second
+        # function reads and stores through its own.
+        module_code = compile("n = n + 1\n" + source, "<module code>", "exec")
+        for _ in range(2):
+            namespace = {"n": 0, "helper": helper}
+            driver(function_type(module_code, namespace))
+            namespace.pop("__builtins__", None)
+            expected = {"n": 400, "helper": helper, **stored}
+            assert namespace == expected, (source, driver.__name__, namespace)
+
+# The code object of a class body has the same flags.  PyPy 3.11 passes the
+# locals mapping of a class body as an argument, so it has no such call.
+module_code = compile("class C:\n    n = n + 1\n    m = n * 2\n", "<class body>", "exec")
+class_code = next(c for c in module_code.co_consts if hasattr(c, "co_code"))
+if class_code.co_argcount == 0:
+    for driver in (drive, drive_nested):
+        for _ in range(2):
+            namespace = {"n": 0, "__name__": "body"}
+            driver(function_type(class_code, namespace))
+            assert (namespace["n"], namespace["m"]) == (400, 800), (driver.__name__, namespace)
+
+if pypyjit is not None:
+    pypyjit.set_param("default")
+
 print("OK")
