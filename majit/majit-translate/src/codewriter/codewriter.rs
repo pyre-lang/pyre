@@ -3237,8 +3237,11 @@ fn opname_spine_defer_reason_in_graph(
                 "getinteriorfield" | "setinteriorfield" => {
                     if let Some(base) = op.args.first() {
                         let ty = hlv_lltype(base);
-                        let is_bytearray = ty.as_ref().is_some_and(|t| {
-                            *t == *crate::translator::rtyper::lltypesystem::rbytearray::BYTEARRAYPTR
+                        let is_string_like = ty.as_ref().is_some_and(|t| {
+                            use crate::translator::rtyper::lltypesystem::{rbytearray, rstr};
+                            *t == *rstr::STRPTR
+                                || *t == *rstr::UNICODEPTR
+                                || *t == *rbytearray::BYTEARRAYPTR
                         });
                         let is_gc_array = matches!(
                             ty,
@@ -3249,7 +3252,7 @@ fn opname_spine_defer_reason_in_graph(
                                         crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Array(_)
                                     )
                         );
-                        if !is_bytearray && !is_gc_array {
+                        if !is_string_like && !is_gc_array {
                             return Some("unsupported_interiorfield");
                         }
                     }
@@ -3258,38 +3261,27 @@ fn opname_spine_defer_reason_in_graph(
                     if let (Some(base), Some(fname_hlv)) = (op.args.first(), op.args.get(1)) {
                         let ll_fname =
                             crate::codewriter::jtransform_opname::field_name_of(fname_hlv);
-                        let is_str_chars = ll_fname == "chars"
-                            && matches!(
-                                hlv_lltype(base).as_ref(),
-                                Some(ty)
-                                    if *ty
-                                        == *crate::translator::rtyper::lltypesystem::rstr::STRPTR
-                                        || *ty
-                                            == *crate::translator::rtyper::lltypesystem::rstr::UNICODEPTR
+                        let is_raw = matches!(
+                            hlv_lltype(base),
+                            Some(LowLevelType::Ptr(p)) if p._gckind() == GcKind::Raw
+                        );
+                        if !is_raw {
+                            return Some("gc_getsubstruct");
+                        }
+                        if has_unspellable_tuple_owner(base) {
+                            return Some("unmapped_struct_field");
+                        }
+                        let field =
+                            crate::codewriter::jtransform_opname::field_descriptor_of_hlvalue(
+                                base,
+                                &ll_fname,
+                                "getsubstruct",
                             );
-                        if !is_str_chars {
-                            let is_raw = matches!(
-                                hlv_lltype(base),
-                                Some(LowLevelType::Ptr(p)) if p._gckind() == GcKind::Raw
-                            );
-                            if !is_raw {
-                                return Some("gc_getsubstruct");
-                            }
-                            if has_unspellable_tuple_owner(base) {
-                                return Some("unmapped_struct_field");
-                            }
-                            let field =
-                                crate::codewriter::jtransform_opname::field_descriptor_of_hlvalue(
-                                    base,
-                                    &ll_fname,
-                                    "getsubstruct",
-                                );
-                            if !crate::codewriter::assembler::has_resolved_field_layout(
-                                callcontrol,
-                                &field,
-                            ) {
-                                return Some("unmapped_struct_field");
-                            }
+                        if !crate::codewriter::assembler::has_resolved_field_layout(
+                            callcontrol,
+                            &field,
+                        ) {
+                            return Some("unmapped_struct_field");
                         }
                     }
                 }

@@ -1479,6 +1479,7 @@ pub fn builtin_bool(
             ConstValue::Vtable { .. } => true,
             ConstValue::LLAddress(addr) => addr.nonzero(),
             ConstValue::AddressAsInt(addr) => addr.nonzero(),
+            ConstValue::LLInteriorPtr(ptr) => ptr.nonzero(),
             // Placeholder never appears in production flow; stay
             // conservative rather than crash.
             ConstValue::Placeholder => return Ok(SomeValue::Bool(r)),

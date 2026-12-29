@@ -24,7 +24,8 @@ use crate::translator::rtyper::lltypesystem::lltype::{
 use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, CWCHARP};
 use crate::translator::rtyper::lltypesystem::rstr::{
     STRPTR, UNICODEPTR, build_ll_mallocstr_helper_graph, copy_contents_helper,
-    copy_raw_to_string_helper, jit_isconstant_intrinsic_funcptr, struct_lltype_from_strptr,
+    copy_raw_to_string_helper, jit_isconstant_intrinsic_funcptr, op_getinteriorarraysize,
+    op_getinteriorfield, op_setinteriorfield, struct_lltype_from_strptr,
 };
 use crate::translator::rtyper::rbuilder;
 use crate::translator::rtyper::rlist::emit_debug_assert;
@@ -645,33 +646,11 @@ fn emit_ll_assert_int(
     emit_debug_assert(block, ok, msg);
 }
 
-/// The operation on `buf.chars[..]`: `chars` is a raw array inlined into a GC
-/// structure, so `buf.chars` is an interior pointer (`_ptr._expose`,
-/// `lltype.py`) and its uses are the operations of `InteriorPtrRepr`
-/// (`rptr.py`) on `buf`.
-fn emit_interior_chars(
-    block: &BlockRef,
-    opname: &str,
-    buf: &Variable,
-    rest: &[&Variable],
-    result: Variable,
-) {
-    let mut args = vec![
-        Hlvalue::Variable(buf.clone()),
-        constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
-    ];
-    args.extend(rest.iter().map(|&v| Hlvalue::Variable(v.clone())));
-    block.borrow_mut().operations.push(SpaceOperation::new(
-        opname,
-        args,
-        Hlvalue::Variable(result),
-    ));
-}
-
 /// `len(buf.chars)`.
 fn emit_len_chars(block: &BlockRef, buf: &Variable) -> Variable {
     let length = variable_with_lltype("length", LowLevelType::Signed);
-    emit_interior_chars(block, "getinteriorarraysize", buf, &[], length.clone());
+    let op = op_getinteriorarraysize(Hlvalue::Variable(buf.clone()), length.clone());
+    block.borrow_mut().operations.push(op);
     length
 }
 
@@ -683,19 +662,23 @@ fn emit_get_char(
     char_lltype: &LowLevelType,
 ) -> Variable {
     let ch = variable_with_lltype("char", char_lltype.clone());
-    emit_interior_chars(block, "getinteriorfield", buf, &[index], ch.clone());
+    let op = op_getinteriorfield(
+        Hlvalue::Variable(buf.clone()),
+        Hlvalue::Variable(index.clone()),
+        ch.clone(),
+    );
+    block.borrow_mut().operations.push(op);
     ch
 }
 
 /// `buf.chars[index] = ch`.
 fn emit_set_char(block: &BlockRef, buf: &Variable, index: &Variable, ch: &Variable) {
-    emit_interior_chars(
-        block,
-        "setinteriorfield",
-        buf,
-        &[index, ch],
-        variable_with_lltype("v", LowLevelType::Void),
+    let op = op_setinteriorfield(
+        Hlvalue::Variable(buf.clone()),
+        Hlvalue::Variable(index.clone()),
+        Hlvalue::Variable(ch.clone()),
     );
+    block.borrow_mut().operations.push(op);
 }
 
 /// Synthesise `ll_shrink_final(ll_builder)` (`rbuilder.py`):

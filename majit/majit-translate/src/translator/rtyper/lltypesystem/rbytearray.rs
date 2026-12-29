@@ -17,7 +17,9 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     _ptr, _ptr_obj, Array, ForwardReference, LowLevelType, LowLevelValue, MallocFlavor, Ptr,
     PtrTarget, Struct, UninitializedOk, malloc, nullptr,
 };
-use crate::translator::rtyper::lltypesystem::rstr::{STRPTR, chars_array_ptr_lltype_from_strptr};
+use crate::translator::rtyper::lltypesystem::rstr::{
+    STRPTR, op_getinteriorarraysize, op_getinteriorfield, op_setinteriorfield,
+};
 use crate::translator::rtyper::rmodel::{Repr, ReprState, gc_flavor_const, lowlevel_type_const};
 use crate::translator::rtyper::rtyper::{
     constant_with_lltype, helper_pygraph_from_graph, variable_with_lltype,
@@ -56,27 +58,6 @@ fn bytearray_struct_lltype() -> Result<LowLevelType, TyperError> {
     };
     fwd.resolved()
         .ok_or_else(|| TyperError::message("BYTEARRAY forward reference unresolved"))
-}
-
-fn chars_array_ptr_lltype_from_bytearrayptr() -> Result<LowLevelType, TyperError> {
-    let body = bytearray_struct_lltype()?;
-    let LowLevelType::Struct(st) = body else {
-        return Err(TyperError::message(
-            "BYTEARRAY ForwardReference must resolve to Struct",
-        ));
-    };
-    let chars_field = st
-        ._flds
-        .get("chars")
-        .ok_or_else(|| TyperError::message("BYTEARRAY struct has no chars field"))?;
-    let LowLevelType::Array(arr) = chars_field else {
-        return Err(TyperError::message(
-            "BYTEARRAY chars field must be Array(Char)",
-        ));
-    };
-    Ok(LowLevelType::Ptr(Box::new(Ptr {
-        TO: PtrTarget::Array((**arr).clone()),
-    })))
 }
 
 /// RPython `mallocbytearray(size): return lltype.malloc(BYTEARRAY, size)`.
@@ -294,11 +275,7 @@ fn signed_const(n: i64) -> Hlvalue {
 /// Synthesize `LLHelpers.ll_str2bytearray` from
 /// `lltypesystem/rstr.py`.
 pub(crate) fn build_ll_str2bytearray_helper_graph(name: &str) -> Result<PyGraph, TyperError> {
-    let src_chars_ptr_lltype = chars_array_ptr_lltype_from_strptr(&STRPTR)?;
-    let dst_chars_ptr_lltype = chars_array_ptr_lltype_from_bytearrayptr()?;
     let bytearray_struct = bytearray_struct_lltype()?;
-    let chars_field_const =
-        || constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void);
 
     let s = variable_with_lltype("str", STRPTR.clone());
     let startblock = Block::shared(vec![Hlvalue::Variable(s.clone())]);
@@ -309,44 +286,38 @@ pub(crate) fn build_ll_str2bytearray_helper_graph(name: &str) -> Result<PyGraph,
         Hlvalue::Variable(return_var),
     );
 
-    let src_chars_for_cond = variable_with_lltype("src_chars", src_chars_ptr_lltype.clone());
+    let src_chars_for_cond = variable_with_lltype("str", STRPTR.clone());
     let result_for_cond = variable_with_lltype("result", BYTEARRAYPTR.clone());
-    let dst_chars_for_cond = variable_with_lltype("dst_chars", dst_chars_ptr_lltype.clone());
+
     let len_for_cond = variable_with_lltype("lgt", LowLevelType::Signed);
     let i_for_cond = variable_with_lltype("i", LowLevelType::Signed);
     let block_loop_cond = Block::shared(vec![
         Hlvalue::Variable(src_chars_for_cond.clone()),
         Hlvalue::Variable(result_for_cond.clone()),
-        Hlvalue::Variable(dst_chars_for_cond.clone()),
         Hlvalue::Variable(len_for_cond.clone()),
         Hlvalue::Variable(i_for_cond.clone()),
     ]);
 
-    let src_chars_for_body = variable_with_lltype("src_chars", src_chars_ptr_lltype.clone());
+    let src_chars_for_body = variable_with_lltype("str", STRPTR.clone());
     let result_for_body = variable_with_lltype("result", BYTEARRAYPTR.clone());
-    let dst_chars_for_body = variable_with_lltype("dst_chars", dst_chars_ptr_lltype.clone());
+
     let len_for_body = variable_with_lltype("lgt", LowLevelType::Signed);
     let i_for_body = variable_with_lltype("i", LowLevelType::Signed);
     let block_loop_body = Block::shared(vec![
         Hlvalue::Variable(src_chars_for_body.clone()),
         Hlvalue::Variable(result_for_body.clone()),
-        Hlvalue::Variable(dst_chars_for_body.clone()),
         Hlvalue::Variable(len_for_body.clone()),
         Hlvalue::Variable(i_for_body.clone()),
     ]);
 
-    let src_chars = variable_with_lltype("src_chars", src_chars_ptr_lltype.clone());
-    startblock.borrow_mut().operations.push(SpaceOperation::new(
-        "getsubstruct",
-        vec![Hlvalue::Variable(s), chars_field_const()],
-        Hlvalue::Variable(src_chars.clone()),
-    ));
     let lgt = variable_with_lltype("lgt", LowLevelType::Signed);
-    startblock.borrow_mut().operations.push(SpaceOperation::new(
-        "getarraysize",
-        vec![Hlvalue::Variable(src_chars.clone())],
-        Hlvalue::Variable(lgt.clone()),
-    ));
+    startblock
+        .borrow_mut()
+        .operations
+        .push(op_getinteriorarraysize(
+            Hlvalue::Variable(s.clone()),
+            lgt.clone(),
+        ));
     let result = variable_with_lltype("result", BYTEARRAYPTR.clone());
     startblock.borrow_mut().operations.push(SpaceOperation::new(
         "malloc_varsize",
@@ -357,18 +328,12 @@ pub(crate) fn build_ll_str2bytearray_helper_graph(name: &str) -> Result<PyGraph,
         ],
         Hlvalue::Variable(result.clone()),
     ));
-    let dst_chars = variable_with_lltype("dst_chars", dst_chars_ptr_lltype.clone());
-    startblock.borrow_mut().operations.push(SpaceOperation::new(
-        "getsubstruct",
-        vec![Hlvalue::Variable(result.clone()), chars_field_const()],
-        Hlvalue::Variable(dst_chars.clone()),
-    ));
+
     startblock.closeblock(vec![
         Link::new(
             vec![
-                Hlvalue::Variable(src_chars),
+                Hlvalue::Variable(s.clone()),
                 Hlvalue::Variable(result),
-                Hlvalue::Variable(dst_chars),
                 Hlvalue::Variable(lgt),
                 signed_const(0),
             ],
@@ -396,7 +361,6 @@ pub(crate) fn build_ll_str2bytearray_helper_graph(name: &str) -> Result<PyGraph,
             vec![
                 Hlvalue::Variable(src_chars_for_cond),
                 Hlvalue::Variable(result_for_cond.clone()),
-                Hlvalue::Variable(dst_chars_for_cond),
                 Hlvalue::Variable(len_for_cond),
                 Hlvalue::Variable(i_for_cond),
             ],
@@ -416,26 +380,18 @@ pub(crate) fn build_ll_str2bytearray_helper_graph(name: &str) -> Result<PyGraph,
     block_loop_body
         .borrow_mut()
         .operations
-        .push(SpaceOperation::new(
-            "getarrayitem",
-            vec![
-                Hlvalue::Variable(src_chars_for_body.clone()),
-                Hlvalue::Variable(i_for_body.clone()),
-            ],
-            Hlvalue::Variable(ch.clone()),
+        .push(op_getinteriorfield(
+            Hlvalue::Variable(src_chars_for_body.clone()),
+            Hlvalue::Variable(i_for_body.clone()),
+            ch.clone(),
         ));
-    let set_void = variable_with_lltype("set", LowLevelType::Void);
     block_loop_body
         .borrow_mut()
         .operations
-        .push(SpaceOperation::new(
-            "setarrayitem",
-            vec![
-                Hlvalue::Variable(dst_chars_for_body.clone()),
-                Hlvalue::Variable(i_for_body.clone()),
-                Hlvalue::Variable(ch),
-            ],
-            Hlvalue::Variable(set_void),
+        .push(op_setinteriorfield(
+            Hlvalue::Variable(result_for_body.clone()),
+            Hlvalue::Variable(i_for_body.clone()),
+            Hlvalue::Variable(ch),
         ));
     let i_next = variable_with_lltype("i_next", LowLevelType::Signed);
     block_loop_body
@@ -451,7 +407,6 @@ pub(crate) fn build_ll_str2bytearray_helper_graph(name: &str) -> Result<PyGraph,
             vec![
                 Hlvalue::Variable(src_chars_for_body),
                 Hlvalue::Variable(result_for_body),
-                Hlvalue::Variable(dst_chars_for_body),
                 Hlvalue::Variable(len_for_body),
                 Hlvalue::Variable(i_next),
             ],
@@ -532,15 +487,7 @@ mod tests {
         let inner = helper.graph.borrow();
         let sb = inner.startblock.borrow();
         let start_ops: Vec<_> = sb.operations.iter().map(|op| op.opname.as_str()).collect();
-        assert_eq!(
-            start_ops,
-            vec![
-                "getsubstruct",
-                "getarraysize",
-                "malloc_varsize",
-                "getsubstruct"
-            ]
-        );
+        assert_eq!(start_ops, vec!["getinteriorarraysize", "malloc_varsize"]);
         let loop_cond = sb.exits[0].borrow().target.as_ref().unwrap().clone();
         assert_eq!(loop_cond.borrow().operations[0].opname, "int_lt");
         let loop_body = loop_cond.borrow().exits[0]
@@ -555,6 +502,9 @@ mod tests {
             .iter()
             .map(|op| op.opname.clone())
             .collect();
-        assert_eq!(body_ops, vec!["getarrayitem", "setarrayitem", "int_add"]);
+        assert_eq!(
+            body_ops,
+            vec!["getinteriorfield", "setinteriorfield", "int_add"]
+        );
     }
 }

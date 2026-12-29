@@ -5105,7 +5105,7 @@ mod tests {
     #[derive(Clone, Debug)]
     enum CodePoints {
         Int(i64),
-        Chars(std::rc::Rc<Vec<i64>>),
+        Chars(std::rc::Rc<std::cell::RefCell<Vec<i64>>>),
         Builder(std::rc::Rc<std::cell::RefCell<Vec<i64>>>),
         /// A pointer that is not a string: an exception instance or a vtable.
         Ptr(Box<crate::translator::rtyper::lltypesystem::lltype::_ptr>),
@@ -5158,9 +5158,13 @@ mod tests {
                     ConstValue::LLPtr(p) if !p.nonzero() => Int(0),
                     ConstValue::LLPtr(p) => {
                         if let Some((bytes, _)) = prebuilt_str_bytes_and_hash(p) {
-                            Chars(std::rc::Rc::new(bytes.into_iter().map(i64::from).collect()))
+                            Chars(std::rc::Rc::new(std::cell::RefCell::new(
+                                bytes.into_iter().map(i64::from).collect(),
+                            )))
                         } else if let Some((cells, _)) = prebuilt_unicode_chars_and_hash(p) {
-                            Chars(std::rc::Rc::new(cells.into_iter().map(i64::from).collect()))
+                            Chars(std::rc::Rc::new(std::cell::RefCell::new(
+                                cells.into_iter().map(i64::from).collect(),
+                            )))
                         } else {
                             Ptr(p.clone())
                         }
@@ -5184,12 +5188,37 @@ mod tests {
                     | "cast_char_to_int"
                     | "cast_unichar_to_int" => arg(0),
                     "getarraysize" => match arg(0) {
-                        Chars(chars) => Int(chars.len() as i64),
+                        Chars(chars) => Int(chars.borrow().len() as i64),
                         other => panic!("getarraysize({other:?})"),
                     },
                     "getarrayitem" => match arg(0) {
-                        Chars(chars) => Int(chars[int(arg(1)) as usize]),
+                        Chars(chars) => Int(chars.borrow()[int(arg(1)) as usize]),
                         other => panic!("getarrayitem({other:?})"),
+                    },
+                    "getinteriorarraysize" => match arg(0) {
+                        Chars(chars) => Int(chars.borrow().len() as i64),
+                        other => panic!("getinteriorarraysize({other:?})"),
+                    },
+                    "getinteriorfield" => match arg(0) {
+                        Chars(chars) => {
+                            let index = int(arg(2)) as usize;
+                            Int(chars.borrow()[index])
+                        }
+                        other => panic!("getinteriorfield({other:?})"),
+                    },
+                    "setinteriorfield" => match arg(0) {
+                        Chars(chars) => {
+                            let index = int(arg(2)) as usize;
+                            let value = int(arg(3));
+                            let mut buf = chars.borrow_mut();
+                            if index == buf.len() {
+                                buf.push(value);
+                            } else {
+                                buf[index] = value;
+                            }
+                            Int(0)
+                        }
+                        other => panic!("setinteriorfield({other:?})"),
                     },
                     "ptr_nonzero" => Int(i64::from(!matches!(arg(0), Int(0)))),
                     "ptr_iszero" => Int(i64::from(matches!(arg(0), Int(0)))),
@@ -5272,9 +5301,9 @@ mod tests {
                                 chars.borrow_mut().push(int(arg(2)));
                                 Int(0)
                             }
-                            ("ll_build_look_inside_iff", Some(Builder(chars))) => {
-                                Chars(std::rc::Rc::new(chars.borrow().clone()))
-                            }
+                            ("ll_build_look_inside_iff", Some(Builder(chars))) => Chars(
+                                std::rc::Rc::new(std::cell::RefCell::new(chars.borrow().clone())),
+                            ),
                             _ => {
                                 let args = (1..op.args.len()).map(arg).collect();
                                 eval_code_points(rtyper, &callee, args)?
@@ -5330,9 +5359,9 @@ mod tests {
         graph: &crate::flowspace::model::GraphRef,
         items: Vec<i64>,
     ) -> Result<Vec<i64>, String> {
-        let arg = CodePoints::Chars(std::rc::Rc::new(items));
+        let arg = CodePoints::Chars(std::rc::Rc::new(std::cell::RefCell::new(items)));
         match eval_code_points(rtyper, graph, vec![arg])? {
-            CodePoints::Chars(chars) => Ok(chars.to_vec()),
+            CodePoints::Chars(chars) => Ok(chars.borrow().to_vec()),
             other => panic!("expected Chars, got {other:?}"),
         }
     }
@@ -5383,9 +5412,10 @@ mod tests {
     fn utf8_helpers_pass_surrogates() {
         use CodePoints::{Chars, Int};
         let (ann, rtyper) = initialized_rtyper();
-        let chars = |items: &[i64]| Chars(std::rc::Rc::new(items.to_vec()));
+        let chars =
+            |items: &[i64]| Chars(std::rc::Rc::new(std::cell::RefCell::new(items.to_vec())));
         let ints = |value: Result<CodePoints, String>| match value.expect("no exception") {
-            Chars(chars) => chars.to_vec(),
+            Chars(chars) => chars.borrow().to_vec(),
             other => panic!("expected Chars, got {other:?}"),
         };
         let encode = codec_helper(
@@ -6662,10 +6692,9 @@ mod tests {
         item_ll: &LowLevelType,
         casts: &[&str],
     ) {
-        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
         use crate::translator::rtyper::lltypesystem::rstr::{
-            chars_array_ptr_lltype_from_strptr, direct_call_funcobjs,
-            funcobj_from_funcptr_constant, struct_lltype_from_strptr,
+            chars_elem_lltype_from_strptr, direct_call_funcobjs, funcobj_from_funcptr_constant,
+            struct_lltype_from_strptr,
         };
         assert_eq!(op.opname, "direct_call");
         assert_eq!(op.args.len(), 3, "func, length, items");
@@ -6791,14 +6820,7 @@ mod tests {
             orig_func.annspecialcase.as_deref(),
             Some("specialize:call_location")
         );
-        let chars_ptr = chars_array_ptr_lltype_from_strptr(result_ll).expect("chars ptr");
-        let LowLevelType::Ptr(chars_ptr) = chars_ptr else {
-            panic!("chars ptr");
-        };
-        let PtrTarget::Array(chars_array) = &chars_ptr.TO else {
-            panic!("chars array");
-        };
-        let target = chars_array.OF.clone();
+        let target = chars_elem_lltype_from_strptr(result_ll).expect("chars elem");
         let expected_struct = struct_lltype_from_strptr(result_ll).expect("struct");
         let mut saw_malloc = false;
         let mut saw_hash = false;
@@ -6828,13 +6850,6 @@ mod tests {
                         assert_eq!(field.value, ConstValue::byte_str("hash"));
                         saw_hash = true;
                     }
-                    "getsubstruct" => {
-                        let Hlvalue::Constant(field) = &op.args[1] else {
-                            panic!("getsubstruct name");
-                        };
-                        assert_eq!(field.value, ConstValue::byte_str("chars"));
-                        saw_chars = true;
-                    }
                     "getarrayitem" => {
                         get_result = Some(op.result.clone());
                         let Hlvalue::Variable(raw) = &op.result else {
@@ -6842,10 +6857,15 @@ mod tests {
                         };
                         assert_eq!(raw.concretetype().as_ref(), Some(item_ll));
                     }
-                    "setarrayitem" => {
-                        set_value = Some(op.args[2].clone());
-                        let Hlvalue::Variable(stored) = &op.args[2] else {
-                            panic!("setarrayitem value");
+                    "setinteriorfield" => {
+                        let Hlvalue::Constant(field) = &op.args[1] else {
+                            panic!("setinteriorfield name");
+                        };
+                        assert_eq!(field.value, ConstValue::byte_str("chars"));
+                        saw_chars = true;
+                        set_value = Some(op.args[3].clone());
+                        let Hlvalue::Variable(stored) = &op.args[3] else {
+                            panic!("setinteriorfield value");
                         };
                         assert_eq!(stored.concretetype().as_ref(), Some(&target));
                     }
@@ -6857,10 +6877,13 @@ mod tests {
             }
         }
         assert!(saw_malloc, "ll_join_chars mallocs the result string");
-        assert!(saw_hash && saw_chars, "mallocstr sets hash and reads chars");
+        assert!(
+            saw_hash && saw_chars,
+            "mallocstr sets hash and writes chars"
+        );
         assert!(saw_int_lt && saw_int_add, "while i < length");
         let get_result = get_result.expect("getarrayitem");
-        let set_value = set_value.expect("setarrayitem");
+        let set_value = set_value.expect("setinteriorfield");
         assert_eq!(cast_ops, casts);
         if casts.is_empty() {
             assert_eq!(set_value, get_result, "identity gen_cast stores chars[i]");
@@ -8283,11 +8306,20 @@ mod tests {
             .iter()
             .map(|op| op.opname.as_str())
             .collect();
-        assert_eq!(opnames, vec!["getsubstruct", "getarraysize"]);
+        assert_eq!(opnames, vec!["getinteriorarraysize"]);
+        let Hlvalue::Variable(arg0) = &startblock.operations[0].args[0] else {
+            panic!("getinteriorarraysize argument 0 must be the string");
+        };
+        let Hlvalue::Variable(input) = &startblock.inputargs[0] else {
+            panic!("startblock input must be a Variable");
+        };
+        assert_eq!(arg0, input);
+        assert_eq!(arg0.concretetype.borrow().clone(), Some(STRPTR.clone()));
         let Hlvalue::Constant(c) = &startblock.operations[0].args[1] else {
-            panic!("getsubstruct field name must be a Constant");
+            panic!("getinteriorarraysize field name must be a Constant");
         };
         assert!(matches!(c.value, ConstValue::ByteStr(ref b) if b == b"chars"));
+        assert_eq!(c.concretetype, Some(LowLevelType::Void));
     }
 
     /// UnicodeRepr `rtype_len` emits `ll_unilen`; `rtype_bool` with
