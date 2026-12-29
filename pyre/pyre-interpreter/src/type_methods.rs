@@ -790,7 +790,20 @@ pub(crate) fn list_extend_items(
     if unsafe { is_exact_list(other) } {
         extend_from_list(list, other)?;
     } else if unsafe { is_exact_tuple(other) } {
-        extend_from_tuple(list, other)?;
+        // `EmptyListStrategy._extend_from_iterable` copies a long tuple at
+        // once. `_init_from_list_w_helper` is traced through when the items are
+        // virtual, which `extend_from_tuple` does here.
+        if unsafe { w_tuple_len(other) } < LIST_UNROLL_CUTOFF
+            || extend_from_tuple_iff(list, other)
+            || !unsafe {
+                pyre_object::listobject::w_list_uses_empty_storage(list)
+                    || pyre_object::listobject::w_list_uses_size_storage(list)
+            }
+        {
+            extend_from_tuple(list, other)?;
+        } else {
+            extend_from_long_tuple(list, other)?;
+        }
     } else if unsafe { pyre_object::generator::is_generator(other) } {
         // listobject.py `ListStrategy.extend`: `space.is_generator(w_any)`
         // then `w_any.unpack_into_w(w_list)`. The drain is
@@ -886,6 +899,25 @@ pub(crate) fn extend_from_tuple(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// `EmptyListStrategy._extend_from_iterable` for a tuple. A list that got
+/// items since the caller looked takes `extend_from_tuple`.
+#[majit_macros::dont_look_inside]
+fn extend_from_long_tuple(
+    mut list: PyObjectRef,
+    mut other: PyObjectRef,
+) -> Result<(), crate::PyError> {
+    let extended = pyre_object::with_roots!(list, other => unsafe {
+        pyre_object::listobject::w_list_try_extend_empty_from_tuple(list, other)
+    });
+    if !extended {
+        return extend_from_tuple(list, other);
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
     }
     Ok(())
 }
