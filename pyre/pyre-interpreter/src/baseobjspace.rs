@@ -21789,7 +21789,7 @@ fn groupby_step(obj: PyObjectRef) -> Result<(), PyError> {
 
 /// `iterobject.py` `W_FastTupleIterObject.descr_next`.
 ///
-/// Exhaustion clears `seq` and answers null. `shortcut_next` raises
+/// Exhaustion clears `seq` and answers null. `item_or_stop_iteration` raises
 /// `OperationError(space.w_StopIteration, space.w_None)` for that null
 /// (`operation_error_stop_iteration`). A negative cursor and any seq that
 /// is not a `W_TupleObject` take `tuple_iter_descr_next_other`
@@ -22385,7 +22385,7 @@ unsafe fn zip_two_tuple_fast_pyresult(zip_obj: PyObjectRef) -> Option<PyResult> 
 /// exhausted sentinel; it keeps the source list so an in-range
 /// `__setstate__` can revive the iterator.
 ///
-/// The null is the traced result. `shortcut_next` raises
+/// The null is the traced result. `list_iter_shortcut_next` raises
 /// `OperationError(space.w_StopIteration, space.w_None)` for that null
 /// (`operation_error_stop_iteration` / `W_FastListIterObject.descr_next`).
 unsafe fn list_iter_descr_next(obj: PyObjectRef) -> PyObjectRef {
@@ -25172,184 +25172,47 @@ fn operation_error_stop_iteration() -> PyError {
     )
 }
 
-/// `typedef.py use_special_method_shortcut('__next__')` as installed on
-/// builtin iterator types: the type-specific descr, not the generic lookup.
-/// `@try_inline` (`objectmodel.py`) so the backend inliner can fold this
-/// into `next`.
+/// `W_FastListIterObject.descr_next` for `space.next`: a null item is the
+/// exhausted arm, or the allocation that boxes the item failed.
 #[majit_macros::always_inline_try]
-unsafe fn shortcut_next(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, PyError> {
-    if pyre_object::is_list_iter(w_obj) {
-        let item = list_iter_descr_next(w_obj);
-        if item.is_null() {
-            if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            return Err(operation_error_stop_iteration());
+pub(crate) unsafe fn list_iter_shortcut_next(w_obj: PyObjectRef) -> PyResult {
+    let item = list_iter_descr_next(w_obj);
+    if item.is_null() {
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
         }
-        return Ok(Some(item));
+        return Err(operation_error_stop_iteration());
     }
-    if pyre_object::is_list_reverse_iter(w_obj) {
-        return reverse_seq_iter_descr_next(w_obj).map(Some);
+    Ok(item)
+}
+
+/// The `raise OperationError(space.w_StopIteration, space.w_None)` arm of an
+/// iterator body that answers null when it is exhausted.
+#[majit_macros::always_inline_try]
+pub(crate) unsafe fn item_or_stop_iteration(item: PyObjectRef) -> PyResult {
+    if item.is_null() {
+        return Err(operation_error_stop_iteration());
     }
-    if pyre_object::is_tuple_iter(w_obj) {
-        let item = tuple_iter_descr_next(w_obj);
-        if item.is_null() {
-            return Err(operation_error_stop_iteration());
-        }
-        return Ok(Some(item));
-    }
-    if pyre_object::is_str_iter(w_obj) {
-        return fast_unicode_iter_descr_next(w_obj).map(Some);
-    }
-    if is_string_iter(w_obj) {
-        return string_iter_descr_next(w_obj).map(Some);
-    }
-    if is_seq_iter(w_obj) {
-        return seq_iter_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::is_set_iterator(w_obj) {
-        return set_iter_descr_next(w_obj).map(Some);
-    }
-    // Range iterator. `w_range_iter_next` dispatches on the iterator
-    // class once (`functional.py space.next`).
-    if is_range_iter(w_obj) {
-        return match pyre_object::w_range_iter_next(w_obj) {
-            Some(v) => Ok(Some(v)),
-            None => Err(operation_error_stop_iteration()),
-        };
-    }
-    // `functional.py W_LongRangeIterator.descr_next` — bignum-bound
-    // range cursor (`start + index*step`).
-    if pyre_object::is_long_range_iter(w_obj) {
-        return match pyre_object::w_long_range_iter_next(w_obj) {
-            Some(v) => Ok(Some(v)),
-            None => Err(operation_error_stop_iteration()),
-        };
-    }
-    // Generator __next__ — PyPy: generator.py GeneratorIterator.next
-    if pyre_object::generator::is_generator(w_obj) {
-        return generator_next(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_count(w_obj) {
-        return count_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_repeat(w_obj) {
-        return repeat_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_takewhile(w_obj) {
-        return takewhile_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_dropwhile(w_obj) {
-        return dropwhile_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_filterfalse(w_obj) {
-        return filterfalse_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_islice(w_obj) {
-        return islice_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_batched(w_obj) {
-        return batched_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_product(w_obj) {
-        return product_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_combinations(w_obj) {
-        return combinations_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_combinations_with_replacement(w_obj) {
-        return combinations_with_replacement_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_permutations(w_obj) {
-        return permutations_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_groupby(w_obj) {
-        return groupby_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_groupby_iterator(w_obj) {
-        return groupby_iterator_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_tee_iterable(w_obj) {
-        return tee_iterable_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_compress(w_obj) {
-        return compress_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_starmap(w_obj) {
-        return starmap_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_accumulate(w_obj) {
-        return accumulate_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_zip_longest(w_obj) {
-        return zip_longest_next_w(w_obj).map(Some);
-    }
-    if pyre_object::functional::is_filter(w_obj) {
-        return filter_next_w(w_obj).map(Some);
-    }
-    if pyre_object::functional::is_map(w_obj) {
-        return map_next_w(w_obj).map(Some);
-    }
-    if pyre_object::functional::is_zip(w_obj) {
-        return zip_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_pairwise(w_obj) {
-        return pairwise_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_cycle(w_obj) {
-        return cycle_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_chain(w_obj) {
-        return chain_next_w(w_obj).map(Some);
-    }
-    if pyre_object::dictmultiobject::is_dict_view_iterator(w_obj) {
-        return dict_iter_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::operation::is_callable_iterator(w_obj) {
-        return callable_iter_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::functional::is_enumerate(w_obj) {
-        return enumerate_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::functional::is_reversed(w_obj) {
-        return reversed_descr_next(w_obj).map(Some);
-    }
-    // `pypy/module/_sre/interp_sre.py W_SRE_Scanner.next_w` —
-    // search from the current position, yielding the match object.
-    if pyre_object::interp_sre::is_sre_scanner(w_obj) {
-        return crate::module::_sre::interp_sre::sre_scanner_next(w_obj).map(Some);
-    }
-    if crate::module::r#struct::is_unpack_iter(w_obj) {
-        return unpack_iter_descr_next(w_obj).map(Some);
-    }
-    if crate::module::_collections::is_deque_iter(w_obj) {
-        return crate::module::_collections::deque_iter_descr_next(w_obj).map(Some);
-    }
-    if crate::module::_collections::is_deque_rev_iter(w_obj) {
-        return crate::module::_collections::deque_rev_iter_descr_next(w_obj).map(Some);
-    }
-    Ok(None)
+    Ok(item)
 }
 
 /// `next(iterator)` — PyPy: space.next(w_iter)
-pub fn next(w_obj: PyObjectRef) -> PyResult {
-    // `use_special_method_shortcut('__next__')` / `call_shortcut`
-    // (`typedef.py`): an exact builtin runs `shortcut_next`.
-    // `_get_unique_interplevel_subclass` installs `shortcut_fallback`
-    // on every user subclass (`user_overridden_class`). `w_obj` is a
-    // livevar across `shortcut_next`.
+pub fn next(mut w_obj: PyObjectRef) -> PyResult {
+    // `descroperation.py next` under `use_special_method_shortcut('__next__')`:
+    // `call_shortcut` is `getattr(self, 'shortcut___next__')(space)`, a slot of
+    // the class table. A user subclass without its own class table shares the
+    // builtin's, so `user_overridden_class` selects the `shortcut_fallback`
+    // that `_get_unique_interplevel_subclass` installs.
     unsafe {
-        if !user_overridden_class(w_obj) {
-            let _roots = pyre_object::gc_roots::push_roots();
-            let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_obj);
-            if let Some(w_res) = shortcut_next(pyre_object::gc_roots::shadow_stack_get(obj_slot))? {
-                return Ok(w_res);
-            }
-            return shortcut_fallback_next(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+        if user_overridden_class(w_obj) {
+            return shortcut_fallback_next(w_obj);
         }
+        let shortcuts = crate::typedef::shortcuts_of(w_obj);
+        if shortcuts.is_null() {
+            return shortcut_fallback_next(w_obj);
+        }
+        pyre_object::with_roots!(w_obj => ((*shortcuts).shortcut_next)(w_obj))
     }
-    shortcut_fallback_next(w_obj)
 }
 
 /// `descroperation.py next`: lookup `__next__` on the type; missing is
@@ -26554,7 +26417,7 @@ pub unsafe fn generator_resume_fast_path(w_obj: PyObjectRef) -> Option<Generator
 }
 
 /// PyPy: GeneratorIterator.next() — equivalent to __next__
-fn generator_next(gen_obj: PyObjectRef) -> PyResult {
+pub(crate) fn generator_next(gen_obj: PyObjectRef) -> PyResult {
     generator_send_ex(gen_obj, w_none())
 }
 

@@ -4892,7 +4892,7 @@ pub(crate) unsafe fn user_overridden_class(obj: PyObjectRef) -> bool {
 /// `descroperation.py _make_binop_impl`: the interp-level class, not the
 /// app-level `w_class`.  Tagged immediates are `W_IntObject`.
 #[majit_macros::always_inline]
-unsafe fn rpy_type_of(obj: PyObjectRef) -> *const PyType {
+pub(crate) unsafe fn rpy_type_of(obj: PyObjectRef) -> *const PyType {
     if tagged_int::CAN_BE_TAGGED && tagged_int::is_tagged_int(obj) {
         return &INT_TYPE;
     }

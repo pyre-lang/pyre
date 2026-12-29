@@ -2662,8 +2662,8 @@ pub extern "C" fn bh_next(iter: i64) -> i64 {
     }
 }
 
-/// Ref-returning bridges for the `next_w` bodies `shortcut_next` dispatches
-/// to.  Each rides the same convention as [`bh_next`]: the raised
+/// Ref-returning bridges for the `next_w` bodies the `shortcut___next__` methods
+/// call.  Each rides the same convention as [`bh_next`]: the raised
 /// StopIteration (or any other error) is published as an ordinary exception
 /// for the trace's `GuardNoException`.
 macro_rules! bh_iterator_next_w {

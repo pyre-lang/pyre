@@ -48,7 +48,8 @@ use std::sync::atomic::{AtomicI64, AtomicPtr, Ordering};
     "user_subclass",
     "user_base",
     "mapdict_access",
-    "shortcut_binop"
+    "shortcut_binop",
+    "shortcuts"
 )]
 pub struct PyType {
     pub subclassrange_min: AtomicI64,
@@ -98,7 +99,25 @@ pub struct PyType {
     /// the interpreter's per-layout binop shortcut table.  Null until
     /// `init_interned_binop_names` writes it.
     pub shortcut_binop: AtomicPtr<()>,
+    /// The `shortcut_*` class attributes `TypeDef._install_shortcuts`
+    /// (`typedef.py`) sets on `rpy_cls`. Null for a class that keeps
+    /// `W_Root`'s `shortcut_fallback` for every name.
+    pub shortcuts: AtomicPtr<SpecialMethodShortcuts>,
 }
+
+/// The part of a class's shortcut table this crate can type: the methods
+/// return the interpreter's `PyResult`, so the interpreter declares the
+/// table that extends this struct (`rclass.py ClassRepr._setup_repr`
+/// `Struct('%s_vtable', ('super', ...), ...)`).
+#[repr(C)]
+#[majit_macros::jit_immutable_fields("source_typedef")]
+pub struct SpecialMethodShortcuts {
+    /// `typedef.py _install_shortcuts` `shortcut_func.source_typedef`.
+    pub source_typedef: *const PyType,
+}
+
+#[expect(non_upper_case_globals, reason = "rclass getgcflavor marker")]
+pub const _alloc_flavor_SpecialMethodShortcuts: &str = "raw";
 
 /// Common header for all Python objects.
 ///
@@ -229,6 +248,7 @@ const fn new_pytype_kind(
         user_base: std::ptr::null(),
         mapdict_access: None,
         shortcut_binop: AtomicPtr::new(std::ptr::null_mut()),
+        shortcuts: AtomicPtr::new(std::ptr::null_mut()),
     }
 }
 
@@ -475,6 +495,20 @@ pub fn set_shortcut_binop(tp: &PyType, vtable: *mut ()) {
 #[inline]
 pub fn get_shortcut_binop(tp: &PyType) -> *mut () {
     tp.shortcut_binop.load(Ordering::Relaxed)
+}
+
+/// `typedef.py _install_shortcuts` `setattr(rpy_cls, shortcut_name, ...)`.
+/// The unique writer runs before any bytecode ([`set_shortcut_binop`]).
+pub fn set_shortcuts(tp: &PyType, shortcuts: &'static SpecialMethodShortcuts) {
+    tp.shortcuts
+        .store(std::ptr::from_ref(shortcuts).cast_mut(), Ordering::Release);
+}
+
+/// Relaxed load of [`PyType::shortcuts`].  Same word-load contract as
+/// [`get_instantiate`].
+#[inline]
+pub fn get_shortcuts(tp: &PyType) -> *const SpecialMethodShortcuts {
+    tp.shortcuts.load(Ordering::Relaxed)
 }
 
 /// True when `obj`'s Python class is exactly the builtin type for its
