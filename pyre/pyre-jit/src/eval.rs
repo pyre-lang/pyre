@@ -24111,19 +24111,18 @@ pub(crate) fn build_jit_state(
 /// Extract (field_offset, field_size, field_type_code) from a live InteriorFieldDescr.
 /// field_type_code: 0=ref, 1=int, 2=float — matches pyre_object::setinteriorfield API.
 fn extract_interior_field_info(descr: &majit_ir::DescrRef) -> (usize, usize, u8) {
-    if let Some(ifd) = descr.as_interior_field_descr() {
-        let fld = ifd.field_descr();
-        let ft = if fld.is_pointer_field() {
-            0u8
-        } else if fld.is_float_field() {
-            2u8
-        } else {
-            1u8
-        };
-        (fld.offset(), fld.field_size(), ft)
+    let ifd = descr
+        .as_interior_field_descr()
+        .expect("VArrayStructInfo: fielddescr is not an InteriorFieldDescr");
+    let fld = ifd.field_descr();
+    let ft = if fld.is_pointer_field() {
+        0u8
+    } else if fld.is_float_field() {
+        2u8
     } else {
-        (0, 8, 1)
-    }
+        1u8
+    };
+    (fld.offset(), fld.field_size(), ft)
 }
 
 /// resume.py allocate_with_vtable — BlackholeAllocator for pyre's object model.
@@ -25384,12 +25383,6 @@ mod tests {
                 arraydescr: descr,
                 size: 0,
                 fielddescrs: Vec::new(),
-                fielddescr_indices: Vec::new(),
-                field_types: Vec::new(),
-                base_size: 16,
-                item_size: 8,
-                field_offsets: Vec::new(),
-                field_sizes: Vec::new(),
                 fieldnums: Vec::new(),
             },
         )];
