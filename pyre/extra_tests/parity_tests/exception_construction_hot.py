@@ -4,6 +4,8 @@
 # traced per layout, alone and below a Python `__init__`; a subclass, another
 # argument count, a replaced `__init__` and one that raises take other branches.
 
+import sys
+
 N = 4000
 
 
@@ -121,7 +123,8 @@ def layouts_with_fields():
     def imp(cls, msg):
         def check(e, i):
             assert type(e) is cls
-            assert e.name is None and e.path is None and e.name_from is None
+            assert e.name is None and e.path is None
+            assert sys.version_info < (3, 12) or e.name_from is None
             assert e.msg == (i if msg else None), e.msg
 
         return check

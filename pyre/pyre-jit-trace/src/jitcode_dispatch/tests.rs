@@ -14257,6 +14257,35 @@ fn a_builtin_new_carrier_admits_only_a_subtype_of_its_type() {
     assert!(!admitted(None), "no positional argument");
 }
 
+/// `OSError` is a subtype of `BaseException` and brings its own `tp_new`, so
+/// `BaseException.__new__(OSError)` is refused: the call has to stay residual.
+#[test]
+fn an_exception_new_carrier_admits_only_a_class_with_its_tp_new() {
+    use pyre_object::interp_exceptions::{ExcKind, lookup_exc_class_for_kind};
+    pyre_interpreter::typedef::init_typeobjects();
+    let _ = pyre_interpreter::builtins::new_builtin_module_dict();
+    let class = lookup_exc_class_for_kind;
+    let admitted = |owner, cls| {
+        let carrier =
+            unsafe { pyre_interpreter::baseobjspace::lookup_in_type(class(owner), "__new__") }
+                .expect("exception __new__");
+        let carrier = if unsafe { pyre_object::function::is_staticmethod(carrier) } {
+            unsafe { pyre_object::function::w_staticmethod_get_func(carrier) }
+        } else {
+            carrier
+        };
+        let code =
+            unsafe { pyre_interpreter::function_get_code(carrier) } as pyre_object::PyObjectRef;
+        super::inline_call::builtin_first_arg_is_admitted(code, Some(class(cls)))
+    };
+    assert!(admitted(ExcKind::BaseException, ExcKind::BaseException));
+    assert!(admitted(ExcKind::BaseException, ExcKind::ValueError));
+    assert!(admitted(ExcKind::Exception, ExcKind::StopIteration));
+    assert!(!admitted(ExcKind::BaseException, ExcKind::OSError));
+    assert!(!admitted(ExcKind::Exception, ExcKind::MemoryError));
+    assert!(!admitted(ExcKind::ValueError, ExcKind::KeyError));
+}
+
 #[test]
 fn walker_pin_type_version_tag_records_quasiimmut_from_mutate_descr() {
     // `typeobject.py W_TypeObject._immutable_fields_` `_version_tag?`.

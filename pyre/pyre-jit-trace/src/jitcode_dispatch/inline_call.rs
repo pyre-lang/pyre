@@ -8138,7 +8138,7 @@ pub(crate) fn builtin_first_arg_is_admitted(
     !first.is_null()
         && unsafe { pyre_object::is_type(first) }
         && (std::ptr::eq(first, new_self)
-            || unsafe { pyre_object::typeobject::w_type_issubtype(first, new_self) })
+            || pyre_interpreter::gateway::tp_new_accepts_uncached(new_self, first))
 }
 
 /// Pin the class a `__new__` carrier instantiates to the one
