@@ -21007,18 +21007,34 @@ impl<'a> Lowering<'a> {
         ))
     }
 
-    /// Whether `place` is an inline `[T; N]` field of a raw struct, or an
-    /// item array of one: its TYPE is `FixedSizeArray(T, N)`
-    /// (`rffi.py` `CFixedArray`), whose `OF` is the C storage type.
+    /// Whether `place` is an inline `[T; N]` of raw storage: its TYPE is
+    /// `FixedSizeArray(T, N)` (`rffi.py` `CFixedArray`), whose `OF` is the
+    /// C storage type. The storage decides, not the spelling of the place:
+    /// `*p` is what `p` borrows, and a raw pointer points at raw storage
+    /// (`lltype.py` `castable`).
     fn place_is_raw_inline_array(&self, place: &Place) -> bool {
-        let mut place = place;
+        let mut place = clone_place(place);
+        let mut followed = Vec::new();
         loop {
             if tyref_array_length(&place.ty, self.llbc).is_none() {
                 return false;
             }
-            let PlaceKind::Projection(base, elem) = &place.kind else {
+            let PlaceKind::Projection(base, elem) = place.kind else {
                 return false;
             };
+            if matches!(&elem, ProjectionElem::Atom(name) if name == "Deref") {
+                let referent = match base.kind {
+                    PlaceKind::Local(local) => {
+                        self.only_borrow_of_local(local as usize, &mut followed)
+                    }
+                    _ => None,
+                };
+                match referent {
+                    Some(referent) => place = referent,
+                    None => return tyref_is_raw_pointer(&base.ty, self.llbc),
+                }
+                continue;
+            }
             if elem.field_payload().is_some() {
                 return container_declared_gc(
                     &base.ty,
@@ -21028,7 +21044,53 @@ impl<'a> Lowering<'a> {
                     &self.raw_alloc_flavor_structs,
                 ) == Some(false);
             }
-            place = base;
+            place = *base;
+        }
+    }
+
+    /// The place `local` borrows, when its one definition is that borrow or
+    /// a copy of a local with such a definition. A parameter and a local
+    /// assigned twice have a definition that names no place here.
+    /// `followed` holds the locals already walked.
+    fn only_borrow_of_local(&self, local: usize, followed: &mut Vec<usize>) -> Option<Place> {
+        let counts = local_assignment_counts(self.llbc, self.body);
+        let mut local = local;
+        loop {
+            if local <= self.body.locals.arg_count as usize
+                || counts.get(local) != Some(&1)
+                || followed.contains(&local)
+            {
+                return None;
+            }
+            followed.push(local);
+            let definition = self
+                .body
+                .body()
+                .iter()
+                .enumerate()
+                .find_map(|(bb, block)| {
+                    if !self.forward_reached[bb] {
+                        return None;
+                    }
+                    block.statements.iter().find_map(|stmt| match stmt.stmt_kind_ref() {
+                    Ok(StmtKind::Assign(dest, rvalue))
+                        if matches!(dest.kind, PlaceKind::Local(i) if i as usize == local) =>
+                    {
+                        Some(rvalue)
+                    }
+                    _ => None,
+                })
+                })?;
+            if let Some(place) = borrowed_place_referent(definition) {
+                return Some(place);
+            }
+            local = match definition {
+                Rvalue::Use(op, _) => operand_local(Some(op))?,
+                Rvalue::Cast(kind, op, _) if cast_kind_is_ptr_to_ptr(kind) => {
+                    operand_local(Some(op))?
+                }
+                _ => return None,
+            };
         }
     }
 

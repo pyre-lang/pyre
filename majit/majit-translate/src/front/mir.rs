@@ -65,7 +65,7 @@
 //!     `&T` of a parameter or field uses one extra Char-varsize cell
 //!     for the enclosing function, freed on every modeled exit. A raw
 //!     `*const T` of a parameter or projection still materializes a
-//!     per-call `Tuple<i64>` spill. The local cell is freed at
+//!     per-call Char-varsize cell. The local cell is freed at
 //!     `StorageDead` and at each modeled scope exit. A result that
 //!     carries a pointer or a reference is
 //!     not lowered: the result itself, a payload, a field, or an
@@ -13393,7 +13393,6 @@ mod simplify;
 mod strformat;
 mod views;
 
-pub(crate) use self::address::is_raw_scalar_spill_owner;
 use self::address::*;
 use self::consteval::*;
 pub(in crate::front::mir) use self::desugar::std_call::regular_call_is_fn_family;

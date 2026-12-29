@@ -33249,7 +33249,7 @@ mod rebuilt_shell_collapse_tests {
         assert_block_local_ssa(&graph);
     }
 
-    /// Call-scoped `Tuple<i64>` spill of a `&mut *const u8` field place:
+    /// Call-scoped spill of a `&mut *const u8` field place:
     /// copy-out RawLoad, pointer recast, FieldWrite of `holder.ptr`, and
     /// exactly one RawFree of that cell after the reload on both successors.
     #[test]

@@ -2190,19 +2190,14 @@ fn raw_ptr_annotation_incoming(
             // Str-family TYPE/owner stays Flat so `infer_op_type` `Str`
             // wins (`rstr.py` `mallocstr` / `SomeString`). `ann_malloc` of
             // a typed container is `SomePtr(Ptr(s_T.const))`; a TYPE-less
-            // registered raw STRUCT is `raw_struct_ptr_annotation`; a
-            // TYPE-less byte buffer is `raw_alloc_ptr_somevalue` →
-            // `SomePtr(CCHARP)`.
+            // registered raw STRUCT is `raw_struct_ptr_annotation`.
             if crate::front::mir::is_str_family_class_root(owner)
                 || crate::front::mir::is_rstr_str_layout_declaration(owner)
             {
                 return None;
             }
-            Some(Incoming::Annotation(Rc::new(someptr_from_raw_malloc_type(
-                owner,
-                TYPE.as_ref(),
-                bookkeeper.map(|bk| bk.as_ref()),
-            ))))
+            someptr_from_raw_malloc_type(owner, TYPE.as_ref(), bookkeeper.map(|bk| bk.as_ref()))
+                .map(|sv| Incoming::Annotation(Rc::new(sv)))
         }
         // A raw struct pointer is its bank here, as a field read, an input
         // cell, `null_raw` and `rffi.cast` of the same `Ptr` are.
@@ -2304,21 +2299,21 @@ fn ccharp_someptr_incoming() -> Incoming {
 
 /// `lltype.py` `ann_malloc`: `SomePtr(Ptr(s_T.const))` when TYPE is the
 /// allocated Struct/Array (`Ptr::from_container_type`). `TYPE: None` of a
-/// registered raw STRUCT is that layout's `SomePtr`. A TYPE-less spill /
-/// `std::alloc` byte buffer is `raw_alloc_ptr_somevalue` → `SomePtr(CCHARP)`.
+/// registered raw STRUCT is that layout's `SomePtr`. Any other owner has
+/// no container to allocate (`flowspace_adapter.rs`
+/// `raw_malloc_type_for_op`), so it has no annotation.
 #[allow(non_snake_case)]
 fn someptr_from_raw_malloc_type(
     owner: &str,
     TYPE: Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
     bookkeeper: Option<&Bookkeeper>,
-) -> SomeValue {
+) -> Option<SomeValue> {
     if let Some(t) = TYPE {
-        return crate::translator::rtyper::llannotation::ann_malloc_result_annotation(t.clone());
+        return Some(
+            crate::translator::rtyper::llannotation::ann_malloc_result_annotation(t.clone()),
+        );
     }
-    if let Some(sv) = bookkeeper.and_then(|bk| bk.raw_struct_ptr_annotation(owner)) {
-        return sv;
-    }
-    ccharp_someptr()
+    bookkeeper.and_then(|bk| bk.raw_struct_ptr_annotation(owner))
 }
 
 /// `history.py` `getkind` of a raw `Ptr` is `'int'`. `resolve_types`
@@ -8683,7 +8678,21 @@ mod tests {
         let malloc_var = graph
             .push_op_var(
                 pred_malloc,
-                OpKind::raw_malloc_with_flags("alloc::raw", None, false, true, false, vec![], None),
+                OpKind::raw_malloc_with_flags(
+                    "alloc::raw",
+                    Some(
+                        crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Array(
+                            Box::new(crate::translator::rtyper::lltypesystem::rffi::CArray(
+                                crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Char,
+                            )),
+                        ),
+                    ),
+                    false,
+                    true,
+                    false,
+                    vec![],
+                    None,
+                ),
                 true,
             )
             .unwrap();

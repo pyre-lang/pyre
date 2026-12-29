@@ -1123,29 +1123,10 @@ fn seed_malloc_result_annotation(result: &Hlvalue, TYPE: LowLevelType) {
     }
 }
 
-/// `op.args[0].value` of the rtyped `malloc` / `malloc_varsize` llop
-/// (`jtransform.py _rewrite_raw_malloc`). A typed frontend emit already
-/// carries `TYPE`; the scalar spill (`address.rs`
-/// `raw_scalar_borrow_spills`) has none, and `CallControl::struct_layout_for`
-/// sizes it from the owner string (`Tuple<i64>`).
-#[allow(non_snake_case)]
-fn raw_malloc_type_const(owner: &str, TYPE: &Option<LowLevelType>) -> LowLevelType {
-    match TYPE {
-        Some(ty) => ty.clone(),
-        None => LowLevelType::Struct(Box::new(
-            crate::translator::rtyper::lltypesystem::lltype::Struct::new(
-                owner,
-                vec![("item0".to_string(), LowLevelType::Signed)],
-            ),
-        )),
-    }
-}
-
 /// TYPE of `lltype.malloc` for a frontend `RawMalloc`. A typed emit
-/// already carries the container. A TYPE-less owner that is a registered
-/// raw STRUCT uses that layout (`raw_struct_ptr_annotation`), and the
-/// per-call scalar spill (`Tuple<i64>`) is its one-item Struct. Any
-/// other owner has no container to allocate, which is a typed error.
+/// already carries the container. A TYPE-less owner is a registered raw
+/// STRUCT and uses that layout (`raw_struct_ptr_annotation`). Any other
+/// owner has no container to allocate, which is a typed error.
 #[allow(non_snake_case)]
 fn raw_malloc_type_for_op(
     owner: &str,
@@ -1157,9 +1138,6 @@ fn raw_malloc_type_for_op(
     }
     if let Some(sv) = bookkeeper.raw_struct_ptr_annotation(owner) {
         return struct_container_from_raw_struct_ptr(owner, sv);
-    }
-    if crate::front::mir::is_raw_scalar_spill_owner(owner) {
-        return Ok(raw_malloc_type_const(owner, &None));
     }
     Err(TyperError::message(format!(
         "RawMalloc owner `{owner}` has no registered layout"
@@ -6612,9 +6590,8 @@ pub fn translate_op(
         }
 
         // `lltype.malloc(T, flavor='raw')` / `lltype.free(p, flavor='raw')`.
-        // The frontend emits `OpKind::RawMalloc` for a typed raw struct and
-        // for the scalar `&mut i64` spill (`address.rs`
-        // `install_raw_scalar_address_call`). Upstream the high-level form
+        // The frontend emits `OpKind::RawMalloc` for a raw struct and for a
+        // raw scalar cell (`address.rs` `emit_raw_cell_malloc`). Upstream the high-level form
         // is `simple_call(lltype.malloc, TYPE, flavor='raw')`; `rtype_malloc`
         // genops the llop `malloc(TYPE, flags)` that
         // `jtransform.py _rewrite_raw_malloc` residualizes. Emit that rtyped
@@ -14253,9 +14230,30 @@ mod tests {
         );
     }
 
+    fn one_signed_struct() -> LowLevelType {
+        LowLevelType::Struct(Box::new(
+            crate::translator::rtyper::lltypesystem::lltype::Struct::new(
+                "Tuple<i64>",
+                vec![("item0".to_string(), LowLevelType::Signed)],
+            ),
+        ))
+    }
+
+    /// An owner with neither a TYPE nor a registered layout has no
+    /// container to allocate.
+    #[test]
+    fn raw_malloc_without_a_type_or_layout_is_a_typed_error() {
+        let err = raw_malloc_type_for_op("Tuple<i64>", &None, empty_call_registry().bookkeeper())
+            .expect_err("no container to allocate");
+        assert!(
+            format!("{err:?}").contains("has no registered layout"),
+            "unexpected error {err:?}"
+        );
+    }
+
     #[test]
     fn translate_op_raw_malloc_lowers_to_malloc_spaceop() {
-        // Scalar spill: TYPE=None, owner `Tuple<i64>`. The rtyped shape is
+        // One-field raw struct. The rtyped shape is
         // `malloc(TYPE, flags)` with flavor `raw`; `ann_malloc` seeds
         // `SomePtr(Ptr(Struct))`. `history.py` `getkind` of that raw
         // pointer is `'int'`.
@@ -14267,7 +14265,15 @@ mod tests {
         value_map.insert(vars[1].clone(), Hlvalue::Variable(Variable::new()));
         let op = SpaceOperation {
             result: Some(vars[1].clone()),
-            kind: OpKind::raw_malloc("Tuple<i64>", false, None),
+            kind: OpKind::raw_malloc_with_flags(
+                "Tuple<i64>",
+                Some(one_signed_struct()),
+                false,
+                true,
+                false,
+                Vec::new(),
+                None,
+            ),
         };
         let translated = translate_op(&op, &value_map, &empty_call_registry())
             .expect("RawMalloc arm must lower");
@@ -14279,7 +14285,7 @@ mod tests {
             Hlvalue::Constant(c) => match &c.value {
                 ConstValue::LowLevelType(ll) => match &**ll {
                     LowLevelType::Struct(s) => assert_eq!(s._name, "Tuple<i64>"),
-                    other => panic!("scalar-spill TYPE must be Struct Tuple<i64>, got {other:?}"),
+                    other => panic!("malloc TYPE must be Struct Tuple<i64>, got {other:?}"),
                 },
                 other => panic!("malloc TYPE must be LowLevelType, got {other:?}"),
             },
@@ -14315,8 +14321,7 @@ mod tests {
                     crate::model::ConcreteType::Signed,
                     "getkind of a raw Ptr is int"
                 );
-                let expected = Ptr::from_container_type(raw_malloc_type_const("Tuple<i64>", &None))
-                    .expect("spill Struct");
+                let expected = Ptr::from_container_type(one_signed_struct()).expect("raw Struct");
                 assert_eq!(p.ll_ptrtype, expected);
             }
             other => panic!("RawMalloc must seed SomePtr(Ptr(TYPE)), got {other:?}"),
@@ -14400,7 +14405,7 @@ mod tests {
     #[allow(non_snake_case)]
     fn flowin_raw_malloc_result(
         owner: &str,
-        TYPE: Option<LowLevelType>,
+        TYPE: LowLevelType,
         length: Option<Variable>,
     ) -> (
         SomeValue,
@@ -14423,7 +14428,7 @@ mod tests {
             result: Some(vars[1].clone()),
             kind: OpKind::raw_malloc_with_flags(
                 owner,
-                TYPE.clone(),
+                Some(TYPE.clone()),
                 false,
                 true,
                 false,
@@ -14452,23 +14457,22 @@ mod tests {
             .as_ref()
             .map(|rc| (**rc).clone())
             .expect("flowin must bind the malloc result");
-        let expected = Ptr::from_container_type(raw_malloc_type_const(owner, &TYPE))
-            .expect("malloc TYPE is a container");
+        let expected = Ptr::from_container_type(TYPE).expect("malloc TYPE is a container");
         (sv, expected)
     }
 
     #[test]
-    fn raw_malloc_spill_struct_flowin_binds_someptr_of_ptr_type() {
+    fn raw_malloc_struct_flowin_binds_someptr_of_ptr_type() {
         use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
 
-        let (sv, expected) = flowin_raw_malloc_result("Tuple<i64>", None, None);
+        let (sv, expected) = flowin_raw_malloc_result("Tuple<i64>", one_signed_struct(), None);
         let SomeValue::Ptr(p) = sv else {
-            panic!("ann_malloc of the spill Struct is SomePtr, got {sv:?}");
+            panic!("ann_malloc of a raw Struct is SomePtr, got {sv:?}");
         };
         assert_eq!(p.ll_ptrtype, expected);
         assert!(
             matches!(&p.ll_ptrtype.TO, PtrTarget::Struct(s) if s._name == "Tuple<i64>"),
-            "TYPE is the spill Struct, got {:?}",
+            "TYPE is the one-field Struct, got {:?}",
             p.ll_ptrtype
         );
         assert_eq!(
@@ -14489,7 +14493,7 @@ mod tests {
         let mut graph = LegacyGraph::new("raw_malloc_varsize_ann_fixture");
         let n = graph.alloc_value_var();
         let array_ll = LowLevelType::Array(Box::new(CArray(LowLevelType::Char)));
-        let (sv, expected) = flowin_raw_malloc_result("Array(Char)", Some(array_ll), Some(n));
+        let (sv, expected) = flowin_raw_malloc_result("Array(Char)", array_ll, Some(n));
         let SomeValue::Ptr(p) = sv else {
             panic!("ann_malloc of Array(Char) is SomePtr, got {sv:?}");
         };

@@ -18,8 +18,8 @@
 //! pointer. A residual `&T` of a parameter or field uses one extra
 //! Char-varsize cell for the enclosing function (`ScopedAlloc` of caller
 //! storage), freed on every modeled exit. A raw `*const T` of a
-//! parameter or projection still materializes a per-call `Tuple<i64>`
-//! address (`RawMalloc` / `RawStore` / `RawFree`).
+//! parameter or projection still materializes a per-call Char-varsize
+//! cell (`RawMalloc` / `RawStore` / `RawFree`).
 //! `history.py` `getkind` banks that parameter as `int`, and `Rvalue::Ref`
 //! of a non-cell aliases the pointee word.
 //! Two borrows of one place share that address. A raw pointer of that
@@ -1681,8 +1681,8 @@ fn assert_address_spill_word(
     match &mallocs[0].kind {
         OpKind::RawMalloc {
             owner, zero: false, ..
-        } if owner == "Tuple<i64>" => {}
-        other => panic!("spill owner is Tuple<i64>, got {other:?}"),
+        } if owner == "Array(Char)" => {}
+        other => panic!("the spill is a Char-varsize cell, got {other:?}"),
     }
     let stores = raw_ops(graph, |kind| matches!(kind, OpKind::RawStore { .. }));
     assert_eq!(
@@ -2508,22 +2508,6 @@ fn lower_two_borrows(alias: BorrowAlias) -> FunctionGraph {
     probe_graph(json!([]), json!([caller, sink]), "write_hash")
 }
 
-fn malloc_ptrs(graph: &FunctionGraph) -> Vec<majit_translate::flowspace::model::Variable> {
-    raw_ops(graph, |kind| {
-        matches!(
-            kind,
-            OpKind::RawMalloc {
-                owner,
-                zero: false,
-                ..
-            } if owner == "Tuple<i64>"
-        )
-    })
-    .into_iter()
-    .map(|op| op.result.clone().expect("RawMalloc result"))
-    .collect()
-}
-
 fn cell_malloc_ptrs(graph: &FunctionGraph) -> Vec<majit_translate::flowspace::model::Variable> {
     raw_ops(graph, |kind| {
         matches!(
@@ -2728,7 +2712,7 @@ fn assert_const_spills(
 #[test]
 fn two_borrows_of_one_local_share_the_spill_address() {
     let graph = lower_two_borrows(BorrowAlias::SamePlace);
-    let ptrs = malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(
         ptrs.len(),
         1,
@@ -2749,7 +2733,7 @@ fn two_borrows_of_one_local_share_the_spill_address() {
 #[test]
 fn borrows_of_two_locals_keep_distinct_spill_addresses() {
     let graph = lower_two_borrows(BorrowAlias::TwoInputs);
-    let ptrs = malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(
         ptrs.len(),
         2,
@@ -2785,25 +2769,18 @@ fn borrows_of_two_locals_keep_distinct_spill_addresses() {
 #[test]
 fn copied_local_keeps_a_distinct_spill_address() {
     let graph = lower_two_borrows(BorrowAlias::CopiedPlace);
-    let param_ptrs = malloc_ptrs(&graph);
-    let cell_ptrs = cell_malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(
-        param_ptrs.len(),
-        1,
-        "the parameter stays a per-call Tuple spill\n{}",
+        ptrs.len(),
+        2,
+        "one cell for the parameter and one for the copy\n{}",
         op_lines(&graph)
     );
-    assert_eq!(
-        cell_ptrs.len(),
-        1,
-        "the copy is a scoped Char-varsize cell\n{}",
-        op_lines(&graph)
-    );
-    assert_ne!(&param_ptrs[0], &cell_ptrs[0]);
+    assert_ne!(&ptrs[0], &ptrs[1]);
     let call = sink_call(&graph);
     let args = [call_arg(call, 0), call_arg(call, 1)];
     assert!(
-        args.contains(&&param_ptrs[0]) && args.contains(&&cell_ptrs[0]),
+        args.contains(&&ptrs[0]) && args.contains(&&ptrs[1]),
         "the two places keep distinct addresses\n{}",
         op_lines(&graph)
     );
@@ -3213,7 +3190,7 @@ fn spilled_place_alias_uses_that_address() {
         let graph = lower_raw_alias(alias).unwrap_or_else(|err| {
             panic!("{name} of the spilled place must use that address: {err}")
         });
-        let ptrs = malloc_ptrs(&graph);
+        let ptrs = cell_malloc_ptrs(&graph);
         assert_eq!(
             ptrs.len(),
             1,
@@ -3235,7 +3212,7 @@ fn spilled_place_alias_uses_that_address() {
 fn raw_pointer_to_another_place_gets_its_own_address() {
     let graph = lower_raw_alias(RawAlias::OtherPlace)
         .unwrap_or_else(|err| panic!("a raw pointer of another bare local must spill: {err}"));
-    let ptrs = malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(
         ptrs.len(),
         2,
@@ -3294,7 +3271,7 @@ fn usize_alias_returned_from_the_callee_is_not_lowered() {
 fn usize_constant_stays_beside_the_spill() {
     let graph = lower_raw_alias(RawAlias::UsizeConst)
         .unwrap_or_else(|err| panic!("a constant usize must still free the spill: {err}"));
-    let ptrs = malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(ptrs.len(), 1, "one spilled place\n{}", op_lines(&graph));
     let call = sink_call(&graph);
     assert_eq!(call_arg(call, 0), &ptrs[0]);
@@ -3305,7 +3282,7 @@ fn usize_constant_stays_beside_the_spill() {
 fn usize_of_another_place_stays_put() {
     let graph = lower_raw_alias(RawAlias::UsizeOtherPlace)
         .unwrap_or_else(|err| panic!("a usize of another place must still free the spill: {err}"));
-    let ptrs = malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(ptrs.len(), 1, "one spilled place\n{}", op_lines(&graph));
     let call = sink_call(&graph);
     assert_eq!(call_arg(call, 0), &ptrs[0]);
@@ -3317,7 +3294,7 @@ fn narrow_integer_of_the_spilled_place_stays_put() {
     let graph = lower_raw_alias(RawAlias::UsizeNarrow).unwrap_or_else(|err| {
         panic!("a u32 cast of the spilled place must still free the spill: {err}")
     });
-    let ptrs = malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(ptrs.len(), 1, "one spilled place\n{}", op_lines(&graph));
     let call = sink_call(&graph);
     assert_eq!(call_arg(call, 0), &ptrs[0]);
@@ -3807,7 +3784,7 @@ fn assert_packed_frees(alias: PackedArg) {
     let graph = lower_packed_alias(alias).unwrap_or_else(|err| {
         panic!("a packed value that misses the spill must still lower ({alias:?}): {err}")
     });
-    let ptrs = malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(
         ptrs.len(),
         1,
@@ -4310,7 +4287,7 @@ fn assert_traced_frees(kind: TracedInt) {
     let graph = lower_traced_int(kind).unwrap_or_else(|err| {
         panic!("an integer that misses the spill must still lower ({kind:?}): {err}")
     });
-    let ptrs = malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(
         ptrs.len(),
         1,
@@ -4336,7 +4313,7 @@ fn assert_traced_relocates(kind: TracedInt) {
     let graph = lower_traced_int(kind).unwrap_or_else(|err| {
         panic!("a field that names the spill must use that address ({kind:?}): {err}")
     });
-    let ptrs = malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(
         ptrs.len(),
         1,
@@ -4460,7 +4437,7 @@ fn lower_field_out() -> FunctionGraph {
 fn mut_borrow_of_struct_field_writes_the_word_back() {
     let graph = lower_field_out();
     let pair = input_var(&graph, "pair");
-    let ptrs = malloc_ptrs(&graph);
+    let ptrs = cell_malloc_ptrs(&graph);
     assert_eq!(
         ptrs.len(),
         1,
@@ -9922,15 +9899,6 @@ fn assert_fresh_cell_bool_spill_lowers(graph: &FunctionGraph) {
         "bool cell is one byte\n{}",
         op_lines(graph)
     );
-    assert!(
-        raw_ops(graph, |kind| matches!(
-            kind,
-            OpKind::RawMalloc { owner, .. } if owner == "Tuple<i64>"
-        ))
-        .is_empty(),
-        "the flag is not a per-call Tuple spill\n{}",
-        op_lines(graph)
-    );
     let call = sink_call(graph);
     assert_ne!(
         call_arg(call, 0),
@@ -10775,14 +10743,7 @@ fn instance_getclass_live_before_guard_value_includes_guarded_register() {
 
 fn struct_cell_mallocs(graph: &FunctionGraph) -> Vec<&SpaceOperation> {
     raw_ops(graph, |kind| {
-        matches!(
-            kind,
-            OpKind::RawMalloc {
-                owner,
-                length: None,
-                ..
-            } if owner != "Tuple<i64>"
-        )
+        matches!(kind, OpKind::RawMalloc { length: None, .. })
     })
 }
 

@@ -674,6 +674,53 @@ fn production_address_graphs() {
     check_w_code_qualname_obj_get_ptr_call_result_is_raw_int(&program);
 }
 
+/// Raw cells that nothing reads, or that only a fmt `Argument::new_*`
+/// takes. A local's cell is read by a `raw_load` or by another call.
+fn raw_mallocs_without_a_reader(graph: &majit_translate::model::FunctionGraph) -> usize {
+    use majit_translate::model::LinkArg;
+    let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
+    ops()
+        .filter(|op| matches!(op.kind, OpKind::RawMalloc { .. }))
+        .filter(|malloc| {
+            let mut names = vec![malloc.result.clone().expect("RawMalloc result")];
+            let mut next = 0;
+            while next < names.len() {
+                let name = names[next].clone();
+                next += 1;
+                for exit in graph.blocks.iter().flat_map(|block| &block.exits) {
+                    let target = graph
+                        .blocks
+                        .iter()
+                        .find(|block| block.id == exit.target)
+                        .expect("link target");
+                    for (arg, input) in exit.args.iter().zip(&target.inputargs) {
+                        if matches!(arg, LinkArg::Value(v) if *v == name) && !names.contains(input)
+                        {
+                            names.push(input.clone());
+                        }
+                    }
+                }
+            }
+            !ops().any(|op| match &op.kind {
+                OpKind::Call { target, args, .. } => {
+                    let is_fmt_argument = matches!(
+                        target,
+                        CallTarget::FunctionPath { segments, .. }
+                            if segments.iter().any(|segment| segment == "Argument")
+                    );
+                    !is_fmt_argument
+                        && args
+                            .iter()
+                            .filter_map(|arg| arg.as_variable())
+                            .any(|arg| names.contains(arg))
+                }
+                OpKind::RawLoad { base, .. } => names.contains(base),
+                _ => false,
+            })
+        })
+        .count()
+}
+
 /// Default-spec `{:x}` (`sre_pattern_flag_tail`, `unknown_code_point_display`)
 /// collapses to `'%x' % r_uint`; proven-u8 `{:02x}` (`unicode_decode_error_str`)
 /// stays the nibble lookup. No `alloc::fmt::format` and no 16-nibble unroll.
@@ -701,14 +748,7 @@ fn check_default_spec_lower_hex_collapses_to_mod_pct_x(program: &SemanticProgram
         }) {
             leftover_fmt.push(function.name.clone());
         }
-        if graph.blocks.iter().any(|block| {
-            block.operations.iter().any(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::RawMalloc { owner, .. } if owner == "Tuple<i64>"
-                )
-            })
-        }) {
+        if raw_mallocs_without_a_reader(graph) > 0 {
             leftover_spill.push(function.name.clone());
         }
         let getslice = paths
@@ -761,7 +801,7 @@ fn check_default_spec_lower_hex_collapses_to_mod_pct_x(program: &SemanticProgram
     );
     assert!(
         leftover_spill.is_empty(),
-        "collapsed Argument::new_* must delete its call-scoped Tuple<i64> cell, leftover {leftover_spill:?}"
+        "collapsed Argument::new_* must delete its call-scoped cell, leftover {leftover_spill:?}"
     );
     assert!(
         missing_pct_x.is_empty(),

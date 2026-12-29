@@ -5985,42 +5985,10 @@ fn extract_fmt_chain_sees_through_convertvar_on_tuple_and_args_array() {
     assert_eq!(chain.args[0].value.id(), ctx.id());
 }
 
-/// Call-scoped residual `&T` cell the front emits around `Argument::new_*`
-/// (`address.rs` `RAW_SCALAR_SPILL_OWNER`): RawMalloc + ConstInt(0) +
-/// RawStore of `stored`. The caller emits the `new_*` call and RawFree.
-fn push_call_scoped_fmt_arg_spill(
-    graph: &mut crate::model::FunctionGraph,
-    bb: crate::model::BlockId,
-    stored: crate::flowspace::model::Variable,
-) -> crate::flowspace::model::Variable {
-    use crate::model::{OpKind, SpaceOperation, ValueType};
-    let ptr = crate::flowspace::model::Variable::new();
-    graph.block_mut(bb).operations.push(SpaceOperation {
-        result: Some(ptr.clone()),
-        kind: OpKind::raw_malloc(super::super::RAW_SCALAR_SPILL_OWNER, false, None),
-    });
-    let offset = crate::flowspace::model::Variable::new();
-    graph.block_mut(bb).operations.push(SpaceOperation {
-        result: Some(offset.clone()),
-        kind: OpKind::ConstInt(0),
-    });
-    graph.block_mut(bb).operations.push(SpaceOperation {
-        result: None,
-        kind: OpKind::RawStore {
-            base: ptr.clone(),
-            offset,
-            value: stored,
-            item_ty: ValueType::Int,
-            itemsize: 8,
-            is_item_signed: true,
-        },
-    });
-    ptr
-}
-
-/// Function-scope Char-varsize cell (`RAW_SCALAR_CELL_OWNER`) the front
-/// emits for a residual `&T` of a parameter or field.
-fn push_function_scope_fmt_arg_spill(
+/// Char-varsize cell (`RAW_SCALAR_CELL_OWNER`) the front emits for a
+/// residual `&T` of a parameter or field. The caller emits the `new_*`
+/// call and RawFree.
+fn push_fmt_arg_spill(
     graph: &mut crate::model::FunctionGraph,
     bb: crate::model::BlockId,
     stored: crate::flowspace::model::Variable,
@@ -6055,22 +6023,6 @@ fn graph_has_raw_cell_ops(graph: &crate::model::FunctionGraph) -> bool {
 
 fn single_arg_display_fmt_fixture(
     ctx_input_root: Option<&str>,
-) -> (
-    crate::model::FunctionGraph,
-    crate::model::BlockId,
-    crate::model::BlockId,
-    crate::model::BlockId,
-    crate::flowspace::model::Variable,
-    crate::flowspace::model::Variable,
-    crate::flowspace::model::Variable,
-    crate::flowspace::model::Variable,
-) {
-    single_arg_display_fmt_fixture_spill(ctx_input_root, false)
-}
-
-fn single_arg_display_fmt_fixture_spill(
-    ctx_input_root: Option<&str>,
-    char_cell: bool,
 ) -> (
     crate::model::FunctionGraph,
     crate::model::BlockId,
@@ -6134,14 +6086,9 @@ fn single_arg_display_fmt_fixture_spill(
             pure: false,
         },
     });
-    // Residual `&T` spill: FieldRead stored in a per-call `Tuple<i64>`
-    // cell or a function-scope Char-varsize cell; `new_display` receives
-    // the malloc pointer.
-    let spilled = if char_cell {
-        push_function_scope_fmt_arg_spill(&mut graph, b0, arg_ref)
-    } else {
-        push_call_scoped_fmt_arg_spill(&mut graph, b0, arg_ref)
-    };
+    // Residual `&T` spill: FieldRead stored in a Char-varsize cell;
+    // `new_display` receives the malloc pointer.
+    let spilled = push_fmt_arg_spill(&mut graph, b0, arg_ref);
     let new_display = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_display.clone()),
@@ -7034,7 +6981,7 @@ fn single_arg_lower_hex_fmt_graph(
         },
     });
     let new_arg = if spill {
-        push_call_scoped_fmt_arg_spill(&mut graph, b0, arg_ref)
+        push_fmt_arg_spill(&mut graph, b0, arg_ref)
     } else {
         arg_ref
     };
@@ -7248,7 +7195,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_function_scope_cell() {
             pure: false,
         },
     });
-    let spilled = push_function_scope_fmt_arg_spill(&mut graph, b0, arg_ref.clone());
+    let spilled = push_fmt_arg_spill(&mut graph, b0, arg_ref.clone());
     let new_display = crate::flowspace::model::Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_display.clone()),
@@ -7333,7 +7280,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_join_phi_cell() {
             pure: false,
         },
     });
-    let spilled = push_function_scope_fmt_arg_spill(&mut graph, alloc_bb, arg_ref.clone());
+    let spilled = push_fmt_arg_spill(&mut graph, alloc_bb, arg_ref.clone());
 
     let ok_h = crate::flowspace::model::Variable::new();
     graph.block_mut(ok_bb).inputargs = vec![ok_h.clone()];
@@ -7430,7 +7377,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_loop_carried_cell() {
             pure: false,
         },
     });
-    let spilled = push_function_scope_fmt_arg_spill(&mut graph, alloc_bb, arg_ref.clone());
+    let spilled = push_fmt_arg_spill(&mut graph, alloc_bb, arg_ref.clone());
 
     let carried = crate::flowspace::model::Variable::new();
     graph.block_mut(header_bb).inputargs = vec![carried.clone()];
@@ -7481,13 +7428,13 @@ fn peel_call_scoped_fmt_arg_spill_sees_loop_carried_cell() {
 }
 
 #[test]
-fn collapse_fmt_chains_sees_through_function_scope_char_cell() {
+fn collapse_fmt_chains_sees_through_char_cell() {
     use super::collapse_fmt_chains;
 
-    let (mut graph, _, _, _, _, _, _, _) = single_arg_display_fmt_fixture_spill(None, true);
+    let (mut graph, _, _, _, _, _, _, _) = single_arg_display_fmt_fixture(None);
     assert!(
         graph_has_raw_cell_ops(&graph),
-        "fixture must install the function-scope cell"
+        "fixture must install the cell"
     );
     collapse_fmt_chains(&mut graph);
     assert!(
@@ -7526,11 +7473,11 @@ fn collapse_fmt_chains_keeps_spill_when_chain_does_not_collapse() {
             block.operations.iter().any(|op| {
                 matches!(
                     &op.kind,
-                    OpKind::RawMalloc { owner, .. } if owner == super::super::RAW_SCALAR_SPILL_OWNER
+                    OpKind::RawMalloc { owner, .. } if owner == super::super::RAW_SCALAR_CELL_OWNER
                 )
             })
         }),
-        "spill owner Tuple<i64> must remain"
+        "the raw cell must remain"
     );
 }
 

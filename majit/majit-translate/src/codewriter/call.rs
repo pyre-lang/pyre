@@ -37501,7 +37501,7 @@ mod tests {
     }
 
     /// `rtuple.py` `GcStruct`: a positional tuple that holds a GC pointer
-    /// is a GC owner. A scalar-only tuple stays Raw (`Tuple<i64>` spill).
+    /// is a GC owner. A scalar-only tuple stays Raw.
     #[test]
     fn from_type_strings_gckind_follows_pointer_fields() {
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
