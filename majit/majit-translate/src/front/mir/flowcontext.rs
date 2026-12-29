@@ -5629,7 +5629,7 @@ impl<'a> Lowering<'a> {
             self.gc_struct_ids,
             &self.raw_alloc_flavor_structs,
             self.struct_fields,
-        );
+        )?;
         let leaf = leaves.pop()?;
         (leaves.is_empty()
             && leaf.super_path.is_empty()

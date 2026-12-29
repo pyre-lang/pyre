@@ -10117,38 +10117,32 @@ fn w_module_dict_get_strategy_names_return_class_root() {
     }
 }
 
-/// `ExecutionContext::clone_for_thread` stores `root_stack_slot` with
-/// `Cell::set`. That write is the field's `setfield`, not a residual
-/// `set` graph shared with `Cell<bool>::set`.
+/// `ExecutionContext::clone_for_thread` stores fresh `RefCell` values into
+/// the new context. `RefCell<T>` is `repr(Rust)` and generic, so the
+/// extraction carries no field offsets for it. A copy moves every field of
+/// the struct (`llmemory.py _reccopy`); one whose fields are unknown declines
+/// the graph instead of dropping the store.
 #[test]
-fn executioncontext_clone_for_thread_cell_set_is_field_write() {
+fn executioncontext_clone_for_thread_declines_the_refcell_copy() {
     let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
     let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
         return;
     };
-    let graph = crate::test_support::lower_function(
+    let lowered = crate::test_support::lower_function(
         llbc,
         "pyre_interpreter::executioncontext::<Impl>::clone_for_thread",
-    )
-    .expect("lower ExecutionContext::clone_for_thread");
-    let writes_slot = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::FieldWrite { field, .. } if field.name == "root_stack_slot"
-            )
-        })
-    });
-    assert!(
-        writes_slot,
-        "clone_for_thread must setfield root_stack_slot, ops={:?}",
-        graph_ops(&graph)
     );
-    assert!(
-        !calls_leaf(&graph, "set"),
-        "clone_for_thread must not residualize Cell::set, ops={:?}",
-        graph_call_leaves(&graph)
-    );
+    match lowered {
+        Err(crate::front::mir::LowerError::Unsupported(why)) => assert!(
+            why.contains("by-value copy of `core::cell::RefCell`"),
+            "clone_for_thread declined for another reason: {why}"
+        ),
+        Err(other) => panic!("clone_for_thread failed with {other:?}"),
+        Ok(graph) => panic!(
+            "clone_for_thread lowered without its RefCell stores, ops={:?}",
+            graph_ops(&graph)
+        ),
+    }
 }
 
 /// `CellFamily::set_ever_mutated` writes `ever_mutated`, not the
@@ -13496,7 +13490,8 @@ fn resolve_aggregate_adt_rdict_custom_hasher_fields_are_two_fnptrs() {
         &gc_struct_ids_llbc,
         &std::collections::HashSet::<String>::new(),
         None,
-    );
+    )
+    .expect("the layout is known");
     assert!(
         leaves.len() >= 2,
         "custom hasher contributes tail fields; leaves={leaves:?}"

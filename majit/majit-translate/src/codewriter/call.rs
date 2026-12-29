@@ -23349,7 +23349,7 @@ fn option_of_one_word_inline_vec_spelling(type_str: &str) -> bool {
 /// `[T; N]` do not match.
 fn raw_thin_pointer_spelling(s: &str) -> bool {
     // `rffi.VOIDP`: `Ptr(Array(Char, nolength))`, a raw pointee.
-    let is_void = |pointee: &str| pointee == "c_void" || pointee.ends_with("::c_void");
+    let is_void = crate::annotator::bookkeeper::is_c_void_leaf_spelling;
     const SCALARS: &[&str] = &[
         "isize", "usize", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8", "f64", "f32",
         "bool", "char",

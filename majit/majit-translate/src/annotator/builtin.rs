@@ -5144,6 +5144,11 @@ mod tests {
             Vec::<crate::front::semantic::FieldRow>::new(),
         );
         reg.raw_word_owners.insert("mmap::Empty".to_string());
+        reg.fields.insert(
+            "mmap::Slot".to_string(),
+            vec![("item".into(), "??TypeVar#0".into())],
+        );
+        reg.raw_word_owners.insert("mmap::Slot".to_string());
         bk.set_struct_fields(Rc::new(reg));
         let mut cc = crate::call::CallControl::new();
         cc.set_struct_layout(
@@ -5252,7 +5257,10 @@ mod tests {
             "*mut mmap::Tag",
             "*const mmap::Tag",
             "*mut mmap::Empty",
+            "*mut mmap::Slot<f64>",
+            "*const mmap::Slot<usize>",
             "*mut core::ffi::c_void",
+            "*mut ffi::c_void",
         ] {
             let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec(&format!("Vec<{item}>"))
             else {
@@ -5260,11 +5268,16 @@ mod tests {
             };
             assert_eq!(bk.project_struct_field_type(item), *s_vec.s_item, "{item}");
         }
+        assert_ne!(
+            bk.project_struct_field_type("*mut mmap::Slot<f64>"),
+            bk.project_struct_field_type("*mut mmap::Slot<usize>")
+        );
         // `void *` needs no declaration. A type of another module that is
         // named `c_void` is not `void`.
         let undeclared = super::super::bookkeeper::Bookkeeper::new();
         for (item, kind) in [
             ("*mut core::ffi::c_void", majit_ir::rvec::VecItemKind::Int),
+            ("*mut ffi::c_void", majit_ir::rvec::VecItemKind::Int),
             ("*mut obj::c_void", majit_ir::rvec::VecItemKind::Ref),
         ] {
             let Some(SomeValue::RustVec(s_vec)) =
