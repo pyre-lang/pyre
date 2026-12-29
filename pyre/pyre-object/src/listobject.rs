@@ -9034,7 +9034,6 @@ pub unsafe fn w_list_init_items(obj: PyObjectRef, items: Vec<PyObjectRef>) {
     if crate::gc_hook::gc_alloc_failed_pending() {
         return;
     }
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     // `w_list_clear` is the twin destructive re-installation and holds the
     // stripe lock across its `install_storage`; a concurrent reader must not
     // see the half-installed state this one writes either.  Take the lock after
@@ -9042,9 +9041,11 @@ pub unsafe fn w_list_init_items(obj: PyObjectRef, items: Vec<PyObjectRef>) {
     // a collection, and reload `obj` behind it because a contended acquire
     // blocks through `before_external_block`.
     // The new block needs the same bracket as `obj`: it is young, with no heap
-    // edge until the store below.
+    // edge until the store below. The pin can move `obj`, so `obj` is read
+    // after it.
     let block_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(block as PyObjectRef);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let _list_guard = w_list_lock(obj);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let cpy_storage = detach_cpy_storage(obj);
@@ -9785,7 +9786,7 @@ unsafe fn list_strategy_is_empty_or_size(obj: PyObjectRef) -> bool {
 pub unsafe fn w_list_install_int_items(obj: PyObjectRef, values: &[i64]) -> bool {
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::shadow_stack_len();
-    let obj = crate::gc_roots::pin_root(obj);
+    let _ = crate::gc_roots::pin_root(obj);
     let fresh = if values.is_empty() {
         IntArray::empty()
     } else {
@@ -9795,6 +9796,8 @@ pub unsafe fn w_list_install_int_items(obj: PyObjectRef, values: &[i64]) -> bool
         return false;
     }
     let fresh_slot = fresh.pin_block();
+    // The allocation and the pin above can move the list.
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let _guard = w_list_lock(obj);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     if !list_strategy_is_empty_or_size(obj) {
