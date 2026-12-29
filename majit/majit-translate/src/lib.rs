@@ -290,6 +290,7 @@ fn build_semantic_program_via_active_frontend(
             let mut repr_transparent = std::collections::HashSet::new();
             let mut raw_alloc_flavor_structs = std::collections::HashSet::new();
             let mut fn_ptr_aliases = front::mir::FnPtrAliasDecls::default();
+            let mut elidable_result_tuples = std::collections::HashSet::new();
             // `_exception_class_<Enum>` is a program-wide class property.
             // Each artefact appends its own harvest once, in dependency
             // order. A repeated `enum_path` panics. `exception_class_hint_ends[i]`
@@ -416,9 +417,12 @@ fn build_semantic_program_via_active_frontend(
                     }
                 }
                 foldable_impl_by_ord.push(impl_folds);
-                for (k, v) in
-                    front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc))
-                {
+                let own_hints =
+                    front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
+                elidable_result_tuples.extend(front::llbc_hints::harvest_elidable_result_tuples(
+                    &llbc, &own_hints,
+                ));
+                for (k, v) in own_hints {
                     hints.entry(k).or_default().extend(v);
                 }
                 freeze_classes.extend(front::mir::harvest_freeze_classes_from_llbcs_with_known(
@@ -623,6 +627,7 @@ fn build_semantic_program_via_active_frontend(
                 immutable_fields: std::collections::HashMap::new(),
                 freeze_classes: std::collections::HashMap::new(),
                 raw_alloc_flavor_structs: std::collections::HashSet::new(),
+                elidable_result_tuples: std::collections::HashSet::new(),
                 exception_class_hints: Vec::new(),
                 enum_variant_by_discriminant: std::collections::HashMap::new(),
                 struct_origins: std::collections::HashMap::new(),
@@ -651,6 +656,7 @@ fn build_semantic_program_via_active_frontend(
             program.immutable_fields = immutable_fields;
             program.freeze_classes = freeze_classes;
             program.raw_alloc_flavor_structs = raw_alloc_flavor_structs;
+            program.elidable_result_tuples = elidable_result_tuples;
             program.unsafe_fn_stubs = unsafe_fn_stubs;
             program.fun_decl_identity_aliases = fun_decl_identity_aliases;
             program.foreign_opaque_method_externals = foreign_opaque_method_externals;
@@ -7485,6 +7491,7 @@ fn analyze_pipeline_from_module_paths(
     call_control.immutable_fields_by_struct = immutable_fields;
     call_control.freeze_classes = program.freeze_classes.clone();
     call_control.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
+    call_control.elidable_result_tuples = program.elidable_result_tuples.clone();
     call_control.exception_class_hints = program.exception_class_hints.clone();
     call_control.field0_parents = field0_parents;
     // Historical `unsafe_fn_stubs` carrier for every annotator-only residual

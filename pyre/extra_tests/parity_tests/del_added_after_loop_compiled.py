@@ -43,7 +43,11 @@ class Dict(dict):
     pass
 
 
-for cls in (Plain, Slots, Int, Dict):
+class Property(property):
+    pass
+
+
+for cls in (Plain, Slots, Int, Dict, Property):
     check(cls)
 
 print("OK")

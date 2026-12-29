@@ -452,10 +452,10 @@ fn unsigned_w(
         if big.get_sign() < 0 {
             return Err(pyre_interpreter::PyError::overflow_error(negative));
         }
-        if pyre_object::longobject::jit_bigint_to_u64_fits(big) == 0 {
+        if majit_rlib::rbigint::jit_bigint_to_u64_fits(big) == 0 {
             return Err(pyre_interpreter::PyError::overflow_error(too_big));
         }
-        pyre_object::longobject::jit_bigint_to_u64_value(big)
+        majit_rlib::rbigint::jit_bigint_to_u64_value(big)
     };
     if raw > max {
         return Err(pyre_interpreter::PyError::overflow_error(too_big));

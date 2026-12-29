@@ -25581,7 +25581,7 @@ pub(in crate::front::mir) fn render_adt_payload_type_args(
 /// `#[elidable_cannot_raise]` helper that does:
 ///
 /// ```text
-/// getcalldescr: pyre_object::longobject::jit_bigint_is_zero is marked
+/// getcalldescr: majit_rlib::rbigint::jit_bigint_is_zero is marked
 /// elidable but got extraeffect=RandomEffects
 /// ```
 ///
@@ -26049,6 +26049,14 @@ pub(in crate::front::mir) fn tyref_shaped_tuple_root(ty: &TyRef, llbc: &Llbc) ->
     let node = strip_ty_wrappers(tyref_node(ty, llbc)?, llbc)?;
     let suffix = tyref_tuple_suffix(&TyRef::Other(node.clone().into()), llbc);
     (!suffix.is_empty()).then(|| format!("Tuple{suffix}"))
+}
+
+/// The `Tuple<A,B>` shape of a non-unit tuple `ty` itself names, or `None`
+/// for a reference to one and for any other type.
+pub(crate) fn tyref_by_value_tuple_root(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    node.as_object()?.get("Adt")?;
+    tyref_shaped_tuple_root(ty, llbc)
 }
 
 /// The per-shape suffix for a fixed-size array destination

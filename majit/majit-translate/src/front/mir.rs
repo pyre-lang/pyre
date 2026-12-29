@@ -1000,6 +1000,7 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
             immutable_fields: std::collections::HashMap::new(),
             freeze_classes: std::collections::HashMap::new(),
             raw_alloc_flavor_structs: std::collections::HashSet::new(),
+            elidable_result_tuples: std::collections::HashSet::new(),
             exception_class_hints: Vec::new(),
             enum_variant_by_discriminant: std::collections::HashMap::new(),
             struct_origins: std::collections::HashMap::new(),
@@ -6785,6 +6786,7 @@ impl CrateLoweringState {
             immutable_fields: std::collections::HashMap::new(),
             freeze_classes: std::collections::HashMap::new(),
             raw_alloc_flavor_structs: self.raw_alloc_flavor_structs.clone(),
+            elidable_result_tuples: std::collections::HashSet::new(),
             exception_class_hints: self.exception_class_hints.clone(),
             enum_variant_by_discriminant,
             struct_origins,
@@ -13407,6 +13409,7 @@ pub(crate) use self::lltype::callable_trait_input_root;
 pub(crate) use self::lltype::fieldless_enum_variant_discriminant;
 pub(crate) use self::lltype::type_decl_borrow_is_its_integer;
 pub(crate) use self::lltype::tyref_borrow_is_its_word;
+pub(crate) use self::lltype::tyref_by_value_tuple_root;
 pub(crate) use self::lltype::tyref_nullable_str_enum;
 pub(in crate::front::mir) use self::lltype::*;
 use self::malloc::*;

@@ -135,12 +135,12 @@ fn get_sizeof(w_obj: PyObjectRef) -> crate::PyResult {
         unsafe { pyre_object::w_int_get_value(w_size) }
     } else if unsafe { pyre_object::is_long(w_size) } {
         let value = unsafe { pyre_object::w_long_get_value(w_size) };
-        if pyre_object::longobject::jit_bigint_to_i64_fits(value) == 0 {
+        if majit_rlib::rbigint::jit_bigint_to_i64_fits(value) == 0 {
             return Err(crate::PyError::overflow_error(
                 "Python int too large to convert to C ssize_t",
             ));
         }
-        pyre_object::longobject::jit_bigint_to_i64_value(value)
+        majit_rlib::rbigint::jit_bigint_to_i64_value(value)
     } else {
         return Err(crate::PyError::type_error("an integer is required"));
     };

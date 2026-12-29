@@ -4624,6 +4624,10 @@ impl<'a> Transformer<'a> {
             }
         }
 
+        if let Some(cc) = self.callcontrol.as_deref() {
+            check_elidable_result_tuple_stores(&rewritten, &cc.elidable_result_tuples);
+        }
+
         let exceptblock = rewritten.exceptblock;
         let graph_name = rewritten.name.clone();
         self.graph = Some(graph_name.clone());
@@ -7281,8 +7285,9 @@ impl<'a> Transformer<'a> {
             // path from helper builders such as rstr.rs
             // `emit_record_exact_value_and_return`). The helper
             // `majit_rlib::jit::record_exact_value` is `rlib/jit.py
-            // record_exact_value`; pyre has no ExtRegistryEntry, so the
-            // helper arm inlines `Entry.specialize_call` here.
+            // record_exact_value`. This graph still names the call, so the
+            // helper arm does what `Entry.specialize_call`
+            // (`rbuiltin.rs rtype_record_exact_value`) does.
             OpKind::Call { target, args, .. } if is_jit_record_exact_value_llop(target) => {
                 self.rewrite_op_jit_record_exact_value(args, graph, graph_name, None)
             }
@@ -24258,6 +24263,72 @@ fn link_arg_const_str_in_graph(
 fn is_jit_record_exact_value_llop(target: &CallTarget) -> bool {
     matches!(target, CallTarget::FunctionPath { segments, .. }
         if segments.as_slice() == ["jit_record_exact_value"])
+}
+
+/// Refuse a graph that stores into an item of a tuple shape an elidable
+/// call returns.
+///
+/// `SomeTuple` has no `setitem` (`binaryop.py`): the only stores a tuple
+/// takes are the ones `rtuple.py newtuple` emits right after its `malloc`.
+/// A Rust tuple place takes `pair.1 = x`, which would change the object the
+/// elidable call shares and a constant-folded read of it would miss.
+fn check_elidable_result_tuple_stores(
+    graph: &FunctionGraph,
+    shapes: &std::collections::HashSet<String>,
+) {
+    if shapes.is_empty() {
+        return;
+    }
+    let shape_of = |field: &FieldDescriptor| {
+        field
+            .owner_root
+            .as_ref()
+            .filter(|owner| shapes.contains(owner.as_str()))
+            .cloned()
+    };
+    for block in &graph.blocks {
+        for (index, op) in block.operations.iter().enumerate() {
+            match &op.kind {
+                OpKind::FieldWrite { base, field, .. } => {
+                    let Some(shape) = shape_of(field) else {
+                        continue;
+                    };
+                    let mut constructed = false;
+                    let mut stored = false;
+                    for earlier in &block.operations[..index] {
+                        if earlier.result.as_ref() == Some(base) {
+                            constructed = matches!(
+                                earlier.kind,
+                                OpKind::New { .. } | OpKind::NewWithVtable { .. }
+                            ) || crate::model::is_fresh_aggregate_ctor(&earlier.kind);
+                        }
+                        stored |= matches!(
+                            &earlier.kind,
+                            OpKind::FieldWrite { base: b, field: f, .. }
+                                if b == base && f.name == field.name
+                        );
+                    }
+                    assert!(
+                        constructed && !stored,
+                        "{}: `{shape}` is returned by an elidable function, so \
+                         `{}` cannot be stored after construction",
+                        graph.name,
+                        field.name,
+                    );
+                }
+                OpKind::FieldRead { field, .. } if field.taken_by_address => {
+                    if let Some(shape) = shape_of(field) {
+                        panic!(
+                            "{}: `{shape}` is returned by an elidable function, so \
+                             `{}` has no address",
+                            graph.name, field.name,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// `rlib/jit.py record_exact_value` (`majit_rlib::jit::record_exact_value`).
@@ -52056,6 +52127,63 @@ mod tests {
         );
     }
 
+    /// A graph that builds a `Tuple<usize,*mut PyObject>` and, when `extra`,
+    /// stores `__pos_1` a second time (`pair.1 = x`).
+    fn elidable_tuple_store_graph(extra: bool) -> FunctionGraph {
+        let shape = "Tuple<usize,*mut PyObject>";
+        let mut graph = FunctionGraph::new("elidable_tuple_store");
+        let pair = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let number = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let holder = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let start = graph.startblock;
+        let ctor = SpaceOperation {
+            result: Some(pair.clone()),
+            kind: OpKind::New {
+                owner: shape.to_string(),
+                owner_id: None,
+            },
+        };
+        let store =
+            |item: &str, value: &crate::flowspace::model::Variable, ty: ValueType| SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: pair.clone(),
+                    field: FieldDescriptor::new(item, Some(shape.to_string())),
+                    value: value.clone().into(),
+                    ty,
+                },
+            };
+        let mut ops = vec![
+            ctor,
+            store("__pos_0", &number, ValueType::Unsigned),
+            store("__pos_1", &holder, ValueType::Ref(None)),
+        ];
+        if extra {
+            ops.push(store("__pos_1", &holder, ValueType::Ref(None)));
+        }
+        graph.block_mut(start).operations.extend(ops);
+        graph
+    }
+
+    /// `rtuple.py newtuple` stores each item once, right after the malloc.
+    #[test]
+    fn elidable_result_tuple_takes_its_construction_stores() {
+        let shapes = std::collections::HashSet::from(["Tuple<usize,*mut PyObject>".to_string()]);
+        super::check_elidable_result_tuple_stores(&elidable_tuple_store_graph(false), &shapes);
+        // Another shape is an ordinary mutable Rust tuple.
+        super::check_elidable_result_tuple_stores(
+            &elidable_tuple_store_graph(true),
+            &std::collections::HashSet::from(["Tuple<usize,usize>".to_string()]),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "`__pos_1` cannot be stored after construction")]
+    fn elidable_result_tuple_refuses_an_item_store() {
+        let shapes = std::collections::HashSet::from(["Tuple<usize,*mut PyObject>".to_string()]);
+        super::check_elidable_result_tuple_stores(&elidable_tuple_store_graph(true), &shapes);
+    }
+
     fn leftover_lltype_malloc_rewrite(
         leaf: &str,
         nargs: usize,
@@ -59306,60 +59434,96 @@ mod tests {
         );
     }
 
-    /// Same owner as `rewrite_op_setfield_gc_tuple_ref_is_kept`: a mutable
-    /// Ref load is `getfield_gc_r`, not `getfield_raw_r`.
+    /// Same owner as `rewrite_op_setfield_gc_tuple_ref_is_kept`: a Ref load
+    /// from a GC aggregate is `getfield_gc_r`, not `getfield_raw_r`. An item
+    /// of a tuple an elidable call returns is immutable (`rtuple.py
+    /// TUPLE_TYPE`), so its load is pure; an item of another tuple shape and
+    /// an enum variant's payload are mutable.
     #[test]
     fn rewrite_op_getfield_gc_tuple_ref_is_kept() {
-        use crate::call::CallControl;
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
 
-        let owner = "Tuple<*mut PyObject,i64>";
-        let mut cc = CallControl::new();
-        let mut graph = FunctionGraph::new("tuple_load");
-        let bb = graph.startblock;
-        let base =
-            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
-        graph.block_mut(bb).inputargs.push(base.clone());
-        let result = graph
-            .push_op_var(
-                bb,
-                OpKind::FieldRead {
-                    base,
-                    field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
-                    ty: ValueType::Ref(None),
-                    pure: false,
+        let variant = "cellread_fixture::CellRead::Object";
+        let variant_id = majit_ir::descr::StructId::from_canonical(variant);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (variant.to_string(), Some(variant_id)),
+            ]));
+        let word = crate::layout::target_word_size();
+        let elidable_result = "Tuple<*mut PyObject,i64>";
+        for (owner, expected_pure) in [
+            (elidable_result, true),
+            ("Tuple<*mut PyObject,usize>", false),
+            (variant, false),
+        ] {
+            let mut cc = CallControl::new();
+            cc.elidable_result_tuples
+                .insert(elidable_result.to_string());
+            cc.set_struct_layout(
+                variant_id,
+                StructLayout {
+                    size: word,
+                    align: word,
+                    gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+                    repr_transparent: false,
+                    fields: vec![StructFieldLayout {
+                        name: "__pos_0".to_string(),
+                        offset: 0,
+                        size: word,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    }],
+                    host: None,
+                    ll_struct: std::cell::RefCell::new(None),
+                    ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
                 },
-                true,
-            )
-            .unwrap();
-        FunctionGraph::set_concretetype_of_inline(
-            &result,
-            crate::codewriter::type_state::ConcreteType::GcRef,
-        );
-        graph.set_return(bb, Some(result));
-        let transformed = Transformer::new(&GraphTransformConfig::default())
-            .with_callcontrol(&mut cc)
-            .transform(&graph);
-        assert!(
-            transformed.graph.blocks.iter().all(|block| {
-                block
-                    .operations
-                    .iter()
-                    .all(|op| !matches!(op.kind, OpKind::Abort { .. }))
-            }),
-            "a GC tuple Ref load must not abort"
-        );
-        assert!(
-            transformed.graph.blocks.iter().any(|block| {
-                block.operations.iter().any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::FieldRead { field, ty: ValueType::Ref(_), pure: false, .. }
-                            if field.name == "__pos_0"
-                    )
-                })
-            }),
-            "a GC tuple Ref load must stay a FieldRead"
-        );
+            );
+            let mut graph = FunctionGraph::new("gc_ref_load");
+            let bb = graph.startblock;
+            let base =
+                graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+            graph.block_mut(bb).inputargs.push(base.clone());
+            let result = graph
+                .push_op_var(
+                    bb,
+                    OpKind::FieldRead {
+                        base,
+                        field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
+                        ty: ValueType::Ref(None),
+                        pure: false,
+                    },
+                    true,
+                )
+                .unwrap();
+            FunctionGraph::set_concretetype_of_inline(
+                &result,
+                crate::codewriter::type_state::ConcreteType::GcRef,
+            );
+            graph.set_return(bb, Some(result));
+            let transformed = Transformer::new(&GraphTransformConfig::default())
+                .with_callcontrol(&mut cc)
+                .transform(&graph);
+            let ops: Vec<_> = transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .map(|op| &op.kind)
+                .collect();
+            assert!(
+                !ops.iter().any(|kind| matches!(kind, OpKind::Abort { .. })),
+                "{owner}: a GC Ref load must not abort: {ops:?}"
+            );
+            assert!(
+                ops.iter().any(|kind| matches!(
+                    kind,
+                    OpKind::FieldRead { field, ty: ValueType::Ref(_), pure, .. }
+                        if field.name == "__pos_0" && *pure == expected_pure
+                )),
+                "{owner}: expected a FieldRead with pure={expected_pure}: {ops:?}"
+            );
+        }
     }
 
     /// An enum variant that holds a Ref payload is a GC owner even when

@@ -1682,6 +1682,11 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
             },
             &crate::module::__pypy__::interp_identitydict::IDENTITYDICT_USER_TYPE,
         ),
+        // `mapdict.py Object` — after the identity_dict classes.
+        subclass_range_alias(
+            MODULE_FIRST_TYPE_ID - 1,
+            &pyre_object::mapdict::MAPDICT_OBJECT_TYPE,
+        ),
     ];
     aliases.extend(module_subclass_range_aliases());
     aliases.push(pyre_object::pyobject::subclass_range_alias(
@@ -1719,11 +1724,11 @@ const WINDOWS_CONSOLE_IO: bool = cfg!(all(windows, feature = "host_env", not(fea
 /// not depend on which modules are linked; the module classes follow in the
 /// order [`module_gc_types`] lists them.
 pub const MODULE_FIRST_TYPE_ID: u32 = if cfg!(target_arch = "wasm32") {
-    230
+    231
 } else if WINDOWS_CONSOLE_IO {
-    234
+    235
 } else {
-    232
+    233
 };
 
 /// The GC classes of builtin modules, in `build_gc` order: those of this
@@ -1818,6 +1823,8 @@ pub fn active_subclass_range_hierarchy() -> Vec<(u32, Option<u32>)> {
     // interp_identitydict.py W_IdentityDict
     active.push((instancemethod_id + 8, Some(0)));
     active.push((instancemethod_id + 9, Some(instancemethod_id + 8)));
+    // `mapdict.py Object`.
+    active.push((instancemethod_id + 10, Some(0)));
     let module_types = module_gc_types();
     active.extend(
         module_types

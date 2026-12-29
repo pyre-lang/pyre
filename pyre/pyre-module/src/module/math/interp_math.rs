@@ -4,7 +4,11 @@
 //!
 //! All functions delegate to `pymath::math` for CPython-exact results.
 
-use majit_rlib::rbigint::{RBigInt as BigInt, RBigIntError, RBigIntGcRoot, live_rbigint};
+use majit_rlib::rbigint::{
+    RBigInt as BigInt, RBigIntError, RBigIntGcRoot, jit_bigint_to_f64_or_nan,
+    jit_bigint_to_i64_fits, jit_bigint_to_i64_value, jit_bigint_to_u64_fits,
+    jit_bigint_to_u64_value, live_rbigint,
+};
 use pyre_object::*;
 
 /// Infallible f64 extraction with a `0.0` fallback for a non-convertible

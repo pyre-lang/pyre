@@ -186,4 +186,88 @@ def inline_init_nested_call_deopt():
     assert raised == ROUNDS // RARE, (raised, ROUNDS // RARE)
     assert built == ROUNDS - raised, (built, ROUNDS, raised)
 inline_init_nested_call_deopt()
+
+
+def store_attr_add_then_guard_failure():
+    """A store that adds an int attribute grows the instance's shared int list.
+
+    `mapdict.py` `UnboxedPlainAttribute._switch_map_and_write_increase_storage1`
+    sets the map and then writes the longer list.  `fmt` adds `pending` as the
+    third int of the instance, and `type(o)` right behind it fails its guard
+    each time the operand's type changes.  A guard that resumed at the store
+    would find `pending` on the map and write past the two-item list, so the
+    checks read all three ints back.
+    """
+
+    class Printer:
+        pending = 0
+
+        def __init__(self, indent, width):
+            self.depth = None
+            self.indent = indent
+            self.width = width
+            self.stream = None
+
+        def fmt(self, o, known):
+            before = self.pending
+            self.pending = 0
+            if type(o) in known:
+                return before + 1
+            return before + self.indent + self.width + self.pending
+
+    class Pair(tuple):
+        pass
+
+    known = {int: 1}
+    operands = [(1,), "a", 3, 2.5, Pair((1,)), [1], None]
+    total = 0
+    expected = 0
+    for i in range(4000):
+        printer = Printer(1, 80)
+        for j in range(3):
+            o = operands[(i // 50 + j * (i % 3)) % 7]
+            total += printer.fmt(o, known)
+            expected += 1 if o == 3 else 81
+        assert printer.indent == 1, (i, printer.indent)
+        assert printer.width == 80, (i, printer.width)
+        assert printer.pending == 0, (i, printer.pending)
+    assert total == expected, (total, expected)
+
+
+def read_converts_an_unboxed_attribute():
+    """A read moves an instance off its unboxed map once the class stops unboxing.
+
+    Storing a `str` over a `float` attribute freezes unboxing for that name.
+    The first read of each older instance then copies its attributes to boxed
+    ones, so the hot loop allocates the copy's carrier on every pass.
+    """
+
+    class Mixed:
+        pass
+
+    def build(i):
+        o = Mixed()
+        o.count = i
+        o.ratio = 1.5
+        o.name = "x"
+        return o
+
+    objs = [build(i) for i in range(4000)]
+    objs[0].ratio = "s"
+
+    ratios = 0.0
+    counts = 0
+    for o in objs[1:]:
+        ratios += o.ratio
+        counts += o.count
+    assert ratios == 1.5 * 3999, ratios
+    assert counts == sum(range(4000)), counts
+    for i, o in enumerate(objs):
+        assert o.count == i, (i, o.count)
+        assert o.ratio == (1.5 if i else "s"), (i, o.ratio)
+        assert o.name == "x", (i, o.name)
+
+
+store_attr_add_then_guard_failure()
+read_converts_an_unboxed_attribute()
 print("OK")

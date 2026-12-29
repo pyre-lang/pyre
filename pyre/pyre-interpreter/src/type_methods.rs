@@ -4613,8 +4613,8 @@ fn format_char(num: IntOrLong<'_>, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyErro
     // conversion failing rather than as a code point out of range.
     let code = match num {
         IntOrLong::Int(v) => Some(v),
-        IntOrLong::Long(big) => (pyre_object::jit_bigint_to_i64_fits(big) != 0)
-            .then(|| pyre_object::jit_bigint_to_i64_value(big)),
+        IntOrLong::Long(big) => (majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0)
+            .then(|| majit_rlib::rbigint::jit_bigint_to_i64_value(big)),
     }
     .filter(|code| core::ffi::c_long::try_from(*code).is_ok());
     let Some(code) = code else {

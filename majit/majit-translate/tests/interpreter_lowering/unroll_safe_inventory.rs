@@ -659,22 +659,13 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // `@jit.look_inside_iff(lambda self, map, value: jit.isconstant(map))`,
     // and `rlib/jit.py` `look_inside_iff` applies `unroll_safe` to the
     // wrapped function. Its copy loop is bounded by the current map's
-    // `storage_needed()`. The rows are the `MapdictStorageMixin` carriers:
-    // the two live ones and `mapdict.py Object`.
+    // `storage_needed()`.
     //
     // Evidence: the synth corpus on dynasm/cranelift/wasm keeps
     // `fbw_rolled_back_with_effects=0` (a `JITSTATS_BADNESS_FIELDS`
     // member, gated corpus-wide).
     (
-        "_orig_w_object_set_mapdict_increase_storage1",
-        "mapdict.py _set_mapdict_increase_storage1",
-    ),
-    (
-        "_orig_mapdict_carrier_set_mapdict_increase_storage1",
-        "mapdict.py _set_mapdict_increase_storage1",
-    ),
-    (
-        "_orig_object_set_mapdict_increase_storage1",
+        "_orig__set_mapdict_increase_storage1",
         "mapdict.py _set_mapdict_increase_storage1",
     ),
 ];

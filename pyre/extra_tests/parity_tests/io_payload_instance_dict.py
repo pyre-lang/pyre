@@ -91,4 +91,27 @@ def push_chunks(text, size):
 text = "ab\tc\r\nd\rb \t\na\rcd\r\n" * 700 + "\n"
 for size in (3, 4, 5, 7):
     assert push_chunks(text, size) == text.splitlines(True), size
+
+
+# Instances born in a compiled loop: a collection walks each one by its class
+# word.
+class Hot(io.BytesIO):
+    mark = "class"
+
+
+def hot(n):
+    kept = []
+    for i in range(n):
+        b = Hot(b"abc")
+        assert b.mark == "class"
+        if i % 500 == 0:
+            b.mark = i
+            kept.append(b)
+    return kept
+
+
+kept = hot(6000)
+assert [b.mark for b in kept] == list(range(0, 6000, 500))
+assert all(type(b) is Hot and b.getvalue() == b"abc" for b in kept)
+
 print("OK")

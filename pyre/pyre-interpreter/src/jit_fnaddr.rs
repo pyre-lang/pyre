@@ -6024,10 +6024,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::objspace::descroperation::jit_bigint_rem",
         crate::objspace::descroperation::jit_bigint_rem,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_divrem_returns_lhs_remainder",
-        crate::objspace::descroperation::jit_bigint_divrem_returns_lhs_remainder,
+        "majit_rlib::rbigint::jit_bigint_divrem_returns_lhs_remainder",
+        "majit_rlib::jit_bigint_divrem_returns_lhs_remainder",
+        majit_rlib::rbigint::jit_bigint_divrem_returns_lhs_remainder,
     );
     // Machine-int-divisor legs of the same seams (`_int_floordiv` / `_int_mod`).
     cp2!(
@@ -6055,104 +6056,115 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     // (`front::bigint_binop`) redirects when both operands are the opaque
     // `BigInt` ADT.  Operands are `*const BigInt`; each returns
     // `JitBigIntResult`, bound by path.
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_and",
-        crate::objspace::descroperation::jit_bigint_and,
+        "majit_rlib::rbigint::jit_bigint_and",
+        "majit_rlib::jit_bigint_and",
+        majit_rlib::rbigint::jit_bigint_and,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_or",
-        crate::objspace::descroperation::jit_bigint_or,
+        "majit_rlib::rbigint::jit_bigint_or",
+        "majit_rlib::jit_bigint_or",
+        majit_rlib::rbigint::jit_bigint_or,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_xor",
-        crate::objspace::descroperation::jit_bigint_xor,
+        "majit_rlib::rbigint::jit_bigint_xor",
+        "majit_rlib::jit_bigint_xor",
+        majit_rlib::rbigint::jit_bigint_xor,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_sub",
-        crate::objspace::descroperation::jit_bigint_sub,
+        "majit_rlib::rbigint::jit_bigint_sub",
+        "majit_rlib::jit_bigint_sub",
+        majit_rlib::rbigint::jit_bigint_sub,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_mul",
-        crate::objspace::descroperation::jit_bigint_mul,
+        "majit_rlib::rbigint::jit_bigint_mul",
+        "majit_rlib::jit_bigint_mul",
+        majit_rlib::rbigint::jit_bigint_mul,
     );
-    // The MIR front residualizes the source `bigint_mul` path; the word-ABI
-    // payload is the same `jit_bigint_mul` already published above.
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::bigint_mul",
-        crate::objspace::descroperation::jit_bigint_mul,
-    );
-    cp2!(
-        &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_add",
-        crate::objspace::descroperation::jit_bigint_add,
+        "majit_rlib::rbigint::jit_bigint_add",
+        "majit_rlib::jit_bigint_add",
+        majit_rlib::rbigint::jit_bigint_add,
     );
     // Mixed W_LongObject/W_IntObject descriptors call the dedicated
     // rbigint.int_* operations, preserving PyPy's no-temporary-bigint path.
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_add",
-        crate::objspace::descroperation::jit_bigint_int_add,
+        "majit_rlib::rbigint::jit_bigint_int_add",
+        "majit_rlib::jit_bigint_int_add",
+        majit_rlib::rbigint::jit_bigint_int_add,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_sub",
-        crate::objspace::descroperation::jit_bigint_int_sub,
+        "majit_rlib::rbigint::jit_bigint_int_sub",
+        "majit_rlib::jit_bigint_int_sub",
+        majit_rlib::rbigint::jit_bigint_int_sub,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_mul",
-        crate::objspace::descroperation::jit_bigint_int_mul,
+        "majit_rlib::rbigint::jit_bigint_int_mul",
+        "majit_rlib::jit_bigint_int_mul",
+        majit_rlib::rbigint::jit_bigint_int_mul,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_and",
-        crate::objspace::descroperation::jit_bigint_int_and,
+        "majit_rlib::rbigint::jit_bigint_int_and",
+        "majit_rlib::jit_bigint_int_and",
+        majit_rlib::rbigint::jit_bigint_int_and,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_or",
-        crate::objspace::descroperation::jit_bigint_int_or,
+        "majit_rlib::rbigint::jit_bigint_int_or",
+        "majit_rlib::jit_bigint_int_or",
+        majit_rlib::rbigint::jit_bigint_int_or,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_xor",
-        crate::objspace::descroperation::jit_bigint_int_xor,
+        "majit_rlib::rbigint::jit_bigint_int_xor",
+        "majit_rlib::jit_bigint_int_xor",
+        majit_rlib::rbigint::jit_bigint_int_xor,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_eq",
-        crate::objspace::descroperation::jit_bigint_int_eq,
+        "majit_rlib::rbigint::jit_bigint_int_eq",
+        "majit_rlib::jit_bigint_int_eq",
+        majit_rlib::rbigint::jit_bigint_int_eq,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_ne",
-        crate::objspace::descroperation::jit_bigint_int_ne,
+        "majit_rlib::rbigint::jit_bigint_int_ne",
+        "majit_rlib::jit_bigint_int_ne",
+        majit_rlib::rbigint::jit_bigint_int_ne,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_lt",
-        crate::objspace::descroperation::jit_bigint_int_lt,
+        "majit_rlib::rbigint::jit_bigint_int_lt",
+        "majit_rlib::jit_bigint_int_lt",
+        majit_rlib::rbigint::jit_bigint_int_lt,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_le",
-        crate::objspace::descroperation::jit_bigint_int_le,
+        "majit_rlib::rbigint::jit_bigint_int_le",
+        "majit_rlib::jit_bigint_int_le",
+        majit_rlib::rbigint::jit_bigint_int_le,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_gt",
-        crate::objspace::descroperation::jit_bigint_int_gt,
+        "majit_rlib::rbigint::jit_bigint_int_gt",
+        "majit_rlib::jit_bigint_int_gt",
+        majit_rlib::rbigint::jit_bigint_int_gt,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_int_ge",
-        crate::objspace::descroperation::jit_bigint_int_ge,
+        "majit_rlib::rbigint::jit_bigint_int_ge",
+        "majit_rlib::jit_bigint_int_ge",
+        majit_rlib::rbigint::jit_bigint_int_ge,
     );
     // `bigint_pow_nomod(...)?` is source-level `Result` syntax for
     // RPython's implicit MemoryError edge. The MIR front removes that shell
@@ -6181,31 +6193,36 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     // `_make_ovf2long`: the overflowed add, subtract, and multiply recover
     // their exact result from the two machine words directly.
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_add_int_int",
-        crate::objspace::descroperation::jit_bigint_add_int_int,
+        "majit_rlib::rbigint::jit_bigint_add_int_int",
+        "majit_rlib::jit_bigint_add_int_int",
+        majit_rlib::rbigint::jit_bigint_add_int_int,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_sub_int_int",
-        crate::objspace::descroperation::jit_bigint_sub_int_int,
+        "majit_rlib::rbigint::jit_bigint_sub_int_int",
+        "majit_rlib::jit_bigint_sub_int_int",
+        majit_rlib::rbigint::jit_bigint_sub_int_int,
     );
-    cp2!(
+    cpa2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_mul_int_int",
-        crate::objspace::descroperation::jit_bigint_mul_int_int,
+        "majit_rlib::rbigint::jit_bigint_mul_int_int",
+        "majit_rlib::jit_bigint_mul_int_int",
+        majit_rlib::rbigint::jit_bigint_mul_int_int,
     );
     // Unary rbigint operations each take one payload pointer.
-    cp1!(
+    cpa1!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_neg",
-        crate::objspace::descroperation::jit_bigint_neg,
+        "majit_rlib::rbigint::jit_bigint_neg",
+        "majit_rlib::jit_bigint_neg",
+        majit_rlib::rbigint::jit_bigint_neg,
     );
-    cp1!(
+    cpa1!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_invert",
-        crate::objspace::descroperation::jit_bigint_invert,
+        "majit_rlib::rbigint::jit_bigint_invert",
+        "majit_rlib::jit_bigint_invert",
+        majit_rlib::rbigint::jit_bigint_invert,
     );
     // `jit_bigint_{shl,shr}` residualize the BigInt shift-by-`usize` operators
     // (`<BigInt as Shl<usize>>::shl`, …); `b` is the machine shift count.
@@ -6301,93 +6318,93 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     pa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_to_i64_fits",
-        "pyre_object::jit_bigint_to_i64_fits",
-        pyre_object::jit_bigint_to_i64_fits,
+        "majit_rlib::rbigint::jit_bigint_to_i64_fits",
+        "majit_rlib::jit_bigint_to_i64_fits",
+        majit_rlib::rbigint::jit_bigint_to_i64_fits,
     );
     cpa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_from_i64",
-        "pyre_object::jit_bigint_from_i64",
-        pyre_object::jit_bigint_from_i64,
+        "majit_rlib::rbigint::jit_bigint_from_i64",
+        "majit_rlib::jit_bigint_from_i64",
+        majit_rlib::rbigint::jit_bigint_from_i64,
     );
     cpa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_from_u64",
-        "pyre_object::jit_bigint_from_u64",
-        pyre_object::jit_bigint_from_u64,
+        "majit_rlib::rbigint::jit_bigint_from_u64",
+        "majit_rlib::jit_bigint_from_u64",
+        majit_rlib::rbigint::jit_bigint_from_u64,
     );
     cpa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_fromfloat_finite",
-        "pyre_object::jit_bigint_fromfloat_finite",
-        pyre_object::jit_bigint_fromfloat_finite,
+        "majit_rlib::rbigint::jit_bigint_fromfloat_finite",
+        "majit_rlib::jit_bigint_fromfloat_finite",
+        majit_rlib::rbigint::jit_bigint_fromfloat_finite,
     );
     cpa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_clone",
-        "pyre_object::jit_bigint_clone",
-        pyre_object::jit_bigint_clone,
+        "majit_rlib::rbigint::jit_bigint_clone",
+        "majit_rlib::jit_bigint_clone",
+        majit_rlib::rbigint::jit_bigint_clone,
     );
     cpa2!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_eq",
-        "pyre_object::jit_bigint_eq",
-        pyre_object::jit_bigint_eq,
+        "majit_rlib::rbigint::jit_bigint_eq",
+        "majit_rlib::jit_bigint_eq",
+        majit_rlib::rbigint::jit_bigint_eq,
     );
     cpa2!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_ne",
-        "pyre_object::jit_bigint_ne",
-        pyre_object::jit_bigint_ne,
+        "majit_rlib::rbigint::jit_bigint_ne",
+        "majit_rlib::jit_bigint_ne",
+        majit_rlib::rbigint::jit_bigint_ne,
     );
     cpa2!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_lt",
-        "pyre_object::jit_bigint_lt",
-        pyre_object::jit_bigint_lt,
+        "majit_rlib::rbigint::jit_bigint_lt",
+        "majit_rlib::jit_bigint_lt",
+        majit_rlib::rbigint::jit_bigint_lt,
     );
     cpa2!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_le",
-        "pyre_object::jit_bigint_le",
-        pyre_object::jit_bigint_le,
+        "majit_rlib::rbigint::jit_bigint_le",
+        "majit_rlib::jit_bigint_le",
+        majit_rlib::rbigint::jit_bigint_le,
     );
     cpa2!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_gt",
-        "pyre_object::jit_bigint_gt",
-        pyre_object::jit_bigint_gt,
+        "majit_rlib::rbigint::jit_bigint_gt",
+        "majit_rlib::jit_bigint_gt",
+        majit_rlib::rbigint::jit_bigint_gt,
     );
     cpa2!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_ge",
-        "pyre_object::jit_bigint_ge",
-        pyre_object::jit_bigint_ge,
+        "majit_rlib::rbigint::jit_bigint_ge",
+        "majit_rlib::jit_bigint_ge",
+        majit_rlib::rbigint::jit_bigint_ge,
     );
     cpa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_bits",
-        "pyre_object::jit_bigint_bits",
-        pyre_object::jit_bigint_bits,
+        "majit_rlib::rbigint::jit_bigint_bits",
+        "majit_rlib::jit_bigint_bits",
+        majit_rlib::rbigint::jit_bigint_bits,
     );
     cpa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_is_zero",
-        "pyre_object::jit_bigint_is_zero",
-        pyre_object::jit_bigint_is_zero,
+        "majit_rlib::rbigint::jit_bigint_is_zero",
+        "majit_rlib::jit_bigint_is_zero",
+        majit_rlib::rbigint::jit_bigint_is_zero,
     );
     cpa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_is_one",
-        "pyre_object::jit_bigint_is_one",
-        pyre_object::jit_bigint_is_one,
+        "majit_rlib::rbigint::jit_bigint_is_one",
+        "majit_rlib::jit_bigint_is_one",
+        majit_rlib::rbigint::jit_bigint_is_one,
     );
     cpa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_tobool",
-        "pyre_object::jit_bigint_tobool",
-        pyre_object::jit_bigint_tobool,
+        "majit_rlib::rbigint::jit_bigint_tobool",
+        "majit_rlib::jit_bigint_tobool",
+        majit_rlib::rbigint::jit_bigint_tobool,
     );
     cpa1!(
         &mut entries,
@@ -6397,45 +6414,45 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     cpa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_hash",
-        "pyre_object::jit_bigint_hash",
-        pyre_object::jit_bigint_hash,
+        "majit_rlib::rbigint::jit_bigint_hash",
+        "majit_rlib::jit_bigint_hash",
+        majit_rlib::rbigint::jit_bigint_hash,
     );
     pa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_to_i64_value",
-        "pyre_object::jit_bigint_to_i64_value",
-        pyre_object::jit_bigint_to_i64_value,
+        "majit_rlib::rbigint::jit_bigint_to_i64_value",
+        "majit_rlib::jit_bigint_to_i64_value",
+        majit_rlib::rbigint::jit_bigint_to_i64_value,
     );
     pa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_to_u64_fits",
-        "pyre_object::jit_bigint_to_u64_fits",
-        pyre_object::jit_bigint_to_u64_fits,
+        "majit_rlib::rbigint::jit_bigint_to_u64_fits",
+        "majit_rlib::jit_bigint_to_u64_fits",
+        majit_rlib::rbigint::jit_bigint_to_u64_fits,
     );
     pa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_to_u64_value",
-        "pyre_object::jit_bigint_to_u64_value",
-        pyre_object::jit_bigint_to_u64_value,
+        "majit_rlib::rbigint::jit_bigint_to_u64_value",
+        "majit_rlib::jit_bigint_to_u64_value",
+        majit_rlib::rbigint::jit_bigint_to_u64_value,
     );
     pa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_sign_i64",
-        "pyre_object::jit_bigint_sign_i64",
-        pyre_object::jit_bigint_sign_i64,
+        "majit_rlib::rbigint::jit_bigint_sign_i64",
+        "majit_rlib::jit_bigint_sign_i64",
+        majit_rlib::rbigint::jit_bigint_sign_i64,
     );
     pa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_to_f64_or_inf",
-        "pyre_object::jit_bigint_to_f64_or_inf",
-        pyre_object::jit_bigint_to_f64_or_inf,
+        "majit_rlib::rbigint::jit_bigint_to_f64_or_inf",
+        "majit_rlib::jit_bigint_to_f64_or_inf",
+        majit_rlib::rbigint::jit_bigint_to_f64_or_inf,
     );
     pa1!(
         &mut entries,
-        "pyre_object::longobject::jit_bigint_to_f64_or_nan",
-        "pyre_object::jit_bigint_to_f64_or_nan",
-        pyre_object::jit_bigint_to_f64_or_nan,
+        "majit_rlib::rbigint::jit_bigint_to_f64_or_nan",
+        "majit_rlib::jit_bigint_to_f64_or_nan",
+        majit_rlib::rbigint::jit_bigint_to_f64_or_nan,
     );
     // The #171 object-append fold descends `w_list_append` and folds the
     // store leaves to native ops, leaving `list_write_barrier(l)` as a
@@ -10287,6 +10304,7 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
             "weakref::WEAKREF_LAYOUT_USER_TYPE",
             weakref::WEAKREF_LAYOUT_USER_TYPE
         ),
+        pytype_addr!("mapdict::MAPDICT_OBJECT_TYPE", mapdict::MAPDICT_OBJECT_TYPE),
         pytype_addr!(
             "celldict::OBJECT_MUTABLE_CELL_TYPE",
             celldict::OBJECT_MUTABLE_CELL_TYPE
@@ -11578,7 +11596,7 @@ mod fnaddr_alias {
             path.split_once("::")
         }
         /// The word-ABI wrapper published next to the source path it
-        /// residualizes — `…::jit_bigint_mul` and `…::bigint_mul` share
+        /// residualizes — `…::jit_bigint_div` and `…::bigint_div` share
         /// one address because the registry binds both to the wrapper.
         fn jit_wrapper_leaf(a: &str, b: &str) -> bool {
             let Some((parent_a, leaf_a)) = a.rsplit_once("::") else {
@@ -13965,11 +13983,11 @@ mod tests {
         ));
         // Word-ABI wrapper beside the MIR-front residual path it serves.
         assert!(are_alias_spellings(
-            "pyre_interpreter::objspace::descroperation::jit_bigint_mul",
-            "pyre_interpreter::objspace::descroperation::bigint_mul",
+            "pyre_interpreter::objspace::descroperation::jit_bigint_div",
+            "pyre_interpreter::objspace::descroperation::bigint_div",
         ));
         assert!(!are_alias_spellings(
-            "pyre_interpreter::objspace::descroperation::jit_bigint_mul",
+            "pyre_interpreter::objspace::descroperation::jit_bigint_div",
             "pyre_interpreter::objspace::descroperation::bigint_add",
         ));
         // The promoting wrapper and the renamed elidable body share one

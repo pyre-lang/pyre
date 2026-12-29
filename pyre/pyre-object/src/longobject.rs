@@ -87,34 +87,12 @@ impl crate::lltype::GcType for W_LongObject {
 /// Payload size of a raw `rbigint` GC object.
 pub const BIGINT_PAYLOAD_SIZE: usize = majit_rlib::rbigint::RBIGINT_PAYLOAD_SIZE;
 
-/// Translated rbigint GC-reference result ABI.
-///
-/// Native LLBC extraction must retain the pointer result so the codewriter
-/// models it as a GcRef. wasm32 direct residual calls use the JIT's uniform
-/// i64 word family, so encode the same pointer in an i64 on that target.
-#[cfg(not(target_arch = "wasm32"))]
-pub type JitBigIntResult = *mut BigInt;
-#[cfg(target_arch = "wasm32")]
-pub type JitBigIntResult = i64;
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub fn encode_jit_bigint_result(value: *mut BigInt) -> JitBigIntResult {
-    value
-}
-
-#[cfg(target_arch = "wasm32")]
-#[inline]
-pub fn encode_jit_bigint_result(value: *mut BigInt) -> JitBigIntResult {
-    value as usize as i64
-}
-
 /// Payload size and traced-field offsets of the `tuple2` of two rbigints.
 pub const BIGINT_PAIR_SIZE: usize = majit_rlib::rbigint::RBIGINT_PAIR_SIZE;
 pub const BIGINT_PAIR_ITEM0_OFFSET: usize = majit_rlib::rbigint::RBIGINT_PAIR_ITEM0_OFFSET;
 pub const BIGINT_PAIR_ITEM1_OFFSET: usize = majit_rlib::rbigint::RBIGINT_PAIR_ITEM1_OFFSET;
 
-/// Same GC-reference result ABI as [`JitBigIntResult`], for the `tuple2` a
+/// Same GC-reference result ABI as [`majit_rlib::rbigint::JitBigIntResult`], for the `tuple2` a
 /// two-result elidable returns.
 #[cfg(not(target_arch = "wasm32"))]
 pub type JitBigIntPairResult = *mut majit_rlib::rbigint::RBigIntPair;
@@ -310,84 +288,6 @@ pub fn box_bigint_constant(value: &BigInt) -> PyObjectRef {
     w_long_new(value.clone())
 }
 
-/// `rbigint.fromint()` (`rpython/rlib/rbigint.py`,
-/// `@jit.elidable`) with the translated one-GC-reference ABI.
-///
-/// Rust returns `RBigInt` by value, but RPython returns a GC reference.  The
-/// MIR front retargets machine-word constructor calls here so generated JIT
-/// code receives a rooted `*mut RBigInt`, encoded in the JIT's uniform i64
-/// word ABI on wasm32 rather than returned as a native wasm pointer.
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_from_i64(value: i64) -> JitBigIntResult {
-    encode_jit_bigint_result(alloc_bigint_nursery_collecting(BigInt::fromint(value)))
-}
-
-/// Unsigned machine-word companion of [`jit_bigint_from_i64`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_from_u64(value: u64) -> JitBigIntResult {
-    encode_jit_bigint_result(alloc_bigint_nursery_collecting(BigInt::from_u128(
-        value as u128,
-    )))
-}
-
-/// `rbigint._fromfloat_finite()` (`rpython/rlib/rbigint.py`,
-/// `@jit.elidable`) with the translated one-GC-reference ABI.
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_fromfloat_finite(value: f64) -> JitBigIntResult {
-    encode_jit_bigint_result(alloc_bigint_nursery_collecting(BigInt::_fromfloat_finite(
-        value,
-    )))
-}
-
-/// Rust handle clone for the translated one-GC-reference rbigint shape.
-///
-/// `RBigInt::clone` shares the immutable digit array but returns a new by-value
-/// handle. Translation therefore needs a fresh GC payload containing that
-/// shallow handle, rather than either descending into the classdef-less Rust
-/// fields or collapsing the clone to reference identity.
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_clone(value: *const BigInt) -> JitBigIntResult {
-    unsafe {
-        encode_jit_bigint_result(majit_rlib::rbigint::alloc_rbigint_clone_nursery_collecting(
-            (*value).clone(),
-        ))
-    }
-}
-
-macro_rules! bigint_comparison_residual {
-    ($name:ident, $method:ident) => {
-        #[doc = "Bare-RBigInt comparison residual using the translated GC-reference ABI."]
-        #[majit_macros::elidable_cannot_raise]
-        pub extern "C" fn $name(a: *const BigInt, b: *const BigInt) -> i64 {
-            unsafe { BigInt::$method(&*a, &*b) as i64 }
-        }
-    };
-}
-
-bigint_comparison_residual!(jit_bigint_eq, eq);
-bigint_comparison_residual!(jit_bigint_ne, ne);
-bigint_comparison_residual!(jit_bigint_lt, lt);
-bigint_comparison_residual!(jit_bigint_le, le);
-bigint_comparison_residual!(jit_bigint_gt, gt);
-bigint_comparison_residual!(jit_bigint_ge, ge);
-
-macro_rules! bigint_scalar_residual {
-    ($name:ident, $body:expr) => {
-        #[doc = "Bare-RBigInt scalar residual using the translated GC-reference ABI."]
-        #[majit_macros::elidable_cannot_raise]
-        pub extern "C" fn $name(value: *const BigInt) -> i64 {
-            let value = unsafe { &*value };
-            ($body)(value) as i64
-        }
-    };
-}
-
-bigint_scalar_residual!(jit_bigint_bits, |value: &BigInt| value.bits());
-bigint_scalar_residual!(jit_bigint_is_zero, |value: &BigInt| value.is_zero());
-bigint_scalar_residual!(jit_bigint_is_one, |value: &BigInt| value.is_one());
-bigint_scalar_residual!(jit_bigint_tobool, |value: &BigInt| value.tobool());
-bigint_scalar_residual!(jit_bigint_hash, |value: &BigInt| value.hash());
-
 /// `W_LongObject._fits_int()` — longobject.py / rbigint.fits_int.
 /// True if the value fits in a machine-word integer (i64 on 64-bit).
 /// Used by `is_plain_int1` to accept long objects that are in the int range.
@@ -398,7 +298,7 @@ bigint_scalar_residual!(jit_bigint_hash, |value: &BigInt| value.hash());
 pub unsafe fn w_long_fits_int(obj: PyObjectRef) -> bool {
     unsafe {
         let big = w_long_get_value(obj);
-        jit_bigint_to_i64_fits(big) != 0
+        majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0
     }
 }
 
@@ -451,37 +351,6 @@ pub extern "C" fn jit_w_long_fits_int(obj: PyObjectRef) -> i64 {
     unsafe { w_long_fits_int(obj) as i64 }
 }
 
-/// `rbigint.fits_int()` on a bare `*mut BigInt` — the demote guard for the
-/// inline-NEW boxing of a `jit_w_long_*_raw` result. Returns 1 when the bigint
-/// fits i64 (i.e. should demote to `W_IntObject`), 0 otherwise. The walker/trait
-/// emit `GuardFalse(fits)` after the raw op so a result that does fit deopts to
-/// the interpreter (which performs the demote); the common bigint case (does
-/// not fit) passes the guard and falls through to `NewWithVtable(W_LONG)`.
-/// Non-elidable, cannot-raise (mirrors [`jit_w_long_fits_int`]).
-///
-/// The pointer is a live GC bigint produced by a preceding raw op in the same trace.
-pub extern "C" fn jit_bigint_fits_int(num: *const BigInt) -> i64 {
-    unsafe { jit_bigint_to_i64_fits(&*num) }
-}
-
-/// `rbigint.fits_int()` (`rpython/rlib/rbigint.py`) on a borrowed
-/// BigInt payload. Scalar half of the `BigInt::to_i64()` split used by
-/// the two-phase rtyper so it never has to model an `Option<i64>` ABI.
-#[majit_macros::dont_look_inside]
-pub fn jit_bigint_to_i64_fits(num: &BigInt) -> i64 {
-    num.fits_int() as i64
-}
-
-/// `rbigint.toint()` (`rpython/rlib/rbigint.py`, `@jit.elidable`) on a
-/// borrowed BigInt payload. Callers must first check
-/// [`jit_bigint_to_i64_fits`]; overflow means that guard was violated.
-#[majit_macros::dont_look_inside]
-pub fn jit_bigint_to_i64_value(num: &BigInt) -> i64 {
-    num.toint().unwrap_or_else(|_| {
-        panic!("jit_bigint_to_i64_value: BigInt out of i64 range - fits guard violated")
-    })
-}
-
 /// `rbigint.toint` (`rpython/rlib/rbigint.py`, `@jit.elidable`). Overflow
 /// publishes the standard empty OverflowError instance
 /// (`rtyper/exceptiondata.py get_standard_ll_exc_instance`) and returns
@@ -495,46 +364,6 @@ pub extern "C" fn jit_bigint_toint(num: *const BigInt) -> i64 {
             0
         }
     }
-}
-
-/// `rbigint.touint()` on a borrowed BigInt payload. Scalar half of the
-/// fallible conversion so the two-phase rtyper never has to model a
-/// `Result<u64, RBigIntError>` ABI. Companion of [`jit_bigint_to_u64_value`].
-#[majit_macros::dont_look_inside]
-pub fn jit_bigint_to_u64_fits(num: &BigInt) -> i64 {
-    num.touint().is_ok() as i64
-}
-
-/// `rbigint.touint()` on a borrowed BigInt payload. Callers must first check
-/// [`jit_bigint_to_u64_fits`]; an error here means that guard was violated.
-#[majit_macros::dont_look_inside]
-pub fn jit_bigint_to_u64_value(num: &BigInt) -> u64 {
-    num.touint().unwrap_or_else(|_| {
-        panic!("jit_bigint_to_u64_value: BigInt exceeds u64 range - fits guard violated")
-    })
-}
-
-/// `rbigint.sign` / sign-digit use (`rpython/rlib/rbigint.py`) on a borrowed
-/// RBigInt payload. Returns the scalar signum (-1, 0, +1) so the two-phase
-/// rtyper does not need a synthetic Rust enum ABI at this boundary.
-#[majit_macros::elidable_cannot_raise]
-pub fn jit_bigint_sign_i64(num: &BigInt) -> i64 {
-    num.get_sign()
-}
-
-/// `rbigint.tofloat()` (`rpython/rlib/rbigint.py`) on a borrowed BigInt
-/// payload, with the caller's existing overflow sentinel folded into the
-/// scalar return.
-#[majit_macros::elidable_cannot_raise]
-pub fn jit_bigint_to_f64_or_inf(num: &BigInt) -> f64 {
-    num.tofloat().unwrap_or(f64::INFINITY)
-}
-
-/// `rbigint.tofloat()` (`rpython/rlib/rbigint.py`) on a borrowed BigInt
-/// payload, preserving callers that intentionally collapse overflow to NaN.
-#[majit_macros::elidable_cannot_raise]
-pub fn jit_bigint_to_f64_or_nan(num: &BigInt) -> f64 {
-    num.tofloat().unwrap_or(f64::NAN)
 }
 
 /// `W_LongObject.toint()` (`pypy/objspace/std/longobject.py`) →
@@ -655,101 +484,6 @@ pub extern "C" fn jit_w_long_xor_raw(a: PyObjectRef, b: PyObjectRef) -> *mut Big
     }
 }
 
-/// `rbigint.add`/`sub`/`mul`/`and_`/`or_`/`xor_` (`rpython/rlib/rbigint.py`,
-/// each `@jit.elidable`) on bare `*const BigInt` payloads — the elidable
-/// arithmetic the walker emits after reading each operand's immutable `value`
-/// via an immutable `GetfieldGc`. Taking the payloads (not the `W_LongObject` wrappers)
-/// keeps the call's inputs the immutable bigints, so the optimizer forwards the
-/// field read and never reorders this elidable call ahead of the boxing
-/// `setfield_gc` that initializes the fresh result wrapper. Allocates the result
-/// via the COLLECTING nursery. The residual `CallR`'s gcmap roots its operand
-/// payloads in the caller, and `rbigint.add` roots and reloads the native
-/// callee copies around `_x_add`'s digit-list allocation, matching RPython's
-/// `push_roots(livevars)`. Thus dead bigints are reclaimed by minor
-/// collections instead of accumulating in old-gen. Returns a freshly
-/// heap-allocated `*mut BigInt`. Allocates → `EF_ELIDABLE_OR_MEMORYERROR`.
-///
-/// The pointers are live GC bigints (the operands' value fields) for the duration of the call.
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_add(a: *const BigInt, b: *const BigInt) -> *mut BigInt {
-    unsafe {
-        // `rbigint.add` (rbigint.py) returns the *other operand itself*
-        // when one side is zero; the raw-pointer ABI spells that identity as
-        // returning the incoming payload instead of re-wrapping an alias.
-        if (&*a).get_sign() == 0 {
-            return b as *mut BigInt;
-        }
-        if (&*b).get_sign() == 0 {
-            return a as *mut BigInt;
-        }
-        alloc_bigint_nursery_collecting(BigInt::add(&*a, &*b))
-    }
-}
-
-/// `rbigint.sub` on bare payloads (collecting). See [`jit_bigint_add`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_sub(a: *const BigInt, b: *const BigInt) -> *mut BigInt {
-    unsafe {
-        // `rbigint.sub` (rbigint.py) returns `self` itself for a zero
-        // subtrahend; see [`jit_bigint_add`] for the raw-pointer spelling.
-        if (&*b).get_sign() == 0 {
-            return a as *mut BigInt;
-        }
-        alloc_bigint_nursery_collecting(BigInt::sub(&*a, &*b))
-    }
-}
-
-/// `rbigint.mul` on bare payloads (collecting). See [`jit_bigint_add`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_mul(a: *const BigInt, b: *const BigInt) -> *mut BigInt {
-    unsafe { alloc_bigint_nursery_collecting(BigInt::mul(&*a, &*b)) }
-}
-
-/// `rbigint.and_` on bare payloads (collecting). See [`jit_bigint_add`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_and(a: *const BigInt, b: *const BigInt) -> *mut BigInt {
-    unsafe { alloc_bigint_nursery_collecting(BigInt::and_(&*a, &*b)) }
-}
-
-/// `rbigint.or_` on bare payloads (collecting). See [`jit_bigint_add`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_or(a: *const BigInt, b: *const BigInt) -> *mut BigInt {
-    unsafe { alloc_bigint_nursery_collecting(BigInt::or_(&*a, &*b)) }
-}
-
-/// `rbigint.xor_` on bare payloads (collecting). See [`jit_bigint_add`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_xor(a: *const BigInt, b: *const BigInt) -> *mut BigInt {
-    unsafe { alloc_bigint_nursery_collecting(BigInt::xor(&*a, &*b)) }
-}
-
-/// `rbigint` comparison — returns the sign of `a <=> b` as `-1` / `0` / `1`.
-/// RPython exposes the comparison as six methods (`lt`/`le`/`eq`/`ne`/`gt`/`ge`,
-/// the latter built as `other.lt(self)` wrappers, `rbigint.py/664`); Rust's
-/// total `Ord::cmp` collapses them into one three-way result, and the caller
-/// recovers each relation with a plain `int_<cmp>(sign, 0)` (e.g. `a < b` ⟺
-/// `sign < 0`, `a == b` ⟺ `sign == 0`).  A comparison neither allocates nor
-/// raises, so this is `EF_ELIDABLE_CANNOT_RAISE` and the fast path records
-/// `CallPure*` with NO trailing guard.
-///
-/// The arguments are the bare payloads, not the `W_LongObject` boxes:
-/// `_make_descr_cmp` (longobject.py) compares `self.num` against
-/// `w_other.num`, so the two field reads belong in the trace and not inside the
-/// callee.  With them spelled out, a `W_LongObject` the same trace has just
-/// built is read back through the heap cache and can stay virtual instead of
-/// being forced into a real allocation just to be handed to a comparison.
-#[majit_macros::elidable_cannot_raise]
-pub extern "C" fn jit_bigint_cmp(a: *const BigInt, b: *const BigInt) -> i64 {
-    use core::cmp::Ordering;
-    unsafe {
-        match (*a).cmp(&*b) {
-            Ordering::Less => -1,
-            Ordering::Equal => 0,
-            Ordering::Greater => 1,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,8 +574,14 @@ mod tests {
 
         assert_eq!(jit_w_long_add_raw(zero_obj, value_obj), value_payload);
         assert_eq!(jit_w_long_add_raw(value_obj, zero_obj), value_payload);
-        assert_eq!(jit_bigint_add(zero_payload, value_payload), value_payload);
-        assert_eq!(jit_bigint_add(value_payload, zero_payload), value_payload);
+        assert_eq!(
+            majit_rlib::rbigint::jit_bigint_add(zero_payload, value_payload),
+            value_payload
+        );
+        assert_eq!(
+            majit_rlib::rbigint::jit_bigint_add(value_payload, zero_payload),
+            value_payload
+        );
         unsafe {
             assert_eq!(&*zero_payload, &BigInt::from(0));
             assert_eq!(
@@ -849,33 +589,6 @@ mod tests {
                 &(BigInt::from(i64::MAX) + BigInt::from(17))
             );
         }
-    }
-
-    #[test]
-    fn test_bare_bigint_constructor_comparison_and_scalar_residuals() {
-        let a = jit_bigint_from_i64(-42);
-        let b = jit_bigint_from_u64(42);
-        let cloned = jit_bigint_clone(a);
-        let prebuilt_zero = jit_bigint_from_i64(0);
-        let cloned_zero = jit_bigint_clone(prebuilt_zero);
-        unsafe {
-            assert_eq!(&*a, &BigInt::from(-42));
-            assert_eq!(&*b, &BigInt::from(42));
-            assert_eq!(&*cloned, &*a);
-            assert_ne!(cloned, a);
-            assert_eq!(&*cloned_zero, &*prebuilt_zero);
-            assert_ne!(cloned_zero, prebuilt_zero);
-        }
-        let from_float = jit_bigint_fromfloat_finite(-42.0);
-        assert_eq!(jit_bigint_eq(from_float, a), 1);
-        assert_eq!(jit_bigint_eq(a, b), 0);
-        assert_eq!(jit_bigint_lt(a, b), 1);
-        assert_eq!(jit_bigint_ge(b, a), 1);
-        assert_eq!(jit_bigint_sign_i64(unsafe { &*a }), -1);
-        assert_eq!(jit_bigint_is_zero(a), 0);
-        assert_eq!(jit_bigint_tobool(a), 1);
-        assert_eq!(jit_bigint_bits(b), 6);
-        assert_eq!(jit_bigint_hash(b), 42);
     }
 }
 

@@ -9266,8 +9266,8 @@ impl<'a> Lowering<'a> {
                             kind: OpKind::Call {
                                 target: CallTarget::FunctionPath {
                                     segments: vec![
-                                        crate::runtime_names::crates::OBJECT.to_string(),
-                                        "longobject".to_string(),
+                                        "majit_rlib".to_string(),
+                                        "rbigint".to_string(),
                                         "jit_bigint_from_i64".to_string(),
                                     ],
                                     resolved_path: None,

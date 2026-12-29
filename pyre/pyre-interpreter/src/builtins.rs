@@ -6816,15 +6816,13 @@ pub fn space_index_w(mut obj: PyObjectRef) -> Result<i64, crate::PyError> {
             }
             if pyre_object::is_long(o) {
                 let big = pyre_object::longobject::w_long_get_value(o);
-                return Some(
-                    if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-                        Ok(pyre_object::longobject::jit_bigint_to_i64_value(big))
-                    } else {
-                        Err(crate::PyError::overflow_error(
-                            "int too large to convert to int",
-                        ))
-                    },
-                );
+                return Some(if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+                    Ok(majit_rlib::rbigint::jit_bigint_to_i64_value(big))
+                } else {
+                    Err(crate::PyError::overflow_error(
+                        "int too large to convert to int",
+                    ))
+                });
             }
         }
         None
@@ -14679,15 +14677,13 @@ pub fn getindex_w(mut w_obj: PyObjectRef) -> Result<i64, crate::PyError> {
             // baseobjspace.py: try int_w, on overflow clamp to
             // -sys.maxint-1 for a negative value, sys.maxint otherwise.
             let big = pyre_object::longobject::w_long_get_value(w_obj);
-            return Ok(
-                if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-                    pyre_object::longobject::jit_bigint_to_i64_value(big)
-                } else if pyre_object::longobject::jit_bigint_sign_i64(big) < 0 {
-                    i64::MIN
-                } else {
-                    i64::MAX
-                },
-            );
+            return Ok(if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+                majit_rlib::rbigint::jit_bigint_to_i64_value(big)
+            } else if majit_rlib::rbigint::jit_bigint_sign_i64(big) < 0 {
+                i64::MIN
+            } else {
+                i64::MAX
+            });
         }
         // baseobjspace.py: w_index = self.index(w_obj)
         if let Some(method) = crate::baseobjspace::lookup(w_obj, "__index__") {
@@ -14697,15 +14693,13 @@ pub fn getindex_w(mut w_obj: PyObjectRef) -> Result<i64, crate::PyError> {
             }
             if pyre_object::pyobject::is_long(w_index) {
                 let big = pyre_object::longobject::w_long_get_value(w_index);
-                return Ok(
-                    if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-                        pyre_object::longobject::jit_bigint_to_i64_value(big)
-                    } else if pyre_object::longobject::jit_bigint_sign_i64(big) < 0 {
-                        i64::MIN
-                    } else {
-                        i64::MAX
-                    },
-                );
+                return Ok(if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+                    majit_rlib::rbigint::jit_bigint_to_i64_value(big)
+                } else if majit_rlib::rbigint::jit_bigint_sign_i64(big) < 0 {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                });
             }
         }
     }
@@ -15176,7 +15170,8 @@ pub fn int_payload_as_f64(obj: PyObjectRef) -> Option<Result<f64, crate::PyError
         }
         if pyre_object::is_long(obj) {
             // `rbigint.tofloat()` raises when the value does not fit a double.
-            let v = pyre_object::jit_bigint_to_f64_or_nan(pyre_object::w_long_get_value(obj));
+            let v =
+                majit_rlib::rbigint::jit_bigint_to_f64_or_nan(pyre_object::w_long_get_value(obj));
             if !v.is_finite() {
                 return Some(Err(crate::PyError::overflow_error(
                     "int too large to convert to float",
@@ -15252,7 +15247,8 @@ pub fn builtin_float(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
         if pyre_object::is_long(obj) && is_exact_type(obj, &INT_TYPE) {
             // A Python int is finite, so a non-finite conversion means the
             // magnitude exceeds f64 range.
-            let v = pyre_object::jit_bigint_to_f64_or_nan(pyre_object::w_long_get_value(obj));
+            let v =
+                majit_rlib::rbigint::jit_bigint_to_f64_or_nan(pyre_object::w_long_get_value(obj));
             if !v.is_finite() {
                 return Err(crate::PyError::overflow_error(
                     "int too large to convert to float",
@@ -29833,8 +29829,10 @@ fn round_receiver(args: &[PyObjectRef], slot: bool) -> Result<PyObjectRef, crate
                 RBigIntGcRoot::new(q.int_add(1))
             };
             let result = RBigIntGcRoot::new(q.mul(&b));
-            return if pyre_object::jit_bigint_to_i64_fits(&result) != 0 {
-                Ok(w_int_new(pyre_object::jit_bigint_to_i64_value(&result)))
+            return if majit_rlib::rbigint::jit_bigint_to_i64_fits(&result) != 0 {
+                Ok(w_int_new(majit_rlib::rbigint::jit_bigint_to_i64_value(
+                    &result,
+                )))
             } else {
                 Ok(w_long_new(result.translated_alias()))
             };

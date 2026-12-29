@@ -23,13 +23,13 @@ use crate::{
     floatobject::w_float_get_value,
     floatobject::w_float_new,
     intobject::{w_int_get_value, w_int_new},
-    longobject::jit_bigint_to_i64_value,
     longobject::w_long_fits_int,
     longobject::w_long_get_value,
     tupleobject::is_plain_float_strict,
     unicode_array::UnicodeArray,
     unicodeobject::{w_str_from_storage, w_str_is_ascii, w_str_storage},
 };
+use majit_rlib::rbigint::jit_bigint_to_i64_value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `rstr.py` `AbstractStringRepr.ll_strcmp` — `StringSort.lt` is `a < b`.

@@ -2428,12 +2428,12 @@ fn template_group_index(elem: PyObjectRef) -> Result<i64, crate::PyError> {
     }
     if unsafe { pyre_object::is_long(elem) } {
         let big = unsafe { pyre_object::longobject::w_long_get_value(elem) };
-        if pyre_object::longobject::jit_bigint_to_i64_fits(big) == 0 {
+        if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) == 0 {
             return Err(crate::PyError::overflow_error(
                 "Python int too large to convert to C ssize_t",
             ));
         }
-        return Ok(pyre_object::longobject::jit_bigint_to_i64_value(big));
+        return Ok(majit_rlib::rbigint::jit_bigint_to_i64_value(big));
     }
     Ok(unsafe { pyre_object::w_int_get_value(elem) })
 }

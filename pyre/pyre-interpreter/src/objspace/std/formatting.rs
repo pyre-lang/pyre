@@ -1062,10 +1062,10 @@ unsafe fn bytes_char_arg(
             "%c argument not in range(256)",
         )
     };
-    if pyre_object::jit_bigint_to_i64_fits(&value) == 0 {
+    if majit_rlib::rbigint::jit_bigint_to_i64_fits(&value) == 0 {
         return Err(overflow());
     }
-    let n = pyre_object::jit_bigint_to_i64_value(&value);
+    let n = majit_rlib::rbigint::jit_bigint_to_i64_value(&value);
     if !(0..=255).contains(&n) {
         return Err(overflow());
     }
@@ -1444,8 +1444,8 @@ unsafe fn star_int(
     let big = crate::builtins::obj_to_bigint(arg);
     match field {
         StarField::Width => {
-            if pyre_object::jit_bigint_to_i64_fits(&big) != 0 {
-                Ok(pyre_object::jit_bigint_to_i64_value(&big))
+            if majit_rlib::rbigint::jit_bigint_to_i64_fits(&big) != 0 {
+                Ok(majit_rlib::rbigint::jit_bigint_to_i64_value(&big))
             } else {
                 Err(format_site_error(
                     pyre_object::PY_NULL,
@@ -1456,8 +1456,8 @@ unsafe fn star_int(
             }
         }
         StarField::Precision => {
-            if pyre_object::jit_bigint_to_i64_fits(&big) != 0 {
-                let value = pyre_object::jit_bigint_to_i64_value(&big);
+            if majit_rlib::rbigint::jit_bigint_to_i64_fits(&big) != 0 {
+                let value = majit_rlib::rbigint::jit_bigint_to_i64_value(&big);
                 if i32::try_from(value).is_ok() {
                     return Ok(value);
                 }

@@ -6361,17 +6361,16 @@ pub fn cell_family_mutate_ever_mutated_descr() -> DescrRef {
 }
 
 // `field_sanity_load` / `bh_getfield_gc_i` only handle power-of-two widths;
-// make an `Option<UnboxType>` layout change a compile error instead of a
-// silent wrong-width read.
-const _: () = assert!(matches!(
-    core::mem::size_of::<
-        std::cell::Cell<Option<pyre_interpreter::objspace::std::mapdict::UnboxType>>,
-    >(),
-    1 | 2 | 4 | 8
-));
+// `typ` is a class pointer, so its size must be exactly the word size.
+const _: () = assert!(
+    core::mem::size_of::<std::cell::Cell<pyre_interpreter::objspace::std::mapdict::UnboxType>>()
+        == core::mem::size_of::<usize>()
+);
 
 /// `mapdict.py CachedAttributeHolder._immutable_fields_ = ['attr?', 'typ?']`.
 /// `attr` is a GC `PlainAttribute` (`descr.py get_field_descr` FLAG_POINTER).
+/// `typ` is a `*const PyType`, banked Ref like `PyObject.ob_type`
+/// ([`pyobject_ob_type_stable_descr`]).
 /// Walker arg0 is the holder pointer itself.
 static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::new(|| {
     use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
@@ -6382,7 +6381,7 @@ static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLoc
     let mutate_attr_lock_offset = core::mem::offset_of!(CachedAttributeHolder, mutate_attr_lock);
     let mutate_typ_offset = core::mem::offset_of!(CachedAttributeHolder, mutate_typ);
     let mutate_typ_lock_offset = core::mem::offset_of!(CachedAttributeHolder, mutate_typ_lock);
-    let typ_size = core::mem::size_of::<std::cell::Cell<Option<pyre_object::mapdict::UnboxType>>>();
+    let typ_size = core::mem::size_of::<std::cell::Cell<pyre_object::mapdict::UnboxType>>();
     let field = |field_key: &str,
                  offset,
                  field_size,
@@ -6449,9 +6448,9 @@ static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLoc
             "typ",
             typ_offset,
             typ_size,
-            Type::Int,
+            Type::Ref,
             true,
-            ArrayFlag::Unsigned,
+            ArrayFlag::Pointer,
             4,
         ),
         field(
@@ -11402,7 +11401,8 @@ mod tests {
         });
         let gc = majit_ir::descr::gc_cache().lock();
         for path in &full_paths {
-            let key = majit_ir::descr::path_hash(path);
+            // The STRUCT key has no raw-identifier sigil (`module::r#struct`).
+            let key = majit_ir::descr::path_hash(&path.replace("r#", ""));
             assert!(
                 gc._cache_gcstruct2vtable.contains_key(&key),
                 "missing vtable row for {path}"
@@ -12471,30 +12471,6 @@ mod tests {
             !storage_array.non_moving(),
             "mapdict storage is a nursery GcArray(GCREF); instance_walk_boxed_storage forwards the slot"
         );
-    }
-
-    /// `emit_mapdict_add_attr_inline` records `NewArrayClear` against
-    /// [`crate::state::pyobject_gcarray_descr`], the same Arc
-    /// `descr.py get_array_descr` returns for
-    /// `OBJECT_REF_GCARRAY_TYPE_ID` (`rlist.py externalvsinternal`
-    /// `GcArray(GCREF)`).
-    #[test]
-    fn mapdict_add_attr_newarrayclear_uses_codewriter_object_ref_gcarray_descr() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        use std::sync::Arc;
-        let emit_descr = crate::state::pyobject_gcarray_descr();
-        let atid = majit_jitcode::codewriter::jtransform::OBJECT_REF_GCARRAY_TYPE_ID;
-        let codewriter = crate::state::runtime_gcarray_descr(atid, 0)
-            .expect("OBJECT_REF_GCARRAY_TYPE_ID resolves to the list-items ARRAY");
-        assert!(
-            Arc::ptr_eq(&emit_descr, &codewriter),
-            "emit_mapdict_add_attr_inline NewArrayClear must share the codewriter ARRAY Arc"
-        );
-        let array = emit_descr
-            .as_array_descr()
-            .expect("mapdict storage NewArrayClear ArrayDescr");
-        assert_eq!(array.type_id(), PY_OBJECT_ARRAY_GC_TYPE_ID);
-        assert!(!array.non_moving());
     }
 
     /// `W_ObjectObjectUser` is the same payload as `W_ObjectObject` with a
@@ -13623,8 +13599,8 @@ mod tests {
                 holder_mutate_typ_descr(),
                 "typ",
                 core::mem::offset_of!(CachedAttributeHolder, typ),
-                core::mem::size_of::<std::cell::Cell<Option<UnboxType>>>(),
-                Type::Int,
+                core::mem::size_of::<std::cell::Cell<UnboxType>>(),
+                Type::Ref,
                 &*HOLDER_DESCR_GROUP,
             ),
         ];
@@ -13705,7 +13681,7 @@ mod tests {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::mapdict::{
             AbstractAttribute, CachedAttributeHolder, MapClass, PlainAttribute, Terminator,
-            TerminatorKind, UnboxType, UnboxedPlainAttribute,
+            TerminatorKind, UnboxedPlainAttribute,
         };
         use std::cell::Cell;
         use std::sync::atomic::AtomicPtr;
@@ -13768,7 +13744,7 @@ mod tests {
                 mutate_ever_mutated_lock: pyre_object::quasiimmut::null_mutate_lock(),
                 order: 0,
             },
-            typ: UnboxType::Int,
+            typ: &pyre_object::pyobject::INT_TYPE as *const _,
             listindex: 0,
             firstunwrapped: true,
         };
@@ -13783,7 +13759,7 @@ mod tests {
             attr: Cell::new(std::ptr::null()),
             mutate_attr: pyre_object::quasiimmut::null_mutate_word(),
             mutate_attr_lock: pyre_object::quasiimmut::null_mutate_lock(),
-            typ: Cell::new(None::<UnboxType>),
+            typ: Cell::new(std::ptr::null()),
             mutate_typ: pyre_object::quasiimmut::null_mutate_word(),
             mutate_typ_lock: pyre_object::quasiimmut::null_mutate_lock(),
         };
@@ -17632,8 +17608,8 @@ mod tests {
                 ],
                 "typ",
                 core::mem::offset_of!(CachedAttributeHolder, typ),
-                core::mem::size_of::<std::cell::Cell<Option<UnboxType>>>(),
-                Type::Int,
+                core::mem::size_of::<std::cell::Cell<UnboxType>>(),
+                Type::Ref,
                 true,
                 holder_typ_descr(),
             ),
@@ -19509,12 +19485,11 @@ fn publish_pyre_class_vtables_inner() {
         if vtable == 0 {
             return;
         }
-        let stripped = match struct_path.split_once("::") {
-            Some((_, rest)) => rest,
-            None => struct_path,
-        };
+        // `module_path!()` spells a raw identifier with its sigil
+        // (`module::r#struct`), the STRUCT key does not.
+        let (module_path, name) = struct_path.rsplit_once("::").unwrap_or(("", struct_path));
         rows.push((
-            majit_ir::descr::path_hash(stripped),
+            majit_ir::descr::path_hash_stripped_crate(module_path, name),
             vtable,
             published_class_tid(cell),
         ));
@@ -19545,6 +19520,24 @@ fn publish_pyre_class_vtables_inner() {
         "pyre_object::listobject::KeyContainer",
         &pyre_object::listobject::KEY_CONTAINER_TYPE as *const _ as usize,
         &pyre_object::listobject::KEY_CONTAINER_GC_TYPE_ID,
+    );
+    // No typedef either: `mapdict.py class Object(W_Root)`,
+    // `celldict.py class VersionTag(object)`, and the box that holds a
+    // `weakref.ref` where a GC reference is stored.
+    publish(
+        "pyre_object::mapdict::Object",
+        &pyre_object::mapdict::MAPDICT_OBJECT_TYPE as *const _ as usize,
+        &pyre_object::mapdict::MAPDICT_OBJECT_GC_TYPE_ID_CELL,
+    );
+    publish(
+        "pyre_object::celldict::VersionTag",
+        &pyre_object::celldict::VERSION_TAG_TYPE as *const _ as usize,
+        &pyre_object::celldict::W_VERSION_TAG_GC_TYPE_ID_CELL,
+    );
+    publish(
+        "pyre_object::weakref::GcWeakrefBox",
+        &pyre_object::weakref::GC_WEAKREF_BOX_TYPE as *const _ as usize,
+        &pyre_object::weakref::GC_WEAKREF_BOX_GC_TYPE_ID_CELL,
     );
     let mut gc = majit_ir::descr::gc_cache().lock();
     for (hash, vtable, tid) in rows {
