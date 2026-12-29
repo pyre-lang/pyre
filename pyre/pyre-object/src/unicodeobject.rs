@@ -860,7 +860,9 @@ pub fn w_str_subclass_from_wtf8(value: Wtf8Buf, w_class: PyObjectRef) -> PyObjec
             index_storage: std::ptr::null_mut(),
             hash: 0,
         },
-        map: std::ptr::null(),
+        map: unsafe {
+            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
+        },
         storage: std::ptr::null_mut(),
     };
     let obj = if raw.is_null() {

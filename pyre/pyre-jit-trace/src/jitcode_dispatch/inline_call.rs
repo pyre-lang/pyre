@@ -31,10 +31,16 @@ struct BoundMethodInline {
     receiver: pyre_object::PyObjectRef,
 }
 
-/// The receiver and attribute name an inlined `__getattribute__` /
-/// `__getattr__` call was resolved for, carried into the callee walk so an
-/// `AttributeError` the hook raises can be given the `name` / `obj` pair
-/// `enrich_attribute_error` (`error.rs`) fills in.
+/// The receiver and attribute name an inlined `__getattribute__`,
+/// `__getattr__` or descriptor `__get__` call was resolved for, carried into
+/// the callee walk so an `AttributeError` it raises can be given the `name` /
+/// `obj` pair `enrich_attribute_error` (`error.rs`) fills in.
+///
+/// [3.15-spec] an `AttributeError` of a getter gets `name` and `obj` <->
+/// `objspace.py StdObjSpace.getattr` re-raises it unchanged — `e.name` after
+/// `c.p` with a raising property `p`; evidence: v3.15.0 `Objects/object.c
+/// PyObject_GetAttr`, which calls `_PyObject_SetAttributeErrorContext` for
+/// every failed lookup.
 #[derive(Clone, Copy)]
 struct AttributeErrorInlineContext {
     obj: OpRef,
@@ -16791,6 +16797,76 @@ pub(crate) fn try_walker_inline_resolved_user_call<Sym: WalkSym>(
     )
 }
 
+/// Inline the `__get__` (or `property` getter) that `space.getattr` calls for
+/// an attribute read. `baseobjspace::getattr` passes an `AttributeError` that
+/// leaves the call through `enrich_attribute_error`; `attribute` is the pair
+/// it fills in.
+#[allow(clippy::too_many_arguments)]
+fn try_walker_inline_descriptor_getter<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op: &DecodedOp,
+    code: &[u8],
+    dst: usize,
+    getter: pyre_object::PyObjectRef,
+    getter_const: OpRef,
+    arg_concretes: Vec<ConcreteValue>,
+    callee_args: Vec<OpRef>,
+    callee_arg_concretes: Vec<ConcreteValue>,
+    w_code: *const (),
+    nparams: usize,
+    has_closure: bool,
+    receiver_guard: Option<ExceptionInlineReceiverGuard>,
+    attribute: AttributeErrorInlineContext,
+) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    try_walker_inline_resolved_user_call_inner(
+        ctx,
+        op,
+        code,
+        'r',
+        dst,
+        getter,
+        getter_const,
+        getter,
+        arg_concretes,
+        callee_args,
+        callee_arg_concretes,
+        None,
+        w_code,
+        nparams,
+        has_closure,
+        receiver_guard,
+        None,
+        // LOAD_ATTR is not a CALL either, but this entry is left admitted
+        // as it was: only the subscript one has a witness.
+        true,
+        // Getter bodies commonly read `self._slot` — a LOAD_ATTR the method-form
+        // support gate would otherwise reject; the sub-walk folds it to a slot
+        // read (same allowance the exception `__str__`/`__repr__` override uses).
+        false,
+        None,
+        None,
+        false,
+        false,
+        Some(attribute),
+        None,
+        None,
+        Vec::new(),
+        None,
+        None,
+        false,
+    )
+}
+
+/// The interned name object of an attribute read, for
+/// [`AttributeErrorInlineContext`].
+fn attribute_name_const<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    name: &Wtf8,
+) -> (OpRef, pyre_object::PyObjectRef) {
+    let name_obj = pyre_object::unicodeobject::box_str_constant(name) as pyre_object::PyObjectRef;
+    (ctx.trace_ctx.const_ref(name_obj as i64), name_obj)
+}
+
 /// Seed an inlined callee's parameter boxes into [`CalleeLocalsShadow`].
 ///
 /// `MIFrame.setup_call` copies the caller's argument boxes into the callee
@@ -21637,6 +21713,14 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     let name_pin = builtin_guards
         .and_then(|(.., concrete_name)| residual_call::owner_root_if_gc(concrete_name as usize));
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
+    let (attr_name_op, attr_name) = match builtin_guards {
+        // The caller's own name object.
+        Some((.., concrete_name)) => {
+            let concrete_name = pinned_obj(&name_pin, concrete_name);
+            (ctx.trace_ctx.const_ref(concrete_name as i64), concrete_name)
+        }
+        None => attribute_name_const(ctx, name),
+    };
     // Everything below emits, and the callee inline has decline paths of its
     // own past this point, so keep a rewind point the way the type-call fold
     // does.
@@ -21683,32 +21767,27 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         ConcreteValue::Null,
         ConcreteValue::Ref(concrete_obj),
     ];
-    let inlined = try_walker_inline_resolved_user_call(
+    let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
+    let inlined = try_walker_inline_descriptor_getter(
         ctx,
         op,
         code,
-        'r',
         dst,
         fget,
         fget_const,
-        fget,
         arg_concretes,
         vec![obj],
         vec![ConcreteValue::Ref(concrete_obj)],
-        None,
         w_code,
         nparams,
         has_closure,
         Some((obj, concrete_obj, w_type, version_tag, None)),
-        None,
-        // LOAD_ATTR is not a CALL either, but this entry is left admitted
-        // as it was: only the subscript one below has a witness.
-        true,
-        // Getter bodies commonly read `self._slot` — a LOAD_ATTR the method-form
-        // support gate would otherwise reject; the sub-walk folds it to a slot
-        // read (same allowance the exception `__str__`/`__repr__` override uses).
-        false,
-        None,
+        AttributeErrorInlineContext {
+            obj,
+            obj_concrete: concrete_obj,
+            name: attr_name_op,
+            name_concrete: attr_name,
+        },
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -21741,10 +21820,11 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
         return Ok(None);
     }
-    let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
+    let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
         return Ok(None);
     };
-    let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
+    let (attr_name_op, attr_name) = attribute_name_const(ctx, Wtf8::new(name.as_str()));
+    let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
         return Ok(None);
     };
     let Some((w_type, version_tag, w_descr, descr_type, _, descr_map, w_get)) = (unsafe {
@@ -21795,15 +21875,14 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
         ConcreteValue::Ref(concrete_obj),
         ConcreteValue::Ref(w_type),
     ];
-    let inlined = try_walker_inline_resolved_user_call(
+    let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
+    let inlined = try_walker_inline_descriptor_getter(
         ctx,
         op,
         code,
-        'r',
         dst,
         w_get,
         get_const,
-        w_get,
         arg_concretes,
         vec![descr_const, obj, type_const],
         vec![
@@ -21811,15 +21890,16 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
             ConcreteValue::Ref(concrete_obj),
             ConcreteValue::Ref(w_type),
         ],
-        None,
         w_code,
         nparams,
         has_closure,
         Some((obj, concrete_obj, w_type, version_tag, None)),
-        None,
-        true,
-        false,
-        None,
+        AttributeErrorInlineContext {
+            obj,
+            obj_concrete: concrete_obj,
+            name: attr_name_op,
+            name_concrete: attr_name,
+        },
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -21905,6 +21985,7 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
         return Ok(None);
     };
+    let (attr_name_op, attr_name) = attribute_name_const(ctx, Wtf8::new(name.as_str()));
     let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
         if fbw_inline_diag_enabled() {
             eprintln!(
@@ -22007,15 +22088,21 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
         ConcreteValue::Ref(instance_concrete),
         ConcreteValue::Ref(w_owner),
     ];
-    let inlined = try_walker_inline_resolved_user_call(
+    // `space.getattr`'s own receiver: the class itself for a class access,
+    // where `__get__` is passed `None`.
+    let (receiver_op, receiver) = if pins.class_access {
+        (owner_const, w_owner)
+    } else {
+        (instance_op, instance_concrete)
+    };
+    let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
+    let inlined = try_walker_inline_descriptor_getter(
         ctx,
         op,
         code,
-        'r',
         dst,
         w_get,
         get_const,
-        w_get,
         arg_concretes,
         vec![descr_const, instance_op, owner_const],
         vec![
@@ -22023,15 +22110,16 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
             ConcreteValue::Ref(instance_concrete),
             ConcreteValue::Ref(w_owner),
         ],
-        None,
         w_code,
         nparams,
         has_closure,
         None,
-        None,
-        true,
-        false,
-        None,
+        AttributeErrorInlineContext {
+            obj: receiver_op,
+            obj_concrete: receiver,
+            name: attr_name_op,
+            name_concrete: attr_name,
+        },
     )?;
     if inlined.is_none() {
         cut_declined_subwalk(ctx, pre_fold_pos);
@@ -26360,48 +26448,24 @@ fn generator_resume_seed_pc(pjc: &crate::pyjitcode::PyJitCode, resume_marker: us
     }
 }
 
-/// Portal-frame register seeds for a generator resume.
+/// Seed every Ref color live at a portal body's entry from the slot it holds.
 ///
-/// `MetaInterp.newframe` / `MIFrame.setup_call` write the call's argument
-/// boxes into the new frame's registers before `_interpret` continues.
-/// `_send_ex` (`GeneratorOrCoroutine._send_ex`) then `execute_frame`
-/// (`PyFrame.execute_frame`) reads locals and the operand stack off that
-/// frame. Direct (`run_sub_jitcode_walk_from`) and nested
-/// (`SubWalkDriver::push_frame`) resumes share this so the child bank is
-/// filled once, before either walk.
-fn generator_resume_entry_seeds<Sym: WalkSym>(
+/// A walk that enters at the `jit_merge_point` skips the startblock copies
+/// that bind the other colors live there. Such a color is a local or an
+/// operand-stack slot of the frame red (`pcdep_trivia_at`), so it is read out
+/// of `frame_box`, whose object is rooted at `frame_root`. The portal reds
+/// are the caller's to seed.
+pub(crate) fn seed_portal_entry_ref_slots<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     pjc: &crate::pyjitcode::PyJitCode,
-    body: &SubJitCodeBody,
-    resume_marker: usize,
-    resume_py_pc: usize,
+    entry_pc: usize,
     frame_box: OpRef,
     frame_root: usize,
-    ec_box: OpRef,
-) -> (
-    Vec<(usize, OpRef, ConcreteValue)>,
-    Vec<(usize, OpRef, ConcreteValue)>,
+    seeds: &mut Vec<(usize, OpRef, ConcreteValue)>,
 ) {
     let portal_frame_reg = pjc.metadata.portal_frame_reg;
     let portal_ec_reg = pjc.metadata.portal_ec_reg;
-    let mut extra_ref_seeds: Vec<(usize, OpRef, ConcreteValue)> = Vec::new();
-    if portal_frame_reg != u16::MAX {
-        extra_ref_seeds.push((
-            portal_frame_reg as usize,
-            frame_box,
-            ConcreteValue::Ref(live_generator_frame(frame_root) as pyre_object::PyObjectRef),
-        ));
-    }
-    if portal_ec_reg != u16::MAX {
-        extra_ref_seeds.push((
-            portal_ec_reg as usize,
-            ec_box,
-            ConcreteValue::Ref(
-                pyre_interpreter::call::getexecutioncontext() as pyre_object::PyObjectRef
-            ),
-        ));
-    }
-    let seed_pc = generator_resume_seed_pc(pjc, resume_marker);
+    let seed_pc = generator_resume_seed_pc(pjc, entry_pc);
     let pcdep = crate::state::pcdep_trivia_at(pjc.jitcode.index() as i32, seed_pc as i32)
         .unwrap_or_default();
     let live_r = crate::state::frame_liveness_reg_indices_by_bank_from_pc(
@@ -26452,9 +26516,60 @@ fn generator_resume_entry_seeds<Sym: WalkSym>(
             // GETARRAYITEM can minor-collect; the box is the forwarded
             // slot, the locals copy is the pre-move address.
             let value = walker_concrete_ref_object(ctx, opref).unwrap_or(value);
-            extra_ref_seeds.push((color as usize, opref, ConcreteValue::Ref(value)));
+            seeds.push((color as usize, opref, ConcreteValue::Ref(value)));
         }
     }
+}
+
+/// Portal-frame register seeds for a generator resume.
+///
+/// `MetaInterp.newframe` / `MIFrame.setup_call` write the call's argument
+/// boxes into the new frame's registers before `_interpret` continues.
+/// `_send_ex` (`GeneratorOrCoroutine._send_ex`) then `execute_frame`
+/// (`PyFrame.execute_frame`) reads locals and the operand stack off that
+/// frame. Direct (`run_sub_jitcode_walk_from`) and nested
+/// (`SubWalkDriver::push_frame`) resumes share this so the child bank is
+/// filled once, before either walk.
+fn generator_resume_entry_seeds<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    pjc: &crate::pyjitcode::PyJitCode,
+    body: &SubJitCodeBody,
+    resume_marker: usize,
+    resume_py_pc: usize,
+    frame_box: OpRef,
+    frame_root: usize,
+    ec_box: OpRef,
+) -> (
+    Vec<(usize, OpRef, ConcreteValue)>,
+    Vec<(usize, OpRef, ConcreteValue)>,
+) {
+    let portal_frame_reg = pjc.metadata.portal_frame_reg;
+    let portal_ec_reg = pjc.metadata.portal_ec_reg;
+    let mut extra_ref_seeds: Vec<(usize, OpRef, ConcreteValue)> = Vec::new();
+    if portal_frame_reg != u16::MAX {
+        extra_ref_seeds.push((
+            portal_frame_reg as usize,
+            frame_box,
+            ConcreteValue::Ref(live_generator_frame(frame_root) as pyre_object::PyObjectRef),
+        ));
+    }
+    if portal_ec_reg != u16::MAX {
+        extra_ref_seeds.push((
+            portal_ec_reg as usize,
+            ec_box,
+            ConcreteValue::Ref(
+                pyre_interpreter::call::getexecutioncontext() as pyre_object::PyObjectRef
+            ),
+        ));
+    }
+    seed_portal_entry_ref_slots(
+        ctx,
+        pjc,
+        resume_marker,
+        frame_box,
+        frame_root,
+        &mut extra_ref_seeds,
+    );
     // A later slot read can minor-collect; each seed's box holds the
     // forwarded copy. The frame seed is baked from the root after the same
     // window.
@@ -35632,7 +35747,8 @@ pub(crate) fn run_driver_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
 /// pyre FBW traces per-fn jitcodes (`walk_generator_resume`), so the
 /// recursive portal is that callee `PyCode`, not `eval_loop_jit_portal`.
 /// Empty call-args + `extra_ref_seeds` for `portal_frame_reg` /
-/// `portal_ec_reg` (`interp_jit.py` reds = `['frame', 'ec']`). Nested
+/// `portal_ec_reg` (`interp_jit.py` reds = `['frame', 'ec']`) and for the
+/// frame slots live at the entry (`seed_portal_entry_ref_slots`). Nested
 /// `jit_merge_point` follows `opimpl_jit_merge_point`'s
 /// `portal_call_depth` branch.
 pub(crate) fn run_recursive_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
@@ -35928,8 +36044,8 @@ fn recursive_portal_frame_seed(
 ///
 /// Generator resume fills `frame_box` from `generator_resume` and then
 /// seeds live locals from `extra_ref_seeds` via pcdep.
-/// `_opimpl_recursive_call` seeds only the portal frame/ec reds; those
-/// are not locals, so the pcdep loop does not run. `fold_frame_reg`
+/// `_opimpl_recursive_call` takes the frame from its red; the pcdep loop
+/// does not run for it. `fold_frame_reg`
 /// stays `u16::MAX` (`_nonstandard_virtualizable`).
 fn python_portal_callee_shadow<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -35966,9 +36082,7 @@ fn python_portal_callee_shadow<Sym: WalkSym>(
     if concrete_frame == 0 {
         return shadow;
     }
-    // Recursive `perform_call` extra_ref_seeds are frame/ec only. The
-    // pcdep local-color loop below is generator-resume: those seeds also
-    // carry every live local at the merge point.
+    // The pcdep local-color loop below is generator-resume only.
     if resume.is_none() {
         return shadow;
     }

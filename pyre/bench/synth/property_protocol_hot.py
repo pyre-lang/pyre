@@ -27,9 +27,18 @@ class OverridingProperty(property):
         obj.recorded = "override-del"
 
 
+class InstanceOnlyProperty(property):
+    # The shape of `enum.property`: the untaken path of the getter raises.
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            raise AttributeError(objtype)
+        return "instance-get"
+
+
 class PropertySubclassOwner:
     recorded = None
     value = OverridingProperty(lambda self: "wrapped")
+    member = InstanceOnlyProperty()
 
 
 def main():
@@ -56,6 +65,8 @@ def main():
     assert owner.recorded == "override-set"
     del owner.value
     assert owner.recorded == "override-del"
+    for _ in range(200000):
+        assert owner.member == "instance-get"
 
 
 main()

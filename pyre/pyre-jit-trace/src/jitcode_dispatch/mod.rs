@@ -4981,10 +4981,10 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
     // (`inline_merge_pc`) already starts there; `setup_call` + pc=0 is
     // the eval_loop sequential-arg shape, not a per-fn portal that seeds
     // reds at their final colors (`interp_jit.py` reds=`['frame','ec']`).
-    let start_pc = crate::trace::static_entry_merge_point(body.code, pjc.loop_scan(), next_instr)
+    let merge_pc = crate::trace::static_entry_merge_point(body.code, pjc.loop_scan(), next_instr)
         .map(|op| op.pc)
-        .or_else(|| pjc.merge_entry_for(next_instr))
-        .unwrap_or(0);
+        .or_else(|| pjc.merge_entry_for(next_instr));
+    let start_pc = merge_pc.unwrap_or(0);
     let frame_box = reds_r[0];
     let ec_box = reds_r[1];
     // The callee frame red may still be virtual (`pyjitpl.py`
@@ -4993,13 +4993,15 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
     let frame_ptr =
         inline_call::opref_as_live_pyframe(ctx, frame_box).unwrap_or(std::ptr::null_mut());
     let _roots = pyre_object::gc_roots::push_roots();
-    if !frame_ptr.is_null() {
+    let frame_root = (!frame_ptr.is_null()).then(|| {
+        let slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(frame_ptr as pyre_object::PyObjectRef);
-    }
+        slot
+    });
     pin.reload(&mut live);
     let w_code = pin.get() as *const ();
     let _ = pyre_object::gc_roots::pin_root(w_code as pyre_object::PyObjectRef);
-    let extra_ref_seeds = [
+    let mut extra_ref_seeds = vec![
         (
             frame_reg as usize,
             frame_box,
@@ -5072,6 +5074,22 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
             ctx, op, dst, dst_bank, walked, greens_i, greens_r, reds_r, jd_index,
         )?);
     }
+    // The merge-pc entry also skips the startblock copies of the locals and
+    // operand-stack slots live there; a guard before the first case resumes
+    // with them (`get_list_of_active_boxes`).
+    if let (Some(merge_pc), Some(frame_root)) = (merge_pc, frame_root) {
+        inline_call::seed_portal_entry_ref_slots(
+            ctx,
+            &pjc,
+            merge_pc,
+            frame_box,
+            frame_root,
+            &mut extra_ref_seeds,
+        );
+    }
+    let frame_ptr = frame_root.map_or(std::ptr::null_mut(), |slot| {
+        pyre_object::gc_roots::shadow_stack_get(slot) as *mut pyre_interpreter::PyFrame
+    });
     // `note_inline_subwalk_start` still names mainjitcode: the metainterp
     // portal `MIFrame` is `eval_loop`; the walker executes the per-fn body.
     // Hash the reloaded key (`get_uhash` → `id_or_identityhash` can collect).

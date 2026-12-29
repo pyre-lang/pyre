@@ -5481,7 +5481,7 @@ pub unsafe fn w_dict_getitem_str_unicode_strategy_hashed(
 }
 
 /// `W_DictMultiObject.setitem_str` — `w_dict.get_strategy().setitem_str(w_dict, key, value)`.
-/// The module-dict and Unicode-strategy arms are looked inside through
+/// The module-dict, Unicode-strategy and Map-strategy arms are looked inside through
 /// [`w_dict_setitem_str_hashed`]; the remaining strategies residualise
 /// through [`w_dict_setitem_str_hashed_generic`].
 ///
@@ -5560,6 +5560,15 @@ pub unsafe fn w_dict_setitem_str_storage_hashed(
     // then refuses inside the frameless `store_name_value_w` helper).
     if !is_module_dict(obj) && w_dict_get_strategy(obj).strategy_kind() == StrategyKind::Unicode {
         w_dict_setitem_str_unicode_strategy_hashed(obj, key, hash, value);
+        return;
+    }
+    // `MapDictStrategy.setitem_str` (`mapdict.py`): `w_obj.setdictvalue` on
+    // the instance behind the dict. The map lookup compares names, so no user
+    // `__eq__` runs.
+    if !is_module_dict(obj) && w_dict_get_strategy(obj).strategy_kind() == StrategyKind::Map {
+        let key = key as PyObjectRef;
+        lock_dict_refs!(_dict_guard, obj, value, key);
+        w_dict_get_strategy(obj).setitem_str(obj, key as *mut Utf8Str, value);
         return;
     }
     w_dict_setitem_str_hashed_generic(obj, key, hash, value)

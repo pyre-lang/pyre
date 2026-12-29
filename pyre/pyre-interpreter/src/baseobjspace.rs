@@ -7568,7 +7568,7 @@ fn missing_dict_storage(w_type: PyObjectRef) -> PyError {
 /// objspace/std/mapdict.py MapdictDictSupport.getdict overrides
 /// it to call `_obj_getdict`. pyre dispatches at runtime via the type's
 /// hasdict flag because Rust has no per-class virtual table.
-pub fn getdict(mut obj: PyObjectRef) -> PyResult {
+pub fn getdict(obj: PyObjectRef) -> PyResult {
     // typeobject.py W_TypeObject.getdict:
     //   strategy = space.fromcache(ClassDictStrategy)
     //   storage = strategy.erase(self)
@@ -7586,9 +7586,8 @@ pub fn getdict(mut obj: PyObjectRef) -> PyResult {
     // pypy/module/thread/os_local.py Local.getdict selects the dictionary
     // belonging to the current ExecutionContext before ordinary mapdict
     // dispatch.  The Local object itself owns the mapping and cache.
-    if let Some(w_dict) = pyre_object::with_roots!(obj => crate::module::thread::local_getdict(obj))
-    {
-        return w_dict;
+    if crate::module::thread::is_local(obj) {
+        return crate::module::thread::local_getdict(obj);
     }
     // function.py Function.getdict — typed `w_func_dict` field.
     if unsafe { crate::is_function(obj) }
@@ -7627,6 +7626,25 @@ pub fn getdict(mut obj: PyObjectRef) -> PyResult {
     } else {
         // W_Root.getdict default — return None
         Ok(pyre_object::PY_NULL)
+    }
+}
+
+/// Whether [`getdict`] has a dictionary to answer for `obj`, without asking
+/// it: `_obj_getdict` and the function, staticmethod and classmethod owners
+/// create the dictionary on the first call, and `_obj_getdict` writes it to
+/// the `"dict"` SPECIAL slot, which changes the map of the instance.
+///
+/// # Safety
+/// `obj` must be a live object that is neither a `_thread._local` nor an
+/// exception, and `w_type` its class.
+unsafe fn getdict_answers_a_dict(obj: PyObjectRef, w_type: PyObjectRef) -> bool {
+    unsafe {
+        is_type(obj)
+            || is_module(obj)
+            || std::ptr::eq((*obj).ob_type, &crate::function::FUNCTION_TYPE)
+            || pyre_object::function::is_staticmethod(obj)
+            || pyre_object::function::is_classmethod(obj)
+            || pyre_object::w_type_get_hasdict(w_type)
     }
 }
 
@@ -7993,14 +8011,13 @@ fn peek_dict_backing(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
 }
 
 /// Non-mapdict arm of [`getdictvalue`]: materialise the instance dict
-/// and probe it.  Hidden for the same reason as [`is_true_lookup`].
+/// and probe it.
 ///
 /// An exception is probed through [`exception_peek_dict_backing`] and is
 /// not materialised here. `W_IOBase.getdictvalue` already left a null
 /// dictionary untouched before this arm.
-#[majit_macros::dont_look_inside]
 pub(crate) fn getdictvalue_via_dict(
-    mut obj: PyObjectRef,
+    obj: PyObjectRef,
     name: &str,
 ) -> Result<Option<PyObjectRef>, PyError> {
     if unsafe { pyre_object::is_exception(obj) } {
@@ -8105,7 +8122,17 @@ pub fn getattr_str(obj: PyObjectRef, name: &str) -> PyResult {
     }
 }
 
-/// Wrap `name` and call `DescrOperation.get_and_call_function`.
+/// The name object a user `__getattribute__` / `__getattr__` receives.
+/// `StdObjSpace.getattr` (`objspace.py`) hands on the caller's own `w_name`;
+/// a caller that holds only the text passes null and gets a new string.
+fn attribute_name_object(w_name: PyObjectRef, name: &str) -> PyObjectRef {
+    if w_name.is_null() {
+        return w_str_new_managed(name);
+    }
+    w_name
+}
+
+/// Call `DescrOperation.get_and_call_function` with the attribute name.
 /// Own RootScope so the wrap is depth-neutral (`zip_two_tuple_next`):
 /// nested Opens of this wrap inside `getattr_str_impl` disagreed at
 /// CFG merge (`depth-disagrees-at-merge`). Observes of
@@ -8118,6 +8145,7 @@ fn get_and_call_attribute(
     w_descr: PyObjectRef,
     w_obj: PyObjectRef,
     w_type: PyObjectRef,
+    w_name: PyObjectRef,
     name: &str,
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
@@ -8127,8 +8155,13 @@ fn get_and_call_attribute(
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_type);
+    let w_name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
     let name_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new_managed(name));
+    let _ = pyre_object::gc_roots::pin_root(attribute_name_object(
+        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+        name,
+    ));
     unsafe {
         get_and_call_function(
             pyre_object::gc_roots::shadow_stack_get(descr_slot),
@@ -8148,6 +8181,7 @@ fn get_and_call_attribute(
 #[inline(never)]
 unsafe fn getattr_str_module(
     obj: PyObjectRef,
+    w_name: PyObjectRef,
     name: &str,
     call_getattr: bool,
     suppress: bool,
@@ -8155,6 +8189,8 @@ unsafe fn getattr_str_module(
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(obj);
+    let w_name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
     let w_type = crate::typedef::r#type(pyre_object::gc_roots::shadow_stack_get(obj_slot))
         .map_or(PY_NULL, |p| p.as_ptr());
     let w_type_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -8164,12 +8200,14 @@ unsafe fn getattr_str_module(
             slot,
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
             pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+            pyre_object::gc_roots::shadow_stack_get(w_name_slot),
             name,
         ) {
             Ok(v) => Ok(v),
             Err(e) if e.kind == PyErrorKind::AttributeError => instance_getattr_hook_or_err(
                 pyre_object::gc_roots::shadow_stack_get(w_type_slot),
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                 name,
                 e,
             ),
@@ -8179,6 +8217,7 @@ unsafe fn getattr_str_module(
     getattr_str_module_lookup(
         pyre_object::gc_roots::shadow_stack_get(obj_slot),
         pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
         name,
         call_getattr,
         suppress,
@@ -8192,6 +8231,7 @@ unsafe fn getattr_str_module(
 unsafe fn getattr_str_module_lookup(
     obj: PyObjectRef,
     w_type: PyObjectRef,
+    w_name: PyObjectRef,
     name: &str,
     call_getattr: bool,
     suppress: bool,
@@ -8199,6 +8239,8 @@ unsafe fn getattr_str_module_lookup(
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(obj);
+    let w_name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
     let w_type_slot = pyre_object::gc_roots::shadow_stack_len();
     let w_type = pyre_object::gc_roots::pin_root(w_type);
     let w_descr = if w_type.is_null() {
@@ -8224,6 +8266,7 @@ unsafe fn getattr_str_module_lookup(
             Err(e) if call_getattr && e.kind == PyErrorKind::AttributeError => {
                 return module_getattr_fallback(
                     pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                    pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                     name,
                     e,
                     suppress,
@@ -8265,6 +8308,7 @@ unsafe fn getattr_str_module_lookup(
             Err(e) if call_getattr && e.kind == PyErrorKind::AttributeError => {
                 return module_getattr_fallback(
                     pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                    pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                     name,
                     e,
                     suppress,
@@ -8276,6 +8320,7 @@ unsafe fn getattr_str_module_lookup(
     if call_getattr {
         let err = match object_getattr_miss(
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(w_name_slot),
             name,
             false,
             false,
@@ -8288,6 +8333,7 @@ unsafe fn getattr_str_module_lookup(
         }
         return module_getattr_fallback(
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(w_name_slot),
             name,
             err,
             suppress,
@@ -8295,31 +8341,33 @@ unsafe fn getattr_str_module_lookup(
     }
     object_getattr_miss(
         pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
         name,
         call_getattr,
         suppress,
     )
 }
 
-/// `descr__getattribute__` override gate (`_handle_getattribute`).
-/// `None` leaves the default descriptor protocol to the caller so this
-/// graph's extra type pin does not leak into `getattr_str_impl`.
+/// `descroperation.py _handle_getattribute`: `slot` is the
+/// `__getattribute__` that `getattribute_if_not_from_object` found on
+/// `w_type`.
 #[inline(never)]
 unsafe fn getattr_str_instance_like_override(
     obj: PyObjectRef,
     w_type: PyObjectRef,
+    slot: PyObjectRef,
+    w_name: PyObjectRef,
     name: &str,
     call_getattr: bool,
     suppress: bool,
-) -> Option<PyResult> {
+) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(obj);
-    let w_type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let w_type = pyre_object::gc_roots::pin_root(w_type);
-    let Some(slot) = getattribute_if_not_from_object(w_type) else {
-        return None;
-    };
+    let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, w_type, slot, w_name]);
+    let w_type_slot = obj_slot + 1;
+    let slot_slot = obj_slot + 2;
+    let w_name_slot = obj_slot + 3;
+    let w_type = pyre_object::gc_roots::shadow_stack_get(w_type_slot);
+    let slot = pyre_object::gc_roots::shadow_stack_get(slot_slot);
     let owner_dispatches_getattribute =
         is_instance(pyre_object::gc_roots::shadow_stack_get(obj_slot))
             || lookup_where_with_method_cache(w_type, "__getattribute__").is_some_and(
@@ -8331,48 +8379,133 @@ unsafe fn getattr_str_instance_like_override(
             );
     if !owner_dispatches_getattribute {
         if pyre_object::descriptor::is_super(pyre_object::gc_roots::shadow_stack_get(obj_slot)) {
-            return Some(
-                match super_getattribute_str(
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    name,
-                ) {
-                    Ok(value) => Ok(value),
-                    Err(err) if call_getattr && err.kind == PyErrorKind::AttributeError => {
-                        instance_getattr_hook_or_err(
-                            pyre_object::gc_roots::shadow_stack_get(w_type_slot),
-                            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                            name,
-                            err,
-                        )
-                    }
-                    Err(err) => Err(err),
-                },
-            );
+            return match super_getattribute_str(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                name,
+            ) {
+                Ok(value) => Ok(value),
+                Err(err) if call_getattr && err.kind == PyErrorKind::AttributeError => {
+                    instance_getattr_hook_or_err(
+                        pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+                        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+                        name,
+                        err,
+                    )
+                }
+                Err(err) => Err(err),
+            };
         }
-        return Some(object_getattr_miss(
+        return object_getattr_miss(
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(w_name_slot),
             name,
             call_getattr,
             suppress,
-        ));
+        );
     }
-    Some(
-        match get_and_call_attribute(
-            slot,
+    match get_and_call_attribute(
+        pyre_object::gc_roots::shadow_stack_get(slot_slot),
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+        name,
+    ) {
+        Ok(v) => Ok(v),
+        Err(e) if e.kind == PyErrorKind::AttributeError => instance_getattr_hook_or_err(
+            pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+            name,
+            e,
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+/// `objspace.py StdObjSpace.getattr` between the `__getattribute__` gate and
+/// the `__getattr__` fallback: the type's attribute, `is_data_descr`,
+/// `w_obj.getdictvalue`, then `__get__`.
+///
+/// `Ok(PY_NULL)` is a miss. For `space.getattr` (`call_getattr`) an
+/// AttributeError raised by a `__get__` reaches `__getattr__` here
+/// (`e.match(self, self.w_AttributeError)`); `Object.descr__getattribute__`
+/// lets it propagate.
+unsafe fn getattr_type_and_dict(
+    obj: PyObjectRef,
+    w_type: PyObjectRef,
+    w_name: PyObjectRef,
+    name: &str,
+    call_getattr: bool,
+) -> PyResult {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, w_type, w_name]);
+    let w_type_slot = obj_slot + 1;
+    let w_name_slot = obj_slot + 2;
+    let w_descr = lookup_in_type_where(pyre_object::gc_roots::shadow_stack_get(w_type_slot), name);
+    let has_descr = w_descr.is_some();
+    // `get` and `getdictvalue` can run Python; the descriptor is read back
+    // from its slot after each.
+    let descr_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_descr.unwrap_or(PY_NULL));
+    if has_descr && is_data_descr(pyre_object::gc_roots::shadow_stack_get(descr_slot)) {
+        match get(
+            pyre_object::gc_roots::shadow_stack_get(descr_slot),
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
             pyre_object::gc_roots::shadow_stack_get(w_type_slot),
-            name,
         ) {
-            Ok(v) => Ok(v),
-            Err(e) if e.kind == PyErrorKind::AttributeError => instance_getattr_hook_or_err(
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
+            Err(e) if call_getattr && e.kind == PyErrorKind::AttributeError => {
+                return instance_getattr_hook_or_err(
+                    pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                    pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+                    name,
+                    e,
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(value) = getdictvalue(pyre_object::gc_roots::shadow_stack_get(obj_slot), name)? {
+        return Ok(value);
+    }
+    if !has_descr {
+        return Ok(PY_NULL);
+    }
+    match get(
+        pyre_object::gc_roots::shadow_stack_get(descr_slot),
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+    ) {
+        Ok(Some(result)) => return Ok(result),
+        Ok(None) => {}
+        Err(e) if call_getattr && e.kind == PyErrorKind::AttributeError => {
+            return instance_getattr_hook_or_err(
                 pyre_object::gc_roots::shadow_stack_get(w_type_slot),
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                 name,
                 e,
-            ),
-            Err(e) => Err(e),
-        },
-    )
+            );
+        }
+        Err(e) => return Err(e),
+    }
+    let descr = pyre_object::gc_roots::shadow_stack_get(descr_slot);
+    // `typ is Function or typ is FunctionWithFixedCode`: a plain Python
+    // function is the one callable `get` leaves unhandled. A builtin-code
+    // carrier (`class T(tuple): f = len`) stays unbound.
+    if crate::is_function(descr)
+        && !crate::is_builtin_code(crate::function_get_code(descr) as pyre_object::PyObjectRef)
+    {
+        return Ok(pyre_object::w_method_new(
+            descr,
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+        ));
+    }
+    Ok(descr)
 }
 
 /// Shared body of `space.getattr` and the bare `object.__getattribute__` slot.
@@ -8380,6 +8513,8 @@ unsafe fn getattr_str_instance_like_override(
 /// `__getattr__` on miss (objspace.py:707 / descroperation.py), while the
 /// `object.__getattribute__` slot (`false`) raises straight away
 /// (descroperation.py) — the `__getattr__` fallback is space.getattr's job.
+/// `w_name` is the name object a user hook receives, null when the caller
+/// holds only the text (`attribute_name_object`).
 /// `suppress` is `_PyObject_LookupAttr`'s flag: a terminal miss answers
 /// `Ok(null)` without building an AttributeError. A user `__getattr__` /
 /// `__getattribute__` still runs (`space.findattr` = `getattr` + catch
@@ -8387,8 +8522,9 @@ unsafe fn getattr_str_instance_like_override(
 /// shadowing diagnosis that exists only to phrase the surfaced message.
 /// Opens its own `push_roots()` scope and keeps `w_obj` in it
 /// (`ShadowStackFrameworkGCTransformer.push_roots`).
-pub fn getattr_str_impl(
+fn getattr_impl(
     obj: PyObjectRef,
+    w_name: PyObjectRef,
     name: &str,
     call_getattr: bool,
     suppress: bool,
@@ -8415,6 +8551,8 @@ pub fn getattr_str_impl(
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(obj);
+    let w_name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
     // Reload at each use: a live `obj` local across collecting helpers is an
     // unbracketed `PyObjectRef`.
 
@@ -8494,6 +8632,7 @@ pub fn getattr_str_impl(
         if is_module(pyre_object::gc_roots::shadow_stack_get(obj_slot)) {
             return getattr_str_module(
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                 name,
                 call_getattr,
                 suppress,
@@ -8536,112 +8675,34 @@ pub fn getattr_str_impl(
         } else {
             None
         };
-        if let Some(w_type) = instance_like_type {
-            match getattr_str_instance_like_override(
+        if let Some(w_type) = instance_like_type
+            && let Some(slot) = getattribute_if_not_from_object(w_type)
+        {
+            return getattr_str_instance_like_override(
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
                 w_type,
+                slot,
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                 name,
                 call_getattr,
                 suppress,
-            ) {
-                Some(result) => return result,
-                None => {}
-            }
+            );
         }
         if is_instance(pyre_object::gc_roots::shadow_stack_get(obj_slot)) {
             let w_type = instance_getclass(pyre_object::gc_roots::shadow_stack_get(obj_slot));
             let w_type_slot = pyre_object::gc_roots::shadow_stack_len();
             let w_type = pyre_object::gc_roots::pin_root(w_type);
-
-            // Step 1: look up in type MRO
-            let w_descr = lookup_in_type_where(w_type, name);
-            // A descriptor `__get__` and the dict read below can run Python;
-            // the descriptor is read back from its slot after each.
-            let has_descr = w_descr.is_some();
-            let descr_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_descr.unwrap_or(PY_NULL));
-
-            // Step 2: data descriptor takes priority over instance dict.
-            // objspace.py — a descriptor `__get__` raising
-            // AttributeError falls back to `__getattr__`, not propagated.
-            if has_descr && is_data_descr(pyre_object::gc_roots::shadow_stack_get(descr_slot)) {
-                match get(
-                    pyre_object::gc_roots::shadow_stack_get(descr_slot),
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    w_type,
-                ) {
-                    Ok(Some(result)) => return Ok(result),
-                    Ok(None) => {}
-                    Err(e) if e.kind == PyErrorKind::AttributeError => {
-                        return instance_getattr_hook_or_err(
-                            pyre_object::gc_roots::shadow_stack_get(w_type_slot),
-                            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                            name,
-                            e,
-                        );
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-
-            // Step 3: instance dict — the mapdict map+storage is the sole
-            // authority for instance attributes.  Read the node directly
-            // (getdictvalue, mapdict.py) rather than materialising the
-            // MapDictStrategy `__dict__` view through `getdict_backing`;
-            // MapDictStrategy.getitem_str (mapdict.py) delegates to the
-            // same `instance_node_getdictvalue`, so the value is identical and the
-            // `__dict__` wrapper is built only on explicit `__dict__` access.
-            let value = unsafe {
-                crate::objspace::std::mapdict::instance_node_getdictvalue_checked(
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    Wtf8::new(name),
-                )
-            }?;
-            if let Some(value) = value {
+            let value = getattr_type_and_dict(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                w_type,
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+                name,
+                call_getattr,
+            )?;
+            if !value.is_null() {
                 return Ok(value);
             }
-
             let w_type = pyre_object::gc_roots::shadow_stack_get(w_type_slot);
-            // Step 4: non-data descriptor
-            // PyPy: descroperation.py — invoke __get__ to bind methods.
-            // objspace.py — a non-data descriptor `__get__` raising
-            // AttributeError falls back to `__getattr__` too.
-            if has_descr {
-                let descr = pyre_object::gc_roots::shadow_stack_get(descr_slot);
-                match get(
-                    descr,
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    w_type,
-                ) {
-                    Ok(Some(result)) => return Ok(result),
-                    Ok(None) => {}
-                    Err(e) if e.kind == PyErrorKind::AttributeError => {
-                        return instance_getattr_hook_or_err(
-                            pyre_object::gc_roots::shadow_stack_get(w_type_slot),
-                            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                            name,
-                            e,
-                        );
-                    }
-                    Err(e) => return Err(e),
-                }
-                let descr = pyre_object::gc_roots::shadow_stack_get(descr_slot);
-                let w_type = pyre_object::gc_roots::shadow_stack_get(w_type_slot);
-                // Step 5: builtin methods found in base type MRO need binding
-                // CPython: PyFunction_GET_CODE slot → bound method
-                if crate::is_function(descr)
-                    && !crate::is_builtin_code(
-                        crate::function_get_code(descr) as pyre_object::PyObjectRef
-                    )
-                {
-                    return Ok(pyre_object::w_method_new(
-                        descr,
-                        pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                        w_type,
-                    ));
-                }
-                return Ok(descr);
-            }
 
             // Special attributes — PyPy: descroperation.py
             if name == "__class__" {
@@ -8663,6 +8724,7 @@ pub fn getattr_str_impl(
                         pyre_object::gc_roots::shadow_stack_get(w_type_slot),
                         pyre_object::gc_roots::shadow_stack_get(obj_slot),
                         getattr_fn,
+                        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                         name,
                     )
                 };
@@ -8710,6 +8772,7 @@ pub fn getattr_str_impl(
                         slot,
                         pyre_object::gc_roots::shadow_stack_get(obj_slot),
                         w_metatype.as_ptr(),
+                        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                         name,
                     ) {
                         Ok(v) => return Ok(v),
@@ -8717,6 +8780,7 @@ pub fn getattr_str_impl(
                             return type_getattr_hook_or_err(
                                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
                                 &[Some(w_metatype.as_ptr()), None],
+                                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                                 name,
                                 e,
                                 call_getattr,
@@ -8729,16 +8793,47 @@ pub fn getattr_str_impl(
         }
     }
 
-    let err = match object_getattr_miss(
+    if !unsafe { is_type(pyre_object::gc_roots::shadow_stack_get(obj_slot)) }
+        && let Some(w_type) =
+            crate::typedef::r#type(pyre_object::gc_roots::shadow_stack_get(obj_slot))
+    {
+        let value = unsafe {
+            getattr_type_and_dict(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                w_type.as_ptr(),
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+                name,
+                call_getattr,
+            )
+        }?;
+        if !value.is_null() {
+            return Ok(value);
+        }
+        return object_getattr_special(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+            name,
+            call_getattr,
+            suppress,
+        );
+    }
+    object_getattr_miss(
         pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
         name,
         call_getattr,
         suppress,
-    ) {
-        Ok(value) => return Ok(value),
-        Err(e) => e,
-    };
-    Err(err)
+    )
+}
+
+/// [`getattr_impl`] for a caller that holds the attribute name as text.
+pub fn getattr_str_impl(
+    obj: PyObjectRef,
+    name: &str,
+    call_getattr: bool,
+    suppress: bool,
+) -> PyResult {
+    getattr_impl(obj, PY_NULL, name, call_getattr, suppress)
 }
 
 /// super proxy — PyPy: pypy/module/__builtin__/descriptor.py W_Super.getattribute
@@ -8841,7 +8936,7 @@ fn super_getattribute_str(mut obj: PyObjectRef, name: &str) -> PyResult {
             return Ok(value);
         }
     }
-    object_getattr_miss(obj, name, false, false)
+    object_getattr_miss(obj, PY_NULL, name, false, false)
 }
 
 /// Wrapped-name entry point for the builtin `super.__getattribute__`
@@ -8934,12 +9029,13 @@ pub fn getattr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
     let w_name = pyre_object::gc_roots::shadow_stack_get(operands + 1);
     let name = unsafe { pyre_object::w_str_get_wtf8(w_name) };
     let result = if unsafe { pyre_object::w_str_is_utf8(w_name) } {
-        // `getattr_str_impl` rather than `getattr_str`: this entry point already
+        // `getattr_impl` rather than `getattr_str`: this entry point already
         // holds the wrapped name, so the enrichment below can hand it over
         // directly instead of letting `enrich_attribute_error_str` allocate a
         // fresh one, matching the `w_name`-taking `DescrOperation.getattr`.
-        getattr_str_impl(
+        getattr_impl(
             pyre_object::gc_roots::shadow_stack_get(operands),
+            pyre_object::gc_roots::shadow_stack_get(operands + 1),
             unsafe {
                 pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(
                     pyre_object::w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(
@@ -8989,8 +9085,9 @@ pub fn lookup_attr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
     let w_name = pyre_object::gc_roots::shadow_stack_get(operands + 1);
     let name = unsafe { pyre_object::w_str_get_wtf8(w_name) };
     let result = if unsafe { pyre_object::w_str_is_utf8(w_name) } {
-        getattr_str_impl(
+        getattr_impl(
             pyre_object::gc_roots::shadow_stack_get(operands),
+            pyre_object::gc_roots::shadow_stack_get(operands + 1),
             unsafe {
                 pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(
                     pyre_object::w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(
@@ -9010,7 +9107,7 @@ pub fn lookup_attr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
             )
         }
     };
-    // `getattr_str_impl(..., suppress=true)` is `_PyObject_LookupAttr` and
+    // `getattr_impl(..., suppress=true)` is `_PyObject_LookupAttr` and
     // answers `Ok(null)` on a terminal miss. This PyResult wrapper is
     // `operation.py hasattr` / `getattr` with a default /
     // `PyObject_GetOptionalAttr`, which still match AttributeError.
@@ -9698,7 +9795,7 @@ pub fn object_getattribute(mut obj: PyObjectRef, name: &str) -> PyResult {
 /// typeobject.py `W_TypeObject.descr_getattribute` — the canonical
 /// metatype-data-descriptor, class-MRO, metatype-non-data-descriptor lookup.
 pub(crate) fn type_getattribute(obj: PyObjectRef, name: &str) -> PyResult {
-    object_getattr_miss(obj, name, false, false)
+    object_getattr_miss(obj, PY_NULL, name, false, false)
 }
 
 /// module.py `Module.descr_getattribute` — run the object-default descriptor
@@ -9707,7 +9804,7 @@ pub(crate) fn module_getattribute(mut obj: PyObjectRef, name: &str) -> PyResult 
     match pyre_object::with_roots!(obj => object_getattribute(obj, name)) {
         Ok(value) => Ok(value),
         Err(err) if err.kind == PyErrorKind::AttributeError => unsafe {
-            module_getattr_hook_or_err(obj, name, err, true, false)
+            module_getattr_hook_or_err(obj, PY_NULL, name, err, true, false)
         },
         Err(err) => Err(err),
     }
@@ -9877,6 +9974,7 @@ unsafe fn module_miss_error(obj: PyObjectRef, name: &Wtf8) -> Result<PyError, Py
 #[majit_macros::dont_look_inside]
 unsafe fn module_getattr_hook_or_err(
     mut obj: PyObjectRef,
+    w_name: PyObjectRef,
     name: &str,
     err: PyError,
     call_getattr: bool,
@@ -9893,6 +9991,8 @@ unsafe fn module_getattr_hook_or_err(
     let mut err = err;
     let err_slot = err.pin(&_hook_roots);
     let obj = pyre_object::gc_roots::pin_root(obj);
+    let w_name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
     let found_hook = finditem_str(w_dict, "__getattr__");
     err.reload(&_hook_roots, err_slot);
     if let Some(mod_getattr) = found_hook?
@@ -9900,7 +10000,10 @@ unsafe fn module_getattr_hook_or_err(
     {
         let _name_roots = pyre_object::gc_roots::push_roots();
         let name_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(name));
+        let _ = pyre_object::gc_roots::pin_root(attribute_name_object(
+            pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+            name,
+        ));
         return crate::call::call_function_impl_result(
             mod_getattr,
             &[pyre_object::gc_roots::shadow_stack_get(name_slot)],
@@ -9926,18 +10029,19 @@ unsafe fn module_getattr_hook_or_err(
 /// `ModuleType.__getattribute__` call would.
 unsafe fn module_getattr_fallback(
     mut obj: PyObjectRef,
+    mut w_name: PyObjectRef,
     name: &str,
     err: PyError,
     suppress: bool,
 ) -> PyResult {
-    let err = match pyre_object::with_roots!(obj => module_getattr_hook_or_err(obj, name, err, true, suppress))
+    let err = match pyre_object::with_roots!(obj, w_name => module_getattr_hook_or_err(obj, w_name, name, err, true, suppress))
     {
         Ok(value) => return Ok(value),
         Err(e) if e.kind == PyErrorKind::AttributeError => e,
         Err(e) => return Err(e),
     };
     let w_type = crate::typedef::r#type(obj).map_or(PY_NULL, |p| p.as_ptr());
-    instance_getattr_hook_or_err(w_type, obj, name, err)
+    instance_getattr_hook_or_err(w_type, obj, w_name, name, err)
 }
 
 /// Invoke a resolved `__getattr__` descriptor on an instance.
@@ -9952,12 +10056,16 @@ unsafe fn invoke_instance_getattr_hook(
     w_type: PyObjectRef,
     obj: PyObjectRef,
     getattr_fn: PyObjectRef,
+    w_name: PyObjectRef,
     name: &str,
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let live = pyre_object::gc_roots::pin_roots(&[w_type, obj, getattr_fn]);
+    let live = pyre_object::gc_roots::pin_roots(&[w_type, obj, getattr_fn, w_name]);
     let name_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(name));
+    let _ = pyre_object::gc_roots::pin_root(attribute_name_object(
+        pyre_object::gc_roots::shadow_stack_get(live + 3),
+        name,
+    ));
     // objspace.py `space.get_and_call_function(w_descr, w_obj, w_name)` —
     // bind `__getattr__` through `__get__`.
     get_and_call_function(
@@ -9974,11 +10082,14 @@ unsafe fn invoke_instance_getattr_hook(
 unsafe fn try_type_getattr_hook(
     obj: PyObjectRef,
     w_metaclasses: &[Option<PyObjectRef>; 2],
+    w_name: PyObjectRef,
     name: &str,
 ) -> Option<PyResult> {
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(obj);
+    let w_name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
     let mut mc_vals: Vec<PyObjectRef> = Vec::new();
     let mut mc_i = 0usize;
     while mc_i < w_metaclasses.len() {
@@ -9998,7 +10109,10 @@ unsafe fn try_type_getattr_hook(
             let hook_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(getattr_fn);
             let name_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(name));
+            let _ = pyre_object::gc_roots::pin_root(attribute_name_object(
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+                name,
+            ));
             return Some(get_and_call_function(
                 pyre_object::gc_roots::shadow_stack_get(hook_slot),
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
@@ -10018,12 +10132,13 @@ unsafe fn try_type_getattr_hook(
 unsafe fn instance_getattr_hook_or_err(
     w_type: PyObjectRef,
     obj: PyObjectRef,
+    w_name: PyObjectRef,
     name: &str,
     mut e: crate::PyError,
 ) -> PyResult {
     unsafe {
         let roots = pyre_object::gc_roots::push_roots();
-        let live = pyre_object::gc_roots::pin_roots(&[w_type, obj]);
+        let live = pyre_object::gc_roots::pin_roots(&[w_type, obj, w_name]);
         let err_base = e.pin(&roots);
         if let Some(getattr_fn) =
             lookup_in_type_where(pyre_object::gc_roots::shadow_stack_get(live), "__getattr__")
@@ -10031,7 +10146,10 @@ unsafe fn instance_getattr_hook_or_err(
             let hook_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(getattr_fn);
             let name_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(name));
+            let _ = pyre_object::gc_roots::pin_root(attribute_name_object(
+                pyre_object::gc_roots::shadow_stack_get(live + 2),
+                name,
+            ));
             // objspace.py `space.get_and_call_function(w_descr, w_obj,
             // w_name)` — bind `__getattr__` through `__get__` so a
             // staticmethod / classmethod / custom-descriptor hook receives the
@@ -10059,6 +10177,7 @@ unsafe fn instance_getattr_hook_or_err(
 unsafe fn type_getattr_hook_or_err(
     obj: PyObjectRef,
     w_metaclasses: &[Option<PyObjectRef>; 2],
+    w_name: PyObjectRef,
     name: &str,
     mut e: crate::PyError,
     call_getattr: bool,
@@ -10066,6 +10185,8 @@ unsafe fn type_getattr_hook_or_err(
     let roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(obj);
+    let w_name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
     let mut mc_vals: Vec<PyObjectRef> = Vec::new();
     let mut mc_i = 0usize;
     while mc_i < w_metaclasses.len() {
@@ -10089,7 +10210,10 @@ unsafe fn type_getattr_hook_or_err(
                 let hook_slot = pyre_object::gc_roots::shadow_stack_len();
                 let _ = pyre_object::gc_roots::pin_root(getattr_fn);
                 let name_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(name));
+                let _ = pyre_object::gc_roots::pin_root(attribute_name_object(
+                    pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+                    name,
+                ));
                 return unsafe {
                     get_and_call_function(
                         pyre_object::gc_roots::shadow_stack_get(hook_slot),
@@ -10802,6 +10926,7 @@ pub(crate) fn exception_attr_get(obj: PyObjectRef, name: &str) -> PyResult {
 #[majit_macros::dont_look_inside]
 pub(crate) fn object_getattr_miss(
     obj: PyObjectRef,
+    w_name: PyObjectRef,
     name: &str,
     call_getattr: bool,
     suppress: bool,
@@ -10813,18 +10938,14 @@ pub(crate) fn object_getattr_miss(
     let _getattr_miss_roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(obj);
+    let w_name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
     let mut obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     if name == "__dict__" && unsafe { is_module(obj) } {
         let dict = unsafe { pyre_object::w_module_get_w_dict(obj) };
         if !dict.is_null() {
             return Ok(dict);
         }
-    }
-    if name == "__doc__"
-        && unsafe { pyre_object::is_member(obj) }
-        && let Some(doc) = unsafe { pyre_object::w_member_get_doc(obj) }
-    {
-        return Ok(w_str_new_managed(doc));
     }
     // Type objects: look up in type's own dict → base dicts
     // PyPy: typeobject.py lookup_where → MRO search + descriptor unwrap
@@ -10907,6 +11028,7 @@ pub(crate) fn object_getattr_miss(
                                     return type_getattr_hook_or_err(
                                         obj,
                                         &w_metaclasses,
+                                        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                                         name,
                                         e,
                                         call_getattr,
@@ -10956,6 +11078,7 @@ pub(crate) fn object_getattr_miss(
                             return type_getattr_hook_or_err(
                                 obj,
                                 &w_metaclasses,
+                                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                                 name,
                                 e,
                                 call_getattr,
@@ -11069,6 +11192,7 @@ pub(crate) fn object_getattr_miss(
                 return type_getattr_hook_or_err(
                     obj,
                     &w_metaclasses,
+                    pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                     name,
                     PyError::new(
                         PyErrorKind::AttributeError,
@@ -11116,6 +11240,7 @@ pub(crate) fn object_getattr_miss(
                         return type_getattr_hook_or_err(
                             obj,
                             &w_metaclasses,
+                            pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                             name,
                             e,
                             call_getattr,
@@ -11147,6 +11272,7 @@ pub(crate) fn object_getattr_miss(
                             return type_getattr_hook_or_err(
                                 obj,
                                 &w_metaclasses,
+                                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                                 name,
                                 e,
                                 call_getattr,
@@ -11161,7 +11287,14 @@ pub(crate) fn object_getattr_miss(
             // raise. The terminal AttributeError carries the obj/name context.
             // `_PyObject_LookupAttr` (`suppress`): the hook still runs; the
             // absent result is `Ok(null)` so the AttributeError is not built.
-            if call_getattr && let Some(result) = try_type_getattr_hook(obj, &w_metaclasses, name) {
+            if call_getattr
+                && let Some(result) = try_type_getattr_hook(
+                    obj,
+                    &w_metaclasses,
+                    pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+                    name,
+                )
+            {
                 return result;
             }
             if suppress {
@@ -11178,204 +11311,47 @@ pub(crate) fn object_getattr_miss(
         }
     }
 
-    // `Objects/methodobject.c meth_reduce` — a module-level builtin
-    // pickles by reference: `__reduce__` / `__reduce_ex__` return the
-    // `__qualname__` string, which `pickle.Pickler.save` routes to
-    // `save_global`.  pyre's builtins carry no bound `__self__`, so the
-    // bare-qualname branch always applies.  This must precede the generic
-    // MRO lookup below, which would otherwise bind `object.__reduce__`.
-    if (name == "__reduce__" || name == "__reduce_ex__")
-        && unsafe { pyre_object::py_type_check(obj, &crate::function::BUILTIN_FUNCTION_TYPE) }
-    {
-        let reduce_fn: fn(&[PyObjectRef]) -> PyResult =
-            |args| unsafe { crate::function::descr_builtin_function_reduce(args[0]) };
-        let (sname, arity): (&'static str, u16) = if name == "__reduce_ex__" {
-            ("__reduce_ex__", 2)
-        } else {
-            ("__reduce__", 1)
-        };
-        let func_obj = crate::make_builtin_function_with_arity(sname, reduce_fn, arity);
-        return Ok(pyre_object::w_method_new(
-            func_obj,
-            obj,
-            pyre_object::PY_NULL,
-        ));
-    }
-
-    // W_Property is a native W_Root allocation, but a property subclass is a
-    // normal heap type with an instance dict.  Run the same five-step
-    // descriptor protocol as `W_ObjectObject` before the generic builtin
-    // TypeDef shortcut below: data descriptor, instance dict, non-data
-    // descriptor.  This is the structural consequence of PyPy's
-    // `W_Property(W_Root)` + `getclass(space)`, and is what lets the subclass
-    // class's `__doc__ = None` entry be shadowed by the doc value that
-    // property.__init__ writes into the subclass instance dict.
-    unsafe {
-        if is_property(obj)
-            && let Some(w_type) = crate::typedef::r#type(obj)
-        {
-            let w_descr = lookup_in_type_where(w_type.as_ptr(), name);
-            // `get` and `getdictvalue` can run Python; the descriptor is read
-            // back from its slot after each.
-            let has_descr = w_descr.is_some();
-            let descr_slot = pyre_object::gc_roots::shadow_stack_len();
-            if let Some(descr) = w_descr {
-                let _ = pyre_object::gc_roots::pin_root(descr);
-            }
-            if has_descr && is_data_descr(pyre_object::gc_roots::shadow_stack_get(descr_slot)) {
-                match get(
-                    pyre_object::gc_roots::shadow_stack_get(descr_slot),
-                    obj,
-                    w_type.as_ptr(),
-                ) {
-                    Ok(Some(result)) => return Ok(result),
-                    Ok(None) => {}
-                    Err(e) if e.kind == PyErrorKind::AttributeError => {
-                        return instance_getattr_hook_or_err(w_type.as_ptr(), obj, name, e);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if let Some(value) = getdictvalue(obj, name)? {
-                return Ok(value);
-            }
-            if has_descr {
-                let descr = pyre_object::gc_roots::shadow_stack_get(descr_slot);
-                // A plain Python function is the one callable `get` leaves
-                // unhandled; bind it here.  A builtin-code carrier is not:
-                // a `method_descriptor` binds to a
-                // `builtin_function_or_method` and a `BuiltinFunction`
-                // class attribute (`class T(tuple): f = len`) stays
-                // unbound, both of which `get` decides.
-                if crate::is_function(descr)
-                    && !crate::is_builtin_code(
-                        crate::function_get_code(descr) as pyre_object::PyObjectRef
-                    )
-                {
-                    return Ok(pyre_object::w_method_new(descr, obj, w_type.as_ptr()));
-                }
-                match get(descr, obj, w_type.as_ptr()) {
-                    Ok(Some(result)) => return Ok(result),
-                    Ok(None) => {}
-                    Err(e) if e.kind == PyErrorKind::AttributeError => {
-                        return instance_getattr_hook_or_err(w_type.as_ptr(), obj, name, e);
-                    }
-                    Err(e) => return Err(e),
-                }
-                return Ok(pyre_object::gc_roots::shadow_stack_get(descr_slot));
-            }
-        }
-    }
-
-    // Builtin type method lookup via TypeDef registry.
-    //
-    // PyPy: space.type(w_obj) → W_TypeObject → MRO lookup in type dict.
-    // Each builtin type (list, str, dict, etc.) has a W_TypeObject with
-    // methods pre-installed, matching PyPy's TypeDef interpleveldefs.
-    //
     if let Some(w_type) = crate::typedef::r#type(obj) {
-        // A heap subclass (`class T(tuple): ...`) has its own instance dict, so
-        // an instance attribute must shadow a same-named non-data-descriptor
-        // class attribute. Run the `object.__getattribute__` protocol for such
-        // types: a data descriptor wins, then the instance dict, then a
-        // non-data descriptor / class var. Exact builtins carry no instance
-        // dict (`hasdict` false) and take the direct class-attr fast path.
-        if unsafe { pyre_object::w_type_get_hasdict(w_type.as_ptr()) } {
-            let w_descr = unsafe { lookup_in_type_where(w_type.as_ptr(), name) };
-            // `get` and `getdictvalue` can run Python; the descriptor is read
-            // back from its slot after each.
-            let has_descr = w_descr.is_some();
-            let method_slot = pyre_object::gc_roots::shadow_stack_len();
-            if let Some(descr) = w_descr {
-                let _ = pyre_object::gc_roots::pin_root(descr);
-            }
-            if has_descr
-                && unsafe { is_data_descr(pyre_object::gc_roots::shadow_stack_get(method_slot)) }
-            {
-                let descr = pyre_object::gc_roots::shadow_stack_get(method_slot);
-                match unsafe { get(descr, obj, w_type.as_ptr()) } {
-                    Ok(Some(result)) => return Ok(result),
-                    Ok(None) => {}
-                    Err(e) if e.kind == crate::PyErrorKind::AttributeError => {
-                        return unsafe {
-                            instance_getattr_hook_or_err(w_type.as_ptr(), obj, name, e)
-                        };
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if let Some(value) = getdictvalue(obj, name)? {
-                return Ok(value);
-            }
-            obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            if has_descr {
-                let method = pyre_object::gc_roots::shadow_stack_get(method_slot);
-                match unsafe { get(method, obj, w_type.as_ptr()) } {
-                    Ok(Some(result)) => return Ok(result),
-                    Ok(None) => {}
-                    Err(e) if e.kind == crate::PyErrorKind::AttributeError => {
-                        return unsafe {
-                            instance_getattr_hook_or_err(
-                                w_type.as_ptr(),
-                                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                                name,
-                                e,
-                            )
-                        };
-                    }
-                    Err(e) => return Err(e),
-                }
-                obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-                let method = pyre_object::gc_roots::shadow_stack_get(method_slot);
-                // A plain Python function is the one callable `get` leaves
-                // unhandled; bind it here.  Binding before `get` would also
-                // bind a `BuiltinFunction` class attribute (`class T(tuple):
-                // f = len`), which must stay unbound.
-                if unsafe {
-                    crate::is_function(method)
-                        && !crate::is_builtin_code(
-                            crate::function_get_code(method) as pyre_object::PyObjectRef
-                        )
-                } {
-                    return Ok(pyre_object::w_method_new(method, obj, w_type.as_ptr()));
-                }
-                return Ok(method);
-            }
-            // No type-dict attribute, instance-dict entry, or descriptor
-            // matched.  Fall through to the shared resolvers below (exception
-            // typed slots, function/code attributes, the generic type-dict
-            // path) — the terminal `__getattr__` hook runs at the final miss.
-        } else if let Some(method) = unsafe { lookup_in_type_where(w_type.as_ptr(), name) } {
-            // Same split as the type-dict arm above: only a plain Python
-            // function binds here, every builtin-code carrier goes to `get`.
-            if unsafe {
-                crate::is_function(method)
-                    && !crate::is_builtin_code(
-                        crate::function_get_code(method) as pyre_object::PyObjectRef
-                    )
-            } {
-                return Ok(pyre_object::w_method_new(method, obj, w_type.as_ptr()));
-            }
-            let method_slot = pyre_object::gc_roots::shadow_stack_len();
-            let method = pyre_object::gc_roots::pin_root(method);
-            match unsafe { get(method, obj, w_type.as_ptr()) } {
-                Ok(Some(result)) => return Ok(result),
-                Ok(None) => {}
-                // `_handle_getattribute` runs the hook for an AttributeError
-                // raised anywhere in `__getattribute__`, and a receiver with no
-                // instance dict is no exception -- an unset `__slots__` member
-                // raises exactly here.  A class shadowing an inherited method
-                // with a slot of the same name, so that `__getattr__` can
-                // install one on first read, is a receiver of that shape.
-                Err(e) if e.kind == crate::PyErrorKind::AttributeError => {
-                    return unsafe { instance_getattr_hook_or_err(w_type.as_ptr(), obj, name, e) };
-                }
-                Err(e) => return Err(e),
-            }
-            return Ok(pyre_object::gc_roots::shadow_stack_get(method_slot));
+        let value = unsafe {
+            getattr_type_and_dict(
+                obj,
+                w_type.as_ptr(),
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+                name,
+                call_getattr,
+            )
+        }?;
+        if !value.is_null() {
+            return Ok(value);
         }
+        obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     }
+    object_getattr_special(
+        obj,
+        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+        name,
+        call_getattr,
+        suppress,
+    )
+}
 
+/// The names [`getattr_type_and_dict`] misses because the receiver's
+/// `TypeDef` has no entry for them, then `__getattr__` and the
+/// AttributeError.
+#[majit_macros::dont_look_inside]
+fn object_getattr_special(
+    obj: PyObjectRef,
+    w_name: PyObjectRef,
+    name: &str,
+    call_getattr: bool,
+    suppress: bool,
+) -> PyResult {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(obj);
+    let w_name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
+    let mut obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     // Function object attributes — PyPy: function.py Function
     // Check the live W_DictObject (functions are hasdict per typedef.py:735
     // __dict__ = getset_func_dict).
@@ -11679,6 +11655,7 @@ pub(crate) fn object_getattr_miss(
                 w_type.as_ptr(),
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
                 getattr_fn,
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                 name,
             );
         }
@@ -14856,11 +14833,21 @@ pub enum TypeAttrBinding {
 /// `w_obj` must be a valid, non-null object pointer.
 unsafe fn instance_dict_does_not_shadow_wtf8(w_obj: PyObjectRef, name: &Wtf8) -> Option<()> {
     if is_instance(w_obj) {
-        // Mapdict side storage: the entry lookup reads the map chain and
-        // allocates nothing.
-        return crate::objspace::std::mapdict::instance_node_getdictvalue(w_obj, name)
-            .is_none()
-            .then_some(());
+        // Only the map answers here. Reading the value would convert unboxed
+        // storage of a class that stopped unboxing (mapdict.py
+        // `UnboxedPlainAttribute._direct_read`). A devolved map does not name
+        // the attributes.
+        let map = crate::objspace::std::mapdict::mapdict_map_or_null(w_obj);
+        if map.is_null() || crate::objspace::std::mapdict::map_is_devolved(map) {
+            return None;
+        }
+        return crate::objspace::std::mapdict::find_map_attr(
+            map,
+            name,
+            crate::objspace::std::mapdict::DICT,
+        )
+        .is_none()
+        .then_some(());
     }
     if pyre_object::is_exception(w_obj) {
         // The `descr_reduce` peek: the raw `w_dict` slot, `PY_NULL` until the
@@ -14976,7 +14963,10 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
         // interp_iobase.py W_IOBase.getdictvalue leaves a null w_dict
         // untouched. No tracer guard covers the slot, so the fold declines.
         return None;
-    } else if !getdict_backing_native(pyre_object::gc_roots::shadow_stack_get(base)).is_null() {
+    } else if getdict_answers_a_dict(
+        pyre_object::gc_roots::shadow_stack_get(base),
+        pyre_object::gc_roots::shadow_stack_get(base + 1),
+    ) {
         return None;
     }
     let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
@@ -29515,6 +29505,40 @@ mod tests {
         assert!(std::ptr::eq(fp_descr, w_descr));
         assert_ne!(fp_version_tag, 0);
         assert!(!owes_shadow_guard, "a list has no mapdict shadow guard");
+    }
+
+    /// A list subclass instance is declined, and its map keeps no `"dict"`
+    /// SPECIAL slot: the tracer guards the map after it has asked.
+    #[test]
+    fn bound_method_fast_path_leaves_the_map_of_a_builtin_subclass_alone() {
+        use crate::objspace::std::mapdict::{instance_get_dict_slot, instance_map_word};
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let roots = pyre_object::gc_roots::push_roots();
+        let w_list_type = crate::typedef::gettypeobject(&pyre_object::LIST_TYPE);
+        let w_namespace = pyre_object::w_dict_new();
+        let base = roots.pin_roots(&[w_namespace]);
+        let w_type = crate::call::call_function_impl_result(
+            crate::typedef::gettypeobject(&pyre_object::TYPE_TYPE),
+            &[
+                pyre_object::w_str_new("L"),
+                pyre_object::w_tuple_new(vec![w_list_type]),
+                roots.get(base),
+            ],
+        )
+        .expect("class L(list)");
+        let class_slot = roots.pin_roots(&[w_type]);
+        let obj = crate::call::call_function_impl_result(roots.get(class_slot), &[]).expect("L()");
+        let obj_slot = roots.pin_roots(&[obj]);
+        let map = unsafe { instance_map_word(roots.get(obj_slot)) };
+        assert!(!map.is_null());
+        assert!(unsafe { bound_method_attr_fast_path(roots.get(obj_slot), "append") }.is_none());
+        let obj = roots.get(obj_slot);
+        assert!(std::ptr::eq(unsafe { instance_map_word(obj) }, map));
+        assert!(unsafe { instance_get_dict_slot(obj) }.is_none());
+        // `getdict` does create it.
+        assert!(!getdict(obj).unwrap().is_null());
+        assert!(unsafe { instance_get_dict_slot(roots.get(obj_slot)) }.is_some());
     }
 
     /// An exception is not a mapdict instance, but it still has a shadowing

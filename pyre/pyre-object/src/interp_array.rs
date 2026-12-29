@@ -206,7 +206,7 @@ pub fn w_array_from_bytes(typecode: u8, itemsize: u8, bytes: Vec<u8>) -> PyObjec
 }
 
 /// `allocate_instance(W_ArrayUser, w_class)`: empty buffer, with `map` /
-/// `storage` at the `MapdictStorageMixin` initial state. The header is
+/// `storage` as `MapdictStorageMixin.user_setup` leaves them. The header is
 /// non-moving, the same allocator `W_Array::allocate_stable` uses.
 pub fn w_array_user_new(typecode: u8, itemsize: u8, w_class: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
@@ -227,7 +227,9 @@ pub fn w_array_user_new(typecode: u8, itemsize: u8, w_class: PyObjectRef) -> PyO
             exports: 0,
             w_weakreflifeline: PY_NULL,
         },
-        map: std::ptr::null(),
+        map: unsafe {
+            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
+        },
         storage: std::ptr::null_mut(),
     };
     if raw.is_null() {

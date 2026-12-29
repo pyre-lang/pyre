@@ -14266,9 +14266,11 @@ fn attribute_and_funccall_path_erases_push_roots() {
         "pyre_interpreter::baseobjspace::getattr",
         "pyre_interpreter::baseobjspace::getattr_str",
         "pyre_interpreter::baseobjspace::getattr_str_impl",
+        "pyre_interpreter::baseobjspace::getattr_impl",
         "pyre_interpreter::baseobjspace::getattr_str_module",
         "pyre_interpreter::baseobjspace::getattr_str_module_lookup",
         "pyre_interpreter::baseobjspace::getattr_str_instance_like_override",
+        "pyre_interpreter::baseobjspace::getattr_type_and_dict",
         "pyre_interpreter::baseobjspace::get_and_call_attribute",
         "pyre_interpreter::function::funccall_result",
     ] {

@@ -494,7 +494,9 @@ pub fn w_bytes_subclass_from_bytes(bytes: &[u8], w_class: PyObjectRef) -> PyObje
             len: bytes.len(),
             ctypes_keepalive_refs: 0,
         },
-        map: std::ptr::null(),
+        map: unsafe {
+            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(root_base))
+        },
         storage: std::ptr::null_mut(),
     };
     let obj = if raw.is_null() {

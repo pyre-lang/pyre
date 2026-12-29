@@ -678,7 +678,9 @@ impl crate::lltype::GcType for W_TypeObject {
 /// Byte offset of the `name` rstr slot within `W_TypeObject`.
 pub const W_TYPE_NAME_OFFSET: usize = std::mem::offset_of!(W_TypeObject, name);
 
-unsafe fn name_as_str(name: *const crate::unicodeobject::UnicodeValueStorage) -> &'static str {
+pub(crate) unsafe fn name_as_str(
+    name: *const crate::unicodeobject::UnicodeValueStorage,
+) -> &'static str {
     unsafe { std::str::from_utf8_unchecked(crate::unicodeobject::utf8_payload_bytes(name)) }
 }
 

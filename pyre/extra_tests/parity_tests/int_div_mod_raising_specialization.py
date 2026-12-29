@@ -375,3 +375,33 @@ def numeric_binary_subclass_specialization():
         raise AssertionError("no OverflowError for an out-of-range int")
 numeric_binary_subclass_specialization()
 print("OK")
+
+
+def literal_error_of_a_str_subclass():
+    # The literal is rendered when the ValueError is raised, so an exception
+    # from an app-level `__repr__` replaces it.
+    class Raising(str):
+        def __repr__(self):
+            raise KeyError("repr")
+
+    class Long(str):
+        def __repr__(self):
+            return "r" * 300
+
+    for args in ((Raising("x"),), (Raising("x"), 3)):
+        try:
+            int(*args)
+        except KeyError as e:
+            assert e.args == ("repr",)
+        else:
+            raise AssertionError("__repr__ did not raise")
+    try:
+        int(Long("x"))
+    except ValueError as e:
+        assert str(e) == "invalid literal for int() with base 10: " + "r" * 200
+    else:
+        raise AssertionError("no ValueError")
+
+
+for _ in range(3):
+    literal_error_of_a_str_subclass()

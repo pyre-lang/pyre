@@ -234,7 +234,7 @@ pub fn w_module_user_new(w_class: PyObjectRef) -> PyObjectRef {
     };
     crate::lltype::malloc_typed_stable(ModuleUser {
         base: value,
-        map: std::ptr::null(),
+        map: unsafe { crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(base)) },
         storage: std::ptr::null_mut(),
     }) as PyObjectRef
 }

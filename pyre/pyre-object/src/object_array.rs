@@ -935,40 +935,6 @@ pub unsafe fn dealloc_list_items_block(block: *mut ItemsBlock) {
 // on the nursery bump (`malloc_varsize`). The instance is already a nursery
 // object; `instance_walk_boxed_storage` rewrites its `storage` slot.
 
-/// Allocate a fresh nursery `ItemsBlock` holding `values` in its first slots and
-/// NULL in the rest, tagged `PY_OBJECT_ARRAY_GC_TYPE_ID`. The map is
-/// the length authority (mapdict.py), so `cap` is an allocation bound
-/// rather than a length; a live instance passes the larger of its current
-/// capacity and `values.len()` so the capacity never shrinks. Every slot is
-/// written, so the block is safe to expose to the collector immediately. Falls
-/// back to the `std::alloc` [`alloc_items_block`] when no GC hook is installed
-/// (pure interpreter / early startup). `cap` 0 yields a header-only block.
-/// # Safety
-/// The caller must uphold every validity, runtime-type, aliasing, and lifetime
-/// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn alloc_instance_items_block(values: &[PyObjectRef], cap: usize) -> *mut ItemsBlock {
-    debug_assert!(cap >= values.len());
-    let _roots = crate::gc_roots::push_roots();
-    let values_base = crate::gc_roots::pin_roots(values);
-    unsafe {
-        let block = alloc_mapdict_storage_block(cap);
-        if crate::gc_hook::gc_alloc_failed_pending() && block.is_null() {
-            return block;
-        }
-        let _ = crate::gc_roots::pin_root(block as PyObjectRef);
-        let block =
-            crate::gc_roots::shadow_stack_get(values_base + values.len()) as *mut ItemsBlock;
-        let base = items_block_items_base(block);
-        for i in 0..values.len() {
-            *base.add(i) = crate::gc_roots::shadow_stack_get(values_base + i);
-        }
-        for i in values.len()..cap {
-            *base.add(i) = PY_NULL;
-        }
-        block
-    }
-}
-
 /// Grow (or shrink) an instance storage block to `new_cap`, copying `live_len`
 /// existing items from `old` and NULL-filling any spare tail. The caller keeps
 /// the owning instance rooted, installs and barriers the new block, then
@@ -1384,7 +1350,7 @@ pub unsafe fn alloc_cleared_ref_items_block_gc(cap: usize) -> Option<*mut ItemsB
 /// `GcArray(OBJECTPTR)` fill. `dont_look_inside` publishes this to
 /// `HELPER_FNADDRS` as the executable `getfunctionptr` target.
 /// `item` lives across `alloc_items_block_gc`, which can collect: pin it
-/// like `alloc_instance_items_block` (`push_roots` / `pin_root`, then
+/// like `grow_instance_items_block` (`push_roots` / `pin_root`, then
 /// `shadow_stack_get`). Pin the block before the write-barrier fill.
 #[majit_macros::dont_look_inside]
 pub fn _ll_fixed_alloc_and_set_nonnull_r_trampoline(

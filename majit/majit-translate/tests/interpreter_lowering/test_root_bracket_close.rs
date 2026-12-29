@@ -2515,6 +2515,10 @@ fn a_bracket_is_erased_with_the_object_effects_published() {
             ("pytraceback::record_application_traceback", "erased"),
             // Reads the pinned arguments back through closures.
             ("importing::dunder_import_inner", "erased"),
+            ("call::call_function_impl_result", "erased"),
+            ("baseobjspace::getattr_type_and_dict", "erased"),
+            ("baseobjspace::getdictvalue_via_dict", "no-bracket"),
+            ("mapdict::instance_node_getdictvalue_checked", "erased"),
         ] {
             let outcome = majit_translate::front::mir::shadow_stack_erase_named(
                 interpreter,

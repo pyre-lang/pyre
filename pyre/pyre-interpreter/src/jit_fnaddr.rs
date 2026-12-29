@@ -14221,7 +14221,7 @@ mod tests {
         );
     }
 
-    /// Fieldless enums, mapdict `&Wtf8` names, and `PyResult` residuals each
+    /// Fieldless enums, `&str` names, and `PyResult` residuals each
     /// publish a trampoline at the signature arity.
     #[test]
     fn helper_fnaddrs_cover_registered_residuals() {
@@ -14238,19 +14238,24 @@ mod tests {
                 5,
                 "call_non_function_callable_with_mode must be registered at arity 5",
             ),
-            // Returns `Option<PyObjectRef>`, one nullable Ref word.
-            (
-                "mapdict-get",
-                "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue",
-                2,
-                "instance_node_getdictvalue must be registered at arity 2",
-            ),
-            // getattr_miss takes a slice (arity 4); builtin_code_call is words only.
+            // getattr_miss takes a name (arity 5); builtin_code_call is words only.
             (
                 "pyresult-getattr",
                 "pyre_interpreter::baseobjspace::object_getattr_miss",
-                4,
-                "object_getattr_miss must be registered at arity 4",
+                5,
+                "object_getattr_miss must be registered at arity 5",
+            ),
+            (
+                "pyresult-getattr-special",
+                "pyre_interpreter::baseobjspace::object_getattr_special",
+                5,
+                "object_getattr_special must be registered at arity 5",
+            ),
+            (
+                "pyresult-local-getdict",
+                "pyre_interpreter::module::thread::local_getdict",
+                1,
+                "local_getdict must be registered at arity 1",
             ),
             (
                 "pyresult-builtin",
@@ -14270,17 +14275,19 @@ mod tests {
         }
     }
 
-    /// The mapdict setter is looked inside (`mapdict.py`
-    /// `MapdictDictSupport.setdictvalue` carries no JIT hint), so it declares
-    /// no residual row; the build publishes its address with the other traced
-    /// graphs.
+    /// The mapdict getter and setter are looked inside (`mapdict.py`
+    /// `MapdictDictSupport.getdictvalue` and `setdictvalue` carry no JIT
+    /// hint), so they declare no residual row; the build publishes their
+    /// addresses with the other traced graphs.
     #[test]
-    fn helper_fnaddrs_leave_out_the_mapdict_setter() {
+    fn helper_fnaddrs_leave_out_the_mapdict_accessors() {
         majit_ir::helper_fnaddr::for_each_helper_fnaddr(|row| {
-            assert_ne!(
-                row.path,
-                "pyre_interpreter::objspace::std::mapdict::instance_node_setdictvalue"
-            );
+            for path in [
+                "pyre_interpreter::objspace::std::mapdict::instance_node_setdictvalue",
+                "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue",
+            ] {
+                assert_ne!(row.path, path);
+            }
         });
     }
 

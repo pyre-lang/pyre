@@ -330,7 +330,9 @@ pub fn w_bytearray_subclass_from_bytes(bytes: &[u8], w_class: PyObjectRef) -> Py
             logical_offset: 0,
             exports: 0,
         },
-        map: std::ptr::null(),
+        map: unsafe {
+            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
+        },
         storage: std::ptr::null_mut(),
     };
     let obj = if raw.is_null() {

@@ -443,3 +443,211 @@ def object_user_layout():
     print("hot", hot(2000))
 object_user_layout()
 print("OK")
+
+
+def dict_owner_attributes():
+    # A function, a `staticmethod` and a `classmethod` own their dictionary in
+    # a field, like an exception. Reads and writes are compiled for each.
+    def owners():
+        def fn():
+            pass
+
+        return [fn, staticmethod(fn), classmethod(fn), E(), ValueError()]
+
+    def write_loop(o, values):
+        for v in values:
+            o.tag = v
+        return o.tag
+
+    for o in owners():
+        kind = type(o).__name__
+        assert write_loop(o, range(N)) == N - 1, kind
+        assert read_sum(o) == (N - 1) * N, kind
+        # The value changes type, so the slot leaves unboxed storage.
+        assert write_loop(o, ["s"] * N) == "s", kind
+        assert read_last(o) == "s", kind
+        assert o.__dict__["tag"] == "s", kind
+
+        # The dictionary is replaced while the site is compiled.
+        o.__dict__ = {"tag": 5, 1: 2}
+        assert read_sum(o) == 5 * N, kind
+        assert write_loop(o, range(N)) == N - 1, kind
+        assert o.__dict__ == {"tag": N - 1, 1: 2}, kind
+
+        # A name the type defines as a data descriptor is not read from the
+        # dictionary; any other type attribute is shadowed by it.
+        o.__dict__["__class__"] = 1
+        assert o.__class__ is type(o), kind
+        o.__dict__["__init__"] = 3
+        assert o.__init__ == 3, kind
+
+        del o.tag
+        for _ in range(2):
+            try:
+                read_last(o)
+            except AttributeError as e:
+                assert e.name == "tag" and e.obj is o, kind
+            else:
+                raise AssertionError(kind)
+
+
+def raising_key_reaches_the_reader():
+    # The dictionary probe compares against a stored key of the same hash.
+    class Key:
+        def __hash__(self):
+            return hash("tag")
+
+        def __eq__(self, other):
+            raise KeyError("eq")
+
+    def fn():
+        pass
+
+    fn.tag = 1
+    read_sum(fn)
+    fn.__dict__ = {Key(): 1}
+    for _ in range(50):
+        try:
+            fn.tag
+        except KeyError as e:
+            assert e.args == ("eq",)
+        else:
+            raise AssertionError("the key comparison did not raise")
+
+
+def metadata_names_of_builtin_receivers():
+    # Names answered by the type, not by the dictionary.
+    class Slotted:
+        __slots__ = ("a",)
+
+    for _ in range(50):
+        assert len.__reduce__() == "len"
+        assert len.__reduce_ex__(2) == "len"
+        assert Slotted.a.__doc__ is None
+        assert property(None, doc="d").__doc__ == "d"
+        assert (3).real == 3
+        assert (3).bit_length() == 2
+
+
+def getattribute_slot_does_not_run_the_hook():
+    # `object.__getattribute__` lets an AttributeError from a descriptor
+    # propagate; only the attribute lookup itself falls back to `__getattr__`.
+    for base in (object, tuple, property, Exception, int, list):
+
+        class A(base):
+            def __getattr__(self, name):
+                return "hook"
+
+            @property
+            def p(self):
+                raise AttributeError("inner")
+
+        a = A()
+        for _ in range(50):
+            assert a.p == "hook", base
+            for read in (object.__getattribute__, A.__getattribute__):
+                try:
+                    read(a, "p")
+                except AttributeError as e:
+                    assert str(e) == "inner", base
+                else:
+                    raise AssertionError(base)
+
+
+def raising_descriptor_in_a_hot_loop():
+    import sys
+
+    # The AttributeError of a `__get__` reaches `__getattr__` when the type has
+    # one, and otherwise leaves with the attribute's name and the receiver.
+    def getter(self):
+        raise AttributeError("inner")
+
+    def get(self, obj, owner):
+        raise AttributeError("inner")
+
+    def set(self, obj, value):
+        raise AttributeError("inner")
+
+    # Each case compiles its own loops.
+    source = """
+def hooked(o):
+    for _ in range(1500):
+        assert o.p == "p", o
+        assert getattr(o, "p") == "p", o
+
+def plain(o, check):
+    for _ in range(1500):
+        try:
+            o.p
+        except AttributeError as e:
+            check(e, o, False)
+        else:
+            raise AssertionError(o)
+
+def by_name(o, check):
+    for _ in range(1500):
+        try:
+            getattr(o, "p")
+        except AttributeError as e:
+            check(e, o, True)
+        else:
+            raise AssertionError(o)
+"""
+    is_property = False
+
+    def check(e, o, is_getattr):
+        assert str(e) == "inner"
+        # On 3.15 an inlined `property` getter of LOAD_ATTR skips the pair;
+        # 3.11 has no pair for an error a descriptor raises.
+        if sys.version_info >= (3, 12) and (is_getattr or not is_property):
+            assert e.name == "p" and e.obj is o, o
+
+    data = type("Data", (), {"__get__": get, "__set__": set})
+    nondata = type("NonData", (), {"__get__": get})
+    for make in (lambda: property(getter), data, nondata):
+        is_property = make not in (data, nondata)
+        hook = {"__getattr__": lambda self, name: name, "p": make()}
+        attrs = {"p": make()}
+        for base in (object, tuple, Exception, type):
+            args = ("C", (), {}) if base is type else ()
+            loops = {}
+            exec(source, loops)
+            loops["hooked"](type("A", (base,), dict(hook))(*args))
+            o = type("A", (base,), dict(attrs))(*args)
+            loops["plain"](o, check)
+            loops["by_name"](o, check)
+
+
+
+def unset_dictionary_in_a_hot_loop():
+    # A stream and an exception create their dictionary on demand. A method
+    # read finds none and leaves it that way.
+    import io
+
+    def stream():
+        b = io.BytesIO(b"xy")
+        for _ in range(3000):
+            b.readline
+        return b
+
+    def error():
+        e = ValueError(1)
+        for _ in range(3000):
+            e.with_traceback
+        return e
+
+    b = stream()
+    assert b.readline() == b"xy"
+    assert b.__dict__ == {}
+    b.tag = 1
+    assert b.tag == 1
+    assert len(error().__reduce__()) == 2
+
+
+unset_dictionary_in_a_hot_loop()
+raising_descriptor_in_a_hot_loop()
+getattribute_slot_does_not_run_the_hook()
+dict_owner_attributes()
+raising_key_reaches_the_reader()
+metadata_names_of_builtin_receivers()
+print("OK")

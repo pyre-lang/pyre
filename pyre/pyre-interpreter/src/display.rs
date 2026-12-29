@@ -1235,6 +1235,26 @@ unsafe fn array_repr_hook(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
     (hooks.array_repr_wtf8)(obj)
 }
 
+/// The first `limit` code points of `text`, for the repr truncations that
+/// `str[:limit]` performs on a subject that may hold a lone surrogate
+/// (`interp_sre.py W_SRE_Pattern.repr_w` `space.getslice(..., 0, 200)`).
+pub(crate) fn truncate_code_points(text: Wtf8Buf, limit: usize) -> Wtf8Buf {
+    let src: &rustpython_wtf8::Wtf8 = &text;
+    let nbytes = src.as_bytes().len();
+    let mut pos = 0usize;
+    let mut n = 0usize;
+    while n < limit && pos < nbytes {
+        pos = pyre_object::rutf8::next_codepoint_pos(src, pos);
+        n += 1;
+    }
+    if pos >= nbytes {
+        return text;
+    }
+    let mut out = Wtf8Buf::new();
+    out.push_wtf8(unsafe { rustpython_wtf8::Wtf8::from_bytes_unchecked(&src.as_bytes()[..pos]) });
+    out
+}
+
 pub unsafe fn py_repr_wtf8(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
     // A tagged immediate must be formatted before `ob_type` touches it as a
     // pointer; `repr` of a plain `int` is its

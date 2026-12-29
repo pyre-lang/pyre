@@ -2881,7 +2881,7 @@ pub fn w_list_allocate_instance(w_listtype: PyObjectRef) -> PyObjectRef {
 }
 
 /// `allocate_instance(W_ListObjectUser, w_listtype)`: empty strategy, with
-/// `map`/`storage` at the `MapdictStorageMixin` initial state.
+/// `map`/`storage` as `MapdictStorageMixin.user_setup` leaves them.
 pub fn w_list_user_new_empty(w_class: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
     let class_slot = crate::gc_roots::shadow_stack_len();
@@ -2905,7 +2905,9 @@ pub fn w_list_user_new_empty(w_class: PyObjectRef) -> PyObjectRef {
             bytes_items: BytesArray::empty(),
             ascii_items: UnicodeArray::empty(),
         },
-        map: std::ptr::null(),
+        map: unsafe {
+            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
+        },
         storage: std::ptr::null_mut(),
     };
     if raw.is_null() {
