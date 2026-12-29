@@ -5827,6 +5827,10 @@ impl Bookkeeper {
                     .insert_const(x.clone(), entry.clone());
                 Ok(entry)
             }
+            // `_abstract_ptr.__call__`.
+            ConstValue::LLInteriorPtr(_) => Err(AnnotatorError::new(format!(
+                "object with a __call__ is not RPython: {x:?}"
+            ))),
             other => Err(AnnotatorError::new(format!(
                 "Bookkeeper.getdesc({other:?}): unexpected prebuilt constant"
             ))),
@@ -10061,8 +10065,10 @@ impl Bookkeeper {
                 Ok(result)
             }
             // No `ExtRegistryEntry` for `_interior_ptr`, only for `_ptr`.
-            ConstValue::LLInteriorPtr(_) => Err(AnnotatorError::new(format!(
-                "Don't know how to represent {x:?}"
+            // `callable(x)`: `SomePBC([self.getdesc(x)])`, which raises.
+            ConstValue::LLInteriorPtr(_) => Ok(SomeValue::PBC(SomePBC::new(
+                vec![self.getdesc_for_const(x)?],
+                false,
             ))),
             ConstValue::AddressOffset(_) | ConstValue::AddressAsInt(_) => {
                 // AddressOffset.annotation() / AddressAsInt.annotation()
@@ -25246,6 +25252,21 @@ mod tests {
             err.msg
                 .unwrap_or_default()
                 .contains("Don't know how to represent")
+        );
+    }
+
+    /// `callable(x)`: `getdesc` refuses an object with a `__call__`.
+    #[test]
+    fn immutablevalue_interior_ptr_raises_from_getdesc() {
+        use crate::translator::rtyper::lltypesystem::{lltype, rstr};
+        let s = lltype::malloc(rstr::STR.clone(), Some(3), lltype::MallocFlavor::Gc, false)
+            .expect("malloc(STR, 3)");
+        let chars = s.getattr("chars").unwrap().to_constvalue().unwrap();
+        assert!(matches!(chars, ConstValue::LLInteriorPtr(_)));
+        let message = bk().immutablevalue(&chars).unwrap_err().msg.unwrap();
+        assert!(
+            message.starts_with("object with a __call__ is not RPython: "),
+            "{message}"
         );
     }
 

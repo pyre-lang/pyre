@@ -1018,7 +1018,8 @@ pub enum LowLevelValue {
     Array(Box<_array>),
     Opaque(Box<_opaque>),
     Ptr(Box<_ptr>),
-    InteriorPtr(Box<_interior_ptr>),
+    /// Shared, so that a copy of the value is the same `_interior_ptr` object.
+    InteriorPtr(Arc<_interior_ptr>),
     /// A cell of a container allocated without `zero`, before its first
     /// write. Only the containers hold it: a read through a pointer raises
     /// [`UninitializedMemoryAccess`].
@@ -2451,61 +2452,6 @@ impl PartialEq for _interior_ptr {
 }
 
 impl Eq for _interior_ptr {}
-
-/// The operations of `_abstract_ptr` (`lltype.py`) that a `_ptr` and an
-/// `_interior_ptr` have in common.
-pub trait _abstract_ptr {
-    /// `typeOf(self).TO`.
-    fn TO(&self) -> LowLevelType;
-    fn getitem(&self, index: i64) -> Result<LowLevelValue, String>;
-    fn setitem(&mut self, index: i64, val: LowLevelValue) -> Result<(), String>;
-    fn setattr(&mut self, field_name: &str, val: LowLevelValue) -> Result<(), String>;
-    fn len(&self) -> Result<usize, String>;
-}
-
-impl _abstract_ptr for _ptr {
-    fn TO(&self) -> LowLevelType {
-        self._TYPE.TO.clone().into()
-    }
-
-    fn getitem(&self, index: i64) -> Result<LowLevelValue, String> {
-        _ptr::getitem(self, index)
-    }
-
-    fn setitem(&mut self, index: i64, val: LowLevelValue) -> Result<(), String> {
-        _ptr::setitem(self, index, val)
-    }
-
-    fn setattr(&mut self, field_name: &str, val: LowLevelValue) -> Result<(), String> {
-        _ptr::setattr(self, field_name, val)
-    }
-
-    fn len(&self) -> Result<usize, String> {
-        _ptr::len(self)
-    }
-}
-
-impl _abstract_ptr for _interior_ptr {
-    fn TO(&self) -> LowLevelType {
-        self._T.clone()
-    }
-
-    fn getitem(&self, index: i64) -> Result<LowLevelValue, String> {
-        _interior_ptr::getitem(self, index)
-    }
-
-    fn setitem(&mut self, index: i64, val: LowLevelValue) -> Result<(), String> {
-        _interior_ptr::setitem(self, index, val)
-    }
-
-    fn setattr(&mut self, field_name: &str, val: LowLevelValue) -> Result<(), String> {
-        _interior_ptr::setattr(self, field_name, val)
-    }
-
-    fn len(&self) -> Result<usize, String> {
-        _interior_ptr::len(self)
-    }
-}
 
 impl _func {
     /// RPython `_abstract_ptr.__call__` / `_func` arg validation
@@ -4569,7 +4515,7 @@ impl _ptr {
         Ok(match value {
             LowLevelValue::Struct(obj) => {
                 if wrap_as_interior_ptr && obj.TYPE._gckind == GcKind::Raw {
-                    LowLevelValue::InteriorPtr(Box::new(_interior_ptr {
+                    LowLevelValue::InteriorPtr(Arc::new(_interior_ptr {
                         _T: LowLevelType::Struct(Box::new(obj.TYPE.clone())),
                         _parent: self._as_parent_value(),
                         _offsets: vec![offset],
@@ -4592,7 +4538,7 @@ impl _ptr {
                     }
                 };
                 if wrap_as_interior_ptr && target._gckind() == GcKind::Raw {
-                    LowLevelValue::InteriorPtr(Box::new(_interior_ptr {
+                    LowLevelValue::InteriorPtr(Arc::new(_interior_ptr {
                         _T: LowLevelType::from(target.clone()),
                         _parent: self._as_parent_value(),
                         _offsets: vec![offset],
@@ -4740,7 +4686,7 @@ impl _ptr {
         if let Some(struct_t) = &struct_t
             && let Some(field_t) = struct_t.getattr_field_type(field_name)
         {
-            let got_t = typeOf_value(&val);
+            let got_t = try_typeOf_value(&val)?;
             if field_t != got_t {
                 return Err(format!(
                     "{} instance field {:?}:\nexpects {:?}\n    got {:?}",
@@ -4818,7 +4764,7 @@ impl _ptr {
         let Some(expected) = expected else {
             return Err(format!("{:?} instance is not an array", self._TYPE));
         };
-        let got_t = typeOf_value(&val);
+        let got_t = try_typeOf_value(&val)?;
         if expected != got_t {
             return Err(format!(
                 "{:?} items:\nexpect {:?}\n   got {:?}",
@@ -4914,18 +4860,16 @@ impl _interior_ptr {
         Ok(ob)
     }
 
-    /// `_abstract_ptr.__eq__` of two interior pointers, as [`_ptr::_try_eq`].
-    pub(crate) fn _try_eq(&self, other: &Self) -> Result<bool, String> {
-        if self._TYPE() != other._TYPE() {
-            return Err(format!(
-                "TypeError: comparing {:?} and {:?}",
-                self._TYPE(),
-                other._TYPE()
-            ));
-        }
-        Ok(self._try_obj()? == other._try_obj()?)
+    /// `_abstract_ptr.__eq__` of two interior pointers, as [`_ptr::_try_eq`]:
+    /// `_interior_ptr` has no `_TYPE`, so reading it raises.
+    pub(crate) fn _try_eq(&self, _other: &Self) -> Result<bool, String> {
+        Err(format!(
+            "AttributeError: {:?} instance has no field '_TYPE'",
+            self._T
+        ))
     }
 
+    /// `_interior_ptr._get_TYPE` (`lltype.py`), which no property exposes.
     pub fn _TYPE(&self) -> InteriorPtr {
         InteriorPtr {
             PARENTTYPE: Box::new(typeOf_value(&self._parent)),
@@ -4977,7 +4921,7 @@ impl _interior_ptr {
                 assert_eq!(typ._gckind(), GcKind::Raw);
                 let mut offsets = self._offsets.clone();
                 offsets.push(offset);
-                LowLevelValue::InteriorPtr(Box::new(_interior_ptr {
+                LowLevelValue::InteriorPtr(Arc::new(_interior_ptr {
                     _T: typ,
                     _parent: self._parent.clone(),
                     _offsets: offsets,
@@ -4999,7 +4943,7 @@ impl _interior_ptr {
         format!("{:?} has no field {:?}", self._TYPE(), field_name)
     }
 
-    pub fn setitem(&mut self, index: i64, val: LowLevelValue) -> Result<(), String> {
+    pub fn setitem(&self, index: i64, val: LowLevelValue) -> Result<(), String> {
         let LowLevelValue::Array(obj) = self._try_obj()? else {
             return Err(format!("{:?} instance is not an array", self._TYPE()));
         };
@@ -5007,7 +4951,7 @@ impl _interior_ptr {
             ArrayContainer::Array(ref array_t) => array_t.OF.clone(),
             ArrayContainer::FixedSizeArray(ref array_t) => array_t.OF.clone(),
         };
-        let got_t = typeOf_value(&val);
+        let got_t = try_typeOf_value(&val)?;
         if expected != got_t {
             return Err(format!(
                 "{:?} items:\nexpect {:?}\n   got {:?}",
@@ -5030,11 +4974,11 @@ impl _interior_ptr {
         self._expose(InteriorOffset::Index(index), value)
     }
 
-    pub fn setattr(&mut self, field_name: &str, val: LowLevelValue) -> Result<(), String> {
+    pub fn setattr(&self, field_name: &str, val: LowLevelValue) -> Result<(), String> {
         let Some(field_t) = self._T.struct_field_type(field_name) else {
             return Err(self._nofield(field_name));
         };
-        let got_t = typeOf_value(&val);
+        let got_t = try_typeOf_value(&val)?;
         if field_t != got_t {
             return Err(format!(
                 "{:?} field {:?}:\nexpects {:?}\n    got {:?}",
@@ -5200,7 +5144,7 @@ impl LowLevelType {
                 None => panic!("ForwardReference must be resolved before _defl()"),
             },
             LowLevelType::Ptr(ptr) => LowLevelValue::Ptr(Box::new(ptr._defl())),
-            LowLevelType::InteriorPtr(ptr) => LowLevelValue::InteriorPtr(Box::new(ptr._example())),
+            LowLevelType::InteriorPtr(ptr) => LowLevelValue::InteriorPtr(Arc::new(ptr._example())),
         }
     }
 }
@@ -5258,7 +5202,7 @@ impl LowLevelValue {
             LowLevelValue::Char(c) => Ok(ConstValue::ByteStr(vec![*c as u8])),
             LowLevelValue::UniChar(c) => Ok(LowLevelValue::unichar_constvalue(*c)),
             LowLevelValue::Ptr(p) => Ok(ConstValue::LLPtr(p.clone())),
-            LowLevelValue::InteriorPtr(p) => Ok(ConstValue::LLInteriorPtr(Arc::from(p.clone()))),
+            LowLevelValue::InteriorPtr(p) => Ok(ConstValue::LLInteriorPtr(p.clone())),
             LowLevelValue::Address(a) => Ok(ConstValue::LLAddress(a.clone())),
             LowLevelValue::Struct(_)
             | LowLevelValue::Array(_)
@@ -5270,8 +5214,17 @@ impl LowLevelValue {
     }
 }
 
+/// `typeOf(value)` (`lltype.py`).
 pub fn typeOf_value(value: &LowLevelValue) -> ConcretetypePlaceholder {
-    match value {
+    try_typeOf_value(value).unwrap_or_else(|exception| panic!("{exception}"))
+}
+
+/// The exception of `typeOf` for an interior pointer.
+const TYPEOF_INTERIOR_PTR: &str = "typeOf('_interior_ptr' object)";
+
+/// [`typeOf_value`] with what it raises as a result.
+pub(crate) fn try_typeOf_value(value: &LowLevelValue) -> Result<ConcretetypePlaceholder, String> {
+    Ok(match value {
         LowLevelValue::Void => LowLevelType::Void,
         LowLevelValue::Signed(_) => LowLevelType::Signed,
         LowLevelValue::Unsigned(_) => LowLevelType::Unsigned,
@@ -5294,11 +5247,13 @@ pub fn typeOf_value(value: &LowLevelValue) -> ConcretetypePlaceholder {
         },
         LowLevelValue::Opaque(obj) => LowLevelType::Opaque(Box::new(obj.TYPE.clone())),
         LowLevelValue::Ptr(ptr) => LowLevelType::Ptr(Box::new(typeOf(ptr))),
-        LowLevelValue::InteriorPtr(ptr) => LowLevelType::InteriorPtr(Box::new(ptr._TYPE())),
+        LowLevelValue::InteriorPtr(_) => return Err(format!("TypeError: {TYPEOF_INTERIOR_PTR}")),
         LowLevelValue::Uninitialized(_) => {
-            panic!("{UninitializedMemoryAccess}: typeOf uninitialized value")
+            return Err(format!(
+                "{UninitializedMemoryAccess}: typeOf uninitialized value"
+            ));
         }
-    }
+    })
 }
 
 /// RPython `isCompatibleType(TYPE1, TYPE2)` (`lltype.py`):
@@ -5311,7 +5266,7 @@ pub fn isCompatibleType(TYPE1: &LowLevelType, TYPE2: &LowLevelType) -> bool {
 /// RPython `enforce(TYPE, value)` (`lltype.py`): return `value`
 /// if `typeOf(value) == TYPE`, otherwise raise `TypeError`.
 pub fn enforce(TYPE: &LowLevelType, value: LowLevelValue) -> Result<LowLevelValue, String> {
-    let got = typeOf_value(&value);
+    let got = try_typeOf_value(&value)?;
     if isCompatibleType(&got, TYPE) {
         Ok(value)
     } else {
@@ -6824,7 +6779,9 @@ pub fn typeOf_const(value: &ConstValue) -> Result<LowLevelType, CastWhateverErro
         ConstValue::UniChar(_) => Ok(LowLevelType::UniChar),
         ConstValue::None => Ok(LowLevelType::Void),
         ConstValue::LLPtr(ptr) => Ok(LowLevelType::Ptr(Box::new(ptr._TYPE.clone()))),
-        ConstValue::LLInteriorPtr(ptr) => Ok(ptr._TYPE().into()),
+        ConstValue::LLInteriorPtr(_) => Err(CastWhateverError::type_error(
+            TYPEOF_INTERIOR_PTR.to_string(),
+        )),
         ConstValue::LLAddress(_) => Ok(LowLevelType::Address),
         ConstValue::AddressAsInt(_) => Ok(LowLevelType::Signed),
         other => Err(CastWhateverError::type_error(format!(
@@ -10007,37 +9964,39 @@ mod tests {
         assert!(iptr1._same_obj(&iptr2));
     }
 
+    /// As on PyPy 2.7: `_interior_ptr` has no `_TYPE`, which `__eq__` and
+    /// `typeOf` need, and a copy of the value is the same object.
     #[test]
-    fn interior_ptr_equality_matches_current_target_object() {
-        let iptr1 = _interior_ptr {
-            _T: LowLevelType::Signed,
-            _parent: LowLevelValue::Struct(Box::new(
-                Struct::new("S", vec![("x".into(), LowLevelType::Signed)])._container_example(),
-            )),
-            _offsets: vec![InteriorOffset::Field("x".into())],
+    fn interior_ptr_has_no_type_and_keeps_its_identity() {
+        use crate::flowspace::model::Constant;
+        let inner = LowLevelType::Struct(Box::new(Struct::new(
+            "S",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        let outer = LowLevelType::Struct(Box::new(Struct::gc("T", vec![("s".into(), inner)])));
+        let mut p = malloc(outer, None, MallocFlavor::Gc, false).unwrap();
+        let value = p.getattr("s").unwrap();
+        let other = p.getattr("s").unwrap();
+        let (LowLevelValue::InteriorPtr(a), LowLevelValue::InteriorPtr(b)) = (&value, &other)
+        else {
+            panic!("expected interior pointers, got {value:?} and {other:?}");
         };
-        let iptr2 = iptr1.clone();
-        assert!(iptr1 == iptr2);
-    }
+        for right in [a, b] {
+            let raised = a._try_eq(right).unwrap_err();
+            assert!(raised.starts_with("AttributeError: "), "{raised}");
+            assert!(
+                raised.ends_with(" instance has no field '_TYPE'"),
+                "{raised}"
+            );
+        }
+        let raised = "TypeError: typeOf('_interior_ptr' object)";
+        assert_eq!(try_typeOf_value(&value), Err(raised.to_string()));
+        assert_eq!(p.setattr("s", value.clone()), Err(raised.to_string()));
 
-    #[test]
-    #[should_panic(expected = "comparing")]
-    fn interior_ptr_equality_rejects_different_pointer_types() {
-        let left = _interior_ptr {
-            _T: LowLevelType::Signed,
-            _parent: LowLevelValue::Struct(Box::new(
-                Struct::new("S", vec![("x".into(), LowLevelType::Signed)])._container_example(),
-            )),
-            _offsets: vec![InteriorOffset::Field("x".into())],
-        };
-        let right = _interior_ptr {
-            _T: LowLevelType::Signed,
-            _parent: LowLevelValue::Struct(Box::new(
-                Struct::new("S", vec![("y".into(), LowLevelType::Signed)])._container_example(),
-            )),
-            _offsets: vec![InteriorOffset::Field("y".into())],
-        };
-        let _ = left == right;
+        let constant = |v: &LowLevelValue| Constant::new(v.to_constvalue().unwrap());
+        assert!(typeOf_const(&constant(&value).value).is_err());
+        assert_eq!(constant(&value), constant(&value.clone()));
+        assert_ne!(constant(&value), constant(&other));
     }
 
     #[test]
@@ -10719,7 +10678,7 @@ mod tests {
 
     #[test]
     fn interior_ptr_setitem_updates_parent_storage() {
-        let mut iptr = _interior_ptr {
+        let iptr = _interior_ptr {
             _T: LowLevelType::Array(Box::new(Array::new(LowLevelType::Signed))),
             _parent: LowLevelValue::Struct(Box::new(
                 Struct::new(

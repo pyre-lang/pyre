@@ -865,7 +865,7 @@ impl SomeInteriorPtr {
             }
             return Ok(SomeValue::Impossible);
         }
-        let mut example = self.ll_ptrtype._example();
+        let example = self.ll_ptrtype._example();
         if example.getattr(attr).map_err(AnnotatorError::new)? != lltype::LowLevelValue::Void {
             let v_lltype = annotation_to_lltype(s_value, None)?;
             example
@@ -1132,7 +1132,7 @@ fn ptr_integer_setitem(
             }
         }
         SomeValue::InteriorPtr(p) => {
-            let mut example = p.ll_ptrtype._example();
+            let example = p.ll_ptrtype._example();
             match example.getitem(0) {
                 Ok(lltype::LowLevelValue::Void) => {}
                 Ok(_) => {
@@ -1812,7 +1812,9 @@ mod tests {
             _offsets: vec![lltype::InteriorOffset::Field("x".into())],
         };
         assert!(matches!(
-            ll_to_annotation(lltype::LowLevelValue::InteriorPtr(Box::new(interior))),
+            ll_to_annotation(lltype::LowLevelValue::InteriorPtr(std::sync::Arc::new(
+                interior
+            ))),
             SomeValue::InteriorPtr(_)
         ));
     }

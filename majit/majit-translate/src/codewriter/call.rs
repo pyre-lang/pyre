@@ -25339,7 +25339,9 @@ fn effect_array_of_base(
 }
 
 /// `ARRAY._hints['nolength']` (`Transformer.rewrite_op_getarrayitem`).
-fn effect_array_nolength(arr: &crate::translator::rtyper::lltypesystem::lltype::Array) -> bool {
+pub(crate) fn effect_array_nolength(
+    arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
+) -> bool {
     use crate::flowspace::model::ConstValue;
     matches!(arr._hints.get("nolength"), Some(ConstValue::Bool(true)))
 }

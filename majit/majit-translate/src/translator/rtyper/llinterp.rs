@@ -39,11 +39,11 @@ use crate::translator::rtyper::lltypesystem::llheap::{Heap, LLHeap};
 use crate::translator::rtyper::lltypesystem::llmemory;
 use crate::translator::rtyper::lltypesystem::lloperation::ll_operations;
 use crate::translator::rtyper::lltypesystem::lltype::{
-    _abstract_ptr, _address, _func, _interior_ptr, _ptr, _ptr_obj, CastWhateverError,
-    InteriorOffset, LowLevelType, LowLevelValue, MallocFlavor, Ptr, PtrTarget, Struct,
-    TruncatedInt, build_number, cast_opaque_ptr, cast_pointer, f64_trunc_toward_zero, identityhash,
-    isCompatibleType, length_of_simple_gcarray_from_opaque, malloc, nullptr,
-    signed_int_overflow_from_truncated, typeOf, typeOf_value,
+    _address, _func, _interior_ptr, _ptr, _ptr_obj, CastWhateverError, InteriorOffset,
+    LowLevelType, LowLevelValue, MallocFlavor, Ptr, PtrTarget, Struct, TruncatedInt, build_number,
+    cast_opaque_ptr, cast_pointer, f64_trunc_toward_zero, identityhash, isCompatibleType,
+    length_of_simple_gcarray_from_opaque, malloc, nullptr, signed_int_overflow_from_truncated,
+    try_typeOf_value, typeOf,
 };
 use crate::translator::rtyper::lltypesystem::opimpl;
 use crate::translator::rtyper::lltypesystem::rffi;
@@ -209,9 +209,7 @@ impl LLValue {
             LLValue::Float(bits) => Rc::new(f64::from_bits(bits)) as Rc<dyn Any>,
             LLValue::Str(s) => Rc::new(s) as Rc<dyn Any>,
             LLValue::Ptr(p) => Rc::new(LowLevelValue::Ptr(p)) as Rc<dyn Any>,
-            LLValue::InteriorPtr(p) => {
-                Rc::new(LowLevelValue::InteriorPtr(Box::new((*p).clone()))) as Rc<dyn Any>
-            }
+            LLValue::InteriorPtr(p) => Rc::new(LowLevelValue::InteriorPtr(p)) as Rc<dyn Any>,
             LLValue::Address(a) => Rc::new(LowLevelValue::Address(a)) as Rc<dyn Any>,
             LLValue::Const(c) => Rc::new(c) as Rc<dyn Any>,
         }
@@ -257,11 +255,13 @@ impl LLValue {
         }
     }
 
-    /// A pointer of either class, for the operations with no `checkptr`.
-    fn to_abstract_ptr(&self, opname: &str) -> Result<Box<dyn _abstract_ptr>, TaskError> {
+    /// The pointer whose `typeOf(obj).TO` an operation reads.
+    fn as_typed_ptr(&self, opname: &str) -> Result<&_ptr, TaskError> {
         match self {
-            LLValue::InteriorPtr(p) => Ok(Box::new((**p).clone())),
-            other => Ok(Box::new(other.as_ptr(opname)?.clone())),
+            LLValue::InteriorPtr(_) => Err(TaskError {
+                message: format!("{opname}: TypeError: typeOf('_interior_ptr' object)"),
+            }),
+            other => other.as_ptr(opname),
         }
     }
 
@@ -479,7 +479,7 @@ fn llvalue_to_lowlevel(value: &LLValue, opname: &str) -> Result<LowLevelValue, T
         LLValue::Bool(b) => Ok(LowLevelValue::Bool(*b)),
         LLValue::Float(bits) => Ok(LowLevelValue::Float(*bits)),
         LLValue::Ptr(p) => Ok(LowLevelValue::Ptr(p.clone())),
-        LLValue::InteriorPtr(p) => Ok(LowLevelValue::InteriorPtr(Box::new((**p).clone()))),
+        LLValue::InteriorPtr(p) => Ok(LowLevelValue::InteriorPtr(p.clone())),
         LLValue::Address(a) => Ok(LowLevelValue::Address(a.clone())),
         LLValue::Str(s) if s.chars().count() == 1 => {
             Ok(LowLevelValue::Char(s.chars().next().expect("one char")))
@@ -576,7 +576,10 @@ fn llvalue_to_lowlevel_for_store(
     opname: &str,
 ) -> Result<LowLevelValue, TaskError> {
     let stored = llvalue_to_lowlevel_matching_carrier(value, cell_ty, opname)?;
-    if typeOf_value(&stored) != *cell_ty {
+    let stored_ty = try_typeOf_value(&stored).map_err(|e| TaskError {
+        message: format!("{opname}: {e}"),
+    })?;
+    if stored_ty != *cell_ty {
         return Err(TaskError {
             message: format!("{opname}: {value:?} is not a {cell_ty:?} value"),
         });
@@ -611,7 +614,7 @@ fn any_to_llvalue(value: &Rc<dyn Any>) -> Result<LLValue, TaskError> {
             LowLevelValue::UniChar(c) => unichr_from_i128(i128::from(*c)),
             LowLevelValue::Address(a) => Ok(LLValue::Address(a.clone())),
             LowLevelValue::Ptr(p) => Ok(LLValue::Ptr(p.clone())),
-            LowLevelValue::InteriorPtr(p) => Ok(LLValue::InteriorPtr(Arc::from(p.clone()))),
+            LowLevelValue::InteriorPtr(p) => Ok(LLValue::InteriorPtr(p.clone())),
             other => Err(TaskError {
                 message: format!(
                     "llinterp.py:84 LLInterpreter.eval_graph — unsupported LowLevelValue {other:?}"
@@ -2226,9 +2229,9 @@ impl LLFrame {
                 Ok(LLValue::Void)
             }
             "setfield" => {
-                let mut obj = vals[0].to_abstract_ptr(opname)?;
+                let mut obj = vals[0].as_typed_ptr(opname)?.clone();
                 let field = field_name(&vals[1], opname)?;
-                let field_t = obj.TO().struct_field_type(&field);
+                let field_t = LowLevelType::from(obj._TYPE.TO.clone()).struct_field_type(&field);
                 if field_t == Some(LowLevelType::Void) {
                     return Ok(LLValue::Void);
                 }
@@ -2237,16 +2240,16 @@ impl LLFrame {
                     None => llvalue_to_lowlevel(&vals[2], opname)?,
                 };
                 self.heap
-                    .setfield(&mut *obj, &field, stored)
+                    .setfield(&mut obj, &field, stored)
                     .map_err(|e| TaskError {
                         message: format!("{opname}: {e}"),
                     })?;
                 Ok(LLValue::Void)
             }
             "setarrayitem" => {
-                let mut array = vals[0].to_abstract_ptr(opname)?;
+                let mut array = vals[0].as_typed_ptr(opname)?.clone();
                 let index = vals[1].as_i64(opname)?;
-                let ARRAY = resolved_type(array.TO());
+                let ARRAY = resolved_type(array._TYPE.TO.clone().into());
                 let ITEMTYPE = match &ARRAY {
                     LowLevelType::Array(array) => &array.OF,
                     LowLevelType::FixedSizeArray(array) => &array.OF,
@@ -2262,7 +2265,7 @@ impl LLFrame {
                 }
                 let stored = llvalue_to_lowlevel_for_store(&vals[2], ITEMTYPE, opname)?;
                 self.heap
-                    .setarrayitem(&mut *array, index, stored)
+                    .setarrayitem(&mut array, index, stored)
                     .map_err(|e| TaskError {
                         message: format!("{opname}: {e}"),
                     })?;
@@ -2578,9 +2581,12 @@ impl LLFrame {
 
     /// `op_getarrayitem` (`opimpl.py`): `array[index]`.
     fn op_getarrayitem(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
-        let p = vals[0].to_abstract_ptr("getarrayitem")?;
         let index = vals[1].as_i64("getarrayitem")?;
-        let value = p.getitem(index).map_err(|e| TaskError {
+        let item = match &vals[0] {
+            LLValue::InteriorPtr(array) => array.getitem(index),
+            array => array.as_ptr("getarrayitem")?.getitem(index),
+        };
+        let value = item.map_err(|e| TaskError {
             message: format!("getarrayitem: {e}"),
         })?;
         lowlevel_to_llvalue(value, "getarrayitem")
@@ -4349,7 +4355,7 @@ mod tests {
             }
             fn setfield(
                 &self,
-                p: &mut dyn _abstract_ptr,
+                p: &mut _ptr,
                 field_name: &str,
                 newvalue: LowLevelValue,
             ) -> Result<(), String> {
@@ -4358,7 +4364,7 @@ mod tests {
             }
             fn setarrayitem(
                 &self,
-                p: &mut dyn _abstract_ptr,
+                p: &mut _ptr,
                 index: i64,
                 newvalue: LowLevelValue,
             ) -> Result<(), String> {
@@ -5041,12 +5047,18 @@ mod tests {
         assert!(matches!(item, LLValue::InteriorPtr(_)), "{item:?}");
         // The interior pointer holds its parent.
         drop(array);
-        op("setfield", &[item.clone(), name("x"), LLValue::Int(7)]).unwrap();
+        // `typeOf` of `setfield` refuses it, and `checkptr` of `getfield`.
+        let refused = op("setfield", &[item.clone(), name("x"), LLValue::Int(7)]).unwrap_err();
+        assert!(
+            refused.contains("typeOf('_interior_ptr' object)"),
+            "{refused}"
+        );
+        assert!(op("getfield", &[item.clone(), name("x")]).is_err());
         let LLValue::InteriorPtr(item) = item else {
             unreachable!()
         };
+        item.setattr("x", LowLevelValue::Signed(7)).unwrap();
         assert_eq!(item.getattr("x"), Ok(LowLevelValue::Signed(7)));
-        assert!(op("getfield", &[LLValue::InteriorPtr(item), name("x")]).is_err());
 
         // `chars` of a string: `checkptr` of `getarraysize` refuses it, and
         // `getinteriorarraysize` takes the string.

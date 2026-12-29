@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use crate::annotator::model::{AnnotatorError, SomeStringBuilder, SomeUnicodeBuilder, SomeValue};
 use crate::codewriter::call::{
-    array_type_id_of_lltype, effect_malloc_flavor_is_raw, effect_malloc_owner,
-    effect_malloc_raw_flags, effect_malloc_type,
+    array_type_id_of_lltype, effect_array_gckind, effect_array_nolength,
+    effect_malloc_flavor_is_raw, effect_malloc_owner, effect_malloc_raw_flags, effect_malloc_type,
 };
 use crate::flowspace::model::{
     Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue, Link,
@@ -6182,6 +6182,13 @@ fn search_array_of_base(base: &Variable) -> Array {
     }
 }
 
+/// The `chars` array of `op`, an operation on the string `base`.
+fn search_interior_chars(base: &Variable, op: &SpaceOperation) -> Array {
+    base.concretetype()
+        .and_then(|ty| crate::codewriter::jtransform_opname::chars_array_of_string_like(&ty))
+        .unwrap_or_else(|| panic!("{} supports the chars of a string only: {op:?}", op.opname))
+}
+
 fn search_array_type_id(base: &Variable) -> Option<String> {
     Some(array_type_id_of_lltype(&search_array_of_base(base)))
 }
@@ -6292,27 +6299,28 @@ fn search_owner_root(base: &Variable) -> Option<String> {
 
 fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation) {
     match op.opname.as_str() {
+        // An access to the `chars` of a string is one to a raw array inlined in
+        // a GcStruct: `effectinfo_from_writeanalyze` (`effectinfo.py`)
+        // `add_interiorfield` records no descr for it.
         "getinteriorarraysize" => {
             let base = search_materialize(out, block, &op.args[0]);
-            let array = Some(search_array_of_base(&base));
-            let array_type_id = search_array_type_id(&base);
+            let array = search_interior_chars(&base, op);
             let result = search_expect_var(&op.result);
             out.push_op_with_result_var(
                 block,
                 OpKind::ArrayLen {
                     base,
-                    array_type_id,
-                    array,
-                    nolength: false,
-                    gckind: crate::model::ArrayGcKind::Gc,
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
                 },
                 result,
             );
         }
         "getinteriorfield" => {
             let base = search_materialize(out, block, &op.args[0]);
-            let array = Some(search_array_of_base(&base));
-            let array_type_id = search_array_type_id(&base);
+            let array = search_interior_chars(&base, op);
             let index = search_materialize(out, block, &op.args[2]);
             let result = search_expect_var(&op.result);
             out.push_op_with_result_var(
@@ -6321,10 +6329,10 @@ fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation
                     base,
                     index,
                     item_ty: search_value_type_of(&result),
-                    array_type_id,
-                    array,
-                    nolength: false,
-                    gckind: crate::model::ArrayGcKind::Gc,
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
                     pure: false,
                     taken_by_address: false,
                 },
@@ -6333,8 +6341,7 @@ fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation
         }
         "setinteriorfield" => {
             let base = search_materialize(out, block, &op.args[0]);
-            let array = Some(search_array_of_base(&base));
-            let array_type_id = search_array_type_id(&base);
+            let array = search_interior_chars(&base, op);
             let index = search_materialize(out, block, &op.args[2]);
             let value = search_linkarg(&op.args[3]);
             let item_ty = match &op.args[3] {
@@ -6348,10 +6355,10 @@ fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation
                     index,
                     value,
                     item_ty,
-                    array_type_id,
-                    array,
-                    nolength: false,
-                    gckind: crate::model::ArrayGcKind::Gc,
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
                 },
                 false,
             );
@@ -6801,6 +6808,13 @@ mod tests {
             .collect()
     }
 
+    fn ptr_field_type(ptr: &LowLevelType, field: &str) -> Option<LowLevelType> {
+        let LowLevelType::Ptr(ptr) = ptr else {
+            return None;
+        };
+        LowLevelType::from(ptr.TO.clone()).struct_field_type(field)
+    }
+
     #[test]
     fn bloom_width_is_signed_bit_width() {
         // `rstring.py` `BLOOM_WIDTH = LONG_BIT`.
@@ -6850,9 +6864,25 @@ mod tests {
 
             build_bloom_add_helper_graph(&rtyper, "bloom_add", ptr.clone()).expect("bloom_add");
             build_bloom_helper_graph(&rtyper, "bloom", ptr.clone()).expect("bloom");
-            build_lex_search_helper_graph(&rtyper, "_lex_search", ptr.clone())
+            let lex_search = build_lex_search_helper_graph(&rtyper, "_lex_search", ptr.clone())
                 .expect("_lex_search");
             build_factorize_helper_graph(&rtyper, "_factorize", ptr.clone()).expect("_factorize");
+            // The `chars` of a string are a raw array inlined in it, for which
+            // `effectinfo.py` `add_interiorfield` records no descr.
+            let Some(LowLevelType::Array(chars)) = ptr_field_type(&ptr, "chars") else {
+                panic!("{ptr:?} has no chars");
+            };
+            let effect = effect_graph_from_search_helper(&lex_search.graph.borrow());
+            let mut reads = 0;
+            for (_, op) in effect.iter_block_ops() {
+                let OpKind::ArrayRead { array, gckind, .. } = &op.kind else {
+                    continue;
+                };
+                assert_eq!(array.as_ref(), Some(&*chars));
+                assert_eq!(*gckind, crate::model::ArrayGcKind::Raw);
+                reads += 1;
+            }
+            assert!(reads > 0, "_lex_search reads characters");
             let prep =
                 build_twoway_preprocess_helper_graph(&rtyper, "_twoway_preprocess", ptr.clone())
                     .expect("_twoway_preprocess");
