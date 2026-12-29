@@ -11613,6 +11613,27 @@ fn payload_tuple_suffix_of_ref_to_raw_storage_keeps_ampersand() {
     );
 }
 
+/// The error of an integer conversion that cannot fail is the bare `Never`
+/// type kind. `map_err(|_| ..)` over it still builds a one-item tuple, under
+/// the name the closure body reads.
+#[test]
+fn payload_tuple_suffix_of_never_is_the_shape_the_closure_reads() {
+    let llbc = llbc_with_types("fixture", vec![], vec![]);
+    let never = serde_json::json!({"Value": [7, "Never"]});
+    let args = TyRef::Other(
+        serde_json::json!({
+            "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": [never.clone()]}}
+        })
+        .into(),
+    );
+    let written = payload_tuple_suffix(&TyRef::Other(never.into()), &llbc);
+    assert_eq!(written, "<Never>");
+    assert_eq!(
+        written,
+        super::tyref_closure_args_tuple_suffix(&args, &llbc)
+    );
+}
+
 /// A tuple item that is a data word and a length word names its borrow. A
 /// list header, and a reference to such an item, do not.
 #[test]

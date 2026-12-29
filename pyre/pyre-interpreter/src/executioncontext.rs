@@ -754,10 +754,10 @@ pub struct ExecutionContext {
     pub actionflag: SpaceActionFlag,
     /// `pypy/interpreter/baseobjspace.py` `space.check_signal_action` —
     /// the `CheckSignalAction` registered when the `signal` module loads.
-    /// `checksignals` calls its `perform` directly.  Stored as a trait
-    /// pointer into the process object-space singleton owned by
-    /// `module::_signal` (`install_signal_handling`); `None` until installed.
-    pub check_signal_action: Option<*mut dyn AsyncActionOps>,
+    /// `checksignals` calls its `perform` directly.  Points at the process
+    /// object-space singleton owned by `module::_signal`
+    /// (`install_signal_handling`); null until installed.
+    pub check_signal_action: *mut crate::module::signal::interp_signal::CheckSignalAction,
     /// `executioncontext.py sys_exc_operror` — the active exception for
     /// `sys.exc_info()` / bare `raise`, saved/restored across handler
     /// regions by PUSH_EXC_INFO / POP_EXCEPT.  Single source of truth
@@ -1418,7 +1418,7 @@ impl ExecutionContext {
             profile_all_generation: 0,
             thread_local_objs: std::ptr::null_mut(),
             actionflag: SpaceActionFlag::new(),
-            check_signal_action: None,
+            check_signal_action: std::ptr::null_mut(),
             sys_exc_value: pyre_object::PY_NULL,
             pending_loop_exit: None,
             coroutine_origin_tracking_depth: 0,
@@ -2655,7 +2655,8 @@ impl ExecutionContext {
     /// mid-syscall.  Propagates a handler exception (e.g.
     /// `KeyboardInterrupt`) to the caller.
     pub fn checksignals(&mut self) -> Result<(), crate::PyError> {
-        if let Some(action) = self.check_signal_action {
+        let action = self.check_signal_action;
+        if !action.is_null() {
             let self_ptr = self as *mut ExecutionContext;
             let result = unsafe { perform_async_action(action, self_ptr, std::ptr::null_mut()) };
             finish_async_action(result?);
