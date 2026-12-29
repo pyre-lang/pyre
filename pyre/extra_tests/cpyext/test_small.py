@@ -9,6 +9,7 @@
 # against this same fixture.
 
 import cpyext_small as m
+from collections import deque
 
 
 def eq(name, got, want):
@@ -39,13 +40,44 @@ eq('guard list', m.repr_guard(value), (0, 1, 0))
 eq('guard list again', m.repr_guard(value), (0, 1, 0))
 eq('guard tuple', m.repr_guard((1, 2)), (0, 1, 0))
 
-# The set is the one the interpreter's own containers consult, so a `tp_repr`
-# that entered a list and then asks for its repr gets the elision rather than
-# the body.
-eq('guarded repr', m.guarded_repr([1, 2]), '[...]')
+# A container's own repr asks the same guard, so a `tp_repr` that entered one
+# and then asks for its repr gets the elision rather than the body.
+for value, want in (
+    ([], '[]'),
+    ([1, 2], '[...]'),
+    ([1.5], '[...]'),
+    (['a'], '[...]'),
+    ((), '()'),
+    ((1, 2), '(...)'),
+    ({}, '{...}'),
+    ({1: 2}, '{...}'),
+    (set(), 'set(...)'),
+    ({1}, 'set(...)'),
+    (deque(), '[...]'),
+    ({1: 2}.keys(), '...'),
+):
+    eq('guarded repr of %r' % (value,), m.guarded_repr(value), want)
 loop = []
 loop.append(loop)
 eq('guarded repr cycle', m.guarded_repr(loop), '[...]')
+
+
+# The other direction: the guard says so when the container's repr is running.
+class Inner:
+    def __repr__(self):
+        return m.guarded_repr(holder[0])
+
+
+for make, want in (
+    (lambda x: [x], '[...]'),
+    (lambda x: (x,), '(...,)'),
+    (lambda x: {0: x}, '{0: ...}'),
+    (lambda x: {x}, '{...}'),
+    (lambda x: deque([x]), 'deque([...])'),
+    (lambda x: {0: x}.values(), 'dict_values([...])'),
+):
+    holder = [make(Inner())]
+    eq('guard inside a running repr', repr(holder[0]), want)
 
 # ── the locale codec ───────────────────────────────────────────────────
 

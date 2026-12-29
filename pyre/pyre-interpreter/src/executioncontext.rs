@@ -788,15 +788,18 @@ pub struct ExecutionContext {
     /// `Context.run`.  Execution-context-owned, not a process global or an
     /// independent Rust TLS side table.
     contextvar_context: PyObjectRef,
-    /// `objspace.py` `ec._py_repr` — the identity dict of objects currently
-    /// being `repr()`'d (`__pypy__.objects_in_repr()`), lazily created.
-    /// Recursive `__repr__` (e.g. `OrderedDict`) consults it to emit `...`
-    /// instead of recursing.  Execution-context-owned like `contextvar_context`.
+    /// `objspace.py` `ec._py_repr` / `get_objects_in_repr` — identity dict of
+    /// objects whose `repr` is running (`__pypy__.objects_in_repr()`).
+    /// Built lazily.  list, dict, dict views, set and deque share it (no tuple,
+    /// no `Py_ReprEnter`).  Execution-context-owned like `contextvar_context`.
     py_repr: PyObjectRef,
-    /// Mid-repr object set for `Py_ReprEnter` / the display cycle guard.
-    /// Upstream keeps this on the execution context (`objspace.py
-    /// get_objects_in_repr` / `cpyext Py_ReprEnter`), not a thread-local.
-    repr_active: RefCell<Vec<PyObjectRef>>,
+    /// `cpyext/object.py` `ec.cpyext_recursive_repr` — identity dict of
+    /// objects between `Py_ReprEnter` and `Py_ReprLeave`. Built lazily.
+    /// [3.15-spec] tuple, ast, `_io`, `SimpleNamespace` and frame locals repr
+    /// are guarded by `Py_ReprEnter` in 3.15 and use it too. PyPy guards only
+    /// `SimpleNamespace`, in its own set (`_structseq.py` `sns_recurse`), so
+    /// none of them may show in the public `py_repr`.
+    cpyext_recursive_repr: PyObjectRef,
     /// Placeholders currently being resolved (`_PyThreadStateImpl.lazy_imports`).
     lazy_imports_resolving: RefCell<Vec<PyObjectRef>>,
     /// Number of user Python frames currently executing bytecode on this
@@ -975,9 +978,7 @@ pub unsafe fn executioncontext_custom_trace(
         visit_ec_obj(f, std::ptr::addr_of_mut!((*ec).genentry_note_gen));
         visit_ec_obj(f, std::ptr::addr_of_mut!((*ec).genentry_note_word));
         visit_ec_obj(f, std::ptr::addr_of_mut!((*ec).py_repr));
-        for entry in (*ec).repr_active.get_mut().iter_mut() {
-            visit_ec_obj(f, entry as *mut PyObjectRef);
-        }
+        visit_ec_obj(f, std::ptr::addr_of_mut!((*ec).cpyext_recursive_repr));
         for entry in (*ec).lazy_imports_resolving.get_mut().iter_mut() {
             visit_ec_obj(f, entry as *mut PyObjectRef);
         }
@@ -1134,7 +1135,7 @@ impl Clone for ExecutionContext {
             w_asyncgen_finalizer_fn: self.w_asyncgen_finalizer_fn,
             contextvar_context: self.contextvar_context,
             py_repr: self.py_repr,
-            repr_active: self.repr_active.clone(),
+            cpyext_recursive_repr: self.cpyext_recursive_repr,
             lazy_imports_resolving: self.lazy_imports_resolving.clone(),
             py_recursion_depth: self.py_recursion_depth,
             accounted_activation: self.accounted_activation,
@@ -1314,6 +1315,19 @@ impl ExecutionContext {
     }
 
     #[inline]
+    pub fn cpyext_recursive_repr(&self) -> PyObjectRef {
+        self.cpyext_recursive_repr
+    }
+
+    #[inline]
+    pub fn set_cpyext_recursive_repr(&mut self, value: PyObjectRef) {
+        pyre_object::gc_hook::try_gc_write_barrier(
+            self as *const Self as pyre_object::gc_hook::GCREF,
+        );
+        self.cpyext_recursive_repr = value;
+    }
+
+    #[inline]
     pub fn genentry_note_gen(&self) -> PyObjectRef {
         self.genentry_note_gen
     }
@@ -1353,43 +1367,6 @@ impl ExecutionContext {
     /// Reads only; pushes and pops go through `lazy_imports_push` / `lazy_imports_pop`, which take the write barrier.
     pub fn lazy_imports_resolving(&self) -> &RefCell<Vec<PyObjectRef>> {
         &self.lazy_imports_resolving
-    }
-
-    pub fn repr_active_enter(&self, obj: PyObjectRef) -> bool {
-        pyre_object::gc_hook::try_gc_write_barrier(
-            self as *const Self as pyre_object::gc_hook::GCREF,
-        );
-        let mut active = self.repr_active.borrow_mut();
-        if active.contains(&obj) {
-            false
-        } else {
-            active.push(obj);
-            true
-        }
-    }
-
-    pub fn repr_active_leave(&self, obj: PyObjectRef) {
-        pyre_object::gc_hook::try_gc_write_barrier(
-            self as *const Self as pyre_object::gc_hook::GCREF,
-        );
-        let mut active = self.repr_active.borrow_mut();
-        if let Some(pos) = active.iter().rposition(|&entry| entry == obj) {
-            active.remove(pos);
-        }
-    }
-
-    pub fn repr_active_leave_at(&self, index: usize) {
-        pyre_object::gc_hook::try_gc_write_barrier(
-            self as *const Self as pyre_object::gc_hook::GCREF,
-        );
-        let mut active = self.repr_active.borrow_mut();
-        if index < active.len() {
-            active.remove(index);
-        }
-    }
-
-    pub fn repr_active_len(&self) -> usize {
-        self.repr_active.borrow().len()
     }
 
     pub fn lazy_imports_push(&self, op: PyObjectRef) {
@@ -1450,7 +1427,7 @@ impl ExecutionContext {
             w_asyncgen_finalizer_fn: pyre_object::PY_NULL,
             contextvar_context: pyre_object::PY_NULL,
             py_repr: pyre_object::PY_NULL,
-            repr_active: RefCell::new(Vec::new()),
+            cpyext_recursive_repr: pyre_object::PY_NULL,
             lazy_imports_resolving: RefCell::new(Vec::new()),
             py_recursion_depth: 0,
             accounted_activation: std::ptr::null_mut(),
@@ -1506,7 +1483,7 @@ impl ExecutionContext {
         ec.w_asyncgen_finalizer_fn = pyre_object::PY_NULL;
         ec.contextvar_context = pyre_object::PY_NULL;
         ec.py_repr = pyre_object::PY_NULL;
-        ec.repr_active = RefCell::new(Vec::new());
+        ec.cpyext_recursive_repr = pyre_object::PY_NULL;
         ec.lazy_imports_resolving = RefCell::new(Vec::new());
         alloc_execution_context_value(ec)
     }

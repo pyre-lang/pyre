@@ -7753,6 +7753,26 @@ static W_BUFFERABLE_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock:
     )
 });
 
+static W_IDENTITY_DICT_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
+    build_native_user_mapdict_group(
+        std::mem::size_of::<pyre_interpreter::module::__pypy__::interp_identitydict::W_IdentityDictUser>(),
+        pyre_interpreter::module::__pypy__::interp_identitydict::W_IDENTITYDICT_USER_GC_TYPE_ID_CELL.get(),
+        &pyre_interpreter::module::__pypy__::interp_identitydict::IDENTITYDICT_USER_TYPE
+            as *const _ as usize,
+        std::mem::offset_of!(
+            pyre_interpreter::module::__pypy__::interp_identitydict::W_IdentityDictUser,
+            map
+        ),
+        std::mem::offset_of!(
+            pyre_interpreter::module::__pypy__::interp_identitydict::W_IdentityDictUser,
+            storage
+        ),
+        "W_IdentityDictUser",
+        "module::__pypy__::interp_identitydict::W_IdentityDictUser",
+        NATIVE_MAPDICT_DESCR_TAG | 0x1010,
+    )
+});
+
 static W_DEQUE_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     build_native_user_mapdict_group(
         std::mem::size_of::<pyre_interpreter::module::_collections::W_DequeUser>(),
@@ -8273,6 +8293,13 @@ pub unsafe fn mapdict_map_descr(obj: pyre_object::PyObjectRef) -> DescrRef {
     } else if unsafe {
         pyre_object::py_type_check(
             obj,
+            &pyre_interpreter::module::__pypy__::interp_identitydict::IDENTITYDICT_USER_TYPE,
+        )
+    } {
+        field_descr_from_group(&W_IDENTITY_DICT_USER_DESCR_GROUP, 0)
+    } else if unsafe {
+        pyre_object::py_type_check(
+            obj,
             &pyre_interpreter::module::_collections::DEQUE_USER_TYPE,
         )
     } {
@@ -8460,6 +8487,13 @@ pub unsafe fn mapdict_storage_descr(obj: pyre_object::PyObjectRef) -> DescrRef {
         )
     } {
         field_descr_from_group(&W_BUFFERABLE_USER_DESCR_GROUP, 1)
+    } else if unsafe {
+        pyre_object::py_type_check(
+            obj,
+            &pyre_interpreter::module::__pypy__::interp_identitydict::IDENTITYDICT_USER_TYPE,
+        )
+    } {
+        field_descr_from_group(&W_IDENTITY_DICT_USER_DESCR_GROUP, 1)
     } else if unsafe {
         pyre_object::py_type_check(
             obj,
@@ -11571,6 +11605,10 @@ mod tests {
         assert_eq!(
             W_BUFFERABLE_USER_DESCR_GROUP.field_descrs[0].index(),
             0x6100_0250
+        );
+        assert_eq!(
+            W_IDENTITY_DICT_USER_DESCR_GROUP.field_descrs[0].index(),
+            0x6100_1010
         );
         assert_eq!(
             W_DEQUE_USER_DESCR_GROUP.field_descrs[0].index(),
@@ -19179,6 +19217,12 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
         "module::__pypy__::interp_buffer::bufferable_impl::W_BufferableUser",
         || {
             LazyLock::force(&W_BUFFERABLE_USER_DESCR_GROUP);
+        },
+    ),
+    (
+        "module::__pypy__::interp_identitydict::W_IdentityDictUser",
+        || {
+            LazyLock::force(&W_IDENTITY_DICT_USER_DESCR_GROUP);
         },
     ),
     ("module::_collections::W_DequeUser", || {

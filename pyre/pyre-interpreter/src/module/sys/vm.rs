@@ -750,9 +750,22 @@ fn simple_namespace_repr(args: &[PyObjectRef]) -> crate::PyResult {
     } else {
         unsafe { w_type_get_name(actual_type) }.to_string()
     };
-    let Some(_guard) = crate::display::ReprGuard::enter(self_obj) else {
+    if !crate::display::c_repr_enter(pyre_object::gc_roots::shadow_stack_get(sp))? {
         return Ok(w_str_new_managed(&format!("{name}(...)")));
-    };
+    }
+    let result =
+        simple_namespace_repr_inner(pyre_object::gc_roots::shadow_stack_get(sp), &name);
+    let text = crate::display::c_repr_leave(pyre_object::gc_roots::shadow_stack_get(sp), result)?;
+    Ok(pyre_object::w_str_from_wtf8_managed(text))
+}
+
+fn simple_namespace_repr_inner(
+    self_obj: PyObjectRef,
+    name: &str,
+) -> Result<rustpython_wtf8::Wtf8Buf, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let sp = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(self_obj);
     let dict =
         crate::baseobjspace::getattr_str(pyre_object::gc_roots::shadow_stack_get(sp), "__dict__")?;
     let _ = pyre_object::gc_roots::pin_root(dict);
@@ -801,7 +814,7 @@ fn simple_namespace_repr(args: &[PyObjectRef]) -> crate::PyResult {
         text.push_wtf8(part);
     }
     text.push_str(")");
-    Ok(pyre_object::w_str_from_wtf8_managed(text))
+    Ok(text)
 }
 
 /// `lib_pypy._structseq.SimpleNamespace.__eq__` — structural over `__dict__`

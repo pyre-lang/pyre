@@ -1662,6 +1662,26 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
             },
             &pyre_object::dictmultiobject::DICT_ITEMS_TYPE,
         ),
+        subclass_range_alias(
+            if cfg!(target_arch = "wasm32") {
+                228
+            } else if WINDOWS_CONSOLE_IO {
+                232
+            } else {
+                230
+            },
+            typed::<crate::module::__pypy__::interp_identitydict::W_IdentityDict>(),
+        ),
+        subclass_range_alias(
+            if cfg!(target_arch = "wasm32") {
+                229
+            } else if WINDOWS_CONSOLE_IO {
+                233
+            } else {
+                231
+            },
+            &crate::module::__pypy__::interp_identitydict::IDENTITYDICT_USER_TYPE,
+        ),
     ];
     aliases.extend(module_subclass_range_aliases());
     aliases.push(pyre_object::pyobject::subclass_range_alias(
@@ -1699,11 +1719,11 @@ const WINDOWS_CONSOLE_IO: bool = cfg!(all(windows, feature = "host_env", not(fea
 /// not depend on which modules are linked; the module classes follow in the
 /// order [`module_gc_types`] lists them.
 pub const MODULE_FIRST_TYPE_ID: u32 = if cfg!(target_arch = "wasm32") {
-    228
-} else if WINDOWS_CONSOLE_IO {
-    232
-} else {
     230
+} else if WINDOWS_CONSOLE_IO {
+    234
+} else {
+    232
 };
 
 /// The GC classes of builtin modules, in `build_gc` order: those of this
@@ -1795,6 +1815,9 @@ pub fn active_subclass_range_hierarchy() -> Vec<(u32, Option<u32>)> {
         instancemethod_id + 7,
         Some(pyre_object::dictmultiobject::W_DICT_VIEW_GC_TYPE_ID),
     ));
+    // interp_identitydict.py W_IdentityDict
+    active.push((instancemethod_id + 8, Some(0)));
+    active.push((instancemethod_id + 9, Some(instancemethod_id + 8)));
     let module_types = module_gc_types();
     active.extend(
         module_types

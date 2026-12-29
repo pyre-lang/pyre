@@ -10933,7 +10933,10 @@ fn init_dict_type(ns: PyObjectRef) {
                     }
                     unsafe {
                         Ok(pyre_object::w_str_from_wtf8_managed(
-                            crate::display::dict_repr(dict)?,
+                            crate::display::dict_repr(
+                                pyre_object::gc_roots::shadow_stack_get(base),
+                                dict,
+                            )?,
                         ))
                     }
                 },
@@ -11463,15 +11466,16 @@ fn frozendict_descr_repr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     crate::type_methods::require_frozendict_receiver(args, "__repr__", false)?;
     let _scope = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(args);
-    let obj = pyre_object::gc_roots::shadow_stack_get(base);
-    let backing = crate::type_methods::resolve_dict_backing(obj);
+    let backing =
+        crate::type_methods::resolve_dict_backing(pyre_object::gc_roots::shadow_stack_get(base));
     if backing.is_null() {
-        let tp_name = crate::error::type_name_of(obj);
+        let tp_name = crate::error::type_name_of(pyre_object::gc_roots::shadow_stack_get(base));
         return Err(crate::PyError::type_error(format!(
             "descriptor '__repr__' for 'frozendict' objects \
              doesn't apply to a '{tp_name}' object"
         )));
     }
+    let obj = pyre_object::gc_roots::shadow_stack_get(base);
     let name = if let Some(w_type) = r#type(obj) {
         unsafe { pyre_object::w_type_get_name(w_type.as_ptr()) }
     } else {
@@ -11480,7 +11484,9 @@ fn frozendict_descr_repr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     if unsafe { pyre_object::w_dict_len(backing) } == 0 {
         return Ok(pyre_object::w_str_new_managed(&format!("{name}()")));
     }
-    let body = unsafe { crate::display::dict_repr(backing)? };
+    let body = unsafe {
+        crate::display::dict_repr(pyre_object::gc_roots::shadow_stack_get(base), backing)?
+    };
     let mut out = rustpython_wtf8::Wtf8Buf::new();
     out.push_str(name);
     out.push_str("(");

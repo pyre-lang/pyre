@@ -5362,6 +5362,17 @@ fn build_gc() -> Box<MiniMarkGC> {
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, tp as *const _ as usize, tid);
         pytype_to_tid.insert(tp as *const _ as usize, tid);
     }
+    register_pyre_class(
+        &mut gc,
+        &mut pytype_to_tid,
+        <pyre_interpreter::module::__pypy__::interp_identitydict::W_IdentityDict
+            as pyre_object::lltype::PyreClassPyTypeOf>::DESCRIPTOR,
+    );
+    register_pyre_class(
+        &mut gc,
+        &mut pytype_to_tid,
+        &pyre_interpreter::module::__pypy__::interp_identitydict::W_IDENTITYDICT_USER_PYRE_CLASS_DESCRIPTOR,
+    );
     // The classes `pyre-module` registers close the rclass census, numbered
     // from `MODULE_FIRST_TYPE_ID` in the order its hooks list them.
     assert_eq!(

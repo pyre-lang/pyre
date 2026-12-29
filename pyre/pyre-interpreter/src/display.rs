@@ -374,81 +374,280 @@ pub(crate) fn bytes_repr_string(data: &[u8]) -> String {
     out
 }
 
-fn with_repr_ec<T>(f: impl FnOnce(&crate::PyExecutionContext) -> T) -> Option<T> {
+fn remove_from(obj: PyObjectRef, cpyext: bool) {
+    if cpyext {
+        c_repr_remove(obj)
+    } else {
+        repr_remove(obj)
+    }
+}
+
+/// `true` is `ec.cpyext_recursive_repr`, `false` is `ec._py_repr`.
+fn leave_with(
+    obj: PyObjectRef,
+    result: Result<Wtf8Buf, crate::PyError>,
+    cpyext: bool,
+) -> Result<Wtf8Buf, crate::PyError> {
+    match result {
+        Ok(out) => {
+            remove_from(obj, cpyext);
+            Ok(out)
+        }
+        Err(mut err) => {
+            let roots = pyre_object::gc_roots::push_roots();
+            // One batch: the first pin is a safepoint, and `err` is a raw word until it is pinned.
+            let slot = roots.pin_roots(&[obj, err.as_gc_ref()]);
+            remove_from(roots.get(slot), cpyext);
+            err.reload(&roots, slot + 1);
+            Err(err)
+        }
+    }
+}
+
+/// `objspace.py get_objects_in_repr` twin for `ec.cpyext_recursive_repr`.
+/// Built as `W_IdentityDict` directly, so a rebound `__pypy__.identity_dict`
+/// does not change the guard.  The ExecutionContext does not move.
+pub(crate) fn get_cpyext_recursive_repr() -> crate::PyResult {
+    let ec = crate::call::ensure_executioncontext() as *mut crate::PyExecutionContext;
+    if ec.is_null() {
+        return Err(crate::PyError::runtime_error(
+            "no current execution context",
+        ));
+    }
+    let cached = unsafe { (*ec).cpyext_recursive_repr() };
+    if !cached.is_null() {
+        return Ok(cached);
+    }
+    let w = crate::module::__pypy__::interp_identitydict::new_identity_dict()?;
+    unsafe { (*ec).set_cpyext_recursive_repr(w) };
+    Ok(w)
+}
+
+/// Whether `obj` is in `dict`; a null dict was never created and holds nothing.
+fn in_recursion_dict(dict: PyObjectRef, obj: PyObjectRef) -> bool {
+    !dict.is_null()
+        && crate::module::__pypy__::interp_identitydict::w_identity_dict_contains(dict, obj)
+}
+
+/// Whether `Py_ReprEnter` recorded `obj`.
+/// `[3.15-spec]` `list_repr_impl`, `anydict_repr_impl`, `dictview_repr`,
+/// `set_repr_lock_held` and `deque_repr` ask `Py_ReprEnter` themselves, so
+/// an extension that entered a container and then renders it gets the
+/// elision; PyPy's `listrepr` reads `_py_repr` only.
+#[majit_macros::dont_look_inside]
+pub(crate) fn in_cpyext_recursive_repr(obj: PyObjectRef) -> bool {
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[obj]);
     let ec = crate::call::ensure_executioncontext();
     if ec.is_null() {
-        return None;
+        return false;
     }
-    Some(f(unsafe { &*ec }))
+    in_recursion_dict(unsafe { (*ec).cpyext_recursive_repr() }, roots.get(slot))
 }
 
-/// Record `obj` as mid-repr on this execution context, or report `false`
-/// when it already is (`Py_ReprEnter`).  The set lives on the EC
-/// (`objspace.py get_objects_in_repr` / `cpyext Py_ReprEnter`).
+/// Residual ABI for [`in_cpyext_recursive_repr`]: a raw `bool` result defines
+/// only the low byte of the word.
+pub(crate) extern "C" fn in_cpyext_recursive_repr_jit_abi(obj: PyObjectRef) -> i64 {
+    i64::from(in_cpyext_recursive_repr(obj))
+}
+
+/// Whether a container repr recorded `obj` in `ec._py_repr`. The other
+/// direction of [`in_cpyext_recursive_repr`], for `Py_ReprEnter`.
+pub(crate) fn in_objects_in_repr(obj: PyObjectRef) -> bool {
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[obj]);
+    let ec = crate::call::ensure_executioncontext();
+    if ec.is_null() {
+        return false;
+    }
+    in_recursion_dict(unsafe { (*ec).py_repr() }, roots.get(slot))
+}
+
+/// `if w_obj in currently_in_repr` / `currently_in_repr[w_obj] = 1` (`listobject.py listrepr`).
+/// `Ok(false)` means `obj` is already in repr and the caller answers its placeholder.
+/// Can collect: the caller reads `obj` back from its root slot afterwards.
+/// `obj` is pinned before the dict is created or fetched.
 #[majit_macros::dont_look_inside]
-pub(crate) fn repr_enter(obj: PyObjectRef) -> bool {
-    with_repr_ec(|ec| ec.repr_active_enter(obj)).unwrap_or(false)
+pub(crate) fn repr_enter(obj: PyObjectRef) -> Result<bool, crate::PyError> {
+    use crate::module::__pypy__::interp_identitydict::{
+        w_identity_dict_contains, w_identity_dict_setitem,
+    };
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[obj, pyre_object::PY_NULL]);
+    if in_cpyext_recursive_repr(roots.get(slot)) {
+        return Ok(false);
+    }
+    roots.set(slot + 1, crate::module::__pypy__::get_objects_in_repr()?);
+    if w_identity_dict_contains(roots.get(slot + 1), roots.get(slot)) {
+        return Ok(false);
+    }
+    let w_one = crate::runtime_ops::fresh_alloc_or_memory_error!(pyre_object::w_int_new(1))?;
+    w_identity_dict_setitem(roots.get(slot + 1), roots.get(slot), w_one)?;
+    Ok(true)
 }
 
-/// Length of the mid-repr set. The `Ref` deref stays in this residual.
-/// `0` is the absent-context answer; a recorded object makes the length
-/// at least one, so the caller can subtract without matching `Option`.
+/// Residual ABI for [`repr_enter`]. `Result<bool, PyError>` is two words;
+/// the residual is one i64 plus `jit_publish_residual_error`
+/// (`stack_check_jit_abi`, `jit_list_contains_int`).
+pub(crate) extern "C" fn repr_enter_jit_abi(obj: PyObjectRef) -> i64 {
+    match repr_enter(obj) {
+        Ok(entered) => i64::from(entered),
+        Err(err) => crate::runtime_ops::jit_publish_residual_error(err),
+    }
+}
+
+/// `cpyext/object.py Py_ReprEnter` on `ec.cpyext_recursive_repr`.
+/// `Ok(false)` means `obj` is already in that dict.
+/// `obj` is pinned before the dict is created or fetched.
+/// The value is None.
 #[majit_macros::dont_look_inside]
-fn repr_active_len() -> usize {
-    with_repr_ec(|ec| ec.repr_active_len()).unwrap_or(0)
+pub(crate) fn c_repr_enter(obj: PyObjectRef) -> Result<bool, crate::PyError> {
+    use crate::module::__pypy__::interp_identitydict::{
+        w_identity_dict_contains, w_identity_dict_setitem,
+    };
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[obj, pyre_object::PY_NULL]);
+    roots.set(slot + 1, get_cpyext_recursive_repr()?);
+    if w_identity_dict_contains(roots.get(slot + 1), roots.get(slot)) {
+        return Ok(false);
+    }
+    w_identity_dict_setitem(roots.get(slot + 1), roots.get(slot), pyre_object::w_none())?;
+    Ok(true)
 }
 
-/// Drop `obj` from the mid-repr set (`Py_ReprLeave`) — see [`repr_enter`].
+/// Residual ABI for [`c_repr_enter`]. Same shape as [`repr_enter_jit_abi`].
+pub(crate) extern "C" fn c_repr_enter_jit_abi(obj: PyObjectRef) -> i64 {
+    match c_repr_enter(obj) {
+        Ok(entered) => i64::from(entered),
+        Err(err) => crate::runtime_ops::jit_publish_residual_error(err),
+    }
+}
+
+/// `listrepr`'s `finally` `space.delitem` on `ec._py_repr`. A missing dict is
+/// success; a missing key is `KeyError` for the caller to suppress.
 #[majit_macros::dont_look_inside]
-pub(crate) fn repr_leave(obj: PyObjectRef) {
-    let _ = with_repr_ec(|ec| ec.repr_active_leave(obj));
+pub(crate) fn repr_delete(obj: PyObjectRef) -> Result<(), crate::PyError> {
+    use crate::module::__pypy__::interp_identitydict::w_identity_dict_delitem;
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[obj]);
+    let ec = crate::call::ensure_executioncontext();
+    if ec.is_null() {
+        return Ok(());
+    }
+    let dict = unsafe { (*ec).py_repr() };
+    if dict.is_null() {
+        return Ok(());
+    }
+    w_identity_dict_delitem(dict, roots.get(slot))
 }
 
-/// Drop the entry `repr_enter` pushed at `index` — see [`repr_leave`].
-///
-/// The guard leaves by position rather than by value because its own copy of
-/// the object is a Rust local the collector does not update, so matching on it
-/// would miss a forwarded entry and leave the set holding a finished repr.
-fn repr_leave_at(index: usize) {
-    let _ = with_repr_ec(|ec| ec.repr_active_leave_at(index));
+/// Residual ABI for [`repr_delete`]. `Result<(), PyError>` is void plus
+/// `jit_publish_residual_error` (`warn_deprecation_jit_abi`).
+pub(crate) extern "C" fn repr_delete_jit_abi(obj: PyObjectRef) {
+    if let Err(err) = repr_delete(obj) {
+        crate::runtime_ops::jit_publish_residual_error(err);
+    }
 }
 
-/// RAII cycle guard.  `enter` returns `None` when `obj` is already being
-/// repr'd on this thread — the caller emits the `...` placeholder — and
-/// otherwise records `obj`, removing it again when the guard drops.
-pub struct ReprGuard(Option<usize>);
+/// `del currently_in_repr[w_obj]`; a missing key and a failed delete are ignored, as in `dictrepr`.
+#[majit_macros::dont_look_inside]
+pub(crate) fn repr_remove(obj: PyObjectRef) {
+    let _ = repr_delete(obj);
+}
 
-impl ReprGuard {
-    pub fn enter(obj: PyObjectRef) -> Option<ReprGuard> {
-        if !repr_enter(obj) {
-            return None;
+/// `cpyext/object.py Py_ReprLeave` on `ec.cpyext_recursive_repr`.
+#[majit_macros::dont_look_inside]
+pub(crate) fn c_repr_remove(obj: PyObjectRef) {
+    use crate::module::__pypy__::interp_identitydict::w_identity_dict_delitem;
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[obj]);
+    let ec = crate::call::ensure_executioncontext();
+    if ec.is_null() {
+        return;
+    }
+    let dict = unsafe { (*ec).cpyext_recursive_repr() };
+    if dict.is_null() {
+        return;
+    }
+    let _ = w_identity_dict_delitem(dict, roots.get(slot));
+}
+
+/// The `finally` of `dictrepr` / `viewrepr` / `setrepr` / `dequerepr`.
+/// `obj` is read from its root slot by the caller after the inner body returned.
+/// The delete can collect, so an exception in flight is rooted across it.
+pub(crate) fn repr_leave(
+    obj: PyObjectRef,
+    result: Result<Wtf8Buf, crate::PyError>,
+) -> Result<Wtf8Buf, crate::PyError> {
+    leave_with(obj, result, false)
+}
+
+/// The `finally` of a `Py_ReprEnter` body. Same pinning as [`repr_leave`].
+pub(crate) fn c_repr_leave(
+    obj: PyObjectRef,
+    result: Result<Wtf8Buf, crate::PyError>,
+) -> Result<Wtf8Buf, crate::PyError> {
+    leave_with(obj, result, true)
+}
+
+/// `listrepr`'s `finally`: suppress only `KeyError`. A non-`KeyError` from the
+/// delete replaces the inner result, including an inner error.
+fn list_repr_leave(
+    obj: PyObjectRef,
+    result: Result<Wtf8Buf, crate::PyError>,
+) -> Result<Wtf8Buf, crate::PyError> {
+    match result {
+        Ok(out) => match repr_delete(obj) {
+            Ok(()) => Ok(out),
+            Err(err) if err.kind == crate::PyErrorKind::KeyError => Ok(out),
+            Err(err) => Err(err),
+        },
+        Err(mut err) => {
+            let roots = pyre_object::gc_roots::push_roots();
+            let slot = roots.pin_roots(&[obj, err.as_gc_ref()]);
+            match repr_delete(roots.get(slot)) {
+                Ok(()) => {
+                    err.reload(&roots, slot + 1);
+                    Err(err)
+                }
+                Err(del_err) if del_err.kind == crate::PyErrorKind::KeyError => {
+                    err.reload(&roots, slot + 1);
+                    Err(err)
+                }
+                Err(del_err) => Err(del_err),
+            }
         }
-        let len = repr_active_len();
-        Some(ReprGuard(Some(len.wrapping_sub(1))))
     }
 }
 
-impl Drop for ReprGuard {
-    fn drop(&mut self) {
-        if let Some(index) = self.0 {
-            repr_leave_at(index);
-        }
-    }
-}
-
-/// `dictmultiobject.py descr_repr` — `{k: v, ...}`.  Iterates
-/// `w_dict_items` (which routes through `is_module_dict`), guarded against
-/// self-recursion.  Shared by the `py_repr` dict fast path and the dict
-/// type's `__repr__` method (so dict-subclass instances and `super().
-/// __repr__()` format their backing the same way).
+/// `dictmultiobject.py descr_repr` / applevel `dictrepr(currently_in_repr, d)` —
+/// records `d` (`obj`, the receiver) in the recursion dict and formats
+/// `w_dict`'s items. Empty storage is `"{}"` before the `_py_repr` check
+/// (`w_dict_len`, not an overridden `__len__`). Shared by the `py_repr` dict
+/// fast path and the dict type's `__repr__` method (so dict-subclass instances
+/// and `super().__repr__()` format their backing the same way).
 ///
 /// # Safety
-/// `obj` must be a real `W_DictObject` (caller resolves any subclass
-/// backing via `resolve_dict_backing` first).
-pub unsafe fn dict_repr(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
-    let Some(_guard) = ReprGuard::enter(obj) else {
+/// `w_dict` must be a real `W_DictObject` (caller resolves any subclass
+/// backing via `resolve_dict_backing` first). `obj` is the receiver
+/// `dictrepr` records.
+pub unsafe fn dict_repr(obj: PyObjectRef, w_dict: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[obj, w_dict]);
+    if in_cpyext_recursive_repr(roots.get(slot)) {
         return Ok(Wtf8Buf::from_string("{...}".to_string()));
-    };
+    }
+    if pyre_object::w_dict_len(roots.get(slot + 1)) == 0 {
+        return Ok(Wtf8Buf::from_string("{}".to_string()));
+    }
+    if !repr_enter(roots.get(slot))? {
+        return Ok(Wtf8Buf::from_string("{...}".to_string()));
+    }
+    let result = dict_repr_inner(roots.get(slot + 1));
+    repr_leave(roots.get(slot), result)
+}
+
+unsafe fn dict_repr_inner(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
     let entries = pyre_object::w_dict_items(obj);
     // The pairs live in a native Vec the collector does not walk, and every
     // key's and value's `__repr__` runs Python.  Pin them and read each one
@@ -479,6 +678,44 @@ pub unsafe fn dict_repr(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
     Ok(out)
 }
 
+/// `dictmultiobject.py viewrepr`.
+unsafe fn dict_view_repr(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[obj]);
+    if !repr_enter(roots.get(slot))? {
+        return Ok(Wtf8Buf::from_string("...".to_string()));
+    }
+    let result = dict_view_repr_inner(roots.get(slot));
+    repr_leave(roots.get(slot), result)
+}
+
+unsafe fn dict_view_repr_inner(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
+    let kind = pyre_object::dictmultiobject::w_dict_view_get_kind(obj);
+    let label = match kind {
+        pyre_object::dictmultiobject::DictViewKind::Keys => "dict_keys",
+        pyre_object::dictmultiobject::DictViewKind::Values => "dict_values",
+        pyre_object::dictmultiobject::DictViewKind::Items => "dict_items",
+    };
+    let snapshot = crate::type_methods::dict_view_snapshot(obj);
+    // The snapshot is a native Vec the collector does not walk, and an
+    // item's `__repr__` runs Python.  Pin it and read each element back
+    // from the shadow stack.
+    let _snapshot_roots = pyre_object::gc_roots::push_roots();
+    let item_base = pyre_object::gc_roots::pin_roots(&snapshot);
+    let mut out = Wtf8Buf::new();
+    out.push_str(label);
+    out.push_str("([");
+    for i in 0..snapshot.len() {
+        if i != 0 {
+            out.push_str(", ");
+        }
+        let item = pyre_object::gc_roots::shadow_stack_get(item_base + i);
+        out.push_wtf8(&py_repr_wtf8(item)?);
+    }
+    out.push_str("])");
+    Ok(out)
+}
+
 /// `frozendict_repr`: empty is `Name()`, otherwise `Name({...})` wrapping
 /// the dict-body repr. `Name` is `Py_TYPE(self)->tp_name`.
 ///
@@ -496,7 +733,7 @@ pub unsafe fn frozendict_repr(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyErro
         out.push_str("()");
         return Ok(out);
     }
-    let body = dict_repr(obj)?;
+    let body = dict_repr(obj, obj)?;
     let mut out = Wtf8Buf::new();
     out.push_str(name);
     out.push_str("(");
@@ -513,9 +750,32 @@ pub unsafe fn frozendict_repr(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyErro
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn list_repr(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
-    let Some(_guard) = ReprGuard::enter(obj) else {
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[obj]);
+    if pyre_object::w_list_len(roots.get(slot)) == 0 {
+        return Ok(Wtf8Buf::from_string("[]".to_string()));
+    }
+    // IntegerListStrategy.repr / FloatListStrategy.repr / IntOrFloatListStrategy.repr
+    // format storage directly with no recursion dict. Range strategies inherit
+    // ListStrategy.repr and keep the guard; `w_list_uses_*_storage` is Integer /
+    // Float / IntOrFloat only.
+    if pyre_object::listobject::w_list_uses_int_storage(roots.get(slot))
+        || pyre_object::listobject::w_list_uses_float_storage(roots.get(slot))
+        || pyre_object::listobject::w_list_uses_int_or_float_storage(roots.get(slot))
+    {
+        if in_cpyext_recursive_repr(roots.get(slot)) {
+            return Ok(Wtf8Buf::from_string("[...]".to_string()));
+        }
+        return list_repr_inner(roots.get(slot));
+    }
+    if !repr_enter(roots.get(slot))? {
         return Ok(Wtf8Buf::from_string("[...]".to_string()));
-    };
+    }
+    let result = list_repr_inner(roots.get(slot));
+    list_repr_leave(roots.get(slot), result)
+}
+
+unsafe fn list_repr_inner(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
     // Each item's `__repr__` runs Python, so the list itself moves under the
     // walk; re-read it from the shadow stack before every element fetch.
     let _roots = pyre_object::gc_roots::push_roots();
@@ -553,9 +813,20 @@ pub unsafe fn list_repr(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn tuple_repr(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
-    let Some(_guard) = ReprGuard::enter(obj) else {
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[obj]);
+    // An empty tuple holds nothing to recurse into and never enters the guard.
+    if pyre_object::w_tuple_len(roots.get(slot)) == 0 {
+        return Ok(Wtf8Buf::from_string("()".to_string()));
+    }
+    if !c_repr_enter(roots.get(slot))? {
         return Ok(Wtf8Buf::from_string("(...)".to_string()));
-    };
+    }
+    let result = tuple_repr_inner(roots.get(slot));
+    c_repr_leave(roots.get(slot), result)
+}
+
+unsafe fn tuple_repr_inner(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
     // Same as `list_repr`: an item's `__repr__` moves the tuple under the walk.
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -750,35 +1021,48 @@ pub(crate) unsafe fn set_repr_wtf8(obj: PyObjectRef) -> Result<Wtf8Buf, crate::P
                     "set".to_string()
                 }
             });
-        let Some(_guard) = ReprGuard::enter(current_obj()) else {
+        if !repr_enter(current_obj())? {
             return Ok(Wtf8Buf::from_string(format!("{class_name}(...)")));
-        };
-        let items = pyre_object::w_set_items(current_obj());
-        let item_base = pyre_object::gc_roots::pin_roots(&items);
-        let mut out = Wtf8Buf::new();
-        if items.is_empty() {
-            out.push_str(&class_name);
-            out.push_str("()");
-            return Ok(out);
         }
-        if !is_exact_set {
-            out.push_str(&class_name);
-            out.push_str("(");
-        }
-        out.push_str("{");
-        for index in 0..items.len() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            let item = pyre_object::gc_roots::shadow_stack_get(item_base + index);
-            out.push_wtf8(&py_repr_wtf8(item)?);
-        }
-        out.push_str("}");
-        if !is_exact_set {
-            out.push_str(")");
-        }
-        Ok(out)
+        let result = set_repr_inner(current_obj(), &class_name, is_exact_set);
+        repr_leave(current_obj(), result)
     }
+}
+
+unsafe fn set_repr_inner(
+    obj: PyObjectRef,
+    class_name: &str,
+    is_exact_set: bool,
+) -> Result<Wtf8Buf, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(obj);
+    let current_obj = || pyre_object::gc_roots::shadow_stack_get(obj_slot);
+    let items = pyre_object::w_set_items(current_obj());
+    let item_base = pyre_object::gc_roots::pin_roots(&items);
+    let mut out = Wtf8Buf::new();
+    if items.is_empty() {
+        out.push_str(class_name);
+        out.push_str("()");
+        return Ok(out);
+    }
+    if !is_exact_set {
+        out.push_str(class_name);
+        out.push_str("(");
+    }
+    out.push_str("{");
+    for index in 0..items.len() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        let item = pyre_object::gc_roots::shadow_stack_get(item_base + index);
+        out.push_wtf8(&py_repr_wtf8(item)?);
+    }
+    out.push_str("}");
+    if !is_exact_set {
+        out.push_str(")");
+    }
+    Ok(out)
 }
 
 /// Resolve a class object's special method on its metaclass.
@@ -1052,7 +1336,7 @@ pub unsafe fn py_repr_wtf8(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> 
         } else if unsafe { pyre_object::is_frozendict(obj()) } {
             return unsafe { frozendict_repr(obj()) };
         } else if unsafe { pyre_object::is_dict(obj()) } {
-            return unsafe { dict_repr(obj()) };
+            return unsafe { dict_repr(obj(), obj()) };
         } else if pyre_object::sliceobject::is_slice(obj()) {
             // `pypy/objspace/std/sliceobject.py descr_repr` —
             // `slice(%r, %r, %r)`.
@@ -1338,33 +1622,7 @@ pub unsafe fn py_repr_wtf8(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> 
             // the shared identity recursion set and emits `...` on re-entry.
             // This is distinct from the owning dict's `{...}` placeholder: a
             // dict may contain one of its own values/items views.
-            let Some(_guard) = ReprGuard::enter(obj()) else {
-                return Ok(Wtf8Buf::from_string("...".to_string()));
-            };
-            let kind = pyre_object::dictmultiobject::w_dict_view_get_kind(obj());
-            let label = match kind {
-                pyre_object::dictmultiobject::DictViewKind::Keys => "dict_keys",
-                pyre_object::dictmultiobject::DictViewKind::Values => "dict_values",
-                pyre_object::dictmultiobject::DictViewKind::Items => "dict_items",
-            };
-            let snapshot = crate::type_methods::dict_view_snapshot(obj());
-            // The snapshot is a native Vec the collector does not walk, and an
-            // item's `__repr__` runs Python.  Pin it and read each element back
-            // from the shadow stack.
-            let _snapshot_roots = pyre_object::gc_roots::push_roots();
-            let item_base = pyre_object::gc_roots::pin_roots(&snapshot);
-            let mut out = Wtf8Buf::new();
-            out.push_str(label);
-            out.push_str("([");
-            for i in 0..snapshot.len() {
-                if i != 0 {
-                    out.push_str(", ");
-                }
-                let item = pyre_object::gc_roots::shadow_stack_get(item_base + i);
-                out.push_wtf8(&py_repr_wtf8(item)?);
-            }
-            out.push_str("])");
-            return Ok(out);
+            return dict_view_repr(obj());
         } else if pyre_object::is_w_range(obj()) {
             // `functional.py W_Range.descr_repr` —
             // `range(start, stop)`, with the step appended only when

@@ -371,6 +371,42 @@ fn maxlen_obj(self_obj: PyObjectRef) -> PyObjectRef {
     }
 }
 
+/// `dequerepr` item-list body. The name and maxlen are formatted after
+/// `repr_leave`.
+fn deque_repr_items_inner(
+    self_obj: PyObjectRef,
+) -> Result<rustpython_wtf8::Wtf8Buf, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    // slot: the deque, slot + 1: its iterator. `iter`, `next` and each
+    // item's `repr` can collect.
+    let slot = pyre_object::gc_roots::pin_roots(&[self_obj, PY_NULL]);
+    let w_iter = crate::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(slot))?;
+    pyre_object::gc_roots::shadow_stack_set(slot + 1, w_iter);
+    let mut listrepr = rustpython_wtf8::Wtf8Buf::new();
+    listrepr.push_str("[");
+    let mut first = true;
+    loop {
+        let w_x = match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(slot + 1))
+        {
+            Ok(w_x) => w_x,
+            Err(error) => {
+                let (stop_iteration, error) = error.matches_stop_iteration_keep();
+                if stop_iteration {
+                    break;
+                }
+                return Err(error);
+            }
+        };
+        if !first {
+            listrepr.push_str(", ");
+        }
+        first = false;
+        listrepr.push_wtf8(&unsafe { crate::py_repr_wtf8(w_x) }?);
+    }
+    listrepr.push_str("]");
+    Ok(listrepr)
+}
+
 // Re-exported so `build_gc` can register the traced fields of the two deque
 // iterators.
 pub use deque_iter::W_DequeIter;
@@ -1678,40 +1714,17 @@ impl W_Deque {
     fn __repr__(&self) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *const W_Deque as PyObjectRef;
         // `dequerepr` — a deque reachable from its own items renders
-        // the inner reference as `[...]` instead of recursing.
-        let Some(_guard) = crate::display::ReprGuard::enter(self_obj) else {
+        // the inner reference as `[...]` instead of recursing.  The `finally`
+        // covers only the item list; the name and maxlen are read after the
+        // delete.
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = roots.pin_roots(&[self_obj]);
+        if !crate::display::repr_enter(roots.get(slot))? {
             return Ok(pyre_object::w_str_new_managed("[...]"));
-        };
-        let _roots = pyre_object::gc_roots::push_roots();
-        // slot: the deque, slot + 1: its iterator. `iter`, `next` and each
-        // item's `repr` can collect.
-        let slot = pyre_object::gc_roots::pin_roots(&[self_obj, PY_NULL]);
-        let w_iter = crate::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(slot))?;
-        pyre_object::gc_roots::shadow_stack_set(slot + 1, w_iter);
-        let mut listrepr = rustpython_wtf8::Wtf8Buf::new();
-        listrepr.push_str("[");
-        let mut first = true;
-        loop {
-            let w_x = match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(
-                slot + 1,
-            )) {
-                Ok(w_x) => w_x,
-                Err(error) => {
-                    let (stop_iteration, error) = error.matches_stop_iteration_keep();
-                    if stop_iteration {
-                        break;
-                    }
-                    return Err(error);
-                }
-            };
-            if !first {
-                listrepr.push_str(", ");
-            }
-            first = false;
-            listrepr.push_wtf8(&unsafe { crate::py_repr_wtf8(w_x) }?);
         }
-        listrepr.push_str("]");
-        let self_obj = pyre_object::gc_roots::shadow_stack_get(slot);
+        let result = deque_repr_items_inner(roots.get(slot));
+        let listrepr = crate::display::repr_leave(roots.get(slot), result)?;
+        let self_obj = roots.get(slot);
         // The repr uses the short class name, so strip any dotted
         // module prefix from the builtin tp_name (`collections.deque`
         // → `deque`); a user subclass name has no dot.

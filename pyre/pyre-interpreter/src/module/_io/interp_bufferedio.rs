@@ -1142,29 +1142,52 @@ impl W_BufferedReader {
     }
 
     fn __repr__(&self) -> Result<rustpython_wtf8::Wtf8Buf, crate::PyError> {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let slot = self.pin_self();
-        let mut self_obj = Self::from_slot(slot).self_obj();
-        let Some(_guard) = crate::display::ReprGuard::enter(self_obj) else {
-            return Err(crate::PyError::runtime_error(
-                "reentrant call inside BufferedReader.__repr__",
-            ));
-        };
-        let typename = crate::type_methods::arg_type_name(self_obj);
-        match pyre_object::with_roots!(self_obj => crate::baseobjspace::getattr_str(self_obj, "name"))
-        {
-            Ok(mut name) => Ok(crate::display::wtf8_format!(
-                format!("<{typename} name="),
-                unsafe {
-                    pyre_object::with_roots!(self_obj, name => crate::display::py_repr_wtf8(name))?
-                },
-                ">"
-            )),
-            Err(_) => Ok(rustpython_wtf8::Wtf8Buf::from_string(format!(
-                "<{typename}>"
-            ))),
-        }
+        buffered_repr_inner(self.self_obj())
     }
+}
+
+/// The `name` an `_io` repr shows, read from the object itself. It is absent
+/// when the attribute is missing, and when its getter raises ValueError
+/// because the underlying stream was detached. Other errors propagate. The
+/// name is looked up before the recursion guard is entered.
+///
+/// [3.15-spec] `buffered_repr` / `textiowrapper_repr` ↔ pypy
+/// `W_BufferedReader.repr_w` / `W_TextIOWrapper.__w_attr_repr` — PyPy hides
+/// every `Exception` of the getter; 3.15 hides only ValueError.
+pub(super) fn buffered_repr_inner(
+    mut self_obj: PyObjectRef,
+) -> Result<rustpython_wtf8::Wtf8Buf, crate::PyError> {
+    let typename = crate::type_methods::arg_type_name(self_obj);
+    let w_name = match pyre_object::with_roots!(self_obj => crate::baseobjspace::findattr(self_obj, "name"))
+    {
+        Ok(w_name) => w_name,
+        Err(mut err) => {
+            let w_value_error = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+                pyre_object::interp_exceptions::ExcKind::ValueError,
+            );
+            if !pyre_object::with_roots!(self_obj => err.match_(PY_NULL, w_value_error)) {
+                return Err(err);
+            }
+            None
+        }
+    };
+    let Some(mut w_name) = w_name else {
+        return Ok(rustpython_wtf8::Wtf8Buf::from_string(format!(
+            "<{typename}>"
+        )));
+    };
+    if !pyre_object::with_roots!(self_obj, w_name => crate::display::c_repr_enter(self_obj))? {
+        return Err(crate::PyError::runtime_error(format!(
+            "reentrant call inside {typename}.__repr__"
+        )));
+    }
+    let result = pyre_object::with_roots!(self_obj, w_name => unsafe { crate::display::py_repr_wtf8(w_name) });
+    let name_repr = crate::display::c_repr_leave(self_obj, result)?;
+    Ok(crate::display::wtf8_format!(
+        format!("<{typename} name="),
+        name_repr,
+        ">"
+    ))
 }
 
 #[cfg(majit_fnaddr_fragments)]

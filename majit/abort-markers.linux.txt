@@ -23,7 +23,6 @@ raw-address	engine::Marks::<impl core::default::Default<rustpython_sre_engine::e
 raw-address	engine::State::<impl core::default::Default<rustpython_sre_engine::engine::State>>::default
 raw-address	error::ExceptionPrintContext::new
 raw-address	error::write_exception_from_parts__spec_Global__d6f1eb33c3bf8ff4
-raw-address	executioncontext::ExecutionContext::repr_active_leave_at
 raw-address	gateway::path_or_fd_w
 raw-address	interp_array::w_array_buffer_w
 raw-address	listobject::W_ListObject::try_ascii_resize_capacity

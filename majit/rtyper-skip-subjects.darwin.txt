@@ -825,6 +825,7 @@ two-phase-annotate-skipped	pyre_interpreter::module::_collections::<Impl>::__lt_
 two-phase-annotate-skipped	pyre_interpreter::module::_collections::<Impl>::__mul__
 two-phase-annotate-skipped	pyre_interpreter::module::_collections::<Impl>::__ne__
 two-phase-annotate-skipped	pyre_interpreter::module::_collections::<Impl>::__reduce__
+two-phase-annotate-skipped	pyre_interpreter::module::_collections::<Impl>::__repr__
 two-phase-annotate-skipped	pyre_interpreter::module::_collections::<Impl>::__rmul__
 two-phase-annotate-skipped	pyre_interpreter::module::_collections::<Impl>::__setitem__
 two-phase-annotate-skipped	pyre_interpreter::module::_collections::<Impl>::copy
@@ -1235,6 +1236,7 @@ two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_bufferedio::__r
 two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_bufferedio::__run_seekable
 two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_bufferedio::__run_tell
 two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_bufferedio::__run_truncate
+two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_bufferedio::buffered_repr_inner
 two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_bufferedio::make_blocking_error
 two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_bufferedio::raw_readinto_size
 two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_bytesio::<Impl>::__setstate__
@@ -1442,6 +1444,7 @@ two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_textio::__run_w
 two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_textio::__run_write_flush_loop
 two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_textio::__run_writelines
 two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_textio::buffer_has_read1
+two-phase-annotate-skipped	pyre_interpreter::module::_io::interp_textio::textio_repr_inner
 two-phase-annotate-skipped	pyre_interpreter::module::_io::iobase_convert_size
 two-phase-annotate-skipped	pyre_interpreter::module::_io::unsupported
 two-phase-annotate-skipped	pyre_interpreter::module::_locale::interp_locale::locale_encoding

@@ -345,11 +345,24 @@ fn ast_repr_max_depth(
             "{type_name}(...)"
         )));
     }
-    let Some(_guard) = crate::display::ReprGuard::enter(object()) else {
+    if !crate::display::c_repr_enter(object())? {
         return Ok(rustpython_wtf8::Wtf8Buf::from_string(format!(
             "{type_name}(...)"
         )));
-    };
+    }
+    let result = ast_repr_max_depth_inner(object(), &type_name, depth);
+    crate::display::c_repr_leave(object(), result)
+}
+
+fn ast_repr_max_depth_inner(
+    object: PyObjectRef,
+    type_name: &str,
+    depth: i64,
+) -> Result<rustpython_wtf8::Wtf8Buf, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let object_slot = roots.base();
+    let _ = roots.pin_root(object);
+    let object = || roots.get(object_slot);
 
     let w_type = crate::typedef::r#type(object())
         .expect("AST instance has a live type")

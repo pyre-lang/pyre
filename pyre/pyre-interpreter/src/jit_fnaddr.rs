@@ -5591,9 +5591,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     // `OnceLock` the `_io` module init stamps with its module-local
     // `UnsupportedOperation` class, `eval::current_frame` /
     // `eval::swap_current_frame` the `CURRENT_FRAME` thread-local
-    // `install_current_frame` moves, the two `display::repr_*`
-    // twins the execution-context mid-repr set (the
-    // `note_eval_activation_{enter,exit}` twin shape), and `autoflusher_add`
+    // `install_current_frame` moves, `display::repr_enter` /
+    // `display::repr_remove` the execution-context `py_repr` identity dict
+    // (`objspace.py get_objects_in_repr`), `display::c_repr_enter` /
+    // `display::c_repr_remove` / `display::in_cpyext_recursive_repr` the
+    // private `cpyext_recursive_repr` identity dict (`cpyext/object.py
+    // Py_ReprEnter`), and `autoflusher_add`
     // the process-global `AUTOFLUSHER` handle table owned by the object space.
     pa0!(
         &mut entries,
@@ -5646,17 +5649,41 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::swap_current_frame",
         crate::eval::swap_current_frame,
     );
-    pa1!(
+    cpa1!(
         &mut entries,
         "pyre_interpreter::display::repr_enter",
         "pyre_interpreter::repr_enter",
-        crate::display::repr_enter,
+        crate::display::repr_enter_jit_abi,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::display::in_cpyext_recursive_repr",
+        "pyre_interpreter::in_cpyext_recursive_repr",
+        crate::display::in_cpyext_recursive_repr_jit_abi,
     );
     pa1!(
         &mut entries,
-        "pyre_interpreter::display::repr_leave",
-        "pyre_interpreter::repr_leave",
-        crate::display::repr_leave,
+        "pyre_interpreter::display::repr_remove",
+        "pyre_interpreter::repr_remove",
+        crate::display::repr_remove,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::display::c_repr_enter",
+        "pyre_interpreter::c_repr_enter",
+        crate::display::c_repr_enter_jit_abi,
+    );
+    pa1!(
+        &mut entries,
+        "pyre_interpreter::display::c_repr_remove",
+        "pyre_interpreter::c_repr_remove",
+        crate::display::c_repr_remove,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::display::repr_delete",
+        "pyre_interpreter::repr_delete",
+        crate::display::repr_delete_jit_abi,
     );
     pa1!(
         &mut entries,

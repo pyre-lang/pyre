@@ -1416,10 +1416,17 @@ pub mod frame_locals_proxy {
             // renders as `{1: {...}}` instead of recursively materializing a
             // fresh dict forever.
             let self_obj = self as *const FrameLocalsProxy as PyObjectRef;
-            let Some(_guard) = crate::display::ReprGuard::enter(self_obj) else {
+            let roots = pyre_object::gc_roots::push_roots();
+            let slot = roots.pin_roots(&[self_obj]);
+            if !crate::display::c_repr_enter(roots.get(slot))? {
                 return Ok(rustpython_wtf8::Wtf8Buf::from_string("{...}".to_string()));
+            }
+            let this = unsafe { &*(roots.get(slot) as *const FrameLocalsProxy) };
+            let result = match this.mapping() {
+                Ok(w_mapping) => unsafe { crate::display::py_repr_wtf8(w_mapping) },
+                Err(err) => Err(err),
             };
-            unsafe { crate::display::py_repr_wtf8(self.mapping()?) }
+            crate::display::c_repr_leave(roots.get(slot), result)
         }
     }
 

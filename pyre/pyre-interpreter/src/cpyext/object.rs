@@ -1354,12 +1354,12 @@ pub unsafe extern "C" fn Py_GetConstantBorrowed(identifier: std::ffi::c_uint) ->
     raw
 }
 
-/// `Py_ReprEnter(obj)` — 0 when the caller may go on to render `obj`, 1 when
-/// it is already being rendered on this thread and the caller should emit its
-/// own elision instead.
-///
-/// The set is the interpreter's own, so a container reached from a C `tp_repr`
-/// and one reached from Python see the same recursion.
+/// `cpyext/object.py Py_ReprEnter` — 0 when the caller may go on to render
+/// `obj`, 1 when it is already being rendered on this thread and the caller
+/// should emit its own elision instead. The set is `ec.cpyext_recursive_repr`.
+/// `[3.15-spec]` An object whose container repr is running counts as
+/// entered: the containers and `Py_ReprEnter` share one list there, while
+/// PyPy's `Py_ReprEnter` reads its own dict only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Py_ReprEnter(object: *mut CPyObject) -> c_int {
     let Some(object) = argument(object) else {
@@ -1367,15 +1367,28 @@ pub unsafe extern "C" fn Py_ReprEnter(object: *mut CPyObject) -> c_int {
         // missing thread state is: the caller may go ahead.
         return 0;
     };
-    (!crate::display::repr_enter(object)) as c_int
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[object]);
+    if crate::display::in_objects_in_repr(roots.get(slot)) {
+        return 1;
+    }
+    match crate::display::c_repr_enter(roots.get(slot)) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            super::pyerrors::set_pending_error(e);
+            -1
+        }
+    }
 }
 
 /// `Py_ReprLeave(obj)` — undo the entry [`Py_ReprEnter`] recorded.
+/// An error of the delete is ignored: there is no way to report it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Py_ReprLeave(object: *mut CPyObject) {
     let object = unsafe { super::pyobject::from_ref(object) };
     if !object.is_null() {
-        crate::display::repr_leave(object);
+        crate::display::c_repr_remove(object);
     }
 }
 

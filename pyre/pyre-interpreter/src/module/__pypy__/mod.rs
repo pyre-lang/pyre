@@ -4,20 +4,21 @@
 //! PyPy-flavored stdlib needs.  `pickle.py` imports `identity_dict`
 //! (an identity-keyed memo dict) and `builders.BytesBuilder` in one
 //! shared `try` block; both must resolve for the optimized path to
-//! activate, so both are provided here as app-level classes.
+//! activate.  `identity_dict` is interp-level (`interp_identitydict.py
+//! W_IdentityDict`); `builders.BytesBuilder` stays an app-level class.
 //!
 //! `collections.OrderedDict` (`_collections/app_odict.py`) imports
 //! `reversed_dict`, `move_to_end`, and `objects_in_repr` — the dict-order
 //! primitives PyPy keeps interp-level in `interp_dict.py` / `interp_magic.py`.
 //! Pyre matches that placement (the `functions:` block below), so they are
-//! non-binding `BuiltinFunction`s; only `identity_dict` stays an app-level
-//! class.
+//! non-binding `BuiltinFunction`s.
 //!
 //! `PickleBuffer` (`interp_buffer.py W_PickleBuffer`) is exposed here as
 //! an interp-level class; `pickle.py` re-exports it and the `_pickle`
 //! accelerator serializes it in-band or out-of-band under protocol 5.
 
 pub mod interp_buffer;
+pub mod interp_identitydict;
 
 pub use interp_buffer::W_PickleBuffer;
 
@@ -253,18 +254,13 @@ fn move_to_end(args: &[pyre_object::PyObjectRef]) -> crate::PyResult {
     }
 }
 
-/// `interp_magic.py objects_in_repr` — `space.get_objects_in_repr()`
-/// (`objspace.py:134`): the execution-context-owned identity dict of objects
-/// currently being `repr()`'d, lazily built and cached on the EC.  `identity_dict`
-/// stays an app-level class, so the instance is constructed by calling that type.
-///
-/// `get_objects_in_repr` builds `W_IdentityDict(self)` directly (`objspace.py`),
-/// so the recursion guard cannot be swapped through module monkeypatching.  pyre
-/// mirrors that by constructing from the canonical type captured at module init
-/// (`CANONICAL_IDENTITY_DICT_KEY`), not the publicly reassignable
-/// `__pypy__.identity_dict` attribute.
-fn objects_in_repr(_: &[pyre_object::PyObjectRef]) -> crate::PyResult {
-    let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
+/// `objspace.py get_objects_in_repr`: the execution-context-owned identity
+/// dict of objects currently being `repr()`'d, lazily built and cached on the
+/// EC.  Built as `W_IdentityDict(self)` directly, so a rebound
+/// `__pypy__.identity_dict` does not change the guard.  The ExecutionContext
+/// does not move.
+pub(crate) fn get_objects_in_repr() -> crate::PyResult {
+    let ec = crate::call::ensure_executioncontext() as *mut crate::PyExecutionContext;
     if ec.is_null() {
         return Err(crate::PyError::runtime_error(
             "no current execution context",
@@ -274,24 +270,15 @@ fn objects_in_repr(_: &[pyre_object::PyObjectRef]) -> crate::PyResult {
     if !cached.is_null() {
         return Ok(cached);
     }
-    let module = crate::importing::check_sys_modules("__pypy__")
-        .ok_or_else(|| crate::PyError::runtime_error("__pypy__ module not loaded"))?;
-    let ty =
-        crate::baseobjspace::getattr_str(module, CANONICAL_IDENTITY_DICT_KEY).map_err(|_| {
-            crate::PyError::runtime_error("__pypy__: canonical identity_dict unavailable")
-        })?;
-    let inst = crate::call::call_function_impl_result(ty, &[])?;
-    // Stored immediately (no intervening allocation); thereafter forwarded by
-    // `executioncontext_custom_trace`.
-    unsafe { (*ec).set_py_repr(inst) };
-    Ok(inst)
+    let w = interp_identitydict::new_identity_dict()?;
+    unsafe { (*ec).set_py_repr(w) };
+    Ok(w)
 }
 
-/// Module-dict key holding the `identity_dict` type captured at module init.
-/// Not a valid Python identifier, so it cannot be reached — or rewritten —
-/// through `__pypy__.identity_dict` attribute access; the module dict is
-/// Box-immortal, so the entry roots the type for the lifetime of the process.
-const CANONICAL_IDENTITY_DICT_KEY: &str = "@objects_in_repr_identity_dict";
+/// `interp_magic.py objects_in_repr` — `space.get_objects_in_repr()`.
+fn objects_in_repr(_: &[pyre_object::PyObjectRef]) -> crate::PyResult {
+    get_objects_in_repr()
+}
 
 /// `interp_magic.py write_unraisable` — turn the supplied exception
 /// value back into an OperationError and report it through `sys.unraisablehook`.
@@ -329,13 +316,11 @@ fn write_unraisable(args: &[pyre_object::PyObjectRef]) -> crate::PyResult {
 crate::py_module! {
     "__pypy__",
     // `PickleBuffer` wraps a bytes-like object for proto-5 out-of-band
-    // buffers; `identity_dict` keys a memo by object identity (id(key))
+    // buffers; `identity_dict` keys a memo by object identity
     // so the Pickler can memoize unhashable containers.
     interpleveldefs: {
         "PickleBuffer" => interp_buffer::picklebuffer_type_object(),
-    },
-    appleveldefs: {
-        "identity_dict_app.py" => ["identity_dict"],
+        "identity_dict" => interp_identitydict::type_object(),
     },
     functions: {
         "get_contextvar_context" / 0 = get_contextvar_context,
@@ -370,13 +355,6 @@ crate::py_module! {
         let mut ns = ns;
         let mut w_path = pyre_object::with_roots!(ns => pyre_object::w_list_new(vec![]));
         crate::__pyre_store!(ns, "__path__", w_path);
-        // Snapshot the canonical `identity_dict` type before any app code can
-        // reassign `__pypy__.identity_dict`, keyed so attribute access cannot
-        // reach it.  `objects_in_repr` builds its recursion guard from this
-        // snapshot, matching PyPy's direct `W_IdentityDict` construction.
-        if let Some(mut ty) = pyre_object::with_roots!(ns => crate::module_ns_get(ns, "identity_dict")) {
-            crate::__pyre_store!(ns, CANONICAL_IDENTITY_DICT_KEY, ty);
-        }
     }
 }
 

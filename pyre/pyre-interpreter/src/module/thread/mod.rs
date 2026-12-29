@@ -851,6 +851,7 @@ pub(crate) fn after_fork_child() {
     crate::objspace::std::mapdict::after_fork_child();
     pyre_object::dictmultiobject::module_dict_locks_after_fork_child();
     crate::module::_collections::deque_locks_after_fork_child();
+    crate::module::__pypy__::interp_identitydict::identity_dict_locks_after_fork_child();
     crate::module::_io::interp_bytesio::bytesio_locks_after_fork_child();
     crate::executioncontext::action_flag_lock_after_fork_child();
     #[cfg(all(

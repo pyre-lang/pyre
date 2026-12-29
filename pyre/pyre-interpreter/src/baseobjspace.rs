@@ -7297,8 +7297,8 @@ pub fn not_(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
 /// this function's callers — takes exactly that route
 /// (`object___reduce_ex___impl` returns on `< 0`), and a raising
 /// `__qualname__` descriptor likewise stops `_PyObject_FunctionStr` rather
-/// than reading as "no qualname". The 3.14 rule subsumes the async arm: an
-/// exit request or a Ctrl-C is never one of the two kinds swallowed here.
+/// than reading as "no qualname". This rule subsumes the async arm: an
+/// exit request or a Ctrl-C is never an AttributeError.
 ///
 /// The lookup runs suppressed (`_PyObject_LookupAttr`), which is what makes
 /// the common absent case reach the `Ok(null)` arm without building an
@@ -7312,15 +7312,8 @@ pub fn findattr(obj: PyObjectRef, name: &str) -> Result<Option<PyObjectRef>, PyE
     match getattr_str_impl(obj, name, true, true) {
         Ok(value) if value.is_null() => Ok(None),
         Ok(value) => Ok(Some(value)),
-        Err(err) => {
-            if err.kind == crate::PyErrorKind::AttributeError
-                || err.kind == crate::PyErrorKind::NameError
-            {
-                Ok(None)
-            } else {
-                Err(err)
-            }
-        }
+        Err(err) if err.kind == crate::PyErrorKind::AttributeError => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
