@@ -66,6 +66,7 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     functionptr_for_graph_with_type, malloc,
 };
 use crate::translator::rtyper::pairtype::ReprClassId;
+use crate::translator::rtyper::rlist::emit_debug_assert;
 use crate::translator::rtyper::rmodel::{
     RTypeResult, Repr, ReprState, gc_flavor_const, lowlevel_type_const,
 };
@@ -10711,7 +10712,6 @@ pub(crate) fn build_hash_string_helper_graph(
 /// name during this builder. The funcptr for the `direct_call` op is
 /// derived via [`crate::translator::rtyper::rtyper::RPythonTyper::getcallable`]
 /// once the inner helper materialises.
-#[cfg(test)]
 pub(crate) fn build_ll_hash_string_helper_graph(
     rtyper: &crate::translator::rtyper::rtyper::RPythonTyper,
     name: &str,
@@ -10792,17 +10792,13 @@ pub(crate) fn build_ll_hash_string_helper_graph(
 /// ```
 ///
 /// 2-block CFG plus the returnblock:
-/// - **start**: `x = direct_call(_hash_string, s)`, `is_zero = int_eq(x, 0)`. True →
+/// - **start**: `x = direct_call(ll_hash_string, s)`, `is_zero = int_eq(x, 0)`. True →
 ///   `block_set_hash` with `(s, Signed(29872897))`; False →
 ///   `block_set_hash` with `(s, x)`.
 /// - **block_set_hash**: `setfield(s, 'hash', x_use)`. Unconditional
 ///   link to returnblock with `x_use`.
 ///
-/// Emits `direct_call(_hash_string, s)` itself instead of
-/// routing through a separate `ll_hash_string` helper to avoid a
-/// second cross-helper indirection. Result is identical: `_hash_string`
-/// is registered once in the helper cache and shared with anyone else
-/// who synthesises the same `(name, args, result)` tuple.
+/// `inner_helper_name` is the `_hash_string` that `ll_hash_string` calls.
 pub(crate) fn build_ll_strhash_internal_helper_graph(
     rtyper: &crate::translator::rtyper::rtyper::RPythonTyper,
     name: &str,
@@ -10816,16 +10812,25 @@ pub(crate) fn build_ll_strhash_internal_helper_graph(
     let hash_field_const =
         || constant_with_lltype(ConstValue::byte_str("hash"), LowLevelType::Void);
 
-    // Materialise (or retrieve cached) inner `_hash_string` sub-helper
-    // and derive its funcptr Constant for the `direct_call` op.
+    // Materialise (or retrieve cached) the `ll_hash_string` sub-helper and
+    // derive its funcptr Constant for the `direct_call` op.
+    let hash_string_name = match chars_elem_lltype_from_strptr(&ptr_lltype)? {
+        LowLevelType::UniChar => "ll_unicode_hash_string",
+        _ => "ll_hash_string",
+    };
     let inner_name_owned = inner_helper_name.to_string();
     let ptr_for_inner = ptr_lltype.clone();
     let inner_helper = rtyper.lowlevel_helper_function_with_builder(
-        inner_helper_name.to_string(),
+        hash_string_name.to_string(),
         vec![ptr_lltype.clone()],
         LowLevelType::Signed,
-        move |_rtyper, _args, _result| {
-            build_hash_string_helper_graph(&inner_name_owned, ptr_for_inner)
+        move |rtyper, _args, _result| {
+            build_ll_hash_string_helper_graph(
+                rtyper,
+                hash_string_name,
+                ptr_for_inner,
+                &inner_name_owned,
+            )
         },
     )?;
     let c_inner_funcptr = sub_helper_funcptr_constant(rtyper, &inner_helper)?;
@@ -10905,10 +10910,12 @@ pub(crate) fn build_ll_strhash_internal_helper_graph(
         .into_ref(),
     ]);
 
-    let func = GraphFunc::new(
+    let mut func = GraphFunc::new(
         name.to_string(),
         Constant::new(ConstValue::Dict(Default::default())),
     );
+    func._dont_inline_ = true;
+    func._jit_look_inside_ = Some(false);
     graph.func = Some(func.clone());
     Ok(helper_pygraph_from_graph(
         graph,
@@ -10945,8 +10952,9 @@ pub(crate) fn build_ll_strhash_internal_helper_graph(
 /// - **block_interp**: `z = int_eq(h, 0)`; True → `block_call`
 ///   `direct_call(_ll_strhash, s)`; False → return `h`.
 ///
-/// Sub-helper chain: `ll_strhash` -> `_ll_strhash` -> `_hash_string`.
-/// All three are registered in the helper-cache and shared across
+/// Sub-helper chain: `ll_strhash` -> `_ll_strhash` -> `ll_hash_string` ->
+/// `_hash_string`.
+/// All of them are registered in the helper-cache and shared across
 /// callers via the `(name, args, result)` tuple.
 pub(crate) fn build_ll_strhash_helper_graph(
     rtyper: &crate::translator::rtyper::rtyper::RPythonTyper,
@@ -10962,7 +10970,7 @@ pub(crate) fn build_ll_strhash_helper_graph(
         || constant_with_lltype(ConstValue::byte_str("hash"), LowLevelType::Void);
 
     // Materialise (or retrieve cached) `_ll_strhash` sub-helper.
-    // `_ll_strhash` itself recursively materialises `_hash_string`.
+    // `_ll_strhash` itself recursively materialises `ll_hash_string`.
     let internal_name_owned = internal_helper_name.to_string();
     let inner_name_for_internal = inner_helper_name.to_string();
     let ptr_for_internal = ptr_lltype.clone();
@@ -12795,10 +12803,8 @@ pub(crate) fn build_ll_count_char_helper_graph(
 ///     return chars[i]
 /// ```
 ///
-/// Single-block CFG: `c = getinteriorfield(s, 'chars', i)`, link to returnblock with `c`. The
-/// `ll_assert` calls are debug-only annotations in upstream and
-/// are not lowered to lloperations (`rffi.py` no-op definition for
-/// production translation).
+/// Single-block CFG: the two assertions, `c = getinteriorfield(s, 'chars', i)`,
+/// link to returnblock with `c`.
 ///
 /// Polymorphic Ptr(STR)/Ptr(UNICODE); return lltype is the chars
 /// Array element type (Char for STR, UniChar for UNICODE).
@@ -12825,6 +12831,33 @@ pub(crate) fn build_ll_stritem_nonneg_helper_graph(
         startblock.clone(),
         Hlvalue::Variable(return_var),
     );
+
+    let push_op = |opname: &str, args: Vec<Hlvalue>, result: &Variable| {
+        startblock.borrow_mut().operations.push(SpaceOperation::new(
+            opname,
+            args,
+            Hlvalue::Variable(result.clone()),
+        ));
+    };
+    let nonneg = variable_with_lltype("nonneg", LowLevelType::Bool);
+    let zero = constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed);
+    push_op("int_ge", vec![Hlvalue::Variable(i.clone()), zero], &nonneg);
+    emit_debug_assert(&startblock, nonneg, "negative str getitem index");
+    let length = variable_with_lltype("length", LowLevelType::Signed);
+    startblock
+        .borrow_mut()
+        .operations
+        .push(op_getinteriorarraysize(
+            Hlvalue::Variable(s.clone()),
+            length.clone(),
+        ));
+    let in_bounds = variable_with_lltype("in_bounds", LowLevelType::Bool);
+    push_op(
+        "int_lt",
+        vec![Hlvalue::Variable(i.clone()), Hlvalue::Variable(length)],
+        &in_bounds,
+    );
+    emit_debug_assert(&startblock, in_bounds, "str getitem index out of bound");
 
     let c = variable_with_lltype("c", elem_lltype);
     startblock.borrow_mut().operations.push(op_getinteriorfield(
@@ -17174,6 +17207,13 @@ mod tests {
             .map(|op| op.opname.as_str())
             .collect();
         assert_eq!(start_ops, vec!["direct_call", "int_eq"]);
+        assert_eq!(called_function(&startblock.operations[0]), "ll_hash_string");
+        // `@dont_inline` and `@jit.dont_look_inside`.
+        for func in [Some(&helper.func), inner.func.as_ref()] {
+            let func = func.expect("the graph has its function");
+            assert!(func._dont_inline_);
+            assert_eq!(func._jit_look_inside_, Some(false));
+        }
 
         // True branch (is_zero == true): link arg[1] is Signed(29872897).
         let true_link = startblock
@@ -17220,7 +17260,7 @@ mod tests {
     }
 
     /// `ll_stritem_nonneg` synthesised against `Ptr(STR)` produces a
-    /// single-block CFG: getinteriorfield; link to
+    /// single-block CFG: the two `ll_assert`, getinteriorfield; link to
     /// returnblock with the char. Returns `Char` for STR, `UniChar`
     /// for UNICODE.
     #[test]
@@ -17234,7 +17274,17 @@ mod tests {
             .iter()
             .map(|op| op.opname.as_str())
             .collect();
-        assert_eq!(start_ops, vec!["getinteriorfield"]);
+        assert_eq!(
+            start_ops,
+            vec![
+                "int_ge",
+                "debug_assert",
+                "getinteriorarraysize",
+                "int_lt",
+                "debug_assert",
+                "getinteriorfield",
+            ]
+        );
         // Single unconditional exit to returnblock.
         assert_eq!(startblock.exits.len(), 1);
     }

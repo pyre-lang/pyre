@@ -5241,6 +5241,10 @@ mod tests {
                     "int_gt" => binary(|a, b| i64::from(a > b)),
                     "int_ge" => binary(|a, b| i64::from(a >= b)),
                     "debug_assert_not_none" => Int(0),
+                    "debug_assert" => {
+                        assert_ne!(int(arg(0)), 0, "{:?} in {}", op.args[1], graph.name);
+                        Int(0)
+                    }
                     "malloc" => {
                         let Hlvalue::Constant(Constant {
                             value: ConstValue::LowLevelType(t),
