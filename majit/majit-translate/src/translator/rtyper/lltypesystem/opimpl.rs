@@ -48,8 +48,8 @@ use std::sync::OnceLock;
 use crate::flowspace::model::ConstValue;
 use crate::translator::rtyper::lltypesystem::llmemory::{cast_adr_to_ptr, cast_int_to_adr};
 use crate::translator::rtyper::lltypesystem::lltype::{
-    _address, _ptr, LowLevelType, LowLevelValue, direct_arrayitems, direct_fieldptr, direct_ptradd,
-    typeOf_const,
+    _address, _ptr, LowLevelType, LowLevelValue, cast_pointer, cast_primitive, direct_arrayitems,
+    direct_fieldptr, direct_ptradd, typeOf_const,
 };
 
 /// Fold callable signature. `None` mirrors upstream's "exception →
@@ -1975,6 +1975,42 @@ pub fn op_cast_adr_to_ptr(restype: &LowLevelType, args: &[ConstValue]) -> Option
         .map(|p| ConstValue::LLPtr(Box::new(p)))
 }
 
+/// RPython `op_cast_primitive(TYPE, value)` (`opimpl.py`,
+/// `need_result_type = True`).
+pub fn op_cast_primitive(restype: &LowLevelType, args: &[ConstValue]) -> Option<ConstValue> {
+    let [value] = args else {
+        return None;
+    };
+    // `typeOf` of a string: `assert len(val) == 1`.
+    let one_character = match value {
+        ConstValue::ByteStr(s) => s.len() == 1,
+        ConstValue::UniStr(s) => s.chars().count() == 1,
+        _ => true,
+    };
+    if !one_character {
+        return None;
+    }
+    match cast_primitive(restype, value).ok()? {
+        ConstValue::UniChar(cp) => Some(LowLevelValue::unichar_constvalue(cp)),
+        result => Some(result),
+    }
+}
+
+/// RPython `op_cast_pointer(RESTYPE, obj)` (`opimpl.py`,
+/// `need_result_type = True`).
+pub fn op_cast_pointer(restype: &LowLevelType, args: &[ConstValue]) -> Option<ConstValue> {
+    let [obj] = args else {
+        return None;
+    };
+    let obj = checkptr(obj).ok()?;
+    let LowLevelType::Ptr(restype) = restype else {
+        return None;
+    };
+    cast_pointer(restype, obj)
+        .ok()
+        .map(|p| ConstValue::LLPtr(Box::new(p)))
+}
+
 // cast_*_to_* (primitive-only carriers)
 
 /// RPython `op_cast_int_to_float` (`opimpl.py`).
@@ -2449,15 +2485,6 @@ pub fn op_unlikely(args: &[ConstValue]) -> Option<ConstValue> {
 //    (`opimpl.py`, `need_result_type`) folds through the
 //    RESTYPE threaded by `constfold.rs::eval_llop`.
 //
-// 5. lltype.cast_primitive / cast_pointer with TYPE arg (2 ops):
-//      op_cast_primitive        :383-386
-//      op_cast_pointer          :477-480
-//    Both are `need_result_type`; `constfold.rs::eval_llop` already
-//    threads RESTYPE (see group 4). Convergence: add the RESTYPE-taking
-//    `op_cast_primitive` / `op_cast_pointer` bodies + their eval_llop
-//    arms (cast_pointer needs the `LLPtr` carrier walk, cast_primitive
-//    the primitive-reinterpret over RESTYPE).
-//
 // 7. llgroup combined-symbolic / vtable carrier (7 ops):
 //      op_get_group_member          :662-667
 //      op_get_next_group_member     :669-674
@@ -2499,6 +2526,21 @@ pub fn op_unlikely(args: &[ConstValue]) -> Option<ConstValue> {
 //      op_gc_move_out_of_nursery              :790-791
 //      op_gc_increase_root_stack_depth        :793-794
 //      op_revdb_do_next_call                  :796-797
+
+/// Per-op fold callable of an operation with `need_result_type = True`:
+/// `op(RESTYPE, *args)`.
+pub type ResultTypeFoldFn = fn(&LowLevelType, &[ConstValue]) -> Option<ConstValue>;
+
+/// The fold callables that `LLOp.__call__` (`lloperation.py`) passes the type
+/// of the result.
+pub fn get_op_impl_with_result_type(opname: &str) -> Option<ResultTypeFoldFn> {
+    match opname {
+        "cast_primitive" => Some(op_cast_primitive),
+        "cast_pointer" => Some(op_cast_pointer),
+        "cast_adr_to_ptr" => Some(op_cast_adr_to_ptr),
+        _ => None,
+    }
+}
 
 /// Mirror of upstream's `getattr(opimpls, 'op_' + opname, None)` — the
 /// per-op fold callable, or `None` if no implementation exists for
@@ -3493,6 +3535,108 @@ mod tests {
         assert_eq!(cast(&[i(0x40)]), None);
         // A non-integer operand declines.
         assert_eq!(cast(&[f(1.0)]), None);
+    }
+
+    /// The results are those of PyPy 2.7.18.
+    #[test]
+    fn cast_primitive_folds_as_lltype_casts() {
+        use crate::translator::rtyper::lltypesystem::llmemory::sizeof;
+        use LowLevelType::{Bool, Char, Float, Signed, SingleFloat, UniChar, Unsigned, Void};
+        let bytes = |s: &str| ConstValue::byte_str(s);
+        let folds = [
+            (UniChar, i(65), ConstValue::uni_str("A")),
+            (UniChar, i(0xD800), ConstValue::UniChar(0xD800)),
+            (Char, f(65.9), bytes("A")),
+            (Char, u(66), bytes("B")),
+            (Signed, f(1e300), i(0)),
+            (Signed, u(u64::MAX), i(-1)),
+            (Unsigned, i(-1), u(u64::MAX)),
+            (Bool, bytes("\0"), b(false)),
+            (Float, b(true), f(1.0)),
+            (Float, ConstValue::SingleFloat(1.5f32.to_bits()), f(1.5)),
+            (
+                SingleFloat,
+                f(1.5),
+                ConstValue::SingleFloat(1.5f32.to_bits()),
+            ),
+            (Void, ConstValue::None, ConstValue::None),
+        ];
+        for (ty, value, expected) in folds {
+            let result = op_cast_primitive(&ty, std::slice::from_ref(&value));
+            assert_eq!(result, Some(expected), "{ty:?} of {value:?}");
+        }
+
+        let size = sizeof(&Signed, None).unwrap();
+        assert_eq!(
+            op_cast_primitive(&Signed, std::slice::from_ref(&size)),
+            Some(size.clone())
+        );
+        let refused = [
+            (Char, i(300)),
+            (Signed, f(f64::NAN)),
+            (Signed, ConstValue::SingleFloat(1.5f32.to_bits())),
+            (Signed, bytes("ab")),
+            (Signed, ConstValue::None),
+            (Unsigned, size.clone()),
+            (Bool, size.clone()),
+            (Float, size),
+        ];
+        for (ty, value) in refused {
+            let result = op_cast_primitive(&ty, std::slice::from_ref(&value));
+            assert_eq!(result, None, "{ty:?} of {value:?}");
+        }
+    }
+
+    /// The results are those of PyPy 2.7.18.
+    #[test]
+    fn cast_pointer_folds_along_the_first_fields() {
+        use crate::translator::rtyper::lltypesystem::lltype::{MallocFlavor, Ptr, Struct, malloc};
+        let gcstruct = |name: &str, fields: Vec<(String, LowLevelType)>| {
+            LowLevelType::Struct(Box::new(Struct::gc(name, fields)))
+        };
+        let ptr_to = |ty: &LowLevelType| {
+            LowLevelType::Ptr(Box::new(Ptr::from_container_type(ty.clone()).unwrap()))
+        };
+        let new = |ty: &LowLevelType| {
+            let p = malloc(ty.clone(), None, MallocFlavor::Gc, true).unwrap();
+            ConstValue::LLPtr(Box::new(p))
+        };
+        let S = gcstruct("S", vec![("x".into(), LowLevelType::Signed)]);
+        let T = gcstruct(
+            "T",
+            vec![("s".into(), S.clone()), ("y".into(), LowLevelType::Signed)],
+        );
+        let (ptr_S, ptr_T) = (ptr_to(&S), ptr_to(&T));
+        let cast = |ty: &LowLevelType, p: &ConstValue| op_cast_pointer(ty, std::slice::from_ref(p));
+
+        // `Constant(p)` compares the pointer objects, `p1 == p2` the containers.
+        let same = |p: Option<ConstValue>, q: &ConstValue| match (p, q) {
+            (Some(ConstValue::LLPtr(p)), ConstValue::LLPtr(q)) => p == *q,
+            _ => false,
+        };
+        let t = new(&T);
+        let up = cast(&ptr_S, &t).expect("the first field of T is S");
+        assert_eq!(typeOf_const(&up).unwrap(), ptr_S);
+        assert!(same(cast(&ptr_T, &up), &t));
+        let s = new(&S);
+        assert!(same(cast(&ptr_S, &s), &s));
+        let null = ConstValue::LLPtr(Box::new(
+            Ptr::from_container_type(S.clone()).unwrap()._defl(),
+        ));
+        let null = cast(&ptr_T, &null).expect("a null pointer");
+        assert_eq!(typeOf_const(&null).unwrap(), ptr_T);
+        assert_eq!(null.truthy(), Some(false));
+
+        // "widening to trash", another gc status, and no pointers.
+        let raw = LowLevelType::Struct(Box::new(Struct::new(
+            "R",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        assert_eq!(cast(&ptr_T, &s), None);
+        assert_eq!(cast(&ptr_to(&raw), &s), None);
+        assert_eq!(cast(&LowLevelType::Signed, &s), None);
+        assert_eq!(cast(&ptr_S, &i(3)), None);
+        assert_eq!(cast(&ptr_S, &ConstValue::byte_str("ab")), None);
     }
 
     #[test]

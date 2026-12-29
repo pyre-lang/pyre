@@ -4855,12 +4855,17 @@ impl _interior_ptr {
     }
 
     pub fn _lookup_adtmeth(&self, member_name: &str) -> Result<LowLevelAdtMember, AttributeError> {
-        let ptrtype = LowLevelPointerType::InteriorPtr(self._TYPE());
-        match &self._T {
-            LowLevelType::Struct(t) => t._lookup_adtmeth(member_name, &ptrtype),
-            LowLevelType::Array(t) => t._lookup_adtmeth(member_name, &ptrtype),
-            _ => Err(AttributeError),
+        let adtmeths = match &self._T {
+            LowLevelType::Struct(t) => &t._adtmeths,
+            LowLevelType::Array(t) => &t._adtmeths,
+            _ => return Err(AttributeError),
+        };
+        // `_TYPE` needs the parent, which only a member that exists asks for.
+        if adtmeths.get(member_name).is_none() {
+            return Err(AttributeError);
         }
+        let ptrtype = LowLevelPointerType::InteriorPtr(self._TYPE());
+        lookup_adtmeth_member(adtmeths, member_name, &ptrtype)
     }
 
     /// RPython `_abstract_ptr._fixedlength` (`lltype.py`),
@@ -10224,6 +10229,12 @@ mod tests {
         };
         let raised = orphan.getitem(0).unwrap_err();
         assert!(raised.starts_with("RuntimeError"), "{raised}");
+        // `_TYPE` is read for a member that exists only.
+        let raised = orphan.getattr("zz").unwrap_err();
+        assert!(
+            raised.ends_with(" instance has no field \"zz\""),
+            "{raised}"
+        );
         let get_type = std::panic::AssertUnwindSafe(|| orphan._TYPE());
         assert!(std::panic::catch_unwind(get_type).is_err());
     }

@@ -1255,12 +1255,10 @@ fn eval_llop(
     restype: Option<&LowLevelType>,
 ) -> Option<ConstValue> {
     use crate::translator::rtyper::lltypesystem::opimpl;
-    // Upstream `LLOp.__call__`: ops with `need_result_type = True` receive
-    // RESTYPE as the first argument (`op(RESTYPE, *args)`); the rest fold
-    // from `args` alone. `cast_adr_to_ptr` (`opimpl.py:485`) is the only
-    // ported `need_result_type` op so far.
-    if opname == "cast_adr_to_ptr" {
-        return restype.and_then(|rt| opimpl::op_cast_adr_to_ptr(rt, args));
+    // `LLOp.__call__`: an op with `need_result_type = True` receives RESTYPE
+    // as the first argument; the rest fold from `args` alone.
+    if let Some(f) = opimpl::get_op_impl_with_result_type(opname) {
+        return f(restype?, args);
     }
     opimpl::get_op_impl(opname).and_then(|f| f(args))
 }
