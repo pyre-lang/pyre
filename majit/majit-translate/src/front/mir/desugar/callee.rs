@@ -5524,36 +5524,9 @@ pub(in crate::front::mir) fn is_workspace_index_regular(reg: &RegularCall, llbc:
     if !path.starts_with("pyre_") {
         return false;
     }
-    // `BytesArray::index` / `UnicodeArray::index` stay in this arm.
-    // Their bodies are `&self.as_slice()[i]`, and looking inside hits
-    // the pair-return fallback (`ll_slice_len_slot_new`, then a residual
-    // `as_slice`). The emit substitutes the `block` field
-    // ([`string_array_index_owner`]). `IntArray` / `FloatArray` /
-    // `FixedObjectArray` index `*base().add(i)` and read the receiver.
+    // `IntArray` / `FixedObjectArray` index `*base().add(i)` and read the
+    // receiver.
     true
-}
-
-/// `BytesArray::index` / `UnicodeArray::index` — the workspace read
-/// whose base is the items `block`, not the `{ block, len }` record.
-pub(in crate::front::mir) fn string_array_index_owner(
-    reg: &RegularCall,
-    llbc: &Llbc,
-) -> Option<&'static str> {
-    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-        return None;
-    };
-    let path = llbc.fn_by_id(*id)?.item_meta.name_path_str();
-    let leaf = path.rsplit("::").next().unwrap_or("");
-    if leaf != "index" && leaf != "index_mut" {
-        return None;
-    }
-    if path.contains("::bytes_array::") {
-        Some("BytesArray")
-    } else if path.contains("::unicode_array::") {
-        Some("UnicodeArray")
-    } else {
-        None
-    }
 }
 
 /// The `Vec<T>` index leaf a statically-resolved [`RegularCall`] resolves
@@ -7778,22 +7751,6 @@ pub(in crate::front::mir) fn regular_call_is_core_slice_as_ptr(
     })
 }
 
-/// The two unwrapped-string adapters whose Rust return type is the physical
-/// `*mut PyObjectRef`, while their RPython list item is externally `str` and
-/// internally GCREF.  Keep these out of the generic object-array predicate:
-/// sharing the machine word does not make `[str]` and `[W_Root]` the same
-/// ListDef / ARRAY identity upstream.
-pub(in crate::front::mir) fn regular_call_is_string_items_block_accessor(
-    reg: &RegularCall,
-    llbc: &Llbc,
-) -> bool {
-    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-        return false;
-    };
-    llbc.fn_by_id(*id)
-        .is_some_and(|fd| is_string_array_base_adapter(fd.item_meta.name_path_str()))
-}
-
 /// The [`TyRef`] of a plain-place [`Operand`], or `None` for a
 /// constant.  The borrow tracks the operand, so callers reading a
 /// receiver type from a raw `CallPayload` (the deferred-write liveness
@@ -7846,6 +7803,24 @@ pub(in crate::front::mir) fn is_list_items_elem_ptr_add_parts(
     args_len == 2
         && regular_call_is_ptr_add(reg, llbc)
         && base_ty.is_some_and(|ty| is_object_ref_items_ptr(ty, llbc))
+        && base_local.is_some_and(|base| base_traces_to_items_block_accessor(body, base, llbc))
+        && add_dest_used_only_as_single_deref(llbc, body, dest_local)
+}
+
+/// String-list half of brick 3: the element pointer is a pointer to an rstr
+/// payload ([`is_str_ref_items_ptr`]), read out of an `ItemsBlock`.
+pub(in crate::front::mir) fn is_string_items_elem_ptr_add_parts(
+    reg: &RegularCall,
+    args_len: usize,
+    base_local: Option<usize>,
+    base_ty: Option<&TyRef>,
+    dest_local: usize,
+    body: &Unstructured,
+    llbc: &Llbc,
+) -> bool {
+    args_len == 2
+        && regular_call_is_ptr_add(reg, llbc)
+        && base_ty.is_some_and(|ty| is_str_ref_items_ptr(ty, llbc))
         && base_local.is_some_and(|base| base_traces_to_items_block_accessor(body, base, llbc))
         && add_dest_used_only_as_single_deref(llbc, body, dest_local)
 }
@@ -7906,32 +7881,6 @@ pub(in crate::front::mir) fn regular_call_is_slice_as_ptr(reg: &RegularCall, llb
             "core::slice::<Impl>::as_ptr" | "core::slice::<Impl>::as_mut_ptr"
         )
     })
-}
-
-/// String-list half of brick 3.  The pointee is physically PyObjectRef/GCREF,
-/// but only the two named adapters prove that it is the internal storage of a
-/// `SomeList(SomeString)` rather than a list of W_Root instances.
-pub(in crate::front::mir) fn is_string_items_elem_ptr_add_parts(
-    reg: &RegularCall,
-    args_len: usize,
-    base_local: Option<usize>,
-    base_ty: Option<&TyRef>,
-    dest_local: usize,
-    body: &Unstructured,
-    llbc: &Llbc,
-) -> bool {
-    args_len == 2
-        && regular_call_is_ptr_add(reg, llbc)
-        && base_ty.is_some_and(|ty| is_object_ref_items_ptr(ty, llbc))
-        && base_local.is_some_and(|base| {
-            base_traces_to_items_block_accessor_matching(
-                body,
-                base,
-                llbc,
-                regular_call_is_string_items_block_accessor,
-            )
-        })
-        && add_dest_used_only_as_single_deref(llbc, body, dest_local)
 }
 
 /// Whether MIR local `base` — the receiver of a `*base.add(idx)` over

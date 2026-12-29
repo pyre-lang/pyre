@@ -939,7 +939,7 @@ fn a_constant_offset_bracket_is_scalar_replaced() {
         "w_range_iter_one_arg_new",
         "ll_listslice_inner",
         "ll_listslice_int",
-        "install_ascii_items",
+        "install_storage",
         "format_int_decimal",
     ] {
         assert_no_root_bracket(&lower_named(object_llbc(), name), name, &["base"]);

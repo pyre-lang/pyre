@@ -3871,17 +3871,9 @@ impl<'a> Lowering<'a> {
     }
 
     /// Whether MIR local `base` holds an `ItemsBlock` header: the result of
-    /// `items_block_items_base`, or of `BytesArray::base` /
-    /// `UnicodeArray::base` over the same block. Item 0 is
-    /// `ITEMS_BLOCK_ITEMS_OFFSET` past it.
+    /// `items_block_items_base`. Item 0 is `ITEMS_BLOCK_ITEMS_OFFSET` past it.
     fn local_is_items_block_header(&self, base: usize) -> bool {
         base_traces_to_items_block_accessor(self.body, base, self.llbc)
-            || base_traces_to_items_block_accessor_matching(
-                self.body,
-                base,
-                self.llbc,
-                regular_call_is_string_items_block_accessor,
-            )
     }
 
     /// Item address for `ptr::copy_nonoverlapping`. A
@@ -4401,11 +4393,6 @@ impl<'a> Lowering<'a> {
             kept.insert(id, info);
         }
         self.exception_disc_vars = kept;
-        for (_, var) in &mut self.string_array_view_locals {
-            if let Some(copy) = remap.get(&var.id()) {
-                *var = copy.clone();
-            }
-        }
         for (_, var) in &mut self.numeric_array_view_locals {
             if let Some(copy) = remap.get(&var.id()) {
                 *var = copy.clone();

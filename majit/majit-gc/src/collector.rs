@@ -10653,7 +10653,7 @@ impl MiniMarkGC {
     /// `alloc_varsize_nonmoving_prefer_young`, so production list storage can
     /// carry cards. The sites that owe this call are the item moves in
     /// `pyre_object::listobject`'s `W_ListObject` — `object_insert`,
-    /// `object_remove`, `object_drain` and `object_splice` each shift items
+    /// `object_remove` and `object_drain` each shift items
     /// through `object_array::ll_arraymove_items_block`. `object_reverse`
     /// follows `rlist.py ll_reverse` and stores through
     /// `ll_list_obj_setitem_fast` (`setarrayitem_gc`): the host setter

@@ -8792,33 +8792,6 @@ fn the_two_bricks_agree_on_every_reference_items_base_accessor() {
     assert!(!graph_is_items_block_base_accessor(neighbour_typed));
 }
 
-/// `BytesArray` / `UnicodeArray` methods share `items_block_items_base`
-/// with object lists. The `[PyObject]` call-result narrow must not fire
-/// on those graphs (`SomeString` items, `string_items_elem_ptr_add`).
-#[test]
-fn string_array_graphs_skip_the_object_items_list_narrow() {
-    use super::graph_is_string_items_owner;
-
-    assert!(graph_is_string_items_owner(
-        "pyre_object::bytes_array::<Impl>::push"
-    ));
-    assert!(graph_is_string_items_owner(
-        "pyre_object::bytes_array::<Impl>::set"
-    ));
-    assert!(graph_is_string_items_owner(
-        "pyre_object::unicode_array::<Impl>::set"
-    ));
-    assert!(!graph_is_string_items_owner(
-        "pyre_object::tupleobject::wraptuple"
-    ));
-    assert!(!graph_is_string_items_owner(
-        "pyre_object::listobject::w_list_make_empty"
-    ));
-    assert!(!graph_is_string_items_owner(
-        "pyre_object::my_bytes_array::<Impl>::push"
-    ));
-}
-
 /// Two impls bind the associated type differently. A `TraitImpl` ref
 /// reads that impl's binding; anything else is not unique.
 #[test]

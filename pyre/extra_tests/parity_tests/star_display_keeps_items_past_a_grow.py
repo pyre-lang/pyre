@@ -21,7 +21,7 @@
 # gen_write_barrier_array emit COND_CALL_GC_WB on the SETARRAYITEM array
 # operand. rlist.py ll_setitem_fast / listobject.py
 # AbstractUnwrappedStrategy.setitem is setarrayitem_gc; setslice is items +=
-# [none]*delta then ll_setitem_fast (object_splice / writebarrier_before_move).
+# [none]*delta then ll_setitem_fast.
 # AsciiListStrategy ll_setitem_fast / ll_append is setarrayitem_gc on the
 # erased STR GcArray; list_write_barrier_impl Phase L2 barriers
 # ascii_items.block (incminimark.py write_barrier). assembler.py
@@ -117,7 +117,7 @@ def young_objects_stored_into_an_old_cap7_list_survive_minors():
     # BUILD_LIST 3 + append → object_grow(4) → rlist_overallocate(4)=7.
     ys = [None, None, None]
     ys.append(None)
-    # UserList of 3 then slice-assign 4 is object_splice grow to cap 7.
+    # UserList of 3 then slice-assign 4 grows to cap 7.
     xs = UserList([None, None, None])
     promote()
     kept_ys = None

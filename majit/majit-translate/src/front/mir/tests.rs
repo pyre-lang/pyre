@@ -4005,7 +4005,7 @@ fn orig_list_resize_drops_list_write_barrier() {
             .iter()
             .flat_map(|block| &block.operations)
             .any(|op| match &op.kind {
-                OpKind::FieldWrite { field, .. } => field.name.contains("int_items"),
+                OpKind::FieldWrite { field, .. } => field.name == "items",
                 OpKind::Call {
                     target: CallTarget::FunctionPath { segments, .. },
                     ..
@@ -7720,43 +7720,61 @@ fn through_links(graph: &FunctionGraph, var: &Variable) -> Variable {
 }
 
 /// `switch_to_object_strategy` boxes `i64` items through
-/// `boxed_from_ints(&[i64], ..)`, and `splice_rooted_int_items` calls the `i64`
-/// instance of `donor_slice_aliases_receiver<T>(&[T], &[T])`. Each call passes
-/// the word its callee declares (`callparse.py` `getrinputs`): the address of
-/// the items, annotated as an integer.
+/// `boxed_from_ints(&[i64], ..)`, and `ll_find_char` calls the `u8` instance
+/// of `ll_find_char_loop<C>(&[C], ..)`. Each call passes the word its callee
+/// declares (`callparse.py` `getrinputs`): the address of the items. It is an
+/// integer for `i64` items and the raw `CArrayPtr(Char)` for `u8` items;
+/// `history.py` `getkind` is `'int'` for both.
 #[test]
 fn each_item_slice_call_passes_its_declared_word() {
+    use crate::annotator::model::SomeValue;
     use crate::front::mir::value_type_bank;
     use crate::model::{CallTarget, LinkArg, OpKind};
+    use crate::runtime_names::artifacts::{MAJIT_RLIB_ULLBC, OBJECT_ULLBC};
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
 
-    let Some(object) =
-        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
-    else {
-        return;
+    let integer: fn(&SomeValue) -> bool = |cell| matches!(cell, SomeValue::Integer(_));
+    let raw_chars: fn(&SomeValue) -> bool = |cell| {
+        matches!(cell, SomeValue::Ptr(ptr) if matches!(&ptr.ll_ptrtype.TO,
+            PtrTarget::Array(array) if array.OF == LowLevelType::Char)
+            && ptr.ll_ptrtype._gckind() == GcKind::Raw)
     };
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[object],
-        crate::HostStaticAddrs::default(),
-        &["listobject"],
-        &[
+    for (artifact, module, name, callee_name, declares_items) in [
+        (
+            OBJECT_ULLBC,
+            "listobject",
             "switch_to_object_strategy",
-            "splice_rooted_int_items",
             "boxed_from_ints",
-        ],
-    )
-    .expect("lower the callers and the callee that is not generic");
-    let bookkeeper = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
-    bookkeeper.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
-    let mut lowered = std::collections::BTreeSet::new();
-    for name in ["switch_to_object_strategy", "splice_rooted_int_items"] {
+            integer,
+        ),
+        (
+            MAJIT_RLIB_ULLBC,
+            "rstr",
+            "ll_find_char",
+            "ll_find_char_loop",
+            raw_chars,
+        ),
+    ] {
+        let Some(llbc) = crate::test_support::load_ullbc_if_present(artifact) else {
+            continue;
+        };
+        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+            &[llbc],
+            crate::HostStaticAddrs::default(),
+            &[module],
+            &[name, callee_name],
+        )
+        .unwrap_or_else(|error| panic!("lower {name} and {callee_name}: {error:?}"));
+        let bookkeeper = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        bookkeeper.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
         let graph = program
             .functions
             .iter()
             .find(|function| function.name == name)
             .unwrap_or_else(|| panic!("{name} lowers"))
             .graph();
-        let ops = window_graph_ops(graph);
-        for op in &ops {
+        let mut reached = false;
+        for op in &window_graph_ops(graph) {
             let OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
@@ -7765,12 +7783,7 @@ fn each_item_slice_call_passes_its_declared_word() {
             else {
                 continue;
             };
-            let Some((leaf, callee_name)) = segments.last().and_then(|leaf| {
-                ["boxed_from_ints", "donor_slice_aliases_receiver"]
-                    .into_iter()
-                    .find(|name| leaf.starts_with(name))
-                    .map(|name| (leaf, name))
-            }) else {
+            let Some(leaf) = segments.last().filter(|leaf| leaf.starts_with(callee_name)) else {
                 continue;
             };
             let Some(LinkArg::Value(src)) = args.first() else {
@@ -7782,21 +7795,21 @@ fn each_item_slice_call_passes_its_declared_word() {
                 .iter()
                 .find(|function| function.name == *leaf)
                 .unwrap_or_else(|| panic!("{leaf} lowers"));
-            lowered.insert(callee_name);
+            reached = true;
             let cells = crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells(
                 callee.graph(),
                 Some(&bookkeeper),
             )
             .unwrap_or_else(|error| panic!("{leaf} formals: {error:?}"));
             assert!(
-                matches!(&cells[0], crate::annotator::model::SomeValue::Integer(_))
+                declares_items(&cells[0])
                     && value_type_bank(&passed) == value_type_bank(&ValueType::Unsigned),
                 "{leaf} declares {:?} and receives {passed:?}",
                 cells[0]
             );
         }
+        assert!(reached, "{name} calls {callee_name}");
     }
-    assert_eq!(lowered.len(), 2, "both callees are reached: {lowered:?}");
 }
 
 /// `Rvalue::Len` of leftover `&[u32]` is the pair length word.
@@ -36798,27 +36811,25 @@ fn as_slice_cast_ptr_to_int_operand_is_ptr() {
     }
 }
 
-/// `from_raw_parts(self.base(), len)` over a string array starts at item 0.
-/// `BytesArray::base` / `UnicodeArray::base` lower to the `ItemsBlock`
-/// header, so the pair pointer is `cast_ptr_to_int(header)` plus the items
-/// offset; without the add, item 0 is the `capacity` word.
+/// `from_raw_parts(base, length)` over an Integer / Float list starts at item 0.
+/// `typed_items_block_items_base` lowers to the `TypedItemsBlock` header, so
+/// the pair pointer is `cast_ptr_to_int(header)` plus the items offset;
+/// without the add, item 0 is the `capacity` word.
 #[test]
-fn string_array_slice_pair_pointer_adds_the_items_offset() {
+fn typed_items_slice_pair_pointer_adds_the_items_offset() {
     let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
-    // `ItemsBlock` is `{ capacity: usize, items: [PyObjectRef; 0] }`.
+    // `TypedItemsBlock` is `{ capacity: usize, items: [u64; 0] }`.
     let offset = crate::layout::target_word_size() as i64;
     for name in [
-        "bytes_array::<Impl>::as_slice",
-        "bytes_array::<Impl>::as_mut_slice",
-        "unicode_array::<Impl>::as_slice",
-        "unicode_array::<Impl>::as_mut_slice",
+        "listobject::<Impl>::int_items_as_slice",
+        "listobject::<Impl>::int_items_as_mut_slice",
     ] {
         let graph = crate::test_support::lower_function(llbc, name)
             .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
         let ops = graph_ops(&graph);
         let call = |leaf: &str| {
-            ops.iter().position(|op| {
+            ops.iter().rposition(|op| {
                 matches!(
                     &op.kind,
                     OpKind::Call {
@@ -109673,25 +109684,6 @@ fn try_alloc_bytes_block_recasts_copy_raw_dst_to_gcref() {
 }
 
 #[test]
-fn float_array_block_item_is_float_via_as_slice_spelling() {
-    // Wrapper ITEM is the `as_slice` narrowing (`numeric_array_slice_view_owner`),
-    // not a published `[f64]` row on `FloatArray.block` (that row is
-    // `*mut TypedItemsBlock` → `SomePtr(GcArray(Signed))`).
-    assert_eq!(
-        super::numeric_array_slice_spelling("FloatArray"),
-        Some("[f64]")
-    );
-    assert_eq!(
-        super::numeric_array_slice_spelling("IntArray"),
-        Some("[i64]")
-    );
-    assert_eq!(
-        super::numeric_array_slice_spelling("pyre_object::float_array::FloatArray"),
-        Some("[f64]")
-    );
-}
-
-#[test]
 fn items_block_capacity_on_an_items_block_stays_a_call() {
     let llbc = items_capacity_operand_llbc(&["listobject", "W_ListObject"], "items");
     let graph = lower_interior(&llbc, "read_items_capacity");
@@ -109714,9 +109706,10 @@ fn items_block_capacity_on_an_items_block_stays_a_call() {
     );
 }
 
-/// `w_list_find_or_count_fast` is `items = float_items.as_slice();
-/// stop.min(items.len())`. The as_slice fold used to keep only `block`
-/// (`ll_items`); `items.len()` then became `ll_fixed_length`. Record `l.length` (`ll_length`).
+/// `w_list_find_or_count_fast` is `items = list.float_items_as_slice();
+/// stop.min(items.len())`. The as_slice fold used to keep only the items
+/// (`ll_items`); `items.len()` then became `ll_fixed_length`. Record
+/// `l.length` (`ll_length`).
 #[test]
 fn float_array_slice_len_reads_logical_len() {
     let graph = lower_object_fn("pyre_object::listobject::w_list_find_or_count_fast");
@@ -109725,16 +109718,16 @@ fn float_array_slice_len_reads_logical_len() {
         matches!(
             &op.kind,
             OpKind::FieldRead { field, ty: ValueType::Int, .. }
-                if field.name == "len"
-                    && field.owner_root.as_deref() == Some("FloatArray")
+                if field.name == "length"
+                    && field.owner_root.as_deref() == Some("W_ListObject")
         )
     });
     let has_block = ops.iter().any(|op| {
         matches!(
             &op.kind,
             OpKind::FieldRead { field, .. }
-                if field.name == "block"
-                    && field.owner_root.as_deref() == Some("FloatArray")
+                if field.name == "items"
+                    && field.owner_root.as_deref() == Some("W_ListObject")
         )
     });
     let has_arraylen = ops
@@ -109742,11 +109735,11 @@ fn float_array_slice_len_reads_logical_len() {
         .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
     assert!(
         has_len,
-        "as_slice().len() must read FloatArray.len (ll_length); ops={ops:?}"
+        "as_slice().len() must read W_ListObject.length (ll_length); ops={ops:?}"
     );
     assert!(
         has_block,
-        "as_slice must read FloatArray.block (ll_items); ops={ops:?}"
+        "as_slice must read W_ListObject.items (ll_items); ops={ops:?}"
     );
     assert!(
         !has_arraylen,
@@ -109754,9 +109747,9 @@ fn float_array_slice_len_reads_logical_len() {
     );
 }
 
-/// `float_items.as_slice().to_vec()` is `rlist.py` `ll_copy`: a new list of
+/// `list.float_items_as_slice().to_vec()` is `rlist.py` `ll_copy`: a new list of
 /// `ll_length` items copied from `items[0]` of the GcArray. The length is
-/// `FloatArray.len`, not the capacity of the items block.
+/// `W_ListObject.length`, not the capacity of the items block.
 #[test]
 fn float_array_slice_to_vec_copies_logical_len_items() {
     let graph = lower_object_fn("pyre_object::listobject::temporarily_as_objects");
@@ -109814,9 +109807,9 @@ fn float_array_slice_to_vec_copies_logical_len_items() {
         matches!(
             &length.kind,
             OpKind::FieldRead { field, .. }
-                if field.name == "len" && field.owner_root.as_deref() == Some("FloatArray")
+                if field.name == "length" && field.owner_root.as_deref() == Some("W_ListObject")
         ),
-        "length is FloatArray.len; ops={ops:?}"
+        "length is W_ListObject.length; ops={ops:?}"
     );
     assert!(
         !ops.iter()
@@ -110591,8 +110584,8 @@ fn op_result_value_type(kind: &OpKind) -> Option<ValueType> {
     }
 }
 
-/// `ll_list_ascii_setitem_fast` is `l.ascii_items[index] = item`.
-/// The write must use `ll_items` (`block`), the same base the paired
+/// `ll_list_ascii_setitem_fast` is `l.items[index] = item`.
+/// The write must use `ll_items` (`items`), the same base the paired
 /// read uses (`ll_setitem_fast`).
 #[test]
 fn ascii_setitem_writes_items_block() {
@@ -110635,130 +110628,104 @@ fn ascii_setitem_writes_items_block() {
         Some("GCREF"),
         "ItemsBlock ListDef is erased before the [str] view; ops={ops:?}"
     );
-    let items = match &gcref_op.kind {
-        OpKind::Call { args, .. } => args
+    // The block is `items_block_items_base(l.items)`, the header of `l.items`.
+    let mut items_op = gcref_op;
+    while let OpKind::Call { target, args, .. } = &items_op.kind {
+        assert!(
+            matches!(target, CallTarget::FunctionPath { segments, .. }
+            if matches!(
+                segments.last().map(String::as_str),
+                Some("__cast_instance_intrinsic" | "items_block_items_base")
+            )),
+            "write base is a view of ll_items, got {target:?}"
+        );
+        let source = args
             .first()
             .and_then(LinkArg::as_variable)
-            .unwrap_or_else(|| panic!("GCREF cast needs a value arg; ops={ops:?}")),
-        other => panic!("GCREF erase is a call, got {other:?}"),
-    };
-    let items_op = ops
-        .iter()
-        .find(|op| op.result.as_ref() == Some(items))
-        .unwrap_or_else(|| panic!("write base must be a FieldRead of block; ops={ops:?}"));
+            .unwrap_or_else(|| panic!("a view needs a value arg; ops={ops:?}"));
+        let source = through_links(&graph, source);
+        items_op = ops
+            .iter()
+            .find(|op| op.result.as_ref() == Some(&source))
+            .unwrap_or_else(|| panic!("write base must be a FieldRead of items; ops={ops:?}"));
+    }
     match &items_op.kind {
         OpKind::FieldRead { field, .. } => {
-            assert_eq!(field.name, "block", "write base is ll_items; ops={ops:?}");
+            assert_eq!(field.name, "items", "write base is ll_items; ops={ops:?}");
             assert_eq!(
                 field.owner_root.as_deref(),
-                Some("UnicodeArray"),
-                "ascii items live in UnicodeArray; ops={ops:?}"
+                Some("listobject::W_ListObject"),
+                "ascii items live in the list's one slot; ops={ops:?}"
             );
         }
-        other => panic!("write base must be FieldRead block, got {other:?}"),
+        other => panic!("write base must be FieldRead items, got {other:?}"),
     }
 }
 
-/// Positive: `ll_list_bytes_getitem_fast` is `l.bytes_items[index]`.
+/// `ll_list_bytes_getitem_fast` / `ll_list_ascii_getitem_fast` are `l.items[index]`.
 /// The shared `ItemsBlock` intern is `SomeList` of `PyObject`; a direct
 /// `[str]` narrow would pass that ListDef through (`cast_instance_intrinsic`
 /// list arm) and wrap would see `String ∪ Instance(PyObject)`. Erase to
 /// GCREF first, project `[str]`, then recast the element to `"str"`
 /// (`rlist.py` `AbstractBaseListRepr.recast`).
 #[test]
-fn bytes_getitem_erases_items_block_list_before_str_view() {
-    let graph = lower_object_fn("pyre_object::listobject::ll_list_bytes_getitem_fast");
-    let ops = graph_ops(&graph);
-    let read = ops.iter().find_map(|op| match &op.kind {
-        OpKind::ArrayRead {
-            base,
-            item_ty: ValueType::Str,
-            array_type_id: Some(array_type_id),
-            array: _,
-            ..
-        } if array_type_id == super::STRING_GCREF_GCARRAY_TYPE_ID => {
-            Some((base, op.result.as_ref()))
-        }
-        _ => None,
-    });
-    let Some((base, result)) = read else {
-        panic!("bytes getitem must emit getarrayitem on [str]; ops={ops:?}");
-    };
-    let producer = ops
-        .iter()
-        .find(|op| op.result.as_ref() == Some(base))
-        .unwrap_or_else(|| panic!("ArrayRead base must be defined; ops={ops:?}"));
-    assert_eq!(
-        crate::model::cast_instance_root(&producer.kind),
-        Some("[str]"),
-        "read base is the [str] view; ops={ops:?}"
-    );
-    let gcref = match &producer.kind {
-        OpKind::Call { args, .. } => args
-            .first()
-            .and_then(LinkArg::as_variable)
-            .unwrap_or_else(|| panic!("[str] cast needs a value arg; ops={ops:?}")),
-        other => panic!("[str] narrow is a call, got {other:?}"),
-    };
-    let gcref_op = ops
-        .iter()
-        .find(|op| op.result.as_ref() == Some(gcref))
-        .unwrap_or_else(|| panic!("[str] operand must be defined; ops={ops:?}"));
-    assert_eq!(
-        crate::model::cast_instance_root(&gcref_op.kind),
-        Some("GCREF"),
-        "ItemsBlock ListDef is erased before the [str] view; ops={ops:?}"
-    );
-    assert!(
-        result.is_some_and(|loaded| ops.iter().any(|op| {
-            crate::model::cast_instance_root(&op.kind) == Some("str")
-                && matches!(
-                    &op.kind,
-                    OpKind::Call { args, .. }
-                        if args.first().and_then(LinkArg::as_variable) == Some(loaded)
-                )
-        })),
-        "getitem recasts the GCREF word onto str; ops={ops:?}"
-    );
-}
-
-/// `boxed_from_bytes` / `boxed_from_ascii` index a host slice whose element
-/// is a pointer to the rstr value. The pointer-word storage is internal; the
-/// projected item remains `SomeString`, as in
-/// `rlist.py` `AbstractBaseListRepr.recast`.
-#[test]
-fn raw_string_pointer_slice_index_preserves_string_item() {
+fn string_getitem_erases_items_block_list_before_str_view() {
     for name in [
-        "pyre_object::listobject::boxed_from_bytes",
-        "pyre_object::listobject::boxed_from_ascii",
+        "pyre_object::listobject::ll_list_bytes_getitem_fast",
+        "pyre_object::listobject::ll_list_ascii_getitem_fast",
     ] {
         let graph = lower_object_fn(name);
         let ops = graph_ops(&graph);
+        let read = ops.iter().find_map(|op| match &op.kind {
+            OpKind::ArrayRead {
+                base,
+                item_ty: ValueType::Str,
+                array_type_id: Some(array_type_id),
+                array: _,
+                ..
+            } if array_type_id == super::STRING_GCREF_GCARRAY_TYPE_ID => {
+                Some((base, op.result.as_ref()))
+            }
+            _ => None,
+        });
+        let Some((base, result)) = read else {
+            panic!("{name} must emit getarrayitem on [str]; ops={ops:?}");
+        };
+        let producer = ops
+            .iter()
+            .find(|op| op.result.as_ref() == Some(base))
+            .unwrap_or_else(|| panic!("ArrayRead base must be defined; ops={ops:?}"));
+        assert_eq!(
+            crate::model::cast_instance_root(&producer.kind),
+            Some("[str]"),
+            "read base is the [str] view; ops={ops:?}"
+        );
+        let gcref = match &producer.kind {
+            OpKind::Call { args, .. } => args
+                .first()
+                .and_then(LinkArg::as_variable)
+                .unwrap_or_else(|| panic!("[str] cast needs a value arg; ops={ops:?}")),
+            other => panic!("[str] narrow is a call, got {other:?}"),
+        };
+        let gcref_op = ops
+            .iter()
+            .find(|op| op.result.as_ref() == Some(gcref))
+            .unwrap_or_else(|| panic!("[str] operand must be defined; ops={ops:?}"));
+        assert_eq!(
+            crate::model::cast_instance_root(&gcref_op.kind),
+            Some("GCREF"),
+            "ItemsBlock ListDef is erased before the [str] view; ops={ops:?}"
+        );
         assert!(
-            ops.iter().any(|op| {
+            result.is_some_and(|loaded| ops.iter().any(|op| {
                 crate::model::cast_instance_root(&op.kind) == Some("str")
                     && matches!(
                         &op.kind,
-                        OpKind::Call {
-                            result_ty: ValueType::Str,
-                            args,
-                            ..
-                        } if args.first().and_then(LinkArg::as_variable).is_some_and(|item| {
-                            ops.iter().any(|producer| {
-                                producer.result.as_ref() == Some(item)
-                                    && matches!(
-                                        &producer.kind,
-                                        OpKind::Call {
-                                            target: CallTarget::FunctionPath { segments, .. },
-                                            result_ty: ValueType::Ref(None),
-                                            ..
-                                        } if segments.last().is_some_and(|s| s == "ll_slice_getitem_fast_r")
-                                    )
-                            })
-                        })
+                        OpKind::Call { args, .. }
+                            if args.first().and_then(LinkArg::as_variable) == Some(loaded)
                     )
-            }),
-            "{name} must recast its reference-word item to SomeString; ops={ops:?}"
+            })),
+            "getitem recasts the GCREF word onto str; ops={ops:?}"
         );
     }
 }
@@ -113348,24 +113315,24 @@ fn result_unwrap_or_predicate_rejects_other_owners_and_leaves() {
     )));
 }
 
-/// `BytesArray::len_relaxed` is `rlist.py` `ll_length`: `return l.length`.
+/// `W_ListObject::length_relaxed` is `rlist.py` `ll_length`: `return l.length`.
 /// A Relaxed load of that Signed word is the field read
 /// (`jtransform.py` `_handle_list_call` `list.int_len`).
 #[test]
-fn bytes_array_len_relaxed_lowers_to_length_field() {
+fn list_length_relaxed_lowers_to_length_field() {
     use crate::model::OpKind;
     let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
-    let graph = crate::test_support::lower_function(llbc, "bytes_array::<Impl>::len_relaxed")
-        .expect("lower BytesArray::len_relaxed");
+    let graph = crate::test_support::lower_function(llbc, "listobject::<Impl>::length_relaxed")
+        .expect("lower W_ListObject::length_relaxed");
     let saw = graph.blocks.iter().any(|block| {
         block.operations.iter().any(|op| {
             matches!(
                 &op.kind,
-                OpKind::FieldRead { field, .. } if field.name == "len"
+                OpKind::FieldRead { field, .. } if field.name == "length"
             )
         })
     });
-    assert!(saw, "len_relaxed must read the length word: {graph:#?}");
+    assert!(saw, "length_relaxed must read the length word: {graph:#?}");
 }
 
 /// `W_BytesIO::getsize` is `rStringIO.py` `StringIO.getsize`.

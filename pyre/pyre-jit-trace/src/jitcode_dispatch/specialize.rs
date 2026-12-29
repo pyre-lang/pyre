@@ -4751,9 +4751,9 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
 /// `list_strategy_for` / `w_list_new` does at runtime, so the traced object
 /// matches the strategy the blackhole rebuilds on deopt:
 ///   * `list_strategy_for` → Integer AND every element an exact
-///     `W_IntObject` → Integer (`int_items` typed block, elements unboxed
+///     `W_IntObject` → Integer (`GcArray(Signed)` block, elements unboxed
 ///     via `walker_unbox_int`);
-///   * → Float → Float (`float_items` typed block, strict `W_FloatObject`
+///   * → Float → Float (`GcArray(Float)` block, strict `W_FloatObject`
 ///     elements only, so exact-type by construction);
 ///   * → Object → Object (boxed refs into an `ItemsBlock`).
 ///
@@ -4949,8 +4949,6 @@ pub(crate) fn try_walker_specialize_newlist<Sym: WalkSym>(
                 &mut *ctx.trace_ctx,
                 &raws,
                 crate::state::int_gcarray_descr(),
-                crate::descr::list_int_items_len_descr(),
-                crate::descr::list_int_items_block_descr(),
                 ListStrategy::Integer,
             )
         }
@@ -4981,8 +4979,6 @@ pub(crate) fn try_walker_specialize_newlist<Sym: WalkSym>(
                 &mut *ctx.trace_ctx,
                 &raws,
                 crate::state::float_gcarray_descr(),
-                crate::descr::list_float_items_len_descr(),
-                crate::descr::list_float_items_block_descr(),
                 ListStrategy::Float,
             )
         }
@@ -6335,7 +6331,7 @@ const BINARY_OP_DESCENT: HelperDescent = HelperDescent {
 /// bracket (`w_range_iter_one_arg_new`), so the walk never sees `push_roots`.
 /// List copy walks `ll_listslice_inner` → `ll_listslice_{int,float,items}`
 /// (`rlist.py ll_listslice_startstop`): `newlist(length)` becomes `new_array`,
-/// `list.int_items` a getfield, `list.ll_arraycopy` `OS_ARRAYCOPY` as CallN.
+/// `list.items` a getfield, `list.ll_arraycopy` `OS_ARRAYCOPY` as CallN.
 /// `w_list_adopt_int_items` is `from_storage_and_strategy` (`instantiate` plus
 /// field stores): `malloc_typed_managed` so `fuse_boxing_alloc` records
 /// `new_with_vtable` + `setfield_gc`.
@@ -17898,6 +17894,97 @@ fn walker_guard_exact_str<Sym: WalkSym>(
     )
 }
 
+/// Exact lists, and `None` or exact `int` slice parts: `__index__` and
+/// `__iter__` of anything else run Python, which a walk that then declines
+/// would have run twice.
+///
+/// # Safety
+/// Every argument must be a live object.
+unsafe fn setslice_operands_run_no_python(
+    list: pyre_object::PyObjectRef,
+    parts: &[pyre_object::PyObjectRef],
+    value: pyre_object::PyObjectRef,
+) -> bool {
+    unsafe {
+        pyre_object::is_exact_list(list)
+            && pyre_object::is_exact_list(value)
+            && parts.iter().all(|&w_part| {
+                pyre_object::is_none(w_part)
+                    || (pyre_object::is_int(w_part)
+                        && pyre_object::is_exact_builtin_instance(w_part))
+            })
+    }
+}
+
+/// STORE_SLICE: walk `runtime_ops::store_slice_values`.
+///
+/// `STORE_SUBSCR` over the slice `BUILD_SLICE` made (`pyopcode.py`): the
+/// slice object is virtual, and `listobject.py descr_setitem` is recorded
+/// down to `strategy.setslice`. Not a spec-fold row.
+const STORE_SLICE_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::runtime_ops::store_slice_values",
+    decline_tag: "STORE-SLICE-SUBWALK",
+};
+
+/// Walk `store_slice_values` for `list[start:stop] = list`. Other operands
+/// keep the residual ([`setslice_operands_run_no_python`]).
+pub(crate) fn try_walker_orthodox_store_slice<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    r_args: &[OpRef],
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    let &[list_op, start_op, stop_op, value_op] = r_args else {
+        return Ok(None);
+    };
+    let (Some(list_obj), Some(start_obj), Some(stop_obj), Some(value_obj)) = (
+        walker_concrete_ref_object(ctx, list_op),
+        walker_concrete_ref_object(ctx, start_op),
+        walker_concrete_ref_object(ctx, stop_op),
+        walker_concrete_ref_object(ctx, value_op),
+    ) else {
+        return Ok(None);
+    };
+    if !unsafe { setslice_operands_run_no_python(list_obj, &[start_obj, stop_obj], value_obj) }
+        || take_operator_residual_decline::<Sym>(op_pc)
+    {
+        return Ok(None);
+    }
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &STORE_SLICE_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    walker_guard_exact_instance(
+        ctx,
+        op_pc,
+        list_op,
+        &pyre_object::pyobject::LIST_TYPE as *const _ as i64,
+        pyre_object::pyobject::get_instantiate(&pyre_object::pyobject::LIST_TYPE),
+    )?;
+    run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
+        &[],
+        &[
+            (list_op, list_obj),
+            (start_op, start_obj),
+            (stop_op, stop_obj),
+            (value_op, value_obj),
+        ],
+        &[],
+        dst,
+        dst_bank,
+        &STORE_SLICE_DESCENT,
+        None,
+    )
+}
+
 /// STORE_SUBSCR of a list slice: walk `baseobjspace::setitem_list_slice`.
 ///
 /// `listobject.py descr_setitem` is recorded down to `_base_setslice`, whose
@@ -17909,9 +17996,7 @@ const SETSLICE_DESCENT: HelperDescent = HelperDescent {
 
 /// Walk `setitem_list_slice` for `list[slice] = list`.
 ///
-/// Only exact lists, and `None` or exact `int` slice parts: `__index__` and
-/// `__iter__` of anything else run Python, which a walk that then declines
-/// would have run twice. Those sites keep the residual.
+/// Other operands keep the residual ([`setslice_operands_run_no_python`]).
 pub(crate) fn try_walker_orthodox_setslice<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -17931,16 +18016,16 @@ pub(crate) fn try_walker_orthodox_setslice<Sym: WalkSym>(
         return Ok(None);
     };
     let admitted = unsafe {
-        let part = |w_part: pyre_object::PyObjectRef| {
-            pyre_object::is_none(w_part)
-                || (pyre_object::is_int(w_part) && pyre_object::is_exact_builtin_instance(w_part))
-        };
-        pyre_object::is_exact_list(list_obj)
-            && pyre_object::is_slice(key_obj)
-            && pyre_object::is_exact_list(value_obj)
-            && part(pyre_object::w_slice_get_start(key_obj))
-            && part(pyre_object::w_slice_get_stop(key_obj))
-            && part(pyre_object::w_slice_get_step(key_obj))
+        pyre_object::is_slice(key_obj)
+            && setslice_operands_run_no_python(
+                list_obj,
+                &[
+                    pyre_object::w_slice_get_start(key_obj),
+                    pyre_object::w_slice_get_stop(key_obj),
+                    pyre_object::w_slice_get_step(key_obj),
+                ],
+                value_obj,
+            )
     };
     if !admitted || take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);

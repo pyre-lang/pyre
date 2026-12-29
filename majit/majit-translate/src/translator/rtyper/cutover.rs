@@ -30681,7 +30681,7 @@ mod tests {
             &[object],
             crate::HostStaticAddrs::default(),
             &["listobject"],
-            &["switch_to_object_strategy", "int_or_float_encode_ints"],
+            &["switch_to_object_strategy", "w_list_getitems_int"],
         )
         .expect("lower the i64 Vec producers");
         let producer = |name: &str, helper: &str| {
@@ -30707,7 +30707,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} calls {helper}"))
         };
         let copied = producer("switch_to_object_strategy", "ll_slice_to_vec_signed_i");
-        let reserved = producer("int_or_float_encode_ints", "ll_vec_newlist_hint_i");
+        let reserved = producer("w_list_getitems_int", "ll_vec_newlist_hint_i");
         let expected = rust_vec_lltype(&LowLevelType::Signed);
         assert_eq!(copied.concretetype(), Some(expected.clone()));
         assert_eq!(reserved.concretetype(), Some(expected));

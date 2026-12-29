@@ -945,19 +945,15 @@ pub fn emit_instance_inline(
 ///     `pyobject_gcarray_descr` is byte-compatible with the runtime
 ///     `ItemsBlock` (both read `ITEMS_BLOCK_TOKEN`).
 ///   - `length` = `items.len()`.
-///   - `strategy` = `Object` (0). The inactive typed blocks are cleared by the
-///     GC rewriter and their lengths are stored as zero; the explicit stores
-///     keep the heap cache and optimizer field model in agreement.
+///   - `strategy` = `Object` (0).
 ///
 /// A `BUILD_LIST` caller must restrict to Object-strategy-eligible args
 /// (non-empty AND not all-int AND not all-float), since an app-level list
-/// picks its representation from the element types and the typed Integer /
-/// Float and Bytes strategies use their typed storage with `items` null.
+/// picks its representation from the element types and the Integer / Float and
+/// Bytes strategies store another array type in `items`.
 pub fn emit_object_list_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
     use crate::descr::{
-        list_ascii_items_len_descr, list_bytes_items_len_descr, list_float_items_len_descr,
-        list_int_items_len_descr, list_items_descr, list_length_descr, list_strategy_descr,
-        w_list_size_descr,
+        list_items_descr, list_length_descr, list_strategy_descr, w_list_size_descr,
     };
     use crate::state::pyobject_gcarray_descr;
 
@@ -993,18 +989,6 @@ pub fn emit_object_list_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
     let length_idx = length_descr.index();
     ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, len_ref], length_descr);
     ctx.heapcache_setfield_cached(list, length_idx, len_ref);
-
-    let zero = ctx.const_int(0);
-    for inactive_len_descr in [
-        list_int_items_len_descr(),
-        list_float_items_len_descr(),
-        list_bytes_items_len_descr(),
-        list_ascii_items_len_descr(),
-    ] {
-        let inactive_len_idx = inactive_len_descr.index();
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, zero], inactive_len_descr);
-        ctx.heapcache_setfield_cached(list, inactive_len_idx, zero);
-    }
 
     let items_descr = list_items_descr();
     let items_idx = items_descr.index();
@@ -1045,19 +1029,14 @@ pub fn emit_rlist_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
 /// wrapper; a zero-argument constructor stores the 0-length array from
 /// [`emit_rlist_inline`].
 ///
-/// `items` and the typed `int_items` / `float_items` / `bytes_items` blocks
-/// stay null because
-/// they are GC-pointer fields of the size descr, so `rewrite.py:498-504
-/// clear_gc_fields` zeroes them behind the `NewWithVtable`.  `length` gets no
+/// `items` stays null because it is a GC-pointer field of the size descr, so
+/// `rewrite.py clear_gc_fields` zeroes it behind the `NewWithVtable`.  `length` gets no
 /// such pending zero — the recycled nursery bytes a `CALL_MALLOC_NURSERY`
 /// hands back are not zero-filled (`incminimark.py:211 malloc_zero_filled =
 /// False`) — so it is stored explicitly here, as `rlist.py ll_newlist` does.
 /// OptVirtualize folds the whole wrapper when the list never escapes.
 pub fn emit_empty_list_inline(ctx: &mut TraceCtx) -> OpRef {
-    use crate::descr::{
-        list_ascii_items_len_descr, list_bytes_items_len_descr, list_float_items_len_descr,
-        list_int_items_len_descr, list_length_descr, list_strategy_descr, w_list_size_descr,
-    };
+    use crate::descr::{list_length_descr, list_strategy_descr, w_list_size_descr};
 
     let list = ctx.record_op_with_descr(OpCode::NewWithVtable, &[], w_list_size_descr());
     ctx.heap_cache_mut().new_object(list);
@@ -1067,17 +1046,6 @@ pub fn emit_empty_list_inline(ctx: &mut TraceCtx) -> OpRef {
     let length_idx = length_descr.index();
     ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, zero], length_descr);
     ctx.heapcache_setfield_cached(list, length_idx, zero);
-
-    for inactive_len_descr in [
-        list_int_items_len_descr(),
-        list_float_items_len_descr(),
-        list_bytes_items_len_descr(),
-        list_ascii_items_len_descr(),
-    ] {
-        let inactive_len_idx = inactive_len_descr.index();
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, zero], inactive_len_descr);
-        ctx.heapcache_setfield_cached(list, inactive_len_idx, zero);
-    }
 
     let strategy_const = ctx.const_int(pyre_object::listobject::ListStrategy::Empty as i64);
     let strategy_descr = list_strategy_descr();
@@ -1167,30 +1135,23 @@ pub fn emit_object_tuple_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
 /// Emit inline Integer / Float-strategy `W_ListObject` creation: a typed
 /// length-prefixed backing block (`NewArray` + per-element `SetarrayitemGc`)
 /// holding the already-unboxed machine values in `raws`, then the
-/// `W_ListObject` wrapper (`NewWithVtable` + `strategy` / `int_items.len` /
-/// `int_items.block` — or the `float_items` pair — `SetfieldGc`).  Mirrors the
+/// `W_ListObject` wrapper (`NewWithVtable` + `strategy` / `length` / `items`
+/// `SetfieldGc`).  Mirrors the
 /// Integer / Float arm of `listobject.rs::w_list_new` (`IntArray::from_vec` /
 /// `FloatArray::from_vec`), so OptVirtualize can fold the whole list (wrapper +
 /// block) when it never escapes — the orthodox `newlist` shape
 /// (`rlist.py ll_newlist`, two mallocs).
 ///
-/// The typed strategy keeps `length = 0` and `items = null`
-/// (`w_list_new_with_strategy` non-Object arm): `length` is stored explicitly
-/// and the GC rewriter clears `items`. `items_len_descr` / `items_block_descr`
-/// select the `int_items` / `float_items` sub-struct fields and `array_descr`
-/// the matching `int_gcarray_descr` / `float_gcarray_descr`. Caller must have
-/// guarded + unboxed each element into `raws` already.
+/// `array_descr` is the matching `int_gcarray_descr` / `float_gcarray_descr`.
+/// Caller must have guarded + unboxed each element into `raws` already.
 pub fn emit_typed_list_inline(
     ctx: &mut TraceCtx,
     raws: &[OpRef],
     array_descr: majit_ir::DescrRef,
-    items_len_descr: majit_ir::DescrRef,
-    items_block_descr: majit_ir::DescrRef,
     strategy: pyre_object::listobject::ListStrategy,
 ) -> OpRef {
     use crate::descr::{
-        list_ascii_items_len_descr, list_bytes_items_len_descr, list_float_items_len_descr,
-        list_int_items_len_descr, list_length_descr, list_strategy_descr, w_list_size_descr,
+        list_items_descr, list_length_descr, list_strategy_descr, w_list_size_descr,
     };
 
     let len = raws.len();
@@ -1220,34 +1181,22 @@ pub fn emit_typed_list_inline(
     let list = ctx.record_op_with_descr(OpCode::NewWithVtable, &[], w_list_size_descr());
     ctx.heap_cache_mut().new_object(list);
 
-    // Step 4 — initialize every scalar field, then install the active typed
-    // storage. The pointer fields are cleared by the GC rewriter.
-    let zero = ctx.const_int(0);
-    for scalar_descr in [
-        list_length_descr(),
-        list_int_items_len_descr(),
-        list_float_items_len_descr(),
-        list_bytes_items_len_descr(),
-        list_ascii_items_len_descr(),
-    ] {
-        let scalar_idx = scalar_descr.index();
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, zero], scalar_descr);
-        ctx.heapcache_setfield_cached(list, scalar_idx, zero);
-    }
-
+    // Step 4 — strategy / length / items SetfieldGc.
     let strategy_const = ctx.const_int(strategy as i64);
     let strategy_descr = list_strategy_descr();
     let strategy_idx = strategy_descr.index();
     ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, strategy_const], strategy_descr);
     ctx.heapcache_setfield_cached(list, strategy_idx, strategy_const);
 
-    let items_len_idx = items_len_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, len_ref], items_len_descr);
-    ctx.heapcache_setfield_cached(list, items_len_idx, len_ref);
+    let length_descr = list_length_descr();
+    let length_idx = length_descr.index();
+    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, len_ref], length_descr);
+    ctx.heapcache_setfield_cached(list, length_idx, len_ref);
 
-    let items_block_idx = items_block_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, block], items_block_descr);
-    ctx.heapcache_setfield_cached(list, items_block_idx, block);
+    let items_descr = list_items_descr();
+    let items_idx = items_descr.index();
+    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, block], items_descr);
+    ctx.heapcache_setfield_cached(list, items_idx, block);
 
     list
 }
@@ -1264,148 +1213,50 @@ pub fn emit_promote_empty_list_inline(
     list_op: OpRef,
     strategy: pyre_object::listobject::ListStrategy,
 ) {
-    use crate::descr::{
-        list_ascii_items_block_descr, list_ascii_items_len_descr, list_float_items_block_descr,
-        list_float_items_len_descr, list_int_items_block_descr, list_int_items_len_descr,
-        list_items_descr, list_length_descr, list_strategy_descr,
-    };
+    use crate::descr::{list_items_descr, list_length_descr, list_strategy_descr};
     use crate::state::{float_gcarray_descr, int_gcarray_descr, pyobject_gcarray_descr};
+    use pyre_object::listobject::ListStrategy;
 
     let cap_ref = ctx.const_int(4);
     let zero_ref = ctx.const_int(0);
 
-    match strategy {
-        pyre_object::listobject::ListStrategy::Integer => {
-            let array_descr = int_gcarray_descr();
-            let block = ctx.record_op_with_descr(OpCode::NewArray, &[cap_ref], array_descr);
-            ctx.heap_cache_mut().new_array(block, cap_ref, true);
-
-            let strategy_const = ctx.const_int(strategy as i64);
-            let strategy_descr = list_strategy_descr();
-            let strategy_idx = strategy_descr.index();
-            ctx.record_op_with_descr(
-                OpCode::SetfieldGc,
-                &[list_op, strategy_const],
-                strategy_descr,
-            );
-            ctx.heapcache_setfield_cached(list_op, strategy_idx, strategy_const);
-
-            let items_len_descr = list_int_items_len_descr();
-            let items_len_idx = items_len_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, zero_ref], items_len_descr);
-            ctx.heapcache_setfield_cached(list_op, items_len_idx, zero_ref);
-
-            let items_block_descr = list_int_items_block_descr();
-            let items_block_idx = items_block_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, block], items_block_descr);
-            ctx.heapcache_setfield_cached(list_op, items_block_idx, block);
-            let cap_idx = crate::descr::items_block_capacity_descr().index();
-            ctx.heapcache_setfield_cached(block, cap_idx, cap_ref);
+    // Erased `STR` pointers share the object ItemsBlock shape, so an Ascii
+    // block is `NewArrayClear` (null spare slots) like the Object one.
+    let (new_array, array_descr) = match strategy {
+        ListStrategy::Integer => (OpCode::NewArray, int_gcarray_descr()),
+        ListStrategy::Float => (OpCode::NewArray, float_gcarray_descr()),
+        ListStrategy::Object | ListStrategy::Ascii => {
+            (OpCode::NewArrayClear, pyobject_gcarray_descr())
         }
-        pyre_object::listobject::ListStrategy::Float => {
-            let array_descr = float_gcarray_descr();
-            let block = ctx.record_op_with_descr(OpCode::NewArray, &[cap_ref], array_descr);
-            ctx.heap_cache_mut().new_array(block, cap_ref, true);
+        // The specialized first-append path admits Integer, Float, Ascii,
+        // or Object. Exact bytes are declined before this emitter;
+        // IntOrFloat is reached later by a numeric strategy transition.
+        // BaseRangeListStrategy append materialises first, so compact
+        // range storage cannot enter this Empty-to-typed emitter.
+        ListStrategy::Empty
+        | ListStrategy::Size
+        | ListStrategy::SimpleRange
+        | ListStrategy::Range
+        | ListStrategy::IntOrFloat
+        | ListStrategy::Bytes
+        | ListStrategy::CPy => return,
+    };
+    let block = ctx.record_op_with_descr(new_array, &[cap_ref], array_descr);
+    ctx.heap_cache_mut().new_array(block, cap_ref, true);
 
-            let strategy_const = ctx.const_int(strategy as i64);
-            let strategy_descr = list_strategy_descr();
-            let strategy_idx = strategy_descr.index();
-            ctx.record_op_with_descr(
-                OpCode::SetfieldGc,
-                &[list_op, strategy_const],
-                strategy_descr,
-            );
-            ctx.heapcache_setfield_cached(list_op, strategy_idx, strategy_const);
-
-            let items_len_descr = list_float_items_len_descr();
-            let items_len_idx = items_len_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, zero_ref], items_len_descr);
-            ctx.heapcache_setfield_cached(list_op, items_len_idx, zero_ref);
-
-            let items_block_descr = list_float_items_block_descr();
-            let items_block_idx = items_block_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, block], items_block_descr);
-            ctx.heapcache_setfield_cached(list_op, items_block_idx, block);
-            let cap_idx = crate::descr::items_block_capacity_descr().index();
-            ctx.heapcache_setfield_cached(block, cap_idx, cap_ref);
-        }
-        pyre_object::listobject::ListStrategy::Object => {
-            let array_descr = pyobject_gcarray_descr();
-            let block = ctx.record_op_with_descr(OpCode::NewArrayClear, &[cap_ref], array_descr);
-            ctx.heap_cache_mut().new_array(block, cap_ref, true);
-
-            let strategy_const = ctx.const_int(strategy as i64);
-            let strategy_descr = list_strategy_descr();
-            let strategy_idx = strategy_descr.index();
-            ctx.record_op_with_descr(
-                OpCode::SetfieldGc,
-                &[list_op, strategy_const],
-                strategy_descr,
-            );
-            ctx.heapcache_setfield_cached(list_op, strategy_idx, strategy_const);
-
-            let length_descr = list_length_descr();
-            let length_idx = length_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, zero_ref], length_descr);
-            ctx.heapcache_setfield_cached(list_op, length_idx, zero_ref);
-
-            let items_descr = list_items_descr();
-            let items_idx = items_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, block], items_descr);
-            ctx.heapcache_setfield_cached(list_op, items_idx, block);
-        }
-        pyre_object::listobject::ListStrategy::Ascii => {
-            // Erased `STR` pointers share the object ItemsBlock shape, so the
-            // block is `NewArrayClear` (null spare slots), not an unboxed
-            // int/float array. Header `length` / `items` stay 0 / null; the
-            // live length is `ascii_items.len`.
-            let array_descr = pyobject_gcarray_descr();
-            let block = ctx.record_op_with_descr(OpCode::NewArrayClear, &[cap_ref], array_descr);
-            ctx.heap_cache_mut().new_array(block, cap_ref, true);
-
-            let strategy_const = ctx.const_int(strategy as i64);
-            let strategy_descr = list_strategy_descr();
-            let strategy_idx = strategy_descr.index();
-            ctx.record_op_with_descr(
-                OpCode::SetfieldGc,
-                &[list_op, strategy_const],
-                strategy_descr,
-            );
-            ctx.heapcache_setfield_cached(list_op, strategy_idx, strategy_const);
-
-            let items_len_descr = list_ascii_items_len_descr();
-            let items_len_idx = items_len_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, zero_ref], items_len_descr);
-            ctx.heapcache_setfield_cached(list_op, items_len_idx, zero_ref);
-
-            let items_block_descr = list_ascii_items_block_descr();
-            let items_block_idx = items_block_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, block], items_block_descr);
-            ctx.heapcache_setfield_cached(list_op, items_block_idx, block);
-        }
-        pyre_object::listobject::ListStrategy::Empty
-        | pyre_object::listobject::ListStrategy::Size
-        | pyre_object::listobject::ListStrategy::SimpleRange
-        | pyre_object::listobject::ListStrategy::Range
-        | pyre_object::listobject::ListStrategy::IntOrFloat
-        | pyre_object::listobject::ListStrategy::Bytes
-        | pyre_object::listobject::ListStrategy::CPy => {
-            // The specialized first-append path admits Integer, Float, Ascii,
-            // or Object. Exact bytes are declined before this emitter;
-            // IntOrFloat is reached later by a numeric strategy transition.
-            // BaseRangeListStrategy append materialises first, so compact
-            // range storage cannot enter this Empty-to-typed emitter.
-            debug_assert!(matches!(
-                strategy,
-                pyre_object::listobject::ListStrategy::Empty
-                    | pyre_object::listobject::ListStrategy::Size
-                    | pyre_object::listobject::ListStrategy::SimpleRange
-                    | pyre_object::listobject::ListStrategy::Range
-                    | pyre_object::listobject::ListStrategy::IntOrFloat
-                    | pyre_object::listobject::ListStrategy::Bytes
-                    | pyre_object::listobject::ListStrategy::CPy
-            ));
-        }
+    let strategy_const = ctx.const_int(strategy as i64);
+    for (descr, value) in [
+        (list_strategy_descr(), strategy_const),
+        (list_length_descr(), zero_ref),
+        (list_items_descr(), block),
+    ] {
+        let index = descr.index();
+        ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, value], descr);
+        ctx.heapcache_setfield_cached(list_op, index, value);
+    }
+    if matches!(strategy, ListStrategy::Integer | ListStrategy::Float) {
+        let cap_idx = crate::descr::items_block_capacity_descr().index();
+        ctx.heapcache_setfield_cached(block, cap_idx, cap_ref);
     }
 }
 

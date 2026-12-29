@@ -203,15 +203,13 @@ fn list_wb_records_before_invalidate<Sym: WalkSym>(
 /// so `CondCallGcWb` on the array.
 ///
 /// Emit the array half only on the Object arm. `list_write_barrier_impl`
-/// Phase L2 barriers `list_gc_ref_items_block` (Object `items`, Ascii
-/// `ascii_items.block`, Bytes `bytes_items.block`) when the block is
-/// non-null and GC-owned. VOID install paths (Empty/Integer) and an
-/// empty Ascii/Bytes list leave that block null.
+/// Phase L2 barriers `list_gc_ref_items_block` (`items` of an Object, Ascii
+/// or Bytes list) when the block is non-null and GC-owned. An Empty list has
+/// no block, and the block of an Integer or Float list holds no references.
 /// `assembler.py` `_write_barrier_fastpath` does `TEST8` at
 /// `base + jit_wb_if_flag_byteofs` with no null check (aarch64
 /// `emit_write_barrier_fastpath_for_base` `LDRB` the same), so a
-/// Getfield of `items` / `ascii_items.block` / `bytes_items.block` that
-/// is not on the Object arm must not be barred.
+/// Getfield of `items` that is not on the Object arm must not be barred.
 fn record_list_and_items_cond_call_gc_wb<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     list_op: OpRef,
@@ -12934,6 +12932,18 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
                 op.pc
             );
         }
+    }
+
+    // STORE_SLICE walks `runtime_ops::store_slice_values`: the slice object
+    // and `space.setitem` down to the strategy's `setslice`.
+    if ctx.is_authoritative_executor
+        && dst_bank == 'v'
+        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::StoreSlice
+        && let Some(outcome) = try_walker_orthodox_store_slice(ctx, op.pc, &r_args, dst, dst_bank)?
+    {
+        fbw_mark_foriter_body_effect_since_consume();
+        fbw_bump_executed_effect("store_slice_descent");
+        return Ok((outcome, op.next_pc));
     }
 
     // GET_ITER records `W_Range.descr_iter` (`RANGE_ITER_DESCENT`) for

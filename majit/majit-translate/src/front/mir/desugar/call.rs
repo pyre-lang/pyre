@@ -790,10 +790,7 @@ impl<'a> Lowering<'a> {
         // accessor (`regular_call_is_items_block_accessor`); brick 3's
         // `[PyObject]` list spelling is that ARRAY's identity.
         let items_block_items_list_root = match &call.func {
-            CallFunc::Regular(reg)
-                if regular_call_is_items_block_accessor(reg, self.llbc)
-                    && !graph_is_string_items_owner(&self.graph.name) =>
-            {
+            CallFunc::Regular(reg) if regular_call_is_items_block_accessor(reg, self.llbc) => {
                 object_ref_items_list_root(&call.dest.ty, self.llbc)
                     .or_else(|| object_ref_items_list_root(dest_class_ty, self.llbc))
                     .or_else(|| Some("[PyObject]".to_string()))
@@ -1705,16 +1702,6 @@ impl<'a> Lowering<'a> {
                 raw_scalar_spills.push(spill);
             }
         }
-        let first_arg_is_string_array_view = args.first().is_some_and(|arg| {
-            self.string_array_view_locals.iter().any(|(local, _)| {
-                self.local_var
-                    .get(*local)
-                    .and_then(Option::as_ref)
-                    .and_then(|current| current.one().ok())
-                    .is_some_and(|current| current == *arg)
-            })
-        });
-
         let class = call.func.classify();
         // A STR view is one word, so `pair_lens` is empty. Rewrite to
         // `same_as` after Result-scope / combinator capture so identity
@@ -4277,9 +4264,9 @@ impl<'a> Lowering<'a> {
                 // second element on.  A translated `Vec<String>` is that
                 // built list (`translated_str_vec_index` below) and mints
                 // `STRING_GCREF_GCARRAY_TYPE_ID` without asking here.  The
-                // managed `GcArray(GCREF)` items view — the other container
-                // that IS one word per item — carries its own proof
-                // (`first_arg_is_string_array_view`).  Routing a host
+                // managed `GcArray(GCREF)` of a string list — the other
+                // container that IS one word per item — is read through
+                // [`Self::is_string_items_elem_ptr_add`].  Routing a host
                 // container through the same `[str]` identity would also
                 // alias it into that array's `_cache_array` slot.
                 let element_spelling = element_scalar;
@@ -4401,7 +4388,7 @@ impl<'a> Lowering<'a> {
                 // ([`narrow_item_array_type_id`]); a `Vec<u8>` read strides by
                 // 8 without it.
                 let index_element = index_leg.then(|| {
-                    if first_arg_is_string_array_view || translated_str_vec_index {
+                    if translated_str_vec_index {
                         return (
                             ValueType::Str,
                             Some(STRING_GCREF_GCARRAY_TYPE_ID.to_string()),
@@ -4626,11 +4613,6 @@ impl<'a> Lowering<'a> {
                     } else {
                         args[0].clone()
                     };
-                    // `BytesArray::index` / `UnicodeArray::index` are
-                    // `&self.as_slice()[i]`. Reading the `{ block, len }`
-                    // record is `getitem_SomeInstance`. `ll_items` reads
-                    // `block`; the items are `GcArray(GCREF)`.
-                    let string_index_owner = string_array_index_owner(&reg, self.llbc);
                     // A trait-associated `Index::Output` can stay a TypeVar
                     // in this call's destination even though the workspace
                     // gate has resolved the concrete receiver. In that case
@@ -4643,17 +4625,15 @@ impl<'a> Lowering<'a> {
                     // string root is identity on an already-String operand
                     // and dest-Str of Instance. A class root would drop
                     // `Str`.
-                    let item_narrow_root = if string_index_owner.is_some()
-                        || first_arg_is_string_array_view
-                        || array_type_id.as_deref() == Some(STRING_GCREF_GCARRAY_TYPE_ID)
-                    {
-                        Some("str".to_string())
-                    } else {
-                        result_narrow_root.clone().or_else(|| {
-                            (array_type_id.as_deref() == Some(OBJECT_REF_GCARRAY_TYPE_ID))
-                                .then(|| "PyObject".to_string())
-                        })
-                    };
+                    let item_narrow_root =
+                        if array_type_id.as_deref() == Some(STRING_GCREF_GCARRAY_TYPE_ID) {
+                            Some("str".to_string())
+                        } else {
+                            result_narrow_root.clone().or_else(|| {
+                                (array_type_id.as_deref() == Some(OBJECT_REF_GCARRAY_TYPE_ID))
+                                    .then(|| "PyObject".to_string())
+                            })
+                        };
                     // `ll_setitem_fast` stores the item and does not read the
                     // old one. A write-only `index_mut` emits no `list.getitem`
                     // / `ArrayRead` and no element constant. The alias still
@@ -4669,8 +4649,7 @@ impl<'a> Lowering<'a> {
                     let mut res = self
                         .graph
                         .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                    let element_is_pointer_word = string_index_owner.is_none()
-                        && self.var_tracks_pointer_word_array(&args[0]);
+                    let element_is_pointer_word = self.var_tracks_pointer_word_array(&args[0]);
                     if !write_only && (element_is_pointer_word || element_is_niche_option) {
                         self.pointer_word_vars.insert(res.clone());
                     }
@@ -4683,18 +4662,6 @@ impl<'a> Lowering<'a> {
                         .as_ref()
                         .map(|item| item.word_value_type())
                         .unwrap_or_else(|| item_ty.clone());
-                    let (array_base, item_ty, array_type_id) = if let Some(owner) =
-                        string_index_owner
-                    {
-                        let view = self.emit_string_array_items_view(bb_id, args[0].clone(), owner);
-                        (
-                            view,
-                            ValueType::Str,
-                            Some(STRING_GCREF_GCARRAY_TYPE_ID.to_string()),
-                        )
-                    } else {
-                        (array_base, item_ty, array_type_id)
-                    };
                     if !write_only {
                         let read = match rust_vec_header {
                             Some(kind) => OpKind::Call {
@@ -4753,7 +4720,6 @@ impl<'a> Lowering<'a> {
                             array_type_id,
                             rust_vec: rust_vec_header,
                             list_root: None,
-                            items_owner: string_index_owner,
                             no_element: write_only,
                         },
                     );
@@ -4799,47 +4765,38 @@ impl<'a> Lowering<'a> {
                 // pointer-walking callers (`object_insert` / `_remove` /
                 // `_splice`) keep their `add` and fall to the legacy
                 // walker.
-                // `BytesArray::base` / `UnicodeArray::base` address the same
-                // physical `ItemsBlock` as the object arm below, but PyPy's
-                // `BytesListStrategy` and `AsciiListStrategy` expose an
-                // RPython `str` item.  `rmodel.externalvsinternal` stores that
-                // GC pointer as GCREF; it does not erase the ListDef's
-                // external SomeString annotation.  Recover `[str]` here so
-                // getitem/setitem use StringRepr at the graph boundary and
-                // GCRefRepr only inside the ARRAY.
-                if let Some((item_ty, array_type_id)) = self.string_items_elem_ptr_add(
+                //
+                // A string list stores the same block, but its item is `str`:
+                // `getarrayitem` reads the GCREF word and `rlist.py`
+                // `AbstractBaseListRepr.recast` casts it back. The base is
+                // erased before the `[str]` view, so the two item types never
+                // share a ListDef.
+                if self.is_string_items_elem_ptr_add(
                     &reg,
                     args.len(),
                     &arg_locals,
                     first_arg_ty.as_ref(),
                     dest_local,
                 ) {
-                    let base = self
-                        .narrow_value_to_instance_root(
-                            bb_id,
-                            args[0].clone().into(),
-                            &array_type_id,
-                        )
-                        .as_variable()
-                        .expect("a materialized string-items base stays a Variable")
-                        .clone();
+                    let array_type_id = STRING_GCREF_GCARRAY_TYPE_ID.to_string();
+                    let base = self.narrow_gcref_items_to_str_list(bb_id, args[0].clone());
                     let res = self
                         .graph
                         .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                     self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                         result: Some(res.clone()),
                         kind: OpKind::ArrayRead {
-                            base: base.clone(),
+                            base,
                             index: args[1].clone(),
-                            item_ty: item_ty.clone(),
-                            array_type_id: Some(array_type_id.clone()),
-                            array: None,
+                            item_ty: ValueType::Str,
                             nolength: crate::front::typestr::nolength_from_array_type_id(Some(
-                                array_type_id.as_str(),
+                                &array_type_id,
                             )),
                             gckind: crate::front::typestr::gckind_from_array_type_id(Some(
-                                array_type_id.as_str(),
+                                &array_type_id,
                             )),
+                            array_type_id: Some(array_type_id.clone()),
+                            array: None,
                             pure: false,
                             taken_by_address: false,
                         },
@@ -4848,19 +4805,24 @@ impl<'a> Lowering<'a> {
                         dest_local,
                         IndexElemAlias {
                             base_local: arg_locals.first().copied().flatten(),
-                            base_var: base,
+                            base_var: args[0].clone(),
                             index_local: arg_locals.get(1).copied().flatten(),
                             index_var: args[1].clone(),
                             captured_operands: false,
-                            item_ty,
+                            item_ty: ValueType::Str,
                             array_type_id: Some(array_type_id),
                             rust_vec: None,
                             list_root: None,
-                            items_owner: None,
                             no_element: false,
                         },
                     );
-                    self.local_var[dest_local] = Some(LocalValue::One(res));
+                    let item =
+                        self.narrow_value_to_instance_root(bb_id, LinkArg::Value(res), "str");
+                    self.local_var[dest_local] = Some(LocalValue::One(
+                        item.as_variable()
+                            .expect("a string getitem stays a Variable")
+                            .clone(),
+                    ));
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
                     self.graph.set_goto(bb_id, target_bb, link_args);
@@ -4921,7 +4883,6 @@ impl<'a> Lowering<'a> {
                             array_type_id: Some(OBJECT_REF_GCARRAY_TYPE_ID.to_string()),
                             rust_vec: None,
                             list_root,
-                            items_owner: None,
                             no_element: false,
                         },
                     );
@@ -5008,7 +4969,6 @@ impl<'a> Lowering<'a> {
                             array_type_id: Some(array_type_id),
                             rust_vec: None,
                             list_root: None,
-                            items_owner: None,
                             no_element: false,
                         },
                     );
@@ -5101,7 +5061,6 @@ impl<'a> Lowering<'a> {
                             array_type_id: Some(array_type_id),
                             rust_vec: None,
                             list_root: None,
-                            items_owner: None,
                             no_element: false,
                         },
                     );
@@ -5232,7 +5191,6 @@ impl<'a> Lowering<'a> {
                             array_type_id: Some(OBJECT_REF_GCARRAY_TYPE_ID.to_string()),
                             rust_vec: None,
                             list_root: None,
-                            items_owner: None,
                             no_element: false,
                         },
                     );
@@ -5258,9 +5216,7 @@ impl<'a> Lowering<'a> {
                 // list root is `[T]` from the stored value's `*mut T`
                 // (`object_stored_ptr_items_list_root`); the stored
                 // value is narrowed to `T`
-                // (`object_stored_ptr_class_root`). String-item
-                // owners skip the base unerase
-                // (`graph_is_string_items_owner`). The header-flag
+                // (`object_stored_ptr_class_root`). The header-flag
                 // test and the barrier call in its body are the GC
                 // transform's work; the backend rewrite re-inserts
                 // the conditional barrier in front of the store
@@ -5269,18 +5225,14 @@ impl<'a> Lowering<'a> {
                 // block. A value operand whose type does not resolve
                 // leaves the call in place.
                 if args.len() == 3 && self.is_items_block_set_ref_call(&reg) {
-                    let string_owner = graph_is_string_items_owner(&self.graph.name);
                     let const_value_ty = arg_operands
                         .get(2)
                         .and_then(|op| const_operand_tyref(op, self.llbc));
                     let value_ty = third_arg_ty.as_ref().or(const_value_ty.as_ref());
                     let value_root =
                         value_ty.and_then(|ty| object_stored_ptr_class_root(ty, self.llbc));
-                    let list_root = if string_owner {
-                        None
-                    } else {
-                        value_ty.and_then(|ty| object_stored_ptr_items_list_root(ty, self.llbc))
-                    };
+                    let list_root =
+                        value_ty.and_then(|ty| object_stored_ptr_items_list_root(ty, self.llbc));
                     if let Some(value_root) = value_root.as_deref() {
                         let base = match list_root.as_deref() {
                             Some(root) => self.unerase_object_strategy_items_block(
@@ -6449,34 +6401,9 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                // `BytesArray::as_slice` / `UnicodeArray::as_slice` are the
-                // Rust fat-slice spelling around RPython's `ll_items(l)`.
-                // Their caller keeps the separate logical `l.length`; the
-                // one-word translated value is therefore the backing
-                // `GcArray(GCREF)`, with its external item kept as `str`.
-                // Fold only these two adapter bodies: an arbitrary
-                // `from_raw_parts(base, logical_len)` cannot discard its
-                // second word.
-                if args.len() == 2 && self.is_string_array_view_from_raw_parts(&reg) {
-                    let view =
-                        LinkArg::Value(self.narrow_gcref_items_to_str_list(bb_id, args[0].clone()));
-                    self.local_var[dest_local] = Some(LocalValue::One(
-                        view.as_variable()
-                            .expect("a string-items view stays a Variable")
-                            .clone(),
-                    ));
-                    // The dropped second word IS `l.length`; keep it so a
-                    // `Rvalue::Len` over the view answers with it.
-                    self.record_string_array_view_len(dest_local, args[1].clone());
-                    let target_bb = self.block_id[target];
-                    let link_args = self.edge_args(mir_bb, target)?;
-                    self.graph.set_goto(bb_id, target_bb, link_args);
-                    return Ok(());
-                }
                 // Body-side twin of [`Self::numeric_array_slice_view_owner`]:
-                // `from_raw_parts(self.base(), self.len())` inside
-                // `IntArray` / `FloatArray` `as_slice`. The second word is
-                // `l.length` (`ll_length`).
+                // the `from_raw_parts` inside those accessors. The second
+                // word is `l.length` (`ll_length`).
                 if args.len() == 2
                     && let Some(root) = self.numeric_array_view_from_raw_parts_root(&reg)
                 {
@@ -7609,13 +7536,9 @@ impl<'a> Lowering<'a> {
                 // applies to the same receiver: `is_object_array_set_ref_call`
                 // gives `set_ref` an `ArrayWrite`, and the workspace `Index`
                 // interception gives `index` / `index_mut` an
-                // `ArrayRead` / `ArrayWrite`.  The length-prefixed siblings
-                // `IntArray` / `FloatArray` are the nested
-                // `W_ListObject.int_items` / `float_items` structs
-                // (`rlist.py` LIST `("length", Signed)`); `is_container_len`
-                // reads that word as a `FieldRead`, matching
-                // `jtransform.py` `_handle_list_call` `list.int_len` →
-                // `getfield_gc_i(l, int_items.len)`.
+                // `ArrayRead` / `ArrayWrite`.  `IntArray` is a
+                // `{ block, len }` record; `is_container_len` reads that
+                // word as a `FieldRead`.
                 if args.len() == 1 && self.is_object_array_len(&reg) {
                     let res = self
                         .graph
@@ -7646,7 +7569,7 @@ impl<'a> Lowering<'a> {
                 // list annotation.  Same routing
                 // [`is_concrete_iter_constructor`] gives the container
                 // `iter`.
-                // `IntArray::len` / `FloatArray::len` are the same call:
+                // `IntArray::len` is the same call:
                 // the receiver is the `{ block, len }` struct, so `__len`
                 // becomes `getattr("__len__")`. [`Self::is_container_len`]
                 // emits the `FieldRead` of `len` (`typed_array_len_owner`)
@@ -7728,11 +7651,11 @@ impl<'a> Lowering<'a> {
                             result_ty: ValueType::Int,
                         }
                     } else if let Some(owner) = self.typed_array_len_owner(&reg) {
-                        // Nested `IntArray` / `FloatArray` is the LIST
-                        // GcStruct's `length` word (`rlist.py`), not a
+                        // The `IntArray` record's `len` is the LIST
+                        // `length` word (`rlist.py`); the record is not a
                         // `SomeList`.  `__len` on that struct is
                         // `getattr(__len__)` on a classdef with no such
-                        // method (`ll_list_int_length`); the word is
+                        // method; the word is
                         // `getfield_gc_i` of `len`.  Signed, matching
                         // `("length", Signed)` and `getfield_gc_i`.
                         OpKind::FieldRead {
@@ -7859,41 +7782,13 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                // `BytesArray::as_slice` / `UnicodeArray::as_slice` expose
-                // the backing items field, not the enclosing `{ block, len }`
-                // storage record.  This is RPython `ll_items(l)`: read the
-                // `block` field and project it to the logical `[str]` array
-                // before the consumer's getitem.  The caller's explicit
-                // `self.len` check remains the logical-length guard.
-                if args.len() == 1
-                    && let Some(owner) = self.string_array_slice_view_owner(&reg)
-                {
-                    let view = LinkArg::Value(self.emit_string_array_items_view(
-                        bb_id,
-                        args[0].clone(),
-                        owner,
-                    ));
-                    let logical_len =
-                        self.emit_string_array_len_read(bb_id, args[0].clone(), owner);
-                    self.local_var[dest_local] = Some(LocalValue::One(
-                        view.as_variable()
-                            .expect("a string-items view stays a Variable")
-                            .clone(),
-                    ));
-                    // Same pairing as the `from_raw_parts` fold above: the
-                    // view is the header, `l.length` is its own field.
-                    self.record_string_array_view_len(dest_local, logical_len);
-                    let target_bb = self.block_id[target];
-                    let link_args = self.edge_args(mir_bb, target)?;
-                    self.graph.set_goto(bb_id, target_bb, link_args);
-                    return Ok(());
-                }
-                // `IntArray::as_slice` / `FloatArray::as_slice` are
-                // `from_raw_parts(self.base(), self.len())`. The receiver
-                // is the `{ block, len }` struct, so aliasing it makes the
-                // following index `getitem_SomeInstance`. Read `block` and
-                // narrow it to `[i64]` / `[f64]`, the GcArray the
-                // unwrapped push sites write. Record `l.length` so a
+                // `IntArray::as_slice` and
+                // `W_ListObject::{int,float}_items_as_slice` are
+                // `from_raw_parts(base, length)`. The receiver is the
+                // record that holds the array, so aliasing it makes the
+                // following index `getitem_SomeInstance`. Read the array
+                // field and narrow it to `[i64]` / `[f64]`, the GcArray the
+                // unwrapped push sites write. Record the length field so a
                 // length read of the view is `ll_length`, not
                 // `ll_fixed_length` of the items block.
                 if args.len() == 1

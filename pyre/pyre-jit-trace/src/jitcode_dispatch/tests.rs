@@ -18951,10 +18951,8 @@ fn append_journal_rollback_rewinds_object_length() {
     let _test_gil = crate::TestGilGuard::acquire();
     // #171 object-append: the orthodox fold journals object-strategy
     // appends through the SAME `FBW_LIST_EFFECT_JOURNAL` as the int spec, so a
-    // non-commit rollback must rewind the strategy-correct length — the
-    // `W_ListObject.length` header (`ll_list_obj_set_len`), not
-    // `int_items.len`.  Rewinding via the int leaf would leave the object
-    // header grown (legacy replay double-appends) and trip the
+    // non-commit rollback must rewind `W_ListObject.length` through the
+    // object leaf (`ll_list_obj_set_len`).  The int leaf trips the
     // `w_list_int_set_len` strategy assert.
     use pyre_object::listobject::{w_list_can_append_without_realloc, w_list_len};
     use pyre_object::{w_list_append, w_none};

@@ -1613,7 +1613,7 @@ impl CodeWriter {
         // block (one block per former call) without being threaded along the
         // linear chain between them.  Without threading the colourer sees no
         // interference between two values simultaneously live across such a
-        // chain (e.g. `w_list_append`'s `length` from `int_items.len` and
+        // chain (e.g. `w_list_append`'s `length` from `W_ListObject.length` and
         // `capacity` from the backing block's `capacity` header, both live
         // into the `int_lt` capacity check) and aliases them to one register
         // — the body miscompiles to `int_lt(cap, cap)` and always takes the resize

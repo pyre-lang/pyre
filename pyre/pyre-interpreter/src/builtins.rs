@@ -30930,7 +30930,7 @@ mod tests {
                 pyre_object::listobject::ListStrategy::Ascii
             );
             pyre_object::listobject::w_list_delslice(list, 1, 2);
-            pyre_object::listobject::w_list_setslice(list, 1, 1, donor).unwrap();
+            crate::baseobjspace::list_setslice(list, 1, 1, 0, donor).unwrap();
             assert!(sort_ascii_list_storage(list, false));
             assert_eq!(
                 pyre_object::w_str_get_wtf8(
@@ -30963,7 +30963,7 @@ mod tests {
             );
 
             let empty = pyre_object::w_list_new(Vec::new());
-            pyre_object::listobject::w_list_setslice(empty, 0, 0, list).unwrap();
+            crate::baseobjspace::list_setslice(empty, 0, 1, 0, list).unwrap();
             assert_eq!(
                 (*(empty as *const pyre_object::listobject::W_ListObject)).strategy,
                 pyre_object::listobject::ListStrategy::Ascii

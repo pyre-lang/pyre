@@ -3406,6 +3406,9 @@ fn caller_non_call_operand_count(
         // `[value, obj, key]`. `opcode_store_subscr` pops key, obj, then
         // value, so `value` is the deepest of the three.
         pyre_interpreter::Instruction::StoreSubscr => 3,
+        // `[value, obj, start, stop]`. `store_slice` pops stop, start, obj,
+        // then value, so `value` is the deepest of the four.
+        pyre_interpreter::Instruction::StoreSlice => 4,
         // `[global_super, cls, self]`. `load_super_attr_with` pops self,
         // cls, then global_super, so `global_super` is the deepest of the
         // three.
