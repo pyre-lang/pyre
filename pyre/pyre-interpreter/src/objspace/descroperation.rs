@@ -2966,7 +2966,74 @@ fn compare_tuples(a: PyObjectRef, b: PyObjectRef, op: CompareOp) -> Option<bool>
     })
 }
 
-/// Element `eq_w` for two tuples, after [`compare_tuples`] declined.
+/// `tupleobject.py _unroll_condition_cmp`, for [`make_tuple_comparison!`].
+fn unroll_condition_cmp(a: PyObjectRef, b: PyObjectRef) -> bool {
+    pyre_object::tupleobject::unroll_condition(a) || pyre_object::tupleobject::unroll_condition(b)
+}
+
+/// `tupleobject.py _make_tuple_comparison(name)`: one `_compare_tuples` per
+/// ordering, `getattr(space, name)` and `getattr(operator, name)` both fixed by
+/// the operator.
+///
+/// `tolist` answers a `W_TupleObject`'s own `wrappeditems`; the specialised
+/// classes wrap their slots into a fresh list, which a trace that looks inside
+/// keeps virtual.
+macro_rules! make_tuple_comparison {
+    ($name:ident, $op:ident, $sizes:tt) => {
+        #[majit_macros::look_inside_iff(unroll_condition_cmp)]
+        fn $name(a: PyObjectRef, b: PyObjectRef) -> PyResult {
+            // `transform.py insert_ll_stackcheck` runs on the graphs of the
+            // call cycle nested tuples close, after the codewriter has read
+            // them: a jitcode has no stack check.
+            if !majit_rlib::jit::we_are_jitted() {
+                crate::stack_check::stack_check()?;
+            }
+            unsafe {
+                let mut b = b;
+                let mut items1 =
+                    pyre_object::with_roots!(b => w_tuple_tolist(a)) as PyObjectRef;
+                if items1.is_null() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+                let mut items2 =
+                    pyre_object::with_roots!(items1 => w_tuple_tolist(b)) as PyObjectRef;
+                if items2.is_null() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+                let len1 = items_block_capacity(items1 as *mut ItemsBlock);
+                let len2 = items_block_capacity(items2 as *mut ItemsBlock);
+                let ncmp = if len1 < len2 { len1 } else { len2 };
+                // Search for the first index where items are different.
+                let mut p = 0usize;
+                while p < ncmp {
+                    let w_item1 = items_block_get_ref(items1 as *mut ItemsBlock, p);
+                    let w_item2 = items_block_get_ref(items2 as *mut ItemsBlock, p);
+                    let equal = pyre_object::with_roots!(items1, items2 => {
+                        crate::baseobjspace::eq_w(w_item1, w_item2)
+                    })?;
+                    if !equal {
+                        return compare(
+                            items_block_get_ref(items1 as *mut ItemsBlock, p),
+                            items_block_get_ref(items2 as *mut ItemsBlock, p),
+                            CompareOp::$op,
+                        );
+                    }
+                    p += 1;
+                }
+                // No more items to compare -- compare sizes.
+                Ok(w_bool_from(len1 $sizes len2))
+            }
+        }
+    };
+}
+
+make_tuple_comparison!(tuple_descr_lt, Lt, <);
+make_tuple_comparison!(tuple_descr_le, Le, <=);
+make_tuple_comparison!(tuple_descr_gt, Gt, >);
+make_tuple_comparison!(tuple_descr_ge, Ge, >=);
+
+/// Element `eq_w` for `==` / `!=` of two tuples, after [`compare_tuples`]
+/// declined.
 ///
 /// `a` and `b` stay published for the whole walk. `w_tuple_getitem`
 /// boxes an `_ii` / `_ff` payload, so each element is published in its
@@ -2981,53 +3048,32 @@ fn compare_tuples_general(
 ) -> Result<PyObjectRef, PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[a, b]);
-    if matches!(op, CompareOp::Eq | CompareOp::Ne)
-        && let Some(equal) =
-            unsafe { specialised_tuple_oo_eq(roots.get(base), roots.get(base + 1))? }
-    {
-        let equal = if matches!(op, CompareOp::Ne) {
-            !equal
-        } else {
-            equal
-        };
-        return Ok(w_bool_from(equal));
+    // `descr_ne` is `negate(descr_eq)`.
+    let negate = matches!(op, CompareOp::Ne);
+    if let Some(equal) = unsafe { specialised_tuple_oo_eq(roots.get(base), roots.get(base + 1))? } {
+        return Ok(w_bool_from(equal != negate));
     }
     let la = unsafe { w_tuple_len(roots.get(base)) };
     let lb = unsafe { w_tuple_len(roots.get(base + 1)) };
     // `tupleobject.py _descr_eq`: `if lgt1 != lgt2: return space.w_False`
-    // before any item `eq_w`; `descr_ne` is `negate(descr_eq)`.
-    if matches!(op, CompareOp::Eq | CompareOp::Ne) && la != lb {
-        return Ok(w_bool_from(matches!(op, CompareOp::Ne)));
+    // before any item `eq_w`.
+    if la != lb {
+        return Ok(w_bool_from(negate));
     }
-    let min_len = la.min(lb);
-    for i in 0..min_len {
+    for i in 0..la {
         let ea = unsafe { w_tuple_getitem(roots.get(base), i as i64) }.unwrap_or(PY_NULL);
         let ea_scope = pyre_object::gc_roots::push_roots();
         let ea_at = ea_scope.pin_roots(&[ea]);
         let eb = unsafe { w_tuple_getitem(roots.get(base + 1), i as i64) }.unwrap_or(PY_NULL);
         let pair_scope = pyre_object::gc_roots::push_roots();
         let pair_at = pair_scope.pin_roots(&[ea_scope.get(ea_at), eb]);
-        // `_compare_tuples`: `if not space.eq_w(items1[p], items2[p]):
-        //     return getattr(space, name)(items1[p], items2[p])`
+        // `_descr_eq` returns false at the first element `eq_w` rejects. A
+        // second element compare would call `__ne__`.
         if !crate::baseobjspace::eq_w(pair_scope.get(pair_at), pair_scope.get(pair_at + 1))? {
-            // `tupleobject.py _descr_eq` returns false at the first element
-            // `eq_w` rejects, and `descr_ne` is `negate(descr_eq)`. A second
-            // element compare would call `__ne__`. Ordering still asks the
-            // elements (`_compare_tuples`).
-            if matches!(op, CompareOp::Eq | CompareOp::Ne) {
-                return Ok(w_bool_from(matches!(op, CompareOp::Ne)));
-            }
-            return compare(pair_scope.get(pair_at), pair_scope.get(pair_at + 1), op);
+            return Ok(w_bool_from(negate));
         }
     }
-    Ok(w_bool_from(match op {
-        CompareOp::Lt => la < lb,
-        CompareOp::Le => la <= lb,
-        CompareOp::Gt => la > lb,
-        CompareOp::Ge => la >= lb,
-        CompareOp::Eq => la == lb,
-        CompareOp::Ne => la != lb,
-    }))
+    Ok(w_bool_from(!negate))
 }
 
 /// `specialisedtupleobject.py descr_eq` for two `W_SpecialisedTupleObject_oo`.
@@ -7059,10 +7105,10 @@ pub fn compare_slot(a: PyObjectRef, b: PyObjectRef, op: CompareOp) -> PyResult {
     // or the leaf is only reachable from [`compare_slot_rest`] and never
     // becomes a jitcode.  Every layout that iterates stays in
     // [`compare_slot_rest`].
-    // Tuple comparison stays there: the container cycle's stack check is the
-    // first thing `compare_slot_rest` does, and a tuple arm ahead of that
-    // check would recurse through `compare_tuples` with no guard.  Short
-    // tuple equality is folded in the tracer instead.
+    // Tuple equality stays there: the container cycle's stack check is the
+    // first thing `compare_slot_rest` does, and an equality arm ahead of that
+    // check would recurse through `compare_tuples` with no guard.  The tuple
+    // orderings carry their own check and their own `look_inside_iff`.
     unsafe {
         if is_int_like(a) && is_int_like(b) {
             return match op {
@@ -7158,6 +7204,15 @@ pub fn compare_slot(a: PyObjectRef, b: PyObjectRef, op: CompareOp) -> PyResult {
                 CompareOp::Ne => a.descr_ne(b),
             }));
         }
+        if is_tuple(a) && is_tuple(b) {
+            match op {
+                CompareOp::Lt => return tuple_descr_lt(a, b),
+                CompareOp::Le => return tuple_descr_le(a, b),
+                CompareOp::Gt => return tuple_descr_gt(a, b),
+                CompareOp::Ge => return tuple_descr_ge(a, b),
+                CompareOp::Eq | CompareOp::Ne => {}
+            }
+        }
     }
     compare_slot_rest(a, b, op)
 }
@@ -7215,7 +7270,7 @@ fn compare_slot_rest(mut a: PyObjectRef, mut b: PyObjectRef, op: CompareOp) -> P
                 CompareOp::Ne => a.descr_ne(b),
             }));
         }
-        // Tuple lexicographic comparison — PyPy: tupleobject.py descr_lt / _eq / etc.
+        // tupleobject.py `_descr_eq`; [`compare_slot`] answered the orderings.
         // Kept behind this function's stack check: nested tuples re-enter
         // `compare` → `compare_slot` → here, and that is the container cycle.
         if is_tuple(a) && is_tuple(b) {
