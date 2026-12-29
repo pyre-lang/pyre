@@ -11445,7 +11445,7 @@ pub(crate) mod tests {
         let dest_lltype = r_result.lowleveltype().clone();
         *hop.r_result.borrow_mut() = Some(r_result);
 
-        let _out = rtype_cast_instance_intrinsic(&hop, &HashMap::new())
+        let out = rtype_cast_instance_intrinsic(&hop, &HashMap::new())
             .expect("Raw → unrelated Raw")
             .expect("force_cast result");
         let ops = hop.llops.borrow();
@@ -11456,6 +11456,7 @@ pub(crate) mod tests {
             "unrelated raw structs emit one force_cast, ops={opnames:?}"
         );
         assert_eq!(ops.ops[0].opname, "force_cast");
+        assert_eq!(out, ops.ops[0].result);
         let Hlvalue::Variable(produced) = &ops.ops[0].result else {
             panic!(
                 "force_cast result is a Variable, got {:?}",

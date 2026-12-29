@@ -437,18 +437,28 @@ pub fn harvest_immutable_fields_from_llbcs(
 /// getgcflavor` / `classdesc.py ClassDesc.get_param`).
 const ALLOC_FLAVOR_PREFIX: &str = "_alloc_flavor_";
 
+/// Marker-const prefix for `rffi.COpaquePtr(name)` (`rffi.py`). The
+/// const value is the TypeDecl's full `name_path`; the leaf after this
+/// prefix is not the identity (`Context` is shared by several types).
+const COPAQUE_PREFIX: &str = "_copaque_";
+
 /// Build the set of structs whose `_alloc_flavor_<Struct>` marker is
-/// `"raw"`.
+/// `"raw"`, and of TypeDecls named by a `_copaque_` marker.
 ///
-/// Each marker is resolved to the struct `TypeDecl` in the same `Llbc`
-/// whose name-path leaf (generics stripped) equals the marker's struct
-/// name. One candidate, or the unique candidate in the marker's own
-/// module, is the identity; several distinct candidates panic as a
-/// marker encoding drift. The stored string is the class intern key
-/// `canonical_struct_name` of the crate-stripped TypeDecl path, the
-/// same key `Bookkeeper::stamp_raw_alloc_flavor` receives.
-/// `rclass.py getgcflavor` / `classdesc.py ClassDesc.get_param` read
-/// `_alloc_flavor_` off that classdesc.
+/// Each `_alloc_flavor_` marker is resolved to the struct `TypeDecl` in
+/// the same `Llbc` whose name-path leaf (generics stripped) equals the
+/// marker's struct name. One candidate, or the unique candidate in the
+/// marker's own module, is the identity; several distinct candidates
+/// panic as a marker encoding drift.
+///
+/// Each `_copaque_` identity is [`harvest_copaque_identities_from_llbcs`].
+///
+/// The stored string is the class intern key `canonical_struct_name` of
+/// the crate-stripped TypeDecl path, the same key
+/// `Bookkeeper::stamp_raw_alloc_flavor` receives. `rclass.py getgcflavor`
+/// / `classdesc.py ClassDesc.get_param` read `_alloc_flavor_` off that
+/// classdesc. A raw pointer to a harvested type is an int word
+/// (`history.py` `getkind`, `descr.py` `get_type_flag` `FLAG_UNSIGNED`).
 pub fn harvest_alloc_flavor_raw_from_llbcs(llbcs: &[Llbc]) -> HashSet<String> {
     let mut out = HashSet::new();
     for llbc in llbcs {
@@ -464,12 +474,43 @@ pub fn harvest_alloc_flavor_raw_from_llbcs(llbcs: &[Llbc]) -> HashSet<String> {
                      initializer; this signals a marker encoding/decoder drift"
                 )
             });
-            if flavor != "raw" {
-                continue;
+            if flavor == "raw" {
+                out.insert(resolve_alloc_flavor_raw_identity(llbc, path, struct_name));
             }
-            out.insert(resolve_alloc_flavor_raw_identity(llbc, &path, struct_name));
         }
     }
+    out.extend(harvest_copaque_identities_from_llbcs(llbcs));
+    out
+}
+
+/// Intern keys of TypeDecls named by a `_copaque_` marker.
+///
+/// Each `_copaque_` marker's string value is the TypeDecl's full path
+/// (`rffi.py` `COpaquePtr`). It resolves to the `Opaque` or struct
+/// `TypeDecl` in the same `Llbc` whose `item_meta.name_path()` (generics
+/// stripped) equals that value; a missing TypeDecl, an undecodable
+/// string, or any other kind panics as a marker encoding drift. Sorted
+/// and deduplicated.
+pub fn harvest_copaque_identities_from_llbcs(llbcs: &[Llbc]) -> Vec<String> {
+    let mut out = Vec::new();
+    for llbc in llbcs {
+        for gd in llbc.iter_global_decls() {
+            let path = gd.item_meta.name_path_str();
+            let leaf = path.rsplit("::").next().unwrap_or(path);
+            if !leaf.starts_with(COPAQUE_PREFIX) {
+                continue;
+            }
+            let type_path = global_marker_str(llbc, gd).unwrap_or_else(|| {
+                panic!(
+                    "_copaque_ marker `{path}` has an undecodable string \
+                     initializer; this signals a marker encoding/decoder drift"
+                )
+            });
+            out.push(resolve_copaque_identity(llbc, path, &type_path));
+        }
+    }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -536,6 +577,43 @@ fn resolve_alloc_flavor_raw_identity(llbc: &Llbc, marker_path: &str, struct_name
         "_alloc_flavor_ marker `{marker_path}` does not resolve to a unique \
          struct or enum TypeDecl (candidates: {named:?}); this signals a marker \
          encoding/decoder drift"
+    );
+}
+
+/// Resolve a `_copaque_` marker to one intern-key identity in `llbc`.
+///
+/// `type_path` is the marker's string value, the TypeDecl's full
+/// `name_path` (`rffi.py` `COpaquePtr`). Generics are stripped the same
+/// way `item_meta.name_path()` omits `Instantiated` segments.
+fn resolve_copaque_identity(llbc: &Llbc, marker_path: &str, type_path: &str) -> String {
+    let mut identities: Vec<(String, String)> = Vec::new();
+    for td in llbc.iter_type_decls() {
+        let td_path = td.item_meta.name_path();
+        if majit_ir::descr::strip_generic_args(&td_path).as_ref() != type_path {
+            continue;
+        }
+        match &td.kind {
+            TypeDeclKind::Struct(_) | TypeDeclKind::Opaque => {
+                let identity = alloc_flavor_class_intern_key(&td_path);
+                if !identities.iter().any(|(id, _)| id == &identity) {
+                    identities.push((identity, td_path));
+                }
+            }
+            _ => panic!(
+                "_copaque_ marker `{marker_path}` names TypeDecl `{td_path}` \
+                 which is not an Opaque or struct; this signals a marker \
+                 encoding/decoder drift"
+            ),
+        }
+    }
+    if identities.len() == 1 {
+        return identities.pop().expect("len == 1").0;
+    }
+    let named: Vec<&str> = identities.iter().map(|(_, path)| path.as_str()).collect();
+    panic!(
+        "_copaque_ marker `{marker_path}` does not resolve to a TypeDecl \
+         whose name_path is `{type_path}` (candidates: {named:?}); this \
+         signals a marker encoding/decoder drift"
     );
 }
 
@@ -2719,6 +2797,104 @@ mod tests {
             .name_path();
         let identity = super::alloc_flavor_class_intern_key(&td_path);
         assert_eq!(harvested, HashSet::from([identity]));
+    }
+
+    #[test]
+    fn copaque_marker_selects_type_of_given_path_when_two_types_share_a_leaf() {
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |path: &[&str]| {
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
+        };
+        let file = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "localcrate",
+                "fun_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["some_crate", "ssl", "Context"]),
+                    "kind": "Opaque"
+                }, {
+                    "def_id": 1,
+                    "item_meta": item_meta(&["some_crate", "other", "Context"]),
+                    "kind": "Opaque"
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["localcrate", "ssl", "_copaque_Context"]),
+                    "global_kind": "NamedConst",
+                    "value": {"Value": [1, [{"Str": "some_crate::ssl::Context"}, {"Deduplicated": 1}]]}
+                }]
+            }
+        });
+        let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("fixture Llbc parses");
+        let harvested = super::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+        let identity = super::alloc_flavor_class_intern_key("some_crate::ssl::Context");
+        let other = super::alloc_flavor_class_intern_key("some_crate::other::Context");
+        assert_eq!(harvested, HashSet::from([identity.clone()]));
+        assert_ne!(identity, other);
+        assert!(!harvested.contains(&other));
+        assert_eq!(
+            super::harvest_copaque_identities_from_llbcs(std::slice::from_ref(&llbc)),
+            vec![identity]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not resolve to a TypeDecl")]
+    fn copaque_marker_wrong_path_panics() {
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |path: &[&str]| {
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
+        };
+        let file = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "localcrate",
+                "fun_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["some_crate", "ssl", "Context"]),
+                    "kind": "Opaque"
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["localcrate", "ssl", "_copaque_Context"]),
+                    "global_kind": "NamedConst",
+                    "value": {"Value": [1, [{"Str": "some_crate::ssl::Missing"}, {"Deduplicated": 1}]]}
+                }]
+            }
+        });
+        let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("fixture Llbc parses");
+        let _ = super::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
     }
 
     #[test]

@@ -18,6 +18,12 @@ pub const ACCEPT_CDATA: i64 = 4;
 pub const ACCEPT_ALL: i64 = ACCEPT_STRING | ACCEPT_CTYPE | ACCEPT_CDATA;
 pub const CONSIDER_FN_AS_FNPTR: i64 = 8;
 
+/// These are `rffi.COpaquePtr` handles, allocated and freed by the native
+/// library; the collector never sees them.
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _copaque_CtxObj: &str = "pyre_native::cffi::CtxObj";
+
 /// `FreeCtxObj`: sweep frees the copied parser context and ABI-mode arrays.
 pub struct FreeCtxObj {
     ctxobj: *mut parse_c_type::CtxObj,

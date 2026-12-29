@@ -18761,16 +18761,16 @@ pub fn call_valuestack(
 
 /// Root the GC children of a `malloc_typed` exception the collector does not
 /// trace. A managed exception is reached through its own pinned slot.
-/// Returns the shadow-stack base and the offset table written back after the
-/// hook. No heap allocation: publishing after a `Vec` would collect before
-/// the children were visible.
+/// Returns whether children were rooted; they start at the shadow-stack
+/// length the caller read before the call. No heap allocation: publishing
+/// after a `Vec` would collect before the children were visible.
 #[majit_macros::dont_look_inside]
-fn pin_unmanaged_exception_children(exc: PyObjectRef) -> Option<(usize, &'static [usize])> {
+fn pin_unmanaged_exception_children(exc: PyObjectRef) -> bool {
     if exc.is_null() || unsafe { !pyre_object::interp_exceptions::is_exception(exc) } {
-        return None;
+        return false;
     }
     if pyre_object::gc_hook::try_gc_owns_object(exc as pyre_object::gc_hook::GCREF) {
-        return None;
+        return false;
     }
     let offsets =
         unsafe { pyre_object::interp_exceptions::exception_unmanaged_gc_ptr_offsets(exc) };
@@ -18785,14 +18785,16 @@ fn pin_unmanaged_exception_children(exc: PyObjectRef) -> Option<(usize, &'static
     }
     let base = pyre_object::gc_roots::publish_roots(&buf[..offsets.len()]);
     pyre_object::gc_roots::normalize_roots(base, offsets.len());
-    Some((base, offsets))
+    true
 }
 
 #[majit_macros::dont_look_inside]
-fn write_unmanaged_exception_children(exc: PyObjectRef, base: usize, offsets: &[usize]) {
+fn write_unmanaged_exception_children(exc: PyObjectRef, base: usize) {
     if exc.is_null() {
         return;
     }
+    let offsets =
+        unsafe { pyre_object::interp_exceptions::exception_unmanaged_gc_ptr_offsets(exc) };
     for index in 0..offsets.len() {
         let offset = offsets[index];
         let live = pyre_object::gc_roots::shadow_stack_get(base + index);
@@ -18959,7 +18961,8 @@ pub fn call_args_and_c_profile_args(
             let traced = if let Some(err) = parked {
                 let mut err = err;
                 let parked_base = err.pin(&roots);
-                let exc_children = pin_unmanaged_exception_children(err.exc_object);
+                let child_base = pyre_object::gc_roots::shadow_stack_len();
+                let children_pinned = pin_unmanaged_exception_children(err.exc_object);
                 let traced = unsafe {
                     (*ec).c_exception_trace(
                         frame_anchor.live(),
@@ -18967,8 +18970,8 @@ pub fn call_args_and_c_profile_args(
                     )
                 };
                 err.reload(&roots, parked_base);
-                if let Some((child_base, offsets)) = exc_children {
-                    write_unmanaged_exception_children(err.exc_object, child_base, offsets);
+                if children_pinned {
+                    write_unmanaged_exception_children(err.exc_object, child_base);
                 }
                 crate::call::set_call_error(err);
                 traced

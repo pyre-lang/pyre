@@ -262,8 +262,11 @@ impl std::hash::Hasher for ObjectKeyHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for (shift, byte) in bytes.iter().copied().take(8).enumerate() {
-            self.0 |= (byte as u64) << (shift * 8);
+        let n = bytes.len().min(8);
+        let mut shift = 0;
+        while shift < n {
+            self.0 |= (bytes[shift] as u64) << (shift * 8);
+            shift += 1;
         }
     }
 
@@ -10974,6 +10977,32 @@ mod tests {
         let mut hasher = ObjectKeyHasher::default();
         std::hash::Hasher::write_i64(&mut hasher, 0x1234_5678);
         assert_eq!(std::hash::Hasher::finish(&hasher), 0x1234_5678);
+    }
+
+    #[test]
+    fn object_key_hasher_write_packs_at_most_eight_bytes() {
+        let mut short = ObjectKeyHasher::default();
+        std::hash::Hasher::write(&mut short, &[0x11, 0x22, 0x33]);
+        assert_eq!(
+            std::hash::Hasher::finish(&short),
+            0x11 | (0x22 << 8) | (0x33 << 16)
+        );
+
+        let mut long = ObjectKeyHasher::default();
+        std::hash::Hasher::write(
+            &mut long,
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09],
+        );
+        assert_eq!(
+            std::hash::Hasher::finish(&long),
+            0x01 | (0x02 << 8)
+                | (0x03 << 16)
+                | (0x04 << 24)
+                | (0x05 << 32)
+                | (0x06 << 40)
+                | (0x07 << 48)
+                | (0x08 << 56)
+        );
     }
 
     /// Install the single hash path on this test thread.  pyre-object

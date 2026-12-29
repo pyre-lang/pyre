@@ -2240,13 +2240,16 @@ pub(crate) fn collect_fun_decl_identity_aliases(
 /// `Place::Global` folds a compile-time constant from the Charon
 /// initializer (`flowcontext.py` `find_global` `const(value)`); otherwise
 /// the read stays the unregistered residual (`extfunc.py`
-/// `register_external` requires a real function). An Opaque import of a
-/// local-crate free function is the same residual when this artefact has
-/// no body; `register_external` is non-overwriting, so a graph the
-/// defining crate lowered still wins.
+/// `register_external` requires a real function). A bodyless free
+/// function is harvested by [`opaque_free_function_external`]: a
+/// local-crate Opaque import as before, and a foreign non-generic
+/// function whose crate is not `core` / `alloc` / `std`.
+/// `register_external` is non-overwriting, so a graph the defining
+/// crate lowered still wins.
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) fn collect_foreign_opaque_method_externals(
     llbc: &Llbc,
+    error_carrier: crate::ErrorCarrierSpec<'_>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Vec<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal> {
     use crate::flowspace::argument::Signature;
@@ -2283,7 +2286,8 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             else {
                 continue;
             };
-            let signature = Signature::new(fundecl_stub_argnames(fd), None, None);
+            let signature =
+                Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None);
             // `registered_leaf` is `spec_leaf` when Charon instantiated
             // this FunDecl (`FunctionDesc.cachedgraph`). A bodyless
             // generic is one `register_external` per substitution
@@ -2317,7 +2321,8 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             else {
                 continue;
             };
-            let signature = Signature::new(fundecl_stub_argnames(fd), None, None);
+            let signature =
+                Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None);
             let fun_decl_identity = registered_path_for_fun_decl(llbc, fd);
             if harvest != fun_decl_identity.segments {
                 out.push((
@@ -2330,7 +2335,7 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             out.push((harvest, signature, result_ty, fun_decl_identity));
             continue;
         }
-        if let Some(row) = local_crate_opaque_import_external(llbc, fd, struct_fields) {
+        if let Some(row) = opaque_free_function_external(llbc, fd, error_carrier, struct_fields) {
             out.push(row);
         }
     }
@@ -2338,27 +2343,51 @@ pub(crate) fn collect_foreign_opaque_method_externals(
 }
 
 #[cfg(any(test, feature = "mir-frontend"))]
-pub(in crate::front::mir) fn fundecl_stub_argnames(fd: &FunDecl) -> Vec<String> {
+pub(in crate::front::mir) fn fundecl_stub_argnames(
+    fd: &FunDecl,
+    llbc: &Llbc,
+    error_carrier: crate::ErrorCarrierSpec<'_>,
+) -> Vec<String> {
     let locals = fd.unstructured_locals();
-    (0..fd.signature.inputs.len())
-        .map(|i| {
-            locals
-                .as_ref()
-                .and_then(|l| l.locals.get(i + 1))
-                .and_then(|l| l.name.clone())
-                .unwrap_or_else(|| format!("arg{i}"))
-        })
-        .collect()
+    let mut names = Vec::new();
+    for i in 0..fd.signature.inputs.len() {
+        let name = locals
+            .as_ref()
+            .and_then(|l| l.locals.get(i + 1))
+            .and_then(|l| l.name.clone())
+            .unwrap_or_else(|| format!("arg{i}"));
+        names.push(name.clone());
+        let ty = &fd.signature.inputs[i];
+        // `&&[u8]` of a bodyless FunDecl is one pointer (`symbolic.py` `get_size`).
+        // A window / pair slot is pointer then length (`callparse.py` `getrinputs`,
+        // `splice_pair_lens`).
+        if tyref_is_shared_ref_to_u8_window(ty, llbc) {
+            continue;
+        }
+        if is_pair_or_window(ty, llbc, error_carrier, false) {
+            names.push(format!("{name}_len"));
+        }
+    }
+    names
 }
 
-/// Opaque import of a free function defined in another extracted crate.
-/// The callsite keeps the crate-qualified spelling
-/// (`CallControl.guess_call_kind`); a graph the defining crate lowered
-/// still wins at register time (`extfunc.py` `register_external`).
+/// Bodyless free function registered as `extfunc.py` `register_external`
+/// / `rffi.py` `llexternal`. The callsite keeps the crate-qualified
+/// spelling (`CallControl.guess_call_kind`); a graph the defining crate
+/// lowered still wins at register time (`register_external` is
+/// non-overwriting).
+///
+/// A local-crate Opaque import is harvested as before. A foreign
+/// function is harvested only when it has a single symbol: no type or
+/// const generic parameters (a generic template has none), and its crate
+/// is not `core` / `alloc` / `std` (those rows are
+/// `FOREIGN_STDLIB_EXTERNALS`). Lifetime parameters do not count. The
+/// result type still has to pass [`foreign_opaque_method_result_valuetype`].
 #[cfg(any(test, feature = "mir-frontend"))]
-pub(in crate::front::mir) fn local_crate_opaque_import_external(
+pub(in crate::front::mir) fn opaque_free_function_external(
     llbc: &Llbc,
     fd: &FunDecl,
+    error_carrier: crate::ErrorCarrierSpec<'_>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal> {
     use crate::flowspace::argument::Signature;
@@ -2369,7 +2398,16 @@ pub(in crate::front::mir) fn local_crate_opaque_import_external(
         return None;
     };
     if !crate::local_crates::is_local_crate_root(root) {
-        return None;
+        if matches!(root.as_str(), "core" | "alloc" | "std") {
+            return None;
+        }
+        if fd
+            .generics
+            .as_ref()
+            .is_some_and(|g| g.has_types || g.has_const_generics)
+        {
+            return None;
+        }
     }
     let result_ty =
         foreign_opaque_method_result_valuetype(&fd.signature.output, llbc, struct_fields)?;
@@ -2381,7 +2419,7 @@ pub(in crate::front::mir) fn local_crate_opaque_import_external(
         .collect();
     Some((
         segments,
-        Signature::new(fundecl_stub_argnames(fd), None, None),
+        Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None),
         result_ty,
         registered_path_for_fun_decl(llbc, fd),
     ))
@@ -2473,31 +2511,56 @@ pub(in crate::front::mir) fn first_input_is_adt_free(
 /// `Option<&T>` of a GC / str-family pointee keeps the Option spelling
 /// ([`tyref_niche_option_gc_payload_spelling`]) so intern noneifies
 /// (`Bookkeeper::niche_option_gc_payload_annotation`). A payload enum
-/// with no class root is declined. A fieldless enum, tuple, reference,
-/// or non-opaque struct is declined.
+/// with no class root is declined. A fieldless enum, tuple, reference
+/// that is not a string, or non-opaque struct is declined. A string
+/// result (`ValueType::Str`: rstr `STR`, `Wtf8Buf`, `&'static str`) is
+/// kept so intern shells `SomeString` (`annotator/model.py`
+/// `SomeString.__init__`).
 pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
     output: &TyRef,
     llbc: &Llbc,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<ValueType> {
-    // A reference return (`&T`) is not the owned residual result the
-    // stub models; decline.
-    if output_type_is_ref(output, llbc) {
-        return None;
-    }
     let inputs = value_type_inputs(llbc);
-    match tyref_to_value_type_with(
+    let projected = tyref_to_value_type_with(
         output,
         llbc,
         no_tombstoned_leaves(),
         &inputs.gc_struct_ids,
         &inputs.raw_alloc_flavor_structs,
         struct_fields,
-    ) {
+    );
+    // A reference return (`&T`) is not the owned residual result the
+    // stub models, except a string (`&'static str` / rstr `STR` view)
+    // which is one STR word (`rstr.py`).
+    if output_type_is_ref(output, llbc) && !matches!(projected, ValueType::Str) {
+        return None;
+    }
+    match projected {
         // Scalar literal results are produced directly by the residual.
         vt @ (ValueType::Int | ValueType::Unsigned | ValueType::Float | ValueType::Bool) => {
+            // Opaque `*mut T` projects Int (`tyref_to_value_type_with`) so
+            // call-site kind stays int. The harvest shell still needs the
+            // raw class (`rffi.py` `COpaquePtr` field is SomeInstance).
+            if matches!(vt, ValueType::Int)
+                && raw_ptr_flavor_raw_pointee_is_opaque(
+                    output,
+                    llbc,
+                    &inputs.raw_alloc_flavor_structs,
+                )
+            {
+                if let Some(root) = flavor_raw_pointer_class_root(
+                    output,
+                    llbc,
+                    no_tombstoned_leaves(),
+                    &inputs.raw_alloc_flavor_structs,
+                ) {
+                    return Some(ValueType::Ref(Some(root)));
+                }
+            }
             Some(vt)
         }
+        ValueType::Str => Some(ValueType::Str),
         // `()` is `lltype.Void`. FOREIGN_STDLIB already residualizes
         // `Vec::set_len` this way; an Opaque-owner `Vec::resize` is the
         // same `extfunc.py` `register_external(..., None)` shell.
@@ -5879,6 +5942,34 @@ pub(in crate::front::mir) fn raw_ptr_nongc_adt_is_int_bank(
     })
 }
 
+/// Whether a `RawPtr` peels to a harvested Opaque TypeDecl
+/// (`rffi.py` `COpaquePtr`). A flavor-raw Struct is not this arm:
+/// [`flavor_raw_pointer_class_root`] paints it `Ref(Some(root))`.
+fn raw_ptr_flavor_raw_pointee_is_opaque(
+    ty: &TyRef,
+    llbc: &Llbc,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| type_node_peel_aliases(n, llbc)) else {
+        return false;
+    };
+    let Some(pointee) = node
+        .as_object()
+        .and_then(|obj| obj.get("RawPtr"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|args| args.first())
+        .and_then(|pointee| strip_ty_wrappers(pointee, llbc))
+    else {
+        return false;
+    };
+    if !flavor_raw_adt_node(pointee, llbc, raw_alloc_flavor_structs) {
+        return false;
+    }
+    adt_node_def_id(pointee)
+        .and_then(|id| llbc.type_by_id(id))
+        .is_some_and(|td| matches!(td.kind, TypeDeclKind::Opaque))
+}
+
 pub(in crate::front::mir) fn tyref_to_value_type_with(
     ty: &TyRef,
     llbc: &Llbc,
@@ -6301,6 +6392,18 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     if tyref_is_raw_byte_ptr(ty, llbc) {
         return ValueType::Int;
     }
+    // `rffi.py` `COpaquePtr` / `history.py` `getkind` of a raw `Ptr` is
+    // `'int'`. A `RawPtr` of a harvested Opaque TypeDecl is that Ptr.
+    // Classify before [`flavor_raw_pointer_class_root`] so the result
+    // stays Int; `&T` / `&mut T` and a flavor-raw Struct still take the
+    // class-root Ref paint below. `struct_fields` is None so a GcArray
+    // item pointer is not claimed here ([`ty_is_gcarray_item_pointer`]
+    // below).
+    if raw_ptr_nongc_adt_is_int_bank(ty, llbc, raw_alloc_flavor_structs, None)
+        && raw_ptr_flavor_raw_pointee_is_opaque(ty, llbc, raw_alloc_flavor_structs)
+    {
+        return ValueType::Int;
+    }
     // Flavor-raw class root (`rclass.py getgcflavor`) before the
     // storage-raw word, the same order [`ty_is_raw_address`] uses.
     if let Some(root) =
@@ -6441,6 +6544,11 @@ pub(in crate::front::mir) struct LlbcDerived {
     /// any query. Paint and registration read that set. An artefact that
     /// is never seeded computes its own harvest on first read.
     exception_class_hints: std::sync::OnceLock<Vec<crate::front::llbc_hints::ExceptionClassHint>>,
+    /// `_copaque_` intern keys visible while lowering this artefact.
+    /// The production frontend seeds the program-wide union of every
+    /// artefact before any query. An artefact that is never seeded
+    /// computes its own harvest on first read.
+    copaque_identities: std::sync::OnceLock<Vec<String>>,
     /// Class root of the unique `PyFrame` pointee `FrameAnchor::new` takes.
     pub(in crate::front::mir) frame_class_root: std::sync::OnceLock<Option<String>>,
     /// FunDecl paths whose artefact-local `oopspec_*` marker consts spell
@@ -8431,6 +8539,33 @@ pub(crate) fn seed_program_exception_class_hints(
 ) {
     if llbc_derived(llbc).exception_class_hints.set(hints).is_err() {
         panic!("exception class hints queried before the program-wide seed");
+    }
+}
+
+/// `_copaque_` intern keys visible to this artefact.
+///
+/// The production frontend seeds the program-wide union of every
+/// artefact before any query. An unseeded artefact, including a
+/// single-artefact unit test, computes its own harvest on first read.
+pub(crate) fn llbc_copaque_identities(llbc: &Llbc) -> &Vec<String> {
+    llbc_derived(llbc).copaque_identities.get_or_init(|| {
+        crate::front::llbc_hints::harvest_copaque_identities_from_llbcs(std::slice::from_ref(llbc))
+    })
+}
+
+/// Install `identities` as this artefact's program-wide `_copaque_` set.
+///
+/// Call once, after load and after any `type_decls_mut` that drops
+/// `Llbc::derived`, and before a query that reads
+/// [`llbc_copaque_identities`]. A second call panics: the lock was
+/// already filled, so a query ran before the seed.
+pub(crate) fn seed_program_copaque_identities(llbc: &Llbc, identities: Vec<String>) {
+    if llbc_derived(llbc)
+        .copaque_identities
+        .set(identities)
+        .is_err()
+    {
+        panic!("copaque identities queried before the program-wide seed");
     }
 }
 
@@ -25464,6 +25599,9 @@ fn intern_adt_type_decl_identity(
     if !type_args.is_empty() {
         return None;
     }
+    if let Some(key) = marked_copaque_ast_name(llbc, &name) {
+        return Some(key);
+    }
     if let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc))
         && let Some(root) = adt_node_class_root_identity(node, llbc, tombstoned)
     {
@@ -26660,9 +26798,19 @@ impl<'a> From<&'a std::collections::HashSet<String>> for AdtHead<'a> {
     }
 }
 
+/// Intern key when `name_path` is a `_copaque_` TypeDecl (`rffi.py`
+/// `COpaquePtr`). The leaf is not the identity (`Context` is shared by
+/// several types); the harvest stores [`alloc_flavor_class_intern_key`].
+fn marked_copaque_ast_name(llbc: &Llbc, name_path: &str) -> Option<String> {
+    let stripped = majit_ir::descr::strip_generic_args(name_path);
+    let key = crate::front::llbc_hints::alloc_flavor_class_intern_key(stripped.as_ref());
+    llbc_copaque_identities(llbc).contains(&key).then_some(key)
+}
+
 /// CAST head of one ADT declaration path.
 ///
-/// A marked exception class is its intern key. A withdrawn duplicate leaf
+/// A marked exception class is its intern key. A `_copaque_` TypeDecl
+/// (`rffi.py` `COpaquePtr`) is its intern key. A withdrawn duplicate leaf
 /// is the crate-stripped path [`tombstoned_owner_spelling`] paints. A std
 /// cell TypeDecl (`core::cell` / `std::cell` / crate-stripped `cell`,
 /// leaf `Ref` / `RefMut` / `RefCell`) keeps that module path so a
@@ -26679,6 +26827,9 @@ fn adt_ast_head(llbc: &Llbc, name_path: &str, head: AdtHead<'_>) -> String {
     let AdtHead::Leaf(tombstoned) = head else {
         return name_path.to_string();
     };
+    if let Some(key) = marked_copaque_ast_name(llbc, name_path) {
+        return key;
+    }
     if crate::front::std_identity::is_std_cell_wrapper_path(name_path) {
         return super::class_identity_spelling(name_path, tombstoned);
     }

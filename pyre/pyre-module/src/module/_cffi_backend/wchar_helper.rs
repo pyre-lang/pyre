@@ -110,7 +110,8 @@ pub unsafe fn utf8_to_char32(
     target_length: i64,
     add_final_zero: bool,
 ) -> Result<(), PyError> {
-    for (i, point) in value.code_points().enumerate() {
+    let mut i = 0;
+    for point in value.code_points() {
         unsafe {
             misc::write_raw_unsigned_data(
                 (target.add(i * 4)) as usize,
@@ -118,6 +119,7 @@ pub unsafe fn utf8_to_char32(
                 4,
             )?
         };
+        i += 1;
     }
     if add_final_zero {
         unsafe {

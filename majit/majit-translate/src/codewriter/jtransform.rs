@@ -28077,6 +28077,131 @@ mod tests {
         );
     }
 
+    /// A FieldRead of `*mut Inner` on CStruct `Outer`. `tyref_to_value_type_with`
+    /// banks a RawPtr to a storage-raw owner as `ValueType::Int`
+    /// (`ty_is_raw_address`). `jtransform.py rewrite_op_getfield`
+    /// `getkind(RESULT)` of that Ptr is `'int'`; `descr.py get_type_flag` of
+    /// the field is FLAG_UNSIGNED / Int (`rffi.py` `CStruct`).
+    #[test]
+    fn raw_struct_ptr_field_read_is_int_kinded() {
+        use crate::call::CallControl;
+        use crate::codewriter::assembler::{Assembler, AssemblerExt};
+        use crate::model::FieldDescriptor;
+
+        let outer = "m::Outer";
+        let inner = "m::Inner";
+        let outer_id = majit_ir::descr::StructId::from_canonical(outer);
+        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (outer.to_string(), Some(outer_id)),
+                (inner.to_string(), Some(inner_id)),
+            ]));
+
+        let mut cc = CallControl::new();
+        let mut registry = crate::front::StructFieldRegistry::default();
+        registry.fields.insert(
+            outer.to_string(),
+            vec![
+                ("n".to_string(), "isize".to_string()),
+                ("ty".to_string(), format!("*mut {inner}")),
+            ],
+        );
+        registry.fields.insert(
+            inner.to_string(),
+            vec![("flags".to_string(), "u64".to_string())],
+        );
+        registry.raw_word_owners.insert(outer.to_string());
+        registry.raw_word_owners.insert(inner.to_string());
+        cc.set_known_struct_names([outer.to_string(), inner.to_string()].into());
+        cc.set_struct_fields(registry);
+
+        let mut graph = FunctionGraph::new("read_ty");
+        let p = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "p".into(),
+                    ty: ValueType::Int,
+                    class_root: Some(outer.into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&p, ConcreteType::Signed);
+        graph.push_inputarg_var(graph.startblock, p.clone());
+        let ty = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: p.clone(),
+                    field: FieldDescriptor::new("ty", Some(outer.into()))
+                        .with_owner_id(Some(outer_id))
+                        .with_owner_declared_gc(Some(false)),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(ty.clone()));
+
+        let out = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let mut graph = out.graph;
+        crate::codewriter::type_state::promote_gc_field_bases(&mut graph, Some(&cc));
+        let ty_after = graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .find(|op| match &op.kind {
+                OpKind::FieldRead { field, .. } => field.name == "ty",
+                _ => false,
+            })
+            .expect("ty read");
+        match &ty_after.kind {
+            OpKind::FieldRead { ty, .. } => {
+                assert_eq!(*ty, ValueType::Int, "rewritten getfield stays int-kinded");
+            }
+            other => panic!("ty read is {other:?}"),
+        }
+        let ty_var = ty_after.result.clone().expect("ty result");
+        assert_eq!(
+            FunctionGraph::concretetype_of(&ty_var),
+            ConcreteType::Signed,
+            "getkind of the rewritten getfield is int"
+        );
+
+        let descr = cc
+            .fielddescrof(0, outer, Some(outer_id), "ty")
+            .expect("ty descr");
+        let fd = descr.as_field_descr().expect("field descr");
+        assert_eq!(
+            fd.field_type(),
+            majit_ir::value::Type::Int,
+            "CStruct pointer field descr is Int"
+        );
+        assert_eq!(fd.field_flag(), majit_ir::descr::ArrayFlag::Unsigned);
+
+        crate::regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
+        let mut regallocs = crate::regalloc::perform_all_register_allocations(&graph);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let mut asm = Assembler::new();
+        let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
+        assert!(
+            asm.insns.contains_key("getfield_raw_i/id>i"),
+            "getfield_raw_i missing, got {:?}",
+            asm.insns.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !asm.insns.keys().any(|k| k.starts_with("getfield_gc_")),
+            "a CStruct pointer field read must not emit getfield_gc, got {:?}",
+            asm.insns.keys().collect::<Vec<_>>()
+        );
+    }
+
     /// A FieldRead whose base is already Signed and whose
     /// `owner_declared_gc` is `Some(false)` assembles `getfield_raw_i`.
     /// Assembler `is_gc` follows the base register kind (`kc == 'r'`).

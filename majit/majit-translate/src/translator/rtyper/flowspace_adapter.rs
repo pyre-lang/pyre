@@ -7108,56 +7108,27 @@ pub(crate) fn legacy_const_define_hlvalue(
             // A fn-const is a reified `FnDef`: the annotator constant is
             // `CallRegistry.entry.host_object` (`SomePBC([FunctionDesc])`),
             // the same pyobj direct calls already use. Do not mint a second
-            // `HostObject` / `ConstValue::Function`. The LL type is still
-            // `Ptr(FuncType)` (`getfunctionptr` / `declared_funcptr_type`);
-            // the legacy/codewriter dual-gate stamps Signed
-            // (`is_fn_const_define`). Taking the address does NOT need the
-            // callee's body — only its declared signature.  Three
-            // populate-time realities block the precise `getfunctionptr`,
-            // and all three fall back to the callee's DECLARED LLBC
-            // signature (projected at the populate pre-pass; same fidelity
-            // class as `FOREIGN_STDLIB_EXTERNALS`) so the caller's lift
-            // succeeds instead of recording a lazy-failure that poisons
-            // every attr-lookup caller:
-            //   1. no graph is rtyped yet (every arg `concretetype` is `None`);
-            //   2. the callee's graph is still being built (a fn-const
-            //      cycle), so its pygraph is not cached;
-            //   3. the callee's BODY does not lift — e.g. an unregistered
-            //      iterator/container adapter, a separate front-lowering gap
-            //      (#65).  The address is still valid; only JIT-compiling the
-            //      body is blocked, and this entry is never JIT-called.
-            // A callee whose signature is not fully projectable leaves the slot
-            // `None`; the site then fails closed with the most specific
-            // diagnosis, exactly as before.
-            use crate::translator::rtyper::lltypesystem::lltype;
-            let fd = entry.function_desc.borrow();
-            // `FunctionDesc.getgraphs` is requested graphs only. A fn-const
-            // may take the address before any specializer requests a
-            // graph; the code-object template is that backlink
-            // (`translator.buildflowgraph`).
-            let maybe_graph = fd
-                .getgraphs()
-                .into_iter()
-                .next()
-                .or_else(|| fd.source_template());
-            drop(fd);
-            let lift_error = entry.lift_error();
-            // The declared LLBC signature is the one `FuncType` for this
-            // Rust `fn` type (`getfunctionptr` / `FuncType` from the
-            // graph's declared args). Prefer it over a rtyped
-            // `getfunctionptr`: after rtyping, a slice arg's
-            // concretetype is a list pointer, which is a different
-            // `ll_ptrtype` from the parameter-seed spelling of the same
-            // `fn(&[PyObjectRef]) -> …`. Keep the graph backlink when a
-            // pygraph is cached.
-            let func_ptr = match entry.declared_funcptr_type() {
-                Some(ft) => match &maybe_graph {
-                    Some(graph) => lltype::functionptr_for_graph_with_type(&graph.graph, ft),
-                    None => {
-                        lltype::functionptr(ft, &key.segments().join("::"), None, None::<String>)
-                    }
-                },
+            // `HostObject` / `ConstValue::Function`. The LL type is
+            // `Ptr(FuncType)` (`functionptr` / `func_ptr._TYPE`). The
+            // address needs the declared signature only (`bookkeeper.py`
+            // `immutablevalue` of a function is `SomePBC([getdesc(x)])`
+            // and builds no graph). A graph is consulted only when that
+            // signature is not projectable, and is then built on demand
+            // (`FunctionDesc.source_template`).
+            use crate::translator::rtyper::lltypesystem::lltype::{self, Ptr, PtrTarget};
+            let func_ptr_type = match entry.declared_funcptr_type() {
+                Some(ft) => LowLevelType::Ptr(Box::new(Ptr {
+                    TO: PtrTarget::Func(ft),
+                })),
                 None => {
+                    let fd = entry.function_desc.borrow();
+                    let maybe_graph = fd
+                        .getgraphs()
+                        .into_iter()
+                        .next()
+                        .or_else(|| fd.source_template());
+                    drop(fd);
+                    let lift_error = entry.lift_error();
                     let precise = match (&maybe_graph, &lift_error) {
                         (Some(graph), None) => {
                             lltype::getfunctionptr(&graph.graph, lltype::_getconcretetype).ok()
@@ -7165,7 +7136,7 @@ pub(crate) fn legacy_const_define_hlvalue(
                         _ => None,
                     };
                     match precise {
-                        Some(func_ptr) => func_ptr,
+                        Some(func_ptr) => LowLevelType::Ptr(Box::new(func_ptr._TYPE.clone())),
                         None => {
                             return Err(TyperError::message(match lift_error {
                                 Some(err) => format!(
@@ -7181,9 +7152,6 @@ pub(crate) fn legacy_const_define_hlvalue(
                     }
                 }
             };
-            let func_ptr_type = crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(
-                Box::new(func_ptr._TYPE.clone()),
-            );
             Ok(Some(Hlvalue::Constant(Constant::with_concretetype(
                 ConstValue::HostObject(entry.host_object.clone()),
                 func_ptr_type,
@@ -12127,6 +12095,36 @@ mod tests {
             "TypedItemsBlock input must be Ptr(GcArray), got {:?}",
             ptr.ll_ptrtype.TO
         );
+
+        use majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY;
+        let mut array_id_graph = LegacyGraph::new("typed_items_block_capacity");
+        let array_id_entry = array_id_graph.startblock;
+        let array_id_receiver = array_id_graph
+            .push_op_var(
+                array_id_entry,
+                OpKind::Input {
+                    name: "block".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: Some(LIST_INT_ITEMS_ARRAY.to_string()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        array_id_graph.push_inputarg_var(array_id_entry, array_id_receiver);
+        let cells = derive_subject_inputcells(&array_id_graph, Some(&bk))
+            .expect("GcArray<i64> input must seed");
+        let SomeValue::Ptr(ptr) = &cells[0] else {
+            panic!(
+                "GcArray<i64> must seed SomePtr(GcArray), got {:?}",
+                cells[0]
+            );
+        };
+        assert!(
+            matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
+            "GcArray<i64> input must be Ptr(GcArray), got {:?}",
+            ptr.ll_ptrtype.TO
+        );
     }
 
     #[test]
@@ -16893,6 +16891,204 @@ mod tests {
             }
             other => panic!("expected Constant(HostObject), got {other:?}"),
         }
+    }
+
+    fn fn_const_define_op(path: &[&str]) -> SpaceOperation {
+        use crate::model::CallTarget;
+        let mut segments = vec![crate::model::FN_CONST_HEAD.to_string()];
+        segments.extend(path.iter().map(|s| (*s).to_string()));
+        SpaceOperation {
+            result: Some(Variable::new()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path(segments),
+                args: Vec::new(),
+                result_ty: ValueType::Int,
+            },
+        }
+    }
+
+    /// Taking a function's address uses the declared `FuncType` and must
+    /// not run a pending `source_template` lift (`bookkeeper.py`
+    /// `immutablevalue` of a function builds no graph).
+    #[test]
+    fn legacy_const_define_hlvalue_fn_const_does_not_lift_pending_source() {
+        use crate::annotator::description::SourceGraph;
+        use crate::flowspace::argument::Signature;
+        use crate::translator::rtyper::call_registry::FunctionPathKey;
+        use crate::translator::rtyper::lltypesystem::lltype::{FuncType, Ptr, PtrTarget};
+        use std::cell::Cell;
+
+        let registry = Rc::new(empty_call_registry());
+        let ft = FuncType {
+            args: vec![LowLevelType::Signed],
+            result: LowLevelType::Void,
+            _id: Default::default(),
+        };
+        let entry_a = registry.get_or_register(
+            FunctionPathKey::from_segments(["a"]),
+            Signature::new(Vec::<String>::new(), None, None),
+        );
+        let entry_b = registry.get_or_register(
+            FunctionPathKey::from_segments(["b"]),
+            Signature::new(Vec::<String>::new(), None, None),
+        );
+        entry_a.set_declared_funcptr_type(ft.clone());
+        entry_b.set_declared_funcptr_type(ft.clone());
+        let lifts = Rc::new(Cell::new(0u32));
+        {
+            let lifts = Rc::clone(&lifts);
+            let registry = Rc::clone(&registry);
+            entry_a
+                .function_desc
+                .borrow()
+                .set_source_graph(SourceGraph::new(move || {
+                    lifts.set(lifts.get() + 1);
+                    let _ = legacy_const_define_hlvalue(
+                        &fn_const_define_op(&["b"]),
+                        Some(registry.as_ref()),
+                    );
+                    Err("pending lift must not run".to_string())
+                }));
+        }
+        {
+            let lifts = Rc::clone(&lifts);
+            let registry = Rc::clone(&registry);
+            entry_b
+                .function_desc
+                .borrow()
+                .set_source_graph(SourceGraph::new(move || {
+                    lifts.set(lifts.get() + 1);
+                    let _ = legacy_const_define_hlvalue(
+                        &fn_const_define_op(&["a"]),
+                        Some(registry.as_ref()),
+                    );
+                    Err("pending lift must not run".to_string())
+                }));
+        }
+
+        match legacy_const_define_hlvalue(&fn_const_define_op(&["a"]), Some(registry.as_ref()))
+            .expect("declared funcptr type materialises without a graph")
+        {
+            Some(Hlvalue::Constant(c)) => {
+                let ConstValue::HostObject(ref host) = c.value else {
+                    panic!(
+                        "fn const folds to CallRegistry host_object, got {:?}",
+                        c.value
+                    );
+                };
+                assert_eq!(host, &entry_a.host_object);
+                assert_eq!(
+                    c.concretetype,
+                    Some(LowLevelType::Ptr(Box::new(Ptr {
+                        TO: PtrTarget::Func(ft),
+                    })))
+                );
+            }
+            other => panic!("expected Constant(HostObject), got {other:?}"),
+        }
+        assert_eq!(lifts.get(), 0, "pending lifts of a and b must not run");
+    }
+
+    fn pending_fn_const_pygraph(name: &str) -> Rc<crate::flowspace::pygraph::PyGraph> {
+        use crate::flowspace::model::{
+            Block as FlowBlock, BlockRefExt, FunctionGraph as FlowFunctionGraph,
+            GraphFunc as FlowGraphFunc, Hlvalue as FlowHlvalue, Link as FlowLink,
+            Variable as FlowVariable,
+        };
+        use crate::flowspace::pygraph::PyGraph;
+        let arg_var = FlowVariable::named("x");
+        arg_var.set_concretetype(Some(LowLevelType::Signed));
+        arg_var
+            .annotation
+            .replace(Some(Rc::new(SomeValue::Impossible)));
+        let arg = FlowHlvalue::Variable(arg_var);
+        let startblock = FlowBlock::shared(vec![arg.clone()]);
+        let ret_var = FlowVariable::new();
+        ret_var.set_concretetype(Some(LowLevelType::Void));
+        ret_var
+            .annotation
+            .replace(Some(Rc::new(SomeValue::Impossible)));
+        let graph = FlowFunctionGraph::with_return_var(
+            name,
+            startblock.clone(),
+            FlowHlvalue::Variable(ret_var),
+        );
+        let link = Rc::new(std::cell::RefCell::new(FlowLink::new(
+            vec![arg],
+            Some(graph.returnblock.clone()),
+            None,
+        )));
+        startblock.closeblock(vec![link]);
+        Rc::new(PyGraph {
+            graph: Rc::new(std::cell::RefCell::new(graph)),
+            func: FlowGraphFunc::new(name, Constant::new(ConstValue::Dict(Default::default()))),
+            signature: std::cell::RefCell::new(crate::flowspace::argument::Signature::new(
+                vec!["x".to_string()],
+                None,
+                None,
+            )),
+            defaults: std::cell::RefCell::new(None),
+            access_directly: std::cell::Cell::new(false),
+        })
+    }
+
+    /// A registered function whose graph is still pending, with no
+    /// declared `FuncType`, materialises `Ptr(FuncType)` through
+    /// `FunctionDesc.source_template`. `built_source_template` would
+    /// leave this as "without a cached graph".
+    #[test]
+    fn legacy_const_define_hlvalue_fn_const_lifts_pending_source_without_declared_type() {
+        use crate::annotator::description::SourceGraph;
+        use crate::flowspace::argument::Signature;
+        use crate::translator::rtyper::call_registry::FunctionPathKey;
+        use crate::translator::rtyper::lltypesystem::lltype::{FuncType, Ptr, PtrTarget};
+        use std::cell::Cell;
+
+        let registry = Rc::new(empty_call_registry());
+        let lifts = Rc::new(Cell::new(0u32));
+        let entry = registry.get_or_register(
+            FunctionPathKey::from_segments(["pending"]),
+            Signature::new(Vec::<String>::new(), None, None),
+        );
+        {
+            let lifts = Rc::clone(&lifts);
+            entry
+                .function_desc
+                .borrow()
+                .set_source_graph(SourceGraph::new(move || {
+                    lifts.set(lifts.get() + 1);
+                    Ok(pending_fn_const_pygraph("pending"))
+                }));
+        }
+        match legacy_const_define_hlvalue(
+            &fn_const_define_op(&["pending"]),
+            Some(registry.as_ref()),
+        )
+        .expect("pending source_template materialises Ptr(FuncType)")
+        {
+            Some(Hlvalue::Constant(c)) => {
+                let ConstValue::HostObject(ref host) = c.value else {
+                    panic!(
+                        "fn const folds to CallRegistry host_object, got {:?}",
+                        c.value
+                    );
+                };
+                assert_eq!(host, &entry.host_object);
+                let ft = FuncType {
+                    args: vec![LowLevelType::Signed],
+                    result: LowLevelType::Void,
+                    _id: Default::default(),
+                };
+                assert_eq!(
+                    c.concretetype,
+                    Some(LowLevelType::Ptr(Box::new(Ptr {
+                        TO: PtrTarget::Func(ft),
+                    })))
+                );
+            }
+            other => panic!("expected Constant(HostObject), got {other:?}"),
+        }
+        assert_eq!(lifts.get(), 1, "pending lift must run once");
     }
 
     #[test]

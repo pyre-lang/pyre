@@ -298,6 +298,7 @@ fn build_semantic_program_via_active_frontend(
             // then its own markers. Later crates stay out of that prefix.
             let mut exception_class_hints: Vec<front::llbc_hints::ExceptionClassHint> = Vec::new();
             let mut exception_class_hint_ends: Vec<usize> = Vec::new();
+            let mut copaque_identities: Vec<String> = Vec::new();
             // `_immutable_fields_` is a class attribute, and the marker const
             // stays in the declaring crate. Keyed as `program.immutable_fields`.
             let mut program_immutable_fields = std::collections::HashMap::new();
@@ -341,6 +342,14 @@ fn build_semantic_program_via_active_frontend(
                     &llbc,
                     exception_class_hints.clone(),
                 );
+                copaque_identities.extend(
+                    front::llbc_hints::harvest_copaque_identities_from_llbcs(std::slice::from_ref(
+                        &llbc,
+                    )),
+                );
+                copaque_identities.sort();
+                copaque_identities.dedup();
+                front::mir::seed_program_copaque_identities(&llbc, copaque_identities.clone());
                 exception_class_hint_ends.push(exception_class_hints.len());
                 for (name, fields) in front::llbc_hints::harvest_immutable_fields_from_llbcs(
                     std::slice::from_ref(&llbc),
@@ -540,6 +549,7 @@ fn build_semantic_program_via_active_frontend(
                     &llbc,
                     exception_class_hints[..exception_class_hint_ends[ord]].to_vec(),
                 );
+                front::mir::seed_program_copaque_identities(&llbc, copaque_identities.clone());
                 front::mir::seed_program_immutable_fields(&llbc, program_immutable_fields.clone());
                 if !eval_hook_graphs.is_empty() {
                     llbc.set_eval_hook_graphs(eval_hook_graphs.clone());

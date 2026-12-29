@@ -2932,6 +2932,15 @@ impl<'a> Lowering<'a> {
                         let fresh = self
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        let size = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(size.clone()),
+                            kind: OpKind::ConstInt(
+                                crate::runtime_names::shims::STRINGBUILDER_INIT_SIZE,
+                            ),
+                        });
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(fresh.clone()),
                             kind: OpKind::Call {
@@ -2945,7 +2954,7 @@ impl<'a> Lowering<'a> {
                                     specialization: crate::parse::GraphSpecialization::Regular,
                                     is_closure_body: false,
                                 },
-                                args: Vec::new(),
+                                args: crate::model::call_args(vec![size]),
                                 // `AbstractStringBuilderRepr.rtyper_new`.
                                 result_ty: ValueType::StringBuilder,
                             },

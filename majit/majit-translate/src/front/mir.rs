@@ -13478,13 +13478,14 @@ pub(crate) use self::lltype::{
     is_str_oopspec_class_root_or_canonical, items_block_accessor_returns_its_block,
     list_storage_record, llbc_exception_class_hints, nonzero_option_zero, output_type_is_objectptr,
     push_unichr, raw_ptr_pointee_is_non_adt_spelling, refcount_header_struct_ptr_annotation,
-    resolve_trait_assoc_type, same_nominal_adt, seed_program_exception_class_hints,
-    seed_program_immutable_fields, stamp_fn_ptr_spelling, strip_crate_prefix,
-    strip_ty_indirections, struct_item_flexible_gcarray_block_annotation, trait_impl_assoc_value,
-    trait_payload_node, trait_type_projection_args, traitref_impl_id, transparent_nonzst_field,
-    type_arg_is_concrete, type_decl_adt_tyref, type_decl_is_fieldless_enum, type_decl_ref_adt_id,
-    type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, tyref_node,
-    tyref_to_value_type, unichr_call, unsized_pointee_field_memo,
+    resolve_trait_assoc_type, same_nominal_adt, seed_program_copaque_identities,
+    seed_program_exception_class_hints, seed_program_immutable_fields, stamp_fn_ptr_spelling,
+    strip_crate_prefix, strip_ty_indirections, struct_item_flexible_gcarray_block_annotation,
+    trait_impl_assoc_value, trait_payload_node, trait_type_projection_args, traitref_impl_id,
+    transparent_nonzst_field, type_arg_is_concrete, type_decl_adt_tyref,
+    type_decl_is_fieldless_enum, type_decl_ref_adt_id, type_decl_ref_builtin,
+    type_decl_ref_generics, tyref_is_fat_dyn, tyref_node, tyref_to_value_type, unichr_call,
+    unsized_pointee_field_memo,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{

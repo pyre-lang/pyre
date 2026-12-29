@@ -186,7 +186,17 @@ fn parse_filter_spec(spec: PyObjectRef) -> Result<backend::FilterSpec, pyre_inte
 
     let mut parsed = backend::FilterSpec {
         id,
-        ..backend::FilterSpec::default()
+        preset: None,
+        dict_size: None,
+        lc: None,
+        lp: None,
+        pb: None,
+        mode: None,
+        nice_len: None,
+        mf: None,
+        depth: None,
+        dist: None,
+        start_offset: None,
     };
     // The "id" entry is already accounted for.
     let mut named = 1i64;

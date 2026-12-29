@@ -551,6 +551,24 @@ fn str_chars<'a>(s: *const crate::unicodeobject::UnicodeValueStorage) -> &'a [u8
     unsafe { std::slice::from_raw_parts((s as *const u8).add(LOWLEVEL_STRING_CHARS_OFFSET), len) }
 }
 
+/// `rutf8.first_non_ascii_char` over the chars of an rstr `STR`.
+#[majit_macros::elidable]
+pub extern "C" fn jit_ll_first_non_ascii_char(
+    s: *const crate::unicodeobject::UnicodeValueStorage,
+) -> i64 {
+    crate::rutf8::first_non_ascii_char(str_chars(s))
+}
+
+/// `rutf8.first_non_ascii_char` over a `(ptr, len)` byte window. Not elidable: the bytes are mutable.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub extern "C" fn jit_ll_first_non_ascii_char_window(ptr: i64, len: i64) -> i64 {
+    if len <= 0 {
+        return -1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    crate::rutf8::first_non_ascii_char(bytes)
+}
+
 /// `support.py LLtypeHelpers._ll_4_str_eq_slice_checknull`
 #[majit_macros::elidable]
 pub extern "C" fn jit_ll_str_eq_slice_checknull(
@@ -1618,6 +1636,41 @@ mod tests {
         for s in [seven, seven_again, eight, seventy] {
             bh_free_lowlevel_string(s, LOWLEVEL_STR_BASE_SIZE, 1);
         }
+    }
+
+    #[test]
+    fn jit_ll_first_non_ascii_char_scans_str_chars() {
+        use crate::unicodeobject::UnicodeValueStorage;
+        let p = |s: i64| s as *const UnicodeValueStorage;
+        let seven = jit_ll_int2dec(7) as i64;
+        let seventy = jit_ll_int2dec(70) as i64;
+        assert_eq!(jit_ll_first_non_ascii_char(p(seven)), -1);
+        assert_eq!(jit_ll_first_non_ascii_char(p(seventy)), -1);
+        let high = bh_alloc_lowlevel_string(4, LOWLEVEL_STR_BASE_SIZE, 1);
+        assert_ne!(high, 0);
+        bh_write_lowlevel_char(high, 0, b'a' as i64, 1);
+        bh_write_lowlevel_char(high, 1, b'b' as i64, 1);
+        bh_write_lowlevel_char(high, 2, 0x80, 1);
+        bh_write_lowlevel_char(high, 3, b'c' as i64, 1);
+        assert_eq!(jit_ll_first_non_ascii_char(p(high)), 2);
+        for s in [seven, seventy, high] {
+            bh_free_lowlevel_string(s, LOWLEVEL_STR_BASE_SIZE, 1);
+        }
+    }
+
+    #[test]
+    fn jit_ll_first_non_ascii_char_window_scans_bytes() {
+        let ascii = b"abc";
+        assert_eq!(
+            jit_ll_first_non_ascii_char_window(ascii.as_ptr() as i64, ascii.len() as i64),
+            -1
+        );
+        let high = b"ab\x80d";
+        assert_eq!(
+            jit_ll_first_non_ascii_char_window(high.as_ptr() as i64, high.len() as i64),
+            2
+        );
+        assert_eq!(jit_ll_first_non_ascii_char_window(0, 0), -1);
     }
 
     #[test]

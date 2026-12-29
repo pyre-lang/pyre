@@ -45283,6 +45283,71 @@ mod tests {
         assert!(!type_str_leaf_is_void_zst("crate::foo::Never"));
     }
 
+    /// `descr.py get_type_flag` `FLAG_UNSIGNED`: a field `*mut T` whose
+    /// pointee is a `_copaque_` Opaque (`rffi.py` `COpaquePtr`) is an
+    /// unsigned int word. An undeclared Opaque pointee keeps FLAG_POINTER.
+    #[test]
+    fn copaque_ptr_field_descr_is_unsigned_not_gc() {
+        use crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs;
+        use crate::test_support::mir_json;
+        use majit_charon_reader::Llbc;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |path: &[&str]| {
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
+        };
+        let file = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "localcrate",
+                "fun_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["some_crate", "ssl", "Context"]),
+                    "kind": "Opaque"
+                }, {
+                    "def_id": 1,
+                    "item_meta": item_meta(&["some_crate", "ssl", "OtherHandle"]),
+                    "kind": "Opaque"
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["localcrate", "ssl", "_copaque_Context"]),
+                    "global_kind": "NamedConst",
+                    "value": {"Value": [1, [{"Str": "some_crate::ssl::Context"}, {"Deduplicated": 1}]]}
+                }]
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+        let harvested = harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+        let word = crate::layout::target_word_size();
+        let expected = (ArrayFlag::Unsigned, Type::Int, word);
+        let present = (ArrayFlag::Pointer, Type::Ref, word);
+        assert_eq!(
+            get_type_flag("*mut some_crate::ssl::Context", &harvested),
+            expected
+        );
+        assert_eq!(
+            get_type_flag("*mut some_crate::ssl::OtherHandle", &harvested),
+            present
+        );
+    }
+
     /// `Option<uninhabited-atom>` is Void (`_names_without_voids`).
     /// `Option` of a pointer or generic container keeps its non-Void flag
     /// (`get_type_flag`). `PhantomData<Infallible>` is Void via PhantomData.

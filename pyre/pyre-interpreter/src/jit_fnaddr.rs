@@ -3198,9 +3198,11 @@ unsafe fn jit_getitem_tuple(
     }
 }
 
-/// `rbuilder.py` `StringBuilder` default `init_size=100`, STR item size 1.
-fn jit_stringbuilder_new() -> i64 {
-    pyre_object::rbuilder::rbuilder_runtime::ll_new(100, 1)
+/// Residual of the `__majit_stringbuilder_new` marker, `rbuilder.py`
+/// `ll_new(init_size)`, STR item size 1; the caller passes `INIT_SIZE`
+/// when the source gives no size.
+fn jit_stringbuilder_new(init_size: i64) -> i64 {
+    pyre_object::rbuilder::rbuilder_runtime::ll_new(init_size, 1)
 }
 
 /// Residual of the front `__majit_stringbuilder_append` marker
@@ -3305,7 +3307,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::baseobjspace::object_base_setslice",
         jit_object_base_setslice,
     );
-    p0!(
+    p1!(
         &mut entries,
         "__majit_stringbuilder_new",
         jit_stringbuilder_new,
@@ -6985,6 +6987,18 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::lowlevel_string::jit_ll_streq",
         "pyre_object::jit_ll_streq",
         pyre_object::lowlevel_string::jit_ll_streq,
+    );
+    // Residual of `rutf8.first_non_ascii_char` over an rstr `STR` and over a
+    // `(ptr, len)` byte window (`ll_first_non_ascii_char__u8_window`).
+    cp1!(
+        &mut entries,
+        "ll_first_non_ascii_char",
+        pyre_object::lowlevel_string::jit_ll_first_non_ascii_char,
+    );
+    cp2!(
+        &mut entries,
+        "ll_first_non_ascii_char__u8_window",
+        pyre_object::lowlevel_string::jit_ll_first_non_ascii_char_window,
     );
     cpa2!(
         &mut entries,
@@ -15652,10 +15666,22 @@ mod tests {
             bindings["pyre_interpreter::baseobjspace::delitem_slot"],
             delitem_slot
         );
+        let sb_new = jit_stringbuilder_new as *const () as usize as i64;
+        assert_eq!(bindings["__majit_stringbuilder_new"], sb_new);
         let sb_build = majit_stringbuilder_build_jit_abi as *const () as usize as i64;
         assert_eq!(bindings["__majit_stringbuilder_build"], sb_build);
         let sb_append = majit_stringbuilder_append_jit_abi as *const () as usize as i64;
         assert_eq!(bindings["__majit_stringbuilder_append"], sb_append);
+        let first_non_ascii =
+            pyre_object::lowlevel_string::jit_ll_first_non_ascii_char as *const () as usize as i64;
+        assert_eq!(bindings["ll_first_non_ascii_char"], first_non_ascii);
+        let first_non_ascii_window =
+            pyre_object::lowlevel_string::jit_ll_first_non_ascii_char_window as *const () as usize
+                as i64;
+        assert_eq!(
+            bindings["ll_first_non_ascii_char__u8_window"],
+            first_non_ascii_window
+        );
         let write_bytes = write_bytes_word_jit_abi as *const () as usize as i64;
         let write_bytes_u8 = interned_residual_inst_path("core::ptr::write_bytes", &["u8"]);
         let write_bytes_u8_alias = interned_residual_inst_path("ptr::write_bytes", &["u8"]);

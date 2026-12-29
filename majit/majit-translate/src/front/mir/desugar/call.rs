@@ -2582,7 +2582,31 @@ impl<'a> Lowering<'a> {
                         }
                         // Same bank and same size: the destination local is
                         // the argument. `remove_same_as` deletes this copy.
-                        self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
+                        // A pair of different signedness is `rarithmetic.intmask`
+                        // / `r_uint`.
+                        let dest_vt = self.value_type_of(&call.dest.ty);
+                        if matches!(
+                            (&src_vt, &dest_vt),
+                            (ValueType::Unsigned, ValueType::Int)
+                                | (ValueType::Int, ValueType::Unsigned)
+                        ) {
+                            let (kind, result) = signedness_retype_op(
+                                &mut self.graph,
+                                args[0].clone(),
+                                matches!(dest_vt, ValueType::Int),
+                            );
+                            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                                result: Some(result.clone()),
+                                kind,
+                            });
+                            self.local_var[dest_local] = Some(LocalValue::One(result));
+                        } else {
+                            self.alias_dest_to_arg0_inherit(
+                                dest_local,
+                                args[0].clone(),
+                                &arg_locals,
+                            );
+                        }
                         let target_bb = self.block_id[target];
                         let link_args = self.edge_args(mir_bb, target)?;
                         self.graph.set_goto(bb_id, target_bb, link_args);
@@ -5431,6 +5455,20 @@ impl<'a> Lowering<'a> {
                         ),
                     };
                     let res = self.graph.alloc_value_var_with_type(concrete);
+                    let call_args = if method == "new" && args.is_empty() {
+                        let size = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(size.clone()),
+                            kind: OpKind::ConstInt(
+                                crate::runtime_names::shims::STRINGBUILDER_INIT_SIZE,
+                            ),
+                        });
+                        crate::model::call_args(vec![size])
+                    } else {
+                        crate::model::call_args(args.clone())
+                    };
                     self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                         result: Some(res.clone()),
                         kind: OpKind::Call {
@@ -5442,7 +5480,7 @@ impl<'a> Lowering<'a> {
                                 specialization: crate::parse::GraphSpecialization::Regular,
                                 is_closure_body: false,
                             },
-                            args: crate::model::call_args(args.clone()),
+                            args: call_args,
                             result_ty,
                         },
                     });
@@ -5469,18 +5507,30 @@ impl<'a> Lowering<'a> {
                 // [`enable_builder_mode`] selected this canonical form; the
                 // accumulator test reads the per-body table.
                 //
-                // The ctor operands ride the marker verbatim: `new()` carries
-                // none and `with_capacity(n)` carries the size `n`
-                // ([`str_builder_ctor_leaf`]), so the
-                // marker's arg count mirrors `len(hop.args_v)` in
-                // `AbstractStringBuilderRepr.rtyper_new` (rtyper/rbuilder.py) —
-                // no arg selects `ll_new(INIT_SIZE)`, the size arg threads
-                // `ll_new(n)`.
+                // The marker always carries a size: `new()` emits
+                // `ConstInt(STRINGBUILDER_INIT_SIZE)` (`rstring.py`
+                // `INIT_SIZE`) and `with_capacity(n)` carries `n`
+                // ([`str_builder_ctor_leaf`]). `AbstractStringBuilderRepr.rtyper_new`
+                // (`rbuilder.py`) always calls `ll_new` with one argument.
                 let builder_ctor_leaf = str_builder_ctor_leaf(self.llbc, &reg);
                 if self.builder_mode && self.accumulator_is_builder_mode(dest_local) {
                     let res = self
                         .graph
                         .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    let ctor_args = if builder_ctor_leaf == Some("with_capacity") {
+                        crate::model::call_args(args.clone())
+                    } else {
+                        let size = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(size.clone()),
+                            kind: OpKind::ConstInt(
+                                crate::runtime_names::shims::STRINGBUILDER_INIT_SIZE,
+                            ),
+                        });
+                        crate::model::call_args(vec![size])
+                    };
                     self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                         result: Some(res.clone()),
                         kind: OpKind::Call {
@@ -5494,11 +5544,7 @@ impl<'a> Lowering<'a> {
                                 specialization: crate::parse::GraphSpecialization::Regular,
                                 is_closure_body: false,
                             },
-                            args: if builder_ctor_leaf == Some("with_capacity") {
-                                crate::model::call_args(args.clone())
-                            } else {
-                                Vec::new()
-                            },
+                            args: ctor_args,
                             // `AbstractStringBuilderRepr.rtyper_new`.
                             result_ty: ValueType::StringBuilder,
                         },
@@ -9516,6 +9562,31 @@ impl<'a> Lowering<'a> {
                 )? {
                     return Ok(());
                 }
+                if self.try_lower_option_tagged_eq_ne(
+                    mir_bb,
+                    &segments,
+                    method_hint.as_ref(),
+                    &args,
+                    first_arg_ty.as_ref(),
+                    second_arg_ty.as_ref(),
+                    dest_local,
+                    target,
+                )? {
+                    return Ok(());
+                }
+                if self.try_lower_list_eq_ne(
+                    mir_bb,
+                    &segments,
+                    method_hint.as_ref(),
+                    &args,
+                    first_arg_ty.as_ref(),
+                    second_arg_ty.as_ref(),
+                    dest_local,
+                    target,
+                    &arg_operands,
+                )? {
+                    return Ok(());
+                }
                 // FunctionPath `result::Result::eq` / `ne`. Same
                 // `partial_eq_eq_ne_leaf` matcher as the niche Option
                 // fold; Result is a tagged sum, so the body is the
@@ -9964,6 +10035,31 @@ impl<'a> Lowering<'a> {
                                 second_arg_ty.as_ref(),
                                 dest_local,
                                 target,
+                            )? {
+                                return Ok(());
+                            }
+                            if self.try_lower_option_tagged_eq_ne(
+                                mir_bb,
+                                &segments,
+                                method_hint.as_ref(),
+                                &args,
+                                first_arg_ty.as_ref(),
+                                second_arg_ty.as_ref(),
+                                dest_local,
+                                target,
+                            )? {
+                                return Ok(());
+                            }
+                            if self.try_lower_list_eq_ne(
+                                mir_bb,
+                                &segments,
+                                method_hint.as_ref(),
+                                &args,
+                                first_arg_ty.as_ref(),
+                                second_arg_ty.as_ref(),
+                                dest_local,
+                                target,
+                                &arg_operands,
                             )? {
                                 return Ok(());
                             }
@@ -12987,15 +13083,17 @@ impl<'a> Lowering<'a> {
             args,
             ..
         } = &op_kind
-            && args.len() == 1
+            && (args.len() == 1 || args.len() == 2)
             && crate::front::slice_ascii::is_slice_is_ascii_segments(segments)
         {
-            let string_byte_view =
-                self.slice_receiver_is_string_byte_view(&arg_locals, first_arg_ty.as_ref());
+            let window = args.len() == 2;
+            let string_byte_view = !window
+                && self.slice_receiver_is_string_byte_view(&arg_locals, first_arg_ty.as_ref());
             self.slice_is_ascii_sites
                 .push(crate::front::slice_ascii::SliceIsAsciiSite {
                     result_var: result_var.clone(),
                     string_byte_view,
+                    window,
                 });
         }
         // `<[T]>::get(slice, start..)` returns an Option subslice.  Preserve

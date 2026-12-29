@@ -4109,9 +4109,15 @@ fn rewrite_builtin_keyword_error(
             // `_match_keywords` raises at the first keyword that names a
             // positional argument already filled.
             let filled = sig.posonlyargcount..npos.min(sig.num_argnames());
-            let twice = keyword_names_w.iter().find_map(|&w_name| {
-                keyword_argname_index(sig, w_name).filter(|i| filled.contains(i))
-            });
+            let mut twice = None;
+            for &w_name in keyword_names_w {
+                if let Some(i) = keyword_argname_index(sig, w_name)
+                    && filled.contains(&i)
+                {
+                    twice = Some(i);
+                    break;
+                }
+            }
             let Some(idx) = twice else {
                 return parse_obj_except_arg_err(fname, sig, err);
             };
@@ -5297,9 +5303,10 @@ pub(crate) fn rooted_object_slice(base: usize, len: usize) -> Vec<PyObjectRef> {
 macro_rules! live_slice {
     ($($name:ident @ $base:expr),+ $(,)?) => {
         $(
-            let mut reloaded: Option<Vec<PyObjectRef>> = None;
+            let reloaded: Vec<PyObjectRef>;
             let $name: &[PyObjectRef] = if pyre_object::gc_roots::roots_moved($base, $name) {
-                reloaded.insert($crate::call::rooted_object_slice($base, $name.len()))
+                reloaded = $crate::call::rooted_object_slice($base, $name.len());
+                reloaded.as_slice()
             } else {
                 $name
             };

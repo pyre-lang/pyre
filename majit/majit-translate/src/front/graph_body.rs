@@ -448,7 +448,11 @@ impl GraphBodyProvider {
                 raw_alloc_flavor_structs,
                 Some(struct_fields),
             ));
-            let foreign = mir::collect_foreign_opaque_method_externals(llbc, Some(struct_fields));
+            let foreign = mir::collect_foreign_opaque_method_externals(
+                llbc,
+                static_addrs.error_carrier,
+                Some(struct_fields),
+            );
             (stubs, foreign)
         })
     }
