@@ -4209,18 +4209,21 @@ fn new_typeobject_with_base_and_layout(
 /// `W_TypeObject.__init__` for [`new_typeobject_with_metatype_and_layout`]:
 /// everything up to, but not including, `W_TypeObject.ready`.
 ///
+/// When `w_bases` is non-null the caller computes the MRO over that tuple.
 /// Returns null when an allocation failed.
 fn init_typeobject_with_metatype_and_layout(
     name: &str,
     init: impl FnOnce(PyObjectRef),
     base: PyObjectRef,
+    w_bases: PyObjectRef,
+    force_new_layout: bool,
     layout_pytype: *const PyType,
     w_metatype: PyObjectRef,
     overridetypedef: *const pyre_object::typedef::TypeDef,
     method_descriptor: bool,
 ) -> PyObjectRef {
     let _roots = pyre_object::gc_roots::push_roots();
-    let param_base = pyre_object::gc_roots::pin_roots(&[base, w_metatype]);
+    let param_base = pyre_object::gc_roots::pin_roots(&[base, w_metatype, w_bases]);
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
     let ns = pyre_object::w_dict_new_nonmoving();
     let _ = pyre_object::gc_roots::pin_root(ns);
@@ -4262,7 +4265,11 @@ fn init_typeobject_with_metatype_and_layout(
         let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
         unsafe { stamp_method_owners(ns, owner) };
     }
-    let bases = w_tuple_new(vec![pyre_object::gc_roots::shadow_stack_get(param_base)]);
+    let bases = if pyre_object::gc_roots::shadow_stack_get(param_base + 2).is_null() {
+        w_tuple_new(vec![pyre_object::gc_roots::shadow_stack_get(param_base)])
+    } else {
+        pyre_object::gc_roots::shadow_stack_get(param_base + 2)
+    };
     let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
     // The type object it allocates is what the namespace has to survive: the
     // word handed over is stored in the new type, but this frame's copy is
@@ -4317,17 +4324,26 @@ fn init_typeobject_with_metatype_and_layout(
             // base's layout plus that slot rather than an instance layout of
             // its own -- everything else is inherited, not re-derived from
             // the namespace.
-            match crate::type_methods::base_owes_dict_backing(
+            // `create_all_slots` mints a layout for `force_new_layout` too: a C
+            // type with fields of its own must not share the layout of its base,
+            // or `find_best_base` could prefer a base without those fields.
+            let owes_dict = crate::type_methods::base_owes_dict_backing(
                 pyre_object::gc_roots::shadow_stack_get(param_base),
-            ) {
-                false => parent_layout,
-                true => pyre_object::typeobject::leak_layout(pyre_object::typeobject::Layout {
+            );
+            if !owes_dict && !force_new_layout {
+                parent_layout
+            } else {
+                pyre_object::typeobject::leak_layout(pyre_object::typeobject::Layout {
                     typedef: (*parent_layout).typedef,
-                    nslots: (*parent_layout).nslots + 1,
-                    newslotnames: vec![crate::type_methods::DICT_DATA_SLOT.to_string()],
+                    nslots: (*parent_layout).nslots + if owes_dict { 1u32 } else { 0 },
+                    newslotnames: if owes_dict {
+                        vec![crate::type_methods::DICT_DATA_SLOT.to_string()]
+                    } else {
+                        vec![]
+                    },
                     base_layout: parent_layout,
                     dict_data_slot: pyre_object::typeobject::DICT_DATA_SLOT_UNRESOLVED,
-                }),
+                })
             }
         } else {
             pyre_object::typeobject::leak_layout(pyre_object::typeobject::Layout {
@@ -4353,22 +4369,35 @@ fn init_typeobject_with_metatype_and_layout(
             pyre_object::gc_roots::shadow_stack_get(type_slot),
             has_weakref || base_weakrefable,
         );
+        if !pyre_object::gc_roots::shadow_stack_get(param_base + 2).is_null() {
+            crate::call::copy_flags_from_bases(
+                pyre_object::gc_roots::shadow_stack_get(type_slot),
+                pyre_object::gc_roots::shadow_stack_get(param_base + 2),
+            );
+            pyre_object::typeobject::inherit_flag_map_or_seq(
+                pyre_object::gc_roots::shadow_stack_get(type_slot),
+                pyre_object::gc_roots::shadow_stack_get(param_base + 2),
+            );
+        }
         // typeobject.py `W_TypeObject.__init__`: layout → hasdict → terminator.
         crate::objspace::std::mapdict::install_type_terminator(
             pyre_object::gc_roots::shadow_stack_get(type_slot),
         );
     }
 
-    // MRO = [self] + base_mro
-    let base_mro = unsafe { w_type_get_mro(pyre_object::gc_roots::shadow_stack_get(param_base)) };
-    let mut mro = vec![pyre_object::gc_roots::shadow_stack_get(type_slot)];
-    if !base_mro.is_null() {
-        mro.extend_from_slice(unsafe { (*base_mro).as_slice() });
-    } else {
-        mro.push(pyre_object::gc_roots::shadow_stack_get(param_base));
-    }
-    if !unsafe { w_type_set_mro(pyre_object::gc_roots::shadow_stack_get(type_slot), mro) } {
-        return PY_NULL;
+    // MRO = [self] + base_mro. A non-null `w_bases` leaves this to the caller.
+    if pyre_object::gc_roots::shadow_stack_get(param_base + 2).is_null() {
+        let base_mro =
+            unsafe { w_type_get_mro(pyre_object::gc_roots::shadow_stack_get(param_base)) };
+        let mut mro = vec![pyre_object::gc_roots::shadow_stack_get(type_slot)];
+        if !base_mro.is_null() {
+            mro.extend_from_slice(unsafe { (*base_mro).as_slice() });
+        } else {
+            mro.push(pyre_object::gc_roots::shadow_stack_get(param_base));
+        }
+        if !unsafe { w_type_set_mro(pyre_object::gc_roots::shadow_stack_get(type_slot), mro) } {
+            return PY_NULL;
+        }
     }
     let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
     unsafe { stamp_new_descr_self(ns, pyre_object::gc_roots::shadow_stack_get(type_slot)) };
@@ -4393,6 +4422,8 @@ fn new_typeobject_with_metatype_and_layout(
         name,
         init,
         base,
+        PY_NULL,
+        false,
         layout_pytype,
         w_metatype,
         overridetypedef,
@@ -4641,29 +4672,47 @@ pub fn mark_cpython_static_extension_type(type_obj: PyObjectRef) {
 ///
 /// The type is not registered with its base yet: the caller writes the
 /// remaining flags and then calls `w_type_ready`, as `_type_realize` runs
-/// `W_PyCTypeObject.__init__` before `ready()`.
+/// `W_PyCTypeObject.__init__` before `ready()`. `compute_mro` over all of
+/// `bases_w` runs here.
 pub fn init_builtin_type_with_metatype(
     name: &str,
     init: impl FnOnce(PyObjectRef),
     base: PyObjectRef,
+    w_bases: PyObjectRef,
+    force_new_layout: bool,
     layout_pytype: *const PyType,
     w_metatype: PyObjectRef,
-) -> PyObjectRef {
+) -> Result<PyObjectRef, crate::PyError> {
+    debug_assert!(!w_bases.is_null() && unsafe { pyre_object::is_tuple(w_bases) });
     let parent_layout = unsafe { pyre_object::w_type_get_layout_ptr(base) };
     let overridetypedef = if parent_layout.is_null() {
         std::ptr::null()
     } else {
         unsafe { (*parent_layout).typedef }
     };
-    init_typeobject_with_metatype_and_layout(
+    let w_type = init_typeobject_with_metatype_and_layout(
         name,
         init,
         base,
+        w_bases,
+        force_new_layout,
         layout_pytype,
         w_metatype,
         overridetypedef,
         false,
-    )
+    );
+    if w_type.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    unsafe {
+        crate::baseobjspace::compute_and_set_mro(pyre_object::gc_roots::shadow_stack_get(
+            type_slot,
+        ))?;
+    }
+    Ok(pyre_object::gc_roots::shadow_stack_get(type_slot))
 }
 
 /// `intobject.py` `_new_baseint` for the shapes this trace records.
@@ -17835,8 +17884,20 @@ fn type_set_bases(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         // acceptable-as-base check and checks every secondary base for a
         // conflicting layout before comparing the two complete layouts.
         let saved_bases = pyre_object::typeobject::w_type_get_bases(w_type);
-        let w_oldbestbase = crate::call::check_and_find_best_base(saved_bases)?;
-        let w_newbestbase = crate::call::check_and_find_best_base(w_value)?;
+        // PyPy's `saved_bases_w`, `newbases_w`, and `temp` list keep every
+        // rollback value GC-visible while custom mro() methods execute.
+        let _mro_roots = pyre_object::gc_roots::push_roots();
+        let w_type_root = pyre_object::gc_roots::pin_roots(&[w_type, saved_bases, w_value]);
+        let saved_bases_root = w_type_root + 1;
+        let new_bases_root = w_type_root + 2;
+        let w_oldbestbase = crate::call::check_and_find_best_base(
+            pyre_object::gc_roots::shadow_stack_get(saved_bases_root),
+        )?;
+        let oldbestbase_root = pyre_object::gc_roots::pin_roots(&[w_oldbestbase]);
+        let w_newbestbase = crate::call::check_and_find_best_base(
+            pyre_object::gc_roots::shadow_stack_get(new_bases_root),
+        )?;
+        let w_oldbestbase = pyre_object::gc_roots::shadow_stack_get(oldbestbase_root);
         let layouts_match = pyre_object::typeobject::Layout::expands_equal(
             pyre_object::w_type_get_layout_ptr(w_oldbestbase),
             pyre_object::w_type_get_hasdict(w_oldbestbase),
@@ -17852,12 +17913,6 @@ fn type_set_bases(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
                 pyre_object::w_type_get_name(w_oldbestbase),
             )));
         }
-        // PyPy's `saved_bases_w`, `newbases_w`, and `temp` list keep every
-        // rollback value GC-visible while custom mro() methods execute.
-        let _mro_roots = pyre_object::gc_roots::push_roots();
-        let w_type_root = pyre_object::gc_roots::pin_roots(&[w_type, saved_bases, w_value]);
-        let saved_bases_root = w_type_root + 1;
-        let new_bases_root = w_type_root + 2;
         // Invalidate the method cache of w_type and every subclass before the
         // hierarchy changes (typeobject.py `w_type.mutated(None)`).
         let w_type = pyre_object::gc_roots::shadow_stack_get(w_type_root);

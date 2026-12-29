@@ -15971,7 +15971,14 @@ pub unsafe fn validate_c3_mro(
             .any(|other| std::ptr::eq(base, other))
         {
             let name = if is_type_like_w(base) {
-                w_type_get_name(base).to_string()
+                let base = w_tuple_getitem(
+                    pyre_object::gc_roots::shadow_stack_get(bases_slot),
+                    i as i64,
+                )
+                .unwrap_or(base);
+                w_str_get_wtf8(pyre_object::w_type_get_name_obj(base))
+                    .to_string_lossy()
+                    .into_owned()
             } else {
                 "?".to_string()
             };
@@ -16061,15 +16068,21 @@ pub unsafe fn validate_c3_mro(
             // `(L, Base, R)` with `L(Base)` and `R(Base)` the remaining heads
             // are `Base, Base, R, Base`, so the message names `Base, R`.
             let mut seen: Vec<PyObjectRef> = Vec::with_capacity(lists.len());
-            let mut names: Vec<String> = Vec::with_capacity(lists.len());
             for list in &lists {
                 let head = list[0];
                 if seen.iter().any(|&s| std::ptr::eq(s, head)) {
                     continue;
                 }
                 seen.push(head);
+            }
+            let head_slots: Vec<usize> = seen.into_iter().map(pin_slot).collect();
+            let mut names: Vec<String> = Vec::with_capacity(head_slots.len());
+            for slot in head_slots {
+                let head = pyre_object::gc_roots::shadow_stack_get(slot);
                 names.push(if is_type_like_w(head) {
-                    w_type_get_name(head).to_string()
+                    w_str_get_wtf8(pyre_object::w_type_get_name_obj(head))
+                        .to_string_lossy()
+                        .into_owned()
                 } else {
                     "?".to_string()
                 });
@@ -16125,7 +16138,14 @@ pub(crate) unsafe fn compute_mro(w_type: PyObjectRef) -> Vec<PyObjectRef> {
         if let Some(base) = w_tuple_getitem(bases, i as i64)
             && is_type_like_w(base)
         {
-            lists.push(compute_mro(base));
+            // `get_mro` copies the `mro_w` a base has, which the `mro()` of its
+            // metaclass may have chosen.
+            let mro = w_type_get_mro(base);
+            lists.push(if mro.is_null() {
+                compute_mro(base)
+            } else {
+                (*mro).to_vec()
+            });
         }
     }
     let mut bases_list = Vec::with_capacity(n);

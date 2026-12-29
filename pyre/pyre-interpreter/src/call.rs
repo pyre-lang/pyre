@@ -8304,7 +8304,7 @@ pub fn mangle(name: &str, klass: &str) -> String {
 ///   w_self.hasdict |= w_base.hasdict
 ///   w_self.weakrefable |= w_base.weakrefable
 ///   typeobject.py:1406 w_self.hasuserdel |= w_base.hasuserdel
-unsafe fn copy_flags_from_bases(
+pub(crate) unsafe fn copy_flags_from_bases(
     w_type: pyre_object::PyObjectRef,
     w_bases: pyre_object::PyObjectRef,
 ) {
@@ -8676,7 +8676,28 @@ pub(crate) unsafe fn check_and_find_best_base(
                 continue;
             };
             if !pyre_object::is_type(w_base) {
-                return Err(crate::PyError::type_error("bases must be types"));
+                let got = match crate::typedef::r#type(w_base) {
+                    Some(tp) => crate::baseobjspace::type_fully_qualified_name(tp.as_ptr()),
+                    None => Wtf8Buf::from("object"),
+                };
+                return Err(crate::PyError::type_error(crate::display::wtf8_format!(
+                    "bases must be types; got '",
+                    got,
+                    "'",
+                )));
+            }
+            // [3.15-spec] `find_best_base` refuses every base without
+            // `Py_TPFLAGS_BASETYPE`; `check_and_find_best_base` looks at the
+            // best one alone, and lets a C type extend a C type that lacks the
+            // flag. `cpyext/test_multiple_bases.py`, measured on 3.15t,
+            // requires the `TypeError` in each case.
+            // typedef.py: acceptable = '__new__' in rawdict.
+            // bool and NoneType are not acceptable in Python 3.
+            if !is_acceptable_base_class(w_base) {
+                return Err(crate::PyError::type_error(format!(
+                    "type '{}' is not an acceptable base type",
+                    pyre_object::w_type_get_name(w_base),
+                )));
             }
         }
         let w_bestbase = find_best_base(w_bases)?;
@@ -8685,15 +8706,6 @@ pub(crate) unsafe fn check_and_find_best_base(
             return Err(crate::PyError::type_error(
                 "a new-style class can't have only classic bases".to_string(),
             ));
-        }
-        // typeobject.py:1116-1118: acceptable_as_base_class check.
-        // typedef.py:43: acceptable = '__new__' in rawdict.
-        // bool and NoneType are not acceptable in Python 3.
-        if !is_acceptable_base_class(w_bestbase) {
-            return Err(crate::PyError::type_error(format!(
-                "type '{}' is not an acceptable base type",
-                pyre_object::w_type_get_name(w_bestbase),
-            )));
         }
         // typeobject.py:1122-1128: check layout conflicts
         let best_layout = pyre_object::w_type_get_layout_ptr(w_bestbase);
