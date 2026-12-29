@@ -2859,12 +2859,12 @@ impl DescentSummaryNode {
     }
 }
 
-/// `graphanalyze.py DependencyTracker` caches recursive graphs together.
-/// Admission also distinguishes blockers before/after effects, so each SCC
-/// solves those transfer functions to a fixed point before publishing any
-/// answer. The existing conservative effect at a recursive edge is retained.
+/// `graphanalyze.py DependencyTracker`: graphs that all call each other get one
+/// answer, the join of all of theirs. A recursive edge contributes what is
+/// known so far, which starts at the bottom result (`Dependency.__init__`).
 /// `stack` is upstream's `current_stack`, with the facts found so far; a
-/// node's index is its position there.
+/// node's index is its position there. Facts read from the stack are marked
+/// `provisional`.
 #[derive(Default)]
 struct DescentSummaryComponents {
     stack: Vec<(DescentSummaryNode, DescentBlockerSummary)>,
@@ -2884,6 +2884,10 @@ impl DescentSummaryComponents {
             .push((node.clone(), DescentBlockerSummary::default()));
         let mut lowlink = index;
         let mut self_edge = false;
+        let provisional = |facts: DescentBlockerSummary| DescentBlockerSummary {
+            provisional: true,
+            ..facts
+        };
         let summary = node.scan(|callee| {
             if let Some(summary) = callee.memo().get() {
                 return *summary;
@@ -2891,9 +2895,7 @@ impl DescentSummaryComponents {
             if let Some(backedge) = self.position(&callee) {
                 lowlink = lowlink.min(backedge);
                 self_edge |= backedge == index;
-                let mut partial = self.stack[backedge].1;
-                partial.may_execute_effect = true;
-                return partial;
+                return provisional(self.stack[backedge].1);
             }
             let child = self.stack.len();
             let child_lowlink = self.visit(callee.clone());
@@ -2902,35 +2904,21 @@ impl DescentSummaryComponents {
                 *callee.memo().get().expect("completed descent component")
             } else {
                 lowlink = lowlink.min(child_lowlink);
-                self.stack[child].1
+                provisional(self.stack[child].1)
             }
         });
         self.stack[index].1 = summary;
         if lowlink == index {
-            if self_edge || self.stack.len() > index + 1 {
-                loop {
-                    let mut changed = false;
-                    for position in index..self.stack.len() {
-                        let (member, previous) = self.stack[position].clone();
-                        let next = member.scan(|callee| {
-                            callee.memo().get().copied().unwrap_or_else(|| {
-                                let position =
-                                    self.position(&callee).expect("callee of this component");
-                                self.stack[position].1
-                            })
-                        });
-                        let joined = previous.join(next);
-                        if joined != previous {
-                            self.stack[position].1 = joined;
-                            changed = true;
-                        }
-                    }
-                    if !changed {
-                        break;
-                    }
-                }
+            let members = self.stack.split_off(index);
+            let mut summary = members
+                .iter()
+                .fold(DescentBlockerSummary::default(), |joined, (_, facts)| {
+                    joined.join(*facts)
+                });
+            if self_edge || members.len() > 1 {
+                summary = summary.close_over_cycle();
             }
-            for (member, summary) in self.stack.split_off(index) {
+            for (member, _) in members {
                 member.memo().set(summary);
                 // Keep the runtime JitCode's existing derived-facts API in
                 // agreement, without holding an initializing OnceLock over
@@ -3789,11 +3777,15 @@ impl DependencyTracker {
 
     pub(crate) fn get_cached_result(&mut self, g: usize) -> DescentBlockerSummary {
         let r = self.find(g);
-        let rs = self.slot_index_entered(r);
-        if self.slots[rs].cyclic {
-            self.slots[rs].result.close_over_cycle()
+        let slot = &self.slots[self.slot_index_entered(r)];
+        let result = if slot.cyclic {
+            slot.result.close_over_cycle()
         } else {
-            self.slots[rs].result
+            slot.result
+        };
+        DescentBlockerSummary {
+            provisional: slot.stack_low.is_some(),
+            ..result
         }
     }
 
@@ -4567,7 +4559,9 @@ fn summarize_body_blockers_from(
                     summary.first_effect_pc.get_or_insert(d.pc);
                 }
             } else if let Some(callee) = callee_summary(descr_index, effect, trampoline_entry) {
-                inline_callee_effect_free = !callee.may_execute_effect && !callee.body_not_walked;
+                inline_callee_effect_free =
+                    !callee.may_execute_effect && !callee.body_not_walked && !callee.provisional;
+                summary.provisional |= callee.provisional;
                 let fnaddr = callee_fnaddr(descr_index)
                     .or_else(|| jitcode_fnaddr_for_descr(descr_index))
                     .unwrap_or(0);
@@ -4780,7 +4774,10 @@ fn summarize_body_blockers_from(
             // handler is `blocker_after_effect`. An elidable residual
             // (`rlib/jit.py elidable`) or an `inline_call` of an
             // effect-free callee applied nothing a rewind would undo, so
-            // the handler inherits the incoming `effect`. The elidable
+            // the handler inherits the incoming `effect`. A recursive call
+            // has no final answer yet, so the effects of its handler count
+            // (`writeanalyze.py` analyzes the operations of a handler like
+            // any other). The elidable
             // miss is also flagged so `_build_attr` (`dont_look_inside`)
             // on the KeyError arm of `_get_attr_elidable`
             // (`@jit.elidable_promote()`) cannot taint the hit
