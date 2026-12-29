@@ -5,9 +5,9 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::object_array::{
-    ItemsBlock, dealloc_list_items_block, items_block_capacity, items_block_items_base,
-    items_block_set_ref, ll_arraycopy_items_block, ll_new_items_array,
-    ll_prebuilt_empty_items_block,
+    ItemsBlock, alloc_object_array_young_nonmoving_clear, dealloc_list_items_block,
+    items_block_capacity, items_block_items_base, items_block_set_ref, ll_arraycopy_items_block,
+    ll_new_items_array, ll_prebuilt_empty_items_block,
 };
 use crate::pyobject::{PY_NULL, PyObjectRef};
 use majit_rlib::lltypesystem::rlist::rlist_overallocate_signed;
@@ -259,6 +259,20 @@ pub unsafe fn ll_copy(l: *mut RList) -> *mut RList {
     (*new_lst).items = items;
     ll_arraycopy_items_block((*(w_l as *mut RList)).items, items, 0, 0, length);
     new_lst
+}
+
+/// `rlist.py` `ll_copy` with a fixed-size result. Null is a refused allocation.
+///
+/// # Safety
+/// `l` is a live list.
+pub unsafe fn ll_copy_fixed(l: *mut RList) -> *mut crate::FixedObjectArray {
+    let n = ll_length(l);
+    let dest = alloc_object_array_young_nonmoving_clear(n as i64);
+    if dest.is_null() {
+        return dest;
+    }
+    ll_arraycopy_items_block((*l).items, dest as *mut ItemsBlock, 0, 0, n as i64);
+    dest
 }
 
 /// `l[:]` as a non-resizable list. Copies `l.length` items; `l.items` can be

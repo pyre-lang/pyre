@@ -103,8 +103,8 @@ macro_rules! rooted_arguments {
     }};
 }
 
-/// `rlist.py` `ll_copy` (`keys_w[:]` of `KwargsDictStrategy.view_as_kwargs`):
-/// one allocation and one `ll_arraycopy`, traced like [`concat_arrays`].
+/// `rlist.py` `ll_copy` of a slice into a fixed array (`fixedview`).
+/// One allocation and one `ll_arraycopy`, traced like [`concat_arrays`].
 pub(crate) fn copy_array(l: &[PyObjectRef]) -> Result<*mut FixedObjectArray, crate::PyError> {
     let length = l.len();
     let new_lst = new_args_list(length)?;
@@ -654,16 +654,11 @@ pub fn combine_starstarargs_wrapped(
         keywords_w as PyObjectRef,
     ]);
     pyre_object::gc_roots::normalize_roots(root_base, 4);
-    // argument.py — fast path via view_as_kwargs.  Both halves of
-    // the tuple are `Option`; PyPy's base default is `(None, None)`
-    // while the kwargsdict-aware override returns `(Some, Some)`.
-    let (fast_names, fast_values) =
+    // argument.py — fast path via view_as_kwargs. A non-null names array
+    // is the pair of fixed GC arrays; `(null, null)` is `(None, None)`.
+    let (new_names, new_values) =
         crate::baseobjspace::view_as_kwargs(pyre_object::gc_roots::shadow_stack_get(root_base));
-    if let Some(names) = fast_names {
-        let values = fast_values
-            .expect("baseobjspace.py view_as_kwargs returns matching Some/Some or None/None");
-        let new_names = copy_array(&names)?;
-        let new_values = copy_array(&values)?;
+    if !new_names.is_null() {
         return merge_keyword_arrays(
             pyre_object::gc_roots::shadow_stack_get(existing_slot) as *mut FixedObjectArray,
             pyre_object::gc_roots::shadow_stack_get(existing_slot + 1) as *mut FixedObjectArray,
@@ -672,6 +667,9 @@ pub fn combine_starstarargs_wrapped(
             pyre_object::gc_roots::shadow_stack_get(root_base + 1),
             true,
         );
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
     }
     // argument.py:121-128 — slow path: derive keys list, dispatch on
     // dict-fast-path vs generic mapping.

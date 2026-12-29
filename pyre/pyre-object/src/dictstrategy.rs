@@ -148,13 +148,11 @@ pub struct DictStrategyVTable {
     pub method_listview_bytes: unsafe fn(&DictStrategy, crate::PyObjectRef) -> Option<Vec<Vec<u8>>>,
     pub method_listview_ascii: unsafe fn(&DictStrategy, crate::PyObjectRef) -> Option<Vec<String>>,
     pub method_listview_int: unsafe fn(&DictStrategy, crate::PyObjectRef) -> Option<Vec<i64>>,
-    pub method_view_as_kwargs: unsafe fn(
-        &DictStrategy,
-        crate::PyObjectRef,
-    ) -> (
-        Option<Vec<crate::PyObjectRef>>,
-        Option<Vec<crate::PyObjectRef>>,
-    ),
+    pub method_view_as_kwargs:
+        unsafe fn(
+            &DictStrategy,
+            crate::PyObjectRef,
+        ) -> (*mut crate::FixedObjectArray, *mut crate::FixedObjectArray),
     pub method_walk_gc_refs:
         unsafe fn(&DictStrategy, crate::PyObjectRef, &mut dyn FnMut(*mut crate::PyObjectRef)) -> (),
 }
@@ -341,10 +339,7 @@ impl DictStrategy {
     pub unsafe fn view_as_kwargs(
         &self,
         _w_dict: crate::PyObjectRef,
-    ) -> (
-        Option<Vec<crate::PyObjectRef>>,
-        Option<Vec<crate::PyObjectRef>>,
-    ) {
+    ) -> (*mut crate::FixedObjectArray, *mut crate::FixedObjectArray) {
         unsafe { ((*self.typeptr).method_view_as_kwargs)(self, _w_dict) }
     }
     /// # Safety
@@ -501,7 +496,7 @@ macro_rules! dict_strategy_class {
                 unsafe { <super::$ty as $crate::dictmultiobject::DictStrategyMethods>::listview_int(&*(strategy as *const _ as *const super::$ty), _w_dict) }
             }
             #[inline(never)]
-            unsafe fn view_as_kwargs(strategy: &$crate::dictstrategy::DictStrategy, _w_dict: $crate::PyObjectRef) -> (Option<Vec<$crate::PyObjectRef>>, Option<Vec<$crate::PyObjectRef>>) {
+            unsafe fn view_as_kwargs(strategy: &$crate::dictstrategy::DictStrategy, _w_dict: $crate::PyObjectRef) -> (*mut $crate::FixedObjectArray, *mut $crate::FixedObjectArray) {
                 majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(view_as_kwargs)));
                 unsafe { <super::$ty as $crate::dictmultiobject::DictStrategyMethods>::view_as_kwargs(&*(strategy as *const _ as *const super::$ty), _w_dict) }
             }

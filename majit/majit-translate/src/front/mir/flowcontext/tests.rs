@@ -14072,17 +14072,17 @@ fn result_as_ref_keeps_regular_call_to_core_body() {
     });
 }
 
-/// Tagged Option caller (`view_as_kwargs` pair). The caller keeps one
-/// regular call of the extracted core body
+/// Tagged Option caller (`format_wtf8_repr`: `char::from_u32(code).expect`).
+/// The caller keeps one regular call of the extracted core body
 /// `match self { Some(v) => v, None => <diverging Never call> }`.
 /// That body lowers; its None arm is `RaiseImplicit` and
 /// `remove_assertion_errors` prunes it (`guess_call_kind` regular).
 #[test]
-fn combine_starstarargs_keeps_regular_call_to_core_expect() {
+fn format_wtf8_repr_keeps_regular_call_to_core_expect() {
     let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
-    let caller = crate::test_support::lower_function(llbc, "combine_starstarargs_wrapped")
-        .expect("lower combine_starstarargs_wrapped");
+    let caller = crate::test_support::lower_function(llbc, "format_wtf8_repr")
+        .expect("lower format_wtf8_repr");
     assert_eq!(
         core_option_impl_expect_call_count(&caller),
         1,
