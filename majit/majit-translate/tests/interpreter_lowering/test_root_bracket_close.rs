@@ -636,6 +636,7 @@ fn nearly_every_dropped_bracket_closes() {
         let llbcs: [&'static Llbc; 2] = [object, interpreter];
         let ctxs: [&LowerContext<'static>; 2] = [object_ctx, interpreter_ctx];
         let mut work: Vec<(
+            usize,
             &'static Llbc,
             &LowerContext<'_>,
             &majit_charon_reader::ullbc::FunDecl,
@@ -652,7 +653,7 @@ fn nearly_every_dropped_bracket_closes() {
                 if want == 0 {
                     continue;
                 }
-                work.push((*llbc, context, fd, want));
+                work.push((i, *llbc, context, fd, want));
             }
         }
         let bodies = work.len();
@@ -666,17 +667,19 @@ fn nearly_every_dropped_bracket_closes() {
                 .chunks(chunk)
                 .map(|slice| {
                     scope.spawn(move || {
+                        let mut states: [Option<RootStackState>; 2] = [None, None];
                         let mut closed = 0usize;
                         let mut short = Vec::new();
                         let mut unlowered = Vec::new();
-                        for &(llbc, context, fd, want) in slice {
-                            let state = RootStackState::new(llbc);
+                        for &(llbc_idx, llbc, context, fd, want) in slice {
+                            let state =
+                                states[llbc_idx].get_or_insert_with(|| RootStackState::new(llbc));
                             let addrs = HostStaticAddrs {
                                 error_carrier: ERROR_CARRIER,
                                 ..Default::default()
                             };
                             let graph = match lower_fun_decl_with_static_addrs_and_root_stack(
-                                context, fd, addrs, &state,
+                                context, fd, addrs, state,
                             ) {
                                 Ok(graph) => graph,
                                 Err(error) => {
