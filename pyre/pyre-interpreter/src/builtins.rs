@@ -8448,9 +8448,12 @@ macro_rules! split_first_and_args_w {
     ($args:expr => $w_first:ident, $args_w:ident) => {
         let roots = pyre_object::gc_roots::push_roots();
         let first_slot = pyre_object::gc_roots::publish_roots(&[$args[0]]);
-        let $args_w = crate::argument::list_from_slice(&$args[1..])?;
+        let $args_w = crate::argument::copy_args_list(&$args[1..]);
         let $w_first = pyre_object::gc_roots::shadow_stack_get(first_slot);
         drop(roots);
+        if $args_w.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
     };
 }
 
@@ -8593,11 +8596,7 @@ macro_rules! exc_descr_init_wrapper {
             if args.is_empty() {
                 return Err(exc_init_missing_self());
             }
-            let w_self = args[0];
-            let args_w = crate::argument::copy_args_list(&args[1..]);
-            if args_w.is_null() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
+            split_first_and_args_w!(args => w_self, args_w);
             $body(w_self, args_w)
         }
 
@@ -11441,11 +11440,7 @@ macro_rules! exc_new_wrapper {
                     pyre_object::object_array::prebuilt_empty_object_array(),
                 );
             }
-            let w_subtype = args[0];
-            let args_w = crate::argument::copy_args_list(&args[1..]);
-            if args_w.is_null() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
+            split_first_and_args_w!(args => w_subtype, args_w);
             $ctor(w_subtype, args_w)
         }
 
