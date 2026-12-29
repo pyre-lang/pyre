@@ -3052,9 +3052,15 @@ pub unsafe fn w_list_extend_from_list_inner(list: PyObjectRef, other: PyObjectRe
         return;
     }
     let list = crate::gc_roots::shadow_stack_get(base);
-    w_list_reserve_for_extend(list, n);
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        return;
+    // `AbstractUnwrappedStrategy._extend_from_list` is `l += other`: a
+    // receiver with a backing grows once, in `ll_extend`.
+    // [3.15-spec] `list_extend_fast`: a receiver without one takes
+    // `list_preallocate_exact`.
+    if strategy_capacity(&*(list as *const W_ListObject)).unwrap_or(0) == 0 {
+        w_list_reserve_for_extend(list, n);
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return;
+        }
     }
     let list = crate::gc_roots::shadow_stack_get(base);
     let other = crate::gc_roots::shadow_stack_get(base + 1);
