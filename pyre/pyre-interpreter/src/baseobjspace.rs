@@ -9019,14 +9019,13 @@ pub fn lookup_attr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
 /// `objspace.py` `StdObjSpace.setattr(w_obj, w_name, w_value)`: a
 /// `__setattr__` other than `object`'s receives `w_name` itself; otherwise
 /// the body of `Object.descr__setattr__` runs inline.
-pub fn setattr(obj: PyObjectRef, mut w_name: PyObjectRef, mut value: PyObjectRef) -> PyResult {
+pub fn setattr(obj: PyObjectRef, w_name: PyObjectRef, value: PyObjectRef) -> PyResult {
     if w_name.is_null() || unsafe { !pyre_object::is_str(w_name) } {
         return Err(PyError::type_error(format!(
             "attribute name must be string, not '{}'",
             crate::type_methods::arg_type_name(w_name)
         )));
     }
-    let obj = pyre_object::with_roots!(w_name, value => crate::module::_weakref::interp__weakref::force(obj))?;
     unsafe {
         let w_type = if is_instance(obj) {
             instance_getclass(obj)
@@ -9052,15 +9051,13 @@ pub fn setattr(obj: PyObjectRef, mut w_name: PyObjectRef, mut value: PyObjectRef
 }
 
 /// `space.delattr(w_obj, w_name)`.
-pub fn delattr(obj: PyObjectRef, mut w_name: PyObjectRef) -> PyResult {
+pub fn delattr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
     if w_name.is_null() || unsafe { !pyre_object::is_str(w_name) } {
         return Err(PyError::type_error(format!(
             "attribute name must be string, not '{}'",
             crate::type_methods::arg_type_name(w_name)
         )));
     }
-    let obj =
-        pyre_object::with_roots!(w_name => crate::module::_weakref::interp__weakref::force(obj))?;
     unsafe {
         let w_type = if is_instance(obj) {
             instance_getclass(obj)
@@ -9395,12 +9392,11 @@ pub(crate) unsafe fn object_getattribute_surrogate(
 /// so the descriptor walk runs the same as for an identifier name, just
 /// keyed through the WTF-8 MRO view.
 pub unsafe fn object_setattr_surrogate(
-    obj: PyObjectRef,
+    mut obj: PyObjectRef,
     mut w_name: PyObjectRef,
     name: &Wtf8,
     mut value: PyObjectRef,
 ) -> PyResult {
-    let mut obj = pyre_object::with_roots!(value, w_name => crate::module::_weakref::interp__weakref::force(obj))?;
     unsafe {
         // descroperation.py descr__setattr__ — a data descriptor's `__set__` takes
         // priority over the dict store.  Walk `space.type(obj)` (the
@@ -9468,12 +9464,10 @@ pub unsafe fn object_setattr_surrogate(
 
 /// `object.__delattr__` terminal for a lone-surrogate name.
 pub(crate) unsafe fn object_delattr_surrogate(
-    obj: PyObjectRef,
+    mut obj: PyObjectRef,
     mut w_name: PyObjectRef,
     name: &Wtf8,
 ) -> PyResult {
-    let mut obj =
-        pyre_object::with_roots!(w_name => crate::module::_weakref::interp__weakref::force(obj))?;
     unsafe {
         // descroperation.py descr__delattr__ — a data descriptor's `__delete__`
         // takes priority over the dict removal.  Mirror object_delattr,
@@ -10405,6 +10399,25 @@ pub(crate) fn exception_descr_del_refused(name: &str) -> PyResult {
 pub(crate) fn exception_descr_getcause(obj: PyObjectRef) -> PyResult {
     let stored = unsafe { pyre_object::interp_exceptions::w_exception_get_cause(obj) };
     Ok(if stored.is_null() { w_none() } else { stored })
+}
+
+pub(crate) fn exception_descr_setcause(obj: PyObjectRef, value: PyObjectRef) -> PyResult {
+    // `interp_exceptions.py descr_setcause` — None
+    // OR an instance whose type derives from `BaseException`,
+    // and always flips `suppress_context` to True.
+    if !unsafe { pyre_object::is_none(value) } {
+        let value_type = crate::typedef::r#type(value).map_or(pyre_object::PY_NULL, |p| p.as_ptr());
+        if value_type.is_null() || !unsafe { exception_is_valid_class_w(value_type) } {
+            return Err(PyError::type_error(
+                "exception cause must be None or derive from BaseException",
+            ));
+        }
+    }
+    unsafe {
+        pyre_object::interp_exceptions::w_exception_set_cause(obj, value);
+        pyre_object::interp_exceptions::w_exception_set_suppress_context(obj, true);
+    };
+    Ok(w_none())
 }
 
 /// `interp_exceptions.py descr_getcontext`.
@@ -15983,7 +15996,7 @@ pub(crate) unsafe fn is_data_descr(descr: PyObjectRef) -> bool {
     // null-fset case).  Pyre's GetSetProperty no longer rides on
     // INSTANCE_TYPE so the generic `is_instance + lookup_in_type`
     // branch below would miss it; short-circuit here.
-    if pyre_object::typedef::is_getset_property(descr) {
+    if crate::typedef::is_getset_property(descr) {
         return true;
     }
     // descroperation.py is_data_descr: space.lookup(w_obj, '__set__') or
@@ -16008,7 +16021,7 @@ unsafe fn descr_has_delete(descr: PyObjectRef) -> bool {
     }
     if is_property(descr)
         || pyre_object::is_member(descr)
-        || pyre_object::typedef::is_getset_property(descr)
+        || crate::typedef::is_getset_property(descr)
     {
         return true;
     }
@@ -16177,7 +16190,7 @@ pub(crate) unsafe fn get(
     // `getset_descriptor` is not an acceptable base type -- so unlike `property`
     // it needs no separate exact-type test to exclude a subclass that could have
     // overridden `__get__`.
-    if pyre_object::typedef::is_getset_property(descr) {
+    if crate::typedef::is_getset_property(descr) {
         // The general path passes `space.w_None` for class access
         // (`WrappedDefault(None)` at the entry) and the owner type as `w_cls`.
         let visible_obj = if obj.is_null() { w_none() } else { obj };
@@ -16317,7 +16330,7 @@ unsafe fn set(
     // and `getset_descriptor` is not an acceptable base type — so unlike
     // `property` it needs no separate exact-type test to exclude a subclass
     // that could have overridden `__set__`.
-    if pyre_object::typedef::is_getset_property(descr) {
+    if crate::typedef::is_getset_property(descr) {
         crate::typedef::getset_property_set(descr, obj, value)?;
         return Ok(true);
     }
@@ -16572,9 +16585,7 @@ pub(crate) fn descr_set___class__(w_obj: PyObjectRef, w_newcls: PyObjectRef) -> 
 /// `space.setattr` for a borrowed UTF-8 name. A proven literal folds to an
 /// interned unicode Ref; traced opcode paths intern via `getname_w` and enter
 /// [`setattr`] instead.
-pub fn setattr_str(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> PyResult {
-    let obj =
-        pyre_object::with_roots!(value => crate::module::_weakref::interp__weakref::force(obj))?;
+pub fn setattr_str(obj: PyObjectRef, name: &str, value: PyObjectRef) -> PyResult {
     // `super` proxies only `__getattribute__` (descriptor.py W_Super); it has
     // no `__setattr__`, so `super().name = value` uses the object default and
     // raises AttributeError rather than resolving a descriptor setter.
@@ -16747,7 +16758,7 @@ pub fn readonly_descr_attr_raise_is_stable(obj: PyObjectRef, name: &str) -> Opti
         let descr = lookup_in_type_where(w_type, name)?;
         if is_property(descr)
             || pyre_object::is_member(descr)
-            || pyre_object::typedef::is_getset_property(descr)
+            || crate::typedef::is_getset_property(descr)
         {
             return None;
         }
@@ -16796,25 +16807,7 @@ pub(crate) fn exception_attr_set(
     // directly — no side store for these four names.
     match name {
         "__dict__" => return descr_set_dict(obj, value),
-        "__cause__" => {
-            // `interp_exceptions.py descr_setcause` — None
-            // OR an instance whose type derives from `BaseException`,
-            // and always flips `suppress_context` to True.
-            if !unsafe { pyre_object::is_none(value) } {
-                let value_type =
-                    crate::typedef::r#type(value).map_or(pyre_object::PY_NULL, |p| p.as_ptr());
-                if value_type.is_null() || !unsafe { exception_is_valid_class_w(value_type) } {
-                    return Err(PyError::type_error(
-                        "exception cause must be None or derive from BaseException",
-                    ));
-                }
-            }
-            unsafe {
-                pyre_object::interp_exceptions::w_exception_set_cause(obj, value);
-                pyre_object::interp_exceptions::w_exception_set_suppress_context(obj, true);
-            };
-            return Ok(w_none());
-        }
+        "__cause__" => return exception_descr_setcause(obj, value),
         "__context__" => {
             // `interp_exceptions.py descr_setcontext` — None
             // OR an instance whose type derives from `BaseException`.
@@ -17090,9 +17083,7 @@ pub(crate) fn exception_attr_set(
 /// that bypasses user `__setattr__` overrides and writes directly
 /// through the descriptor / instance-dict path.  Called by
 /// `object.__setattr__` and as the default path in `setattr`.
-pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> PyResult {
-    let mut obj =
-        pyre_object::with_roots!(value => crate::module::_weakref::interp__weakref::force(obj))?;
+pub fn object_setattr(mut obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> PyResult {
     // `W_BaseException` carries its instance dict on the typed `w_dict` slot but
     // installs no `__dict__` getset in its namespace, so the descriptor walk
     // below finds no exception `__dict__` setter.  A plain base mixed into an
@@ -17345,10 +17336,10 @@ pub enum ExceptionAttrSlot {
 /// `interp_exceptions.py` typedef.  Each name has its own `fget`; membership
 /// in that set separates them from a user override of the same name.
 fn is_exception_typedef_getset(descr: PyObjectRef) -> bool {
-    if descr.is_null() || !unsafe { pyre_object::typedef::is_getset_property(descr) } {
+    if descr.is_null() || !unsafe { crate::typedef::is_getset_property(descr) } {
         return false;
     }
-    let fget = unsafe { pyre_object::typedef::w_getset_get_fget(descr) };
+    let fget = unsafe { crate::typedef::w_getset_get_fget(descr) };
     !fget.is_null() && crate::builtins::is_exception_canonical_fget(fget)
 }
 
@@ -17844,9 +17835,21 @@ pub(crate) fn raiseattrerror(
     let subject = missing_attribute_subject(obj);
     // `_PyObject_GenericSetAttrWithDict` appends the suffix on the store and
     // delete paths, where a receiver with no dict slot could not have held the
-    // name; a read reports the plain form.
+    // name, and only when `tp->tp_setattro == PyObject_GenericSetAttr`; a type
+    // with its own `__setattr__` (`setattr_if_not_from_object` is Some) gets
+    // the plain message. A read reports the plain form.
     let no_dict_suffix = if site != AttrErrorSite::Get && no_dict_slot {
-        " and no __dict__ for setting new attributes"
+        let generic_setattro = pyre_object::with_roots!(obj => {
+            match crate::typedef::r#type(obj) {
+                Some(w_type) => unsafe { setattr_if_not_from_object(w_type.as_ptr()) }.is_none(),
+                None => true,
+            }
+        });
+        if generic_setattro {
+            " and no __dict__ for setting new attributes"
+        } else {
+            ""
+        }
     } else {
         ""
     };
@@ -17872,7 +17875,6 @@ fn missing_attribute_subject(obj: PyObjectRef) -> String {
 /// interned unicode Ref; traced opcode paths intern via `getname_w` and enter
 /// [`delattr`] instead.
 pub fn delattr_str(obj: PyObjectRef, name: &str) -> PyResult {
-    let obj = crate::module::_weakref::interp__weakref::force(obj)?;
     // descroperation.py:254 — space.lookup for __delattr__ through MRO
     unsafe {
         if is_instance(obj) {
@@ -17993,8 +17995,7 @@ pub(crate) fn exception_attr_delete(obj: PyObjectRef, name: &str) -> PyResult {
 }
 
 /// Terminal `object.__delattr__` — bypasses user override.
-pub fn object_delattr(obj: PyObjectRef, name: &str) -> PyResult {
-    let mut obj = crate::module::_weakref::interp__weakref::force(obj)?;
+pub fn object_delattr(mut obj: PyObjectRef, name: &str) -> PyResult {
     if unsafe { pyre_object::function::is_method(obj) } && name == "__class__" {
         return Err(PyError::type_error("can't delete __class__ attribute"));
     }

@@ -69834,9 +69834,11 @@ fn str_strip_prefix_annotates_and_rtypes() {
         .expect("str::strip_prefix graph must annotate and rtype");
 }
 
-/// PyPy `typeobject._check_surrogate` delegates to the elidable
-/// `rutf8.check_utf8`; it does not build a unicode iterator in the caller.
-/// Keep that exact boundary visible in the real extracted graph.
+/// PyPy `typeobject._check_surrogate` reaches the elidable
+/// `rutf8._check_utf8` through `rutf8.check_utf8`; the caller here
+/// calls its text form `check_utf8_text` directly and does not build a
+/// unicode iterator. Keep that exact boundary visible in the real
+/// extracted graph.
 #[test]
 fn check_surrogate_calls_rutf8_without_wtf8_iterator_next() {
     use crate::model::{CallTarget, OpKind};
@@ -69861,9 +69863,9 @@ fn check_surrogate_calls_rutf8_without_wtf8_iterator_next() {
         .collect();
     assert!(
         call_paths.iter().any(|segments| {
-            segments.ends_with(&["rutf8".to_string(), "check_utf8".to_string()])
+            segments.ends_with(&["rutf8".to_string(), "check_utf8_text".to_string()])
         }),
-        "PyPy's rutf8.check_utf8 boundary must remain in the caller"
+        "PyPy's elidable rutf8._check_utf8 boundary must remain in the caller"
     );
     assert!(
         !call_paths

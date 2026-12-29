@@ -7334,16 +7334,17 @@ fn precheck_for_new(w_type: PyObjectRef) -> Result<(), crate::PyError> {
 /// retained.
 pub(crate) fn check_surrogate(mut w_name: PyObjectRef) -> Result<(), crate::PyError> {
     let wtf8 = unsafe { pyre_object::w_str_get_wtf8(w_name) };
-    if let Err(e) = pyre_object::rutf8::check_utf8(wtf8.as_bytes(), false) {
+    let res = pyre_object::rutf8::check_utf8_text(wtf8, false);
+    if res < 0 {
         // RPython's CheckError position, `e.pos + 1`, and the exception's
         // start/end fields are all Signed; keep that type through the call.
         // Root `w_name` only on this arm: `unicode_encode_error` allocates,
-        // and the success path (`check_utf8` Ok) does not collect.
+        // and the success path (`res >= 0`) does not collect.
         // [3.15-spec] `start`/`end` are code-point indices. PyPy
         // `_check_surrogate` forwards the byte offset `CheckError.pos`; a run
         // at v3.15.0 reports code points (`"\xe9\ud800"` gives 1, 2 where
         // PyPy gives 2, 3).
-        let pos = pyre_object::rutf8::codepoints_in_utf8(wtf8, 0, e.pos as usize) as i64;
+        let pos = pyre_object::rutf8::codepoints_in_utf8(wtf8, 0, (!res) as usize) as i64;
         return pyre_object::with_roots!(w_name => {
             Err(crate::typedef::unicode_encode_error(
                 "utf8",
@@ -12133,11 +12134,17 @@ fn install_exception_getsets(ns: PyObjectRef, class_name: &str) {
     let _ = pyre_object::gc_roots::pin_root(ns);
     for attr in exception_typedef_attrs(class_name) {
         let (fget, fset, fdel) = exception_getset_for(attr);
-        type_ns_store(
-            ns_slot,
-            attr,
-            crate::typedef::make_getset_property_named(fget, fset, fdel, attr),
-        );
+        let descr = crate::typedef::make_getset_property_named(fget, fset, fdel, attr);
+        if *attr == "__cause__" {
+            unsafe {
+                crate::typedef::w_getset_set_accessors(
+                    descr,
+                    crate::typedef::exception_fget_cause,
+                    crate::typedef::exception_fset_cause,
+                )
+            };
+        }
+        type_ns_store(ns_slot, attr, descr);
     }
 }
 

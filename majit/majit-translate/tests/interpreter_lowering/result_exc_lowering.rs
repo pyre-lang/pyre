@@ -4108,10 +4108,11 @@ fn base_exception_str_wtf8_annotates_after_user_drop() {
     majit_translate::translator::rtyper::legacy_annotator::annotate(&graph);
 }
 
-/// `with_roots!(value, w_name => force(obj))` is a `pin_roots(&[value, w_name])`
-/// run. Charon spells the Unsize as `Rvalue::Cast`; `RootBracketPlan` must
-/// still answer the restore so the name local is not residual-swapped with
-/// the value (`flowspace` `Constant` / `gctransform` `pin_src`).
+/// `with_roots!(descr, obj, value => set(descr, obj, value))` is a
+/// `pin_roots(&[descr, obj, value])` run. Charon spells the Unsize as
+/// `Rvalue::Cast`; `RootBracketPlan` must still answer the restore so the
+/// receiver local is not residual-swapped with the value (`flowspace`
+/// `Constant` / `gctransform` `pin_src`).
 #[test]
 fn object_setattr_erases_with_roots_pin_run() {
     let path = "pyre_interpreter::baseobjspace::object_setattr";
@@ -4131,13 +4132,15 @@ fn object_setattr_erases_with_roots_pin_run() {
         )
     });
     assert!(
-        erased.contains(&7),
-        "{path}: first with_roots (local 7) not erased; erased={erased:?}"
+        erased.contains(&37),
+        "{path}: first with_roots!(descr, obj, value => set(descr, obj, value)) \
+         (local 37) not erased; erased={erased:?}"
     );
     // Later brackets (`is_true` of `__abstractmethods__`, descriptor
     // lookup) may still residualize: those callees can pin. Lowering
-    // the body must succeed once the first `with_roots!(value, w_name
-    // => force(obj))` is answered from SSA.
+    // the body must succeed once the first
+    // `with_roots!(descr, obj, value => set(descr, obj, value))` is
+    // answered from SSA.
     let graph = graph.unwrap_or_else(|e| panic!("lower {path}: {e}"));
     let mut promoted = Vec::new();
     for block in &graph.blocks {

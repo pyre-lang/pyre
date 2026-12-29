@@ -3283,7 +3283,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     register_pyre_class(
         &mut gc,
         &mut pytype_to_tid,
-        <pyre_object::typedef::GetSetProperty
+        <pyre_interpreter::typedef::GetSetProperty
             as pyre_object::lltype::PyreClassPyTypeOf>::DESCRIPTOR,
     );
     // resume.py allocate_array(length, arraydescr, clear)
@@ -5189,7 +5189,26 @@ fn build_gc() -> Box<MiniMarkGC> {
         w_object_object_user_tid,
     );
 
-    // `_sre.SRE_Template` — last unconditional interpreter class (tid 218),
+    // `interp__weakref.py W_AbstractProxy` (tid 218). `W_Proxy` /
+    // `W_CallableProxy` share the payload and tid, the way `SET_TYPE` /
+    // `FROZENSET_TYPE` share `W_SetObject`.
+    let proxy_tid = register_pyre_class(
+        &mut gc,
+        &mut pytype_to_tid,
+        <pyre_object::weakref::W_AbstractProxy as pyre_object::lltype::PyreClassPyTypeOf>::DESCRIPTOR,
+    );
+    assert_eq!(proxy_tid, pyre_object::weakref::W_PROXY_LAYOUT_GC_TYPE_ID);
+    majit_gc::GcAllocator::register_vtable_for_type(
+        &mut gc,
+        &pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE as *const _ as usize,
+        proxy_tid,
+    );
+    pytype_to_tid.insert(
+        &pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE as *const _ as usize,
+        proxy_tid,
+    );
+
+    // `_sre.SRE_Template` — last unconditional interpreter class (tid 219),
     // before the cfg-gated posix / console tail.
     register_pyre_class(
         &mut gc,

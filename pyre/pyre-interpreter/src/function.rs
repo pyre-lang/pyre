@@ -3077,6 +3077,19 @@ pub unsafe fn name_utf8_mirror(w_name: PyObjectRef) -> String {
     out
 }
 
+/// STR payload of a lone-surrogate name: the lossy UTF-8 mirror
+/// ([`name_utf8_mirror`]) in a new allocation. Null when the allocation failed.
+#[cold]
+#[inline(never)]
+unsafe fn surrogate_name_payload(obj: PyObjectRef, name: PyObjectRef) -> *mut UnicodeValueStorage {
+    unsafe {
+        let raw_name = name_utf8_mirror(name);
+        let managed = pyre_object::gc_hook::try_gc_owns_object(obj as pyre_object::gc_hook::GCREF);
+        // `as_str` gives the translator the STR view.
+        alloc_utf8_payload(raw_name.as_str().as_bytes(), managed)
+    }
+}
+
 /// PyPy-compatible `__name__` setter.
 ///
 /// `function.py fset_func_name` stores `space.text_w(w_name)` — an rstr `STR`.
@@ -3089,47 +3102,35 @@ pub unsafe fn name_utf8_mirror(w_name: PyObjectRef) -> String {
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn function_set_func_name(obj: PyObjectRef, name: PyObjectRef) {
+pub unsafe fn function_set_func_name(mut obj: PyObjectRef, mut name: PyObjectRef) {
     unsafe {
         if !crate::baseobjspace::isinstance_str_w(name) {
             return;
         }
-        // Root `obj` and `name` across any collecting call
-        // (`alloc_utf8_payload` / `FrameworkGCTransformer.gct_fv_gc_malloc`,
-        // `QuasiImmutField.invalidate`). `quasi_immut_store!` runs
-        // before the barrier. `transform_generic_set` puts the barrier at the
-        // pointer store, with no collecting call between barrier and stores.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(obj);
-        let name_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(name);
-        let payload_slot = if w_str_is_utf8(name) {
-            usize::MAX
+        let payload = if w_str_is_utf8(name) {
+            w_str_storage(name)
         } else {
-            let raw_name = name_utf8_mirror(name);
-            let managed =
-                pyre_object::gc_hook::try_gc_owns_object(obj as pyre_object::gc_hook::GCREF);
-            let payload = alloc_utf8_payload(raw_name.as_bytes(), managed);
-            if payload.is_null() {
-                return;
-            }
-            let slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(payload as PyObjectRef);
-            slot
+            pyre_object::with_roots!(obj, name => surrogate_name_payload(obj, name))
         };
-        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-        pyre_object::quasi_immut_store!((*(obj as *const Function)).mutate_name() =>
-            let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            let name = pyre_object::gc_roots::shadow_stack_get(name_slot);
-            let payload = if payload_slot == usize::MAX {
-                w_str_storage(name)
-            } else {
-                pyre_object::gc_roots::shadow_stack_get(payload_slot) as *mut UnicodeValueStorage
-            };
+        if payload.is_null() {
+            return;
+        }
+        // The roots cover `QuasiImmutField::begin_store`, which can wait
+        // and collect. `quasi_immut_store!` runs before the barrier; no
+        // collecting call sits between the barrier and the stores.
+        let _roots = pyre_object::gc_roots::push_roots();
+        let base = pyre_object::gc_roots::pin_roots(&[obj, name, payload as PyObjectRef]);
+        pyre_object::quasi_immut_store!((*(pyre_object::gc_roots::shadow_stack_get(base) as *const Function)).mutate_name() =>
+            let obj = pyre_object::gc_roots::shadow_stack_get(base);
+            let name = pyre_object::gc_roots::shadow_stack_get(base + 1);
+            let payload = pyre_object::gc_roots::shadow_stack_get(base + 2)
+                as *mut UnicodeValueStorage;
             function_write_barrier(obj);
-            (*(obj as *mut Function)).w_name = name;
+            // `name?` first: `hook_setfield` puts
+            // `jit_force_quasi_immutable` before that store, and its
+            // guard has to come before any effect of this call.
             (*(obj as *mut Function)).name = payload;
+            (*(obj as *mut Function)).w_name = name;
         );
     }
 }

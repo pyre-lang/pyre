@@ -209,14 +209,14 @@ pub fn first_non_ascii_char(s: &[u8]) -> i64 {
     -1
 }
 
-/// `check_utf8` (`rutf8.py`) — the code point count of `s`, or the byte
-/// position where it stops being well formed.
+/// `_check_utf8` (`rutf8.py`, `@jit.elidable`) — the scan: the code point
+/// count of `s`, or the ones' complement of the byte position where it
+/// stops being well formed.
 ///
-/// `_check_utf8`'s ones'-complement return and the `CheckError` its caller
-/// raises from it are one `Result` here.  Upstream's `start`/`stop` window is
-/// left out: every pyre caller validates a whole buffer.
+/// Upstream's `start`/`stop` window is left out: every pyre caller validates
+/// a whole buffer.
 #[majit_macros::elidable]
-pub fn check_utf8(s: &[u8], allow_surrogates: bool) -> Result<i64, CheckError> {
+fn _check_utf8(s: &[u8], allow_surrogates: bool) -> i64 {
     // RPython's `start`, `stop`, `pos`, and return value are all Signed.
     // Convert only where Rust's slice API requires an unsigned index.
     let end = s.len() as i64;
@@ -230,36 +230,36 @@ pub fn check_utf8(s: &[u8], allow_surrogates: bool) -> Result<i64, CheckError> {
             continue;
         }
         if ordch1 <= 0xC1 {
-            return Err(CheckError { pos: pos - 1 });
+            return !(pos - 1);
         }
         if ordch1 <= 0xDF {
             if pos >= end {
-                return Err(CheckError { pos: pos - 1 });
+                return !(pos - 1);
             }
             let ordch2 = s[pos as usize];
             pos += 1;
             if invalid_cont_byte(ordch2) {
-                return Err(CheckError { pos: pos - 2 });
+                return !(pos - 2);
             }
             continuation_bytes += 1;
             continue;
         }
         if ordch1 <= 0xEF {
             if pos + 2 > end {
-                return Err(CheckError { pos: pos - 1 });
+                return !(pos - 1);
             }
             let ordch2 = s[pos as usize];
             let ordch3 = s[(pos + 1) as usize];
             pos += 2;
             if invalid_byte_2_of_3(ordch1, ordch2, allow_surrogates) || invalid_cont_byte(ordch3) {
-                return Err(CheckError { pos: pos - 3 });
+                return !(pos - 3);
             }
             continuation_bytes += 2;
             continue;
         }
         if ordch1 <= 0xF4 {
             if pos + 3 > end {
-                return Err(CheckError { pos: pos - 1 });
+                return !(pos - 1);
             }
             let ordch2 = s[pos as usize];
             let ordch3 = s[(pos + 1) as usize];
@@ -269,14 +269,43 @@ pub fn check_utf8(s: &[u8], allow_surrogates: bool) -> Result<i64, CheckError> {
                 || invalid_cont_byte(ordch3)
                 || invalid_cont_byte(ordch4)
             {
-                return Err(CheckError { pos: pos - 4 });
+                return !(pos - 4);
             }
             continuation_bytes += 3;
             continue;
         }
-        return Err(CheckError { pos: pos - 1 });
+        return !(pos - 1);
     }
-    Ok(pos - continuation_bytes)
+    pos - continuation_bytes
+}
+
+/// [`_check_utf8`] over text, the operand every upstream caller has. The
+/// one-word `&Wtf8` argument gives the residual call an address; a raw
+/// `&[u8]` is two words.
+#[majit_macros::elidable]
+pub fn check_utf8_text(s: &Wtf8, allow_surrogates: bool) -> i64 {
+    _check_utf8(s.as_bytes(), allow_surrogates)
+}
+
+/// `LLHelpers.ll_contains` (`rstr.py`, `@jit.elidable`) for a one-byte
+/// character: `'\x00' in name`.
+#[majit_macros::elidable]
+pub fn ll_contains(s: &Wtf8, ch: i64) -> bool {
+    s.as_bytes().iter().any(|&b| i64::from(b) == ch)
+}
+
+/// `check_utf8` (`rutf8.py`) — raises `CheckError` when `s` is not well formed.
+///
+/// `_check_utf8` scans; this wrapper raises `CheckError(~res)` from a negative
+/// result.  Upstream's `start`/`stop` window is left out: every pyre caller
+/// validates a whole buffer.
+pub fn check_utf8(s: &[u8], allow_surrogates: bool) -> Result<i64, CheckError> {
+    let res = _check_utf8(s, allow_surrogates);
+    if res >= 0 {
+        Ok(res)
+    } else {
+        Err(CheckError { pos: !res })
+    }
 }
 
 /// The `Wtf8` view of a buffer `check_utf8` accepts — `str_decode_utf8`'s
@@ -291,8 +320,8 @@ pub fn check_utf8(s: &[u8], allow_surrogates: bool) -> Result<i64, CheckError> {
 /// the two disagree first inside `create_utf8_index_storage`, which reads past
 /// the buffer.
 ///
-/// The scan is [`check_utf8`] (`rutf8.py` `_check_utf8`, `@jit.elidable`);
-/// `check_utf8_and_wtf8_from_bytes_agree` holds the two to one answer.
+/// The scan is [`_check_utf8`] (`rutf8.py`); [`check_utf8`] raises `CheckError`
+/// around it.  `check_utf8_and_wtf8_from_bytes_agree` holds the two to one answer.
 pub fn wtf8_from_bytes(s: &[u8], allow_surrogates: bool) -> Result<&Wtf8, CheckError> {
     check_utf8(s, allow_surrogates)?;
     // SAFETY: `check_utf8` admitted every sequence in `s`; with
@@ -559,6 +588,23 @@ mod tests {
         );
         assert_eq!(check_utf8(b"ab\xf5", true), Err(CheckError { pos: 2 }));
         assert_eq!(check_utf8(b"ab\xc1\x81", true), Err(CheckError { pos: 2 }));
+    }
+
+    #[test]
+    fn check_utf8_text_reports_the_ones_complement_of_the_position() {
+        assert_eq!(check_utf8_text(Wtf8::new("abc"), false), 3);
+        let mut buf = Wtf8Buf::new();
+        buf.push_str("é");
+        buf.push(CodePoint::from_u32(0xDC80).unwrap());
+        assert_eq!(check_utf8_text(&buf, false), !2);
+        assert_eq!(check_utf8_text(&buf, true), 2);
+    }
+
+    #[test]
+    fn ll_contains_finds_a_byte_or_answers_false() {
+        assert!(ll_contains(Wtf8::new("a\0b"), 0));
+        assert!(!ll_contains(Wtf8::new("ab"), 0));
+        assert!(!ll_contains(Wtf8::new(""), 0));
     }
 
     #[test]

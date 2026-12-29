@@ -43,147 +43,15 @@ pub(crate) fn type_cell_addrs() -> [(&'static str, i64); 3] {
     ]
 }
 
-// ── Instance attribute names ──────────────────────────────────────────
-//
-// W_Weakref / W_AbstractProxy still carry these fields as private instance
-// attributes. WeakrefLifeline's fields use its typed inline layout instead.
-
-const ATTR_W_OBJ_WEAK: &str = "w_obj_weak";
-const ATTR_W_CALLABLE: &str = "w_callable";
-const ATTR_W_HASH: &str = "w_hash";
-
-/// Private layout-slot names reserved on a `weakref.ref` subclass that
-/// declares a non-empty `__slots__`. Such an instance has no dict, so the
-/// three fields above have no other object-resident storage; type creation
-/// appends these names to the subclass Layout (`call.rs` `create_all_slots`)
-/// and they carry no Member, being interpreter storage rather than attributes
-/// the class exposes.
-///
-/// Each name holds a space, so no class can declare one: `__slots__` entries
-/// are rejected unless they are identifiers. A spellable name would collide —
-/// `__slots__ = ('__weakref_obj__',)` installs the user's member first and the
-/// reserved name is appended after it, so `field_slot` would answer with the
-/// user's index and weakref construction would overwrite their slot.
-pub const RESERVED_FIELD_SLOTS: [&str; 3] = [
-    "weakref ref w_obj_weak",
-    "weakref ref w_callable",
-    "weakref ref w_hash",
-];
-
-/// Layout-slot index reserved for the field `name` on `obj`, walking the
-/// layout chain from the object's type toward its base. `None` when no layout
-/// in the chain reserves the slot, which is the ordinary dict-backed case.
-fn field_slot(obj: PyObjectRef, name: &str) -> Option<u32> {
-    let slot_name = match name {
-        ATTR_W_OBJ_WEAK => RESERVED_FIELD_SLOTS[0],
-        ATTR_W_CALLABLE => RESERVED_FIELD_SLOTS[1],
-        ATTR_W_HASH => RESERVED_FIELD_SLOTS[2],
-        _ => return None,
-    };
-    unsafe {
-        let w_type = crate::typedef::r#type(obj).map_or(PY_NULL, |p| p.as_ptr());
-        if w_type.is_null() {
-            return None;
-        }
-        let mut layout = pyre_object::w_type_get_layout_ptr(w_type);
-        while !layout.is_null() {
-            let current = &*layout;
-            let first_slot = current
-                .nslots
-                .saturating_sub(current.newslotnames.len() as u32);
-            if let Some(offset) = current
-                .newslotnames
-                .iter()
-                .position(|candidate| candidate == slot_name)
-            {
-                return Some(first_slot + offset as u32);
-            }
-            layout = current.base_layout;
-        }
-        None
-    }
-}
-
-/// Read a per-instance field from its reserved layout slot, or from the
-/// instance dict, bypassing the public `getattr` path. The proxy fast-path in
-/// `baseobjspace::getattr_str` would otherwise force the receiver and recurse
-/// indefinitely while the proxy is reading its OWN `w_obj_weak`/etc.
-fn read_attr(obj: PyObjectRef, name: &str) -> PyObjectRef {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(obj);
-    if let Some(slot) = field_slot(pyre_object::gc_roots::shadow_stack_get(root_base), name) {
-        let value = unsafe {
-            crate::objspace::std::mapdict::getslotvalue(
-                pyre_object::gc_roots::shadow_stack_get(root_base),
-                slot,
-            )
-        }
-        .unwrap_or(PY_NULL);
-        if value.is_null() || unsafe { pyre_object::is_none(value) } {
-            return PY_NULL;
-        }
-        return value;
-    }
-    let w_dict =
-        crate::baseobjspace::getdict_native(pyre_object::gc_roots::shadow_stack_get(root_base));
-    if w_dict.is_null() {
-        return PY_NULL;
-    }
-    let _ = pyre_object::gc_roots::pin_root(w_dict);
-    let value = unsafe {
-        pyre_object::w_dict_getitem_str(
-            pyre_object::gc_roots::shadow_stack_get(root_base + 1),
-            name,
-        )
-    }
-    .unwrap_or(PY_NULL);
-    if value.is_null() || unsafe { pyre_object::is_none(value) } {
-        return PY_NULL;
-    }
-    value
-}
-
-/// Mirror of `read_attr` for writes — direct slot / dict access keeps lifeline /
-/// proxy / weakref bookkeeping out of the fast-path's force loop.
-fn write_attr(obj: PyObjectRef, name: &str, value: PyObjectRef) {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(obj);
-    let _ = pyre_object::gc_roots::pin_root(value);
-    if let Some(slot) = field_slot(pyre_object::gc_roots::shadow_stack_get(root_base), name) {
-        unsafe {
-            crate::objspace::std::mapdict::setslotvalue(
-                pyre_object::gc_roots::shadow_stack_get(root_base),
-                slot,
-                pyre_object::gc_roots::shadow_stack_get(root_base + 1),
-            )
-        };
-        return;
-    }
-    let w_dict =
-        crate::baseobjspace::getdict_native(pyre_object::gc_roots::shadow_stack_get(root_base));
-    if !w_dict.is_null() {
-        let _ = pyre_object::gc_roots::pin_root(w_dict);
-        unsafe {
-            pyre_object::w_dict_setitem_str(
-                pyre_object::gc_roots::shadow_stack_get(root_base + 2),
-                name,
-                pyre_object::gc_roots::shadow_stack_get(root_base + 1),
-            )
-        };
-    }
-}
-
-/// Field bridge for typed `W_Weakref` and mapdict `W_AbstractProxy` objects.
-/// `W_WeakrefBase` (interp__weakref.py) supplies the same fields to
-/// both; only their physical composition differs.
+/// Field bridges for `W_WeakrefBase` (interp__weakref.py). Typed `W_Weakref`
+/// and `W_AbstractProxy` each own the two base fields inline; only
+/// `W_Weakref` carries `w_hash`.
 #[inline]
 fn weakref_obj_weak(obj: PyObjectRef) -> PyObjectRef {
     if unsafe { pyre_object::weakref::is_typed_weakref(obj) } {
         unsafe { pyre_object::weakref::w_weakref_object_obj_weak(obj) }
     } else {
-        read_attr(obj, ATTR_W_OBJ_WEAK)
+        unsafe { pyre_object::weakref::w_proxy_object_obj_weak(obj) }
     }
 }
 
@@ -195,7 +63,7 @@ fn weakref_clear(mut obj: PyObjectRef) {
     } else if unsafe { pyre_object::weakref::is_typed_weakref(obj) } {
         unsafe { pyre_object::weakref::w_weakref_object_set_obj_weak(obj, pyre_object::PY_NULL) };
     } else {
-        write_attr(obj, ATTR_W_OBJ_WEAK, pyre_object::PY_NULL);
+        unsafe { pyre_object::weakref::w_proxy_object_set_obj_weak(obj, pyre_object::PY_NULL) };
     }
 }
 
@@ -204,7 +72,7 @@ fn weakref_callable(obj: PyObjectRef) -> PyObjectRef {
     if unsafe { pyre_object::weakref::is_typed_weakref(obj) } {
         unsafe { pyre_object::weakref::w_weakref_object_callable(obj) }
     } else {
-        read_attr(obj, ATTR_W_CALLABLE)
+        unsafe { pyre_object::weakref::w_proxy_object_callable(obj) }
     }
 }
 
@@ -213,35 +81,25 @@ fn weakref_set_callable(obj: PyObjectRef, value: PyObjectRef) {
     if unsafe { pyre_object::weakref::is_typed_weakref(obj) } {
         unsafe { pyre_object::weakref::w_weakref_object_set_callable(obj, value) };
     } else {
-        write_attr(obj, ATTR_W_CALLABLE, value);
+        unsafe { pyre_object::weakref::w_proxy_object_set_callable(obj, value) };
     }
 }
 
 #[inline]
 fn weakref_hash(obj: PyObjectRef) -> PyObjectRef {
-    if unsafe { pyre_object::weakref::is_typed_weakref(obj) } {
-        unsafe { pyre_object::weakref::w_weakref_object_hash(obj) }
-    } else {
-        read_attr(obj, ATTR_W_HASH)
-    }
+    unsafe { pyre_object::weakref::w_weakref_object_hash(obj) }
 }
 
 #[inline]
 fn weakref_set_hash(obj: PyObjectRef, value: PyObjectRef) {
-    if unsafe { pyre_object::weakref::is_typed_weakref(obj) } {
-        unsafe { pyre_object::weakref::w_weakref_object_set_hash(obj, value) };
-    } else {
-        write_attr(obj, ATTR_W_HASH, value);
-    }
+    unsafe { pyre_object::weakref::w_weakref_object_set_hash(obj, value) };
 }
 
 /// Scoped GC root for a freshly-allocated instance still held only in a
-/// Rust local. The proxy constructors allocate the instance, then allocate a
-/// `GcWeakrefBox` (an `rweakref` `Weakref` via `try_gc_alloc`) and grow the
-/// instance dict — each is a nursery allocation that can drive a minor
-/// collection. Without a root the not-yet-reachable instance is swept (its
-/// header zeroed), and a later `write_attr` / `typedef::r#type` dereferences
-/// the dangling pointer.
+/// Rust local. `get_or_make_weakref` allocates the `W_Weakref`, then a
+/// `GcWeakrefBox` (an `rweakref` `Weakref` via `try_gc_alloc`) — a nursery
+/// allocation that can drive a minor collection. Without a root the
+/// not-yet-reachable instance is swept (its header zeroed).
 /// Registering the slot keeps the instance alive and relocates the local
 /// in place when the collector promotes it, mirroring `FrameLocalsRoot`.
 struct InstanceRoot {
@@ -439,10 +297,10 @@ pub fn proxy_type() -> PyObjectRef {
             "weakref.ProxyType",
             init_proxy_type,
             crate::typedef::w_object(),
-            &pyre_object::weakref::WEAKREF_LAYOUT_TYPE as *const PyType,
+            &pyre_object::weakref::PROXY_LAYOUT_TYPE as *const PyType,
         );
+        pyre_object::set_instantiate(&pyre_object::weakref::PROXY_LAYOUT_TYPE, tp);
         unsafe {
-            crate::objspace::std::mapdict::set_type_hasdict(tp, true);
             pyre_object::w_type_set_acceptable_as_base_class(tp, false);
             // `proxy_typedef_dict` `__getattribute__` (`proxy_getattribute`).
             pyre_object::w_type_set_dispatch_own_getattribute(tp);
@@ -513,10 +371,10 @@ pub fn callable_proxy_type() -> PyObjectRef {
             "weakref.CallableProxyType",
             init_callable_proxy_type,
             crate::typedef::w_object(),
-            &pyre_object::weakref::WEAKREF_LAYOUT_TYPE as *const PyType,
+            &pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE as *const PyType,
         );
+        pyre_object::set_instantiate(&pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE, tp);
         unsafe {
-            crate::objspace::std::mapdict::set_type_hasdict(tp, true);
             pyre_object::w_type_set_acceptable_as_base_class(tp, false);
             // `callable_proxy_typedef_dict` shares `proxy_getattribute`.
             pyre_object::w_type_set_dispatch_own_getattribute(tp);
@@ -823,36 +681,51 @@ pub fn W_Weakref_new(
 }
 
 #[allow(non_snake_case)]
-pub fn W_Proxy_new(mut w_obj: PyObjectRef, mut w_callable: PyObjectRef) -> PyObjectRef {
-    use pyre_object::objectobject::w_instance_new;
-    let mut obj = pyre_object::with_roots!(w_obj, w_callable => w_instance_new(proxy_type()));
-    let _root = InstanceRoot::new(&mut obj);
-    let w_obj_weak = pyre_object::with_roots!(obj, w_callable => pyre_object::weakref::w_gc_weakref_box_new_or_strong(w_obj));
-    pyre_object::with_roots!(obj, w_callable => write_attr(obj, ATTR_W_OBJ_WEAK, w_obj_weak));
-    let w_callable = if !w_callable.is_null() && !unsafe { pyre_object::is_none(w_callable) } {
-        w_callable
-    } else {
-        pyre_object::w_none()
-    };
-    pyre_object::with_roots!(obj => write_attr(obj, ATTR_W_CALLABLE, w_callable));
-    obj
+pub fn W_Proxy_new(w_obj: PyObjectRef, w_callable: PyObjectRef) -> PyObjectRef {
+    abstract_proxy_new(&pyre_object::weakref::PROXY_LAYOUT_TYPE, w_obj, w_callable)
 }
 
 #[allow(non_snake_case)]
-pub fn W_CallableProxy_new(mut w_obj: PyObjectRef, mut w_callable: PyObjectRef) -> PyObjectRef {
-    use pyre_object::objectobject::w_instance_new;
-    let mut obj =
-        pyre_object::with_roots!(w_obj, w_callable => w_instance_new(callable_proxy_type()));
-    let _root = InstanceRoot::new(&mut obj);
-    let w_obj_weak = pyre_object::with_roots!(obj, w_callable => pyre_object::weakref::w_gc_weakref_box_new_or_strong(w_obj));
-    pyre_object::with_roots!(obj, w_callable => write_attr(obj, ATTR_W_OBJ_WEAK, w_obj_weak));
-    let w_callable = if !w_callable.is_null() && !unsafe { pyre_object::is_none(w_callable) } {
-        w_callable
+pub fn W_CallableProxy_new(w_obj: PyObjectRef, w_callable: PyObjectRef) -> PyObjectRef {
+    abstract_proxy_new(
+        &pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE,
+        w_obj,
+        w_callable,
+    )
+}
+
+/// `W_WeakrefBase.__init__` for `W_Proxy` / `W_CallableProxy`.
+fn abstract_proxy_new(
+    tp: &'static PyType,
+    w_obj: PyObjectRef,
+    w_callable: PyObjectRef,
+) -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let root_base = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_obj);
+    let _ = pyre_object::gc_roots::pin_root(w_callable);
+    let w_type = if std::ptr::eq(tp, &pyre_object::weakref::PROXY_LAYOUT_TYPE) {
+        proxy_type()
     } else {
-        pyre_object::w_none()
+        callable_proxy_type()
     };
-    pyre_object::with_roots!(obj => write_attr(obj, ATTR_W_CALLABLE, w_callable));
-    obj
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    let w_obj_weak = pyre_object::weakref::w_gc_weakref_box_new_or_strong(
+        pyre_object::gc_roots::shadow_stack_get(root_base),
+    );
+    let _ = pyre_object::gc_roots::pin_root(w_obj_weak);
+    let callable = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
+    // `W_WeakrefBase.__init__`: `assert w_callable is not space.w_None`.
+    let callable = if !callable.is_null() && !unsafe { pyre_object::is_none(callable) } {
+        callable
+    } else {
+        pyre_object::PY_NULL
+    };
+    pyre_object::weakref::w_proxy_object_new(
+        tp,
+        pyre_object::gc_roots::shadow_stack_get(root_base + 3),
+        callable,
+    )
 }
 
 /// pypy/module/_weakref/interp__weakref.py dereference
@@ -1635,29 +1508,8 @@ pub fn is_w_abstract_proxy(obj: PyObjectRef) -> bool {
     if obj.is_null() {
         return false;
     }
-    // `isinstance(proxy, W_AbstractProxy)` allocates nothing. A proxy type
-    // that was never built has no instances, so read the cells without
-    // building them: `proxy_type()` / `callable_proxy_type()` allocate and
-    // collect, and `obj` is not rooted here (`force`, `setattr_str`).
-    let Some(tp) = crate::typedef::r#type(obj) else {
-        return false;
-    };
-    let tp = tp.as_ptr();
-    std::ptr::eq(tp, built_proxy_type()) || std::ptr::eq(tp, built_callable_proxy_type())
-}
-
-/// The `PROXY_TYPE` cell, null before [`proxy_type`] built it. Builds
-/// nothing. `dont_look_inside` for the same reason as [`proxy_type`].
-#[majit_macros::dont_look_inside_cannot_raise]
-fn built_proxy_type() -> PyObjectRef {
-    PROXY_TYPE.get().unwrap_or(pyre_object::PY_NULL)
-}
-
-/// The `CALLABLE_PROXY_TYPE` cell, null before [`callable_proxy_type`]
-/// built it. Builds nothing.
-#[majit_macros::dont_look_inside_cannot_raise]
-fn built_callable_proxy_type() -> PyObjectRef {
-    CALLABLE_PROXY_TYPE.get().unwrap_or(pyre_object::PY_NULL)
+    // `py_type_check` already guards tagged immediates.
+    unsafe { pyre_object::weakref::is_abstract_proxy(obj) }
 }
 
 // ── proxy_typedef_dict / callable_proxy_typedef_dict ──────────────────
@@ -2747,7 +2599,9 @@ mod tests {
         let _g = super::lock_proxy_tests();
         crate::typedef::init_typeobjects();
         let proxy = W_Proxy_new(pyre_object::w_none(), PY_NULL);
-        write_attr(proxy, ATTR_W_OBJ_WEAK, pyre_object::w_none());
+        unsafe {
+            pyre_object::weakref::w_proxy_object_set_obj_weak(proxy, pyre_object::w_none());
+        }
         let err = force(proxy).unwrap_err();
         assert_eq!(err.kind, crate::PyErrorKind::ReferenceError);
         assert_eq!(
@@ -2766,7 +2620,9 @@ mod tests {
         let _g = super::lock_proxy_tests();
         crate::typedef::init_typeobjects();
         let dead = W_Proxy_new(pyre_object::w_none(), PY_NULL);
-        write_attr(dead, ATTR_W_OBJ_WEAK, pyre_object::w_none());
+        unsafe {
+            pyre_object::weakref::w_proxy_object_set_obj_weak(dead, pyre_object::w_none());
+        }
         for wrapper in [
             proxy_pow as fn(&[PyObjectRef]) -> Result<PyObjectRef, PyError>,
             proxy_rpow,
@@ -2804,6 +2660,20 @@ mod tests {
                 assert!(crate::baseobjspace::lookup_in_type(tp, "__reversed__").is_some());
             }
         }
+    }
+
+    #[test]
+    fn proxy_types_have_no_instance_dict() {
+        let _g = super::lock_proxy_tests();
+        crate::typedef::init_typeobjects();
+        assert!(!unsafe { pyre_object::w_type_get_hasdict(proxy_type()) });
+        assert!(!unsafe { pyre_object::w_type_get_hasdict(callable_proxy_type()) });
+        let proxy = W_Proxy_new(pyre_object::w_none(), PY_NULL);
+        assert!(is_w_abstract_proxy(proxy));
+        let callable = W_CallableProxy_new(pyre_object::w_none(), PY_NULL);
+        assert!(is_w_abstract_proxy(callable));
+        let weakref = W_Weakref_new(weakref_type(), pyre_object::w_none(), PY_NULL);
+        assert!(!is_w_abstract_proxy(weakref));
     }
 
     /// `proxy_richcompare` sits on both proxy types, so each typedef — not

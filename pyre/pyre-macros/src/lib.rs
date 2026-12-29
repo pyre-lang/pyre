@@ -4802,7 +4802,7 @@ fn expand_pyre_methods(
             let __pyre_name = ::pyre_object::w_str_new(#prop_name);
             let __pyre_name_slot = ::pyre_object::gc_roots::shadow_stack_len();
             let _ = ::pyre_object::gc_roots::pin_root(__pyre_name);
-            let __pyre_prop = ::pyre_object::typedef::w_getset_property_new(
+            let __pyre_prop = ::pyre_interpreter::typedef::w_getset_property_new(
                 if #fget_some {
                     ::pyre_object::gc_roots::shadow_stack_get(__pyre_fget_slot)
                 } else {

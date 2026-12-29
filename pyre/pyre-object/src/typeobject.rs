@@ -1752,11 +1752,21 @@ pub unsafe fn w_type_set_name(obj: PyObjectRef, w_name: PyObjectRef) {
     // stores match `make_invalidation_function.invalidation` (pointer check,
     // then sweep); a store that may race a recorder (`objlock::stripes_taken`)
     // holds the field lock across the sweep and the stores.
-    let t = obj as *mut W_TypeObject;
-    crate::quasi_immut_store!((*t).mutate_w_name() =>
-        (*t).name = crate::unicodeobject::w_str_storage(w_name);
-        (*t).w_name = w_name;
+    // The roots cover `QuasiImmutField::begin_store`, which can wait
+    // and collect. `quasi_immut_store!` runs before the barrier; no
+    // collecting call sits between the barrier and the stores.
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[obj, w_name]);
+    crate::quasi_immut_store!((*(crate::gc_roots::shadow_stack_get(base) as *const W_TypeObject)).mutate_w_name() =>
+        let obj = crate::gc_roots::shadow_stack_get(base);
+        let w_name = crate::gc_roots::shadow_stack_get(base + 1);
+        let name = crate::unicodeobject::w_str_storage(w_name);
         type_write_barrier(obj);
+        // `name?` first: `hook_setfield` puts
+        // `jit_force_quasi_immutable` before that store, and its
+        // guard has to come before any effect of this call.
+        (*(obj as *mut W_TypeObject)).w_name = w_name;
+        (*(obj as *mut W_TypeObject)).name = name;
     );
 }
 
@@ -3218,9 +3228,13 @@ mod tests {
             !w_type.mutate_w_name().is_installed(),
             "the field is nulled before the sweep",
         );
+        assert_eq!(unsafe { w_type_get_name(obj) }, "D");
+        assert_eq!(unsafe { w_type_get_name_obj(obj) }, w_name);
 
         let w_name2 = crate::w_str_new("E");
         unsafe { w_type_set_name(obj, w_name2) };
+        assert_eq!(unsafe { w_type_get_name(obj) }, "E");
+        assert_eq!(unsafe { w_type_get_name_obj(obj) }, w_name2);
     }
 
     /// typeobject.py-style `flag_cpython_immutabletype?`: `PyType_Freeze`

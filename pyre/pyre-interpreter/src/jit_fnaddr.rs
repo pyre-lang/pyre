@@ -3421,6 +3421,13 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             push_raw_fnaddr(&mut entries, rest, activation.run as *const ());
         }
     });
+    crate::typedef::for_each_getset_accessor_descriptor(|descr| {
+        let addr = descr.accessor.as_ptr();
+        push_abi_unsound_fnaddr(&mut entries, &mut abi_unsound_results, descr.path, addr);
+        if let Some((_crate_seg, rest)) = descr.path.split_once("::") {
+            push_raw_fnaddr(&mut entries, rest, addr);
+        }
+    });
 
     // `type_object()` accessors are `dont_look_inside` (`majit-translate`
     // `front::llbc_hints` stamps them: the JIT residualizes the `OnceLock` body
@@ -10581,7 +10588,10 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
             "function::CLASSMETHOD_USER_TYPE",
             function::CLASSMETHOD_USER_TYPE
         ),
-        pytype_addr!("typedef::GETSET_DESCRIPTOR_TYPE", GETSET_DESCRIPTOR_TYPE),
+        (
+            "typedef::GETSET_DESCRIPTOR_TYPE",
+            &crate::typedef::GETSET_DESCRIPTOR_TYPE as *const _ as i64,
+        ),
         pytype_addr!("functional::ENUMERATE_TYPE", functional::ENUMERATE_TYPE),
         pytype_addr!("functional::REVERSED_TYPE", functional::REVERSED_TYPE),
         pytype_addr!("functional::FILTER_TYPE", functional::FILTER_TYPE),

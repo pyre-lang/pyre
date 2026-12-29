@@ -513,7 +513,7 @@ type_mirrors! {
     PyClassMethodDescr_Type => classmethod_descriptor_type(),
     PyClassMethod_Type => builtin_type(&pyre_object::function::CLASSMETHOD_TYPE),
     PyFunction_Type => builtin_type(&crate::function::FUNCTION_TYPE),
-    PyGetSetDescr_Type => builtin_type(&pyre_object::typedef::GETSET_DESCRIPTOR_TYPE),
+    PyGetSetDescr_Type => builtin_type(&crate::typedef::GETSET_DESCRIPTOR_TYPE),
     PyMemberDescr_Type => builtin_type(&pyre_object::typedef::MEMBER_TYPE),
     PyMethodDescr_Type => method_descriptor_type(),
     PyInstanceMethod_Type => builtin_type(&pyre_object::instancemethod::INSTANCEMETHOD_TYPE),

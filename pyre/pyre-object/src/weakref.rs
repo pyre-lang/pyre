@@ -216,6 +216,73 @@ pub fn w_weakref_user_new(
     raw as PyObjectRef
 }
 
+/// `interp__weakref.py W_AbstractProxy(W_WeakrefBase)` — exact
+/// `W_Proxy` / `W_CallableProxy` instances share this payload. Both
+/// typedefs set `acceptable_as_base_class = False`, so there is no
+/// `_getusercls` user layout. `w_hash` lives only on `W_Weakref`.
+#[pyre_class("weakref.ProxyType", type_id = 218, static_name = "PROXY_LAYOUT")]
+pub struct W_AbstractProxy {
+    /// `W_WeakrefBase.__init__: self.w_obj_weak = weakref.ref(w_obj)`.
+    pub w_obj_weak: PyObjectRef,
+    /// `W_WeakrefBase.__init__: self.w_callable = w_callable`.
+    pub w_callable: PyObjectRef,
+}
+
+/// `interp__weakref.py W_CallableProxy.typedef`. Same payload and GC tid
+/// as [`PROXY_LAYOUT_TYPE`], the way `SET_TYPE` / `FROZENSET_TYPE` share
+/// `W_SetObject`.
+pub static CALLABLE_PROXY_LAYOUT_TYPE: PyType =
+    crate::pyobject::new_pytype("weakref.CallableProxyType");
+
+/// Allocate the exact builtin `W_AbstractProxy` payload. `tp` is
+/// [`PROXY_LAYOUT_TYPE`] or [`CALLABLE_PROXY_LAYOUT_TYPE`]; `w_class`
+/// comes from that static's `instantiate`. `malloc_typed_managed` is the
+/// ordinary nursery allocation of `rclass.py` `InstanceRepr.new_instance`;
+/// it does not collect, so the arguments need no root bracket.
+pub fn w_proxy_object_new(
+    tp: &'static PyType,
+    w_obj_weak: PyObjectRef,
+    w_callable: PyObjectRef,
+) -> PyObjectRef {
+    crate::lltype::malloc_typed_managed(W_AbstractProxy {
+        ob: PyObject {
+            ob_type: tp as *const PyType,
+            w_class: get_instantiate(tp),
+        },
+        w_obj_weak,
+        w_callable,
+    }) as PyObjectRef
+}
+
+#[inline]
+pub unsafe fn is_abstract_proxy(obj: PyObjectRef) -> bool {
+    unsafe {
+        py_type_check(obj, &PROXY_LAYOUT_TYPE) || py_type_check(obj, &CALLABLE_PROXY_LAYOUT_TYPE)
+    }
+}
+
+#[inline]
+pub unsafe fn w_proxy_object_obj_weak(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const W_AbstractProxy)).w_obj_weak }
+}
+
+#[inline]
+pub unsafe fn w_proxy_object_set_obj_weak(obj: PyObjectRef, value: PyObjectRef) {
+    unsafe { (*(obj as *mut W_AbstractProxy)).w_obj_weak = value };
+    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
+}
+
+#[inline]
+pub unsafe fn w_proxy_object_callable(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const W_AbstractProxy)).w_callable }
+}
+
+#[inline]
+pub unsafe fn w_proxy_object_set_callable(obj: PyObjectRef, value: PyObjectRef) {
+    unsafe { (*(obj as *mut W_AbstractProxy)).w_callable = value };
+    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
+}
+
 #[inline]
 pub unsafe fn is_typed_weakref(obj: PyObjectRef) -> bool {
     unsafe {
@@ -357,17 +424,10 @@ pub unsafe fn w_weakref_deref(wref: *const Weakref) -> PyObjectRef {
 
 // ── GcWeakrefBox wrapper ──────────────────────────────────────────────
 //
-// pyre's `interp__weakref.rs` still simulates PyPy's W_WeakrefBase on top of
-// `W_ObjectObject` + ATTR_* instance-dict slots. Instance-dict slots can only
-// hold `PyObjectRef`, not a raw `*mut Weakref`, so this tiny internal PyObject
-// wraps the rweakref pointer for storage in those slots. `WeakrefLifeline`
-// itself now has its orthodox typed, inline layout above.
-//
-// Completing W_Weakref / W_AbstractProxy as typed W_Root subclasses will let
-// their inline fields own raw `*mut Weakref` values directly. Until that
-// follow-up, this wrapper is itself GC-managed and carries the inline field:
-// the owning typed lifeline or instance dict traces the box, and the box traces
-// the Weakref GcStruct.
+// `W_Weakref` / `W_AbstractProxy` store the rweakref as a `PyObjectRef`
+// field. Instance fields cannot hold a raw `*mut Weakref`, so this tiny
+// internal PyObject wraps that pointer. The owning typed payload traces
+// the box, and the box traces the Weakref GcStruct.
 
 /// Internal type tag — used by `py_type_check` to recognise a
 /// `GcWeakrefBox` PyObject when it surfaces through a generic slot.
@@ -662,6 +722,36 @@ mod tests {
                 std::mem::offset_of!(W_Weakref, w_obj_weak),
                 std::mem::offset_of!(W_Weakref, w_callable),
                 std::mem::offset_of!(W_Weakref, w_hash),
+            ]
+        );
+    }
+
+    #[test]
+    fn proxy_payload_uses_inline_base_fields() {
+        assert_eq!(W_PROXY_LAYOUT_GC_TYPE_ID, 218);
+        let obj_weak = 0x4000_usize as PyObjectRef;
+        let callable = 0x5000_usize as PyObjectRef;
+        for tp in [&PROXY_LAYOUT_TYPE, &CALLABLE_PROXY_LAYOUT_TYPE] {
+            let proxy = w_proxy_object_new(tp, obj_weak, callable);
+            assert!(unsafe { is_abstract_proxy(proxy) });
+            assert!(unsafe { std::ptr::eq((*proxy).ob_type, tp) });
+            assert_eq!(unsafe { w_proxy_object_obj_weak(proxy) }, obj_weak);
+            assert_eq!(unsafe { w_proxy_object_callable(proxy) }, callable);
+
+            unsafe {
+                w_proxy_object_set_obj_weak(proxy, PY_NULL);
+                w_proxy_object_set_callable(proxy, PY_NULL);
+            }
+            assert!(unsafe { w_proxy_object_obj_weak(proxy) }.is_null());
+            assert!(unsafe { w_proxy_object_callable(proxy) }.is_null());
+        }
+
+        assert_eq!(
+            W_AbstractProxy::DESCRIPTOR.ptr_offsets,
+            &[
+                std::mem::offset_of!(W_AbstractProxy, ob) + std::mem::offset_of!(PyObject, w_class),
+                std::mem::offset_of!(W_AbstractProxy, w_obj_weak),
+                std::mem::offset_of!(W_AbstractProxy, w_callable),
             ]
         );
     }

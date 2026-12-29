@@ -793,8 +793,8 @@ unsafe fn walk_raw_getset_roots(value: PyObjectRef, visitor: &mut dyn FnMut(&mut
         // Positive predicate: the annotator cannot lower `!` over a
         // cross-crate bool result (`UnaryNotUnknownOperand`), so guard with
         // a positive `if` rather than negating `is_getset_property`.
-        if pyre_object::typedef::is_getset_property(value) {
-            let d = &mut *(value as *mut pyre_object::typedef::GetSetProperty);
+        if crate::typedef::is_getset_property(value) {
+            let d = &mut *(value as *mut crate::typedef::GetSetProperty);
             visit_slot(&mut d.fget, visitor);
             visit_slot(&mut d.fset, visitor);
             visit_slot(&mut d.fdel, visitor);
@@ -8256,7 +8256,7 @@ result = (
                 "second_code".into(),
                 pyre_object::typedef::TypeDefValue::root(items.get(2)),
             );
-            let definition = pyre_object::typedef::TypeDef::from_rawdict(
+            let definition = crate::typedef::typedef_from_rawdict(
                 "unpublished_probe",
                 vec![],
                 entries,

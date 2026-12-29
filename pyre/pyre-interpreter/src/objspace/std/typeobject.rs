@@ -106,7 +106,7 @@ impl TypeCache {
                 TypeDefValue::None => w_none(),
                 TypeDefValue::Root(slot) => {
                     let value = unsafe { *slot.get() };
-                    if unsafe { pyre_object::typedef::is_getset_property(value) } {
+                    if unsafe { crate::typedef::is_getset_property(value) } {
                         gc_roots::pin_root(crate::typedef::copy_for_type(
                             value,
                             gc_roots::shadow_stack_get(w_type_slot),
@@ -257,7 +257,7 @@ mod tests {
         let gateway_slot = gc_roots::shadow_stack_len();
         let _ = gc_roots::pin_root(gateway);
         unsafe {
-            let definition = TypeDef::from_rawdict(
+            let definition = crate::typedef::typedef_from_rawdict(
                 "Declared",
                 vec![],
                 IndexMap::from([
@@ -295,8 +295,12 @@ mod tests {
                 "declaration doc"
             );
             assert!(!w_type_get_mro(first).is_null());
-            let child =
-                TypeDef::from_rawdict("Child", vec![definition], IndexMap::new(), &INSTANCE_TYPE);
+            let child = crate::typedef::typedef_from_rawdict(
+                "Child",
+                vec![definition],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            );
             let child = a.gettypeobject(child).unwrap();
             assert_eq!(w_tuple_getitem(w_type_get_bases(child), 0), Some(first));
         }
@@ -323,13 +327,20 @@ mod tests {
                     (*tp).name
                 );
             }
-            let definition =
-                TypeDef::from_rawdict("NotASequence", vec![], IndexMap::new(), &INSTANCE_TYPE);
+            let definition = crate::typedef::typedef_from_rawdict(
+                "NotASequence",
+                vec![],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            );
             let w_type = ObjSpace::new().gettypeobject(definition).unwrap();
             assert!(!crate::baseobjspace::flag_sequence_bug_compat(w_type));
-            let flagged =
-                TypeDef::from_rawdict("CompatSequence", vec![], IndexMap::new(), &INSTANCE_TYPE)
-                    as *mut TypeDef;
+            let flagged = crate::typedef::typedef_from_rawdict(
+                "CompatSequence",
+                vec![],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            ) as *mut TypeDef;
             (*flagged).flag_sequence_bug_compat = true;
             let flagged = ObjSpace::new().gettypeobject(flagged).unwrap();
             assert!(crate::baseobjspace::flag_sequence_bug_compat(flagged));
@@ -340,15 +351,23 @@ mod tests {
     fn typecache_build_copies_heaptype_and_acceptable_as_base_class() {
         crate::typedef::init_typeobjects();
         unsafe {
-            let definition =
-                TypeDef::from_rawdict("NoNew", vec![], IndexMap::new(), &INSTANCE_TYPE);
+            let definition = crate::typedef::typedef_from_rawdict(
+                "NoNew",
+                vec![],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            );
             let w_type = ObjSpace::new().gettypeobject(definition).unwrap();
             assert!(!w_type_is_heaptype(w_type));
             assert!(!(*definition).acceptable_as_base_class());
             assert!(!w_type_get_acceptable_as_base_class(w_type));
 
-            let heap = TypeDef::from_rawdict("HeapDecl", vec![], IndexMap::new(), &INSTANCE_TYPE)
-                as *mut TypeDef;
+            let heap = crate::typedef::typedef_from_rawdict(
+                "HeapDecl",
+                vec![],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            ) as *mut TypeDef;
             (*heap).heaptype = true;
             (*heap).set_acceptable_as_base_class(true);
             let heap = ObjSpace::new().gettypeobject(heap).unwrap();
@@ -362,11 +381,19 @@ mod tests {
         crate::typedef::init_typeobjects();
         unsafe {
             let space = ObjSpace::new();
-            let base_def = TypeDef::from_rawdict("IOBase", vec![], IndexMap::new(), &INSTANCE_TYPE);
+            let base_def = crate::typedef::typedef_from_rawdict(
+                "IOBase",
+                vec![],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            );
             let base = space.gettypeobject(base_def).unwrap();
-            let derived_def =
-                TypeDef::from_rawdict("RawIO", vec![base_def], IndexMap::new(), &INSTANCE_TYPE)
-                    as *mut TypeDef;
+            let derived_def = crate::typedef::typedef_from_rawdict(
+                "RawIO",
+                vec![base_def],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            ) as *mut TypeDef;
             (*derived_def).applevel_subclasses_base = base_def;
             let derived = space.gettypeobject(derived_def).unwrap();
             assert!(std::ptr::eq(
@@ -381,7 +408,7 @@ mod tests {
     fn derived_declaration_keeps_override_doc_in_the_namespace() {
         crate::typedef::init_typeobjects();
         unsafe {
-            let base_def = TypeDef::from_rawdict(
+            let base_def = crate::typedef::typedef_from_rawdict(
                 "DocBase",
                 vec![],
                 IndexMap::from([("__doc__".into(), TypeDefValue::Text("override doc".into()))]),
@@ -389,7 +416,7 @@ mod tests {
             ) as *mut TypeDef;
             let space = ObjSpace::new();
             let _base = space.gettypeobject(base_def).unwrap();
-            let derived_def = TypeDef::from_rawdict(
+            let derived_def = crate::typedef::typedef_from_rawdict(
                 "DocDerived",
                 vec![base_def],
                 IndexMap::new(),
@@ -412,7 +439,7 @@ mod tests {
     fn derived_declaration_doc_overwrites_only_the_type_slot() {
         crate::typedef::init_typeobjects();
         unsafe {
-            let base_def = TypeDef::from_rawdict(
+            let base_def = crate::typedef::typedef_from_rawdict(
                 "DocBaseOwn",
                 vec![],
                 IndexMap::from([("__doc__".into(), TypeDefValue::Text("override doc".into()))]),
@@ -420,7 +447,7 @@ mod tests {
             ) as *mut TypeDef;
             let space = ObjSpace::new();
             let _base = space.gettypeobject(base_def).unwrap();
-            let derived_def = TypeDef::from_rawdict(
+            let derived_def = crate::typedef::typedef_from_rawdict(
                 "DocDerivedOwn",
                 vec![base_def],
                 IndexMap::from([("__doc__".into(), TypeDefValue::Text("derived doc".into()))]),
@@ -646,7 +673,7 @@ mod tests {
             assert!(!crate::gateway::is_builtin_code(crate::function::getcode(
                 gc_roots::shadow_stack_get(function_slot)
             )));
-            let definition = TypeDef::from_rawdict(
+            let definition = crate::typedef::typedef_from_rawdict(
                 "FixedCodeOwner",
                 vec![],
                 IndexMap::from([(
@@ -688,15 +715,18 @@ mod tests {
         let function_slot = gc_roots::shadow_stack_len();
         let _ = gc_roots::pin_root(function);
         unsafe {
-            let base_def =
-                TypeDef::from_rawdict("FlagBase", vec![], IndexMap::new(), &INSTANCE_TYPE)
-                    as *mut TypeDef;
+            let base_def = crate::typedef::typedef_from_rawdict(
+                "FlagBase",
+                vec![],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            ) as *mut TypeDef;
             (*base_def).set_acceptable_as_base_class(true);
             (*base_def).text_signature = Some("(x, /)".into());
             let space = ObjSpace::new();
             let base = space.gettypeobject(base_def).unwrap();
             assert!(!base.is_null());
-            let derived_def = TypeDef::from_rawdict(
+            let derived_def = crate::typedef::typedef_from_rawdict(
                 "FlagDerived",
                 vec![base_def],
                 IndexMap::from([(
@@ -728,7 +758,7 @@ mod tests {
     fn getset_template_is_copied_for_each_cached_type_identity() {
         crate::typedef::init_typeobjects();
         let _roots = gc_roots::push_roots();
-        let property = pyre_object::typedef::w_getset_property_new(
+        let property = crate::typedef::w_getset_property_new(
             PY_NULL,
             PY_NULL,
             PY_NULL,
@@ -740,7 +770,7 @@ mod tests {
         let property_slot = gc_roots::shadow_stack_len();
         let _ = gc_roots::pin_root(property);
         unsafe {
-            let definition = TypeDef::from_rawdict(
+            let definition = crate::typedef::typedef_from_rawdict(
                 "PropertyOwner",
                 vec![],
                 IndexMap::from([(
@@ -756,9 +786,12 @@ mod tests {
                 let ns = w_type_get_dict_ptr(w_type) as PyObjectRef;
                 let bound = w_dict_getitem_str(ns, "field").unwrap();
                 assert_ne!(bound, gc_roots::shadow_stack_get(property_slot));
-                assert_eq!(w_getset_get_objclass(bound), w_type);
+                assert_eq!(crate::typedef::w_getset_get_objclass(bound), w_type);
             }
-            assert!(w_getset_get_objclass(gc_roots::shadow_stack_get(property_slot)).is_null());
+            assert!(
+                crate::typedef::w_getset_get_objclass(gc_roots::shadow_stack_get(property_slot))
+                    .is_null()
+            );
         }
     }
 }

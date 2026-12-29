@@ -132,7 +132,7 @@ pub fn init(ns: PyObjectRef) -> Result<(), crate::PyError> {
     store(
         ns_slot,
         "GetSetDescriptorType",
-        crate::typedef::gettypeobject(&pyre_object::typedef::GETSET_DESCRIPTOR_TYPE),
+        crate::typedef::gettypeobject(&crate::typedef::GETSET_DESCRIPTOR_TYPE),
     );
     store(
         ns_slot,

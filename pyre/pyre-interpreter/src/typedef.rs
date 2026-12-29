@@ -61,7 +61,7 @@ mod typedef_identity_tests {
                 let ns = gc_roots::shadow_stack_get(ns_slot);
                 let bound = w_dict_getitem_str(ns, "field").unwrap();
                 assert_ne!(bound, super::dict_descr());
-                assert_eq!(w_getset_get_objclass(bound), w_type);
+                assert_eq!(super::w_getset_get_objclass(bound), w_type);
                 let bound_slot = gc_roots::shadow_stack_len();
                 let _ = gc_roots::pin_root(bound);
                 super::stamp_new_descr_self(ns, w_type);
@@ -69,7 +69,7 @@ mod typedef_identity_tests {
                     w_dict_getitem_str(gc_roots::shadow_stack_get(ns_slot), "field").unwrap();
                 assert_eq!(after, gc_roots::shadow_stack_get(bound_slot));
                 assert!(std::ptr::eq(
-                    w_getset_get_objclass(super::dict_descr()),
+                    super::w_getset_get_objclass(super::dict_descr()),
                     super::w_object()
                 ));
             }
@@ -313,8 +313,599 @@ mod typedef_identity_tests {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct GetSetProperty;
+/// TypeDef.__init__'s declaration-derived metadata. The host dictionary
+/// must contain unbound gateways/properties, not materialized Functions.
+///
+/// # Safety
+/// Every Root value must be a live W_Root and every base a live prebuilt
+/// TypeDef. Definitions and their native root registrations are immortal.
+#[majit_macros::not_rpython]
+pub unsafe fn typedef_from_rawdict(
+    name: &str,
+    bases: Vec<*const TypeDef>,
+    rawdict: indexmap::IndexMap<String, pyre_object::typedef::TypeDefValue>,
+    instance_type: *const PyType,
+) -> *const TypeDef {
+    let mut definition = TypeDef::new(
+        instance_type,
+        rawdict.contains_key("__new__"),
+        rawdict.contains_key("__dict__"),
+    );
+    definition.name = Some(name.to_string());
+    assert!(
+        !rawdict.contains_key("__del__"),
+        "TypeDef requires an RPython finalizer"
+    );
+    definition.weakrefable = rawdict.contains_key("__weakref__");
+    definition.doc = match rawdict.get("__doc__") {
+        Some(pyre_object::typedef::TypeDefValue::Text(doc)) => Some(doc.clone()),
+        _ => None,
+    };
+    for &base in &bases {
+        // SAFETY: the constructor contract requires live prebuilt bases.
+        unsafe {
+            definition.hasdict |= (*base).hasdict;
+            definition.weakrefable |= (*base).weakrefable;
+            if definition.buffer.is_none() {
+                definition.buffer = (*base).buffer;
+            }
+        }
+    }
+    definition.bases = bases;
+    // Publish before add_entries: TypeDef.add_entries names GetSetProperty
+    // with w_str_new, and collect_static_in_prebuilt_nongc only walks
+    // TypeDefs already in the census.
+    let ptr = pyre_object::typedef::publish_typedef(definition);
+    unsafe { typedef_add_entries(&mut *(ptr as *mut TypeDef), rawdict) };
+    ptr
+}
+
+/// TypeDef.add_entries: install declarations, then name descriptors.
+/// Remember incoming keys in order, then extend so a published TypeDef's
+/// Root cells are in the census before `w_str_new` (`GetSetProperty.name`).
+/// Name each incoming key by lookup: a replaced key keeps its original
+/// index, so walking only `start..len` would skip it.
+/// # Safety
+/// Root entries must contain valid W_Root objects; mutate declarations
+/// only during host initialization. `definition` must already be published.
+pub unsafe fn typedef_add_entries(
+    definition: &mut TypeDef,
+    entries: indexmap::IndexMap<String, pyre_object::typedef::TypeDefValue>,
+) {
+    let keys: Vec<String> = entries.keys().cloned().collect();
+    definition.rawdict.extend(entries);
+    for key in keys {
+        let value_slot = match definition.rawdict.get(&key) {
+            Some(pyre_object::typedef::TypeDefValue::Root(slot)) => slot.get(),
+            _ => continue,
+        };
+        let value = unsafe { *value_slot };
+        if unsafe { pyre_object::gateway::is_interp2app(value) } {
+            let gateway = unsafe { &mut *(value as *mut pyre_object::gateway::interp2app) };
+            gateway.name = Box::leak(key.into_boxed_str());
+            gateway._is_type_method = true;
+        } else if unsafe { is_getset_property(value) } {
+            let w_name = pyre_object::w_str_new(&key);
+            let value = unsafe { *value_slot };
+            unsafe { w_getset_set_name(value, w_name) };
+        }
+    }
+}
+
+/// `GetSetProperty.fget`: `self.fget(self, space, w_obj)`.
+pub type GetSetGetFn = fn(PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
+/// `GetSetProperty.fset`: `self.fset(self, space, w_obj, w_value)`.
+pub type GetSetSetFn =
+    fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
+
+/// `pypy/interpreter/typedef.py class GetSetProperty(W_Root)`.
+///
+/// All `PyObjectRef`-shaped slots default to `PY_NULL` to mark
+/// "absent" (PyPy uses `None`); `use_closure` is a `bool` mirroring
+/// the eponymous PyPy field.
+///
+/// `pytype_static = "GETSET_DESCRIPTOR_TYPE"` keeps the PyType under
+/// its existing public name (`typedef.py GetSetProperty.typedef =
+/// TypeDef("getset_descriptor", ...)`) while the GC consts stay on
+/// the `W_GETSET_PROPERTY_*` convention.
+///
+/// `GetSetProperty._immutable_fields_ = ["fget", "fset", "fdel"]`.
+///
+/// `fget_fn` / `fset_fn` are the interp-level callees
+/// `typedef.py` stores in those slots: `self.fget(self, space, w_obj)` /
+/// `self.fset(self, space, w_obj, w_value)`.
+#[crate::pyre_class(
+    "getset_descriptor",
+    type_id = 40,
+    static_name = "GETSET_PROPERTY",
+    pytype_static = "GETSET_DESCRIPTOR_TYPE"
+)]
+pub struct GetSetProperty {
+    /// `typedef.py self.fget` — getter callable.
+    pub fget: PyObjectRef,
+    /// `typedef.py self.fset` — setter callable.
+    pub fset: PyObjectRef,
+    /// `typedef.py self.fdel` — deleter callable.
+    pub fdel: PyObjectRef,
+    /// `typedef.py self.doc` — wrapped docstring.
+    pub doc: PyObjectRef,
+    /// `typedef.py self.reqcls` — required receiver class for
+    /// `descr_self_interp_w` mismatch checking.
+    pub reqcls: PyObjectRef,
+    /// `typedef.py self.name` — descriptor name (defaults to
+    /// `'<generic property>'` when the caller passes None).
+    pub name: PyObjectRef,
+    /// `typedef.py w_objclass = None` class default + per-instance
+    /// override stamped by `copy_for_type` (typedef.py).  Read by
+    /// `descr_get_objclass` (typedef.py) before falling back
+    /// to `space.gettypeobject(self.reqcls.typedef)`.
+    pub w_objclass: PyObjectRef,
+    /// `typedef.py self.w_qualname = None` — lazy cache for
+    /// `descr_get_qualname` (typedef.py); first reader stamps
+    /// `"<class>.<name>"` (or `"?.<name>"` when `reqcls is None`).
+    pub w_qualname: PyObjectRef,
+    /// `typedef.py self.use_closure` — passes `(self, space, obj)`
+    /// vs `(space, obj)` to the wrapped callbacks.
+    pub use_closure: bool,
+    /// `GetSetProperty.fget`: `self.fget(self, space, w_obj)`.
+    pub fget_fn: GetSetGetFn,
+    /// `GetSetProperty.fset`: `self.fset(self, space, w_obj, w_value)`.
+    pub fset_fn: GetSetSetFn,
+}
+
+/// ULLBC harvest of `GetSetProperty._immutable_fields_ = ["fget", "fset", "fdel"]`.
+/// `#[jit_immutable_fields]` cannot wrap a `#[pyre_class]` struct (both
+/// consume the item), so this is the marker const that macro emits:
+/// `harvest_immutable_fields_from_llbcs` reads `_immutable_fields_<Struct>`,
+/// and `jitcode_lower` reads `__MAJIT_IMMUTABLE_FIELDS`.
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _immutable_fields_GetSetProperty: &str = "fget,fset,fdel,fget_fn,fset_fn";
+
+impl GetSetProperty {
+    #[doc(hidden)]
+    pub const __MAJIT_IMMUTABLE_FIELDS: &str = "fget,fset,fdel,fget_fn,fset_fn";
+}
+
+/// One stored `fget_fn` / `fset_fn` value, harvested the way
+/// `BuiltinActivation.run` is.
+#[derive(Clone, Copy)]
+pub enum GetSetAccessor {
+    Get(GetSetGetFn),
+    Set(GetSetSetFn),
+}
+
+impl GetSetAccessor {
+    pub fn as_ptr(self) -> *const () {
+        match self {
+            GetSetAccessor::Get(func) => func as *const (),
+            GetSetAccessor::Set(func) => func as *const (),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct GetSetAccessorDescriptor {
+    pub path: &'static str,
+    pub accessor: GetSetAccessor,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[linkme::distributed_slice]
+pub static GETSET_ACCESSOR_DESCRIPTORS: [GetSetAccessorDescriptor];
+
+#[cfg(target_arch = "wasm32")]
+pub static WASM_GETSET_ACCESSOR_DESCRIPTORS: std::sync::Mutex<Vec<GetSetAccessorDescriptor>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_arch = "wasm32")]
+pub fn register_getset_accessor_descriptor(path: &'static str, accessor: GetSetAccessor) {
+    WASM_GETSET_ACCESSOR_DESCRIPTORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(GetSetAccessorDescriptor { path, accessor });
+}
+
+pub fn for_each_getset_accessor_descriptor(mut visit: impl FnMut(&GetSetAccessorDescriptor)) {
+    #[cfg(not(target_arch = "wasm32"))]
+    for descr in GETSET_ACCESSOR_DESCRIPTORS {
+        visit(&descr);
+    }
+    #[cfg(target_arch = "wasm32")]
+    for descr in WASM_GETSET_ACCESSOR_DESCRIPTORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        visit(descr);
+    }
+}
+
+/// Publish one `GetSetProperty` accessor on both targets.
+///
+/// Native builds append a `linkme` slice element. wasm32 has no
+/// `distributed_slice`, so the same name is a constructor that calls
+/// [`register_getset_accessor_descriptor`]. The two `cfg`s are exclusive, so
+/// the static and the constructor share `$target`. The path is
+/// `concat!(module_path!(), "::", stringify!($func))`.
+#[macro_export]
+macro_rules! getset_accessor_descriptor {
+    ($target:ident, Get, $func:ident) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        #[linkme::distributed_slice($crate::typedef::GETSET_ACCESSOR_DESCRIPTORS)]
+        #[allow(non_upper_case_globals)]
+        static $target: $crate::typedef::GetSetAccessorDescriptor =
+            $crate::typedef::GetSetAccessorDescriptor {
+                path: concat!(module_path!(), "::", stringify!($func)),
+                accessor: $crate::typedef::GetSetAccessor::Get($func),
+            };
+
+        #[cfg(target_arch = "wasm32")]
+        #[ctor::ctor(unsafe)]
+        fn $target() {
+            $crate::typedef::register_getset_accessor_descriptor(
+                concat!(module_path!(), "::", stringify!($func)),
+                $crate::typedef::GetSetAccessor::Get($func),
+            );
+        }
+    };
+    ($target:ident, Set, $func:ident) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        #[linkme::distributed_slice($crate::typedef::GETSET_ACCESSOR_DESCRIPTORS)]
+        #[allow(non_upper_case_globals)]
+        static $target: $crate::typedef::GetSetAccessorDescriptor =
+            $crate::typedef::GetSetAccessorDescriptor {
+                path: concat!(module_path!(), "::", stringify!($func)),
+                accessor: $crate::typedef::GetSetAccessor::Set($func),
+            };
+
+        #[cfg(target_arch = "wasm32")]
+        #[ctor::ctor(unsafe)]
+        fn $target() {
+            $crate::typedef::register_getset_accessor_descriptor(
+                concat!(module_path!(), "::", stringify!($func)),
+                $crate::typedef::GetSetAccessor::Set($func),
+            );
+        }
+    };
+}
+
+/// Allocate a `GetSetProperty` bound to `GETSET_DESCRIPTOR_TYPE`.
+/// Mirrors `typedef.py _init` / `instantiate(GetSetProperty)` —
+/// every slot is set in one shot so the descriptor is fully
+/// initialised before the first reader.
+///
+/// Young-nonmoving (`malloc_fixedsize`): `copy_for_type` writes
+/// `new.w_objclass = w_objclass` on this instance, and
+/// `create_dict_slot` / `create_weakref_slot` store it in the
+/// type dict. An old-gen copy enters the remembered set and
+/// promotes the young type on every minor, so `add_subclass`
+/// never reuses a dead `weak_subclasses` slot.
+///
+/// `name` may be `PY_NULL`, in which case the caller is responsible
+/// for substituting `'<generic property>'` (matching `typedef.py
+/// self.name = name if name is not None else '<generic property>'`);
+/// pyre's call sites pass an already-resolved name to keep the
+/// allocation hot path branchless.
+pub fn w_getset_property_new(
+    fget: PyObjectRef,
+    fset: PyObjectRef,
+    fdel: PyObjectRef,
+    doc: PyObjectRef,
+    reqcls: PyObjectRef,
+    use_closure: bool,
+    name: PyObjectRef,
+) -> PyObjectRef {
+    // `gct_fv_gc_malloc` bracket (`framework.py`): pin Function getters
+    // across the young-nonmoving malloc (and its collecting fallback) and
+    // write the forwarded addresses.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let save = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_roots(&[fget, fset, fdel, doc, reqcls, name]);
+    let mut raw = pyre_object::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
+        W_GETSET_PROPERTY_GC_TYPE_ID,
+        W_GETSET_PROPERTY_OBJECT_SIZE,
+    );
+    if raw.is_null() && !pyre_object::gc_hook::gc_alloc_failed_pending() {
+        raw = pyre_object::gc_hook::GcAllocOutcome::from_hook(
+            pyre_object::gc_hook::try_gc_alloc_collecting(
+                W_GETSET_PROPERTY_GC_TYPE_ID,
+                W_GETSET_PROPERTY_OBJECT_SIZE,
+            ),
+        )
+        .allocated_or_raise()
+        .unwrap_or(std::ptr::null_mut());
+    }
+    let value = GetSetProperty {
+        ob: PyObject {
+            ob_type: &GETSET_DESCRIPTOR_TYPE as *const PyType,
+            w_class: pyre_object::pyobject::get_instantiate(&GETSET_DESCRIPTOR_TYPE),
+        },
+        fget: pyre_object::gc_roots::shadow_stack_get(save),
+        fset: pyre_object::gc_roots::shadow_stack_get(save + 1),
+        fdel: pyre_object::gc_roots::shadow_stack_get(save + 2),
+        doc: pyre_object::gc_roots::shadow_stack_get(save + 3),
+        reqcls: pyre_object::gc_roots::shadow_stack_get(save + 4),
+        name: pyre_object::gc_roots::shadow_stack_get(save + 5),
+        w_objclass: PY_NULL,
+        w_qualname: PY_NULL,
+        use_closure,
+        fget_fn: getset_fget_function,
+        fset_fn: getset_fset_function,
+    };
+    if raw.is_null() {
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return pyre_object::PY_NULL;
+        }
+        return pyre_object::lltype::malloc_typed(value) as PyObjectRef;
+    }
+    unsafe {
+        std::ptr::write(raw as *mut GetSetProperty, value);
+        pyre_object::gc_hook::try_gc_write_barrier_managed(raw);
+    }
+    raw as PyObjectRef
+}
+
+/// `typedef.py GetSetProperty.copy_for_type`: `instantiate(GetSetProperty)`.
+///
+/// The TypeDef template (`w_getset_property_new`) stays on
+/// `malloc_typed_stable` so its address can live in `TYPEDEF_VALUE_ROOTS`.
+/// The copy is a regular nursery `W_Root` stored only in the heap type's
+/// dict; born-old copies joined `old_objects_pointing_to_young` at the
+/// creation barrier (`malloc_typed_stable`) and then received `w_objclass`
+/// without a second barrier, so a discarded `type(name, (), {})` stayed
+/// reachable through a dead GetSet at every minor (`W_TypeObject.add_subclass`
+/// never reused the slot).
+pub fn w_getset_property_instantiate(
+    fget: PyObjectRef,
+    fset: PyObjectRef,
+    fdel: PyObjectRef,
+    doc: PyObjectRef,
+    reqcls: PyObjectRef,
+    use_closure: bool,
+    name: PyObjectRef,
+    w_objclass: PyObjectRef,
+) -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let save = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_roots(&[fget, fset, fdel, doc, reqcls, name, w_objclass]);
+    let raw = pyre_object::gc_hook::GcAllocOutcome::from_hook(
+        pyre_object::gc_hook::try_gc_alloc_collecting(
+            W_GETSET_PROPERTY_GC_TYPE_ID,
+            W_GETSET_PROPERTY_OBJECT_SIZE,
+        ),
+    )
+    .allocated_or_raise()
+    .unwrap_or(std::ptr::null_mut());
+    let value = GetSetProperty {
+        ob: PyObject {
+            ob_type: &GETSET_DESCRIPTOR_TYPE as *const PyType,
+            w_class: pyre_object::pyobject::get_instantiate(&GETSET_DESCRIPTOR_TYPE),
+        },
+        fget: pyre_object::gc_roots::shadow_stack_get(save),
+        fset: pyre_object::gc_roots::shadow_stack_get(save + 1),
+        fdel: pyre_object::gc_roots::shadow_stack_get(save + 2),
+        doc: pyre_object::gc_roots::shadow_stack_get(save + 3),
+        reqcls: pyre_object::gc_roots::shadow_stack_get(save + 4),
+        name: pyre_object::gc_roots::shadow_stack_get(save + 5),
+        w_objclass: pyre_object::gc_roots::shadow_stack_get(save + 6),
+        w_qualname: PY_NULL,
+        use_closure,
+        fget_fn: getset_fget_function,
+        fset_fn: getset_fset_function,
+    };
+    if raw.is_null() {
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return pyre_object::PY_NULL;
+        }
+        return pyre_object::lltype::malloc_typed(value) as PyObjectRef;
+    }
+    unsafe {
+        std::ptr::write(raw as *mut GetSetProperty, value);
+        pyre_object::gc_hook::try_gc_write_barrier_managed(raw);
+    }
+    raw as PyObjectRef
+}
+
+/// Test whether `obj` is a `GetSetProperty`.
+///
+/// # Safety
+/// `obj` must be a valid, non-null pointer to a `PyObject`.
+#[inline]
+pub unsafe fn is_getset_property(obj: PyObjectRef) -> bool {
+    unsafe { py_type_check(obj, &GETSET_DESCRIPTOR_TYPE) }
+}
+
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_get_fget(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const GetSetProperty)).fget }
+}
+
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_get_fset(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const GetSetProperty)).fset }
+}
+
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_get_fdel(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const GetSetProperty)).fdel }
+}
+
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_get_reqcls(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const GetSetProperty)).reqcls }
+}
+
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_get_name(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const GetSetProperty)).name }
+}
+
+/// `typedef.py add_entries` parity — overwrite the descriptor's
+/// `name` slot with the dict-key it was registered under.  Used by
+/// the post-init namespace walker so descriptors built without an
+/// explicit name (most `make_getset_descriptor` callers) carry the
+/// matching `__name__` instead of the `<generic property>` sentinel.
+///
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_set_name(obj: PyObjectRef, value: PyObjectRef) {
+    unsafe { (*(obj as *mut GetSetProperty)).name = value }
+}
+
+/// `typedef.py self.reqcls = cls` — write the required-receiver
+/// class slot.  Used by `patch_builtin_function_descriptors` to
+/// install the BuiltinFunction class onto the shared
+/// `__self__`/`__doc__` GetSetProperty descriptors after the
+/// W_TypeObject for BuiltinFunction is materialised.
+#[inline]
+/// # Safety
+/// The caller must uphold every validity, runtime-type, aliasing, and lifetime
+/// invariant required by the object and pointer arguments for the entire call.
+pub unsafe fn w_getset_set_reqcls(obj: PyObjectRef, value: PyObjectRef) {
+    unsafe { (*(obj as *mut GetSetProperty)).reqcls = value }
+}
+
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_get_doc(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const GetSetProperty)).doc }
+}
+
+/// `typedef.py / 348-356 copy_for_type` writes `new.w_objclass`.
+/// Pyre keeps the slot directly on the struct so the descriptor's
+/// `descr_get_objclass` reads it without any side-table.
+///
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_get_objclass(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const GetSetProperty)).w_objclass }
+}
+
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_set_objclass(obj: PyObjectRef, value: PyObjectRef) {
+    unsafe { (*(obj as *mut GetSetProperty)).w_objclass = value }
+    if pyre_object::gc_hook::try_gc_owns_object(obj as pyre_object::gc_hook::GCREF) {
+        // GC-owned: traced through the type-id offsets. A young
+        // descriptor ignores the barrier; an old-gen fallback joins
+        // the remembered set so `w_objclass` is forwarded.
+        pyre_object::gc_hook::try_gc_write_barrier_managed(obj as pyre_object::gc_hook::GCREF);
+    } else {
+        // Immortal template reached only by `walk_raw_getset_roots`,
+        // skipped on a clean minor; record the store.
+        pyre_object::gc_roots::mark_prebuilt_roots_dirty();
+    }
+}
+
+/// `typedef.py self.w_qualname = None` — lazy cache slot for
+/// `descr_get_qualname` (typedef.py).
+///
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_get_qualname(obj: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(obj as *const GetSetProperty)).w_qualname }
+}
+
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_set_qualname(obj: PyObjectRef, value: PyObjectRef) {
+    unsafe { (*(obj as *mut GetSetProperty)).w_qualname = value }
+    if pyre_object::gc_hook::try_gc_owns_object(obj as pyre_object::gc_hook::GCREF) {
+        pyre_object::gc_hook::try_gc_write_barrier_managed(obj as pyre_object::gc_hook::GCREF);
+    } else {
+        pyre_object::gc_roots::mark_prebuilt_roots_dirty();
+    }
+}
+
+/// `typedef.py self.use_closure` — read-only accessor.
+///
+/// # Safety
+/// `obj` must point to a valid `GetSetProperty`.
+#[inline]
+pub unsafe fn w_getset_get_use_closure(obj: PyObjectRef) -> bool {
+    unsafe { (*(obj as *const GetSetProperty)).use_closure }
+}
+
+/// Store both interp-level accessors. Callers pass function names so
+/// `discover_fnptr_field_families` can collect the family. A failed
+/// descriptor allocation answers `PY_NULL` with the MemoryError pending,
+/// and then there is nothing to initialize.
+///
+/// # Safety
+/// `obj` must be null or point to a valid `GetSetProperty`.
+pub unsafe fn w_getset_set_accessors(obj: PyObjectRef, fget: GetSetGetFn, fset: GetSetSetFn) {
+    if obj.is_null() {
+        return;
+    }
+    unsafe {
+        (*(obj as *mut GetSetProperty)).fget_fn = fget;
+        (*(obj as *mut GetSetProperty)).fset_fn = fset;
+    }
+}
+
+/// Forwarding default for `fget_fn`: the `builtin_fixed_arity_fn` match
+/// `getset_property_get` used to run after the object-slot checks.
+pub(crate) fn getset_fget_function(
+    mut w_self: PyObjectRef,
+    mut w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(getset_fget_function)
+    ));
+    let fget = read_fget(w_self);
+    let mut reqcls = read_reqcls(w_self);
+    match unsafe { crate::gateway::builtin_fixed_arity_fn(fget, 2) } {
+        Some(func) => call_getset_fget_direct(func, w_self, w_obj),
+        None => {
+            pyre_object::with_roots!(reqcls, w_obj, w_self => crate::call::call_function_impl_result(fget, &[w_self, w_obj]))
+        }
+    }
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FGET_FUNCTION, Get, getset_fget_function);
+
+/// Forwarding default for `fset_fn`: the `builtin_fixed_arity_fn` match
+/// `getset_property_set` used to run after the object-slot checks.
+pub(crate) fn getset_fset_function(
+    mut w_self: PyObjectRef,
+    mut w_obj: PyObjectRef,
+    mut w_value: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(getset_fset_function)
+    ));
+    let fset = read_fset(w_self);
+    let mut reqcls = read_reqcls(w_self);
+    match unsafe { crate::gateway::builtin_fixed_arity_fn(fset, 3) } {
+        Some(func) => call_getset_fset_direct(func, w_self, w_obj, w_value),
+        None => pyre_object::with_roots!(reqcls, w_obj, w_self, w_value => {
+            crate::call::call_function_impl_result(fset, &[w_self, w_obj, w_value])
+        }),
+    }
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FSET_FUNCTION, Set, getset_fset_function);
 
 #[derive(Debug, Default)]
 pub struct Member;
@@ -2020,7 +2611,7 @@ pub fn init_typeobjects() {
         for w_typeobject_addr in reg
             .values()
             .copied()
-            .chain(GETSET_DESCRIPTOR_TYPE.get().map(|p| p as usize))
+            .chain(GETSET_DESCRIPTOR_TYPE_ONCE.get().map(|p| p as usize))
         {
             let w_typeobj = w_typeobject_addr as PyObjectRef;
             unsafe {
@@ -2284,14 +2875,14 @@ fn patch_typeobject_descriptor_names(reg: &HashMap<usize, usize>) {
         let entries: Vec<(String, PyObjectRef)> = unsafe { pyre_object::w_dict_items(ns) }
             .into_iter()
             .filter_map(|(key, value)| {
-                if value.is_null() || !unsafe { pyre_object::typedef::is_getset_property(value) } {
+                if value.is_null() || !unsafe { is_getset_property(value) } {
                     return None;
                 }
                 unsafe { pyre_object::w_str_get_value_opt(key) }.map(|key| (key.to_owned(), value))
             })
             .collect();
         for (key, value) in entries {
-            let cur = unsafe { pyre_object::typedef::w_getset_get_name(value) };
+            let cur = unsafe { w_getset_get_name(value) };
             let is_sentinel = cur.is_null()
                 || (unsafe { pyre_object::is_str(cur) }
                     && unsafe { pyre_object::w_str_get_value_opt(cur) }
@@ -2300,7 +2891,7 @@ fn patch_typeobject_descriptor_names(reg: &HashMap<usize, usize>) {
                 continue;
             }
             let new_name = pyre_object::w_str_new(&key);
-            unsafe { pyre_object::typedef::w_getset_set_name(value, new_name) };
+            unsafe { w_getset_set_name(value, new_name) };
         }
     }
 }
@@ -2946,7 +3537,7 @@ pub(crate) unsafe fn copy_getset_properties(ns: PyObjectRef, w_type: PyObjectRef
     let mut from = 0usize;
     while let Some((slot, key, value)) = pyre_object::w_dict_next_item(ns, from) {
         from = slot.wrapping_add(1);
-        if value.is_null() || !pyre_object::typedef::is_getset_property(value) {
+        if value.is_null() || !is_getset_property(value) {
             continue;
         }
         entries.push((key, value));
@@ -2959,7 +3550,7 @@ pub(crate) unsafe fn copy_getset_properties(ns: PyObjectRef, w_type: PyObjectRef
     let pinned_base = pyre_object::gc_roots::pin_roots(&pinned);
     for i in 0..entries.len() {
         let descr = pyre_object::gc_roots::shadow_stack_get(pinned_base + i * 2 + 1);
-        if descr.is_null() || !pyre_object::typedef::is_getset_property(descr) {
+        if descr.is_null() || !is_getset_property(descr) {
             continue;
         }
         let _entry_roots = pyre_object::gc_roots::push_roots();
@@ -14587,11 +15178,11 @@ fn init_union_type(ns: PyObjectRef) {
     unsafe { crate::__pyre_put_new!(ns_slot, "__iter__", pyre_object::w_none()) };
 }
 
-static GETSET_DESCRIPTOR_TYPE: pyre_object::gc_roots::RootedOnceRef =
+static GETSET_DESCRIPTOR_TYPE_ONCE: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
 fn getset_descriptor_type() -> pyre_object::PyObjectRef {
-    GETSET_DESCRIPTOR_TYPE.get_or_init(|| {
+    GETSET_DESCRIPTOR_TYPE_ONCE.get_or_init(|| {
         // `typedef.py GetSetProperty.typedef = TypeDef(
         // "getset_descriptor", ...)`.  Pyre owns the static
         // `GETSET_DESCRIPTOR_TYPE` PyType so GetSetProperty
@@ -14603,7 +15194,7 @@ fn getset_descriptor_type() -> pyre_object::PyObjectRef {
             "getset_descriptor",
             init_getset_descriptor_type,
             w_object(),
-            &pyre_object::typedef::GETSET_DESCRIPTOR_TYPE as *const PyType,
+            &GETSET_DESCRIPTOR_TYPE as *const PyType,
         ));
         // typedef.py assert not GetSetProperty.typedef.acceptable_as_base_class
         // No `__new__` in the typedef either, so `tp_new` is NULL.
@@ -14621,7 +15212,7 @@ fn getset_descriptor_type() -> pyre_object::PyObjectRef {
         // pass can race the first GetSetProperty alloc.
         // Setting it eagerly here keeps `w_class` non-null for
         // every descriptor regardless of allocation order.
-        pyre_object::pyobject::set_instantiate(&pyre_object::typedef::GETSET_DESCRIPTOR_TYPE, tp);
+        pyre_object::pyobject::set_instantiate(&GETSET_DESCRIPTOR_TYPE, tp);
         tp
     })
 }
@@ -14793,19 +15384,8 @@ pub(crate) fn getset_property_get(
     if fget.is_null() {
         return Err(getset_no_accessor(w_self, "readable"));
     }
-    // typedef.py calls the getter as `self.fget(self, space, w_obj)` — an
-    // interp-level call, not `space.call_function`.  Every `GetSetProperty`
-    // registration declares the getter with exactly this receiver/instance
-    // pair, so when the callee is the plain fixed-arity builtin that
-    // declaration builds, the dispatcher in between has nothing left to
-    // decide.  Anything else — a getter carrying a receiver owner, a bound
-    // signature, another arity — keeps the dispatcher.
-    let result = match unsafe { crate::gateway::builtin_fixed_arity_fn(fget, 2) } {
-        Some(func) => call_getset_fget_direct(func, w_self, w_obj),
-        None => {
-            pyre_object::with_roots!(reqcls, w_obj, w_self => crate::call::call_function_impl_result(fget, &[w_self, w_obj]))
-        }
-    };
+    let fget = unsafe { (*(w_self as *const GetSetProperty)).fget_fn };
+    let result = pyre_object::with_roots!(reqcls, w_obj, w_self => fget(w_self, w_obj));
     match result {
         Ok(v) => Ok(v),
         Err(e) if e.kind == crate::PyErrorKind::DescrMismatch => {
@@ -14848,20 +15428,10 @@ pub(crate) fn getset_property_set(
         }
         return Err(e);
     }
-    // typedef.py calls the setter as `self.fset(self, space, w_obj, w_value)`
-    // — an interp-level call, not `space.call_function`.  Every
-    // `GetSetProperty` registration declares the setter with exactly this
-    // receiver/instance/value triple, so when the callee is the plain
-    // fixed-arity builtin that declaration builds, the dispatcher in
-    // between has nothing left to decide.  Anything else — a setter
-    // carrying a receiver owner, a bound signature, another arity — keeps
-    // the dispatcher.
-    let result = match unsafe { crate::gateway::builtin_fixed_arity_fn(fset, 3) } {
-        Some(func) => call_getset_fset_direct(func, w_self, w_obj, w_value),
-        None => pyre_object::with_roots!(reqcls, w_obj, w_self, w_value => {
-            crate::call::call_function_impl_result(fset, &[w_self, w_obj, w_value])
-        }),
-    };
+    let fset = unsafe { (*(w_self as *const GetSetProperty)).fset_fn };
+    let result = pyre_object::with_roots!(reqcls, w_obj, w_self, w_value => {
+        fset(w_self, w_obj, w_value)
+    });
     match result {
         Ok(_) => Ok(pyre_object::w_none()),
         Err(e) if e.kind == crate::PyErrorKind::DescrMismatch => {
@@ -15096,9 +15666,7 @@ fn init_getset_descriptor_type(ns: PyObjectRef) {
                 "__repr__",
                 |args| {
                     let descr = args.first().copied().unwrap_or(pyre_object::PY_NULL);
-                    if descr.is_null()
-                        || !unsafe { pyre_object::typedef::is_getset_property(descr) }
-                    {
+                    if descr.is_null() || !unsafe { is_getset_property(descr) } {
                         let received = if descr.is_null() {
                             "NoneType".to_string()
                         } else {
@@ -15198,7 +15766,7 @@ fn patch_getset_descriptor_metadata() {
                 return Ok(pyre_object::w_none());
             }
             unsafe {
-                let cached = pyre_object::typedef::w_getset_get_qualname(descr);
+                let cached = w_getset_get_qualname(descr);
                 if !cached.is_null() {
                     return Ok(cached);
                 }
@@ -15228,7 +15796,7 @@ fn patch_getset_descriptor_metadata() {
                 } else {
                     pyre_object::with_roots!(descr => descriptor_owner_qualname(owner))
                 };
-                let name_obj = pyre_object::typedef::w_getset_get_name(descr);
+                let name_obj = w_getset_get_name(descr);
                 let name = if !name_obj.is_null() && pyre_object::is_str(name_obj) {
                     pyre_object::with_roots!(descr => crate::baseobjspace::str_utf8_w(name_obj))?
                         .to_string()
@@ -15240,7 +15808,7 @@ fn patch_getset_descriptor_metadata() {
                 let combined = pyre_object::with_roots!(
                     descr => pyre_object::w_str_from_wtf8_managed(combined)
                 );
-                pyre_object::typedef::w_getset_set_qualname(descr, combined);
+                w_getset_set_qualname(descr, combined);
                 Ok(combined)
             }
         },
@@ -15270,7 +15838,7 @@ fn patch_getset_descriptor_metadata() {
             if descr.is_null() {
                 return Ok(pyre_object::w_none());
             }
-            let doc = unsafe { pyre_object::typedef::w_getset_get_doc(descr) };
+            let doc = unsafe { w_getset_get_doc(descr) };
             if doc.is_null() {
                 return Ok(pyre_object::w_none());
             }
@@ -15298,11 +15866,11 @@ fn patch_getset_descriptor_metadata() {
 
 #[inline]
 unsafe fn getset_descriptor_owner(descr: PyObjectRef) -> PyObjectRef {
-    let objclass = unsafe { pyre_object::typedef::w_getset_get_objclass(descr) };
+    let objclass = unsafe { w_getset_get_objclass(descr) };
     if !objclass.is_null() {
         objclass
     } else {
-        unsafe { pyre_object::typedef::w_getset_get_reqcls(descr) }
+        unsafe { w_getset_get_reqcls(descr) }
     }
 }
 
@@ -15333,7 +15901,7 @@ pub(crate) fn descr_repr_text(kind: &str, name: &str, owner: PyObjectRef) -> Str
 /// `descrobject.c getset_repr`, shared with `display::py_repr` because
 /// native GetSetProperty instances do not carry a heap-instance `w_class`.
 pub(crate) unsafe fn getset_descriptor_repr(descr: PyObjectRef) -> String {
-    let name_obj = unsafe { pyre_object::typedef::w_getset_get_name(descr) };
+    let name_obj = unsafe { w_getset_get_name(descr) };
     let name = if !name_obj.is_null() && unsafe { pyre_object::is_str(name_obj) } {
         unsafe { pyre_object::w_str_get_value_opt(name_obj) }.unwrap_or("<generic property>")
     } else {
@@ -15468,7 +16036,7 @@ fn make_getset_property_full(
         Some(n) => pyre_object::w_str_new(n),
         None => pyre_object::w_str_new("<generic property>"),
     };
-    pyre_object::typedef::w_getset_property_new(
+    w_getset_property_new(
         pyre_object::gc_roots::shadow_stack_get(base),
         pyre_object::gc_roots::shadow_stack_get(base + 1),
         pyre_object::gc_roots::shadow_stack_get(base + 2),
@@ -15633,7 +16201,10 @@ pub(crate) fn cpython_type_layout(w_type: PyObjectRef) -> Option<(i64, i64)> {
         // CPython 3.14t `PyAsyncGenASend` / `PyAsyncGenAThrow`: the
         // free-threaded header, two owned references and the padded state.
         (7 * word, 0)
-    } else if is(&pyre_object::weakref::WEAKREF_LAYOUT_TYPE) {
+    } else if is(&pyre_object::weakref::WEAKREF_LAYOUT_TYPE)
+        || is(&pyre_object::weakref::PROXY_LAYOUT_TYPE)
+        || is(&pyre_object::weakref::CALLABLE_PROXY_LAYOUT_TYPE)
+    {
         // CPython 3.14 `PyWeakReference`: object header, doubly-linked
         // weakref list, callback, hash/cache word and vectorcall slot, plus
         // the word that serialises the referent without the lock.
@@ -15651,9 +16222,8 @@ pub(crate) fn cpython_type_layout(w_type: PyObjectRef) -> Option<(i64, i64)> {
     // per user slot to that same prefix.
     let mut slots = unsafe { pyre_object::w_type_get_nslots(w_type) } as i64;
     // Some composed instances own private Layout slots for a builtin's
-    // intrinsic fields: a dict subclass its mapping payload, a slotted
-    // `weakref.ref` subclass its three `W_WeakrefBase` fields. CPython keeps
-    // both in the fixed struct prefix, so neither contributes to the public
+    // intrinsic fields: a dict subclass its mapping payload. CPython keeps
+    // that in the fixed struct prefix, so it does not contribute to the public
     // `tp_basicsize` projection.
     let mut current = unsafe { pyre_object::w_type_get_layout_ptr(w_type) };
     while !current.is_null() {
@@ -15670,7 +16240,6 @@ pub(crate) fn cpython_type_layout(w_type: PyObjectRef) -> Option<(i64, i64)> {
 /// fields rather than for an attribute the class declared.
 fn is_reserved_payload_slot(name: &str) -> bool {
     name == crate::type_methods::DICT_DATA_SLOT
-        || crate::module::_weakref::interp__weakref::RESERVED_FIELD_SLOTS.contains(&name)
 }
 
 fn cpython_type_offsets(w_type: PyObjectRef) -> Option<(i64, i64)> {
@@ -16813,18 +17382,14 @@ fn init_type_type(ns: PyObjectRef) {
     let name_deleter = make_builtin_function_with_arity("__name__", type_del_name, 2);
     let name_deleter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(name_deleter);
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "__name__",
-            make_getset_property_named(
-                pyre_object::gc_roots::shadow_stack_get(name_getter_slot),
-                pyre_object::gc_roots::shadow_stack_get(name_setter_slot),
-                pyre_object::gc_roots::shadow_stack_get(name_deleter_slot),
-                "__name__",
-            )
-        )
-    };
+    let descr = make_getset_property_named(
+        pyre_object::gc_roots::shadow_stack_get(name_getter_slot),
+        pyre_object::gc_roots::shadow_stack_get(name_setter_slot),
+        pyre_object::gc_roots::shadow_stack_get(name_deleter_slot),
+        "__name__",
+    );
+    unsafe { w_getset_set_accessors(descr, type_fget_name, type_fset_name) };
+    unsafe { crate::__pyre_put_new!(ns_slot, "__name__", descr) };
 
     let qualname_getter = make_builtin_function_with_arity(
         "__qualname__",
@@ -17082,8 +17647,34 @@ fn special_type_attr_delete(
 pub fn __majit_wrap_type_descr_set_name(
     args: &[PyObjectRef],
 ) -> Result<PyObjectRef, crate::PyError> {
-    let mut w_type = args[1];
-    let mut w_value = args[2];
+    type_descr_set_name_w(args[1], args[2])
+}
+
+pub(crate) fn type_fget_name(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(type_fget_name)));
+    Ok(unsafe { pyre_object::w_type_get_name_obj(w_obj) })
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_TYPE_FGET_NAME, Get, type_fget_name);
+
+pub(crate) fn type_fset_name(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
+    w_value: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(type_fset_name)));
+    type_descr_set_name_w(w_obj, w_value)
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_TYPE_FSET_NAME, Set, type_fset_name);
+
+pub(crate) fn type_descr_set_name_w(
+    mut w_type: PyObjectRef,
+    mut w_value: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
     pyre_object::with_roots!(w_type, w_value => {
         check_set_special_type_attr!(w_type, w_value, "__name__")
     })?;
@@ -17108,7 +17699,7 @@ pub fn __majit_wrap_type_descr_set_name(
     // single 0x00 byte in WTF-8.
     pyre_object::with_roots!(w_type, w_value => crate::builtins::check_surrogate(w_value))?;
     let wtf8 = unsafe { pyre_object::w_str_get_wtf8(w_value) };
-    if wtf8.as_bytes().contains(&0) {
+    if pyre_object::rutf8::ll_contains(wtf8, 0) {
         return Err(crate::error::oefmt_noargs(
             crate::PyErrorKind::ValueError,
             "type name must not contain null characters",
@@ -17322,6 +17913,99 @@ fn function_receiver(obj: PyObjectRef, name: &str) -> Result<PyObjectRef, crate:
     Ok(obj)
 }
 
+pub(crate) fn function_fget_name(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(function_fget_name)
+    ));
+    let func = function_receiver(w_obj, "__name__")?;
+    Ok(unsafe { crate::function::fget_func_name(func) })
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FUNCTION_FGET_NAME, Get, function_fget_name);
+
+pub(crate) fn function_fset_name(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
+    w_value: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(function_fset_name)
+    ));
+    let func = function_receiver(w_obj, "__name__")?;
+    unsafe { crate::function::fset_func_name(func, w_value)? };
+    Ok(pyre_object::w_none())
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FUNCTION_FSET_NAME, Set, function_fset_name);
+
+pub(crate) fn function_fget_doc(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(function_fget_doc)));
+    let func = function_receiver(w_obj, "__doc__")?;
+    Ok(unsafe { crate::function::fget_func_doc(func) })
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FUNCTION_FGET_DOC, Get, function_fget_doc);
+
+pub(crate) fn function_fset_doc(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
+    w_value: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(function_fset_doc)));
+    let func = function_receiver(w_obj, "__doc__")?;
+    unsafe { crate::function::fset_func_doc(func, w_value)? };
+    Ok(pyre_object::w_none())
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_FUNCTION_FSET_DOC, Set, function_fset_doc);
+
+pub(crate) fn exception_fget_cause(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(exception_fget_cause)
+    ));
+    crate::baseobjspace::exception_descr_getcause(w_obj)
+}
+
+crate::getset_accessor_descriptor!(
+    GETSET_ACCESSOR_EXCEPTION_FGET_CAUSE,
+    Get,
+    exception_fget_cause
+);
+
+pub(crate) fn exception_fset_cause(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
+    w_value: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(exception_fset_cause)
+    ));
+    crate::baseobjspace::exception_descr_setcause(w_obj, w_value)
+}
+
+crate::getset_accessor_descriptor!(
+    GETSET_ACCESSOR_EXCEPTION_FSET_CAUSE,
+    Set,
+    exception_fset_cause
+);
+
 fn init_function_type_common(ns: PyObjectRef) {
     let _root_scope = pyre_object::gc_roots::push_roots();
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -17368,17 +18052,13 @@ fn init_function_type_common(ns: PyObjectRef) {
     });
     let doc_deleter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(doc_deleter);
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "__doc__",
-            make_getset_property(
-                pyre_object::gc_roots::shadow_stack_get(doc_getter_slot),
-                pyre_object::gc_roots::shadow_stack_get(doc_setter_slot),
-                pyre_object::gc_roots::shadow_stack_get(doc_deleter_slot)
-            )
-        )
-    };
+    let descr = make_getset_property(
+        pyre_object::gc_roots::shadow_stack_get(doc_getter_slot),
+        pyre_object::gc_roots::shadow_stack_get(doc_setter_slot),
+        pyre_object::gc_roots::shadow_stack_get(doc_deleter_slot),
+    );
+    unsafe { w_getset_set_accessors(descr, function_fget_doc, function_fset_doc) };
+    unsafe { crate::__pyre_put_new!(ns_slot, "__doc__", descr) };
     // `pypy/interpreter/typedef.py:811 __annotations__ =
     // getset_func_annotations` →
     // `getset_func_annotations = GetSetProperty(Function.fget_func_annotations,
@@ -17473,17 +18153,13 @@ fn init_function_type_common(ns: PyObjectRef) {
     });
     let name_deleter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(name_deleter);
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "__name__",
-            make_getset_property(
-                pyre_object::gc_roots::shadow_stack_get(name_getter_slot),
-                pyre_object::gc_roots::shadow_stack_get(name_setter_slot),
-                pyre_object::gc_roots::shadow_stack_get(name_deleter_slot)
-            )
-        )
-    };
+    let descr = make_getset_property(
+        pyre_object::gc_roots::shadow_stack_get(name_getter_slot),
+        pyre_object::gc_roots::shadow_stack_get(name_setter_slot),
+        pyre_object::gc_roots::shadow_stack_get(name_deleter_slot),
+    );
+    unsafe { w_getset_set_accessors(descr, function_fget_name, function_fset_name) };
+    unsafe { crate::__pyre_put_new!(ns_slot, "__name__", descr) };
     // `typedef.py getset_func_qualname = GetSetProperty(
     //   Function.fget_func_qualname, Function.fset_func_qualname)`.
     // Both getter and setter wired so `f.__qualname__ = "C.m"`
@@ -18815,7 +19491,7 @@ pub(crate) unsafe fn direct_member_delete(
 /// matching typedef already exposes.
 unsafe fn descr_member_objclass(obj: PyObjectRef) -> crate::PyResult {
     unsafe {
-        if pyre_object::typedef::is_getset_property(obj) {
+        if is_getset_property(obj) {
             // typedef.py descr_get_objclass — w_objclass, else reqcls,
             // else AttributeError.
             let owner = getset_descriptor_owner(obj);
@@ -18844,9 +19520,9 @@ unsafe fn descr_member_objclass(obj: PyObjectRef) -> crate::PyResult {
 
 unsafe fn descr_member_name(obj: PyObjectRef) -> crate::PyResult {
     unsafe {
-        if pyre_object::typedef::is_getset_property(obj) {
+        if is_getset_property(obj) {
             // typedef.py interp_attrproperty('name', wrapfn="newtext_or_none")
-            let name = pyre_object::typedef::w_getset_get_name(obj);
+            let name = w_getset_get_name(obj);
             return Ok(if name.is_null() {
                 pyre_object::w_none()
             } else {
@@ -19584,9 +20260,9 @@ fn patch_builtin_function_descriptors() {
         "__text_signature__",
     ] {
         if let Some(descr) = crate::type_dict_lookup(bf_type, name)
-            && unsafe { pyre_object::typedef::is_getset_property(descr) }
+            && unsafe { is_getset_property(descr) }
         {
-            unsafe { pyre_object::typedef::w_getset_set_reqcls(descr, bf_type) };
+            unsafe { w_getset_set_reqcls(descr, bf_type) };
         }
     }
     if let Some(descr) = crate::type_dict_lookup(bf_type, "__module__")
@@ -19631,9 +20307,9 @@ fn patch_module_descriptors() {
     }
     for name in ["__annotations__", "__annotate__"] {
         if let Some(descr) = crate::type_dict_lookup(module_type, name)
-            && unsafe { pyre_object::typedef::is_getset_property(descr) }
+            && unsafe { is_getset_property(descr) }
         {
-            unsafe { pyre_object::typedef::w_getset_set_reqcls(descr, module_type) };
+            unsafe { w_getset_set_reqcls(descr, module_type) };
         }
     }
 }
@@ -19649,9 +20325,9 @@ fn patch_cell_descriptor() {
         return;
     }
     if let Some(descr) = crate::type_dict_lookup(cell_type, "cell_contents")
-        && unsafe { pyre_object::typedef::is_getset_property(descr) }
+        && unsafe { is_getset_property(descr) }
     {
-        unsafe { pyre_object::typedef::w_getset_set_reqcls(descr, cell_type) };
+        unsafe { w_getset_set_reqcls(descr, cell_type) };
     }
 }
 
@@ -19683,12 +20359,11 @@ fn patch_frame_traceback_descriptors() {
         let descrs: Vec<PyObjectRef> = unsafe { pyre_object::w_dict_items(ns) }
             .into_iter()
             .filter_map(|(_, descr)| {
-                (!descr.is_null() && unsafe { pyre_object::typedef::is_getset_property(descr) })
-                    .then_some(descr)
+                (!descr.is_null() && unsafe { is_getset_property(descr) }).then_some(descr)
             })
             .collect();
         for descr in descrs {
-            unsafe { pyre_object::typedef::w_getset_set_reqcls(descr, w_type) };
+            unsafe { w_getset_set_reqcls(descr, w_type) };
         }
     }
 }
@@ -20897,7 +21572,7 @@ fn code_descr_branches(args: &[PyObjectRef]) -> crate::PyResult {
 
 fn code_field_getter(args: &[PyObjectRef]) -> crate::PyResult {
     let descriptor = args.first().copied().unwrap_or(pyre_object::PY_NULL);
-    let name = unsafe { pyre_object::typedef::w_getset_get_name(descriptor) };
+    let name = unsafe { w_getset_get_name(descriptor) };
     let Some(name) = (unsafe { pyre_object::w_str_get_value_opt(name) }) else {
         return Err(crate::PyError::runtime_error(
             "code field descriptor has no name",
@@ -24214,6 +24889,44 @@ crate::builtin_wrapper_descriptor!(
     __majit_wrap_int_descr_bit_length
 );
 
+pub(crate) fn int_fget_real(
+    _w_self: PyObjectRef,
+    w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(int_fget_real)));
+    Ok(int_as_plain_int(&[w_obj]))
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_INT_FGET_REAL, Get, int_fget_real);
+
+pub(crate) fn int_fget_imag(
+    _w_self: PyObjectRef,
+    _w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(int_fget_imag)));
+    Ok(pyre_object::w_int_new(0))
+}
+
+crate::getset_accessor_descriptor!(GETSET_ACCESSOR_INT_FGET_IMAG, Get, int_fget_imag);
+
+pub(crate) fn int_fget_denominator(
+    _w_self: PyObjectRef,
+    _w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        stringify!(int_fget_denominator)
+    ));
+    Ok(pyre_object::w_int_new(1))
+}
+
+crate::getset_accessor_descriptor!(
+    GETSET_ACCESSOR_INT_FGET_DENOMINATOR,
+    Get,
+    int_fget_denominator
+);
+
 fn init_int_type(ns: PyObjectRef) {
     let _root_scope = pyre_object::gc_roots::push_roots();
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -24630,65 +25343,63 @@ fn init_int_type(ns: PyObjectRef) {
     // intobject.py:1148-1158 — `numerator` / `real` / `imag` /
     // `denominator` are `GetSetProperty`.  `fget` is called
     // `(descriptor, receiver)`.  True.real → 1 (plain int, not bool).
-    type IntGetSet = fn(&[PyObjectRef]) -> crate::PyResult;
-    let int_getset_plain = |args: &[PyObjectRef]| {
-        Ok(int_as_plain_int(&[args
-            .get(1)
-            .copied()
-            .unwrap_or_else(|| pyre_object::w_int_new(0))]))
-    };
-    for (name, getter, doc) in [
-        (
-            "real",
-            int_getset_plain as IntGetSet,
-            "the real part of a complex number",
-        ),
-        (
-            "numerator",
-            int_getset_plain,
-            "the numerator of a rational number in lowest terms",
-        ),
-        (
-            "imag",
-            (|_| Ok(pyre_object::w_int_new(0))) as IntGetSet,
-            "the imaginary part of a complex number",
-        ),
-    ] {
-        let getter_fn = make_builtin_function_with_arity(name, getter, 2);
+    fn int_number_getset(getter: PyObjectRef, name: &str, doc: &str) -> PyObjectRef {
         let getter_fn_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(getter_fn);
-        unsafe {
-            crate::__pyre_put_new!(
-                ns_slot,
-                name,
-                make_getset_property_named_doc(
-                    pyre_object::gc_roots::shadow_stack_get(getter_fn_slot),
-                    pyre_object::PY_NULL,
-                    pyre_object::PY_NULL,
-                    doc,
-                    name,
-                )
-            )
-        };
-    }
-    // A getset `fget` is always called as `(descriptor, receiver)`.
-    let denom_getter =
-        make_builtin_function_with_arity("denominator", |_| Ok(pyre_object::w_int_new(1)), 2);
-    let denom_getter_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(denom_getter);
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "denominator",
-            make_getset_property_named_doc(
-                pyre_object::gc_roots::shadow_stack_get(denom_getter_slot),
-                pyre_object::PY_NULL,
-                pyre_object::PY_NULL,
-                "the denominator of a rational number in lowest terms",
-                "denominator"
-            )
+        let _ = pyre_object::gc_roots::pin_root(getter);
+        make_getset_property_named_doc(
+            pyre_object::gc_roots::shadow_stack_get(getter_fn_slot),
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            doc,
+            name,
         )
-    };
+    }
+    let descr = int_number_getset(
+        make_builtin_function_with_arity(
+            "real",
+            |args| {
+                Ok(int_as_plain_int(&[args
+                    .get(1)
+                    .copied()
+                    .unwrap_or_else(|| pyre_object::w_int_new(0))]))
+            },
+            2,
+        ),
+        "real",
+        "the real part of a complex number",
+    );
+    unsafe { w_getset_set_accessors(descr, int_fget_real, getset_fset_function) };
+    unsafe { crate::__pyre_put_new!(ns_slot, "real", descr) };
+    let descr = int_number_getset(
+        make_builtin_function_with_arity(
+            "numerator",
+            |args| {
+                Ok(int_as_plain_int(&[args
+                    .get(1)
+                    .copied()
+                    .unwrap_or_else(|| pyre_object::w_int_new(0))]))
+            },
+            2,
+        ),
+        "numerator",
+        "the numerator of a rational number in lowest terms",
+    );
+    unsafe { w_getset_set_accessors(descr, int_fget_real, getset_fset_function) };
+    unsafe { crate::__pyre_put_new!(ns_slot, "numerator", descr) };
+    let descr = int_number_getset(
+        make_builtin_function_with_arity("imag", |_| Ok(pyre_object::w_int_new(0)), 2),
+        "imag",
+        "the imaginary part of a complex number",
+    );
+    unsafe { w_getset_set_accessors(descr, int_fget_imag, getset_fset_function) };
+    unsafe { crate::__pyre_put_new!(ns_slot, "imag", descr) };
+    let descr = int_number_getset(
+        make_builtin_function_with_arity("denominator", |_| Ok(pyre_object::w_int_new(1)), 2),
+        "denominator",
+        "the denominator of a rational number in lowest terms",
+    );
+    unsafe { w_getset_set_accessors(descr, int_fget_denominator, getset_fset_function) };
+    unsafe { crate::__pyre_put_new!(ns_slot, "denominator", descr) };
     // Unary / conversion slots exposed as callable dunders.  These have no
     // NotImplemented dispatch, and each names the structural half of the
     // object-space op (`neg_inner`/`pos_inner`), not the op itself:
@@ -39835,7 +40546,7 @@ fn bind_common_getset_to_object(descr: pyre_object::PyObjectRef) {
         "dict_descr/weakref_descr OnceLock caches __objclass__ on first call; \
          object must already exist (set_w_object before dict_descr/weakref_descr)"
     );
-    unsafe { pyre_object::typedef::w_getset_set_objclass(descr, w_object) };
+    unsafe { w_getset_set_objclass(descr, w_object) };
 }
 
 /// typedef.py dict_descr, bound to `object`.
@@ -39930,7 +40641,7 @@ fn read_reqcls(descr: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
     if descr.is_null() {
         return pyre_object::PY_NULL;
     }
-    let value = unsafe { pyre_object::typedef::w_getset_get_reqcls(descr) };
+    let value = unsafe { w_getset_get_reqcls(descr) };
     if value.is_null() || unsafe { pyre_object::is_none(value) } {
         pyre_object::PY_NULL
     } else {
@@ -39942,28 +40653,28 @@ fn read_fget(descr: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
     if descr.is_null() {
         return pyre_object::PY_NULL;
     }
-    unsafe { pyre_object::typedef::w_getset_get_fget(descr) }
+    unsafe { w_getset_get_fget(descr) }
 }
 
 fn read_fset(descr: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
     if descr.is_null() {
         return pyre_object::PY_NULL;
     }
-    unsafe { pyre_object::typedef::w_getset_get_fset(descr) }
+    unsafe { w_getset_get_fset(descr) }
 }
 
 fn read_fdel(descr: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
     if descr.is_null() {
         return pyre_object::PY_NULL;
     }
-    unsafe { pyre_object::typedef::w_getset_get_fdel(descr) }
+    unsafe { w_getset_get_fdel(descr) }
 }
 
 fn read_descr_name(descr: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
     if descr.is_null() {
         return pyre_object::PY_NULL;
     }
-    unsafe { pyre_object::typedef::w_getset_get_name(descr) }
+    unsafe { w_getset_get_name(descr) }
 }
 
 /// CPython 3.14 `getset_get` / `getset_set` receiver mismatch wording.
@@ -40022,7 +40733,7 @@ pub(crate) fn copy_for_type(
         // typedef.py:344 return self
         return descr;
     }
-    if !unsafe { pyre_object::typedef::is_getset_property(descr) } {
+    if !unsafe { is_getset_property(descr) } {
         return descr;
     }
     // typedef.py — `instantiate(GetSetProperty)` then copy every slot
@@ -40043,9 +40754,9 @@ pub(crate) fn copy_for_type(
     let heap = pyre_object::gc_hook::try_gc_owns_object(w_objclass as pyre_object::gc_hook::GCREF);
     let descr = pyre_object::gc_roots::shadow_stack_get(save_point);
     let w_objclass = pyre_object::gc_roots::shadow_stack_get(save_point + 1);
-    let src = unsafe { &*(descr as *const pyre_object::typedef::GetSetProperty) };
-    if heap {
-        pyre_object::typedef::w_getset_property_instantiate(
+    let src = unsafe { &*(descr as *const GetSetProperty) };
+    let allocated = if heap {
+        w_getset_property_instantiate(
             src.fget,
             src.fset,
             src.fdel,
@@ -40056,7 +40767,7 @@ pub(crate) fn copy_for_type(
             w_objclass,
         )
     } else {
-        let new = pyre_object::typedef::w_getset_property_new(
+        let new = w_getset_property_new(
             src.fget,
             src.fset,
             src.fdel,
@@ -40065,14 +40776,25 @@ pub(crate) fn copy_for_type(
             src.use_closure,
             src.name,
         );
+        if new.is_null() {
+            return new;
+        }
         unsafe {
-            pyre_object::typedef::w_getset_set_objclass(
-                new,
-                pyre_object::gc_roots::shadow_stack_get(save_point + 1),
-            )
+            w_getset_set_objclass(new, pyre_object::gc_roots::shadow_stack_get(save_point + 1))
         };
         new
+    };
+    // The failed allocation left its MemoryError pending.
+    if allocated.is_null() {
+        return allocated;
     }
+    let src = pyre_object::gc_roots::shadow_stack_get(save_point) as *mut GetSetProperty;
+    let new = allocated as *mut GetSetProperty;
+    unsafe {
+        (*new).fget_fn = (*src).fget_fn;
+        (*new).fset_fn = (*src).fset_fn;
+    }
+    allocated
 }
 
 fn object_has_no_slot(slot: &str) -> crate::PyError {
@@ -40200,6 +40922,252 @@ fn descr_get_weakref(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    static TYPEDEF_CENSUS_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    struct RestoreTypedefCensus {
+        _guard: parking_lot::MutexGuard<'static, ()>,
+        len: usize,
+    }
+
+    impl RestoreTypedefCensus {
+        fn enter() -> Self {
+            let guard = TYPEDEF_CENSUS_TEST_LOCK.lock();
+            let len = pyre_object::typedef::test_declaration_roots_len();
+            Self { _guard: guard, len }
+        }
+    }
+
+    impl Drop for RestoreTypedefCensus {
+        fn drop(&mut self) {
+            pyre_object::typedef::test_truncate_declaration_roots(self.len);
+        }
+    }
+
+    #[test]
+    fn declaration_metadata_distinguishes_host_text_and_wrapped_values() {
+        use indexmap::IndexMap;
+        use pyre_object::typedef::{TypeDef, TypeDefValue};
+        use pyre_object::*;
+
+        let _restore = RestoreTypedefCensus::enter();
+        unsafe {
+            let base = super::typedef_from_rawdict(
+                "base",
+                vec![],
+                IndexMap::from([
+                    ("__dict__".into(), TypeDefValue::None),
+                    ("__weakref__".into(), TypeDefValue::None),
+                    (
+                        "__doc__".into(),
+                        TypeDefValue::Text("host documentation".into()),
+                    ),
+                ]),
+                &INSTANCE_TYPE,
+            );
+            assert_eq!((*base).doc.as_deref(), Some("host documentation"));
+            assert!(!(*base).acceptable_as_base_class());
+            let child = super::typedef_from_rawdict(
+                "child",
+                vec![base],
+                IndexMap::from([
+                    ("__new__".into(), TypeDefValue::None),
+                    ("__doc__".into(), TypeDefValue::root(w_str_new("wrapped"))),
+                ]),
+                &INSTANCE_TYPE,
+            );
+            assert_eq!((*child).name.as_deref(), Some("child"));
+            assert_eq!((*child).bases, vec![base]);
+            assert!((*child).hasdict && (*child).weakrefable);
+            assert!((*child).acceptable_as_base_class());
+            assert_eq!((*child).doc, None);
+            assert_eq!(
+                (*child)
+                    .rawdict
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["__new__", "__doc__"]
+            );
+            // add_entries updates declarations; it does not recompute the
+            // metadata derived during TypeDef.__init__.
+            let child = &mut *(child as *mut TypeDef);
+            super::typedef_add_entries(
+                child,
+                IndexMap::from([("__doc__".into(), TypeDefValue::Text("later".into()))]),
+            );
+            assert_eq!(child.doc, None);
+        }
+    }
+
+    #[test]
+    fn add_entries_names_replaced_interp2app_and_getset() {
+        use indexmap::IndexMap;
+        use pyre_object::typedef::{TypeDef, TypeDefValue};
+        use pyre_object::*;
+
+        let _restore = RestoreTypedefCensus::enter();
+        unsafe {
+            let definition = super::typedef_from_rawdict(
+                "replace_probe",
+                vec![],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            );
+            let definition = &mut *(definition as *mut TypeDef);
+
+            let first_app = pyre_object::gateway::interp2app::new(PY_NULL, "old_app");
+            let first_gs = super::w_getset_property_new(
+                PY_NULL, PY_NULL, PY_NULL, PY_NULL, PY_NULL, false, PY_NULL,
+            );
+            super::typedef_add_entries(
+                definition,
+                IndexMap::from([
+                    ("method".into(), TypeDefValue::root(first_app)),
+                    ("prop".into(), TypeDefValue::root(first_gs)),
+                ]),
+            );
+
+            let second_app = pyre_object::gateway::interp2app::new(PY_NULL, "other_app");
+            let second_gs = super::w_getset_property_new(
+                PY_NULL, PY_NULL, PY_NULL, PY_NULL, PY_NULL, false, PY_NULL,
+            );
+            super::typedef_add_entries(
+                definition,
+                IndexMap::from([
+                    ("method".into(), TypeDefValue::root(second_app)),
+                    ("prop".into(), TypeDefValue::root(second_gs)),
+                ]),
+            );
+
+            let method = match definition.rawdict.get("method") {
+                Some(TypeDefValue::Root(slot)) => *slot.get(),
+                _ => panic!("expected Root slot method"),
+            };
+            assert_eq!(method, second_app);
+            let gateway = &*(method as *const pyre_object::gateway::interp2app);
+            assert_eq!(gateway.name, "method");
+            assert!(gateway._is_type_method);
+
+            let prop = match definition.rawdict.get("prop") {
+                Some(TypeDefValue::Root(slot)) => *slot.get(),
+                _ => panic!("expected Root slot prop"),
+            };
+            assert_eq!(prop, second_gs);
+            let name = super::w_getset_get_name(prop);
+            assert_eq!(pyre_object::w_str_get_value_opt(name), Some("prop"));
+        }
+    }
+
+    #[test]
+    fn leak_typedef_and_from_rawdict_register_the_host_struct() {
+        use indexmap::IndexMap;
+        use pyre_object::*;
+
+        let _restore = RestoreTypedefCensus::enter();
+        let before = pyre_object::typedef::test_declaration_roots_len();
+        let _layout_only = pyre_object::typedef::leak_typedef(&INSTANCE_TYPE, false, false);
+        assert!(pyre_object::typedef::test_declaration_roots_len() > before);
+        unsafe {
+            let _declared = super::typedef_from_rawdict(
+                "census_probe",
+                vec![],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            );
+        }
+        assert!(pyre_object::typedef::test_declaration_roots_len() >= before + 2);
+    }
+
+    #[test]
+    fn copy_for_type_keeps_fget_fn_and_fset_fn() {
+        use pyre_object::*;
+        super::init_typeobjects();
+        let _roots = gc_roots::push_roots();
+        let descr = super::w_getset_property_new(
+            PY_NULL, PY_NULL, PY_NULL, PY_NULL, PY_NULL, false, PY_NULL,
+        );
+        let descr_slot = gc_roots::shadow_stack_len();
+        let _ = gc_roots::pin_root(descr);
+        unsafe {
+            super::w_getset_set_accessors(
+                gc_roots::shadow_stack_get(descr_slot),
+                super::type_fget_name,
+                super::type_fset_name,
+            );
+        }
+        let copy = super::copy_for_type(gc_roots::shadow_stack_get(descr_slot), super::w_type());
+        unsafe {
+            let src = gc_roots::shadow_stack_get(descr_slot) as *const super::GetSetProperty;
+            let new = copy as *const super::GetSetProperty;
+            assert_eq!((*new).fget_fn as usize, (*src).fget_fn as usize);
+            assert_eq!((*new).fset_fn as usize, (*src).fset_fn as usize);
+            assert_eq!(
+                (*new).fget_fn as usize,
+                super::type_fget_name as *const () as usize
+            );
+            assert_eq!(
+                (*new).fset_fn as usize,
+                super::type_fset_name as *const () as usize
+            );
+        }
+    }
+
+    #[test]
+    fn getset_without_set_accessors_calls_function_objects() {
+        use pyre_object::*;
+        super::init_typeobjects();
+        let _roots = gc_roots::push_roots();
+        let getter = crate::make_builtin_function("get", |_args| Ok(w_int_new(7)));
+        let getter_slot = gc_roots::shadow_stack_len();
+        let _ = gc_roots::pin_root(getter);
+        let setter = crate::make_builtin_function("set", |_args| {
+            Err(crate::PyError::type_error("hit setter"))
+        });
+        let setter_slot = gc_roots::shadow_stack_len();
+        let _ = gc_roots::pin_root(setter);
+        let descr = super::w_getset_property_new(
+            gc_roots::shadow_stack_get(getter_slot),
+            gc_roots::shadow_stack_get(setter_slot),
+            PY_NULL,
+            PY_NULL,
+            PY_NULL,
+            false,
+            w_str_new("field"),
+        );
+        let descr_slot = gc_roots::shadow_stack_len();
+        let _ = gc_roots::pin_root(descr);
+        let obj = w_int_new(0);
+        let got = super::getset_property_get(gc_roots::shadow_stack_get(descr_slot), obj, PY_NULL)
+            .expect("default fget_fn calls the Function object");
+        assert_eq!(unsafe { w_int_get_value(got) }, 7);
+        let err =
+            super::getset_property_set(gc_roots::shadow_stack_get(descr_slot), obj, w_int_new(1))
+                .expect_err("default fset_fn calls the Function object");
+        assert_eq!(err.kind, crate::PyErrorKind::TypeError);
+        assert_eq!(err.message_text(), "hit setter");
+    }
+
+    #[test]
+    fn getset_accessor_descriptors_have_distinct_published_addresses() {
+        let mut seen = Vec::new();
+        super::for_each_getset_accessor_descriptor(|descr| {
+            seen.push((descr.path, descr.accessor.as_ptr() as usize));
+        });
+        assert_eq!(seen.len(), 13);
+        for i in 0..seen.len() {
+            for j in (i + 1)..seen.len() {
+                assert_ne!(seen[i].1, seen[j].1, "{} vs {}", seen[i].0, seen[j].0);
+            }
+        }
+        let bindings: std::collections::HashMap<&'static str, i64> =
+            crate::jit_fnaddr::jit_trace_fnaddrs().into_iter().collect();
+        for (path, addr) in &seen {
+            assert_eq!(bindings.get(path).copied(), Some(*addr as i64), "{path}");
+        }
+    }
+
     #[test]
     fn int_subclass_failed_allocation_propagates_memory_error_before_user_setup() {
         let _ctx = crate::PyExecutionContext::default();
@@ -40451,8 +41419,8 @@ mod tests {
             // copy_getset_properties_binds_tb_next
             let tb = super::gettypeobject(&crate::pytraceback::PYTRACEBACK_TYPE);
             let descr = crate::type_dict_lookup_no_unwrapping(tb, "tb_next").expect("tb_next");
-            assert!(unsafe { pyre_object::typedef::is_getset_property(descr) });
-            let objclass = unsafe { pyre_object::typedef::w_getset_get_objclass(descr) };
+            assert!(unsafe { is_getset_property(descr) });
+            let objclass = unsafe { w_getset_get_objclass(descr) };
             assert!(std::ptr::eq(objclass, tb));
         }
         {
@@ -40460,8 +41428,8 @@ mod tests {
             let ty = super::w_type();
             let descr = crate::type_dict_lookup_no_unwrapping(ty, "__annotations__")
                 .expect("__annotations__");
-            assert!(unsafe { pyre_object::typedef::is_getset_property(descr) });
-            let name = unsafe { pyre_object::typedef::w_getset_get_name(descr) };
+            assert!(unsafe { is_getset_property(descr) });
+            let name = unsafe { w_getset_get_name(descr) };
             let text = unsafe { pyre_object::w_str_get_value_opt(name) }.expect("name");
             assert_eq!(text, "__annotations__");
         }
@@ -41280,7 +42248,7 @@ mod tests {
         }
         let contents = crate::type_dict_lookup(w_type, "cell_contents").unwrap();
         assert!(std::ptr::eq(
-            unsafe { pyre_object::typedef::w_getset_get_reqcls(contents) },
+            unsafe { w_getset_get_reqcls(contents) },
             w_type
         ));
     }

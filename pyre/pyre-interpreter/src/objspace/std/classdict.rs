@@ -731,7 +731,7 @@ mod tests {
     fn heaptype_class_dict_store_goes_through_setdictvalue() {
         crate::typedef::init_typeobjects();
         unsafe {
-            let definition = TypeDef::from_rawdict(
+            let definition = crate::typedef::typedef_from_rawdict(
                 "HeapOwner",
                 vec![],
                 IndexMap::from([("__doc__".into(), TypeDefValue::Text("doc".into()))]),
@@ -755,8 +755,12 @@ mod tests {
     fn class_dict_getitem_reads_surrogate_and_non_string_keys() {
         crate::typedef::init_typeobjects();
         unsafe {
-            let definition =
-                TypeDef::from_rawdict("SurrogateOwner", vec![], IndexMap::new(), &INSTANCE_TYPE);
+            let definition = crate::typedef::typedef_from_rawdict(
+                "SurrogateOwner",
+                vec![],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            );
             let w_type = ObjSpace::new().gettypeobject(definition).unwrap();
             pyre_object::w_type_set_heaptype(w_type, true);
             let w_dict = class_dict_for_type(w_type);
@@ -784,8 +788,12 @@ mod tests {
     fn class_dict_values_and_items_copy_after_last_unwrap_safepoint() {
         crate::typedef::init_typeobjects();
         unsafe {
-            let definition =
-                TypeDef::from_rawdict("CellOwner", vec![], IndexMap::new(), &INSTANCE_TYPE);
+            let definition = crate::typedef::typedef_from_rawdict(
+                "CellOwner",
+                vec![],
+                IndexMap::new(),
+                &INSTANCE_TYPE,
+            );
             let w_type = ObjSpace::new().gettypeobject(definition).unwrap();
             pyre_object::w_type_set_heaptype(w_type, true);
             let w_dict = class_dict_for_type(w_type);

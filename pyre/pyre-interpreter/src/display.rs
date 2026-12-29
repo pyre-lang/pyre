@@ -1311,7 +1311,7 @@ pub unsafe fn py_repr_wtf8(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> 
             out.push_wtf8(&py_repr_wtf8(inner)?);
             out.push_str(")");
             return Ok(out);
-        } else if pyre_object::typedef::is_getset_property(obj()) {
+        } else if crate::typedef::is_getset_property(obj()) {
             // CPython 3.14 `PyGetSetDescr_Type.tp_repr`.
             crate::typedef::getset_descriptor_repr(obj())
         } else if pyre_object::is_member(obj()) {

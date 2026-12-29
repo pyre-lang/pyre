@@ -8515,45 +8515,6 @@ pub unsafe fn create_all_slots(
             newslotnames.push(crate::type_methods::DICT_DATA_SLOT.to_string());
         }
 
-        // `W_WeakrefBase`/`W_Weakref` keep `w_obj_weak`, `w_callable` and
-        // `w_hash` as interpreter-owned fields.  A `weakref.ref` subclass that
-        // adds no storage keeps the typed layout, and one that gets an instance
-        // dict keeps them there; a subclass declaring a non-empty `__slots__`
-        // has neither, so reserve private layout slots for them.  Without this
-        // the constructor's stores are dropped and every such reference reads
-        // back dead — `weakref.KeyedRef` is exactly that shape.
-        let weakref_ref_type = crate::module::_weakref::interp__weakref::weakref_type();
-        // `weakref_type` lazily runs `make_builtin_type_with_layout` (`OnceLock`),
-        // which collects. `w_type` is a nursery heap type (`w_type_new`);
-        // typeobject.py `create_all_slots` `w_self` is an RPython GC local, so
-        // the shadow-stack slot is the forwarded address after that first
-        // init. Reload before `issubtype_w` walks `w_type_get_mro`.
-        w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
-        let is_weakref_subclass = !weakref_ref_type.is_null()
-            && !std::ptr::eq(w_type, weakref_ref_type)
-            && crate::baseobjspace::issubtype_w(w_type, weakref_ref_type);
-        if is_weakref_subclass && !newslotnames.is_empty() {
-            let reserved = crate::module::_weakref::interp__weakref::RESERVED_FIELD_SLOTS;
-            let mut inherited_fields = false;
-            let mut ancestor_layout = base_layout;
-            while !ancestor_layout.is_null() {
-                if (*ancestor_layout)
-                    .newslotnames
-                    .iter()
-                    .any(|name| name == reserved[0])
-                {
-                    inherited_fields = true;
-                    break;
-                }
-                ancestor_layout = (*ancestor_layout).base_layout;
-            }
-            if !inherited_fields {
-                // No Member is stored for these: they are interpreter storage,
-                // not attributes the subclass exposes.
-                newslotnames.extend(reserved.iter().map(|name| (*name).to_string()));
-            }
-        }
-
         // typeobject.py: create_dict_slot / create_weakref_slot
         w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
         if wantdict {

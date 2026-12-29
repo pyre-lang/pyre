@@ -271,7 +271,7 @@ pub(crate) fn typedef() -> *const TypeDef {
     static TYPEDEF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *TYPEDEF.get_or_init(|| unsafe {
         let mut items = RootedItems::new();
-        TypeDef::from_rawdict(
+        crate::typedef::typedef_from_rawdict(
             "iterator",
             vec![],
             rawdict(&mut items, crate::baseobjspace::seq_iter_next_method),
@@ -329,7 +329,7 @@ pub(crate) fn reverse_typedef() -> *const TypeDef {
         // PyPy W_ReverseSeqIterObject.typedef calls it
         // "reversesequenceiterator". Preserve the existing public spelling;
         // the declaration and its cache identity follow the PyPy owner.
-        TypeDef::from_rawdict(
+        crate::typedef::typedef_from_rawdict(
             "list_reverseiterator",
             vec![],
             rawdict,
