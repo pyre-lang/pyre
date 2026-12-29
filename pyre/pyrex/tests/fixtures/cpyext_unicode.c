@@ -273,6 +273,24 @@ static PyObject *u_new_in_list(PyObject *self, PyObject *args)
     return list;
 }
 
+/* Put the string the other arguments describe in place of a list's first item. */
+static PyObject *u_store_in_list(PyObject *self, PyObject *args)
+{
+    PyObject *list;
+    unsigned int maxchar, value;
+    Py_ssize_t size;
+    if (!PyArg_ParseTuple(args, "O!nII", &PyList_Type, &list, &size, &maxchar, &value)) {
+        return NULL;
+    }
+    PyObject *units = Py_BuildValue("(nII)", size, maxchar, value);
+    PyObject *text = units == NULL ? NULL : u_new_and_store(self, units);
+    Py_XDECREF(units);
+    if (text == NULL || PyList_SetItem(list, 0, text) < 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyObject *u_new_in_tuple(PyObject *self, PyObject *args)
 {
     PyObject *text = u_new_and_store(self, args);
@@ -286,6 +304,56 @@ static PyObject *u_new_in_tuple(PyObject *self, PyObject *args)
         return NULL;
     }
     return tuple;
+}
+
+/* The class of what one list call raises for a string whose first unit is
+ * `value`, in the role `call` names; None for a call that succeeds. */
+static PyObject *u_list_calls(PyObject *self, PyObject *args)
+{
+    const char *call;
+    unsigned int value;
+    if (!PyArg_ParseTuple(args, "sI", &call, &value)) {
+        return NULL;
+    }
+    PyObject *units = Py_BuildValue("(nII)", (Py_ssize_t)3, 0x10ffffu, value);
+    PyObject *text = units == NULL ? NULL : u_new_and_store(self, units);
+    PyObject *list = text == NULL ? NULL : PyList_New(0);
+    Py_XDECREF(units);
+    if (list == NULL) {
+        Py_XDECREF(text);
+        return NULL;
+    }
+    int failed = -1;
+    if (strcmp(call, "size") == 0) {
+        failed = PyList_Size(text) < 0;
+    } else if (strcmp(call, "append to") == 0) {
+        failed = PyList_Append(text, Py_None) < 0;
+    } else if (strcmp(call, "append") == 0) {
+        failed = PyList_Append(list, text) < 0;
+    } else if (strcmp(call, "append to None") == 0) {
+        failed = PyList_Append(Py_None, text) < 0;
+    } else if (strcmp(call, "extend by") == 0) {
+        failed = PyList_Extend(list, text) < 0;
+    } else if (strcmp(call, "set a slice to") == 0) {
+        failed = PyList_SetSlice(list, 0, 0, text) < 0;
+    }
+    Py_DECREF(text);
+    Py_DECREF(list);
+    if (failed < 0) {
+        PyErr_SetString(PyExc_LookupError, call);
+        return NULL;
+    }
+    if (!failed) {
+        Py_RETURN_NONE;
+    }
+    PyObject *raised = PyErr_GetRaisedException();
+    if (raised == NULL) {
+        PyErr_SetString(PyExc_AssertionError, "a failed list call raised nothing");
+        return NULL;
+    }
+    PyObject *type = Py_NewRef((PyObject *)Py_TYPE(raised));
+    Py_DECREF(raised);
+    return type;
 }
 
 /* A write to a string the interpreter already holds. */
@@ -702,7 +770,9 @@ static PyMethodDef methods[] = {
     {"empty", u_empty, METH_NOARGS, "PyUnicode_New(0, 0x110000)"},
     {"new_and_write", u_new_and_write, METH_VARARGS, "PyUnicode_New then PyUnicode_WriteChar"},
     {"new_and_store", u_new_and_store, METH_VARARGS, "PyUnicode_New then PyUnicode_WRITE"},
+    {"list_calls", u_list_calls, METH_VARARGS, "what a list call raises for such a string"},
     {"new_in_list", u_new_in_list, METH_VARARGS, "new_and_store through PyList_SetItem"},
+    {"store_in_list", u_store_in_list, METH_VARARGS, "new_and_store through PyList_SetItem"},
     {"new_in_tuple", u_new_in_tuple, METH_VARARGS, "new_and_store through PyTuple_SetItem"},
     {"write_used", u_write_used, METH_O, "PyUnicode_WriteChar on a string in use"},
     {"write_shared", u_write_shared, METH_O, "PyUnicode_WriteChar on a string not its own"},

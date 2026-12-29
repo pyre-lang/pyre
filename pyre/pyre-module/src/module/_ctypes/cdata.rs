@@ -1144,17 +1144,20 @@ pub(super) fn cdata_len(mut obj: PyObjectRef) -> Option<usize> {
 /// live window, matching PyPy's `SubBuffer` representation.
 pub fn cdata_buffer_view(
     obj: PyObjectRef,
-) -> Option<(PyObjectRef, usize, usize, String, usize, Vec<usize>)> {
+) -> Result<Option<(PyObjectRef, usize, usize, String, usize, Vec<usize>)>, pyre_interpreter::PyError>
+{
     if obj.is_null() {
-        return None;
+        return Ok(None);
     }
     let _roots = pyre_object::gc_roots::push_roots();
     let slot = pyre_object::gc_roots::pin_roots(&[obj]);
     if !is_cdata_instance(pyre_object::gc_roots::shadow_stack_get(slot)) {
-        return None;
+        return Ok(None);
     }
     let obj = pyre_object::gc_roots::shadow_stack_get(slot);
-    let ba = cdata_buffer(obj)?;
+    let Some(ba) = cdata_buffer(obj) else {
+        return Ok(None);
+    };
     let obj = pyre_object::gc_roots::shadow_stack_get(slot);
     let cls = unsafe { pyre_object::w_instance_get_type(obj) };
     // The ctype walks below and `cdata_len` collect: keep ba, cls and leaf in slots.
@@ -1181,18 +1184,20 @@ pub fn cdata_buffer_view(
     } else if kind == ParamFunc::Union {
         "B".to_string()
     } else {
-        ctype_pep3118_format(pyre_object::gc_roots::shadow_stack_get(cls_slot), None)
+        ctype_pep3118_format(pyre_object::gc_roots::shadow_stack_get(cls_slot), None)?
     };
     let offset = boff(pyre_object::gc_roots::shadow_stack_get(slot));
-    let length = cdata_len(pyre_object::gc_roots::shadow_stack_get(slot))?;
-    Some((
+    let Some(length) = cdata_len(pyre_object::gc_roots::shadow_stack_get(slot)) else {
+        return Ok(None);
+    };
+    Ok(Some((
         pyre_object::gc_roots::shadow_stack_get(ba_slot),
         offset,
         length,
         format,
         itemsize,
         shape,
-    ))
+    )))
 }
 
 fn ctype_shape(mut cls: PyObjectRef) -> Vec<usize> {
@@ -1229,7 +1234,10 @@ fn ctype_leaf(mut cls: PyObjectRef) -> PyObjectRef {
     cls
 }
 
-pub(super) fn ctype_pep3118_format(mut cls: PyObjectRef, forced_big: Option<bool>) -> String {
+pub(super) fn ctype_pep3118_format(
+    mut cls: PyObjectRef,
+    forced_big: Option<bool>,
+) -> Result<String, pyre_interpreter::PyError> {
     let mut info = pyre_object::with_roots!(cls => super::stginfo::stginfo_of(cls))
         .unwrap_or(pyre_object::PY_NULL);
     let kind = if info.is_null() {
@@ -1237,13 +1245,14 @@ pub(super) fn ctype_pep3118_format(mut cls: PyObjectRef, forced_big: Option<bool
     } else {
         pyre_object::with_roots!(cls, info => super::stginfo::stginfo_paramfunc(info))
     };
-    match kind {
+    Ok(match kind {
         ParamFunc::Array => {
             if info.is_null() {
                 "B".to_string()
             } else {
                 pyre_object::with_roots!(cls, info => super::stginfo::stginfo_proto(info))
                     .map(|proto| ctype_pep3118_format(proto, forced_big))
+                    .transpose()?
                     .unwrap_or_else(|| "B".to_string())
             }
         }
@@ -1252,7 +1261,7 @@ pub(super) fn ctype_pep3118_format(mut cls: PyObjectRef, forced_big: Option<bool
                 && let Some(snapshot) =
                     pyre_object::with_roots!(cls, info => super::stginfo::stginfo_format(info))
             {
-                return snapshot;
+                return Ok(snapshot);
             }
             let inner = if info.is_null() {
                 None
@@ -1273,16 +1282,17 @@ pub(super) fn ctype_pep3118_format(mut cls: PyObjectRef, forced_big: Option<bool
                             .join(",")
                     )
                 };
-                format!("{prefix}{}", ctype_pep3118_format(proto, forced_big))
+                ctype_pep3118_format(proto, forced_big).map(|inner| format!("{prefix}{inner}"))
             })
+            .transpose()?
             .unwrap_or_else(|| "B".to_string());
             format!("&{inner}")
         }
-        ParamFunc::Struct => struct_pep3118_format(cls),
+        ParamFunc::Struct => struct_pep3118_format(cls)?,
         ParamFunc::Union => "B".to_string(),
         _ => {
             let Some(tc) = pyre_object::with_roots!(cls => type_code_of(cls)) else {
-                return "B".to_string();
+                return Ok("B".to_string());
             };
             let pep = match tc.as_char() {
                 Some(code) => cfield::simple_type_pep3118_code(code).to_string(),
@@ -1295,27 +1305,19 @@ pub(super) fn ctype_pep3118_format(mut cls: PyObjectRef, forced_big: Option<bool
             });
             format!("{}{}", if big { '>' } else { '<' }, pep)
         }
-    }
+    })
 }
 
-fn struct_pep3118_format(mut cls: PyObjectRef) -> String {
+fn struct_pep3118_format(mut cls: PyObjectRef) -> Result<String, pyre_interpreter::PyError> {
     let big = pyre_object::with_roots!(
         cls => super::stginfo::stginfo_of(cls).is_some_and(super::stginfo::stginfo_big_endian)
     );
     let Some(fields) = (unsafe { pyre_interpreter::baseobjspace::lookup_in_type(cls, "_fields_") })
     else {
-        return "B".to_string();
+        return Ok("B".to_string());
     };
-    let fields = if unsafe { pyre_object::is_tuple(fields) } {
-        (0..unsafe { pyre_object::w_tuple_len(fields) } as i64)
-            .filter_map(|i| unsafe { pyre_object::w_tuple_getitem(fields, i) })
-            .collect::<Vec<_>>()
-    } else if unsafe { pyre_object::is_list(fields) } {
-        (0..unsafe { pyre_object::w_list_len(fields) } as i64)
-            .filter_map(|i| unsafe { pyre_object::w_list_getitem(fields, i) })
-            .collect::<Vec<_>>()
-    } else {
-        return "B".to_string();
+    let Some(fields) = pyre_object::with_roots!(cls => super::metaclass::seq_items(fields))? else {
+        return Ok("B".to_string());
     };
     // The descriptor lookups below can collect, and a native `Vec` is not a
     // root area, so each pass reads its field back out of a slot.
@@ -1374,7 +1376,7 @@ fn struct_pep3118_format(mut cls: PyObjectRef) -> String {
             format.push(')');
         }
         format.push_str(
-            &pyre_object::with_roots!(cls => ctype_pep3118_format(field_type, Some(big))),
+            &pyre_object::with_roots!(cls => ctype_pep3118_format(field_type, Some(big)))?,
         );
         format.push(':');
         format.push_str(&name);
@@ -1392,7 +1394,7 @@ fn struct_pep3118_format(mut cls: PyObjectRef) -> String {
         format.push('x');
     }
     format.push('}');
-    format
+    Ok(format)
 }
 
 /// Snapshot of a CData instance's buffer bytes — the source of `_copy_to`.

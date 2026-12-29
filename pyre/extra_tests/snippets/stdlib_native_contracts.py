@@ -408,6 +408,19 @@ for text_arg, position in ((chr(0xDC80), 0), ("41" + chr(0xDC80) + "42", 2)):
     assert refusal(lambda a=text_arg: bytes.fromhex(a), ValueError) == want
     assert refusal(lambda a=text_arg: bytearray.fromhex(a), ValueError) == want
 
+# A code object is refused where it is met, so what comes before it is judged first.
+code = refusal.__code__
+stream = marshal.dumps({"a": [(code,)]})
+for value in (code, [code], {1: (code,)}, [code, object()]):
+    for dump in (marshal.dumps, lambda *a, **k: marshal.dump(*a, io.BytesIO(), **k)):
+        want = "marshalling code objects is disallowed"
+        assert refusal(lambda: dump(value, allow_code=False), ValueError) == want
+assert refusal(lambda: marshal.dumps([object(), code], allow_code=False), ValueError) == "unmarshallable object"
+for load in (marshal.loads, lambda data, **k: marshal.load(io.BytesIO(data), **k)):
+    want = "unmarshalling code objects is disallowed"
+    assert refusal(lambda: load(stream, allow_code=False), ValueError) == want
+    assert load(stream, allow_code=True) == {"a": [(code,)]}
+
 
 # ctypes callback argument/result classification, including nested pointers.
 class Pair(Structure):

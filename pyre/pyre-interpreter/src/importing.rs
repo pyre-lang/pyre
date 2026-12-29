@@ -782,8 +782,12 @@ pub struct OptionalModuleHooks {
     pub run_finalize: fn(PyObjectRef),
     pub close_cffi_fileobj: fn(PyObjectRef),
     pub load_cffi1_module: fn(&str, &std::path::Path, usize) -> Result<PyObjectRef, crate::PyError>,
-    pub ctypes_buffer_view:
-        fn(PyObjectRef) -> Option<(PyObjectRef, usize, usize, String, usize, Vec<usize>)>,
+    pub ctypes_buffer_view: fn(
+        PyObjectRef,
+    ) -> Result<
+        Option<(PyObjectRef, usize, usize, String, usize, Vec<usize>)>,
+        crate::PyError,
+    >,
     pub ctypes_bytes_object: fn(PyObjectRef) -> Option<PyObjectRef>,
     pub ctypes_array_instance: fn(PyObjectRef) -> bool,
     pub ctypes_pointer_instance: fn(PyObjectRef) -> bool,

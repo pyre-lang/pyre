@@ -528,7 +528,11 @@ pub unsafe fn list_repr(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> {
     for i in 0..n {
         // `listobject.py:217-221` stops rather than skipping when an item is
         // gone, since an item's `__repr__` may have shortened the list.
-        let Some(item) = pyre_object::w_list_getitem(obj(), i as i64) else {
+        let item = pyre_object::w_list_getitem(obj(), i as i64);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let Some(item) = item else {
             break;
         };
         // The separator goes by position, not by how much has been written:
@@ -964,7 +968,7 @@ pub unsafe fn py_repr_wtf8(obj: PyObjectRef) -> Result<Wtf8Buf, crate::PyError> 
     // `repr(deeply_nested)` raises RecursionError instead of overflowing.
     crate::stack_check::stack_check()?;
     if obj.is_null() {
-        return Ok(Wtf8Buf::from_string("NULL".to_string()));
+        return Ok(Wtf8Buf::from_string("<NULL>".to_string()));
     }
     unsafe {
         // Each dispatch below resolves a dunder through an MRO walk and may

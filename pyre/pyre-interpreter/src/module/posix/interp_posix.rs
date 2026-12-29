@@ -12909,21 +12909,20 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                 fn_name: &str,
                 arg_name: &str,
             ) -> Result<Vec<std::ffi::CString>, crate::PyError> {
-                let items: Vec<pyre_object::PyObjectRef> = if unsafe { pyre_object::is_list(obj) } {
-                    let n = unsafe { pyre_object::w_list_len(obj) };
-                    (0..n)
-                        .filter_map(|i| unsafe { pyre_object::w_list_getitem(obj, i as i64) })
-                        .collect()
+                let mut items: Vec<pyre_object::PyObjectRef> = if unsafe { pyre_object::is_list(obj) } {
+                    unsafe { pyre_object::w_list_items_copy_as_vec(obj) }
                 } else if unsafe { pyre_object::is_tuple(obj) } {
-                    let n = unsafe { pyre_object::w_tuple_len(obj) };
-                    (0..n)
-                        .filter_map(|i| unsafe { pyre_object::w_tuple_getitem(obj, i as i64) })
-                        .collect()
+                    unsafe { pyre_object::w_tuple_items_copy_as_vec(obj) }
                 } else {
                     return Err(crate::PyError::type_error(format!(
                         "{fn_name}(): {arg_name} must be a list or tuple",
                     )));
                 };
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+                // A slot C has not filled holds no item.
+                items.retain(|item| !item.is_null());
                 // `interp_posix.py:1742 args = [space.fsencode_w(w_arg)
                 // for w_arg in args_w]`: every argv/envp entry crosses
                 // to the new process as filesystem bytes, and the same

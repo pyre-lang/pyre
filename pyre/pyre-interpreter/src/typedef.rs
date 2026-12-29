@@ -6856,14 +6856,22 @@ pub fn __majit_wrap_tuple_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef,
         // `Result`-returning residual is may-force, and this wrapper is
         // a transparent helper, so that call cannot be recorded.
         if pyre_object::is_exact_list(obj) {
-            return Ok(tuple_from_exact_list(obj));
+            let copy = tuple_from_exact_list(obj);
+            if pyre_object::gc_hook::gc_alloc_failed_pending() && copy.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            return Ok(copy);
         }
         // `tuple(FrameLocalsProxy)` is the same positional slot walk as
         // `list(FrameLocalsProxy)`, then the exact-list copy. The generic
         // arm calls `__len__` / `__iter__` (`framelocalsproxy_iter` is
         // `iter(self.keys())`).
         if crate::pyframe::frame_locals_proxy::is_frame_locals_proxy(obj) {
-            return Ok(tuple_from_frame_locals_proxy(obj));
+            let copy = tuple_from_frame_locals_proxy(obj);
+            if pyre_object::gc_hook::gc_alloc_failed_pending() && copy.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            return Ok(copy);
         }
     }
     tuple_from_one(obj)
@@ -6915,7 +6923,8 @@ fn tuple_descr_new_from(
 
 /// `tuple(exact list)` storage copy.  `PyObjectRef`, not `Result`: the
 /// call has to be recordable inside the transparent `tuple.__new__` walk.
-#[majit_macros::dont_look_inside_cannot_raise]
+/// Null when an item cannot be made, with what that raised pending.
+#[majit_macros::dont_look_inside]
 fn tuple_from_exact_list(obj: PyObjectRef) -> PyObjectRef {
     // A range or unboxed list strategy boxes each element as it is read, so
     // `w_list_getitem` allocates: the source list and every item already
@@ -6931,6 +6940,9 @@ fn tuple_from_exact_list(obj: PyObjectRef) -> PyObjectRef {
             let _ = pyre_object::gc_roots::pin_root(item);
             slots.push(slot);
         }
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return pyre_object::PY_NULL;
     }
     let items = slots
         .into_iter()
@@ -29755,6 +29767,9 @@ fn bytes_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
                 crate::builtins::sequence_fast(iterable, "can only join an iterable")?
             }
         };
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let items_base = pyre_object::gc_roots::publish_roots(&items);
         pyre_object::gc_roots::normalize_roots(items_base, items.len());
         let item = |i: usize| pyre_object::gc_roots::shadow_stack_get(items_base + i);

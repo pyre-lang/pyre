@@ -1524,7 +1524,8 @@ pub fn emit_promote_empty_list_inline(
         | pyre_object::listobject::ListStrategy::SimpleRange
         | pyre_object::listobject::ListStrategy::Range
         | pyre_object::listobject::ListStrategy::IntOrFloat
-        | pyre_object::listobject::ListStrategy::Bytes => {
+        | pyre_object::listobject::ListStrategy::Bytes
+        | pyre_object::listobject::ListStrategy::CPy => {
             // The specialized first-append path admits Integer, Float, Ascii,
             // or Object. Exact bytes are declined before this emitter;
             // IntOrFloat is reached later by a numeric strategy transition.
@@ -1538,6 +1539,7 @@ pub fn emit_promote_empty_list_inline(
                     | pyre_object::listobject::ListStrategy::Range
                     | pyre_object::listobject::ListStrategy::IntOrFloat
                     | pyre_object::listobject::ListStrategy::Bytes
+                    | pyre_object::listobject::ListStrategy::CPy
             ));
         }
     }

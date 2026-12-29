@@ -249,6 +249,7 @@ unsafe fn write_code(
     w_code: PyObjectRef,
     refs: &mut Option<WriterRefs>,
     version: i32,
+    allow_code: bool,
     depth: usize,
 ) -> Result<(), PyError> {
     let code_root = Rooted::new(w_code);
@@ -271,7 +272,7 @@ unsafe fn write_code(
         if constant.is_null() {
             return Err(PyError::value_error("unmarshallable object"));
         }
-        write_object(out, constant, refs, version, depth - 1)?;
+        write_object(out, constant, refs, version, allow_code, depth - 1)?;
     }
 
     // A wrapped constant may have allocated and moved `w_code`; recover the
@@ -341,6 +342,7 @@ fn write_object(
     obj: PyObjectRef,
     refs: &mut Option<WriterRefs>,
     version: i32,
+    allow_code: bool,
     depth: usize,
 ) -> Result<(), PyError> {
     if depth == 0 {
@@ -493,7 +495,7 @@ fn write_object(
                 for index in 0..len {
                     let item = w_tuple_getitem(obj_root.get(), index as i64)
                         .ok_or_else(|| PyError::value_error("unmarshallable object"))?;
-                    write_object(out, item, refs, version, depth - 1)?;
+                    write_object(out, item, refs, version, allow_code, depth - 1)?;
                 }
             } else if !is_heap_type && is_list(obj) {
                 // PyPy marshal_list snapshots `w_list.getitems()[:]` before
@@ -507,6 +509,9 @@ fn write_object(
                     .into_iter()
                     .map(Rooted::new)
                     .collect();
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
                 let len = snapshot.len();
                 out.write_u8(b'[');
                 out.write_u32(
@@ -514,7 +519,7 @@ fn write_object(
                         .map_err(|_| PyError::value_error("object too large to marshal"))?,
                 );
                 for item in snapshot {
-                    write_object(out, item.get(), refs, version, depth - 1)?;
+                    write_object(out, item.get(), refs, version, allow_code, depth - 1)?;
                 }
             } else if !is_heap_type && (is_dict(obj) || is_frozendict(obj)) {
                 let frozen = is_frozendict(obj);
@@ -533,8 +538,8 @@ fn write_object(
                     cursor = slot + 1;
                     let key_root = Rooted::new(key);
                     let value_root = Rooted::new(value);
-                    write_object(out, key_root.get(), refs, version, depth - 1)?;
-                    write_object(out, value_root.get(), refs, version, depth - 1)?;
+                    write_object(out, key_root.get(), refs, version, allow_code, depth - 1)?;
+                    write_object(out, value_root.get(), refs, version, allow_code, depth - 1)?;
                 }
                 out.write_u8(b'0');
             } else if !is_heap_type && setobject::is_set_or_frozenset(obj) {
@@ -558,23 +563,31 @@ fn write_object(
                     }
                     cursor = slot + 1;
                     let item_root = Rooted::new(item);
-                    write_object(out, item_root.get(), refs, version, depth - 1)?;
+                    write_object(out, item_root.get(), refs, version, allow_code, depth - 1)?;
                 }
             } else if !is_heap_type && crate::pycode::is_code(obj) {
+                // [3.15-spec] `allow_code` ↔ `marshal_impl.py marshal_pycode`
+                // has no such argument; `Python/marshal.c w_complex_object`
+                // refuses where it meets the code object.
+                if !allow_code {
+                    return Err(PyError::value_error(
+                        "marshalling code objects is disallowed",
+                    ));
+                }
                 let ptr = crate::pycode::w_code_get_ptr(obj_root.get());
                 if ptr.is_null() {
                     return Err(PyError::value_error("unmarshallable object"));
                 }
                 out.write_u8(b'c');
-                write_code(out, obj_root.get(), refs, version, depth)?;
+                write_code(out, obj_root.get(), refs, version, allow_code, depth)?;
             } else if !is_heap_type && is_slice(obj) && version >= 5 {
                 out.write_u8(b':');
                 let start = Rooted::new(sliceobject::w_slice_get_start(obj_root.get()));
                 let stop = Rooted::new(sliceobject::w_slice_get_stop(obj_root.get()));
                 let step = Rooted::new(sliceobject::w_slice_get_step(obj_root.get()));
-                write_object(out, start.get(), refs, version, depth - 1)?;
-                write_object(out, stop.get(), refs, version, depth - 1)?;
-                write_object(out, step.get(), refs, version, depth - 1)?;
+                write_object(out, start.get(), refs, version, allow_code, depth - 1)?;
+                write_object(out, stop.get(), refs, version, allow_code, depth - 1)?;
+                write_object(out, step.get(), refs, version, allow_code, depth - 1)?;
             } else if let Some(value) = marshal_buffer_bytes(obj_root.get()) {
                 write_bytes(out, &value)?;
             } else {
@@ -870,14 +883,22 @@ struct PyreMarshalBag {
     /// Public `co_code` bytes retained when `code_units_from_bytes` has to
     /// substitute `Reserved` for an opcode the `Instruction` enum cannot spell.
     raw_code: *mut Option<Vec<u8>>,
+    /// `RFILE.allow_code`.
+    allow_code: bool,
 }
 
 impl PyreMarshalBag {
-    fn new(errors: ErrorSink, names: &mut Vec<usize>, raw_code: &mut Option<Vec<u8>>) -> Self {
+    fn new(
+        errors: ErrorSink,
+        names: &mut Vec<usize>,
+        raw_code: &mut Option<Vec<u8>>,
+        allow_code: bool,
+    ) -> Self {
         Self {
             errors,
             names,
             raw_code,
+            allow_code,
         }
     }
 
@@ -1204,6 +1225,13 @@ impl wire::MarshalBag for PyreMarshalBag {
         &self,
         code_bytes: &[u8],
     ) -> Result<crate::bytecode::CodeUnits, wire::MarshalError> {
+        // `Python/marshal.c r_object` refuses at `TYPE_CODE`; this is the first
+        // the bag hears of a code object, before its constants are read.
+        if !self.allow_code {
+            return Err(self.remember_python_error(PyError::value_error(
+                "unmarshalling code objects is disallowed",
+            )));
+        }
         crate::pycode::decode_code_units(code_bytes)
             .map(|(instructions, _)| {
                 if instructions
@@ -1281,8 +1309,7 @@ fn resolve_allow_code(allow_code: Option<PyObjectRef>) -> Result<bool, PyError> 
 }
 
 /// Serialize one object to a marshal byte stream at `version`.  With
-/// `allow_code` false, a nested code object is rejected before writing
-/// (marshal.check_no_code).
+/// `allow_code` false, a nested code object is refused.
 fn marshal_to_bytes(
     value: PyObjectRef,
     version: i32,
@@ -1291,9 +1318,6 @@ fn marshal_to_bytes(
     let _roots = pyre_object::gc_roots::push_roots();
     let value_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(value);
-    if !allow_code {
-        reject_code(pyre_object::gc_roots::shadow_stack_get(value_slot))?;
-    }
     let mut out = Vec::new();
     let mut refs = (version >= 3).then(WriterRefs::new);
     write_object(
@@ -1301,13 +1325,14 @@ fn marshal_to_bytes(
         pyre_object::gc_roots::shadow_stack_get(value_slot),
         &mut refs,
         version,
+        allow_code,
         MAX_DEPTH,
     )?;
     Ok(out)
 }
 
 /// Deserialize one object from a marshal byte stream.  With `allow_code`
-/// false, a decoded code object is rejected (marshal.check_no_code).
+/// false, a code object in it is refused.
 fn unmarshal_bytes(data: &[u8], allow_code: bool) -> PyResult {
     unmarshal_source(data, None, allow_code)
 }
@@ -1341,7 +1366,7 @@ fn unmarshal_source(data: &[u8], owner: Option<PyObjectRef>, allow_code: bool) -
     let mut name_slots = Vec::with_capacity(64);
     let errors = ErrorSink::park(&roots, &mut pending_error);
     let mut raw_code = None;
-    let bag = PyreMarshalBag::new(errors, &mut name_slots, &mut raw_code);
+    let bag = PyreMarshalBag::new(errors, &mut name_slots, &mut raw_code, allow_code);
     let mut reader = BytesReader {
         data,
         owner_slot,
@@ -1355,69 +1380,7 @@ fn unmarshal_source(data: &[u8], owner: Option<PyObjectRef>, allow_code: bool) -
         Ok(result) => result,
         Err(error) => return Err(errors.restore(error)),
     };
-    let result = result.get();
-    if !allow_code {
-        reject_code(result)?;
-    }
-    Ok(result)
-}
-
-/// RustPython `marshal.check_no_code`, matching CPython's recursive
-/// `allow_code=False` check.  The Vec is a transient identity set (PyPy's
-/// traversal does not persist it); it also prevents container cycles from
-/// recursing forever without introducing a side table.
-fn contains_code(obj: PyObjectRef, seen: &mut Vec<PyObjectRef>) -> bool {
-    if unsafe { crate::pycode::is_code(obj) } {
-        return true;
-    }
-    if seen.iter().any(|&seen_obj| std::ptr::eq(seen_obj, obj)) {
-        return false;
-    }
-    let is_container = unsafe {
-        is_tuple(obj)
-            || is_list(obj)
-            || is_dict(obj)
-            || is_frozendict(obj)
-            || setobject::is_set_or_frozenset(obj)
-    };
-    if !is_container {
-        return false;
-    }
-    seen.push(obj);
-    unsafe {
-        if is_tuple(obj) {
-            (0..w_tuple_len(obj)).any(|index| {
-                w_tuple_getitem(obj, index as i64).is_some_and(|item| contains_code(item, seen))
-            })
-        } else if is_list(obj) {
-            (0..w_list_len(obj)).any(|index| {
-                w_list_getitem(obj, index as i64).is_some_and(|item| contains_code(item, seen))
-            })
-        } else if is_dict(obj) || is_frozendict(obj) {
-            dictmultiobject::w_dict_items(obj)
-                .into_iter()
-                .any(|(key, value)| {
-                    let _roots = pyre_object::gc_roots::push_roots();
-                    let pair = pyre_object::gc_roots::pin_roots(&[key, value]);
-                    contains_code(pyre_object::gc_roots::shadow_stack_get(pair), seen)
-                        || contains_code(pyre_object::gc_roots::shadow_stack_get(pair + 1), seen)
-                })
-        } else {
-            setobject::w_set_items(obj)
-                .into_iter()
-                .any(|item| contains_code(item, seen))
-        }
-    }
-}
-
-fn reject_code(value: PyObjectRef) -> Result<(), PyError> {
-    if contains_code(value, &mut Vec::new()) {
-        Err(PyError::value_error(
-            "unmarshalling code objects is disallowed",
-        ))
-    } else {
-        Ok(())
-    }
+    Ok(result.get())
 }
 
 /// `PyMarshal_ReadObjectFromString` — deserialize one object out of a raw byte
@@ -1579,17 +1542,13 @@ crate::py_module! {
             let mut name_slots = Vec::with_capacity(64);
             let errors = ErrorSink::park(&roots, &mut pending_error);
             let mut raw_code = None;
-            let bag = PyreMarshalBag::new(errors, &mut name_slots, &mut raw_code);
+            let bag = PyreMarshalBag::new(errors, &mut name_slots, &mut raw_code, allow_code);
             let mut reader = FileReader::from_probed(rooted_file, has_readinto, bag.errors);
             let result = match wire::deserialize_value(&mut reader, bag) {
                 Ok(result) => result,
                 Err(error) => return Err(errors.restore(error)),
             };
-            let result = result.get();
-            if !allow_code {
-                reject_code(result)?;
-            }
-            Ok(result)
+            Ok(result.get())
         }
     },
     extra_init: |ns| {
@@ -1629,6 +1588,7 @@ mod tests {
             ErrorSink::park(&roots, &mut pending_error),
             &mut name_slots,
             &mut raw_code,
+            true,
         );
         let text = rustpython_wtf8::Wtf8Buf::from("stat_result");
         let rooted = wire::MarshalBag::make_str(&bag, &text);
@@ -1664,6 +1624,7 @@ mod tests {
             ErrorSink::park(&roots, &mut pending_error),
             &mut name_slots,
             &mut raw_code,
+            true,
         );
 
         let placeholder = wire::MarshalBag::code_constant_from_value(&bag, &rooted)

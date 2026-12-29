@@ -103,9 +103,61 @@ assert u.new_and_store(3, 0x10ffff, 0x10ffff) == '\U0010ffffxx'
 assert u.new_and_store(3, 0x10ffff, 0xd800) == '\ud800xx'
 assert u.new_in_list(3, 0x10ffff, 0xd800) == ['\ud800xx']
 assert u.new_in_tuple(3, 0x10ffff, 0xd800) == ('\ud800xx',)
+# A list keeps the references C put in it, so an item is not a value before it
+# is read as one, whatever reads it.
+def reader(source):
+    code = compile(source, source, 'exec')
+    def read(*args):
+        exec(code, {'l': u.new_in_list(*args)})
+    read.__name__ = source
+    return read
+readers = [reader(source) for source in (
+    'l[0]', 'l[-1]', 'l[:]', 'l.pop()', 'l.pop(0)', 'l.append(1)', 'l.insert(0, 1)',
+    'l.extend([1])', 'l.extend([])', 'l += []', 'l *= 0', 'l *= 1', '[1].extend(l)', 'l.reverse()', 'l.sort()', 'l.sort(key=id)',
+    'l.sort(reverse=True)', 'l.index(1)', 'l.count(1)', 'l.remove(1)', 'l.copy()',
+    'del l[0]', 'del l[:]', 'del l[::2]', 'l[0:0] = [1]', 'x = [1, 2]; x[::2] = l',
+    'l + [1]', '[1] + l', 'l * 2', "l == ['x']", "'x' in l", 'list(l)', 'tuple(l)',
+    'repr(l)', "''.join(l)", "b''.join(l)", 'dict([l])', 'x, = l', 'x, *y = l',
+    'print(*l)', 'for x in l: pass', 'next(reversed(l))', 'next(enumerate(l))',
+    'match l:\n case [x]: pass', 'import gc; gc.get_referents(l)',
+    'import marshal; marshal.dumps(l)', 'import marshal; marshal.dumps([l], allow_code=False)',
+    'list[l]', "e = ValueError(); e.__notes__ = l; e.add_note('note')",
+    'import ctypes; ctypes.CFUNCTYPE(None)(print).argtypes = l',
+    "import ctypes; type('S', (ctypes.Structure,), {'_fields_': l})",
+)]
+# The fields of a structure stay the list the class was made with.
+def changed_fields(*args):
+    import ctypes
+    fields = [('x', ctypes.c_int)]
+    S = type('S', (ctypes.Structure,), {'_fields_': fields})
+    u.store_in_list(fields, *args)
+    memoryview(S())
+readers.append(changed_fields)
+# An iterator the item stopped has not reached the end of the list.
+for make in (iter, reversed, enumerate):
+    it = make(u.new_in_list(3, 0x10ffff, 0x110000))
+    for _ in range(2):
+        try:
+            next(it)
+        except (ValueError, UnicodeDecodeError):
+            pass
+        else:
+            raise AssertionError(f'{make} read the item')
+# What drops the items without reading them has nothing to raise.
+for source in ('l.clear()', 'l.__init__()', 'l[0] = 1', 'len(l)', 'bool(l)',
+               'import gc; gc.get_referrers(l)'):
+    exec(source, {'l': u.new_in_list(3, 0x10ffff, 0x110000)})
+# Neither argument of a call hides what the other raises, and only the length
+# is asked for before the object is.
+refused_length = u.list_calls('size', 0x110000)
+assert refused_length == SystemError, refused_length
+for call in ('append to', 'append', 'append to None', 'extend by', 'set a slice to'):
+    raised = u.list_calls(call, 0x110000)
+    assert issubclass(raised, ValueError), (call, raised)
+assert u.list_calls('append to', ord('x')) == SystemError
 for build, value in [
     (build, value)
-    for build in (u.new_and_store, u.new_in_list, u.new_in_tuple)
+    for build in (u.new_and_store, u.new_in_tuple, *readers)
     for value in (0x110000, 0xffffffff)
 ]:
     try:

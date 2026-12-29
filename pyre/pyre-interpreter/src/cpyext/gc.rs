@@ -16,8 +16,8 @@
 //!
 //! [`c_edges`] is where every reference of that kind is collected. Besides
 //! `tp_traverse`, the sources are [`super::pyobject::borrowed_edges`], the
-//! fields `methodobject.py cfunction_attach` owns, the items of a tuple's block,
-//! and type-mirror fields.
+//! fields `methodobject.py cfunction_attach` owns, the items of a tuple's or
+//! a list's block, and type-mirror fields.
 
 use super::pyobject::CPyObject;
 use super::typeobject::{CPyTypeObject, TpFlags};
@@ -130,9 +130,7 @@ pub(super) fn track(raw: *mut CPyObject) {
     // A block with no interpreter object behind it is one the collector knows
     // nothing about, so there is nothing for it to be asked. The routes that
     // reach here -- `PyType_GenericAlloc`, `PyObject_Init` and
-    // `bytesobject.rs realize_pending` -- link the block first; the test is
-    // what keeps [`clear_garbage`] able to read a cleared link as "the
-    // collector freed this one's object".
+    // `bytesobject.rs realize_pending` -- link the block first.
     if unsafe { (*raw).ob_pyre_link } == 0 {
         return;
     }
@@ -269,7 +267,8 @@ pub unsafe extern "C" fn PyObject_GC_UnTrack(object: *mut CPyObject) {
 /// A `tp_traverse` is not the only place a reference from one mirror to another
 /// lives, so [`super::pyobject::borrowed_edges`] and
 /// [`super::pyobject::item_array_edges`] add the ones this layer holds on C's
-/// behalf, [`super::tupleobject::mirror_edges`] a tuple's items and
+/// behalf, [`super::tupleobject::mirror_edges`] and
+/// [`super::listobject::mirror_edges`] the items of a tuple and a list, and
 /// [`super::typeobject::type_mirror_edges`] the ones a type mirror keeps in its
 /// own fields.
 ///
@@ -295,37 +294,42 @@ pub(super) fn c_edges(linked: &[usize]) -> Vec<(usize, Vec<usize>)> {
     super::pyobject::item_array_edges(&mut edges);
     super::methodobject::mirror_edges(linked, &mut edges);
     super::tupleobject::mirror_edges(linked, &mut edges);
+    super::listobject::mirror_edges(linked, &mut edges);
     super::typeobject::type_mirror_edges(&mut edges);
     edges
 }
 
-/// `gcmodule.c:2000 delete_garbage` — break apart the blocks the collector
-/// found to be a cycle.
+/// `gcmodule.c delete_garbage` -- break apart the blocks the collector found to
+/// be a cycle.
 ///
 /// A block whose link the collector cleared has lost its interpreter object,
 /// and one still holding references after that is held by another block in the
 /// same state: the ends of a cycle. Neither can reach a count of zero while the
-/// other stands, and nothing this layer owns can drop the references — they
-/// live in C fields, and dropping one is the extension's `tp_clear`.
+/// other stands. A tracked block's own fields are the extension's, and its
+/// `tp_clear` drops what they hold; what this layer owns for a list or a dict is
+/// `list_clear`'s and `dict_tp_clear`'s to drop. A tuple has no `tp_clear`: a
+/// cycle through one runs through something else that has.
 ///
-/// The reference taken over the whole pass is what makes it safe to run
+/// The reference each block is queued with is what makes it safe to run
 /// arbitrary `tp_clear` code: a peer's clear can decref any of these, and
 /// without it the first clear could free a block this pass has yet to reach.
 /// `delete_garbage` takes the same one for the same reason.
 pub(super) fn clear_garbage() {
-    let garbage: Vec<*mut CPyObject> = tracked_blocks()
-        .into_iter()
-        .map(|block| block as *mut CPyObject)
-        .filter(|&raw| unsafe { (*raw).ob_pyre_link } == 0 && tp_clear_of(raw).is_some())
-        .collect();
-    if garbage.is_empty() {
-        return;
+    let mut garbage: Vec<*mut CPyObject> = Vec::new();
+    loop {
+        let raw = majit_gc::gc_rawrefcount_next_garbage() as *mut CPyObject;
+        if raw.is_null() {
+            break;
+        }
+        garbage.push(raw);
     }
     for &raw in &garbage {
-        unsafe { super::pyobject::incref(raw) };
-    }
-    for &raw in &garbage {
-        unsafe { clear(raw) };
+        if TRACKED.lock().contains(&(raw as usize)) {
+            unsafe { clear(raw) };
+        }
+        super::pyobject::release_borrowed(raw);
+        super::pyobject::forget_items(raw as usize);
+        super::listobject::forget_block(raw);
     }
     for raw in garbage {
         unsafe { super::pyobject::decref(raw) };

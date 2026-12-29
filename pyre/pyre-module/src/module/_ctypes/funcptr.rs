@@ -23,6 +23,7 @@ use pyre_object::PyObjectRef;
 
 use super::cfield;
 use super::ctypes_h;
+use super::metaclass::seq_items;
 
 /// `_flags_ & FUNCFLAG_USE_ERRNO` — swap the ctypes-local errno around the call.
 pub(super) const FUNCFLAG_USE_ERRNO: i64 = ctypes_h::FUNCFLAG_USE_ERRNO as i64;
@@ -326,7 +327,7 @@ fn cfuncptr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::P
     // Every arm above writes `callback` and `paramflags`, so the pin has to
     // follow the match: an earlier pin is killed by those assignments.
     let keep = pyre_object::gc_roots::pin_roots(&[callback, paramflags]);
-    let argtypes = type_argtypes(pyre_object::gc_roots::shadow_stack_get(cls_slot));
+    let argtypes = type_argtypes(pyre_object::gc_roots::shadow_stack_get(cls_slot))?;
     let paramflags = validate_paramflags(
         pyre_object::gc_roots::shadow_stack_get(keep + 1),
         argtypes.as_deref(),
@@ -928,7 +929,7 @@ fn argtypes_setter(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter
     let value = args[2];
     // `_argtypes_` must be a sequence of types; a bare type (`fn.argtypes =
     // c_int`) or other non-sequence is rejected rather than silently ignored.
-    if !unsafe { pyre_object::is_none(value) } && seq_to_vec(value).is_none() {
+    if !unsafe { pyre_object::is_none(value) } && seq_items(value)?.is_none() {
         return Err(pyre_interpreter::PyError::type_error(
             "argtypes must be a sequence of types",
         ));
@@ -944,7 +945,7 @@ fn argtypes_setter(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter
         PARAMFLAGS_KEY,
     ) {
         let flags_slot = pyre_object::gc_roots::pin_roots(&[paramflags]);
-        let seq = argtypes_seq(pyre_object::gc_roots::shadow_stack_get(args_base + 2));
+        let seq = argtypes_seq(pyre_object::gc_roots::shadow_stack_get(args_base + 2))?;
         validate_paramflags(
             pyre_object::gc_roots::shadow_stack_get(flags_slot),
             seq.as_deref(),
@@ -1150,7 +1151,9 @@ fn wrap_pointer_result(
 
 /// The `_argtypes_` sequence as a Vec, or `None` when unset (ConvParam
 /// defaults apply).
-pub(super) fn resolve_argtypes(mut obj: PyObjectRef) -> Option<Vec<PyObjectRef>> {
+pub(super) fn resolve_argtypes(
+    mut obj: PyObjectRef,
+) -> Result<Option<Vec<PyObjectRef>>, pyre_interpreter::PyError> {
     match pyre_object::with_roots!(obj => instance_get(obj, ARGTYPES_KEY)) {
         Some(at) => argtypes_seq(at),
         None => type_argtypes(unsafe { pyre_object::w_instance_get_type(obj) }),
@@ -1159,16 +1162,19 @@ pub(super) fn resolve_argtypes(mut obj: PyObjectRef) -> Option<Vec<PyObjectRef>>
 
 /// The `_argtypes_` declared on type `cls` — what a constructor has to check
 /// paramflags against, the instance having none of its own yet.
-fn type_argtypes(cls: PyObjectRef) -> Option<Vec<PyObjectRef>> {
-    argtypes_seq(unsafe { pyre_interpreter::baseobjspace::lookup_in_type(cls, "_argtypes_") }?)
+fn type_argtypes(cls: PyObjectRef) -> Result<Option<Vec<PyObjectRef>>, pyre_interpreter::PyError> {
+    match unsafe { pyre_interpreter::baseobjspace::lookup_in_type(cls, "_argtypes_") } {
+        Some(at) => argtypes_seq(at),
+        None => Ok(None),
+    }
 }
 
 /// A settled `argtypes` value as a Vec; `None` means unset.
-fn argtypes_seq(at: PyObjectRef) -> Option<Vec<PyObjectRef>> {
+fn argtypes_seq(at: PyObjectRef) -> Result<Option<Vec<PyObjectRef>>, pyre_interpreter::PyError> {
     if unsafe { pyre_object::is_none(at) } {
-        return None;
+        return Ok(None);
     }
-    seq_to_vec(at)
+    seq_items(at)
 }
 
 /// The name a type reports, for a message about the type itself rather than
@@ -1278,26 +1284,6 @@ fn validate_paramflags(
         }
     }
     Ok(paramflags)
-}
-
-fn seq_to_vec(obj: PyObjectRef) -> Option<Vec<PyObjectRef>> {
-    if unsafe { pyre_object::is_tuple(obj) } {
-        let n = unsafe { pyre_object::w_tuple_len(obj) };
-        Some(
-            (0..n as i64)
-                .filter_map(|i| unsafe { pyre_object::w_tuple_getitem(obj, i) })
-                .collect(),
-        )
-    } else if unsafe { pyre_object::is_list(obj) } {
-        let n = unsafe { pyre_object::w_list_len(obj) };
-        Some(
-            (0..n as i64)
-                .filter_map(|i| unsafe { pyre_object::w_list_getitem(obj, i) })
-                .collect(),
-        )
-    } else {
-        None
-    }
 }
 
 pub(super) fn funcptr_flags(obj: PyObjectRef) -> i64 {
@@ -1790,7 +1776,7 @@ fn call_python_callback(
     .ok_or_else(|| pyre_interpreter::PyError::type_error("callback has no callable"))?;
     let callable_slot = pyre_object::gc_roots::pin_roots(&[callable]);
     let argtypes =
-        resolve_argtypes(pyre_object::gc_roots::shadow_stack_get(obj_slot)).unwrap_or_default();
+        resolve_argtypes(pyre_object::gc_roots::shadow_stack_get(obj_slot))?.unwrap_or_default();
     // CFuncPtr.__call__: cdecl accepts surplus positional arguments and
     // truncates them to `len(argtypes)`; too few arguments still raise.
     let n_declared = argtypes.len();
@@ -1958,7 +1944,7 @@ fn cfuncptr_call_from(
     #[cfg(not(windows))]
     let com: Option<(usize, usize)> = None;
 
-    let argtypes = resolve_argtypes(pyre_object::gc_roots::shadow_stack_get(self_slot));
+    let argtypes = resolve_argtypes(pyre_object::gc_roots::shadow_stack_get(self_slot))?;
     let argtypes_is_none = argtypes.is_none();
     let n_argtypes = argtypes.as_ref().map(|a| a.len()).unwrap_or(0);
     // Pin the argtypes sequence before `instance_get` / `build_callargs`.
@@ -2259,7 +2245,7 @@ fn call_settled(
     // Only a pointer argtype is still wanted as an object; a simple one is
     // fully described by the code the plan carries.
     let argtypes = if kinds.contains(&ArgKind::Pointer) {
-        let argtypes = resolve_argtypes(_roots.get(self_slot));
+        let argtypes = resolve_argtypes(_roots.get(self_slot))?;
         if argtypes.as_ref().is_none_or(|at| at.len() < kinds.len()) {
             return Ok(None);
         }
@@ -3046,7 +3032,7 @@ fn call_function_with_flags(
     }
     let addr = pyre_object::with_roots!(arguments => cdata::pointer_word(addr))?;
     let mut keepalive: Vec<Vec<u8>> = Vec::new();
-    let owned = seq_to_vec(arguments)
+    let owned = seq_items(arguments)?
         .expect("a tuple")
         .into_iter()
         .map(|arg| marshal_default_arg(arg, &mut keepalive))
@@ -3205,7 +3191,7 @@ fn collect_field_types(
     fields: PyObjectRef,
     out: &mut Vec<PyObjectRef>,
 ) -> Result<(), pyre_interpreter::PyError> {
-    let items = seq_to_vec(fields)
+    let items = seq_items(fields)?
         .ok_or_else(|| pyre_interpreter::PyError::type_error("_fields_ must be a sequence"))?;
     for it in items {
         if !unsafe { pyre_object::is_tuple(it) } {

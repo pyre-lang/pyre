@@ -5338,6 +5338,12 @@ fn write_exception_notes<W: Write>(writer: &mut W, exc: PyObjectRef) -> std::io:
                     unsafe { pyre_object::w_tuple_getitem(notes, i) }
                 }
                 .unwrap_or(pyre_object::PY_NULL);
+                // As for a failed `collect_iterable`: no note is written.
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    let _ = crate::runtime_ops::fetch_memory_error();
+                    item_slots.clear();
+                    break;
+                }
                 if !item.is_null() {
                     let item_slot = pyre_object::gc_roots::shadow_stack_len();
                     let _ = pyre_object::gc_roots::pin_root(item);

@@ -5710,6 +5710,12 @@ pub fn gc_rawrefcount_next_dead<OB>() -> *mut OB {
     gc_sync::gc_op(|gc| gc.rawrefcount_next_dead()) as *mut OB
 }
 
+/// The next mirror whose object died in a cycle its references are part of, or
+/// zero.  The caller gets one reference to it.
+pub fn gc_rawrefcount_next_garbage() -> usize {
+    gc_sync::gc_op(|gc| gc.rawrefcount_next_garbage())
+}
+
 /// The next mirror whose finalizer the drain owes a call, or zero.
 pub fn gc_rawrefcount_next_finalize() -> usize {
     gc_sync::gc_op(|gc| gc.rawrefcount_next_finalize())

@@ -6771,6 +6771,31 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::switch_to_object_strategy",
         pyre_object::switch_to_object_strategy,
     );
+    // What `CPyListStrategy` calls of the C API layer.
+    pa1!(
+        &mut entries,
+        "pyre_object::listobject::cpy_from_ref",
+        "pyre_object::cpy_from_ref",
+        pyre_object::listobject::cpy_from_ref,
+    );
+    pa1!(
+        &mut entries,
+        "pyre_object::listobject::cpy_make_ref",
+        "pyre_object::cpy_make_ref",
+        pyre_object::listobject::cpy_make_ref,
+    );
+    pa1!(
+        &mut entries,
+        "pyre_object::listobject::cpy_decref",
+        "pyre_object::cpy_decref",
+        pyre_object::listobject::cpy_decref,
+    );
+    upa1!(
+        &mut entries,
+        "pyre_object::listobject::cpy_list_clone",
+        "pyre_object::cpy_list_clone",
+        pyre_object::listobject::cpy_list_clone,
+    );
     cpa2!(
         &mut entries,
         "pyre_object::tupleobject::jit_tuple_getitem",

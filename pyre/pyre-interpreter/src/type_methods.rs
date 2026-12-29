@@ -1061,7 +1061,7 @@ pub fn list_method_pop(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
             Some(v) => crate::runtime_ops::obj_or_memory_error(v),
             None => {
                 if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                    Err(crate::PyError::memory_error(""))
+                    Err(crate::runtime_ops::fetch_memory_error())
                 } else {
                     Err(crate::error::oefmt_noargs(
                         crate::PyErrorKind::IndexError,
@@ -1075,7 +1075,7 @@ pub fn list_method_pop(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
         Some(v) => crate::runtime_ops::obj_or_memory_error(v),
         None => {
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                Err(crate::PyError::memory_error(""))
+                Err(crate::runtime_ops::fetch_memory_error())
             } else {
                 Err(crate::error::oefmt_noargs(
                     crate::PyErrorKind::IndexError,
@@ -1116,6 +1116,9 @@ pub fn descr_reverse(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     require_list_receiver(args, "reverse", true)?;
     arity_no_args(args, "reverse")?;
     unsafe { pyre_object::listobject::w_list_reverse(args[0]) };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     Ok(w_none())
 }
 
@@ -1232,6 +1235,9 @@ pub fn str_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
                     let _ = pyre_object::gc_roots::pin_root(item);
                     fetched += 1;
                 }
+            }
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
             }
             fetched
         } else if is_tuple(iterable) {
@@ -7585,6 +7591,9 @@ fn dict_update_pair_entries(
                     entries.push(item);
                 }
                 i += 1;
+            }
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
             }
             return Ok(entries);
         }

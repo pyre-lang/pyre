@@ -1385,6 +1385,9 @@ fn array_fromlist_method(args: &[PyObjectRef]) -> PyResult {
         else {
             let obj = pyre_object::gc_roots::shadow_stack_get(base);
             array_restore_fromlist(obj, &old_bytes)?;
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+            }
             return Err(PyError::runtime_error("list changed size during iteration"));
         };
         pyre_object::gc_roots::shadow_stack_set(item_slot, w_item);

@@ -310,8 +310,9 @@ pub unsafe extern "C" fn PySequence_Fast(
 
 /// `PySequence_Fast_GET_SIZE(o)` (`sequence.py`).
 ///
-/// A function rather than the macro the reference header spells: a mirror has
-/// no item array of its own, so the length comes from the interpreter object.
+/// A function rather than the macro the reference header spells: a list's
+/// mirror has an item array only once C has asked for a slot, so the length can
+/// be the interpreter object's to answer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PySequence_Fast_GET_SIZE(object: *mut CPyObject) -> isize {
     if super::tupleobject::is_tuple_mirror(object) {
@@ -334,32 +335,15 @@ pub unsafe extern "C" fn PySequence_Fast_GET_ITEM(
 
 /// `PySequence_Fast_ITEMS(o)` — the items as a C array (`sequence.py`).
 ///
-/// Upstream answers with a pointer into the tuple mirror's `ob_item` or into
-/// the list's storage; a mirror here has neither, so the array is filled and
-/// kept beside the container, which is what makes the address good after this
-/// returns.  Each entry is a reference the array owns, which is what keeps a
-/// slot readable for as long as the array is; a caller borrows from the array
-/// exactly as it borrows from `ob_item` upstream.
+/// `ob_item` of a tuple, and of a list the array `CPyListStrategy` has it
+/// answer from; a caller may read it for as long as the sequence does not
+/// change.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PySequence_Fast_ITEMS(object: *mut CPyObject) -> *mut *mut CPyObject {
     if super::tupleobject::is_tuple_mirror(object) {
-        // A tuple's `ob_item` is where it is for as long as the tuple lives,
-        // so the array is the one `PyTuple_GET_ITEM` hands out rather than a
-        // second one that would leave the first pointing at nothing.
         return unsafe { super::tupleobject::_PyTuple_ITEMS(object) };
     }
-    let length = unsafe { PySequence_Fast_GET_SIZE(object) };
-    if length < 0 {
-        return std::ptr::null_mut();
-    }
-    let items = (0..length)
-        .map(|index| {
-            let item = unsafe { PySequence_Fast_GET_ITEM(object, index) };
-            unsafe { pyobject::incref(item) };
-            item as usize
-        })
-        .collect();
-    pyobject::publish_items(object, items)
+    super::listobject::items(object)
 }
 
 pub(super) fn ensure_linked() {

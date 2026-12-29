@@ -10,11 +10,12 @@
 # second; keeping everything a block references alive passes the second and
 # leaks the first.
 #
-# Two kinds of such a reference: a C field, reported by `tp_traverse`, and the
-# borrow the layer owns on a container's behalf, which lives in a side table
-# no traverse can reach.
+# Two kinds of such a reference: a C field, reported by `tp_traverse`, and one
+# the layer owns on a container's behalf, which no traverse reports: an item of
+# a list's array, or the borrow kept for a `dict`.
 
 import gc
+import weakref
 import cpyext_cycles as m
 
 def collect():
@@ -89,11 +90,19 @@ collect()
 assert m.held_item().tag == 'borrowed', m.held_item()
 assert m.held_item() is items[0]
 
-# The layer holds the borrow until the container's mirror dies, so an item the
-# container no longer names is still readable.
+# The list owned the item the borrow came from, and gives it up with the slot.
+# What C kept is not to be read any more.
+dead = weakref.ref(items[0])
 del items[0]
 collect()
-assert getattr(m.held_item(), 'tag', None) == 'borrowed', m.held_item()
+assert dead() is None, dead()
+
+# A borrow from a `dict`, which has no array to own it.
+table = {'key': Holder('value')}
+m.hold_value(table, 'key')
+collect()
+assert m.held_item().tag == 'value', m.held_item()
+assert m.held_item() is table['key']
 
 # A borrow on a container reached only through another container.
 inner = Watchable([Holder('inner')])

@@ -601,7 +601,7 @@ pub fn w_memoryview_new_with_flags_impl(
         }
         if let Some(hooks) = crate::importing::optional_module_hooks()
             && let Some((backing_obj, offset, byte_len, fmt, itemsize, shape)) =
-                (hooks.ctypes_buffer_view)(pyre_object::gc_roots::shadow_stack_get(obj_slot))
+                (hooks.ctypes_buffer_view)(pyre_object::gc_roots::shadow_stack_get(obj_slot))?
         {
             use pyre_object::buffer::Buffer;
             use pyre_object::bufferview::BufferView;
@@ -2252,8 +2252,13 @@ unsafe fn memoryview_release_buffer_wrapper(wrapper: PyObjectRef) {
         let returned_owner = w_memoryview_obj(r_mv);
         let r_obj = pyre_object::gc_roots::shadow_stack_get(sp + 2);
         if !std::ptr::eq(returned_owner, r_obj) {
+            // The lookup can collect.
             if let Some(descr) = memoryview_python_release_descr(r_obj) {
-                memoryview_call_python_release_unraisable(r_obj, r_mv, descr);
+                memoryview_call_python_release_unraisable(
+                    pyre_object::gc_roots::shadow_stack_get(sp + 2),
+                    pyre_object::gc_roots::shadow_stack_get(sp + 1),
+                    descr,
+                );
             }
         } else if !w_memoryview_released(r_mv) {
             // The Python release override runs app-level code and collects,
@@ -15467,6 +15472,9 @@ pub(crate) fn builtin_tuple(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
                     items.push(item);
                 }
             }
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             return Ok(w_tuple_new(items.take()));
         }
     }
@@ -24380,6 +24388,9 @@ pub fn sort_list_in_place(
                 .unwrap_or(pyre_object::PY_NULL);
             let _ = pyre_object::gc_roots::pin_root(item);
         }
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
         // `descr_sort`: `self.__init__(space, [])` → EmptyListStrategy.
         // `W_ListObject.clear` keeps a non-Empty strategy ([3.15-spec]), so
@@ -26571,23 +26582,26 @@ pub struct ReadableBuffer {
     made_view: bool,
 }
 
-unsafe fn is_c_or_ctypes_buffer_exporter(obj: PyObjectRef) -> bool {
+unsafe fn is_c_or_ctypes_buffer_exporter(mut obj: PyObjectRef) -> Result<bool, crate::PyError> {
     #[cfg(all(
         feature = "cpyext",
         not(feature = "sandbox"),
         any(target_os = "macos", target_os = "linux")
     ))]
-    let c_exporter = crate::cpyext::buffer::exports_buffer(obj);
+    let c_exporter = pyre_object::with_roots!(obj => crate::cpyext::buffer::exports_buffer(obj));
     #[cfg(not(all(
         feature = "cpyext",
         not(feature = "sandbox"),
         any(target_os = "macos", target_os = "linux")
     )))]
     let c_exporter = false;
-    let ctypes = crate::importing::optional_module_hooks()
-        .and_then(|hooks| (hooks.ctypes_buffer_view)(obj))
-        .is_some();
-    c_exporter || ctypes
+    if c_exporter {
+        return Ok(true);
+    }
+    match crate::importing::optional_module_hooks() {
+        Some(hooks) => Ok((hooks.ctypes_buffer_view)(obj)?.is_some()),
+        None => Ok(false),
+    }
 }
 
 /// `check_buf_flags` / `W_BytesObject.buffer_w`: a writable request against
@@ -26640,7 +26654,7 @@ impl ReadableBuffer {
                 });
             }
             let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            if !is_c_or_ctypes_buffer_exporter(r_obj) {
+            if !is_c_or_ctypes_buffer_exporter(r_obj)? {
                 return Err(bytes_like_required(
                     pyre_object::gc_roots::shadow_stack_get(obj_slot),
                 ));
@@ -26740,7 +26754,7 @@ impl ReadableBuffer {
                 return Self::acquire_buffer_w_python(obj_slot, flags);
             }
             let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            if !is_c_or_ctypes_buffer_exporter(r_obj) {
+            if !is_c_or_ctypes_buffer_exporter(r_obj)? {
                 return Err(bytes_like_required(
                     pyre_object::gc_roots::shadow_stack_get(obj_slot),
                 ));
@@ -27060,7 +27074,7 @@ unsafe fn writable_window(
         }
         if let Some(hooks) = crate::importing::optional_module_hooks()
             && let Some((backing, offset, length, _format, _itemsize, _shape)) =
-                (hooks.ctypes_buffer_view)(pyre_object::gc_roots::shadow_stack_get(obj_slot))
+                (hooks.ctypes_buffer_view)(pyre_object::gc_roots::shadow_stack_get(obj_slot))?
         {
             let full = pyre_object::bytearrayobject::w_bytearray_data_mut(backing);
             if offset <= full.len() && length <= full.len() - offset {

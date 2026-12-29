@@ -1579,7 +1579,8 @@ pub(crate) fn fbw_rewind_unjournaled_list_append(
             | pyre_object::listobject::ListStrategy::Size
             | pyre_object::listobject::ListStrategy::SimpleRange
             | pyre_object::listobject::ListStrategy::Range
-            | pyre_object::listobject::ListStrategy::Bytes => {
+            | pyre_object::listobject::ListStrategy::Bytes
+            | pyre_object::listobject::ListStrategy::CPy => {
                 crate::trace::fbw_diag::bump(crate::trace::fbw_diag::STORE_JOURNAL_ROLLBACK_FAILED);
                 return;
             }
@@ -3737,6 +3738,7 @@ fn undo_list_effect_entry(entry: FbwListEffect) {
             // Bytes append does not enter this journal until the
             // walker has a BytesBlock store emitter.
             pyre_object::listobject::ListStrategy::Bytes => {}
+            pyre_object::listobject::ListStrategy::CPy => {}
         }
     }
 }
