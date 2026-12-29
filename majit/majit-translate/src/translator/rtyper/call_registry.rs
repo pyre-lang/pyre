@@ -1282,17 +1282,22 @@ impl CallRegistry {
                     continue;
                 };
                 hosts.push(entry.host_object.clone());
-                if let Some(ft) = entry.declared_funcptr_type() {
-                    let s_result = crate::translator::rtyper::llannotation::lltype_to_annotation(
-                        ft.result.clone(),
-                    );
-                    entry
-                        .function_desc
-                        .borrow()
-                        .set_fnptr_type_result(s_result.clone());
-                    entry.function_desc.borrow().set_fnptr_declared_type(ft);
-                    if family_result.is_none() {
-                        family_result = Some(s_result);
+                {
+                    let fd = entry.function_desc.borrow();
+                    if let Some(ft) = entry.declared_funcptr_type() {
+                        // `stamp_fnptr_family_results` stamps a member that
+                        // has a source graph.
+                        if !fd.has_fnptr_type_result() {
+                            fd.set_fnptr_type_result(
+                                crate::translator::rtyper::llannotation::lltype_to_annotation(
+                                    ft.result.clone(),
+                                ),
+                            );
+                        }
+                        fd.set_fnptr_declared_type(ft);
+                    }
+                    if family_result.is_none() && fd.has_fnptr_type_result() {
+                        family_result = Some(fd.fnptr_signature_result());
                     }
                 }
                 entries.push(entry);

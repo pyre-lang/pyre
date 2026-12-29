@@ -672,7 +672,8 @@ pub unsafe fn getitems_range_int(obj: PyObjectRef) -> *mut TypedItemsBlock {
     let list = &*(obj as *const W_ListObject);
     let length = range_list_length(list) as i64;
     let (start, step) = range_list_start_step(list);
-    let dest = int_ll_newlist(length);
+    // `r = [0] * length`.
+    let dest = ll_alloc_and_set_int(length, 0);
     if length > 0 && crate::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
         return dest;
     }
@@ -1701,8 +1702,9 @@ pub unsafe fn int_2_float_or_int(obj: PyObjectRef) -> *mut TypedItemsBlock {
 /// `FloatListStrategy.float_2_float_or_int`: a fresh Signed block of exactly
 /// `n` encoded slots. Null without a pending MemoryError is the upstream
 /// `ValueError` (a float that `can_encode_float` rejects). One loop checks
-/// and stores each item; the block has the length the upstream `append`s
-/// reach.
+/// and stores each item. `ListComprehensionDetector` (`simplify.py`) gives
+/// the upstream `append` loop a `maxlength` hint before the first item, so
+/// it too allocates `len(l)` slots up front.
 ///
 /// `dont_look_inside`: the conversion loops.
 ///
@@ -3331,7 +3333,7 @@ pub unsafe fn w_list_add_inner(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
     }
     let b = crate::gc_roots::shadow_stack_get(b_slot);
     let len2 = w_list_len(b);
-    // [3.15-spec] `list_concat_lock_held` (Objects/listobject.c, v3.15.1)
+    // [3.15-spec] `list_concat_lock_held` (Objects/listobject.c, v3.15.0)
     // allocates exactly `Py_SIZE(a) + Py_SIZE(b)` slots; `sys.getsizeof(a + b)`
     // measured on 3.15.2t for all pairs of int, float, str, bytes, object,
     // range and int-or-float lists; `descr_add` passes the hint only when both
@@ -3780,31 +3782,36 @@ pub unsafe fn copy_into_items(list: PyObjectRef, other: PyObjectRef) {
     list_write_barrier(list);
 }
 
+/// `getitems_copy = jit.look_inside_iff(lambda self, w_list:
+/// w_list._unrolling_heuristic())(getitems_copy)`. A range list's `getitems`
+/// is `_getitems_range`, a loop without a hint, so it stays a residual call.
+fn w_list_getitems_iff(obj: PyObjectRef) -> bool {
+    unsafe {
+        let list = &*(obj as *const W_ListObject);
+        if matches!(
+            list.strategy,
+            ListStrategy::SimpleRange | ListStrategy::Range
+        ) {
+            return false;
+        }
+        majit_rlib::jit::loop_unrolling_heuristic(list, w_list_len(obj), UNROLL_CUTOFF)
+    }
+}
+
 /// `W_ListObject.getitems` for a strategy other than Object: every item
-/// wrapped into one fresh items block of exactly `n` slots. Wrapping reuses
-/// [`temporarily_as_objects`]. Null with a pending MemoryError on failure.
-///
-/// `dont_look_inside`: the wrapping loops (`getitems_copy` /
-/// `_getitems_range`).
+/// wrapped into one fresh items block of exactly `n` slots. The loop is
+/// [`w_list_getitems_unroll`]'s. Null with a pending MemoryError on failure.
 ///
 /// # Safety
-/// `obj` is a live list whose strategy is not Object.
-#[majit_macros::dont_look_inside]
+/// `obj` is a live list whose strategy is not Object. The caller holds its
+/// lock, or no other thread can run (`gil_ready` is 0).
+#[majit_macros::look_inside_iff(w_list_getitems_iff)]
 pub unsafe fn w_list_getitems(obj: PyObjectRef) -> *mut ItemsBlock {
-    let _roots = crate::gc_roots::push_roots();
-    let obj_slot = crate::gc_roots::shadow_stack_len();
-    let obj = crate::gc_roots::pin_root(obj);
     let n = w_list_len(obj);
     if n == 0 {
         return crate::object_array::ll_prebuilt_empty_items_block();
     }
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let items_w = temporarily_as_objects(&*(obj as *const W_ListObject), false);
-    if items_w.len() != n {
-        return std::ptr::null_mut();
-    }
-    // `alloc_list_items_block_gc` roots the items across its allocation.
-    alloc_list_items_block_gc(&items_w)
+    w_list_getitems_unroll(obj, n, majit_rlib::jit::we_are_jitted())
 }
 
 /// `W_ListObject._temporarily_as_objects`: an Object list returns itself.
@@ -13409,6 +13416,8 @@ mod tests {
         matches!(strategy, ListStrategy::SimpleRange | ListStrategy::Range)
     }
 
+    /// [3.15-spec] `list_resize` (Objects/listobject.c, v3.15.0):
+    /// `(newsize + (newsize >> 3) + 6) & ~3`, which `sys.getsizeof` reports.
     fn expected_pair_extend_physical(left: ListStrategy, right: ListStrategy) -> usize {
         if is_range_pair_strategy(left) && is_range_pair_strategy(right) {
             12

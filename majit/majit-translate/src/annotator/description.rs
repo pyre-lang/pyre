@@ -1395,8 +1395,9 @@ pub struct FunctionDesc {
     /// into the caller. Direct calls still fail (`cachedgraph`).
     fnptr_member_substituted: Cell<bool>,
     /// Declared result of the fn-pointer TYPE (`FuncType.RESULT` →
-    /// `lltype_to_annotation`). Stamped from `FunctionEntry.declared_funcptr_type`
-    /// when the family is harvested.
+    /// `lltype_to_annotation`). Stamped when the family is harvested: from
+    /// the member's source graph (`stamp_fnptr_family_results`), else from
+    /// `FunctionEntry.declared_funcptr_type`.
     fnptr_type_result: RefCell<Option<SomeValue>>,
     /// The member's own declared `FuncType`, from the same source.
     fnptr_declared_type: RefCell<Option<crate::translator::rtyper::lltypesystem::lltype::FuncType>>,

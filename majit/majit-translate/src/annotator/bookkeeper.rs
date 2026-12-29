@@ -9399,25 +9399,10 @@ impl Bookkeeper {
                     (Some(g), Some(b)) => Some((g, b, p.op_index)),
                     _ => None,
                 });
-                let s_prev = if let Some(pk_ref) = pk.as_ref() {
-                    if let (Some(block), Some(ann)) =
-                        (pk_ref.block(), self.annotator.borrow().upgrade())
-                    {
-                        let i = pk_ref.op_index;
-                        let block_borrow = block.borrow();
-                        if i < block_borrow.operations.len() {
-                            let result_var = block_borrow.operations[i].result.clone();
-                            ann.annotation(&result_var)
-                                .unwrap_or_else(s_impossible_value)
-                        } else {
-                            s_impossible_value()
-                        }
-                    } else {
-                        s_impossible_value()
-                    }
-                } else {
-                    s_impossible_value()
-                };
+                let s_prev = pk
+                    .as_ref()
+                    .and_then(|position| self.op_result_annotation(position))
+                    .unwrap_or_else(s_impossible_value);
                 (whence, pk, s_prev)
             }
             PbcCallEmulated::True => {
@@ -9492,9 +9477,31 @@ impl Bookkeeper {
             };
             results.push(r);
         }
+        // Draining one member can reflow the caller's block, or widen a
+        // member that answered before it. The reflow left its union on
+        // `op.result`, which `setbinding` must not narrow.
+        if family_path
+            && let Some(position) = &op_key
+            && let Some(s_result) = self.op_result_annotation(position)
+        {
+            results.push(s_result);
+        }
         // upstream: `s_result = unionof(*results)`.
         super::model::unionof(results.iter())
             .map_err(|e| AnnotatorError::new(format!("pbc_call unionof: {}", e)))
+    }
+
+    /// `self.annotator.annotation(op.result)` of the operation at `position`.
+    fn op_result_annotation(&self, position: &PositionKey) -> Option<SomeValue> {
+        let block = position.block()?;
+        let annotator = self.annotator.borrow().upgrade()?;
+        let result = block
+            .borrow()
+            .operations
+            .get(position.op_index)?
+            .result
+            .clone();
+        annotator.annotation(&result)
     }
 
     /// Per-member call through a harvested fn-pointer VALUE.
@@ -9548,16 +9555,22 @@ impl Bookkeeper {
         };
         let guard = annotator.enter_subject_scope();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let result = if let Some(md) = fe.as_memo() {
-                md.borrow()
-                    .pycall(whence.clone(), args, s_previous_result, op_key.clone())?
-            } else {
-                fd.borrow()
-                    .pycall(whence.clone(), args, s_previous_result, op_key.clone())?
+            let pycall = || {
+                if let Some(md) = fe.as_memo() {
+                    md.borrow()
+                        .pycall(whence.clone(), args, s_previous_result, op_key.clone())
+                } else {
+                    fd.borrow()
+                        .pycall(whence.clone(), args, s_previous_result, op_key.clone())
+                }
             };
+            pycall()?;
             annotator.complete_pending_blocks_and_specializations()?;
             annotator.raise_if_subject_blocked()?;
-            Ok::<SomeValue, AnnotatorError>(result)
+            // `recursivecall` answers with the current return value, and
+            // `self.notify` reflows the caller when that value widens. The
+            // drain above already spent that reflow, so ask again.
+            pycall()
         }));
         // Restored before the substitution, whose own error leaves through `?`
         // (`Bookkeeper.at_position` restores in a `finally`).
