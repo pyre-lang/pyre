@@ -600,6 +600,8 @@ pub(crate) struct MapCollectSite {
     /// `ClassDesc.pycall` / `rclass.py` `InstanceRepr.new_instance`):
     /// the loop body builds this aggregate instead of calling it.
     pub fn_item_ctor: Option<crate::front::mir::AggregateShape>,
+    /// `it.collect()` with no `map`: the loop body pushes the item itself.
+    pub collects_items: bool,
     /// `I::Item` projected to a [`ValueType`] — the `next` element and the
     /// `(x,)` args-tuple payload the synthesized `call_once` writes.
     pub payload_ty: ValueType,
@@ -619,6 +621,9 @@ pub(crate) struct MapCollectSite {
     /// Item kind when `Vec<U>` is a one-word header. `None` keeps the GC
     /// list `vec::Vec::{new,push}`.
     pub rust_vec_kind: Option<majit_ir::rvec::VecItemKind>,
+    /// Field of a one-word struct item. The `Vec` stores that word, not
+    /// the instance.
+    pub rust_vec_word_field: Option<(FieldDescriptor, ValueType)>,
     /// Header lltype of that `Vec<U>`. Its item follows the spelling of `U`
     /// (`rint.py` `unsigned_repr` is only the machine-word unsigned).
     /// `call_result_ty` is Unsigned for every unsigned width.
@@ -913,7 +918,8 @@ fn is_core_iterator_trait_impl_identity(segment: &str) -> bool {
 
 /// Concrete `core::` Iterator impl owner (`slice::iter::Iter`,
 /// `iter::{adapters,sources,range}::…`, exclusive Range, …),
-/// crate-stripped or with a `core`/`std` prefix.
+/// crate-stripped or with a `core`/`std` prefix, or `Wtf8CodePoints`,
+/// which overrides none of the adapter methods.
 fn is_core_iterator_impl_owner_segs(owner: &[&str]) -> bool {
     let idents: Vec<&str> = owner
         .iter()
@@ -930,6 +936,7 @@ fn is_core_iterator_impl_owner_segs(owner: &[&str]) -> bool {
         ["array", "iter", ..] => true,
         ["result", "iter", ..] => true,
         ["str", "iter", ..] => true,
+        ["Wtf8CodePoints"] | ["rustpython_wtf8", "Wtf8CodePoints"] => true,
         _ => false,
     }
 }
@@ -1650,7 +1657,8 @@ fn vec_push_call(
 }
 
 /// Rewrite every recorded `map(it, f).collect()` into
-/// `out = <empty vec>(); loop { next(it) -> Some(x) => push(out, f(x)); None => break }`.
+/// `out = <empty vec>(); loop { next(it) -> Some(x) => push(out, f(x)); None => break }`,
+/// and `it.collect()` into the same loop with `push(out, x)`.
 /// A one-word `Vec<U>` allocates with `ll_vec_newemptylist_*` and pushes
 /// with `ll_vec_append_*`; every other element stays `vec::Vec::{new,push}`.
 /// The synthesized `next` is returned so `front::range_iter` then
@@ -1665,6 +1673,7 @@ pub(crate) fn rewire_map_collect_sites(
         if site.call_once_owner.is_empty()
             && site.fn_item_segments.is_none()
             && site.fn_item_ctor.is_none()
+            && !site.collects_items
         {
             continue;
         }
@@ -1742,15 +1751,25 @@ fn rewire_one_map_collect_site(
     }
     let saved_exit = exit.clone();
     let b_target = saved_exit.target;
-    let ctor = locate_map_ctor(graph, a, &mapped)?;
-    if !inner_is_list_or_range(graph, &ctor.inner) {
+    let ctor = if site.collects_items {
+        None
+    } else {
+        Some(locate_map_ctor(graph, a, &mapped)?)
+    };
+    let inner = ctor
+        .as_ref()
+        .map_or_else(|| mapped.clone(), |ctor| ctor.inner.clone());
+    let env = ctor.as_ref().map(|ctor| ctor.env.clone());
+    if !inner_is_list_or_range(graph, &inner) {
         return Err(format!(
             "{name}: Map inner iterator is neither a list iter nor an exclusive Range"
         ));
     }
-    let emit_block = ctor.block;
-    if !var_in_block_scope(graph, emit_block, &ctor.inner)
-        || !var_in_block_scope(graph, emit_block, &ctor.env)
+    let emit_block = ctor.as_ref().map_or(a, |ctor| ctor.block);
+    if !var_in_block_scope(graph, emit_block, &inner)
+        || env
+            .as_ref()
+            .is_some_and(|env| !var_in_block_scope(graph, emit_block, env))
     {
         return Err(format!(
             "{name}: map(it, f) operands are not in scope at the constructor"
@@ -1797,26 +1816,22 @@ fn rewire_one_map_collect_site(
 
     // All structural validation passed; mutate the graph.
 
-    let mapped_origin = ctor.mapped.clone();
-    let inner = ctor.inner.clone();
-    let env = ctor.env.clone();
-    let ctor_idx = ctor.op_idx;
-    let aggregate = ctor.aggregate;
-
-    if aggregate {
-        graph.blocks[emit_block].operations.retain(|op| {
-            !matches!(
-                &op.kind,
-                OpKind::FieldWrite { base, .. } if *base == mapped_origin
-            )
-        });
+    if let Some(ctor) = &ctor {
+        if ctor.aggregate {
+            graph.blocks[emit_block].operations.retain(|op| {
+                !matches!(
+                    &op.kind,
+                    OpKind::FieldWrite { base, .. } if *base == ctor.mapped
+                )
+            });
+        }
+        let ctor_idx = graph.blocks[emit_block]
+            .operations
+            .iter()
+            .position(|op| op.result.as_ref() == Some(&ctor.mapped))
+            .unwrap_or(ctor.op_idx);
+        graph.blocks[emit_block].operations.remove(ctor_idx);
     }
-    let ctor_idx = graph.blocks[emit_block]
-        .operations
-        .iter()
-        .position(|op| op.result.as_ref() == Some(&mapped_origin))
-        .unwrap_or(ctor_idx);
-    graph.blocks[emit_block].operations.remove(ctor_idx);
 
     // Drop the collect call and a trailing recast of its result. When
     // the constructor is in an earlier block, A is orphaned; validation
@@ -1849,7 +1864,8 @@ fn rewire_one_map_collect_site(
         .push(vec_new_call(out.clone(), site.rust_vec_kind));
     stamp_collect_rust_vec(&out, site);
 
-    let mut header_sources = vec![inner.clone(), env.clone(), out.clone()];
+    let mut header_sources = vec![inner.clone(), out.clone()];
+    header_sources.extend(env.clone());
     for v in &carried_at_emit {
         if !header_sources.contains(v) {
             header_sources.push(v.clone());
@@ -1872,9 +1888,7 @@ fn rewire_one_map_collect_site(
     switch_sources.extend(header_inputs.iter().cloned());
     let (switch_bb, switch_inputs) = graph.create_block_with_arg_vars(switch_sources.len());
     let opt_c = switch_inputs[0].clone();
-    let it_c = switch_inputs[1].clone();
-    let env_c = switch_inputs[2].clone();
-    let out_c = switch_inputs[3].clone();
+    let out_c = switch_inputs[2].clone();
     close_goto_mixed(
         graph,
         header,
@@ -1882,8 +1896,7 @@ fn rewire_one_map_collect_site(
         switch_sources.iter().cloned().map(LinkArg::Value).collect(),
     );
 
-    let mut body_sources = vec![opt_c.clone(), it_c.clone(), env_c.clone(), out_c.clone()];
-    body_sources.extend(switch_inputs.iter().skip(4).cloned());
+    let body_sources = switch_inputs.clone();
     let mut done_sources = Vec::with_capacity(1 + carried_at_emit.len());
     for v in &carried_at_emit {
         let idx = header_sources
@@ -1925,9 +1938,7 @@ fn rewire_one_map_collect_site(
     );
 
     let opt_b = body_inputs[0].clone();
-    let it_b = body_inputs[1].clone();
-    let env_b = body_inputs[2].clone();
-    let out_b = body_inputs[3].clone();
+    let out_b = body_inputs[2].clone();
     let payload = graph.alloc_value_var();
     graph.block_mut(body_bb).operations.push(SpaceOperation {
         result: Some(payload.clone()),
@@ -1939,12 +1950,14 @@ fn rewire_one_map_collect_site(
         },
     });
     let mapped_arg = Some(crate::front::result_exc::ClosureArgsItem {
-        value: payload,
+        value: payload.clone(),
         value_ty: site.payload_ty.clone(),
         class_root: site.payload_class_root.clone(),
         gc_mut_ref_root: site.gc_mut_ref_root.clone(),
     });
-    let call_result = if site.fn_item_ctor.is_some() || site.fn_item_segments.is_some() {
+    let call_result = if env.is_none() {
+        payload
+    } else if site.fn_item_ctor.is_some() || site.fn_item_segments.is_some() {
         crate::front::result_exc::emit_callable(
             graph,
             body_bb,
@@ -1961,26 +1974,42 @@ fn rewire_one_map_collect_site(
         emit_call_mut(
             graph,
             body_bb,
-            env_b.clone(),
+            body_inputs[3].clone(),
             mapped_arg,
             &site.call_once_owner,
             site.call_result_ty.clone(),
             &site.args_tuple_suffix,
         )?
     };
+    let pushed = match &site.rust_vec_word_field {
+        Some((field, ty)) => {
+            let word = graph.alloc_value_var();
+            graph.block_mut(body_bb).operations.push(SpaceOperation {
+                result: Some(word.clone()),
+                kind: OpKind::FieldRead {
+                    base: call_result,
+                    field: field.clone(),
+                    ty: ty.clone(),
+                    pure: false,
+                },
+            });
+            word
+        }
+        None => call_result,
+    };
     let push_result = graph.alloc_value_var();
     graph.block_mut(body_bb).operations.push(vec_push_call(
         push_result,
         out_b.clone(),
-        call_result,
+        pushed,
         site.rust_vec_kind,
     ));
-    let mut body_back: Vec<LinkArg> = vec![
-        LinkArg::Value(it_b),
-        LinkArg::Value(env_b),
-        LinkArg::Value(out_b),
-    ];
-    body_back.extend(body_inputs.iter().skip(4).cloned().map(LinkArg::Value));
+    let body_back: Vec<LinkArg> = body_inputs
+        .iter()
+        .skip(1)
+        .cloned()
+        .map(LinkArg::Value)
+        .collect();
     close_goto_mixed(graph, body_bb, header, body_back);
 
     let out_d = done_inputs[0].clone();
@@ -3252,7 +3281,7 @@ mod tests {
     }
 
     fn assert_enumerate_lowers_to_builtin(mut g: FunctionGraph, opt: Variable, item_ty: ValueType) {
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, item_ty.clone())]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, item_ty.clone())], None);
         assert_eq!(rewritten, 1, "the enumerate for-loop must fold");
         assert_eq!(
             count_calls(&g, is_enumerate_ctor_target),
@@ -3568,7 +3597,7 @@ mod tests {
             },
             true,
         );
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(rewritten, 1, "the enumerate for-loop must fold");
         assert_eq!(
             next_result_ty(&g),
@@ -3631,7 +3660,7 @@ mod tests {
             )
             .unwrap();
         g.set_return(n, Some(opt.clone()));
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))], None);
         assert_eq!(rewritten, 0, "non-list inner must decline");
         assert_eq!(
             count_calls(&g, is_enumerate_next_target),
@@ -3678,6 +3707,7 @@ mod tests {
             call_once_owner: "test::closure".into(),
             fn_item_segments: None,
             fn_item_ctor: None,
+            collects_items: false,
             payload_ty: ValueType::Int,
             payload_class_root: None,
             args_tuple_suffix: "<i64>".into(),
@@ -3685,6 +3715,7 @@ mod tests {
             call_result_ty: ValueType::Ref(None),
             inner_item_ty: ValueType::Int,
             rust_vec_kind: None,
+            rust_vec_word_field: None,
             rust_vec_header: None,
         }
     }
@@ -4038,7 +4069,7 @@ mod tests {
             1,
             "synthesized next on the inner iterator"
         );
-        let folded = rewire_next_call_sites(&mut g, &nexts);
+        let folded = rewire_next_call_sites(&mut g, &nexts, None);
         assert_eq!(folded, 1, "the synthesized next diamond must fold");
         assert_eq!(
             count_calls(&g, |t| matches!(
@@ -4342,7 +4373,7 @@ mod tests {
             originates_from_iter_op(&g, &next_arg.into_variable()),
             "Vec into_iter is a list-iterator origin"
         );
-        let folded = rewire_next_call_sites(&mut g, &nexts);
+        let folded = rewire_next_call_sites(&mut g, &nexts, None);
         assert_eq!(folded, 1, "the synthesized next diamond must fold");
         assert_eq!(
             count_calls(&g, |t| matches!(
@@ -4685,7 +4716,7 @@ mod tests {
         let some_id = g.blocks[some].id;
         g.blocks[some].operations.clear();
         g.set_return(some_id, None);
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(rewritten, 1, "an unread Some payload still folds");
         assert_eq!(
             next_result_ty(&g),
@@ -4772,7 +4803,7 @@ mod tests {
         g.block_mut(some_id).exits = vec![
             Link::new_mixed(vec![LinkArg::Value(carrier)], succ, None).with_prevblock(some_id),
         ];
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Str)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Str)], None);
         assert_eq!(rewritten, 0, "a live forward of the payload must decline");
         assert_eq!(count_calls(&g, is_enumerate_ctor_target), 1);
         assert_eq!(count_calls(&g, is_enumerate_marker), 0);
@@ -4822,7 +4853,7 @@ mod tests {
                 },
             },
         ];
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(rewritten, 1, "the aggregate enumerate folds");
         let ops = &g.blocks[n].operations;
         assert_eq!(ops.len(), 3, "{ops:#?}");
@@ -4863,7 +4894,7 @@ mod tests {
             },
             false,
         );
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(rewritten, 0, "a second reader must decline");
         assert_eq!(count_calls(&g, is_enumerate_ctor_target), 1);
         assert_eq!(count_calls(&g, is_enumerate_marker), 0);
@@ -4921,7 +4952,7 @@ mod tests {
         }
         prefix.append(&mut g.blocks[h].operations);
         g.blocks[h].operations = prefix;
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(rewritten, 1);
         let next_arg = g.blocks[h]
             .operations
@@ -4967,7 +4998,7 @@ mod tests {
         let (tail, _) = g.create_block_with_arg_vars(1);
         g.set_return(tail, None);
         g.set_goto(some_id, tail, vec![payload]);
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(rewritten, 0, "a forwarded tuple must decline");
         assert_eq!(count_calls(&g, is_enumerate_marker), 0);
     }
@@ -5009,7 +5040,7 @@ mod tests {
         g.block_mut(some_id).exits = vec![
             Link::new_mixed(vec![LinkArg::Value(carrier)], succ, None).with_prevblock(some_id),
         ];
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Str)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Str)], None);
         assert_eq!(rewritten, 0, "a merge successor must decline");
         assert_eq!(count_calls(&g, is_enumerate_ctor_target), 1);
     }
@@ -5047,7 +5078,7 @@ mod tests {
         g.block_mut(some_id).exits = vec![
             Link::new_mixed(vec![LinkArg::Value(carrier)], succ, None).with_prevblock(some_id),
         ];
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Str)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Str)], None);
         assert_eq!(
             rewritten, 0,
             "an exitswitch on the forwarded slot must decline"
@@ -5074,7 +5105,7 @@ mod tests {
                 }
             }
         }
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))], None);
         assert_eq!(rewritten, 0, "a non-__pos_0 payload use must decline");
         assert_eq!(
             count_calls(&g, is_enumerate_ctor_target),
@@ -5105,7 +5136,7 @@ mod tests {
             .expect("some arm");
         let carrier = g.blocks[some].inputargs[0].clone();
         g.blocks[some].exits[0].args.push(LinkArg::Value(carrier));
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))], None);
         assert_eq!(
             rewritten, 0,
             "forwarding the carrier beside __pos_0 must decline"
@@ -5141,7 +5172,7 @@ mod tests {
         g.set_return(tail, None);
         let some_id = g.blocks[some].id;
         g.set_goto(some_id, tail, vec![carrier]);
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))], None);
         assert_eq!(
             rewritten, 1,
             "a dead forward of the carrier must not decline"
@@ -6250,7 +6281,7 @@ mod tests {
         assert_eq!(rewrite_iterator_skip_calls(&mut g), 1);
         assert_operands_defined(&g);
         assert_skip_dest_same_as_iter(&g);
-        let folded = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let folded = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(folded, 1, "the skip for-loop next must fold");
         assert_operands_defined(&g);
         assert_eq!(adapter_yields(&g, &[10, 20, 30]), vec![30]);
@@ -6261,7 +6292,7 @@ mod tests {
         let (mut g, opt) = build_skip_for_loop(false, 10, false);
         assert_eq!(rewrite_iterator_skip_calls(&mut g), 1);
         assert_operands_defined(&g);
-        let folded = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let folded = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(folded, 1, "the skip for-loop next must fold");
         assert_eq!(adapter_yields(&g, &[10, 20, 30]), Vec::<i64>::new());
     }
@@ -6336,7 +6367,7 @@ mod tests {
             }),
             "the loop body writes fill"
         );
-        let folded = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let folded = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(folded, 1, "unpack skip for-loop next must fold");
         assert_operands_defined(&g);
         assert_eq!(
@@ -6458,7 +6489,7 @@ mod tests {
             }),
             "predicate closes with a bool early-exit"
         );
-        let folded = rewire_next_call_sites(&mut g, &nexts);
+        let folded = rewire_next_call_sites(&mut g, &nexts, None);
         assert_eq!(folded, 1, "the synthesized next diamond must fold");
         assert_eq!(
             count_calls(&g, |t| matches!(

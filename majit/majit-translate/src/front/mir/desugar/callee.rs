@@ -4781,9 +4781,9 @@ pub(in crate::front::mir) fn is_string_identity_call(llbc: &Llbc, call: &CallPay
         return true;
     }
     match np.rsplit("::").next() {
-        // A Rust-heap `String` receiver keeps the pre-existing `as_bytes`
-        // identity for len / eq / iteration consumers; its window conversion
-        // is a separate follow-up.
+        // A Rust-heap `String` receiver keeps the `as_bytes` identity for
+        // len / eq / iteration consumers; a window dest reads the words of
+        // its header (`lower_window_dest_call`).
         Some("as_bytes") => true,
         Some("bytes") if np.contains("str") => true,
         Some(leaf @ ("as_ref" | "as_str" | "as_str_unchecked" | "borrow")) => {

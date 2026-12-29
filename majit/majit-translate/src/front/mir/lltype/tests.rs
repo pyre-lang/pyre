@@ -38644,7 +38644,8 @@ fn string_return_identity_direct_to_string_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fd,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "direct to_string of &str is AbstractStringRepr.ll_str"
     );
@@ -38687,7 +38688,8 @@ fn string_return_identity_temp_forward_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fd,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "to_string forwarded through a temporary is still ll_str identity"
     );
@@ -38738,7 +38740,8 @@ fn string_return_identity_two_str_blocks_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fd,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "union of two STR returns is STR"
     );
@@ -38790,10 +38793,111 @@ fn string_return_identity_mixed_format_is_not_str() {
         !super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fd,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "a format! arm is a rust-heap String source"
     );
+}
+
+/// A `dont_look_inside` function that builds its `String` is only ever called
+/// as a residual call, which answers `STR`. A caller that returns it on one arm
+/// and `s.to_string()` on the other returns `STR` on both.
+#[test]
+fn string_return_identity_of_a_residual_builder_is_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let format = format_opaque(3, &string_ty);
+    let builder = string_identity_fun(
+        4,
+        "builder",
+        0,
+        vec![],
+        string_ty.clone(),
+        vec![interior_local(0, None, &string_ty)],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(3, vec![], interior_place(0, &string_ty), 1, 2, vec![]),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let caller = string_identity_fun(
+        2,
+        "caller",
+        2,
+        vec![recv.clone(), bool_ty.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+            interior_local(2, Some("flag"), &bool_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                serde_json::json!({
+                    "span": interior_span(),
+                    "kind": {"Switch": {
+                        "discr": interior_copy(interior_place(2, &bool_ty)),
+                        "targets": {"If": [1, 2]}
+                    }}
+                }),
+            ),
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(0, &string_ty), &recv, &str_ty, 3, 4),
+            ),
+            interior_bb(
+                vec![],
+                interior_call_with_types(4, vec![], interior_place(0, &string_ty), 3, 4, vec![]),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = string_return_dataflow_llbc_globals(
+        vec![caller, format, builder],
+        vec![look_inside_false_marker("builder")],
+    );
+    let residual = std::collections::HashSet::from(["builder".to_string()]);
+    for (name, looked_inside, expected) in [
+        ("builder", true, false),
+        ("caller", true, false),
+        ("builder", false, true),
+        ("caller", false, true),
+    ] {
+        let none = Default::default();
+        assert_eq!(
+            super::fun_decl_string_return_is_ll_str_identity(
+                &llbc,
+                fn_by_name(&llbc, name),
+                crate::ErrorCarrierSpec::default(),
+                if looked_inside { &none } else { &residual },
+            ),
+            expected,
+            "{name}, looked inside: {looked_inside}"
+        );
+    }
+
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("lower the residual builder fixture");
+    for name in ["builder", "caller"] {
+        let function = program
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("expected {name}"));
+        assert!(function.graph().return_is_str, "{name} returns Ptr(STR)");
+    }
+    let call_tys = lowered_call_result_tys(&program, "caller", "builder");
+    assert!(
+        !call_tys.is_empty() && call_tys.iter().all(|ty| matches!(ty, ValueType::Str)),
+        "the residual call is typed Ptr(STR): {call_tys:?}"
+    );
+    assert_wrap_residual_converts(&program, "caller", "builder");
 }
 
 /// `Result<String, E>` whose `Err` raises: `(name, returns STR)` for a body
@@ -39005,7 +39109,12 @@ fn string_return_identity_reads_the_ok_payload_of_a_raising_result() {
         vec![trait_impl],
     );
     let returns_str = |name: &str, spec| {
-        super::fun_decl_string_return_is_ll_str_identity(&llbc, fn_by_name(&llbc, name), spec)
+        super::fun_decl_string_return_is_ll_str_identity(
+            &llbc,
+            fn_by_name(&llbc, name),
+            spec,
+            &Default::default(),
+        )
     };
     let carrier = crate::ErrorCarrierSpec {
         carrier_path: "fixture::Carrier",
@@ -39113,7 +39222,8 @@ fn string_return_identity_wrapper_of_wrapper_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fn_by_name(&llbc, "via_temp"),
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "inner temp-forward is identity"
     );
@@ -39121,7 +39231,8 @@ fn string_return_identity_wrapper_of_wrapper_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fn_by_name(&llbc, "wrap"),
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "wrapper of identity is identity"
     );
@@ -39129,7 +39240,8 @@ fn string_return_identity_wrapper_of_wrapper_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fn_by_name(&llbc, "wrap2"),
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "wrapper of wrapper is identity"
     );
@@ -39194,7 +39306,8 @@ fn string_return_identity_residual_native_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             direct,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "body dataflow still sees ll_str identity"
     );
@@ -39202,7 +39315,8 @@ fn string_return_identity_residual_native_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fn_by_name(&llbc, "residual_wrap"),
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "wrapper of identity is identity"
     );
@@ -39333,7 +39447,8 @@ fn string_forwarder_all_str_callers_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fd,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "a private forwarder fed only STR actuals is STR"
     );
@@ -39382,7 +39497,8 @@ fn string_forwarder_one_not_str_caller_is_not_str() {
         !super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fd,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "a format! caller is a rust-heap String actual"
     );
@@ -39426,7 +39542,8 @@ fn string_forwarder_address_taken_is_not_str() {
         !super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fd,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "an address-taken forwarder keeps NotStr"
     );
@@ -39453,7 +39570,8 @@ fn string_forwarder_trait_impl_is_not_str() {
         !super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fd,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "a trait-impl forwarder keeps NotStr"
     );
@@ -39502,7 +39620,8 @@ fn string_return_elidable_identity_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             direct,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "body dataflow still sees ll_str identity"
     );
@@ -39510,7 +39629,8 @@ fn string_return_elidable_identity_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fn_by_name(&llbc, "elidable_wrap"),
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "wrapper of identity is identity"
     );
@@ -39576,7 +39696,8 @@ fn string_return_loop_without_unroll_safe_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             looping,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "looping identity body is ll_str"
     );
@@ -39584,7 +39705,8 @@ fn string_return_loop_without_unroll_safe_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc,
             fn_by_name(&llbc, "loop_wrap"),
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "wrapper of looping identity is identity"
     );
@@ -39640,7 +39762,8 @@ fn string_return_loop_without_unroll_safe_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc_safe,
             looping_safe,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "unroll_safe looping identity is ll_str"
     );
@@ -39648,7 +39771,8 @@ fn string_return_loop_without_unroll_safe_is_str() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc_safe,
             fn_by_name(&llbc_safe, "loop_safe_wrap"),
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "wrapper of an unroll_safe looping identity is identity"
     );
@@ -39722,7 +39846,8 @@ fn string_return_solver_first_visit_schedules_uninit_successors() {
         super::fun_decl_string_return_is_ll_str_identity(
             &llbc_zero,
             zero,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "zero-arg goto successor with to_string is ll_str identity"
     );
@@ -39767,7 +39892,8 @@ fn string_return_solver_first_visit_schedules_uninit_successors() {
         !super::fun_decl_string_return_is_ll_str_identity(
             &llbc_conflict,
             conflict,
-            crate::ErrorCarrierSpec::default()
+            crate::ErrorCarrierSpec::default(),
+            &Default::default()
         ),
         "StorageDead-cleared path still reaches the rust-heap format! return"
     );
@@ -39829,7 +39955,7 @@ fn collect_string_return_identity(llbc: &Llbc, syntactic: bool) -> Vec<String> {
         let hit = if syntactic {
             syntactic_string_return_is_ll_str_identity(llbc, fd)
         } else {
-            super::fun_decl_string_return_is_ll_str_identity(llbc, fd, carrier)
+            super::fun_decl_string_return_is_ll_str_identity(llbc, fd, carrier, &Default::default())
         };
         if hit {
             names.push(fd.item_meta.name_path_str().to_string());
@@ -39908,6 +40034,7 @@ fn string_return_identity_production_is_superset_of_syntactic() {
                     llbc,
                     fd,
                     crate::ErrorCarrierSpec::default(),
+                    &Default::default(),
                 ) {
                     continue;
                 }

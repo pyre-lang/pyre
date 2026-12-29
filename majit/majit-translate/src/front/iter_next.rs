@@ -66,6 +66,7 @@ use crate::front::result_exc::{
     assert_block_pure_besides, assert_single_pred, back_substitute, collapse_pos0_read,
     field_read_named_of_image, follow_single_exit, op_operand_vars, split_diamond_exits,
 };
+use crate::front::wtf8_nth::NthPayload;
 use crate::model::{
     BlockId, CallTarget, ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind,
     SpaceOperation, ValueType,
@@ -331,11 +332,26 @@ fn utf8_iter_probe(op: &SpaceOperation) -> Option<Variable> {
             target: CallTarget::FunctionPath { segments, .. },
             args,
             ..
-        } if segments.len() == 1 && segments[0] == crate::runtime_names::shims::UTF8_ITER => {
+        } if segments.len() == 1
+            && (segments[0] == crate::runtime_names::shims::UTF8_ITER
+                || segments[0] == crate::runtime_names::shims::WTF8_ITER) =>
+        {
             args.first().cloned().map(LinkArg::into_variable)
         }
         _ => None,
     }
+}
+
+/// [`utf8_iter_probe`] for `Wtf8::code_points` alone.
+fn wtf8_iter_probe(op: &SpaceOperation) -> Option<()> {
+    matches!(
+        &op.kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.len() == 1 && segments[0] == crate::runtime_names::shims::WTF8_ITER
+    )
+    .then_some(())
 }
 
 /// The container an `iter` op constructed `var` over, when the backward walk
@@ -343,8 +359,9 @@ fn utf8_iter_probe(op: &SpaceOperation) -> Option<Variable> {
 /// discarded; [`iter_next_item_type`] needs it, because the container is the
 /// only thing that separates the two iterator reprs.
 ///
-/// `__majit_utf8iter(s)` is the `str::chars` constructor (`Utf8StringIterator`);
-/// it is not a slice `iter`, so the probe is a sibling of [`iter_probe`]
+/// `__majit_utf8iter(s)` is the `str::chars` constructor (`Utf8StringIterator`)
+/// and `__majit_wtf8iter(s)` the `Wtf8::code_points` one;
+/// neither is a slice `iter`, so the probe is a sibling of [`iter_probe`]
 /// rather than an extension of [`is_iter_op_segments`].
 pub(crate) fn iter_op_container_with(
     graph: &FunctionGraph,
@@ -641,6 +658,11 @@ fn iter_next_item_type(
     if over_a_range {
         return ValueType::Int;
     }
+    // `Utf8StringIterator.next` hands back the integer code point; the
+    // recorded `CodePoint` is built from it on the Some edge.
+    if walk_back_with(graph, edges, iterator, wtf8_iter_probe).is_some() {
+        return ValueType::Int;
+    }
     match recorded {
         // `rlist.py ll_listnext` hands back the list's item repr.  The
         // classdef is dropped: a `Ref(Some(root))` would seed a different
@@ -859,6 +881,7 @@ fn residual_slice_iter_next_sites(
 pub(crate) fn rewire_next_call_sites(
     graph: &mut FunctionGraph,
     sites: &[(Variable, ValueType)],
+    code_point: Option<&NthPayload>,
 ) -> usize {
     // Trait-impl `Iter::next` may miss the Option recording gate; pick up
     // the residual by owner + Iterator-impl shape before the rewrite loop.
@@ -873,7 +896,14 @@ pub(crate) fn rewire_next_call_sites(
     let mut rewritten = 0;
     for (opt, recorded_item_ty) in &pending {
         let mut mutated = false;
-        match rewire_one_next_site(graph, &edges, opt, recorded_item_ty, &mut mutated) {
+        match rewire_one_next_site(
+            graph,
+            &edges,
+            opt,
+            recorded_item_ty,
+            code_point,
+            &mut mutated,
+        ) {
             Ok(()) => rewritten += 1,
             Err(reason) => {
                 // Leave the residual `next` call; the unregistered callee
@@ -1371,6 +1401,7 @@ fn rewire_one_next_site(
     edges: &BackEdges,
     opt: &Variable,
     recorded_item_ty: &ValueType,
+    code_point: Option<&NthPayload>,
     mutated: &mut bool,
 ) -> Result<(), String> {
     let name = graph.name.clone();
@@ -1453,6 +1484,16 @@ fn rewire_one_next_site(
     // stays last on A (`LastException`); the wrap sits on a forwarding
     // successor.
     let from_utf8 = walk_back_with(graph, edges, &next_iter, utf8_iter_probe).is_some();
+    // `Wtf8CodePoints::next` yields a `CodePoint`, an instance around the
+    // same integer.
+    let code_point = if walk_back_with(graph, edges, &next_iter, wtf8_iter_probe).is_some() {
+        if enumerate_site.is_some() {
+            return Err(format!("{name}: enumerate over code points is not lowered"));
+        }
+        Some(code_point.ok_or_else(|| format!("{name}: `CodePoint` has no known field"))?)
+    } else {
+        None
+    };
 
     // A's single exit → C (the Option discriminant switch).  Unlike the
     // Result `?` diamond there is no intervening `branch()` block.
@@ -1907,6 +1948,10 @@ fn rewire_one_next_site(
         }
     }
 
+    if code_point.is_some() && !aggregate_payload {
+        return Err(format!("{name}: `Option<CodePoint>` is not tagged"));
+    }
+
     // All structural validation passed; mutate the graph.
     *mutated = true;
 
@@ -2027,7 +2072,13 @@ fn rewire_one_next_site(
         let n = graph.blocks[some_target.0].inputargs.len();
         if pos < n {
             let (wrap_bb, wrap_inputs) = graph.create_block_with_arg_vars(n);
-            let ch = crate::front::mir::push_unichr(graph, wrap_bb, wrap_inputs[pos].clone());
+            let raw = wrap_inputs[pos].clone();
+            let ch = match code_point {
+                Some(payload) => {
+                    crate::front::wtf8_nth::emit_nth_payload(graph, wrap_bb, raw, payload)
+                }
+                None => crate::front::mir::push_unichr(graph, wrap_bb, raw),
+            };
             let wrap_args: Vec<LinkArg> = wrap_inputs
                 .iter()
                 .enumerate()
@@ -2421,7 +2472,7 @@ mod tests {
             ),
         ] {
             let (mut g, raw) = recast_tailed_slice_loop(name, target);
-            let rewritten = rewire_next_call_sites(&mut g, &[(raw, ValueType::Ref(None))]);
+            let rewritten = rewire_next_call_sites(&mut g, &[(raw, ValueType::Ref(None))], None);
             assert_eq!(rewritten, 1, "{name}: the recast-tailed for-loop must fold");
             assert_eq!(
                 residual_slice_iter_next_count(&g),
@@ -2448,7 +2499,7 @@ mod tests {
             graph_has_residual_slice_iter_next(&g),
             "opaque-dest trait-impl Iter::next is still a residual site"
         );
-        let rewritten = rewire_next_call_sites(&mut g, &[]);
+        let rewritten = rewire_next_call_sites(&mut g, &[], None);
         assert_eq!(rewritten, 1, "unrecorded trait-impl Iter::next must fold");
         assert_eq!(
             residual_slice_iter_next_count(&g),
@@ -2564,7 +2615,8 @@ mod tests {
             !graph_has_residual_slice_iter_next(&g),
             "non-slice trait-impl next is not a slice Iter residual"
         );
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt.clone(), ValueType::Ref(None))]);
+        let rewritten =
+            rewire_next_call_sites(&mut g, &[(opt.clone(), ValueType::Ref(None))], None);
         assert_eq!(rewritten, 0, "non-slice Iterator::next must stay residual");
         assert_eq!(native_iter_next_count(&g), 0);
         let residual = g
@@ -2701,7 +2753,7 @@ mod tests {
             }
         };
         let rewritten = |(mut g, opt): (FunctionGraph, Variable)| {
-            rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)])
+            rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None)
         };
         assert_eq!(rewritten(slice_iter_next_niche_graph(cast(0))), 1);
         assert_eq!(rewritten(slice_iter_next_niche_graph(cast(8))), 0);
@@ -2730,7 +2782,7 @@ mod tests {
                     none
                 }
             });
-            let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))]);
+            let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))], None);
             assert_eq!(
                 rewritten, 1,
                 "recast_none={recast_none}: ConstNone + is_ niche must fold"
@@ -2951,7 +3003,7 @@ mod tests {
             .with_prevblock(c),
         ];
 
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(rewritten, 1, "while-let Some over chars() must fold");
         let residual_chars_next = g
             .blocks
@@ -3187,7 +3239,7 @@ mod tests {
             .with_prevblock(c),
         ];
 
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(rewritten, 1, "match next() with a payload guard must fold");
         assert_eq!(
             residual_iterator_next_count(&g),
@@ -3389,7 +3441,7 @@ mod tests {
         ];
 
         let before = g.clone();
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(rewritten, 0, "mixed Some-arm Option join must decline");
         assert_eq!(
             g, before,
@@ -3449,7 +3501,7 @@ mod tests {
             .with_prevblock(some_t),
         ];
 
-        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
         assert_eq!(rewritten, 1, "uniform Some-arm Option join must fold");
         assert_eq!(
             residual_iterator_next_count(&g),

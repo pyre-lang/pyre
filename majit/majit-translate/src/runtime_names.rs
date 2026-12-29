@@ -120,6 +120,10 @@ pub(crate) mod shims {
     /// `str::chars()`: the front respells `s.chars()` as `__majit_utf8iter(s)`,
     /// the translator-synthesised `Utf8StringIterator` (`rutf8.py`).
     pub(crate) const UTF8_ITER: &str = "__majit_utf8iter";
+    /// `Wtf8::code_points()`: the same `Utf8StringIterator`. Its item is a
+    /// `CodePoint` rather than a `char`, so the front wraps the integer
+    /// `next` yields differently.
+    pub(crate) const WTF8_ITER: &str = "__majit_wtf8iter";
     /// `String::push(c)` / `Wtf8Buf::push(c)`: a code point becomes a
     /// one-code-point UTF-8 string via `rutf8.unichr_as_utf8`
     /// (`allow_surrogates=True`).

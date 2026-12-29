@@ -18,6 +18,8 @@ The surrogate is built with ``chr`` rather than a literal escape so that the
 string really is a lone surrogate at runtime and not a source-level artefact.
 """
 
+import sys
+
 LONE = chr(0xD800)
 
 
@@ -61,5 +63,38 @@ for label, call in [
 # ... and an ordinary unrecognised spelling still reports the same thing, so
 # the two arms have not drifted apart.
 assert rejects(lambda: (1).to_bytes(2, "middle")) == EXPECTED
+
+# Text with a lone surrogate is no number: the parser's own ValueError shows the
+# source.  pypy3 raises UnicodeEncodeError for float() and complex().
+if sys.implementation.name != "pypy":
+    for fn, text, message in [
+        (int, LONE, "invalid literal for int() with base 10: '\\ud800'"),
+        (float, LONE, "could not convert string to float: '\\ud800'"),
+        (float, "1" + LONE, "could not convert string to float: '1\\ud800'"),
+        (float, "\u0661.5" + LONE, "could not convert string to float: '\u0661.5\\ud800'"),
+        (complex, "1" + LONE, "complex() arg is a malformed string"),
+        (complex, "1_" + LONE, "could not convert string to complex: '1_\\ud800'"),
+    ]:
+        try:
+            fn(text)
+        except ValueError as exc:
+            assert type(exc) is ValueError, type(exc)
+            assert str(exc) == message, ascii(str(exc))
+        else:
+            raise AssertionError(f"{fn.__name__} accepted {ascii(text)}")
+
+
+# A traced conversion reads the same text: ASCII text is used as it is, other
+# digits are normalized first.
+def convert_in_a_hot_loop(ascii_text, digits):
+    for _ in range(3000):
+        assert int(ascii_text, 16) == 0x15
+        assert int(digits, 16) == 0x15
+        assert int(ascii_text) == int(digits) == 15
+        assert float(ascii_text) == float(digits) == 15.0
+        assert complex(ascii_text) == complex(digits) == 15
+
+
+convert_in_a_hot_loop("15", "1\u0665")
 
 print("OK")

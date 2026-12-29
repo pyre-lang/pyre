@@ -752,6 +752,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// place the element's kind is still readable, since the fold's op
     /// carries the iterator and not the container's item type.
     pub(in crate::front::mir) next_call_results: Vec<(Variable, ValueType)>,
+    /// How a `Wtf8CodePoints` item is built from the integer code point.
+    /// Every such iterator has the one item type `CodePoint`.
+    pub(in crate::front::mir) code_point_payload: Option<crate::front::wtf8_nth::NthPayload>,
     /// `Map::collect` construction sites recorded for the loop rewrite
     /// `front::iter_adapter` synthesizes before the `next`-diamond runs
     /// (see [`crate::front::iter_adapter::MapCollectSite`]).
@@ -3213,6 +3216,7 @@ impl<'a> Lowering<'a> {
             carrier_combinator_sites: Vec::new(),
             result_map_err_sites: Vec::new(),
             next_call_results: Vec::new(),
+            code_point_payload: None,
             map_collect_sites: Vec::new(),
             iterator_any_sites: Vec::new(),
             iterator_find_sites: Vec::new(),

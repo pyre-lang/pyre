@@ -7386,7 +7386,9 @@ impl SemanticFunctionHeader {
         // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`). Keep
         // `return_class_root` as the rust-heap header so that conversion
         // can tell native `String` from an already-STR `Utf8Str*` residual.
-        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd, error_carrier) {
+        if !return_is_str
+            && fun_decl_string_return_is_ll_str_identity(llbc, fd, error_carrier, dont_look_inside)
+        {
             return_is_str = true;
         }
         // The funcobj's own `_jit_*_` attributes: `graph.func` carries them
@@ -13984,7 +13986,12 @@ fn lower_unstructured_body(
         // header. Keep `return_class_root` so residual conversion can
         // prove the native ABI is rust-heap `String`.
         if !lo.graph.return_is_str
-            && fun_decl_string_return_is_ll_str_identity(llbc, fd, static_addrs.error_carrier)
+            && fun_decl_string_return_is_ll_str_identity(
+                llbc,
+                fd,
+                static_addrs.error_carrier,
+                dont_look_inside,
+            )
         {
             lo.graph.return_is_str = true;
         }
@@ -14531,7 +14538,11 @@ fn lower_unstructured_body(
         let next_rewritten = if lo.next_call_results.is_empty() && !residual_slice_iter_next {
             0
         } else {
-            crate::front::iter_next::rewire_next_call_sites(&mut lo.graph, &lo.next_call_results)
+            crate::front::iter_next::rewire_next_call_sites(
+                &mut lo.graph,
+                &lo.next_call_results,
+                lo.code_point_payload.as_ref(),
+            )
         };
         // The checked-arith rewrite (`front::checked_arith`) runs on the
         // same simplified graph as the `next`-diamond rewrite: the Option

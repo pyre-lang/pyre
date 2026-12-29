@@ -657,6 +657,7 @@ impl<'a> Lowering<'a> {
                 self.llbc,
                 fd,
                 self.static_addrs.error_carrier,
+                self.dont_look_inside,
             )
         });
         let string_return_is_ll_str =
@@ -9400,10 +9401,11 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                // `Wtf8::code_points` is the string itself. `Iterator::count`
-                // on that iterator is `Wtf8CodePoints::count`, one integer,
-                // not an iterator object: `rutf8.codepoints_in_utf8` with
-                // the same defaults as upstream (`start=0, end=sys.maxint`).
+                // `Wtf8::code_points` constructs `rutf8.Utf8StringIterator`,
+                // like `str::chars` above. A single `count` or `nth` needs no
+                // iterator object: there the dest is the string itself, and
+                // `count` is `rutf8.codepoints_in_utf8` with the same defaults
+                // as upstream (`start=0, end=sys.maxint`).
                 if args.len() == 1
                     && (call_path_ends_with(&segments, &["Wtf8", "code_points"])
                         || call_path_ends_with(
@@ -9411,7 +9413,31 @@ impl<'a> Lowering<'a> {
                             &["rustpython_wtf8", "Wtf8", "code_points"],
                         ))
                 {
-                    self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
+                    if code_points_feed_one_index_call(self.body, self.llbc, dest_local) {
+                        self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
+                    } else {
+                        let res = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(res.clone()),
+                            kind: OpKind::Call {
+                                target: CallTarget::FunctionPath {
+                                    segments: vec![
+                                        crate::runtime_names::shims::WTF8_ITER.to_string(),
+                                    ],
+                                    resolved_path: None,
+                                    fun_decl_id: None,
+                                    generic_rust_args: Vec::new(),
+                                    specialization: crate::parse::GraphSpecialization::Regular,
+                                    is_closure_body: false,
+                                },
+                                args: crate::model::call_args(vec![args[0].clone()]),
+                                result_ty: ValueType::Ref(None),
+                            },
+                        });
+                        self.local_var[dest_local] = Some(LocalValue::One(res));
+                    }
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
                     self.graph.set_goto(bb_id, target_bb, link_args);
@@ -9420,6 +9446,9 @@ impl<'a> Lowering<'a> {
                 if args.len() == 1
                     && call_template_leaf(&segments) == Some("count")
                     && segments.iter().any(|seg| seg.contains("Wtf8CodePoints"))
+                    && arg_locals.first().copied().flatten().is_some_and(|local| {
+                        local_is_code_points_string(self.body, self.llbc, local)
+                    })
                 {
                     let start = self
                         .graph
@@ -9456,8 +9485,8 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                // `Wtf8CodePoints::nth(s, n)` — receiver already aliased to
-                // the string by the `code_points` arm. `unicodeobject.py`
+                // `Wtf8CodePoints::nth(s, n)` — receiver aliased to the
+                // string by the `code_points` arm. `unicodeobject.py`
                 // `_index_to_byte` without index storage: the minted
                 // helper steps with `rutf8.py` `next_codepoint_pos` then
                 // `codepoint_at_pos`. Dest `Option` is the same tagged
@@ -9466,6 +9495,9 @@ impl<'a> Lowering<'a> {
                 if args.len() == 2
                     && call_template_leaf(&segments) == Some("nth")
                     && segments.iter().any(|seg| seg.contains("Wtf8CodePoints"))
+                    && arg_locals.first().copied().flatten().is_some_and(|local| {
+                        local_is_code_points_string(self.body, self.llbc, local)
+                    })
                     && self.try_lower_wtf8_code_points_nth(
                         mir_bb,
                         &args,
@@ -12044,6 +12076,14 @@ impl<'a> Lowering<'a> {
                 })
                 .map(|ty| self.value_type_of(&ty))
                 .unwrap_or(ValueType::Ref(None));
+            if first_arg_ty
+                .as_ref()
+                .is_some_and(|ty| self.tyref_is_code_point_iter(ty))
+                && let Some(item) =
+                    crate::front::result_exc::tyref_option_payload(&call.dest.ty, self.llbc)
+            {
+                self.note_code_point_item(&item);
+            }
             self.next_call_results.push((result_var.clone(), item_ty));
         }
         // Capture `RangeInclusive::new(lo, hi)` over an integer element so
@@ -12129,9 +12169,7 @@ impl<'a> Lowering<'a> {
                     Some(ty) => ty,
                     None => i_ty,
                 };
-                let item_tyref = self
-                    .tyref_adt_type_arg(&iter_ty, 0)
-                    .unwrap_or_else(|| clone_tyref(&iter_ty));
+                let item_tyref = self.iterator_item_tyref(&iter_ty, &f_ty);
                 let payload_ty = self.value_type_of(&item_tyref);
                 let payload_class_root = enum_payload_instance_class_root(
                     &item_tyref,
@@ -12164,8 +12202,9 @@ impl<'a> Lowering<'a> {
                         &self.struct_layouts,
                     )
                 });
+                let rust_vec_word_field = self.rust_vec_item_word_field(&call.dest.ty);
                 let call_result_ty = match rust_vec_item_spelling.as_deref() {
-                    Some("usize" | "u64") => ValueType::Unsigned,
+                    Some("usize" | "u64") if rust_vec_word_field.is_none() => ValueType::Unsigned,
                     _ => self.value_type_of(&elem_tyref),
                 };
                 self.map_collect_sites
@@ -12174,6 +12213,7 @@ impl<'a> Lowering<'a> {
                         call_once_owner,
                         fn_item_segments,
                         fn_item_ctor,
+                        collects_items: false,
                         payload_ty: payload_ty.clone(),
                         payload_class_root,
                         args_tuple_suffix,
@@ -12181,9 +12221,54 @@ impl<'a> Lowering<'a> {
                         call_result_ty,
                         inner_item_ty: payload_ty,
                         rust_vec_kind,
+                        rust_vec_word_field,
                         rust_vec_header,
                     });
             }
+        }
+        // `s.code_points().collect::<Vec<CodePoint>>()`: the same loop with
+        // no callable. The `Vec` element is the iterator's item.
+        if let OpKind::Call { target, args, .. } = &op_kind
+            && args.len() == 1
+            && crate::front::iter_adapter::is_map_collect_target(target)
+            && tyref_is_vec_value(&call.dest.ty, self.llbc)
+            && first_arg_ty
+                .as_ref()
+                .is_some_and(|ty| self.tyref_is_code_point_iter(ty))
+            && let Some(item_tyref) = self.tyref_adt_type_arg(&call.dest.ty, 0)
+        {
+            self.note_code_point_item(&item_tyref);
+            let payload_ty = self.value_type_of(&item_tyref);
+            let rust_vec_kind = tyref_rust_vec_item_kind(&call.dest.ty, self.llbc);
+            let rust_vec_header = rust_vec_kind.map(|kind| {
+                rust_vec_header_lltype(
+                    kind,
+                    tyref_rust_vec_item_spelling(&call.dest.ty, self.llbc).as_deref(),
+                    self.struct_fields,
+                    &self.struct_layouts,
+                )
+            });
+            self.map_collect_sites
+                .push(crate::front::iter_adapter::MapCollectSite {
+                    result_var: result_var.clone(),
+                    call_once_owner: String::new(),
+                    fn_item_segments: None,
+                    fn_item_ctor: None,
+                    collects_items: true,
+                    payload_ty: payload_ty.clone(),
+                    payload_class_root: enum_payload_instance_class_root(
+                        &item_tyref,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                    ),
+                    args_tuple_suffix: String::new(),
+                    gc_mut_ref_root: None,
+                    call_result_ty: payload_ty.clone(),
+                    inner_item_ty: payload_ty,
+                    rust_vec_kind,
+                    rust_vec_word_field: self.rust_vec_item_word_field(&call.dest.ty),
+                    rust_vec_header,
+                });
         }
         // Capture `Iterator::any(it, f)` / `Iterator::all(it, f)` at the
         // construction site, where
@@ -12217,9 +12302,7 @@ impl<'a> Lowering<'a> {
                     Some(ty) => ty,
                     None => recv_ty.clone(),
                 };
-                let item_tyref = self
-                    .tyref_adt_type_arg(&iter_ty, 0)
-                    .unwrap_or_else(|| clone_tyref(&iter_ty));
+                let item_tyref = self.iterator_item_tyref(&iter_ty, pred_ty);
                 let payload_ty = tyref_to_value_type_with(
                     &item_tyref,
                     self.llbc,
@@ -12288,9 +12371,17 @@ impl<'a> Lowering<'a> {
                     Some(ty) => ty,
                     None => recv_ty.clone(),
                 };
-                let item_tyref = self
-                    .tyref_adt_type_arg(&iter_ty, 0)
-                    .unwrap_or_else(|| clone_tyref(&iter_ty));
+                let item_tyref = self.iterator_item_tyref(&iter_ty, pred_ty);
+                // `find`'s predicate takes `&I::Item`. An item read from the
+                // iterator's own type argument is `I::Item` already.
+                let item_tyref = if find_kind == crate::front::iter_adapter::IteratorFindKind::Find
+                    && self.tyref_adt_type_arg(&iter_ty, 0).is_none()
+                {
+                    self.tyref_peel_ref_to_pointee(&item_tyref)
+                        .unwrap_or(item_tyref)
+                } else {
+                    item_tyref
+                };
                 let payload_ty = tyref_to_value_type_with(
                     &item_tyref,
                     self.llbc,
@@ -12372,9 +12463,7 @@ impl<'a> Lowering<'a> {
                         Some(ty) => ty,
                         None => recv_ty.clone(),
                     };
-                    let item_tyref = self
-                        .tyref_adt_type_arg(&iter_ty, 0)
-                        .unwrap_or_else(|| clone_tyref(&iter_ty));
+                    let item_tyref = self.iterator_item_tyref(&iter_ty, pred_ty);
                     let payload_ty = tyref_to_value_type_with(
                         &item_tyref,
                         self.llbc,
@@ -15597,9 +15686,44 @@ impl Lowering<'_> {
         if !matches!(payload_ty, ValueType::Ref(_)) {
             return Some(crate::front::wtf8_nth::NthPayload::Word);
         }
-        let inner = self.tyref_adt_type_arg(dest_ty, 0)?;
+        self.code_point_shape(&self.tyref_adt_type_arg(dest_ty, 0)?)
+    }
+
+    /// Whether `ty` is `Wtf8CodePoints`, by value or behind a reference.
+    fn tyref_is_code_point_iter(&self, ty: &TyRef) -> bool {
+        adt_path_of_tyref(ty, self.llbc)
+            .or_else(|| self.tyref_ref_adt_path(ty))
+            .is_some_and(|path| is_wtf8_code_points_path(&path))
+    }
+
+    fn note_code_point_item(&mut self, item: &TyRef) {
+        if self.code_point_payload.is_none() {
+            self.code_point_payload = self.code_point_shape(item);
+        }
+    }
+
+    /// `I::Item` of the iterator `iter_ty` consumed by the callable `f_ty`
+    /// (a closure or a function item that takes `I::Item`). An iterator
+    /// with no type argument (`Chars`, `Wtf8CodePoints`) names its item
+    /// only in the callable's signature.
+    fn iterator_item_tyref(&mut self, iter_ty: &TyRef, f_ty: &TyRef) -> TyRef {
+        if let Some(item) = self.tyref_adt_type_arg(iter_ty, 0) {
+            return item;
+        }
+        let item = crate::front::mir::std_call::callable_item_tyref(f_ty, self.llbc);
+        if self.tyref_is_code_point_iter(iter_ty)
+            && let Some(item) = &item
+        {
+            self.note_code_point_item(item);
+        }
+        item.unwrap_or_else(|| clone_tyref(iter_ty))
+    }
+
+    /// The struct built around an integer code point; see
+    /// [`Self::nth_payload_shape`].
+    fn code_point_shape(&self, inner: &TyRef) -> Option<crate::front::wtf8_nth::NthPayload> {
         let node =
-            tyref_node(&inner, self.llbc).and_then(|n| strip_ty_indirections(n, self.llbc))?;
+            tyref_node(inner, self.llbc).and_then(|n| strip_ty_indirections(n, self.llbc))?;
         if node.as_object().is_some_and(|obj| {
             obj.contains_key("Scalar") || obj.contains_key("Ref") || obj.contains_key("RawPtr")
         }) {

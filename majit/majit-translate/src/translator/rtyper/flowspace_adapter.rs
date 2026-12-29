@@ -3873,7 +3873,7 @@ fn function_path_builtin_shim(segments: &[String]) -> Option<&'static str> {
         Some("enumerate")
     } else if leaf == shims::CHR {
         Some("chr")
-    } else if leaf == shims::UTF8_ITER {
+    } else if leaf == shims::UTF8_ITER || leaf == shims::WTF8_ITER {
         Some("utf8iter")
     } else if leaf == shims::UNICHAR_AS_UTF8 {
         Some("unichr_as_utf8")
@@ -5197,6 +5197,19 @@ pub fn translate_op(
                 result,
             ));
             Ok(ops)
+        }
+        // The length row of a tuple's pair-slice item: the item is one value
+        // of the `SomeTuple` (`rtuple.py` `TupleRepr.getitem_internal`), so
+        // its length is read off that item.
+        OpKind::FieldRead { field, .. } if shaped_tuple_pair_len_item(field).is_some() => {
+            let mut read_len = op.clone();
+            let OpKind::FieldRead { field: len, .. } = &mut read_len.kind else {
+                unreachable!("matched a FieldRead")
+            };
+            if let Some(item) = shaped_tuple_pair_len_item(field) {
+                *len = item;
+            }
+            translate_op(&read_len, value_map, call_registry)
         }
         OpKind::FieldRead {
             base, field, ty, ..
@@ -8645,6 +8658,21 @@ fn shaped_tuple_item_index(field: &crate::model::FieldDescriptor) -> Option<i64>
         .name
         .strip_prefix("__pos_")
         .and_then(|n| n.parse::<i64>().ok())
+}
+
+/// The `FatLen` read of tuple item `__pos_N` when `field` is that item's
+/// length row `__pos_N.len` (`pair_len_field_name`). `None` for any other
+/// field.
+fn shaped_tuple_pair_len_item(
+    field: &crate::model::FieldDescriptor,
+) -> Option<crate::model::FieldDescriptor> {
+    if field.vec_part.is_some() {
+        return None;
+    }
+    let mut item = field.clone();
+    item.name = field.name.strip_suffix(".len")?.to_string();
+    shaped_tuple_item_index(&item)?;
+    Some(item.with_vec_part(crate::model::VecFieldPart::FatLen))
 }
 
 /// `rlist.py` `ll_items`: the buffer and capacity parts of a Vec header are
@@ -19660,6 +19688,26 @@ mod tests {
             "slice tuple item FatLen: {translated:?}"
         );
         assert_eq!(getitem_index(&translated[0]), 1);
+    }
+
+    /// The harvested length row of a pair-slice item reads the length of
+    /// the selected item; the length row of a struct field stays the
+    /// attribute of its own.
+    #[test]
+    fn translate_op_tuple_item_pair_len_row_reads_the_item() {
+        let registry = call_registry_with_live_struct_fields();
+        for (owner, second) in [
+            ("Tuple<usize,&[usize]>", "len"),
+            ("Tuple<u64,&[u32]>", "getitem"),
+        ] {
+            let field = crate::model::FieldDescriptor::new("__pos_1.len", Some(owner.into()));
+            let translated = translate_field_read(field, ValueType::Int, &registry);
+            let names: Vec<&str> = translated.iter().map(|op| op.opname.as_str()).collect();
+            assert_eq!(names, vec!["getitem", second], "{owner}: {translated:?}");
+            assert_eq!(getitem_index(&translated[0]), 1);
+        }
+        let field = crate::model::FieldDescriptor::new("items.len", Some("Holder".into()));
+        assert!(super::shaped_tuple_pair_len_item(&field).is_none());
     }
 
     #[test]
