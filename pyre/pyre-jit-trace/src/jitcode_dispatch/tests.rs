@@ -32514,6 +32514,31 @@ fn a_level_resuming_on_an_abort_op_may_stop_the_blackhole() {
         "resume on the abort op itself stops the blackhole"
     );
 
+    let mut delayed_abort = live();
+    delayed_abort.extend(int_copy_reg(0, 0));
+    delayed_abort.extend(live());
+    delayed_abort.extend(abort_op());
+    let mut delayed_starts = Vec::new();
+    let mut delayed_pc = 0;
+    while let Some(op) = decode_op_at(&delayed_abort, delayed_pc) {
+        delayed_starts.push(delayed_pc);
+        delayed_pc = op.next_pc;
+    }
+    let delayed_frame = {
+        let runtime_jc = majit_metainterp::jitcode::JitCode::new("abort-after-int-copy");
+        runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code: delayed_abort,
+            startpoints: Some(delayed_starts.into_iter().collect()),
+            c_num_regs_i: 1,
+            ..Default::default()
+        });
+        majit_metainterp::MIFrame::new(std::sync::Arc::new(runtime_jc), 0)
+    };
+    assert!(
+        super::level_may_stop_blackhole(&delayed_frame, false, None),
+        "an abort some ops after the resume point stops the blackhole"
+    );
+
     let mut ret_code = live();
     let ret_pc = ret_code.len();
     ret_code.extend(void_return());

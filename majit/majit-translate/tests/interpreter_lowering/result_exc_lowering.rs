@@ -5917,16 +5917,32 @@ fn exception_kind_str_wtf8_annotates_dest_typed_str_null() {
 /// `jtransform.py` `rewrite_op_getfield` refuses.
 #[test]
 fn closure_argument_tuple_of_a_str_pointer_is_a_gc_owner() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let graph = lower_function(
-        llbc,
-        "pyre_object::celldict::<Impl>::setitem_str_cell_known_inner::<Impl>::call_once",
-    )
-    .expect("lower the key_block closure");
+    use majit_translate::model::FieldDescriptor;
+    use majit_translate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+    let owner = "Tuple<*mut unicodeobject::Utf8Str>";
+    let mut graph = FunctionGraph::new("call_once");
+    let args = graph.alloc_value_var();
+    graph.push_inputarg_var(graph.startblock, args.clone());
+    let block = graph
+        .push_op_var(
+            graph.startblock,
+            OpKind::FieldRead {
+                base: args,
+                field: FieldDescriptor::new("__pos_0", Some(owner.into())),
+                ty: ValueType::Ref(None),
+                pure: false,
+            },
+            true,
+        )
+        .unwrap();
+    graph.set_return(graph.startblock, Some(block));
     let mut cc = CallControl::new();
-    cc.set_struct_fields(with_shared_lowering(llbc, |ctx| {
+    cc.set_struct_fields(with_shared_lowering(load_llbc(OBJECT_LLBC), |ctx| {
         ctx.struct_field_registry()
     }));
+    assert_eq!(cc.declared_gckind_for(owner), Some(GcKind::Gc));
+    assert_eq!(cc.declared_gckind_for("Tuple<isize>"), Some(GcKind::Raw));
     let transformed =
         majit_translate::jtransform::Transformer::new(&GraphTransformConfig::default())
             .with_callcontrol(&mut cc)

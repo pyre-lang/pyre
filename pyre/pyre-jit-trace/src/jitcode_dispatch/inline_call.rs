@@ -24956,6 +24956,7 @@ fn descend_generatorentry<Sym: WalkSym>(
 /// ```text
 ///   0:          inline_call_r_r <placeholder> -> result
 ///   resume_pc:  -live-                        [r0 pending result, r1 generator]
+///               catch_exception    handler
 ///               residual_call_r_r  bh_send_ex_tail(result, generator) -> answer
 ///               -live-                        [r0 live]
 ///               ref_return         answer
@@ -24964,6 +24965,10 @@ fn descend_generatorentry<Sym: WalkSym>(
 ///               -live-                        []
 ///               load_const_r       result = NULL
 ///               ref_return         result
+///   handler:    last_exc_value     -> result
+///               residual_call_r_r  bh_send_ex_raised(result, generator)
+///               -live-                        [r0 live]
+///               ref_return         result     (not reached)
 /// ```
 ///
 /// The second section is `_send_ex` after `frame_is_finished()`
@@ -25032,6 +25037,50 @@ pub extern "C" fn bh_send_ex_tail(
     }
 }
 
+/// Residual form of `generator_escaped_exception` (`generator.py`
+/// `_leak_stopiteration`).
+pub extern "C" fn bh_generator_escaped_exception(
+    gen_obj: pyre_object::PyObjectRef,
+    exc: pyre_object::PyObjectRef,
+) -> i64 {
+    unsafe { pyre_interpreter::baseobjspace::generator_escaped_exception(gen_obj, exc) as i64 }
+}
+
+/// `_invoke_execute_frame` when `execute_frame` raised: `_leak_stopiteration`,
+/// then `frame_is_finished`, then the exception goes on to the caller.
+pub extern "C" fn bh_send_ex_raised(
+    exc: pyre_object::PyObjectRef,
+    gen_obj: pyre_object::PyObjectRef,
+) -> i64 {
+    use majit_ir::helper_fnaddr::ResidualError;
+    let _roots = pyre_object::gc_roots::push_roots();
+    let gen_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(gen_obj);
+    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(exc);
+    unsafe {
+        let escaped = pyre_interpreter::baseobjspace::generator_escaped_exception(
+            pyre_object::gc_roots::shadow_stack_get(gen_slot),
+            pyre_object::gc_roots::shadow_stack_get(exc_slot),
+        );
+        pyre_object::gc_roots::shadow_stack_set(exc_slot, escaped);
+        let generator = pyre_object::gc_roots::shadow_stack_get(gen_slot);
+        let frame = pyre_object::generator::w_generator_get_frame(generator)
+            as *mut pyre_interpreter::PyFrame;
+        if !frame.is_null() {
+            pyre_interpreter::baseobjspace::generator_frame_is_finished(generator, &mut *frame);
+        }
+        let escaped = pyre_object::gc_roots::shadow_stack_get(exc_slot);
+        let err = if pyre_interpreter::error::is_pyerror_object(escaped) {
+            pyre_interpreter::PyError::from_raw(escaped)
+        } else {
+            pyre_interpreter::PyError::from_exc_object(escaped)
+        };
+        err.publish_residual();
+    }
+    0
+}
+
 fn build_send_ex_continuation() -> Option<(i32, usize, usize)> {
     let mut builder = JitCodeBuilder::new();
     builder.set_name("send_ex_tail");
@@ -25048,7 +25097,21 @@ fn build_send_ex_continuation() -> Option<(i32, usize, usize)> {
     )?;
     let live_patch = builder.live_placeholder();
     builder.patch_live_offset(live_patch, live_at_resume);
+    // `blackhole.py handle_exception_in_frame` looks for the handler right
+    // after the resume `-live-`.
+    let handler = builder.new_label();
+    builder.catch_exception(handler);
     let funcptr = pyre_interpreter::residual_word_addr!(2, bh_send_ex_tail) as i64;
+    let args = vec![
+        JitCallArg {
+            kind: majit_metainterp::jitcode::JitArgKind::Ref,
+            reg: SEND_EX_RESULT_REG,
+        },
+        JitCallArg {
+            kind: majit_metainterp::jitcode::JitArgKind::Ref,
+            reg: SEND_EX_GENERATOR_REG,
+        },
+    ];
     let calldescr = majit_jitcode::codewriter::jitcode::BhCallDescr {
         arg_classes: "rr".to_string(),
         result_type: 'r',
@@ -25056,17 +25119,8 @@ fn build_send_ex_continuation() -> Option<(i32, usize, usize)> {
     };
     builder.residual_call_ref_canonical_typed_args(
         funcptr,
-        &[
-            JitCallArg {
-                kind: majit_metainterp::jitcode::JitArgKind::Ref,
-                reg: SEND_EX_RESULT_REG,
-            },
-            JitCallArg {
-                kind: majit_metainterp::jitcode::JitArgKind::Ref,
-                reg: SEND_EX_GENERATOR_REG,
-            },
-        ],
-        calldescr,
+        &args,
+        calldescr.clone(),
         SEND_EX_RESULT_REG,
     );
     // `handle_residual_call` trails a raising residual with `-live-`. This
@@ -25085,6 +25139,21 @@ fn build_send_ex_continuation() -> Option<(i32, usize, usize)> {
     // coordinate the helper level names; resume starts at the `-live-`
     // after it.
     let after_teardown = append_send_ex_finished_section(&mut builder).unwrap_or(0);
+
+    builder.mark_label(handler);
+    builder.last_exc_value(SEND_EX_RESULT_REG);
+    builder.residual_call_ref_canonical_typed_args(
+        pyre_interpreter::residual_word_addr!(2, bh_send_ex_raised) as i64,
+        &args,
+        calldescr,
+        SEND_EX_RESULT_REG,
+    );
+    let after_handler_liveness =
+        crate::state::intern_liveness(&[], &[SEND_EX_RESULT_REG as u8], &[])?;
+    let after_handler = builder.live_placeholder();
+    builder.patch_live_offset(after_handler, after_handler_liveness);
+    // `bh_send_ex_raised` always raises, so this return is never reached.
+    builder.ref_return(SEND_EX_RESULT_REG);
 
     let jitcode = builder.try_finish()?;
     let payload = std::sync::Arc::new(PyJitCode::from_core_degenerate(
@@ -25221,8 +25290,8 @@ mod send_ex_continuation_tests {
         );
         assert_eq!(
             startpoints.len(),
-            9,
-            "startpoints must cover the first section (5) and the teardown section (4), got {startpoints:?}",
+            14,
+            "startpoints must cover the first section (6), the teardown section (4) and the handler (4)",
         );
     }
 
@@ -25382,6 +25451,30 @@ mod send_ex_continuation_tests {
             crate::state::frame_value_count_at(index, after.pc as i32),
             1,
             "only SEND_EX_RESULT_REG is live after the call",
+        );
+    }
+
+    /// `blackhole.py handle_exception_in_frame` looks for the handler right
+    /// after the resume `-live-`. The teardown `-live-` has none.
+    #[test]
+    fn exception_handler_belongs_to_the_resume_anchor() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let (index, resume_pc, after_teardown) =
+            send_ex_continuation_full().expect("the tail builds");
+        let payload = crate::state::pyjitcode_for_jitcode_index(index)
+            .expect("the tail was just installed at this index");
+        let code = payload.jitcode.code.as_slice();
+        let pc = crate::jitcode_dispatch::find_catch_for_exc_resume(code, resume_pc)
+            .expect("the resume `-live-` has a handler");
+        let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(code).collect();
+        let handler = ops
+            .iter()
+            .find(|op| op.pc == pc)
+            .expect("the handler pc is an instruction");
+        assert_eq!(handler.opname, "last_exc_value");
+        assert_eq!(
+            crate::jitcode_dispatch::find_catch_for_exc_resume(code, after_teardown),
+            None,
         );
     }
 }
@@ -25630,9 +25723,65 @@ fn walk_send_ex_finished_tail<Sym: WalkSym>(
     )?))
 }
 
-/// `_invoke_execute_frame` `except OperationError`: `frame_is_finished`,
-/// then re-raise through `handle_possible_exception`. StopIteration from a
-/// finished RETURN uses [`walk_send_ex_finished_tail`] instead.
+/// `_invoke_execute_frame` `except OperationError`: `_leak_stopiteration`
+/// replaces a StopIteration by RuntimeError. The call is recorded when the
+/// exception can be a StopIteration: by its type, or because the trace does
+/// not pin its type. Any other pinned type cannot match on a later run.
+fn walk_generator_escaped_exception<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    iter_op: OpRef,
+    exc: OpRef,
+    exc_concrete: ConcreteValue,
+) -> Result<(OpRef, ConcreteValue), DispatchError> {
+    let exc_ptr = match ctx.last_exc_value_concrete() {
+        ConcreteValue::Ref(ptr) if !ptr.is_null() => ptr,
+        _ => match exc_concrete {
+            ConcreteValue::Ref(ptr) if !ptr.is_null() => ptr,
+            _ => return Err(DispatchError::callee_inline_unsupported(op_pc)),
+        },
+    };
+    let exc_ptr = live_box_ref(ctx, exc, exc_ptr);
+    let pinned = exc.is_constant() || ctx.trace_ctx.heap_cache().is_class_known(exc);
+    let ob_type = unsafe { (*exc_ptr).ob_type };
+    let may_be_stop_iteration = std::ptr::eq(
+        ob_type,
+        &pyre_object::interp_exceptions::EXC_STOP_ITERATION_TYPE,
+    ) || std::ptr::eq(
+        ob_type,
+        &pyre_object::interp_exceptions::EXCEPTION_EXTENDED_USER_TYPE,
+    ) || pyre_interpreter::error::is_pyerror_object(exc_ptr);
+    if pinned && !may_be_stop_iteration {
+        return Ok((exc, ConcreteValue::Ref(exc_ptr)));
+    }
+    let Some(gen_obj) = walker_concrete_ref_object(ctx, iter_op) else {
+        return Err(DispatchError::callee_inline_unsupported(op_pc));
+    };
+    let escaped =
+        unsafe { pyre_interpreter::baseobjspace::generator_escaped_exception(gen_obj, exc_ptr) };
+    let escaped_pin = residual_call::owner_root_if_gc(escaped as usize);
+    let result = ctx.trace_ctx.call_ref_typed_with_effect(
+        pyre_interpreter::residual_word_addr!(2, bh_generator_escaped_exception),
+        &[iter_op, exc],
+        &[majit_ir::Type::Ref, majit_ir::Type::Ref],
+        majit_ir::EffectInfo::MOST_GENERAL,
+    );
+    let escaped = pinned_obj(&escaped_pin, escaped);
+    ctx.trace_ctx.set_opref_concrete(
+        result,
+        majit_ir::Value::Ref(majit_ir::GcRef(escaped as usize)),
+    );
+    // The call does not pin the type of its result.
+    ctx.fbw_mode.class_of_last_exc_is_const = false;
+    let escaped = ConcreteValue::Ref(escaped);
+    ctx.set_last_exc_value(result, escaped);
+    Ok((result, escaped))
+}
+
+/// `_invoke_execute_frame` `except OperationError`: `_leak_stopiteration`,
+/// `frame_is_finished`, then re-raise through `handle_possible_exception`.
+/// StopIteration from a finished RETURN uses [`walk_send_ex_finished_tail`]
+/// instead.
 fn finish_generator_resume_subraise<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: &DecodedOp,
@@ -25640,18 +25789,18 @@ fn finish_generator_resume_subraise<Sym: WalkSym>(
     frame_box: OpRef,
     frame_root: usize,
     exc: OpRef,
-    mut exc_concrete: ConcreteValue,
+    exc_concrete: ConcreteValue,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    let (exc, mut exc_concrete) =
+        walk_generator_escaped_exception(ctx, op.pc, iter_op, exc, exc_concrete)?;
     walk_generator_frame_is_finished(ctx, op.pc, iter_op, frame_box, frame_root)?;
     if let ConcreteValue::Ref(_) = ctx.last_exc_value_concrete() {
         exc_concrete = ctx.last_exc_value_concrete();
     }
     ctx.set_last_exc_value(exc, exc_concrete);
-    walker_record_guard_exception(ctx, op.pc)?;
-    let exc = ctx
-        .last_exc_value()
-        .expect("handle_possible_exception seeds last_exc_value");
-    let exc_concrete = ctx.last_exc_value_concrete();
+    // `pyjitpl.py` `finishframe_exception` unwinds with `last_exc_box` and
+    // records no guard: the raise is in the trace, and the calls of the tail
+    // above do not raise.
     Ok(Some((
         DispatchOutcome::SubRaise { exc, exc_concrete },
         op.next_pc,
@@ -31497,6 +31646,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         resume.frame_box,
                         majit_ir::Value::Ref(majit_ir::GcRef(live)),
                     );
+                    walk_ctx.fbw_mode.class_of_last_exc_is_const = class_state;
                     let bind_result = finish_generator_resume_subraise(
                         &mut walk_ctx,
                         &op,
@@ -31520,7 +31670,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             .frames
                             .last_mut()
                             .expect("nested generator outcome lost its caller");
-                        parent.fbw_mode.class_of_last_exc_is_const = class_state;
                         parent.send_ex_caller = None;
                         parent.pending_raise = Some(PendingSubRaise {
                             exc,

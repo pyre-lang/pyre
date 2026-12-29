@@ -26434,6 +26434,41 @@ unsafe fn leak_generator_iteration(mut e: PyError, message: &str) -> PyError {
     }
 }
 
+/// generator.py `_invoke_execute_frame`, `except OperationError`: the
+/// exception that leaves the generator once `exc` has left its frame. `exc`
+/// is an exception instance or a `PyError` carrier; the answer has the same
+/// form. It never raises.
+#[majit_macros::dont_look_inside]
+pub unsafe fn generator_escaped_exception(gen_obj: PyObjectRef, exc: PyObjectRef) -> PyObjectRef {
+    let roots = pyre_object::gc_roots::push_roots();
+    let gen_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(gen_obj);
+    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(exc);
+    let carrier =
+        crate::error::is_pyerror_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
+    let mut e = if carrier {
+        PyError::from_raw(pyre_object::gc_roots::shadow_stack_get(exc_slot))
+    } else {
+        PyError::from_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot))
+    };
+    let slot = e.pin(&roots);
+    if !e.matches_stop_iteration() {
+        return pyre_object::gc_roots::shadow_stack_get(exc_slot);
+    }
+    let message = format!(
+        "{} raised StopIteration",
+        generator_kind(pyre_object::gc_roots::shadow_stack_get(gen_slot))
+    );
+    e.reload(&roots, slot);
+    let mut leaked = leak_generator_iteration(e, &message);
+    if carrier {
+        leaked.as_raw() as PyObjectRef
+    } else {
+        leaked.to_exc_object()
+    }
+}
+
 /// generator.py `should_not_inline`.
 ///
 /// A generator body with two or more `yield`s is not inlined into the

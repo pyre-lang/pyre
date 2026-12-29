@@ -4585,12 +4585,10 @@ fn cash_multi_frame_blackhole(
             // root's is that hole surviving into the drive: the root stays
             // stamped at its CALL. Fatal because resuming the root at its
             // CALL re-runs a callee that already ran part of its body.
+            // A helper level has no pycode, so it is never the root.
             let terminal_mismatch = mf_terminal.as_ref().and_then(|image| {
                 let index = i32::try_from(image.jitcode_index).ok()?;
                 let terminal = crate::state::pyjitcode_for_jitcode_index(index)?;
-                if terminal.code_ptr.is_null() {
-                    return None;
-                }
                 let root_code =
                     unsafe { (*(root_addr as *const pyre_interpreter::PyFrame)).pycode };
                 if std::ptr::eq(terminal.code_ptr as *const (), root_code) {

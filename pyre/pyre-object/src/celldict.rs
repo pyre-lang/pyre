@@ -794,7 +794,7 @@ pub fn module_dict_storage_set(
     key: &Wtf8,
     w_value: PyObjectRef,
 ) -> Option<PyObjectRef> {
-    module_dict_storage_set_inner(storage, key, None, w_value)
+    module_dict_storage_set_inner(storage, key, std::ptr::null_mut(), w_value)
 }
 
 /// [`module_dict_storage_set`] storing `key_block` on a miss.
@@ -804,21 +804,22 @@ pub fn module_dict_storage_set_storage(
     key_block: *mut crate::unicodeobject::Utf8Str,
     w_value: PyObjectRef,
 ) -> Option<PyObjectRef> {
-    module_dict_storage_set_inner(storage, key, Some(key_block), w_value)
+    module_dict_storage_set_inner(storage, key, key_block, w_value)
 }
 
 fn module_dict_storage_set_inner(
     storage: &mut ModuleDictStorage,
     key: &Wtf8,
-    key_block: Option<*mut crate::unicodeobject::Utf8Str>,
+    key_block: *mut crate::unicodeobject::Utf8Str,
     w_value: PyObjectRef,
 ) -> Option<PyObjectRef> {
     // Storage is a GC `dicttable`. `remember_young_pointer` records the
     // prebuilt walk on the write, independently of the stored pointer.
     crate::gc_roots::mark_prebuilt_roots_dirty();
-    match key_block {
-        Some(block) => module_dict_entries_insert_storage(storage, key, block, w_value),
-        None => module_dict_entries_insert(storage, key, w_value),
+    if key_block.is_null() {
+        module_dict_entries_insert(storage, key, w_value)
+    } else {
+        module_dict_entries_insert_storage(storage, key, key_block, w_value)
     }
 }
 
@@ -1371,7 +1372,7 @@ impl ModuleDictStrategy {
     ) {
         let key = unsafe { crate::unicodeobject::utf8_payload_wtf8(key_block) };
         let cell = self.getdictvalue_no_unwrapping(w_dict, key);
-        self.setitem_str_cell_known_inner(cell, w_dict, key, Some(key_block), w_value);
+        self.setitem_str_cell_known_inner(cell, w_dict, key, key_block, w_value);
     }
 
     /// `celldict.py setdefault` for a str key, storing `w_key._utf8`:
@@ -1399,7 +1400,7 @@ impl ModuleDictStrategy {
         if !w_result.is_null() {
             return Some(w_result);
         }
-        self.setitem_str_cell_known_inner(cell, w_dict, key, Some(key_block), w_default);
+        self.setitem_str_cell_known_inner(cell, w_dict, key, key_block, w_default);
         None
     }
 
@@ -1433,13 +1434,15 @@ impl ModuleDictStrategy {
         key: &Wtf8,
         w_value: PyObjectRef,
     ) {
-        self.setitem_str_cell_known_inner(cell, w_dict, key, None, w_value);
+        self.setitem_str_cell_known_inner(cell, w_dict, key, std::ptr::null_mut(), w_value);
     }
 
-    /// Shared body of [`Self::_setitem_str_cell_known`]. `None` stores through
-    /// [`module_dict_storage_set`]; `Some(block)` through
+    /// Shared body of [`Self::_setitem_str_cell_known`]. A null `key_block`
+    /// stores through [`module_dict_storage_set`], another one through
     /// [`module_dict_storage_set_storage`]: the new entry keeps the caller's
     /// `STR`, which moves with the collections in between.
+    /// The pointer is nullable and not an `Option`: the JIT looks inside, and
+    /// an `Option` would be a traced allocation.
     #[expect(
         clippy::not_unsafe_ptr_arg_deref,
         reason = "PyObjectRef is a GC-managed VM handle whose validity is established at the interpreter boundary; this item is the safe object-space facade"
@@ -1449,7 +1452,7 @@ impl ModuleDictStrategy {
         cell: Option<PyObjectRef>,
         mut w_dict: PyObjectRef,
         key: &Wtf8,
-        key_block: Option<*mut crate::unicodeobject::Utf8Str>,
+        key_block: *mut crate::unicodeobject::Utf8Str,
         w_value: PyObjectRef,
     ) {
         // `celldict.py write_cell`: in-place IntMutableCell / ObjectMutableCell
@@ -1461,10 +1464,9 @@ impl ModuleDictStrategy {
         // `remove_constptr`).
         // `write_cell` can collect, so the strategy is pinned across it.
         let mut strategy = self as *mut Self as PyObjectRef;
-        let mut key_block_obj = key_block
-            .map(|block| block as PyObjectRef)
-            .unwrap_or(PY_NULL);
-        let stored = if key_block.is_some() {
+        let mut key_block_obj = key_block as PyObjectRef;
+        let has_block = !key_block.is_null();
+        let stored = if has_block {
             crate::with_roots!(w_dict, strategy, key_block_obj => unsafe { write_cell(cell, w_value) })
         } else {
             crate::with_roots!(w_dict, strategy => unsafe { write_cell(cell, w_value) })
@@ -1487,7 +1489,7 @@ impl ModuleDictStrategy {
         unsafe {
             (*(strategy as *mut Self)).mutated();
         }
-        if key_block.is_some() {
+        if has_block {
             crate::with_roots!(w_dict, w_to_store, strategy, key_block_obj => unsafe {
                 let key_block = key_block_obj as *mut crate::unicodeobject::Utf8Str;
                 let key = crate::unicodeobject::utf8_payload_wtf8(key_block);
@@ -1517,7 +1519,7 @@ impl ModuleDictStrategy {
         // with the new stored value so subsequent LOAD_GLOBAL through
         // the cache reads the fresh entry without an invalidation
         // round-trip. Reload `self`: the strategy box is `malloc_fixedsize`.
-        let cache_key = if key_block.is_some() {
+        let cache_key = if has_block {
             unsafe {
                 crate::unicodeobject::utf8_payload_wtf8(
                     key_block_obj as *mut crate::unicodeobject::Utf8Str,

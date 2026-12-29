@@ -47,8 +47,8 @@ configuration declares it with one or more
 lines, which are added to the environment of every runner for that script
 only. Without this a script can keep passing after the shape it exercises
 stops being reachable, i.e. cover nothing while still looking green. PyPy
-does not get the `PYPY_GC_*` ones: they size pyre's collector, and PyPy's own
-collector reads the same names.
+does not get the `PYPY_GC_*` ones of a script that pins a nursery below 4 MiB:
+they size pyre's collector, and PyPy's own collector reads the same names.
 
 A fix that ships ON, with a switch that restores the defect, has an arm
 nothing runs: the corpus covers the fix, and the switch is exercised once by
@@ -170,8 +170,21 @@ def _script_env(script: Path) -> dict[str, str]:
     return {m.group(1): m.group(2) for m in _ENV_DIRECTIVE.finditer(text)}
 
 
+_SIZE = re.compile(r"(\d+)([kmg]?)b?", re.IGNORECASE)
+
+
 def _pypy_env(pinned: dict[str, str]) -> dict[str, str]:
-    """What a script pins for PyPy: everything but the collector's settings."""
+    """What a script pins for PyPy.
+
+    A nursery below PyPy's own default of 4 MiB is there to make pyre collect
+    often, and the `PYPY_GC_*` pins of such a script are withheld. A script
+    that keeps the nursery at that size or above pins when a major collection
+    runs, which PyPy has to follow too.
+    """
+    size = _SIZE.fullmatch(pinned.get("PYPY_GC_NURSERY", ""))
+    unit = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
+    if size and int(size[1]) * unit[size[2].lower()] >= 4 << 20:
+        return pinned
     return {name: value for name, value in pinned.items() if not name.startswith("PYPY_GC_")}
 
 

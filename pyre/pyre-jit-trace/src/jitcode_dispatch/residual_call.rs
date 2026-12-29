@@ -2495,8 +2495,7 @@ pub(crate) fn prepare_force_quasi_immutable_abort<Sym: WalkSym>(
 /// callee's exception to the landing catch (`_run_forever`).
 /// An `OperatorTail` opens with an `inline_call_*` that only names the
 /// return register and never runs.
-/// `abort` is an op the codewriter could not lower; a frame that resumes on one stops
-/// there.
+/// `abort` is an op the codewriter could not lower; a frame that reaches one stops there.
 pub(crate) fn level_may_stop_blackhole(
     frame: &majit_metainterp::MIFrame,
     in_flight_callee_may_raise: bool,
@@ -2508,17 +2507,6 @@ pub(crate) fn level_may_stop_blackhole(
     // executed CALL, `blackhole_scan_root_pcs` starts at `pc` so that
     // CALL is not re-dispatched; `catch_predecessor_is_reachable` then
     // skips only that call's landing catch.
-    let mut pc = frame.pc;
-    while let Some(op) = decode_op_at(&frame.jitcode.code, pc) {
-        if op.opname == "live" {
-            pc = op.next_pc;
-            continue;
-        }
-        if op.opname == "abort" {
-            return true;
-        }
-        break;
-    }
     if remaining_param_fed_residual_uncallable(frame, in_flight_callee_may_raise, banks) {
         return true;
     }
@@ -2554,20 +2542,11 @@ fn codeless_level_may_stop_cfg(
     frame: &majit_metainterp::MIFrame,
     in_flight_callee_may_raise: bool,
 ) -> bool {
-    let mut any_switch = false;
     let mut may_stop = false;
     fold_resume_facts(frame, in_flight_callee_may_raise, |facts| {
-        if facts.switch_or_undecodable {
-            any_switch = true;
-        } else if facts.may_stop {
-            may_stop = true;
-        }
+        may_stop |= facts.may_stop;
     });
-    if any_switch {
-        frame.jitcode.blackhole_may_reject_unresolved_call()
-    } else {
-        may_stop
-    }
+    may_stop
 }
 
 /// Funcptr registers of the `residual_call_*` at `starts` that the body

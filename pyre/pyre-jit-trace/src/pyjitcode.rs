@@ -404,7 +404,7 @@ pub(crate) struct BlackholeResumeFacts {
     pub(crate) switch_or_undecodable: bool,
     /// Some reachable op's `bhimpl_*` may raise, or the scan failed.
     pub(crate) may_raise: bool,
-    /// Some reachable start can `reject_unresolved_call`.
+    /// Some reachable start is an `abort` or can `reject_unresolved_call`.
     pub(crate) may_stop: bool,
     /// Some reachable `residual_call_*` takes its funcptr from a working
     /// register the body never writes. `level_may_stop_blackhole` then
@@ -540,6 +540,14 @@ pub(crate) fn compute_blackhole_resume_facts(
     pc: usize,
     in_flight_callee_may_raise: bool,
 ) -> BlackholeResumeFacts {
+    // `abort` is an op the codewriter could not lower: the blackhole stops
+    // on it (`handler_abort_marker`). `compute_blackhole_may_reject_unresolved_call`
+    // does not count one in the body it is asked about, because the root level
+    // resumes at its own coordinate. These facts are for the levels below it.
+    let is_abort = |start: usize| {
+        crate::jitcode_runtime::decode_op_at(jitcode.code.as_slice(), start)
+            .is_some_and(|op| op.opname == "abort")
+    };
     match crate::jitcode_runtime::blackhole_resume_reachable_starts(
         jitcode.code.as_slice(),
         pc,
@@ -555,7 +563,8 @@ pub(crate) fn compute_blackhole_resume_facts(
             BlackholeResumeFacts {
                 switch_or_undecodable: true,
                 may_raise: true,
-                may_stop: jitcode.blackhole_may_reject_unresolved_call(),
+                may_stop: all.iter().copied().any(&is_abort)
+                    || jitcode.blackhole_may_reject_unresolved_call(),
                 param_fed_residual: !crate::jitcode_dispatch::param_fed_residual_regs(
                     jitcode, &all,
                 )
@@ -577,7 +586,8 @@ pub(crate) fn compute_blackhole_resume_facts(
             BlackholeResumeFacts {
                 switch_or_undecodable: false,
                 may_raise,
-                may_stop: jitcode.blackhole_may_reject_unresolved_call_at(&starts),
+                may_stop: starts.iter().copied().any(&is_abort)
+                    || jitcode.blackhole_may_reject_unresolved_call_at(&starts),
                 param_fed_residual: !crate::jitcode_dispatch::param_fed_residual_regs(
                     jitcode, &starts,
                 )

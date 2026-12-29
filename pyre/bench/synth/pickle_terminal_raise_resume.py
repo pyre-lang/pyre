@@ -2,7 +2,7 @@
 # Function.call_args now enters every application-level callee through the
 # recursive portal, matching PyPy's PyCode.funcrun -> PyFrame.run chain.  The
 # oracle reaches 446 loops / 4 bridges in this pure-Python pickle workload;
-# pyre's wasm run reaches 72 / 0, so suppressing those entry traces to recover
+# pyre reaches 71 / 0, so suppressing those entry traces to recover
 # the old timing would move away from the oracle.  wasm materializes the traces
 # as separate modules, while this fixture also retains 450 host residual calls.
 # pyre-check: jitstats-band=fbw_blackhole_adopted_single_frame=1,fbw_blackhole_adopted_multi_frame=1
@@ -42,8 +42,8 @@ try:
     # Several `save`/`load` traces run past the limit, and the bytecode the cut
     # lands on decides which method gets its own entry trace. A wasm trace is a
     # few ops longer than the 64-bit one, so the limit must sit away from such
-    # a step: 5776..5908 read the same counters on dynasm, cranelift and wasm.
-    pypyjit.set_param("threshold=1,function_threshold=1,trace_limit=5850")
+    # a step: 5834..5936 read the same counters on dynasm.
+    pypyjit.set_param("threshold=1,function_threshold=1,trace_limit=5885")
 except ImportError:
     pass
 
