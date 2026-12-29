@@ -590,6 +590,26 @@ pub fn combine_starargs_wrapped(
     }
 }
 
+/// `arguments_w` of the `Arguments` that `pyopcode.py CALL_FUNCTION_EX`
+/// makes with `argument_factory`: `Arguments.__init__` stores the positional
+/// operands, then `_combine_starargs_wrapped` appends the `*` operand. A
+/// non-null `self_or_null` is the one positional operand the opcode can have.
+/// The first list and its operand are made here, so a trace of this body
+/// needs nothing but the operands of the opcode.
+pub fn call_function_ex_arguments_w(
+    self_or_null: PyObjectRef,
+    w_stararg: PyObjectRef,
+    w_function: PyObjectRef,
+) -> Result<*mut FixedObjectArray, crate::PyError> {
+    // The list allocation does not collect ([`copy_args_list`]).
+    let args_w = if self_or_null.is_null() {
+        pyre_object::object_array::prebuilt_empty_object_array()
+    } else {
+        list_from_slice(&[self_or_null])?
+    };
+    combine_starargs_wrapped(args_w, w_stararg, w_function)
+}
+
 /// pypy/interpreter/argument.py `_combine_starstarargs_wrapped`.
 ///
 /// ```python

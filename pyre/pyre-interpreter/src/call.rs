@@ -2620,19 +2620,10 @@ fn call_function_ex_impl(
     // function in that shape so its AccessDirect copy stays loop-free while
     // still carrying `profile_frame`.  A non-null `self_or_null` is the
     // pre-callable stack slot and prepends as arg0 before the stararg items.
-    let args_arr = if !self_or_null().is_null() {
-        crate::argument::list_from_slice(&[self_or_null()])?
-    } else {
-        pyre_object::object_array::prebuilt_empty_object_array()
-    };
+    let args_arr =
+        crate::argument::call_function_ex_arguments_w(self_or_null(), starargs(), callable())?;
     let args_slot = pyre_object::gc_roots::publish_roots(&[args_arr as PyObjectRef]);
     pyre_object::gc_roots::normalize_roots(args_slot, 1);
-    let args_arr = crate::argument::combine_starargs_wrapped(
-        pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut pyre_object::FixedObjectArray,
-        starargs(),
-        callable(),
-    )?;
-    pyre_object::gc_roots::shadow_stack_set(args_slot, args_arr as PyObjectRef);
 
     // AST tp_init is the one builtin constructor that receives its raw
     // kwargs dict before enforcing string keys. Preserve that narrow
