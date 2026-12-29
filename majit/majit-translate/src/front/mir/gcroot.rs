@@ -2586,6 +2586,10 @@ pub struct RootStackState {
             crate::translator::backendopt::graphanalyze::Dependency<bool>,
         >,
     >,
+    /// Memoized `shadow_stack_erase::arg_slot_helper` results keyed by `FunDecl::def_id`.
+    pub(in crate::front::mir) arg_slot_helpers: std::cell::RefCell<
+        rustc_hash::FxHashMap<u64, Option<std::rc::Rc<super::shadow_stack_erase::ArgSlotHelper>>>,
+    >,
     /// Memoized `shadow_stack_erase::look_through` results keyed by `(FunDecl::def_id, allow_cached)`.
     /// Entries are stored only when the recursive evaluation never hit an `in_flight` cycle.
     pub(in crate::front::mir) look_through_cache: std::cell::RefCell<
@@ -2636,6 +2640,7 @@ impl RootStackState {
                     crate::translator::backendopt::graphanalyze::Dependency::new(false)
                 }),
             ),
+            arg_slot_helpers: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             look_through_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             look_through_cycle_hit: std::cell::Cell::new(false),
         }

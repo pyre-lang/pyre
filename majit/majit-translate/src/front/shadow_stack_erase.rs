@@ -2618,7 +2618,7 @@ fn runtime_shadow_stack_body(name: &str) -> bool {
 }
 
 /// Projection of a callee argument: optional `Deref` then field indices.
-struct ArgProj {
+pub(super) struct ArgProj {
     arg: usize,
     deref: bool,
     fields: Vec<u64>,
@@ -2690,7 +2690,7 @@ fn place_base_proj(place: &Place) -> Option<CallerField> {
 /// slot back into the livevar it came from (`shadowstack.py`
 /// `ShadowStackFrameworkGCTransformer`), so every form names the slot of every
 /// field.
-enum ArgSlotHelper {
+pub(super) enum ArgSlotHelper {
     /// Slot `base + i` takes field `i`; the helper answers `base`.
     Publish(Vec<ArgProj>),
     /// Field `proj` may take slot `args[index_arg] + offset` back.
@@ -3030,11 +3030,16 @@ fn helper_slot_read(
                 _ => return None,
             }
         }
-        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && !matches!(classify_call(call, llbc), Some((Leaf::Get, _)))
-            && !is_pin_helper_query(call, llbc)
-        {
-            return None;
+        match block.term_ref(llbc) {
+            Ok(TermKind::Goto { .. } | TermKind::Return) => {}
+            Ok(TermKind::Assert { assert, .. }) if helper.is_slot_index_overflow(assert) => {}
+            Ok(TermKind::Call { call, .. })
+                if matches!(classify_call(call, llbc), Some((Leaf::Get, _)))
+                    || is_pin_helper_query(call, llbc) =>
+            {
+                owned_place_base(&call.dest)?;
+            }
+            _ => return None,
         }
     }
     match helper.local(0, HELPER_HOPS)? {
@@ -3043,14 +3048,30 @@ fn helper_slot_read(
     }
 }
 
-/// Read a callee as an [`ArgSlotHelper`]. Its whole body has to be the root
-/// protocol: any other call, store, assertion or terminator is an effect the
-/// erase would drop, so it refuses the helper.
+/// Read a callee as an [`ArgSlotHelper`]. The answer depends only on the body
+/// of the callee, so [`super::RootStackState::arg_slot_helpers`] keeps it, a
+/// refusal included.
 fn arg_slot_helper(
     call: &majit_charon_reader::ullbc::CallPayload,
     llbc: &Llbc,
-) -> Option<ArgSlotHelper> {
-    let fd = callee_fun_decl(call, llbc)?;
+    root_stack: &super::RootStackState,
+) -> Option<std::rc::Rc<ArgSlotHelper>> {
+    let id = callee_fun_id(call)?;
+    if let Some(known) = root_stack.arg_slot_helpers.borrow().get(&id) {
+        return known.clone();
+    }
+    let helper = arg_slot_helper_of(llbc.fn_by_id(id)?, llbc).map(std::rc::Rc::new);
+    root_stack
+        .arg_slot_helpers
+        .borrow_mut()
+        .insert(id, helper.clone());
+    helper
+}
+
+/// The whole body has to be the root protocol: any other call, store,
+/// assertion or terminator is an effect the erase would drop, so it refuses
+/// the helper.
+fn arg_slot_helper_of(fd: &FunDecl, llbc: &Llbc) -> Option<ArgSlotHelper> {
     if runtime_shadow_stack_body(fd.item_meta.name_path_str()) {
         return None;
     }
@@ -3191,8 +3212,9 @@ fn arg_slot_helper(
 fn classify_arg_array(
     call: &majit_charon_reader::ullbc::CallPayload,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
 ) -> Option<(Leaf, bool)> {
-    let leaf = match arg_slot_helper(call, llbc)? {
+    let leaf = match &*arg_slot_helper(call, llbc, root_stack)? {
         ArgSlotHelper::Publish(_) => Leaf::PublishArgArray,
         ArgSlotHelper::Reload { .. } => Leaf::ReloadArgSlots,
         ArgSlotHelper::Set { .. } => Leaf::SetArgSlots,
@@ -3236,7 +3258,7 @@ fn classify_or_look_through_with_root_stack(
     if call_is_anchor_identity(call, llbc) {
         return None;
     }
-    if let Some(class) = classify_arg_array(call, llbc) {
+    if let Some(class) = classify_arg_array(call, llbc, root_stack) {
         return Some(class);
     }
     look_through(call, llbc, root_stack, in_flight, allow_cached).map(|leaf| (leaf, false))
@@ -6414,8 +6436,8 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         }
                     }
                     Leaf::PublishArgArray => {
-                        let Some(ArgSlotHelper::Publish(projs)) = arg_slot_helper(call, llbc)
-                        else {
+                        let helper = arg_slot_helper(call, llbc, cx.root_stack);
+                        let Some(ArgSlotHelper::Publish(projs)) = helper.as_deref() else {
                             return Err("publish-array-unresolved".into());
                         };
                         if let Some(dest) = dest {
@@ -6428,7 +6450,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                                 },
                             )?;
                         }
-                        for proj in &projs {
+                        for proj in projs {
                             let value = caller_arg_proj_operand(args_json, proj, llbc)
                                 .ok_or("publish-element-untyped")?;
                             let ty = operand_json_ty(&value)
@@ -6449,13 +6471,13 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         }
                     }
                     Leaf::ReloadArgSlots => {
-                        let Some(ArgSlotHelper::Reload { index_arg, slots }) =
-                            arg_slot_helper(call, llbc)
+                        let helper = arg_slot_helper(call, llbc, cx.root_stack);
+                        let Some(ArgSlotHelper::Reload { index_arg, slots }) = helper.as_deref()
                         else {
                             return Err("unmodeled-use".into());
                         };
-                        let (k, relative, floor) = cx.slot_index_of(call, index_arg)?;
-                        for (offset, proj) in &slots {
+                        let (k, relative, floor) = cx.slot_index_of(call, *index_arg)?;
+                        for (offset, proj) in slots {
                             let k = k + offset;
                             cx.check_slot_read(k, relative, floor, depth, lo, false)?;
                             if cx.emit() {
@@ -6470,13 +6492,13 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         }
                     }
                     Leaf::SetArgSlots => {
-                        let Some(ArgSlotHelper::Set { index_arg, slots }) =
-                            arg_slot_helper(call, llbc)
+                        let helper = arg_slot_helper(call, llbc, cx.root_stack);
+                        let Some(ArgSlotHelper::Set { index_arg, slots }) = helper.as_deref()
                         else {
                             return Err("unmodeled-use".into());
                         };
-                        let (k, relative, floor) = cx.slot_index_of(call, index_arg)?;
-                        for (offset, proj) in &slots {
+                        let (k, relative, floor) = cx.slot_index_of(call, *index_arg)?;
+                        for (offset, proj) in slots {
                             let k = k + offset;
                             cx.check_slot_read(k, relative, floor, depth, lo, true)?;
                             if cx.emit() {
@@ -13729,15 +13751,27 @@ mod tests {
             let Ok(TermKind::Call { call, .. }) = body.body()[0].term_ref(llbc) else {
                 panic!("fixture call");
             };
-            let spell = |kind: &str, slots: Vec<(usize, ArgProj)>| {
+            let root_stack = super::super::RootStackState::new(llbc);
+            let helper = arg_slot_helper(call, llbc, &root_stack);
+            let again = arg_slot_helper(call, llbc, &root_stack);
+            assert_eq!(root_stack.arg_slot_helpers.borrow().len(), 1);
+            assert_eq!(
+                helper.as_ref().map(std::rc::Rc::as_ptr),
+                again.as_ref().map(std::rc::Rc::as_ptr),
+                "the second read of a helper is the kept one"
+            );
+            let spell = |kind: &str, slots: &[(usize, ArgProj)]| {
                 slots.iter().fold(kind.to_string(), |s, (slot, proj)| {
                     format!("{s} {slot}={}.{:?}", proj.arg, proj.fields)
                 })
             };
-            Some(match arg_slot_helper(call, llbc)? {
-                ArgSlotHelper::Publish(fields) => {
-                    spell("publish", fields.into_iter().enumerate().collect())
-                }
+            Some(match &*helper? {
+                ArgSlotHelper::Publish(fields) => fields
+                    .iter()
+                    .enumerate()
+                    .fold("publish".to_string(), |s, (slot, proj)| {
+                        format!("{s} {slot}={}.{:?}", proj.arg, proj.fields)
+                    }),
                 ArgSlotHelper::Reload { index_arg, slots } => {
                     spell(&format!("reload@{index_arg}"), slots)
                 }
@@ -13809,6 +13843,50 @@ mod tests {
                 assert_eq!(read(other, as_stmt), None);
             }
         }
+    }
+
+    /// A slot read called by a helper goes with it, so an assertion or a store
+    /// of its own refuses it as one of the helper does.
+    #[test]
+    fn helper_slot_read_refuses_an_assertion_or_a_store() {
+        type X = ArgSlotFixture;
+        let field = |i| X::use_of(X::field(i));
+        // `shadow_stack_get(index)`, then `between` on the way to the return.
+        let read = |between: Value| {
+            let getter = X::body(
+                2,
+                false,
+                vec![
+                    bb(call_fun(2, vec![copy(2)], 3, 1)),
+                    bb(between),
+                    bb_stmts(vec![assign_local(0, X::use_of(place(3)))], json!("Return")),
+                ],
+            );
+            let llbc = X::llbc(X::publish(field(1), 12), X::reload(1, 0), getter);
+            let body = body_of(
+                4,
+                vec![
+                    bb(call_fun(X::SET, vec![copy(1), copy(3)], 2, 1)),
+                    bb(json!("Return")),
+                ],
+            );
+            let Ok(TermKind::Call { call, .. }) = body.body()[0].term_ref(&llbc) else {
+                panic!("fixture call");
+            };
+            helper_slot_read(call, &llbc)
+        };
+        let second = call_fun(2, vec![copy(2)], 4, 2);
+        assert_eq!(read(second.clone()), Some((1, 0)));
+        let mut store = second;
+        store["Call"]["dest"] = X::field(1);
+        assert_eq!(read(store), None);
+        let assert = json!({
+            "cond": {"Read": X::field(2)}, "expected": true, "check_kind": null
+        });
+        assert_eq!(
+            read(json!({"Assert": {"assert": assert, "target": 2, "on_unwind": 99}})),
+            None
+        );
     }
 
     /// A slot holds the livevar itself (`shadowstack.py` `push_roots`), not a

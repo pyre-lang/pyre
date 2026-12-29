@@ -229,6 +229,49 @@ for keys in ([1, 2, 3], list("abc"), [b"a", b"b", b"c"], objects[:3]):
     assert replace_after_switch(keys, lambda d: reversed(d.items())) == [(keys[2], "2"), (keys[1], "new"), (keys[0], "0")]
 
 
+# A key of another type rebuilds a table of str keys and the walk keeps its
+# position in it. An insertion that fails does not.
+def insert_during_iteration(deleted, make_iter):
+    d = {key: str(i) for i, key in enumerate("abcde")}
+    for key in deleted:
+        del d[key]
+    it = make_iter(d)
+    out = [next(it)]
+    del d["abcde"[len(deleted)]]
+    d[1] = "new"
+    try:
+        out.extend(it)
+    except RuntimeError as e:
+        out.append(str(e))
+    return out
+
+
+def fail_to_insert(deleted):
+    d = {key: str(i) for i, key in enumerate("abcde")}
+    for key in deleted:
+        del d[key]
+    it = iter(d)
+    out = [next(it)]
+    try:
+        d[[]] = 0
+    except TypeError:
+        pass
+    out.extend(it)
+    return out
+
+
+for deleted in ("", "a", "ab"):
+    print(insert_during_iteration(deleted, iter))
+    print(insert_during_iteration(deleted, lambda d: iter(d.values())))
+    print(insert_during_iteration(deleted, lambda d: iter(d.items())))
+    print(fail_to_insert(deleted))
+
+for deleted in ("", "a"):
+    print(insert_during_iteration(deleted, reversed))
+    print(insert_during_iteration(deleted, lambda d: reversed(d.values())))
+    print(insert_during_iteration(deleted, lambda d: reversed(d.items())))
+
+
 # A key replaced before the walk reaches it is no error, also when the new key
 # or a lookup changes the strategy. `at` entries come out before the change.
 def add_other_type(d, key):
