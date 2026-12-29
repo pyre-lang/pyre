@@ -3179,26 +3179,20 @@ impl OptContext {
         }
     }
 
-    /// vstring.py `StrPtrInfo.getstrlen` when info and the string box are
-    /// the same operand.
+    /// vstring.py `StrPtrInfo.getstrlen` / `info.py` `PtrInfo.getstrlen` when
+    /// info and the string box are the same operand.
     pub(crate) fn getstrlen_with(
         &mut self,
         optimizer: &mut Option<&mut optimizer::Optimizer>,
         op: &Operand,
         mode: u8,
-    ) -> Operand {
+    ) -> Option<Operand> {
         self.getstrlen_for_with(optimizer, op, op, mode)
     }
 
-    /// vstring.py StrPtrInfo.getstrlen(op, optstring, mode)
-    ///
-    /// Matches RPython's method dispatch where `self` (info) and `op` may
-    /// differ: info lookup comes from `info_op`, but the fallback STRLEN
-    /// emission uses `op`. Cached lgtop is stored on `info_op`'s PtrInfo.
-    ///
-    /// `getstrlen_for` with the owning `Optimizer`. `emit_for_force_rc_with`
-    /// walks the passes after OptString (`vstring.py` `optstring.emit_extra`).
-    pub(crate) fn getstrlen_for_with(
+    /// vstring.py `StrPtrInfo.getstrlen` — emit `STRLEN`/`UNICODELEN`, attach
+    /// `lenbound`, cache `lgtop`, and route through `emit_for_force_rc_with`.
+    pub(crate) fn emit_strlen_for_box_with(
         &mut self,
         optimizer: &mut Option<&mut optimizer::Optimizer>,
         info_op: &Operand,
@@ -3206,44 +3200,10 @@ impl OptContext {
         mode: u8,
     ) -> Operand {
         let resolved_box = info_op.get_box_replacement(false);
-        // vstring.py: if self.lgtop is not None: return self.lgtop
-        if let Some(info) = self.getptrinfo(&resolved_box)
-            && let Some(lgtop) = info.get_cached_lgtop()
-        {
-            return lgtop;
-        }
-        // vstring.py: constant or structurally-known length
-        let known_len = self
-            .getptrinfo(&resolved_box)
-            .and_then(|info| info.get_known_str_length(self, mode));
-        if let Some(len) = known_len {
-            let len_box = Operand::const_in(majit_ir::Const::Int(len), &self.arena);
-            self.set_str_lgtop(&resolved_box, len_box.clone());
-            return len_box;
-        }
-        // vstring.py: VStringConcatInfo.getstrlen — recursive
-        // dispatch: getstrlen on each child, then _int_add.
-        // Borrow-checker adaptation: extract vleft/vright before &mut self calls.
-        let concat_children = self.getptrinfo(&resolved_box).and_then(|info| {
-            use crate::optimizeopt::info::VStringVariant;
-            if let PtrInfo::Str(sinfo) = info
-                && let VStringVariant::Concat(c) = sinfo.variant
-            {
-                return Some((c.vleft.clone(), c.vright.clone()));
-            }
-            None
-        });
-        if let Some((vleft, vright)) = concat_children {
-            let left_len = self.getstrlen_for_with(optimizer, &vleft, &vleft, mode);
-            let right_len = self.getstrlen_for_with(optimizer, &vright, &vright, mode);
-            let result =
-                crate::optimizeopt::vstring::_int_add_with(optimizer, &left_len, &right_len, self);
-            // vstring.py: self.lgtop = _int_add(optstring, len1box, len2box)
-            self.set_str_lgtop(&resolved_box, result.clone());
-            return result;
-        }
-        // vstring.py: base StrPtrInfo — emit STRLEN/UNICODELEN
-        // RPython: lengthop = ResOperation(mode.STRLEN, [op])
+        debug_assert!(
+            !self.is_virtual(&resolved_box),
+            "vstring.py StrPtrInfo.getstrlen: assert not self.is_virtual()"
+        );
         let strlen_opcode = if mode != 0 {
             majit_ir::OpCode::Unicodelen
         } else {
@@ -3254,22 +3214,67 @@ impl OptContext {
             majit_ir::OpRc::new_in(&self.arena, majit_ir::Op::new(strlen_opcode, &[arg1]));
         self.arena.adopt_op(&lengthop);
         let result = Operand::from_bound_op(&lengthop);
-        // vstring.py StrPtrInfo.getstrlen: `lengthop.set_forwarded(self.getlenbound(mode))`
-        // then `self.lgtop = lengthop` before `string_optimizer.emit_extra(lengthop)`.
-        // Bound and lgtop are attached before the emit so remaining passes and a
-        // nested length query on the same string see them. The lenbound is lazily
-        // installed on the StrPtrInfo, a PtrInfo-internal mutation.
+        // `vstring.py` `StrPtrInfo.getstrlen`: attach `lenbound` and cache
+        // `lgtop` before `optstring.emit_extra(lengthop)`.
         if let Some(bound) = self.get_str_lenbound(&resolved_box) {
             self.setintbound(&result, &bound);
         }
-        // vstring.py StrPtrInfo.getstrlen: `self.lgtop = lengthop`
         self.set_str_lgtop(&resolved_box, result.clone());
-        // vstring.py StrPtrInfo.getstrlen: `string_optimizer.emit_extra(lengthop)`.
-        // Walks the passes after OptString, which pass STRLEN on to
-        // `Optimizer.emit` before the NEWSTR is emitted.
-        // `emit_for_force_rc` is that routing.
-        self.emit_for_force_rc_with(optimizer, lengthop.clone());
+        self.emit_for_force_rc_with(optimizer, lengthop);
         result
+    }
+
+    /// `info.py` `PtrInfo.getstrlen` / `ConstPtrInfo.getstrlen` /
+    /// `vstring.py` `StrPtrInfo.getstrlen(op, optstring, mode)`.
+    ///
+    /// Matches upstream dispatch where `info_op` supplies the `PtrInfo` while
+    /// fallback `STRLEN`/`UNICODELEN` emission reads `op`. Returns `None` for
+    /// non-string `PtrInfo` and unresolved/null `ConstPtrInfo` instead of
+    /// emitting a bogus `STRLEN`.
+    pub(crate) fn getstrlen_for_with(
+        &mut self,
+        optimizer: &mut Option<&mut optimizer::Optimizer>,
+        info_op: &Operand,
+        op: &Operand,
+        mode: u8,
+    ) -> Option<Operand> {
+        let resolved_box = info_op.get_box_replacement(false);
+        let info = self.getptrinfo(&resolved_box)?;
+        match &info {
+            PtrInfo::Str(sinfo) => {
+                // `vstring.py` `StrPtrInfo.getstrlen`: cached `lgtop` first.
+                if let Some(lgtop) = sinfo.lgtop.clone() {
+                    return Some(lgtop);
+                }
+                // `vstring.py`: constant or structurally-known length.
+                if let Some(len) = info.get_known_str_length(self, mode) {
+                    let len_box = Operand::const_in(majit_ir::Const::Int(len), &self.arena);
+                    self.set_str_lgtop(&resolved_box, len_box.clone());
+                    return Some(len_box);
+                }
+                // `vstring.py` `VStringConcatInfo.getstrlen`: recursive
+                // child lookup + `_int_add`.
+                if let crate::optimizeopt::info::VStringVariant::Concat(c) = &sinfo.variant {
+                    let vleft = c.vleft.clone();
+                    let vright = c.vright.clone();
+                    let left_len = self.getstrlen_for_with(optimizer, &vleft, &vleft, mode)?;
+                    let right_len = self.getstrlen_for_with(optimizer, &vright, &vright, mode)?;
+                    let result = crate::optimizeopt::vstring::_int_add_with(
+                        optimizer, &left_len, &right_len, self,
+                    );
+                    self.set_str_lgtop(&resolved_box, result.clone());
+                    return Some(result);
+                }
+                // `vstring.py` `StrPtrInfo.getstrlen`: emit `STRLEN`/`UNICODELEN`.
+                Some(self.emit_strlen_for_box_with(optimizer, &resolved_box, op, mode))
+            }
+            // `info.py` `ConstPtrInfo.getstrlen`: `None` for null / non-string constants.
+            PtrInfo::Constant(_) => info
+                .get_known_str_length(self, mode)
+                .map(|len| Operand::const_in(majit_ir::Const::Int(len), &self.arena)),
+            // `info.py` `PtrInfo.getstrlen`: returns `None`.
+            _ => None,
+        }
     }
 
     /// `vstring.py:117/174/293 self.lgtop = lengthop` — cache the length
@@ -9051,7 +9056,7 @@ mod getstrlen_force_tests {
                 avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
             }),
         );
-        let _ = ctx.getstrlen_with(&mut None, &arg_box, 0);
+        assert!(ctx.getstrlen_with(&mut None, &arg_box, 0).is_some());
         assert!(
             ctx.new_operations
                 .iter()
