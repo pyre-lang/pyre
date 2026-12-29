@@ -41,7 +41,8 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     Array, LowLevelType, Ptr, PtrTarget, Struct,
 };
 use crate::translator::rtyper::lltypesystem::rstr::{
-    chars_array_ptr_lltype_from_strptr, close_assert_ptr_not_none, sub_helper_funcptr_constant,
+    chars_elem_lltype_from_strptr, close_assert_ptr_not_none, op_getinteriorarraysize,
+    op_getinteriorfield, sub_helper_funcptr_constant,
 };
 use crate::translator::rtyper::rint::signed_repr;
 use crate::translator::rtyper::rlist::{
@@ -110,7 +111,6 @@ fn bloom_width() -> i64 {
 #[derive(Clone)]
 pub(crate) struct StringKind {
     pub ptr_lltype: LowLevelType,
-    pub chars_array_ptr_lltype: LowLevelType,
     pub elem_lltype: LowLevelType,
     pub ord_op: &'static str,
     pub eq_op: &'static str,
@@ -120,22 +120,7 @@ pub(crate) struct StringKind {
 
 impl StringKind {
     pub(crate) fn from_ptr(ptr_lltype: LowLevelType) -> Result<Self, TyperError> {
-        let chars_array_ptr_lltype = chars_array_ptr_lltype_from_strptr(&ptr_lltype)?;
-        let elem_lltype = match &chars_array_ptr_lltype {
-            LowLevelType::Ptr(chars_ptr) => match &chars_ptr.TO {
-                PtrTarget::Array(arr) => arr.OF.clone(),
-                other => {
-                    return Err(TyperError::message(format!(
-                        "rstring helper Ptr.TO must be Array, got {other:?}"
-                    )));
-                }
-            },
-            other => {
-                return Err(TyperError::message(format!(
-                    "rstring helper expects Ptr(Array(Char|UniChar)), got {other:?}"
-                )));
-            }
-        };
+        let elem_lltype = chars_elem_lltype_from_strptr(&ptr_lltype)?;
         let (ord_op, eq_op, ne_op, cast_int_to_elem) = match elem_lltype {
             LowLevelType::Char => ("cast_char_to_int", "char_eq", "char_ne", "cast_int_to_char"),
             LowLevelType::UniChar => (
@@ -152,7 +137,6 @@ impl StringKind {
         };
         Ok(Self {
             ptr_lltype,
-            chars_array_ptr_lltype,
             elem_lltype,
             ord_op,
             eq_op,
@@ -219,10 +203,6 @@ pub(crate) fn signed_const(n: i64) -> Hlvalue {
 
 pub(crate) fn bool_const(b: bool) -> Hlvalue {
     constant_with_lltype(ConstValue::Bool(b), LowLevelType::Bool)
-}
-
-fn chars_field() -> Hlvalue {
-    constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void)
 }
 
 pub(crate) fn v(name: &str, ty: LowLevelType) -> Variable {
@@ -315,28 +295,20 @@ pub(crate) fn emit_getitem(
     s: &Variable,
     idx: Hlvalue,
 ) -> Variable {
-    let chars = v("chars", kind.chars_array_ptr_lltype.clone());
-    emit(
-        block,
-        "getsubstruct",
-        vec![hl(s), chars_field()],
-        chars.clone(),
-    );
     let ch = v("ch", kind.elem_lltype.clone());
-    emit(block, "getarrayitem", vec![hl(&chars), idx], ch.clone());
+    block
+        .borrow_mut()
+        .operations
+        .push(op_getinteriorfield(hl(s), idx, ch.clone()));
     ch
 }
 
-pub(crate) fn emit_len(kind: &StringKind, block: &BlockRef, s: &Variable) -> Variable {
-    let chars = v("chars", kind.chars_array_ptr_lltype.clone());
-    emit(
-        block,
-        "getsubstruct",
-        vec![hl(s), chars_field()],
-        chars.clone(),
-    );
+pub(crate) fn emit_len(_kind: &StringKind, block: &BlockRef, s: &Variable) -> Variable {
     let n = v("n", LowLevelType::Signed);
-    emit(block, "getarraysize", vec![hl(&chars)], n.clone());
+    block
+        .borrow_mut()
+        .operations
+        .push(op_getinteriorarraysize(hl(s), n.clone()));
     n
 }
 
@@ -6320,17 +6292,68 @@ fn search_owner_root(base: &Variable) -> Option<String> {
 
 fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation) {
     match op.opname.as_str() {
-        "getsubstruct" => {
-            let string_var = search_materialize(out, block, &op.args[0]);
-            let chars_var = search_expect_var(&op.result);
+        "getinteriorarraysize" => {
+            let base = search_materialize(out, block, &op.args[0]);
+            let array = Some(search_array_of_base(&base));
+            let array_type_id = search_array_type_id(&base);
+            let result = search_expect_var(&op.result);
             out.push_op_with_result_var(
                 block,
-                OpKind::UnaryOp {
-                    op: "same_as".to_string(),
-                    operand: string_var,
-                    result_ty: search_value_type_of(&chars_var),
+                OpKind::ArrayLen {
+                    base,
+                    array_type_id,
+                    array,
+                    nolength: false,
+                    gckind: crate::model::ArrayGcKind::Gc,
                 },
-                chars_var,
+                result,
+            );
+        }
+        "getinteriorfield" => {
+            let base = search_materialize(out, block, &op.args[0]);
+            let array = Some(search_array_of_base(&base));
+            let array_type_id = search_array_type_id(&base);
+            let index = search_materialize(out, block, &op.args[2]);
+            let result = search_expect_var(&op.result);
+            out.push_op_with_result_var(
+                block,
+                OpKind::ArrayRead {
+                    base,
+                    index,
+                    item_ty: search_value_type_of(&result),
+                    array_type_id,
+                    array,
+                    nolength: false,
+                    gckind: crate::model::ArrayGcKind::Gc,
+                    pure: false,
+                    taken_by_address: false,
+                },
+                result,
+            );
+        }
+        "setinteriorfield" => {
+            let base = search_materialize(out, block, &op.args[0]);
+            let array = Some(search_array_of_base(&base));
+            let array_type_id = search_array_type_id(&base);
+            let index = search_materialize(out, block, &op.args[2]);
+            let value = search_linkarg(&op.args[3]);
+            let item_ty = match &op.args[3] {
+                Hlvalue::Variable(v) => search_value_type_of(v),
+                Hlvalue::Constant(_) => ValueType::Int,
+            };
+            out.push_op_var(
+                block,
+                OpKind::ArrayWrite {
+                    base,
+                    index,
+                    value,
+                    item_ty,
+                    array_type_id,
+                    array,
+                    nolength: false,
+                    gckind: crate::model::ArrayGcKind::Gc,
+                },
+                false,
             );
         }
         "getarraysize" => {

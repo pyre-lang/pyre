@@ -1550,17 +1550,8 @@ impl LLFrame {
                     message: format!("llinterp.py:246 type error: expected Address, got {other:?}"),
                 }),
             },
-            Some(LowLevelType::Ptr(ptr)) => match val {
+            Some(LowLevelType::Ptr(_)) => match val {
                 LLValue::Ptr(_) => Ok(val),
-                // `typeOf` of an interior pointer is an `InteriorPtr`, which
-                // `Ptr._enforce` refuses. The helpers of `lltypesystem/rstr.rs`
-                // keep the `chars` of a string in a variable of type
-                // `Ptr(chars)`, where `rptr.py` `InteriorPtrRepr` keeps the
-                // string itself; the type of the container is checked until
-                // they do the same.
-                LLValue::InteriorPtr(ref p) if p._T == LowLevelType::from(ptr.TO.clone()) => {
-                    Ok(val)
-                }
                 other => Err(TaskError {
                     message: format!("llinterp.py:246 type error: expected Ptr, got {other:?}"),
                 }),
@@ -2696,13 +2687,10 @@ impl LLFrame {
         ))
     }
 
-    /// `op_getarraysize` (`opimpl.py`): `len(array)`. Its `checkptr` refuses an
-    /// interior pointer, since `rptr.py` `InteriorPtrRepr.rtype_len` emits
-    /// `getinteriorarraysize`. The string helpers of `lltypesystem/rstr.rs` take
-    /// the length of `chars` through a `getsubstruct`, so one is accepted here
-    /// until they use `getinteriorarraysize`.
+    /// `op_getarraysize` (`opimpl.py`): `checkptr(array)` then `len(array)`.
     fn op_getarraysize(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
-        let p = vals[0].to_abstract_ptr("getarraysize")?;
+        checkptr_ll(&vals[0], "getarraysize")?;
+        let p = vals[0].as_ptr("getarraysize")?;
         let n = p.len().map_err(|e| TaskError {
             message: format!("getarraysize: {e}"),
         })?;
@@ -5032,6 +5020,7 @@ mod tests {
     #[test]
     fn substruct_operations_keep_an_interior_pointer() {
         use crate::translator::rtyper::lltypesystem::lltype::FixedSizeArray;
+        use crate::translator::rtyper::lltypesystem::rstr;
         let mut frame = dummy_frame();
         let mut op = |opname: &str, vals: &[LLValue]| {
             let result = frame.getoperationhandler(opname, vals, None);
@@ -5058,6 +5047,17 @@ mod tests {
         };
         assert_eq!(item.getattr("x"), Ok(LowLevelValue::Signed(7)));
         assert!(op("getfield", &[LLValue::InteriorPtr(item), name("x")]).is_err());
+
+        // `chars` of a string: `checkptr` of `getarraysize` refuses it, and
+        // `getinteriorarraysize` takes the string.
+        let text = new(rstr::STR.clone(), Some(3), MallocFlavor::Gc);
+        let chars = op("getsubstruct", &[text.clone(), name("chars")]).unwrap();
+        assert!(matches!(chars, LLValue::InteriorPtr(_)), "{chars:?}");
+        assert!(op("getarraysize", &[chars]).is_err());
+        assert_eq!(
+            op("getinteriorarraysize", &[text, name("chars")]),
+            Ok(LLValue::Int(3))
+        );
 
         // `array[index]` of a scalar is the scalar.
         let ints = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Signed)));

@@ -28,30 +28,16 @@
 //! Until a helper is registered via
 //! `CallControl::register_opname_helper_graph`, this module is dead code.
 //!
-//! ## String-helper fusion (S1 scope)
+//! ## Strings
 //!
-//! The string-repr family stores its character data as an `Array(Char)` /
-//! `Array(UniChar)` *inline* in the GC `STR` / `UNICODE` struct, so a
-//! `getsubstruct(s, "chars")` yields an interior pointer with no standalone
-//! runtime object.  The blackhole interpreter has no interior-pointer model;
-//! instead it carries by-name handlers that take the **string object** plus
-//! register-shaped operands: `strlen(s)`, `strgetitem(s, i)`,
-//! `strsetitem(s, i, c)`, `newstr(n)` (and the `unicode*` / `newunicode`
-//! peers).  The transducer therefore *fuses* the `getsubstruct` + array op
-//! pair back into the string opcode — `getsubstruct` itself emits nothing and
-//! records `chars_array_var → string_var`; a following `getarraysize` /
-//! `getarrayitem` / `setarrayitem` on that array re-references the recorded
-//! string operand.  This mirrors upstream `s.chars[i]`, where the chars
-//! substruct is re-derived at each access from the string in hand.
-//!
-//! The fusion is **block-local**: it relies on the `getsubstruct` and its
-//! consuming array op living in the same block, with the string operand
-//! available there.  A helper that hoists the substruct out of a loop and
-//! threads the *interior chars pointer* through block Phi inputargs (rather
-//! than threading the string itself) cannot be fused this way — the string
-//! origin is lost across the Phi.  Such graphs are out of scope for this
-//! slice; the transducer fail-loud `expect`s a recorded alias rather than
-//! silently miscompiling.
+//! The characters of a `STR` / `UNICODE` are an `Array(Char)` /
+//! `Array(UniChar)` *inline* in the GC struct. The rtyper represents `s.chars`
+//! by the string itself (`rptr.py` `InteriorPtrRepr`) and emits
+//! `getinteriorarraysize(s, 'chars')`, `getinteriorfield(s, 'chars', i)` and
+//! `setinteriorfield(s, 'chars', i, c)`.
+//! `Transformer.rewrite_op_getinteriorarraysize` /
+//! `rewrite_op_getinteriorfield` / `rewrite_op_setinteriorfield` turn these
+//! into `strlen` / `strgetitem` / `strsetitem` and the `unicode*` peers.
 //!
 //! `Transformer.rewrite_op_malloc_varsize` / `rewrite_op_getarrayitem` /
 //! `rewrite_op_setarrayitem` / `rewrite_op_getarraysize` (`jtransform.py`)
@@ -59,9 +45,8 @@
 //! `getarrayitem_gc_*` / `setarrayitem_gc_*` / `arraylen_gc`, and a raw
 //! `ARRAY` (`rffi.CArray`, `_gckind == 'raw'`) to `raw_malloc_varsize` /
 //! `getarrayitem_raw_*` / `setarrayitem_raw_*` (`_rewrite_raw_malloc`).
-//! The transducer distinguishes those ARRAYs from a STR/UNICODE `chars`
-//! interior array by the lltype on the op (`malloc_varsize`'s first-arg
-//! Constant ARRAY, or the array operand's `concretetype`), not by the
+//! The ARRAY is read off the lltype on the op (`malloc_varsize`'s first-arg
+//! Constant ARRAY, or the array operand's `concretetype`), not off the
 //! helper name.
 
 use std::cell::RefCell;
@@ -93,36 +78,6 @@ use crate::translator::rtyper::lltypesystem::rstr::{
 /// `Block` objects by Python identity; `iterblocks` already keys its
 /// visited-set on `Rc::as_ptr`).
 type FlowBlockKey = *const RefCell<FlowBlock>;
-
-/// The blackhole opcode family for a given string-element width.  `str*`
-/// handlers operate on `Array(Char)`-backed `STR`; `unicode*` /
-/// `newunicode` on `Array(UniChar)`-backed `UNICODE`.
-#[derive(Clone, Copy)]
-struct StrFamily {
-    /// `strlen` / `unicodelen` — array length of the inline chars array.
-    len: &'static str,
-    /// `strgetitem` / `unicodegetitem` — read one element.
-    getitem: &'static str,
-    /// `strsetitem` / `unicodesetitem` — write one element (void).
-    setitem: &'static str,
-    /// `newstr` / `newunicode` — variable-size allocation by length.
-    alloc: &'static str,
-}
-
-impl StrFamily {
-    const STR: StrFamily = StrFamily {
-        len: "strlen",
-        getitem: "strgetitem",
-        setitem: "strsetitem",
-        alloc: "newstr",
-    };
-    const UNICODE: StrFamily = StrFamily {
-        len: "unicodelen",
-        getitem: "unicodegetitem",
-        setitem: "unicodesetitem",
-        alloc: "newunicode",
-    };
-}
 
 /// Lower an rtyper low-level helper graph (opname `SpaceOperation`s) to an
 /// equivalent rich-`OpKind` `crate::model::FunctionGraph`.
@@ -161,7 +116,6 @@ pub fn lower_graph_with_callees(
     carrier_class: Option<&HostObject>,
 ) -> crate::model::FunctionGraph {
     let mut out = crate::model::FunctionGraph::new(graph.name.clone());
-    let family = detect_family(graph);
 
     // Map each flowspace block to a model `BlockId`.  The three canonical
     // blocks (`startblock`/`returnblock`/`exceptblock`) are pre-seeded onto
@@ -206,9 +160,6 @@ pub fn lower_graph_with_callees(
         let id = block_map[&Rc::as_ptr(fb)];
         let fb_ref = fb.borrow();
 
-        // `getsubstruct` aliases are block-local: a chars-array Variable maps
-        // back to the string Variable it was derived from in this block.
-        let mut chars_alias: HashMap<FVar, FVar> = HashMap::new();
         // `Transformer.optimize_block` `renamings` / `do_rename`'s Void
         // branch (`jtransform.py`): block-local exactly like upstream's
         // `renamings`.
@@ -230,8 +181,6 @@ pub fn lower_graph_with_callees(
                     &mut out,
                     id,
                     &renamed,
-                    &mut chars_alias,
-                    &family,
                     callee_path,
                     graph_path,
                     is_option_struct,
@@ -243,8 +192,6 @@ pub fn lower_graph_with_callees(
                     &mut out,
                     id,
                     op,
-                    &mut chars_alias,
-                    &family,
                     callee_path,
                     graph_path,
                     is_option_struct,
@@ -396,22 +343,19 @@ pub(crate) fn startblock_oopspec_argnames(graph: &FlowGraph) -> Vec<String> {
 
 /// Transduce a single flowspace `SpaceOperation` into the model graph at
 /// `block`, materialising any constant operands as `ConstInt`/`ConstBool`
-/// ops and fusing `getsubstruct`-derived array accesses into the string
-/// blackhole opcodes.
+/// ops.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
 #[expect(
     clippy::too_many_arguments,
-    reason = "The opname transducer threads block-local alias/renaming maps and callee resolvers matching jtransform.py Transformer state"
+    reason = "The opname transducer threads the block-local renaming map and callee resolvers matching jtransform.py Transformer state"
 )]
 fn transduce_op(
     out: &mut crate::model::FunctionGraph,
     block: BlockId,
     op: &crate::flowspace::model::SpaceOperation,
-    chars_alias: &mut HashMap<FVar, FVar>,
-    family: &StrFamily,
     callee_path: &dyn Fn(&GraphRef) -> Option<CallPath>,
     graph_path: &dyn Fn(usize) -> Option<CallPath>,
     is_option_struct: &dyn Fn(&Struct) -> bool,
@@ -419,57 +363,40 @@ fn transduce_op(
     translate_support_code: bool,
 ) {
     match op.opname.as_str() {
-        // `getsubstruct(s, "chars")` on STR/UNICODE — interior pointer with no
-        // standalone runtime object; record the alias for string-op fusion.
-        // Any other `getsubstruct` follows `jtransform.py`
         // `Transformer.rewrite_op_getsubstruct`: only `gckind == 'raw'` is
         // supported, lowered to `int_add(ptr, offsetof(STRUCT, field))`.
-        "getsubstruct" => emit_getsubstruct(out, block, op, chars_alias),
-        // `len(s.chars)` → `strlen(s)` / `unicodelen(s)`.  A standalone
-        // `GcArray` is `arraylen_gc` (`rewrite_op_getarraysize`).
+        "getsubstruct" => emit_getsubstruct(out, block, op),
+        // `Transformer.rewrite_op_getarraysize`: `arraylen_gc`, after
+        // `assert ARRAY._gckind == 'gc'`.
         "getarraysize" => {
-            if let Some(array) = gc_array_of_operand(&op.args[0]) {
-                let base = materialize(out, block, &op.args[0]);
-                let result = expect_var(&op.result);
-                out.push_op_with_result_var(
-                    block,
-                    OpKind::ArrayLen {
-                        base,
-                        array_type_id: array_type_id_of(&array),
-                        array: Some(array.clone()),
-                        nolength: array_nolength(&array),
-                        gckind: crate::model::ArrayGcKind::Gc,
-                    },
-                    result,
-                );
-            } else {
-                let string_var = resolve_string(chars_alias, &op.args[0]);
-                let result = expect_var(&op.result);
-                let op_family = chars_family(&op.args[0], family);
-                out.push_op_with_result_var(
-                    block,
-                    OpKind::LoweredBlackholeOp {
-                        opname: op_family.len.to_string(),
-                        args: vec![string_var.into()],
-                    },
-                    result,
-                );
-            }
+            let array = gc_array_of_operand(&op.args[0]).unwrap_or_else(|| {
+                panic!("jtransform_opname::lower_graph: getarraysize of a non-gc ARRAY: {op:?}")
+            });
+            let base = materialize(out, block, &op.args[0]);
+            let result = expect_var(&op.result);
+            out.push_op_with_result_var(
+                block,
+                OpKind::ArrayLen {
+                    base,
+                    array_type_id: array_type_id_of(&array),
+                    array: Some(array.clone()),
+                    nolength: array_nolength(&array),
+                    gckind: crate::model::ArrayGcKind::Gc,
+                },
+                result,
+            );
         }
         // `Transformer.rewrite_op_getarrayitem`: `_array_of_voids` then
         // `FixedSizeArray`, then a standalone ARRAY.  `ARRAY._gckind ==
         // 'gc'` is `getarrayitem_gc_<kind>` (`pure` from
         // `_immutable_field`); `ARRAY._gckind == 'raw'` is
         // `getarrayitem_raw_<kind>` with `pure` always false (never
-        // `_pure`) and `getarrayitem_raw_r` refused.  A STR/UNICODE
-        // `chars` interior pointer fuses to `strgetitem` /
-        // `unicodegetitem`.
+        // `_pure`) and `getarrayitem_raw_r` refused.
         "getarrayitem" => {
             if let Some(array_ty) = array_type_of_operand(&op.args[0]) {
                 if array_of_voids(&array_ty) {
-                    // `_array_of_voids(ARRAY)` returns [].  getsubstruct is
-                    // the other "emit nothing" case, and it still records an
-                    // alias; a Void-item getarrayitem result is unused.
+                    // `_array_of_voids(ARRAY)` returns [].  A Void-item
+                    // getarrayitem result is unused.
                     // debug_assert!: the result Variable must stay unconsumed.
                     debug_assert!(
                         matches!(
@@ -481,17 +408,16 @@ fn transduce_op(
                 } else if is_fixed_size_array(&array_ty) {
                     panic_fixed_size_array_unsupported(&out.name, &array_ty);
                 } else {
-                    emit_getarrayitem(out, block, op, chars_alias, family);
+                    emit_getarrayitem(out, block, op);
                 }
             } else {
-                emit_getarrayitem(out, block, op, chars_alias, family);
+                emit_getarrayitem(out, block, op);
             }
         }
         // `Transformer.rewrite_op_setarrayitem`: `_array_of_voids` then
         // `FixedSizeArray`, then a standalone ARRAY.
         // `setarrayitem_<gckind>_<kind>`; `setarrayitem_raw_r` is
-        // refused.  A STR/UNICODE `chars` interior pointer fuses to
-        // `strsetitem` / `unicodesetitem`.
+        // refused.
         "setarrayitem" => {
             if let Some(array_ty) = array_type_of_operand(&op.args[0]) {
                 if array_of_voids(&array_ty) {
@@ -507,10 +433,10 @@ fn transduce_op(
                 } else if is_fixed_size_array(&array_ty) {
                     panic_fixed_size_array_unsupported(&out.name, &array_ty);
                 } else {
-                    emit_setarrayitem(out, block, op, chars_alias, family);
+                    emit_setarrayitem(out, block, op);
                 }
             } else {
-                emit_setarrayitem(out, block, op, chars_alias, family);
+                emit_setarrayitem(out, block, op);
             }
         }
         // `Transformer.rewrite_op_malloc_varsize`: flavor `raw` first
@@ -538,13 +464,13 @@ fn transduce_op(
                     ),
                     result,
                 );
-            } else if let Some(alloc_family) = str_family_from_lltype(malloc_ty) {
+            } else if let Some(alloc) = str_alloc_opname(malloc_ty) {
                 let size = materialize(out, block, &op.args[2]);
                 let result = expect_var(&op.result);
                 out.push_op_with_result_var(
                     block,
                     OpKind::LoweredBlackholeOp {
-                        opname: alloc_family.alloc.to_string(),
+                        opname: alloc.to_string(),
                         args: vec![size.into()],
                     },
                     result,
@@ -577,9 +503,7 @@ fn transduce_op(
             }
         }
         // `copystrcontent(src, dst, srcstart, dststart, length)` /
-        // `copyunicodecontent(...)` — bulk char copy.  Both string operands
-        // are whole objects (not chars-array interior pointers), so they
-        // bypass the `chars_alias` map.  Void result.
+        // `copyunicodecontent(...)` — bulk char copy.  Void result.
         "copystrcontent" | "copyunicodecontent" => {
             let src = expect_var(&op.args[0]);
             let dst = expect_var(&op.args[1]);
@@ -1759,22 +1683,6 @@ fn emit_conditional_call_oopspec_named(
     );
 }
 
-/// Resolve the string Variable backing a chars-array operand via the
-/// block-local `getsubstruct` alias map.  Fail-loud if the array was not
-/// produced by a same-block `getsubstruct` (e.g. threaded across a Phi —
-/// out of scope for this slice).
-#[expect(
-    clippy::mutable_key_type,
-    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
-)]
-fn resolve_string(chars_alias: &HashMap<FVar, FVar>, arr: &Hlvalue) -> FVar {
-    let arr_var = expect_var(arr);
-    chars_alias
-        .get(&arr_var)
-        .cloned()
-        .expect("array operand was not a same-block getsubstruct(\"chars\") result")
-}
-
 /// `rewrite_op_getarrayitem` `ARRAY = op.args[0].concretetype.TO`:
 /// a Constant array operand carries the ARRAY on `Constant.concretetype`.
 fn hlvalue_concretetype(hlv: &Hlvalue) -> Option<LowLevelType> {
@@ -1782,16 +1690,6 @@ fn hlvalue_concretetype(hlv: &Hlvalue) -> Option<LowLevelType> {
         Hlvalue::Variable(v) => v.concretetype(),
         Hlvalue::Constant(c) => c.concretetype.clone(),
     }
-}
-
-/// A STR/UNICODE `chars` interior pointer is a Variable recorded by
-/// same-block `getsubstruct`; a Constant array is never that alias.
-#[expect(
-    clippy::mutable_key_type,
-    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
-)]
-fn is_chars_array_alias(chars_alias: &HashMap<FVar, FVar>, arr: &Hlvalue) -> bool {
-    hlvalue_as_var(arr).is_some_and(|v| chars_alias.contains_key(&v))
 }
 
 /// The ARRAY lltype constant `malloc_varsize` takes as `op.args[0]`
@@ -1893,15 +1791,15 @@ fn panic_fixed_size_array_unsupported(graph: &str, array: &LowLevelType) -> ! {
     )
 }
 
-/// STR vs UNICODE from the malloc type: lltype equality with
-/// `rstr.STR` / `rstr.UNICODE` (`rewrite_op_malloc_varsize`
-/// `op.args[0].value == rstr.STR`).  The producer (`struct_lltype_from_strptr`)
-/// passes the TYPE constant itself, not a Ptr.
-fn str_family_from_lltype(ty: &LowLevelType) -> Option<StrFamily> {
+/// `newstr` / `newunicode` for a malloc of `rstr.STR` / `rstr.UNICODE`
+/// (`rewrite_op_malloc_varsize`: `op.args[0].value == rstr.STR`).  The
+/// producer (`struct_lltype_from_strptr`) passes the TYPE constant itself,
+/// not a Ptr.
+fn str_alloc_opname(ty: &LowLevelType) -> Option<&'static str> {
     if *ty == *STR {
-        Some(StrFamily::STR)
+        Some("newstr")
     } else if *ty == *UNICODE {
-        Some(StrFamily::UNICODE)
+        Some("newunicode")
     } else {
         None
     }
@@ -1914,16 +1812,10 @@ fn is_str_ptr(p: &Ptr) -> bool {
     LowLevelType::Ptr(Box::new(p.clone())) == *STRPTR
 }
 
-#[expect(
-    clippy::mutable_key_type,
-    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
-)]
 fn emit_getarrayitem(
     out: &mut crate::model::FunctionGraph,
     block: BlockId,
     op: &crate::flowspace::model::SpaceOperation,
-    chars_alias: &HashMap<FVar, FVar>,
-    family: &StrFamily,
 ) {
     if let Some(array) = gc_array_of_operand(&op.args[0]) {
         let base = materialize(out, block, &op.args[0]);
@@ -1944,14 +1836,10 @@ fn emit_getarrayitem(
             },
             result,
         );
-    } else if let Some(array) = raw_array_of_operand(&op.args[0])
-        .filter(|_| !is_chars_array_alias(chars_alias, &op.args[0]))
-    {
+    } else if let Some(array) = raw_array_of_operand(&op.args[0]) {
         // `Transformer.rewrite_op_getarrayitem`: a standalone raw ARRAY
         // never uses `_pure`; a reference result is
-        // `getarrayitem_raw_r not supported`.  STR/UNICODE `chars` is
-        // also `GcKind::Raw`; a same-block `getsubstruct` alias stays
-        // on the fusion arm below.
+        // `getarrayitem_raw_r not supported`.
         let base = materialize(out, block, &op.args[0]);
         let index = materialize(out, block, &op.args[1]);
         let result = expect_var(&op.result);
@@ -1975,31 +1863,16 @@ fn emit_getarrayitem(
             result,
         );
     } else {
-        let string_var = resolve_string(chars_alias, &op.args[0]);
-        let index = materialize(out, block, &op.args[1]);
-        let result = expect_var(&op.result);
-        let op_family = chars_family(&op.args[0], family);
-        out.push_op_with_result_var(
-            block,
-            OpKind::LoweredBlackholeOp {
-                opname: op_family.getitem.to_string(),
-                args: vec![string_var.into(), index.into()],
-            },
-            result,
+        panic!(
+            "jtransform_opname::lower_graph: getarrayitem operand is not an ARRAY pointer: {op:?}"
         );
     }
 }
 
-#[expect(
-    clippy::mutable_key_type,
-    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
-)]
 fn emit_setarrayitem(
     out: &mut crate::model::FunctionGraph,
     block: BlockId,
     op: &crate::flowspace::model::SpaceOperation,
-    chars_alias: &HashMap<FVar, FVar>,
-    family: &StrFamily,
 ) {
     if let Some(array) = gc_array_of_operand(&op.args[0]) {
         let base = materialize(out, block, &op.args[0]);
@@ -2019,13 +1892,9 @@ fn emit_setarrayitem(
             },
             false,
         );
-    } else if let Some(array) = raw_array_of_operand(&op.args[0])
-        .filter(|_| !is_chars_array_alias(chars_alias, &op.args[0]))
-    {
+    } else if let Some(array) = raw_array_of_operand(&op.args[0]) {
         // `Transformer.rewrite_op_setarrayitem`: a standalone raw ARRAY
         // of references is `setarrayitem_raw_r not supported`.
-        // STR/UNICODE `chars` is also `GcKind::Raw`; a same-block
-        // `getsubstruct` alias stays on the fusion arm below.
         let item_ty = hlvalue_value_type(&op.args[2]);
         if matches!(item_ty, ValueType::Ref(_)) {
             panic!("setarrayitem_raw_r not supported");
@@ -2048,17 +1917,8 @@ fn emit_setarrayitem(
             false,
         );
     } else {
-        let string_var = resolve_string(chars_alias, &op.args[0]);
-        let index = materialize(out, block, &op.args[1]);
-        let value = materialize(out, block, &op.args[2]);
-        let op_family = chars_family(&op.args[0], family);
-        out.push_op_var(
-            block,
-            OpKind::LoweredBlackholeOp {
-                opname: op_family.setitem.to_string(),
-                args: vec![string_var.into(), index.into(), value.into()],
-            },
-            false,
+        panic!(
+            "jtransform_opname::lower_graph: setarrayitem operand is not an ARRAY pointer: {op:?}"
         );
     }
 }
@@ -2635,7 +2495,7 @@ fn interior_field_descriptor(array: &Array, field_name: &str) -> crate::model::F
     crate::model::FieldDescriptor::new(name, Some(owner_root)).with_owner_id(owner_id)
 }
 
-fn chars_array_of_string_like(ty: &LowLevelType) -> Option<Array> {
+pub(crate) fn chars_array_of_string_like(ty: &LowLevelType) -> Option<Array> {
     let s = owner_struct_of_lltype(ty)?;
     match s.getattr_field_type("chars") {
         Some(LowLevelType::Array(arr)) => Some(*arr),
@@ -3089,21 +2949,15 @@ fn emit_direct_ptradd(
 
 /// `jtransform.py Transformer.rewrite_op_getsubstruct`.
 ///
-/// STR/UNICODE `chars` substructs stay fused via `chars_alias` (S1 string
-/// helpers); every other `getsubstruct` requires `STRUCT._gckind == 'raw'`
-/// and lowers to `int_add(ptr, Constant(offsetof(STRUCT, field), Signed))`.
+/// Requires `STRUCT._gckind == 'raw'` and lowers to
+/// `int_add(ptr, Constant(offsetof(STRUCT, field), Signed))`.
 fn emit_getsubstruct(
     out: &mut crate::model::FunctionGraph,
     block: BlockId,
     op: &crate::flowspace::model::SpaceOperation,
-    chars_alias: &mut HashMap<FVar, FVar>,
 ) {
     let field = field_name_of(&op.args[1]);
     let base = expect_var(&op.args[0]);
-    if (var_is_lltype(&base, &STRPTR) || var_is_lltype(&base, &UNICODEPTR)) && field == "chars" {
-        chars_alias.insert(expect_var(&op.result), base);
-        return;
-    }
     let st = owner_struct_of(&base).unwrap_or_else(|| {
         panic!("jtransform_opname::lower_graph: getsubstruct base has no STRUCT: {base:?}")
     });
@@ -3447,20 +3301,6 @@ fn is_const_zero_int(hlv: &Hlvalue) -> bool {
     )
 }
 
-fn chars_family(arr: &Hlvalue, fallback: &StrFamily) -> StrFamily {
-    if let Hlvalue::Variable(v) = arr
-        && let Some(LowLevelType::Ptr(ptr)) = v.concretetype()
-        && let PtrTarget::Array(arr_ty) = &ptr.TO
-    {
-        match arr_ty.OF {
-            LowLevelType::Char => return StrFamily::STR,
-            LowLevelType::UniChar => return StrFamily::UNICODE,
-            _ => {}
-        }
-    }
-    *fallback
-}
-
 /// `jtransform.py Transformer.rewrite_op_gc_load_indexed`.
 fn emit_gc_load_indexed(
     out: &mut crate::model::FunctionGraph,
@@ -3779,36 +3619,6 @@ fn is_nonmovable_malloc(hlv: &Hlvalue) -> bool {
     })
 }
 
-/// A helper graph operates on a single string width, so the family is a
-/// graph-wide property: `unicode*` if any operand carries an
-/// `Array(UniChar)` pointer, else `str*`.
-fn detect_family(graph: &FlowGraph) -> StrFamily {
-    let is_unicode = graph.iterblocks().iter().any(|block| {
-        block.borrow().operations.iter().any(|op| {
-            op.args
-                .iter()
-                .chain(std::iter::once(&op.result))
-                .any(|hlv| matches!(hlv, Hlvalue::Variable(v) if is_unichar_array_ptr(v)))
-        })
-    });
-    if is_unicode {
-        StrFamily::UNICODE
-    } else {
-        StrFamily::STR
-    }
-}
-
-/// Whether a `Variable`'s `concretetype` is `Ptr(Array(UniChar))` — the
-/// chars-array pointer of a `UNICODE` object.
-fn is_unichar_array_ptr(var: &FVar) -> bool {
-    match var.concretetype() {
-        Some(LowLevelType::Ptr(ptr)) => {
-            matches!(&ptr.TO, PtrTarget::Array(arr) if matches!(arr.OF, LowLevelType::UniChar))
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{lower_graph, lower_graph_with_callees, materialize_constant};
@@ -3828,8 +3638,8 @@ mod tests {
     use crate::translator::rtyper::lltypesystem::rffi::{CArray, CArrayPtr, CCHARP};
     use crate::translator::rtyper::lltypesystem::rstr::{
         STRPTR, UNICODEPTR, build_ll_mallocstr_helper_graph, build_ll_search_helper_graph,
-        chars_array_ptr_lltype_from_strptr, direct_call_funcobjs, graph_ref_for_funcptr_id,
-        struct_lltype_from_strptr,
+        direct_call_funcobjs, graph_ref_for_funcptr_id, op_getinteriorarraysize,
+        op_getinteriorfield, op_setinteriorfield, struct_lltype_from_strptr,
     };
     use crate::translator::rtyper::rmodel::{gc_flavor_const, lowlevel_type_const};
     use crate::translator::rtyper::rtyper::{
@@ -3847,41 +3657,33 @@ mod tests {
         constant_with_lltype(ConstValue::Bool(b), LowLevelType::Bool)
     }
 
-    /// Build a single-string-type opname helper graph in the fusion-friendly
-    /// shape: the chars substruct is re-derived *block-locally* from a
-    /// threaded `STR` operand (never threaded as an interior pointer across a
-    /// Phi).  Exercises the full S1 opname set:
+    /// A helper graph on one string type with the length, item, item store and
+    /// allocation of a string:
     ///
     /// ```text
     /// start(s):
-    ///     chars  = getsubstruct(s, "chars")
-    ///     len    = getarraysize(chars)
+    ///     len    = getinteriorarraysize(s, "chars")
     ///     newstr = malloc_varsize(STR, gc, len)
     ///     cond   = int_lt(0, len)
     ///     if cond -> copy(s, newstr) else -> return(newstr)
     /// copy(s, newstr):
-    ///     chars_s  = getsubstruct(s, "chars")
-    ///     c        = getarrayitem(chars_s, 0)
-    ///     newchars = getsubstruct(newstr, "chars")
-    ///     setarrayitem(newchars, 0, c)
+    ///     c = getinteriorfield(s, "chars", 0)
+    ///     setinteriorfield(newstr, "chars", 0, c)
     ///     -> return(newstr)
     /// ```
-    fn build_fusable_str_helper() -> FlowGraph {
+    fn build_string_ops_helper() -> FlowGraph {
         let strptr = STRPTR.clone();
-        let chars_ptr = chars_array_ptr_lltype_from_strptr(&strptr).expect("chars ptr lltype");
         let struct_lltype = struct_lltype_from_strptr(&strptr).expect("struct lltype");
 
         let s = variable_with_lltype("s", strptr.clone());
         let startblock = Block::shared(vec![Hlvalue::Variable(s.clone())]);
         let return_var = variable_with_lltype("result", strptr.clone());
         let graph = FlowGraph::with_return_var(
-            "ll_test_fusable_str_helper",
+            "ll_test_string_ops_helper",
             startblock.clone(),
             Hlvalue::Variable(return_var),
         );
 
-        // copy block threads the STRING pointers (s, newstr), NOT interior
-        // chars pointers — so each consumer re-derives its substruct locally.
         let s_c = variable_with_lltype("s", strptr.clone());
         let newstr_c = variable_with_lltype("newstr", strptr.clone());
         let copy_block = Block::shared(vec![
@@ -3890,18 +3692,14 @@ mod tests {
         ]);
 
         // startblock.
-        let chars = variable_with_lltype("chars", chars_ptr.clone());
-        startblock.borrow_mut().operations.push(SpaceOperation::new(
-            "getsubstruct",
-            vec![Hlvalue::Variable(s.clone()), chars_field()],
-            Hlvalue::Variable(chars.clone()),
-        ));
         let len = variable_with_lltype("len", LowLevelType::Signed);
-        startblock.borrow_mut().operations.push(SpaceOperation::new(
-            "getarraysize",
-            vec![Hlvalue::Variable(chars)],
-            Hlvalue::Variable(len.clone()),
-        ));
+        startblock
+            .borrow_mut()
+            .operations
+            .push(op_getinteriorarraysize(
+                Hlvalue::Variable(s.clone()),
+                len.clone(),
+            ));
         let newstr = variable_with_lltype("newstr", strptr.clone());
         startblock.borrow_mut().operations.push(SpaceOperation::new(
             "malloc_varsize",
@@ -3935,33 +3733,16 @@ mod tests {
         ]);
 
         // copy block.
-        let chars_s = variable_with_lltype("chars_s", chars_ptr.clone());
-        copy_block.borrow_mut().operations.push(SpaceOperation::new(
-            "getsubstruct",
-            vec![Hlvalue::Variable(s_c), chars_field()],
-            Hlvalue::Variable(chars_s.clone()),
-        ));
         let c = variable_with_lltype("c", LowLevelType::Char);
-        copy_block.borrow_mut().operations.push(SpaceOperation::new(
-            "getarrayitem",
-            vec![Hlvalue::Variable(chars_s), signed_const(0)],
-            Hlvalue::Variable(c.clone()),
+        copy_block.borrow_mut().operations.push(op_getinteriorfield(
+            Hlvalue::Variable(s_c),
+            signed_const(0),
+            c.clone(),
         ));
-        let newchars = variable_with_lltype("newchars", chars_ptr);
-        copy_block.borrow_mut().operations.push(SpaceOperation::new(
-            "getsubstruct",
-            vec![Hlvalue::Variable(newstr_c.clone()), chars_field()],
-            Hlvalue::Variable(newchars.clone()),
-        ));
-        let set = variable_with_lltype("set", LowLevelType::Void);
-        copy_block.borrow_mut().operations.push(SpaceOperation::new(
-            "setarrayitem",
-            vec![
-                Hlvalue::Variable(newchars),
-                signed_const(0),
-                Hlvalue::Variable(c),
-            ],
-            Hlvalue::Variable(set),
+        copy_block.borrow_mut().operations.push(op_setinteriorfield(
+            Hlvalue::Variable(newstr_c.clone()),
+            signed_const(0),
+            Hlvalue::Variable(c),
         ));
         copy_block.closeblock(vec![
             Link::new(
@@ -3976,8 +3757,8 @@ mod tests {
     }
 
     #[test]
-    fn lower_graph_fuses_str_helper_to_blackhole_opcodes() {
-        let flow = build_fusable_str_helper();
+    fn lower_graph_lowers_string_ops_to_blackhole_opcodes() {
+        let flow = build_string_ops_helper();
         let model = lower_graph(&flow);
 
         // start(0) / return(1) / except(2) / copy(3).
@@ -3999,8 +3780,6 @@ mod tests {
         }
         blackhole.sort();
 
-        // `getsubstruct` emits nothing; `getarraysize`/`getarrayitem`/
-        // `setarrayitem`/`malloc_varsize` fuse to the string blackhole ops.
         assert_eq!(
             blackhole,
             vec!["newstr", "strgetitem", "strlen", "strsetitem"]
@@ -4008,7 +3787,7 @@ mod tests {
         // `int_lt` lowers to a bare-named `BinOp`.
         assert_eq!(binops, vec!["lt"]);
         // The constant `0` is materialised once per consumer: `int_lt`,
-        // `getarrayitem`, `setarrayitem`.
+        // `getinteriorfield`, `setinteriorfield`.
         assert_eq!(const_ints, 3);
         assert!(residual.is_empty(), "unexpected residual ops: {residual:?}");
     }
@@ -4967,7 +4746,7 @@ mod tests {
 
     #[test]
     fn lower_graph_preserves_bool_branch_control_flow() {
-        let flow = build_fusable_str_helper();
+        let flow = build_string_ops_helper();
         let model = lower_graph(&flow);
 
         // startblock is a 2-way bool branch on the `int_lt` result.
@@ -5017,8 +4796,8 @@ mod tests {
         use crate::codewriter::jtransform::GraphTransformConfig;
         use crate::parse::CallPath;
 
-        let flow = build_fusable_str_helper();
-        let path = CallPath::from_segments(["ll_test_fusable_str_helper"]);
+        let flow = build_string_ops_helper();
+        let path = CallPath::from_segments(["ll_test_string_ops_helper"]);
 
         let mut callcontrol = CallControl::new();
         let jitcode = callcontrol.register_opname_helper_graph(path, flow);
@@ -5369,13 +5148,13 @@ mod tests {
         use crate::model::{CallTarget, OpKind, SpaceOperation, ValueType};
         use crate::parse::CallPath;
 
-        let flow = build_fusable_str_helper();
-        let path = CallPath::from_segments(["ll_test_fusable_str_helper"]);
+        let flow = build_string_ops_helper();
+        let path = CallPath::from_segments(["ll_test_string_ops_helper"]);
 
         let mut callcontrol = CallControl::new();
         callcontrol.register_opname_helper_graph(path.clone(), flow);
 
-        let target = CallTarget::function_path(["ll_test_fusable_str_helper"]);
+        let target = CallTarget::function_path(["ll_test_string_ops_helper"]);
         assert_eq!(callcontrol.target_to_path(&target), Some(path.clone()));
 
         let call_op = SpaceOperation {
@@ -5392,8 +5171,7 @@ mod tests {
 
     /// End-to-end: the restructured production `ll_strconcat` helper lowers
     /// cleanly through Spine B.  The two `copy_string_contents` `direct_call`s
-    /// become `OpKind::Call`s, the source-length reads fuse to `strlen`, and
-    /// the cross-Phi `resolve_string` fail-loud is never reached because no
+    /// become `OpKind::Call`s, the source-length reads become `strlen`, and no
     /// per-char loop (strgetitem/strsetitem) survives.
     #[test]
     fn lower_graph_lowers_strconcat_helper_copy_calls() {
@@ -5440,7 +5218,7 @@ mod tests {
             "no copystrcontent blackhole op"
         );
         assert_eq!(copy_calls, 2, "two copy_string_contents calls");
-        // No per-char string ops: the loop is gone, so resolve_string never runs.
+        // No per-char string ops.
         assert!(
             !blackhole
                 .iter()
@@ -6555,7 +6333,7 @@ mod tests {
 
     /// `rewrite_op_getarraysize` / `rewrite_op_getarrayitem` /
     /// `rewrite_op_setarrayitem` on a `GcArray(Signed)` are the array ops,
-    /// not the string `chars` fusion.
+    /// not the string operations.
     #[test]
     fn lower_graph_gcarray_item_ops_are_array_ops() {
         let array_ptr = gcarray_signed_ptr();
@@ -6752,7 +6530,7 @@ mod tests {
 
     /// `Transformer.rewrite_op_getarrayitem` / `rewrite_op_setarrayitem`:
     /// a standalone raw `CArray(Signed)` is `getarrayitem_raw_*` /
-    /// `setarrayitem_raw_*`, never the STR/UNICODE `chars` fusion.
+    /// `setarrayitem_raw_*`, never the string operations.
     #[test]
     fn lower_graph_lowers_raw_array_getarrayitem_and_setarrayitem() {
         let array_ptr = CArrayPtr(LowLevelType::Signed);

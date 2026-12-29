@@ -24388,10 +24388,9 @@ pub(crate) fn describe_call(target: &CallTarget) -> Option<EffectInfo> {
 /// Convert an rtyped helper graph into a rich-`OpKind` graph for
 /// [`CallControl::getcalldescr`] (`call.py`). `dont_look_inside` /
 /// `_elidable_function_` refuse `look_inside_graph`; the collect / write /
-/// raise analyzers still walk the real body. Spine B `lower_graph` fuses
-/// `getsubstruct` only inside one block and panics on `gc_can_move` /
-/// `gc_move_out_of_nursery`, so a residual registers this conversion
-/// instead of a constant-return stub.
+/// raise analyzers still walk the real body. Spine B `lower_graph` panics on
+/// `gc_can_move` / `gc_move_out_of_nursery`, so a residual registers this
+/// conversion instead of a constant-return stub.
 pub(crate) fn effect_graph_from_rtyped_helper(
     graph: &crate::flowspace::model::FunctionGraph,
 ) -> FunctionGraph {
@@ -25544,6 +25543,23 @@ fn effect_interior_owner(base: &crate::flowspace::model::Variable) -> Option<Str
     }
 }
 
+/// The `chars` array of an operation on a string, unicode or bytearray
+/// (`s.chars`, whose `op.args[1]` is the field name). `_getinteriorname`
+/// (`writeanalyze.py`) tells the two argument orders apart in the same way.
+fn effect_interior_chars(
+    op: &crate::flowspace::model::SpaceOperation,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::Array> {
+    use crate::flowspace::model::{ConstValue, Hlvalue};
+    let Hlvalue::Constant(name) = &op.args[1] else {
+        return None;
+    };
+    if name.value != ConstValue::byte_str("chars") {
+        return None;
+    }
+    let base = effect_expect_var(&op.args[0]).concretetype()?;
+    crate::codewriter::jtransform_opname::chars_array_of_string_like(&base)
+}
+
 /// FIELD lltype of `setinteriorfield`: `ARRAY.OF` of `op.args[0]` plus
 /// the field name `op.args[2]`.
 fn effect_interior_field_lltype(
@@ -26054,6 +26070,64 @@ fn effect_transduce_op(
                     result_ty: effect_value_type_of(&result),
                 },
                 result,
+            );
+        }
+        // An access to the `chars` of a string is one to a raw array inlined in
+        // a GcStruct: `effectinfo_from_writeanalyze` (`effectinfo.py`)
+        // `add_interiorfield` records no descr for it.
+        "getinteriorarraysize" => {
+            let array = effect_interior_chars(op).unwrap_or_else(|| {
+                panic!("getinteriorarraysize supports the chars of a string only: {op:?}")
+            });
+            let result = effect_expect_var(&op.result);
+            out.push_op_with_result_var(
+                block,
+                OpKind::ArrayLen {
+                    base: effect_expect_var(&op.args[0]),
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
+                },
+                result,
+            );
+        }
+        "getinteriorfield" if effect_interior_chars(op).is_some() => {
+            let array = effect_interior_chars(op).expect("the chars of a string");
+            let index = effect_materialize(out, block, &op.args[2]);
+            let result = effect_expect_var(&op.result);
+            out.push_op_with_result_var(
+                block,
+                OpKind::ArrayRead {
+                    base: effect_expect_var(&op.args[0]),
+                    index,
+                    item_ty: effect_value_type_of(&result),
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
+                    pure: false,
+                    taken_by_address: false,
+                },
+                result,
+            );
+        }
+        "setinteriorfield" if effect_interior_chars(op).is_some() => {
+            let array = effect_interior_chars(op).expect("the chars of a string");
+            let index = effect_materialize(out, block, &op.args[2]);
+            out.push_op_var(
+                block,
+                OpKind::ArrayWrite {
+                    base: effect_expect_var(&op.args[0]),
+                    index,
+                    value: effect_linkarg(&op.args[3]),
+                    item_ty: ValueType::Int,
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
+                },
+                false,
             );
         }
         "getinteriorfield" => {
@@ -51832,6 +51906,64 @@ mod tests {
                 .map(|(_, op)| format!("{:?}", op.kind))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// The `chars` of a string are a raw array inlined in a GcStruct:
+    /// `effectinfo.py` `add_interiorfield` returns for a TYPE that is not an
+    /// Array, so reading or writing them records no array and no interior
+    /// field.
+    #[test]
+    fn effect_graph_of_string_chars_records_no_effect() {
+        use crate::flowspace::model::{ConstValue, Hlvalue};
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::{rbytearray, rstr};
+        use crate::translator::rtyper::rtyper::{constant_with_lltype, variable_with_lltype};
+        for (string, char_type) in [
+            (rstr::STRPTR.clone(), LowLevelType::Char),
+            (rstr::UNICODEPTR.clone(), LowLevelType::UniChar),
+            (rbytearray::BYTEARRAYPTR.clone(), LowLevelType::Char),
+        ] {
+            let s = Hlvalue::Variable(variable_with_lltype("s", string));
+            let chars = constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void);
+            let index = Hlvalue::Variable(variable_with_lltype("i", LowLevelType::Signed));
+            let ch = variable_with_lltype("c", char_type);
+            let void = variable_with_lltype("v", LowLevelType::Void);
+            let length = variable_with_lltype("n", LowLevelType::Signed);
+            for (opname, rest, result) in [
+                ("getinteriorarraysize", vec![], length),
+                ("getinteriorfield", vec![index.clone()], ch.clone()),
+                (
+                    "setinteriorfield",
+                    vec![index.clone(), Hlvalue::Variable(ch)],
+                    void,
+                ),
+            ] {
+                let mut args = vec![s.clone(), chars.clone()];
+                args.extend(rest);
+                let graph = rtyped_one_op("chars", opname, args, result);
+                let converted = effect_graph_from_rtyped_helper(&graph);
+                let raw_array_ops = converted
+                    .iter_block_ops()
+                    .filter(|(_, op)| {
+                        matches!(
+                            &op.kind,
+                            OpKind::ArrayLen { gckind, .. }
+                                | OpKind::ArrayRead { gckind, .. }
+                                | OpKind::ArrayWrite { gckind, .. }
+                                if *gckind == crate::model::ArrayGcKind::Raw
+                        )
+                    })
+                    .count();
+                assert_eq!(raw_array_ops, 1, "{opname}");
+                assert!(
+                    !converted.iter_block_ops().any(|(_, op)| matches!(
+                        op.kind,
+                        OpKind::InteriorFieldRead { .. } | OpKind::InteriorFieldWrite { .. }
+                    )),
+                    "{opname}"
+                );
+            }
+        }
     }
 
     /// `lloperation.py`: `raw_memcopy` / `raw_memmove` is
