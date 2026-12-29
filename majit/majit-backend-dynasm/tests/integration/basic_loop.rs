@@ -203,6 +203,15 @@ fn call_release_gil_releases_the_gil_around_the_raw_call() {
         EffectInfo::default(),
     ));
 
+    // `_genop_call_release_gil` stores the descr of the guard that follows in
+    // `jf_force_descr`.
+    let guard_not_forced = |pos| {
+        let guard = Op::new(OpCode::GuardNotForced, &[]);
+        guard.pos().set(OpRef::void_op(pos));
+        guard.setfailargs(Vec::new().into());
+        guard
+    };
+
     let call_float = Op::new(
         OpCode::CallReleaseGilF,
         &[
@@ -213,7 +222,7 @@ fn call_release_gil_releases_the_gil_around_the_raw_call() {
             rb(OpRef::int_op(n)),
         ],
     );
-    call_float.pos().set(OpRef::float_op(n + 1));
+    call_float.pos().set(OpRef::float_op(n + 2));
     // The gcmap is pushed for a callee that cannot collect as well: another
     // thread can collect while the GIL is released.
     let mut cannot_collect = EffectInfo::default();
@@ -224,15 +233,21 @@ fn call_release_gil_releases_the_gil_around_the_raw_call() {
         cannot_collect,
     ));
 
-    let finish = Op::new(OpCode::Finish, &[rb(OpRef::float_op(n + 1))]);
-    finish.pos().set(OpRef::void_op(n + 2));
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::float_op(n + 2))]);
+    finish.pos().set(OpRef::void_op(n + 4));
     finish.set_fail_arg_types(vec![Type::Float]);
-    finish.setfailargs(vec![rb(OpRef::float_op(n + 1))].into());
+    finish.setfailargs(vec![rb(OpRef::float_op(n + 2))].into());
 
-    let ops: Vec<OpRc> = vec![call_int, call_float, finish]
-        .into_iter()
-        .map(OpRc::new)
-        .collect();
+    let ops: Vec<OpRc> = vec![
+        call_int,
+        guard_not_forced(n + 1),
+        call_float,
+        guard_not_forced(n + 3),
+        finish,
+    ]
+    .into_iter()
+    .map(OpRc::new)
+    .collect();
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
@@ -254,6 +269,7 @@ fn call_release_gil_releases_the_gil_around_the_raw_call() {
             Value::Int(9),
         ],
     );
+    assert!(backend.get_latest_descr(&frame).is_finish());
     // 1*1 + 2*2 + .. + 9*9 = 285, plus 1500 and 25000.
     assert_eq!(backend.get_float_value(&frame, 0), 26785.0 / 2.0);
     assert!(majit_gc::rgil::am_i_holding_the_gil());
