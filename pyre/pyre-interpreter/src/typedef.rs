@@ -8820,6 +8820,53 @@ crate::builtin_fastfunc_2_descriptor!(
     __majit_fastfunc_2_list_descr_inplace_add
 );
 
+/// `listobject.py W_ListObject.descr_inplace_mul` as
+/// `BuiltinCode2.fastfunc_2`: the unwrap_spec receiver check, then the body.
+/// `*=` reaches it through `get_and_call_function` and
+/// `gateway.py BuiltinCode2.fastcall_2`.
+pub fn __majit_fastfunc_2_list_descr_inplace_mul(
+    w_self: PyObjectRef,
+    w_times: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { pyre_object::is_list(w_self) } {
+        return Err(crate::type_methods::list_receiver_type_error(
+            w_self, "__imul__", false,
+        ));
+    }
+    crate::type_methods::list_descr_inplace_mul(w_self, w_times)
+}
+
+/// `listobject.py W_ListObject.descr_inplace_mul`, exposed through `interp2app`.
+/// A missing receiver and the arity are checked here, the receiver type in
+/// the fastfunc_2 body.
+pub fn __majit_wrap_list_descr_inplace_mul(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    let n = args.len();
+    if n == 0 {
+        return Err(crate::PyError::type_error(
+            "descriptor '__imul__' of 'list' object needs an argument",
+        ));
+    }
+    if n != 2 {
+        return Err(crate::PyError::type_error(format!(
+            "expected 1 argument, got {}",
+            n - 1,
+        )));
+    }
+    __majit_fastfunc_2_list_descr_inplace_mul(args[0], args[1])
+}
+
+crate::builtin_wrapper_descriptor!(
+    __majit_builtin_wrapper_target_list_descr_inplace_mul,
+    __majit_wrap_list_descr_inplace_mul
+);
+
+crate::builtin_fastfunc_2_descriptor!(
+    __majit_builtin_fastfunc_2_target_list_descr_inplace_mul,
+    __majit_fastfunc_2_list_descr_inplace_mul
+);
+
 /// `listobject.py W_ListObject.descr_sort`, exposed through `interp2app`.
 /// The body is this leaf, not a trampoline onto a private graph: a traced
 /// `lst.sort(key=..., reverse=...)` descends it through the gateway
@@ -9267,35 +9314,18 @@ fn init_list_type(ns: PyObjectRef) {
             pyre_object::gc_roots::shadow_stack_get(iadd_slot)
         )
     };
+    let imul = make_builtin_function_with_arity("__imul__", __majit_wrap_list_descr_inplace_mul, 2);
+    let imul_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(imul);
+    crate::gateway::builtin_function_set_fastfunc_2(
+        pyre_object::gc_roots::shadow_stack_get(imul_slot),
+        __majit_fastfunc_2_list_descr_inplace_mul,
+    );
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "__imul__",
-            make_builtin_function_with_arity(
-                "__imul__",
-                |args| {
-                    crate::type_methods::require_list_receiver(args, "__imul__", false)?;
-                    // listobject.py descr_inplace_mul: `wrap_indexargfunc`
-                    // reduces the count through `__index__` before the slot
-                    // runs, so a non-index operand raises here rather than
-                    // reporting NotImplemented.
-                    crate::type_methods::arity_slot(args, 1)?;
-                    // `args` is the gateway's stack copy: a minor rewrites the
-                    // shadow slots and not that copy, so the list read out of
-                    // it after `__index__` is a pre-move address.
-                    let _roots = pyre_object::gc_roots::push_roots();
-                    let base = pyre_object::gc_roots::pin_roots(args);
-                    let w_count = crate::baseobjspace::getindex_repeat(
-                        pyre_object::gc_roots::shadow_stack_get(base + 1),
-                    )?;
-                    let w_list = pyre_object::gc_roots::shadow_stack_get(base);
-                    unsafe {
-                        crate::objspace::descroperation::list_inplace_repeat(w_list, w_count)?
-                    };
-                    Ok(pyre_object::gc_roots::shadow_stack_get(base))
-                },
-                2,
-            )
+            pyre_object::gc_roots::shadow_stack_get(imul_slot)
         )
     };
     for (name, func) in [

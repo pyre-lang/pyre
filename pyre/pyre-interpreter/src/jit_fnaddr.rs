@@ -7498,10 +7498,49 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
                     as i64
             }
         }
-        extern "C" fn ll_inplace_mul_int_word(list: i64, factor: i64) {
+        extern "C" fn ll_inplace_mul_int_word(list: i64, factor: i64, overallocate: i64) {
             majit_ir::icf_identity!("jit_fnaddr::ll_inplace_mul_int_word");
             unsafe {
                 pyre_object::listobject::ll_inplace_mul_int(
+                    list as pyre_object::PyObjectRef,
+                    factor,
+                    overallocate != 0,
+                )
+            }
+        }
+        extern "C" fn ll_inplace_mul_float_word(list: i64, factor: i64, overallocate: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::ll_inplace_mul_float_word");
+            unsafe {
+                pyre_object::listobject::ll_inplace_mul_float(
+                    list as pyre_object::PyObjectRef,
+                    factor,
+                    overallocate != 0,
+                )
+            }
+        }
+        extern "C" fn ll_inplace_mul_items_word(list: i64, factor: i64, overallocate: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::ll_inplace_mul_items_word");
+            unsafe {
+                pyre_object::listobject::ll_inplace_mul_items(
+                    list as pyre_object::PyObjectRef,
+                    factor,
+                    overallocate != 0,
+                )
+            }
+        }
+        extern "C" fn w_list_inplace_mul_word(list: i64, factor: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::w_list_inplace_mul_word");
+            unsafe {
+                pyre_object::listobject::w_list_inplace_mul(
+                    list as pyre_object::PyObjectRef,
+                    factor,
+                )
+            }
+        }
+        extern "C" fn w_list_inplace_mul_inner_word(list: i64, factor: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::w_list_inplace_mul_inner_word");
+            unsafe {
+                pyre_object::listobject::w_list_inplace_mul_inner(
                     list as pyre_object::PyObjectRef,
                     factor,
                 )
@@ -7737,11 +7776,35 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             "pyre_object::float_2_float_or_int",
             float_2_float_or_int_word,
         );
-        cpa2!(
+        cpa3!(
             &mut entries,
             "pyre_object::listobject::ll_inplace_mul_int",
             "pyre_object::ll_inplace_mul_int",
             ll_inplace_mul_int_word,
+        );
+        cpa3!(
+            &mut entries,
+            "pyre_object::listobject::ll_inplace_mul_float",
+            "pyre_object::ll_inplace_mul_float",
+            ll_inplace_mul_float_word,
+        );
+        cpa3!(
+            &mut entries,
+            "pyre_object::listobject::ll_inplace_mul_items",
+            "pyre_object::ll_inplace_mul_items",
+            ll_inplace_mul_items_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::w_list_inplace_mul",
+            "pyre_object::w_list_inplace_mul",
+            w_list_inplace_mul_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::w_list_inplace_mul_inner",
+            "pyre_object::w_list_inplace_mul_inner",
+            w_list_inplace_mul_inner_word,
         );
         cpa1!(
             &mut entries,
