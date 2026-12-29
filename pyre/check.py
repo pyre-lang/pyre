@@ -4288,6 +4288,13 @@ if _wasm_target_installed():
 
 # ── Check runner ─────────────────────────────────────────────────────
 
+def _is_prepass_cache_restore_miss(cargo_output):
+    return (
+        "no cached prepass entry exists for key" in cargo_output
+        or "cache-restore mode cannot run while" in cargo_output
+    )
+
+
 class Check:
     def __init__(self, args):
         self.args = args
@@ -4929,10 +4936,7 @@ class Check:
         elapsed = time.perf_counter() - started
         if proc.returncode != 0 and cache_mode == "auto":
             cargo_output = (proc.stderr or "") + (proc.stdout or "")
-            if (
-                "no cached prepass entry exists for key" in cargo_output
-                or "cache-restore mode cannot run while" in cargo_output
-            ):
+            if _is_prepass_cache_restore_miss(cargo_output):
                 print(
                     f"  [check.py] prepass cache miss in auto mode ({elapsed:.1f}s); "
                     "falling back to full prepass build...",
@@ -5018,25 +5022,42 @@ class Check:
         # `pyre/pyre-jit-trace/build/cache_restore.rs` and prevents restoring
         # the cached wasm32 prepass from `target/pyre-jit-trace-cache`.
         wasm_env.pop("MAJIT_DECLINE_LOG", None)
+        cache_mode = os.environ.get("PYRE_PREPASS_CACHE_ONLY", "")
+        use_cache_restore = cache_mode in ("1", "auto")
+        wasm_features = "wasm-host-base,cache-restore" if use_cache_restore else "wasm-host"
+        wasm_cmd = [
+            "cargo", *WASM_CARGO_TOOLCHAIN, "build", "--release",
+            "-p", "pyre-wasm",
+            "--target", "wasm32-unknown-unknown",
+            "--no-default-features", "--features", wasm_features,
+            *WASM_BUILD_STD_FLAGS,
+        ]
+        wasm_fallback_cmd = (
+            [
+                "cargo", *WASM_CARGO_TOOLCHAIN, "build", "--release",
+                "-p", "pyre-wasm",
+                "--target", "wasm32-unknown-unknown",
+                "--no-default-features", "--features", "wasm-host",
+                *WASM_BUILD_STD_FLAGS,
+            ]
+            if cache_mode == "auto"
+            else None
+        )
         steps = [
             (
-                "pyre-wasm (wasm32, --features wasm-host)",
-                [
-                    "cargo", *WASM_CARGO_TOOLCHAIN, "build", "--release",
-                    "-p", "pyre-wasm",
-                    "--target", "wasm32-unknown-unknown",
-                    "--no-default-features", "--features", "wasm-host",
-                    *WASM_BUILD_STD_FLAGS,
-                ],
+                f"pyre-wasm (wasm32, --features {wasm_features})",
+                wasm_cmd,
                 wasm_env,
+                wasm_fallback_cmd,
             ),
             (
                 "pyre-wasm-runner (native wasmtime host)",
                 ["cargo", "build", "--release", "-p", "pyre-wasm-runner"],
                 None,
+                None,
             ),
         ]
-        for label, cmd, env in steps:
+        for label, cmd, env, fallback_cmd in steps:
             print(f"Building {label}...")
             # Flushed for the same reason `build_backend` flushes: the command
             # is the only thing naming the gap it is about to spend.
@@ -5047,6 +5068,21 @@ class Check:
                 errors="replace", env=env,
             )
             elapsed = time.perf_counter() - started
+            if proc.returncode != 0 and fallback_cmd is not None:
+                cargo_output = (proc.stderr or "") + (proc.stdout or "")
+                if _is_prepass_cache_restore_miss(cargo_output):
+                    print(
+                        f"  [check.py] prepass cache miss in auto mode ({elapsed:.1f}s); "
+                        "falling back to full prepass build...",
+                        flush=True,
+                    )
+                    print("  $ " + " ".join(fallback_cmd), flush=True)
+                    started = time.perf_counter()
+                    proc = subprocess.run(
+                        fallback_cmd, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", env=env,
+                    )
+                    elapsed = time.perf_counter() - started
             if proc.returncode != 0:
                 print(f"ERROR: cargo build failed (exit {proc.returncode}) after {elapsed:.1f}s")
                 if proc.stdout:

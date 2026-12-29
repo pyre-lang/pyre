@@ -1628,7 +1628,11 @@ jobs:
       # `decline_census.txt` for `check-rtyper-skip-subjects.py` while
       # `PYRE_PREPASS_CACHE_ONLY=auto` falls back to `prepass-module` if
       # `decline_census.txt` is absent. `pyre-wasm` strips `MAJIT_DECLINE_LOG`
-      # in `check.py` and restores its cached wasm32 prepass outputs in-process.
+      # in `check.py` and also honors `PYRE_PREPASS_CACHE_ONLY=auto`
+      # (`wasm-host-base,cache-restore` with fallback to `wasm-host` on miss),
+      # so an exact `jit-trace-cache-Linux-X64-dynasm-*` hit skips compiling
+      # host `majit-translate`, `pyre-interpreter`, and `pyre-module` for both
+      # `pyre-dynasm` and `pyre-wasm`.
       # Cache keys cannot contain commas.
       id: jit-trace-cache-key
       shell: bash

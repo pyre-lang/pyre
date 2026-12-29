@@ -1,14 +1,14 @@
 // `web` (wasm-bindgen) and `wasm-host` (C-ABI) export conflicting `run_python`
 // surfaces; exactly one host binding may be active at a time.
-#[cfg(all(feature = "web", feature = "wasm-host"))]
+#[cfg(all(feature = "web-base", feature = "wasm-host-base"))]
 compile_error!("features `web` and `wasm-host` are mutually exclusive");
 
 // The wasm-host C-ABI packs a result pointer and length into the high/low
 // halves of a u64, which only round-trips with 32-bit pointers.
-#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "wasm-host-base", not(target_arch = "wasm32")))]
 compile_error!("feature `wasm-host` requires target_arch = \"wasm32\"");
 
-#[cfg(feature = "web")]
+#[cfg(feature = "web-base")]
 use wasm_bindgen::prelude::*;
 
 // Native-host (`wasm-host`) builds target wasm32-unknown-unknown, which has no OS
@@ -21,7 +21,7 @@ use wasm_bindgen::prelude::*;
 // either of them promises. Only when the host declines does the SplitMix64
 // fall-back below answer, which keeps the string hash key and the `random`
 // module working on an embedder that supplies no entropy at all.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 mod custom_getrandom {
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,12 +62,12 @@ mod custom_getrandom {
     }
 }
 
-#[cfg(any(feature = "web", feature = "wasm-host"))]
+#[cfg(any(feature = "web-base", feature = "wasm-host-base"))]
 use pyre_interpreter::*;
 
-#[cfg(any(feature = "web", feature = "wasm-host"))]
+#[cfg(any(feature = "web-base", feature = "wasm-host-base"))]
 use std::cell::RefCell;
-#[cfg(any(feature = "web", feature = "wasm-host"))]
+#[cfg(any(feature = "web-base", feature = "wasm-host-base"))]
 use std::sync::Once;
 
 // Diagnostic counting allocator (feature `heap-prof`): wraps the platform
@@ -146,7 +146,7 @@ static HEAP_PROF_ALLOC: heap_prof::CountingAlloc = heap_prof::CountingAlloc;
 // answer, which kept `time` -- and the nine stdlib modules that import it --
 // out of the guest entirely.  The runner owns a clock, so the guest asks it
 // the same way it asks for module source.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 mod host_clock {
     use pyre_interpreter::module::time::interp_time::ClockProvider;
 
@@ -188,7 +188,7 @@ mod host_clock {
 // Browser clock for the `web` build. `Date.now` / `performance.now` are the
 // wall and monotonic clocks; wasm32's `SystemTime` panics, so without this
 // `datetime.date.today()` is always 1970-01-01.
-#[cfg(all(target_arch = "wasm32", feature = "web"))]
+#[cfg(all(target_arch = "wasm32", feature = "web-base"))]
 mod web_clock {
     use pyre_interpreter::module::time::interp_time::ClockProvider;
     use wasm_bindgen::prelude::*;
@@ -231,7 +231,7 @@ mod web_clock {
 // forwards); seeding it on `sys.path` lets the SAME import machinery that runs
 // on native resolve `import re` against genuine host paths. The browser/web
 // build has no such host, so it embeds the stdlib instead (`wasm_vfs`).
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 mod host_fs_provider {
     use pyre_interpreter::importing::SourceProvider;
     use std::path::Path;
@@ -421,7 +421,7 @@ pub extern "C" fn pyre_heap_bucket(i: u32) -> i64 {
 /// an import) so it does not shift the module's function-index space, which
 /// would break the JIT's baked `fn as usize` table indices. The host runner
 /// prints these at `PYRE_WASM_JIT_STATS` time.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_bridge_diag(i: u32) -> u64 {
     majit_backend_wasm::bridge_diag(i as usize)
@@ -430,13 +430,13 @@ pub extern "C" fn pyre_jit_bridge_diag(i: u32) -> u64 {
 /// Last `compile_loop` `Err` string, byte `i`. The guest has no stderr, so
 /// this is how the host reads `build_wasm_module`'s decline. Pair with
 /// [`pyre_jit_last_compile_err_len`].
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_last_compile_err_byte(i: u32) -> u32 {
     majit_backend_wasm::last_compile_err_byte(i)
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_last_compile_err_len() -> u32 {
     majit_backend_wasm::last_compile_err_len()
@@ -444,7 +444,7 @@ pub extern "C" fn pyre_jit_last_compile_err_len() -> u32 {
 
 /// Packed `(kind, needed, available)` geometry for an inline-module trial that
 /// did not fit its owner's frozen frame. The host formats this diagnostic only.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_inline_geometry_diag(i: u32) -> u64 {
     majit_backend_wasm::inline_geometry_diag(i as usize)
@@ -452,7 +452,7 @@ pub extern "C" fn pyre_jit_inline_geometry_diag(i: u32) -> u64 {
 
 /// Number of inline geometry failures, including entries beyond the retained
 /// diagnostic records.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_inline_geometry_count() -> u64 {
     majit_backend_wasm::inline_geometry_count()
@@ -462,28 +462,28 @@ pub extern "C" fn pyre_jit_inline_geometry_count() -> u64 {
 /// Exported rather than imported so it cannot perturb table/function indices
 /// used by JIT-emitted modules. Zero disables it; see
 /// `majit_backend_wasm::set_force_ca_terminal_decline` for selector semantics.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_set_force_ca_terminal_decline(selector: u64) {
     majit_backend_wasm::set_force_ca_terminal_decline(selector);
 }
 
 /// Diagnostic-only: number of JIT trace entries made from the guest.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_execute_count() -> u64 {
     majit_backend_wasm::jit_execute_count()
 }
 
 /// Diagnostic-only: modules that crossed the lazy materialization gate.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_compile_count() -> u64 {
     majit_backend_wasm::jit_compile_count()
 }
 
 /// Diagnostic-only: byte-identical module cache hits.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_compile_cache_hits() -> u64 {
     majit_backend_wasm::jit_compile_cache_hits()
@@ -492,7 +492,7 @@ pub extern "C" fn pyre_jit_compile_cache_hits() -> u64 {
 /// Diagnostic-only: read a guard-failure → bridge-trace gate tally from the
 /// metainterp (`majit_metainterp::MC_DIAG`). Same export-not-import rationale
 /// as `pyre_jit_bridge_diag`.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_mc_diag(i: u32) -> u64 {
     majit_metainterp::mc_diag(i as usize)
@@ -513,13 +513,13 @@ pub extern "C" fn pyre_jit_mc_diag(i: u32) -> u64 {
 /// crate added but its own legend does not name, instead of dropping it. The
 /// existing `bridge_diag` mirror has no such guard and relies on both sides
 /// being edited together.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_portal_diag(i: u32) -> u64 {
     pyre_jit::eval::portal_diag(i as usize)
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_portal_diag_len() -> u32 {
     pyre_jit::eval::PORTAL_DIAG_LABELS.len() as u32
@@ -537,13 +537,13 @@ pub extern "C" fn pyre_jit_portal_diag_len() -> u32 {
 /// `..._count` returns that entry's tally. Both index the same sorted order as
 /// `census_entries`, which is stable for a given call — read the length first
 /// and do not interleave with anything that could record a new decline.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_fbw_census_len() -> u32 {
     pyre_jit_trace::jitcode_dispatch::census_entries().len() as u32
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_fbw_census_name(i: u32) -> u64 {
     match pyre_jit_trace::jitcode_dispatch::census_entries().get(i as usize) {
@@ -552,7 +552,7 @@ pub extern "C" fn pyre_jit_fbw_census_name(i: u32) -> u64 {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_fbw_census_count(i: u32) -> u64 {
     pyre_jit_trace::jitcode_dispatch::census_entries()
@@ -566,7 +566,7 @@ pub extern "C" fn pyre_jit_fbw_census_count(i: u32) -> u64 {
 /// the trace, never a tuning choice — so `check.py`'s regression floor can gate
 /// wasm on them exactly as it gates the native backends. Exported (not imported)
 /// so reading them cannot perturb the JIT's table/function indices.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_loops_aborted() -> u64 {
     pyre_jit::eval::driver_pair().0.get_stats().loops_aborted as u64
@@ -579,13 +579,13 @@ pub extern "C" fn pyre_jit_loops_aborted() -> u64 {
 /// otherwise carries no reason at all. Exported rather than imported for the
 /// same reason as `pyre_jit_bridge_diag`. The host prints it at
 /// `PYRE_WASM_JIT_STATS` time.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_abort_diag(i: u32) -> u64 {
     pyre_jit::eval::driver_pair().0.abort_diag(i as usize)
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_internal_compile_panics() -> u64 {
     pyre_jit::eval::driver_pair()
@@ -611,13 +611,13 @@ pub extern "C" fn pyre_jit_internal_compile_panics() -> u64 {
 /// from a recorded baseline is skipped silently, so a change that stopped
 /// compiling a loop altogether aborted nothing and *lowered* `guard_failures` —
 /// both remaining gates read the loss as an improvement.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_loops_compiled() -> u64 {
     pyre_jit::eval::driver_pair().0.get_stats().loops_compiled as u64
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_retraces_compiled() -> u64 {
     pyre_jit::eval::driver_pair()
@@ -626,13 +626,13 @@ pub extern "C" fn pyre_jit_retraces_compiled() -> u64 {
         .retraces_compiled as u64
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_bridges_compiled() -> u64 {
     pyre_jit::eval::driver_pair().0.get_stats().bridges_compiled as u64
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_guard_failures() -> u64 {
     pyre_jit::eval::driver_pair().0.get_stats().guard_failures as u64
@@ -643,7 +643,7 @@ pub extern "C" fn pyre_jit_guard_failures() -> u64 {
 /// the collection schedule rather than anything the compiler decided.
 /// `check.py` keeps it out of `JITSTATS_SNAPSHOT_FIELDS` for that reason, and
 /// the runner prints it so a `guard_failures` move can be read against it.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_back_edge_polls() -> u64 {
     pyre_jit::eval::driver_pair().0.get_stats().back_edge_polls as u64
@@ -658,19 +658,19 @@ pub extern "C" fn pyre_jit_back_edge_polls() -> u64 {
 /// `stale_absent` re-asks the `AbsentContainer` question against the universe as
 /// it now stands, so it is only meaningful once the run has published
 /// everything; the runner calls these after the guest's entry point returns.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_descr_set_absent() -> u64 {
     pyre_jit::descr_set_counts().absent
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_descr_set_ambiguous() -> u64 {
     pyre_jit::descr_set_counts().ambiguous
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_descr_set_stale_absent() -> u64 {
     pyre_jit::descr_set_counts().stale_absent
@@ -680,7 +680,7 @@ pub extern "C" fn pyre_jit_descr_set_stale_absent() -> u64 {
 /// one that resolves everything. Host-dependent, hence excluded from the
 /// committed snapshot (`JITSTATS_SNAPSHOT_FIELDS`) — it is reported for
 /// diagnosis, not gated.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_descr_set_resolved() -> u64 {
     pyre_jit::descr_set_counts().resolved
@@ -695,13 +695,13 @@ pub extern "C" fn pyre_jit_descr_set_resolved() -> u64 {
 /// wasm32 lays every struct out on a 4-byte word (`symbolic.py:12`). A
 /// producer's ranking is a function of the target's offsets, so a 64-bit host
 /// reading zero says nothing about wasm.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_field_pos_spec_misplaced() -> u64 {
     pyre_jit::field_position_counts().spec_misplaced
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_field_pos_attached_misplaced() -> u64 {
     pyre_jit::field_position_counts().attached_misplaced
@@ -710,13 +710,13 @@ pub extern "C" fn pyre_jit_field_pos_attached_misplaced() -> u64 {
 /// The denominators for the two above, on the same footing as
 /// `pyre_jit_descr_set_resolved`: reported so a run that checked nothing cannot
 /// read the same as one that checked everything, host-dependent, not gated.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_field_pos_spec_checked() -> u64 {
     pyre_jit::field_position_counts().spec_checked
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_field_pos_attached_checked() -> u64 {
     pyre_jit::field_position_counts().attached_checked
@@ -735,34 +735,34 @@ pub extern "C" fn pyre_jit_field_pos_attached_checked() -> u64 {
 /// missing symbol, but it cannot detect a counter it never requested. These
 /// counts describe name resolution rather than target-dependent offsets, but
 /// their values still depend on the workload.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_field_pos_parent_absent() -> u64 {
     pyre_jit::field_position_counts().parent_absent
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_field_pos_parent_empty() -> u64 {
     pyre_jit::field_position_counts().parent_empty
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_field_pos_rederived() -> u64 {
     pyre_jit::field_position_counts().rederived
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_jit_field_pos_unresolved() -> u64 {
     pyre_jit::field_position_counts().unresolved
 }
 
-#[cfg(any(feature = "web", feature = "wasm-host"))]
+#[cfg(any(feature = "web-base", feature = "wasm-host-base"))]
 static PANIC_HOOK: Once = Once::new();
 
-#[cfg(any(feature = "web", feature = "wasm-host"))]
+#[cfg(any(feature = "web-base", feature = "wasm-host-base"))]
 fn install_panic_hook() {
     PANIC_HOOK.call_once(|| {
         std::panic::set_hook(Box::new(|info| {
@@ -777,7 +777,7 @@ fn install_panic_hook() {
     });
 }
 
-#[cfg(any(feature = "web", feature = "wasm-host"))]
+#[cfg(any(feature = "web-base", feature = "wasm-host-base"))]
 thread_local! {
     static OUTPUT_BUF: RefCell<String> = RefCell::new(String::new());
     /// fd-2 capture. wasm32 has no descriptors, so everything the interpreter
@@ -795,7 +795,7 @@ thread_local! {
     static SCRIPT_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-#[cfg(any(feature = "web", feature = "wasm-host"))]
+#[cfg(any(feature = "web-base", feature = "wasm-host-base"))]
 fn install_wasm_print_hook() {
     pyre_interpreter::set_print_hook(|b| {
         // The hook is handed raw fd-1 bytes; this embedder returns a `String`
@@ -808,14 +808,14 @@ fn install_wasm_print_hook() {
     });
 }
 
-#[cfg(feature = "web")]
+#[cfg(feature = "web-base")]
 static WEB_INIT: Once = Once::new();
 
-#[cfg(feature = "web")]
+#[cfg(feature = "web-base")]
 static WEB_IMPORTLIB_READY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(feature = "web")]
+#[cfg(feature = "web-base")]
 static WEB_JIT_WARMED: Once = Once::new();
 
 /// One-time runtime setup for the persistent `web` interpreter.
@@ -829,7 +829,7 @@ static WEB_JIT_WARMED: Once = Once::new();
 /// `init_importlib_bootstrap` is tracked separately via `WEB_IMPORTLIB_READY`
 /// so a bootstrap failure is neither cleared from `ERR_BUF` nor permanently
 /// suppressed on later calls.
-#[cfg(feature = "web")]
+#[cfg(feature = "web-base")]
 fn ensure_web_initialized() -> pyre_interpreter::ExecutionContextRef {
     WEB_INIT.call_once(|| {
         install_panic_hook();
@@ -880,9 +880,9 @@ fn ensure_web_initialized() -> pyre_interpreter::ExecutionContextRef {
 ///
 /// Host-agnostic core shared by the `web` (wasm-bindgen) and `wasm-host`
 /// (C-ABI) entry points below.
-#[cfg(any(feature = "web", feature = "wasm-host"))]
+#[cfg(any(feature = "web-base", feature = "wasm-host-base"))]
 fn run_python_impl(source: &str) -> String {
-    #[cfg(feature = "web")]
+    #[cfg(feature = "web-base")]
     let (execution_context, ns_roots, ns_base) = {
         OUTPUT_BUF.with(|buf| buf.borrow_mut().clear());
         ERR_BUF.with(|buf| buf.borrow_mut().clear());
@@ -914,7 +914,7 @@ fn run_python_impl(source: &str) -> String {
         (execution_context, ns_roots, ns_base)
     };
 
-    #[cfg(feature = "wasm-host")]
+    #[cfg(feature = "wasm-host-base")]
     let (execution_context, ns_roots, ns_base) = {
         install_panic_hook();
         // Published targets match the descr FUNC and take the word stub. The host
@@ -1190,10 +1190,10 @@ fn run_python_impl(source: &str) -> String {
     // scope (`eval_program_in_main`); close it first so `ns_roots` drop
     // truncates to the outer save point.
     drop(_main_frame_root);
-    #[cfg(feature = "wasm-host")]
+    #[cfg(feature = "wasm-host-base")]
     let canonical = ns_roots.get(ns_base);
     drop(ns_roots);
-    #[cfg(feature = "wasm-host")]
+    #[cfg(feature = "wasm-host-base")]
     pyre_interpreter::shutdown::finalize_runtime(
         canonical,
         pyre_interpreter::call::getexecutioncontext(),
@@ -1215,14 +1215,14 @@ fn run_python_impl(source: &str) -> String {
 }
 
 /// Bytes the run wrote to fd 2, draining the buffer.
-#[cfg(any(feature = "web", feature = "wasm-host"))]
+#[cfg(any(feature = "web-base", feature = "wasm-host-base"))]
 fn take_stderr() -> Vec<u8> {
     ERR_BUF.with(|buf| std::mem::take(&mut *buf.borrow_mut()))
 }
 
 /// Eagerly bootstrap the interpreter and deserialize JIT metadata so the
 /// caller's first timed `run_python` does not pay one-time startup costs.
-#[cfg(feature = "web")]
+#[cfg(feature = "web-base")]
 #[wasm_bindgen]
 pub fn warmup() {
     WEB_JIT_WARMED.call_once(|| {
@@ -1236,7 +1236,7 @@ pub fn warmup() {
 /// The browser has one output channel, so the fd-2 text (traceback, warnings)
 /// is appended to the returned string rather than handed over separately the
 /// way the C-ABI surface does it.
-#[cfg(feature = "web")]
+#[cfg(feature = "web-base")]
 #[wasm_bindgen]
 pub fn run_python(source: &str) -> String {
     let mut output = run_python_impl(source);
@@ -1266,7 +1266,7 @@ pub fn run_python(source: &str) -> String {
 /// the launcher, the collector and the JIT knobs all read — the guest has none
 /// of its own. `pyre_set_launch_env`, `pyre_set_gc_env` and `pyre_set_jit_env`
 /// upsert into that same map for a host that still sends one blob per group.
-#[cfg(feature = "wasm-host")]
+#[cfg(feature = "wasm-host-base")]
 mod host_abi {
     use super::run_python_impl;
     use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
@@ -1685,7 +1685,7 @@ mod host_abi {
 /// target has. Exported (not an import) for the same function-index reason as
 /// `pyre_jit_bridge_diag`. The host runner prints these at
 /// `PYRE_WASM_JIT_STATS` time.
-#[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-host-base"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pyre_fbw_diag(i: u32) -> u64 {
     pyre_jit_trace::trace::fbw_diag::get(i as usize)
