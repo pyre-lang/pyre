@@ -6413,7 +6413,7 @@ where
         let has_float = bytecode == jitcode::insns::BC_RESIDUAL_CALL_IRF_V;
 
         let call_jitcode = self.frames.current_mut().jitcode.clone();
-        let (target, args_i, args_r, args_f, calldescr, trace_descr) = {
+        let (funcptr_reg, func, args_i, args_r, args_f, calldescr, trace_descr) = {
             let frame = self.frames.current_mut();
             let funcptr_reg = frame.next_reg() as u16;
             let mut args_i: CallArgs = SmallVec::new();
@@ -6459,15 +6459,51 @@ where
                      {funcptr_reg} is uninitialized"
                     )
                 });
-            let (target, args_i, calldescr, trace_descr) =
-                residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
-            (target, args_i, args_r, args_f, calldescr, trace_descr)
+            (
+                funcptr_reg,
+                func,
+                args_i,
+                args_r,
+                args_f,
+                calldescr,
+                trace_descr,
+            )
         };
+        if self.try_perform_indirect_call(
+            ctx,
+            funcptr_reg,
+            func,
+            [&args_i, &args_r, &args_f],
+            &trace_descr,
+            None,
+        ) {
+            return TraceAction::Continue;
+        }
+        let (target, args_i, calldescr, trace_descr) =
+            residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
+        self.do_residual_call_v(
+            ctx,
+            target,
+            [&args_i, &args_r, &args_f],
+            &calldescr,
+            trace_descr,
+        )
+    }
 
+    /// `pyjitpl.py MIFrame.do_residual_call` with a void result, once the
+    /// operands are read: execute `target`, then record the call.
+    #[inline(never)]
+    pub(super) fn do_residual_call_v(
+        &mut self,
+        ctx: &mut TraceCtx,
+        target: JitCallTarget,
+        [args_i, args_r, args_f]: [&[JitCallArg]; 3],
+        calldescr: &majit_jitcode::jitcode::BhCallDescr,
+        trace_descr: majit_ir::DescrRef,
+    ) -> TraceAction {
         let call =
-            self.read_canonical_call_args(ctx, &calldescr.arg_classes, &args_i, &args_r, &args_f);
+            self.read_canonical_call_args(ctx, &calldescr.arg_classes, args_i, args_r, args_f);
         let args = call.args();
-        let concrete_args = call.concrete_args();
         let arg_types = call.arg_types();
         let raw_i = call.raw_i();
         let raw_r = call.raw_r();
@@ -6787,7 +6823,7 @@ where
         let has_float = bytecode == jitcode::insns::BC_RESIDUAL_CALL_IRF_I;
 
         let call_jitcode = self.frames.current_mut().jitcode.clone();
-        let (target, args_i, args_r, args_f, calldescr, trace_descr, dst) = {
+        let (funcptr_reg, func, args_i, args_r, args_f, calldescr, trace_descr, dst) = {
             let frame = self.frames.current_mut();
             let funcptr_reg = frame.next_reg() as u16;
             let mut args_i: CallArgs = SmallVec::new();
@@ -6834,13 +6870,52 @@ where
                          {funcptr_reg} is uninitialized"
                     )
                 });
-            let (target, args_i, calldescr, trace_descr) =
-                residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
-            (target, args_i, args_r, args_f, calldescr, trace_descr, dst)
+            (
+                funcptr_reg,
+                func,
+                args_i,
+                args_r,
+                args_f,
+                calldescr,
+                trace_descr,
+                dst,
+            )
         };
+        if self.try_perform_indirect_call(
+            ctx,
+            funcptr_reg,
+            func,
+            [&args_i, &args_r, &args_f],
+            &trace_descr,
+            Some((JitArgKind::Int, dst)),
+        ) {
+            return TraceAction::Continue;
+        }
+        let (target, args_i, calldescr, trace_descr) =
+            residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
+        self.do_residual_call_i(
+            ctx,
+            target,
+            [&args_i, &args_r, &args_f],
+            &calldescr,
+            trace_descr,
+            dst,
+        )
+    }
 
+    /// [`Self::do_residual_call_v`] with an int result, stored in `dst`.
+    #[inline(never)]
+    pub(super) fn do_residual_call_i(
+        &mut self,
+        ctx: &mut TraceCtx,
+        target: JitCallTarget,
+        [args_i, args_r, args_f]: [&[JitCallArg]; 3],
+        calldescr: &majit_jitcode::jitcode::BhCallDescr,
+        trace_descr: majit_ir::DescrRef,
+        dst: usize,
+    ) -> TraceAction {
         let call =
-            self.read_canonical_call_args(ctx, &calldescr.arg_classes, &args_i, &args_r, &args_f);
+            self.read_canonical_call_args(ctx, &calldescr.arg_classes, args_i, args_r, args_f);
         let args = call.args();
         let concrete_args = call.concrete_args();
         let arg_types = call.arg_types();
@@ -6992,7 +7067,7 @@ where
                     &raw_i,
                     &raw_r,
                     &raw_f,
-                    &calldescr,
+                    calldescr,
                 )
             };
             note_executed_walk_residual(effectinfo);
@@ -7159,7 +7234,7 @@ where
         let has_float = bytecode == jitcode::insns::BC_RESIDUAL_CALL_IRF_R;
 
         let call_jitcode = self.frames.current_mut().jitcode.clone();
-        let (target, args_i, args_r, args_f, calldescr, trace_descr, dst) = {
+        let (funcptr_reg, func, args_i, args_r, args_f, calldescr, trace_descr, dst) = {
             let frame = self.frames.current_mut();
             let funcptr_reg = frame.next_reg() as u16;
             let mut args_i: CallArgs = SmallVec::new();
@@ -7206,13 +7281,52 @@ where
                          {funcptr_reg} is uninitialized"
                     )
                 });
-            let (target, args_i, calldescr, trace_descr) =
-                residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
-            (target, args_i, args_r, args_f, calldescr, trace_descr, dst)
+            (
+                funcptr_reg,
+                func,
+                args_i,
+                args_r,
+                args_f,
+                calldescr,
+                trace_descr,
+                dst,
+            )
         };
+        if self.try_perform_indirect_call(
+            ctx,
+            funcptr_reg,
+            func,
+            [&args_i, &args_r, &args_f],
+            &trace_descr,
+            Some((JitArgKind::Ref, dst)),
+        ) {
+            return TraceAction::Continue;
+        }
+        let (target, args_i, calldescr, trace_descr) =
+            residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
+        self.do_residual_call_r(
+            ctx,
+            target,
+            [&args_i, &args_r, &args_f],
+            &calldescr,
+            trace_descr,
+            dst,
+        )
+    }
 
+    /// [`Self::do_residual_call_v`] with a ref result, stored in `dst`.
+    #[inline(never)]
+    pub(super) fn do_residual_call_r(
+        &mut self,
+        ctx: &mut TraceCtx,
+        target: JitCallTarget,
+        [args_i, args_r, args_f]: [&[JitCallArg]; 3],
+        calldescr: &majit_jitcode::jitcode::BhCallDescr,
+        trace_descr: majit_ir::DescrRef,
+        dst: usize,
+    ) -> TraceAction {
         let call =
-            self.read_canonical_call_args(ctx, &calldescr.arg_classes, &args_i, &args_r, &args_f);
+            self.read_canonical_call_args(ctx, &calldescr.arg_classes, args_i, args_r, args_f);
         let args = call.args();
         let concrete_args = call.concrete_args();
         let arg_types = call.arg_types();
@@ -7501,7 +7615,7 @@ where
         bytecode: u8,
     ) -> TraceAction {
         let call_jitcode = self.frames.current_mut().jitcode.clone();
-        let (target, args_i, args_r, args_f, calldescr, trace_descr, dst) = {
+        let (funcptr_reg, func, args_i, args_r, args_f, calldescr, trace_descr, dst) = {
             let frame = self.frames.current_mut();
             let funcptr_reg = frame.next_reg() as u16;
             let mut args_i: CallArgs = SmallVec::new();
@@ -7544,13 +7658,52 @@ where
                          {funcptr_reg} is uninitialized"
                     )
                 });
-            let (target, args_i, calldescr, trace_descr) =
-                residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
-            (target, args_i, args_r, args_f, calldescr, trace_descr, dst)
+            (
+                funcptr_reg,
+                func,
+                args_i,
+                args_r,
+                args_f,
+                calldescr,
+                trace_descr,
+                dst,
+            )
         };
+        if self.try_perform_indirect_call(
+            ctx,
+            funcptr_reg,
+            func,
+            [&args_i, &args_r, &args_f],
+            &trace_descr,
+            Some((JitArgKind::Float, dst)),
+        ) {
+            return TraceAction::Continue;
+        }
+        let (target, args_i, calldescr, trace_descr) =
+            residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
+        self.do_residual_call_f(
+            ctx,
+            target,
+            [&args_i, &args_r, &args_f],
+            &calldescr,
+            trace_descr,
+            dst,
+        )
+    }
 
+    /// [`Self::do_residual_call_v`] with a float result, stored in `dst`.
+    #[inline(never)]
+    pub(super) fn do_residual_call_f(
+        &mut self,
+        ctx: &mut TraceCtx,
+        target: JitCallTarget,
+        [args_i, args_r, args_f]: [&[JitCallArg]; 3],
+        calldescr: &majit_jitcode::jitcode::BhCallDescr,
+        trace_descr: majit_ir::DescrRef,
+        dst: usize,
+    ) -> TraceAction {
         let call =
-            self.read_canonical_call_args(ctx, &calldescr.arg_classes, &args_i, &args_r, &args_f);
+            self.read_canonical_call_args(ctx, &calldescr.arg_classes, args_i, args_r, args_f);
         let args = call.args();
         let concrete_args = call.concrete_args();
         let arg_types = call.arg_types();

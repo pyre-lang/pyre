@@ -3641,6 +3641,13 @@ impl majit_metainterp::RuntimeDescrTable for LazyRuntimeDescrTable {
         crate::state::ensure_build_time_jitcode_at(index)
             .map(|payload| std::sync::Arc::clone(&payload.jitcode))
     }
+
+    fn bytecode_for_address(
+        &self,
+        fnaddress: usize,
+    ) -> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
+        self.jitcode_at(indirectcalltarget_index_for_address(fnaddress)?)
+    }
 }
 
 static LAZY_RUNTIME_DESCR_TABLE: LazyRuntimeDescrTable = LazyRuntimeDescrTable;
