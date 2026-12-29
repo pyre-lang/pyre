@@ -45,7 +45,10 @@ use crate::codewriter::call::CallControl;
 use crate::flowspace::model::Variable;
 use crate::model::{CallTarget, FunctionGraph, LinkArg, OpKind, SpaceOperation, ValueType};
 use crate::parse::CallPath;
-use majit_jitcode::codewriter::jtransform::{LIST_FLOAT_ITEMS_ARRAY, LIST_INT_ITEMS_ARRAY};
+use crate::translator::rtyper::lltypesystem::lltype::{Array, GCREF, LowLevelType, Ptr, PtrTarget};
+use majit_jitcode::codewriter::jtransform::{
+    LIST_FLOAT_ITEMS_ARRAY, LIST_INT_ITEMS_ARRAY, LIST_OBJ_ITEMS_ARRAY, canonical_array_type_id,
+};
 
 /// The leaf every minted helper shares, suffixed per array identity.
 pub const LL_LISTSLICE_STARTONLY: &str = "ll_listslice_startonly";
@@ -293,6 +296,19 @@ fn named_listslice_array_id(item_ty: &ValueType, array_type_id: Option<&str>) ->
     }
 }
 
+/// `RESLIST.TO` for an ARRAY identity that names one of the three
+/// `GcArray(ITEM)` list blocks. Any other spelling keeps no lltype, so
+/// `do_fixed_list_ll_arraycopy` still takes the top write for it.
+fn listslice_array(array_type_id: Option<&str>) -> Option<Array> {
+    let item = match canonical_array_type_id(array_type_id?).as_ref() {
+        LIST_INT_ITEMS_ARRAY => LowLevelType::Signed,
+        LIST_FLOAT_ITEMS_ARRAY => LowLevelType::Float,
+        LIST_OBJ_ITEMS_ARRAY => GCREF.clone(),
+        _ => return None,
+    };
+    Some(Array::gc(item))
+}
+
 /// `ll_listslice_*__<item>[__<array identity>]`, the identity
 /// reduced to identifier characters so the leaf stays a plain path segment.
 fn helper_name(leaf: &str, item_ty: &ValueType, array_type_id: Option<&str>) -> String {
@@ -439,7 +455,7 @@ pub fn build_ll_listslice_startonly_graph(
     array_type_id: Option<&str>,
 ) -> FunctionGraph {
     let array_type_id = named_listslice_array_id(item_ty, array_type_id);
-    let array = None;
+    let array = listslice_array(array_type_id.as_deref());
     let mut graph = FunctionGraph::new(name);
     let start_block = graph.startblock;
 
@@ -486,15 +502,13 @@ pub fn build_ll_listslice_startonly_graph(
             result_ty: ValueType::Int,
         },
     );
-    let new_list = push(
+    let new_list = emit_ll_newlist(
         &mut graph,
         start_block,
-        OpKind::NewArrayClear {
-            length: newlength.clone(),
-            item_ty: item_ty.clone(),
-            array_type_id: array_type_id.clone(),
-            array: array.clone(),
-        },
+        newlength.clone(),
+        item_ty,
+        array_type_id,
+        array,
     );
     emit_ll_arraycopy_call(&mut graph, start_block, l1, start, new_list, newlength);
     graph
@@ -515,7 +529,7 @@ pub fn build_ll_listslice_minusone_graph(
     array_type_id: Option<&str>,
 ) -> FunctionGraph {
     let array_type_id = named_listslice_array_id(item_ty, array_type_id);
-    let array = None;
+    let array = listslice_array(array_type_id.as_deref());
     let mut graph = FunctionGraph::new(name);
     let start_block = graph.startblock;
 
@@ -583,15 +597,13 @@ pub fn build_ll_listslice_minusone_graph(
     let [c_l1, newlength] = copy_args.as_slice() else {
         unreachable!("copy block was created with two inputargs")
     };
-    let new_list = push(
+    let new_list = emit_ll_newlist(
         &mut graph,
         copy,
-        OpKind::NewArrayClear {
-            length: newlength.clone(),
-            item_ty: item_ty.clone(),
-            array_type_id: array_type_id.clone(),
-            array: array.clone(),
-        },
+        newlength.clone(),
+        item_ty,
+        array_type_id,
+        array,
     );
     let start = push(&mut graph, copy, OpKind::ConstInt(0));
     emit_ll_arraycopy_call(
@@ -621,7 +633,7 @@ pub fn build_ll_listslice_rangeto_graph(
     array_type_id: Option<&str>,
 ) -> FunctionGraph {
     let array_type_id = named_listslice_array_id(item_ty, array_type_id);
-    let array = None;
+    let array = listslice_array(array_type_id.as_deref());
     let mut graph = FunctionGraph::new(name);
     let start_block = graph.startblock;
 
@@ -682,15 +694,13 @@ pub fn build_ll_listslice_rangeto_graph(
     let [c_l1, c_len] = copy_args.as_slice() else {
         unreachable!("copy block was created with two inputargs")
     };
-    let new_list = push(
+    let new_list = emit_ll_newlist(
         &mut graph,
         copy,
-        OpKind::NewArrayClear {
-            length: c_len.clone(),
-            item_ty: item_ty.clone(),
-            array_type_id: array_type_id.clone(),
-            array: array.clone(),
-        },
+        c_len.clone(),
+        item_ty,
+        array_type_id,
+        array,
     );
     let start = push(&mut graph, copy, OpKind::ConstInt(0));
     emit_ll_arraycopy_call(
@@ -720,7 +730,7 @@ pub fn build_ll_listslice_startstop_graph(
     array_type_id: Option<&str>,
 ) -> FunctionGraph {
     let array_type_id = named_listslice_array_id(item_ty, array_type_id);
-    let array = None;
+    let array = listslice_array(array_type_id.as_deref());
     let mut graph = FunctionGraph::new(name);
     let start_block = graph.startblock;
 
@@ -793,15 +803,13 @@ pub fn build_ll_listslice_startstop_graph(
             result_ty: ValueType::Int,
         },
     );
-    let new_list = push(
+    let new_list = emit_ll_newlist(
         &mut graph,
         copy,
-        OpKind::NewArrayClear {
-            length: newlength.clone(),
-            item_ty: item_ty.clone(),
-            array_type_id: array_type_id.clone(),
-            array: array.clone(),
-        },
+        newlength.clone(),
+        item_ty,
+        array_type_id,
+        array,
     );
     emit_ll_arraycopy_call(
         &mut graph,
@@ -812,6 +820,34 @@ pub fn build_ll_listslice_startstop_graph(
         newlength,
     );
     graph
+}
+
+/// `l = RESLIST.ll_newlist(newlength)`. The result is `Ptr(GcArray(ITEM))`:
+/// `do_fixed_list_ll_arraycopy` reads the copied ARRAY off its dest.
+fn emit_ll_newlist(
+    graph: &mut FunctionGraph,
+    block: crate::model::BlockId,
+    length: Variable,
+    item_ty: &ValueType,
+    array_type_id: Option<String>,
+    array: Option<Array>,
+) -> Variable {
+    let new_list = push(
+        graph,
+        block,
+        OpKind::NewArrayClear {
+            length,
+            item_ty: item_ty.clone(),
+            array_type_id,
+            array: array.clone(),
+        },
+    );
+    if let Some(array) = array {
+        new_list.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(array),
+        }))));
+    }
+    new_list
 }
 
 /// `ll_arraycopy(l1, l, start, 0, newlength)` as the residual call
@@ -1398,5 +1434,90 @@ mod tests {
             )),
             "ArrayLen must name GcArray<i64>"
         );
+    }
+
+    /// `do_fixed_list_ll_arraycopy` in each helper: the copy is
+    /// `OS_ARRAYCOPY` and its write descr is `cpu.arraydescrof(RESLIST.TO)`.
+    /// A spelling that names no list block stays a plain residual.
+    #[test]
+    fn helper_copies_are_os_arraycopy_of_the_result_array() {
+        use crate::codewriter::jtransform::{GraphTransformConfig, Transformer};
+        use majit_ir::OopSpecIndex;
+
+        type Build = fn(&str, &ValueType, Option<&str>) -> FunctionGraph;
+        let builders: [(&str, Build); 4] = [
+            ("startonly", build_ll_listslice_startonly_graph),
+            ("minusone", build_ll_listslice_minusone_graph),
+            ("rangeto", build_ll_listslice_rangeto_graph),
+            ("startstop", build_ll_listslice_startstop_graph),
+        ];
+        let banks = [
+            (ValueType::Int, None, Some(majit_ir::Type::Int)),
+            (ValueType::Int, Some("[i64]"), Some(majit_ir::Type::Int)),
+            (ValueType::Float, None, Some(majit_ir::Type::Float)),
+            (ValueType::Ref(None), None, Some(majit_ir::Type::Ref)),
+            (ValueType::Int, Some("[u8]"), None),
+        ];
+        for (name, build) in builders {
+            for (item_ty, id, expected) in &banks {
+                let mut cc = CallControl::new();
+                cc.mark_oopspec(
+                    CallPath::from_segments(["ll_arraycopy"]),
+                    "list.ll_arraycopy(source, dest, source_start, dest_start, length)".to_string(),
+                );
+                let graph = build(name, item_ty, *id);
+                let config = GraphTransformConfig::default();
+                let transformed = Transformer::new(&config)
+                    .with_callcontrol(&mut cc)
+                    .transform(&graph);
+                let ops = || transformed.graph.blocks.iter().flat_map(|b| &b.operations);
+                let info = ops()
+                    .find_map(|op| match &op.kind {
+                        OpKind::CallResidual { descriptor, .. } => Some(&descriptor.extra_info),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{name} {id:?}: the copy is a residual call"));
+                let Some(expected) = expected else {
+                    assert_eq!(info.oopspecindex, OopSpecIndex::None, "{name} {id:?}");
+                    continue;
+                };
+                assert_eq!(info.oopspecindex, OopSpecIndex::Arraycopy, "{name} {id:?}");
+                let written = info
+                    .single_write_descr_array
+                    .as_ref()
+                    .and_then(|descr| descr.as_array_descr())
+                    .unwrap_or_else(|| panic!("{name} {id:?}: one ARRAY is written"));
+                assert_eq!(written.item_type(), *expected, "{name} {id:?}");
+                let allocated = ops()
+                    .find_map(|op| match &op.kind {
+                        OpKind::NewArray {
+                            item_ty,
+                            array_type_id,
+                            array,
+                            ..
+                        }
+                        | OpKind::NewArrayClear {
+                            item_ty,
+                            array_type_id,
+                            array,
+                            ..
+                        } => Some(cc.arraydescrof_for_op(
+                            item_ty,
+                            array_type_id,
+                            array,
+                            *expected,
+                            Some(0),
+                            crate::model::ArrayGcKind::Gc,
+                        )),
+                        _ => None,
+                    })
+                    .expect("ll_newlist allocates");
+                assert_eq!(
+                    allocated.as_array_descr().map(|descr| descr.cache_key()),
+                    Some(written.cache_key()),
+                    "{name} {id:?}"
+                );
+            }
+        }
     }
 }
