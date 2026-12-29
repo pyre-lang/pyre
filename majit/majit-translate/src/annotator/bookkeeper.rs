@@ -2075,6 +2075,9 @@ fn field_spelling_lltype(
         {
             return crate::translator::rtyper::lltypesystem::rffi::VOIDPP.clone();
         }
+        if let Some(array) = raw_number_array_ptr_lltype(spelling) {
+            return array;
+        }
         if pointee == "i8" && (spelling.starts_with("*const ") || parent_gckind == GcKind::Raw) {
             return LowLevelType::Address;
         }
@@ -2145,6 +2148,21 @@ fn field_spelling_lltype(
     } else {
         LowLevelType::Address
     }
+}
+
+/// `rffi.CArrayPtr(T)` of a `*mut T` / `*const T` field whose `T` is a number
+/// that [`scalar_lltype`] gives its own width: `direct_ptradd` and the load
+/// after it need the item type. The narrower integers are not listed, since
+/// `scalar_lltype` widens them to a word. A `&T` field is not an array.
+pub(crate) fn raw_number_array_ptr_lltype(
+    spelling: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    let item = spelling
+        .strip_prefix("*mut ")
+        .or_else(|| spelling.strip_prefix("*const "))?;
+    matches!(item, "usize" | "isize" | "i64" | "u64" | "f64")
+        .then(|| scalar_lltype(item).map(crate::translator::rtyper::lltypesystem::rffi::CArrayPtr))
+        .flatten()
 }
 
 /// Whether [`field_spelling_lltype`] inlines the owner `spelling` names:
@@ -2253,7 +2271,8 @@ fn pointer_field_lltype(
     }
     // `*mut i8` in a managed owner stays the Ref erasure. `*mut u8` is
     // `rffi.py` `CCHARP` in `field_spelling_lltype` for any owner.
-    // A wider scalar pointer is the raw address word.
+    // A wider scalar pointer is the raw address word, unless
+    // `raw_number_array_ptr_lltype` took it.
     if pointee == "i8" {
         return crate::translator::rtyper::lltypesystem::lltype::GCREF.clone();
     }
@@ -28027,6 +28046,29 @@ mod tests {
             utf8_ptr, *STRPTR,
             "*mut Utf8Str: raw owner thin STR-layout pointer is STRPTR"
         );
+    }
+
+    /// `CPyListStorage.elems`: `(*storage).elems.add(index)` needs the item
+    /// type (`lltype.py` `ann_direct_ptradd` asserts `SomePtr`).
+    #[test]
+    fn raw_number_pointer_field_is_a_c_array() {
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+        use crate::translator::rtyper::lltypesystem::rffi::CArrayPtr;
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        for (spelling, expected) in [
+            ("*mut usize", CArrayPtr(LowLevelType::Unsigned)),
+            ("*const isize", CArrayPtr(LowLevelType::Signed)),
+            ("*mut f64", CArrayPtr(LowLevelType::Float)),
+            // `scalar_lltype` has no four-byte integer.
+            ("*const u32", LowLevelType::Address),
+            ("&usize", LowLevelType::Address),
+            ("*mut *mut usize", LowLevelType::Address),
+        ] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Raw, 0, &mut building);
+            assert_eq!(field_t, expected, "{spelling}");
+        }
     }
 
     #[test]
