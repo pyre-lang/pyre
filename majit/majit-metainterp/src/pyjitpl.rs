@@ -72,37 +72,6 @@ pub fn install_active_backend_gc_standalone() {
     majit_backend_dynasm::runner::install_gc_standalone();
 }
 
-/// Read the pending exception root from the native CPU selected above.
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
-pub fn active_backend_jit_exc_value_peek() -> i64 {
-    majit_backend_cranelift::jit_exc_value_peek()
-}
-
-#[cfg(all(
-    feature = "dynasm",
-    not(feature = "cranelift"),
-    not(target_arch = "wasm32")
-))]
-pub fn active_backend_jit_exc_value_peek() -> i64 {
-    majit_backend_dynasm::jit_exc_value_peek()
-}
-
-/// Write a forwarded pending-exception address back into the native CPU's
-/// `JIT_EXC_VALUE` cell (see `active_backend_jit_exc_value_peek`).
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
-pub fn active_backend_jit_exc_value_forward(old: i64, new: i64) {
-    majit_backend_cranelift::jit_exc_value_forward(old, new)
-}
-
-#[cfg(all(
-    feature = "dynasm",
-    not(feature = "cranelift"),
-    not(target_arch = "wasm32")
-))]
-pub fn active_backend_jit_exc_value_forward(old: i64, new: i64) {
-    majit_backend_dynasm::jit_exc_value_forward(old, new)
-}
-
 /// `llmodel.py` `_store_exception` counterpart used by the unique walk's
 /// `execute_raised` analogue. Residual helpers publish into both
 /// `BH_LAST_EXC_VALUE` and the backend cells
@@ -111,23 +80,8 @@ pub fn active_backend_jit_exc_value_forward(old: i64, new: i64) {
 /// cells. Drain them after the walk copies the raise into
 /// `last_exception_value`, matching `executor.rs` `do_call` and the FBW
 /// residual raise arm.
-#[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
 pub fn active_backend_clear_stored_exception() {
-    majit_backend_cranelift::jit_exc_clear();
-}
-
-#[cfg(all(
-    feature = "dynasm",
-    not(feature = "cranelift"),
-    not(target_arch = "wasm32")
-))]
-pub fn active_backend_clear_stored_exception() {
-    majit_backend_dynasm::jit_exc_clear();
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn active_backend_clear_stored_exception() {
-    majit_backend_wasm::jit_exc_clear();
+    majit_backend::llmodel::jit_exc_clear();
 }
 
 static RD_CONSTS_WALK_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -6991,7 +6945,7 @@ impl<M: Clone> MetaInterp<M> {
         let hook_ops = iface
             .wants_compile_ops()
             .then(|| self.build_jit_hook_ops(ops, Some(&asminfo.ops_offset)));
-        iface.after_compile(JitHookDebugInfo {
+        let info = JitHookDebugInfo {
             jitdriver_name: jd_name,
             greenkey: typed_greenkey,
             greenkey_repr,
@@ -7001,7 +6955,8 @@ impl<M: Clone> MetaInterp<M> {
             asmaddr: asminfo.code_addr as i64,
             asmlen: asminfo.code_size as i64,
             ops: hook_ops,
-        });
+        };
+        crate::compiler_owned::outside_compilation(|| iface.after_compile(info));
     }
 
     fn emit_before_compile_bridge_hook<T: AsRef<majit_ir::Op>>(
@@ -7055,7 +7010,7 @@ impl<M: Clone> MetaInterp<M> {
         let hook_ops = iface
             .wants_compile_ops()
             .then(|| self.build_jit_hook_ops(ops, Some(&asminfo.ops_offset)));
-        iface.after_compile_bridge(JitHookDebugInfo {
+        let info = JitHookDebugInfo {
             jitdriver_name: jd_name,
             greenkey: None,
             greenkey_repr: String::new(),
@@ -7065,7 +7020,8 @@ impl<M: Clone> MetaInterp<M> {
             asmaddr: asminfo.code_addr as i64,
             asmlen: asminfo.code_size as i64,
             ops: hook_ops,
-        });
+        };
+        crate::compiler_owned::outside_compilation(|| iface.after_compile_bridge(info));
     }
 
     fn stage_pending_abort_from_ctx(
@@ -10178,22 +10134,21 @@ impl<M: Clone> MetaInterp<M> {
     /// Tracing is not. A thread can enter again: `compile_loop` falls back to
     /// `compile_retrace`.
     ///
-    /// `None` with the GIL: it already does this, and it is let go while
-    /// `JitHookInterface.after_compile` runs Python code. A lock would not be,
-    /// and a hook that waits for a thread that compiles would never return.
+    /// `None` with the GIL, which already does this. It is let go while a
+    /// `JitHookInterface` hook runs Python code, and so is the lock
+    /// (`outside_compilation`).
     ///
     /// Waiting is a safepoint. `closing_args` are the boxes the caller has not
     /// put into the trace yet; their constants stay rooted meanwhile.
     fn lock_compilation(
         &mut self,
         closing_args: impl FnOnce(&CompileArena) -> Vec<Operand>,
-    ) -> Option<parking_lot::ReentrantMutexGuard<'static, ()>> {
-        use crate::compiler_owned::COMPILING;
-        if !majit_gc::rgil::gil_disabled() {
+    ) -> Option<crate::compiler_owned::CompileGuard> {
+        use crate::compiler_owned::{start_compiling, this_thread_compiles, try_start_compiling};
+        if !majit_gc::rgil::gil_disabled() || this_thread_compiles() {
             return None;
         }
-        if let Some(guard) = COMPILING.try_lock() {
-            crate::compiler_owned::drop_released();
+        if let Some(guard) = try_start_compiling() {
             return Some(guard);
         }
         let arena = CompileArena::new();
@@ -10202,12 +10157,7 @@ impl<M: Clone> MetaInterp<M> {
             &closing_args(&arena),
         ))];
         let _live = self.publish_live_ops(&closing);
-        let guard = {
-            let _blocked = majit_gc::gc_sync::before_external_block();
-            COMPILING.lock()
-        };
-        crate::compiler_owned::drop_released();
-        Some(guard)
+        Some(start_compiling())
     }
 
     fn compile_loop_body(&mut self, jump_args: &[Operand]) -> CompileOutcome {
@@ -13388,7 +13338,11 @@ impl<M: Clone> MetaInterp<M> {
             bridge_no,
             &combined_ops,
         );
+        // Kept until `record_loop_or_bridge`, or dropped with a failed bridge.
+        let bridge_handle = source_jct.new_bridge_quasi_immut_handle();
         let bridge_result = {
+            let _bridge = source_jct.start_bridge();
+            Self::register_quasi_immutable_deps(&bridge_handle, &quasi_immutable_deps);
             let _backend_scope = self.staticdata.profiler.enter_backend();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.backend
@@ -13450,6 +13404,7 @@ impl<M: Clone> MetaInterp<M> {
                 let combined_ops = combined_ops;
                 let _combined_live = self.publish_live_ops(&combined_ops);
                 self.record_loop_or_bridge(&source_jct, &combined_ops, &quasi_immutable_deps);
+                drop(bridge_handle);
                 self.staticdata.stats.inc_retraces_compiled();
                 if crate::majit_log_enabled() {
                     eprintln!(
@@ -16232,6 +16187,27 @@ impl<M: Clone> MetaInterp<M> {
         self.get_loop_token_on_driver(0, green_key)
     }
 
+    /// The `loop.quasi_immutable_deps` part of `compile.py
+    /// record_loop_or_bridge`. A write that got in since the optimizer's
+    /// `is_still_valid_for` has emptied the instance's list, and the
+    /// registration then invalidates the token.
+    ///
+    /// The registry upgrades its weak reference on the thread that writes
+    /// the field, so it holds the token's invalidation projection: the last
+    /// reference to the token itself frees the loop's code.
+    fn register_quasi_immutable_deps(
+        handle: &Arc<majit_backend::LoopInvalidation>,
+        quasi_immutable_deps: &[std::sync::Arc<dyn majit_ir::QuasiImmutHandle>],
+    ) {
+        if quasi_immutable_deps.is_empty() {
+            return;
+        }
+        let wref: Arc<dyn majit_ir::QuasiImmutLoopToken> = handle.clone();
+        for qmut in quasi_immutable_deps {
+            qmut.register_loop_token(&wref);
+        }
+    }
+
     /// Port of `rpython/jit/metainterp/compile.py record_loop_or_bridge
     /// record_loop_or_bridge`. Walks `ops` (the freshly compiled
     /// `loop.operations` from `compile.py:183`) and triages each op's
@@ -16405,21 +16381,11 @@ impl<M: Clone> MetaInterp<M> {
             }
         }
 
-        // `compile.py record_loop_or_bridge`: "record this looptoken on the
-        // QuasiImmut used in the code". It comes before the token is attached
-        // to its cell. A write that got in since the optimizer's
-        // `is_still_valid_for` has emptied the instance's list, and the
-        // registration then invalidates the token.
-        //
-        // The registry upgrades its weak reference on the thread that writes
-        // the field, so it holds the token's invalidation projection: the last
-        // reference to the token itself frees the loop's code.
-        if !quasi_immutable_deps.is_empty() {
-            let wref: Arc<dyn majit_ir::QuasiImmutLoopToken> = original.quasi_immut_handle();
-            for qmut in quasi_immutable_deps {
-                qmut.register_loop_token(&wref);
-            }
-        }
+        // "record this looptoken on the QuasiImmut used in the code". For a
+        // loop this comes before the token is attached to its cell. For a
+        // bridge it replaces the registration made before the backend opened
+        // its guard (`JitCellToken::start_bridge`).
+        Self::register_quasi_immutable_deps(&original.quasi_immut_handle(), quasi_immutable_deps);
 
         // `compile.py` `loop.original_jitcell_token = None`.
         //
@@ -18142,6 +18108,8 @@ impl<M: Clone> MetaInterp<M> {
         self.backend
             .set_next_frame_value_count_fn(self.active_frame_value_count_fn());
 
+        // Kept until `record_loop_or_bridge`, or dropped with a failed bridge.
+        let bridge_handle = source_jct.new_bridge_quasi_immut_handle();
         let result = {
             // compile.py:701-717: bridge failure → blackhole resume.
             // Catch Cranelift panics to prevent crashing the process.
@@ -18202,6 +18170,11 @@ impl<M: Clone> MetaInterp<M> {
                 &optimized_ops,
             );
             let bridge_result = {
+                let _bridge = source_jct.start_bridge();
+                Self::register_quasi_immutable_deps(
+                    &bridge_handle,
+                    &optimizer.quasi_immutable_deps,
+                );
                 let _backend_scope = self.staticdata.profiler.enter_backend();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.backend.compile_bridge(
@@ -18287,6 +18260,7 @@ impl<M: Clone> MetaInterp<M> {
                 // latest token.
                 let quasi_immutable_deps = std::mem::take(&mut optimizer.quasi_immutable_deps);
                 self.record_loop_or_bridge(&source_jct, &optimized_ops, &quasi_immutable_deps);
+                drop(bridge_handle);
                 // `compile.py send_bridge_to_backend`: nothing is
                 // indexed in the frontend for a bridge — see the
                 // retrace site.
@@ -19853,13 +19827,15 @@ impl<M: Clone> MetaInterp<M> {
                     .warm_state_ref_for_driver(abort_jd_idx)
                     .map(|ws| ws.get_location(green_key))
                     .unwrap_or_default();
-                iface.on_abort(
-                    reason,
-                    &jd_name,
-                    abort_typed_gk.as_ref(),
-                    &gk_repr,
-                    abort_ops.unwrap_or_default(),
-                );
+                crate::compiler_owned::outside_compilation(|| {
+                    iface.on_abort(
+                        reason,
+                        &jd_name,
+                        abort_typed_gk.as_ref(),
+                        &gk_repr,
+                        abort_ops.unwrap_or_default(),
+                    )
+                });
             }
             // Read `aborted_tracing_greenkey` AFTER `on_abort` so GC during
             // `on_abort` forwards the rooted field rather than a stale clone.
@@ -19878,7 +19854,9 @@ impl<M: Clone> MetaInterp<M> {
                             .warm_state_ref_for_driver(tl_jd_idx)
                             .map(|ws| ws.get_location(tl_hash))
                             .unwrap_or_default();
-                        iface.on_trace_too_long(&tl_jd_name, Some(&tl_gk), &tl_repr);
+                        crate::compiler_owned::outside_compilation(|| {
+                            iface.on_trace_too_long(&tl_jd_name, Some(&tl_gk), &tl_repr)
+                        });
                     }
                 }
                 self.aborted_tracing_jitdriver.set(None);

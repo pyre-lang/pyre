@@ -305,13 +305,7 @@ pub extern "C" fn jit_instance_getdictvalue(
 pub(crate) fn publish_leaf_exception(err: &mut pyre_interpreter::PyError) -> i64 {
     let exc = err.to_exc_object() as i64;
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc));
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
-    majit_backend_cranelift::jit_exc_raise(exc);
-    #[cfg(all(feature = "dynasm", not(target_arch = "wasm32")))]
-    majit_backend_dynasm::jit_exc_raise(exc);
-    #[cfg(target_arch = "wasm32")]
-    majit_backend_wasm::jit_exc_raise(exc);
-    let _ = exc;
+    majit_backend::llmodel::jit_exc_raise(exc);
     0
 }
 

@@ -13,12 +13,11 @@ use dynasmrt::dynasm;
 
 use super::arch::{PASS_ON_MY_FRAME, THREADLOCAL_OFS, WORD};
 use super::assembler::Assembler386;
-#[cfg(target_os = "windows")]
 use super::regloc::imm;
 use super::rx86;
 use crate::jump::{RegallocMoves, remap_frame_layout};
 use crate::regloc::{
-    EAX, ECX, EDX, Loc, R8, R9, R10, R12, RawEspLoc, RegLoc, X86_64_SCRATCH_REG,
+    EAX, EBX, ECX, EDX, Loc, R8, R9, R10, R12, RawEspLoc, RegLoc, X86_64_SCRATCH_REG,
     X86_64_XMM_SCRATCH_REG, XMM0, XMM1, XMM2, XMM3, ebp_loc_pat,
 };
 #[cfg(not(target_os = "windows"))]
@@ -198,13 +197,11 @@ impl<'m, 'a> CallBuilder64<'m, 'a> {
     /// `AbstractCallBuilder.emit_call_release_gil`, including the calls
     /// around the raw call. `save_err` is a combination of `RFFI_*ERR*`.
     ///
-    /// The JIT keeps the GIL across the call: neither
-    /// `call_releasegil_addr_and_move_real_arguments` nor the `rpy_fastgil`
-    /// half of `move_real_result_and_call_reacqgil_addr` is emitted.
     pub(crate) fn emit_call_release_gil(&mut self, save_err: i64) {
         self.select_call_release_gil_mode();
         self.prepare_arguments();
         self.push_gcmap_for_call_release_gil();
+        self.call_releasegil_addr_and_move_real_arguments();
         self.write_real_errno(save_err);
         self.emit_raw_call();
         self.restore_stack_pointer(0);
@@ -304,6 +301,7 @@ impl<'m, 'a> CallBuilder64<'m, 'a> {
     fn push_gcmap_for_call_release_gil(&mut self) {
         debug_assert!(self.is_call_release_gil);
         self.gcmap_pushed = self.asm.push_pending_call_gcmap();
+        assert!(self.gcmap_pushed, "call_release_gil without a gcmap");
     }
 
     /// `CallBuilderX86.pop_gcmap`: `_reload_frame_if_necessary`, then
@@ -437,18 +435,79 @@ impl<'m, 'a> CallBuilder64<'m, 'a> {
         }
     }
 
-    /// The part of `CallBuilderX86.move_real_result_and_call_reacqgil_addr`
-    /// that does not touch `rpy_fastgil`: restore the result
-    /// `read_real_errno` saved early.
-    fn move_real_result_and_call_reacqgil_addr(&mut self) {
-        if self.result_value_saved_early {
-            self.restore_result_value(true);
+    /// `CallBuilderX86.call_releasegil_addr_and_move_real_arguments`. The
+    /// arguments are in place and every other value is in the frame
+    /// (`save_all_regs`), so 'ebx' is free. It keeps the word for
+    /// [`Self::move_real_result_and_call_reacqgil_addr`].
+    fn call_releasegil_addr_and_move_real_arguments(&mut self) {
+        debug_assert!(self.is_call_release_gil);
+        let releasegil_addr = majit_gc::gc_sync::release_gil_before_call as *const () as i64;
+        #[cfg(target_os = "windows")]
+        self.win64_save_register_args();
+        #[cfg(not(target_os = "windows"))]
+        let saved = self.save_register_args();
+        self.asm.mc.CALL(imm(follow_jump(releasegil_addr)));
+        self.asm.mc.MOV(EBX, EAX);
+        #[cfg(target_os = "windows")]
+        self.win64_restore_register_args();
+        #[cfg(not(target_os = "windows"))]
+        self.restore_register_args(saved);
+    }
+
+    /// Save the argument registers `prepare_arguments` filled below the
+    /// outgoing stack arguments. The result goes to
+    /// [`Self::restore_register_args`].
+    #[cfg(not(target_os = "windows"))]
+    fn save_register_args(&mut self) -> (usize, usize, i32) {
+        let gprs = self.next_arg_gpr.min(ARGUMENTS_GPR.len());
+        let xmms = self.next_arg_xmm.min(ARGUMENTS_XMM.len());
+        let bytes = aligned_esp_bytes((gprs + xmms) as i32);
+        if bytes != 0 {
+            self.sub_esp(bytes);
         }
+        for (i, reg) in ARGUMENTS_GPR[..gprs].iter().enumerate() {
+            rx86::mov_sr(&mut self.asm.mc, (i * WORD) as i32, reg.value);
+        }
+        for (i, reg) in ARGUMENTS_XMM[..xmms].iter().enumerate() {
+            rx86::movsd_sx(&mut self.asm.mc, ((gprs + i) * WORD) as i32, reg.value);
+        }
+        (gprs, xmms, bytes)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn restore_register_args(&mut self, (gprs, xmms, bytes): (usize, usize, i32)) {
+        for (i, reg) in ARGUMENTS_GPR[..gprs].iter().enumerate() {
+            rx86::mov_rs(&mut self.asm.mc, reg.value, (i * WORD) as i32);
+        }
+        for (i, reg) in ARGUMENTS_XMM[..xmms].iter().enumerate() {
+            rx86::movsd_xs(&mut self.asm.mc, reg.value, ((gprs + i) * WORD) as i32);
+        }
+        if bytes != 0 {
+            self.add_esp(bytes);
+        }
+    }
+
+    /// `CallBuilderX86.move_real_result_and_call_reacqgil_addr`.
+    fn move_real_result_and_call_reacqgil_addr(&mut self) {
+        let reacqgil_addr = majit_gc::gc_sync::reacquire_gil_after_call as *const () as i64;
+        if !self.result_value_saved_early {
+            self.save_result_value(true);
+        }
+        // `save_result_value` stored into [ESP], the home space of a Win64
+        // callee, so the call gets its own.
+        if cfg!(target_os = "windows") {
+            self.sub_esp(4 * WORD as i32);
+        }
+        self.asm.mc.MOV(ARGUMENTS_GPR[0], EBX);
+        self.asm.mc.CALL(imm(follow_jump(reacqgil_addr)));
+        if cfg!(target_os = "windows") {
+            self.add_esp(4 * WORD as i32);
+        }
+        self.restore_result_value(true);
     }
 
     /// `CallBuilder64.save_result_value`: temporarily save the result
     /// value into [ESP].
-    #[cfg(target_os = "windows")]
     fn save_result_value(&mut self, _save_edx: bool) {
         if self.ressize == 0 {
             return; // void return

@@ -584,14 +584,12 @@ impl CallControl {
         pyjitcode: PyJitCode,
     ) -> std::sync::Arc<PyJitCode> {
         if let Some(slot) = self.jitcodes.get_mut(&key) {
-            // SAFETY: `publish_jitcode` runs on the JIT setup thread
-            // during the codewriter drain (codewriter.py:79-85). The
-            // cached `Arc<PyJitCode>` is only shared with `jd.mainjitcode`
-            // and any pre-bound `MetaInterpStaticData.jitcodes` clone,
-            // which were established by the same setup thread just
-            // before this call. No runtime tracing or blackhole resume
-            // can be observing the slot at this point — those paths
-            // only run after `make_jitcodes` returns.
+            // SAFETY: the caller holds the `CodeWriter` for the whole drain
+            // (`codewriter.py` `make_jitcodes`). The slot is a skeleton, shared
+            // only with `jd.mainjitcode` and with call descriptors of
+            // jitcodes from the same drain. Tracing and blackhole resume find
+            // the object in `MetaInterpStaticData.jitcodes`, which gets it
+            // after the drain.
             unsafe {
                 slot.replace_with(pyjitcode);
             }

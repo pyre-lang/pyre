@@ -41,7 +41,7 @@ use crate::nursery::NurseryPtrs;
 pub const WORD: usize = 8;
 
 /// Words in the container.
-pub const THREADLOCAL_WORDS: usize = 36;
+pub const THREADLOCAL_WORDS: usize = 38;
 
 /// First word the fixed fields own; the words below it are
 /// `ThreadLocalReference` slots.
@@ -83,10 +83,17 @@ pub const TLFIELD_JF_ROOT_STACK_LIMIT_OFS: usize = 34 * WORD;
 /// `bound_reached`, `compile.py` `_trace_and_compile_from_bridge`); this word
 /// is the handle to it.
 pub const TLFIELD_CURRENT_TRACE_ATTEMPT_OFS: usize = 35 * WORD;
+/// `pos_exc_value` / `pos_exception` (`llmodel.py`
+/// `_setup_exception_handling_translated`): the pending exception of this
+/// thread and its `typeptr`. Upstream has one pair in `rpy_exc_info`, which
+/// the GIL protects.
+pub const TLFIELD_EXC_VALUE_OFS: usize = 36 * WORD;
+pub const TLFIELD_EXC_TYPE_OFS: usize = 37 * WORD;
 
 const _: () = assert!(TLFIELD_NURSERY_TOP_OFS == TLFIELD_NURSERY_FREE_OFS + WORD);
 const _: () = assert!(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS == TLFIELD_JF_ROOT_STACK_LIMIT_OFS + WORD);
-const _: () = assert!(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS + WORD == THREADLOCAL_WORDS * WORD);
+const _: () = assert!(TLFIELD_EXC_VALUE_OFS == TLFIELD_CURRENT_TRACE_ATTEMPT_OFS + WORD);
+const _: () = assert!(TLFIELD_EXC_TYPE_OFS + WORD == THREADLOCAL_WORDS * WORD);
 const _: () = assert!(std::mem::size_of::<NurseryPtrs>() == 2 * WORD);
 
 #[repr(C, align(16))]
@@ -178,6 +185,19 @@ pub fn threadlocalref_addr() -> *mut i64 {
 #[inline(always)]
 pub unsafe fn nursery_ptrs_from_tl_base(tl_base: *const i64) -> *mut NurseryPtrs {
     unsafe { tl_base.cast_mut().byte_add(TLFIELD_NURSERY_FREE_OFS).cast() }
+}
+
+/// Address of this thread's pending exception (`cpu.pos_exc_value()`).
+#[inline]
+pub fn pos_exc_value() -> *mut i64 {
+    unsafe { threadlocalref_addr().byte_add(TLFIELD_EXC_VALUE_OFS) }
+}
+
+/// Address of the `typeptr` of this thread's pending exception
+/// (`cpu.pos_exception()`).
+#[inline]
+pub fn pos_exception() -> *mut i64 {
+    unsafe { threadlocalref_addr().byte_add(TLFIELD_EXC_TYPE_OFS) }
 }
 
 /// This thread's adjacent `nursery_free` / `nursery_top` words, overlaid as

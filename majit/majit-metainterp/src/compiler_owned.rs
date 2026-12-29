@@ -8,12 +8,13 @@
 //! and the collector frees them.
 
 use std::any::Any;
+use std::cell::UnsafeCell;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 use majit_ir::{CompileArena, InputArgRc, OpRc};
-use parking_lot::{Mutex, ReentrantMutex};
+use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 
 /// Held by the thread that compiles with the GIL disabled, see
 /// `MetaInterp::lock_compilation`. Taken before the locks of the backend, the
@@ -21,7 +22,91 @@ use parking_lot::{Mutex, ReentrantMutex};
 ///
 /// There is one for the process, as there is one GIL: the holder drops what
 /// `RELEASED` has from every `MetaInterpStaticData`.
-pub(crate) static COMPILING: ReentrantMutex<()> = ReentrantMutex::new(());
+static COMPILING: CompileLock = CompileLock(UnsafeCell::new(ReentrantMutex::new(())));
+
+struct CompileLock(UnsafeCell<ReentrantMutex<()>>);
+
+// SAFETY: only `ForkGuard::after_fork_child` writes the cell, when there is
+// one thread.
+unsafe impl Sync for CompileLock {}
+
+impl CompileLock {
+    fn mutex(&self) -> &ReentrantMutex<()> {
+        // SAFETY: as above.
+        unsafe { &*self.0.get() }
+    }
+}
+
+pub(crate) type CompileGuard = ReentrantMutexGuard<'static, ()>;
+
+/// Whether this thread is the one that compiles. Never with the GIL.
+pub(crate) fn this_thread_compiles() -> bool {
+    COMPILING.mutex().is_owned_by_current_thread()
+}
+
+pub(crate) fn try_start_compiling() -> Option<CompileGuard> {
+    let guard = COMPILING.mutex().try_lock()?;
+    drop_released();
+    Some(guard)
+}
+
+/// Wait for the lock. This is a safepoint.
+pub(crate) fn start_compiling() -> CompileGuard {
+    let guard = {
+        let _blocked = majit_gc::gc_sync::before_external_block();
+        COMPILING.mutex().lock()
+    };
+    drop_released();
+    guard
+}
+
+/// Run `f`, which can run Python code, without the lock. `f` can wait for a
+/// thread that compiles. Upstream lets the GIL go there.
+pub(crate) fn outside_compilation<R>(f: impl FnOnce() -> R) -> R {
+    struct Resume;
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            std::mem::forget(start_compiling());
+        }
+    }
+    let _resume = this_thread_compiles().then(|| {
+        // SAFETY: this thread has the lock, once
+        // (`MetaInterp::lock_compilation`), and `Resume` takes it again before
+        // the guard gives it back.
+        unsafe { COMPILING.mutex().force_unlock() };
+        Resume
+    });
+    f()
+}
+
+/// Keeps other threads from compiling while this one forks.
+///
+/// Stopping the world is not enough: a thread that compiles can stop in the
+/// middle of it, and the child would wait for that thread forever.
+#[must_use]
+pub struct ForkGuard(Option<CompileGuard>);
+
+pub fn before_fork() -> ForkGuard {
+    ForkGuard(
+        majit_gc::rgil::gil_disabled()
+            .then(|| try_start_compiling().unwrap_or_else(start_compiling)),
+    )
+}
+
+impl ForkGuard {
+    /// `thread_gil.c rpy_init_mutexes`: the child gets a new lock. The
+    /// inherited one can name waiting threads that are gone.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the only thread of a forked child.
+    pub unsafe fn after_fork_child(self) {
+        if let Some(guard) = self.0 {
+            std::mem::forget(guard);
+            unsafe { COMPILING.0.get().write(ReentrantMutex::new(())) };
+        }
+    }
+}
 
 /// A value another thread may drop.
 ///
@@ -47,7 +132,7 @@ static RELEASED: Mutex<Vec<Released>> = Mutex::new(Vec::new());
 
 /// Drop the values other threads gave up. The caller is the thread that
 /// compiles.
-pub(crate) fn drop_released() {
+fn drop_released() {
     let released = std::mem::take(&mut *RELEASED.lock());
     drop(released);
 }
@@ -130,5 +215,24 @@ mod tests {
         assert_eq!(Rc::strong_count(&count), 1);
         drop(CompilerOwned::from(Boxes(count.clone())).into_inner());
         assert_eq!(Rc::strong_count(&count), 1);
+    }
+
+    /// A hook that runs outside the compilation can wait for another thread
+    /// that compiles.
+    #[test]
+    fn another_thread_compiles_while_this_one_is_outside_its_compilation() {
+        let _test_gil = crate::test_gil();
+        let compiling = start_compiling();
+        assert!(this_thread_compiles());
+        let other = || std::thread::spawn(|| try_start_compiling().is_some());
+        assert!(!other().join().unwrap());
+        outside_compilation(|| {
+            assert!(!this_thread_compiles());
+            assert!(other().join().unwrap());
+        });
+        assert!(this_thread_compiles());
+        assert!(!other().join().unwrap());
+        drop(compiling);
+        assert!(other().join().unwrap());
     }
 }

@@ -107,7 +107,7 @@ pub mod box_trace;
 pub use box_trace::{ExceptionTraceResidual, register_exception_trace_residual};
 pub mod call_descr;
 pub(crate) mod compile;
-mod compiler_owned;
+pub mod compiler_owned;
 pub mod counter;
 /// The `indexmap` this crate's public signatures are written against.
 ///
@@ -172,10 +172,7 @@ pub fn green_shadow_get(index: usize) -> i64 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use pyjitpl::{
-    active_backend_jit_exc_value_forward, active_backend_jit_exc_value_peek,
-    install_active_backend_gc_standalone, register_active_backend_jitframe_gc_type,
-};
+pub use pyjitpl::{install_active_backend_gc_standalone, register_active_backend_jitframe_gc_type};
 pub mod quasiimmut;
 pub mod recorder;
 pub mod resoperation;
@@ -213,7 +210,7 @@ pub use call_descr::{
     nursery_alloc_effect_info, str_concat_effect_info,
 };
 pub use compile::{
-    AllVirtuals, guard_resume_pc, make_fail_descr, make_fail_descr_typed,
+    AllVirtuals, GuardCompiling, guard_resume_pc, make_fail_descr, make_fail_descr_typed,
     make_finish_fail_descr_typed, raw_exit_values, resume_guard_descr, set_all_virtuals_gc_type_id,
 };
 pub use io_buffer::{

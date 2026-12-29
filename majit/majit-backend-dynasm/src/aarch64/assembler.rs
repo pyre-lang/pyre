@@ -104,6 +104,17 @@ fn emit_root_stack_addr(mc: &mut Assembler, reg: u8, extra_sp: u32) {
     );
 }
 
+/// `pos_exc_value` / `pos_exception`: byte offsets off `threadlocal_addr`.
+const EXC_VALUE_OFS: u32 = majit_gc::threadlocal::TLFIELD_EXC_VALUE_OFS as u32;
+const EXC_TYPE_OFS: u32 = majit_gc::threadlocal::TLFIELD_EXC_TYPE_OFS as u32;
+
+/// Load `saved_threadlocal_addr` into x16, `extra_sp` bytes below the entry
+/// frame.
+fn emit_load_threadlocal_base(mc: &mut Assembler, extra_sp: u32) {
+    let saved = SAVED_THREADLOCAL_OFS + extra_sp;
+    dynasm!(mc ; .arch aarch64 ; ldr x16, [sp, saved]);
+}
+
 /// `tlfield_nursery_free` / `tlfield_nursery_top` byte offsets. Adjacent
 /// words; compiled bumps load them off the frame's `threadlocal_addr`.
 const NURSERY_FREE_OFS: u32 = majit_gc::threadlocal::TLFIELD_NURSERY_FREE_OFS as u32;
@@ -321,16 +332,11 @@ fn emit_failure_recovery(mc: &mut Assembler, exc: bool, withfloats: bool) {
     push_all_regs_to_jitframe_raw(mc, &[], withfloats, false);
     if exc {
         // assembler.py `_build_failure_recovery(exc=True)`
-        let exc_value_addr = crate::jit_exc_value_addr() as i64;
-        let exc_type_addr = crate::jit_exc_type_addr() as i64;
-        crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 5, exc_value_addr);
+        emit_load_threadlocal_base(mc, 0);
         dynasm!(mc ; .arch aarch64
-            ; ldr x4, [x5]
-            ; str xzr, [x5]
-        );
-        crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 5, exc_type_addr);
-        dynasm!(mc ; .arch aarch64
-            ; str xzr, [x5]
+            ; ldr x4, [x16, EXC_VALUE_OFS]
+            ; str xzr, [x16, EXC_VALUE_OFS]
+            ; str xzr, [x16, EXC_TYPE_OFS]
             ; str x4, [x29, JF_GUARD_EXC_OFS as u32]
         );
     }
@@ -368,17 +374,14 @@ pub(crate) fn build_propagate_exception_path(
 ) -> (codebuf::ArenaExecutableBuffer, usize) {
     let mut mc = Assembler::new(0);
     let propagate_descr = cpu_handle.read().descr_ptrs().propagate_exception_descr as i64;
-    let exc_value_addr = crate::jit_exc_value_addr() as i64;
-    let exc_type_addr = crate::jit_exc_type_addr() as i64;
 
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, exc_value_addr);
+    emit_load_threadlocal_base(&mut mc, 0);
     dynasm!(mc ; .arch aarch64
-        ; ldr x0, [x16]
-        ; str xzr, [x16]
+        ; ldr x0, [x16, EXC_VALUE_OFS]
+        ; str xzr, [x16, EXC_VALUE_OFS]
+        ; str xzr, [x16, EXC_TYPE_OFS]
         ; str x0, [x29, JF_GUARD_EXC_OFS as u32]
     );
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, exc_type_addr);
-    dynasm!(mc ; .arch aarch64 ; str xzr, [x16]);
     crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 0, propagate_descr);
     dynasm!(mc ; .arch aarch64 ; str x0, [x29, JF_DESCR_OFS as u32]);
 
@@ -637,25 +640,28 @@ fn pop_all_regs_from_jitframe_raw(
 /// `aarch64/assembler.py _store_and_reset_exception(mc, excvalloc,
 /// exctploc)`: load `pos_exc_value` into `excvalloc` and `pos_exception`
 /// into `exctploc`, then clear both.
-fn store_and_reset_exception_raw(mc: &mut Assembler, excvalloc: RegLoc, exctploc: RegLoc) {
-    let exc_value_addr = crate::jit_exc_value_addr() as i64;
-    let exc_type_addr = crate::jit_exc_type_addr() as i64;
-    crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 16, exc_value_addr);
-    dynasm!(mc ; .arch aarch64 ; ldr X(excvalloc.value), [x16]);
-    crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 16, exc_type_addr);
-    dynasm!(mc ; .arch aarch64 ; ldr X(exctploc.value), [x16]);
-    crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 16, exc_value_addr);
-    dynasm!(mc ; .arch aarch64 ; str xzr, [x16]);
-    crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 16, exc_type_addr);
-    dynasm!(mc ; .arch aarch64 ; str xzr, [x16]);
+fn store_and_reset_exception_raw(
+    mc: &mut Assembler,
+    excvalloc: RegLoc,
+    exctploc: RegLoc,
+    extra_sp: u32,
+) {
+    emit_load_threadlocal_base(mc, extra_sp);
+    dynasm!(mc ; .arch aarch64
+        ; ldr X(excvalloc.value), [x16, EXC_VALUE_OFS]
+        ; ldr X(exctploc.value), [x16, EXC_TYPE_OFS]
+        ; str xzr, [x16, EXC_VALUE_OFS]
+        ; str xzr, [x16, EXC_TYPE_OFS]
+    );
 }
 
 /// `aarch64/assembler.py _restore_exception(mc, excvalloc, exctploc)`.
-fn restore_exception_raw(mc: &mut Assembler, excvalloc: RegLoc, exctploc: RegLoc) {
-    crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 16, crate::jit_exc_value_addr() as i64);
-    dynasm!(mc ; .arch aarch64 ; str X(excvalloc.value), [x16]);
-    crate::aarch64::codebuilder::emit_mov_imm64_to(mc, 16, crate::jit_exc_type_addr() as i64);
-    dynasm!(mc ; .arch aarch64 ; str X(exctploc.value), [x16]);
+fn restore_exception_raw(mc: &mut Assembler, excvalloc: RegLoc, exctploc: RegLoc, extra_sp: u32) {
+    emit_load_threadlocal_base(mc, extra_sp);
+    dynasm!(mc ; .arch aarch64
+        ; str X(excvalloc.value), [x16, EXC_VALUE_OFS]
+        ; str X(exctploc.value), [x16, EXC_TYPE_OFS]
+    );
 }
 
 /// Load the byte at `[base + byteofs]` into w16 (ip0).
@@ -712,6 +718,9 @@ pub(crate) fn build_wb_slowpath(
     );
     let (exc0, exc1) = (X19, X20);
     let frame_save = (CALLER_RESP.len() + 2 + CALLER_VFP_RESP.len()) as u32 * word;
+    // Only `reload_frame_if_necessary` calls the `for_frame` helper: from the
+    // entry frame, with the two words `_write_barrier_fastpath` pushes.
+    let exc_extra_sp = 2 * word + 2 * word + frame_save;
     if !for_frame {
         push_all_regs_to_jitframe_raw(&mut mc, &[], withfloats, true);
     } else {
@@ -738,7 +747,7 @@ pub(crate) fn build_wb_slowpath(
             dynasm!(mc ; .arch aarch64 ; str D(reg.value), [sp, cur_stack * word]);
             cur_stack += 1;
         }
-        store_and_reset_exception_raw(&mut mc, exc0, exc1);
+        store_and_reset_exception_raw(&mut mc, exc0, exc1, exc_extra_sp);
     }
     crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, func);
     dynasm!(mc ; .arch aarch64 ; blr x16);
@@ -746,7 +755,7 @@ pub(crate) fn build_wb_slowpath(
     if !for_frame {
         pop_all_regs_from_jitframe_raw(&mut mc, &[], withfloats, true);
     } else {
-        restore_exception_raw(&mut mc, exc0, exc1);
+        restore_exception_raw(&mut mc, exc0, exc1, exc_extra_sp);
         for i in (0..CALLER_RESP.len()).step_by(2) {
             let ofs = i as u32 * word;
             dynasm!(mc ; .arch aarch64
@@ -825,21 +834,13 @@ pub(crate) fn build_frame_realloc_slowpath(
     // jf_guard_exc ← *pos_exc_value; x19 ← *pos_exception; then clear both.
     // `store_and_reset_exception_raw` always writes into two registers, so
     // the on_frame sequence is the inlined body moved here.
-    let exc_value_addr = crate::jit_exc_value_addr() as i64;
-    let exc_type_addr = crate::jit_exc_type_addr() as i64;
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, exc_value_addr);
+    emit_load_threadlocal_base(&mut mc, 2 * word);
     dynasm!(mc ; .arch aarch64
-        ; ldr x16, [x16]
-        ; str x16, [x29, JF_GUARD_EXC_OFS as u32]
-    );
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, exc_type_addr);
-    dynasm!(mc ; .arch aarch64
-        ; ldr x19, [x16]
-        ; str xzr, [x16]
-    );
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, exc_value_addr);
-    dynasm!(mc ; .arch aarch64
-        ; str xzr, [x16]
+        ; ldr x17, [x16, EXC_VALUE_OFS]
+        ; str x17, [x29, JF_GUARD_EXC_OFS as u32]
+        ; ldr x19, [x16, EXC_TYPE_OFS]
+        ; str xzr, [x16, EXC_TYPE_OFS]
+        ; str xzr, [x16, EXC_VALUE_OFS]
     );
 
     // d) `BL realloc_frame` through ip1 (`blr x17`), matching the previous
@@ -854,15 +855,12 @@ pub(crate) fn build_frame_realloc_slowpath(
 
     // `_restore_exception(mc, None, r.x19)` uses x16/x17 for the
     // jf_guard_exc round-trip and leaves x0 (the new frame) intact.
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, exc_value_addr);
+    emit_load_threadlocal_base(&mut mc, 2 * word);
     dynasm!(mc ; .arch aarch64
         ; ldr x17, [x29, JF_GUARD_EXC_OFS as u32]
-        ; str x17, [x16]
+        ; str x17, [x16, EXC_VALUE_OFS]
         ; str xzr, [x29, JF_GUARD_EXC_OFS as u32]
-    );
-    crate::aarch64::codebuilder::emit_mov_imm64_to(&mut mc, 16, exc_type_addr);
-    dynasm!(mc ; .arch aarch64
-        ; str x19, [x16]
+        ; str x19, [x16, EXC_TYPE_OFS]
     );
 
     // f) `_load_shadowstack_top` into x19 (free after restore); store x0,
@@ -1267,9 +1265,7 @@ impl<'a> AssemblerARM64<'a> {
 
     /// Load `pypy_threadlocal_s` from `saved_threadlocal_addr` into x16.
     fn load_threadlocal_base_to_x16(&mut self) {
-        dynasm!(self.mc ; .arch aarch64
-            ; ldr x16, [sp, #SAVED_THREADLOCAL_OFS]
-        );
+        emit_load_threadlocal_base(&mut self.mc, 0);
     }
 
     /// assembler.py:54 __init__
@@ -1438,8 +1434,6 @@ impl<'a> AssemblerARM64<'a> {
             return;
         }
         let skip = self.mc.new_dynamic_label();
-        let exc_value_addr = crate::jit_exc_value_addr() as i64;
-        let exc_type_addr = crate::jit_exc_type_addr() as i64;
         // x0 is freely clobberable on the propagate path: _call_footer
         // (assembler.py:574) overwrites x0 with fp before returning,
         // so any live value in x0 was already dead the moment we
@@ -1449,15 +1443,12 @@ impl<'a> AssemblerARM64<'a> {
         );
         // assembler.py:509-512 — load pos_exc_value into x0,
         // then clear pos_exc_value.
-        self.emit_mov_imm64(16, exc_value_addr);
+        self.load_threadlocal_base_to_x16();
         dynasm!(self.mc ; .arch aarch64
-            ; ldr x0, [x16]
-            ; str xzr, [x16]
-        );
-        // assembler.py:535-536 — clear pos_exception.
-        self.emit_mov_imm64(16, exc_type_addr);
-        dynasm!(self.mc ; .arch aarch64
-            ; str xzr, [x16]
+            ; ldr x0, [x16, EXC_VALUE_OFS]
+            ; str xzr, [x16, EXC_VALUE_OFS]
+            // `_store_and_reset_exception`: clear pos_exception.
+            ; str xzr, [x16, EXC_TYPE_OFS]
             // assembler.py:565 — store x0 → jf_guard_exc.
             ; str x0, [x29, JF_GUARD_EXC_OFS as u32]
         );
@@ -1978,8 +1969,6 @@ impl<'a> AssemblerARM64<'a> {
             && let Some(addrs) = crate::stack_check_addresses()
         {
             let continue_label = self.mc.new_dynamic_label();
-            let exc_value_addr = crate::jit_exc_value_addr() as i64;
-            let exc_type_addr = crate::jit_exc_type_addr() as i64;
             // Fast path: load end, subtract sp, compare with length.
             self.emit_mov_imm64(30, addrs.end_adr as i64); // lr holds end addr
             dynasm!(self.mc ; .arch aarch64
@@ -2004,15 +1993,12 @@ impl<'a> AssemblerARM64<'a> {
             // into the same propagate-exception path as x86: move
             // pos_exc_value into jf_guard_exc, clear pos_exception, stamp
             // propagate_exception_descr, then return the incoming jf_ptr.
-            self.emit_mov_imm64(16, exc_value_addr);
+            self.load_threadlocal_base_to_x16();
             dynasm!(self.mc ; .arch aarch64
-                ; ldr x0, [x16]
-                ; str xzr, [x16]
+                ; ldr x0, [x16, EXC_VALUE_OFS]
+                ; str xzr, [x16, EXC_VALUE_OFS]
                 ; str x0, [x29, JF_GUARD_EXC_OFS as u32]
-            );
-            self.emit_mov_imm64(16, exc_type_addr);
-            dynasm!(self.mc ; .arch aarch64
-                ; str xzr, [x16]
+                ; str xzr, [x16, EXC_TYPE_OFS]
             );
             self.emit_mov_imm64(0, propagate_descr);
             dynasm!(self.mc ; .arch aarch64
@@ -4800,8 +4786,8 @@ impl<'a> AssemblerARM64<'a> {
 
     /// aarch64/opassembler.py `emit_op_guard_exception`.
     fn emit_guard_exception(&mut self, expected_loc: &Loc) {
-        self.emit_mov_imm64(16, crate::jit_exc_type_addr() as i64);
-        dynasm!(self.mc ; .arch aarch64 ; ldr x16, [x16]);
+        self.load_threadlocal_base_to_x16();
+        dynasm!(self.mc ; .arch aarch64 ; ldr x16, [x16, EXC_TYPE_OFS]);
         match expected_loc {
             Loc::Reg(expected) => {
                 dynasm!(self.mc ; .arch aarch64 ; cmp x16, X(expected.value));
@@ -4826,18 +4812,14 @@ impl<'a> AssemblerARM64<'a> {
     /// `_store_and_reset_exception`: result = pos_exc_value; clear both
     /// pos_exception and pos_exc_value on the success fallthrough.
     fn emit_store_and_reset_exception(&mut self, result_loc: Option<&Loc>) {
-        let exc_value_addr = crate::jit_exc_value_addr() as i64;
-        let exc_type_addr = crate::jit_exc_type_addr() as i64;
-        self.emit_mov_imm64(16, exc_value_addr);
+        self.load_threadlocal_base_to_x16();
         if let Some(loc) = result_loc {
             match loc {
                 Loc::Reg(dst) => {
-                    dynasm!(self.mc ; .arch aarch64 ; ldr X(dst.value), [x16]);
+                    dynasm!(self.mc ; .arch aarch64 ; ldr X(dst.value), [x16, EXC_VALUE_OFS]);
                 }
                 Loc::Frame(frame) => {
-                    dynasm!(self.mc ; .arch aarch64
-                        ; ldr x17, [x16]
-                    );
+                    dynasm!(self.mc ; .arch aarch64 ; ldr x17, [x16, EXC_VALUE_OFS]);
                     self.emit_str_fp(17, frame.ebp_loc.value);
                 }
                 other => panic!(
@@ -4846,9 +4828,14 @@ impl<'a> AssemblerARM64<'a> {
                 ),
             }
         }
-        dynasm!(self.mc ; .arch aarch64 ; str xzr, [x16]);
-        self.emit_mov_imm64(16, exc_type_addr);
-        dynasm!(self.mc ; .arch aarch64 ; str xzr, [x16]);
+        // `emit_str_fp` can use x16 for a far slot.
+        if matches!(result_loc, Some(Loc::Frame(_))) {
+            self.load_threadlocal_base_to_x16();
+        }
+        dynasm!(self.mc ; .arch aarch64
+            ; str xzr, [x16, EXC_VALUE_OFS]
+            ; str xzr, [x16, EXC_TYPE_OFS]
+        );
     }
 
     /// Emit SETcc into a register (zero-extend to 64-bit).
@@ -6039,10 +6026,9 @@ impl<'a> AssemblerARM64<'a> {
     /// assembler.py generate_guard_no_exception:
     /// `LDR loc, [loc]; CMP loc, #0` with success on zero.
     fn emit_guard_no_exception_check(&mut self) {
-        let exc_type_addr = crate::jit_exc_type_addr() as i64;
-        self.emit_mov_imm64(16, exc_type_addr);
+        self.load_threadlocal_base_to_x16();
         dynasm!(self.mc ; .arch aarch64
-            ; ldr x16, [x16]
+            ; ldr x16, [x16, EXC_TYPE_OFS]
             ; cmp x16, xzr
         );
         self.guard_success_cc = Some(CC_E);
@@ -6306,7 +6292,48 @@ impl<'a> AssemblerARM64<'a> {
         }
     }
 
-    fn emit_call_from_arglocs(&mut self, arglocs: &[Loc], func_index: usize, save_err: i64) {
+    /// callbuilder.py `call_releasegil_addr_and_move_real_arguments`. The
+    /// arguments are in place and every other value is in the frame
+    /// (`save_all_regs`), so x19 and x20 are free: x19 keeps the word for
+    /// [`Self::move_real_result_and_call_reacqgil_addr`], x20 keeps ip1.
+    fn call_releasegil_addr_and_move_real_arguments(&mut self) {
+        dynasm!(self.mc ; .arch aarch64 ; mov x20, x17);
+        self.emit_push_all_volatile_regs();
+        self.emit_mov_imm64(
+            8,
+            majit_gc::gc_sync::release_gil_before_call as *const () as i64,
+        );
+        dynasm!(self.mc ; .arch aarch64 ; blr x8 ; mov x19, x0);
+        self.emit_pop_all_volatile_regs();
+        dynasm!(self.mc ; .arch aarch64 ; mov x17, x20);
+    }
+
+    /// callbuilder.py `move_real_result_and_call_reacqgil_addr`. The result is
+    /// in x0 or d0.
+    fn move_real_result_and_call_reacqgil_addr(&mut self) {
+        dynasm!(self.mc ; .arch aarch64
+            ; str x0, [sp, -16]!
+            ; str d0, [sp, 8]
+            ; mov x0, x19
+        );
+        self.emit_mov_imm64(
+            8,
+            majit_gc::gc_sync::reacquire_gil_after_call as *const () as i64,
+        );
+        dynasm!(self.mc ; .arch aarch64
+            ; blr x8
+            ; ldr d0, [sp, 8]
+            ; ldr x0, [sp], 16
+        );
+    }
+
+    /// `save_err` is `Some` for a CALL_RELEASE_GIL.
+    fn emit_call_from_arglocs(
+        &mut self,
+        arglocs: &[Loc],
+        func_index: usize,
+        save_err: Option<i64>,
+    ) {
         let arg_count = arglocs.len();
         // `Aarch64CallBuilder.emit_raw_call` is `BL` / `BLR x8` with no
         // extra save of `fp`/`lr`. `x29` is the jitframe pointer here;
@@ -6456,7 +6483,14 @@ impl<'a> AssemblerARM64<'a> {
         }
 
         // llsupport/callbuilder.py `emit_call_release_gil`:
-        // write_real_errno(); emit_raw_call(); read_real_errno().
+        // call_releasegil_addr_and_move_real_arguments(); write_real_errno();
+        // emit_raw_call(); read_real_errno();
+        // move_real_result_and_call_reacqgil_addr().
+        let is_call_release_gil = save_err.is_some();
+        let save_err = save_err.unwrap_or(0);
+        if is_call_release_gil {
+            self.call_releasegil_addr_and_move_real_arguments();
+        }
         // `current_sp` is only the outgoing arg area (`callbuilder.py
         // restore_stack_pointer`); `fp`/`lr` stay in the entry frame.
         let current_sp = stack_bytes as u32;
@@ -6481,6 +6515,9 @@ impl<'a> AssemblerARM64<'a> {
 
         if stack_bytes != 0 {
             dynasm!(self.mc ; .arch aarch64 ; add sp, sp, stack_bytes as u32);
+        }
+        if is_call_release_gil {
+            self.move_real_result_and_call_reacqgil_addr();
         }
     }
 
@@ -6523,11 +6560,7 @@ impl<'a> AssemblerARM64<'a> {
     fn _genop_call_with_arglocs(&mut self, op: &Op, arglocs: &[Loc]) {
         // [resloc, size, sign, saveerr, func, args...] for CALL_RELEASE_GIL.
         let is_call_release_gil = op.opcode.is_call_release_gil();
-        let save_err = if is_call_release_gil {
-            Self::argloc_imm(arglocs, 3)
-        } else {
-            0
-        };
+        let save_err = is_call_release_gil.then(|| Self::argloc_imm(arglocs, 3));
         let func_index = 3 + usize::from(is_call_release_gil);
         // aarch64/callbuilder.py `prepare_arguments` sorts arguments by
         // location type alone, and `load_result` asserts on a `'S'` result
@@ -6560,12 +6593,17 @@ impl<'a> AssemblerARM64<'a> {
         // `if effectinfo is None or effectinfo.check_can_collect(): cb.emit()`
         // else `cb.emit_no_collect()`. A missing CallDescr is the None arm.
         // SAFETY: op's descr is not set or cleared while this view lives.
-        let can_collect =
-            unsafe { op.with_call_descr(|descr| descr.get_extra_info().check_can_collect()) }
+        // CALL_RELEASE_GIL always pushes one
+        // (`push_gcmap_for_call_release_gil`): another thread can collect while
+        // the GIL is released.
+        let can_collect = op.opcode.is_call_release_gil()
+            || unsafe { op.with_call_descr(|descr| descr.get_extra_info().check_can_collect()) }
                 .unwrap_or(true);
-        if can_collect && let Some(gcmap) = self.pending_malloc_nursery_gcmap {
-            self.push_gcmap(gcmap as *mut usize);
-        }
+        let pushed_gcmap = can_collect && self.push_pending_call_gcmap();
+        assert!(
+            pushed_gcmap || !op.opcode.is_call_release_gil(),
+            "call_release_gil without a gcmap"
+        );
         self._genop_call_with_arglocs(op, arglocs);
         if can_collect {
             self.reload_frame_if_necessary();
@@ -7352,13 +7390,13 @@ impl<'a> AssemblerARM64<'a> {
     /// `MOV resloc, [pos_exception]`.  The regalloc always assigns the
     /// result a register (`consider_no_arg_result`).
     fn genop_save_exc_class(&mut self, result_loc: Option<&Loc>) {
-        self.emit_mov_imm64(16, crate::jit_exc_type_addr() as i64);
+        self.load_threadlocal_base_to_x16();
         match result_loc {
             Some(Loc::Reg(dst)) => {
-                dynasm!(self.mc ; .arch aarch64 ; ldr X(dst.value), [x16]);
+                dynasm!(self.mc ; .arch aarch64 ; ldr X(dst.value), [x16, EXC_TYPE_OFS]);
             }
             Some(Loc::Frame(frame)) => {
-                dynasm!(self.mc ; .arch aarch64 ; ldr x17, [x16]);
+                dynasm!(self.mc ; .arch aarch64 ; ldr x17, [x16, EXC_TYPE_OFS]);
                 self.emit_str_fp(17, frame.ebp_loc.value);
             }
             None => {}
@@ -7389,11 +7427,11 @@ impl<'a> AssemblerARM64<'a> {
             ),
         };
         load_to_x17(self, &arglocs[1]); // value
-        self.emit_mov_imm64(16, crate::jit_exc_value_addr() as i64);
-        dynasm!(self.mc ; .arch aarch64 ; str x17, [x16]);
+        self.load_threadlocal_base_to_x16();
+        dynasm!(self.mc ; .arch aarch64 ; str x17, [x16, EXC_VALUE_OFS]);
         load_to_x17(self, &arglocs[0]); // class
-        self.emit_mov_imm64(16, crate::jit_exc_type_addr() as i64);
-        dynasm!(self.mc ; .arch aarch64 ; str x17, [x16]);
+        self.load_threadlocal_base_to_x16();
+        dynasm!(self.mc ; .arch aarch64 ; str x17, [x16, EXC_TYPE_OFS]);
     }
 
     // genop_* — extended integer arithmetic
@@ -7540,7 +7578,7 @@ impl<'a> AssemblerARM64<'a> {
         // spilled Ref slot unforwarded.
         self.push_all_regs_to_jitframe(&[], true);
         let pushed_gcmap = self.push_pending_call_gcmap();
-        self.emit_call_from_arglocs(arglocs, 1, 0);
+        self.emit_call_from_arglocs(arglocs, 1, None);
         self.pop_pending_call_gcmap_after_collect(pushed_gcmap);
         self.pop_all_regs_from_jitframe(&[], true);
 
@@ -9027,6 +9065,12 @@ mod tests {
         let top_load_insn = aarch64_insn_bytes(|mc| {
             dynasm!(mc ; .arch aarch64 ; ldr x17, [x16, super::NURSERY_TOP_OFS]);
         });
+        let exc_load_insn = aarch64_insn_bytes(|mc| {
+            dynasm!(mc ; .arch aarch64 ; ldr x0, [x16, super::EXC_VALUE_OFS]);
+        });
+        // The paths that leave with the pending exception: stack overflow in
+        // the prologue and a failed allocation.
+        let tls_then_exc = [tls_load_insn, exc_load_insn].concat();
         let mut tls_then_free = [0u8; 8];
         tls_then_free[..4].copy_from_slice(&tls_load_insn);
         tls_then_free[4..].copy_from_slice(&free_load_insn);
@@ -9100,10 +9144,12 @@ mod tests {
                 !code.windows(8).any(|w| w == tls_then_top),
                 "item_size={item_size}: must not reload threadlocal_base before NURSERY_TOP_OFS"
             );
-            let tls_loads = code.chunks_exact(4).filter(|w| *w == tls_load_insn).count();
+            let exc_exits = code.windows(8).filter(|w| *w == tls_then_exc).count();
+            let tls_loads =
+                code.chunks_exact(4).filter(|w| *w == tls_load_insn).count() - exc_exits;
             assert_eq!(
                 tls_loads, 4,
-                "item_size={item_size}: expected 4 total threadlocal_base loads (header + single fast-path bump + slow-path reload + footer)"
+                "item_size={item_size}: expected 4 threadlocal_base loads outside the exception exits (header + single fast-path bump + slow-path reload + footer)"
             );
             let has_mul = (0..29u8).any(|r| {
                 let insn = aarch64_insn_bytes(|mc| {

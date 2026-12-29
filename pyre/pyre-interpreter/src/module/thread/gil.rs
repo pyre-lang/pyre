@@ -103,6 +103,7 @@ pub fn setup_threads(ec: &mut ExecutionContext) -> bool {
     );
     let first = !pyre_object::gil_ready::gil_ready_is_set();
     if first {
+        crate::call::before_first_thread();
         // gil.py `setup_threads` allocates before publishing the flag.
         majit_gc::rgil::allocate();
         pyre_object::gil_ready::publish_gil_ready();

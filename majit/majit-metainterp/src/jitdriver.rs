@@ -10254,14 +10254,7 @@ impl<S: JitState> JitDriver<S> {
         if self.trace_attempt_in_progress() {
             return None;
         }
-        fd.start_compiling();
-        struct DoneCompiling<'a>(&'a dyn majit_ir::FailDescr);
-        impl Drop for DoneCompiling<'_> {
-            fn drop(&mut self) {
-                self.0.done_compiling();
-            }
-        }
-        let _done = DoneCompiling(fd);
+        let _compiling = crate::compile::GuardCompiling::start(fd)?;
 
         let mut raw_values = self.take_exit_raw_scratch();
         if let Some(frame) = deadframe {

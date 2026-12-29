@@ -598,6 +598,49 @@ pub fn before_external_block() -> BlockingGuard {
     }
 }
 
+/// `releasegil_addr`: compiled code calls this before the raw call of a
+/// CALL_RELEASE_GIL. `callbuilder.py`
+/// `call_releasegil_addr_and_move_real_arguments` stores 0 into `rpy_fastgil`;
+/// here the thread leaves the RUNNING census too, so it is the whole
+/// [`before_external_block`].
+///
+/// The result goes back to [`reacquire_gil_after_call`]. It belongs to the one
+/// call, not to the thread: the external function can call back into code that
+/// makes such a call of its own.
+pub extern "C" fn release_gil_before_call() -> usize {
+    before_external_block().into_word()
+}
+
+/// `reacqgil_addr`: compiled code calls this after the raw call, with the word
+/// of [`release_gil_before_call`].
+pub extern "C" fn reacquire_gil_after_call(word: usize) {
+    drop(BlockingGuard::from_word(word));
+}
+
+impl BlockingGuard {
+    const SUSPENDED_CRITICAL_SECTIONS: usize = 1;
+    const LEFT_CENSUS: usize = 2;
+    const HELD_GIL: usize = 4;
+
+    fn into_word(self) -> usize {
+        let word = usize::from(self.suspended_critical_sections)
+            * Self::SUSPENDED_CRITICAL_SECTIONS
+            | usize::from(self.left_census) * Self::LEFT_CENSUS
+            | usize::from(self.held_gil) * Self::HELD_GIL;
+        std::mem::forget(self);
+        word
+    }
+
+    fn from_word(word: usize) -> Self {
+        Self {
+            suspended_critical_sections: word & Self::SUSPENDED_CRITICAL_SECTIONS != 0,
+            left_census: word & Self::LEFT_CENSUS != 0,
+            held_gil: word & Self::HELD_GIL != 0,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
 impl Drop for CallbackGuard {
     fn drop(&mut self) {
         if self.rejoined {
@@ -692,6 +735,16 @@ pub(crate) struct GilCensus {
 #[inline]
 pub fn registered_threads() -> usize {
     REGISTERED_THREADS.load(Ordering::Acquire)
+}
+
+/// Whether this thread is a mutator that runs: it holds the GIL, or with the
+/// GIL disabled it is registered and not in an external block.
+pub fn this_thread_is_running_mutator() -> bool {
+    if crate::rgil::gil_disabled() {
+        GC_THREAD.with(|t| t.registered.get() && t.running.get())
+    } else {
+        crate::rgil::am_i_holding_the_gil()
+    }
 }
 
 /// Whether another registered mutator has ever existed in this process.

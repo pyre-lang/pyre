@@ -1,5 +1,5 @@
 //! Internal `PYRE_GIL=0` switch: `sys._is_gil_enabled`, `sys.flags.gil`,
-//! threaded allocation, and the JIT-off eval path.
+//! threaded allocation, and compiled code that several threads run at once.
 
 // `pyre-dynasm` is `required-features = ["dynasm"]`, so under
 // `--no-default-features` the binary does not exist and `CARGO_BIN_EXE_…` is
@@ -255,25 +255,30 @@ import time
 
 ev = threading.Event()
 finalizer_started = False
+started = threading.Lock()
+started.acquire()
+main_waits = False
 finalizer_on_worker = False
 wait_result = None
 worker = None
-worker_ready = False
 
 class C:
     def __del__(self):
         global finalizer_started, finalizer_on_worker, wait_result
+        if finalizer_started:
+            return
         finalizer_on_worker = threading.current_thread() is worker
         finalizer_started = True
+        started.release()
         wait_result = ev.wait(30)
 
 def handle_usr1(signum, frame):
     ev.set()
 
 def run():
-    global worker_ready
     gc.collect()
-    worker_ready = True
+    while not main_waits:
+        time.sleep(0.001)
     time.sleep(0.1)
     while not finalizer_started:
         obj = C()
@@ -284,11 +289,9 @@ def run():
 signal.signal(signal.SIGUSR1, handle_usr1)
 worker = threading.Thread(target=run)
 worker.start()
-while not worker_ready:
-    time.sleep(0.001)
-time.sleep(2)
-while not finalizer_started:
-    time.sleep(0.001)
+# A thread blocked in acquire runs no bytecode, so no finalizer either.
+main_waits = True
+started.acquire()
 os.kill(os.getpid(), signal.SIGUSR1)
 worker.join()
 print(wait_result if finalizer_on_worker else "wrong-thread")
@@ -307,8 +310,8 @@ print(wait_result if finalizer_on_worker else "wrong-thread")
 #[cfg(unix)]
 #[test]
 fn pyre_gil_zero_call_entry_survives_collections_of_other_threads() {
-    // Every call takes the action lock at entry, and the signals keep that
-    // lock busy, so calls wait for it while the workers collect.
+    // The first calls take the action lock at entry, and the signals keep that
+    // lock busy, so calls can wait for it while the workers collect.
     let source = r#"
 import gc
 import os
@@ -454,22 +457,263 @@ fn loops_compiled_running(source_name: &str, source: &str, env: &[(&str, &str)])
 }
 
 #[test]
-fn pyre_gil_zero_compiles_no_loop() {
-    // The same program compiles with the GIL on, so a zero below is the
-    // off switch and not a program too cold to trace.
-    assert!(loops_compiled_running("gil_env_switch_jit_loop_on.py", JIT_LOOP, &[]) > 0);
+fn pyre_gil_zero_threads_read_the_closed_type_table() {
+    let source = r#"
+import gc
+import threading
+
+barrier = threading.Barrier(8)
+lengths = []
+
+def read():
+    barrier.wait()
+    lengths.append(len(gc.get_typeids_list()))
+
+threads = [threading.Thread(target=read) for _ in range(8)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+print(len(lengths), len(set(lengths)))
+"#;
+    for jit in ["0", "1"] {
+        let env = [("PYRE_GIL", "0"), ("PYRE_JIT", jit)];
+        assert_eq!(
+            stdout_of_source_timeout("typeids_threads", source, &env, 60),
+            "8 1",
+            "PYRE_JIT={jit}"
+        );
+    }
+}
+
+#[test]
+fn pyre_gil_zero_compiles_loops() {
+    for (name, env) in [
+        ("gil_env_switch_jit_loop_on.py", &[][..]),
+        ("gil_env_switch_jit_loop_off.py", &[("PYRE_GIL", "0")][..]),
+    ] {
+        assert!(loops_compiled_running(name, JIT_LOOP, env) > 0, "{name}");
+    }
+}
+
+/// Four threads run one loop that calls the same function. The small nursery
+/// makes them collect often.
+#[test]
+fn pyre_gil_zero_threads_share_one_compiled_loop() {
+    let source = r#"
+import threading
+
+def f(n):
+    return n * 3 % 1009
+
+def work(k):
+    s = k
+    for i in range(30000):
+        s = (s + f(i)) % 100003
+    return s
+
+results = [None] * 4
+
+def run(i):
+    results[i] = work(i)
+
+threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(results == [work(i) for i in range(4)])
+"#;
     assert_eq!(
-        loops_compiled_running(
-            "gil_env_switch_jit_loop_off.py",
-            JIT_LOOP,
-            &[("PYRE_GIL", "0")]
+        stdout_of_source_timeout(
+            "gil_env_switch_shared_loop.py",
+            source,
+            &[("PYRE_GIL", "0"), ("PYPY_GC_NURSERY", "256K")],
+            120,
         ),
-        0
+        "True"
+    );
+}
+
+/// Each thread traces and compiles a loop of its own at the same time.
+#[test]
+fn pyre_gil_zero_threads_compile_different_loops() {
+    let source = r#"
+import threading
+
+SRC = """
+def g{0}(n):
+    a = []
+    t = 0
+    for i in range(n):
+        a.append((i, str(i)))
+        t += len(a[-1][1]) + a[-1][0]
+        if i % 7 == {0}:
+            a = []
+    return t
+"""
+ns = {}
+for i in range(6):
+    exec(SRC.format(i), ns)
+results = [None] * 6
+
+def run(i):
+    results[i] = ns["g%d" % i](20000)
+
+threads = [threading.Thread(target=run, args=(i,)) for i in range(6)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(results == [sum(len(str(k)) + k for k in range(20000))] * 6)
+"#;
+    assert_eq!(
+        stdout_of_source_timeout(
+            "gil_env_switch_different_loops.py",
+            source,
+            &[("PYRE_GIL", "0")],
+            120,
+        ),
+        "True"
+    );
+}
+
+/// An exception raised in compiled code stays with the thread that raised it.
+#[test]
+fn pyre_gil_zero_compiled_code_keeps_exceptions_per_thread() {
+    let source = r#"
+import threading
+
+class E(Exception):
+    pass
+
+def bad(i, k):
+    if i % 3 == 0:
+        raise E(k * 1000000 + i)
+    return i
+
+def work(k):
+    wrong = 0
+    for i in range(30000):
+        try:
+            bad(i, k)
+        except E as e:
+            if e.args[0] != k * 1000000 + i:
+                wrong += 1
+    return wrong
+
+results = [None] * 4
+
+def run(k):
+    results[k] = work(k)
+
+threads = [threading.Thread(target=run, args=(k,)) for k in range(4)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(results)
+"#;
+    assert_eq!(
+        stdout_of_source_timeout(
+            "gil_env_switch_exceptions.py",
+            source,
+            &[("PYRE_GIL", "0")],
+            120,
+        ),
+        "[0, 0, 0, 0]"
+    );
+}
+
+/// A module global changes while other threads run code that folded its value.
+#[test]
+fn pyre_gil_zero_invalidates_compiled_code_of_other_threads() {
+    let source = r#"
+import threading
+import time
+
+K = 1
+stop = False
+results = [None] * 3
+
+def work(i):
+    last = 0
+    ordered = True
+    while not stop:
+        k = K
+        if k < last:
+            ordered = False
+        last = k
+    results[i] = (ordered, K)
+
+threads = [threading.Thread(target=work, args=(i,)) for i in range(3)]
+for thread in threads:
+    thread.start()
+for n in range(2, 100):
+    K = n
+    time.sleep(0.002)
+stop = True
+for thread in threads:
+    thread.join()
+print(results == [(True, 99)] * 3)
+"#;
+    assert_eq!(
+        stdout_of_source_timeout(
+            "gil_env_switch_invalidation.py",
+            source,
+            &[("PYRE_GIL", "0")],
+            120,
+        ),
+        "True"
+    );
+}
+
+/// `ticks` moves only while the C call is in progress if the compiled call
+/// releases the GIL.
+#[cfg(all(unix, feature = "pyre-module"))]
+#[test]
+fn compiled_cffi_call_releases_the_gil() {
+    let source = r#"
+import threading
+import _cffi_backend as b
+
+usleep = b.load_library(None, 0).load_function(
+    b.new_function_type((b.new_primitive_type("unsigned int"),),
+                        b.new_primitive_type("int")), "usleep")
+ticks = [0]
+stop = False
+go = threading.Event()
+
+def spin():
+    go.wait()
+    while not stop:
+        ticks[0] += 1
+
+def call(delays):
+    moved = 0
+    for delay in delays:
+        before = ticks[0]
+        usleep(delay)
+        moved = ticks[0] - before
+    return moved
+
+thread = threading.Thread(target=spin)
+thread.start()
+call([1] * 5000)
+go.set()
+moved = call([1, 1, 1000000])
+stop = True
+thread.join()
+print(moved > 1000 or moved)
+"#;
+    assert_eq!(
+        stdout_of_source_timeout("gil_jit_cffi_call.py", source, &[], 120),
+        "True"
     );
 }
 
 #[test]
-fn pyre_gil_zero_novable_drivers_and_settrace_skip_jit_driver() {
+fn pyre_gil_zero_novable_drivers_and_settrace() {
     let source = r#"
 import sys
 import threading

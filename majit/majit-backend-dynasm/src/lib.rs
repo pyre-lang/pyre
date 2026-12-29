@@ -37,13 +37,6 @@ pub mod aarch64;
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
 
-// ── llmodel.py _store_exception JIT exception state ──
-// RPython stores exception state in thread-local (GIL-protected) globals.
-// Cranelift uses JIT_EXC_VALUE / JIT_EXC_TYPE atomics (compiler.rs).
-// Dynasm uses the same pattern for structural equivalence.
-
-use std::sync::atomic::{AtomicI64, Ordering};
-
 /// Whether a `debug_print` would be emitted on this thread.
 ///
 /// `have_debug_prints` — true only inside a debug section the `MAJIT_LOG`
@@ -122,75 +115,10 @@ pub fn trace_ops_diag_id() -> Option<u64> {
     *ID
 }
 
-static JIT_EXC_VALUE: AtomicI64 = AtomicI64::new(0);
-// Holds the pending exception's `typeptr` (an immortal static `PyType`), never a
-// managed object, so it is deliberately not GC-rooted.
-static JIT_EXC_TYPE: AtomicI64 = AtomicI64::new(0);
-
-/// llmodel.py _store_exception parity: set JIT exception state.
-/// `value` is a valid OBJECTPTR (or 0). Exception class derived from
-/// value.typeptr (offset 0), matching RPython's invariant.
-pub fn jit_exc_raise(value: i64) {
-    let exc_type = if value == 0 {
-        0
-    } else {
-        unsafe { *(value as *const i64) }
-    };
-    JIT_EXC_VALUE.store(value, Ordering::Relaxed);
-    JIT_EXC_TYPE.store(exc_type, Ordering::Relaxed);
-}
-
-/// Check if an exception is currently pending.
-pub fn jit_exc_is_pending() -> bool {
-    JIT_EXC_VALUE.load(Ordering::Relaxed) != 0
-}
-
-/// cpu.grab_exc_value parity: read exception class from TLS.
-pub fn jit_exc_class_raw() -> i64 {
-    JIT_EXC_TYPE.load(Ordering::Relaxed)
-}
-
-/// `_store_and_reset_exception` (x86/assembler.py) parity: read
-/// `pos_exc_value` and zero `pos_exception` together with `pos_exc_value`.
-/// Not `grab_exc_value`, which reads `jf_guard_exc` off the deadframe and
-/// does not write.
-pub fn jit_exc_value_raw() -> i64 {
-    let value = JIT_EXC_VALUE.swap(0, Ordering::Relaxed);
-    JIT_EXC_TYPE.store(0, Ordering::Relaxed);
-    value
-}
-
-/// Non-destructive read of `JIT_EXC_VALUE` for the GC root walker (unlike
-/// `jit_exc_value_raw`, which swaps the cell to 0).
-pub fn jit_exc_value_peek() -> i64 {
-    JIT_EXC_VALUE.load(Ordering::Relaxed)
-}
-
-/// Root-walker write-back for `JIT_EXC_VALUE`: a minor collection moved the
-/// pending exception from `old` to `new`. A compare-exchange, so a cell that
-/// no longer holds `old` is left alone.
-pub fn jit_exc_value_forward(old: i64, new: i64) {
-    let _ = JIT_EXC_VALUE.compare_exchange(old, new, Ordering::Relaxed, Ordering::Relaxed);
-}
-
-/// Clear exception state.
-pub fn jit_exc_clear() {
-    JIT_EXC_VALUE.store(0, Ordering::Relaxed);
-    JIT_EXC_TYPE.store(0, Ordering::Relaxed);
-}
-
-/// Address of `JIT_EXC_VALUE` for direct memory load/store from JIT-emitted
-/// code (`_store_and_reset_exception` parity, `x86/assembler.py`).
-pub fn jit_exc_value_addr() -> usize {
-    &JIT_EXC_VALUE as *const _ as usize
-}
-
-/// Address of `JIT_EXC_TYPE` for direct memory load/store from JIT-emitted
-/// code.  Mirrors `cpu.pos_exception()`; cleared together with
-/// `pos_exc_value` whenever the propagate path drains the global exception.
-pub fn jit_exc_type_addr() -> usize {
-    &JIT_EXC_TYPE as *const _ as usize
-}
+pub use majit_backend::llmodel::{
+    jit_exc_class_raw, jit_exc_clear, jit_exc_is_pending, jit_exc_raise, jit_exc_value_peek,
+    jit_exc_value_raw,
+};
 
 /// Write a thread-local slot that compiled entrypoints may read back.
 pub fn jit_threadlocalref_set(offset: i64, value: i64) {
@@ -879,7 +807,7 @@ mod tests {
         const SLOT0: i64 = 0x5107_0100;
         static FORCED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         extern "C" fn force(_: i64) -> i64 {
-            FORCED.fetch_add(1, Ordering::Relaxed);
+            FORCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             0
         }
         // Both hooks are process-global; every other frame keeps the answer it
@@ -898,7 +826,7 @@ mod tests {
         let jf = unsafe { alloc_test_jitframe(descr_ptr, &[SLOT0, 200, 0, 0]) };
         let result = call_assembler_helper_trampoline(std::ptr::null(), jf, 42);
         assert_eq!(result, SLOT0 + 1, "the guard resumes in the blackhole");
-        assert_eq!(FORCED.load(Ordering::Relaxed), 0);
+        assert_eq!(FORCED.load(std::sync::atomic::Ordering::Relaxed), 0);
         drop(cell);
         drop(descr);
     }

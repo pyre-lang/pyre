@@ -2617,7 +2617,7 @@ pub fn install_collector_tid_register() {
 fn register_struct_tid_now(size: usize, offsets: Vec<usize>) -> u32 {
     if !majit_gc::gc_sync::is_initialized()
         || majit_gc::gc_sync::in_gc_op()
-        || !majit_gc::rgil::am_i_holding_the_gil()
+        || !majit_gc::gc_sync::this_thread_is_running_mutator()
     {
         return 0;
     }
@@ -2641,7 +2641,7 @@ fn register_array_tid_now(
 ) -> u32 {
     if !majit_gc::gc_sync::is_initialized()
         || majit_gc::gc_sync::in_gc_op()
-        || !majit_gc::rgil::am_i_holding_the_gil()
+        || !majit_gc::gc_sync::this_thread_is_running_mutator()
     {
         return majit_ir::descr::UNSET_GC_TYPE_ID;
     }

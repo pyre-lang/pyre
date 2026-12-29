@@ -518,6 +518,20 @@ pub fn register_thread_entry_hook(f: ThreadEntryFn) {
     let _ = THREAD_ENTRY_HOOK.set(f);
 }
 
+majit_gc::oncelock_fn_static!(static FIRST_THREAD_HOOK: OnceLock<ThreadEntryFn>);
+
+/// Install what the JIT has to finish while there is one thread.
+pub fn register_first_thread_hook(f: ThreadEntryFn) {
+    let _ = FIRST_THREAD_HOOK.set(f);
+}
+
+/// `gil.py GILThreadLocals.setup_threads` is about to allow a second thread.
+pub fn before_first_thread() {
+    if let Some(f) = FIRST_THREAD_HOOK.get() {
+        f();
+    }
+}
+
 pub fn enter_runtime_thread() {
     if let Some(f) = THREAD_ENTRY_HOOK.get() {
         f();

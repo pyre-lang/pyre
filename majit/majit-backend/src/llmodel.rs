@@ -19,6 +19,7 @@
 //! below match those signatures.
 
 use majit_gc::shadow_stack::{ShadowRoot, ShadowStackSlot, shadow_stack_slot};
+use majit_gc::threadlocal::{pos_exc_value, pos_exception};
 use majit_ir::{FailDescr, GcRef, Type};
 
 use crate::jitframe::{
@@ -940,6 +941,56 @@ pub unsafe fn prepare_done_raw_entry_frame(
         prepare_done_raw_entry_frame_with_fi(
             token, fi_ptr, args, first_slot, num_slots, facts, tl_base,
         )
+    }
+}
+
+/// `llmodel.py` `_store_exception`: make `value` the pending exception of this
+/// thread. `value` is a valid OBJECTPTR (or 0); its class is
+/// `value.typeptr` (offset 0).
+pub fn jit_exc_raise(value: i64) {
+    let exc_type = if value == 0 {
+        0
+    } else {
+        // `typeptr` is a machine pointer: read it at pointer width.
+        unsafe { *(value as *const usize) as i64 }
+    };
+    unsafe {
+        *pos_exc_value() = value;
+        *pos_exception() = exc_type;
+    }
+}
+
+/// Whether this thread has a pending exception.
+pub fn jit_exc_is_pending() -> bool {
+    jit_exc_value_peek() != 0
+}
+
+/// The class of the pending exception.
+pub fn jit_exc_class_raw() -> i64 {
+    unsafe { *pos_exception() }
+}
+
+/// `_store_and_reset_exception` (x86/assembler.py): read `pos_exc_value` and
+/// clear both words.
+///
+/// Not `grab_exc_value`, which reads `jf_guard_exc` off the deadframe and
+/// does not write.
+pub fn jit_exc_value_raw() -> i64 {
+    let value = jit_exc_value_peek();
+    jit_exc_clear();
+    value
+}
+
+/// The pending exception, left in place.
+pub fn jit_exc_value_peek() -> i64 {
+    unsafe { *pos_exc_value() }
+}
+
+/// Clear the exception state.
+pub extern "C" fn jit_exc_clear() {
+    unsafe {
+        *pos_exc_value() = 0;
+        *pos_exception() = 0;
     }
 }
 

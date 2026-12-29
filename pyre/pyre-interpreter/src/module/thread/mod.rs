@@ -2275,6 +2275,19 @@ impl Bootstrapper {
     }
 }
 
+/// `debug_traceback.c pypy_debug_catch_fatal_exception`: an internal error
+/// ends the process, whichever thread it is in. A thread that only unwound
+/// would never finish its handle, and `join()` would wait for it forever.
+struct AbortOnPanic;
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::process::abort();
+        }
+    }
+}
+
 fn spawn_thread(
     w_callable: PyObjectRef,
     w_args: PyObjectRef,
@@ -2381,8 +2394,9 @@ fn spawn_thread(
     let builder = std::thread::Builder::new().stack_size(stack_size);
     builder
         .spawn(move || {
-            // First statement: from here on every exit path, panic included,
-            // releases the starter.
+            let _fatal = AbortOnPanic;
+            // From here on every exit path, panic included, releases the
+            // starter.
             let mut bootstrap = BootstrapSignal {
                 started: worker_started,
                 holds_bootstrapper: true,
@@ -3336,4 +3350,33 @@ pub(crate) mod __majit_fnaddr {
         env!("MAJIT_FNADDR_PUBLICATION_DIR"),
         "/pyre_interpreter__module__thread.rs"
     ));
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::AbortOnPanic;
+
+    /// The abort takes the process down, so it happens in a child: this test
+    /// binary again, with only this test.
+    #[test]
+    fn a_panic_in_a_thread_ends_the_process() {
+        use std::os::unix::process::ExitStatusExt;
+
+        const CHILD: &str = "PYRE_TEST_THREAD_PANIC";
+        if std::env::var_os(CHILD).is_some() {
+            let thread = std::thread::spawn(|| {
+                let _fatal = AbortOnPanic;
+                panic!("internal error");
+            });
+            let _ = thread.join();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(std::thread::current().name().unwrap())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
+    }
 }

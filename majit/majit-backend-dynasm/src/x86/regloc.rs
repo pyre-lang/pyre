@@ -490,9 +490,12 @@ impl LocationCodeBuilder {
         // `_addr_as_reg_offset`, which needs the scratch register too.
         let j_needs_scratch =
             matches!(loc1, Operand::J(_)) && !has_j_form(name, loc1, Operand::R(scratch));
-        if !rx86::fits_in_32bits(checkvalue) || j_needs_scratch {
-            // Both operands are 64-bit: the scratch register is taken by the
-            // address, so the immediate goes through a pushed free register.
+        // `load_threadlocal_base` puts the base of an `'m'` in the scratch
+        // register.
+        let base_is_scratch = matches!(loc1, Operand::M(base, _) if base == scratch);
+        if !rx86::fits_in_32bits(checkvalue) || j_needs_scratch || base_is_scratch {
+            // The scratch register is taken by the address, so the 64-bit
+            // immediate goes through a pushed free register.
             let freereg = loc1.find_unused_reg();
             rx86::push_r(&mut self.mc, freereg);
             rx86::mov_ri(&mut self.mc, freereg, val2);

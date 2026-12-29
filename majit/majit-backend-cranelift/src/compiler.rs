@@ -608,79 +608,26 @@ fn lookup_loop_target(descr: &majit_ir::DescrRef) -> Option<Arc<LoopTargetEntry>
         .ok()
 }
 
-/// Global exception state for JIT-compiled code.
-/// pyre is no-GIL single-threaded, so global statics are safe and allow
-/// GUARD_NO_EXCEPTION to emit a direct memory load instead of a TLS call.
-static JIT_EXC_VALUE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-static JIT_EXC_TYPE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub use majit_backend::llmodel::{
+    jit_exc_class_raw, jit_exc_clear, jit_exc_is_pending, jit_exc_raise, jit_exc_value_peek,
+    jit_exc_value_raw,
+};
 
-/// Return the address of JIT_EXC_VALUE for direct memory load in JIT code.
-pub fn jit_exc_value_addr() -> usize {
-    &JIT_EXC_VALUE as *const _ as usize
-}
+/// `pos_exc_value` / `pos_exception`: byte offsets off `threadlocal_addr`.
+const EXC_VALUE_OFS: i32 = majit_gc::threadlocal::TLFIELD_EXC_VALUE_OFS as i32;
+const EXC_TYPE_OFS: i32 = majit_gc::threadlocal::TLFIELD_EXC_TYPE_OFS as i32;
 
-/// Non-destructive read of `JIT_EXC_VALUE` for the GC root walker (unlike
-/// the swap-to-0 read `jit_exc_value_raw`).
-pub fn jit_exc_value_peek() -> i64 {
-    JIT_EXC_VALUE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Root-walker write-back for `JIT_EXC_VALUE`: a minor collection moved the
-/// pending exception from `old` to `new`. A compare-exchange, so a cell that
-/// no longer holds `old` is left alone.
-pub fn jit_exc_value_forward(old: i64, new: i64) {
-    let _ = JIT_EXC_VALUE.compare_exchange(
-        old,
-        new,
-        std::sync::atomic::Ordering::Relaxed,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-}
-
-/// Return the address of JIT_EXC_TYPE for direct memory store in JIT code.
-fn jit_exc_type_addr() -> usize {
-    &JIT_EXC_TYPE as *const _ as usize
-}
-
-// ── Exception state shims called from JIT-compiled code ──
-
-/// Clear the current exception state.
-pub extern "C" fn jit_exc_clear() {
-    JIT_EXC_VALUE.store(0, std::sync::atomic::Ordering::Relaxed);
-    JIT_EXC_TYPE.store(0, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// llmodel.py _store_exception parity: set exception state.
-///
-/// `value` must be a valid OBJECTPTR (or 0). The exception class is
-/// derived from `value.typeptr` (offset 0), matching RPython's invariant
-/// that pos_exception() == ptr2int(pos_exc_value().typeptr).
-pub fn jit_exc_raise(value: i64) {
-    let exc_type = if value == 0 {
-        0
-    } else {
-        unsafe { *(value as *const i64) }
-    };
-    JIT_EXC_VALUE.store(value, std::sync::atomic::Ordering::Relaxed);
-    JIT_EXC_TYPE.store(exc_type, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Check if an exception is currently pending.
-pub fn jit_exc_is_pending() -> bool {
-    JIT_EXC_VALUE.load(std::sync::atomic::Ordering::Relaxed) != 0
-}
-
-/// RPython cpu.grab_exc_value parity: read exception class from TLS.
-pub fn jit_exc_class_raw() -> i64 {
-    JIT_EXC_TYPE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// `_store_and_reset_exception` (x86/assembler.py) parity: read
-/// `pos_exc_value` and zero `pos_exception` together with `pos_exc_value`.
-pub fn jit_exc_value_raw() -> i64 {
-    let value = JIT_EXC_VALUE.swap(0, std::sync::atomic::Ordering::Relaxed);
-    JIT_EXC_TYPE.store(0, std::sync::atomic::Ordering::Relaxed);
-    value
+/// `_store_and_reset_exception` (x86/assembler.py): read the pending exception
+/// and clear both words.
+fn emit_store_and_reset_exception(builder: &mut FunctionBuilder, tl_base: CValue) -> CValue {
+    let flags = MemFlagsData::trusted();
+    let exc_val = builder
+        .ins()
+        .load(cl_types::I64, flags, tl_base, EXC_VALUE_OFS);
+    let zero = builder.ins().iconst(cl_types::I64, 0);
+    builder.ins().store(flags, zero, tl_base, EXC_TYPE_OFS);
+    builder.ins().store(flags, zero, tl_base, EXC_VALUE_OFS);
+    exc_val
 }
 
 // ── Thread-local reference access shims ──
@@ -696,34 +643,6 @@ pub fn jit_threadlocalref_set(offset: i64, value: i64) {
 /// `llmodel.py` `threadlocalref_addr`: this thread's `pypy_threadlocal_s`.
 pub fn jit_threadlocalref_base() -> *const i64 {
     majit_rlib::rthread::threadlocalref_addr()
-}
-
-// ── GIL release/reacquire shims ──
-
-/// User-installable hook for GIL release before CallReleaseGil.
-static GIL_RELEASE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-/// User-installable hook for GIL reacquire after CallReleaseGil.
-static GIL_REACQUIRE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-
-/// Install custom GIL release/reacquire hooks.
-pub fn set_gil_hooks(
-    release: impl Fn() + Send + Sync + 'static,
-    reacquire: impl Fn() + Send + Sync + 'static,
-) {
-    let _ = GIL_RELEASE_HOOK.set(Box::new(release));
-    let _ = GIL_REACQUIRE_HOOK.set(Box::new(reacquire));
-}
-
-extern "C" fn gil_release_shim() {
-    if let Some(hook) = GIL_RELEASE_HOOK.get() {
-        hook();
-    }
-}
-
-extern "C" fn jit_reacquire_gil_shim() {
-    if let Some(hook) = GIL_REACQUIRE_HOOK.get() {
-        hook();
-    }
 }
 
 /// callbuilder.py `write_real_errno`, run just before the raw call. The
@@ -3266,20 +3185,10 @@ fn emit_propagate_exception_stores(
     builder: &mut FunctionBuilder,
     ptr_type: cranelift_codegen::ir::Type,
     jf_ptr: cranelift_codegen::ir::Value,
+    tl_base: CValue,
     propagate_exception_descr_ptr: usize,
 ) {
-    let zero = builder.ins().iconst(cl_types::I64, 0);
-    let exc_val_addr = builder.ins().iconst(ptr_type, jit_exc_value_addr() as i64);
-    let exc_val = builder
-        .ins()
-        .load(cl_types::I64, MemFlagsData::trusted(), exc_val_addr, 0);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), zero, exc_val_addr, 0);
-    let exc_type_addr = builder.ins().iconst(ptr_type, jit_exc_type_addr() as i64);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), zero, exc_type_addr, 0);
+    let exc_val = emit_store_and_reset_exception(builder, tl_base);
     builder
         .ins()
         .store(MemFlagsData::trusted(), exc_val, jf_ptr, JF_GUARD_EXC_OFS);
@@ -3306,6 +3215,7 @@ fn emit_memory_error_check(
     ptr_val: cranelift_codegen::ir::Value,
     propagate_exception_descr_ptr: usize,
     preamble_phase: bool,
+    tl_base_var: Variable,
 ) {
     let zero = builder.ins().iconst(cl_types::I64, 0);
     let is_null = builder.ins().icmp(IntCC::Equal, ptr_val, zero);
@@ -3328,7 +3238,14 @@ fn emit_memory_error_check(
     } else {
         // assembler.py:336-340 — MOV [jf_guard_exc], tmp; MOV [jf_descr], descr.
         let cur_jf = builder.ins().get_pinned_reg(ptr_type);
-        emit_propagate_exception_stores(builder, ptr_type, cur_jf, propagate_exception_descr_ptr);
+        let tl_base = builder.use_var(tl_base_var);
+        emit_propagate_exception_stores(
+            builder,
+            ptr_type,
+            cur_jf,
+            tl_base,
+            propagate_exception_descr_ptr,
+        );
         emit_call_footer_shadowstack(builder, ptr_type);
         builder.ins().return_(&[cur_jf]);
     }
@@ -3929,12 +3846,7 @@ fn oom_signal_if_zero(result: u64) -> u64 {
     if result == 0 {
         let v = majit_backend::memory_error_singleton_ref();
         if v != 0 {
-            JIT_EXC_VALUE.store(v, std::sync::atomic::Ordering::Relaxed);
-            // llmodel.py _store_exception parity: typeptr is
-            // value's first word.  Safe because the singleton is a
-            // valid `W_BaseException` allocated by pyre-object.
-            let exc_type = unsafe { *(v as *const i64) };
-            JIT_EXC_TYPE.store(exc_type, std::sync::atomic::Ordering::Relaxed);
+            jit_exc_raise(v);
         }
     }
     result
@@ -8965,7 +8877,7 @@ fn cond_call_expects_guard_no_exception(ops: &[OpRc], op_idx: usize) -> bool {
 }
 
 /// `assembler.py` `generate_guard_no_exception`.
-/// Load `JIT_EXC_VALUE` and side-exit when it is non-zero.
+/// Load `pos_exception` and side-exit when it is non-zero.
 /// `genop_guard_guard_no_exception` emits this on the join unless the
 /// previous op was a `COND_CALL`; `CondCallSlowPath.generate_body` then
 /// emits it after the call returns.
@@ -8986,13 +8898,15 @@ fn generate_guard_no_exception(
     preamble_phase: bool,
     tl_base_var: Variable,
 ) {
-    // Direct memory load from global JIT_EXC_VALUE (no TLS/host call).
-    let exc_addr = builder.ins().iconst(ptr_type, jit_exc_value_addr() as i64);
-    let exc_val = builder
-        .ins()
-        .load(cl_types::I64, MemFlagsData::trusted(), exc_addr, 0);
+    let tl_base = builder.use_var(tl_base_var);
+    let exc_type = builder.ins().load(
+        cl_types::I64,
+        MemFlagsData::trusted(),
+        tl_base,
+        EXC_TYPE_OFS,
+    );
     let zero = builder.ins().iconst(cl_types::I64, 0);
-    let has_exc = builder.ins().icmp(IntCC::NotEqual, exc_val, zero);
+    let has_exc = builder.ins().icmp(IntCC::NotEqual, exc_type, zero);
     let exit_block = builder.create_block();
     mark_exit_cold(builder, exit_block, info.source_op_index, merge_targets);
     let cont_block = builder.create_block();
@@ -12185,6 +12099,7 @@ impl CraneliftMut {
             builder.switch_to_block(block);
             builder.seal_block(block);
             let jf_ptr = builder.block_params(block)[0];
+            let threadlocal_addr = builder.block_params(block)[2];
             let gcmap_val = builder.block_params(block)[3];
             let descr_val = builder.block_params(block)[4];
             builder.ins().set_pinned_reg(jf_ptr);
@@ -12196,26 +12111,10 @@ impl CraneliftMut {
                 .ins()
                 .store(MemFlagsData::trusted(), descr_val, jf_ptr, JF_DESCR_OFS);
             if exc {
-                let exc_addr = builder
-                    .ins()
-                    .iconst(cl_types::I64, jit_exc_value_addr() as i64);
-                let exc_val =
-                    builder
-                        .ins()
-                        .load(cl_types::I64, MemFlagsData::trusted(), exc_addr, 0);
+                let exc_val = emit_store_and_reset_exception(&mut builder, threadlocal_addr);
                 builder
                     .ins()
                     .store(MemFlagsData::trusted(), exc_val, jf_ptr, JF_GUARD_EXC_OFS);
-                let zero = builder.ins().iconst(cl_types::I64, 0);
-                builder
-                    .ins()
-                    .store(MemFlagsData::trusted(), zero, exc_addr, 0);
-                let exc_type_addr = builder
-                    .ins()
-                    .iconst(cl_types::I64, jit_exc_type_addr() as i64);
-                builder
-                    .ins()
-                    .store(MemFlagsData::trusted(), zero, exc_type_addr, 0);
                 emit_jitframe_write_barrier(
                     &mut self.module,
                     &mut builder,
@@ -13074,6 +12973,7 @@ impl CraneliftMut {
                 &mut builder,
                 ptr_type,
                 initial_jf_ptr,
+                initial_tl_addr,
                 propagate_exception_descr_ptr,
             );
         }
@@ -15040,12 +14940,12 @@ impl CraneliftMut {
                     let expected_type =
                         resolve_opref(&mut builder, &opref_var_map, op.arg(0).to_opref());
                     // Inline: load pos_exception (exc type)
-                    let exc_type_addr = builder.ins().iconst(ptr_type, jit_exc_type_addr() as i64);
+                    let tl_base = builder.use_var(tl_base_var);
                     let exc_type = builder.ins().load(
                         cl_types::I64,
                         MemFlagsData::trusted(),
-                        exc_type_addr,
-                        0,
+                        tl_base,
+                        EXC_TYPE_OFS,
                     );
                     // CMP exc_type, expected
                     let mismatch = builder.ins().icmp(IntCC::NotEqual, exc_type, expected_type);
@@ -15092,18 +14992,8 @@ impl CraneliftMut {
                     //   resloc = [pos_exc_value]
                     //   [pos_exception] = 0
                     //   [pos_exc_value] = 0
-                    let exc_val_addr = builder.ins().iconst(ptr_type, jit_exc_value_addr() as i64);
-                    let exc_val =
-                        builder
-                            .ins()
-                            .load(cl_types::I64, MemFlagsData::trusted(), exc_val_addr, 0);
-                    let zero = builder.ins().iconst(cl_types::I64, 0);
-                    builder
-                        .ins()
-                        .store(MemFlagsData::trusted(), zero, exc_type_addr, 0);
-                    builder
-                        .ins()
-                        .store(MemFlagsData::trusted(), zero, exc_val_addr, 0);
+                    let tl_base = builder.use_var(tl_base_var);
+                    let exc_val = emit_store_and_reset_exception(&mut builder, tl_base);
                     let vi = op_var_index(op, op_idx, inputargs.len());
                     builder.def_var(var(&opref_var_map, vi as u32), exc_val);
                 }
@@ -15845,31 +15735,20 @@ impl CraneliftMut {
                     // x86/assembler.py genop_save_exception:
                     //   _store_and_reset_exception → resloc = [pos_exc_value];
                     //   [pos_exception] = 0; [pos_exc_value] = 0
-                    let exc_val_addr = builder.ins().iconst(ptr_type, jit_exc_value_addr() as i64);
-                    let exc_val =
-                        builder
-                            .ins()
-                            .load(cl_types::I64, MemFlagsData::trusted(), exc_val_addr, 0);
-                    let exc_type_addr = builder.ins().iconst(ptr_type, jit_exc_type_addr() as i64);
-                    let zero = builder.ins().iconst(cl_types::I64, 0);
-                    builder
-                        .ins()
-                        .store(MemFlagsData::trusted(), zero, exc_type_addr, 0);
-                    builder
-                        .ins()
-                        .store(MemFlagsData::trusted(), zero, exc_val_addr, 0);
+                    let tl_base = builder.use_var(tl_base_var);
+                    let exc_val = emit_store_and_reset_exception(&mut builder, tl_base);
                     let vi = op_var_index(op, op_idx, inputargs.len());
                     builder.def_var(var(&opref_var_map, vi as u32), exc_val);
                 }
                 OpCode::SaveExcClass => {
                     // x86/assembler.py genop_save_exc_class:
                     //   MOV resloc, [pos_exception]
-                    let exc_type_addr = builder.ins().iconst(ptr_type, jit_exc_type_addr() as i64);
+                    let tl_base = builder.use_var(tl_base_var);
                     let exc_type = builder.ins().load(
                         cl_types::I64,
                         MemFlagsData::trusted(),
-                        exc_type_addr,
-                        0,
+                        tl_base,
+                        EXC_TYPE_OFS,
                     );
                     let vi = op_var_index(op, op_idx, inputargs.len());
                     builder.def_var(var(&opref_var_map, vi as u32), exc_type);
@@ -15881,14 +15760,10 @@ impl CraneliftMut {
                     let exc_type =
                         resolve_opref(&mut builder, &opref_var_map, op.arg(0).to_opref());
                     let value = resolve_opref(&mut builder, &opref_var_map, op.arg(1).to_opref());
-                    let exc_val_addr = builder.ins().iconst(ptr_type, jit_exc_value_addr() as i64);
-                    let exc_type_addr = builder.ins().iconst(ptr_type, jit_exc_type_addr() as i64);
-                    builder
-                        .ins()
-                        .store(MemFlagsData::trusted(), value, exc_val_addr, 0);
-                    builder
-                        .ins()
-                        .store(MemFlagsData::trusted(), exc_type, exc_type_addr, 0);
+                    let tl_base = builder.use_var(tl_base_var);
+                    let flags = MemFlagsData::trusted();
+                    builder.ins().store(flags, value, tl_base, EXC_VALUE_OFS);
+                    builder.ins().store(flags, exc_type, tl_base, EXC_TYPE_OFS);
                 }
                 OpCode::CheckMemoryError => {
                     // x86/assembler.py `genop_discard_check_memory_error`
@@ -15902,6 +15777,7 @@ impl CraneliftMut {
                         ptr_val,
                         propagate_exception_descr_ptr,
                         preamble_phase,
+                        tl_base_var,
                     );
                 }
 
@@ -16687,16 +16563,17 @@ impl CraneliftMut {
                     );
                     emit_push_gcmap(&mut builder, call_jf, per_call_gcmap);
 
-                    // Release GIL (call the pre-hook)
-                    let _ = emit_host_call(
+                    // callbuilder.py `call_releasegil_addr_and_move_real_arguments`
+                    let released = emit_host_call(
                         module,
                         &mut builder,
                         ptr_type,
                         call_conv,
-                        gil_release_shim as *const () as usize,
+                        majit_gc::gc_sync::release_gil_before_call as *const () as usize,
                         &[],
-                        None,
-                    );
+                        Some(cl_types::I64),
+                    )
+                    .expect("release_gil_before_call returns a word");
 
                     // Make the actual call
                     let mut sig = Signature::new(call_conv);
@@ -16713,9 +16590,9 @@ impl CraneliftMut {
                     // CallReleaseGil{I,F,N} the function pointer lives
                     // at `op.arg(1)` and the C arguments start at
                     // `op.args[2..]`. The leading `op.arg(0)` (savebox)
-                    // is consumed by the GIL-release pre-hook in
-                    // RPython (`backend/x86/assembler.py:2242-2244
-                    // _genop_call_release_gil`'s `_store_force_index` /
+                    // is consumed before the GIL release in RPython
+                    // (`backend/x86/assembler.py`
+                    // `_genop_call_release_gil`'s `_store_force_index` /
                     // `is_call_release_gil=True` offset). Pyre's
                     // dynasm backend mirrors that with
                     // `func_index = 3 + is_call_release_gil` at
@@ -16783,14 +16660,14 @@ impl CraneliftMut {
                         );
                     }
 
-                    // Reacquire GIL (call the post-hook)
+                    // callbuilder.py `move_real_result_and_call_reacqgil_addr`
                     let _ = emit_host_call(
                         module,
                         &mut builder,
                         ptr_type,
                         call_conv,
-                        jit_reacquire_gil_shim as *const () as usize,
-                        &[],
+                        majit_gc::gc_sync::reacquire_gil_after_call as *const () as usize,
+                        &[released],
                         None,
                     );
 
@@ -17201,6 +17078,7 @@ impl CraneliftMut {
                             result,
                             propagate_exception_descr_ptr,
                             preamble_phase,
+                            tl_base_var,
                         );
                     } else {
                         let (result, new_jf) = emit_collecting_gc_call(
@@ -17232,6 +17110,7 @@ impl CraneliftMut {
                             result,
                             propagate_exception_descr_ptr,
                             preamble_phase,
+                            tl_base_var,
                         );
                     }
                 }
@@ -17411,6 +17290,7 @@ impl CraneliftMut {
                             result,
                             propagate_exception_descr_ptr,
                             preamble_phase,
+                            tl_base_var,
                         );
                     } else {
                         // No active GC — refuse compile, matching the
@@ -17591,6 +17471,7 @@ impl CraneliftMut {
                         result,
                         propagate_exception_descr_ptr,
                         preamble_phase,
+                        tl_base_var,
                     );
                 }
                 OpCode::CallMallocNurseryVarsizeFrame => {
@@ -17735,6 +17616,7 @@ impl CraneliftMut {
                         result,
                         propagate_exception_descr_ptr,
                         preamble_phase,
+                        tl_base_var,
                     );
                     // jitframe.py:105-116: the custom tracer reads jf_gcmap
                     // even though it is a raw Ptr(GCMAP), not one of the five
@@ -19738,6 +19620,7 @@ impl CraneliftMut {
                                 result,
                                 propagate_exception_descr_ptr,
                                 preamble_phase,
+                                tl_base_var,
                             );
                             result
                         } else {

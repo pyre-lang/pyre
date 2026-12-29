@@ -1434,6 +1434,18 @@ impl JitCellToken {
         self.quasi_immut_handle.clone()
     }
 
+    /// What a bridge registers for its dependencies until `compile.py
+    /// record_loop_or_bridge` registers [`Self::quasi_immut_handle`]. It
+    /// invalidates the same loop. The registry holds it weakly, so dropping it
+    /// takes the registrations back when the bridge did not compile.
+    pub fn new_bridge_quasi_immut_handle(&self) -> Arc<LoopInvalidation> {
+        Arc::new(LoopInvalidation {
+            invalidated: self.invalidated.clone(),
+            bridge_flags: self.bridge_invalidation_flags.clone(),
+            sites: self.invalidate_sites.clone(),
+        })
+    }
+
     /// `assembler.py patch_pending_failure_recoveries`'s
     /// `clt.invalidate_positions.append(...)` — record the
     /// `GUARD_NOT_INVALIDATED` sites a just-materialised trace left behind,
@@ -1442,6 +1454,9 @@ impl JitCellToken {
     /// A bridge records against the loop it attaches to, because
     /// `llsupport/assembler.py assemble_bridge` sets `self.current_clt =
     /// original_loop_token.compiled_loop_token` for the whole emission.
+    ///
+    /// The code is not reachable yet, so the sites of a bridge that is already
+    /// invalid are written here without stopping the other threads.
     pub fn record_invalidate_positions(
         &self,
         write: fn(&[InvalidatePosition]),
@@ -1451,6 +1466,10 @@ impl JitCellToken {
             return;
         }
         let mut sites = self.invalidate_sites.lock();
+        if sites.new_bridge == NewBridge::Invalidated {
+            write(&positions);
+            return;
+        }
         sites.write = Some(write);
         sites.positions.extend(positions);
     }
@@ -1461,11 +1480,31 @@ impl JitCellToken {
         self.invalidate_sites.lock().positions.clone()
     }
 
-    /// Mint the clear invalidation flag owned by a newly compiled bridge.
+    /// Mint the invalidation flag owned by a newly compiled bridge. It is
+    /// clear unless the bridge is already invalid.
     pub fn mint_bridge_invalidation_flag(&self) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         self.bridge_invalidation_flags.lock().push(flag.clone());
+        if self.invalidate_sites.lock().new_bridge == NewBridge::Invalidated {
+            flag.store(true, Ordering::Release);
+        }
         flag
+    }
+
+    /// Start to compile a bridge that is attached to this loop. Call it before
+    /// the bridge's dependencies are registered.
+    ///
+    /// `compile.py record_loop_or_bridge` registers them after the backend
+    /// patched the guard. Without the GIL another thread can already run the
+    /// bridge then, also after it changed the field itself. So
+    /// [`Self::new_bridge_quasi_immut_handle`] is registered first, and an
+    /// invalidation from here on reaches the bridge although its guards are not
+    /// recorded yet.
+    pub fn start_bridge(&self) -> BridgeCompilation<'_> {
+        let mut sites = self.invalidate_sites.lock();
+        debug_assert_eq!(sites.new_bridge, NewBridge::None);
+        sites.new_bridge = NewBridge::Valid;
+        BridgeCompilation(self)
     }
 
     /// Return the root and all bridge-generation invalidation flags.
@@ -1574,6 +1613,28 @@ pub struct InvalidatePosition {
 pub struct InvalidateSites {
     positions: Vec<InvalidatePosition>,
     write: Option<fn(&[InvalidatePosition])>,
+    new_bridge: NewBridge,
+}
+
+/// The bridge that is being compiled for a loop, as an invalidation sees it.
+/// One thread compiles at a time, so there is at most one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum NewBridge {
+    #[default]
+    None,
+    Valid,
+    /// An invalidation came after the bridge's dependencies were registered.
+    Invalidated,
+}
+
+/// The time from the registration of a bridge's quasi-immutable dependencies
+/// to the end of its compilation ([`JitCellToken::start_bridge`]).
+pub struct BridgeCompilation<'a>(&'a JitCellToken);
+
+impl Drop for BridgeCompilation<'_> {
+    fn drop(&mut self) {
+        self.0.invalidate_sites.lock().new_bridge = NewBridge::None;
+    }
 }
 
 /// Everything `quasiimmut.py QuasiImmut.invalidate` touches on a loop token,
@@ -1606,6 +1667,14 @@ impl LoopInvalidation {
     /// bridge-generation flags for the ones that instead test one.
     fn invalidate(&self) {
         self.invalidated.store(true, Ordering::Release);
+        // Before the walks below: a flag minted or a site recorded after its
+        // walk has to find the mark.
+        {
+            let mut sites = self.sites.lock();
+            if sites.new_bridge == NewBridge::Valid {
+                sites.new_bridge = NewBridge::Invalidated;
+            }
+        }
         for flag in self.bridge_flags.lock().iter() {
             flag.store(true, Ordering::Release);
         }
@@ -4956,6 +5025,75 @@ mod tests {
         );
         token.invalidate();
         assert_eq!(*WRITTEN.lock(), vec![0x1000, 0x2000]);
+    }
+
+    #[test]
+    fn an_invalidation_reaches_a_bridge_that_is_being_compiled() {
+        static WRITTEN: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+        fn write(positions: &[InvalidatePosition]) {
+            WRITTEN.lock().extend(positions.iter().map(|p| p.addr));
+        }
+        let site = |addr| vec![InvalidatePosition { addr, word: 1 }];
+
+        let token = JitCellToken::new(42);
+        token.invalidate();
+        {
+            // The loop is invalid, the new bridge is not.
+            let _bridge = token.start_bridge();
+            assert!(
+                !token
+                    .mint_bridge_invalidation_flag()
+                    .load(Ordering::Acquire)
+            );
+            token.record_invalidate_positions(write, site(0x1000));
+            assert!(WRITTEN.lock().is_empty());
+        }
+        {
+            let _bridge = token.start_bridge();
+            token.quasi_immut_handle().invalidate();
+            assert_eq!(*WRITTEN.lock(), vec![0x1000]);
+            assert!(
+                token
+                    .mint_bridge_invalidation_flag()
+                    .load(Ordering::Acquire)
+            );
+            token.record_invalidate_positions(write, site(0x2000));
+            assert_eq!(*WRITTEN.lock(), vec![0x1000, 0x2000]);
+            assert!(token.pending_invalidate_positions().is_empty());
+        }
+        // The mark belongs to that bridge only.
+        let _bridge = token.start_bridge();
+        assert!(
+            !token
+                .mint_bridge_invalidation_flag()
+                .load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn a_bridge_that_did_not_compile_leaves_no_dependency() {
+        for compiled in [false, true] {
+            let token = JitCellToken::new(42);
+            let qmut = majit_ir::quasiimmut::QuasiImmut::new();
+            let handle: Arc<dyn majit_ir::QuasiImmutLoopToken> =
+                token.new_bridge_quasi_immut_handle();
+            qmut.register_loop_token(&handle);
+            if compiled {
+                let handle: Arc<dyn majit_ir::QuasiImmutLoopToken> = token.quasi_immut_handle();
+                qmut.register_loop_token(&handle);
+            }
+            drop(handle);
+            qmut.invalidate();
+            assert_eq!(token.is_invalidated(), compiled);
+        }
+
+        // Until then a write to the field reaches the loop.
+        let token = JitCellToken::new(42);
+        let qmut = majit_ir::quasiimmut::QuasiImmut::new();
+        let handle: Arc<dyn majit_ir::QuasiImmutLoopToken> = token.new_bridge_quasi_immut_handle();
+        qmut.register_loop_token(&handle);
+        qmut.invalidate();
+        assert!(token.is_invalidated());
     }
 
     #[test]

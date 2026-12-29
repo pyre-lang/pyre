@@ -622,17 +622,9 @@ extern "C" fn jit_call_user_function_from_frame(
 
 /// llmodel.py _store_exception: publish a `PyErrorObject` or legacy
 /// `W_BaseException` into the active backend's `_store_exception` cells so the
-/// GuardNoException after the call detects it. One arm per backend; the wasm
-/// backend keeps the pending exception in shared linear memory.
+/// GuardNoException after the call detects it.
 pub(crate) fn store_jit_exception(value: i64) {
-    #[cfg(feature = "cranelift")]
-    majit_backend_cranelift::jit_exc_raise(value);
-    #[cfg(feature = "dynasm")]
-    majit_backend_dynasm::jit_exc_raise(value);
-    #[cfg(target_arch = "wasm32")]
-    majit_backend_wasm::jit_exc_raise(value);
-    #[cfg(not(any(feature = "cranelift", feature = "dynasm", target_arch = "wasm32")))]
-    let _ = value;
+    majit_backend::llmodel::jit_exc_raise(value);
 }
 
 /// Backend bridge for pyre-interpreter's residual-call helpers, which
@@ -651,7 +643,7 @@ extern "C" fn jit_exc_clear_shim() {
 /// (`assembler.py` `_store_and_reset_exception`). A leftover
 /// `BH_LAST_EXC_VALUE` after that reset is not a pending raise.
 extern "C" fn jit_exc_peek_shim() -> i64 {
-    crate::eval::jit_exc_value_peek_backend()
+    majit_backend::llmodel::jit_exc_value_peek()
 }
 
 /// `exceptiontransform.py` `rpyexc_fetch_exception` / `rpyexc_clear`
@@ -661,7 +653,7 @@ extern "C" fn jit_exc_peek_shim() -> i64 {
 /// cell and `BH_LAST_EXC_VALUE` together
 /// ([`publish_residual_call_exception`]); the fetch clears both.
 extern "C" fn jit_exc_fetch_shim() -> i64 {
-    let value = crate::eval::jit_exc_value_peek_backend();
+    let value = majit_backend::llmodel::jit_exc_value_peek();
     drain_backend_jit_exc();
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
     value
@@ -738,7 +730,7 @@ struct ParkedResidualException {
 /// execution inside the call aliases the caller's.
 fn park_residual_call_exception() -> ParkedResidualException {
     let bh = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.get());
-    let backend = crate::eval::jit_exc_value_peek_backend();
+    let backend = majit_backend::llmodel::jit_exc_value_peek();
     if bh == 0 && backend == 0 {
         return ParkedResidualException {
             bh: None,
@@ -804,7 +796,7 @@ impl Drop for ResidualExceptionScope {
     fn drop(&mut self) {
         if self.dbg {
             let bh = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.get());
-            let backend = crate::eval::jit_exc_value_peek_backend();
+            let backend = majit_backend::llmodel::jit_exc_value_peek();
             if bh != 0 || backend != 0 {
                 eprintln!("[residual-exc-scope] discarding bh={bh:#x} backend={backend:#x}");
             }
@@ -830,18 +822,7 @@ impl Drop for ResidualExceptionScope {
 /// re-run, where compiled `GUARD_NO_EXCEPTION` reads it as a spurious
 /// pending exception.
 pub(crate) fn drain_backend_jit_exc() {
-    #[cfg(feature = "cranelift")]
-    if majit_backend_cranelift::jit_exc_is_pending() {
-        majit_backend_cranelift::jit_exc_clear();
-    }
-    #[cfg(feature = "dynasm")]
-    if majit_backend_dynasm::jit_exc_is_pending() {
-        majit_backend_dynasm::jit_exc_clear();
-    }
-    #[cfg(target_arch = "wasm32")]
-    if majit_backend_wasm::jit_exc_value_peek() != 0 {
-        majit_backend_wasm::jit_exc_clear();
-    }
+    majit_backend::llmodel::jit_exc_clear();
 }
 
 /// Clear the two pyre carriers for a residual-call exception after a compiled
@@ -3952,6 +3933,12 @@ pub fn trace_and_compile_from_bridge(
     guard_exc: i64,
     call_assembler: bool,
 ) -> BridgeResolution {
+    let fd = descr_arc
+        .as_fail_descr()
+        .expect("handle_fail is a method of the failing descr");
+    let Some(_compiling) = majit_metainterp::GuardCompiling::start(fd) else {
+        return BridgeResolution::ResumeBlackhole;
+    };
     // gct_direct_call: incoming GC refs are rooted before a collecting park.
     // The park is this outer `BridgeNestedTraceGuard` (`compile.py`
     // `_trace_and_compile_from_bridge` constructs a fresh MetaInterp).
@@ -6920,13 +6907,7 @@ fn jit_ca_handle_guard_failure(
         );
     }
 
-    // compile.py try/finally: `start_compiling()` before
-    // bridge, `done_compiling()` on every unwind path.  RAII guard
-    // dispatches both via `descr.as_fail_descr()` (instance-method
-    // dispatch per `compile.py`); drop pairs `done_compiling`
-    // with the matching `start_compiling` even on panic.
     let resolution = {
-        let _guard = crate::eval::GuardCompilingScope::new(&descr_arc);
         // `call_assembler = true`: a committed walk stamps the callee frame for
         // the blackhole hook. A JUMP attach returns `CompiledContinue` and
         // re-enters the portal; a finished walk returns its concrete.
@@ -7084,7 +7065,6 @@ fn try_compile_ca_bridge(
     let no_vinfo = guard_driver_has_no_vable(descr_arc);
     let guard_exc_root = majit_metainterp::blackhole::GuardExcRoot::park(*guard_exc);
     let resolution = {
-        let _guard = crate::eval::GuardCompilingScope::new(descr_arc);
         if no_vinfo {
             trace_and_compile_from_bridge(descr_arc, None, raw_values, guard_exc_root.get(), true)
         } else {

@@ -50,6 +50,7 @@ thread_local! {
         last_exec_ctx: crate::call::capture_last_exec_ctx_cell(),
         import_roots: crate::importing::capture_import_root_area(),
         in_flight_exception: IN_FLIGHT_EXCEPTION.with(|cell| cell as *const _),
+        jit_exception: majit_gc::threadlocal::pos_exc_value().cast::<Cell<i64>>(),
         bh_last_exception: majit_metainterp::blackhole::BH_LAST_EXC_VALUE
             .with(|cell| cell as *const _),
         guard_exception: majit_metainterp::blackhole::GUARD_EXC_VALUE
@@ -64,6 +65,10 @@ struct PyFrameRootArea {
     last_exec_ctx: *const (),
     import_roots: *const (),
     in_flight_exception: *const Cell<PyObjectRef>,
+    /// `cpu.pos_exc_value()` of the thread: a can-raise helper called from
+    /// compiled code publishes the exception there, and `GUARD_NO_EXCEPTION` or
+    /// the bridge drains it.
+    jit_exception: *const Cell<i64>,
     bh_last_exception: *const Cell<i64>,
     guard_exception: *const Cell<i64>,
     jit_pending_exception: *const Cell<i64>,
@@ -1204,6 +1209,7 @@ pub unsafe fn walk_pyframe_roots_area(
         {
             let _exc = majit_gc::shadow_stack::extra_area_scope("pyframe.exc_fields");
             walk_in_flight_exception_area(area.in_flight_exception, visitor);
+            walk_raw_exception_cell_area(area.jit_exception, visitor);
             walk_raw_exception_cell_area(area.bh_last_exception, visitor);
             walk_raw_exception_cell_area(area.guard_exception, visitor);
             walk_raw_exception_cell_area(area.jit_pending_exception, visitor);
