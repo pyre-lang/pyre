@@ -456,7 +456,7 @@ pub(crate) fn prebuilt_str_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)> {
     Some((bytes, hash))
 }
 
-/// Inverse of `alloc_array_unicode`: read back the `UniChar` cells and
+/// Inverse of `llunicode`: read back the `UniChar` cells and
 /// the `hash`-slot value of a prebuilt `Ptr(UNICODE)` container.
 ///
 /// Returns `None` for null, a non-struct target, a missing/empty-typed
@@ -622,39 +622,36 @@ pub(crate) fn alloc_array_name(name: &str) -> Result<_ptr, String> {
     const_str_cache_llstr(name.as_bytes())
 }
 
-/// Host `mallocunicode` for a constant: a `Ptr(UNICODE)` whose `chars`
-/// are the code points of `value` and whose `hash` is the malloc zero.
-/// [`const_unicode_cache_llunicode`] is the
-/// `BaseLLStringRepr.convert_const` cache and `ll_strhash` fill.
-/// Tests use this uncached allocator; production constants go through
-/// the cache.
-#[cfg(test)]
-fn alloc_array_unicode(value: &str) -> Result<_ptr, String> {
+/// RPython `llunicode(u)` (`annlowlevel.py`) of a host unicode constant: a
+/// new `Ptr(UNICODE)` with `mallocunicode`'s zero `hash`.
+/// [`const_unicode_cache_llunicode`] is `CONST_UNICODE_CACHE`
+/// (`BaseLLStringRepr.convert_const`).
+pub(crate) fn llunicode(value: &str) -> Result<_ptr, String> {
     let chars: Vec<char> = value.chars().collect();
     alloc_array_unicode_chars(&chars)
 }
 
 fn alloc_array_unicode_chars<C: Copy + Into<u32>>(chars_in: &[C]) -> Result<_ptr, String> {
     let unicode_body = match UNICODE.clone() {
-        LowLevelType::ForwardReference(fwd) => fwd.resolved().ok_or_else(|| {
-            "alloc_array_unicode: UNICODE ForwardReference is not resolved".to_string()
-        })?,
+        LowLevelType::ForwardReference(fwd) => fwd
+            .resolved()
+            .ok_or_else(|| "llunicode: UNICODE ForwardReference is not resolved".to_string())?,
         other => other,
     };
     let mut ptr = malloc(unicode_body, Some(chars_in.len()), MallocFlavor::Gc, true)?;
     ptr.setattr("hash", LowLevelValue::Signed(0))?;
-    let Some(obj) = ptr._obj0_value().map_err(|_| {
-        "alloc_array_unicode: delayed UNICODE pointer cannot be initialised".to_string()
-    })?
+    let Some(obj) = ptr
+        ._obj0_value()
+        .map_err(|_| "llunicode: delayed UNICODE pointer cannot be initialised".to_string())?
     else {
-        return Err("alloc_array_unicode: malloc returned null UNICODE pointer".to_string());
+        return Err("llunicode: malloc returned null UNICODE pointer".to_string());
     };
     let _ptr_obj::Struct(s) = obj else {
-        return Err("alloc_array_unicode: UNICODE pointer does not target a Struct".to_string());
+        return Err("llunicode: UNICODE pointer does not target a Struct".to_string());
     };
     let chars_value = s._getattr("chars", false)?;
     let LowLevelValue::Array(chars) = chars_value else {
-        return Err("alloc_array_unicode: UNICODE struct chars field is not an Array".to_string());
+        return Err("llunicode: UNICODE struct chars field is not an Array".to_string());
     };
     for (i, ch) in chars_in.iter().copied().enumerate() {
         chars.setitem(i, LowLevelValue::UniChar(ch.into()));
@@ -15060,7 +15057,7 @@ mod tests {
     /// `CONST_UNICODE_CACHE` (`UnicodeRepr.CACHE`): repeated
     /// `convert_const` of the same literal reuses one container, and
     /// the hash slot is `ll_unicodehash_value` rather than the malloc
-    /// zero `alloc_array_unicode` leaves behind.
+    /// zero `llunicode` leaves behind.
     #[test]
     fn const_unicode_cache_llunicode_reuses_container_and_precomputes_hash() {
         let key = ConstUnicodeCacheKey::from_unicode("α");
@@ -15071,8 +15068,8 @@ mod tests {
         assert_eq!(bytes, "α".as_bytes());
         assert_eq!(hash, ll_unicodehash_value(&['α']));
         assert_ne!(hash, 0);
-        let fresh = alloc_array_unicode("α").expect("uncached malloc");
-        assert_ne!(p1, fresh, "alloc_array_unicode must not consult the cache");
+        let fresh = llunicode("α").expect("uncached malloc");
+        assert_ne!(p1, fresh, "llunicode must not consult the cache");
         let empty =
             const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unicode("")).expect("empty");
         assert_eq!(
@@ -15283,20 +15280,20 @@ mod tests {
     }
 
     /// [`prebuilt_unicode_bytes_and_hash`] is the inverse of
-    /// [`alloc_array_unicode`]: UTF-8 bytes round-trip and the stored
+    /// [`llunicode`]: UTF-8 bytes round-trip and the stored
     /// `hash` slot is read back.
     #[test]
-    fn prebuilt_unicode_bytes_and_hash_round_trips_alloc_array_unicode() {
-        let p = alloc_array_unicode("αβγ").expect("alloc_array_unicode");
+    fn prebuilt_unicode_bytes_and_hash_round_trips_llunicode() {
+        let p = llunicode("αβγ").expect("llunicode");
         let (got_bytes, got_hash) =
             prebuilt_unicode_bytes_and_hash(&p).expect("prebuilt UNICODE must decode");
         assert_eq!(got_bytes, "αβγ".as_bytes());
-        assert_eq!(got_hash, 0, "alloc_array_unicode leaves hash at 0");
+        assert_eq!(got_hash, 0, "llunicode leaves hash at 0");
         assert_eq!(
             prebuilt_unicode_chars_and_hash(&p),
             Some((vec![0x3b1, 0x3b2, 0x3b3], Some(0)))
         );
-        let empty = alloc_array_unicode("").expect("empty unicode");
+        let empty = llunicode("").expect("empty unicode");
         assert_eq!(
             prebuilt_unicode_bytes_and_hash(&empty),
             Some((Vec::new(), 0))
@@ -15366,13 +15363,13 @@ mod tests {
     }
 
     /// Round-trip a non-ASCII Unicode string through
-    /// `alloc_array_unicode` and verify each codepoint lands as a
+    /// `llunicode` and verify each codepoint lands as a
     /// distinct `UniChar` cell — confirms that the chars Array
     /// element type is wide enough for the full Unicode range, not
     /// truncated to a single byte.
     #[test]
-    fn alloc_array_unicode_returns_live_unicode_with_unichar_codepoints() {
-        let p = alloc_array_unicode("αβγ").expect("alloc_array_unicode");
+    fn llunicode_returns_live_unicode_with_unichar_codepoints() {
+        let p = llunicode("αβγ").expect("llunicode");
         assert!(p.nonzero());
         let LowLevelValue::Signed(0) = p.getattr("hash").unwrap() else {
             panic!("hash field must be Signed(0)");
