@@ -25812,9 +25812,8 @@ fn walk_send_ex_finished_tail<Sym: WalkSym>(
 }
 
 /// `_invoke_execute_frame` `except OperationError`: `_leak_stopiteration`
-/// replaces a StopIteration by RuntimeError. The call is recorded when the
-/// exception can be a StopIteration: by its type, or because the trace does
-/// not pin its type. Any other pinned type cannot match on a later run.
+/// replaces a StopIteration by RuntimeError. The call is recorded unless
+/// the trace pins a type whose layout no StopIteration has.
 fn walk_generator_escaped_exception<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -25832,13 +25831,18 @@ fn walk_generator_escaped_exception<Sym: WalkSym>(
     let exc_ptr = live_box_ref(ctx, exc, exc_ptr);
     let pinned = exc.is_constant() || ctx.trace_ctx.heap_cache().is_class_known(exc);
     let ob_type = unsafe { (*exc_ptr).ob_type };
-    let may_be_stop_iteration = std::ptr::eq(
-        ob_type,
-        &pyre_object::interp_exceptions::EXC_STOP_ITERATION_TYPE,
-    ) || std::ptr::eq(
-        ob_type,
-        &pyre_object::interp_exceptions::EXCEPTION_EXTENDED_USER_TYPE,
-    ) || pyre_interpreter::error::is_pyerror_object(exc_ptr);
+    // Every exception class with extra fields is allocated from the one
+    // `W_ExceptionExtended` struct, and an allocation recorded by the trace
+    // carries that struct's published vtable, not the vtable of its class. A
+    // pinned `ob_type` of that layout therefore does not name the class.
+    let may_be_stop_iteration = pyre_interpreter::error::is_pyerror_object(exc_ptr)
+        || std::ptr::eq(
+            ob_type,
+            &pyre_object::interp_exceptions::EXCEPTION_EXTENDED_USER_TYPE,
+        )
+        || pyre_object::interp_exceptions::exc_kind_uses_extended_layout(unsafe {
+            pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr)
+        });
     if pinned && !may_be_stop_iteration {
         return Ok((exc, ConcreteValue::Ref(exc_ptr)));
     }

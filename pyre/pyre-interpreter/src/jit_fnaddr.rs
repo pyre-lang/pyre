@@ -9558,8 +9558,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     >(&mut entries);
     // `rordereddict.py` `ll_dict_lookup` / `d.keyhash(key)` take the
     // lltype value. One-word keys (i64, and GCREF wrappers interned as
-    // Ptr(STR) / OBJECTPTR) publish the `_word` trampoline; IdentitySetKey
-    // is two words and stays on `register_rdict_key_by_address_inst`.
+    // Ptr(STR) / OBJECTPTR) publish the `_word` trampoline.
     register_rdict_key_word_inst::<
         i64,
         pyre_object::PyObjectRef,
@@ -9718,7 +9717,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
     >(&mut entries);
-    register_rdict_key_by_address_inst::<
+    register_rdict_key_word_inst::<
         pyre_object::setobject::IdentitySetKey,
         (),
         pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
@@ -9877,52 +9876,6 @@ where
         "pyre_object::rordereddict::ll_dict_del_trampoline",
         pyre_object::rordereddict::ll_dict_del_trampoline::<K, V, S>,
         &kvs,
-    );
-}
-
-fn register_rdict_key_by_address_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
-where
-    K: ResidualSlot
-        + WasmWord
-        + std::hash::Hash
-        + Eq
-        + Copy
-        + pyre_object::rordereddict::DirectCompare
-        + pyre_object::rordereddict::EntryDummy
-        + pyre_object::rordereddict::GcRefOffsets,
-    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: pyre_object::rordereddict::RDictKeyHash<K>,
-    (K, V): pyre_object::rordereddict::GcEntriesType,
-{
-    let kvsk = [
-        std::any::type_name::<K>(),
-        std::any::type_name::<V>(),
-        std::any::type_name::<S>(),
-        std::any::type_name::<K>(),
-    ];
-    up4_inst!(
-        entries,
-        "pyre_object::rordereddict::ll_dict_lookup_trampoline",
-        pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>,
-        &kvsk,
-    );
-    up4_inst!(
-        entries,
-        "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
-        pyre_object::rordereddict::ll_dict_lookup_store_trampoline::<K, V, S, K>,
-        &kvsk,
-    );
-    p3_inst!(
-        entries,
-        "pyre_object::rordereddict::ll_dict_contains_trampoline",
-        pyre_object::rordereddict::ll_dict_contains_trampoline::<K, V, S, K>,
-        &kvsk,
-    );
-    p2_inst!(
-        entries,
-        "pyre_object::rordereddict::ll_dict_hash_of",
-        pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K>,
-        &kvsk,
     );
 }
 

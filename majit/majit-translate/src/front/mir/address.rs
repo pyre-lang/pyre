@@ -550,9 +550,8 @@ pub(in crate::front::mir) fn residual_shared_ref_arg_kind(
 /// (`rordereddict.py` `ll_dict_lookup` / `d.keyhash(key)`). A path
 /// missing here passes the address of the key where the word is read, and
 /// the lookup misses every key. One-word keys (i64, BytesKey / StrKey /
-/// ObjectKey / IdentityKey as Ptr(STR) / OBJECTPTR) use that ABI.
-/// `register_rdict_key_by_address_inst` keeps the `&K` pointer ABI for a
-/// two-word key (`IdentitySetKey`). A generic residual `&i64`
+/// ObjectKey / IdentityKey / IdentitySetKey as Ptr(STR) / OBJECTPTR) use
+/// that ABI. A generic residual `&i64`
 /// (`ResidualSlot` for `&T`) is not this.
 fn residual_word_key_callee(fd: &FunDecl) -> bool {
     let path = fd.item_meta.name_path_str();
