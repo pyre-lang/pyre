@@ -1,8 +1,9 @@
 # pyre-check: max-pypy-ratio=195
-# In-place list repeat (`list *= n`) parity.  CPython and PyPy both mutate the
-# list in place (listobject descr_inplace_mul), so the list object identity is
-# preserved across `*=`; only `*` produces a fresh list.  check.py's oracle is
-# PyPy, which agrees with CPython here.
+# In-place list repeat (`list *= n`) and concatenation (`list += x`) parity.
+# CPython and PyPy both mutate the list in place (listobject descr_inplace_mul,
+# descr_inplace_add), so the list object identity is preserved; only `*` and `+`
+# produce a fresh list.  check.py's oracle is PyPy, which agrees with CPython
+# here.
 
 
 def drive():
@@ -65,4 +66,53 @@ def drive():
 
 
 for row in drive():
+    print(row)
+
+
+# In-place list concatenation (`list += iterable`).  listobject.py
+# descr_inplace_add extends the list and returns it, so an alias sees the new
+# items and a rejected operand leaves the list alone.
+def drive_iadd():
+    out = []
+
+    # The donor can be the list itself or any iterable.
+    x = [1, 2]
+    y = x
+    x += x
+    x += (3,)
+    x += range(4, 6)
+    x += (c for c in "ab")
+    out.append(("iadd", y, x is y))
+
+    try:
+        x += 1
+    except TypeError as e:
+        out.append(("not_iterable", str(e), x is y, len(y)))
+    try:
+        list.__iadd__((), [])
+    except TypeError:
+        out.append(("receiver", "TypeError"))
+
+    # One loop per storage strategy; the last pair mixes two of them.
+    for name, base, donor in (
+        ("int", [1, 2, 3], [4, 5, 6]),
+        ("float", [1.5, 2.5], [3.5]),
+        ("str", ["a", "b"], ["c"]),
+        ("object", [None, (1,)], [(2,)]),
+        ("int_str", [1, 2], ["x"]),
+    ):
+        total = 0
+        k = 0
+        while k < 5000:
+            h = base.copy()
+            alias = h
+            h += donor
+            if h is alias:
+                total += len(h)
+            k += 1
+        out.append((name, total, h, base))
+    return out
+
+
+for row in drive_iadd():
     print(row)

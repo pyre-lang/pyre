@@ -7988,6 +7988,53 @@ pub fn __majit_wrap_list_descr_extend(args: &[PyObjectRef]) -> Result<PyObjectRe
     crate::type_methods::list_method_extend(args)
 }
 
+/// `listobject.py W_ListObject.descr_inplace_add` as
+/// `BuiltinCode2.fastfunc_2`: the unwrap_spec receiver check, then the body.
+/// `+=` reaches it through `get_and_call_function` and
+/// `gateway.py BuiltinCode2.fastcall_2`.
+pub fn __majit_fastfunc_2_list_descr_inplace_add(
+    w_self: PyObjectRef,
+    w_iterable: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { pyre_object::is_list(w_self) } {
+        return Err(crate::type_methods::list_receiver_type_error(
+            w_self, "__iadd__", false,
+        ));
+    }
+    crate::type_methods::list_descr_inplace_add(w_self, w_iterable)
+}
+
+/// `listobject.py W_ListObject.descr_inplace_add`, exposed through `interp2app`.
+/// A missing receiver and the arity are checked here, the receiver type in
+/// the fastfunc_2 body.
+pub fn __majit_wrap_list_descr_inplace_add(
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    let n = args.len();
+    if n == 0 {
+        return Err(crate::PyError::type_error(
+            "descriptor '__iadd__' of 'list' object needs an argument",
+        ));
+    }
+    if n != 2 {
+        return Err(crate::PyError::type_error(format!(
+            "expected 1 argument, got {}",
+            n - 1,
+        )));
+    }
+    __majit_fastfunc_2_list_descr_inplace_add(args[0], args[1])
+}
+
+crate::builtin_wrapper_descriptor!(
+    __majit_builtin_wrapper_target_list_descr_inplace_add,
+    __majit_wrap_list_descr_inplace_add
+);
+
+crate::builtin_fastfunc_2_descriptor!(
+    __majit_builtin_fastfunc_2_target_list_descr_inplace_add,
+    __majit_fastfunc_2_list_descr_inplace_add
+);
+
 /// `listobject.py W_ListObject.descr_sort`, exposed through `interp2app`.
 /// The body is this leaf, not a trampoline onto a private graph: a traced
 /// `lst.sort(key=..., reverse=...)` descends it through the gateway
@@ -8421,39 +8468,18 @@ fn init_list_type(ns: PyObjectRef) {
             make_builtin_function_with_arity("__rmul__", list_descr_rmul, 2)
         )
     };
+    let iadd = make_builtin_function_with_arity("__iadd__", __majit_wrap_list_descr_inplace_add, 2);
+    let iadd_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(iadd);
+    crate::gateway::builtin_function_set_fastfunc_2(
+        pyre_object::gc_roots::shadow_stack_get(iadd_slot),
+        __majit_fastfunc_2_list_descr_inplace_add,
+    );
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "__iadd__",
-            make_builtin_function_with_arity(
-                "__iadd__",
-                |args| {
-                    crate::type_methods::require_list_receiver(args, "__iadd__", false)?;
-                    // Validate the slot arity before delegating so a bad call
-                    // reports "expected 1 argument, got M" rather than the
-                    // `extend` message surfaced by the shared implementation.
-                    crate::type_methods::arity_slot(args, 1)?;
-                    // `extend` drains a user iterator, so the receiver handed
-                    // back has to come off its root slot: `args` is the stack
-                    // copy the gateway built, and a minor rewrites the shadow
-                    // slots rather than that copy.  Returning the pre-move word
-                    // stores it into the assignment target, where the next
-                    // minor finds a root pointing at a stale header.
-                    // The publication ends in a forwarding query, which is
-                    // itself a safepoint, and it rewrites the slots rather
-                    // than `args`; the helper is handed the words read back
-                    // out of them.
-                    let _roots = pyre_object::gc_roots::push_roots();
-                    let base = pyre_object::gc_roots::pin_roots(args);
-                    let live = [
-                        pyre_object::gc_roots::shadow_stack_get(base),
-                        pyre_object::gc_roots::shadow_stack_get(base + 1),
-                    ];
-                    crate::type_methods::list_method_extend(&live)?;
-                    Ok(pyre_object::gc_roots::shadow_stack_get(base))
-                },
-                2,
-            )
+            pyre_object::gc_roots::shadow_stack_get(iadd_slot)
         )
     };
     unsafe {
