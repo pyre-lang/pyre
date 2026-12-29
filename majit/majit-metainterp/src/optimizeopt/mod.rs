@@ -3187,11 +3187,11 @@ impl OptContext {
         op: majit_ir::OpRc,
     ) -> OpRef {
         if let Some(opt) = optimizer.as_deref_mut() {
-            if let Err(crate::optimize::InvalidLoop(reason)) = opt.send_extra_operation_after(
-                self.optstring_idx.unwrap_or(self.current_pass_idx),
-                &op,
-                self,
-            ) {
+            let after_idx = self.optstring_idx.unwrap_or(self.current_pass_idx);
+            opt.note_pass_emit_extra(after_idx, &op);
+            if let Err(crate::optimize::InvalidLoop(reason)) =
+                opt.send_extra_operation_after(after_idx, &op, self)
+            {
                 self.signal_invalid_loop(reason);
             }
             op.pos().get()

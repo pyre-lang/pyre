@@ -1328,6 +1328,7 @@ fn force_box_emit(
                 ctx.emit_rc(op.clone());
             }
         } else if let Some(opt) = optimizer.as_deref_mut() {
+            opt.note_pass_emit_extra(ctx.current_pass_idx, &op);
             if let Err(crate::optimize::InvalidLoop(reason)) =
                 opt.send_extra_operation_after(ctx.current_pass_idx, &op, ctx)
             {
