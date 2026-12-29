@@ -4721,11 +4721,13 @@ impl PyFrame {
                 (*(roots.get(frame_slot) as *mut PyFrame)).set_w_globals(roots.get(globals_slot))?
             };
         }
-        // The compiler `CodeObject` is not a GC object.
-        let code_ref =
-            unsafe { &*(crate::w_code_get_ptr(roots.get(code_slot)) as *const CodeObject) };
-        let stackstart = code_ref.varnames.len() + ncells(code_ref);
-        let size = stackstart + code_ref.max_stackdepth as usize;
+        let frame = majit_metainterp::jit::hint_fresh_virtualizable(
+            majit_metainterp::jit::hint_access_directly(roots.get(frame_slot) as *mut PyFrame),
+        );
+        let stackstart = unsafe { (*frame).stack_base() };
+        let co_stacksize =
+            unsafe { (*(roots.get(code_slot) as *const crate::pycode::PyCode)).co_stacksize };
+        let size = stackstart + co_stacksize as usize;
         // | local vars | cells | stack |
         let locals_cells_stack_w = unsafe { alloc_frame_locals_array_clear(size as i64) };
         if pyre_object::gc_hook::gc_alloc_failed_pending() && locals_cells_stack_w.is_null() {
