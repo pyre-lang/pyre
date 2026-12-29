@@ -14574,7 +14574,10 @@ impl<'a> Lowering<'a> {
         // ScalarAddress-only included. A generic keeps the type-key spec
         // (`spec_leaf`) and the BindingKey; `spec_header_graph` applies
         // the parentptrtype formals (`callparse.getrinputs`).
-        if !crate::front::clause_spec::decl_is_generic(fd) && bindings.is_all_one() {
+        // A numeric `From` is not generic either, but its Opaque body is one
+        // `declare_spec` builds.
+        let int_from = fun_decl_is_widening_int_from(self.llbc, fd);
+        if !crate::front::clause_spec::decl_is_generic(fd) && bindings.is_all_one() && !int_from {
             return None;
         }
         let generics_owned = self.instantiate_call_generics(generics);
@@ -14585,9 +14588,10 @@ impl<'a> Lowering<'a> {
         // Only a body this LLBC extracted can be copied here. An Opaque
         // import is the same function object in the defining crate
         // (`bookkeeper.py` `getdesc`); enqueue on that crate's queue.
-        // Two synthetic bodies are the exception and `declare_spec`
+        // Three synthetic bodies are the exception and `declare_spec`
         // builds them (`FunctionDesc.getuniquegraph`):
         //   * the reflexive `impl<T> From<T> for T`
+        //   * a numeric `From` between register integers
         //   * `ToString::to_string` whose substituted receiver is
         //     string-family (`unaryop.py` `SomeObject.str`,
         //     `rmodel.py` `Repr.rtype_str`,
@@ -14595,6 +14599,7 @@ impl<'a> Lowering<'a> {
         let path = fd.item_meta.name_path();
         if !crate::front::clause_spec::decl_has_unstructured_body(fd)
             && !fun_decl_is_reflexive_from(self.llbc, fd)
+            && !int_from
             && !fun_decl_to_string_is_string_str(self.llbc, fd, generics)
         {
             return self.enqueue_cross_crate_spec(fd, generics, &path, bindings);
@@ -14618,14 +14623,26 @@ impl<'a> Lowering<'a> {
         // `FunctionDesc.cachedgraph` / `FunctionReprBase.call`: the leaf
         // `binding_cache_identity` puts on the BindingCacheKey is the
         // graph this call names.
-        let leaf = crate::front::clause_spec::binding_cache_identity(
-            fd,
-            self.llbc,
-            bindings.clone(),
-            Some(&generics_norm),
-        )
-        .0
-        .leaf;
+        // `binding_cache_identity` keys a function that is not generic by its
+        // FunDecl and leaves the leaf empty; the impls of a numeric `From`
+        // share the leaf `from`, so theirs names the impl (`spec_fn_name`).
+        let leaf = if int_from {
+            crate::front::clause_spec::spec_leaf(
+                &crate::front::clause_spec::harvest_leaf(fd),
+                fd.def_id,
+                &generics_norm,
+                self.llbc,
+            )
+        } else {
+            crate::front::clause_spec::binding_cache_identity(
+                fd,
+                self.llbc,
+                bindings.clone(),
+                Some(&generics_norm),
+            )
+            .0
+            .leaf
+        };
         spec.borrow_mut()
             .enqueue(crate::front::clause_spec::SpecRequest {
                 fn_id: fd.def_id,

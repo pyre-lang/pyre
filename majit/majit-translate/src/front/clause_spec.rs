@@ -916,16 +916,18 @@ pub(crate) fn identity_unstructured_copying_input(
     Some(u)
 }
 
-/// `fn to_string(s: T) -> String { str(s) }` as an Unstructured body: one
-/// Call of `fn_id` on arg0. `unaryop.py` `SomeObject.str` annotates a
+/// Unstructured body of an Opaque one-argument function whose calls the
+/// front lowers to an operation: one Call of `fn_id` on arg0. The Call is
+/// the same FunDecl a direct call names, so the copy takes the same arm of
+/// `lower_call`, which returns before `enqueue_spec`.
+///
+/// `i64::from(x: i32)` is `intmask(x)` this way. `ToString::to_string` of a
+/// string-family T is `fn to_string(s: T) -> String { str(s) }`: `unaryop.py` `SomeObject.str` annotates a
 /// fresh `SomeString()`; `rmodel.py` `Repr.rtype_str` emits
 /// `gendirectcall(self.ll_str, v)` (`rstr.py` `AbstractStringRepr.ll_str`).
 /// alloc extracts as Opaque; `FunctionDesc.getuniquegraph` still builds
 /// this graph (`description.py` `specialize`, `bookkeeper.py` `getdesc`).
-/// The Call is the same FunDecl the direct-call arm of `lower_call`
-/// lowers to `UnaryOp "str"`; that arm returns before `enqueue_spec`,
-/// so the copy does not re-enter `declare_spec`.
-pub(crate) fn to_string_str_unstructured(
+pub(crate) fn opaque_call_unstructured(
     fn_id: u64,
     arg_ty: &TyRef,
     dest_ty: &TyRef,
@@ -4178,12 +4180,12 @@ mod tests {
     /// `fn to_string(s: T) -> String { str(s) }` parses as one Call of
     /// the FunDecl on arg0 and a Return (`FunctionDesc.getuniquegraph`).
     #[test]
-    fn to_string_str_unstructured_is_call_and_return() {
+    fn opaque_call_unstructured_is_call_and_return() {
         let arg_ty = TyRef::Other(json!({"Adt": {"builtin": "Str"}}).into());
         let dest_ty = TyRef::Other(
             json!({"Adt": {"id": 0, "builtin": null, "generics": mir_json::no_generics()}}).into(),
         );
-        let u = to_string_str_unstructured(7, &arg_ty, &dest_ty).expect("str body");
+        let u = opaque_call_unstructured(7, &arg_ty, &dest_ty).expect("str body");
         assert_eq!(u.locals.arg_count, 1);
         assert_eq!(u.locals.locals.len(), 2);
         assert_eq!(u.body().len(), 2);

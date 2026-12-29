@@ -23760,6 +23760,23 @@ pub(in crate::front::mir) fn fun_decl_is_reflexive_from(llbc: &Llbc, fd: &FunDec
     trait_impl_id_for_fundecl(fd).is_some_and(|impl_id| trait_impl_is_reflexive_from(llbc, impl_id))
 }
 
+/// FunDecl of a numeric `From` between two register integers
+/// (`core::convert::num::<Impl>::from`). A direct call is `intmask` /
+/// `r_uint` or an alias (`Lowering::try_lower_widening_int_from`); a fn-item
+/// value is `FunctionDesc.getuniquegraph` of the function (`description.py`,
+/// `bookkeeper.py` `getdesc`), whose body `core` extracts as Opaque.
+pub(in crate::front::mir) fn fun_decl_is_widening_int_from(llbc: &Llbc, fd: &FunDecl) -> bool {
+    let register_int = |ty: &TyRef| {
+        matches!(
+            tyref_to_value_type(ty, llbc),
+            ValueType::Int | ValueType::Unsigned
+        )
+    };
+    fd.item_meta.name_path_str() == "core::convert::num::<Impl>::from"
+        && fd.signature.inputs.first().is_some_and(register_int)
+        && register_int(&fd.signature.output)
+}
+
 /// `alloc::string::ToString` — the trait whose `to_string` is `str(value)`
 /// (`unaryop.py` `SomeObject.str`, `rmodel.py` `Repr.rtype_str`,
 /// `rstr.py` `AbstractStringRepr.ll_str`).
