@@ -1898,30 +1898,97 @@ pub(super) fn rtype_non_constant(
 /// hop.exception_is_here()
 /// return hop.gendirectcall(ll_record_exact_value, v_inst, v_const_inst)
 /// ```
-///
-/// `ll_record_exact_value` is `ll_assert(ll_value == ll_const_value)`, the
-/// void `jit_record_exact_value` and `return ll_const_value`. The llop is
-/// emitted here, as `Transformer.rewrite_op_jit_record_exact_value` does for
-/// the graph the JIT reads; the assert is the `debug_assert_eq!` of the Rust
-/// body.
 pub(super) fn rtype_record_exact_value(
     hop: &HighLevelOp,
     _kwds_i: &HashMap<String, usize>,
 ) -> RTypeResult {
-    use crate::translator::rtyper::rtyper::GenopResult;
-
     let r_common = hop.r_result.borrow().clone().ok_or_else(|| {
         TyperError::message("rtype_record_exact_value: r_result missing".to_string())
     })?;
     let v_inst = hop.inputarg(&r_common, 0)?;
     let v_const_inst = hop.inputarg(&r_common, 1)?;
     hop.exception_is_here()?;
-    let _ = hop.genop(
-        "jit_record_exact_value",
-        vec![v_inst, v_const_inst.clone()],
-        GenopResult::Void,
+    let lltype = r_common.lowleveltype().clone();
+    let helper = hop.rtyper.lowlevel_helper_function_with_builder(
+        "ll_record_exact_value",
+        vec![lltype.clone(), lltype.clone()],
+        lltype.clone(),
+        move |_rtyper, _args, _result| build_ll_record_exact_value_graph(lltype),
+    )?;
+    hop.gendirectcall(&helper, vec![v_inst, v_const_inst])
+}
+
+/// `rlib/jit.py`:
+///
+/// ```python
+/// def ll_record_exact_value(ll_value, ll_const_value):
+///     ll_assert(ll_value == ll_const_value, "record_exact_value called with two different arguments")
+///     llop.jit_record_exact_value(lltype.Void, ll_value, ll_const_value)
+///     return ll_const_value
+/// ```
+fn build_ll_record_exact_value_graph(
+    lltype: LowLevelType,
+) -> Result<crate::flowspace::pygraph::PyGraph, TyperError> {
+    use crate::flowspace::model::{
+        Block, BlockRefExt, FunctionGraph, GraphFunc, Link, SpaceOperation,
+    };
+    use crate::translator::rtyper::rtyper::{
+        constant_with_lltype, helper_pygraph_from_graph, variable_with_lltype,
+    };
+
+    let eq_op = super::rlist::primitive_item_eq_op(&lltype)?;
+    let ll_value = variable_with_lltype("ll_value", lltype.clone());
+    let ll_const_value = variable_with_lltype("ll_const_value", lltype.clone());
+    let startblock = Block::shared(vec![
+        Hlvalue::Variable(ll_value.clone()),
+        Hlvalue::Variable(ll_const_value.clone()),
+    ]);
+    let mut graph = FunctionGraph::with_return_var(
+        "ll_record_exact_value".to_string(),
+        startblock.clone(),
+        Hlvalue::Variable(variable_with_lltype("result", lltype)),
     );
-    Ok(Some(v_const_inst))
+    let same = variable_with_lltype("same", LowLevelType::Bool);
+    let void = || Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Void));
+    let operands = || {
+        vec![
+            Hlvalue::Variable(ll_value.clone()),
+            Hlvalue::Variable(ll_const_value.clone()),
+        ]
+    };
+    startblock.borrow_mut().operations.extend([
+        SpaceOperation::new(eq_op, operands(), Hlvalue::Variable(same.clone())),
+        SpaceOperation::new(
+            "debug_assert",
+            vec![
+                Hlvalue::Variable(same),
+                constant_with_lltype(
+                    ConstValue::byte_str("record_exact_value called with two different arguments"),
+                    LowLevelType::Void,
+                ),
+            ],
+            void(),
+        ),
+        SpaceOperation::new("jit_record_exact_value", operands(), void()),
+    ]);
+    startblock.closeblock(vec![
+        Link::new(
+            vec![Hlvalue::Variable(ll_const_value)],
+            Some(graph.returnblock.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+    let func = GraphFunc::new(
+        "ll_record_exact_value".to_string(),
+        Constant::new(ConstValue::Dict(Default::default())),
+    );
+    graph.func = Some(func.clone());
+    Ok(helper_pygraph_from_graph(
+        graph,
+        vec!["ll_value".to_string(), "ll_const_value".to_string()],
+        func,
+    ))
 }
 
 /// rlib/jit.py `Entry(_about_=hint).specialize_call`:
@@ -8719,12 +8786,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rtype_record_exact_value_emits_the_llop_and_returns_the_constant() {
+    fn rtype_record_exact_value_calls_ll_record_exact_value() {
         use crate::annotator::model::SomeInteger;
         use crate::flowspace::model::Variable;
         use crate::translator::rtyper::rint::IntegerRepr;
 
-        let hop = dummy_hop();
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper.initialize_exceptiondata().unwrap();
+        let hop = HighLevelOp::new(
+            rtyper.clone(),
+            crate::flowspace::model::SpaceOperation::new(
+                "simple_call",
+                Vec::new(),
+                Hlvalue::Variable(Variable::new()),
+            ),
+            Vec::new(),
+            empty_llops(&rtyper),
+        );
         let signed_repr: Arc<dyn Repr> =
             Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
         let args: Vec<Hlvalue> = ["v_value", "v_const"]
@@ -8745,12 +8824,38 @@ pub(crate) mod tests {
         *hop.r_result.borrow_mut() = Some(signed_repr);
 
         let result = rtype_record_exact_value(&hop, &HashMap::new()).unwrap();
-        assert_eq!(result.as_ref(), Some(&args[1]));
         let llops = hop.llops.borrow();
-        let last = llops.ops.last().expect("jit_record_exact_value is emitted");
-        assert_eq!(last.opname, "jit_record_exact_value");
-        assert_eq!(last.args, args);
+        let [call] = llops.ops.as_slice() else {
+            panic!("one operation, got {:?}", llops.ops);
+        };
+        assert_eq!(call.opname, "direct_call");
+        assert_eq!(&call.args[1..], args);
+        assert_eq!(result.as_ref(), Some(&call.result));
         assert!(llops._called_exception_is_here_or_cannot_occur);
+    }
+
+    #[test]
+    fn ll_record_exact_value_asserts_records_and_returns_the_constant() {
+        for (lltype, eq_op) in [
+            (LowLevelType::Signed, "int_eq"),
+            (
+                crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone(),
+                "ptr_eq",
+            ),
+        ] {
+            let helper = build_ll_record_exact_value_graph(lltype).unwrap();
+            let graph = helper.graph.borrow();
+            let start = graph.startblock.borrow();
+            let opnames: Vec<_> = start
+                .operations
+                .iter()
+                .map(|op| op.opname.as_str())
+                .collect();
+            assert_eq!(opnames, [eq_op, "debug_assert", "jit_record_exact_value"]);
+            assert_eq!(start.operations[2].args, start.inputargs);
+            let link = start.exits[0].borrow();
+            assert_eq!(link.args, [Some(start.inputargs[1].clone())]);
+        }
     }
 
     #[test]

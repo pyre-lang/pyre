@@ -10251,7 +10251,7 @@ fn resized_list_item_of_ptr(ll: &LowLevelType) -> Result<LowLevelType, TyperErro
     array_item_of_ptr(items)
 }
 
-fn primitive_item_eq_op(item: &LowLevelType) -> Result<&'static str, TyperError> {
+pub(super) fn primitive_item_eq_op(item: &LowLevelType) -> Result<&'static str, TyperError> {
     Ok(match item {
         LowLevelType::Signed | LowLevelType::Bool => "int_eq",
         LowLevelType::Unsigned => "uint_eq",
@@ -10265,7 +10265,7 @@ fn primitive_item_eq_op(item: &LowLevelType) -> Result<&'static str, TyperError>
         LowLevelType::Ptr(_) => "ptr_eq",
         other => {
             return Err(TyperError::message(format!(
-                "ll_listeq: primitive equality not supported for {other:?}"
+                "primitive equality not supported for {other:?}"
             )));
         }
     })
