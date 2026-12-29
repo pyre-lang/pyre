@@ -593,12 +593,7 @@ impl ObjectConverter {
         extent: &mut (Vec<i64>, Vec<i64>),
     ) -> AstResult<()> {
         if unsafe { pyre_object::is_list(object) } {
-            let items = unsafe {
-                pyre_object::w_list_items_copy_as_vec_mode(
-                    object,
-                    majit_metainterp::jit::we_are_jitted(),
-                )
-            };
+            let items = unsafe { pyre_object::w_list_items_copy_as_vec(object) };
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
@@ -780,12 +775,7 @@ impl ObjectConverter {
                 class_name(value)
             )));
         }
-        let items = unsafe {
-            pyre_object::w_list_items_copy_as_vec_mode(
-                value,
-                majit_metainterp::jit::we_are_jitted(),
-            )
-        };
+        let items = unsafe { pyre_object::w_list_items_copy_as_vec(value) };
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
@@ -929,12 +919,7 @@ impl ObjectConverter {
             )));
         }
         let mut out = Vec::new();
-        let items = unsafe {
-            pyre_object::w_list_items_copy_as_vec_mode(
-                value,
-                majit_metainterp::jit::we_are_jitted(),
-            )
-        };
+        let items = unsafe { pyre_object::w_list_items_copy_as_vec(value) };
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
@@ -1597,12 +1582,7 @@ impl ObjectConverter {
                 class_name(field)
             )));
         }
-        let values = unsafe {
-            pyre_object::w_list_items_copy_as_vec_mode(
-                field,
-                majit_metainterp::jit::we_are_jitted(),
-            )
-        };
+        let values = unsafe { pyre_object::w_list_items_copy_as_vec(field) };
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
@@ -3563,12 +3543,7 @@ impl Converter<'_> {
                     } else {
                         // The members come out of the list as bare pointers, so
                         // each is published before the next clause allocates.
-                        let items = unsafe {
-                            pyre_object::w_list_items_copy_as_vec_mode(
-                                body.get(),
-                                majit_metainterp::jit::we_are_jitted(),
-                            )
-                        };
+                        let items = unsafe { pyre_object::w_list_items_copy_as_vec(body.get()) };
                         if pyre_object::gc_hook::gc_alloc_failed_pending() {
                             return Err(crate::runtime_ops::fetch_memory_error());
                         }

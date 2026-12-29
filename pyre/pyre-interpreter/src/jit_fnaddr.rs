@@ -7459,6 +7459,26 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
                 )
             }
         }
+        extern "C" fn ll_extend_float_items_word(list: i64, items: i64, n: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::ll_extend_float_items_word");
+            unsafe {
+                pyre_object::listobject::ll_extend_float_items(
+                    list as pyre_object::PyObjectRef,
+                    items as *mut _,
+                    n,
+                )
+            }
+        }
+        extern "C" fn ll_extend_ref_items_word(list: i64, items: i64, n: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::ll_extend_ref_items_word");
+            unsafe {
+                pyre_object::listobject::ll_extend_ref_items(
+                    list as pyre_object::PyObjectRef,
+                    items as *mut _,
+                    n,
+                )
+            }
+        }
         extern "C" fn getitems_range_int_word(obj: i64) -> i64 {
             majit_ir::icf_identity!("jit_fnaddr::getitems_range_int_word");
             unsafe {
@@ -7513,39 +7533,43 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
                 )
             }
         }
-        extern "C" fn copy_into_word(a: i64, b: i64) {
+        extern "C" fn copy_into_word(a: i64, b: i64, c: i64) {
             majit_ir::icf_identity!("jit_fnaddr::copy_into_word");
             unsafe {
                 pyre_object::listobject::copy_into(
                     a as pyre_object::PyObjectRef,
                     b as pyre_object::PyObjectRef,
+                    c as usize,
                 )
             }
         }
-        extern "C" fn copy_into_int_word(a: i64, b: i64) {
+        extern "C" fn copy_into_int_word(a: i64, b: i64, c: i64) {
             majit_ir::icf_identity!("jit_fnaddr::copy_into_int_word");
             unsafe {
                 pyre_object::listobject::copy_into_int(
                     a as pyre_object::PyObjectRef,
                     b as pyre_object::PyObjectRef,
+                    c as usize,
                 )
             }
         }
-        extern "C" fn copy_into_float_word(a: i64, b: i64) {
+        extern "C" fn copy_into_float_word(a: i64, b: i64, c: i64) {
             majit_ir::icf_identity!("jit_fnaddr::copy_into_float_word");
             unsafe {
                 pyre_object::listobject::copy_into_float(
                     a as pyre_object::PyObjectRef,
                     b as pyre_object::PyObjectRef,
+                    c as usize,
                 )
             }
         }
-        extern "C" fn copy_into_items_word(a: i64, b: i64) {
+        extern "C" fn copy_into_items_word(a: i64, b: i64, c: i64) {
             majit_ir::icf_identity!("jit_fnaddr::copy_into_items_word");
             unsafe {
                 pyre_object::listobject::copy_into_items(
                     a as pyre_object::PyObjectRef,
                     b as pyre_object::PyObjectRef,
+                    c as usize,
                 )
             }
         }
@@ -7683,6 +7707,18 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             "pyre_object::ll_extend_int_items",
             ll_extend_int_items_word,
         );
+        cpa3!(
+            &mut entries,
+            "pyre_object::listobject::ll_extend_float_items",
+            "pyre_object::ll_extend_float_items",
+            ll_extend_float_items_word,
+        );
+        cpa3!(
+            &mut entries,
+            "pyre_object::listobject::ll_extend_ref_items",
+            "pyre_object::ll_extend_ref_items",
+            ll_extend_ref_items_word,
+        );
         cpa1!(
             &mut entries,
             "pyre_object::listobject::getitems_range_int",
@@ -7731,25 +7767,25 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             "pyre_object::ll_extend_items",
             ll_extend_items_word,
         );
-        cpa2!(
+        cpa3!(
             &mut entries,
             "pyre_object::listobject::copy_into",
             "pyre_object::copy_into",
             copy_into_word,
         );
-        cpa2!(
+        cpa3!(
             &mut entries,
             "pyre_object::listobject::copy_into_int",
             "pyre_object::copy_into_int",
             copy_into_int_word,
         );
-        cpa2!(
+        cpa3!(
             &mut entries,
             "pyre_object::listobject::copy_into_float",
             "pyre_object::copy_into_float",
             copy_into_float_word,
         );
-        cpa2!(
+        cpa3!(
             &mut entries,
             "pyre_object::listobject::copy_into_items",
             "pyre_object::copy_into_items",

@@ -29,9 +29,7 @@ fn generate_suggestions(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interp
             "candidates must be a list",
         ));
     }
-    let items = unsafe {
-        w_list_items_copy_as_vec_mode(candidates, majit_metainterp::jit::we_are_jitted())
-    };
+    let items = unsafe { w_list_items_copy_as_vec(candidates) };
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return Err(crate::runtime_ops::fetch_memory_error());
     }

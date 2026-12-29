@@ -28131,7 +28131,6 @@ pub(crate) fn charon_array_len_to_string(len: &serde_json::Value, llbc: &Llbc) -
 pub(crate) fn list_storage_record(owner: &str) -> (&'static str, &'static str, &'static str) {
     match owner {
         "IntArray" => ("int_array::IntArray", "block", "len"),
-        "W_ListObject" => ("listobject::W_ListObject", "items", "length"),
         _ => unreachable!("the list storage records are closed"),
     }
 }

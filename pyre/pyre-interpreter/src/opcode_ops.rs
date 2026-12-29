@@ -485,10 +485,7 @@ pub fn unary_not_value(value: PyObjectRef) -> Result<PyObjectRef, PyError> {
 pub fn list_to_tuple_value(value: PyObjectRef) -> Result<PyObjectRef, PyError> {
     unsafe {
         if pyre_object::is_list(value) {
-            let items = pyre_object::w_list_items_copy_as_vec_mode(
-                value,
-                majit_metainterp::jit::we_are_jitted(),
-            );
+            let items = pyre_object::w_list_items_copy_as_vec(value);
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
