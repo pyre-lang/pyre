@@ -6523,7 +6523,7 @@ pub fn pack_varargs(
         } else {
             0
         };
-        // `starargs_newtuple_copy`: the `*args` items are the tuple's own
+        // `args_w[args_left:]`: the `*args` items are the tuple's own
         // `newlist_clear` block, then `wraptuple`.
         let block = unsafe { crate::baseobjspace::tuple_ll_newlist(extra_len as i64) };
         if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
