@@ -1876,56 +1876,58 @@ pub fn w_exception_new_empty_for_class(kind: ExcKind, cls: PyObjectRef) -> PyObj
 // `w_class` must be the canonical class of the kind: a subclass takes the
 // `_getusercls` layout through [`w_exception_new_empty_for_class`].
 macro_rules! unicode_error_allocator {
-    ($(#[$doc:meta])* $name:ident, $pytype:ident, $kind:ident) => {
+    ($(#[$doc:meta])* $name:ident, $layout:ident, $pytype:ident, $kind:ident) => {
         $(#[$doc])*
         pub fn $name(
             w_class: PyObjectRef,
             args_w: *mut crate::object_array::FixedObjectArray,
         ) -> PyObjectRef {
-            crate::lltype::malloc_typed_managed(W_ExceptionExtended {
-                base: W_BaseException {
-                    ob_header: PyObject {
-                        ob_type: &$pytype as *const PyType,
-                        w_class,
+            crate::lltype::malloc_typed_managed($layout {
+                base: W_ExceptionExtended {
+                    base: W_BaseException {
+                        ob_header: PyObject {
+                            ob_type: &$pytype as *const PyType,
+                            w_class,
+                        },
+                        kind: ExcKind::$kind,
+                        args_w,
+                        w_cause: PY_NULL,
+                        w_context: PY_NULL,
+                        w_traceback: PY_NULL,
+                        suppress_context: false,
+                        w_dict: PY_NULL,
                     },
-                    kind: ExcKind::$kind,
-                    args_w,
-                    w_cause: PY_NULL,
-                    w_context: PY_NULL,
-                    w_traceback: PY_NULL,
-                    suppress_context: false,
-                    w_dict: PY_NULL,
+                    w_object: PY_NULL,
+                    w_start: PY_NULL,
+                    w_end: PY_NULL,
+                    w_reason: PY_NULL,
+                    w_encoding: PY_NULL,
+                    w_errno: PY_NULL,
+                    w_winerror: PY_NULL,
+                    w_strerror: PY_NULL,
+                    w_filename: PY_NULL,
+                    w_filename2: PY_NULL,
+                    written: -1,
+                    w_code: PY_NULL,
+                    w_value: PY_NULL,
+                    w_exc_name: PY_NULL,
+                    w_attr_obj: PY_NULL,
+                    w_import_path: PY_NULL,
+                    w_import_name_from: PY_NULL,
+                    w_import_msg: PY_NULL,
+                    w_syntax_msg: PY_NULL,
+                    w_syntax_filename: PY_NULL,
+                    w_syntax_lineno: PY_NULL,
+                    w_syntax_offset: PY_NULL,
+                    w_syntax_text: PY_NULL,
+                    w_syntax_end_lineno: PY_NULL,
+                    w_syntax_end_offset: PY_NULL,
+                    w_syntax_print_file_and_line: PY_NULL,
+                    w_syntax_metadata: PY_NULL,
+                    w_group_message: PY_NULL,
+                    w_group_exceptions: PY_NULL,
+                    w_group_exceptions_repr: PY_NULL,
                 },
-                w_object: PY_NULL,
-                w_start: PY_NULL,
-                w_end: PY_NULL,
-                w_reason: PY_NULL,
-                w_encoding: PY_NULL,
-                w_errno: PY_NULL,
-                w_winerror: PY_NULL,
-                w_strerror: PY_NULL,
-                w_filename: PY_NULL,
-                w_filename2: PY_NULL,
-                written: -1,
-                w_code: PY_NULL,
-                w_value: PY_NULL,
-                w_exc_name: PY_NULL,
-                w_attr_obj: PY_NULL,
-                w_import_path: PY_NULL,
-                w_import_name_from: PY_NULL,
-                w_import_msg: PY_NULL,
-                w_syntax_msg: PY_NULL,
-                w_syntax_filename: PY_NULL,
-                w_syntax_lineno: PY_NULL,
-                w_syntax_offset: PY_NULL,
-                w_syntax_text: PY_NULL,
-                w_syntax_end_lineno: PY_NULL,
-                w_syntax_end_offset: PY_NULL,
-                w_syntax_print_file_and_line: PY_NULL,
-                w_syntax_metadata: PY_NULL,
-                w_group_message: PY_NULL,
-                w_group_exceptions: PY_NULL,
-                w_group_exceptions_repr: PY_NULL,
             }) as PyObjectRef
         }
     };
@@ -1934,18 +1936,21 @@ macro_rules! unicode_error_allocator {
 unicode_error_allocator!(
     /// `allocate_instance(W_UnicodeEncodeError, w_subtype)` and `exc.args_w = args_w`.
     w_unicode_encode_error_allocate,
+    W_UnicodeEncodeError,
     EXC_UNICODE_ENCODE_ERROR_TYPE,
     UnicodeEncodeError
 );
 unicode_error_allocator!(
     /// `allocate_instance(W_UnicodeDecodeError, w_subtype)` and `exc.args_w = args_w`.
     w_unicode_decode_error_allocate,
+    W_UnicodeDecodeError,
     EXC_UNICODE_DECODE_ERROR_TYPE,
     UnicodeDecodeError
 );
 unicode_error_allocator!(
     /// `allocate_instance(W_UnicodeTranslateError, w_subtype)` and `exc.args_w = args_w`.
     w_unicode_translate_error_allocate,
+    W_UnicodeTranslateError,
     EXC_UNICODE_TRANSLATE_ERROR_TYPE,
     UnicodeTranslateError
 );
