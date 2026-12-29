@@ -1015,6 +1015,7 @@ fn integer_bits_for_ptr_cast(value: &ConstValue) -> Result<i64, CastWhateverErro
             ))),
         },
         ConstValue::LLPtr(p) if !p.nonzero() => Ok(0),
+        ConstValue::LLPtr(p) if let Ok(_ptr_obj::IntCast(n)) = p._obj() => Ok(n),
         _ => Err(CastWhateverError::TypeError(format!(
             "casting {value:?} to pointer"
         ))),

@@ -38,6 +38,7 @@ use crate::rlib::rarithmetic::{
 };
 use crate::tool::leakfinder;
 use crate::translator::rtyper::error::TyperError;
+use crate::translator::rtyper::lltypesystem::rffi;
 use crate::translator::rtyper::rclass::{FieldListAccessor, ImmutableRanking};
 use malachite_bigint::BigInt;
 
@@ -4590,12 +4591,7 @@ impl _ptr {
         // `(None, None)`.
         if let Some(index) = self._TYPE.TO.fixed_size_item_index(field_name) {
             let index = index as i64;
-            let obj = self._obj().map_err(|_| {
-                format!(
-                    "delayed pointer {:?} has no field {:?}",
-                    self._TYPE, field_name
-                )
-            })?;
+            let obj = self._container("_getattr")?;
             if let Some((start, stop)) = obj.container_getbounds() {
                 if !(start <= index && index < stop) {
                     return Err(self._TYPE._nofield(field_name));
@@ -4614,44 +4610,25 @@ impl _ptr {
                 PtrTarget::ForwardReference(forward_ref)
                     if matches!(forward_ref.resolved(), Some(LowLevelType::Struct(_)))
             ))
-            && let _ptr_obj::Struct(obj) = self._obj().map_err(|_| {
-                format!(
-                    "delayed pointer {:?} has no field {:?}",
-                    self._TYPE, field_name
-                )
-            })?
+            && let _ptr_obj::Struct(obj) = self._container("_getattr")?
             && obj.TYPE.getattr_field_type(field_name).is_some()
         {
             let value = obj._getattr(field_name, false)?;
             return self._expose(InteriorOffset::Field(field_name.to_owned()), value);
         }
         match self._lookup_adtmeth(field_name) {
-            Ok(_) => {
-                panic!("_ptr.__getattr__ adtmethod path must be handled by SomePtr.getattr first")
-            }
+            Ok(_) => panic!("{ADT_MEMBER_READ}"),
             Err(AttributeError) => Err(self._TYPE._nofield(field_name)),
         }
     }
 
     pub fn getitem(&self, index: i64) -> Result<LowLevelValue, String> {
-        if matches!(
-            &self._TYPE.TO,
-            PtrTarget::Array(_) | PtrTarget::FixedSizeArray(_)
-        ) || matches!(
-            &self._TYPE.TO,
-            PtrTarget::ForwardReference(forward_ref)
-                if matches!(
-                    forward_ref.resolved(),
-                    Some(LowLevelType::Array(_) | LowLevelType::FixedSizeArray(_))
-                )
-        ) {
+        if self._TYPE.TO.array_of_length().is_some() {
             // `o = self._obj.getitem(i)` (lltype.py) — dispatched to the
             // container, so `_subarray`/`_arraylenref` interior pointers (from
             // `direct_fieldptr`/`direct_arrayitems`/`ArrayLengthOffset`) read
             // through too, not only `_array`.
-            let obj = self
-                ._obj()
-                .map_err(|_| format!("delayed pointer {:?} is not an array", self._TYPE))?;
+            let obj = self._container("getbounds")?;
             // `start, stop = self._obj.getbounds(); if not (start <= i < stop):
             // raise IndexError("array index out of bounds")` (lltype.py-
             // 1293) — the bounds check happens at the pointer level, ahead of
@@ -4673,6 +4650,14 @@ impl _ptr {
         // `itemN` is a field of `FixedSizeArray` (`FixedSizeArray.__init__`,
         // `_ptr.__setattr__`). The port's items live in the `_array`.
         if let Some(index) = self._TYPE.TO.fixed_size_item_index(field_name) {
+            let field_t = self._TYPE.TO.array_of_length().map(|(OF, _)| OF);
+            let got_t = try_typeOf_value(&val)?;
+            if field_t.as_ref() != Some(&got_t) {
+                return Err(format!(
+                    "{:?} instance field {field_name:?}:\nexpects {field_t:?}\n    got {got_t:?}",
+                    self._TYPE
+                ));
+            }
             return self.setitem(index as i64, val);
         }
         let struct_t = match &self._TYPE.TO {
@@ -4751,34 +4736,16 @@ impl _ptr {
     }
 
     pub fn setitem(&mut self, index: i64, val: LowLevelValue) -> Result<(), String> {
-        let expected = match &self._TYPE.TO {
-            PtrTarget::Array(array_t) => Some(array_t.OF.clone()),
-            PtrTarget::FixedSizeArray(array_t) => Some(array_t.OF.clone()),
-            PtrTarget::ForwardReference(forward_ref) => match forward_ref.resolved() {
-                Some(LowLevelType::Array(array_t)) => Some(array_t.OF.clone()),
-                Some(LowLevelType::FixedSizeArray(array_t)) => Some(array_t.OF.clone()),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some(expected) = expected else {
+        let Some((OF, _)) = self._TYPE.TO.array_of_length() else {
             return Err(format!("{:?} instance is not an array", self._TYPE));
         };
-        let got_t = try_typeOf_value(&val)?;
-        if expected != got_t {
-            return Err(format!(
-                "{:?} items:\nexpect {:?}\n   got {:?}",
-                self._TYPE, expected, got_t
-            ));
-        }
+        let val = array_item_value(&self._TYPE.TO, &OF, val)?;
         // `self._obj.setitem(i, val)` (lltype.py) — dispatched to the
         // container so `_subarray` interior pointers (from `direct_fieldptr`/
         // `direct_arrayitems`) write back through their parent, not only
         // `_array`. Element-type validity is checked above and re-asserted by
         // the container's own `setitem`.
-        let obj = self
-            ._obj()
-            .map_err(|_| format!("delayed pointer {:?} is not an array", self._TYPE))?;
+        let obj = self._container("getbounds")?;
         // `start, stop = self._obj.getbounds(); if not (start <= i < stop):
         // raise IndexError` (lltype.py) — bounds-check at the pointer
         // level before dispatching, mirroring `__getitem__`.
@@ -4793,24 +4760,27 @@ impl _ptr {
         Ok(())
     }
 
+    /// `_abstract_ptr.__len__` (`lltype.py`).
     pub fn len(&self) -> Result<usize, String> {
-        if (matches!(
-            &self._TYPE.TO,
-            PtrTarget::Array(_) | PtrTarget::FixedSizeArray(_)
-        ) || matches!(
-            &self._TYPE.TO,
-            PtrTarget::ForwardReference(forward_ref)
-                if matches!(
-                    forward_ref.resolved(),
-                    Some(LowLevelType::Array(_) | LowLevelType::FixedSizeArray(_))
-                )
-        )) && let _ptr_obj::Array(obj) = self
-            ._obj()
-            .map_err(|_| format!("delayed pointer {:?} has no length", self._TYPE))?
-        {
-            return Ok(obj.getlength());
+        match self._TYPE.TO.array_of_length() {
+            Some((_, HasLength::Yes)) => self._container("getlength")?.container_getlength(),
+            Some((_, HasLength::No)) => Err(no_length_attribute(&self._TYPE.TO)),
+            None => Err(format!("{:?} instance is not an array", self._TYPE)),
         }
-        Err(format!("{:?} instance has no length attribute", self._TYPE))
+    }
+
+    /// `self._obj`, of which the caller reads `attribute`: `None` and the
+    /// integer of a cast pointer have none.
+    fn _container(&self, attribute: &str) -> Result<_ptr_obj, String> {
+        let type_name = match self._getobj(true) {
+            Ok(Some(_ptr_obj::IntCast(_))) => "int",
+            Ok(Some(obj)) => return Ok(obj),
+            Ok(None) => "NoneType",
+            Err(_) => return Err(format!("DelayedPointer: {:?}", self._TYPE)),
+        };
+        Err(format!(
+            "AttributeError: '{type_name}' object has no attribute '{attribute}'"
+        ))
     }
 
     pub fn is_empty(&self) -> Result<bool, String> {
@@ -4838,6 +4808,9 @@ impl _interior_ptr {
 
     /// [`Self::_obj`] with what it raises as a result.
     fn _try_obj(&self) -> Result<LowLevelValue, String> {
+        if matches!(self._parent, LowLevelValue::Void) {
+            return Err(NO_PARENT.to_string());
+        }
         if let Some(parentable) = parentable_of(&self._parent) {
             parentable
                 .try_check()
@@ -4871,6 +4844,9 @@ impl _interior_ptr {
 
     /// `_interior_ptr._get_TYPE` (`lltype.py`), which no property exposes.
     pub fn _TYPE(&self) -> InteriorPtr {
+        if matches!(self._parent, LowLevelValue::Void) {
+            panic!("{NO_PARENT}");
+        }
         InteriorPtr {
             PARENTTYPE: Box::new(typeOf_value(&self._parent)),
             TO: Box::new(self._T.clone()),
@@ -4880,12 +4856,9 @@ impl _interior_ptr {
 
     pub fn _lookup_adtmeth(&self, member_name: &str) -> Result<LowLevelAdtMember, AttributeError> {
         let ptrtype = LowLevelPointerType::InteriorPtr(self._TYPE());
-        match self._obj() {
-            LowLevelValue::Struct(obj) => obj.TYPE._lookup_adtmeth(member_name, &ptrtype),
-            LowLevelValue::Array(obj) => match &obj.TYPE {
-                ArrayContainer::Array(array_t) => array_t._lookup_adtmeth(member_name, &ptrtype),
-                ArrayContainer::FixedSizeArray(_) => Err(AttributeError),
-            },
+        match &self._T {
+            LowLevelType::Struct(t) => t._lookup_adtmeth(member_name, &ptrtype),
+            LowLevelType::Array(t) => t._lookup_adtmeth(member_name, &ptrtype),
             _ => Err(AttributeError),
         }
     }
@@ -4895,13 +4868,7 @@ impl _interior_ptr {
     /// non-array interior pointers surface the upstream `TypeError`.
     pub fn _fixedlength(&self) -> Result<Option<i64>, String> {
         let length = self.len()?;
-        match self._obj() {
-            LowLevelValue::Array(obj) => match obj.TYPE {
-                ArrayContainer::FixedSizeArray(_) => Ok(Some(length as i64)),
-                ArrayContainer::Array(_) => Ok(None),
-            },
-            _ => Ok(None),
-        }
+        Ok(matches!(self._T, LowLevelType::FixedSizeArray(_)).then_some(length as i64))
     }
 
     pub fn _expose(
@@ -4933,44 +4900,42 @@ impl _interior_ptr {
 
     pub fn getattr(&self, field_name: &str) -> Result<LowLevelValue, String> {
         if self._T.struct_field_type(field_name).is_none() {
-            return Err(self._nofield(field_name));
+            return match self._lookup_adtmeth(field_name) {
+                Ok(_) => panic!("{ADT_MEMBER_READ}"),
+                Err(AttributeError) => Err(self._nofield(field_name)),
+            };
         }
         let value = container_getattr(&self._try_obj()?, field_name)?;
         self._expose(InteriorOffset::Field(field_name.to_owned()), value)
     }
 
     fn _nofield(&self, field_name: &str) -> String {
-        format!("{:?} has no field {:?}", self._TYPE(), field_name)
+        format!("{:?} instance has no field {:?}", self._T, field_name)
     }
 
     pub fn setitem(&self, index: i64, val: LowLevelValue) -> Result<(), String> {
-        let LowLevelValue::Array(obj) = self._try_obj()? else {
-            return Err(format!("{:?} instance is not an array", self._TYPE()));
+        let Some((OF, _)) = self._T.array_of_length() else {
+            return Err(format!("{:?} instance is not an array", self._T));
         };
-        let expected = match obj.TYPE {
-            ArrayContainer::Array(ref array_t) => array_t.OF.clone(),
-            ArrayContainer::FixedSizeArray(ref array_t) => array_t.OF.clone(),
-        };
-        let got_t = try_typeOf_value(&val)?;
-        if expected != got_t {
-            return Err(format!(
-                "{:?} items:\nexpect {:?}\n   got {:?}",
-                self._TYPE(),
-                expected,
-                got_t
-            ));
-        }
-        if !obj.setitem(array_index(index)?, val) {
+        let val = array_item_value(&self._T, &OF, val)?;
+        if !self._array()?.setitem(array_index(index)?, val) {
             return Err(format!("array index out of bounds: {index}"));
         }
         Ok(())
     }
 
+    /// `self._obj` of an array.
+    fn _array(&self) -> Result<Box<_array>, String> {
+        match self._try_obj()? {
+            LowLevelValue::Array(obj) => Ok(obj),
+            _ => Err(format!("{:?} instance is not an array", self._T)),
+        }
+    }
+
     pub fn getitem(&self, index: i64) -> Result<LowLevelValue, String> {
-        let LowLevelValue::Array(obj) = self._try_obj()? else {
-            return Err(format!("{:?} instance is not an array", self._TYPE()));
-        };
-        let value = obj.getitem(array_index(index)?, UninitializedOk::False)?;
+        let value = self
+            ._array()?
+            .getitem(array_index(index)?, UninitializedOk::False)?;
         self._expose(InteriorOffset::Index(index), value)
     }
 
@@ -4981,11 +4946,8 @@ impl _interior_ptr {
         let got_t = try_typeOf_value(&val)?;
         if field_t != got_t {
             return Err(format!(
-                "{:?} field {:?}:\nexpects {:?}\n    got {:?}",
-                self._TYPE(),
-                field_name,
-                field_t,
-                got_t
+                "{:?} instance field {:?}:\nexpects {:?}\n    got {:?}",
+                self._T, field_name, field_t, got_t
             ));
         }
         if !container_setattr(&self._try_obj()?, field_name, val) {
@@ -4994,14 +4956,12 @@ impl _interior_ptr {
         Ok(())
     }
 
+    /// `_abstract_ptr.__len__` (`lltype.py`).
     pub fn len(&self) -> Result<usize, String> {
-        let LowLevelValue::Array(obj) = self._try_obj()? else {
-            return Err(format!(
-                "{:?} instance has no length attribute",
-                self._TYPE()
-            ));
-        };
-        Ok(obj.getlength())
+        match self._T.array_of_length() {
+            Some((_, HasLength::No)) => Err(no_length_attribute(&self._T)),
+            _ => Ok(self._array()?.getlength()),
+        }
     }
 
     pub fn is_empty(&self) -> Result<bool, String> {
@@ -5011,6 +4971,86 @@ impl _interior_ptr {
     pub fn call(&self, _args: &[LowLevelValue]) -> LowLevelValue {
         panic!("{:?} instance is not callable", self._TYPE())
     }
+}
+
+/// `_interior_ptr._get_obj` and `_get_TYPE` without a parent.
+const NO_PARENT: &str = "RuntimeError: the interior pointer has no parent";
+
+/// The annotator resolves an ADT member before anything reads it as a value.
+const ADT_MEMBER_READ: &str =
+    "_abstract_ptr.__getattr__ adtmethod path must be handled by SomePtr.getattr first";
+
+/// The negation of `T._hints.get('nolength', False)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HasLength {
+    Yes,
+    No,
+}
+
+impl HasLength {
+    fn of(hints: &frozendict<ConstValue>) -> Self {
+        match hints.get("nolength") {
+            Some(ConstValue::Bool(true)) => Self::No,
+            _ => Self::Yes,
+        }
+    }
+}
+
+impl LowLevelType {
+    /// `isinstance(T, (Array, FixedSizeArray))`: the item type `T.OF`, and
+    /// whether the array has a length.
+    fn array_of_length(&self) -> Option<(LowLevelType, HasLength)> {
+        match self {
+            LowLevelType::Array(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
+            LowLevelType::FixedSizeArray(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
+            LowLevelType::ForwardReference(t) => t.resolved()?.array_of_length(),
+            _ => None,
+        }
+    }
+}
+
+impl PtrTarget {
+    /// [`LowLevelType::array_of_length`] of the pointed-to type.
+    fn array_of_length(&self) -> Option<(LowLevelType, HasLength)> {
+        match self {
+            PtrTarget::Array(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
+            PtrTarget::FixedSizeArray(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
+            PtrTarget::ForwardReference(t) => t.resolved()?.array_of_length(),
+            _ => None,
+        }
+    }
+}
+
+fn no_length_attribute(T: &impl fmt::Debug) -> String {
+    format!("TypeError: {T:?} instance has no length attribute")
+}
+
+/// The value that `_abstract_ptr.__setitem__` (`lltype.py`) stores in an item
+/// of type `OF` of the array `T`.
+fn array_item_value(
+    T: &impl fmt::Debug,
+    OF: &LowLevelType,
+    val: LowLevelValue,
+) -> Result<LowLevelValue, String> {
+    if OF.is_container_type() {
+        return Err("TypeError: cannot directly assign to container array items".to_string());
+    }
+    let got = try_typeOf_value(&val)?;
+    if got == *OF {
+        return Ok(val);
+    }
+    // Any pointer is convertible to void*.
+    if let LowLevelValue::Ptr(_) = &val
+        && *OF == *rffi::VOIDP
+    {
+        let ConstValue::LLPtr(p) =
+            rffi::cast_value(OF, &val.to_constvalue()?).map_err(|e| e.to_string())?
+        else {
+            unreachable!("a cast to a pointer type gives a pointer");
+        };
+        return Ok(LowLevelValue::Ptr(p));
+    }
+    Err(format!("{T:?} items:\nexpect {OF:?}\n   got {got:?}"))
 }
 
 /// `getattr(container, name)` of a `_struct`, or of a `_fixedsizearray`, whose
@@ -5917,6 +5957,12 @@ impl Array {
 }
 
 impl FixedSizeArray {
+    /// RPython `Struct._immutable_field` (`lltype.py`), inherited: the
+    /// `immutable` hint, which covers every item.
+    pub fn _immutable_field(&self) -> bool {
+        matches!(self._hints.get("immutable"), Some(ConstValue::Bool(true)))
+    }
+
     pub fn new(of: ConcretetypePlaceholder, length: usize) -> Self {
         Self::_build(of, length, GcKind::Raw, vec![])
     }
@@ -10113,6 +10159,75 @@ mod tests {
         assert_ne!(constant(&value), constant(&other));
     }
 
+    /// `_abstract_ptr.__len__`, `__setitem__` and `__getattr__`, and what
+    /// `_interior_ptr` raises without a parent.
+    #[test]
+    fn pointer_item_access_follows_the_type_of_the_array() {
+        let array = |t: Array| LowLevelType::Array(Box::new(t));
+        let alloc = |t: LowLevelType, n: usize| {
+            malloc(t, Some(n), MallocFlavor::Raw, true).expect("malloc")
+        };
+
+        let nolength = vec![("nolength".to_string(), ConstValue::Bool(true))];
+        let nolength = array(Array::with_hints(LowLevelType::Char, nolength));
+        let chars = alloc(nolength.clone(), 2);
+        let raised = chars.len().unwrap_err();
+        assert!(raised.ends_with("no length attribute"), "{raised}");
+
+        let S = LowLevelType::Struct(Box::new(Struct::new(
+            "S",
+            vec![("a".into(), nolength.clone())],
+        )));
+        let Ok(_ptr_obj::Struct(s)) = alloc(S, 1)._obj() else {
+            panic!("the container is a struct");
+        };
+        let interior = _interior_ptr {
+            _T: nolength,
+            _parent: LowLevelValue::Struct(Box::new(s)),
+            _offsets: vec![InteriorOffset::Field("a".into())],
+        };
+        let raised = interior.len().unwrap_err();
+        assert!(raised.ends_with("no length attribute"), "{raised}");
+        let raised = interior.getattr("zz").unwrap_err();
+        assert!(
+            raised.ends_with(" instance has no field \"zz\""),
+            "{raised}"
+        );
+
+        let item = LowLevelType::Struct(Box::new(Struct::new(
+            "I",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        let mut structs = alloc(array(Array::new(item)), 2);
+        for value in [structs.getitem(1).unwrap(), LowLevelValue::Signed(1)] {
+            let raised = structs.setitem(0, value).unwrap_err();
+            assert!(raised.contains("cannot directly assign"), "{raised}");
+        }
+
+        let mut voids = alloc(array(Array::new(rffi::VOIDP.clone())), 1);
+        let null = nullptr(array(Array::gc(LowLevelType::Signed))).unwrap();
+        voids
+            .setitem(0, LowLevelValue::Ptr(Box::new(null)))
+            .unwrap();
+        let LowLevelValue::Ptr(stored) = voids.getitem(0).unwrap() else {
+            panic!("the item is a pointer");
+        };
+        assert!(!stored.nonzero());
+        assert_eq!(LowLevelType::from(stored._TYPE), *rffi::VOIDP);
+        let raised = voids.setitem(0, LowLevelValue::Signed(5)).unwrap_err();
+        assert!(raised.contains(" items:\nexpect "), "{raised}");
+
+        let orphan = _interior_ptr {
+            _T: interior._T.clone(),
+            _parent: LowLevelValue::Void,
+            _offsets: vec![],
+        };
+        let raised = orphan.getitem(0).unwrap_err();
+        assert!(raised.starts_with("RuntimeError"), "{raised}");
+        let get_type = std::panic::AssertUnwindSafe(|| orphan._TYPE());
+        assert!(std::panic::catch_unwind(get_type).is_err());
+    }
+
     #[test]
     fn forward_reference_become_rejects_non_container() {
         let forward_ref = ForwardReference::new();
@@ -11325,7 +11440,7 @@ mod tests {
         let err = struct_ptr
             ._fixedlength()
             .expect_err("_fixedlength on struct ptr must error");
-        assert!(err.contains("no length"));
+        assert!(err.ends_with("is not an array"), "{err}");
     }
 
     #[test]

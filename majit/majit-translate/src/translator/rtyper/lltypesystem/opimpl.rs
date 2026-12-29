@@ -1524,21 +1524,142 @@ pub fn op_getsubstruct(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
 /// RPython `op_getarraysubstruct` (`opimpl.py`): `array[index]`.
 pub fn op_getarraysubstruct(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
     let array = checkptr(&args[0])?;
-    let index = args[1].python_int_eq_key().ok_or_else(|| {
-        opimpl_error(format!(
-            "TypeError: getarraysubstruct: {:?} is not an index",
-            args[1]
-        ))
-    })?;
-    let index = i64::try_from(&index).map_err(|_| {
-        opimpl_error(format!(
-            "IndexError: getarraysubstruct: array index out of bounds: {index}"
-        ))
-    })?;
+    let index = array_index("getarraysubstruct", &args[1])?;
     array
         .getitem(index)
         .and_then(|item| item.to_constvalue())
         .map_err(|e| opimpl_error(format!("getarraysubstruct: {e}")))
+}
+
+/// The index of `array[index]`.
+fn array_index(opname: &str, index: &ConstValue) -> Result<i64, OpimplError> {
+    let index = index
+        .python_int_eq_key()
+        .ok_or_else(|| opimpl_error(format!("TypeError: {opname}: {index:?} is not an index")))?;
+    i64::try_from(&index).map_err(|_| {
+        opimpl_error(format!(
+            "IndexError: {opname}: array index out of bounds: {index}"
+        ))
+    })
+}
+
+/// `T._immutable_field(offset)`.
+fn immutable_field(container: LowLevelType, offset: &ConstValue) -> bool {
+    match container.become_container() {
+        LowLevelType::Array(t) => t._immutable_field(),
+        LowLevelType::FixedSizeArray(t) => t._immutable_field(),
+        // The `immutable` hint covers any offset; an index names no field.
+        LowLevelType::Struct(t) => t
+            ._immutable_field(assert_field(offset).unwrap_or_default())
+            .is_truthy(),
+        _ => false,
+    }
+}
+
+/// RPython `op_getfield` (`opimpl.py`).
+pub fn op_getfield(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
+    let p = checkptr(&args[0])?;
+    if !immutable_field(p._TYPE.TO.clone().into(), &args[1]) {
+        return Err(opimpl_error(
+            "TypeError: cannot fold getfield on mutable struct",
+        ));
+    }
+    p.getattr(assert_field(&args[1])?)
+        .and_then(|value| value.to_constvalue())
+        .map_err(|e| opimpl_error(format!("getfield: {e}")))
+}
+
+/// RPython `op_getarrayitem` (`opimpl.py`).
+pub fn op_getarrayitem(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
+    let p = checkptr(&args[0])?;
+    if !immutable_field(p._TYPE.TO.clone().into(), &args[1]) {
+        return Err(opimpl_error(
+            "TypeError: cannot fold getarrayitem on mutable array",
+        ));
+    }
+    p.getitem(array_index("getarrayitem", &args[1])?)
+        .and_then(|value| value.to_constvalue())
+        .map_err(|e| opimpl_error(format!("getarrayitem: {e}")))
+}
+
+/// RPython `op_getarraysize` (`opimpl.py`).
+pub fn op_getarraysize(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
+    checkptr(&args[0])?
+        .len()
+        .map(|length| ConstValue::Int(length as i64))
+        .map_err(|e| opimpl_error(format!("getarraysize: {e}")))
+}
+
+/// `ob = getattr(ob, o)` or `ob = ob[o]`.
+fn read_offset(
+    opname: &str,
+    ob: &LowLevelValue,
+    offset: &ConstValue,
+) -> Result<LowLevelValue, OpimplError> {
+    let result = if let Ok(field) = assert_field(offset) {
+        match ob {
+            LowLevelValue::Ptr(p) => p.getattr(field),
+            LowLevelValue::InteriorPtr(p) => p.getattr(field),
+            other => Err(format!("AttributeError: {other:?} has no field {field:?}")),
+        }
+    } else {
+        let index = array_index(opname, offset)?;
+        match ob {
+            LowLevelValue::Ptr(p) => p.getitem(index),
+            LowLevelValue::InteriorPtr(p) => p.getitem(index),
+            other => Err(format!("TypeError: {other:?} is not an array")),
+        }
+    };
+    result.map_err(|e| opimpl_error(format!("{opname}: {e}")))
+}
+
+/// RPython `op_getinteriorarraysize` (`opimpl.py`).
+pub fn op_getinteriorarraysize(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
+    const OPNAME: &str = "getinteriorarraysize";
+    let mut ob = LowLevelValue::Ptr(Box::new(checkptr(&args[0])?.clone()));
+    for offset in &args[1..] {
+        ob = read_offset(OPNAME, &ob, offset)?;
+    }
+    match &ob {
+        LowLevelValue::Ptr(p) => p.len(),
+        LowLevelValue::InteriorPtr(p) => p.len(),
+        other => Err(format!("TypeError: {other:?} has no len()")),
+    }
+    .map(|length| ConstValue::Int(length as i64))
+    .map_err(|e| opimpl_error(format!("{OPNAME}: {e}")))
+}
+
+/// RPython `op_getinteriorfield` (`opimpl.py`).
+pub fn op_getinteriorfield(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
+    const OPNAME: &str = "getinteriorfield";
+    let mut ob = LowLevelValue::Ptr(Box::new(checkptr(&args[0])?.clone()));
+    let mut last = None;
+    for offset in &args[1..] {
+        let value = read_offset(OPNAME, &ob, offset)?;
+        last = Some((std::mem::replace(&mut ob, value), offset));
+    }
+    let Some((innermostcontainer, offset)) = last else {
+        return Err(opimpl_error(
+            "UnboundLocalError: getinteriorfield without an offset",
+        ));
+    };
+    // This folds if the innermost structure from which the final field is read
+    // is immutable. `typeOf` of an interior pointer raises.
+    let LowLevelValue::Ptr(innermostcontainer) = innermostcontainer else {
+        return Err(opimpl_error("TypeError: typeOf('_interior_ptr' object)"));
+    };
+    if !immutable_field(innermostcontainer._TYPE.TO.clone().into(), offset) {
+        return Err(opimpl_error(
+            "TypeError: cannot fold getinteriorfield on mutable struct",
+        ));
+    }
+    if matches!(ob, LowLevelValue::InteriorPtr(_)) {
+        return Err(opimpl_error(
+            "AssertionError: getinteriorfield landed on an interior pointer",
+        ));
+    }
+    ob.to_constvalue()
+        .map_err(|e| opimpl_error(format!("{OPNAME}: {e}")))
 }
 
 fn interior_pointer(result: Result<_ptr, String>) -> Result<ConstValue, OpimplError> {
@@ -1573,7 +1694,8 @@ pub fn op_direct_ptradd(args: &[ConstValue]) -> Result<ConstValue, OpimplError> 
 macro_rules! raising_op_table {
     ($($name:literal => $fn:ident),+ $(,)?) => {
         /// Shared `op_*` lookup for the operations whose exception the
-        /// interpreter reports: `lllong_*`, `ulllong_*` and the interior pointers.
+        /// interpreter reports: `lllong_*`, `ulllong_*` and the reads through a
+        /// pointer.
         /// `LLFrame.getoperationhandler` (`llinterp.py`) and [`get_op_impl`]
         /// both go through this table, matching upstream
         /// `LL_OPERATIONS[name].fold` / `getattr(opimpl, 'op_' + opname)`.
@@ -1602,6 +1724,11 @@ macro_rules! raising_op_table {
 raising_op_table! {
     "getsubstruct" => op_getsubstruct,
     "getarraysubstruct" => op_getarraysubstruct,
+    "getfield" => op_getfield,
+    "getarrayitem" => op_getarrayitem,
+    "getinteriorfield" => op_getinteriorfield,
+    "getarraysize" => op_getarraysize,
+    "getinteriorarraysize" => op_getinteriorarraysize,
     "direct_fieldptr" => op_direct_fieldptr,
     "direct_arrayitems" => op_direct_arrayitems,
     "direct_ptradd" => op_direct_ptradd,
@@ -2316,13 +2443,6 @@ pub fn op_unlikely(args: &[ConstValue]) -> Option<ConstValue> {
 // `flowspace::ConstValue`. Convergence path for each missing op
 // reduces to "land the carrier, then lift the upstream body".
 // Categorized blockers (each entry cites `opimpl.py:<line>`):
-//
-// 1. reads of an immutable field or item (5 ops):
-//      op_getarraysize, op_getfield, op_getarrayitem,
-//      op_getinteriorarraysize, op_getinteriorfield
-//    `LLFrame` evaluates them and `constfold.rs` does not fold them.
-//    Convergence: the bodies over `ConstValue::LLPtr` with the
-//    `_immutable_field` / `_immutable_interiorfield` checks.
 //
 // 4. llmemory address carrier — all landed (adr_lt/le/eq/ne/gt/ge/
 //    delta/add/sub + cast_int_to_adr + cast_adr_to_ptr). `cast_adr_to_ptr`
@@ -3252,6 +3372,107 @@ mod tests {
                 crate::translator::rtyper::lltypesystem::lltype::UninitializedOk::False
             ),
             Ok(LowLevelValue::Signed(42))
+        );
+    }
+
+    /// The results and the exceptions are those of `opimpl.py` for the same
+    /// pointers.
+    #[test]
+    fn reads_of_immutable_containers_fold() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, FixedSizeArray, MallocFlavor, Struct, frozendict, malloc, nullptr,
+        };
+        let immutable = || vec![("immutable".to_string(), ConstValue::Bool(true))];
+        let array = |t: Array| LowLevelType::Array(Box::new(t));
+        let alloc = |t: LowLevelType, n: Option<usize>| {
+            malloc(t, n, MallocFlavor::Raw, true).expect("malloc")
+        };
+        let ptr = |p: &_ptr| ConstValue::LLPtr(Box::new(p.clone()));
+        let name = ConstValue::byte_str;
+        let read = |opname: &str, args: &[ConstValue]| {
+            let result = raising_op_impl(opname).expect("registered")(args);
+            assert_eq!(
+                get_op_impl(opname).expect("registered")(args),
+                result.as_ref().ok().cloned()
+            );
+            result.map_err(|e| e.message)
+        };
+        let raises = |exception: &str, result: Result<ConstValue, String>| {
+            let message = result.expect_err(exception);
+            assert!(message.contains(exception), "{message}");
+        };
+
+        let A = array(Array::with_hints(LowLevelType::Signed, immutable()));
+        let mut a = alloc(A.clone(), Some(2));
+        a.setitem(1, LowLevelValue::Signed(5)).unwrap();
+        assert_eq!(read("getarrayitem", &[ptr(&a), i(1)]), Ok(i(5)));
+        assert_eq!(read("getarraysize", &[ptr(&a)]), Ok(i(2)));
+        for index in [7, -1] {
+            raises("out of bounds", read("getarrayitem", &[ptr(&a), i(index)]));
+        }
+        let null = nullptr(A).unwrap();
+        raises("AttributeError", read("getarrayitem", &[ptr(&null), i(0)]));
+        raises("AttributeError", read("getarraysize", &[ptr(&null)]));
+
+        let mut mutable = alloc(array(Array::new(LowLevelType::Signed)), Some(1));
+        mutable.setitem(0, LowLevelValue::Signed(5)).unwrap();
+        raises(
+            "mutable array",
+            read("getarrayitem", &[ptr(&mutable), i(0)]),
+        );
+        assert_eq!(read("getarraysize", &[ptr(&mutable)]), Ok(i(1)));
+
+        let nolength = vec![("nolength".to_string(), ConstValue::Bool(true))];
+        let nolength = alloc(
+            array(Array::with_hints(LowLevelType::Char, nolength)),
+            Some(2),
+        );
+        raises(
+            "no length attribute",
+            read("getarraysize", &[ptr(&nolength)]),
+        );
+
+        let mut fixed = FixedSizeArray::new(LowLevelType::Signed, 3);
+        fixed._hints = frozendict::new(immutable());
+        let mut fixed = alloc(LowLevelType::FixedSizeArray(Box::new(fixed)), None);
+        fixed.setitem(1, LowLevelValue::Signed(6)).unwrap();
+        assert_eq!(read("getarrayitem", &[ptr(&fixed), i(1)]), Ok(i(6)));
+        assert_eq!(read("getfield", &[ptr(&fixed), name("item1")]), Ok(i(6)));
+
+        let S = LowLevelType::Struct(Box::new(Struct::gc_with_hints(
+            "S",
+            vec![
+                ("x".into(), LowLevelType::Signed),
+                (
+                    "chars".into(),
+                    array(Array::with_hints(LowLevelType::Char, immutable())),
+                ),
+            ],
+            immutable(),
+        )));
+        let mut s = malloc(S, Some(3), MallocFlavor::Gc, false).expect("malloc");
+        raises("Uninitialized", read("getfield", &[ptr(&s), name("x")]));
+        s.setattr("x", LowLevelValue::Signed(8)).unwrap();
+        for opname in ["getfield", "getinteriorfield"] {
+            assert_eq!(read(opname, &[ptr(&s), name("x")]), Ok(i(8)));
+        }
+        let chars = name("chars");
+        assert_eq!(
+            read("getinteriorarraysize", &[ptr(&s), chars.clone()]),
+            Ok(i(3))
+        );
+        raises("not an array", read("getinteriorarraysize", &[ptr(&s)]));
+        raises("no field", read("getfield", &[ptr(&s), name("zz")]));
+        raises("not an array", read("getarrayitem", &[ptr(&s), i(0)]));
+        raises("UnboundLocalError", read("getinteriorfield", &[ptr(&s)]));
+        // `innermostcontainer` is an interior pointer.
+        let LowLevelValue::InteriorPtr(interior) = s.getattr("chars").unwrap() else {
+            panic!("an inlined raw array is read as an interior pointer");
+        };
+        interior.setitem(1, LowLevelValue::Char('c')).unwrap();
+        raises(
+            "typeOf('_interior_ptr' object)",
+            read("getinteriorfield", &[ptr(&s), chars, i(1)]),
         );
     }
 
