@@ -1646,12 +1646,12 @@ impl pyre_object::lltype::GcType for FrameDebugData {
 pub const GC_HEADER_SIZE: usize = std::mem::size_of::<majit_gc::header::GcHeader>();
 
 /// Ownership selected by the caller that decides a frame's lifetime.
-/// Normal call frames use `NurseryGc`, matching `PyFrame.__init__`'s fresh
-/// `[None] * size`; frame-owned auxiliary snapshots use `OldGenGc`, and
-/// tracer-private snapshots use `StdAlloc` until deterministic `Drop`.
+/// Frame-owned auxiliary snapshots use `OldGenGc`, and tracer-private
+/// snapshots use `StdAlloc` until deterministic `Drop`. A new frame takes
+/// neither: `PyFrame.__init__`'s `[None] * size` is
+/// [`alloc_frame_locals_array_clear`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, majit_macros::FieldlessEnumArg)]
 pub enum FrameLocalsArrayAllocation {
-    NurseryGc,
     OldGenGc,
     StdAlloc,
 }
@@ -1732,8 +1732,8 @@ pub unsafe fn alloc_fixed_array_with_header(
 /// `_ll_malloc_varsize` raises MemoryError (`GcAllocOutcome::allocated_or_raise`).
 /// `Failed` leaves MemoryError pending and returns null without the host
 /// `alloc_fixed_array_with_header` fallback; only `NoRoute` takes that
-/// fallback. Callers that can raise (`_parse`, `createframe_obj`,
-/// `try_new_for_call_with_closure_and_globals_obj`) propagate `fetch_memory_error`.
+/// fallback. Callers that can raise (`_parse`, `createframe_obj`)
+/// propagate `fetch_memory_error`.
 ///
 /// `malloc_varsize` runs `collect_and_reserve` when the nursery is full, so
 /// this is a collection point: the caller keeps its live pointers in its own
@@ -1783,25 +1783,16 @@ pub(crate) unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObj
 /// The old-gen form is the type-9 GcArray layout `[GcHeader | len | items]`.
 ///
 /// `rlist.py` `_ll_alloc_and_set_jit`: `_ll_zero_or_null(item)` then
-/// `_ll_alloc_and_clear`. The dispatcher is loop-free; the NULL nursery
-/// fill lives in [`alloc_frame_locals_array_clear`].
-
+/// `_ll_alloc_and_clear`. The dispatcher is loop-free.
 #[majit_macros::no_random_effects_on_gcobjs]
 unsafe fn alloc_frame_locals_array(
     len: usize,
     fill: pyre_object::PyObjectRef,
     allocation: FrameLocalsArrayAllocation,
 ) -> *mut FixedObjectArray {
-    if matches!(allocation, FrameLocalsArrayAllocation::NurseryGc) && fill.is_null() {
-        return unsafe { alloc_frame_locals_array_clear(len as i64) };
-    }
     let payload = pyre_object::FIXED_ARRAY_ITEMS_OFFSET
         + len * std::mem::size_of::<pyre_object::PyObjectRef>();
     let raw = match allocation {
-        FrameLocalsArrayAllocation::NurseryGc => pyre_object::gc_hook::try_gc_alloc_nursery_raw(
-            pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID,
-            payload,
-        ),
         FrameLocalsArrayAllocation::OldGenGc => pyre_object::gc_hook::try_gc_alloc_stable_raw(
             pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID,
             payload,
@@ -1809,10 +1800,9 @@ unsafe fn alloc_frame_locals_array(
         FrameLocalsArrayAllocation::StdAlloc => std::ptr::null_mut(),
     };
     if !raw.is_null() {
-        // Nursery memory is not zero-filled. The length and every item are
-        // written before the next collection point, so the array is never
-        // reachable from a root while it still holds allocator garbage; the
-        // caller publishes the completed array.
+        // The length and every item are written before the next collection
+        // point, so the array is never reachable from a root while it still
+        // holds allocator garbage; the caller publishes the completed array.
         let arr = raw as *mut FixedObjectArray;
         unsafe {
             (*arr).len = len;
@@ -1823,8 +1813,7 @@ unsafe fn alloc_frame_locals_array(
         // would clear `GCFLAG_TRACK_YOUNG_PTRS` on an old-gen spill
         // (`try_gc_alloc_stable_raw`) before the caller `set_ref`s live
         // values, and `FixedObjectArray::set_ref` then takes the TRACK-clear
-        // fast path. Nursery objects are born untracked, so this is a no-op
-        // on that arm either way.
+        // fast path.
         if !fill.is_null() {
             remember_frame_locals_array(arr);
         }
@@ -2075,10 +2064,10 @@ impl FrameBox {
         // A `FrameDebugData` the collector owns needs nothing beyond the
         // pointer: `FRAME_DEBUG_DATA_GC_TYPE_ID` declares every `PyObjectRef`
         // offset in it, so the ordinary walker forwards the interior.  A
-        // `std::alloc` block does not — `try_new_for_call_with_closure_and_globals_obj`
-        // creates the debug block on a stack `PyFrame`, where `aux_allocation`
-        // answers `StdAlloc`, and the globals override a shared code object
-        // stores there is then named by nothing the collector scans.  Publish
+        // `std::alloc` block does not: a stack `PyFrame` creates its debug
+        // block with `StdAlloc` (`aux_allocation`), and the globals override a
+        // shared code object stores there is then named by nothing the
+        // collector scans.  Publish
         // that block's own fields alongside the frame's and write them back.
         let frame_root = pyre_object::gc_roots::push_roots();
         let unscanned_debugdata = !frame.debugdata.is_null()
@@ -2724,9 +2713,9 @@ pub struct FrameLocalsRoot {
 
 impl FrameLocalsRoot {
     /// Residual when the dest is not a local-aggregate erase: returning
-    /// `Self` is two words and is not ResidualRet-safe. Walked
-    /// `createframe` / `try_new_for_call_with_closure_and_globals_obj` keep this
-    /// constructor so `gc_root_registration` can erase the opener
+    /// `Self` is two words and is not ResidualRet-safe. The walked call
+    /// paths keep this constructor so `gc_root_registration` can erase the
+    /// opener
     /// (`gctransform/framework.py` roots the frame; the CALL must not stay).
     #[majit_macros::dont_look_inside]
     pub fn new(frame_ptr: *mut PyFrame) -> Self {
@@ -2801,7 +2790,7 @@ pub fn unregister_frame_locals_slot(frame_ptr: *mut PyFrame) {
 /// access_directly=True, fresh_virtualizable=True)` before writing
 /// `self.locals_cells_stack_w`.  pyre's hint is per-block
 /// (`hint_fresh_virtualizable`), so this helper — the write's own
-/// graph once `try_new_for_call_with_closure_and_globals_obj` is looked inside —
+/// graph once `PyFrame::__init__` is looked inside —
 /// needs the same pair.  Without it `is_virtualizable_getset` classifies
 /// the array field as a live virtualizable and `rewrite_op_setfield`
 /// panics (`jtransform.py`: "writing the array field itself").
@@ -6987,117 +6976,14 @@ impl PyFrame {
         args
     }
 
-    /// The frame of a call the JIT rebuilds outside the interpreter, by value.
-    ///
-    /// The interpreter creates every frame with [`createframe_obj`]. The
-    /// callers here have the code, the globals and the closure of the callee
-    /// but not its function, so `pyframe.py PyFrame.__init__` and
-    /// `initialize_frame_scopes` are repeated for a closure in place of
-    /// `outer_func`. The locals stay `[None] * size` until the caller writes
-    /// them.
-    #[majit_macros::unroll_safe]
-    pub fn try_new_for_call_with_closure_and_globals_obj(
-        code: *const (),
-        w_globals: PyObjectRef,
-        execution_context: *const PyExecutionContext,
-        closure: PyObjectRef,
-        allocation: FrameLocalsArrayAllocation,
-    ) -> Result<Self, crate::PyError> {
-        // `alloc_frame_locals_array` is a collection point.  Keep the call
-        // inputs in real shadow-stack slots and populate the new locals array
-        // from those forwarded slots, matching gctransform/framework.py's
-        // push_roots/pop_roots around a GC allocation.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let root_base = _roots.pin_roots(&[code as PyObjectRef, w_globals, closure, PY_NULL]);
-        let w_builtin = crate::baseobjspace::frame_builtin_obj_checked(
-            _roots.get(root_base + 1),
-            execution_context,
-        )?;
-        _roots.set(root_base + 3, w_builtin);
-        // `w_code_get_ptr` yields the host `CodeObject`; sizes come from
-        // that body (`varnames` / `ncells` / `max_stackdepth`), which stays
-        // filled even when a looked-inside constructor sees a PyCode whose
-        // cached `co_nlocals` was never stored.
-        let code_ref =
-            unsafe { &*(crate::w_code_get_ptr(_roots.get(root_base)) as *const CodeObject) };
-        let num_locals = code_ref.varnames.len();
-        let num_cells = ncells(code_ref);
-        let max_stack = code_ref.max_stackdepth as usize;
-        let size = num_locals + num_cells + max_stack;
-
-        // `pyframe.py PyFrame.__init__`: `self.locals_cells_stack_w = [None] * size`.
-        // That list-multiply is `_ll_alloc_and_clear`; call the oopspec helper
-        // so the constructor jitcode contains `new_array_clear` instead of a
-        // residual `alloc_frame_locals_array`. Old-gen / std-alloc snapshots
-        // keep the three-argument allocator.
-        let locals_cells_stack_w = unsafe {
-            if allocation == FrameLocalsArrayAllocation::NurseryGc {
-                alloc_frame_locals_array_clear(size as i64)
-            } else {
-                alloc_frame_locals_array(size, PY_NULL, allocation)
-            }
-        };
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && locals_cells_stack_w.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        // The allocation result is a translated livevar before it is stored in
-        // the eventual PyFrame. Publish it before `w_cell_new`, the barrier or
-        // anything else below: until a heap edge names it, the shadow-stack
-        // slot is the only thing that keeps it off the next sweep. It joins the
-        // bracket the call inputs already opened: its lifetime is the rest of
-        // this function body, so it needs no owner of its own.
-        let locals_idx = pyre_object::gc_roots::shadow_stack_len();
-        let _ = _roots.pin_root(locals_cells_stack_w as PyObjectRef);
-
-        {
-            // Reload the array after each collecting call (`w_cell_new`);
-            // `set_ref` is `setarrayitem_gc` so an old spill remembers young
-            // children.
-            // Each cellvar that also appears in varnames shares its
-            // varname slot (MAKE_CELL wraps the local). Only cellvars
-            // not in varnames take a fresh slot in the cell region.
-            // Allocating cells for the overlap would shift freevar
-            // indices and break LOAD_DEREF on `def repeat(n): def
-            // wrap(fn): def inner(): return (n, fn)` style closures.
-            let npure = npure_cellvars(code_ref);
-            for i in 0..npure {
-                // pyframe.py `PyFrame.initialize_frame_scopes` `Cell(None, self.pycode.cell_families[i])`.
-                let family = unsafe {
-                    crate::pycode::w_code_cell_family(_roots.get(root_base), num_locals + i)
-                };
-                let cell = pyre_object::w_cell_new(PY_NULL, family);
-                if pyre_object::gc_hook::gc_alloc_failed_pending() && cell.is_null() {
-                    return Err(crate::runtime_ops::fetch_memory_error());
-                }
-                let arr = unsafe { &mut *(_roots.get(locals_idx) as *mut FixedObjectArray) };
-                arr.set_ref(num_locals + i, cell);
-            }
-            let closure = _roots.get(root_base + 2) as *mut FixedObjectArray;
-            if !closure.is_null() {
-                let nfreevars = code_ref.freevars.len();
-                for i in 0..nfreevars {
-                    let cell = unsafe { crate::function::function_list_getitem(closure, i) };
-                    let arr = unsafe { &mut *(_roots.get(locals_idx) as *mut FixedObjectArray) };
-                    arr.set_ref(num_locals + npure + i, cell);
-                }
-            }
-        }
-
-        // Reload after the cell allocations: the pin slot is the only root
-        // until the frame stores the array. A nursery-full spill is old-gen
-        // and may hold young cells, so it joins the remembered set.
-        let locals_cells_stack_w = _roots.get(locals_idx) as *mut FixedObjectArray;
-        remember_frame_locals_array(locals_cells_stack_w);
-
-        let frame_stores_global = unsafe {
-            crate::w_code_frame_stores_global(_roots.get(root_base), _roots.get(root_base + 1))
-        };
-
-        let frame = PyFrame {
+    /// A frame with the class-level defaults of `pyframe.py PyFrame`: what an
+    /// instance holds before `__init__` runs.
+    fn instantiate() -> Result<FrameBox, crate::PyError> {
+        FrameBox::new(PyFrame {
             ob_header: frame_ob_header(),
-            pycode: _roots.get(root_base) as *const (),
-            locals_cells_stack_w,
-            valuestackdepth: num_locals + num_cells,
+            pycode: std::ptr::null(),
+            locals_cells_stack_w: std::ptr::null_mut(),
+            valuestackdepth: 0,
             last_instr: -1,
             flags: 0,
             failed_attr_cleanup: 0,
@@ -7106,61 +6992,40 @@ impl PyFrame {
             f_generator_wref: PY_NULL,
             w_yielding_from: PY_NULL,
             f_backref: std::ptr::null_mut(),
-            // pyframe.py `__init__` assigns `self.builtin` only under
-            // `honor__builtins__`.
-            w_builtin: if crate::baseobjspace::HONOR_BUILTINS {
-                _roots.get(root_base + 3)
-            } else {
-                PY_NULL
-            },
-        };
-        // pyframe.py `__init__` opens with `self = hint(self,
-        // access_directly=True, fresh_virtualizable=True)`, and `pycode.py
-        // funcrun` re-establishes the same pair on the frame it just built
-        // before binding the arguments and calling `init_cells`.  This
-        // constructor is both halves fused, so one pair covers them.  The
-        // hint precedes the globals store, as `__init__` does.
-        let mut frame = majit_metainterp::jit::hint_fresh_virtualizable(
-            majit_metainterp::jit::hint_access_directly(frame),
-        );
-        {
-            // This constructor still holds an unboxed stack `PyFrame`, not a
-            // GCREF. A collection forwards `_roots`, not the native field, so
-            // `FrameLocalsRoot` keeps the interior `locals_cells_stack_w` slot
-            // (`register_frame_locals_slot`) for the span; the frame object
-            // cannot be pinned until `FrameBox::new`.
-            let _locals_root = FrameLocalsRoot::new(&mut frame);
-            if frame_stores_global {
-                if let Err(err) = frame.set_w_globals(_roots.get(root_base + 1)) {
-                    drop(_locals_root);
-                    // GC-owned locals must not run `Drop::free_owned_contents`
-                    // (`FrameBox::new`).
-                    std::mem::forget(frame);
-                    return Err(err);
-                }
-            }
-            // This constructor bypasses `initialize_frame_scopes`, so apply the
-            // scope binding it would have done.  `FunctionType(co, globals)` over
-            // a module-level code object arrives here, and without the binding its
-            // `STORE_NAME`s land in a throwaway mapping instead of `globals`.
-            if let Err(err) = frame.bind_unoptimized_locals_scope(_roots.get(root_base)) {
-                drop(_locals_root);
-                std::mem::forget(frame);
-                return Err(err);
-            }
-            frame.init_cells();
-        }
-        // `bind_unoptimized_locals_scope` allocates the class-body mapping, and
-        // this aggregate's fields are native copies no collection rewrites.
-        // Store through a pointer so the write is not a non-deref
-        // virtualizable-field projection (`vable_projection_census` allows
-        // those only on `FrameBox::new`).
-        unsafe {
-            store_locals_cells_stack_w(&mut frame, _roots.get(locals_idx) as *mut FixedObjectArray);
-        }
-        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-            std::mem::forget(frame);
+            w_builtin: PY_NULL,
+        })
+    }
+
+    /// The frame of an inlined call that a guard failure rebuilds.
+    ///
+    /// `resume.py` `VirtualInfo.allocate`, then `setfields`: the object and its
+    /// locals array are allocated and no constructor runs. The caller stores
+    /// every local, cell and operand from the resume data.
+    #[majit_macros::dont_look_inside]
+    pub fn allocate_for_resume(
+        code: *const (),
+        w_globals: PyObjectRef,
+    ) -> Result<FrameBox, crate::PyError> {
+        let roots = pyre_object::gc_roots::push_roots();
+        let base = roots.pin_roots(&[code as PyObjectRef, w_globals]);
+        let mut frame = Self::instantiate()?;
+        // The compiler `CodeObject` is not a GC object.
+        let code_ref = unsafe { &*(crate::w_code_get_ptr(roots.get(base)) as *const CodeObject) };
+        let stackstart = code_ref.varnames.len() + ncells(code_ref);
+        let size = stackstart + code_ref.max_stackdepth as usize;
+        let array = unsafe { alloc_frame_locals_array_clear(size as i64) };
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && array.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let frame_ptr = frame.as_mut_ptr();
+        pyre_object::gc_hook::try_gc_write_barrier(frame_ptr as pyre_object::gc_hook::GCREF);
+        unsafe {
+            (*frame_ptr).pycode = roots.get(base) as *const ();
+            store_locals_cells_stack_w(frame_ptr, array);
+            (*frame_ptr).valuestackdepth = stackstart;
+        }
+        if unsafe { crate::w_code_frame_stores_global(roots.get(base), roots.get(base + 1)) } {
+            frame.set_w_globals(roots.get(base + 1))?;
         }
         Ok(frame)
     }
@@ -7672,7 +7537,7 @@ pub fn createframe_obj(
 ) -> Result<FrameBox, crate::PyError> {
     // `self.FrameClass(self, code, w_globals, outer_func)`: allocate the frame
     // with the class-level defaults of `pyframe.py PyFrame`, then `__init__`.
-    // `FrameBox::new` allocates, so the arguments stay on the root stack
+    // The allocation can collect, so the arguments stay on the root stack
     // across it.
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = _roots.base();
@@ -7680,21 +7545,7 @@ pub fn createframe_obj(
     let _ = _roots.pin_root(w_globals);
     let _ = _roots.pin_root(outer_func.unwrap_or(PY_NULL));
     let _ = _roots.pin_root(execution_context as PyObjectRef);
-    let mut frame = FrameBox::new(PyFrame {
-        ob_header: frame_ob_header(),
-        pycode: std::ptr::null(),
-        locals_cells_stack_w: std::ptr::null_mut(),
-        valuestackdepth: 0,
-        last_instr: -1,
-        flags: 0,
-        failed_attr_cleanup: 0,
-        debugdata: std::ptr::null_mut(),
-        vable_token: 0,
-        f_generator_wref: PY_NULL,
-        w_yielding_from: PY_NULL,
-        f_backref: std::ptr::null_mut(),
-        w_builtin: PY_NULL,
-    })?;
+    let mut frame = PyFrame::instantiate()?;
     frame.__init__(
         _roots.get(root_base) as *const (),
         _roots.get(root_base + 1),

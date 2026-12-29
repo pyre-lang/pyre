@@ -1611,7 +1611,6 @@ two-phase-annotate-skipped	pyre_interpreter::pyframe::<Impl>::set_w_globals
 two-phase-annotate-skipped	pyre_interpreter::pyframe::<Impl>::set_w_globals__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::pyframe::<Impl>::setdictscope__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::pyframe::<Impl>::try_createframe
-two-phase-annotate-skipped	pyre_interpreter::pyframe::<Impl>::try_new_for_call_with_closure_and_globals_obj
 two-phase-annotate-skipped	pyre_interpreter::pyframe::__majit_wrap_descr_typecheck_fdel_f_trace
 two-phase-annotate-skipped	pyre_interpreter::pyframe::__majit_wrap_descr_typecheck_fget_getdictscope
 two-phase-annotate-skipped	pyre_interpreter::pyframe::__majit_wrap_descr_typecheck_fset_f_lineno

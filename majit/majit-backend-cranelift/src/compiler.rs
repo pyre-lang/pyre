@@ -3687,12 +3687,7 @@ fn call_assembler_guard_failure_inner(
     // paths (bridge always raises via compile_trace's "raises in case
     // it works", blackhole always raises via JitException). Dynasm's
     // `call_assembler_helper_trampoline` mirrors this: blackhole result
-    // OR 0, no force_fn. The previous force_fn fallback created a new
-    // PyFrame with empty locals via PyFrame::new_for_call(code, &[], ...)
-    // in jit_force_callee_frame, which left locals_w[0] uninitialized;
-    // when portal_runner re-entered the JIT via try_function_entry_jit,
-    // the stale `n` value drove the self-recursive CA into an unbounded
-    // loop, blowing the shadow stack (see fib_recursive_plan_2026_04_20).
+    // OR 0, no force_fn.
     // Dynasm's call_assembler_helper_trampoline (majit-backend-dynasm/src/lib.rs)
     // passes the raw deadframe values as BOTH fail_values AND
     // raw_deadframe to bh_fn. blackhole_resume_via_rd_numb

@@ -363,7 +363,7 @@ fn walk_frame_state_cell(
             }
         }
         // FrameBox frames are currently nonmoving, but the owning reference
-        // is still a GC edge (call_jit.rs walk_jit_callee_frame_roots_area).
+        // is still a GC edge.
         let mut frame = GcRef(shadow.concrete_frame);
         visitor(&mut frame);
         shadow.concrete_frame = frame.0;

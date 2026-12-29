@@ -1993,7 +1993,7 @@ fn make_user_call_frame(
 /// native graph as well: none of its argument-matching or frame-construction
 /// temporaries are live while the recursive evaluator runs.
 #[inline(never)]
-fn prepare_user_call(
+pub fn prepare_user_call(
     execution_context: *const crate::PyExecutionContext,
     mut callable: PyObjectRef,
     args: &[PyObjectRef],
@@ -2891,8 +2891,8 @@ fn parse_into_fresh_frame(
     pyre_object::gc_roots::normalize_roots(args_gc_slot, 8);
     // `funcrun_obj` owns this frame as a `FrameBox`
     // (`try_gc_alloc_young_nonmoving_raw`); the body is immobile.
-    // `locals_cells_stack_w` is a nursery GcArray (`createframe_obj`
-    // `NurseryGc` / `try_gc_alloc`) and moves. `parse_into_scope`
+    // `locals_cells_stack_w` is a nursery GcArray (`PyFrame::__init__`
+    // `alloc_frame_locals_array_clear`) and moves. `parse_into_scope`
     // allocates (`_match_signature` `space.newdict(kwargs=True)`).
     // Pin the array as a livevar and reload it for that call
     // (`framework.py` `push_roots` / `pop_roots`). The getfield that
@@ -7106,6 +7106,75 @@ result = f()
 
 /// `descr_call` / `get_and_call_args` binds a non-Function `__init__` through
 /// `space.get` and then calls it with the original constructor `__args__`.
+#[cfg(test)]
+mod prepare_user_call_tests {
+    use pyre_object::{PyObjectRef, w_int_get_value, w_int_new};
+
+    /// Run `source` and return its global `f`.
+    fn define_f(source: &str) -> PyObjectRef {
+        crate::test_hooks::install_hash_hook();
+        let code = crate::compile_exec(source).expect("compile");
+        let mut frame = crate::pyframe::PyFrame::new(code).expect("frame allocation");
+        frame.execute_frame(None).expect("define f");
+        unsafe { pyre_object::w_dict_getitem_str(frame.get_w_globals(), "f") }.expect("f")
+    }
+
+    fn prepare(
+        w_f: PyObjectRef,
+        args: &[PyObjectRef],
+    ) -> Result<crate::pyframe::FrameBox, crate::PyError> {
+        super::prepare_user_call(super::getexecutioncontext(), w_f, args, false)
+    }
+
+    /// A mismatch between the arguments and the signature is the call's
+    /// TypeError, not a frame with unbound locals.
+    #[test]
+    fn argument_mismatch_raises_and_creates_no_frame() {
+        let roots = pyre_object::gc_roots::push_roots();
+        let f = roots.pin_roots(&[define_f("def f(a, b, c=30): pass")]);
+        let one = || w_int_new(1);
+
+        for (args, message) in [
+            (
+                &[one()][..],
+                "f() missing 1 required positional argument: 'b'",
+            ),
+            (
+                &[one(), one(), one(), one()][..],
+                "f() takes from 2 to 3 positional arguments but 4 were given",
+            ),
+        ] {
+            let error = prepare(roots.get(f), args)
+                .err()
+                .expect("the mismatch must raise");
+            assert_eq!(error.kind, crate::PyErrorKind::TypeError);
+            assert_eq!(error.message_text(), message);
+        }
+
+        let callee = prepare(roots.get(f), &[one(), w_int_new(2)]).expect("frame");
+        let locals: Vec<i64> = (0..3)
+            .map(|i| unsafe { w_int_get_value(crate::locals_w!(callee)[i]) })
+            .collect();
+        assert_eq!(locals, [1, 2, 30]);
+    }
+
+    /// The free variables of the callee are the cells of its closure.
+    #[test]
+    fn the_callee_frame_takes_the_closure_of_the_function() {
+        let roots = pyre_object::gc_roots::push_roots();
+        let f = roots.pin_roots(&[define_f(
+            "def outer(n):\n    def f(a): return a + n\n    return f\nf = outer(40)",
+        )]);
+
+        let callee = prepare(roots.get(f), &[w_int_new(2)]).expect("frame");
+        let freevar = crate::locals_w!(callee)[1];
+        let closure = unsafe { crate::function_get_closure(roots.get(f)) };
+        let cell = unsafe { crate::function::function_list_getitem(closure, 0) };
+        assert!(!cell.is_null());
+        assert_eq!(freevar, cell);
+    }
+}
+
 #[cfg(test)]
 mod descr_call_get_and_call_args_tests {
     #[test]

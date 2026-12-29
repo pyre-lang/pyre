@@ -896,9 +896,8 @@ fn compute_portal_jitcode_index() -> Option<usize> {
 /// per-driver path resolver, use [`portal_jitcode_for_key`]. Returns `None`
 /// when driver index 0 is absent from the compiled metadata.
 ///
-/// Trace-side user-function calls (`callee_frame_helper`,
-/// `jit_create_callee_frame_*`, `jit_force_callee_frame`) route through
-/// this accessor instead of emitting runtime per-CodeObject jitcodes.
+/// Trace-side user-function calls route through this accessor instead of
+/// emitting runtime per-CodeObject jitcodes.
 /// The orthodox model treats every user CodeObject as the portal's
 /// `pycode` input argument and reuses the single portal JitCode for
 /// every call — see RPython `pypy/module/pypyjit/interp_jit.py

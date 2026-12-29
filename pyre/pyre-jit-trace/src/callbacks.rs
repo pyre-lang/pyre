@@ -5,7 +5,6 @@
 //! pyre-jit-trace calls them through this table.
 
 use pyre_interpreter::CodeObject;
-use pyre_object::PyObjectRef;
 use std::sync::OnceLock;
 
 /// Callback table populated by pyre-jit at initialization.
@@ -13,18 +12,6 @@ use std::sync::OnceLock;
 /// All function pointers are `extern "C"` JIT helpers from `call_jit.rs`
 /// and eval.rs driver access.
 pub struct CallJitCallbacks {
-    // call_jit.rs helpers
-    pub callee_frame_helper: fn(usize) -> Option<*const ()>,
-    pub recursive_force_cache_safe: fn(PyObjectRef) -> bool,
-    pub jit_drop_callee_frame: *const (),
-    pub jit_force_callee_frame: *const (),
-    pub jit_force_recursive_call_1: *const (),
-    pub jit_force_recursive_call_argraw_boxed_1: *const (),
-    pub jit_force_self_recursive_call_argraw_boxed_1: *const (),
-    pub jit_create_callee_frame_1: *const (),
-    pub jit_create_callee_frame_1_raw_int: *const (),
-    pub jit_create_self_recursive_callee_frame_1: *const (),
-    pub jit_create_self_recursive_callee_frame_1_raw_int: *const (),
     // eval.rs driver access (opaque pointer to JitDriverPair)
     pub driver_pair: fn() -> *const u8,
     /// codewriter.py:make_jitcodes parity: build the majit JitCode for

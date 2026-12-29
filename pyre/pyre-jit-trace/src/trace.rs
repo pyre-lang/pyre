@@ -1095,20 +1095,13 @@ fn try_commit_midbody_abort_inner(
     // No positional seed: `baseobjspace.py createframe` leaves locals
     // `[None] * size`; every varname slot is rewritten from `live_locals`
     // just below.
-    let frame = match pyre_interpreter::PyFrame::try_new_for_call_with_closure_and_globals_obj(
+    // The capture admits only a callee without cellvars, freevars or closure.
+    let mut frame = match pyre_interpreter::pyframe::createframe_obj(
         w_code as *const (),
         w_globals,
         ec,
-        pyre_object::PY_NULL,
-        pyre_interpreter::pyframe::FrameLocalsArrayAllocation::NurseryGc,
+        None,
     ) {
-        Ok(frame) => frame,
-        Err(err) => {
-            set_walk_end_propagated_exception(err);
-            return Err(MidBodyDecline::BeforeRun("callee frame allocation failed"));
-        }
-    };
-    let mut frame = match pyre_interpreter::pyframe::FrameBox::new(frame) {
         Ok(frame) => frame,
         Err(err) => {
             set_walk_end_propagated_exception(err);

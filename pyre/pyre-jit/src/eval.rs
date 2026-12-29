@@ -3155,9 +3155,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     // generator / JIT-callee `FrameBox` frames (`FrameBox::new` via
     // `try_gc_alloc_stable`, whose locals array is a stationary
     // `std::alloc` block).  The custom trace's regime split
-    // (`try_gc_owns_object`) is only the in-place walk.  A callee frame the
-    // JIT is still running is additionally kept reachable by
-    // `walk_jit_callee_frame_roots`, since it sits on no frame chain.
+    // (`try_gc_owns_object`) is only the in-place walk.
     //
     // Frame-owned locals arrays, debug data, and block-stack nodes are all
     // GC-managed.  The collector reclaims them with the frame once it is
@@ -6760,11 +6758,6 @@ fn register_thread_root_areas() {
             pyre_interpreter::module::signal::interp_signal::capture_signal_handler_root_area(),
             "signal_handler",
         );
-        register(
-            jit_callee_frame_root_walker_area,
-            crate::call_jit::capture_jit_callee_frame_root_area(),
-            "jit_callee_frame",
-        );
     }
 }
 
@@ -8051,13 +8044,6 @@ unsafe fn signal_handler_root_walker_area(
     }
 }
 
-unsafe fn jit_callee_frame_root_walker_area(
-    data: *const (),
-    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
-) {
-    unsafe { crate::call_jit::walk_jit_callee_frame_roots_area(data, visitor) };
-}
-
 fn visit_pyobject_root(
     slot: &mut pyre_object::PyObjectRef,
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
@@ -9015,44 +9001,6 @@ fn init_callbacks() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let cb = Box::leak(Box::new(CallJitCallbacks {
-            callee_frame_helper: crate::call_jit::callee_frame_helper,
-            recursive_force_cache_safe: crate::call_jit::recursive_force_cache_safe,
-            jit_drop_callee_frame: pyre_interpreter::residual_word_addr!(
-                1,
-                crate::call_jit::jit_drop_callee_frame,
-            ),
-            jit_force_callee_frame: pyre_interpreter::residual_word_addr!(
-                1,
-                crate::call_jit::jit_force_callee_frame,
-            ),
-            jit_force_recursive_call_1: pyre_interpreter::residual_word_addr!(
-                3,
-                crate::call_jit::jit_force_recursive_call_1,
-            ),
-            jit_force_recursive_call_argraw_boxed_1: pyre_interpreter::residual_word_addr!(
-                3,
-                crate::call_jit::jit_force_recursive_call_argraw_boxed_1,
-            ),
-            jit_force_self_recursive_call_argraw_boxed_1: pyre_interpreter::residual_word_addr!(
-                2,
-                crate::call_jit::jit_force_self_recursive_call_argraw_boxed_1,
-            ),
-            jit_create_callee_frame_1: pyre_interpreter::residual_word_addr!(
-                3,
-                crate::call_jit::jit_create_callee_frame_1,
-            ),
-            jit_create_callee_frame_1_raw_int: pyre_interpreter::residual_word_addr!(
-                3,
-                crate::call_jit::jit_create_callee_frame_1_raw_int,
-            ),
-            jit_create_self_recursive_callee_frame_1: pyre_interpreter::residual_word_addr!(
-                2,
-                crate::call_jit::jit_create_self_recursive_callee_frame_1,
-            ),
-            jit_create_self_recursive_callee_frame_1_raw_int: pyre_interpreter::residual_word_addr!(
-                2,
-                crate::call_jit::jit_create_self_recursive_callee_frame_1_raw_int,
-            ),
             driver_pair: || std::ptr::from_ref(driver_pair()).cast(),
             ensure_majit_jitcode: |code, w_code| {
                 if !code.is_null() {

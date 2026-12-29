@@ -32,7 +32,6 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[&str] = &[
     "pyre_interpreter::pyframe::{FrameBox}::new_placed",
     "pyre_interpreter::pyframe::{FrameBox}::new_malloc_typed",
-    "pyre_interpreter::pyframe::{PyFrame}::try_new_for_call_with_closure_and_globals_obj",
 ];
 
 const CORPUS_FILES: &[&str] = &[

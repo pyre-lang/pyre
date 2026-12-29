@@ -102,13 +102,6 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // `pyopcode.py UNPACK_SEQUENCE` pushes through `pyframe.py
     // pushrevvalues`, `@jit.unroll_safe`.
     ("opcode_unpack_sequence", "pyframe.py pushrevvalues"),
-    // The frame builders `function.py _flat_pycall` fills: the argument copy
-    // and cell setup of `pyframe.py initialize_frame_scopes`, both
-    // `@jit.unroll_safe`, over a code object's constant counts.
-    (
-        "try_new_for_call_with_closure_and_globals_obj",
-        "pyframe.py initialize_frame_scopes",
-    ),
     // `function.py _flat_pycall` is `@jit.unroll_safe`: the user-function
     // frame builder copies the call site's constant argument count.
     ("make_user_call_frame", "function.py _flat_pycall"),
