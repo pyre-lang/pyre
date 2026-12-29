@@ -216,9 +216,6 @@ expect_type_error(lambda: [])
 expect_type_error(lambda: {})
 expect_type_error(lambda: ())
 
-print("OK")
-
-
 # A proxy's own fields are not attributes, and `object`'s setattr / delattr act
 # on the proxy itself, never on its referent.
 class Target:
@@ -276,3 +273,5 @@ class OwnDelattr:
 for cls in (GenericSetattr, OwnSetattr, OwnDelattr):
     print(own_attribute(setattr, cls(), "x", 1))
     print(own_attribute(delattr, cls(), "x"))
+
+print("OK")
