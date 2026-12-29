@@ -2459,7 +2459,36 @@ impl<'a> Lowering<'a> {
         });
     }
 
+    /// Leaves of the by-value struct `nested` that a copy moves.
+    ///
+    /// `llmemory.py` `_reccopy` moves every field of the `Struct`. A struct
+    /// whose layout is unknown has no complete list, so the graph is declined.
+    fn by_value_struct_leaves(
+        &self,
+        nested: &TypeDecl,
+        instantiated: &TyRef,
+    ) -> Result<Vec<crate::model::InlineLeaf>, LowerError> {
+        collect_by_value_struct_leaves(
+            nested,
+            instantiated,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )
+        .ok_or_else(|| {
+            LowerError::Unsupported(format!(
+                "by-value copy of `{}`, whose field layout is unknown",
+                nested.item_meta.name_path_str()
+            ))
+        })
+    }
+
     /// Copy `src`'s by-value leaves into the item `words` names.
+    ///
+    /// Every leaf is read before the first one is written (`llmemory.py`
+    /// `_reccopy_lazy`).
     ///
     /// Reads use the source struct's own leaf descriptors.
     /// `container_path` is the field names from the array ITEM down to
@@ -2477,16 +2506,9 @@ impl<'a> Lowering<'a> {
         instantiated: &TyRef,
         item_owner: Option<&str>,
         container_path: &[String],
-    ) {
-        let leaves = collect_by_value_struct_leaves(
-            nested,
-            instantiated,
-            self.llbc,
-            self.tombstoned_leaves,
-            self.gc_struct_ids,
-            &self.raw_alloc_flavor_structs,
-            self.struct_fields,
-        );
+    ) -> Result<(), LowerError> {
+        let leaves = self.by_value_struct_leaves(nested, instantiated)?;
+        let mut steps = Vec::with_capacity(leaves.len());
         for leaf in leaves {
             let read = self.graph.alloc_value_var();
             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
@@ -2498,6 +2520,9 @@ impl<'a> Lowering<'a> {
                     pure: false,
                 },
             });
+            steps.push((leaf, read));
+        }
+        for (leaf, read) in steps {
             let leaf_path = inline_leaf_path(&leaf);
             let stored_name = interior_access_field_name(container_path, &leaf_path);
             // Recast looks up the leaf on its own struct. The interior
@@ -2524,6 +2549,7 @@ impl<'a> Lowering<'a> {
             field.base_is_deref = Some(true);
             self.push_item_interior_field_write(bb_id, words, field, stored, leaf.ty);
         }
+        Ok(())
     }
 
     /// Declared type of `bare` for a recast (`rdict.py` `recast_key` /
@@ -4495,7 +4521,8 @@ impl<'a> Lowering<'a> {
         None
     }
 
-    /// Copy `src` into `dest` one inner leaf at a time.
+    /// Copy `src` into `dest` one inner leaf at a time: every read, then
+    /// every write (`llmemory.py` `_reccopy_lazy`).
     ///
     /// `src` is the inlined struct value; `dest` is the outer object.
     /// Reads use the inner struct's relative leaf descriptors. A
@@ -4519,25 +4546,11 @@ impl<'a> Lowering<'a> {
         container_field: &FieldDescriptor,
         at_offset_zero: bool,
         from_substruct: bool,
-    ) {
-        let leaves = collect_by_value_struct_leaves(
-            nested,
-            dest_ty,
-            self.llbc,
-            self.tombstoned_leaves,
-            self.gc_struct_ids,
-            &self.raw_alloc_flavor_structs,
-            self.struct_fields,
-        );
+    ) -> Result<(), LowerError> {
+        let leaves = self.by_value_struct_leaves(nested, dest_ty)?;
         let bb_id = self.emit_bb(mir_bb);
+        let mut steps = Vec::with_capacity(leaves.len());
         for leaf in leaves {
-            let cell_slot = leaf.field.name == "value"
-                && leaf.field.owner_root.as_deref().is_some_and(|owner| {
-                    owner == "cell::UnsafeCell"
-                        || owner.ends_with("::UnsafeCell")
-                        || owner == "cell::Cell"
-                        || owner.ends_with("::cell::Cell")
-                });
             let read = self
                 .graph
                 .alloc_value_var_with_type(concretetype_for_field(&leaf.ty));
@@ -4550,6 +4563,16 @@ impl<'a> Lowering<'a> {
                     pure: false,
                 },
             });
+            steps.push((leaf, read));
+        }
+        for (leaf, read) in steps {
+            let cell_slot = leaf.field.name == "value"
+                && leaf.field.owner_root.as_deref().is_some_and(|owner| {
+                    owner == "cell::UnsafeCell"
+                        || owner.ends_with("::UnsafeCell")
+                        || owner == "cell::Cell"
+                        || owner.ends_with("::cell::Cell")
+                });
             let read = field_store_value(read, &leaf.ty);
             let write_field = if cell_slot {
                 container_field.clone()
@@ -4582,6 +4605,7 @@ impl<'a> Lowering<'a> {
                 },
             });
         }
+        Ok(())
     }
 
     /// `container_ty` is the `lltype.Struct` inlined as a `GcArray` ITEM
@@ -4704,16 +4728,7 @@ impl<'a> Lowering<'a> {
         container_field: &FieldDescriptor,
         container_path: &[String],
     ) -> Result<Variable, LowerError> {
-        let llbc = self.llbc;
-        let leaves = collect_by_value_struct_leaves(
-            nested,
-            instantiated,
-            llbc,
-            self.tombstoned_leaves,
-            self.gc_struct_ids,
-            &self.raw_alloc_flavor_structs,
-            self.struct_fields,
-        );
+        let leaves = self.by_value_struct_leaves(nested, instantiated)?;
         // `rptr.py` `InteriorPtrRepr.rtype_getattr`: each leaf is
         // `getinteriorfield(array, index, name)` (`jtransform.py`
         // `rewrite_op_getinteriorfield`). The item word is not a byte

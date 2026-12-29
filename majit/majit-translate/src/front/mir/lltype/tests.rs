@@ -36222,7 +36222,8 @@ fn collect_by_value_struct_leaves_walks_the_whole_finite_nesting() {
         &std::collections::HashSet::new(),
         &std::collections::HashSet::new(),
         None,
-    );
+    )
+    .expect("the layout is known");
     assert_eq!(leaves.len(), 1, "one scalar leaf at the innermost struct");
     let dotted = format!("{}{}", leaves[0].super_path, leaves[0].field.name);
     let expected = format!("{}x", "inner.".repeat(20));
@@ -36234,6 +36235,39 @@ fn collect_by_value_struct_leaves_walks_the_whole_finite_nesting() {
         super::tyref_to_ast_string(&leaves[0].source_ty, &llbc),
         "i64"
     );
+}
+
+/// A struct that stores no field has nothing to copy, so it needs no layout.
+/// One stored field without an offset leaves the list unknown.
+#[test]
+fn collect_by_value_struct_leaves_needs_a_layout_only_for_a_stored_field() {
+    let field = |name: &str, ty: serde_json::Value| serde_json::json!({"name": name, "ty": ty, "attr_info": null});
+    let unit = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": window_empty_generics()}
+    });
+    let llbc = window_llbc(
+        vec![
+            type_decl_struct(0, &["fixture", "Empty"], vec![]),
+            type_decl_struct(1, &["fixture", "Marker"], vec![field("unit", unit)]),
+            type_decl_struct(2, &["fixture", "Word"], vec![field("x", i64_ty())]),
+        ],
+        vec![],
+    );
+    let leaf_count = |id: u64| {
+        super::collect_by_value_struct_leaves(
+            llbc.type_by_id(id).expect("fixture decl"),
+            &TyRef::Other(named_adt(id, vec![]).into()),
+            &llbc,
+            super::no_tombstoned_leaves(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            None,
+        )
+        .map(|leaves| leaves.len())
+    };
+    assert_eq!(leaf_count(0), Some(0));
+    assert_eq!(leaf_count(1), Some(0));
+    assert_eq!(leaf_count(2), None);
 }
 
 /// Instantiated `Result<Pair,()>::Ok` records exact dotted leaf offsets.
@@ -36504,7 +36538,8 @@ fn collect_by_value_struct_leaves_offset_zero_field0_keeps_inner_names() {
         &std::collections::HashSet::new(),
         &std::collections::HashSet::new(),
         None,
-    );
+    )
+    .expect("the layout is known");
     let hash = leaves
         .iter()
         .find(|leaf| leaf.field.name == "hash")
@@ -36564,7 +36599,8 @@ fn collect_by_value_struct_leaves_later_field_stays_dotted() {
         &std::collections::HashSet::new(),
         &std::collections::HashSet::new(),
         None,
-    );
+    )
+    .expect("the layout is known");
     assert!(
         leaves.iter().any(|leaf| leaf.field.name == "key.hash"
             && leaf.field.owner_root.as_deref() == Some("Holder")),

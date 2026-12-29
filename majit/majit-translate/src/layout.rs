@@ -1178,6 +1178,7 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
 
         let (table, procs, object) = ("capi::Table", "capi::Procs", "obj::Object");
+        let view = "capi::View";
         let holder = "obj::Holder";
         let mut reg = StructFieldRegistry::default();
         reg.fields
@@ -1199,8 +1200,14 @@ mod tests {
         );
         reg.raw_word_owners.insert(table.to_string());
         reg.raw_word_owners.insert(procs.to_string());
+        // An immutable GC pointer field does not make a C struct `'gc'`.
+        reg.fields.insert(
+            view.to_string(),
+            vec![FieldRow::named("w_obj", "*mut obj::Object")],
+        );
+        reg.raw_word_owners.insert(view.to_string());
 
-        let known = HashSet::from([table, procs, object, holder].map(str::to_string));
+        let known = HashSet::from([table, procs, object, holder, view].map(str::to_string));
         let provider = HeuristicLayoutProvider::from_struct_fields(
             &provider_pair_fields(&reg),
             &known,
@@ -1246,13 +1253,34 @@ mod tests {
         let raw_flavor = HashSet::from([holder.to_string()]);
         assert!(!reg.instance_points_to_raw_struct(holder, &raw_flavor));
 
+        // The registered layout and the lltype of one STRUCT have one
+        // `_gckind` (`jtransform.py` `rewrite_op_getfield`).
         let mut cc = crate::codewriter::call::CallControl::new();
+        for (owner, gckind) in [
+            (view, GcKind::Raw),
+            (table, GcKind::Raw),
+            (holder, GcKind::Gc),
+        ] {
+            let mut layout = provider.get_struct_layout(owner).unwrap().clone();
+            layout.gckind = reg.layout_gckind(owner, &layout, false, &no_flavor);
+            assert_eq!(layout.gckind, gckind, "{owner}");
+            cc.set_struct_layout(majit_ir::descr::StructId::from_canonical(owner), layout);
+        }
         cc.set_struct_fields(reg);
+        let _ids = crate::test_support::register_struct_ids_serialized(HashMap::from(
+            [view, holder].map(|owner| {
+                let id = majit_ir::descr::StructId::from_canonical(owner);
+                (owner.to_string(), Some(id))
+            }),
+        ));
+        assert_eq!(cc.declared_gckind_for(view), Some(GcKind::Raw));
+        assert_eq!(cc.declared_gckind_for("*mut capi::View"), Some(GcKind::Raw));
+        assert_eq!(cc.declared_gckind_for(holder), Some(GcKind::Gc));
         let (flag, ty, _) = cc.type_flag("*mut capi::Procs", None);
         assert_eq!((flag, ty), address);
         let (flag, _, _) = cc.type_flag("*mut obj::Object", None);
         assert_eq!(flag, majit_ir::descr::ArrayFlag::Pointer);
-        // A bare leaf with no `StructId` may name another module's struct.
+        // A name that no raw declaration has is a GC pointee.
         let (flag, _, _) = cc.type_flag("*mut ZzUnregisteredProcs", None);
         assert_eq!(flag, majit_ir::descr::ArrayFlag::Pointer);
     }

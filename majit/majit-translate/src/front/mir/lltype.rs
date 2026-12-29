@@ -10250,10 +10250,9 @@ pub(crate) fn raw_ptr_pointee_is_non_adt_spelling(ptr_ty: &str, pointee: &str) -
                 | "bool"
                 | "char"
                 | "()"
-                | "c_void"
         )
         || pointee.ends_with("::CCHARP")
-        || pointee.ends_with("::c_void")
+        || crate::annotator::bookkeeper::is_c_void_leaf_spelling(pointee)
 }
 
 /// Reconstructs [`tyref_niche_option_gc_payload_spelling`] from a
@@ -10306,9 +10305,8 @@ pub(crate) fn is_niche_option_gc_payload_spelling(
             | "bool"
             | "char"
             | "()"
-            | "c_void"
     ) || pointee.ends_with("::CCHARP")
-        || pointee.ends_with("::c_void")
+        || crate::annotator::bookkeeper::is_c_void_leaf_spelling(pointee)
         || pointee.starts_with("NonZero")
         || pointee.contains("::NonZero")
         || majit_ir::descr::is_list_container_spelling(inner)
@@ -11891,7 +11889,9 @@ fn type_decl_size_align(td: &TypeDecl, llbc: &Llbc) -> Option<(u64, u64)> {
 /// `Transformer.zero_contents` use the inner struct's descr on the outer
 /// object); a later nested field (whatever its ABI offset) or a field 0
 /// that moved off offset 0 spells the remaining path on `td`. A field
-/// whose Charon offset, size or alignment is unknown yields no leaves.
+/// whose Charon offset, size or alignment is unknown makes the whole
+/// answer `None`: a copy that skipped it would lose the field. A struct with
+/// no stored field has an empty list.
 /// Pair-field (`pair_len_field_name`) leaves of a nested struct go
 /// through the same composition.
 pub(in crate::front::mir) fn collect_by_value_struct_leaves(
@@ -11902,7 +11902,7 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
-) -> Vec<InlineLeaf> {
+) -> Option<Vec<InlineLeaf>> {
     fn walk(
         td: &TypeDecl,
         instantiated: &TyRef,
@@ -11915,12 +11915,6 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
         let TypeDeclKind::Struct(fields) = &td.kind else {
             return None;
         };
-        // A `repr(transparent)` wrapper has field offsets but may omit
-        // size/align (`transparent_unique_field_decl`); `heaptracker.all_fielddescrs`
-        // still walks the instantiated payload. Ordinary structs stay fail-closed.
-        if !td.is_repr_transparent() {
-            type_decl_size_align(td, llbc)?;
-        }
         let (owner_root, owner_id) = struct_copy_owner_keys(td, tombstoned);
         let owner_node = tyref_node(instantiated, llbc).and_then(|n| strip_ty_wrappers(n, llbc));
         let transparent_payload_idx =
@@ -11940,10 +11934,13 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
                 continue;
             }
             // `repr(transparent)`: the unique non-ZST field shares the wrapper's
-            // address, so its offset is 0 even when Charon records no layout.
+            // address, so its offset is 0 even when Charon records no layout
+            // (`transparent_unique_field_decl`). Any other struct needs its
+            // size, alignment and offsets once it stores a field.
             let field_offset = if td.is_repr_transparent() {
                 0
             } else {
+                type_decl_size_align(td, llbc)?;
                 type_decl_struct_field_offset(td, llbc, i)?
             };
             if tyref_pair_field_kind(&field_ty, llbc).is_some() {
@@ -12112,7 +12109,6 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
         raw_alloc_flavor_structs,
         struct_fields,
     )
-    .unwrap_or_default()
 }
 
 /// One inlined by-value struct payload on a reference-enum variant.
@@ -12170,6 +12166,7 @@ fn struct_decl_has_gc_pointer_leaf(
         None,
     )
     .iter()
+    .flatten()
     .any(|leaf| {
         inline_leaf_holds_gc_pointer(
             leaf,
@@ -12292,7 +12289,7 @@ pub(in crate::front::mir) fn expand_inline_field(
                     }
                 }
                 let (size, align) = type_decl_size_align(nested, llbc).unwrap_or((0, 0));
-                let leaves = collect_by_value_struct_leaves(
+                let Some(leaves) = collect_by_value_struct_leaves(
                     nested,
                     &spec.payload_ty,
                     llbc,
@@ -12300,7 +12297,9 @@ pub(in crate::front::mir) fn expand_inline_field(
                     gc_struct_ids,
                     raw_alloc_flavor_structs,
                     struct_fields,
-                );
+                ) else {
+                    return crate::model::InlineFieldShape::Unknown;
+                };
                 if leaves.is_empty() {
                     return crate::model::InlineFieldShape::NotInline;
                 }
@@ -12429,7 +12428,7 @@ pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
             });
             let owner_id = struct_id_for_type_decl(td);
             let owner_is_gc = struct_id_is_declared_gc(gc_struct_ids, owner_id, owner);
-            let leaves = collect_by_value_struct_leaves(
+            let Some(leaves) = collect_by_value_struct_leaves(
                 nested,
                 field_ty,
                 llbc,
@@ -12437,7 +12436,9 @@ pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
                 gc_struct_ids,
                 raw_alloc_flavor_structs,
                 struct_fields,
-            );
+            ) else {
+                return crate::model::InlineFieldShape::Unknown;
+            };
             // Missing nested size/align is fail-closed, except a generic
             // instantiation already published by
             // `register_foreign_generic_struct_instantiation_rows`: the
@@ -16479,8 +16480,7 @@ fn type_node_is_c_void(node: &serde_json::Value, llbc: &Llbc) -> bool {
     adt_node_def_id(node)
         .and_then(|id| llbc.type_by_id(id))
         .is_some_and(|td| {
-            let path = td.item_meta.name_path_str();
-            path == "c_void" || path.ends_with("::c_void")
+            crate::annotator::bookkeeper::is_c_void_leaf_spelling(td.item_meta.name_path_str())
         })
 }
 
@@ -25065,26 +25065,32 @@ pub(in crate::front::mir) fn render_adt_type_args<'a>(
 
 /// Drop the default allocator and hasher of a standard container.
 ///
-/// The allocator is the last type parameter of `Vec<T, A>`, `Box<T, A>` and
-/// `HashMap<K, V, S, A>`, and the hasher the one before it, or the last one of
-/// a declaration without an allocator. The same type in another position, or
-/// as the argument of any other declaration, tells two types apart
-/// (`lltype.py` `LowLevelType.__eq__`).
+/// The declaration names the two parameters: `Vec<T, A>`,
+/// `HashMap<K, V, S, A>`. The same type in another position, or as the
+/// argument of any other declaration, tells two types apart (`lltype.py`
+/// `LowLevelType.__eq__`).
 fn drop_std_default_args(
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &Llbc,
     args: &mut Vec<String>,
 ) {
-    let std_container = type_decl_ref_adt_id(adt)
-        .and_then(|id| llbc.type_by_id(id))
-        .and_then(|td| td.item_meta.name_path_str().split_once("::"))
-        .is_some_and(|(root, _)| matches!(root, "alloc" | "std" | "hashbrown"));
-    if !std_container {
+    let Some(td) = type_decl_ref_adt_id(adt).and_then(|id| llbc.type_by_id(id)) else {
+        return;
+    };
+    let root = td.item_meta.name_path_str().split("::").next();
+    if !matches!(root, Some("alloc" | "std")) {
         return;
     }
-    for default in ["alloc::alloc::Global", "std::hash::random::RandomState"] {
-        if args.len() > 1 {
-            args.pop_if(|last| last == default);
+    let mut slots = [
+        (td.param_counts.allocator, "alloc::alloc::Global"),
+        (td.param_counts.hasher, "std::hash::random::RandomState"),
+    ];
+    slots.sort_unstable_by_key(|(slot, _)| std::cmp::Reverse(*slot));
+    for (slot, default) in slots {
+        if let Some(slot) = slot
+            && args.get(slot).is_some_and(|arg| arg == default)
+        {
+            args.remove(slot);
         }
     }
 }

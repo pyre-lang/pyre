@@ -984,7 +984,9 @@ pub(crate) fn raw_pointer_lltype(
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
     use crate::translator::rtyper::lltypesystem::lltype::GcKind;
 
-    let registry = registry?;
+    // `void *` is one type with or without declarations.
+    let undeclared = crate::front::StructFieldRegistry::default();
+    let registry = registry.unwrap_or(&undeclared);
     let pointer = crate::front::typestr::borrowed_pointer_word(pointer);
     let pointee = pointer
         .strip_prefix("*mut ")
@@ -2060,7 +2062,9 @@ fn field_spelling_lltype(
             return crate::translator::rtyper::lltypesystem::rffi::CCHARP.clone();
         }
         // `rffi.py` `VOIDP` / `VOIDPP`: a `void *` field is the same `Ptr`
-        // that a null or a cast of that type carries.
+        // that a null or a cast of that type carries. `*const c_void` is
+        // `VOIDP` too: Rust coerces `*mut T` to `*const T` without a cast,
+        // and `CONST_VOIDP` differs only in how C renders it.
         if is_c_void_leaf_spelling(&pointee) {
             return crate::translator::rtyper::lltypesystem::rffi::VOIDP.clone();
         }
@@ -3197,15 +3201,25 @@ fn lookup_immutable_fields_identity<'a>(
     None
 }
 
-/// Pointer-free `c_void` / `core::ffi::c_void` leaf (`rffi.py` VOIDP
-/// pointee). A VOIDPP spelling still ends with `::c_void` after one
-/// `*mut` peel.
+/// Pointer-free `c_void` (`rffi.py` VOIDP pointee): a full path that `core`,
+/// `std` or `libc` gives it, or that path without its crate
+/// (`strip_crate_prefix`), which field rows and class roots hold. A type of
+/// another module named `c_void` is that type. A VOIDPP spelling still holds
+/// a pointer after one `*mut` peel.
 pub(crate) fn is_c_void_leaf_spelling(ty: &str) -> bool {
-    let t = ty.trim();
-    if t.contains('*') {
-        return false;
-    }
-    t == "c_void" || t.ends_with("::c_void")
+    const PATHS: [&str; 4] = [
+        "core::ffi::c_void",
+        "std::ffi::c_void",
+        "std::os::raw::c_void",
+        "libc::c_void",
+    ];
+    let ty = ty.trim();
+    PATHS.iter().any(|path| {
+        ty == *path
+            || path
+                .split_once("::")
+                .is_some_and(|(_crate, rest)| ty == rest)
+    })
 }
 
 impl Bookkeeper {
@@ -9104,7 +9118,14 @@ impl Bookkeeper {
         // `jtransform.rewrite_op_getfield` `_gckind=='raw'` → getfield_raw;
         // `rewrite_op_getsubstruct` → int_add(ptr, ofs).
         // A Rust-repr aggregate is `rclass.py` `getinstancerepr` (default gc).
-        if let Some(s_ptr) = self.raw_struct_ptr_annotation(named_root.as_ref()) {
+        // The type arguments are part of the `Struct` (`lltype.py`
+        // `LowLevelType.__eq__`), as they are for a `Vec` item.
+        let raw_root = if spelled_instantiation_is_template(stripped) {
+            named_root.as_ref()
+        } else {
+            stripped
+        };
+        if let Some(s_ptr) = self.raw_struct_ptr_annotation(raw_root) {
             return s_ptr;
         }
         // `rordereddict.py` `DICTENTRY` is `lltype.py` `Struct` inlined in
@@ -18972,6 +18993,8 @@ mod tests {
             "*mut core::ffi::c_void",
             "*const core::ffi::c_void",
             "*mut std::ffi::c_void",
+            "*mut ffi::c_void",
+            "*mut os::raw::c_void",
             "VOIDP",
         ] {
             assert_eq!(
@@ -18981,7 +19004,13 @@ mod tests {
             );
         }
         let want_voidpp = lltype_to_annotation((*VOIDPP).clone());
-        for spelling in ["*mut *mut c_void", "*mut *mut core::ffi::c_void", "VOIDPP"] {
+        for spelling in [
+            "*mut *mut c_void",
+            "*mut *mut core::ffi::c_void",
+            "*mut *mut ffi::c_void",
+            "*mut *mut os::raw::c_void",
+            "VOIDPP",
+        ] {
             assert_eq!(
                 bk.project_struct_field_type(spelling),
                 want_voidpp,

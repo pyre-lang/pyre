@@ -7217,18 +7217,18 @@ fn two_phase_outcome_in(
         &program.exact_layouts,
         &provider,
     ) {
-        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
         let mut layout = entry.layout;
         let declared_gc = crate::front::mir::struct_id_is_declared_gc(
             &program.struct_fields.gc_struct_ids,
             entry.sid,
             &entry.spelling,
         );
-        layout.gckind = if declared_gc || layout.holds_gc_pointer() {
-            GcKind::Gc
-        } else {
-            GcKind::Raw
-        };
+        layout.gckind = program.struct_fields.layout_gckind(
+            &entry.spelling,
+            &layout,
+            declared_gc,
+            &program.raw_alloc_flavor_structs,
+        );
         layouts.set_struct_layout(entry.sid, layout);
     }
     registry.set_struct_layouts(layouts.struct_layouts_handle());
@@ -101500,6 +101500,7 @@ fn transparent_fat_rawptr_keeps_aggregate_copy() {
             .expect("fat wrapper stays an inlined struct");
         assert_eq!(decl.item_meta.name_path_str(), path);
         super::collect_by_value_struct_leaves(decl, ty, &llbc, tomb, &gc, &raw, None)
+            .expect("the layout is known")
             .into_iter()
             .map(|leaf| leaf.field.name)
             .collect::<Vec<_>>()
@@ -101606,7 +101607,8 @@ fn transparent_generic_wrapper_by_value_struct_leaves_are_payload() {
         &gc_struct_ids,
         &raw_alloc,
         None,
-    );
+    )
+    .expect("the layout is known");
     assert_eq!(
         src_leaves
             .iter()
@@ -101622,7 +101624,8 @@ fn transparent_generic_wrapper_by_value_struct_leaves_are_payload() {
         &gc_struct_ids,
         &raw_alloc,
         None,
-    );
+    )
+    .expect("the layout is known");
     assert_eq!(
         dest_leaves
             .iter()
@@ -101988,14 +101991,19 @@ fn dictentry_transparent_rawptr_key_row_is_inner_pointer() {
 /// `emit_inlined_struct_leaf_copy` / `nest_inline_leaf` keep the
 /// inner leaf names (`hash`, `obj`) and the key's owner. A decl that
 /// is not `repr(C)` still spells `key.hash` / `key.obj`.
+/// A key whose own layout is unknown has no list of leaves, and the store
+/// declines the graph.
 #[test]
 fn dictentry_repr_c_by_value_key_store_keeps_inline_leaves() {
-    fn lower_key_store(repr_algo: &str) -> FunctionGraph {
+    fn lower_key_store(
+        repr_algo: &str,
+        key_layout: bool,
+    ) -> Result<FunctionGraph, crate::front::mir::LowerError> {
         let i64_ty = interior_i64();
         let raw_u8 = interior_raw_mut(interior_u8());
         // `type_by_id` indexes `type_decls` by position, so these
         // `def_id`s are the vector slots.
-        let key = interior_struct(
+        let mut key = interior_struct(
             0,
             &["fixture", "TwoFieldKey"],
             &[("hash", i64_ty), ("obj", raw_u8.clone())],
@@ -102003,6 +102011,9 @@ fn dictentry_repr_c_by_value_key_store_keeps_inline_leaves() {
             &[0, 8],
             false,
         );
+        if !key_layout {
+            key["layout"] = serde_json::json!([]);
+        }
         let tv0 = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
         let tv1 = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
         let entry = serde_json::json!({
@@ -102051,7 +102062,7 @@ fn dictentry_repr_c_by_value_key_store_keeps_inline_leaves() {
             )],
         );
         let llbc = llbc_with_types("fixture", vec![key, entry], vec![caller]);
-        lower_interior(&llbc, "store_key")
+        crate::test_support::lower_function(&llbc, "store_key")
     }
 
     let writes = |graph: &FunctionGraph| -> Vec<(String, Option<String>)> {
@@ -102066,7 +102077,25 @@ fn dictentry_repr_c_by_value_key_store_keeps_inline_leaves() {
             .collect()
     };
 
-    let c_graph = lower_key_store("C");
+    let c_graph = lower_key_store("C", true).expect("store of a known key");
+    let c_accesses: Vec<(bool, &str)> = graph_ops(&c_graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => Some((false, field.name.as_str())),
+            OpKind::FieldWrite { field, .. } => Some((true, field.name.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        c_accesses,
+        [
+            (false, "hash"),
+            (false, "obj"),
+            (true, "hash"),
+            (true, "obj")
+        ],
+        "every read comes before the first write"
+    );
     let c_writes = writes(&c_graph);
     let c_names: Vec<&str> = c_writes.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -102083,13 +102112,19 @@ fn dictentry_repr_c_by_value_key_store_keeps_inline_leaves() {
         );
     }
 
-    let rust_graph = lower_key_store("Rust");
+    let rust_graph = lower_key_store("Rust", true).expect("store of a known key");
     let rust_writes = writes(&rust_graph);
     let rust_names: Vec<&str> = rust_writes.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
         rust_names,
         ["key.hash", "key.obj"],
         "unknown layout still dots the container field; writes={rust_writes:?}"
+    );
+
+    let unknown = lower_key_store("C", false).map(|graph| writes(&graph));
+    assert!(
+        matches!(&unknown, Err(crate::front::mir::LowerError::Unsupported(why)) if why.contains("TwoFieldKey")),
+        "a store that cannot list the fields must not vanish: {unknown:?}"
     );
 }
 
@@ -105447,7 +105482,8 @@ fn later_by_value_field_at_abi_offset_zero_is_dotted_path() {
         &gc,
         &raw,
         None,
-    );
+    )
+    .expect("the layout is known");
     let collected: Vec<(&str, Option<&str>)> = leaves
         .iter()
         .map(|leaf| (leaf.field.name.as_str(), leaf.field.owner_root.as_deref()))
@@ -105561,7 +105597,8 @@ fn declared_first_struct_at_offset_zero_keeps_inner_leaf_names() {
         &gc,
         &raw,
         None,
-    );
+    )
+    .expect("the layout is known");
     let collected: Vec<(&str, Option<&str>)> = leaves
         .iter()
         .map(|leaf| (leaf.field.name.as_str(), leaf.field.owner_root.as_deref()))

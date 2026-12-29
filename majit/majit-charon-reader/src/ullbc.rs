@@ -348,32 +348,50 @@ fn nonempty_json_array<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D
     d.deserialize_any(NonemptyArray)
 }
 
-/// Type-parameter and const-parameter counts of a [`TypeDecl`].
-/// Regions and trait clauses are not stored.
+/// Type-parameter and const-parameter counts of a [`TypeDecl`], and the
+/// positions of the two parameters `std` gives a default. Regions and trait
+/// clauses are not stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypeParamCounts {
     pub n_types: usize,
     pub n_const_generics: usize,
+    /// Position of the parameter named `A`, the allocator of a `std`
+    /// container (`Vec<T, A>`).
+    pub allocator: Option<usize>,
+    /// Position of the parameter named `S`, the hasher of a `std` map or set
+    /// (`HashMap<K, V, S>`).
+    pub hasher: Option<usize>,
 }
 
 fn type_param_counts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TypeParamCounts, D::Error> {
     Ok(Option::<TypeParamCountsRow>::deserialize(d)?
-        .map(|row| TypeParamCounts {
-            n_types: row.types.len(),
-            n_const_generics: row.const_generics.len(),
+        .map(|row| {
+            let named = |name| row.types.iter().position(|param| param.name == name);
+            TypeParamCounts {
+                n_types: row.types.len(),
+                n_const_generics: row.const_generics.len(),
+                allocator: named("A"),
+                hasher: named("S"),
+            }
         })
         .unwrap_or_default())
 }
 
 /// `TypeDecl.generics` reduced to the two array lengths the alias peel
-/// compares with a use site. Trait clauses stay unread. A missing array
-/// is empty.
+/// compares with a use site, and the names of the type parameters. Trait
+/// clauses stay unread. A missing array is empty.
 #[derive(Deserialize)]
 struct TypeParamCountsRow {
     #[serde(default)]
-    types: Vec<serde::de::IgnoredAny>,
+    types: Vec<TypeParamRow>,
     #[serde(default)]
     const_generics: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct TypeParamRow {
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Deserialize)]

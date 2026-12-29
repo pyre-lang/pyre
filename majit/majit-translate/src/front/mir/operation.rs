@@ -4308,7 +4308,7 @@ impl<'a> Lowering<'a> {
                                     struct_ty.as_ref(),
                                     container_field.owner_root.as_deref(),
                                     &path,
-                                );
+                                )?;
                                 return Ok(());
                             }
                             if self.ty_scan_is_item(&field_base_ty)
@@ -4333,7 +4333,7 @@ impl<'a> Lowering<'a> {
                                     struct_ty.as_ref(),
                                     container_field.owner_root.as_deref(),
                                     &path,
-                                );
+                                )?;
                                 return Ok(());
                             }
                         }
@@ -4346,7 +4346,7 @@ impl<'a> Lowering<'a> {
                             &container_field,
                             is_first_struct,
                             field_offset.is_some(),
-                        );
+                        )?;
                         return Ok(());
                     }
                     let inner = write_field_inner

@@ -1167,6 +1167,37 @@ impl StructFieldRegistry {
             })
     }
 
+    /// `_gckind` of the STRUCT `owner` names, whose layout is `layout`.
+    ///
+    /// A declared GC struct is `'gc'` and declared raw storage is `'raw'`,
+    /// also with an immutable GC pointer field: `jtransform.py`
+    /// `rewrite_op_getfield` reads such a field of a raw struct. Every other
+    /// owner is read off its fields. A layout that holds a GC pointer,
+    /// including one inside an inlined by-value struct
+    /// (`StructLayout::from_type_strings`), is a `GcStruct`: `new` defaults
+    /// its Size descr to GC, and `rewrite_op_setfield` aborts on a Ref store
+    /// into a raw one.
+    pub(crate) fn layout_gckind(
+        &self,
+        owner: &str,
+        layout: &crate::codewriter::call::StructLayout,
+        declared_gc: bool,
+        raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    ) -> crate::translator::rtyper::lltypesystem::lltype::GcKind {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        if declared_gc {
+            GcKind::Gc
+        } else if self.names_raw_word_owner(owner) {
+            GcKind::Raw
+        } else if layout.holds_gc_pointer()
+            || self.instance_points_to_raw_struct(owner, raw_alloc_flavor_structs)
+        {
+            GcKind::Gc
+        } else {
+            GcKind::Raw
+        }
+    }
+
     pub(crate) fn has_exact_layout(&self, id: majit_ir::descr::StructId) -> bool {
         self.exact_layout_ids.binary_search(&id).is_ok()
     }

@@ -8243,8 +8243,8 @@ fn spelling_raw_scalar_address_value_type(type_name: &str) -> Option<ValueType> 
     }
     match pointee {
         "bool" | "char" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
-        | "usize" | "f32" | "f64" | "c_void" => Some(ValueType::Int),
-        _ if pointee.ends_with("::c_void") => Some(ValueType::Int),
+        | "usize" | "f32" | "f64" => Some(ValueType::Int),
+        _ if crate::annotator::bookkeeper::is_c_void_leaf_spelling(pointee) => Some(ValueType::Int),
         _ => None,
     }
 }

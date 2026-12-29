@@ -9139,13 +9139,24 @@ impl CallControl {
     /// Uses [`StructLayout::effective_gckind`]: a layout stored as `Raw`
     /// that still holds a `FLAG_POINTER` field is a GC owner, the same
     /// fact `new`'s Size descr defaults to and `declared_raw_adt_node`
-    /// records.
+    /// records. Declared raw storage stays `Raw` with such a field
+    /// ([`crate::front::StructFieldRegistry::layout_gckind`]).
     pub fn declared_gckind_for(
         &self,
         name: &str,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::GcKind> {
+        let declared_raw = self
+            .struct_fields
+            .names_raw_word_owner(majit_ir::descr::strip_pointer_markers(name));
+        let gckind = |layout: &StructLayout| {
+            if declared_raw {
+                layout.gckind
+            } else {
+                layout.effective_gckind()
+            }
+        };
         if let Some(layout) = self.struct_layout_for(name) {
-            return Some(layout.effective_gckind());
+            return Some(gckind(&layout));
         }
         // A generic TypeDecl instantiation may have no harvested layout
         // of its own; the template TypeDecl still carries the declared
@@ -9158,7 +9169,7 @@ impl CallControl {
         self.struct_layouts
             .borrow()
             .get(&template)
-            .map(|layout| layout.effective_gckind())
+            .map(|layout| gckind(layout))
     }
 
     /// Host layout of `owner`, when Charon recorded one.
@@ -23345,7 +23356,7 @@ fn option_of_one_word_inline_vec_spelling(type_str: &str) -> bool {
 /// `[T; N]` do not match.
 fn raw_thin_pointer_spelling(s: &str) -> bool {
     // `rffi.VOIDP`: `Ptr(Array(Char, nolength))`, a raw pointee.
-    let is_void = |pointee: &str| pointee == "c_void" || pointee.ends_with("::c_void");
+    let is_void = crate::annotator::bookkeeper::is_c_void_leaf_spelling;
     const SCALARS: &[&str] = &[
         "isize", "usize", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8", "f64", "f32",
         "bool", "char",
