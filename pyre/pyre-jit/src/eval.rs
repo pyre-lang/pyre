@@ -16,8 +16,7 @@ use pyre_interpreter::executioncontext::ActionFlagOps;
 use pyre_interpreter::pyframe::{FrameBox, PyFrame};
 use pyre_interpreter::{
     PyError, PyResult, StepResult, decode_instruction_forward_dispatch,
-    decode_instruction_forward_packed, decode_instruction_forward_pc, dispatch_pc_past_caches,
-    execute_opcode_step,
+    decode_instruction_forward_packed, dispatch_pc_past_caches, execute_opcode_step,
 };
 use pyre_interpreter::{locals_w, locals_w_mut};
 use pyre_object::{PyObjectRef, gc_roots};
@@ -19921,17 +19920,17 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
             }
 
             // `pyopcode.py dispatch_bytecode` is `@jit.unroll_safe`; its
-            // EXTENDED_ARG loop is the two scalar projections. A fused
+            // EXTENDED_ARG loop runs once and returns one word. A fused
             // `(usize, u64)` return is two residual words and leftover-aborts
             // unique look-inside of this portal.
-            let mut opcode_pc = decode_instruction_forward_pc(code, pc);
             let packed_instruction = decode_instruction_forward_packed(code, pc);
-            if opcode_pc == usize::MAX || packed_instruction == u64::MAX {
+            if packed_instruction == u64::MAX {
                 return Err(pyre_interpreter::PyError::new(
                     pyre_interpreter::PyErrorKind::BytecodeCorruption,
                     "bytecode corruption",
                 ));
             }
+            let mut opcode_pc = pc + (packed_instruction >> 40) as usize;
             let opcode = (packed_instruction & 0xff) as u8;
             // SAFETY: the packed opcode came from a live `CodeUnit`, whose opcode
             // field is a valid repr(u8) `Instruction` discriminant.

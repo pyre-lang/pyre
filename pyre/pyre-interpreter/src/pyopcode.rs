@@ -467,7 +467,8 @@ pub fn decode_instruction_forward_pc(code: &CodeObject, pc: usize) -> usize {
 
 /// Scalar opcode/oparg half of [`decode_instruction_forward`] for JIT dispatch.
 /// `u64::MAX` is the corruption sentinel; valid results use bits 0..8 for the
-/// opcode and bits 8..40 for the accumulated oparg.
+/// opcode, bits 8..40 for the accumulated oparg and the bits from 40 for the
+/// distance from `pc` to the opcode, the prefix units in between.
 #[inline]
 #[majit_macros::unroll_safe]
 pub fn decode_instruction_forward_packed(code: &CodeObject, pc: usize) -> u64 {
@@ -501,7 +502,9 @@ pub fn decode_instruction_forward_packed(code: &CodeObject, pc: usize) -> u64 {
         {
             return u64::MAX;
         }
-        return u64::from(word & 0xff) | (u64::from(op_arg) << 8);
+        return u64::from(word & 0xff)
+            | (u64::from(op_arg) << 8)
+            | (((opcode_pc - pc) as u64) << 40);
     }
 }
 
@@ -4548,7 +4551,10 @@ mod tests {
         assert_eq!(decode_instruction_forward_pc(&code, 0), 2);
         assert_eq!(decode_instruction_forward_pc(&code, 2), 2);
         let expected = u64::from(u8::from(Instruction::Reserved)) | (0x01_02_03u64 << 8);
-        assert_eq!(decode_instruction_forward_packed(&code, 0), expected);
+        assert_eq!(
+            decode_instruction_forward_packed(&code, 0),
+            expected | (2 << 40)
+        );
         assert_eq!(decode_instruction_forward_packed(&code, 2), expected);
         assert_eq!(decode_instruction_forward_dispatch(&code, 0), (2, expected));
         assert_eq!(decode_instruction_forward_dispatch(&code, 2), (2, expected));
