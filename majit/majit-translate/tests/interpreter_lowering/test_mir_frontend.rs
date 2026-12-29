@@ -3356,7 +3356,7 @@ fn code_flags_methods_call_translated_bodies() {
     let leaves: &[&str] = &["contains", "intersects", "bitor", "bits"];
     let mut contains_fun_decl_id = None;
     for name in [
-        "fill_user_function_args",
+        "class_scope_class_deref_is_name",
         "pyre_interpreter::pyframe::code_flags_make_generator",
         "fast2locals",
     ] {
@@ -3448,7 +3448,7 @@ fn code_flags_methods_call_translated_bodies() {
     }
 
     let contains_id = contains_fun_decl_id
-        .expect("fill_user_function_args must call CodeFlags::contains with a fun_decl_id");
+        .expect("class_scope_class_deref_is_name must call CodeFlags::contains with a fun_decl_id");
     let contains_fd = llbc
         .iter_fun_decls()
         .find(|fd| {

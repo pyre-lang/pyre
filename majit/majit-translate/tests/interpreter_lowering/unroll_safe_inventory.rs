@@ -83,11 +83,8 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "funccall_flat_from_args",
         "function.py Function.funccall FLATPYCALL arm",
     ),
-    // `argument.py _match_signature` is `@jit.unroll_safe`: the positional
-    // fill of a user function, and the argument roots of the builtin
-    // `BuiltinCode.funcrun` path that reaches it.
-    ("fill_user_function_args", "argument.py _match_signature"),
-    ("pack_varargs", "argument.py _match_signature"),
+    // `argument.py _match_signature` is `@jit.unroll_safe`: the argument
+    // roots of the builtin `BuiltinCode.funcrun` path that reaches it.
     (
         "call_builtin_code_positional",
         "argument.py _match_signature",

@@ -594,16 +594,24 @@ pub fn jitframe_layout_info_dynasm() -> majit_backend_dynasm::JitFrameLayoutInfo
 
 // ── JIT call callbacks ───────────────────────────────────────────
 
+/// Residual call of a user function: `Function.funccall`, which enters the JIT
+/// when `PyFrame.run` reaches the portal.
+///
+/// The caller frame is not read. `bhimpl_residual_call_r_r` (`blackhole.py`)
+/// is `cpu.bh_call_r(func, None, args_r, ...)`, and the callee frame takes its
+/// context from `space.getexecutioncontext()`. Reading `topframeref` here would
+/// force the caller's vref, and `tracing_after_residual_call`
+/// (`virtualref.py`) would take that for an escape of the frame.
 extern "C" fn jit_call_user_function_from_frame(
     frame_ptr: *const PyFrame,
     callable: PyObjectRef,
     args_ptr: *const PyObjectRef,
     nargs: i64,
 ) -> i64 {
-    let frame = unsafe { &*frame_ptr };
+    let _ = frame_ptr;
     let args = unsafe { std::slice::from_raw_parts(args_ptr, nargs as usize) };
     // Depth tracked by ExecutionContext::py_recursion_depth (eval-loop entry).
-    match pyre_interpreter::call::call_user_function(frame, callable, args) {
+    match pyre_interpreter::function::funccall_result(callable, args) {
         Ok(result) => result as i64,
         Err(err) => {
             // llmodel.py _store_exception: write the exception
@@ -7506,7 +7514,7 @@ fn bh_call_self_recursive_portal(
     // jitdriver's portal runner.  This branch narrows pyre's generic
     // Python CALL helper back to that shape for self-recursive portal
     // calls; non-recursive residual calls below remain opaque plain calls.
-    let mut frame = match pyre_interpreter::call::prepare_user_call(ec, callable, args, false) {
+    let mut frame = match pyre_interpreter::call::prepare_user_call(ec, callable, args) {
         Ok(frame) => frame,
         Err(err) => {
             publish_residual_call_error(err);
@@ -8147,8 +8155,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
         let parked = park_residual_call_exception();
         let callable = _roots.get(root_base);
         let call_args = reload_args();
-        let result =
-            pyre_interpreter::call::call_user_function_with_ctx(ec, callable, &call_args, false);
+        let result = pyre_interpreter::function::funccall_result(callable, &call_args);
         unpark_residual_call_exception(&parked);
         pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
         return match result {
@@ -8165,7 +8172,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
     // parked across it.
     // Ensure LAST_EXEC_CTX reflects the calling context before delegating to
     // `call_function_impl_result`. `type_descr_call_impl` →
-    // `call_user_function_with_args` reads LAST_EXEC_CTX as the fallback
+    // `getexecutioncontext` reads LAST_EXEC_CTX as the fallback
     // execution context for `__new__`/`__init__` (call.rs);
     // without this pin it would use whatever frame last entered
     // `eval_frame_*`, which is not guaranteed to be the blackhole caller.

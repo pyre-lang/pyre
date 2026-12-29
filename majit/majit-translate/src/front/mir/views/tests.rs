@@ -592,8 +592,7 @@ fn native_kind_none_vec_spelling_matches_header_vecs() {
     assert!(!super::native_kind_none_vec_spelling("Vec<String>"));
 }
 
-/// `Vec<&str>::new()` (`fill_user_function_args` `missing_positional` /
-/// `missing_kwonly`) is `ll_vec_newemptylist_r`: the item is a one-word
+/// `Vec<&str>::new()` is `ll_vec_newemptylist_r`: the item is a one-word
 /// STR view, so the constructor is the Ref-bank empty header, not a
 /// residual `vec::Vec::new`.
 #[test]

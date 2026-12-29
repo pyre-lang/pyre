@@ -20672,8 +20672,7 @@ pub fn register_portal_jitdriver(code: &pyre_interpreter::CodeObject, w_code: *c
 ///     frame-less residual call ABI matching RPython
 ///     `bhimpl_residual_call_r_r` (`cpu.bh_call_r(func, None, args_r,
 ///     ...)`).  The parent frame for `bh_call_self_recursive_portal`,
-///     `set_last_exec_ctx`, and `call_user_function_plain(parent_frame,
-///     ...)` is resolved at runtime from
+///     `set_last_exec_ctx`, and the user-function call is resolved at runtime from
 ///     `getexecutioncontext().gettopframe()` inside `bh_call_fn_impl`,
 ///     so the CALL ListR carries no frame operand (portal and non-portal
 ///     callees share the same shape).  A non-null `null_or_self` is the
