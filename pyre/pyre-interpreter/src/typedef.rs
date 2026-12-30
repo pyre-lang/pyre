@@ -9320,7 +9320,7 @@ fn init_list_type(ns: PyObjectRef) {
                 |args| {
                     let obj = crate::type_methods::require_list_receiver(args, "__iter__", false)?;
                     crate::type_methods::arity_slot(args, 0)?;
-                    Ok(pyre_object::w_list_iter_new(obj))
+                    Ok(unsafe { crate::baseobjspace::list_descr_iter(obj) })
                 },
                 1,
             )
@@ -10259,7 +10259,9 @@ fn init_str_type(ns: PyObjectRef) {
                     if args.is_empty() {
                         return Ok(pyre_object::w_none());
                     }
-                    crate::baseobjspace::iter(args[0])
+                    let obj =
+                        singleton_receiver(args, "str", "__iter__", false, pyre_object::is_str)?;
+                    Ok(unsafe { crate::baseobjspace::unicode_descr_iter(obj) })
                 },
                 1,
             )
@@ -11258,16 +11260,23 @@ fn init_dict_type(ns: PyObjectRef) {
                     if args.is_empty() {
                         return Ok(pyre_object::w_none());
                     }
+                    crate::type_methods::require_dict_receiver(args, "__iter__", false)?;
                     let _scope = pyre_object::gc_roots::push_roots();
                     let base = pyre_object::gc_roots::pin_roots(args);
                     let dict = crate::type_methods::resolve_dict_backing(
                         pyre_object::gc_roots::shadow_stack_get(base),
                     );
-                    if !dict.is_null() {
-                        // Iterate over dict keys
-                        return crate::baseobjspace::iter(dict);
+                    if dict.is_null() {
+                        let tp_name = crate::error::type_name_of(
+                            pyre_object::gc_roots::shadow_stack_get(base),
+                        );
+                        return Err(crate::PyError::type_error(format!(
+                            "descriptor '__iter__' for 'dict' objects \
+                         doesn't apply to a '{tp_name}' object"
+                        )));
                     }
-                    crate::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(base))
+                    // Iterate over dict keys
+                    Ok(unsafe { crate::baseobjspace::dict_descr_iter(dict) })
                 },
                 1,
             )
@@ -11869,12 +11878,19 @@ fn frozendict_descr_iter(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     if args.is_empty() {
         return Ok(pyre_object::w_none());
     }
-    let mut recv = args[0];
-    let backing = pyre_object::with_roots!(recv => crate::type_methods::resolve_dict_backing(recv));
+    crate::type_methods::require_frozendict_receiver(args, "__iter__", false)?;
+    let _scope = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(args);
+    let backing =
+        crate::type_methods::resolve_dict_backing(pyre_object::gc_roots::shadow_stack_get(base));
     if backing.is_null() {
-        return crate::baseobjspace::iter(recv);
+        let tp_name = crate::error::type_name_of(pyre_object::gc_roots::shadow_stack_get(base));
+        return Err(crate::PyError::type_error(format!(
+            "descriptor '__iter__' for 'frozendict' objects \
+             doesn't apply to a '{tp_name}' object"
+        )));
     }
-    crate::baseobjspace::iter(backing)
+    Ok(unsafe { crate::baseobjspace::dict_descr_iter(backing) })
 }
 
 fn frozendict_descr_reversed(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -12237,8 +12253,38 @@ fn dict_items_reversed(args: &[PyObjectRef]) -> crate::PyResult {
     )
 }
 
+fn dict_view_iter(args: &[PyObjectRef], owner: &str, expected: &'static PyType) -> crate::PyResult {
+    let view = dict_iterator_receiver(args, "__iter__", false, owner, expected, false)?;
+    Ok(unsafe { crate::baseobjspace::dict_view_descr_iter(view) })
+}
+
+fn dict_keys_iter(args: &[PyObjectRef]) -> crate::PyResult {
+    dict_view_iter(
+        args,
+        "dict_keys",
+        &pyre_object::dictmultiobject::DICT_KEYS_TYPE,
+    )
+}
+
+fn dict_values_iter(args: &[PyObjectRef]) -> crate::PyResult {
+    dict_view_iter(
+        args,
+        "dict_values",
+        &pyre_object::dictmultiobject::DICT_VALUES_TYPE,
+    )
+}
+
+fn dict_items_iter(args: &[PyObjectRef]) -> crate::PyResult {
+    dict_view_iter(
+        args,
+        "dict_items",
+        &pyre_object::dictmultiobject::DICT_ITEMS_TYPE,
+    )
+}
+
 fn init_dict_view_common_slots(
     ns: PyObjectRef,
+    iter_fn: fn(&[PyObjectRef]) -> crate::PyResult,
     reversed_fn: fn(&[PyObjectRef]) -> crate::PyResult,
 ) {
     let _root_scope = pyre_object::gc_roots::push_roots();
@@ -12248,11 +12294,7 @@ fn init_dict_view_common_slots(
         crate::__pyre_put_new!(
             ns_slot,
             "__iter__",
-            make_builtin_function_with_arity(
-                "__iter__",
-                |args| crate::baseobjspace::iter(args[0]),
-                1,
-            )
+            make_builtin_function_with_arity("__iter__", iter_fn, 1,)
         )
     };
     unsafe {
@@ -12329,6 +12371,7 @@ fn init_dict_view_common_slots(
 /// SetLikeDictView surface (comparisons, set ops, isdisjoint).
 fn init_dict_view_set_like_type(
     ns: PyObjectRef,
+    iter_fn: fn(&[PyObjectRef]) -> crate::PyResult,
     reversed_fn: fn(&[PyObjectRef]) -> crate::PyResult,
 ) {
     let _root_scope = pyre_object::gc_roots::push_roots();
@@ -12336,6 +12379,7 @@ fn init_dict_view_set_like_type(
     let ns = pyre_object::gc_roots::pin_root(ns);
     init_dict_view_common_slots(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        iter_fn,
         reversed_fn,
     );
     unsafe {
@@ -12370,15 +12414,15 @@ fn init_dict_view_set_like_type(
 /// have no `__contains__` / set ops / comparisons of their own;
 /// equality falls through to `object.__eq__`'s identity check.
 fn init_dict_view_values_type(ns: PyObjectRef) {
-    init_dict_view_common_slots(ns, dict_values_reversed);
+    init_dict_view_common_slots(ns, dict_values_iter, dict_values_reversed);
 }
 
 fn init_dict_view_keys_type(ns: PyObjectRef) {
-    init_dict_view_set_like_type(ns, dict_keys_reversed);
+    init_dict_view_set_like_type(ns, dict_keys_iter, dict_keys_reversed);
 }
 
 fn init_dict_view_items_type(ns: PyObjectRef) {
-    init_dict_view_set_like_type(ns, dict_items_reversed);
+    init_dict_view_set_like_type(ns, dict_items_iter, dict_items_reversed);
 }
 
 /// `pypy/interpreter/pytraceback.py PyTraceback.typedef` — the four
@@ -13700,9 +13744,10 @@ fn init_mappingproxy_type(ns: PyObjectRef) {
             crate::gateway::make_builtin_function_with_doc(
                 "__iter__",
                 |args| {
-                    require_mappingproxy_receiver(args, "__iter__", false)?;
+                    let proxy = require_mappingproxy_receiver(args, "__iter__", false)?;
                     crate::type_methods::arity_slot(args, 0)?;
-                    crate::baseobjspace::iter(args[0])
+                    let mut mapping = unsafe { pyre_object::w_dict_proxy_get_mapping(proxy) };
+                    pyre_object::with_roots!(mapping => crate::baseobjspace::iter(mapping))
                 },
                 "Implement iter(self).",
             )
@@ -14319,7 +14364,7 @@ fn init_tuple_type(ns: PyObjectRef) {
                 |args| {
                     let obj = crate::type_methods::require_tuple_receiver(args, "__iter__", false)?;
                     crate::type_methods::arity_slot(args, 0)?;
-                    Ok(pyre_object::w_tuple_iter_new(obj))
+                    Ok(unsafe { crate::baseobjspace::tuple_descr_iter(obj) })
                 },
                 1,
             )
@@ -29121,7 +29166,14 @@ fn init_bytes_type(ns: PyObjectRef) {
                 "__iter__",
                 |args| {
                     crate::type_methods::arity_slot(args, 0)?;
-                    crate::baseobjspace::iter(args[0])
+                    let obj = singleton_receiver(
+                        args,
+                        "bytes",
+                        "__iter__",
+                        false,
+                        pyre_object::bytesobject::is_bytes,
+                    )?;
+                    Ok(unsafe { crate::baseobjspace::bytes_descr_iter(obj) })
                 },
                 1,
             )
@@ -33761,7 +33813,14 @@ fn init_bytearray_type(ns: PyObjectRef) {
                 "__iter__",
                 |args| {
                     crate::type_methods::arity_slot(args, 0)?;
-                    crate::baseobjspace::iter(args[0])
+                    let obj = singleton_receiver(
+                        args,
+                        "bytearray",
+                        "__iter__",
+                        false,
+                        pyre_object::bytearrayobject::is_bytearray,
+                    )?;
+                    Ok(unsafe { crate::baseobjspace::bytearray_descr_iter(obj) })
                 },
                 1,
             )
@@ -34008,7 +34067,7 @@ fn setlike_descr_len(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
 }
 
 fn setlike_descr_iter(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    Ok(pyre_object::w_set_iter_new(args[0]))
+    Ok(unsafe { crate::baseobjspace::set_descr_iter(args[0]) })
 }
 
 fn setlike_descr_repr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {

@@ -346,15 +346,7 @@ fn ga_getattribute(args: &[PyObjectRef]) -> crate::PyResult {
 /// `GenericAlias.__iter__` (`_pypy_generic_alias.py`).
 fn ga_iter(args: &[PyObjectRef]) -> crate::PyResult {
     let self_ = self_alias(args)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let self_ = pyre_object::gc_roots::pin_root(self_);
-    let starred = make_starred(self_)?;
-    let starred_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(starred);
-    let singleton = jit_w_tuple1(unsafe { pyre_object::gc_roots::shadow_stack_get(starred_slot) });
-    let singleton_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(singleton);
-    crate::baseobjspace::iter(unsafe { pyre_object::gc_roots::shadow_stack_get(singleton_slot) })
+    Ok(unsafe { crate::baseobjspace::generic_alias_descr_iter(self_) })
 }
 
 /// `GenericAlias.__dir__` (`_pypy_generic_alias.py`).

@@ -21341,6 +21341,131 @@ unsafe fn builtin_iter_override(
     }
 }
 
+/// `listobject.py W_ListObject.descr_iter`.
+///
+/// # Safety
+/// `w_self` must have list storage.
+pub(crate) unsafe fn list_descr_iter(w_self: PyObjectRef) -> PyObjectRef {
+    pyre_object::w_list_iter_new(w_self)
+}
+
+/// `tupleobject.py W_AbstractTupleObject.descr_iter`.
+///
+/// # Safety
+/// `w_self` must have tuple storage.
+pub(crate) unsafe fn tuple_descr_iter(w_self: PyObjectRef) -> PyObjectRef {
+    pyre_object::w_tuple_iter_new(w_self)
+}
+
+/// `unicodeobject.py W_UnicodeObject.descr_iter` returns
+/// `W_FastUnicodeIterObject` for every receiver.
+///
+/// [3.15-spec] The visible type is split: `unicodeobject.c unicode_iter`
+/// (v3.15.0) makes a `str_ascii_iterator` only if
+/// `PyUnicode_IS_COMPACT_ASCII`, and `unicode_subtype_new` clears `compact`
+/// for an instance of a subclass.  Each constructor stamps a constant type
+/// word.
+///
+/// # Safety
+/// `w_self` must have unicode storage.
+pub(crate) unsafe fn unicode_descr_iter(w_self: PyObjectRef) -> PyObjectRef {
+    if pyre_object::unicodeobject::w_str_is_ascii(w_self)
+        && !crate::objspace::descroperation::user_overridden_class(w_self)
+    {
+        pyre_object::w_str_ascii_iter_new(w_self)
+    } else {
+        pyre_object::w_str_iter_new(w_self)
+    }
+}
+
+/// `stringmethods.py StringMethods.descr_iter` returns
+/// `W_StringIterObject`.  3.15 names bytes vs bytearray separately;
+/// each constructor stamps a constant type word.
+///
+/// # Safety
+/// `w_self` must have bytes storage.
+pub(crate) unsafe fn bytes_descr_iter(w_self: PyObjectRef) -> PyObjectRef {
+    w_bytes_iter_new(w_self, w_bytes_iter_getitem_result)
+}
+
+/// `stringmethods.py StringMethods.descr_iter` for bytearray.
+///
+/// # Safety
+/// `w_self` must have bytearray storage.
+pub(crate) unsafe fn bytearray_descr_iter(w_self: PyObjectRef) -> PyObjectRef {
+    w_bytearray_iter_new(w_self, w_bytearray_iter_getitem_result)
+}
+
+/// `dictmultiobject.py W_DictMultiObject.descr_iter`.
+///
+/// # Safety
+/// `w_self` must have dict storage.
+pub(crate) unsafe fn dict_descr_iter(w_self: PyObjectRef) -> PyObjectRef {
+    pyre_object::dictmultiobject::w_dict_view_iterator_new(
+        w_self,
+        pyre_object::dictmultiobject::DictViewKind::Keys,
+    )
+}
+
+/// `dictmultiobject.py` `W_DictViewKeysObject.descr_iter` /
+/// `W_DictViewValuesObject.descr_iter` / `W_DictViewItemsObject.descr_iter`.
+///
+/// # Safety
+/// `w_self` must be a dict view.
+pub(crate) unsafe fn dict_view_descr_iter(w_self: PyObjectRef) -> PyObjectRef {
+    let kind = pyre_object::dictmultiobject::w_dict_view_get_kind(w_self);
+    let w_dict = pyre_object::dictmultiobject::w_dict_view_get_dict(w_self);
+    pyre_object::dictmultiobject::w_dict_view_iterator_new(w_dict, kind)
+}
+
+/// `setobject.py W_BaseSetObject.descr_iter`.
+///
+/// # Safety
+/// `w_self` must have set or frozenset storage.
+pub(crate) unsafe fn set_descr_iter(w_self: PyObjectRef) -> PyObjectRef {
+    pyre_object::w_set_iter_new(w_self)
+}
+
+/// `memoryobject.py` has no `descr_iter`; `descroperation.py iter` falls
+/// through to `space.newseqiter`.  The cursor fetches each element through
+/// `__getitem__`.
+///
+/// [3.15-spec] `W_MemoryView.descr_getitem` reports a bad dimension or format
+/// at the first `next`.  `memoryobject.c memory_iter` (v3.15.0) reports it
+/// from `iter`: `CHECK_RELEASED`, then `ndim == 0`, `ndim != 1`, and
+/// `adjust_fmt`, before it makes the cursor.
+///
+/// # Safety
+/// `w_self` must have memoryview storage.
+pub(crate) unsafe fn memoryview_descr_iter(w_self: PyObjectRef) -> PyResult {
+    crate::builtins::memoryview_check_released(w_self)?;
+    let len = match pyre_object::memoryview::w_memoryview_native_shape(w_self)[..] {
+        [] => return Err(PyError::type_error("invalid indexing of 0-dim memory")),
+        [len] => len.max(0) as usize,
+        _ => {
+            return Err(PyError::not_implemented(
+                "multi-dimensional sub-views are not implemented",
+            ));
+        }
+    };
+    crate::builtins::memoryview_adjust_fmt(pyre_object::memoryview::w_memoryview_format_str(
+        w_self,
+    ))?;
+    Ok(pyre_object::w_memory_iter_new(w_self, len))
+}
+
+/// `ga_iter`: the iterator retains the unstarred alias and creates its
+/// single starred result lazily in `next`.  Keeping the producer, rather
+/// than an eager `[starred]` list, also gives iterator reduction the
+/// non-recursive `(iter, (alias,), index)` shape required by starred
+/// GenericAlias pickling.
+///
+/// # Safety
+/// `w_self` must be a GenericAlias.
+pub(crate) unsafe fn generic_alias_descr_iter(w_self: PyObjectRef) -> PyObjectRef {
+    pyre_object::w_seq_iter_new(w_self, 1)
+}
+
 /// `iter(obj)` — PyPy: space.iter(w_obj)
 /// Calls __iter__ on the object if available.
 pub fn iter(obj: PyObjectRef) -> PyResult {
@@ -21376,11 +21501,7 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
     // iteration")` if the dict was mutated mid-iteration.
     unsafe {
         if pyre_object::dictmultiobject::is_dict_view(obj) {
-            let kind = pyre_object::dictmultiobject::w_dict_view_get_kind(obj);
-            let w_dict = pyre_object::dictmultiobject::w_dict_view_get_dict(obj);
-            return Ok(pyre_object::dictmultiobject::w_dict_view_iterator_new(
-                w_dict, kind,
-            ));
+            return Ok(dict_view_descr_iter(obj));
         }
         // `dict_keyiterator` / `dict_valueiterator` / `dict_itemiterator`
         // — `__iter__` returns self per `dictmultiobject.py:1716-1717
@@ -21399,38 +21520,27 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
             if let Some(w_iter) = builtin_iter_override(obj, &pyre_object::LIST_TYPE)? {
                 return Ok(w_iter);
             }
-            return Ok(pyre_object::w_list_iter_new(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            ));
+            return Ok(list_descr_iter(pyre_object::gc_roots::shadow_stack_get(
+                obj_slot,
+            )));
         }
         if is_tuple(obj) {
             if let Some(w_iter) = builtin_iter_override(obj, &pyre_object::TUPLE_TYPE)? {
                 return Ok(w_iter);
             }
-            return Ok(pyre_object::w_tuple_iter_new(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            ));
+            return Ok(tuple_descr_iter(pyre_object::gc_roots::shadow_stack_get(
+                obj_slot,
+            )));
         }
         if pyre_object::is_generic_alias(obj) {
-            // CPython 3.14 `ga_iter`: the iterator retains the unstarred alias
-            // and creates its single starred result lazily in `next`.  Keeping
-            // the producer, rather than an eager `[starred]` list, also gives
-            // iterator reduction the non-recursive `(iter, (alias,), index)`
-            // shape required by starred GenericAlias pickling.
-            return Ok(pyre_object::w_seq_iter_new(obj, 1));
+            return Ok(generic_alias_descr_iter(obj));
         }
         if is_str(obj) {
             if let Some(w_iter) = builtin_iter_override(obj, &pyre_object::STR_TYPE)? {
                 return Ok(w_iter);
             }
-            // `unicodeobject.py W_UnicodeObject.descr_iter` returns
-            // `W_FastUnicodeIterObject`.  3.15 splits the visible type by
-            // storage; each constructor stamps a constant type word.
             let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            if pyre_object::unicodeobject::w_str_is_ascii(obj) {
-                return Ok(pyre_object::w_str_ascii_iter_new(obj));
-            }
-            return Ok(pyre_object::w_str_iter_new(obj));
+            return Ok(unicode_descr_iter(obj));
         }
         if pyre_object::bytesobject::is_bytes_like(obj) {
             let base = if pyre_object::bytearrayobject::is_bytearray(obj) {
@@ -21441,14 +21551,11 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
             if let Some(w_iter) = builtin_iter_override(obj, base)? {
                 return Ok(w_iter);
             }
-            // `stringmethods.py StringMethods.descr_iter` returns
-            // `W_StringIterObject`.  3.15 names bytes vs bytearray
-            // separately; each constructor stamps a constant type word.
             let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             if pyre_object::bytearrayobject::is_bytearray(obj) {
-                return Ok(w_bytearray_iter_new(obj, w_bytearray_iter_getitem_result));
+                return Ok(bytearray_descr_iter(obj));
             }
-            return Ok(w_bytes_iter_new(obj, w_bytes_iter_getitem_result));
+            return Ok(bytes_descr_iter(obj));
         }
         // dict → iterate over keys (`pypy/objspace/std/dictmultiobject.py
         // W_DictMultiObject.descr_iter` → `W_DictMultiIterKeysObject`).
@@ -21475,10 +21582,9 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
             }
             // The cursor stores this dict and outlives the frame, so the read
             // has to name the copy the lookup above may have left behind.
-            return Ok(pyre_object::dictmultiobject::w_dict_view_iterator_new(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                pyre_object::dictmultiobject::DictViewKind::Keys,
-            ));
+            return Ok(dict_descr_iter(pyre_object::gc_roots::shadow_stack_get(
+                obj_slot,
+            )));
         }
         // set / frozenset → a live W_SetIterObject over the source storage.
         // setobject.py descr_iter / :1567 W_SetIterObject.
@@ -21491,9 +21597,9 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
             if let Some(w_iter) = builtin_iter_override(obj, base)? {
                 return Ok(w_iter);
             }
-            return Ok(pyre_object::w_set_iter_new(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            ));
+            return Ok(set_descr_iter(pyre_object::gc_roots::shadow_stack_get(
+                obj_slot,
+            )));
         }
         if pyre_object::is_set_iterator(obj) {
             return Ok(obj);
@@ -21685,23 +21791,8 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
             let len = pyre_object::interp_array::w_array_len(obj);
             return Ok(pyre_object::w_array_iter_new(obj, len));
         }
-        // `memoryview` — `memoryobject.py` has no `descr_iter`;
-        // `descroperation.py iter` falls through to `space.newseqiter`.
-        // The cursor fetches each element through `__getitem__`.  Element
-        // count is `memory_length`'s `shape[0]`, which is
-        // `length / itemsize` only while the view is one-dimensional.
         if pyre_object::memoryview::is_w_memoryview(obj) {
-            if pyre_object::memoryview::w_memoryview_released(obj) {
-                return Err(PyError::value_error(
-                    "operation forbidden on released memoryview object",
-                ));
-            }
-            let len = pyre_object::memoryview::w_memoryview_native_shape(obj)
-                .first()
-                .copied()
-                .unwrap_or(0)
-                .max(0) as usize;
-            return Ok(pyre_object::w_memory_iter_new(obj, len));
+            return memoryview_descr_iter(obj);
         }
         // pypy/objspace/descroperation.py `def iter(space, w_obj)`
         // — `space.lookup(w_obj, '__iter__')` is type-MRO-only; PyPy never
