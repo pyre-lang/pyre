@@ -4500,23 +4500,26 @@ mod tests {
         assert_ne!(roots.get(class_slot), base_cls);
         assert!(!unsafe { crate::typeobject::w_type_get_hasuserdel(roots.get(class_slot)) });
         if unsafe { crate::typeobject::w_type_get_terminator(roots.get(class_slot)).is_null() } {
-            let term = crate::lltype::malloc_typed_managed(crate::mapdict::Terminator {
-                base: crate::mapdict::AbstractAttribute {
-                    class: crate::mapdict::MapClass::Terminator,
-                    terminator: std::ptr::null(),
-                    cache_attrs: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            let term = crate::lltype::malloc_typed_managed(crate::mapdict::DictTerminator {
+                base: crate::mapdict::Terminator {
+                    base: crate::mapdict::AbstractAttribute {
+                        super_: crate::pyobject::InstanceHeader {
+                            typeptr: &crate::mapdict::DICT_TERMINATOR_CLASS,
+                        },
+                        terminator: std::ptr::null(),
+                        cache_attrs: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                    },
+                    w_cls: roots.get(class_slot),
+                    allow_unboxing: std::cell::Cell::new(true),
+                    mutate_allow_unboxing: crate::quasiimmut::null_mutate_word(),
+                    mutate_allow_unboxing_lock: crate::quasiimmut::null_mutate_lock(),
                 },
-                w_cls: roots.get(class_slot),
-                allow_unboxing: std::cell::Cell::new(true),
-                mutate_allow_unboxing: crate::quasiimmut::null_mutate_word(),
-                mutate_allow_unboxing_lock: crate::quasiimmut::null_mutate_lock(),
-                kind: crate::mapdict::TerminatorKind::Dict,
                 devolved_dict_terminator: std::cell::Cell::new(std::ptr::null()),
             });
             assert!(!term.is_null());
             let term_slot = roots.pin_roots(&[term as PyObjectRef]);
-            let term = roots.get(term_slot) as *mut crate::mapdict::Terminator;
-            unsafe { (*term).base.terminator = term as crate::mapdict::MapRef };
+            let term = roots.get(term_slot) as *mut crate::mapdict::DictTerminator;
+            unsafe { (*term).base.base.terminator = term as crate::mapdict::MapRef };
             crate::gc_hook::try_gc_write_barrier(term as crate::gc_hook::GCREF);
             unsafe {
                 crate::typeobject::w_type_set_terminator(

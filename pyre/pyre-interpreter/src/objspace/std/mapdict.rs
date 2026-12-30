@@ -22,14 +22,20 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use pyre_object::InstanceHeader;
 pub use pyre_object::mapdict::{
-    AbstractAttribute, CachedAttributeHolder, MapClass, MapRef, PlainAttribute, Terminator,
-    TerminatorKind, UnboxedPlainAttribute, holder_attr_qmut_installed, holder_current_attr_qmut,
+    AbstractAttribute, CachedAttributeHolder, MapRef, PlainAttribute, Terminator,
+    UnboxedPlainAttribute, holder_attr_qmut_installed, holder_current_attr_qmut,
     holder_current_typ_qmut, holder_force_attr_qmut, holder_force_typ_qmut,
     holder_typ_qmut_installed, map_terminator, map_terminator_w_cls,
     plain_attribute_current_ever_mutated_qmut, plain_attribute_ever_mutated_qmut_installed,
     plain_attribute_force_ever_mutated_qmut, terminator_allow_unboxing_qmut_installed,
     terminator_current_allow_unboxing_qmut, terminator_force_allow_unboxing_qmut,
+};
+use pyre_object::mapdict::{
+    DEVOLVED_DICT_TERMINATOR_CLASS, DICT_TERMINATOR_CLASS, DevolvedDictTerminator, DictTerminator,
+    NO_DICT_TERMINATOR_CLASS, NoDictTerminator, PLAIN_ATTRIBUTE_CLASS,
+    UNBOXED_PLAIN_ATTRIBUTE_CLASS,
 };
 
 // PyPy serializes mapdict map/storage transitions with the GIL.  The shared
@@ -195,8 +201,8 @@ pub fn attrkind_name(attrkind: u16) -> String {
 // `UnboxedPlainAttribute(PlainAttribute)`). Each concrete class is a GC object
 // whose first field is the parent struct (`GcStruct._first_struct`);
 // downcasts (`isinstance` + `cast_pointer`) keep the object start. The three
-// Terminator subclasses are a `TerminatorKind` field (`DictTerminator` /
-// `NoDictTerminator` / `DevolvedDictTerminator`).
+// Terminator subclasses are `DictTerminator`, `NoDictTerminator`, and
+// `DevolvedDictTerminator`.
 //
 // Map nodes are interned and shared per type (PyPy interns transitions so the
 // same attribute added from the same map yields the same child map). Each node
@@ -211,14 +217,11 @@ pub fn attrkind_name(attrkind: u16) -> String {
 /// default 11).
 pub const METHODCACHESIZEEXP: u32 = 11;
 
-/// mapdict.py `Terminator.__init__`. `AbstractAttribute.__init__(space,
-/// self)` makes the terminator its own `terminator`.
-pub fn new_terminator(w_cls: PyObjectRef, kind: TerminatorKind) -> MapRef {
-    // mapdict.py `Terminator.__init__`: `AbstractAttribute.__init__(space, self)`
-    // stores the object as its own terminator once the address is known.
-    let raw = pyre_object::lltype::malloc_typed_managed(Terminator {
+/// mapdict.py `Terminator.__init__` fields shared by the three subclasses.
+fn terminator_base(w_cls: PyObjectRef, typeptr: &'static PyType) -> Terminator {
+    Terminator {
         base: AbstractAttribute {
-            class: MapClass::Terminator,
+            super_: InstanceHeader { typeptr },
             terminator: std::ptr::null(),
             cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
         },
@@ -226,9 +229,12 @@ pub fn new_terminator(w_cls: PyObjectRef, kind: TerminatorKind) -> MapRef {
         allow_unboxing: Cell::new(true),
         mutate_allow_unboxing: null_mutate_word(),
         mutate_allow_unboxing_lock: null_mutate_lock(),
-        kind,
-        devolved_dict_terminator: Cell::new(std::ptr::null()),
-    });
+    }
+}
+
+/// mapdict.py `Terminator.__init__`: `AbstractAttribute.__init__(space, self)`
+/// stores the object as its own terminator once the address is known.
+fn init_terminator(raw: *mut Terminator) -> MapRef {
     // mapdict.py `Terminator.__init__`: `lltype.malloc` failure raises
     // MemoryError (`incminimark.py` `external_malloc`) before field stores.
     if raw.is_null() {
@@ -241,21 +247,45 @@ pub fn new_terminator(w_cls: PyObjectRef, kind: TerminatorKind) -> MapRef {
     raw as MapRef
 }
 
+/// mapdict.py `NoDictTerminator.__init__`.
+pub fn new_no_dict_terminator(w_cls: PyObjectRef) -> MapRef {
+    let raw = pyre_object::lltype::malloc_typed_managed(NoDictTerminator {
+        base: terminator_base(w_cls, &NO_DICT_TERMINATOR_CLASS),
+    });
+    init_terminator(raw as *mut Terminator)
+}
+
+/// mapdict.py `DevolvedDictTerminator.__init__`.
+pub fn new_devolved_dict_terminator(w_cls: PyObjectRef) -> MapRef {
+    let raw = pyre_object::lltype::malloc_typed_managed(DevolvedDictTerminator {
+        base: terminator_base(w_cls, &DEVOLVED_DICT_TERMINATOR_CLASS),
+    });
+    init_terminator(raw as *mut Terminator)
+}
+
 /// mapdict.py `DictTerminator.__init__` — also builds the paired
 /// `DevolvedDictTerminator` and links it.
 pub fn new_dict_terminator(w_cls: PyObjectRef) -> MapRef {
     // mapdict.py `DictTerminator.__init__` constructs the paired
     // `DevolvedDictTerminator` first; a failed malloc raises MemoryError.
-    let devolved = new_terminator(w_cls, TerminatorKind::Devolved);
+    let devolved = new_devolved_dict_terminator(w_cls);
     if devolved.is_null() {
         return std::ptr::null();
     }
-    let t = new_terminator(w_cls, TerminatorKind::Dict);
-    if t.is_null() {
+    // The second allocation can collect and move the young devolved map.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let devolved_slot = pyre_object::gc_roots::pin_roots(&[devolved as PyObjectRef]);
+    let raw = pyre_object::lltype::malloc_typed_managed(DictTerminator {
+        base: terminator_base(w_cls, &DICT_TERMINATOR_CLASS),
+        devolved_dict_terminator: Cell::new(std::ptr::null()),
+    });
+    if raw.is_null() {
         return std::ptr::null();
     }
+    let t = init_terminator(raw as *mut Terminator);
+    let devolved = pyre_object::gc_roots::shadow_stack_get(devolved_slot) as MapRef;
     unsafe {
-        (*t).as_terminator().devolved_dict_terminator.set(devolved);
+        (*raw).devolved_dict_terminator.set(devolved);
     }
     pyre_object::gc_hook::try_gc_write_barrier(t as pyre_object::gc_hook::GCREF);
     t
@@ -286,7 +316,7 @@ pub fn new_instance_terminator(w_cls: PyObjectRef, hasdict: bool, typedef_hasdic
     if wants_dict {
         new_dict_terminator(w_cls)
     } else {
-        new_terminator(w_cls, TerminatorKind::NoDict)
+        new_no_dict_terminator(w_cls)
     }
 }
 
@@ -636,7 +666,7 @@ pub unsafe fn map_is_devolved(map: MapRef) -> bool {
     if terminator.is_null() {
         return false;
     }
-    unsafe { (*terminator).as_terminator() }.kind == TerminatorKind::Devolved
+    unsafe { (*terminator).is_devolved_dict_terminator() }
 }
 
 /// Boxed `DICT` attribute, or a chain miss, when the read cannot run Python.
@@ -915,7 +945,7 @@ pub unsafe fn delslotvalue(obj: PyObjectRef, slotindex: u32) -> bool {
 }
 
 /// `support.py` `build_ll_0_alloc_with_del` for `PlainAttribute`: the STRUCT
-/// has a type word (`class`) and a destructor, so `jtransform.py`
+/// has a type word (`typeptr`) and a destructor, so `jtransform.py`
 /// `rewrite_op_malloc` allocates it with the `alloc_with_del` call instead of
 /// `new`, which would not register the destructor. The call sets the type
 /// word; every other field is empty and the caller stores it.
@@ -926,7 +956,9 @@ pub unsafe fn delslotvalue(obj: PyObjectRef, slotindex: u32) -> bool {
 pub(crate) fn plain_attribute_alloc_with_del() -> *mut PlainAttribute {
     pyre_object::lltype::malloc_typed_managed(PlainAttribute {
         base: AbstractAttribute {
-            class: MapClass::PlainAttribute,
+            super_: InstanceHeader {
+                typeptr: &PLAIN_ATTRIBUTE_CLASS,
+            },
             terminator: std::ptr::null(),
             cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
         },
@@ -1017,7 +1049,9 @@ pub unsafe fn new_unboxed_plain_attribute(
     let raw = pyre_object::lltype::malloc_typed_managed(UnboxedPlainAttribute {
         base: PlainAttribute {
             base: AbstractAttribute {
-                class: MapClass::UnboxedPlainAttribute,
+                super_: InstanceHeader {
+                    typeptr: &UNBOXED_PLAIN_ATTRIBUTE_CLASS,
+                },
                 terminator: back_node.terminator,
                 cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
             },
@@ -1084,10 +1118,12 @@ unsafe fn map_node_repr_wtf8(node: &AbstractAttribute) -> rustpython_wtf8::Wtf8B
         out
     } else {
         let t = node.as_terminator();
-        let class_name = match t.kind {
-            TerminatorKind::Dict => "DictTerminator",
-            TerminatorKind::NoDict => "NoDictTerminator",
-            TerminatorKind::Devolved => "DevolvedDictTerminator",
+        let class_name = if node.is_dict_terminator() {
+            "DictTerminator"
+        } else if node.is_no_dict_terminator() {
+            "NoDictTerminator"
+        } else {
+            "DevolvedDictTerminator"
         };
         let mut out =
             rustpython_wtf8::Wtf8Buf::from_string(format!("<{class_name} w_cls=<W_TypeObject '"));
@@ -3554,7 +3590,7 @@ unsafe fn store_attr_slowpath(
                         // the DictTerminator, then fill the slot with the resulting
                         // transition map.
                         if attrkind == DICT
-                            && unsafe { (*map_terminator(map)).kind } == TerminatorKind::Dict
+                            && unsafe { (*map_terminator(map)).base.is_dict_terminator() }
                         {
                             let term = unsafe { (*map).terminator };
                             let _roots = pyre_object::gc_roots::push_roots();
@@ -4281,26 +4317,25 @@ unsafe fn terminator_read_checked(
     name: &Wtf8,
     attrkind: u16,
 ) -> Result<Option<PyObjectRef>, PyError> {
-    let t = unsafe { (*term).as_terminator() };
-    match t.kind {
-        TerminatorKind::Devolved if attrkind == DICT => {
-            // mapdict.py: the devolved terminator reads DICT attributes
-            // from the materialised instance dict (`space.finditem_str(
-            // obj.getdict(space), name)`).  `finditem_str` is fallible: the
-            // probe compares against whatever the bucket holds, so a stored
-            // non-string key whose hash collides can reach a user `__eq__`
-            // that raises, and that must not read back as a miss.
-            let w_dict = _obj_getdict(obj);
-            let backing = crate::type_methods::resolve_dict_backing(w_dict);
-            unsafe { pyre_object::dictmultiobject::w_dict_getitem_wtf8_checked(backing, name) }
-                .map_err(|_| {
-                    crate::baseobjspace::take_pending_dict_key_error(
-                        pyre_object::w_str_from_wtf8_managed(name.to_wtf8_buf()),
-                    )
-                })
-        }
+    if attrkind == DICT && unsafe { (*term).is_devolved_dict_terminator() } {
+        // mapdict.py: the devolved terminator reads DICT attributes
+        // from the materialised instance dict (`space.finditem_str(
+        // obj.getdict(space), name)`).  `finditem_str` is fallible: the
+        // probe compares against whatever the bucket holds, so a stored
+        // non-string key whose hash collides can reach a user `__eq__`
+        // that raises, and that must not read back as a miss.
+        let w_dict = _obj_getdict(obj);
+        let backing = crate::type_methods::resolve_dict_backing(w_dict);
+        unsafe { pyre_object::dictmultiobject::w_dict_getitem_wtf8_checked(backing, name) }.map_err(
+            |_| {
+                crate::baseobjspace::take_pending_dict_key_error(
+                    pyre_object::w_str_from_wtf8_managed(name.to_wtf8_buf()),
+                )
+            },
+        )
+    } else {
         // Terminator / DictTerminator / NoDictTerminator read nothing.
-        _ => Ok(None),
+        Ok(None)
     }
 }
 
@@ -4425,11 +4460,15 @@ unsafe fn node_set_terminator(
 ) -> PyObjectRef {
     unsafe {
         if !(*self_node).is_plain() {
-            let terminator = if (*self_node).as_terminator().kind == TerminatorKind::Devolved
-                && (*new_terminator).as_terminator().kind != TerminatorKind::Devolved
+            let terminator = if (*self_node).is_devolved_dict_terminator()
+                && !(*new_terminator).is_devolved_dict_terminator()
             {
+                assert!(
+                    (*new_terminator).is_dict_terminator(),
+                    "a devolved map takes the terminator of a class with a dictionary"
+                );
                 (*new_terminator)
-                    .as_terminator()
+                    .as_dict_terminator()
                     .devolved_dict_terminator
                     .get()
             } else {
@@ -4483,7 +4522,7 @@ unsafe fn node_delete(
             }
             return copy_attr(w_self as MapRef, obj, new_obj);
         }
-        if (*self_node).as_terminator().kind != TerminatorKind::Devolved || attrkind != DICT {
+        if !(*self_node).is_devolved_dict_terminator() || attrkind != DICT {
             return pyre_object::PY_NULL;
         }
         let mut w_dict = pyre_object::with_roots!(obj, w_self =>
@@ -4539,12 +4578,16 @@ unsafe fn node_materialize_dict(
         if !(*self_node).is_plain() {
             // `DictTerminator._make_devolved`. Only a dictionary that has not
             // devolved yet is materialised (`AbstractAttribute` raises).
-            let t = (*self_node).as_terminator();
             assert!(
-                t.kind == TerminatorKind::Dict,
+                (*self_node).is_dict_terminator(),
                 "materialize on a map without a DictTerminator"
             );
-            return new_object(t.devolved_dict_terminator.get());
+            return new_object(
+                (*self_node)
+                    .as_dict_terminator()
+                    .devolved_dict_terminator
+                    .get(),
+            );
         }
         let mut obj = obj;
         let mut w_dict = w_dict;
@@ -4952,8 +4995,7 @@ pub unsafe fn setattr_would_force_quasi_immut(
         return None;
     }
 
-    let term = unsafe { &*map_terminator(map) };
-    if attrkind == DICT && term.kind != TerminatorKind::Dict {
+    if attrkind == DICT && !unsafe { (*map_terminator(map)).base.is_dict_terminator() } {
         return None;
     }
     let unbox_type = unsafe { pick_unbox_type(map, w_value) };
@@ -5321,15 +5363,14 @@ unsafe fn write_terminator(
     let mut w_value = w_value;
     unsafe {
         if attrkind == DICT {
-            match (*term).as_terminator().kind {
-                TerminatorKind::NoDict => return false,
-                TerminatorKind::Devolved => {
-                    let w_dict = pyre_object::with_roots!(obj, w_value =>
-                        crate::type_methods::resolve_dict_backing(_obj_getdict(obj)));
-                    pyre_object::w_dict_setitem_wtf8(w_dict, name, w_value);
-                    return true;
-                }
-                _ => {}
+            if (*term).is_no_dict_terminator() {
+                return false;
+            }
+            if (*term).is_devolved_dict_terminator() {
+                let w_dict = pyre_object::with_roots!(obj, w_value =>
+                    crate::type_methods::resolve_dict_backing(_obj_getdict(obj)));
+                pyre_object::w_dict_setitem_wtf8(w_dict, name, w_value);
+                return true;
             }
         }
         if !pyre_object::with_roots!(obj, w_value =>
@@ -6604,10 +6645,10 @@ mod tests {
             assert_eq!((*term).terminator, term);
             assert_eq!((*term).storage_needed(), 0);
             assert_eq!((*term).num_attributes(), 0);
-            assert_eq!((*term).as_terminator().kind, TerminatorKind::Dict);
+            assert!((*term).is_dict_terminator());
             assert!(
                 !(*term)
-                    .as_terminator()
+                    .as_dict_terminator()
                     .devolved_dict_terminator
                     .get()
                     .is_null()
@@ -6871,11 +6912,11 @@ mod tests {
         unsafe {
             // obj's map root is t1's devolved terminator (a devolved instance).
             let t1 = new_dict_terminator(std::ptr::null_mut());
-            let dev1 = (*t1).as_terminator().devolved_dict_terminator.get();
+            let dev1 = (*t1).as_dict_terminator().devolved_dict_terminator.get();
             let obj = object(dev1, &[]);
             // re-rooting onto t2 lands on t2's devolved pair, not t2 itself.
             let t2 = new_dict_terminator(std::ptr::null_mut());
-            let dev2 = (*t2).as_terminator().devolved_dict_terminator.get();
+            let dev2 = (*t2).as_dict_terminator().devolved_dict_terminator.get();
             let new_obj = node_set_terminator(dev1, obj, t2);
             assert_eq!(_get_mapdict_map(new_obj), dev2);
         }
@@ -7446,10 +7487,7 @@ mod tests {
             // The backing instance devolved: its map roots at a
             // DevolvedDictTerminator and the DICT attrs left its storage.
             let inst_map = _get_mapdict_map(obj);
-            assert!(matches!(
-                (*inst_map).as_terminator().kind,
-                TerminatorKind::Devolved
-            ));
+            assert!((*inst_map).is_devolved_dict_terminator());
             assert_eq!((*inst_map).storage_needed(), 0);
         }
     }
@@ -7479,10 +7517,7 @@ mod tests {
                 Some(sentinel(0x55))
             );
             let inst_map = _get_mapdict_map(obj);
-            assert!(matches!(
-                (*inst_map).as_terminator().kind,
-                TerminatorKind::Devolved
-            ));
+            assert!((*inst_map).is_devolved_dict_terminator());
         }
     }
 
@@ -7846,10 +7881,7 @@ mod tests {
             // via `.terminator`. Only the SPECIAL slot survives on storage.
             let inst_map = _get_mapdict_map(obj);
             let inst_term = (*inst_map).terminator;
-            assert!(matches!(
-                (*inst_term).as_terminator().kind,
-                TerminatorKind::Devolved
-            ));
+            assert!((*inst_term).is_devolved_dict_terminator());
             assert_eq!((*inst_map).storage_needed(), 1);
             assert_eq!(instance_get_dict_slot(obj), Some(w_dict));
         }

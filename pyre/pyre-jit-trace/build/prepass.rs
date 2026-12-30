@@ -537,16 +537,6 @@ fn real_main() {
                 struct_storage: vec![
                     majit_translate::StructStorageDescriptor::raw("pyobject::PyType"),
                     majit_translate::StructStorageDescriptor::raw("bytecode::UnverifiedCodeObject"),
-                    // The prefix every map node inlines, never allocated
-                    // itself: a node carries the type id of its own struct,
-                    // so the equality test on a non-object STRUCT's id
-                    // (`llmodel.py protect_speculative_field`, `info.py
-                    // StructPtrInfo.make_guards`) has no id to compare. The
-                    // node structs are declared the same way
-                    // (`descr.rs make_mapdict_quasi_descr_group`).
-                    majit_translate::StructStorageDescriptor::headerless(
-                        "mapdict::AbstractAttribute",
-                    ),
                 ],
                 ..Default::default()
             },

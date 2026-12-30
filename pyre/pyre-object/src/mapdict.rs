@@ -7,7 +7,7 @@
 //! the class where the data lives.
 
 use crate::lltype::{GcType, TypeIdCell};
-use crate::pyobject::{PyObjectRef, PyType};
+use crate::pyobject::{InstanceHeader, PyObjectRef, PyType, new_pytype};
 use crate::quasiimmut::{QuasiImmut, QuasiImmutLock};
 use crate::unicodeobject::UnicodeValueStorage;
 use parking_lot::Mutex;
@@ -16,22 +16,24 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicPtr;
 
-/// rclass `OBJECT.typeptr` analog for mapdict classes (`rclass.py`).
-/// Downcasts test it (`isinstance` + `cast_pointer`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(usize)]
-pub enum MapClass {
-    /// `mapdict.py` `Terminator`.
-    Terminator = 0,
-    /// `mapdict.py` `PlainAttribute`.
-    PlainAttribute = 1,
-    /// `mapdict.py` `UnboxedPlainAttribute`.
-    UnboxedPlainAttribute = 2,
-}
+/// `rclass.py ClassRepr` class tables of the map nodes. `Terminator` and
+/// `PlainAttribute` derive from `AbstractAttribute`, `UnboxedPlainAttribute`
+/// from `PlainAttribute`, and `DictTerminator` / `NoDictTerminator` /
+/// `DevolvedDictTerminator` from `Terminator` (`mapdict.py`). `Terminator`
+/// is a base class; no node carries it. None has an app-level typedef.
+/// `build_gc` fills the subclass bounds.
+pub static ABSTRACT_ATTRIBUTE_CLASS: PyType = new_pytype("AbstractAttribute");
+pub static TERMINATOR_CLASS: PyType = new_pytype("Terminator");
+pub static DICT_TERMINATOR_CLASS: PyType = new_pytype("DictTerminator");
+pub static NO_DICT_TERMINATOR_CLASS: PyType = new_pytype("NoDictTerminator");
+pub static DEVOLVED_DICT_TERMINATOR_CLASS: PyType = new_pytype("DevolvedDictTerminator");
+pub static PLAIN_ATTRIBUTE_CLASS: PyType = new_pytype("PlainAttribute");
+pub static UNBOXED_PLAIN_ATTRIBUTE_CLASS: PyType = new_pytype("UnboxedPlainAttribute");
 
 /// A shared, interned map node (`mapdict.py` `AbstractAttribute`).
 ///
-/// GC pointer to the object start of a [`Terminator`], [`PlainAttribute`],
+/// GC pointer to the object start of a [`DictTerminator`],
+/// [`NoDictTerminator`], [`DevolvedDictTerminator`], [`PlainAttribute`],
 /// or [`UnboxedPlainAttribute`].
 /// Identity compare (`ptr::eq`) remains valid after a moving collection
 /// because both sides are forwarded. The parent struct is first-field-inlined
@@ -62,16 +64,14 @@ pub unsafe fn user_setup_map(w_subtype: PyObjectRef) -> MapRef {
 /// Never allocated on its own. [`Terminator`] and [`PlainAttribute`] inline
 /// this as their first field (`GcStruct._first_struct`).
 /// [`UnboxedPlainAttribute`] inlines [`PlainAttribute`].
-/// `AbstractAttribute._immutable_fields_ = ['terminator']`; `class` is the
-/// typeptr, immutable in `rclass.py OBJECT`.
+/// `AbstractAttribute._immutable_fields_ = ['terminator']`.
 /// `AbstractAttribute._attrs_ = ['terminator', 'space', 'cache_attrs']`
 /// (`space` is omitted: pyre's object space is ambient).
 #[repr(C)]
-#[majit_macros::jit_immutable_fields("class", "terminator")]
+#[majit_macros::jit_immutable_fields("terminator")]
 pub struct AbstractAttribute {
-    /// rclass `OBJECT.typeptr`. Distinguishes Terminator, PlainAttribute,
-    /// and UnboxedPlainAttribute.
-    pub class: MapClass,
+    /// `rclass.py OBJECT` prefix; its `typeptr` is the class table of the node.
+    pub super_: InstanceHeader,
     /// mapdict.py `AbstractAttribute.terminator`.
     pub terminator: MapRef,
     /// mapdict.py `AbstractAttribute.cache_attrs` — the per-node transition
@@ -80,30 +80,14 @@ pub struct AbstractAttribute {
     pub cache_attrs: AtomicPtr<Mutex<HashMap<(Wtf8Buf, u16), *const CachedAttributeHolder>>>,
 }
 
-/// mapdict.py `DictTerminator` / `NoDictTerminator` / `DevolvedDictTerminator`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TerminatorKind {
-    /// `DictTerminator` (mapdict.py).
-    Dict,
-    /// `NoDictTerminator` (mapdict.py).
-    NoDict,
-    /// `DevolvedDictTerminator` (mapdict.py).
-    Devolved,
-}
-
 /// mapdict.py `Terminator(AbstractAttribute)` — the root of a map chain.
 ///
 /// `base` is the first-field-inlined parent (`GcStruct._first_struct`).
-/// `mapdict.py Terminator._immutable_fields_ = ['w_cls', 'allow_unboxing?']`
-/// and `DictTerminator._immutable_fields_ = ['devolved_dict_terminator']`.
-/// `kind` stands for the subclass, which upstream reads off the typeptr.
+/// `mapdict.py Terminator._immutable_fields_ = ['w_cls', 'allow_unboxing?']`.
+/// A base class: every node is a [`DictTerminator`], [`NoDictTerminator`],
+/// or [`DevolvedDictTerminator`].
 #[repr(C)]
-#[majit_macros::jit_immutable_fields(
-    "w_cls",
-    "allow_unboxing?",
-    "kind",
-    "devolved_dict_terminator"
-)]
+#[majit_macros::jit_immutable_fields("w_cls", "allow_unboxing?")]
 pub struct Terminator {
     /// `AbstractAttribute` prefix. Same address as the Terminator object.
     pub base: AbstractAttribute,
@@ -121,11 +105,30 @@ pub struct Terminator {
     /// pointers, reclaimed by [`terminator_destructor`].
     pub mutate_allow_unboxing: std::sync::atomic::AtomicPtr<QuasiImmut>,
     pub mutate_allow_unboxing_lock: std::sync::atomic::AtomicPtr<QuasiImmutLock>,
-    /// Which Terminator subclass this is.
-    pub kind: TerminatorKind,
-    /// mapdict.py `DictTerminator.devolved_dict_terminator` (null unless
-    /// `kind == Dict`).
+}
+
+/// mapdict.py `DictTerminator(Terminator)`.
+#[repr(C)]
+#[majit_macros::jit_immutable_fields("devolved_dict_terminator")]
+pub struct DictTerminator {
+    /// `Terminator` prefix. Same address as the object.
+    pub base: Terminator,
+    /// mapdict.py `DictTerminator.devolved_dict_terminator`.
     pub devolved_dict_terminator: Cell<MapRef>,
+}
+
+/// mapdict.py `NoDictTerminator(Terminator)`.
+#[repr(C)]
+pub struct NoDictTerminator {
+    /// `Terminator` prefix. Same address as the object.
+    pub base: Terminator,
+}
+
+/// mapdict.py `DevolvedDictTerminator(Terminator)`.
+#[repr(C)]
+pub struct DevolvedDictTerminator {
+    /// `Terminator` prefix. Same address as the object.
+    pub base: Terminator,
 }
 
 crate::quasi_immut_words!(
@@ -424,8 +427,20 @@ pub unsafe fn plain_attribute_force_ever_mutated_qmut(attribute: *const PlainAtt
     unsafe { (*attribute).force_ever_mutated_qmut() };
 }
 
-/// GC tid for [`Terminator`], assigned at `register_type`.
+/// GC tid for [`AbstractAttribute`], assigned at `register_type`. No node carries it.
+pub static ABSTRACT_ATTRIBUTE_GC_TYPE_ID: TypeIdCell = TypeIdCell::auto();
+
+/// GC tid for [`Terminator`], assigned at `register_type`. No node carries it.
 pub static TERMINATOR_GC_TYPE_ID: TypeIdCell = TypeIdCell::auto();
+
+/// GC tid for [`DictTerminator`], assigned at `register_type`.
+pub static DICT_TERMINATOR_GC_TYPE_ID: TypeIdCell = TypeIdCell::auto();
+
+/// GC tid for [`NoDictTerminator`], assigned at `register_type`.
+pub static NO_DICT_TERMINATOR_GC_TYPE_ID: TypeIdCell = TypeIdCell::auto();
+
+/// GC tid for [`DevolvedDictTerminator`], assigned at `register_type`.
+pub static DEVOLVED_DICT_TERMINATOR_GC_TYPE_ID: TypeIdCell = TypeIdCell::auto();
 
 /// GC tid for [`PlainAttribute`], assigned at `register_type`.
 pub static PLAIN_ATTRIBUTE_GC_TYPE_ID: TypeIdCell = TypeIdCell::auto();
@@ -433,9 +448,23 @@ pub static PLAIN_ATTRIBUTE_GC_TYPE_ID: TypeIdCell = TypeIdCell::auto();
 /// GC tid for [`UnboxedPlainAttribute`], assigned at `register_type`.
 pub static UNBOXED_PLAIN_ATTRIBUTE_GC_TYPE_ID: TypeIdCell = TypeIdCell::auto();
 
-impl GcType for Terminator {
+impl GcType for DictTerminator {
     fn type_id() -> u32 {
-        TERMINATOR_GC_TYPE_ID.get()
+        DICT_TERMINATOR_GC_TYPE_ID.get()
+    }
+    const SIZE: usize = std::mem::size_of::<Self>();
+}
+
+impl GcType for NoDictTerminator {
+    fn type_id() -> u32 {
+        NO_DICT_TERMINATOR_GC_TYPE_ID.get()
+    }
+    const SIZE: usize = std::mem::size_of::<Self>();
+}
+
+impl GcType for DevolvedDictTerminator {
+    fn type_id() -> u32 {
+        DEVOLVED_DICT_TERMINATOR_GC_TYPE_ID.get()
     }
     const SIZE: usize = std::mem::size_of::<Self>();
 }
@@ -494,22 +523,52 @@ impl AbstractAttribute {
         unsafe { &*(self as *const Self as *const UnboxedPlainAttribute) }
     }
 
-    /// `isinstance(self, PlainAttribute)`.
+    /// `isinstance(self, PlainAttribute)`. `rclass.py make_ll_isinstance`
+    /// compares the subclass bounds for a class with subclasses. The bounds
+    /// of these classes are filled in `build_gc`, and a node can exist before
+    /// that, so the two classes are named.
     pub fn is_plain(&self) -> bool {
-        matches!(
-            self.class,
-            MapClass::PlainAttribute | MapClass::UnboxedPlainAttribute
-        )
+        std::ptr::eq(self.super_.typeptr, &PLAIN_ATTRIBUTE_CLASS)
+            || std::ptr::eq(self.super_.typeptr, &UNBOXED_PLAIN_ATTRIBUTE_CLASS)
     }
 
     /// `isinstance(self, UnboxedPlainAttribute)`.
     pub fn is_unboxed_plain(&self) -> bool {
-        self.class == MapClass::UnboxedPlainAttribute
+        std::ptr::eq(self.super_.typeptr, &UNBOXED_PLAIN_ATTRIBUTE_CLASS)
     }
 
-    /// `isinstance(self, Terminator)`.
+    /// `isinstance(self, DictTerminator)`.
+    pub fn is_dict_terminator(&self) -> bool {
+        std::ptr::eq(self.super_.typeptr, &DICT_TERMINATOR_CLASS)
+    }
+
+    /// `isinstance(self, NoDictTerminator)`.
+    pub fn is_no_dict_terminator(&self) -> bool {
+        std::ptr::eq(self.super_.typeptr, &NO_DICT_TERMINATOR_CLASS)
+    }
+
+    /// `isinstance(self, DevolvedDictTerminator)`.
+    pub fn is_devolved_dict_terminator(&self) -> bool {
+        std::ptr::eq(self.super_.typeptr, &DEVOLVED_DICT_TERMINATOR_CLASS)
+    }
+
+    /// `isinstance(self, Terminator)`. `rclass.py make_ll_isinstance`
+    /// compares the subclass bounds for a class with subclasses. The bounds
+    /// of these classes are filled in `build_gc`, and a node can exist before
+    /// that, so the three classes are named.
     pub fn is_terminator(&self) -> bool {
-        self.class == MapClass::Terminator
+        self.is_dict_terminator()
+            || self.is_no_dict_terminator()
+            || self.is_devolved_dict_terminator()
+    }
+
+    /// `cast_pointer` to [`DictTerminator`] at the same address.
+    ///
+    /// The class test is `isinstance` ([`Self::is_dict_terminator`]); this is
+    /// the identity downcast (`lltype.cast_pointer` / `GcStruct._first_struct`).
+    pub fn as_dict_terminator(&self) -> &DictTerminator {
+        debug_assert!(self.is_dict_terminator());
+        unsafe { &*(self as *const Self as *const DictTerminator) }
     }
 
     /// mapdict.py `AbstractAttribute.storage_needed` /
@@ -1268,10 +1327,16 @@ pub unsafe fn mapdict_typed_store_storage(
 
 const _: () = {
     assert!(std::mem::offset_of!(Terminator, base) == 0);
+    assert!(std::mem::offset_of!(DictTerminator, base) == 0);
+    assert!(std::mem::offset_of!(NoDictTerminator, base) == 0);
+    assert!(std::mem::offset_of!(DevolvedDictTerminator, base) == 0);
     assert!(std::mem::offset_of!(PlainAttribute, base) == 0);
     assert!(std::mem::offset_of!(UnboxedPlainAttribute, base) == 0);
-    assert!(std::mem::offset_of!(AbstractAttribute, class) == 0);
-    assert!(std::mem::offset_of!(AbstractAttribute, terminator) == std::mem::size_of::<MapClass>());
+    assert!(std::mem::offset_of!(AbstractAttribute, super_) == 0);
+    assert!(
+        std::mem::offset_of!(AbstractAttribute, terminator)
+            == std::mem::size_of::<InstanceHeader>()
+    );
     assert!(std::mem::offset_of!(Terminator, w_cls) == std::mem::size_of::<AbstractAttribute>());
     assert!(
         std::mem::offset_of!(CachedAttributeHolder, order)
@@ -1400,11 +1465,13 @@ unsafe fn drop_cache_attrs_table(slot: &AtomicPtr<CacheAttrsTable>) {
     }
 }
 
-/// Sweep destructor for [`Terminator`]: reclaim `QuasiImmutField` and drop
-/// `cache_attrs`. Map/Python refs are GC-owned.
+/// Sweep destructor for [`Terminator`] and its three subclasses: they start
+/// with a [`Terminator`] and add no field that needs drop. Reclaim
+/// `QuasiImmutField` and drop `cache_attrs`. Map/Python refs are GC-owned.
 ///
 /// # Safety
-/// `obj_addr` must point at a swept [`Terminator`].
+/// `obj_addr` must point at a swept [`DictTerminator`], [`NoDictTerminator`],
+/// or [`DevolvedDictTerminator`].
 pub unsafe fn terminator_destructor(obj_addr: usize) {
     let t = obj_addr as *mut Terminator;
     unsafe { drop_cache_attrs_table(&(*t).base.cache_attrs) };
@@ -1459,29 +1526,29 @@ mod first_field_inheritance_tests {
     use super::*;
     use crate::quasiimmut::{null_mutate_lock, null_mutate_word};
 
-    fn dummy_base(class: MapClass) -> AbstractAttribute {
+    fn dummy_base(typeptr: &'static crate::pyobject::PyType) -> AbstractAttribute {
         AbstractAttribute {
-            class,
+            super_: InstanceHeader { typeptr },
             terminator: std::ptr::null(),
             cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
         }
     }
 
-    fn dummy_terminator(w_cls: PyObjectRef) -> Terminator {
-        Terminator {
-            base: dummy_base(MapClass::Terminator),
-            w_cls,
-            allow_unboxing: Cell::new(true),
-            mutate_allow_unboxing: null_mutate_word(),
-            mutate_allow_unboxing_lock: null_mutate_lock(),
-            kind: TerminatorKind::NoDict,
-            devolved_dict_terminator: Cell::new(std::ptr::null()),
+    fn dummy_terminator(w_cls: PyObjectRef) -> NoDictTerminator {
+        NoDictTerminator {
+            base: Terminator {
+                base: dummy_base(&NO_DICT_TERMINATOR_CLASS),
+                w_cls,
+                allow_unboxing: Cell::new(true),
+                mutate_allow_unboxing: null_mutate_word(),
+                mutate_allow_unboxing_lock: null_mutate_lock(),
+            },
         }
     }
 
     fn dummy_plain() -> PlainAttribute {
         PlainAttribute {
-            base: dummy_base(MapClass::PlainAttribute),
+            base: dummy_base(&PLAIN_ATTRIBUTE_CLASS),
             name: crate::unicodeobject::prebuilt_str_storage("x"),
             attrkind: 0,
             storageindex: 0,
@@ -1497,7 +1564,7 @@ mod first_field_inheritance_tests {
     fn dummy_unboxed() -> UnboxedPlainAttribute {
         UnboxedPlainAttribute {
             base: PlainAttribute {
-                base: dummy_base(MapClass::UnboxedPlainAttribute),
+                base: dummy_base(&UNBOXED_PLAIN_ATTRIBUTE_CLASS),
                 name: crate::unicodeobject::prebuilt_str_storage("x"),
                 attrkind: 0,
                 storageindex: 0,
@@ -1517,7 +1584,7 @@ mod first_field_inheritance_tests {
     #[test]
     fn downcast_keeps_the_object_start() {
         let mut term = dummy_terminator(0x2000 as PyObjectRef);
-        let map = &mut term as *mut Terminator as MapRef;
+        let map = &mut term as *mut NoDictTerminator as MapRef;
         let as_term = unsafe { (*map).as_terminator() as *const Terminator };
         assert_eq!(as_term as usize, map as usize);
         assert!(unsafe { (*map).is_terminator() });
@@ -1546,7 +1613,7 @@ mod first_field_inheritance_tests {
     fn map_terminator_w_cls_reads_terminator_then_w_cls() {
         let w_cls = 0x2000 as PyObjectRef;
         let mut term = dummy_terminator(w_cls);
-        let map = &mut term as *mut Terminator as *mut AbstractAttribute;
+        let map = &mut term as *mut NoDictTerminator as *mut AbstractAttribute;
         unsafe { (*map).terminator = map };
         let map = map as MapRef;
         assert!(std::ptr::eq(unsafe { (*map).terminator }, map));
@@ -1562,7 +1629,7 @@ mod first_field_inheritance_tests {
         // structs. `struct_ptr + mutate offset` must be the mutate word.
         let w_cls = 0x2000 as PyObjectRef;
         let term = dummy_terminator(w_cls);
-        let term_ptr = &term as *const Terminator;
+        let term_ptr = &term.base as *const Terminator;
         let map = term_ptr as MapRef;
         assert_eq!(
             unsafe { (*map).as_terminator() as *const Terminator },
@@ -1570,7 +1637,7 @@ mod first_field_inheritance_tests {
         );
         let via_term = (term_ptr as *const u8)
             .wrapping_add(core::mem::offset_of!(Terminator, mutate_allow_unboxing));
-        let direct_term = std::ptr::addr_of!(term.mutate_allow_unboxing) as *const u8;
+        let direct_term = std::ptr::addr_of!(term.base.mutate_allow_unboxing) as *const u8;
         assert_eq!(via_term, direct_term);
 
         let plain = dummy_plain();

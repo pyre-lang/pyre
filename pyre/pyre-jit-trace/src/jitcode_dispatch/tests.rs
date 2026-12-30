@@ -15009,10 +15009,8 @@ fn walker_pin_terminator_allow_unboxing_records_quasiimmut_from_mutate_descr() {
     // `walker_pin_terminator_allow_unboxing` must pass `mutate_allow_unboxing`
     // so `quasiimmut.py QuasiImmutDescr` is built by
     // `quasi_immut_descr_from_mutate`.
-    let map = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        pyre_object::PY_NULL,
-        pyre_object::mapdict::TerminatorKind::NoDict,
-    );
+    let map =
+        pyre_interpreter::objspace::std::mapdict::new_no_dict_terminator(pyre_object::PY_NULL);
     let term = unsafe { (*map).as_terminator() as *const _ };
     walker_pin_mapdict_records_quasiimmut_from_mutate(
         |wc| walker_pin_terminator_allow_unboxing(wc, 0, term).expect("pin"),
@@ -15111,13 +15109,25 @@ impl Drop for ClearPtrForward {
 unsafe fn copy_terminator(
     old: pyre_interpreter::objspace::std::mapdict::MapRef,
 ) -> pyre_interpreter::objspace::std::mapdict::MapRef {
-    let copy = std::ptr::read(old as *const pyre_object::mapdict::Terminator);
-    let raw = pyre_object::lltype::malloc_typed_managed(copy);
-    assert!(!raw.is_null(), "forwarded terminator must allocate");
-    unsafe {
-        (*raw).base.terminator = raw as pyre_interpreter::objspace::std::mapdict::MapRef;
+    unsafe fn copy_as<T: pyre_object::lltype::GcType>(
+        old: pyre_interpreter::objspace::std::mapdict::MapRef,
+    ) -> pyre_interpreter::objspace::std::mapdict::MapRef {
+        let copy = std::ptr::read(old as *const T);
+        let raw = pyre_object::lltype::malloc_typed_managed(copy);
+        assert!(!raw.is_null(), "forwarded terminator must allocate");
+        unsafe {
+            (*(raw as *mut pyre_object::mapdict::AbstractAttribute)).terminator =
+                raw as pyre_interpreter::objspace::std::mapdict::MapRef;
+        }
+        raw as pyre_interpreter::objspace::std::mapdict::MapRef
     }
-    raw as pyre_interpreter::objspace::std::mapdict::MapRef
+    if unsafe { (*old).is_dict_terminator() } {
+        unsafe { copy_as::<pyre_object::mapdict::DictTerminator>(old) }
+    } else if unsafe { (*old).is_no_dict_terminator() } {
+        unsafe { copy_as::<pyre_object::mapdict::NoDictTerminator>(old) }
+    } else {
+        unsafe { copy_as::<pyre_object::mapdict::DevolvedDictTerminator>(old) }
+    }
 }
 
 unsafe fn copy_unboxed_attr(
@@ -15151,10 +15161,7 @@ fn load_attr_unboxed_pins_forwarded_terminator_after_shape_guard_collects() {
     unsafe {
         pyre_object::typeobject::w_type_set_uses_object_getattribute(w_type, true);
     }
-    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        w_type,
-        pyre_object::mapdict::TerminatorKind::Dict,
-    );
+    let term = pyre_interpreter::objspace::std::mapdict::new_dict_terminator(w_type);
     unsafe {
         pyre_object::typeobject::w_type_set_terminator(w_type, term);
     }
@@ -15710,10 +15717,7 @@ fn bare_super_virtual_pins_forwarded_family_after_guard_value_collects() {
         pyre_object::PY_NULL,
         std::ptr::null_mut(),
     );
-    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        w_type,
-        pyre_object::mapdict::TerminatorKind::Dict,
-    );
+    let term = pyre_interpreter::objspace::std::mapdict::new_dict_terminator(w_type);
     unsafe {
         pyre_object::typeobject::w_type_set_terminator(w_type, term);
     }
@@ -15814,10 +15818,7 @@ fn load_attr_unboxed_rereads_attr_after_terminator_pin_collects() {
     unsafe {
         pyre_object::typeobject::w_type_set_uses_object_getattribute(w_type, true);
     }
-    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        w_type,
-        pyre_object::mapdict::TerminatorKind::Dict,
-    );
+    let term = pyre_interpreter::objspace::std::mapdict::new_dict_terminator(w_type);
     unsafe {
         pyre_object::typeobject::w_type_set_terminator(w_type, term);
     }
@@ -15904,10 +15905,7 @@ fn unboxed_float_attr_store_and_read_share_the_longlong_array_descr() {
     unsafe {
         pyre_object::typeobject::w_type_set_uses_object_getattribute(w_type, true);
     }
-    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        w_type,
-        pyre_object::mapdict::TerminatorKind::Dict,
-    );
+    let term = pyre_interpreter::objspace::std::mapdict::new_dict_terminator(w_type);
     unsafe {
         pyre_object::typeobject::w_type_set_terminator(w_type, term);
     }
@@ -16042,10 +16040,8 @@ fn unboxed_float_attr_store_and_read_share_the_longlong_array_descr() {
 fn walker_pin_plain_ever_mutated_records_quasiimmut_from_mutate_descr() {
     let _test_gil = crate::TestGilGuard::acquire();
     // `mapdict.py PlainAttribute._immutable_fields_` `ever_mutated?`.
-    let back = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        pyre_object::PY_NULL,
-        pyre_object::mapdict::TerminatorKind::NoDict,
-    );
+    let back =
+        pyre_interpreter::objspace::std::mapdict::new_no_dict_terminator(pyre_object::PY_NULL);
     let map = unsafe {
         pyre_interpreter::objspace::std::mapdict::new_plain_attribute(
             pyre_object::unicodeobject::prebuilt_str_storage("x"),

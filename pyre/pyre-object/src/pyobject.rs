@@ -176,6 +176,16 @@ impl Default for PyObject {
     }
 }
 
+/// `rclass.py OBJECT`: the one-word header of an instance that has no
+/// app-level class word. A class whose base is `object` inlines it as its
+/// first field (`rclass.py InstanceRepr._setup_repr`, `('super', ...)`).
+#[repr(C)]
+#[majit_macros::jit_immutable_fields("typeptr")]
+pub struct InstanceHeader {
+    /// `rclass.py OBJECT.typeptr`: the class table of the instance.
+    pub typeptr: *const PyType,
+}
+
 /// The universal Python object reference — a raw pointer to `PyObject`.
 ///
 /// `pyre` currently passes this through the JIT as an integer-sized raw pointer.

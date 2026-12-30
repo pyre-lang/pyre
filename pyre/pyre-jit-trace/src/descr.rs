@@ -1359,6 +1359,53 @@ fn make_declared_simple_group_if(
         if let Some(header_rows) = header_rows
             && rows.iter().all(|&j| j >= header_rows)
         {
+            let parent_idxs = packed_parent_row_indices(&spec, header_rows);
+            if !parent_idxs.is_empty()
+                && declared
+                    .iter()
+                    .all(|d| !d.virtualizable && !d.load_is_acquire && !d.store_is_release)
+            {
+                // Packed arm of `build_object_descr_group_inlining_parent`:
+                // `heaptracker.py all_fielddescrs` returns the parent's
+                // FieldDescr objects for an inlined STRUCT.
+                let listed = intern_packed_listed_after_header(&spec, header_rows);
+                let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
+                    index,
+                    size,
+                    type_id,
+                    cache_key,
+                    vtable,
+                    is_gc_managed,
+                    headerless,
+                    is_immutable,
+                    &[],
+                    extra_gc_fielddescrs,
+                    &listed,
+                );
+                let own: Vec<Arc<majit_ir::descr::SimpleFieldDescr>> = spec.all_fielddescrs
+                    [header_rows..]
+                    .iter()
+                    .zip(listed.iter())
+                    .filter(|(row, _)| row.declaring_struct_key == 0)
+                    .map(|(_, fd)| fd.clone())
+                    .collect();
+                bind_own_fields_to_size(&group.size_descr, &own);
+                for (d, &j) in rows.iter().enumerate() {
+                    if spec.all_fielddescrs[j].declaring_struct_key != 0 {
+                        continue;
+                    }
+                    let fd = &listed[j - header_rows];
+                    fd.set_index(declared[d].index);
+                    fd.declare_class_word(declared[d].is_class_word.unwrap_or(false));
+                }
+                return majit_ir::descr::SimpleDescrGroup {
+                    size_descr: group.size_descr,
+                    field_descrs: rows
+                        .iter()
+                        .map(|&j| listed[j - header_rows].clone())
+                        .collect(),
+                };
+            }
             let mut specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = spec
                 .all_fielddescrs
                 .iter()
@@ -3592,7 +3639,7 @@ pub fn int_mutable_cell_value_descr() -> DescrRef {
 /// carries no immutability of its own.
 ///
 /// `family` is `nestedscope.py Cell._immutable_fields_ = ['family']`, a
-/// traced GC pointer to the headerless [`pyre_object::nestedscope::CellFamily`].
+/// traced GC pointer to [`pyre_object::nestedscope::CellFamily`].
 static W_CELL_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     use pyre_object::nestedscope::{Cell, W_CELL_GC_TYPE_ID, W_CELL_OBJECT_SIZE};
     build_object_descr_group_with_def_path(
@@ -6046,7 +6093,7 @@ pub fn is_module_dict_version_field(descr: &DescrRef) -> bool {
     std::sync::Arc::ptr_eq(parent, &module_parent)
 }
 
-/// Headerless SizeDescr group for one mapdict `?` field plus its hidden
+/// SizeDescr group for one mapdict `?` field plus its hidden
 /// `mutate_<name>` / `mutate_<name>_lock` words (`descr.py get_field_descr`,
 /// `quasiimmut.py get_mutate_field_name`). The cache_key is the
 /// crate-stripped STRUCT spelling `canonical_struct_name` yields for
@@ -6055,15 +6102,11 @@ pub fn is_module_dict_version_field(descr: &DescrRef) -> bool {
 /// `CachedAttributeHolder` / `CellFamily` are GC objects (`mapdict.py` /
 /// `nestedscope.py`); walker pins intern the object start.
 ///
-/// The SizeDescr is declared headerless. `llmodel.py
-/// protect_speculative_field` and `info.py StructPtrInfo.make_guards` compare
-/// a non-object STRUCT's tid for equality, and an `UnboxedPlainAttribute` read
-/// through its inlined `PlainAttribute` carries its own tid. The shipped
-/// record states the real storage, so that half of the agreement does not
-/// apply here. Its field list does: a map node is read through the descrs of
-/// every struct it inlines, and `info.py AbstractStructPtrInfo._fields` keys
-/// all of them by `get_index()`, which `heaptracker.py
-/// get_fielddescr_index_in` counts from the start of the object.
+/// The header is named once `build_gc` has published the type id. A map
+/// node is read through the descrs of every struct it inlines, and
+/// `info.py AbstractStructPtrInfo._fields` keys all of them by
+/// `get_index()`, which `heaptracker.py get_fielddescr_index_in` counts
+/// from the start of the object.
 fn make_mapdict_quasi_descr_group(
     struct_name: &str,
     cache_path: &str,
@@ -6072,7 +6115,39 @@ fn make_mapdict_quasi_descr_group(
     watched_offset: usize,
     watched_size: usize,
     mutate_struct_offset: usize,
+    type_id_cell: &'static pyre_object::lltype::TypeIdCell,
+    vtable: usize,
 ) -> majit_ir::descr::SimpleDescrGroup {
+    let specs = mapdict_quasi_watched_specs(
+        struct_name,
+        watched_key,
+        watched_offset,
+        watched_size,
+        mutate_struct_offset,
+    );
+    let type_id = published_class_tid(type_id_cell);
+    make_declared_simple_group_if(
+        |_| true,
+        u32::MAX,
+        size,
+        type_id,
+        majit_ir::descr::path_hash(cache_path),
+        vtable,
+        true,
+        type_id == 0,
+        false,
+        &specs,
+        &[],
+    )
+}
+
+fn mapdict_quasi_watched_specs(
+    struct_name: &str,
+    watched_key: &str,
+    watched_offset: usize,
+    watched_size: usize,
+    mutate_struct_offset: usize,
+) -> Vec<majit_ir::descr::SimpleFieldDescrSpec> {
     use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
     let mutate_key = format!("mutate_{watched_key}");
     let mutate_lock_key = format!("mutate_{watched_key}_lock");
@@ -6103,7 +6178,7 @@ fn make_mapdict_quasi_descr_group(
             store_is_release: false,
         }
     };
-    let specs = vec![
+    vec![
         field(
             watched_key.to_string(),
             watched_offset,
@@ -6131,75 +6206,46 @@ fn make_mapdict_quasi_descr_group(
             ArrayFlag::Pointer,
             2,
         ),
-    ];
-    make_declared_simple_group_if(
-        |_| true,
-        u32::MAX,
-        size,
-        0,
-        majit_ir::descr::path_hash(cache_path),
-        0,
-        false,
-        true,
-        false,
-        &specs,
-        &[],
-    )
+    ]
 }
 
-/// `mapdict.py AbstractAttribute._immutable_fields_ = ['terminator']`, plus
-/// the `class` word that stands for `rclass.py OBJECT.typeptr`, which is
-/// immutable too.
-/// Never allocated on its own. A map node read through it carries the
-/// type id of its own struct, so the group is headerless like those of
-/// the nodes.
+/// `mapdict.py AbstractAttribute._immutable_fields_ = ['terminator']`.
+/// Never allocated on its own. A node read through it has a class inside
+/// its subclass bounds. `heaptracker.py all_fielddescrs` skips `typeptr`,
+/// and `jtransform.py handle_getfield_typeptr` turns a read of it into
+/// `guard_class`, so this group has no FieldDescr of it.
 static ABSTRACT_ATTRIBUTE_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
     LazyLock::new(|| {
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
-        use pyre_object::mapdict::AbstractAttribute;
-        let specs = [
-            SimpleFieldDescrSpec {
-                index: u32::MAX,
-                field_key: "class".to_string(),
-                name: "AbstractAttribute.class".to_string(),
-                offset: core::mem::offset_of!(AbstractAttribute, class),
-                field_size: core::mem::size_of::<pyre_object::mapdict::MapClass>(),
-                field_type: Type::Int,
-                is_immutable: true,
-                is_quasi_immutable: false,
-                flag: ArrayFlag::Unsigned,
-                virtualizable: false,
-                index_in_parent: 0,
-                is_class_word: Some(false),
-                load_is_acquire: false,
-                store_is_release: false,
-            },
-            SimpleFieldDescrSpec {
-                index: u32::MAX,
-                field_key: "terminator".to_string(),
-                name: "AbstractAttribute.terminator".to_string(),
-                offset: core::mem::offset_of!(AbstractAttribute, terminator),
-                field_size: WORD,
-                field_type: Type::Ref,
-                is_immutable: true,
-                is_quasi_immutable: false,
-                flag: ArrayFlag::Pointer,
-                virtualizable: false,
-                index_in_parent: 1,
-                is_class_word: Some(false),
-                load_is_acquire: false,
-                store_is_release: false,
-            },
-        ];
+        use pyre_object::mapdict::{
+            ABSTRACT_ATTRIBUTE_CLASS, ABSTRACT_ATTRIBUTE_GC_TYPE_ID, AbstractAttribute,
+        };
+        let specs = [SimpleFieldDescrSpec {
+            index: u32::MAX,
+            field_key: "terminator".to_string(),
+            name: "AbstractAttribute.terminator".to_string(),
+            offset: core::mem::offset_of!(AbstractAttribute, terminator),
+            field_size: WORD,
+            field_type: Type::Ref,
+            is_immutable: true,
+            is_quasi_immutable: false,
+            flag: ArrayFlag::Pointer,
+            virtualizable: false,
+            index_in_parent: 0,
+            is_class_word: Some(false),
+            load_is_acquire: false,
+            store_is_release: false,
+        }];
+        let type_id = published_class_tid(&ABSTRACT_ATTRIBUTE_GC_TYPE_ID);
         make_declared_simple_group_if(
             |_| true,
             u32::MAX,
             core::mem::size_of::<AbstractAttribute>(),
-            0,
+            type_id,
             majit_ir::descr::path_hash("mapdict::AbstractAttribute"),
-            0,
-            false,
+            &ABSTRACT_ATTRIBUTE_CLASS as *const _ as usize,
             true,
+            type_id == 0,
             false,
             &specs,
             &[],
@@ -6208,9 +6254,12 @@ static ABSTRACT_ATTRIBUTE_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGrou
 
 /// `mapdict.py Terminator._immutable_fields_ = ['w_cls', 'allow_unboxing?']`.
 /// Walker `QUASIIMMUT_FIELD` arg0 is the Terminator object start; offsets
-/// are `offset_of!` from that start (`GcStruct._first_struct`).
+/// are `offset_of!` from that start (`GcStruct._first_struct`). A node read
+/// through it has a class inside its subclass bounds.
 static TERMINATOR_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::new(|| {
-    use pyre_object::mapdict::Terminator;
+    use pyre_object::mapdict::{TERMINATOR_CLASS, TERMINATOR_GC_TYPE_ID, Terminator};
+    // The parent STRUCT owns the inherited FieldDescrs.
+    LazyLock::force(&ABSTRACT_ATTRIBUTE_DESCR_GROUP);
     make_mapdict_quasi_descr_group(
         "Terminator",
         "mapdict::Terminator",
@@ -6219,6 +6268,8 @@ static TERMINATOR_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = Laz
         core::mem::offset_of!(Terminator, allow_unboxing),
         core::mem::size_of::<std::cell::Cell<bool>>(),
         core::mem::offset_of!(Terminator, mutate_allow_unboxing),
+        &TERMINATOR_GC_TYPE_ID,
+        &TERMINATOR_CLASS as *const _ as usize,
     )
 });
 
@@ -6239,7 +6290,11 @@ pub fn terminator_mutate_allow_unboxing_descr() -> DescrRef {
 /// `offset_of!` from that start (`GcStruct._first_struct`).
 static PLAIN_ATTRIBUTE_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
     LazyLock::new(|| {
-        use pyre_object::mapdict::PlainAttribute;
+        use pyre_object::mapdict::{
+            PLAIN_ATTRIBUTE_CLASS, PLAIN_ATTRIBUTE_GC_TYPE_ID, PlainAttribute,
+        };
+        // The parent STRUCT owns the inherited FieldDescrs.
+        LazyLock::force(&ABSTRACT_ATTRIBUTE_DESCR_GROUP);
         make_mapdict_quasi_descr_group(
             "PlainAttribute",
             "mapdict::PlainAttribute",
@@ -6248,6 +6303,8 @@ static PLAIN_ATTRIBUTE_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> 
             core::mem::offset_of!(PlainAttribute, ever_mutated),
             core::mem::size_of::<std::cell::Cell<bool>>(),
             core::mem::offset_of!(PlainAttribute, mutate_ever_mutated),
+            &PLAIN_ATTRIBUTE_GC_TYPE_ID,
+            &PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
         )
     });
 
@@ -6268,7 +6325,12 @@ pub fn plain_attribute_mutate_ever_mutated_descr() -> DescrRef {
 /// sit on the inlined `PlainAttribute` prefix (`GcStruct._first_struct`).
 static UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
     LazyLock::new(|| {
-        use pyre_object::mapdict::{PlainAttribute, UnboxedPlainAttribute};
+        use pyre_object::mapdict::{
+            PlainAttribute, UNBOXED_PLAIN_ATTRIBUTE_CLASS, UNBOXED_PLAIN_ATTRIBUTE_GC_TYPE_ID,
+            UnboxedPlainAttribute,
+        };
+        // The parent STRUCT owns the inherited FieldDescrs.
+        LazyLock::force(&PLAIN_ATTRIBUTE_DESCR_GROUP);
         make_mapdict_quasi_descr_group(
             "UnboxedPlainAttribute",
             "mapdict::UnboxedPlainAttribute",
@@ -6279,6 +6341,8 @@ static UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDesc
             core::mem::size_of::<std::cell::Cell<bool>>(),
             core::mem::offset_of!(UnboxedPlainAttribute, base)
                 + core::mem::offset_of!(PlainAttribute, mutate_ever_mutated),
+            &UNBOXED_PLAIN_ATTRIBUTE_GC_TYPE_ID,
+            &UNBOXED_PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
         )
     });
 
@@ -6295,11 +6359,12 @@ pub fn unboxed_plain_attribute_mutate_ever_mutated_descr() -> DescrRef {
 }
 
 /// `nestedscope.py CellFamily._immutable_fields_ = ['ever_mutated?']`.
-/// Walker arg0 is a GC `*const CellFamily` (headerless payload, like a
-/// mapdict node). Cache key `nestedscope::CellFamily` is the crate-stripped
-/// def_path `canonical_struct_name` yields.
+/// Walker arg0 is a GC `*const CellFamily`. Cache key
+/// `nestedscope::CellFamily` is the crate-stripped def_path
+/// `canonical_struct_name` yields. No struct inlines it, so the type id
+/// identifies it exactly.
 static CELL_FAMILY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::new(|| {
-    use pyre_object::nestedscope::CellFamily;
+    use pyre_object::nestedscope::{CELL_FAMILY_GC_TYPE_ID, CellFamily};
     make_mapdict_quasi_descr_group(
         "CellFamily",
         "nestedscope::CellFamily",
@@ -6308,6 +6373,8 @@ static CELL_FAMILY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = La
         core::mem::offset_of!(CellFamily, ever_mutated),
         core::mem::size_of::<std::cell::Cell<bool>>(),
         core::mem::offset_of!(CellFamily, mutate_ever_mutated),
+        &CELL_FAMILY_GC_TYPE_ID,
+        0,
     )
 });
 
@@ -6334,7 +6401,8 @@ const _: () = assert!(
 /// `attr` is a GC `PlainAttribute` (`descr.py get_field_descr` FLAG_POINTER).
 /// `typ` is a `*const PyType`, banked Ref like `PyObject.ob_type`
 /// ([`pyobject_ob_type_stable_descr`]).
-/// Walker arg0 is the holder pointer itself.
+/// Walker arg0 is the holder pointer itself. No struct inlines it, so the
+/// type id identifies it exactly.
 static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::new(|| {
     use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
     use pyre_object::mapdict::CachedAttributeHolder;
@@ -6435,14 +6503,15 @@ static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLoc
             6,
         ),
     ];
+    let type_id = published_class_tid(&pyre_object::mapdict::CACHED_ATTRIBUTE_HOLDER_GC_TYPE_ID);
     make_declared_simple_group(
         u32::MAX,
         core::mem::size_of::<CachedAttributeHolder>(),
-        0,
+        type_id,
         majit_ir::descr::path_hash("mapdict::CachedAttributeHolder"),
         0,
-        false,
         true,
+        type_id == 0,
         false,
         &specs,
         &[],
@@ -6487,14 +6556,25 @@ pub fn holder_mutate_typ_descr() -> DescrRef {
 static AUDIT_HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
     LazyLock::new(|| {
         use pyre_interpreter::module::sys::vm::AuditHolder;
-        make_mapdict_quasi_descr_group(
+        let specs = mapdict_quasi_watched_specs(
             "AuditHolder",
-            "module::sys::vm::AuditHolder",
-            core::mem::size_of::<AuditHolder>(),
             "hooks_armed",
             core::mem::offset_of!(AuditHolder, hooks_armed),
             core::mem::size_of::<std::cell::Cell<bool>>(),
             core::mem::offset_of!(AuditHolder, mutate_hooks_armed),
+        );
+        make_declared_simple_group_if(
+            |_| true,
+            u32::MAX,
+            core::mem::size_of::<AuditHolder>(),
+            0,
+            majit_ir::descr::path_hash("module::sys::vm::AuditHolder"),
+            0,
+            false,
+            true,
+            false,
+            &specs,
+            &[],
         )
     });
 
@@ -13494,7 +13574,8 @@ mod tests {
     fn mapdict_mutate_descr_for_field_is_the_group_mutate_row() {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::mapdict::{
-            CachedAttributeHolder, PlainAttribute, Terminator, UnboxedPlainAttribute,
+            CachedAttributeHolder, PLAIN_ATTRIBUTE_CLASS, PlainAttribute, TERMINATOR_CLASS,
+            Terminator, UnboxedPlainAttribute,
         };
         let cases: &[(
             DescrRef,
@@ -13504,6 +13585,7 @@ mod tests {
             usize,
             Type,
             &'static majit_ir::descr::SimpleDescrGroup,
+            usize,
         )] = &[
             (
                 terminator_allow_unboxing_descr(),
@@ -13513,6 +13595,7 @@ mod tests {
                 core::mem::size_of::<std::cell::Cell<bool>>(),
                 Type::Int,
                 &*TERMINATOR_DESCR_GROUP,
+                &TERMINATOR_CLASS as *const _ as usize,
             ),
             (
                 plain_attribute_ever_mutated_descr(),
@@ -13522,6 +13605,7 @@ mod tests {
                 core::mem::size_of::<std::cell::Cell<bool>>(),
                 Type::Int,
                 &*PLAIN_ATTRIBUTE_DESCR_GROUP,
+                &PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
             ),
             (
                 unboxed_plain_attribute_ever_mutated_descr(),
@@ -13532,6 +13616,7 @@ mod tests {
                 core::mem::size_of::<std::cell::Cell<bool>>(),
                 Type::Int,
                 &*UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP,
+                &PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
             ),
             (
                 holder_attr_descr(),
@@ -13541,6 +13626,7 @@ mod tests {
                 core::mem::size_of::<std::cell::Cell<pyre_object::mapdict::MapRef>>(),
                 Type::Ref,
                 &*HOLDER_DESCR_GROUP,
+                0,
             ),
             (
                 holder_typ_descr(),
@@ -13550,9 +13636,10 @@ mod tests {
                 core::mem::size_of::<std::cell::Cell<pyre_object::mapdict::UnboxType>>(),
                 Type::Ref,
                 &*HOLDER_DESCR_GROUP,
+                0,
             ),
         ];
-        for (field, expected_mutate, key, offset, field_size, field_type, group) in cases {
+        for (field, expected_mutate, key, offset, field_size, field_type, group, vtable) in cases {
             let mutate = mutate_descr_for_quasi_field(field)
                 .unwrap_or_else(|| panic!("mapdict ? field {key} has mutate_{key}"));
             assert!(
@@ -13571,11 +13658,11 @@ mod tests {
             let field_parent = field_fd.get_parent_descr().expect("watched parent");
             let mutate_parent = mutate_fd.get_parent_descr().expect("mutate parent");
             assert!(std::sync::Arc::ptr_eq(field_parent, mutate_parent));
-            let sd = field_parent.as_size_descr().expect("headerless SizeDescr");
-            assert!(sd.headerless());
+            let sd = field_parent.as_size_descr().expect("parent SizeDescr");
+            assert!(sd.is_gc_managed());
+            assert_eq!(sd.headerless(), sd.type_id() == 0);
             assert_eq!(sd.type_id(), 0);
-            assert_eq!(sd.vtable(), 0);
-            assert!(!sd.is_gc_managed());
+            assert_eq!(sd.vtable(), *vtable);
             assert!(field.is_quasi_immutable());
             assert!(!mutate.is_quasi_immutable());
             assert_eq!(field_fd.offset(), *offset);
@@ -13600,15 +13687,18 @@ mod tests {
                 assert_eq!(listed[slot].offset(), descr.offset());
             }
         }
+        assert!(std::sync::Arc::ptr_eq(
+            &unboxed_plain_attribute_ever_mutated_descr(),
+            &plain_attribute_ever_mutated_descr(),
+        ));
         // `AbstractAttribute` is the inlined prefix of a map node: its rows
         // keep their index under every node, and no node field shares one.
-        // A read through it meets the type id of the node, so the record
-        // names none.
+        // A node read through it has a class inside the subclass bounds.
         let prefix = crate::jitcode_runtime::packed_parent_layout_for(majit_ir::descr::path_hash(
             "mapdict::AbstractAttribute",
         ))
         .expect("AbstractAttribute STRUCT record");
-        assert!(prefix.is_gc_managed && prefix.headerless);
+        assert!(prefix.is_gc_managed && !prefix.headerless);
         let prefix = prefix.all_fielddescrs.len();
         for descr in [
             terminator_allow_unboxing_descr(),
@@ -13620,8 +13710,13 @@ mod tests {
         }
         for descr in &ABSTRACT_ATTRIBUTE_DESCR_GROUP.field_descrs {
             let sd = descr.get_parent_descr().expect("parent");
-            let sd = sd.as_size_descr().expect("headerless SizeDescr");
-            assert!(sd.headerless() && !sd.is_gc_managed());
+            let sd = sd.as_size_descr().expect("parent SizeDescr");
+            assert!(sd.is_gc_managed());
+            assert_eq!(sd.headerless(), sd.type_id() == 0);
+            assert_eq!(
+                sd.vtable(),
+                &pyre_object::mapdict::ABSTRACT_ATTRIBUTE_CLASS as *const _ as usize
+            );
             assert!(descr.is_immutable() && !descr.is_quasi_immutable());
         }
         assert!(mapdict_group_for_owner("mapdict::AbstractAttribute").is_some());
@@ -13639,28 +13734,32 @@ mod tests {
         use pyre_object::mapdict::{
             AbstractAttribute, PlainAttribute, Terminator, UnboxedPlainAttribute,
         };
-        let class = field_descr_from_group_named(&*ABSTRACT_ATTRIBUTE_DESCR_GROUP, "class");
         let terminator =
             field_descr_from_group_named(&*ABSTRACT_ATTRIBUTE_DESCR_GROUP, "terminator");
-        let class_fd = class.as_field_descr().expect("class FieldDescr");
         let terminator_fd = terminator.as_field_descr().expect("terminator FieldDescr");
-        let class_parent = class_fd.get_parent_descr().expect("class parent");
         let terminator_parent = terminator_fd.get_parent_descr().expect("terminator parent");
-        assert!(std::sync::Arc::ptr_eq(class_parent, terminator_parent));
-        let sd = class_parent.as_size_descr().expect("headerless SizeDescr");
-        assert!(sd.headerless());
-        assert!(!sd.is_gc_managed());
+        let sd = terminator_parent
+            .as_size_descr()
+            .expect("AbstractAttribute SizeDescr");
+        assert!(sd.is_gc_managed());
+        assert_eq!(sd.headerless(), sd.type_id() == 0);
         assert_eq!(sd.type_id(), 0);
+        assert_eq!(
+            sd.vtable(),
+            &pyre_object::mapdict::ABSTRACT_ATTRIBUTE_CLASS as *const _ as usize
+        );
         let terminator_sd = terminator_parent
             .as_size_descr()
             .expect("terminator SizeDescr");
-        assert!(terminator_sd.headerless());
-        assert!(!terminator_sd.is_gc_managed());
+        assert!(terminator_sd.is_gc_managed());
+        assert_eq!(terminator_sd.headerless(), terminator_sd.type_id() == 0);
         assert_eq!(terminator_sd.type_id(), 0);
+        assert_eq!(
+            terminator_sd.vtable(),
+            &pyre_object::mapdict::ABSTRACT_ATTRIBUTE_CLASS as *const _ as usize
+        );
         assert!(terminator_fd.is_immutable());
         assert!(!terminator.is_quasi_immutable());
-        assert!(class_fd.is_immutable());
-        assert!(!class.is_quasi_immutable());
         assert!(std::ptr::eq(
             mapdict_group_for_owner("mapdict::AbstractAttribute").expect("owner"),
             &*ABSTRACT_ATTRIBUTE_DESCR_GROUP,
@@ -13671,29 +13770,14 @@ mod tests {
             &*ABSTRACT_ATTRIBUTE_DESCR_GROUP,
         ));
         assert!(mapdict_group_for_owner("AbstractAttribute").is_none());
-        let class_off = core::mem::offset_of!(AbstractAttribute, class);
         let terminator_off = core::mem::offset_of!(AbstractAttribute, terminator);
-        assert_eq!(
-            class_fd.offset(),
-            core::mem::offset_of!(Terminator, base) + class_off
-        );
         assert_eq!(
             terminator_fd.offset(),
             core::mem::offset_of!(Terminator, base) + terminator_off
         );
         assert_eq!(
-            class_fd.offset(),
-            core::mem::offset_of!(PlainAttribute, base) + class_off
-        );
-        assert_eq!(
             terminator_fd.offset(),
             core::mem::offset_of!(PlainAttribute, base) + terminator_off
-        );
-        assert_eq!(
-            class_fd.offset(),
-            core::mem::offset_of!(UnboxedPlainAttribute, base)
-                + core::mem::offset_of!(PlainAttribute, base)
-                + class_off
         );
         assert_eq!(
             terminator_fd.offset(),
@@ -13714,21 +13798,84 @@ mod tests {
             );
             assert_eq!(listed[slot].offset(), descr.offset());
         }
+        assert!(listed.iter().all(|row| row.offset() != 0));
+        assert_eq!(core::mem::offset_of!(AbstractAttribute, super_), 0);
+        for group in [
+            &*ABSTRACT_ATTRIBUTE_DESCR_GROUP,
+            &*TERMINATOR_DESCR_GROUP,
+            &*PLAIN_ATTRIBUTE_DESCR_GROUP,
+            &*UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP,
+        ] {
+            assert!(
+                group
+                    .size_descr
+                    .all_fielddescrs()
+                    .iter()
+                    .all(|row| row.offset() != 0)
+            );
+        }
+    }
+
+    #[test]
+    fn map_node_groups_list_the_field_descrs_of_their_parent() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use pyre_object::mapdict::PlainAttribute;
+        let abstract_terminator = ABSTRACT_ATTRIBUTE_DESCR_GROUP
+            .field_descrs
+            .iter()
+            .find(|descr| descr.field_key() == "terminator")
+            .expect("AbstractAttribute.terminator");
+        let abstract_ptr = std::sync::Arc::as_ptr(abstract_terminator) as *const ();
+        for group in [
+            &*TERMINATOR_DESCR_GROUP,
+            &*PLAIN_ATTRIBUTE_DESCR_GROUP,
+            &*UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP,
+        ] {
+            let listed_terminator = group
+                .size_descr
+                .all_fielddescrs()
+                .iter()
+                .find(|descr| descr.field_key() == "terminator")
+                .expect("inlined terminator");
+            assert_eq!(
+                std::sync::Arc::as_ptr(listed_terminator) as *const (),
+                abstract_ptr
+            );
+        }
+        let back_off = core::mem::offset_of!(PlainAttribute, back);
+        let plain_back = PLAIN_ATTRIBUTE_DESCR_GROUP
+            .size_descr
+            .all_fielddescrs()
+            .iter()
+            .find(|descr| descr.offset() == back_off)
+            .expect("PlainAttribute.back");
+        let unboxed_back = UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP
+            .size_descr
+            .all_fielddescrs()
+            .iter()
+            .find(|descr| descr.offset() == back_off)
+            .expect("UnboxedPlainAttribute.back");
+        assert_eq!(
+            std::sync::Arc::as_ptr(plain_back) as *const (),
+            std::sync::Arc::as_ptr(unboxed_back) as *const ()
+        );
     }
 
     #[test]
     fn mapdict_mutate_descr_offset_lands_on_quasiimmut_field() {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::mapdict::{
-            AbstractAttribute, CachedAttributeHolder, MapClass, PlainAttribute, Terminator,
-            TerminatorKind, UnboxedPlainAttribute,
+            AbstractAttribute, CachedAttributeHolder, PlainAttribute, Terminator,
+            UnboxedPlainAttribute,
         };
         use std::cell::Cell;
         use std::sync::atomic::AtomicPtr;
 
         let term = Terminator {
             base: AbstractAttribute {
-                class: MapClass::Terminator,
+                super_: pyre_object::InstanceHeader {
+                    typeptr: &pyre_object::mapdict::TERMINATOR_CLASS,
+                },
                 terminator: std::ptr::null(),
                 cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
             },
@@ -13736,8 +13883,6 @@ mod tests {
             allow_unboxing: Cell::new(true),
             mutate_allow_unboxing: pyre_object::quasiimmut::null_mutate_word(),
             mutate_allow_unboxing_lock: pyre_object::quasiimmut::null_mutate_lock(),
-            kind: TerminatorKind::NoDict,
-            devolved_dict_terminator: Cell::new(std::ptr::null()),
         };
         let mutate = terminator_mutate_allow_unboxing_descr();
         let off = mutate.as_field_descr().expect("mutate descr").offset();
@@ -13747,7 +13892,9 @@ mod tests {
 
         let plain = PlainAttribute {
             base: AbstractAttribute {
-                class: MapClass::PlainAttribute,
+                super_: pyre_object::InstanceHeader {
+                    typeptr: &pyre_object::mapdict::PLAIN_ATTRIBUTE_CLASS,
+                },
                 terminator: std::ptr::null(),
                 cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
             },
@@ -13770,7 +13917,9 @@ mod tests {
         let unboxed = UnboxedPlainAttribute {
             base: PlainAttribute {
                 base: AbstractAttribute {
-                    class: MapClass::UnboxedPlainAttribute,
+                    super_: pyre_object::InstanceHeader {
+                        typeptr: &pyre_object::mapdict::UNBOXED_PLAIN_ATTRIBUTE_CLASS,
+                    },
                     terminator: std::ptr::null(),
                     cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
                 },
@@ -13918,6 +14067,11 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(field_parent, mutate_parent));
             let sd = field_parent.as_size_descr().expect("parent SizeDescr");
             assert_eq!(sd.headerless(), *headerless);
+            if std::ptr::eq(*group, &*CELL_FAMILY_DESCR_GROUP) {
+                assert!(sd.is_gc_managed());
+                assert_eq!(sd.headerless(), sd.type_id() == 0);
+                assert_eq!(sd.vtable(), 0);
+            }
             assert!(field.is_quasi_immutable());
             assert!(!mutate.is_quasi_immutable());
             assert_eq!(field_fd.offset(), *offset);
@@ -16804,6 +16958,50 @@ mod tests {
     }
 
     #[test]
+    fn map_node_classes_publish_their_class_tables() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        publish_pyre_class_vtables();
+        for (path, vtable) in [
+            (
+                "mapdict::AbstractAttribute",
+                &pyre_object::mapdict::ABSTRACT_ATTRIBUTE_CLASS as *const _ as usize,
+            ),
+            (
+                "mapdict::Terminator",
+                &pyre_object::mapdict::TERMINATOR_CLASS as *const _ as usize,
+            ),
+            (
+                "mapdict::DictTerminator",
+                &pyre_object::mapdict::DICT_TERMINATOR_CLASS as *const _ as usize,
+            ),
+            (
+                "mapdict::NoDictTerminator",
+                &pyre_object::mapdict::NO_DICT_TERMINATOR_CLASS as *const _ as usize,
+            ),
+            (
+                "mapdict::DevolvedDictTerminator",
+                &pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_CLASS as *const _ as usize,
+            ),
+            (
+                "mapdict::PlainAttribute",
+                &pyre_object::mapdict::PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
+            ),
+            (
+                "mapdict::UnboxedPlainAttribute",
+                &pyre_object::mapdict::UNBOXED_PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
+            ),
+        ] {
+            let key = majit_ir::descr::path_hash(path);
+            let published = majit_ir::descr::gc_cache()
+                .lock()
+                ._cache_gcstruct2vtable
+                .get(&key)
+                .map(|(vtable, _)| *vtable);
+            assert_eq!(published, Some(vtable), "{path}");
+        }
+    }
+
+    #[test]
     fn dict_strategy_base_has_its_own_class_table() {
         let _test_gil = crate::TestGilGuard::acquire();
         let group = &*DICT_STRATEGY_DESCR_GROUP;
@@ -19515,6 +19713,7 @@ fn publish_pyre_class_vtables_inner() {
         &pyre_object::listobject::KEY_CONTAINER_GC_TYPE_ID,
     );
     // No typedef either: `mapdict.py class Object(W_Root)`,
+    // `mapdict.py AbstractAttribute` and its subclasses,
     // `celldict.py class VersionTag(object)`, and the box that holds a
     // `weakref.ref` where a GC reference is stored.
     publish(
@@ -19526,6 +19725,41 @@ fn publish_pyre_class_vtables_inner() {
         "pyre_object::celldict::VersionTag",
         &pyre_object::celldict::VERSION_TAG_TYPE as *const _ as usize,
         &pyre_object::celldict::W_VERSION_TAG_GC_TYPE_ID_CELL,
+    );
+    publish(
+        "pyre_object::mapdict::AbstractAttribute",
+        &pyre_object::mapdict::ABSTRACT_ATTRIBUTE_CLASS as *const _ as usize,
+        &pyre_object::mapdict::ABSTRACT_ATTRIBUTE_GC_TYPE_ID,
+    );
+    publish(
+        "pyre_object::mapdict::Terminator",
+        &pyre_object::mapdict::TERMINATOR_CLASS as *const _ as usize,
+        &pyre_object::mapdict::TERMINATOR_GC_TYPE_ID,
+    );
+    publish(
+        "pyre_object::mapdict::DictTerminator",
+        &pyre_object::mapdict::DICT_TERMINATOR_CLASS as *const _ as usize,
+        &pyre_object::mapdict::DICT_TERMINATOR_GC_TYPE_ID,
+    );
+    publish(
+        "pyre_object::mapdict::NoDictTerminator",
+        &pyre_object::mapdict::NO_DICT_TERMINATOR_CLASS as *const _ as usize,
+        &pyre_object::mapdict::NO_DICT_TERMINATOR_GC_TYPE_ID,
+    );
+    publish(
+        "pyre_object::mapdict::DevolvedDictTerminator",
+        &pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_CLASS as *const _ as usize,
+        &pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_GC_TYPE_ID,
+    );
+    publish(
+        "pyre_object::mapdict::PlainAttribute",
+        &pyre_object::mapdict::PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
+        &pyre_object::mapdict::PLAIN_ATTRIBUTE_GC_TYPE_ID,
+    );
+    publish(
+        "pyre_object::mapdict::UnboxedPlainAttribute",
+        &pyre_object::mapdict::UNBOXED_PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
+        &pyre_object::mapdict::UNBOXED_PLAIN_ATTRIBUTE_GC_TYPE_ID,
     );
     publish(
         "pyre_object::weakref::GcWeakrefBox",

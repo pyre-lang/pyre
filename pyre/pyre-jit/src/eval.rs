@@ -6197,26 +6197,111 @@ fn build_gc() -> Box<MiniMarkGC> {
     // shift.
     {
         use pyre_object::mapdict::{
-            AbstractAttribute, PlainAttribute, Terminator, UnboxedPlainAttribute,
+            AbstractAttribute, DevolvedDictTerminator, DictTerminator, NoDictTerminator,
+            PlainAttribute, Terminator, UnboxedPlainAttribute,
         };
-        let mut term_info = TypeInfo::with_gc_ptrs(
+        // `AbstractAttribute` derives from `rclass.OBJECT` directly.
+        let abstract_tid = gc.get_type_id(
+            GcTypeKey::of(&pyre_object::mapdict::ABSTRACT_ATTRIBUTE_GC_TYPE_ID),
+            || {
+                TypeInfo::object(std::mem::size_of::<AbstractAttribute>())
+                    .without_app_level_typedef()
+            },
+        );
+        pyre_object::mapdict::ABSTRACT_ATTRIBUTE_GC_TYPE_ID.set(abstract_tid);
+        majit_gc::GcAllocator::register_vtable_for_type(
+            &mut gc,
+            &pyre_object::mapdict::ABSTRACT_ATTRIBUTE_CLASS as *const _ as usize,
+            abstract_tid,
+        );
+        // `TypeRegistry::register` refuses to merge offsets from a custom-traced
+        // parent, so every row lists all its offsets, as
+        // `gctypelayout.offsets_to_gc_pointers` does.
+        // `Terminator` is a base class; no node carries it.
+        let terminator_gc_offsets = [
+            std::mem::offset_of!(Terminator, base)
+                + std::mem::offset_of!(AbstractAttribute, terminator),
+            std::mem::offset_of!(Terminator, w_cls),
+        ];
+        let mut term_info = TypeInfo::object_subclass_with_gc_ptrs(
             std::mem::size_of::<Terminator>(),
-            vec![
-                std::mem::offset_of!(Terminator, base)
-                    + std::mem::offset_of!(AbstractAttribute, terminator),
-                std::mem::offset_of!(Terminator, w_cls),
-                std::mem::offset_of!(Terminator, devolved_dict_terminator),
-            ],
+            abstract_tid,
+            terminator_gc_offsets.to_vec(),
         )
+        .without_app_level_typedef()
         .with_destructor_fn(pyre_object::mapdict::terminator_destructor);
         term_info.custom_trace = Some(cache_attrs_gc_trace);
-        let tid = gc.get_type_id(
+        let terminator_tid = gc.get_type_id(
             GcTypeKey::of(&pyre_object::mapdict::TERMINATOR_GC_TYPE_ID),
             || term_info,
         );
-        pyre_object::mapdict::TERMINATOR_GC_TYPE_ID.set(tid);
-        let mut plain_info = TypeInfo::with_gc_ptrs(
+        pyre_object::mapdict::TERMINATOR_GC_TYPE_ID.set(terminator_tid);
+        majit_gc::GcAllocator::register_vtable_for_type(
+            &mut gc,
+            &pyre_object::mapdict::TERMINATOR_CLASS as *const _ as usize,
+            terminator_tid,
+        );
+        let mut dict_term_info = TypeInfo::object_subclass_with_gc_ptrs(
+            std::mem::size_of::<DictTerminator>(),
+            terminator_tid,
+            vec![
+                terminator_gc_offsets[0],
+                terminator_gc_offsets[1],
+                std::mem::offset_of!(DictTerminator, devolved_dict_terminator),
+            ],
+        )
+        .without_app_level_typedef()
+        .with_destructor_fn(pyre_object::mapdict::terminator_destructor);
+        dict_term_info.custom_trace = Some(cache_attrs_gc_trace);
+        let dict_term_tid = gc.get_type_id(
+            GcTypeKey::of(&pyre_object::mapdict::DICT_TERMINATOR_GC_TYPE_ID),
+            || dict_term_info,
+        );
+        pyre_object::mapdict::DICT_TERMINATOR_GC_TYPE_ID.set(dict_term_tid);
+        majit_gc::GcAllocator::register_vtable_for_type(
+            &mut gc,
+            &pyre_object::mapdict::DICT_TERMINATOR_CLASS as *const _ as usize,
+            dict_term_tid,
+        );
+        let mut no_dict_term_info = TypeInfo::object_subclass_with_gc_ptrs(
+            std::mem::size_of::<NoDictTerminator>(),
+            terminator_tid,
+            terminator_gc_offsets.to_vec(),
+        )
+        .without_app_level_typedef()
+        .with_destructor_fn(pyre_object::mapdict::terminator_destructor);
+        no_dict_term_info.custom_trace = Some(cache_attrs_gc_trace);
+        let no_dict_term_tid = gc.get_type_id(
+            GcTypeKey::of(&pyre_object::mapdict::NO_DICT_TERMINATOR_GC_TYPE_ID),
+            || no_dict_term_info,
+        );
+        pyre_object::mapdict::NO_DICT_TERMINATOR_GC_TYPE_ID.set(no_dict_term_tid);
+        majit_gc::GcAllocator::register_vtable_for_type(
+            &mut gc,
+            &pyre_object::mapdict::NO_DICT_TERMINATOR_CLASS as *const _ as usize,
+            no_dict_term_tid,
+        );
+        let mut devolved_term_info = TypeInfo::object_subclass_with_gc_ptrs(
+            std::mem::size_of::<DevolvedDictTerminator>(),
+            terminator_tid,
+            terminator_gc_offsets.to_vec(),
+        )
+        .without_app_level_typedef()
+        .with_destructor_fn(pyre_object::mapdict::terminator_destructor);
+        devolved_term_info.custom_trace = Some(cache_attrs_gc_trace);
+        let devolved_term_tid = gc.get_type_id(
+            GcTypeKey::of(&pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_GC_TYPE_ID),
+            || devolved_term_info,
+        );
+        pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_GC_TYPE_ID.set(devolved_term_tid);
+        majit_gc::GcAllocator::register_vtable_for_type(
+            &mut gc,
+            &pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_CLASS as *const _ as usize,
+            devolved_term_tid,
+        );
+        let mut plain_info = TypeInfo::object_subclass_with_gc_ptrs(
             std::mem::size_of::<PlainAttribute>(),
+            abstract_tid,
             vec![
                 std::mem::offset_of!(PlainAttribute, base)
                     + std::mem::offset_of!(AbstractAttribute, terminator),
@@ -6224,6 +6309,7 @@ fn build_gc() -> Box<MiniMarkGC> {
                 std::mem::offset_of!(PlainAttribute, back),
             ],
         )
+        .without_app_level_typedef()
         .with_destructor_fn(pyre_object::mapdict::plain_attribute_destructor);
         plain_info.custom_trace = Some(cache_attrs_gc_trace);
         let tid = gc.get_type_id(
@@ -6231,8 +6317,14 @@ fn build_gc() -> Box<MiniMarkGC> {
             || plain_info,
         );
         pyre_object::mapdict::PLAIN_ATTRIBUTE_GC_TYPE_ID.set(tid);
-        let mut unboxed_info = TypeInfo::with_gc_ptrs(
+        majit_gc::GcAllocator::register_vtable_for_type(
+            &mut gc,
+            &pyre_object::mapdict::PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
+            tid,
+        );
+        let mut unboxed_info = TypeInfo::object_subclass_with_gc_ptrs(
             std::mem::size_of::<UnboxedPlainAttribute>(),
+            tid,
             vec![
                 std::mem::offset_of!(UnboxedPlainAttribute, base)
                     + std::mem::offset_of!(PlainAttribute, base)
@@ -6243,6 +6335,7 @@ fn build_gc() -> Box<MiniMarkGC> {
                     + std::mem::offset_of!(PlainAttribute, back),
             ],
         )
+        .without_app_level_typedef()
         .with_destructor_fn(pyre_object::mapdict::unboxed_plain_attribute_destructor);
         unboxed_info.custom_trace = Some(cache_attrs_gc_trace);
         let tid = gc.get_type_id(
@@ -6250,6 +6343,11 @@ fn build_gc() -> Box<MiniMarkGC> {
             || unboxed_info,
         );
         pyre_object::mapdict::UNBOXED_PLAIN_ATTRIBUTE_GC_TYPE_ID.set(tid);
+        majit_gc::GcAllocator::register_vtable_for_type(
+            &mut gc,
+            &pyre_object::mapdict::UNBOXED_PLAIN_ATTRIBUTE_CLASS as *const _ as usize,
+            tid,
+        );
     }
     register_traced_storage_box::<pyre_object::mapdict::CachedAttributeHolder>(
         &mut gc,
@@ -6469,10 +6567,40 @@ fn build_gc() -> Box<MiniMarkGC> {
         &pyre_object::celldict::module_dict_class::VTABLE,
     ]
     .map(|vtable| (&vtable.super_, (vtable.gc_type_id)()));
-    for (class, tid) in strategy_classes.into_iter().chain([(
-        &pyre_object::dictstrategy::DICT_STRATEGY_CLASS,
-        strategy_root,
-    )]) {
+    for (class, tid) in strategy_classes.into_iter().chain([
+        (
+            &pyre_object::dictstrategy::DICT_STRATEGY_CLASS,
+            strategy_root,
+        ),
+        (
+            &pyre_object::mapdict::ABSTRACT_ATTRIBUTE_CLASS,
+            pyre_object::mapdict::ABSTRACT_ATTRIBUTE_GC_TYPE_ID.get(),
+        ),
+        (
+            &pyre_object::mapdict::TERMINATOR_CLASS,
+            pyre_object::mapdict::TERMINATOR_GC_TYPE_ID.get(),
+        ),
+        (
+            &pyre_object::mapdict::DICT_TERMINATOR_CLASS,
+            pyre_object::mapdict::DICT_TERMINATOR_GC_TYPE_ID.get(),
+        ),
+        (
+            &pyre_object::mapdict::NO_DICT_TERMINATOR_CLASS,
+            pyre_object::mapdict::NO_DICT_TERMINATOR_GC_TYPE_ID.get(),
+        ),
+        (
+            &pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_CLASS,
+            pyre_object::mapdict::DEVOLVED_DICT_TERMINATOR_GC_TYPE_ID.get(),
+        ),
+        (
+            &pyre_object::mapdict::PLAIN_ATTRIBUTE_CLASS,
+            pyre_object::mapdict::PLAIN_ATTRIBUTE_GC_TYPE_ID.get(),
+        ),
+        (
+            &pyre_object::mapdict::UNBOXED_PLAIN_ATTRIBUTE_CLASS,
+            pyre_object::mapdict::UNBOXED_PLAIN_ATTRIBUTE_GC_TYPE_ID.get(),
+        ),
+    ]) {
         let info = gc.types.get(tid);
         class
             .subclassrange_min
@@ -28087,6 +28215,82 @@ mod tests {
             version
         )));
         assert!(info.custom_trace.is_some());
+    }
+
+    /// `rclass.py ll_issubclass`: Terminator and PlainAttribute sit inside
+    /// AbstractAttribute, UnboxedPlainAttribute inside PlainAttribute, and
+    /// the two AbstractAttribute children do not overlap.
+    #[test]
+    fn map_node_classes_nest_their_subclass_bounds() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let gc = build_gc();
+        use pyre_object::mapdict::{
+            ABSTRACT_ATTRIBUTE_GC_TYPE_ID, AbstractAttribute, DEVOLVED_DICT_TERMINATOR_GC_TYPE_ID,
+            DICT_TERMINATOR_GC_TYPE_ID, DictTerminator, NO_DICT_TERMINATOR_GC_TYPE_ID,
+            PLAIN_ATTRIBUTE_GC_TYPE_ID, PlainAttribute, TERMINATOR_GC_TYPE_ID, Terminator,
+            UNBOXED_PLAIN_ATTRIBUTE_GC_TYPE_ID, UnboxedPlainAttribute,
+        };
+        let abstract_info = gc.types.get(ABSTRACT_ATTRIBUTE_GC_TYPE_ID.get());
+        let terminator = gc.types.get(TERMINATOR_GC_TYPE_ID.get());
+        let dict_term = gc.types.get(DICT_TERMINATOR_GC_TYPE_ID.get());
+        let no_dict_term = gc.types.get(NO_DICT_TERMINATOR_GC_TYPE_ID.get());
+        let devolved_term = gc.types.get(DEVOLVED_DICT_TERMINATOR_GC_TYPE_ID.get());
+        let plain = gc.types.get(PLAIN_ATTRIBUTE_GC_TYPE_ID.get());
+        let unboxed = gc.types.get(UNBOXED_PLAIN_ATTRIBUTE_GC_TYPE_ID.get());
+        assert!(abstract_info.subclassrange_min <= terminator.subclassrange_min);
+        assert!(terminator.subclassrange_max <= abstract_info.subclassrange_max);
+        assert!(abstract_info.subclassrange_min <= plain.subclassrange_min);
+        assert!(plain.subclassrange_max <= abstract_info.subclassrange_max);
+        assert!(abstract_info.subclassrange_min <= unboxed.subclassrange_min);
+        assert!(unboxed.subclassrange_max <= abstract_info.subclassrange_max);
+        assert!(plain.subclassrange_min <= unboxed.subclassrange_min);
+        assert!(unboxed.subclassrange_max <= plain.subclassrange_max);
+        assert!(
+            terminator.subclassrange_max <= plain.subclassrange_min
+                || plain.subclassrange_max <= terminator.subclassrange_min
+        );
+        for child in [dict_term, no_dict_term, devolved_term] {
+            assert!(terminator.subclassrange_min <= child.subclassrange_min);
+            assert!(child.subclassrange_max <= terminator.subclassrange_max);
+        }
+        assert!(
+            dict_term.subclassrange_max <= no_dict_term.subclassrange_min
+                || no_dict_term.subclassrange_max <= dict_term.subclassrange_min
+        );
+        assert!(
+            dict_term.subclassrange_max <= devolved_term.subclassrange_min
+                || devolved_term.subclassrange_max <= dict_term.subclassrange_min
+        );
+        assert!(
+            no_dict_term.subclassrange_max <= devolved_term.subclassrange_min
+                || devolved_term.subclassrange_max <= no_dict_term.subclassrange_min
+        );
+        assert_eq!(
+            dict_term.gc_ptr_offsets,
+            vec![
+                std::mem::offset_of!(DictTerminator, base)
+                    + std::mem::offset_of!(Terminator, base)
+                    + std::mem::offset_of!(AbstractAttribute, terminator),
+                std::mem::offset_of!(DictTerminator, base)
+                    + std::mem::offset_of!(Terminator, w_cls),
+                std::mem::offset_of!(DictTerminator, devolved_dict_terminator),
+            ]
+        );
+        assert_eq!(
+            unboxed.gc_ptr_offsets,
+            vec![
+                std::mem::offset_of!(UnboxedPlainAttribute, base)
+                    + std::mem::offset_of!(PlainAttribute, base)
+                    + std::mem::offset_of!(AbstractAttribute, terminator),
+                std::mem::offset_of!(UnboxedPlainAttribute, base)
+                    + std::mem::offset_of!(PlainAttribute, name),
+                std::mem::offset_of!(UnboxedPlainAttribute, base)
+                    + std::mem::offset_of!(PlainAttribute, back),
+            ]
+        );
+        assert!(unboxed.custom_trace.is_some());
+        assert!(unboxed.destructor.is_some());
+        assert!(unboxed.has_no_typedef);
     }
 
     /// `InternalSpaceCache._build` constructs an ordinary object: the space's

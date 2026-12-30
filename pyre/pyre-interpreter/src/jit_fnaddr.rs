@@ -10603,6 +10603,31 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
         ),
         pytype_addr!("mapdict::MAPDICT_OBJECT_TYPE", mapdict::MAPDICT_OBJECT_TYPE),
         pytype_addr!(
+            "mapdict::ABSTRACT_ATTRIBUTE_CLASS",
+            mapdict::ABSTRACT_ATTRIBUTE_CLASS
+        ),
+        pytype_addr!("mapdict::TERMINATOR_CLASS", mapdict::TERMINATOR_CLASS),
+        pytype_addr!(
+            "mapdict::DICT_TERMINATOR_CLASS",
+            mapdict::DICT_TERMINATOR_CLASS
+        ),
+        pytype_addr!(
+            "mapdict::NO_DICT_TERMINATOR_CLASS",
+            mapdict::NO_DICT_TERMINATOR_CLASS
+        ),
+        pytype_addr!(
+            "mapdict::DEVOLVED_DICT_TERMINATOR_CLASS",
+            mapdict::DEVOLVED_DICT_TERMINATOR_CLASS
+        ),
+        pytype_addr!(
+            "mapdict::PLAIN_ATTRIBUTE_CLASS",
+            mapdict::PLAIN_ATTRIBUTE_CLASS
+        ),
+        pytype_addr!(
+            "mapdict::UNBOXED_PLAIN_ATTRIBUTE_CLASS",
+            mapdict::UNBOXED_PLAIN_ATTRIBUTE_CLASS
+        ),
+        pytype_addr!(
             "celldict::OBJECT_MUTABLE_CELL_TYPE",
             celldict::OBJECT_MUTABLE_CELL_TYPE
         ),

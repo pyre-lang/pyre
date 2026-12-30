@@ -166,7 +166,7 @@ mod typedef_identity_tests {
 
     #[test]
     fn object_and_module_own_nodict_terminators_after_bootstrap() {
-        use crate::objspace::std::mapdict::{MapRef, TerminatorKind};
+        use crate::objspace::std::mapdict::MapRef;
         use pyre_object::*;
 
         super::init_typeobjects();
@@ -178,7 +178,7 @@ mod typedef_identity_tests {
                 "typeobject.py W_TypeObject.__init__ stores terminator after layout"
             );
             assert!(!w_type_get_hasdict(object));
-            assert_eq!((*object_term).as_terminator().kind, TerminatorKind::NoDict);
+            assert!((*object_term).is_no_dict_terminator());
 
             let module = super::gettypeobject(&MODULE_TYPE);
             let module_term = w_type_get_terminator(module) as MapRef;
@@ -188,7 +188,7 @@ mod typedef_identity_tests {
                 w_type_get_typedef_hasdict(module),
                 "module.py Module.typedef owns w_dict"
             );
-            assert_eq!((*module_term).as_terminator().kind, TerminatorKind::NoDict);
+            assert!((*module_term).is_no_dict_terminator());
         }
     }
 
@@ -198,7 +198,7 @@ mod typedef_identity_tests {
         // but layout is still null makes `w_type_get_typedef_hasdict` read
         // false, so `new_instance_terminator` builds a DictTerminator.
         // Module attribute writes then go to mapdict instead of `w_dict`.
-        use crate::objspace::std::mapdict::{TerminatorKind, new_instance_terminator};
+        use crate::objspace::std::mapdict::new_instance_terminator;
         use pyre_object::*;
 
         super::init_typeobjects();
@@ -209,18 +209,13 @@ mod typedef_identity_tests {
             assert!(hasdict && typedef_hasdict);
 
             let premature = new_instance_terminator(module, true, false);
-            assert_eq!((*premature).as_terminator().kind, TerminatorKind::Dict);
+            assert!((*premature).is_dict_terminator());
 
             let final_term = new_instance_terminator(module, hasdict, typedef_hasdict);
-            assert_eq!((*final_term).as_terminator().kind, TerminatorKind::NoDict);
+            assert!((*final_term).is_no_dict_terminator());
 
             let live = w_type_get_terminator(module);
-            assert_eq!(
-                (*(live as crate::objspace::std::mapdict::MapRef))
-                    .as_terminator()
-                    .kind,
-                TerminatorKind::NoDict
-            );
+            assert!((*(live as crate::objspace::std::mapdict::MapRef)).is_no_dict_terminator());
         }
     }
 
@@ -257,7 +252,7 @@ mod typedef_identity_tests {
 
     #[test]
     fn registry_type_terminators_match_hasdict_and_not_typedef_hasdict() {
-        use crate::objspace::std::mapdict::{MapRef, TerminatorKind};
+        use crate::objspace::std::mapdict::MapRef;
         use pyre_object::*;
 
         super::init_typeobjects();
@@ -274,16 +269,11 @@ mod typedef_identity_tests {
                     w_type_get_name(tp)
                 );
                 let want_dict = w_type_get_hasdict(tp) && !w_type_get_typedef_hasdict(tp);
-                let expected = match want_dict {
-                    true => TerminatorKind::Dict,
-                    false => TerminatorKind::NoDict,
-                };
-                assert_eq!(
-                    (*term).as_terminator().kind,
-                    expected,
-                    "{}",
-                    w_type_get_name(tp)
-                );
+                if want_dict {
+                    assert!((*term).is_dict_terminator(), "{}", w_type_get_name(tp));
+                } else {
+                    assert!((*term).is_no_dict_terminator(), "{}", w_type_get_name(tp));
+                }
             }
         }
     }
