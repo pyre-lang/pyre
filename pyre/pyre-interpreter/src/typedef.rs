@@ -32004,8 +32004,7 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
             } else {
                 "strict"
             };
-            let encoded = crate::type_methods::encode_object(arg, encoding, errors)?;
-            return crate::builtins::newbytes_collecting(&encoded);
+            return crate::type_methods::encode_object_w(arg, encoding, Some(errors));
         }
         if has_codec {
             let which = if w_encoding.is_some() {

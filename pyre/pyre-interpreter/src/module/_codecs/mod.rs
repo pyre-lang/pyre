@@ -1195,16 +1195,32 @@ pub(crate) fn encode_text_codec(
         encoding,
         Some(errors.unwrap_or("strict")),
     )?;
-    if !unsafe { pyre_object::bytesobject::is_bytes_like(w_retval) } {
-        // The name is the Python-visible one: `ob_type` names the storage
-        // layout, which a plain class shares with `object` and a `str` or
-        // `bytes` subclass shares with its base.
-        let tname = crate::error::type_name_of(w_retval);
-        return Err(crate::PyError::type_error(format!(
-            "'{encoding}' encoder returned '{tname}' instead of 'bytes'; use codecs.encode() to encode to arbitrary types"
-        )));
+    if unsafe { pyre_object::bytesobject::is_bytes(w_retval) } {
+        return Ok(w_retval);
     }
-    Ok(w_retval)
+    if unsafe { pyre_object::bytearrayobject::is_bytearray(w_retval) } {
+        // [3.15-spec] PyUnicode_AsEncodedString warns and converts a bytearray;
+        // encode_object raises the TypeError for it.
+        let retval_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_retval);
+        crate::warn::warn_category(
+            &format!(
+                "encoder {encoding} returned bytearray instead of bytes; use codecs.encode() to encode to arbitrary types"
+            ),
+            "RuntimeWarning",
+            1,
+        )?;
+        let w_retval = pyre_object::gc_roots::shadow_stack_get(retval_slot);
+        let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_retval) }.to_vec();
+        return unsafe { crate::builtins::newbytes_collecting(&data) };
+    }
+    // The name is the Python-visible one: `ob_type` names the storage
+    // layout, which a plain class shares with `object` and a `str` or
+    // `bytes` subclass shares with its base.
+    let tname = crate::error::type_name_of(w_retval);
+    Err(crate::PyError::type_error(format!(
+        "'{encoding}' encoder returned '{tname}' instead of 'bytes'; use codecs.encode() to encode to arbitrary types"
+    )))
 }
 
 pub(crate) fn decode_text_codec(

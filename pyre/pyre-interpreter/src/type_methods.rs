@@ -37,6 +37,16 @@ pub(crate) fn args_given(args: &[PyObjectRef]) -> usize {
     if args.is_empty() { 0 } else { args.len() - 1 }
 }
 
+/// Receiver at `args[0]`, or `PY_NULL` when the gateway slice is empty.
+#[inline]
+fn receiver_or_null(args: &[PyObjectRef]) -> PyObjectRef {
+    if args.is_empty() {
+        pyre_object::PY_NULL
+    } else {
+        args[0]
+    }
+}
+
 /// The `i`th entry of a gateway argument slice, or `None` when the caller did
 /// not pass it — the optional-positional-argument default.
 ///
@@ -59,17 +69,16 @@ pub(crate) fn arg_or_none(args: &[PyObjectRef], i: usize) -> PyObjectRef {
 /// reports under its own name, which is what a class method binds to
 /// (`dict.fromkeys`, not `type.fromkeys`).  With no receiver at all the bare
 /// name is used; `require_receiver` normally rejects that first.
-fn method_qualname(args: &[PyObjectRef], name: &str) -> String {
-    match args.first() {
-        Some(&receiver) => {
-            let ty = if unsafe { pyre_object::typeobject::is_type(receiver) } {
-                unsafe { pyre_object::w_type_get_name(receiver) }.to_string()
-            } else {
-                crate::baseobjspace::object_functionstr_type_name(receiver)
-            };
-            format!("{ty}.{name}")
-        }
-        None => name.to_string(),
+fn method_qualname(w_receiver: PyObjectRef, name: &str) -> String {
+    if w_receiver.is_null() {
+        name.to_string()
+    } else {
+        let ty = if unsafe { pyre_object::typeobject::is_type(w_receiver) } {
+            unsafe { pyre_object::w_type_get_name(w_receiver) }.to_string()
+        } else {
+            crate::baseobjspace::object_functionstr_type_name(w_receiver)
+        };
+        format!("{ty}.{name}")
     }
 }
 
@@ -92,6 +101,27 @@ pub fn reject_kwargs_of(
     Ok(())
 }
 
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn arity_exact_error(
+    w_receiver: PyObjectRef,
+    name: &str,
+    n: usize,
+    given: usize,
+) -> crate::PyError {
+    let expected = match n {
+        0 => "no arguments".to_string(),
+        1 => "exactly one argument".to_string(),
+        k => format!("exactly {k} arguments"),
+    };
+    crate::PyError::type_error(format!(
+        "{}() takes {expected} ({} given)",
+        method_qualname(w_receiver, name),
+        given,
+    ))
+}
+
 /// TypeError for a method requiring exactly `n` positional arguments after
 /// the receiver, called with a different count.  `name` is the bare method
 /// name; the message qualifies it with the receiver's type.
@@ -102,18 +132,25 @@ pub(crate) fn arity_exact(
 ) -> Result<(), crate::PyError> {
     reject_kwargs(args, name)?;
     if args.len() != n + 1 {
-        let expected = match n {
-            0 => "no arguments".to_string(),
-            1 => "exactly one argument".to_string(),
-            k => format!("exactly {k} arguments"),
-        };
-        return Err(crate::PyError::type_error(format!(
-            "{}() takes {expected} ({} given)",
-            method_qualname(args, name),
+        return Err(arity_exact_error(
+            receiver_or_null(args),
+            name,
+            n,
             args_given(args),
-        )));
+        ));
     }
     Ok(())
+}
+
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn arity_at_least_error(name: &str, min: usize, given: usize) -> crate::PyError {
+    crate::PyError::type_error(format!(
+        "{name} expected at least {min} argument{}, got {}",
+        if min == 1 { "" } else { "s" },
+        given,
+    ))
 }
 
 /// TypeError for a method accepting at least `min` positional arguments
@@ -122,13 +159,19 @@ pub(crate) fn arity_exact(
 pub fn arity_at_least(args: &[PyObjectRef], name: &str, min: usize) -> Result<(), crate::PyError> {
     reject_kwargs(args, name)?;
     if args.len() < min + 1 {
-        return Err(crate::PyError::type_error(format!(
-            "{name} expected at least {min} argument{}, got {}",
-            if min == 1 { "" } else { "s" },
-            args_given(args),
-        )));
+        return Err(arity_at_least_error(name, min, args_given(args)));
     }
     Ok(())
+}
+
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn require_str_sub_error(w_arg: PyObjectRef, method: &str) -> crate::PyError {
+    crate::PyError::type_error(format!(
+        "{method}() argument 1 must be str, not {}",
+        clinic_arg_type_name(w_arg)
+    ))
 }
 
 /// Validate that a str search method's substring (`args[1]`) is a `str`,
@@ -138,12 +181,20 @@ pub fn arity_at_least(args: &[PyObjectRef], name: &str, min: usize) -> Result<()
 /// preceding `arity_at_least(_, _, 1)`.
 pub(crate) fn require_str_sub(args: &[PyObjectRef], method: &str) -> Result<(), crate::PyError> {
     if !unsafe { pyre_object::is_str(args[1]) } {
-        return Err(crate::PyError::type_error(format!(
-            "{method}() argument 1 must be str, not {}",
-            clinic_arg_type_name(args[1])
-        )));
+        return Err(require_str_sub_error(args[1], method));
     }
     Ok(())
+}
+
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn arity_at_most_error(name: &str, max: usize, given: usize) -> crate::PyError {
+    crate::PyError::type_error(format!(
+        "{name} expected at most {max} argument{}, got {}",
+        if max == 1 { "" } else { "s" },
+        given,
+    ))
 }
 
 /// TypeError for a method accepting at most `max` positional arguments after
@@ -152,11 +203,7 @@ pub(crate) fn require_str_sub(args: &[PyObjectRef], method: &str) -> Result<(), 
 pub fn arity_at_most(args: &[PyObjectRef], name: &str, max: usize) -> Result<(), crate::PyError> {
     reject_kwargs(args, name)?;
     if args.len() > max + 1 {
-        return Err(crate::PyError::type_error(format!(
-            "{name} expected at most {max} argument{}, got {}",
-            if max == 1 { "" } else { "s" },
-            args_given(args),
-        )));
+        return Err(arity_at_most_error(name, max, args_given(args)));
     }
     Ok(())
 }
@@ -174,6 +221,17 @@ pub fn arity_between(
     arity_at_most(args, name, max)
 }
 
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn arity_exact_unpack_error(name: &str, n: usize, given: usize) -> crate::PyError {
+    crate::PyError::type_error(format!(
+        "{name} expected {n} argument{}, got {}",
+        if n == 1 { "" } else { "s" },
+        given,
+    ))
+}
+
 /// TypeError for a method requiring exactly `n` positional arguments after
 /// the receiver, called with a different count — the PyArg_UnpackTuple
 /// min==max form "X expected N arguments, got M" (`list.insert`,
@@ -187,13 +245,20 @@ pub fn arity_exact_unpack(
 ) -> Result<(), crate::PyError> {
     reject_kwargs(args, name)?;
     if args.len() != n + 1 {
-        return Err(crate::PyError::type_error(format!(
-            "{name} expected {n} argument{}, got {}",
-            if n == 1 { "" } else { "s" },
-            args_given(args),
-        )));
+        return Err(arity_exact_unpack_error(name, n, args_given(args)));
     }
     Ok(())
+}
+
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn arity_slot_error(n: usize, given: usize) -> crate::PyError {
+    crate::PyError::type_error(format!(
+        "expected {n} argument{}, got {}",
+        if n == 1 { "" } else { "s" },
+        given,
+    ))
 }
 
 /// TypeError for a slot wrapper requiring exactly `n` positional arguments
@@ -202,11 +267,7 @@ pub fn arity_exact_unpack(
 /// singular when `n == 1`.
 pub(crate) fn arity_slot(args: &[PyObjectRef], n: usize) -> Result<(), crate::PyError> {
     if args.len() != n + 1 {
-        return Err(crate::PyError::type_error(format!(
-            "expected {n} argument{}, got {}",
-            if n == 1 { "" } else { "s" },
-            args_given(args),
-        )));
+        return Err(arity_slot_error(n, args_given(args)));
     }
     Ok(())
 }
@@ -218,6 +279,26 @@ pub(crate) fn arity_no_args(args: &[PyObjectRef], name: &str) -> Result<(), crat
     arity_no_args_of(None, args, name)
 }
 
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn arity_no_args_error(w_receiver: PyObjectRef, name: &str, given: usize) -> crate::PyError {
+    crate::PyError::type_error(format!(
+        "{}() takes no arguments ({} given)",
+        method_qualname(w_receiver, name),
+        given,
+    ))
+}
+
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn arity_no_args_owner_error(owner: &str, name: &str, given: usize) -> crate::PyError {
+    crate::PyError::type_error(format!(
+        "{owner}.{name}() takes no arguments ({given} given)"
+    ))
+}
+
 /// [`arity_no_args`] with an optional explicit declaring class for methods
 /// whose owner cannot be recovered from the receiver.
 pub(crate) fn arity_no_args_of(
@@ -227,16 +308,19 @@ pub(crate) fn arity_no_args_of(
 ) -> Result<(), crate::PyError> {
     reject_kwargs_of(owner, args, name)?;
     if args.len() != 1 {
-        let qualname = match owner {
-            Some(owner) => format!("{owner}.{name}"),
-            None => method_qualname(args, name),
-        };
-        return Err(crate::PyError::type_error(format!(
-            "{qualname}() takes no arguments ({} given)",
-            args_given(args),
-        )));
+        return Err(match owner {
+            Some(owner) => arity_no_args_owner_error(owner, name, args_given(args)),
+            None => arity_no_args_error(receiver_or_null(args), name, args_given(args)),
+        });
     }
     Ok(())
+}
+
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn arity_pow_error(given: usize) -> crate::PyError {
+    crate::PyError::type_error(format!("expected 1 or 2 arguments, got {given}"))
 }
 
 /// TypeError for the ternary-power slot (`__pow__` / `__rpow__`), which
@@ -247,9 +331,7 @@ pub(crate) fn arity_pow(args: &[PyObjectRef], name: &str) -> Result<(), crate::P
     reject_kwargs(args, name)?;
     let extra = args_given(args);
     if !(1..=2).contains(&extra) {
-        return Err(crate::PyError::type_error(format!(
-            "expected 1 or 2 arguments, got {extra}"
-        )));
+        return Err(arity_pow_error(extra));
     }
     Ok(())
 }
@@ -264,40 +346,37 @@ pub fn number_dunder_round(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
     crate::builtins::builtin_round_dunder(args)
 }
 
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn require_receiver_error(name: &str) -> crate::PyError {
+    crate::PyError::type_error(format!("descriptor '{name}' of object needs an argument"))
+}
+
 /// TypeError for an unbound method descriptor invoked with no receiver
 /// (`list.append()` with zero arguments) — `args` is empty.
 pub(crate) fn require_receiver(args: &[PyObjectRef], name: &str) -> Result<(), crate::PyError> {
     if args.is_empty() {
-        return Err(crate::PyError::type_error(format!(
-            "descriptor '{name}' of object needs an argument"
-        )));
+        return Err(require_receiver_error(name));
     }
     Ok(())
 }
 
-/// The receiver check normally supplied by PyPy's
-/// `interp2app(W_ListObject.descr_*)` gateway.  CPython 3.14 exposes list's
-/// slot wrappers and ordinary methods as two descriptor kinds with distinct
-/// public mismatch messages, so callers identify which surface they expose.
-pub(crate) fn require_list_receiver(
-    args: &[PyObjectRef],
-    name: &str,
-    method_descriptor: bool,
-) -> Result<PyObjectRef, crate::PyError> {
-    let Some(&receiver) = args.first() else {
-        let message = if method_descriptor {
-            format!("unbound method list.{name}() needs an argument")
-        } else {
-            format!("descriptor '{name}' of 'list' object needs an argument")
-        };
-        return Err(crate::PyError::type_error(message));
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn require_list_receiver_missing_error(name: &str, method_descriptor: bool) -> crate::PyError {
+    let message = if method_descriptor {
+        format!("unbound method list.{name}() needs an argument")
+    } else {
+        format!("descriptor '{name}' of 'list' object needs an argument")
     };
-    if !unsafe { pyre_object::is_list(receiver) } {
-        return Err(list_receiver_type_error(receiver, name, method_descriptor));
-    }
-    Ok(receiver)
+    crate::PyError::type_error(message)
 }
 
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
 pub(crate) fn list_receiver_type_error(
     receiver: PyObjectRef,
     name: &str,
@@ -312,6 +391,53 @@ pub(crate) fn list_receiver_type_error(
     crate::PyError::type_error(message)
 }
 
+/// The receiver check normally supplied by PyPy's
+/// `interp2app(W_ListObject.descr_*)` gateway.  CPython 3.14 exposes list's
+/// slot wrappers and ordinary methods as two descriptor kinds with distinct
+/// public mismatch messages, so callers identify which surface they expose.
+pub(crate) fn require_list_receiver(
+    args: &[PyObjectRef],
+    name: &str,
+    method_descriptor: bool,
+) -> Result<PyObjectRef, crate::PyError> {
+    let Some(&receiver) = args.first() else {
+        return Err(require_list_receiver_missing_error(name, method_descriptor));
+    };
+    if !unsafe { pyre_object::is_list(receiver) } {
+        return Err(list_receiver_type_error(receiver, name, method_descriptor));
+    }
+    Ok(receiver)
+}
+
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn require_tuple_receiver_missing_error(name: &str, method_descriptor: bool) -> crate::PyError {
+    let message = if method_descriptor {
+        format!("unbound method tuple.{name}() needs an argument")
+    } else {
+        format!("descriptor '{name}' of 'tuple' object needs an argument")
+    };
+    crate::PyError::type_error(message)
+}
+
+/// Message formatting stays out of the traced caller.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn require_tuple_receiver_type_error(
+    w_receiver: PyObjectRef,
+    name: &str,
+    method_descriptor: bool,
+) -> crate::PyError {
+    let received = crate::baseobjspace::object_functionstr_type_name(w_receiver);
+    let message = if method_descriptor {
+        format!("descriptor '{name}' for 'tuple' objects doesn't apply to a '{received}' object")
+    } else {
+        format!("descriptor '{name}' requires a 'tuple' object but received a '{received}'")
+    };
+    crate::PyError::type_error(message)
+}
+
 /// The receiver check supplied by PyPy's
 /// `interp2app(W_AbstractTupleObject.descr_*)` gateway.  As with list,
 /// CPython 3.14 distinguishes slot-wrapper and method-descriptor mismatch
@@ -322,23 +448,17 @@ pub(crate) fn require_tuple_receiver(
     method_descriptor: bool,
 ) -> Result<PyObjectRef, crate::PyError> {
     let Some(&receiver) = args.first() else {
-        let message = if method_descriptor {
-            format!("unbound method tuple.{name}() needs an argument")
-        } else {
-            format!("descriptor '{name}' of 'tuple' object needs an argument")
-        };
-        return Err(crate::PyError::type_error(message));
+        return Err(require_tuple_receiver_missing_error(
+            name,
+            method_descriptor,
+        ));
     };
     if !unsafe { pyre_object::is_tuple(receiver) } {
-        let received = crate::baseobjspace::object_functionstr_type_name(receiver);
-        let message = if method_descriptor {
-            format!(
-                "descriptor '{name}' for 'tuple' objects doesn't apply to a '{received}' object"
-            )
-        } else {
-            format!("descriptor '{name}' requires a 'tuple' object but received a '{received}'")
-        };
-        return Err(crate::PyError::type_error(message));
+        return Err(require_tuple_receiver_type_error(
+            receiver,
+            name,
+            method_descriptor,
+        ));
     }
     Ok(receiver)
 }
@@ -4972,29 +5092,57 @@ pub fn str_method_encode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     } else {
         Some(errors_buf.as_str())
     };
-    let encoded = encode_object_with_errors(reload(0), &encoding, errors)?;
-    unsafe { crate::builtins::newbytes_collecting(&encoded) }
+    encode_object_w(reload(0), &encoding, errors)
 }
 
-/// `unicodeobject.py W_UnicodeObject.descr_encode` → `encode_object`.
-/// Encodes a str (`w_object`) to bytes with the named codec and error
-/// handler.  Shared by `str.encode`, `bytes(str, …)` and
-/// `bytearray(str, …)` so all three honour the same codec set and error
-/// handlers.  The whole path reads the surrogate-aware WTF-8 view, so a
-/// lone surrogate is routed to the error handler rather than crashing.
+/// `unicodeobject.py` `encode_object`: the codec's own result object is the answer.
+pub fn encode_object_w(
+    w_object: PyObjectRef,
+    encoding: &str,
+    errors: Option<&str>,
+) -> Result<PyObjectRef, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_object);
+    match encode_object_with_errors(w_object, encoding, errors)? {
+        Some(encoded) => unsafe { crate::builtins::newbytes_collecting(&encoded) },
+        None => crate::module::_codecs::encode_text_codec(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            encoding,
+            errors,
+        ),
+    }
+}
+
+/// The form for byte consumers and `bytearray(str, ..)`.
+/// `str.encode` and `bytes(str, ..)` use [`encode_object_w`].
 pub fn encode_object(
     w_object: PyObjectRef,
     encoding: &str,
     errors: &str,
 ) -> Result<Vec<u8>, crate::PyError> {
-    encode_object_with_errors(w_object, encoding, Some(errors))
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_object);
+    match encode_object_with_errors(w_object, encoding, Some(errors))? {
+        Some(encoded) => Ok(encoded),
+        None => {
+            let encoded = crate::module::_codecs::encode_text_codec(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                encoding,
+                Some(errors),
+            )?;
+            Ok(unsafe { pyre_object::bytesobject::bytes_like_data(encoded) }.to_vec())
+        }
+    }
 }
 
+/// `None` means the name belongs to the codec registry.
 fn encode_object_with_errors(
     mut w_object: PyObjectRef,
     encoding: &str,
     errors: Option<&str>,
-) -> Result<Vec<u8>, crate::PyError> {
+) -> Result<Option<Vec<u8>>, crate::PyError> {
     // `encode_object`'s fast path: only ascii, since the other cases can
     // reach the error handler.
     if matches!(errors, None | Some("strict"))
@@ -5006,7 +5154,9 @@ fn encode_object_with_errors(
             pyre_object::is_str(w_object) && pyre_object::unicodeobject::w_str_is_ascii(w_object)
         }
     {
-        return Ok(unsafe { w_str_get_wtf8(w_object) }.as_bytes().to_vec());
+        return Ok(Some(
+            unsafe { w_str_get_wtf8(w_object) }.as_bytes().to_vec(),
+        ));
     }
     let errors_s = errors.unwrap_or("strict");
     // The name is matched with case folded and `_` read as `-`.  Every caller
@@ -5055,16 +5205,19 @@ fn encode_object_with_errors(
     // `w_object` to the registry untouched, so a name the built-ins do not
     // own must not pay for a copy of the whole input first.
     let Some(builtin) = builtin_encoder(enc_lower) else {
-        let encoded = crate::module::_codecs::encode_text_codec(w_object, encoding, errors)?;
-        return Ok(unsafe { pyre_object::bytesobject::bytes_like_data(encoded) }.to_vec());
+        return Ok(None);
     };
     let s = unsafe { w_str_get_wtf8(w_object) }.to_wtf8_buf();
     match builtin {
-        BuiltinEncoder::Utf8 => encode_utf8_with_errors(&s, w_object, errors_s),
-        BuiltinEncoder::Ascii => crate::codec_engine::encode_ascii(&s, w_object, errors_s),
-        BuiltinEncoder::Latin1 => crate::codec_engine::encode_latin1(&s, w_object, errors_s),
-        BuiltinEncoder::RawUnicodeEscape => Ok(encode_raw_unicode_escape(&s)),
-        BuiltinEncoder::Utf16Or32(form) => encode_utf16_32(&s, form, w_object, errors_s),
+        BuiltinEncoder::Utf8 => encode_utf8_with_errors(&s, w_object, errors_s).map(Some),
+        BuiltinEncoder::Ascii => {
+            crate::codec_engine::encode_ascii(&s, w_object, errors_s).map(Some)
+        }
+        BuiltinEncoder::Latin1 => {
+            crate::codec_engine::encode_latin1(&s, w_object, errors_s).map(Some)
+        }
+        BuiltinEncoder::RawUnicodeEscape => Ok(Some(encode_raw_unicode_escape(&s))),
+        BuiltinEncoder::Utf16Or32(form) => encode_utf16_32(&s, form, w_object, errors_s).map(Some),
     }
 }
 
