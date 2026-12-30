@@ -10263,6 +10263,7 @@ pub(super) fn primitive_item_eq_op(item: &LowLevelType) -> Result<&'static str, 
         LowLevelType::Char => "char_eq",
         LowLevelType::UniChar => "unichar_eq",
         LowLevelType::Ptr(_) => "ptr_eq",
+        LowLevelType::Address => "adr_eq",
         other => {
             return Err(TyperError::message(format!(
                 "primitive equality not supported for {other:?}"

@@ -1936,7 +1936,11 @@ fn build_ll_record_exact_value_graph(
         constant_with_lltype, helper_pygraph_from_graph, variable_with_lltype,
     };
 
-    let eq_op = super::rlist::primitive_item_eq_op(&lltype)?;
+    // Two `Void` operands carry no value: their equality is the constant True.
+    let eq_op = match &lltype {
+        LowLevelType::Void => None,
+        lltype => Some(super::rlist::primitive_item_eq_op(lltype)?),
+    };
     let ll_value = variable_with_lltype("ll_value", lltype.clone());
     let ll_const_value = variable_with_lltype("ll_const_value", lltype.clone());
     let startblock = Block::shared(vec![
@@ -1948,7 +1952,6 @@ fn build_ll_record_exact_value_graph(
         startblock.clone(),
         Hlvalue::Variable(variable_with_lltype("result", lltype)),
     );
-    let same = variable_with_lltype("same", LowLevelType::Bool);
     let void = || Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Void));
     let operands = || {
         vec![
@@ -1956,12 +1959,23 @@ fn build_ll_record_exact_value_graph(
             Hlvalue::Variable(ll_const_value.clone()),
         ]
     };
+    let same = match eq_op {
+        Some(eq_op) => {
+            let same = Hlvalue::Variable(variable_with_lltype("same", LowLevelType::Bool));
+            startblock.borrow_mut().operations.push(SpaceOperation::new(
+                eq_op,
+                operands(),
+                same.clone(),
+            ));
+            same
+        }
+        None => constant_with_lltype(ConstValue::Bool(true), LowLevelType::Bool),
+    };
     startblock.borrow_mut().operations.extend([
-        SpaceOperation::new(eq_op, operands(), Hlvalue::Variable(same.clone())),
         SpaceOperation::new(
             "debug_assert",
             vec![
-                Hlvalue::Variable(same),
+                same,
                 constant_with_lltype(
                     ConstValue::byte_str("record_exact_value called with two different arguments"),
                     LowLevelType::Void,
@@ -8837,11 +8851,13 @@ pub(crate) mod tests {
     #[test]
     fn ll_record_exact_value_asserts_records_and_returns_the_constant() {
         for (lltype, eq_op) in [
-            (LowLevelType::Signed, "int_eq"),
+            (LowLevelType::Signed, Some("int_eq")),
             (
                 crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone(),
-                "ptr_eq",
+                Some("ptr_eq"),
             ),
+            (LowLevelType::Address, Some("adr_eq")),
+            (LowLevelType::Void, None),
         ] {
             let helper = build_ll_record_exact_value_graph(lltype).unwrap();
             let graph = helper.graph.borrow();
@@ -8851,8 +8867,12 @@ pub(crate) mod tests {
                 .iter()
                 .map(|op| op.opname.as_str())
                 .collect();
-            assert_eq!(opnames, [eq_op, "debug_assert", "jit_record_exact_value"]);
-            assert_eq!(start.operations[2].args, start.inputargs);
+            let expected: Vec<_> = eq_op
+                .into_iter()
+                .chain(["debug_assert", "jit_record_exact_value"])
+                .collect();
+            assert_eq!(opnames, expected);
+            assert_eq!(start.operations.last().unwrap().args, start.inputargs);
             let link = start.exits[0].borrow();
             assert_eq!(link.args, [Some(start.inputargs[1].clone())]);
         }

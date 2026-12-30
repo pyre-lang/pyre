@@ -486,6 +486,7 @@ const NONCOLLECTING_GC_OPS: &[&str] = &[
     "majit_gc::gc_fq_next_dead",
     "majit_gc::gc_set_enabled",
     "majit_gc::gc_isenabled",
+    "majit_gc::gc_minor_collection_owed",
     "majit_gc::gc_shrink_array",
 ];
 
@@ -560,6 +561,10 @@ pub const HOOK_CALL_FAMILIES: &[(&str, &[&str])] = &[
     (
         "gc_hook::try_gc_isenabled",
         &["eval::pyre_object_gc_isenabled_trampoline"],
+    ),
+    (
+        "gc_hook::try_gc_minor_collection_owed",
+        &["eval::pyre_object_gc_minor_collection_owed_trampoline"],
     ),
     (
         "gc_hook::try_gc_register_finalizer",

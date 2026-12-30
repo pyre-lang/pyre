@@ -209,6 +209,10 @@ fn pyre_object_gc_isenabled_trampoline() -> bool {
     majit_gc::gc_isenabled()
 }
 
+fn pyre_object_gc_minor_collection_owed_trampoline() -> bool {
+    majit_gc::gc_minor_collection_owed()
+}
+
 fn pyre_object_gc_register_finalizer_trampoline(fq_index: usize, obj: pyre_object::PyObjectRef) {
     majit_gc::gc_register_finalizer(fq_index, majit_ir::GcRef(obj as usize));
 }
@@ -6961,6 +6965,9 @@ fn install_pyre_object_hooks() {
     );
     pyre_object::gc_hook::register_gc_set_enabled_hook(pyre_object_gc_set_enabled_trampoline);
     pyre_object::gc_hook::register_gc_isenabled_hook(pyre_object_gc_isenabled_trampoline);
+    pyre_object::gc_hook::register_gc_minor_collection_owed_hook(
+        pyre_object_gc_minor_collection_owed_trampoline,
+    );
     pyre_object::gc_hook::register_gc_finalizer_hooks(
         pyre_object_gc_register_finalizer_trampoline,
         pyre_object_gc_ignore_finalizer_trampoline,

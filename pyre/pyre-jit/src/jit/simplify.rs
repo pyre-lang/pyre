@@ -785,9 +785,8 @@ pub fn transform_dead_op_vars(graph: &FunctionGraph) {
     };
 
     let mut read_vars: FxHashSet<Variable> = FxHashSet::default();
-    // `defaultdict(set)` upstream.  Only iterated, so a repeated entry costs one
-    // failed `read_vars.insert`.
-    let mut dependencies: FxHashMap<Variable, Vec<Variable>> = FxHashMap::default();
+    // `defaultdict(set)`.
+    let mut dependencies: FxHashMap<Variable, FxHashSet<Variable>> = FxHashMap::default();
 
     // Pass 1: compute read_vars + dependencies.
     for block in &blocks {
@@ -804,7 +803,7 @@ pub fn transform_dead_op_vars(graph: &FunctionGraph) {
                 // `dependencies[op.result].update(op.args)`.
                 for arg in &op.args {
                     for v in arg.variables() {
-                        dependencies.entry(*rv).or_default().push(v);
+                        dependencies.entry(*rv).or_default().insert(v);
                     }
                 }
             }
@@ -832,7 +831,7 @@ pub fn transform_dead_op_vars(graph: &FunctionGraph) {
                             read_vars.insert(*tv);
                         }
                     } else if let (FlowValue::Variable(tv), FlowValue::Variable(av)) = (tgt, arg) {
-                        dependencies.entry(*tv).or_default().push(*av);
+                        dependencies.entry(*tv).or_default().insert(*av);
                     }
                 }
             }

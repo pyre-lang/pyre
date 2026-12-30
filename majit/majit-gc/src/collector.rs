@@ -296,23 +296,6 @@ pub fn take_deferred_major_request() -> bool {
     majit_ir::eval_breaker_word::take_gc()
 }
 
-/// A no-collect allocation found the nursery full and went to the old
-/// generation, and no minor collection has run since.
-static MINOR_COLLECTION_OWED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// `malloc_fixedsize` answers a full nursery with `collect_and_reserve`. A
-/// no-collect allocation cannot, because its caller's locals are not roots, so
-/// the minor collection is owed at the next root-complete point. Until it runs
-/// every further no-collect birth is an old-generation one.
-///
-/// This is not a breaker bit: compiled code allocates through the collecting
-/// slow path, whose own overflow collection pays the debt.
-#[inline]
-pub fn minor_collection_owed() -> bool {
-    MINOR_COLLECTION_OWED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Arm a major collection request for the next root-complete interpreter
 /// dispatch.  Hosts use this when collection is required for semantics rather
 /// than because an allocation crossed the collector's threshold.
@@ -1319,6 +1302,17 @@ pub struct MiniMarkGC {
     rrc: rawrefcount::RawRefCount,
     /// Configuration.
     config: GcConfig,
+    /// A no-collect allocation found the nursery full and went to the old
+    /// generation, and no minor collection has run since.
+    ///
+    /// `malloc_fixedsize` answers a full nursery with `collect_and_reserve`. A
+    /// no-collect allocation cannot, because its caller's locals are not
+    /// roots, so the minor collection is owed at the next root-complete point.
+    /// Until it runs every further no-collect birth is an old-generation one.
+    ///
+    /// This is not a breaker bit: compiled code allocates through the
+    /// collecting slow path, whose own overflow collection pays the debt.
+    minor_collection_owed: bool,
     /// Count of minor collections performed.
     pub minor_collections: usize,
     /// Count of major collections performed.
@@ -1611,6 +1605,7 @@ impl MiniMarkGC {
             oldgen_nonmoving_young_marks: Vec::new(),
             rrc: rawrefcount::RawRefCount::default(),
             config,
+            minor_collection_owed: false,
             minor_collections: 0,
             major_collections: 0,
             minor_collections_at_major_end: 0,
@@ -2797,7 +2792,7 @@ impl MiniMarkGC {
                 !self.type_is_weakref(type_id),
                 "WEAKREF allocation uses collect_and_reserve, not the no-collect spill"
             );
-            MINOR_COLLECTION_OWED.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.minor_collection_owed = true;
             return self.alloc_in_oldgen_nursery_substitute(type_id, total_size);
         }
 
@@ -2921,7 +2916,7 @@ impl MiniMarkGC {
                 unsafe { *needs_write_barrier = false };
                 return obj;
             }
-            MINOR_COLLECTION_OWED.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.minor_collection_owed = true;
         }
         // malloc_fixedsize has no no-collect spill. A WEAKREF reaches
         // collect_and_reserve through gct_weakref_create, not this entry.
@@ -4074,7 +4069,7 @@ impl MiniMarkGC {
             );
         }
         self.minor_collections += 1;
-        MINOR_COLLECTION_OWED.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.minor_collection_owed = false;
         self.bh_probe_check_barriers_before_minor();
         // `IncrementalMiniMarkGC._minor_collection`: barriers describe the
         // allocation gaps from the preceding minor and are rebuilt from the
@@ -11802,6 +11797,10 @@ impl GcAllocator for MiniMarkGC {
 
     fn major_threshold_reached(&self) -> bool {
         self.threshold_reached(0)
+    }
+
+    fn minor_collection_owed(&self) -> bool {
+        self.minor_collection_owed
     }
 
     fn type_size(&self, type_id: u32) -> Option<usize> {

@@ -468,7 +468,8 @@ pub fn decode_instruction_forward_pc(code: &CodeObject, pc: usize) -> usize {
 /// Scalar opcode/oparg half of [`decode_instruction_forward`] for JIT dispatch.
 /// `u64::MAX` is the corruption sentinel; valid results use bits 0..8 for the
 /// opcode, bits 8..40 for the accumulated oparg and the bits from 40 for the
-/// distance from `pc` to the opcode, the prefix units in between.
+/// distance from `pc` to the opcode, the prefix units in between. A prefix
+/// chain whose length does not fit those 24 bits is corruption.
 #[inline]
 #[majit_macros::unroll_safe]
 pub fn decode_instruction_forward_packed(code: &CodeObject, pc: usize) -> u64 {
@@ -494,6 +495,9 @@ pub fn decode_instruction_forward_packed(code: &CodeObject, pc: usize) -> u64 {
         op_arg = (op_arg << 8) | u32::from(word >> 8);
         if matches!(instruction, Instruction::ExtendedArg) {
             opcode_pc += 1;
+            if (opcode_pc - start) >> 24 != 0 {
+                return u64::MAX;
+            }
             continue;
         }
         if opcode_pc != start
@@ -4558,6 +4562,25 @@ mod tests {
         assert_eq!(decode_instruction_forward_packed(&code, 2), expected);
         assert_eq!(decode_instruction_forward_dispatch(&code, 0), (2, expected));
         assert_eq!(decode_instruction_forward_dispatch(&code, 2), (2, expected));
+    }
+
+    #[test]
+    fn packed_decode_rejects_a_prefix_chain_past_its_distance_field() {
+        let mut code = compile_exec("x = 1").expect("compile failed");
+        let prefixes = 1usize << 24;
+        let mut units = vec![CodeUnit::new(Instruction::ExtendedArg, OpArgByte::new(0)); prefixes];
+        units.push(CodeUnit::new(Instruction::Reserved, OpArgByte::new(0x03)));
+        code.instructions = CodeUnits::from(units);
+        assert_eq!(decode_instruction_forward_packed(&code, 0), u64::MAX);
+
+        let mut units =
+            vec![CodeUnit::new(Instruction::ExtendedArg, OpArgByte::new(0)); prefixes - 1];
+        units.push(CodeUnit::new(Instruction::Reserved, OpArgByte::new(0x03)));
+        code.instructions = CodeUnits::from(units);
+        assert_eq!(
+            decode_instruction_forward_packed(&code, 0) >> 40,
+            prefixes as u64 - 1
+        );
     }
 
     #[test]

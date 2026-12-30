@@ -386,18 +386,19 @@ pub fn on_ticker_wrap() {
 /// action, because every malloc may run `collect_and_reserve`. Interpreter
 /// boxes come from the no-collect nursery bump, so the minor collection a full
 /// nursery owes them runs here
-/// (`majit_gc::collector::minor_collection_owed`). `external_malloc`'s
+/// ([`crate::gc_hook::try_gc_minor_collection_owed`]). `external_malloc`'s
 /// threshold answer is the `EB_GC` bit the caller already routed to
 /// [`safepoint`].
 #[majit_macros::dont_look_inside]
 #[cold]
 pub fn poll_safepoint() {
-    if !enabled() || !collect_enabled() {
+    // A too deep activation leaves the debt standing for a later wrap.
+    if !enabled() || !collect_enabled() || !at_outermost_activation() {
         return;
     }
-    // `gc.disable()` and a too deep activation leave the debt standing for a
-    // later wrap.
-    if majit_gc::collector::minor_collection_owed() && would_collect() {
+    // `gc.disable()` is not asked: `minor_collection_with_major_progress`
+    // evacuates the nursery first and tests `enabled` before the major step.
+    if crate::gc_hook::try_gc_minor_collection_owed() {
         crate::gc_hook::try_gc_minor_with_major_progress();
     }
 }
@@ -457,6 +458,14 @@ mod tests {
         });
     }
 
+    fn safepoint_test_minor_collection_owed() -> bool {
+        SAFEPOINT_TEST_GC.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(GcAllocator::minor_collection_owed)
+        })
+    }
+
     struct SafepointHookGuard;
 
     impl Drop for SafepointHookGuard {
@@ -464,6 +473,7 @@ mod tests {
             crate::gc_hook::clear_gc_collect_oldgen_hook();
             crate::gc_hook::clear_gc_minor_with_major_progress_hook();
             crate::gc_hook::clear_gc_major_threshold_reached_hook();
+            crate::gc_hook::clear_gc_minor_collection_owed_hook();
             SAFEPOINT_TEST_GC.with(|cell| *cell.borrow_mut() = None);
         }
     }
@@ -472,6 +482,9 @@ mod tests {
         SAFEPOINT_TEST_GC.with(|cell| *cell.borrow_mut() = Some(gc));
         crate::gc_hook::register_gc_collect_oldgen_hook(safepoint_test_collect_oldgen);
         crate::gc_hook::register_gc_minor_with_major_progress_hook(safepoint_test_collect_nursery);
+        crate::gc_hook::register_gc_minor_collection_owed_hook(
+            safepoint_test_minor_collection_owed,
+        );
         SafepointHookGuard
     }
 
@@ -544,7 +557,8 @@ mod tests {
 
     /// A no-collect birth that finds the nursery full goes to the old
     /// generation and owes a minor collection. The ticker wrap runs it once,
-    /// and the next birth is young again.
+    /// and the next birth is young again. The debt is the collector's own, and
+    /// `gc.disable()` does not keep the nursery from being evacuated.
     #[test]
     fn ticker_wrap_runs_the_minor_a_full_nursery_owes() {
         let _hook_lock = crate::gc_hook::hook_test_guard();
@@ -558,12 +572,18 @@ mod tests {
         fill_nursery_with_unrooted(&mut gc, tid, PAYLOAD);
         let spilled = gc.try_alloc_with_type_no_collect(tid, PAYLOAD);
         assert!(!gc.is_in_nursery(spilled.0));
-        assert!(majit_gc::collector::minor_collection_owed());
+        assert!(gc.minor_collection_owed());
+        let mut other = MiniMarkGC::with_config(GcConfig::default());
+        assert!(!other.minor_collection_owed());
+        other.do_collect_nursery();
+        assert!(gc.minor_collection_owed());
+        gc.disable();
 
         let _hooks = install_safepoint_test_hooks(gc);
         super::poll_safepoint();
-        assert!(!majit_gc::collector::minor_collection_owed());
         with_safepoint_test_gc(|gc| {
+            assert!(!gc.minor_collection_owed());
+            assert_eq!(gc.major_collections, 0);
             let next = gc.try_alloc_with_type_no_collect(tid, PAYLOAD);
             assert!(gc.is_in_nursery(next.0));
         });

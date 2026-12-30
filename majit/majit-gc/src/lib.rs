@@ -1537,6 +1537,13 @@ pub trait GcAllocator: Send {
         false
     }
 
+    /// Whether a no-collect allocation found the nursery full and no minor
+    /// collection has run since. Default `false` for stub allocators, which
+    /// have no nursery to evacuate.
+    fn minor_collection_owed(&self) -> bool {
+        false
+    }
+
     /// Diagnostic only: `(minor_collections, major_collections)` run so far.
     /// Used to attribute run time to collection cadence (e.g. old-gen churn
     /// driving repeated majors). Default `(0, 0)` for stub allocators.
@@ -2350,6 +2357,9 @@ impl GcAllocator for GcHandle {
     }
     fn major_threshold_reached(&self) -> bool {
         gc_sync::gc_query_reentrant(|gc| gc.major_threshold_reached())
+    }
+    fn minor_collection_owed(&self) -> bool {
+        gc_sync::gc_query_reentrant(|gc| gc.minor_collection_owed())
     }
     fn collection_counts(&self) -> (usize, usize) {
         gc_sync::gc_query_reentrant(|gc| gc.collection_counts())
@@ -5739,6 +5749,16 @@ pub fn gc_isenabled() -> bool {
         return true;
     }
     gc_sync::gc_query_reentrant(|gc| gc.isenabled())
+}
+
+/// Whether the collector owes the minor collection a full nursery asked for
+/// ([`GcAllocator::minor_collection_owed`]).
+pub fn gc_minor_collection_owed() -> bool {
+    // Before `store_singleton` there is no nursery.
+    if !gc_sync::is_initialized() {
+        return false;
+    }
+    gc_sync::gc_query_reentrant(|gc| gc.minor_collection_owed())
 }
 
 /// Process-global callback that performs a host-side write barrier through
