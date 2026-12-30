@@ -9267,7 +9267,6 @@ pub unsafe fn w_list_switch_to_strategy_for(obj: PyObjectRef, value: PyObjectRef
     crate::gc_roots::shadow_stack_get(root_base)
 }
 
-/// `rlist.py ll_reverse`: `@jit.look_inside_iff(lambda l: jit.isvirtual(l) and jit.isconstant(l.ll_length()))`.
 /// [`w_list_reverse`] once threads exist, as [`w_list_insert_locked`].
 ///
 /// # Safety
@@ -9281,6 +9280,7 @@ pub unsafe fn w_list_reverse_locked(obj: PyObjectRef) {
     w_list_reverse(roots.get(obj_slot));
 }
 
+/// `rlist.py ll_reverse`: `@jit.look_inside_iff(lambda l: jit.isvirtual(l) and jit.isconstant(l.ll_length()))`.
 fn w_list_reverse_iff(obj: PyObjectRef) -> bool {
     unsafe {
         majit_rlib::jit::isvirtual(&*(obj as *const W_ListObject))

@@ -78,7 +78,7 @@ fn frame_type() -> PyObjectRef {
     crate::typedef::gettypeobject(&crate::pyframe::FRAME_TYPE)
 }
 
-fn is_frame(w_obj: PyObjectRef) -> bool {
+pub(super) fn is_frame(w_obj: PyObjectRef) -> bool {
     !w_obj.is_null() && unsafe { pyre_object::py_type_check(w_obj, &crate::pyframe::FRAME_TYPE) }
 }
 
