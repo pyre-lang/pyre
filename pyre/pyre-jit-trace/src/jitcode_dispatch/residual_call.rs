@@ -7027,6 +7027,12 @@ pub(crate) fn residual_call_refused_up_front<Sym: WalkSym>(
             // A real funcptr reached here, so there is no hash to carry, and
             // zero is what this variant spells for that.
             Some(("abi-unsound-arg", addr, 0))
+        } else if pyre_interpreter::is_object_lock_acquire_residual(addr as usize) {
+            // Only the helper's own body releases the lock. A decline later in
+            // the walk rewinds the heap and keeps the lock, and a guard that
+            // resumes at the CALL takes it once more. The residual of the
+            // whole helper takes and releases it.
+            Some(("object-lock-acquire", addr, 0))
         } else if may_force_needs_helper_frame_resume(ctx, call_opcode, call_descr, addr)
             && !allow_numbered_may_force_record(ctx)
             && !super::resume_snapshot::helper_may_force_resumes_in_frame(
