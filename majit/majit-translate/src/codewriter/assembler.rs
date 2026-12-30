@@ -183,7 +183,7 @@ fn use_c_form(opname: &str) -> bool {
 // reads `r.kind` / `r.index` straight off the operand — no per-call
 // kind-search, no fallback — exactly mirroring RPython's
 // `Register(kind, index)` invariant from `flatten.py`.
-use crate::flowspace::model::ConstValue;
+use crate::flowspace::model::{ConstValue, HostGetAttrError};
 use crate::jitcode::{
     ConstIRelocDescriptor, ConstIRelocKind, ConstRRelocDescriptor, JitCodeBody, StrConstDescriptor,
     StrConstKind, unicode_const_bytes,
@@ -476,7 +476,7 @@ fn host_object_ref_bits(
         if crate::translator::rtyper::unit_variant_fold::is_zero_length_shaped_aggregate(name) {
             return 0;
         }
-        if empty_class_prebuilt_instance(obj, callcontrol).is_some() {
+        if prebuilt_instance(obj, callcontrol).is_some() {
             panic!(
                 "Assembler.emit_const: empty-class instance {} must go through emit_prebuilt_instance_const_r",
                 class.qualname()
@@ -712,7 +712,7 @@ trait AssemblerEncode {
 
     fn emit_prebuilt_instance_const_r(
         &mut self,
-        spec: EmptyClassPrebuilt,
+        spec: PrebuiltInstance,
         state: &mut AssemblyState,
     ) -> u8;
 
@@ -1143,9 +1143,7 @@ fn panic_if_gc_host_object_int_dest(
         Some("type-static")
     } else if empty_array_host_object_name(obj).is_some() {
         Some("empty array")
-    } else if empty_class_prebuilt_instance(obj, callcontrol)
-        .is_some_and(|prebuilt| prebuilt.is_gc_managed)
-    {
+    } else if prebuilt_instance(obj, callcontrol).is_some_and(|prebuilt| prebuilt.is_gc_managed) {
         Some("prebuilt instance")
     } else {
         None
@@ -4924,7 +4922,7 @@ impl AssemblerEncode for Assembler {
         // sentinel plus a layout descriptor keyed by HostObject identity
         // (`emit_const` pools by `value._obj.container`).
         if let ConstValue::HostObject(obj) = value
-            && let Some(spec) = empty_class_prebuilt_instance(obj, callcontrol)
+            && let Some(spec) = prebuilt_instance(obj, callcontrol)
         {
             return self.emit_prebuilt_instance_const_r(spec, state);
         }
@@ -5181,7 +5179,7 @@ impl AssemblerEncode for Assembler {
         reg
     }
 
-    /// Record a prebuilt empty-class instance for runtime materialization
+    /// Record a prebuilt instance for runtime materialization
     /// and pool its sentinel — [`Self::emit_str_const_r`]'s shape for
     /// `InstanceRepr.convert_const_exact`. Identical HostObjects share
     /// one assembly-wide ordinal and one sentinel
@@ -5189,7 +5187,7 @@ impl AssemblerEncode for Assembler {
     /// `value_key = value._obj.container`).
     fn emit_prebuilt_instance_const_r(
         &mut self,
-        spec: EmptyClassPrebuilt,
+        spec: PrebuiltInstance,
         state: &mut AssemblyState,
     ) -> u8 {
         let container_index = intern_live_prebuilt_instance(self, &spec.host);
@@ -5213,7 +5211,7 @@ impl AssemblerEncode for Assembler {
             } else {
                 String::new()
             },
-            all_fielddescrs: Vec::new(),
+            all_fielddescrs: spec.fields.iter().map(|(field, _)| field.clone()).collect(),
             is_gc_managed: spec.is_gc_managed,
         });
         let ordinal = state.prebuilt_instance_consts.len();
@@ -5235,6 +5233,7 @@ impl AssemblerEncode for Assembler {
                 has_vtable: spec.has_vtable,
                 is_gc_managed: spec.is_gc_managed,
                 headerless: spec.headerless,
+                fields: spec.fields,
             });
         debug_assert_eq!(
             state.prebuilt_instance_live.len(),
@@ -5468,33 +5467,36 @@ fn empty_array_host_object_name(obj: &crate::flowspace::model::HostObject) -> Op
         .then(|| name.to_string())
 }
 
-/// Assembly-time layout of an empty-class prebuilt instance.
+/// Assembly-time layout of a prebuilt instance.
 ///
 /// `rewrite_op_malloc` chooses `new_with_vtable` vs `new` from
 /// `has_gcstruct_a_vtable`; the size spec is the same
 /// `bh_size_spec_from_callcontrol` row `new` / `new_with_vtable` emit.
-struct EmptyClassPrebuilt {
+struct PrebuiltInstance {
     host: crate::flowspace::model::HostObject,
     size: usize,
     type_id: u64,
     has_vtable: bool,
     is_gc_managed: bool,
     headerless: bool,
+    fields: Vec<(crate::jitcode::BhFieldSpec, i64)>,
 }
 
-/// Empty-class singleton (`reusable_prebuilt_instance` /
+/// Prebuilt instance (`reusable_prebuilt_instance` /
 /// `InstanceRepr.convert_const`).
 ///
 /// Structural: an instance of a named class, empty constructor args, no
 /// unit-variant discriminant, not an exception instance, not `Array<T;0>`
-/// / `Tuple<>`, and a size spec whose `all_fielddescrs` (typeptr already
-/// omitted, `heaptracker.all_fielddescrs`) is empty — the same spec
-/// `rewrite_op_malloc` reads for `new` / `new_with_vtable`.
+/// / `Tuple<>`, and a number for every field of the size spec's
+/// `all_fielddescrs` (typeptr already omitted,
+/// `heaptracker.all_fielddescrs`) — the same spec `rewrite_op_malloc`
+/// reads for `new` / `new_with_vtable`. An instance with a field that has
+/// no value is not one this translator evaluated.
 /// `convert_const` keeps this as a prebuilt instance rather than Void.
-fn empty_class_prebuilt_instance(
+fn prebuilt_instance(
     obj: &crate::flowspace::model::HostObject,
     callcontrol: Option<&CallControl>,
-) -> Option<EmptyClassPrebuilt> {
+) -> Option<PrebuiltInstance> {
     let class = obj.instance_class()?;
     if crate::translator::rtyper::unit_variant_fold::unit_variant_const_from_host(obj).is_some() {
         return None;
@@ -5517,17 +5519,46 @@ fn empty_class_prebuilt_instance(
     // identity); look the size spec up by that key alone.
     let owner = class.qualname();
     let spec = bh_size_spec_from_callcontrol(cc, owner)?;
-    if !spec.all_fielddescrs.is_empty() {
-        return None;
-    }
-    Some(EmptyClassPrebuilt {
+    let fields = spec
+        .all_fielddescrs
+        .into_iter()
+        .map(|field| {
+            let bits = prebuilt_field_bits(obj, &class, field.field_key())?;
+            Some((field, bits))
+        })
+        .collect::<Option<_>>()?;
+    Some(PrebuiltInstance {
         host: obj.clone(),
         size: spec.size,
         type_id: spec.type_id,
         has_vtable: crate::codewriter::heaptracker::callcontrol_has_vtable(cc, owner),
         is_gc_managed: spec.is_gc_managed,
         headerless: spec.headerless,
+        fields,
     })
+}
+
+/// The number `InstanceRepr.initialize_prebuilt_data` stores in a field:
+/// `getattr(value, name)`, else the class attribute
+/// (`classdesc.read_attribute`).
+fn prebuilt_field_bits(
+    obj: &crate::flowspace::model::HostObject,
+    class: &crate::flowspace::model::HostObject,
+    name: &str,
+) -> Option<i64> {
+    let value = match obj.instance_get(name) {
+        Ok(value) => value,
+        // `except AttributeError`
+        Err(HostGetAttrError::Missing) => class.class_get(name)?,
+        Err(HostGetAttrError::Unsupported) => return None,
+    };
+    match value {
+        ConstValue::Int(n) => Some(n),
+        ConstValue::UInt(n) => Some(n as i64),
+        ConstValue::Bool(flag) => Some(i64::from(flag)),
+        ConstValue::Float(bits) => Some(bits as i64),
+        _ => None,
+    }
 }
 
 /// Per-assembly state (RPython: Assembler.setup() fields).
@@ -14629,7 +14660,7 @@ mod tests {
         let class = HostObject::new_class(owner, Vec::new());
         let inst = HostObject::new_instance(class, Vec::new());
         assert!(
-            empty_class_prebuilt_instance(&inst, Some(&cc)).is_none(),
+            prebuilt_instance(&inst, Some(&cc)).is_none(),
             "a layout with instance fields is not convert_const's empty class"
         );
         let flat = SSARepr {
@@ -14642,6 +14673,45 @@ mod tests {
         };
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &empty_regallocs(), Some(&cc));
+    }
+
+    /// `initialize_prebuilt_data`: a field is the attribute of the instance,
+    /// else of its class.
+    #[test]
+    fn an_instance_with_its_fields_is_a_prebuilt_instance() {
+        let owner = "c1i::HasFields";
+        let (cc, _guard) = class_with_fields_layout_cc(owner);
+        let class = HostObject::new_class(owner, Vec::new());
+        let of_class = HostObject::new_instance(class.clone(), Vec::new());
+        class.class_set("value", ConstValue::Int(1));
+        let own = HostObject::new_instance(class, Vec::new());
+        own.instance_set("value", ConstValue::Int(-6)).unwrap();
+        let returns = |inst| {
+            FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
+                crate::flowspace::model::Constant::new(ConstValue::HostObject(inst)),
+            ))
+        };
+        let flat = SSARepr {
+            name: "instances_with_fields".into(),
+            insns: vec![returns(of_class), returns(own)],
+            num_blocks: 1,
+            insns_pos: None,
+        };
+        let mut asm = Assembler::new();
+        let body = asm.assemble_with_callcontrol(flat, &empty_regallocs(), Some(&cc));
+        let stored: Vec<_> = body
+            .prebuilt_instance_consts
+            .iter()
+            .flat_map(|desc| &desc.fields)
+            .map(|(field, bits)| (field.field_key(), field.offset, field.field_size, *bits))
+            .collect();
+        assert_eq!(stored, [("value", 0, 8, 1), ("value", 0, 8, -6)]);
+        // It is the size descr that `new` interns, with the fields.
+        let descrs = asm.snapshot_descrs();
+        assert!(descrs.iter().any(|descr| matches!(
+            descr,
+            crate::jitcode::BhDescr::Size { all_fielddescrs, .. } if all_fielddescrs.len() == 1
+        )));
     }
 
     #[test]

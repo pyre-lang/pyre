@@ -24300,6 +24300,48 @@ mod tests {
         }
     }
 
+    /// `InstanceRepr.convert_const` gets the instance of the class that the
+    /// constructor makes, and the codewriter the same instance.
+    #[test]
+    fn a_prebuilt_variant_is_an_instance_of_its_class() {
+        let registry = empty_call_registry();
+        let key = PrebuiltGlobalKey {
+            crate_name: "clock".to_string(),
+            def_id: 3,
+        };
+        let value = PrebuiltConst::Variant {
+            enum_root: "option::Option<i32>".into(),
+            variant: "Some".into(),
+            tag: 1,
+            fields: vec![("__pos_0".into(), PrebuiltConst::Int(6))],
+        };
+        let op = const_prebuilt_op(key, value);
+        let constant =
+            hlvalue_const(legacy_const_define_hlvalue(&op, Some(&registry)).expect("materializes"));
+        let ConstValue::HostObject(instance) = &constant.value else {
+            panic!("an instance, got {constant:?}");
+        };
+        let class = registry
+            .bookkeeper()
+            .intern_enum_variant_host("option::Option<i32>", "Some");
+        assert_eq!(instance.instance_class(), Some(&class));
+        assert_eq!(class.class_get("__discriminant"), Some(ConstValue::Int(1)));
+        assert_eq!(instance.instance_get("__pos_0"), Ok(ConstValue::Int(6)));
+        assert!(
+            crate::translator::rtyper::unit_variant_fold::unit_variant_const_from_host(instance)
+                .is_none(),
+            "the payload is part of the constant"
+        );
+        let mut graph = crate::model::FunctionGraph::new("reads_clock");
+        let entry = graph.startblock;
+        graph.block_mut(entry).operations.push(op);
+        registry.bind_prebuilt_variants(&mut graph).unwrap();
+        assert!(matches!(
+            &graph.block(entry).operations[0].kind,
+            OpKind::ConstRef(bound) if bound == instance
+        ));
+    }
+
     #[test]
     fn prebuilt_global_materializes_once_per_key() {
         let registry = empty_call_registry();

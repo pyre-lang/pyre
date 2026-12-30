@@ -5,6 +5,7 @@
 //! ExecutionContext plus GC shadow stack.  No process-global side table is
 //! used for per-object state.
 
+use crate::module::time::interp_time::monotonic_seconds;
 use crate::module::time::timeutils;
 use parking_lot::{Condvar, Mutex};
 use pyre_object::*;
@@ -1072,15 +1073,14 @@ fn acquire_timed(lock: &ThreadLock, mut microseconds: i64) -> Result<i64, crate:
     }
     // os_lock.py `endtime`, measured here on the monotonic clock the
     // `time_sleep` retry loop already uses for its deadline.
-    let start = Instant::now();
-    let endtime = microseconds;
+    let endtime = monotonic_seconds()? * 1e6 + microseconds as f64;
     loop {
         let mut result = rthread_acquire_timed(lock, microseconds);
         if result == RPY_LOCK_INTR {
             // Run signal handlers if we were interrupted
             checksignals()?;
             if microseconds >= 0 {
-                microseconds = endtime - start.elapsed().as_micros() as i64;
+                microseconds = (endtime - monotonic_seconds()? * 1e6 + 0.999) as i64;
                 // Check for negative values, since those mean block forever
                 if microseconds <= 0 {
                     result = RPY_LOCK_FAILURE;

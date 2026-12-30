@@ -417,6 +417,11 @@ fn build_semantic_program_via_active_frontend(
                 ));
                 declared_gc.absorb(front::mir::harvest_declared_gc_facts(&llbc));
                 repr_transparent.extend(front::mir::harvest_repr_transparent_struct_ids(&llbc));
+                // An initializer may read a constant of an earlier artefact.
+                front::mir::attach_foldable_const_lits(
+                    &llbc,
+                    &front::mir::register_foldable_const_lits(foldable_cross.clone()),
+                );
                 let mut impl_folds = Vec::new();
                 for (path, op) in front::mir::discover_foldable_const_lits(&llbc) {
                     if path.contains('<') {

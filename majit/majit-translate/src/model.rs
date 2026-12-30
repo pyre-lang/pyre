@@ -1545,7 +1545,7 @@ impl Eq for VableArrayDescr {}
 ///
 /// `def_id` is artefact-local, so the LLBC crate name is part of the key
 /// (`find_global` → `const(value)`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PrebuiltGlobalKey {
     pub crate_name: String,
     pub def_id: u64,
@@ -1555,7 +1555,7 @@ pub struct PrebuiltGlobalKey {
 ///
 /// A GC-reference define; later materialization maps this onto a
 /// `Constant` (`find_global` / `const`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PrebuiltConst {
     Int(i64),
     UInt(u64),
@@ -1565,6 +1565,14 @@ pub enum PrebuiltConst {
     ByteStr(Vec<u8>),
     Struct {
         class_root: String,
+        fields: Vec<(String, PrebuiltConst)>,
+    },
+    /// A variant of an enum whose values are instances of one class per
+    /// variant. `tag` is what a read of `__discriminant` gives.
+    Variant {
+        enum_root: String,
+        variant: String,
+        tag: i64,
         fields: Vec<(String, PrebuiltConst)>,
     },
     List(Vec<PrebuiltConst>),

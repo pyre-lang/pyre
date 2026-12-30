@@ -903,7 +903,7 @@ fn materialize_prebuilt_str(desc: &StrConstDescriptor) -> i64 {
 /// Immortal rstr `Ptr(UNICODE)` (`bh_newunicode` / `unicode_as_unichars`
 /// layout: `hash` @0, `length` @one word, UCS-4 `chars` after the header).
 /// Uses `alloc_varsize_with_gc_header_immortal`, the same prebuilt route
-/// as STR (`alloc_raw_utf8_payload`) and empty-class instances.
+/// as STR (`alloc_raw_utf8_payload`) and prebuilt instances.
 fn materialize_prebuilt_unicode(bytes: &[u8], precomputed_hash: i64) -> i64 {
     let cells = unicode_const_cells(bytes);
     let n = cells.len();
@@ -1261,7 +1261,7 @@ pub fn materialize_empty_array_consts(jitcodes: &mut [Arc<JitCode>]) {
     }
 }
 
-/// Materialize every deferred prebuilt empty-class instance
+/// Materialize every deferred prebuilt instance
 /// ([`materialize_str_consts`]' sibling for `InstanceRepr.convert_const` /
 /// `convert_const_exact`). Each descriptor names a `constants_r` slot
 /// holding a non-canonical sentinel; overwrite it with the immortal
@@ -1296,7 +1296,7 @@ pub fn materialize_prebuilt_instance_consts_in(
             let addr = if let Some(a) = intern.instance_addr(container_index) {
                 a
             } else {
-                let a = prebuilt_empty_class_instance_addr(&desc);
+                let a = prebuilt_instance_addr(&desc);
                 intern.insert_instance(container_index, a)
             };
             assert_eq!(
@@ -1329,9 +1329,7 @@ pub fn materialize_prebuilt_instance_consts_in(
 /// `get_vtable_for_gcstruct` only reads `_cache_gcstruct2vtable` (filled
 /// by `publish_pyre_class_vtables`) and never mints a vtable. A typeptr
 /// header with no registered row is a registration gap.
-fn prebuilt_empty_class_instance_addr(
-    desc: &majit_jitcode::jitcode::PrebuiltInstanceConstDescriptor,
-) -> i64 {
+fn prebuilt_instance_addr(desc: &majit_jitcode::jitcode::PrebuiltInstanceConstDescriptor) -> i64 {
     let vtable = prebuilt_instance_vtable(desc);
     let ptr = if desc.is_gc_managed && !desc.headerless && majit_gc::gc_sync::is_initialized() {
         let tid = prebuilt_instance_tid(desc);
@@ -1355,12 +1353,28 @@ fn prebuilt_empty_class_instance_addr(
             *(ptr as *mut usize) = vtable;
         }
     }
+    for (field, bits) in &desc.fields {
+        assert!(
+            field.offset + field.field_size <= desc.size,
+            "prebuilt instance field {} is outside its struct",
+            field.name
+        );
+        let slot = ptr + field.offset;
+        unsafe {
+            match field.field_size {
+                1 => *(slot as *mut u8) = *bits as u8,
+                2 => *(slot as *mut u16) = *bits as u16,
+                4 => *(slot as *mut u32) = *bits as u32,
+                8 => *(slot as *mut i64) = *bits,
+                size => panic!("prebuilt instance field {} of {size} bytes", field.name),
+            }
+        }
+    }
     ptr as i64
 }
 
-/// Size descr `OpKind::New` interns. Empty-class `all_fielddescrs` is
-/// empty; vtable is 0. The typeptr word is `ClassRepr.getvtable` from
-/// `_cache_gcstruct2vtable`, never this field.
+/// Size descr `OpKind::New` interns; vtable is 0. The typeptr word is
+/// `ClassRepr.getvtable` from `_cache_gcstruct2vtable`, never this field.
 ///
 /// `is_gc_managed` is `InstanceRepr.create_instance`'s `self.gcflavor`.
 /// `TypeLayoutBuilder.consider_constant` headers GC containers only;
@@ -1377,7 +1391,7 @@ fn prebuilt_instance_size_descr(
         } else {
             String::new()
         },
-        all_fielddescrs: Vec::new(),
+        all_fielddescrs: desc.fields.iter().map(|(field, _)| field.clone()).collect(),
         is_gc_managed: desc.is_gc_managed,
     }
 }
@@ -1407,7 +1421,7 @@ fn prebuilt_instance_vtable(
 }
 
 /// Collector tid for a GC-container prebuilt. Reached only while
-/// `gc_sync::is_initialized()` (`prebuilt_empty_class_instance_addr`).
+/// `gc_sync::is_initialized()` (`prebuilt_instance_addr`).
 /// Header tid is `SizeDescr.type_id` on the descr `new` interns
 /// (`descr.py get_size_descr` via `make_descr_from_bh` of this STRUCT's
 /// Size). `TypeLayoutBuilder.consider_constant` interned that Size into
@@ -2256,6 +2270,7 @@ mod tests {
             has_vtable,
             is_gc_managed: true,
             headerless: false,
+            fields: Vec::new(),
         }
     }
 
@@ -2541,7 +2556,7 @@ mod tests {
         let desc = prebuilt_instance_desc(0, 0, type_id, false);
         // Collector-less materialize takes the raw branch and does not call
         // `prebuilt_instance_tid`. The layout check still lives there and
-        // is reached with a collector (`prebuilt_empty_class_instance_addr`).
+        // is reached with a collector (`prebuilt_instance_addr`).
         let _ = prebuilt_instance_tid(&desc);
     }
 
@@ -2601,6 +2616,7 @@ mod tests {
             has_vtable: false,
             is_gc_managed: false,
             headerless: false,
+            fields: Vec::new(),
         };
         match prebuilt_instance_size_descr(&desc) {
             BhDescr::Size { is_gc_managed, .. } => {
@@ -2619,6 +2635,52 @@ mod tests {
             bytes.iter().all(|&b| b == 0),
             "raw immortal payload must be zeroed"
         );
+    }
+
+    /// `initialize_prebuilt_data` stores each field at its own width.
+    #[test]
+    fn materialize_prebuilt_instance_consts_stores_the_fields() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let field = |name: &str, offset, field_size| majit_jitcode::jitcode::BhFieldSpec {
+            index: 0,
+            field_key: String::new(),
+            declaring_struct_key: 0,
+            name: name.into(),
+            offset,
+            field_size,
+            field_type: majit_ir::value::Type::Int,
+            field_flag: majit_ir::descr::ArrayFlag::Signed,
+            is_field_signed: true,
+            is_immutable: true,
+            is_quasi_immutable: false,
+            index_in_parent: 0,
+            is_class_word: None,
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        let mut desc = prebuilt_instance_desc(
+            0,
+            24,
+            majit_ir::descr::path_hash("c1i::PrebuiltWithFields"),
+            false,
+        );
+        desc.is_gc_managed = false;
+        desc.fields = vec![
+            (field("__discriminant", 0, 8), 1),
+            (field("__pos_0", 8, 4), -6),
+            (field("__pos_1", 12, 2), -7),
+            (field("__pos_2", 14, 1), 1),
+        ];
+        let mut jcs = vec![jitcode_with_prebuilt("with_fields", desc)];
+        materialize_prebuilt_instance_consts(&mut jcs);
+        let addr = jcs[0].body().constants_r[0].get() as usize;
+        unsafe {
+            assert_eq!(*(addr as *const i64), 1);
+            assert_eq!(*((addr + 8) as *const i32), -6);
+            assert_eq!(*((addr + 12) as *const i16), -7);
+            assert_eq!(*((addr + 14) as *const [u8; 2]), [1, 0]);
+            assert_eq!(*((addr + 16) as *const i64), 0);
+        }
     }
 
     #[test]

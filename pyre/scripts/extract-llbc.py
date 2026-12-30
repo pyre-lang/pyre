@@ -398,6 +398,18 @@ FOREIGN_CONSTANTS = [
             "PRIM_VOID"
         ).split()
     ),
+    # `rawrefcount.py`.
+    *(
+        f"majit_gc::rawrefcount::{name}"
+        for name in "REFCNT_FROM_PYPY REFCNT_FROM_PYPY_LIGHT REFCNT_IMMORTAL".split()
+    ),
+    *(f"pymath::math::{name}" for name in "E INF NAN PI TAU".split()),
+    *(
+        f"rustpython_compiler_core::marshal::{name}"
+        for name in "FLAG_REF FORMAT_VERSION MAX_MARSHAL_STACK_DEPTH".split()
+    ),
+    "rustpython_unicode::data::UNICODE_VERSION",
+    "rustpython_unicode::data::UNICODE_VERSION_LEGACY",
     # Constants and the enums they are discriminants of, nothing else.
     "rustpython_host_env::ssl::constants::_",
 ]

@@ -74,9 +74,10 @@ use crate::codewriter::call::LookInsideFunction;
 use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{ConstValue, Constant, GraphFunc, GraphKey, HostCall, HostObject};
 use crate::flowspace::pygraph::PyGraph;
-use crate::model::{FunctionGraph, PrebuiltConst, PrebuiltGlobalKey};
+use crate::model::{FunctionGraph, OpKind, PrebuiltConst, PrebuiltGlobalKey};
 use crate::parse::{CallPath, GraphSpecialization};
 use crate::translator::rtyper::error::TyperError;
+use crate::translator::rtyper::unit_variant_fold::stamp_unit_variant_discriminant;
 
 /// Stable hashable key for a function path.
 ///
@@ -866,12 +867,31 @@ impl CallRegistry {
         Ok(materialized)
     }
 
+    /// Give every definition of an enum constant in `graph` the instance
+    /// that annotation made of it, so the codewriter emits that constant.
+    pub(crate) fn bind_prebuilt_variants(
+        &self,
+        graph: &mut FunctionGraph,
+    ) -> Result<(), TyperError> {
+        for op in graph.blocks.iter_mut().flat_map(|b| &mut b.operations) {
+            if let OpKind::ConstPrebuilt { key, value } = &op.kind
+                && matches!(value.as_ref(), PrebuiltConst::Variant { .. })
+                && let ConstValue::HostObject(instance) =
+                    self.materialize_prebuilt_global(key, value)?
+            {
+                op.kind = OpKind::ConstRef(instance);
+            }
+        }
+        Ok(())
+    }
+
     /// Map a prebuilt carrier onto a flowspace `ConstValue`.
     ///
     /// A `Struct` uses `intern_class_by_qualname` — the same class
     /// `objectmodel.instantiate` uses for a `SyntheticTransparentCtor`
     /// of that root — then `HostObject::new_instance` / `instance_set`
-    /// so `ClassDef.see_instance` observes every field.
+    /// so `ClassDef.see_instance` observes every field. A `Variant` is the
+    /// same over the class its constructor interns.
     fn materialize_prebuilt_value(&self, value: &PrebuiltConst) -> Result<ConstValue, TyperError> {
         match value {
             PrebuiltConst::Int(n) => Ok(ConstValue::Int(*n)),
@@ -888,23 +908,41 @@ impl CallRegistry {
             }
             PrebuiltConst::Struct { class_root, fields } => {
                 let class = self.bookkeeper.intern_class_by_qualname(class_root);
-                if self.bookkeeper.is_known_struct_root(class.qualname()) {
-                    let _ = self
-                        .bookkeeper
-                        .getuniqueclassdef_for_struct_root(class.qualname());
-                }
-                let instance = HostObject::new_instance(class, Vec::new());
-                for (name, field_value) in fields {
-                    let field = self.materialize_prebuilt_value(field_value)?;
-                    instance.instance_set(name.clone(), field).map_err(|err| {
-                        TyperError::message(format!(
-                            "materialize_prebuilt_value: instance_set({name:?}) failed: {err:?}"
-                        ))
-                    })?;
-                }
-                Ok(ConstValue::HostObject(instance))
+                self.materialize_prebuilt_instance(class, fields)
+            }
+            PrebuiltConst::Variant {
+                enum_root,
+                variant,
+                tag,
+                fields,
+            } => {
+                let class = self.bookkeeper.intern_enum_variant_host(enum_root, variant);
+                stamp_unit_variant_discriminant(&class, *tag);
+                self.materialize_prebuilt_instance(class, fields)
             }
         }
+    }
+
+    fn materialize_prebuilt_instance(
+        &self,
+        class: HostObject,
+        fields: &[(String, PrebuiltConst)],
+    ) -> Result<ConstValue, TyperError> {
+        if self.bookkeeper.is_known_struct_root(class.qualname()) {
+            let _ = self
+                .bookkeeper
+                .getuniqueclassdef_for_struct_root(class.qualname());
+        }
+        let instance = HostObject::new_instance(class, Vec::new());
+        for (name, field_value) in fields {
+            let field = self.materialize_prebuilt_value(field_value)?;
+            instance.instance_set(name.clone(), field).map_err(|err| {
+                TyperError::message(format!(
+                    "materialize_prebuilt_value: instance_set({name:?}) failed: {err:?}"
+                ))
+            })?;
+        }
+        Ok(ConstValue::HostObject(instance))
     }
 
     /// Driver `specialize:memo` evaluator (`GraphFunc.host_call`).

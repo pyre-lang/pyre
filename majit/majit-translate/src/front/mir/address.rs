@@ -1064,6 +1064,13 @@ fn collect_raw_struct_cells(
         let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
             continue;
         };
+        // `lltype.scoped_alloc(STRUCT, zero=True)`: the zeroed STRUCT has no
+        // other storage, whoever takes its address.
+        if let PlaceKind::Local(id) = call.dest.kind
+            && call_is_mem_zeroed(llbc, call)
+        {
+            candidates.insert(id as usize);
+        }
         for arg in &call.args {
             if let Operand::Move(place) = arg
                 && let PlaceKind::Local(id) = place.kind

@@ -7250,10 +7250,12 @@ impl<'a> Lowering<'a> {
                 // `core::str::<Impl>::strip_prefix(s, pat)` is
                 // `Some(s[len(pat):])` when `s.startswith(pat)`, else
                 // `None` (`rstr.py` `ll_startswith` +
-                // `ll_stringslice_startonly`). A `char` Pattern is
-                // `unichr_as_utf8` then the String+String startswith
-                // pair; `&str` / `&String` stay the string.
-                if self.try_lower_str_strip_prefix(
+                // `ll_stringslice_startonly`). `strip_suffix(s, pat)` is
+                // `Some(s[:len(s)-len(pat)])` when `s.endswith(pat)`,
+                // else `None` (`ll_endswith` + `ll_stringslice_startstop`).
+                // A `char` Pattern is `unichr_as_utf8` then the
+                // String+String pair; `&str` / `&String` stay the string.
+                if self.try_lower_str_strip_affix(
                     mir_bb,
                     &reg,
                     &args,
@@ -13077,7 +13079,7 @@ impl<'a> Lowering<'a> {
                 self.slice_get_sites.push(site);
             }
         }
-        // Capture `<[u8]>::is_ascii(slice)` sites for the
+        // Capture `<[u8]>::is_ascii(slice)` and `str::is_ascii(s)` sites for the
         // `rutf8.check_ascii` rewrite (`first_non_ascii_char(s) < 0`).
         // `is_ascii` is a foreign leaf on the primitive `[u8]` (FunDecl
         // `core::slice::ascii::<Impl>::is_ascii`), residualized as an
@@ -13090,11 +13092,13 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && (args.len() == 1 || args.len() == 2)
-            && crate::front::slice_ascii::is_slice_is_ascii_segments(segments)
+            && let on_str = crate::front::slice_ascii::is_str_is_ascii_segments(segments)
+            && (on_str || crate::front::slice_ascii::is_slice_is_ascii_segments(segments))
         {
             let window = args.len() == 2;
             let string_byte_view = !window
-                && self.slice_receiver_is_string_byte_view(&arg_locals, first_arg_ty.as_ref());
+                && (on_str
+                    || self.slice_receiver_is_string_byte_view(&arg_locals, first_arg_ty.as_ref()));
             self.slice_is_ascii_sites
                 .push(crate::front::slice_ascii::SliceIsAsciiSite {
                     result_var: result_var.clone(),

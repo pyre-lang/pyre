@@ -13411,32 +13411,43 @@ impl<'a> Lowering<'a> {
         Ok(true)
     }
 
-    /// `core::str::<Impl>::strip_prefix` / `core::str::strip_prefix`.
-    /// The haystack place type is not consulted — the same Dedup-id
-    /// caveat as [`Self::is_str_contains_call`].
-    pub(in crate::front::mir) fn is_str_strip_prefix(&self, reg: &RegularCall) -> bool {
+    /// `core::str::<Impl>::strip_prefix` / `strip_suffix` and the free
+    /// `core::str::{strip_prefix,strip_suffix}` spellings. Returns the
+    /// leaf `core_str_leaf` matched. The haystack place type is not
+    /// consulted — the same Dedup-id caveat as [`Self::is_str_contains_call`].
+    pub(in crate::front::mir) fn is_str_strip_affix(
+        &self,
+        reg: &RegularCall,
+    ) -> Option<&'static str> {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return false;
+            return None;
         };
         let Some(fd) = self.llbc.fn_by_id(*id) else {
-            return false;
+            return None;
         };
         let path = fd.item_meta.name_path();
-        core_str_leaf(&path) == Some("strip_prefix")
+        match core_str_leaf(&path) {
+            Some("strip_prefix") => Some("strip_prefix"),
+            Some("strip_suffix") => Some("strip_suffix"),
+            _ => None,
+        }
     }
 
     /// `str::strip_prefix(s, pat)` is `Some(s[len(pat):])` when
     /// `s.startswith(pat)`, else `None` (`rstr.py` `ll_startswith` +
-    /// `ll_stringslice_startonly`). A `char` Pattern becomes a
+    /// `ll_stringslice_startonly`). `str::strip_suffix(s, pat)` is
+    /// `Some(s[:len(s)-len(pat)])` when `s.endswith(pat)`, else `None`
+    /// (`rtype_method_endswith` / `ll_endswith` +
+    /// `ll_stringslice_startstop`). A `char` Pattern becomes a
     /// one-code-point UTF-8 string (`rutf8.py unichr_as_utf8`) so the
-    /// startswith pairtype is String+String and `len(pat)` is
+    /// startswith / endswith pairtype is String+String and `len(pat)` is
     /// `pat.len_utf8()`. Any other Pattern keeps the residual
     /// FunctionPath.
     #[expect(
         clippy::too_many_arguments,
         reason = "Needle typing and dest Option wiring match the contains / from_bytes_checked intercepts"
     )]
-    pub(in crate::front::mir) fn try_lower_str_strip_prefix(
+    pub(in crate::front::mir) fn try_lower_str_strip_affix(
         &mut self,
         mir_bb: usize,
         reg: &RegularCall,
@@ -13448,9 +13459,18 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         target: usize,
     ) -> Result<bool, LowerError> {
-        if args.len() != 2 || !self.is_str_strip_prefix(reg) {
+        if args.len() != 2 {
             return Ok(false);
         }
+        let Some(affix) = self.is_str_strip_affix(reg) else {
+            return Ok(false);
+        };
+        let is_suffix = affix == "strip_suffix";
+        let (method, slice_marker) = if is_suffix {
+            ("endswith", "__getslice_rangeto")
+        } else {
+            ("startswith", "__getslice_rangefrom")
+        };
         let Some(kind) = self.str_contains_needle_kind(reg, second_arg_ty, second_const_arg_ty)
         else {
             return Ok(false);
@@ -13482,7 +13502,7 @@ impl<'a> Lowering<'a> {
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(disc.clone()),
             kind: OpKind::Call {
-                target: CallTarget::method("startswith", Some("str".into())),
+                target: CallTarget::method(method, Some("str".into())),
                 args: crate::model::call_args(vec![args[0].clone(), needle.clone()]),
                 result_ty: ValueType::Bool,
             },
@@ -13494,6 +13514,7 @@ impl<'a> Lowering<'a> {
             .map(|(_, _, t)| t.clone())
             .unwrap_or(ValueType::Str);
         let haystack = args[0].clone();
+        let mut suffix_fixup: Option<StripSuffixGeFixup> = None;
         self.close_call_diamond(
             mir_bb,
             target,
@@ -13506,55 +13527,109 @@ impl<'a> Lowering<'a> {
             |this, some_bb, mapped| {
                 let hay = mapped[0].clone();
                 let pat = mapped[1].clone();
-                let plen = this
-                    .graph
-                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                this.graph
-                    .block_mut(some_bb)
-                    .operations
-                    .push(SpaceOperation {
-                        result: Some(plen.clone()),
-                        kind: OpKind::Call {
-                            target: CallTarget::FunctionPath {
-                                segments: vec!["__strlen".to_string()],
-                                resolved_path: None,
-                                fun_decl_id: None,
-                                generic_rust_args: Vec::new(),
-                                is_closure_body: false,
-                                specialization: crate::parse::GraphSpecialization::Regular,
+                let plen = emit_str_marker_call(
+                    &mut this.graph,
+                    some_bb,
+                    "__strlen",
+                    vec![pat],
+                    ValueType::Int,
+                );
+                let (arm_bb, hay, bound) = if is_suffix {
+                    let hlen = emit_str_marker_call(
+                        &mut this.graph,
+                        some_bb,
+                        "__strlen",
+                        vec![hay.clone()],
+                        ValueType::Int,
+                    );
+                    let stop = this
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    this.graph
+                        .block_mut(some_bb)
+                        .operations
+                        .push(SpaceOperation {
+                            result: Some(stop.clone()),
+                            kind: OpKind::BinOp {
+                                op: "sub".to_string(),
+                                lhs: hlen,
+                                rhs: plen,
+                                result_ty: ValueType::Int,
                             },
-                            args: crate::model::call_args(vec![pat]),
-                            result_ty: ValueType::Int,
-                        },
+                        });
+                    // `stop = len(s) - len(pat)`; `sub` drops `nonneg`
+                    // (`binaryop.py` integer `sub`). `endswith` being
+                    // true implies `stop >= 0`, but that is not
+                    // knowntypedata on `stop`: `splice_assert_stop_nonneg`.
+                    let zero = this
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+                    this.graph
+                        .block_mut(some_bb)
+                        .operations
+                        .push(SpaceOperation {
+                            result: Some(zero.clone()),
+                            kind: OpKind::ConstInt(0),
+                        });
+                    let ge_disc = this
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    this.graph
+                        .block_mut(some_bb)
+                        .operations
+                        .push(SpaceOperation {
+                            result: Some(ge_disc.clone()),
+                            kind: OpKind::BinOp {
+                                op: "ge".to_string(),
+                                lhs: stop.clone(),
+                                rhs: zero,
+                                result_ty: ValueType::Bool,
+                            },
+                        });
+                    let some_inputs = this.graph.block(some_bb).inputargs.clone();
+                    let mut ok_sources = some_inputs.clone();
+                    ok_sources.push(stop);
+                    let (ok_bb, ok_inputs) =
+                        this.graph.create_block_with_arg_vars(ok_sources.len());
+                    for (src, dst) in ok_sources.iter().zip(ok_inputs.iter()) {
+                        copy_concretetype(src, dst);
+                    }
+                    let hay_on_ok = some_inputs
+                        .iter()
+                        .position(|v| v == &hay)
+                        .map(|i| ok_inputs[i].clone())
+                        .expect("hay is a some-arm extra");
+                    stamp_as_rstr_str(&hay_on_ok);
+                    let stop_on_ok = ok_inputs
+                        .last()
+                        .expect("stop is the last ok-arm inputarg")
+                        .clone();
+                    suffix_fixup = Some(StripSuffixGeFixup {
+                        some_bb,
+                        ok_bb,
+                        ge_disc,
+                        ok_sources,
+                        some_inputs,
+                        ok_inputs,
                     });
-                let sliced = this
-                    .graph
-                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    (ok_bb, hay_on_ok, stop_on_ok)
+                } else {
+                    (some_bb, hay, plen)
+                };
+                let sliced = emit_str_marker_call(
+                    &mut this.graph,
+                    arm_bb,
+                    slice_marker,
+                    vec![hay, bound],
+                    ValueType::Str,
+                );
                 stamp_as_rstr_str(&sliced);
-                this.graph
-                    .block_mut(some_bb)
-                    .operations
-                    .push(SpaceOperation {
-                        result: Some(sliced.clone()),
-                        kind: OpKind::Call {
-                            target: CallTarget::FunctionPath {
-                                segments: vec!["__getslice_rangefrom".to_string()],
-                                resolved_path: None,
-                                fun_decl_id: None,
-                                generic_rust_args: Vec::new(),
-                                is_closure_body: false,
-                                specialization: crate::parse::GraphSpecialization::Regular,
-                            },
-                            args: crate::model::call_args(vec![hay, plen]),
-                            result_ty: ValueType::Str,
-                        },
-                    });
                 if niche {
                     sliced
                 } else {
                     crate::front::option_variant::emit_option_variant(
                         &mut this.graph,
-                        some_bb,
+                        arm_bb,
                         option_owner.as_ref().expect("tagged Option owner"),
                         1,
                         Some((
@@ -13582,7 +13657,56 @@ impl<'a> Lowering<'a> {
                 }
             },
         )?;
+        if let Some(fixup) = suffix_fixup {
+            self.splice_assert_stop_nonneg(fixup);
+        }
         Ok(true)
+    }
+
+    /// `assert end >= 0` of `descr_removesuffix` (`stringmethods.py`) in the
+    /// `endswith` arm: the true link of the test marks `stop` `nonneg=True`
+    /// (`binaryop.py` `_compare_helper`), and the false one raises. The
+    /// exception is built by `exc_from_raise`, as for every `assert`
+    /// statement; `remove_assertion_errors` deletes only a link that raises
+    /// the constant class.
+    fn splice_assert_stop_nonneg(&mut self, fixup: StripSuffixGeFixup) {
+        let StripSuffixGeFixup {
+            some_bb,
+            ok_bb,
+            ge_disc,
+            ok_sources,
+            some_inputs,
+            ok_inputs,
+        } = fixup;
+        let exit = self
+            .graph
+            .block(some_bb)
+            .exits
+            .first()
+            .cloned()
+            .expect("strip_suffix some arm goto");
+        let ok_args: Vec<Variable> = exit
+            .args
+            .iter()
+            .map(|arg| {
+                let v = arg.expect_variable();
+                some_inputs
+                    .iter()
+                    .position(|s| s == v)
+                    .map(|i| ok_inputs[i].clone())
+                    .unwrap_or_else(|| v.clone())
+            })
+            .collect();
+        let (fail_bb, _) = self.graph.create_block_with_arg_vars(0);
+        crate::front::exc_from_raise::lower_exc_from_raise(
+            &mut self.graph,
+            fail_bb,
+            "AssertionError",
+            Vec::new(),
+        );
+        self.graph
+            .set_branch(some_bb, ge_disc, ok_bb, ok_sources, fail_bb, Vec::new());
+        self.graph.set_goto(ok_bb, exit.target, ok_args);
     }
 
     /// `str::split_once(s, pat)` / `str::rsplit_once(s, pat)` is
@@ -16778,6 +16902,43 @@ impl<'a> Lowering<'a> {
         }
         None
     }
+}
+
+/// Live values for splicing `ge(stop, 0)` after `close_call_diamond`
+/// overwrites the Some-arm terminator.
+struct StripSuffixGeFixup {
+    some_bb: BlockId,
+    ok_bb: BlockId,
+    ge_disc: Variable,
+    ok_sources: Vec<Variable>,
+    some_inputs: Vec<Variable>,
+    ok_inputs: Vec<Variable>,
+}
+
+fn emit_str_marker_call(
+    graph: &mut crate::model::FunctionGraph,
+    bb: BlockId,
+    marker: &str,
+    args: Vec<Variable>,
+    result_ty: ValueType,
+) -> Variable {
+    let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    graph.block_mut(bb).operations.push(SpaceOperation {
+        result: Some(result.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::FunctionPath {
+                segments: vec![marker.to_string()],
+                resolved_path: None,
+                fun_decl_id: None,
+                specialization: crate::parse::GraphSpecialization::Regular,
+                generic_rust_args: Vec::new(),
+                is_closure_body: false,
+            },
+            args: crate::model::call_args(args),
+            result_ty,
+        },
+    });
+    result
 }
 
 /// `core::str::<Impl>::<leaf>` (an inherent `str` method; the LLBC name is

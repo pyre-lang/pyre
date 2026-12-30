@@ -2141,7 +2141,7 @@ fn collect_aroundstate_operand(
 
 /// `{"Signed": [ty, "n"]}` / `{"Unsigned": [ty, "n"]}`, the `save_err`
 /// half of `_call_aroundstate_target_`.
-fn scalar_pair_i64(scalar: &serde_json::Value) -> Option<i64> {
+pub(crate) fn scalar_pair_i64(scalar: &serde_json::Value) -> Option<i64> {
     let obj = scalar.as_object()?;
     ["Signed", "Unsigned"].iter().find_map(|key| {
         obj.get(*key)?

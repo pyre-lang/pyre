@@ -1778,6 +1778,9 @@ impl CodeWriter {
             &mut graph_owned,
             &direct_calls,
         );
+        if let Err(err) = registry.bind_prebuilt_variants(&mut graph_owned) {
+            panic!("{}: {err}", graph_owned.name);
+        }
         // Pre-jtransform rtyper fold of unit-variant ctors to singleton
         // instance constants (`rtyper/rpbc.py::SingleFrozenPBCRepr`).
         // Catches both the Match-arm and Skip-arm graphs; the

@@ -406,11 +406,24 @@ impl<'a> Lowering<'a> {
     }
 
     /// Immutable aggregate `NamedConst` (`find_global` → `const(value)`).
+    /// The constant that the linked artefacts share comes first: every read
+    /// of it is the one object.
+    ///
+    /// `Constant.foldable` holds for a value that nothing changes. A use of a
+    /// Rust constant is a copy, so a body that writes into a place of the
+    /// constant's type may write into that copy, and the one object cannot
+    /// stand for it.
     pub(in crate::front::mir) fn eval_named_const_prebuilt_global(
         &self,
         def_id: u64,
-    ) -> Option<std::sync::Arc<PrebuiltConst>> {
-        eval_named_const_prebuilt_on_llbc(self.llbc, def_id)
+        ty: &TyRef,
+    ) -> Option<OpKind> {
+        if writes_into_type(self.llbc, self.body, ty) {
+            return None;
+        }
+        attached_foldable_lit(self.llbc, def_id)
+            .filter(|op| matches!(op, OpKind::ConstPrebuilt { .. }))
+            .or_else(|| named_const_prebuilt_op(self.llbc, def_id))
     }
 
     /// Fold a `NamedConst` global whose initializer is a fixed-size array
@@ -809,7 +822,10 @@ impl<'a> Lowering<'a> {
                         .and_then(const_lit_to_op)
                 }
             });
-        local.or_else(|| attached_foldable_lit(self.llbc, def_id))
+        local.or_else(|| {
+            attached_foldable_lit(self.llbc, def_id)
+                .filter(|op| !matches!(op, OpKind::ConstPrebuilt { .. }))
+        })
     }
 
     /// Fold a `NamedConst` global whose initializer is exactly
@@ -1040,6 +1056,57 @@ pub(in crate::front::mir) fn eval_named_const_prebuilt_on_llbc(
     eval_named_const_prebuilt_at(llbc, def_id, 0)
 }
 
+/// [`eval_named_const_prebuilt_on_llbc`] as the definition of the constant.
+fn named_const_prebuilt_op(llbc: &Llbc, def_id: u64) -> Option<OpKind> {
+    let value = eval_named_const_prebuilt_on_llbc(llbc, def_id)?;
+    Some(OpKind::ConstPrebuilt {
+        key: PrebuiltGlobalKey {
+            crate_name: llbc.crate_name().to_string(),
+            def_id,
+        },
+        value,
+    })
+}
+
+/// Whether `body` changes a part of a place of type `ty`: it assigns to a
+/// projection of one, or borrows one or a part of one mutably.
+fn writes_into_type(llbc: &Llbc, body: &Unstructured, ty: &TyRef) -> bool {
+    let Some(node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let is_ty = |place: &Place| {
+        tyref_node(&place.ty, llbc)
+            .is_some_and(|other| types_equal_after_subst(node, other, &[], llbc))
+    };
+    let is_inside = |place: &Place| {
+        let mut place = place;
+        while let PlaceKind::Projection(inner, _) = &place.kind {
+            if is_ty(inner) {
+                return true;
+            }
+            place = inner;
+        }
+        false
+    };
+    let mut writes = false;
+    for_each_assigned_place(llbc, body, |place| writes |= is_inside(place));
+    writes
+        || mutably_borrowed_places(llbc, body)
+            .into_iter()
+            .any(|place| is_ty(place) || is_inside(place))
+}
+
+/// Whether another artefact reads `value` as this prebuilt constant. A number
+/// is a literal, and an array of numbers or strings is what the
+/// `__const_int_array` / `__const_str_array` lanes make of it.
+fn prebuilt_is_shared(value: &PrebuiltConst) -> bool {
+    match value {
+        PrebuiltConst::Struct { .. } | PrebuiltConst::Variant { .. } => true,
+        PrebuiltConst::List(items) => items.first().is_some_and(prebuilt_is_shared),
+        _ => false,
+    }
+}
+
 fn eval_named_const_prebuilt_at(
     llbc: &Llbc,
     def_id: u64,
@@ -1054,7 +1121,12 @@ fn eval_named_const_prebuilt_at(
     }
     let init_id = crate::front::llbc_hints::marker_init_fun_id(gd)?;
     let init = llbc.fn_by_id(init_id)?;
-    let body = init.unstructured()?;
+    let Some(body) = init.unstructured() else {
+        return match attached_foldable_lit(llbc, def_id)? {
+            OpKind::ConstPrebuilt { value, .. } => Some(value),
+            _ => None,
+        };
+    };
     if !tyref_is_known_immutable_const(&init.signature.output, llbc, 0) {
         return None;
     }
@@ -1106,10 +1178,35 @@ fn eval_prebuilt_const_body(
                 *prebuilt_local_slot(&mut locals, dst)? = Some(value);
                 bb = *target as usize;
             }
+            Ok(TermKind::Switch { discr, targets }) => {
+                let case = match eval_prebuilt_operand(llbc, &locals, discr, depth)? {
+                    PrebuiltConst::Bool(flag) => i64::from(flag),
+                    PrebuiltConst::Int(n) => n,
+                    PrebuiltConst::UInt(n) => n as i64,
+                    _ => return None,
+                };
+                bb = prebuilt_switch_target(targets, case)? as usize;
+            }
             _ => return None,
         }
     }
     None
+}
+
+fn prebuilt_switch_target(targets: &SwitchTargets, case: i64) -> Option<u64> {
+    let (arms, default) = match targets {
+        SwitchTargets::If(then_bb, else_bb) => {
+            return Some(if case != 0 { *then_bb } else { *else_bb });
+        }
+        SwitchTargets::SwitchInt(_, arms, default) => (arms, default),
+    };
+    for (scalar, target) in arms {
+        let scalar = scalar.get("Scalar").unwrap_or(scalar);
+        if crate::front::llbc_hints::scalar_pair_i64(scalar)? == case {
+            return Some(*target);
+        }
+    }
+    Some(*default)
 }
 
 fn eval_prebuilt_call(
@@ -1156,6 +1253,10 @@ fn eval_prebuilt_rvalue(
             locals.get(n as usize)?.clone()
         }
         Rvalue::RawPtr { .. } => None,
+        Rvalue::Discriminant(place) => match eval_prebuilt_place(llbc, locals, place, depth)? {
+            PrebuiltConst::Variant { tag, .. } => Some(PrebuiltConst::Int(tag)),
+            _ => None,
+        },
         Rvalue::Aggregate(kind, operands) => {
             if aggregate_ctor_name(kind) == "Array" {
                 let mut items = Vec::with_capacity(operands.len());
@@ -1164,10 +1265,93 @@ fn eval_prebuilt_rvalue(
                 }
                 return Some(PrebuiltConst::List(items));
             }
-            eval_prebuilt_adt_aggregate(llbc, dest, kind, operands, locals, depth)
+            eval_prebuilt_enum_aggregate(llbc, dest, kind, operands, locals, depth)
+                .or_else(|| eval_prebuilt_adt_aggregate(llbc, dest, kind, operands, locals, depth))
         }
         _ => None,
     }
+}
+
+/// `Some(6)` or `None` of an `Option<i32>`: the instance of the variant class
+/// that the same expression constructs in a function (`resolve_aggregate_adt`).
+///
+/// Only an enum with numbers for all its payloads is an instance in every
+/// case. One without a payload is its discriminant, and a pointer, a string
+/// or a nonzero integer in an `Option` is the payload word itself.
+fn eval_prebuilt_enum_aggregate(
+    llbc: &Llbc,
+    dest: &Place,
+    kind: &serde_json::Value,
+    operands: &[Operand],
+    locals: &[Option<PrebuiltConst>],
+    depth: usize,
+) -> Option<PrebuiltConst> {
+    let adt = kind.as_object()?.get("Adt")?.as_array()?;
+    let head = adt.first()?;
+    let head_adt = head.as_object();
+    let decl = llbc.type_by_id(match head.as_u64() {
+        Some(id) => id,
+        None => type_decl_ref_adt_id(head_adt?)?,
+    })?;
+    let TypeDeclKind::Enum(variants) = &decl.kind else {
+        return None;
+    };
+    let index = adt.get(1)?.as_u64()?;
+    let variant = variants.get(usize::try_from(index).ok()?)?;
+    let tag = i64::try_from(index).ok()?;
+    if variant.fields.len() != operands.len()
+        || variant.discriminant_i64().is_some_and(|value| value != tag)
+        || variants.iter().all(|variant| variant.fields.is_empty())
+        || tyref_option_fieldless_niche(&dest.ty, llbc).is_some()
+    {
+        return None;
+    }
+    let dest_adt = tyref_adt_map(&dest.ty, llbc);
+    let instance = concrete_instantiation_adt(head_adt, dest_adt, llbc);
+    let owner = instance.map(|adt| serde_json::json!({ "Adt": adt.clone() }));
+    let use_site = |key| {
+        owner
+            .as_ref()
+            .map_or(&[][..], |o| adt_use_site_arg_slice(o, key))
+    };
+    let is_number = |field: &TyRef| {
+        let ty = crate::front::clause_spec::subst_tyref(
+            field,
+            llbc,
+            use_site("types"),
+            use_site("const_generics"),
+        );
+        tyref_node(&ty, llbc).is_some_and(|node| json_ty_is_copy_scalar(node, llbc))
+            && !tyref_is_char(&ty, llbc)
+    };
+    if !variants
+        .iter()
+        .flat_map(|variant| &variant.fields)
+        .all(|field| is_number(&field.ty))
+    {
+        return None;
+    }
+    let tombstoned = tombstoned_leaves_of(llbc);
+    let suffix = instance.and_then(|adt| adt_head_instantiation_suffix(adt, llbc, tombstoned));
+    let enum_root = enum_ctor_class_identity(
+        decl.item_meta.name_path_str(),
+        suffix.as_deref(),
+        tombstoned,
+    );
+    let mut fields = Vec::with_capacity(operands.len());
+    for (i, (field, op)) in variant.fields.iter().zip(operands).enumerate() {
+        let name = field
+            .name
+            .clone()
+            .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(i));
+        fields.push((name, eval_prebuilt_operand(llbc, locals, op, depth)?));
+    }
+    Some(PrebuiltConst::Variant {
+        enum_root,
+        variant: variant.name.clone(),
+        tag,
+        fields,
+    })
 }
 
 fn eval_prebuilt_adt_aggregate(
@@ -1205,7 +1389,12 @@ fn eval_prebuilt_adt_aggregate(
             .name
             .clone()
             .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(i));
-        out.push((name, eval_prebuilt_operand(llbc, locals, op, depth)?));
+        let value = eval_prebuilt_operand(llbc, locals, op, depth)?;
+        // A tagged `Option` field is two fields of the struct, not an object.
+        if matches!(value, PrebuiltConst::Variant { .. }) {
+            return None;
+        }
+        out.push((name, value));
     }
     Some(PrebuiltConst::Struct {
         class_root,
@@ -1237,6 +1426,22 @@ fn eval_prebuilt_place(
         PlaceKind::Local(n) => locals.get(*n as usize)?.clone(),
         PlaceKind::Projection(inner, elem) if elem.label() == "Deref" => {
             eval_prebuilt_place(llbc, locals, inner, depth)
+        }
+        PlaceKind::Projection(inner, elem) => {
+            let PrebuiltConst::Variant { tag, fields, .. } =
+                eval_prebuilt_place(llbc, locals, inner, depth)?
+            else {
+                return None;
+            };
+            let ProjectionElem::Tagged(payload) = elem else {
+                return None;
+            };
+            let field = payload.get("Field")?.as_array()?;
+            if field.first()?.as_u64() != u64::try_from(tag).ok() {
+                return None;
+            }
+            let index = usize::try_from(field.get(1)?.as_u64()?).ok()?;
+            Some(fields.into_iter().nth(index)?.1)
         }
         PlaceKind::Global { id, .. } => eval_global_const_lit(llbc, *id, depth + 1)
             .and_then(prebuilt_from_const_lit)
@@ -1456,6 +1661,13 @@ pub(in crate::front::mir) fn encode_foldable_op(op: &OpKind) -> Option<String> {
         } if args.is_empty() && segments.len() == 2 && segments[0] == "__str_const" => {
             Some(format!("t{}", segments[1]))
         }
+        OpKind::ConstPrebuilt { key, value } => {
+            let encoded = serde_json::to_string(&(key, value.as_ref()));
+            Some(format!(
+                "p{}",
+                encoded.expect("a prebuilt constant serializes")
+            ))
+        }
         _ => None,
     }
 }
@@ -1469,6 +1681,13 @@ pub(in crate::front::mir) fn decode_foldable_op(encoded: &str) -> Option<OpKind>
         "f" => Some(OpKind::ConstFloat(rest.parse().ok()?)),
         "s" => Some(OpKind::ConstSingleFloat(rest.parse().ok()?)),
         "t" => Some(str_const_op(rest)),
+        "p" => {
+            let (key, value) = serde_json::from_str(rest).ok()?;
+            Some(OpKind::ConstPrebuilt {
+                key,
+                value: std::sync::Arc::new(value),
+            })
+        }
         _ => None,
     }
 }
@@ -2097,7 +2316,12 @@ pub(crate) fn discover_foldable_const_lits(llbc: &Llbc) -> Vec<(String, OpKind)>
         let Some(u) = fd.unstructured() else {
             continue;
         };
-        let Some(op) = const_eval_init_body(llbc, &u) else {
+        let op = const_eval_init_body(llbc, &u).or_else(|| {
+            named_const_prebuilt_op(llbc, g.def_id).filter(
+                |op| matches!(op, OpKind::ConstPrebuilt { value, .. } if prebuilt_is_shared(value)),
+            )
+        });
+        let Some(op) = op else {
             continue;
         };
         discovered.push((path, op));
@@ -2159,10 +2383,18 @@ pub(crate) fn register_foldable_const_lits(
     let mut lits: Vec<(String, OpKind)> = Vec::new();
     for (path, lit) in entries {
         match lits.binary_search_by(|(known, _)| known.cmp(&path)) {
-            Ok(index) => assert_eq!(
-                lits[index].1, lit,
-                "foldable const {path} has inconsistent linked definitions"
-            ),
+            Ok(index) => match (&lits[index].1, &lit) {
+                // Every artefact with the initializer evaluates it; the key of
+                // the first one is that of the constant.
+                (
+                    OpKind::ConstPrebuilt { value: known, .. },
+                    OpKind::ConstPrebuilt { value, .. },
+                ) if known == value => {}
+                (known, lit) => assert_eq!(
+                    known, lit,
+                    "foldable const {path} has inconsistent linked definitions"
+                ),
+            },
             Err(index) => lits.insert(index, (path, lit)),
         }
     }
@@ -2572,6 +2804,8 @@ pub fn link_transparent_scalar_types<L: std::borrow::Borrow<Llbc>>(llbcs: &[L]) 
         ) {
             immutable_fields.entry(name).or_insert(fields);
         }
+        // An initializer may read a constant of an earlier artefact.
+        attach_foldable_const_lits(llbc, &register_foldable_const_lits(foldable_cross.clone()));
         let mut impl_folds = Vec::new();
         for (path, op) in discover_foldable_const_lits(llbc) {
             if path.contains('<') {
@@ -3457,7 +3691,9 @@ pub(in crate::front::mir) fn fold_named_const_on_llbc(llbc: &Llbc, def_id: u64) 
     )?))
 }
 
-/// Discriminant of a fieldless enum variant aggregate.
+/// Discriminant of a fieldless enum variant aggregate. The unit variant of
+/// an enum with payloads (`None` of `Option<i32>`) is an instance of its
+/// class like the others, not a number.
 ///
 /// `{"Adt": [type, variant_index, null]}` with no operands. The index is
 /// the variant's position, not the bit `from_element` shifts by.
@@ -3472,9 +3708,13 @@ pub(in crate::front::mir) fn unit_enum_discriminant(
         .and_then(serde_json::Value::as_u64)
         .or_else(|| head.as_u64())?;
     let variant = usize::try_from(adt.get(1)?.as_u64()?).ok()?;
-    let TypeDeclKind::Enum(variants) = &llbc.type_by_id(id)?.kind else {
+    let td = llbc.type_by_id(id)?;
+    let TypeDeclKind::Enum(variants) = &td.kind else {
         return None;
     };
+    if !type_decl_is_fieldless_enum(td, llbc) {
+        return None;
+    }
     let variant = variants.get(variant)?;
     if !variant.fields.is_empty() {
         return None;
@@ -3556,13 +3796,40 @@ pub(in crate::front::mir) fn eval_global_const_lit(
             if let Some(body) = init.unstructured() {
                 return const_eval_init_body_lit(llbc, &body, depth);
             }
-            return const_eval_core_num_associated_const(llbc, def_id);
+            return const_eval_core_num_associated_const(llbc, def_id)
+                .or_else(|| attached_const_lit(llbc, global));
         }
     }
     if let Some(expr) = global.const_expr() {
         return decode_const_lit(llbc, expr);
     }
     const_eval_core_num_associated_const(llbc, def_id)
+}
+
+/// The literal another artefact evaluated for `global`, whose initializer is
+/// not in this one. An operation does not tell a `char` or the discriminant
+/// of an enum from an integer; the declared type does.
+fn attached_const_lit(llbc: &Llbc, global: &GlobalDecl) -> Option<ConstLit> {
+    let op = attached_foldable_lit(llbc, global.def_id)?;
+    let ty = global.tyref.as_ref()?;
+    match op {
+        OpKind::ConstInt(n) if tyref_is_char(ty, llbc) => {
+            Some(ConstLit::Char(u32::try_from(n).ok()?))
+        }
+        OpKind::ConstInt(n) if !json_ty_is_copy_scalar(tyref_node(ty, llbc)?, llbc) => {
+            Some(ConstLit::EnumDisc(u64::try_from(n).ok()?))
+        }
+        OpKind::ConstInt(n) => Some(ConstLit::Int(n)),
+        OpKind::ConstUInt(n) => Some(ConstLit::UInt(n)),
+        OpKind::ConstBool(b) => Some(ConstLit::Bool(b)),
+        OpKind::ConstFloat(bits) => Some(ConstLit::Float(bits)),
+        OpKind::ConstSingleFloat(bits) => Some(ConstLit::SingleFloat(bits)),
+        OpKind::Call {
+            target: CallTarget::FunctionPath { mut segments, .. },
+            ..
+        } => Some(ConstLit::Str(segments.pop()?)),
+        _ => None,
+    }
 }
 
 /// Peel `Ref` / `RawPtr` / hash-cons wrappers and report whether the
@@ -3695,7 +3962,26 @@ pub(in crate::front::mir) fn const_eval_opaque_bitflag_call(
 /// `align_of` Call terminator to the target layout width, and bail to
 /// the residual `Call` lowering on any other shape.
 pub(in crate::front::mir) fn const_eval_init_body(llbc: &Llbc, u: &Unstructured) -> Option<OpKind> {
-    const_lit_to_op(const_eval_init_body_lit(llbc, u, 0)?)
+    match const_eval_init_body_lit(llbc, u, 0) {
+        Some(lit) => const_lit_to_op(lit),
+        None => const_eval_init_body_number(llbc, u),
+    }
+}
+
+/// A number that the initializer takes out of another constant:
+/// `match cConfig::RUSAGE_SELF { Some(v) => v, None => 0 }`.
+fn const_eval_init_body_number(llbc: &Llbc, u: &Unstructured) -> Option<OpKind> {
+    let ret = u.locals.locals.iter().find(|local| local.index == 0)?;
+    if !json_ty_is_copy_scalar(tyref_node(&ret.ty, llbc)?, llbc) {
+        return None;
+    }
+    match eval_prebuilt_const_body(llbc, u, prebuilt_locals_buf(u), 0)? {
+        PrebuiltConst::Int(n) => Some(OpKind::ConstInt(n)),
+        PrebuiltConst::UInt(n) => Some(OpKind::ConstUInt(n)),
+        PrebuiltConst::Bool(b) => Some(OpKind::ConstBool(b)),
+        PrebuiltConst::Float(bits) => Some(OpKind::ConstFloat(bits)),
+        _ => None,
+    }
 }
 
 /// Fold a `NamedConst` whose init is a const fn returning `[i64; N]` /

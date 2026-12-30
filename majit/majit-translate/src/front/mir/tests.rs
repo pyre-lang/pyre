@@ -71806,80 +71806,138 @@ fn str_view_iter_position_option_usize_payload_is_r_uint() {
 /// `ll_stringslice_startonly`); `&str` skips the UTF-8 rewrite.
 #[test]
 fn str_strip_prefix_lowers_to_startswith_and_getslice() {
+    let graph = lower_str_strip_affix("strip_prefix", true).expect("lower str::strip_prefix(char)");
+    assert_strip_affix_diamond(&graph, "strip_prefix", "startswith", true);
+
+    let graph =
+        lower_str_strip_affix("strip_prefix", false).expect("lower str::strip_prefix(&str)");
+    assert_strip_affix_diamond(&graph, "strip_prefix", "startswith", false);
+}
+
+/// `core::str::<Impl>::strip_suffix` with a returned dest, so the
+/// endswith / getslice diamond survives `prune_dead_phis`. A `char`
+/// Pattern is `unichr_as_utf8` then `endswith` + `hlen - plen` +
+/// `__getslice_rangeto` (`rstr.py` `ll_endswith` +
+/// `ll_stringslice_startstop`); `&str` skips the UTF-8 rewrite.
+#[test]
+fn str_strip_suffix_lowers_to_endswith_and_getslice() {
+    let graph = lower_str_strip_affix("strip_suffix", true).expect("lower str::strip_suffix(char)");
+    assert_strip_affix_diamond(&graph, "strip_suffix", "endswith", true);
+
+    let graph =
+        lower_str_strip_affix("strip_suffix", false).expect("lower str::strip_suffix(&str)");
+    assert_strip_affix_diamond(&graph, "strip_suffix", "endswith", false);
+}
+
+fn lower_str_strip_affix(
+    leaf: &str,
+    char_needle: bool,
+) -> Result<crate::model::FunctionGraph, crate::front::mir::LowerError> {
     let str_ty = str_ref_ty();
-    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let needle_ty = if char_needle {
+        serde_json::json!({"Scalar": "Char"})
+    } else {
+        str_ty.clone()
+    };
     let dest_ty = option_adt_node(0, str_ty.clone());
-    let type_decls = vec![option_enum(0)];
-
-    let graph = crate::test_support::lower_function(
+    let name = format!("str_{leaf}_{}", if char_needle { "char" } else { "str" });
+    crate::test_support::lower_function(
         &std_extern_call_fixture_with_types(
-            "str_strip_prefix_char",
-            &["core", "str", "<Impl>", "strip_prefix"],
-            &[str_ty.clone(), char_ty],
-            dest_ty.clone(),
-            type_decls.clone(),
-        ),
-        "str_strip_prefix_char",
-    )
-    .expect("lower str::strip_prefix(char)");
-    assert_strip_prefix_diamond(&graph, true);
-
-    let graph = crate::test_support::lower_function(
-        &std_extern_call_fixture_with_types(
-            "str_strip_prefix_str",
-            &["core", "str", "<Impl>", "strip_prefix"],
-            &[str_ty.clone(), str_ty],
+            &name,
+            &["core", "str", "<Impl>", leaf],
+            &[str_ty, needle_ty],
             dest_ty,
-            type_decls,
+            vec![option_enum(0)],
         ),
-        "str_strip_prefix_str",
+        &name,
     )
-    .expect("lower str::strip_prefix(&str)");
-    assert_strip_prefix_diamond(&graph, false);
+}
 
-    fn assert_strip_prefix_diamond(graph: &crate::model::FunctionGraph, char_needle: bool) {
-        let paths = oefmt_call_paths(graph);
+fn assert_strip_affix_diamond(
+    graph: &crate::model::FunctionGraph,
+    residual: &str,
+    method: &str,
+    char_needle: bool,
+) {
+    let paths = oefmt_call_paths(graph);
+    assert!(
+        !paths.iter().any(|segments| {
+            segments.last().map(String::as_str) == Some(residual)
+                && segments.iter().any(|s| s == "str")
+        }),
+        "str::{residual} must not remain residual: {paths:#?}"
+    );
+    let has_method = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::Method { name, .. },
+                ..
+            } if name == method
+        )
+    });
+    assert!(
+        has_method,
+        "{residual} must become {method}; paths={paths:#?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|segments| segments == &["__strlen".to_string()]),
+        "matched arm must take len via __strlen: {paths:#?}"
+    );
+    let slice_marker = if method == "endswith" {
+        "__getslice_rangeto"
+    } else {
+        "__getslice_rangefrom"
+    };
+    assert!(
+        paths
+            .iter()
+            .any(|segments| segments == &[slice_marker.to_string()]),
+        "matched arm must slice via {slice_marker}: {paths:#?}"
+    );
+    if method == "endswith" {
+        let has_sub =
+            graph.blocks.iter().flat_map(|b| &b.operations).any(
+                |op| matches!(&op.kind, crate::model::OpKind::BinOp { op, .. } if op == "sub"),
+            );
         assert!(
-            !paths.iter().any(|segments| {
-                segments.last().map(String::as_str) == Some("strip_prefix")
-                    && segments.iter().any(|s| s == "str")
-            }),
-            "str::strip_prefix must not remain residual: {paths:#?}"
+            has_sub,
+            "suffix stop is hlen - plen; graph={}",
+            graph.dump()
         );
-        let has_startswith = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-            matches!(
-                &op.kind,
-                crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::Method { name, .. },
-                    ..
-                } if name == "startswith"
-            )
+        let has_ge = graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .any(|op| matches!(&op.kind, crate::model::OpKind::BinOp { op, .. } if op == "ge"));
+        assert!(
+            has_ge,
+            "suffix stop is proven nonneg by ge(stop, 0); graph={}",
+            graph.dump()
+        );
+        let raises = graph.blocks.iter().any(|block| {
+            block.operations.iter().any(|op| {
+                matches!(&op.kind, crate::model::OpKind::Call {
+                        target: crate::model::CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.as_slice() == ["simple_call"])
+            }) && matches!(&block.exits[..], [exit] if exit.target == graph.exceptblock)
         });
         assert!(
-            has_startswith,
-            "strip_prefix must become startswith; paths={paths:#?}"
-        );
-        assert!(
-            paths
-                .iter()
-                .any(|segments| segments == &["__strlen".to_string()]),
-            "matched arm must take pat len via __strlen: {paths:#?}"
-        );
-        assert!(
-            paths
-                .iter()
-                .any(|segments| segments == &["__getslice_rangefrom".to_string()]),
-            "matched arm must slice via __getslice_rangefrom: {paths:#?}"
-        );
-        let has_unichr = paths.iter().any(|segments| {
-            segments.last().map(String::as_str)
-                == Some(crate::runtime_names::shims::UNICHAR_AS_UTF8)
-        });
-        assert_eq!(
-            has_unichr, char_needle,
-            "char needle must become unichr_as_utf8; &str must not: {paths:#?}"
+            raises,
+            "a negative stop raises AssertionError; graph={}",
+            graph.dump()
         );
     }
+    let has_unichr = paths.iter().any(|segments| {
+        segments.last().map(String::as_str) == Some(crate::runtime_names::shims::UNICHAR_AS_UTF8)
+    });
+    assert_eq!(
+        has_unichr, char_needle,
+        "char needle must become unichr_as_utf8; &str must not: {paths:#?}"
+    );
 }
 
 /// `core::str::<Impl>::rsplit_once` with a returned dest, so the
@@ -72055,20 +72113,24 @@ fn user_str_module_split_once_stays_a_call() {
 /// the same String+String shape as an `&str` Pattern.
 #[test]
 fn str_strip_prefix_annotates_and_rtypes() {
+    assert_str_strip_affix_annotates_and_rtypes("strip_prefix");
+}
+
+/// Lowered `str::strip_suffix` annotates and rtypes: `endswith` →
+/// `ll_endswith`, `__getslice_rangeto` → `ll_stringslice_startstop`.
+/// `stop = len(s) - len(pat)` is proven nonneg by `ge(stop, 0)`
+/// (`binaryop.py` `_compare_helper`).
+#[test]
+fn str_strip_suffix_annotates_and_rtypes() {
+    assert_str_strip_affix_annotates_and_rtypes("strip_suffix");
+}
+
+fn assert_str_strip_affix_annotates_and_rtypes(leaf: &str) {
     let _lock = crate::translator::rtyper::cutover::specialize_test_lock();
-    let str_ty = str_ref_ty();
-    let dest_ty = option_adt_node(0, str_ty.clone());
-    let llbc = std_extern_call_fixture_with_types(
-        "str_strip_prefix_str",
-        &["core", "str", "<Impl>", "strip_prefix"],
-        &[str_ty.clone(), str_ty],
-        dest_ty,
-        vec![option_enum(0)],
-    );
-    let graph = crate::test_support::lower_function(&llbc, "str_strip_prefix_str")
-        .expect("lower str::strip_prefix(&str)");
+    let graph =
+        lower_str_strip_affix(leaf, false).unwrap_or_else(|_| panic!("lower str::{leaf}(&str)"));
     crate::translator::rtyper::cutover::specialize_legacy_graph(&graph)
-        .expect("str::strip_prefix graph must annotate and rtype");
+        .unwrap_or_else(|e| panic!("str::{leaf} graph must annotate and rtype: {e}"));
 }
 
 /// PyPy `typeobject._check_surrogate` reaches the elidable
@@ -92132,8 +92194,21 @@ fn raw_struct_cell_aggregate_init_is_scoped_raw_malloc() {
 /// `zeroed` call itself is the allocation.
 #[test]
 fn raw_struct_cell_mem_zeroed_is_zeroed_scoped_raw_malloc() {
+    check_mem_zeroed_cell(ctimeval_ptr_ty(), interior_raw_ptr_rvalue);
+}
+
+/// The function that allocates the STRUCT lends it to one that makes the raw
+/// pointer; the STRUCT is the same zeroed malloc.
+#[test]
+fn raw_struct_cell_mem_zeroed_lent_by_reference_is_scoped_raw_malloc() {
+    check_mem_zeroed_cell(interior_mut_ref(ctimeval_ty()), interior_mut_ref_rvalue);
+}
+
+fn check_mem_zeroed_cell(
+    ptr_ty: serde_json::Value,
+    borrow: fn(serde_json::Value) -> serde_json::Value,
+) {
     let st_ty = ctimeval_ty();
-    let ptr_ty = ctimeval_ptr_ty();
     let i64_ty = interior_i64();
     let unit = interior_unit();
     let caller = interior_caller(
@@ -92156,7 +92231,7 @@ fn raw_struct_cell_mem_zeroed_is_zeroed_scoped_raw_malloc() {
             interior_bb(
                 vec![interior_assign(
                     interior_place(2, &ptr_ty),
-                    interior_raw_ptr_rvalue(interior_place(1, &st_ty)),
+                    borrow(interior_place(1, &st_ty)),
                 )],
                 interior_call(
                     2,
@@ -92186,7 +92261,11 @@ fn raw_struct_cell_mem_zeroed_is_zeroed_scoped_raw_malloc() {
     let llbc = llbc_with_types(
         "fixture",
         vec![ctimeval_decl()],
-        vec![caller, mem_zeroed_opaque(1, st_ty), ctimeval_sink_at(2)],
+        vec![
+            caller,
+            mem_zeroed_opaque(1, st_ty),
+            interior_opaque(2, &["fixture", "sink"], vec![ptr_ty], interior_unit()),
+        ],
     );
     let graph = lower_interior(&llbc, "zeroed_now");
     let dump = dump_graph_ops(&graph);
