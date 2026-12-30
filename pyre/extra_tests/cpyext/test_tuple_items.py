@@ -341,11 +341,10 @@ for i in range(6000):
 eq('a loop that unpacks both', (total, third), (42000, 'x'))
 
 
-# Without the GIL only the locks of the lists keep the threads apart. The JIT
-# is off there: compiled code appends to a list without taking its lock.
-for env in {'PYRE_GIL': '1'}, {'PYRE_GIL': '0', 'PYRE_NO_JIT': '1'}:
+# Without the GIL only the locks of the lists keep the threads apart.
+for gil in '1', '0':
     subprocess.run([sys.executable, '-S', os.path.abspath(__file__), 'threads'],
-                   env={**os.environ, **env}, check=True)
+                   env={**os.environ, 'PYRE_GIL': gil}, check=True)
 
 
 def released(name, action):

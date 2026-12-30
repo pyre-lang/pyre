@@ -13843,6 +13843,11 @@ unsafe fn orthodox_list_append_recognize(
 pub(crate) fn orthodox_list_append_body_and_sym<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
 ) -> Option<(SubJitCodeBody, *const Sym)> {
+    // The body expects its caller to hold `w_list_lock`. While mutators run
+    // at the same time, the residual call takes the lock.
+    if pyre_object::gil_ready::gil_disabled_word() != 0 {
+        return None;
+    }
     let jc_arc = crate::jitcode_runtime::list_append_jitcode()?;
     let sub_body = sub_jitcode_body_by_index(jc_arc.index())?;
     let sym_ptr = ctx.fbw_mode.snapshot_sym;
@@ -14575,6 +14580,7 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     promote_journal_before: usize,
     dest: ListAppendCallDest,
 ) -> Result<(), DispatchError> {
+    walker_pin_gil_disabled(ctx, op.pc)?;
     // The local is a copy of the receiver box (`RefFrontendOp` /
     // `getref_base`). Guards in the caller can minor-collect before this
     // deref (`record` → `_record_op`).
@@ -16552,6 +16558,11 @@ fn walker_restore_exc_info_operand<Sym: WalkSym>(
 fn orthodox_list_setitem_body_and_sym<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
 ) -> Option<(SubJitCodeBody, *const Sym)> {
+    // The body expects its caller to hold `w_list_lock`. While mutators run
+    // at the same time, the residual call takes the lock.
+    if pyre_object::gil_ready::gil_disabled_word() != 0 {
+        return None;
+    }
     let jc_arc = crate::jitcode_runtime::list_setitem_jitcode()?;
     let sub_body = sub_jitcode_body_by_index(jc_arc.index())?;
     let sym_ptr = ctx.fbw_mode.snapshot_sym;
@@ -16622,6 +16633,7 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
     let sym = unsafe { &*sym_ptr };
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
 
+    walker_pin_gil_disabled(ctx, op_pc)?;
     let list_type_addr = &pyre_object::pyobject::LIST_TYPE as *const _ as i64;
     walker_guard_fold_class(ctx, op_pc, list_op, list_type_addr)?;
     walker_guard_exact_w_class(

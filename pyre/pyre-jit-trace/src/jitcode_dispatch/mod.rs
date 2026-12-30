@@ -14135,6 +14135,27 @@ fn walker_pin_audit_hooks<Sym: WalkSym>(
     walker_flush_guard_not_invalidated(ctx, op_pc)
 }
 
+/// Pin `GilReadyState.gil_disabled?`, the read `w_list_lock` makes before
+/// each list operation.
+///
+/// A descent that enters a `*_inner` body skips that read. The trace has to
+/// depend on it all the same: `setup_threads` publishes the word when the
+/// first thread starts, and a loop recorded before that would keep running
+/// the body without the lock. The caller has already declined when the word
+/// is set.
+fn walker_pin_gil_disabled<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+) -> Result<(), DispatchError> {
+    let state = &raw const pyre_object::gil_ready::GIL_READY_STATE;
+    let owner = ctx.trace_ctx.const_int(state as i64);
+    let descr = crate::descr::gil_disabled_descr();
+    let mutate = crate::descr::mutate_descr_for_quasi_field(&descr)
+        .expect("GilReadyState.gil_disabled has mutate_gil_disabled");
+    crate::state::record_quasiimmut_field(ctx.trace_ctx, owner, descr, Some(&mutate));
+    walker_flush_guard_not_invalidated(ctx, op_pc)
+}
+
 fn walker_pin_holder_attr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,

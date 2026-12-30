@@ -535,6 +535,40 @@ print(results == [work(i) for i in range(4)])
     );
 }
 
+/// The loop is compiled before the first thread starts, so it has to stop
+/// running the append body without the list lock when the threads appear.
+#[test]
+fn pyre_gil_zero_compiled_list_append_and_pop_keep_every_item() {
+    let source = r#"
+import threading
+
+shared = [0] * 8
+
+def work(n):
+    for i in range(n):
+        shared.append(i)
+        shared.pop()
+
+work(5000)
+for _ in range(15):
+    threads = [threading.Thread(target=work, args=(40000,)) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+print(len(shared))
+"#;
+    assert_eq!(
+        stdout_of_source_timeout(
+            "gil_env_switch_list_append_pop.py",
+            source,
+            &[("PYRE_GIL", "0")],
+            120,
+        ),
+        "8"
+    );
+}
+
 /// Each thread traces and compiles a loop of its own at the same time.
 #[test]
 fn pyre_gil_zero_threads_compile_different_loops() {
