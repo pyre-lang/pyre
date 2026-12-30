@@ -4131,74 +4131,65 @@ pub(crate) fn exc_args(
 )]
 pub fn eliminate_empty_blocks(graph: &mut FunctionGraph) {
     use std::collections::HashMap;
-    // upstream: `for link in list(graph.iterlinks()):` — walk every
-    // (block_id, exit_idx) pair.
     let read_below = crate::model_ssa::variables_read_below(graph);
-    let block_count = graph.blocks.len();
-    for block_id_idx in 0..block_count {
-        let block_id = BlockId(block_id_idx);
-        let exit_count = graph.block(block_id).exits.len();
-        for exit_idx in 0..exit_count {
-            // The empty blocks this link was sent past.
-            let mut passed: Vec<BlockId> = Vec::new();
-            // upstream: `while not link.target.operations:` — walk
-            // through the dead-block chain.
-            loop {
-                let target = graph.block(block_id).exits[exit_idx].target;
-                let target_block = graph.block(target);
-                if !target_block.operations.is_empty() {
-                    break;
-                }
-                if target_block.exitswitch.is_some() {
-                    break;
-                }
-                if target_block.exits.is_empty() {
-                    break;
-                }
-                if target_block
-                    .inputargs
-                    .iter()
-                    .any(|v| read_below.contains(v))
-                {
-                    break;
-                }
-                // upstream: `exit = block1.exits[0]`.
-                let target_inputargs: Vec<crate::flowspace::model::Variable> =
-                    target_block.inputargs.clone();
-                let target_exit = target_block.exits[0].clone();
-                // upstream: `assert block1 is not exit.target, "the
-                // graph contains an empty infinite loop"` (`simplify.py:64`).
-                assert!(
-                    target_exit.target != target,
-                    "the graph contains an empty infinite loop: {:?}",
-                    target
-                );
-                // A ring of several empty blocks is `loop {}` behind switches
-                // that were folded.  The upstream loop has no end on one.
-                if passed.contains(&target) {
-                    break;
-                }
-                passed.push(target);
-                // upstream: `subst = dict(zip(block1.inputargs,
-                // link.args))`.
-                let link_args = graph.block(block_id).exits[exit_idx].args.clone();
-                let subst: HashMap<crate::flowspace::model::Variable, LinkArg> =
-                    target_inputargs.into_iter().zip(link_args).collect();
-                // upstream: `link.args = [v.replace(subst) for v in
-                // exit.args]`.
-                let new_args: Vec<LinkArg> = target_exit
-                    .args
-                    .iter()
-                    .map(|arg| match arg.as_variable() {
-                        Some(v) => subst.get(v).cloned().unwrap_or_else(|| arg.clone()),
-                        None => arg.clone(),
-                    })
-                    .collect();
-                // upstream: `link.target = exit.target`.
-                let link = &mut graph.block_mut(block_id).exits[exit_idx];
-                link.args = new_args;
-                link.target = target_exit.target;
+    // upstream: `for link in list(graph.iterlinks()):`.
+    for (block_id, exit_idx) in crate::model_ssa::iterlinks_of_all_entries(graph) {
+        // The blocks this link was sent past.
+        let mut passed: Vec<BlockId> = Vec::new();
+        // upstream: `while not link.target.operations:` — walk
+        // through the dead-block chain.
+        loop {
+            let target = graph.block(block_id).exits[exit_idx].target;
+            let target_block = graph.block(target);
+            if !target_block.operations.is_empty() {
+                break;
             }
+            if target_block.exitswitch.is_some() {
+                break;
+            }
+            if target_block.exits.is_empty() {
+                break;
+            }
+            if target_block
+                .inputargs
+                .iter()
+                .any(|v| read_below.contains(v))
+            {
+                break;
+            }
+            // upstream: `exit = block1.exits[0]`.
+            let target_inputargs: Vec<crate::flowspace::model::Variable> =
+                target_block.inputargs.clone();
+            let target_exit = target_block.exits[0].clone();
+            // upstream: `assert block1 is not exit.target, "the
+            // graph contains an empty infinite loop"`.  From a link
+            // outside it, upstream follows a ring of several empty blocks
+            // for ever; it is the same loop.
+            passed.push(target);
+            assert!(
+                !passed.contains(&target_exit.target),
+                "the graph contains an empty infinite loop: {:?}",
+                target
+            );
+            // upstream: `subst = dict(zip(block1.inputargs,
+            // link.args))`.
+            let link_args = graph.block(block_id).exits[exit_idx].args.clone();
+            let subst: HashMap<crate::flowspace::model::Variable, LinkArg> =
+                target_inputargs.into_iter().zip(link_args).collect();
+            // upstream: `link.args = [v.replace(subst) for v in
+            // exit.args]`.
+            let new_args: Vec<LinkArg> = target_exit
+                .args
+                .iter()
+                .map(|arg| match arg.as_variable() {
+                    Some(v) => subst.get(v).cloned().unwrap_or_else(|| arg.clone()),
+                    None => arg.clone(),
+                })
+                .collect();
+            // upstream: `link.target = exit.target`.
+            let link = &mut graph.block_mut(block_id).exits[exit_idx];
+            link.args = new_args;
+            link.target = target_exit.target;
         }
     }
 }
@@ -7885,11 +7876,11 @@ pub fn fuse_boxing_alloc_with(
                 let skip = usize::from(depth + 1 != chain.len());
                 for (field_name, payload_ty) in fields.iter().skip(skip) {
                     payload_at = Some(format!("{level_owner}.{field_name}"));
-                    // Inlined nested structs (`W_ListObject.int_items: IntArray`)
+                    // Inlined nested structs (`outer.part: Inner`)
                     // flatten to the same leaves `expand_inline_struct` returns
                     // (`zero_contents` recurses into an inlined STRUCT;
                     // `heaptracker.all_fielddescrs` numbers those leaves on
-                    // the GC owner as dotted `int_items.block`). A missing or
+                    // the GC owner as dotted `part.block`). A missing or
                     // conflicting by-value store, or a non-variable nested
                     // value, leaves `malloc_typed` residual. Empty constructor
                     // leaves stay zero-filled (`clear_gc_fields`); live inner
@@ -28794,5 +28785,26 @@ mod tests {
         assert_eq!(built.get().expect("built").name, "already_built");
         built.release_builder();
         assert_eq!(built.get().expect("still built").name, "already_built");
+    }
+
+    #[test]
+    #[should_panic(expected = "the graph contains an empty infinite loop")]
+    fn a_ring_of_empty_blocks_is_an_infinite_loop() {
+        let mut graph = FunctionGraph::new("ring");
+        let [a, b] = std::array::from_fn(|_| graph.create_block());
+        for (block, target) in [(graph.startblock, a), (a, b), (b, a)] {
+            graph.set_goto(block, target, vec![]);
+        }
+        eliminate_empty_blocks(&mut graph);
+    }
+
+    /// `iterlinks` does not come to a block that no link enters.
+    #[test]
+    fn an_unreachable_empty_loop_is_not_looked_at() {
+        let mut graph = FunctionGraph::new("unreachable");
+        let dead = graph.create_block();
+        graph.set_goto(dead, dead, vec![]);
+        eliminate_empty_blocks(&mut graph);
+        assert_eq!(graph.block(dead).exits[0].target, dead);
     }
 }

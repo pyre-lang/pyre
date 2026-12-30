@@ -5358,13 +5358,21 @@ where
             "inline_call callee {:?} emits load/store_state_field*; only the portal JitCode may",
             sub_jitcode.name()
         );
+        if sub_jitcode.must_be_called_by_tracer() {
+            return self.residual_inline_call(
+                ctx,
+                &sub_jitcode,
+                has_i_list,
+                has_f_list,
+                return_kind,
+            );
+        }
         let mut sub_frame = self.frames.take_frame(sub_jitcode, 0, None, Some(ctx));
-        sub_frame.inline_frame = true;
 
         // pyjitpl.py newframe decoder + fill_registers: write each callee
         // slot as the caller bytecode names it. Do not collect the index
         // lists (9 usizes = 72 B).
-        let result_dst = {
+        let result = {
             let caller = self.frames.current_mut();
             if has_i_list {
                 let n = caller.next_u8() as usize;
@@ -5376,39 +5384,144 @@ where
                 let n_f = caller.next_u8() as usize;
                 caller.fill_registers(&mut sub_frame, n_f, b'F');
             }
-            let result_dst = return_kind.map(|_| caller.next_reg() as usize);
-            caller._result_argcode = match return_kind {
-                Some(JitArgKind::Int) => b'i',
-                Some(JitArgKind::Ref) => b'r',
-                Some(JitArgKind::Float) => b'f',
-                None => b'v',
-            };
-            caller.result_arg_index = result_dst;
-            caller.pc = caller.code_cursor;
-            ctx.push_inline_frame((sub_idx, caller.pc), u32::MAX);
-            result_dst
+            return_kind.map(|kind| (kind, caller.next_reg() as usize))
         };
+        self.enter_callee_frame(ctx, sub_frame, sub_idx, result);
+        TraceAction::Continue
+    }
 
+    /// An `inline_call_*` whose callee is called, not entered
+    /// ([`JitCode::must_be_called_by_tracer`]): the call
+    /// `blackhole.py bhimpl_inline_call_*` makes, `jitcode.fnaddr` through
+    /// `jitcode.calldescr`, recorded as a residual one.
+    fn residual_inline_call(
+        &mut self,
+        ctx: &mut TraceCtx,
+        callee: &JitCode,
+        has_i_list: bool,
+        has_f_list: bool,
+        return_kind: Option<JitArgKind>,
+    ) -> TraceAction {
+        let caller = self.frames.current_mut();
+        let mut read_args = |present: bool, arg: fn(u16) -> JitCallArg| -> CallArgs {
+            let count = if present { caller.next_u8() } else { 0 };
+            (0..count).map(|_| arg(caller.next_reg() as u16)).collect()
+        };
+        let args_i = read_args(has_i_list, JitCallArg::int);
+        let args_r = read_args(true, JitCallArg::reference);
+        let args_f = read_args(has_f_list, JitCallArg::float);
+        let args: [&[JitCallArg]; 3] = [&args_i, &args_r, &args_f];
+        let result = return_kind.map(|kind| (kind, caller.next_reg() as usize));
+        if crate::majit_log_enabled() {
+            eprintln!("[jit] inline call of {} stays residual", callee.name());
+        }
+        let target = JitCallTarget::from_fnaddr(callee.fnaddr);
+        let calldescr = callee.calldescr();
+        let trace_descr = crate::call_descr::call_descr_from_bh(calldescr);
+        match result {
+            None => self.do_residual_call_v(ctx, target, args, calldescr, trace_descr),
+            Some((JitArgKind::Int, dst)) => {
+                self.do_residual_call_i(ctx, target, args, calldescr, trace_descr, dst)
+            }
+            Some((JitArgKind::Ref, dst)) => {
+                self.do_residual_call_r(ctx, target, args, calldescr, trace_descr, dst)
+            }
+            Some((JitArgKind::Float, dst)) => {
+                self.do_residual_call_f(ctx, target, args, calldescr, trace_descr, dst)
+            }
+        }
+    }
+
+    /// `pyjitpl.py MetaInterp.perform_call` after `setup_call`: the caller
+    /// stops after its call instruction, whose result register the callee's
+    /// return fills, and `sub_frame` becomes the top frame. `key` identifies
+    /// the callee in the inline-frame list.
+    fn enter_callee_frame(
+        &mut self,
+        ctx: &mut TraceCtx,
+        mut sub_frame: MIFrame,
+        key: usize,
+        result: Option<(JitArgKind, usize)>,
+    ) {
+        sub_frame.inline_frame = true;
         sub_frame.return_i = None;
         sub_frame.return_r = None;
         sub_frame.return_f = None;
-        match return_kind {
-            Some(JitArgKind::Int) => {
-                sub_frame.return_i =
-                    Some(result_dst.expect("BC_INLINE_CALL_*_I must encode an int destination"));
+        let caller = self.frames.current_mut();
+        caller._result_argcode = match result {
+            Some((JitArgKind::Int, dst)) => {
+                sub_frame.return_i = Some(dst);
+                b'i'
             }
-            Some(JitArgKind::Ref) => {
-                sub_frame.return_r =
-                    Some(result_dst.expect("BC_INLINE_CALL_*_R must encode a ref destination"));
+            Some((JitArgKind::Ref, dst)) => {
+                sub_frame.return_r = Some(dst);
+                b'r'
             }
-            Some(JitArgKind::Float) => {
-                sub_frame.return_f =
-                    Some(result_dst.expect("BC_INLINE_CALL_IRF_F must encode a float destination"));
+            Some((JitArgKind::Float, dst)) => {
+                sub_frame.return_f = Some(dst);
+                b'f'
             }
-            None => {}
-        }
+            None => b'v',
+        };
+        caller.result_arg_index = result.map(|(_, dst)| dst);
+        caller.pc = caller.code_cursor;
+        ctx.push_inline_frame((key, caller.pc), u32::MAX);
         self.frames.push(sub_frame);
-        TraceAction::Continue
+    }
+
+    /// The `perform_call` half of `pyjitpl.py
+    /// MIFrame.do_residual_or_indirect_call`: a constant funcbox that names an
+    /// indirect-call target enters that graph's jitcode. Answers whether it
+    /// did; otherwise the call stays residual (`do_residual_call`).
+    ///
+    /// `policy.py _reject_function` keeps elidable graphs out of
+    /// `indirectcalltargets` and `call.py guess_call_kind` answers `recursive`
+    /// for a portal, so neither is entered here. A body the blackhole could not
+    /// finish is called, as in an `inline_call_*`
+    /// ([`JitCode::must_be_called_by_tracer`]).
+    fn try_perform_indirect_call(
+        &mut self,
+        ctx: &mut TraceCtx,
+        funcptr_reg: u16,
+        func: i64,
+        args: [&[JitCallArg]; 3],
+        trace_descr: &majit_ir::DescrRef,
+        result: Option<(JitArgKind, usize)>,
+    ) -> bool {
+        let caller = self.frames.current_mut();
+        let is_const = caller.int_regs[funcptr_reg as usize].is_some_and(|op| op.is_constant());
+        let elidable = trace_descr
+            .as_call_descr()
+            .is_some_and(|descr| descr.get_extra_info().check_is_elidable());
+        if !is_const || elidable || func == 0 {
+            return false;
+        }
+        let Some(jitcode) = crate::jitcode::global_build_descr_pool()
+            .and_then(|pool| pool.bytecode_for_address(func as usize))
+        else {
+            return false;
+        };
+        if jitcode.jitdriver_sd().is_some() || jitcode.must_be_called_by_tracer() {
+            if crate::majit_log_enabled() {
+                eprintln!("[jit] indirect call of {} stays residual", jitcode.name());
+            }
+            return false;
+        }
+        let key = jitcode.index();
+        let mut sub_frame = self.frames.take_frame(jitcode, 0, None, Some(ctx));
+        let caller = self.frames.current_mut();
+        let [args_i, args_r, args_f] = args;
+        for (slot, arg) in args_i.iter().enumerate() {
+            sub_frame.int_regs[slot] = caller.int_regs[arg.reg as usize];
+        }
+        for (slot, arg) in args_r.iter().enumerate() {
+            sub_frame.ref_regs[slot] = caller.ref_regs[arg.reg as usize];
+        }
+        for (slot, arg) in args_f.iter().enumerate() {
+            sub_frame.float_regs[slot] = caller.float_regs[arg.reg as usize];
+        }
+        self.enter_callee_frame(ctx, sub_frame, key, result);
+        true
     }
 
     fn set_int_reg(
@@ -12680,6 +12793,144 @@ mod tests {
             ctx.box_value(call.pos().get()),
             Some(majit_ir::Value::Int(42))
         );
+    }
+
+    /// `pyjitpl.py MIFrame.do_residual_or_indirect_call`: a constant funcbox
+    /// that names an indirect-call target enters that jitcode, and one that
+    /// does not is a residual call.
+    #[test]
+    fn residual_call_of_an_indirect_target_enters_its_jitcode() {
+        let _test_gil = crate::test_gil();
+        extern "C" fn target(_value: i64) -> i64 {
+            panic!("the jitcode is traced, not the function")
+        }
+        extern "C" fn other(value: i64) -> i64 {
+            value + 2
+        }
+        struct Targets(Arc<JitCode>);
+        impl crate::jitcode::RuntimeDescrTable for Targets {
+            fn get(&self, _index: usize) -> Option<&'static crate::jitcode::RuntimeBhDescr> {
+                None
+            }
+            fn len(&self) -> usize {
+                0
+            }
+            fn bytecode_for_address(&self, fnaddress: usize) -> Option<Arc<JitCode>> {
+                (fnaddress == target as *const () as usize).then(|| self.0.clone())
+            }
+        }
+        static TARGETS: std::sync::LazyLock<Targets> = std::sync::LazyLock::new(|| {
+            let mut callee = JitCodeBuilder::new();
+            callee.record_binop_i(1, OpCode::IntAdd, 0, 0);
+            callee.int_return(1);
+            let callee = callee.finish();
+            callee.set_index(0);
+            Targets(Arc::new(callee))
+        });
+        crate::jitcode::init_global_build_descr_pool(&*TARGETS);
+
+        let trace = |func: *const ()| {
+            let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
+            let mut builder = JitCodeBuilder::new();
+            let func = builder.add_fn_ptr(func);
+            builder.residual_call_int_canonical_via_target_with_effect_info(
+                func,
+                &[JitCallArg::int(0)],
+                1,
+                residual_effect(majit_ir::descr::ExtraEffect::CanRaise),
+            );
+            builder.live(&mut asm, &[], &[], &[]);
+            builder.int_guard_value(1);
+            let jitcode = builder.finish();
+            let mut ctx = context_with_liveness(&[Type::Int], &asm);
+            let action = trace_jitcode_with_args(
+                &mut ctx,
+                &mut DummySym,
+                &jitcode,
+                0,
+                |_pc| 0,
+                &[(JitArgKind::Int, OpRef::input_arg_int(0), 20)],
+            );
+            assert!(matches!(action, TraceAction::Continue), "got {action:?}");
+            let promoted = ctx
+                .ops()
+                .iter()
+                .find(|op| op.opcode == OpCode::GuardValue)
+                .map(|op| op.arg(1).to_opref())
+                .and_then(|value| ctx.box_value(value));
+            let opcodes: Vec<_> = ctx.ops().iter().map(|op| op.opcode).collect();
+            (opcodes, promoted)
+        };
+
+        let (opcodes, promoted) = trace(target as *const ());
+        assert_eq!(opcodes, [OpCode::IntAdd, OpCode::GuardValue]);
+        assert_eq!(promoted, Some(majit_ir::Value::Int(40)));
+
+        let (opcodes, promoted) = trace(other as *const ());
+        assert!(opcodes.contains(&OpCode::CallI), "got {opcodes:?}");
+        assert_eq!(promoted, Some(majit_ir::Value::Int(22)));
+    }
+
+    /// `blackhole.py bhimpl_inline_call_*` calls `jitcode.fnaddr`; the tracer
+    /// does the same for a callee whose body has an `abort` marker, and enters
+    /// one without.
+    #[test]
+    fn inline_call_of_a_body_the_blackhole_cannot_finish_is_a_residual_call() {
+        let _test_gil = crate::test_gil();
+        extern "C" fn target(value: i64) -> i64 {
+            value + 2
+        }
+        let trace = |marker: bool| {
+            let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
+            let mut callee = JitCodeBuilder::new();
+            callee.record_binop_i(1, OpCode::IntAdd, 0, 0);
+            callee.int_return(1);
+            if marker {
+                callee.abort();
+            }
+            callee.set_calldescr(majit_jitcode::jitcode::BhCallDescr::from_arg_classes(
+                "i".into(),
+                'i',
+                majit_ir::descr::EffectInfo::MOST_GENERAL,
+            ));
+            let mut callee = callee.finish();
+            callee.core_mut().fnaddr = target as *const () as i64;
+            let mut builder = JitCodeBuilder::new();
+            let descr = builder.add_sub_jitcode_arc(Arc::new(callee));
+            builder.inline_call_irf_i(descr, &[(0, 0)], &[], &[], Some(1));
+            builder.live(&mut asm, &[], &[], &[]);
+            builder.int_guard_value(1);
+            let jitcode = builder.finish();
+            let mut ctx = context_with_liveness(&[Type::Int], &asm);
+            let action = trace_jitcode_with_args(
+                &mut ctx,
+                &mut DummySym,
+                &jitcode,
+                0,
+                |_pc| 0,
+                &[(JitArgKind::Int, OpRef::input_arg_int(0), 20)],
+            );
+            assert!(matches!(action, TraceAction::Continue), "got {action:?}");
+            let promoted = ctx
+                .ops()
+                .iter()
+                .find(|op| op.opcode == OpCode::GuardValue)
+                .map(|op| op.arg(1).to_opref())
+                .and_then(|value| ctx.box_value(value));
+            let opcodes: Vec<_> = ctx.ops().iter().map(|op| op.opcode).collect();
+            (opcodes, promoted)
+        };
+
+        let (opcodes, promoted) = trace(false);
+        assert_eq!(opcodes, [OpCode::IntAdd, OpCode::GuardValue]);
+        assert_eq!(promoted, Some(majit_ir::Value::Int(40)));
+
+        let (opcodes, promoted) = trace(true);
+        assert_eq!(
+            opcodes[..2],
+            [OpCode::CallMayForceI, OpCode::GuardNotForced]
+        );
+        assert_eq!(promoted, Some(majit_ir::Value::Int(22)));
     }
 
     #[test]

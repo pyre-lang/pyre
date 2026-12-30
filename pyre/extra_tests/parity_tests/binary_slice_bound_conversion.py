@@ -391,3 +391,50 @@ def assign_between_item_types():
 
 
 assign_between_item_types()
+
+
+def reads_around_a_slice_store():
+    """The length, the item type and the items are read again after the store."""
+    makers = {
+        "int": lambda i: i,
+        "float": lambda i: i + 0.5,
+        "bytes": lambda i: b"%d" % i,
+        "str": lambda i: str(i),
+        "object": lambda i: (i,),
+    }
+    for name, make in makers.items():
+        work = [make(-1)] * 8
+        before = make(-1)
+        for i in range(N):
+            assert work[2] == before, (name, i, work)
+            work[2:5] = [make(i), make(i + 1), make(i + 2)]
+            before = make(i)
+            assert work[2] == before and work[3] == make(i + 1), (name, i, work)
+            assert work[4] == make(i + 2) and len(work) == 8, (name, i, work)
+
+        last = make(-7)
+        work = [make(1), make(2), last]
+        for i in range(N):
+            work[1:2] = [make(i), make(i), make(i + 1)]
+            assert len(work) == 5 and work[3] == make(i + 1), (name, i, work)
+            assert work[-1] == last, (name, i, work)
+            work[1:4] = [make(i + 7)]
+            assert len(work) == 3 and work[1] == make(i + 7), (name, i, work)
+            assert work[-1] == last, (name, i, work)
+
+        work = [make(0), make(1), make(2)]
+        for i in range(N):
+            work[0:2] = [i, i + 1]
+            assert work[1] == i + 1, (name, i, work)
+            work[0:2] = [make(i), make(i + 3)]
+            assert work[1] == make(i + 3) and work[2] == make(2), (name, i, work)
+
+        work = [make(0), make(1), make(2)]
+        for i in range(N):
+            donor = [make(i), make(i + 1)]
+            work[0:2] = donor
+            donor[0] = make(-3)
+            assert work[0] == make(i) and donor[0] == make(-3), (name, i, work)
+
+
+reads_around_a_slice_store()

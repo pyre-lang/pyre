@@ -2456,13 +2456,21 @@ pub(crate) fn lowlevel_eq(a: &ConstValue, b: &ConstValue) -> Option<Result<bool,
     use ConstValue as C;
     Some(match (a, b) {
         // `LowLevelType.__eq__` has an answer for every object.
-        (C::LowLevelType(_), C::LLPtr(_) | C::AddressAsInt(_) | C::AddressOffset(_)) => Ok(false),
+        (
+            C::LowLevelType(_),
+            C::LLPtr(_) | C::LLInteriorPtr(_) | C::AddressAsInt(_) | C::AddressOffset(_),
+        ) => Ok(false),
         (C::LLPtr(x), C::LLPtr(y)) => x._try_eq(y),
-        (C::LLPtr(_), other) => Err(comparing_pointer_with(other)),
+        (C::LLInteriorPtr(x), C::LLInteriorPtr(y)) => x._try_eq(y),
+        (C::LLPtr(_) | C::LLInteriorPtr(_), other) => Err(comparing_pointer_with(other)),
         (C::AddressAsInt(x), other) | (other, C::AddressAsInt(x)) => {
-            cast_int_const_to_adr(other).map(|adr| adr.is_some_and(|adr| **x == adr))
+            cast_int_const_to_adr(other).and_then(|adr| match adr {
+                Some(adr) => x._try_eq(&adr),
+                // `self.adr` is read before it differs from that address.
+                None => x._try_eq(x).map(|_| false),
+            })
         }
-        (other, C::LLPtr(_)) => Err(comparing_pointer_with(other)),
+        (other, C::LLPtr(_) | C::LLInteriorPtr(_)) => Err(comparing_pointer_with(other)),
         (C::AddressOffset(_), _) if a.object_is(b) => Ok(true),
         (C::AddressOffset(_), _) => Err(comparing_symbolics(a, b)),
         (_, C::AddressOffset(_)) => Err(comparing_symbolics(b, a)),
@@ -2472,7 +2480,12 @@ pub(crate) fn lowlevel_eq(a: &ConstValue, b: &ConstValue) -> Option<Result<bool,
 
 /// `type(v).__name__` for a message.
 fn type_name(v: &ConstValue) -> &'static str {
-    builtin_type_name(v).unwrap_or_else(|| const_value_variant_name(v))
+    match v {
+        ConstValue::LLPtr(_) => "_ptr",
+        ConstValue::LLInteriorPtr(_) => "_interior_ptr",
+        ConstValue::LLAddress(_) => "fakeaddress",
+        v => builtin_type_name(v).unwrap_or_else(|| const_value_variant_name(v)),
+    }
 }
 
 /// `_abstract_ptr.__eq__` (`lltype.py`) with an object that is no pointer.
@@ -2619,7 +2632,9 @@ fn check_hash(v: &ConstValue) -> Result<(), NoResult> {
             unhashable("unhashable type: 'dict'".to_string())
         }
         // `_abstract_ptr.__hash__` (`lltype.py`).
-        ConstValue::LLPtr(_) => unhashable("pointer objects are not hashable".to_string()),
+        ConstValue::LLPtr(_) | ConstValue::LLInteriorPtr(_) => {
+            unhashable("pointer objects are not hashable".to_string())
+        }
         // `Symbolic.__hash__` (`rlib/objectmodel.py`).
         ConstValue::AddressAsInt(_) | ConstValue::AddressOffset(_) => {
             let repr = const_repr(v).map_err(NoResult::Raises)?;
@@ -6422,7 +6437,7 @@ mod tests {
             AddressOffset, ItemOffset, cast_ptr_to_adr,
         };
         use crate::translator::rtyper::lltypesystem::lltype::{
-            _ptr, LowLevelType, MallocFlavor, Struct, malloc,
+            _ptr, LowLevelType, MallocFlavor, Struct, free, malloc,
         };
         let new = |name: &str| {
             let s = LowLevelType::Struct(Box::new(Struct::gc(name, vec![])));
@@ -6484,6 +6499,20 @@ mod tests {
             "TypeError: unsupported operand type(s) for &: 'NoneType' and 'int'",
         );
         raises(&adr, &x, symbolics);
+
+        // Addresses compare the containers, whatever the types of the pointers.
+        let other = ConstValue::address_as_int(cast_ptr_to_adr(&new("t")));
+        assert_eq!(eq(&adr, &int(1)), Ok(Some(false)));
+        assert_eq!(eq(&int(3), &adr), Ok(Some(false)));
+        assert_eq!(eq(&adr, &other), Ok(Some(false)));
+        let raw = LowLevelType::Struct(Box::new(Struct::new("r", vec![])));
+        let raw = malloc(raw, None, MallocFlavor::Raw, true).unwrap();
+        let freed = ConstValue::address_as_int(cast_ptr_to_adr(&raw));
+        assert_eq!(eq(&freed, &adr), Ok(Some(false)));
+        free(&raw, "raw", true).unwrap();
+        for v in [&adr, &int(0), &int(1), &freed] {
+            raises(&freed, v, "RuntimeError: ");
+        }
     }
 
     #[test]

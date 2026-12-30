@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use crate::annotator::model::{AnnotatorError, SomeStringBuilder, SomeUnicodeBuilder, SomeValue};
 use crate::codewriter::call::{
-    array_type_id_of_lltype, effect_malloc_flavor_is_raw, effect_malloc_owner,
-    effect_malloc_raw_flags, effect_malloc_type,
+    array_type_id_of_lltype, effect_array_gckind, effect_array_nolength,
+    effect_malloc_flavor_is_raw, effect_malloc_owner, effect_malloc_raw_flags, effect_malloc_type,
 };
 use crate::flowspace::model::{
     Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue, Link,
@@ -41,7 +41,8 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     Array, LowLevelType, Ptr, PtrTarget, Struct,
 };
 use crate::translator::rtyper::lltypesystem::rstr::{
-    chars_array_ptr_lltype_from_strptr, close_assert_ptr_not_none, sub_helper_funcptr_constant,
+    chars_elem_lltype_from_strptr, close_assert_ptr_not_none, op_getinteriorarraysize,
+    op_getinteriorfield, sub_helper_funcptr_constant,
 };
 use crate::translator::rtyper::rint::signed_repr;
 use crate::translator::rtyper::rlist::{
@@ -110,7 +111,6 @@ fn bloom_width() -> i64 {
 #[derive(Clone)]
 pub(crate) struct StringKind {
     pub ptr_lltype: LowLevelType,
-    pub chars_array_ptr_lltype: LowLevelType,
     pub elem_lltype: LowLevelType,
     pub ord_op: &'static str,
     pub eq_op: &'static str,
@@ -120,22 +120,7 @@ pub(crate) struct StringKind {
 
 impl StringKind {
     pub(crate) fn from_ptr(ptr_lltype: LowLevelType) -> Result<Self, TyperError> {
-        let chars_array_ptr_lltype = chars_array_ptr_lltype_from_strptr(&ptr_lltype)?;
-        let elem_lltype = match &chars_array_ptr_lltype {
-            LowLevelType::Ptr(chars_ptr) => match &chars_ptr.TO {
-                PtrTarget::Array(arr) => arr.OF.clone(),
-                other => {
-                    return Err(TyperError::message(format!(
-                        "rstring helper Ptr.TO must be Array, got {other:?}"
-                    )));
-                }
-            },
-            other => {
-                return Err(TyperError::message(format!(
-                    "rstring helper expects Ptr(Array(Char|UniChar)), got {other:?}"
-                )));
-            }
-        };
+        let elem_lltype = chars_elem_lltype_from_strptr(&ptr_lltype)?;
         let (ord_op, eq_op, ne_op, cast_int_to_elem) = match elem_lltype {
             LowLevelType::Char => ("cast_char_to_int", "char_eq", "char_ne", "cast_int_to_char"),
             LowLevelType::UniChar => (
@@ -152,7 +137,6 @@ impl StringKind {
         };
         Ok(Self {
             ptr_lltype,
-            chars_array_ptr_lltype,
             elem_lltype,
             ord_op,
             eq_op,
@@ -219,10 +203,6 @@ pub(crate) fn signed_const(n: i64) -> Hlvalue {
 
 pub(crate) fn bool_const(b: bool) -> Hlvalue {
     constant_with_lltype(ConstValue::Bool(b), LowLevelType::Bool)
-}
-
-fn chars_field() -> Hlvalue {
-    constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void)
 }
 
 pub(crate) fn v(name: &str, ty: LowLevelType) -> Variable {
@@ -315,28 +295,20 @@ pub(crate) fn emit_getitem(
     s: &Variable,
     idx: Hlvalue,
 ) -> Variable {
-    let chars = v("chars", kind.chars_array_ptr_lltype.clone());
-    emit(
-        block,
-        "getsubstruct",
-        vec![hl(s), chars_field()],
-        chars.clone(),
-    );
     let ch = v("ch", kind.elem_lltype.clone());
-    emit(block, "getarrayitem", vec![hl(&chars), idx], ch.clone());
+    block
+        .borrow_mut()
+        .operations
+        .push(op_getinteriorfield(hl(s), idx, ch.clone()));
     ch
 }
 
-pub(crate) fn emit_len(kind: &StringKind, block: &BlockRef, s: &Variable) -> Variable {
-    let chars = v("chars", kind.chars_array_ptr_lltype.clone());
-    emit(
-        block,
-        "getsubstruct",
-        vec![hl(s), chars_field()],
-        chars.clone(),
-    );
+pub(crate) fn emit_len(_kind: &StringKind, block: &BlockRef, s: &Variable) -> Variable {
     let n = v("n", LowLevelType::Signed);
-    emit(block, "getarraysize", vec![hl(&chars)], n.clone());
+    block
+        .borrow_mut()
+        .operations
+        .push(op_getinteriorarraysize(hl(s), n.clone()));
     n
 }
 
@@ -6210,6 +6182,13 @@ fn search_array_of_base(base: &Variable) -> Array {
     }
 }
 
+/// The `chars` array of `op`, an operation on the string `base`.
+fn search_interior_chars(base: &Variable, op: &SpaceOperation) -> Array {
+    base.concretetype()
+        .and_then(|ty| crate::codewriter::jtransform_opname::chars_array_of_string_like(&ty))
+        .unwrap_or_else(|| panic!("{} supports the chars of a string only: {op:?}", op.opname))
+}
+
 fn search_array_type_id(base: &Variable) -> Option<String> {
     Some(array_type_id_of_lltype(&search_array_of_base(base)))
 }
@@ -6320,17 +6299,68 @@ fn search_owner_root(base: &Variable) -> Option<String> {
 
 fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation) {
     match op.opname.as_str() {
-        "getsubstruct" => {
-            let string_var = search_materialize(out, block, &op.args[0]);
-            let chars_var = search_expect_var(&op.result);
+        // An access to the `chars` of a string is one to a raw array inlined in
+        // a GcStruct: `effectinfo_from_writeanalyze` (`effectinfo.py`)
+        // `add_interiorfield` records no descr for it.
+        "getinteriorarraysize" => {
+            let base = search_materialize(out, block, &op.args[0]);
+            let array = search_interior_chars(&base, op);
+            let result = search_expect_var(&op.result);
             out.push_op_with_result_var(
                 block,
-                OpKind::UnaryOp {
-                    op: "same_as".to_string(),
-                    operand: string_var,
-                    result_ty: search_value_type_of(&chars_var),
+                OpKind::ArrayLen {
+                    base,
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
                 },
-                chars_var,
+                result,
+            );
+        }
+        "getinteriorfield" => {
+            let base = search_materialize(out, block, &op.args[0]);
+            let array = search_interior_chars(&base, op);
+            let index = search_materialize(out, block, &op.args[2]);
+            let result = search_expect_var(&op.result);
+            out.push_op_with_result_var(
+                block,
+                OpKind::ArrayRead {
+                    base,
+                    index,
+                    item_ty: search_value_type_of(&result),
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
+                    pure: false,
+                    taken_by_address: false,
+                },
+                result,
+            );
+        }
+        "setinteriorfield" => {
+            let base = search_materialize(out, block, &op.args[0]);
+            let array = search_interior_chars(&base, op);
+            let index = search_materialize(out, block, &op.args[2]);
+            let value = search_linkarg(&op.args[3]);
+            let item_ty = match &op.args[3] {
+                Hlvalue::Variable(v) => search_value_type_of(v),
+                Hlvalue::Constant(_) => ValueType::Int,
+            };
+            out.push_op_var(
+                block,
+                OpKind::ArrayWrite {
+                    base,
+                    index,
+                    value,
+                    item_ty,
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
+                },
+                false,
             );
         }
         "getarraysize" => {
@@ -6778,6 +6808,13 @@ mod tests {
             .collect()
     }
 
+    fn ptr_field_type(ptr: &LowLevelType, field: &str) -> Option<LowLevelType> {
+        let LowLevelType::Ptr(ptr) = ptr else {
+            return None;
+        };
+        LowLevelType::from(ptr.TO.clone()).struct_field_type(field)
+    }
+
     #[test]
     fn bloom_width_is_signed_bit_width() {
         // `rstring.py` `BLOOM_WIDTH = LONG_BIT`.
@@ -6827,9 +6864,25 @@ mod tests {
 
             build_bloom_add_helper_graph(&rtyper, "bloom_add", ptr.clone()).expect("bloom_add");
             build_bloom_helper_graph(&rtyper, "bloom", ptr.clone()).expect("bloom");
-            build_lex_search_helper_graph(&rtyper, "_lex_search", ptr.clone())
+            let lex_search = build_lex_search_helper_graph(&rtyper, "_lex_search", ptr.clone())
                 .expect("_lex_search");
             build_factorize_helper_graph(&rtyper, "_factorize", ptr.clone()).expect("_factorize");
+            // The `chars` of a string are a raw array inlined in it, for which
+            // `effectinfo.py` `add_interiorfield` records no descr.
+            let Some(LowLevelType::Array(chars)) = ptr_field_type(&ptr, "chars") else {
+                panic!("{ptr:?} has no chars");
+            };
+            let effect = effect_graph_from_search_helper(&lex_search.graph.borrow());
+            let mut reads = 0;
+            for (_, op) in effect.iter_block_ops() {
+                let OpKind::ArrayRead { array, gckind, .. } = &op.kind else {
+                    continue;
+                };
+                assert_eq!(array.as_ref(), Some(&*chars));
+                assert_eq!(*gckind, crate::model::ArrayGcKind::Raw);
+                reads += 1;
+            }
+            assert!(reads > 0, "_lex_search reads characters");
             let prep =
                 build_twoway_preprocess_helper_graph(&rtyper, "_twoway_preprocess", ptr.clone())
                     .expect("_twoway_preprocess");

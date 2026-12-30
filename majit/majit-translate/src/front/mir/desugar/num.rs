@@ -767,11 +767,7 @@ impl<'a> Lowering<'a> {
         // List ∪ Instance. Recast onto the ItemsBlock list spelling
         // `malloc_varsize_clear_alloc` already shares
         // (`ITEMS_BLOCK_CAST_ROOT` / `project_cast_root`).
-        // Bytes/unicode arrays share this helper; a `[PyObject]` dest
-        // would union Instance(PyObject) with String at `ll_setitem_fast`.
-        if is_object_items_block_base_accessor(&self.graph.name)
-            && !graph_is_string_items_owner(&self.graph.name)
-        {
+        if is_object_items_block_base_accessor(&self.graph.name) {
             let root = "object_array::ItemsBlock".to_string();
             let recast_ty = ValueType::Ref(Some(root.clone()));
             let bb_id = self.emit_bb(mir_bb);
@@ -2868,7 +2864,8 @@ impl<'a> Lowering<'a> {
 
     /// `i64::from_le_bytes([u8; 8])` / `u64::from_le_bytes` is the
     /// little-endian integer load `rstruct` / `rffi.cast` emit for a
-    /// packed buffer. Core integer method bodies are Opaque, so a
+    /// packed buffer. `from_ne_bytes` is the same load on a little-endian
+    /// target. Core integer method bodies are Opaque, so a
     /// residual FunctionPath blocks `unpack_simple_int`. A CCHARP /
     /// int-kind base is a window pointer (`*(&[u8; N])` after the
     /// window recast): `raw_load` of each byte, the same load a window
@@ -2890,7 +2887,12 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         target: usize,
     ) -> Result<bool, LowerError> {
-        if crate::front::mir::num_impl_method_leaf(segments) != Some("from_le_bytes") {
+        let leaf = crate::front::mir::num_impl_method_leaf(segments);
+        let from_le = leaf == Some("from_le_bytes");
+        // Native order is little endian on every target this translator
+        // lays out (`cfg!(target_endian = "little")`).
+        let from_ne = leaf == Some("from_ne_bytes") && cfg!(target_endian = "little");
+        if !from_le && !from_ne {
             return Ok(false);
         }
         let [bytes] = args else {

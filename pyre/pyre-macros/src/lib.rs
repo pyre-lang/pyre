@@ -256,27 +256,31 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
         let (fast_roots_open, fast_roots_close) = fastfunc_roots_bracket(fast_rooted, &ws);
         let mut fast_unwrap = Vec::<proc_macro2::TokenStream>::new();
         let mut fast_reread = Vec::<proc_macro2::TokenStream>::new();
-        let mut typed_args = user_sig.inputs.iter().filter_map(|arg| match arg {
+        let typed_args = user_sig.inputs.iter().filter_map(|arg| match arg {
             FnArg::Typed(pt) => Some(pt),
             FnArg::Receiver(_) => None,
         });
-        for (idx, w) in ws.iter().enumerate() {
-            let Some(pt) = typed_args.next() else {
-                break;
-            };
-            let (stmt, reread, _) =
-                unwrap_arg_named(idx, pt, Some((&user_name_str, idx + 1)), fast_rooted, w)?;
+        let params: Vec<(&PatType, &syn::Ident)> = typed_args.zip(&ws).collect();
+        let (fill_defaults, filled) = fill_allocating_defaults(&params, &ws, fast_rooted)?;
+        for (idx, ((pt, w), filled)) in params.iter().zip(&filled).enumerate() {
+            let (stmt, reread, _) = unwrap_arg_named(
+                idx,
+                pt,
+                Some((&user_name_str, idx + 1)),
+                fast_rooted,
+                *filled,
+                w,
+            )?;
             fast_unwrap.push(stmt);
             fast_reread.extend(reread);
         }
-        let fast_params = ws.iter().map(|w| {
-            quote! { #w: ::pyre_object::PyObjectRef }
-        });
+        let fast_params = w_params(&ws, !fill_defaults.is_empty());
         let unwrap_fn = quote! {
             #[allow(non_snake_case)]
             pub fn #unwrap_fn_name(
                 #(#fast_params),*
             ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+                #fill_defaults
                 #fast_roots_open
                 #(#fast_unwrap)*
                 #(#fast_reread)*
@@ -789,6 +793,78 @@ fn fastfunc_arg_slot(idx: usize, rooted: bool, w: &syn::Ident) -> proc_macro2::T
     }
 }
 
+/// Whether evaluating a `#[default]` object can allocate. `None`, the bools
+/// and the omitted sentinel are prebuilt.
+fn default_expr_allocates(expr: &proc_macro2::TokenStream) -> bool {
+    fn prebuilt(expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Call(c) => match &*c.func {
+                syn::Expr::Path(p) => p
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "w_none" || s.ident == "w_bool_from"),
+                _ => false,
+            },
+            syn::Expr::Paren(p) => prebuilt(&p.expr),
+            syn::Expr::Group(g) => prebuilt(&g.expr),
+            _ => expr_is_py_null(expr),
+        }
+    }
+    !syn::parse2::<syn::Expr>(expr.clone()).is_ok_and(|e| prebuilt(&e))
+}
+
+/// Fill the omitted slots of a named-slot body whose default allocates.
+///
+/// `Arguments._match_signature` puts the prebuilt `defs_w` object in the
+/// scope before the activation reads it, so a slot is empty here only when a
+/// Rust caller passes fewer arguments. The other slots are pinned across the
+/// allocation, and no argument has been read out of its slot yet. A body
+/// that is `rooted` already keeps its slots pinned and needs no fill.
+///
+/// Returns the statements and, per parameter, whether its slot is filled.
+fn fill_allocating_defaults(
+    params: &[(&PatType, &syn::Ident)],
+    ws: &[syn::Ident],
+    rooted: bool,
+) -> syn::Result<(proc_macro2::TokenStream, Vec<bool>)> {
+    let mut stmts = proc_macro2::TokenStream::new();
+    let mut filled = Vec::with_capacity(params.len());
+    for (pt, w) in params {
+        let default = arg_default(pt)?.filter(|expr| {
+            !rooted
+                && arg_read(&pt.ty) == ArgRead::Ref
+                && option_inner(unwrap_type_group(&pt.ty)).is_none()
+                && default_expr_allocates(expr)
+        });
+        filled.push(default.is_some());
+        let Some(default) = default else {
+            continue;
+        };
+        let others: Vec<_> = ws.iter().filter(|other| other != w).collect();
+        let value = if others.is_empty() {
+            default
+        } else {
+            quote! { ::pyre_object::with_roots!(#(#others),* => #default) }
+        };
+        stmts.extend(quote! {
+            if #w.is_null() {
+                #w = #value;
+            }
+        });
+    }
+    Ok((stmts, filled))
+}
+
+/// The `w1..wN` parameters of a named-slot body; `mutable` when
+/// [`fill_allocating_defaults`] writes them.
+fn w_params(ws: &[syn::Ident], mutable: bool) -> Vec<proc_macro2::TokenStream> {
+    let mutability = mutable.then(|| quote! { mut });
+    ws.iter()
+        .map(|w| quote! { #mutability #w: ::pyre_object::PyObjectRef })
+        .collect()
+}
+
 /// `UnwrapSpec_FastFunc_Unwrap.make_fastfunc`. `FastFuncNotSupported` for
 /// `*args` / `visit_kwonly` / `visit_posonly` / more than four wrapped
 /// arguments. Defaults do not disqualify (`BuiltinCode.__init__` speed hack).
@@ -863,12 +939,14 @@ fn fast_natural_arity_tokens(qualifies: bool, n: usize) -> proc_macro2::TokenStr
 /// Unwrap a parameter from a named `w_i` slot. Through the activation and
 /// the trampoline a missing argument arrives as `PY_NULL` and
 /// `#[default]` / `Option<T>` applies; through `fastcall_N` every argument
-/// is present (`BuiltinCode.__init__` `make_fastfunc`).
+/// is present (`BuiltinCode.__init__` `make_fastfunc`). A `filled` slot has
+/// its default already.
 fn unwrap_arg_named(
     idx: usize,
     pt: &PatType,
     missing_ctx: Option<(&str, usize)>,
     rooted: bool,
+    filled: bool,
     w: &syn::Ident,
 ) -> syn::Result<(
     proc_macro2::TokenStream,
@@ -934,6 +1012,7 @@ fn unwrap_arg_named(
     let argname = ident.to_string();
     let is_optional = option_inner(ty).is_some();
     let expr = match default {
+        Some(_) if filled => unwrap,
         Some(default) => quote! {
             if !#slot.is_null() { #unwrap } else { #default }
         },
@@ -3149,31 +3228,20 @@ fn expand_pyre_class(
                         // `super(w_type, w_type)` built for `__init_subclass__`
                         // dies with its class instead of pinning it to the
                         // next major from the remembered set.
-                        let obj = Self::allocate(payload);
-                        if obj.is_null() {
-                            return obj;
-                        }
-                        // objspace.py `allocate_instance`: hasuserdel types
-                        // enqueue the fresh instance after the malloc.
-                        ::pyre_object::gc_hook::maybe_register_finalizer(obj);
-                        return obj;
+                        return Self::allocate(payload);
                     }
                     let _roots = ::pyre_object::gc_roots::push_roots();
                     #pin_refs_stmt
                     let __base = ::pyre_object::gc_roots::pin_roots(&__refs);
-                    let type_id = match <#user_struct_name as ::pyre_object::lltype::GcType>::type_id() {
-                        ::pyre_object::lltype::TypeIdCell::UNASSIGNED => 0,
-                        id => id,
-                    };
                     // `gct_fv_gc_malloc` / `ShadowStackFrameworkGCTransformer.push_roots`:
                     // every live GCREF is on the root stack before malloc, then
                     // the block is a live local. `instantiate_user_layout` does
                     // not allocate; map / header_class join that run here.
-                    // `try_gc_alloc_young_nonmoving_no_collect_raw` never collects
-                    // and `gc_alloc_failed_pending` does not allocate, so the
-                    // reloads after `normalize_roots` stay valid through both
-                    // arms. Build `user` once and `ptr::write` it immediately
-                    // when `raw` is live.
+                    // `malloc_typed_young_nonmoving` does not collect, so the
+                    // reloads after `normalize_roots` stay valid until `user`
+                    // is stored. It takes the whole STRUCT, as `Self::allocate`
+                    // does: `rewrite_op_malloc` needs the STRUCT to record
+                    // `new_with_vtable`, which is what writes `ob_type`.
                     let w_subtype = ::pyre_object::gc_roots::shadow_stack_get(__base);
                     let (map, header_class) = unsafe {
                         ::pyre_object::objectobject::instantiate_user_layout(
@@ -3207,25 +3275,23 @@ fn expand_pyre_class(
                         map,
                         storage: ::std::ptr::null_mut(),
                     };
-                    let raw = ::pyre_object::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
-                        type_id,
-                        ::std::mem::size_of::<#user_struct_name>(),
-                    );
-                    let obj = if raw.is_null() {
-                        if ::pyre_object::gc_hook::gc_alloc_failed_pending() {
-                            return ::pyre_object::PY_NULL;
+                    let obj = ::pyre_object::lltype::malloc_typed_young_nonmoving(user)
+                        as ::pyre_object::PyObjectRef;
+                    // One exit: `new_with_vtable` never answers null, so an
+                    // early return would leave a second drop of `_roots` in a
+                    // block the translated graph cannot reach.
+                    if !obj.is_null() {
+                        #instance_int_array_obj_reload_stmt
+                        // `if w_subtype.hasuserdel:
+                        // self.finalizer_queue.register_finalizer(instance)`.
+                        let w_subtype = ::pyre_object::gc_roots::shadow_stack_get(__base);
+                        if unsafe {
+                            ::pyre_object::typeobject::is_type(w_subtype)
+                                && ::pyre_object::typeobject::w_type_get_hasuserdel(w_subtype)
+                        } {
+                            ::pyre_object::gc_hook::maybe_register_finalizer(obj);
                         }
-                        ::pyre_object::lltype::malloc_typed(user)
-                            as ::pyre_object::PyObjectRef
-                    } else {
-                        unsafe {
-                            ::std::ptr::write(raw as *mut #user_struct_name, user);
-                            ::pyre_object::gc_hook::try_gc_write_barrier_managed(raw);
-                            raw as ::pyre_object::PyObjectRef
-                        }
-                    };
-                    #instance_int_array_obj_reload_stmt
-                    ::pyre_object::gc_hook::maybe_register_finalizer(obj);
+                    }
                     obj
                 }
             },
@@ -4355,10 +4421,15 @@ fn expand_pyre_methods(
                     FnArg::Receiver(_) => None,
                 })
                 .collect();
-            for (offset, pt) in typed_pts.iter().enumerate() {
+            let params: Vec<(&PatType, &syn::Ident)> = typed_pts
+                .iter()
+                .copied()
+                .zip(&ws[first_arg_idx..])
+                .collect();
+            let (fill_defaults, filled) = fill_allocating_defaults(&params, &ws, fast_rooted)?;
+            for (offset, ((pt, w), filled)) in params.iter().zip(&filled).enumerate() {
                 let idx = offset + first_arg_idx;
-                let w = &ws[idx];
-                let (stmt, reread, _) = unwrap_arg_named(idx, pt, None, fast_rooted, w)?;
+                let (stmt, reread, _) = unwrap_arg_named(idx, pt, None, fast_rooted, *filled, w)?;
                 fast_unwrap.push(stmt);
                 fast_reread.extend(reread);
             }
@@ -4422,15 +4493,14 @@ fn expand_pyre_methods(
             } else {
                 quote! {}
             };
-            let fast_params = ws.iter().map(|w| {
-                quote! { #w: ::pyre_object::PyObjectRef }
-            });
+            let fast_params = w_params(&ws, !fill_defaults.is_empty());
             wrappers.push(quote! {
                 #[allow(non_snake_case)]
                 pub fn #unwrap_fn_name(
                     #(#fast_params),*
                 ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
                     #fast_recv_check
+                    #fill_defaults
                     #fast_roots_open
                     #(#fast_unwrap)*
                     #(#fast_reread)*
@@ -5309,6 +5379,34 @@ mod tests {
         assert!(
             recv < unwrap,
             "receiver_mismatch must precede the first argument unwrap: {fastfunc}"
+        );
+    }
+
+    #[test]
+    fn an_allocating_object_default_fills_its_slot_before_any_read() {
+        let expanded = expand_fn(
+            "fn hex(a: PyObjectRef, #[default(w_bytes_from_bytes(b\"\"))] b: PyObjectRef, #[default(w_none())] c: PyObjectRef) -> PyObjectRef { a }",
+        );
+        let body = fn_item_until_next(&expanded, "__fastfunc_hex", "__pyre_stamp_code_hex");
+        let fill = body
+            .find("with_roots")
+            .unwrap_or_else(|| panic!("the other slots are pinned: {body}"));
+        let first_read = body
+            .find("let a")
+            .unwrap_or_else(|| panic!("missing read of a: {body}"));
+        assert!(fill < first_read, "the fill precedes every read: {body}");
+        assert_eq!(
+            body.matches("w_bytes_from_bytes").count(),
+            1,
+            "the default is evaluated by the fill alone: {body}"
+        );
+
+        let prebuilt = expand_fn(
+            "fn opt(a: PyObjectRef, #[default(w_none())] b: PyObjectRef) -> PyObjectRef { a }",
+        );
+        assert!(
+            !prebuilt.contains("with_roots"),
+            "a prebuilt default needs no pin: {prebuilt}"
         );
     }
 

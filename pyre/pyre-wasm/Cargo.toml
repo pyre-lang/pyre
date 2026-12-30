@@ -19,13 +19,20 @@ default = []
 # JIT instantiates trace modules via the `WebAssembly` API (`jit_glue.js`).
 # The browser has no filesystem, so the stdlib `import re` needs is embedded
 # and served from an in-memory VFS (`pyre-interpreter/wasm_vfs`).
-web = [
+# `web-base` omits `pyre-jit/prepass-module` so callers can combine it with
+# `cache-restore` without pulling host `majit-translate` / `pyre-interpreter`
+# / `pyre-module`; `web` keeps enabling `prepass-module` for backwards
+# compatibility.
+web-base = [
     "dep:wasm-bindgen",
     "dep:majit-backend-wasm",
     "pyre-jit/wasm-web",
-    "pyre-jit/prepass-module",
     "getrandom/wasm_js",
     "pyre-interpreter/wasm_vfs",
+]
+web = [
+    "web-base",
+    "pyre-jit/prepass-module",
 ]
 # Native (non-browser) wasm host, the counterpart to `web`: a plain C-ABI
 # surface (`pyre_alloc` / `pyre_dealloc` / `pyre_run_python`) is exported and
@@ -35,13 +42,20 @@ web = [
 # `__getrandom_v03_custom` shim in `src/lib.rs`), selected by building with
 # `--cfg getrandom_backend="custom"`, so the module carries no wasm-bindgen
 # imports a non-JS embedder could not satisfy.
-wasm-host = [
+# `wasm-host-base` omits `pyre-jit/prepass-module` so callers can combine it
+# with `cache-restore` without pulling host `majit-translate` /
+# `pyre-interpreter` / `pyre-module`; `wasm-host` keeps enabling
+# `prepass-module` for backwards compatibility.
+wasm-host-base = [
     "pyre-jit/wasm-host",
-    "pyre-jit/prepass-module",
     "dep:majit-backend",
     "dep:majit-backend-wasm",
     "dep:majit-metainterp",
     "dep:pyre-jit-trace",
+]
+wasm-host = [
+    "wasm-host-base",
+    "pyre-jit/prepass-module",
 ]
 cache-restore = ["pyre-jit/cache-restore"]
 prepass = ["pyre-jit/prepass"]
@@ -65,9 +79,10 @@ rustpython-wtf8 = { workspace = true }
 # Specified directly (not via workspace inheritance) so default-features
 # can be turned off — drops the native `dynasm` backend, which does not
 # build for wasm32; on wasm32 the JIT backend is selected by target_arch.
-# `prepass-module` is enabled by the `web` and `wasm-host` features rather than
-# unconditionally here, so a host `cargo test --all --no-default-features
-# --features ...,cache-restore` does not pull `prepass` through `pyre-wasm`.
+# `prepass-module` is enabled by `web` / `wasm-host` (rather than
+# unconditionally here or in `web-base` / `wasm-host-base`), so callers using
+# `*-base,cache-restore` and host `cargo test --all --no-default-features
+# --features ...,cache-restore` do not pull `prepass` through `pyre-wasm`.
 pyre-jit = { path = "../pyre-jit", version = "0.0.2", default-features = false, features = ["pyre-module"] }
 wasm-bindgen = { workspace = true, optional = true }
 getrandom = { workspace = true }

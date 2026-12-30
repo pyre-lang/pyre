@@ -1429,115 +1429,44 @@ unsafe fn unicode_user_object_custom_trace(
     };
 }
 
-/// Custom trace for `W_ListObject`. Under the Object strategy, `items`
-/// points at an off-GC `std::alloc`'d `ItemsBlock`
-/// (`object_array::alloc_items_block`), so the element slots are
-/// unreachable through inline `gc_ptr_offsets` — the collector would see
-/// `items` as a single non-managed pointer and stop, leaving list elements
-/// untraced (a major collection then sweeps an element reachable only via
-/// the list).  Forward each live element slot in place, exactly as
-/// `tuple_object_custom_trace`, so a moving collector relocates young
-/// elements and a major collection marks them. SizeListStrategy uses the same
-/// inactive field as one direct edge to its shared strategy-state box;
-/// Integer/Float/Bytes keep typed arrays (`items` null) and Empty has no block.
-/// Trace `length` live slots for Object, not capacity — the spare tail past the
-/// live length may hold stale pointers a shrink left behind.
+/// Custom trace for `W_ListObject`: `w_class` and the one `lstorage` edge,
+/// `items`.
+///
+/// A GC-owned block is forwarded through the field slot, whatever the
+/// strategy: the block's own type says whether it holds references (an
+/// `ItemsBlock` is walked over its capacity, spare slots are NULL; the
+/// `GcArray(Signed)` / `GcArray(Float)` blocks and the Size / range state
+/// boxes are leaves).
+///
+/// An `ItemsBlock` outside the collector's heap (`alloc_items_block`) is not
+/// traced by itself, so its live slots are forwarded here in place. A trace
+/// may delay a field store past an allocation, so `length` can belong to the
+/// previous block; the block's own capacity bounds the walk.
 unsafe fn list_object_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir::GcRef)) {
+    use pyre_object::listobject::ListStrategy;
+
     let list_ptr = obj_addr as *mut pyre_object::listobject::W_ListObject;
     let list = unsafe { &mut *list_ptr };
     f(&mut list.ob_header.w_class as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
+    // The null test is not redundant with the ownership query: an Empty list
+    // has no block, and the query costs the whole hook chain (box lookup,
+    // reentrant borrow, dispatch).
+    if list.items.is_null() {
+        return;
+    }
+    if pyre_object::gc_hook::try_gc_owns_object(list.items as pyre_object::gc_hook::GCREF) {
+        let items_slot = unsafe { std::ptr::addr_of_mut!((*list_ptr).items) };
+        f(items_slot as *mut majit_ir::GcRef);
+        return;
+    }
     if matches!(
         list.strategy,
-        pyre_object::listobject::ListStrategy::Size
-            | pyre_object::listobject::ListStrategy::SimpleRange
-            | pyre_object::listobject::ListStrategy::Range
-            | pyre_object::listobject::ListStrategy::CPy
-    ) && !list.items.is_null()
-    {
-        // SizeListStrategy is an ordinary shared RPython strategy instance;
-        // the range strategies share their immutable erased tuple, and
-        // CPyListStrategy has a storage object. Pyre keeps any of these state
-        // boxes in the otherwise inactive `items` edge.
-        let items_slot = unsafe { std::ptr::addr_of_mut!((*list_ptr).items) };
-        if pyre_object::gc_hook::try_gc_owns_object(
-            unsafe { *items_slot } as pyre_object::gc_hook::GCREF
-        ) {
-            f(items_slot as *mut majit_ir::GcRef);
-        }
-    } else if list.strategy == pyre_object::listobject::ListStrategy::Object
-        && !list.items.is_null()
-    {
-        if pyre_object::gc_hook::try_gc_owns_object(list.items as pyre_object::gc_hook::GCREF) {
-            // A GC-managed (moving) block is forwarded by handing the
-            // collector the `items` field slot itself; the type-9 varsize walker
-            // then forwards items[0..capacity] (spare slots are NULL). This is
-            // the `gc_ptr_offsets = [offset_of!(items)]` edge that collector.rs
-            // declines while the block stays std::alloc.
-            let items_slot = unsafe { std::ptr::addr_of_mut!((*list_ptr).items) };
-            f(items_slot as *mut majit_ir::GcRef);
-        } else {
-            // std::alloc stationary block: forward each live element in place.
-            let base = unsafe { pyre_object::object_array::items_block_items_base(list.items) };
-            for i in 0..list.length_relaxed() {
-                f(unsafe { base.add(i) } as *mut majit_ir::GcRef);
-            }
-        }
-    }
-    // Integer/Float backing blocks (`int_items.block` / `float_items.block`) are
-    // `GcArray(Signed)` / `GcArray(Float)` leaf arrays — no inner refs — so the
-    // collector relocates one by forwarding the owner slot itself. Forwarded for
-    // every strategy so a collection keeps the slots valid even when the strategy
-    // does not read them (`Drop` deallocs through them); a std::alloc block (gate
-    // off) is not GC-owned and stays in place.
-    //
-    // The null test is not redundant with the ownership query: the strategy the
-    // list does not use carries the empty form (`IntArray::empty`), so a null
-    // slot is the common case, and reaching it through the query costs the whole
-    // hook chain — box lookup, reentrant borrow, dispatch — to learn what the
-    // pointer already says. `list.items` above is guarded the same way.
-    let int_block_slot = unsafe { std::ptr::addr_of_mut!((*list_ptr).int_items.block) };
-    if !unsafe { *int_block_slot }.is_null()
-        && pyre_object::gc_hook::try_gc_owns_object(
-            unsafe { *int_block_slot } as pyre_object::gc_hook::GCREF
-        )
-    {
-        f(int_block_slot as *mut majit_ir::GcRef);
-    }
-    let float_block_slot = unsafe { std::ptr::addr_of_mut!((*list_ptr).float_items.block) };
-    if !unsafe { *float_block_slot }.is_null()
-        && pyre_object::gc_hook::try_gc_owns_object(
-            unsafe { *float_block_slot } as pyre_object::gc_hook::GCREF
-        )
-    {
-        f(float_block_slot as *mut majit_ir::GcRef);
-    }
-    // BytesListStrategy stores erased `rpython str` pointers in a
-    // `GcArray(GCREF)`. A managed block's varsize trace walks the entries;
-    // the std::alloc fallback must be walked here explicitly.
-    let bytes_block_slot = unsafe { std::ptr::addr_of_mut!((*list_ptr).bytes_items.block) };
-    let bytes_block = unsafe { *bytes_block_slot };
-    if !bytes_block.is_null() {
-        if pyre_object::gc_hook::try_gc_owns_object(bytes_block as pyre_object::gc_hook::GCREF) {
-            f(bytes_block_slot as *mut majit_ir::GcRef);
-        } else {
-            let base = unsafe { pyre_object::object_array::items_block_items_base(bytes_block) };
-            for i in 0..list.bytes_items.len() {
-                f(unsafe { base.add(i) } as *mut majit_ir::GcRef);
-            }
-        }
-    }
-    // AsciiListStrategy has the same `GcArray(GCREF)` shape, with each entry
-    // naming the shared `W_UnicodeObject._utf8` storage rather than a wrapper.
-    let ascii_block_slot = unsafe { std::ptr::addr_of_mut!((*list_ptr).ascii_items.block) };
-    let ascii_block = unsafe { *ascii_block_slot };
-    if !ascii_block.is_null() {
-        if pyre_object::gc_hook::try_gc_owns_object(ascii_block as pyre_object::gc_hook::GCREF) {
-            f(ascii_block_slot as *mut majit_ir::GcRef);
-        } else {
-            let base = unsafe { pyre_object::object_array::items_block_items_base(ascii_block) };
-            for i in 0..list.ascii_items.len() {
-                f(unsafe { base.add(i) } as *mut majit_ir::GcRef);
-            }
+        ListStrategy::Object | ListStrategy::Bytes | ListStrategy::Ascii
+    ) {
+        let base = unsafe { pyre_object::object_array::items_block_items_base(list.items) };
+        let capacity = unsafe { pyre_object::object_array::items_block_capacity(list.items) };
+        for i in 0..list.length_relaxed().min(capacity) {
+            f(unsafe { base.add(i) } as *mut majit_ir::GcRef);
         }
     }
 }
@@ -5373,6 +5302,21 @@ fn build_gc() -> Box<MiniMarkGC> {
         &mut pytype_to_tid,
         &pyre_interpreter::module::__pypy__::interp_identitydict::W_IDENTITYDICT_USER_PYRE_CLASS_DESCRIPTOR,
     );
+    // `mapdict.py Object` — AUTO-ID after the identity_dict classes.
+    {
+        let cell = &pyre_object::mapdict::MAPDICT_OBJECT_GC_TYPE_ID_CELL;
+        let tp = &pyre_object::mapdict::MAPDICT_OBJECT_TYPE as *const _ as usize;
+        let tid = gc.get_type_id(GcTypeKey::of(cell), || {
+            TypeInfo::object_subclass_with_custom_trace(
+                <pyre_object::mapdict::Object as pyre_object::lltype::GcType>::SIZE,
+                object_tid,
+                object_object_custom_trace,
+            )
+        });
+        cell.set(tid);
+        majit_gc::GcAllocator::register_vtable_for_type(&mut gc, tp, tid);
+        pytype_to_tid.insert(tp, tid);
+    }
     // The classes `pyre-module` registers close the rclass census, numbered
     // from `MODULE_FIRST_TYPE_ID` in the order its hooks list them.
     assert_eq!(
@@ -12367,7 +12311,7 @@ fn run_compiled_tuple_hash_from_frame(
                 crate::call_jit::BridgeResolution::CompiledContinueLive(live) => {
                     // The walk closed at the merge point.
                     // `pyjitpl.py raise_continue_running_normally`.
-                    let (green, len, acc, i, w_tuple) = tuple_hash_continue_args(&live)
+                    let (green, len, acc, i, w_tuple) = tuple_hash_continue_args(live.reds())
                         .expect("jitexc.py ContinueRunningNormally carries every portal argument");
                     let w_type = green.unwrap_or_else(|| roots.get(w_type_base));
                     return TupleHashRun::ContinueRunningNormally {
@@ -12566,6 +12510,7 @@ fn run_compiled_unpack_iterable(
         match resolution {
             Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
                 let reds: Vec<i64> = live
+                    .reds()
                     .iter()
                     .filter_map(|v| match v {
                         majit_ir::Value::Int(i) => Some(*i),
@@ -13435,6 +13380,7 @@ fn drive_list_extend_trace(
                     // `warmspot.py` `handle_jitexception` / `jitexc.py`
                     // `ContinueRunningNormally`: `portal_ptr(*args)`.
                     let reds: Vec<i64> = live
+                        .reds()
                         .iter()
                         .filter_map(|v| match v {
                             majit_ir::Value::Int(i) => Some(*i),
@@ -13909,7 +13855,7 @@ fn run_compiled_update_set(
                 Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
                     let tp = roots.get(base);
                     break Some(
-                        update_set_crn_from_live(&live, tp)
+                        update_set_crn_from_live(live.reds(), tp)
                             .expect("a compiled bridge continues with every portal red"),
                     );
                 }
@@ -14931,7 +14877,7 @@ fn run_compiled_filter(
             );
             match resolution {
                 Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
-                    if let Some(root_base) = live.iter().find_map(|v| match v {
+                    if let Some(root_base) = live.reds().iter().find_map(|v| match v {
                         majit_ir::Value::Int(i) => Some(*i),
                         _ => None,
                     }) {
@@ -15170,7 +15116,7 @@ fn drive_unpack_into_trace(
                     // `warmspot.py` `handle_jitexception` / `jitexc.py`
                     // `ContinueRunningNormally`: the portal re-enters with
                     // the reds the exception carries.
-                    if let Some(root_base) = live.iter().find_map(|v| match v {
+                    if let Some(root_base) = live.reds().iter().find_map(|v| match v {
                         majit_ir::Value::Int(i) => Some(*i),
                         _ => None,
                     }) {
@@ -16001,7 +15947,7 @@ fn run_compiled_sortkey(
                 match resolution {
                     crate::call_jit::BridgeResolution::CompiledContinueLive(live) => {
                         // `raise_continue_running_normally` → `portal_ptr(*args)`.
-                        if let Some((i, list_w, w_callable)) = sortkey_continue_reds(&live) {
+                        if let Some((i, list_w, w_callable)) = sortkey_continue_reds(live.reds()) {
                             return pyre_interpreter::call::SortkeyMergeOutcome::ContinueReds {
                                 i,
                                 list_w,
@@ -24165,19 +24111,18 @@ pub(crate) fn build_jit_state(
 /// Extract (field_offset, field_size, field_type_code) from a live InteriorFieldDescr.
 /// field_type_code: 0=ref, 1=int, 2=float — matches pyre_object::setinteriorfield API.
 fn extract_interior_field_info(descr: &majit_ir::DescrRef) -> (usize, usize, u8) {
-    if let Some(ifd) = descr.as_interior_field_descr() {
-        let fld = ifd.field_descr();
-        let ft = if fld.is_pointer_field() {
-            0u8
-        } else if fld.is_float_field() {
-            2u8
-        } else {
-            1u8
-        };
-        (fld.offset(), fld.field_size(), ft)
+    let ifd = descr
+        .as_interior_field_descr()
+        .expect("VArrayStructInfo: fielddescr is not an InteriorFieldDescr");
+    let fld = ifd.field_descr();
+    let ft = if fld.is_pointer_field() {
+        0u8
+    } else if fld.is_float_field() {
+        2u8
     } else {
-        (0, 8, 1)
-    }
+        1u8
+    };
+    (fld.offset(), fld.field_size(), ft)
 }
 
 /// resume.py allocate_with_vtable — BlackholeAllocator for pyre's object model.
@@ -25438,12 +25383,6 @@ mod tests {
                 arraydescr: descr,
                 size: 0,
                 fielddescrs: Vec::new(),
-                fielddescr_indices: Vec::new(),
-                field_types: Vec::new(),
-                base_size: 16,
-                item_size: 8,
-                field_offsets: Vec::new(),
-                field_sizes: Vec::new(),
                 fieldnums: Vec::new(),
             },
         )];

@@ -103,8 +103,8 @@ macro_rules! rooted_arguments {
     }};
 }
 
-/// `rlist.py` `ll_copy` (`keys_w[:]` of `KwargsDictStrategy.view_as_kwargs`):
-/// one allocation and one `ll_arraycopy`, traced like [`concat_arrays`].
+/// `rlist.py` `ll_copy` of a slice into a fixed array (`fixedview`).
+/// One allocation and one `ll_arraycopy`, traced like [`concat_arrays`].
 pub(crate) fn copy_array(l: &[PyObjectRef]) -> Result<*mut FixedObjectArray, crate::PyError> {
     let length = l.len();
     let new_lst = new_args_list(length)?;
@@ -590,6 +590,26 @@ pub fn combine_starargs_wrapped(
     }
 }
 
+/// `arguments_w` of the `Arguments` that `pyopcode.py CALL_FUNCTION_EX`
+/// makes with `argument_factory`: `Arguments.__init__` stores the positional
+/// operands, then `_combine_starargs_wrapped` appends the `*` operand. A
+/// non-null `self_or_null` is the one positional operand the opcode can have.
+/// The first list and its operand are made here, so a trace of this body
+/// needs nothing but the operands of the opcode.
+pub fn call_function_ex_arguments_w(
+    self_or_null: PyObjectRef,
+    w_stararg: PyObjectRef,
+    w_function: PyObjectRef,
+) -> Result<*mut FixedObjectArray, crate::PyError> {
+    // The list allocation does not collect ([`copy_args_list`]).
+    let args_w = if self_or_null.is_null() {
+        pyre_object::object_array::prebuilt_empty_object_array()
+    } else {
+        list_from_slice(&[self_or_null])?
+    };
+    combine_starargs_wrapped(args_w, w_stararg, w_function)
+}
+
 /// pypy/interpreter/argument.py `_combine_starstarargs_wrapped`.
 ///
 /// ```python
@@ -654,16 +674,11 @@ pub fn combine_starstarargs_wrapped(
         keywords_w as PyObjectRef,
     ]);
     pyre_object::gc_roots::normalize_roots(root_base, 4);
-    // argument.py — fast path via view_as_kwargs.  Both halves of
-    // the tuple are `Option`; PyPy's base default is `(None, None)`
-    // while the kwargsdict-aware override returns `(Some, Some)`.
-    let (fast_names, fast_values) =
+    // argument.py — fast path via view_as_kwargs. A non-null names array
+    // is the pair of fixed GC arrays; `(null, null)` is `(None, None)`.
+    let (new_names, new_values) =
         crate::baseobjspace::view_as_kwargs(pyre_object::gc_roots::shadow_stack_get(root_base));
-    if let Some(names) = fast_names {
-        let values = fast_values
-            .expect("baseobjspace.py view_as_kwargs returns matching Some/Some or None/None");
-        let new_names = copy_array(&names)?;
-        let new_values = copy_array(&values)?;
+    if !new_names.is_null() {
         return merge_keyword_arrays(
             pyre_object::gc_roots::shadow_stack_get(existing_slot) as *mut FixedObjectArray,
             pyre_object::gc_roots::shadow_stack_get(existing_slot + 1) as *mut FixedObjectArray,
@@ -672,6 +687,9 @@ pub fn combine_starstarargs_wrapped(
             pyre_object::gc_roots::shadow_stack_get(root_base + 1),
             true,
         );
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
     }
     // argument.py:121-128 — slow path: derive keys list, dispatch on
     // dict-fast-path vs generic mapping.
@@ -1575,26 +1593,26 @@ impl Arguments {
         let co_kwonlyargcount = signature.num_kwonlyargnames();
         let mut too_many_args = false;
 
-        // argument.py `_match_signature` — put `w_firstarg` into the scope.
-        // `[w_firstarg] + args_w` for `def meth(*args)` is a flag plus
-        // an extra stararg element: a sibling `Vec<PyObjectRef>` local
-        // unions with `upfront` (`UnionError: RustVec ∪ Integer`) and
-        // `Option<Vec>::as_deref` has no ClassDef.
-        let mut upfront: usize = 0;
-        let prepend_first = !w_firstarg.is_null() && co_argcount == 0;
-        if !w_firstarg.is_null() && co_argcount > 0 {
-            upfront = 1;
-        }
         // `make_sure_not_resized` arrays (`GETFIELD` + `arraylen` /
         // `getarrayitem_gc`). `_jit_few_keywords` / `methodcall` are
         // write-once (`Arguments.__init__`); load them with the arrays.
-        let arguments_w = self.arguments_w;
+        let mut arguments_w = self.arguments_w;
+        // Put the special `w_firstarg` into the scope, if it exists.
+        let mut upfront: usize = 0;
+        if !w_firstarg.is_null() {
+            if co_argcount > 0 {
+                upfront = 1;
+            } else {
+                // A call to a method `def meth(*args)`. The allocation does
+                // not collect ([`concat_arrays`]).
+                arguments_w = concat_arrays(&[w_firstarg], unsafe { (*arguments_w).as_slice() })?;
+            }
+        }
         let keyword_names_w = self.keyword_names_w;
         let keywords_w = self.keywords_w;
         let jit_few_keywords = self.jit_few_keywords;
         let methodcall = self.methodcall;
-        let args_len = unsafe { (*arguments_w).len() };
-        let num_args = args_len + usize::from(prepend_first);
+        let num_args = unsafe { (*arguments_w).len() };
         let avail = num_args + upfront;
         // argument.py `_match_signature` — `if keyword_names_w is not None`.
         let num_kwds = if keyword_names_w.is_null() {
@@ -1671,24 +1689,39 @@ impl Arguments {
         let outcome: Result<(), crate::PyError> = 'done: {
             if signature.has_vararg() {
                 let args_left = co_argcount - upfront;
-                // argument.py — `assert args_left >= 0` always holds in
-                // pyre (usize subtraction would have panicked above).
-                let nstar = if num_args > args_left {
-                    num_args - args_left
+                let starargs_w = if num_args > args_left {
+                    if args_left == 0 {
+                        // Don't need to copy if it's the whole list.
+                        arguments_w as *mut pyre_object::object_array::ItemsBlock
+                    } else {
+                        // `args_w[args_left:]`: `rlist.py`
+                        // `ll_listslice_startonly`, one `ll_newlist` and one
+                        // `ll_arraycopy`.
+                        let newlen = (num_args - args_left) as i64;
+                        let dest = unsafe { crate::baseobjspace::tuple_ll_newlist(newlen) };
+                        if !dest.is_null() {
+                            let source = pyre_object::gc_roots::shadow_stack_get(args_gc_slot)
+                                as *mut pyre_object::object_array::ItemsBlock;
+                            unsafe {
+                                pyre_object::object_array::ll_arraycopy_items_block(
+                                    source,
+                                    dest,
+                                    args_left as i64,
+                                    0,
+                                    newlen,
+                                )
+                            };
+                        }
+                        dest
+                    }
                 } else {
-                    0
+                    unsafe { crate::baseobjspace::tuple_ll_newlist(0) }
                 };
+                if starargs_w.is_null() {
+                    break 'done Err(crate::runtime_ops::fetch_memory_error());
+                }
                 let loc = co_argcount + co_kwonlyargcount;
-                // argument.py:222-234 — `starargs_w` is `[]`, `args_w`, or
-                // `args_w[args_left:]`, then `space.newtuple(starargs_w)`
-                // (`tupleobject.py wraptuple` / `wraptuple2`).
-                let w_stararg = starargs_newtuple(
-                    arguments_w,
-                    args_left,
-                    nstar,
-                    prepend_first,
-                    pyre_object::gc_roots::shadow_stack_get(firstarg_slot),
-                );
+                let w_stararg = unsafe { pyre_object::wraptuple(starargs_w) };
                 if pyre_object::gc_hook::gc_alloc_failed_pending() && w_stararg.is_null() {
                     break 'done Err(crate::runtime_ops::fetch_memory_error());
                 }
@@ -2227,123 +2260,6 @@ impl Arguments {
 /// mapping is a `Vec<isize>` in the same function so erase does not
 /// see a ParamSlots callee.
 const KWDS_MAPPING_CAP: usize = 64;
-
-/// `argument.py` `_match_signature` `space.newtuple(starargs_w)`.
-///
-/// `starargs_w` is `[]` when there are no extra positionals, `args_w`
-/// when `args_left == 0` (`don't need to copy if its the whole list`),
-/// or `args_w[args_left:]`. Bound-method `def meth(*args)` prepends
-/// `w_firstarg`. Length 1/2 use the word-ABI tuple residuals; every
-/// other length is `wraptuple` of a `newlist_clear` items block
-/// (`tupleobject.py wraptuple`).
-///
-/// No root bracket (`tuple_ll_newlist`): `_match_signature` already
-/// pins `arguments_w` and `w_firstarg`. A nested `push_roots` is a
-/// residual `root_scope_close` the CALL_KW walker would execute with a
-/// virtualized guard.
-#[inline(never)]
-#[majit_macros::unroll_safe]
-fn starargs_newtuple(
-    arguments_w: *mut pyre_object::FixedObjectArray,
-    args_left: usize,
-    nstar: usize,
-    prepend_first: bool,
-    w_firstarg: PyObjectRef,
-) -> PyObjectRef {
-    if nstar == 0 {
-        let block = unsafe { crate::baseobjspace::tuple_ll_newlist(0) };
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
-            return pyre_object::PY_NULL;
-        }
-        return unsafe {
-            pyre_object::wraptuple(block as *mut pyre_object::object_array::ItemsBlock)
-        };
-    }
-    if nstar == 1 {
-        let item = if prepend_first {
-            w_firstarg
-        } else {
-            unsafe { (&*arguments_w)[args_left] }
-        };
-        return pyre_object::jit_w_tuple1(item);
-    }
-    if nstar == 2 {
-        let a = if prepend_first {
-            w_firstarg
-        } else {
-            unsafe { (&*arguments_w)[args_left] }
-        };
-        // Bound-method `*args` prepends `w_firstarg`; `args_left` is 0
-        // then, so the one extra positional is `arguments_w[0]`.
-        let b = if prepend_first {
-            unsafe { (&*arguments_w)[args_left] }
-        } else {
-            unsafe { (&*arguments_w)[args_left + 1] }
-        };
-        return pyre_object::wraptuple2(a, b);
-    }
-    if !prepend_first && args_left == 0 {
-        return unsafe {
-            pyre_object::wraptuple(arguments_w as *mut pyre_object::object_array::ItemsBlock)
-        };
-    }
-    starargs_newtuple_copy(arguments_w, args_left, nstar, prepend_first, w_firstarg)
-}
-
-/// `args_w[args_left:]` (plus an optional prepend) into a fresh
-/// `make_sure_not_resized` array, then `wraptuple`. Residual: the copy
-/// is a runtime-length loop the CALL_KW walker constant-folds off for
-/// the small arities [`starargs_newtuple`] handles.
-#[majit_macros::dont_look_inside]
-fn starargs_newtuple_copy(
-    arguments_w: *mut pyre_object::FixedObjectArray,
-    args_left: usize,
-    nstar: usize,
-    prepend_first: bool,
-    w_firstarg: PyObjectRef,
-) -> PyObjectRef {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let args_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::publish_roots(&[arguments_w as PyObjectRef]);
-    let first_slot = pyre_object::gc_roots::publish_roots(&[w_firstarg]);
-    pyre_object::gc_roots::normalize_roots(args_slot, 2);
-    let block = unsafe { crate::baseobjspace::tuple_ll_newlist(nstar as i64) };
-    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
-        return pyre_object::PY_NULL;
-    }
-    let block_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(block as PyObjectRef);
-    let mut i = 0usize;
-    if prepend_first {
-        unsafe {
-            pyre_object::object_array::items_block_set_ref(
-                pyre_object::gc_roots::shadow_stack_get(block_slot)
-                    as *mut pyre_object::object_array::ItemsBlock,
-                0,
-                pyre_object::gc_roots::shadow_stack_get(first_slot),
-            );
-        }
-        i = 1;
-    }
-    let skip = usize::from(prepend_first);
-    while i < nstar {
-        let src = gcarray_from_slot(args_slot);
-        let item = unsafe { (&*src)[args_left + (i - skip)] };
-        unsafe {
-            pyre_object::object_array::items_block_set_ref(
-                pyre_object::gc_roots::shadow_stack_get(block_slot)
-                    as *mut pyre_object::object_array::ItemsBlock,
-                i,
-                item,
-            );
-        }
-        i += 1;
-    }
-    unsafe {
-        pyre_object::wraptuple(pyre_object::gc_roots::shadow_stack_get(block_slot)
-            as *mut pyre_object::object_array::ItemsBlock)
-    }
-}
 
 /// `argument.py` `_match_keywords` is
 /// `@jit.look_inside_iff(lambda ... jiton: jiton)`.

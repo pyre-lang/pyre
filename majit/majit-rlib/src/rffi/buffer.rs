@@ -295,17 +295,20 @@ pub fn alloc_buffer(count: usize) -> Result<(CCHARP, majit_ir::GcRef, isize), Me
 /// [`alloc_buffer`] to a high-level string of `needed_size` bytes: the GC
 /// `STR` itself (`hlstr(gc_buf)`).
 ///
-/// Case 3 never allocated a `gc_buf`; `rstr.mallocstr(needed_size)` and case 2.
-/// A size mismatch tries `llop.shrink_array` (`gc_shrink_array`) first. That
-/// write is the length word only, so a successful shrink stores the trailing
-/// NUL at `chars[needed_size]` here. On `false`, `rstr.mallocstr(needed_size)`
-/// and case 2; case 2 copies `needed_size` bytes from `raw_buf`.
+/// Case 3 never allocated a `gc_buf`; [`crate::lltypesystem::rstr::mallocstr_rooted`]
+/// (`needed_size`) and case 2. A size mismatch tries `llop.shrink_array`
+/// (`gc_shrink_array`) first. That write is the length word only, so a
+/// successful shrink stores the trailing NUL at `chars[needed_size]` here.
+/// On `false`, `mallocstr_rooted(needed_size)` with the old `gc_buf` rooted,
+/// and case 2; case 2 copies `needed_size` bytes from `raw_buf`. Both fresh
+/// allocations may collect: `raw_buf` is raw `malloc` memory, or points into
+/// a pinned / non-moving STR that this arm roots, so it stays valid.
 ///
-/// `mallocstr` does not collect. The caller must still root `gc_buf` across
-/// this call: a syscall run with the GIL released (`call_external_function`)
-/// lets another thread collect, and a pinned or nursery STR must stay
-/// reachable. The returned STR is unrooted: the caller must root it (or copy
-/// out of it) before its next allocation.
+/// The caller must still root `gc_buf` across this call: a syscall run with
+/// the GIL released (`call_external_function`) lets another thread collect,
+/// and a pinned or nursery STR must stay reachable. The returned STR is
+/// unrooted: the caller must root it (or copy out of it) before its next
+/// allocation.
 ///
 /// # Safety
 /// `raw_buf` is readable for `needed_size` bytes. When it points into `gc_buf`,
@@ -321,7 +324,7 @@ pub unsafe fn str_from_buffer(
     assert!(allocated_size >= needed_size);
     if case_num == CASE_LARGE {
         // alloc_buffer never allocated a gc_buf at all; nothing to shrink.
-        gc_buf = crate::lltypesystem::rstr::mallocstr(needed_size)?;
+        gc_buf = unsafe { crate::lltypesystem::rstr::mallocstr_rooted(needed_size, &mut []) }?;
         case_num = CASE_RAW;
     } else if allocated_size != needed_size {
         if majit_gc::gc_shrink_array(gc_buf.0, needed_size) {
@@ -331,7 +334,8 @@ pub unsafe fn str_from_buffer(
                     .write(0);
             }
         } else {
-            gc_buf = crate::lltypesystem::rstr::mallocstr(needed_size)?;
+            let mut old = [gc_buf];
+            gc_buf = unsafe { crate::lltypesystem::rstr::mallocstr_rooted(needed_size, &mut old) }?;
             case_num = CASE_RAW;
         }
     }
@@ -683,9 +687,9 @@ impl Drop for scoped_view_charp {
 /// slot for the guard's lifetime.
 ///
 /// `rgc.pin` is not a root, and a young non-moving / nursery STR that is
-/// unreachable is freed by the next minor collection. `mallocstr` does not
-/// collect; the owner-root slot stays required because a syscall run under
-/// `call_external_function` lets another thread collect, and a pinned or
+/// unreachable is freed by the next minor collection. The owner-root slot
+/// keeps `gc_buf` alive; [`Self::str`] may collect, and a syscall run under
+/// `call_external_function` lets another thread collect, so a pinned or
 /// nursery STR must stay reachable.
 ///
 /// RPython's GC transform gives a local that is live across several

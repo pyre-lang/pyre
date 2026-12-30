@@ -15,6 +15,10 @@ main thread starts workers.  Each worker's callable is a fresh bound method and
 its arguments are fresh objects, all born in the nursery, and each worker
 records what it received.  Some workers receive their text as a keyword
 argument.
+
+Once a thread has started, `list(iterable)` takes the list's lock.  The new
+list is nursery-born too, and allocating its storage can move it before the
+lock is taken, for each storage a set hands over.
 """
 
 import _thread
@@ -76,5 +80,18 @@ try:
 finally:
     stop = True
     churner.join()
+
+
+def list_of(source, times):
+    for _ in range(times):
+        items = list(source)
+    return items
+
+
+assert list_of({7}, 20000) == [7]
+assert sorted(list_of(frozenset([1, 2, 3]), 20000)) == [1, 2, 3]
+assert sorted(list_of({b"a", b"b"}, 20000)) == [b"a", b"b"]
+assert sorted(list_of({"a", "b"}, 20000)) == ["a", "b"]
+assert sorted(list_of({1.5, "a", 2}, 20000), key=str) == [1.5, 2, "a"]
 
 print("OK")

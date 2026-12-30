@@ -2556,6 +2556,11 @@ impl HostEnv {
             "isvirtual",
             HostObject::new_builtin_callable("majit_rlib.jit.isvirtual"),
         );
+        // `rlib/jit.py Entry` (`_about_ = record_exact_value`).
+        majit_rlib_jit.module_set(
+            "record_exact_value",
+            HostObject::new_builtin_callable("majit_rlib.jit.record_exact_value"),
+        );
         // `rlib/jit.py ConditionalCallEntry` (`_about_ =
         // _jit_conditional_call, _jit_conditional_call_value`). The
         // residual rlib bodies are interpreter fallbacks; populate
@@ -3561,6 +3566,9 @@ pub enum ConstValue {
     LowLevelType(Box<ConcretetypePlaceholder>),
     /// RPython `lltype._ptr` function pointer constant.
     LLPtr(Box<_ptr>),
+    /// `lltype._interior_ptr`: a raw container inlined in a gc one, held by its
+    /// parent and the offsets in it. The handle is the identity of the pointer.
+    LLInteriorPtr(Arc<crate::translator::rtyper::lltypesystem::lltype::_interior_ptr>),
     /// RPython `llmemory._fakeaddress` Address-typed constant —
     /// either NULL or a `Fake(_ptr)` wrapping a live pointer. Surfaces
     /// at the `Address` lowleveltype slot used by
@@ -3996,6 +4004,7 @@ impl PartialEq for ConstValue {
             (ConstValue::LLPtr(a), ConstValue::LLPtr(b)) => {
                 a._hashable_identity() == b._hashable_identity()
             }
+            (ConstValue::LLInteriorPtr(a), ConstValue::LLInteriorPtr(b)) => Arc::ptr_eq(a, b),
             (ConstValue::LLAddress(a), ConstValue::LLAddress(b)) => a == b,
             (ConstValue::AddressAsInt(a), ConstValue::AddressAsInt(b)) => a == b,
             (ConstValue::HostObject(a), ConstValue::HostObject(b)) => a == b,
@@ -4075,6 +4084,7 @@ impl std::fmt::Display for ConstValue {
             | ConstValue::Graphs(_)
             | ConstValue::LowLevelType(_)
             | ConstValue::LLPtr(_)
+            | ConstValue::LLInteriorPtr(_)
             | ConstValue::LLAddress(_)
             | ConstValue::AddressAsInt(_)
             | ConstValue::Function(_) => write!(f, "{self:?}"),
@@ -4171,6 +4181,7 @@ impl Hash for ConstValue {
             ConstValue::Graphs(graphs) => graphs.hash(state),
             ConstValue::LowLevelType(lltype) => lltype.hash(state),
             ConstValue::LLPtr(ptr) => ptr._hashable_identity().hash(state),
+            ConstValue::LLInteriorPtr(ptr) => (Arc::as_ptr(ptr) as *const () as usize).hash(state),
             ConstValue::LLAddress(addr) => hash_address(addr, state),
             ConstValue::AddressAsInt(addr) => hash_address(addr, state),
             ConstValue::HostObject(obj) => obj.hash(state),
@@ -4714,9 +4725,10 @@ impl Constant {
             | ConstValue::Graphs(_) => true,
             // `Symbolic.__hash__` (`objectmodel.py`) and
             // `_abstract_ptr.__hash__` (`lltype.py`) raise.
-            ConstValue::AddressAsInt(_) | ConstValue::AddressOffset(_) | ConstValue::LLPtr(_) => {
-                true
-            }
+            ConstValue::AddressAsInt(_)
+            | ConstValue::AddressOffset(_)
+            | ConstValue::LLPtr(_)
+            | ConstValue::LLInteriorPtr(_) => true,
             ConstValue::Tuple(items) => items.iter().any(Self::uses_hashable_identity_fallback),
             _ => false,
         }
@@ -4830,6 +4842,7 @@ pub(crate) fn const_value_variant_name(value: &ConstValue) -> &'static str {
         ConstValue::Graphs(_) => "Graphs",
         ConstValue::LowLevelType(_) => "LowLevelType",
         ConstValue::LLPtr(_) => "LLPtr",
+        ConstValue::LLInteriorPtr(_) => "LLInteriorPtr",
         ConstValue::LLAddress(_) => "LLAddress",
         ConstValue::AddressAsInt(_) => "AddressAsInt",
         ConstValue::HostObject(_) => "HostObject",
@@ -4866,6 +4879,7 @@ impl PartialEq for Constant {
                 // A `Symbolic` has no hash.
                 (ConstValue::AddressAsInt(a), ConstValue::AddressAsInt(b)) => Arc::ptr_eq(a, b),
                 (ConstValue::AddressOffset(a), ConstValue::AddressOffset(b)) => Arc::ptr_eq(a, b),
+                (ConstValue::LLInteriorPtr(a), ConstValue::LLInteriorPtr(b)) => Arc::ptr_eq(a, b),
                 (ConstValue::LLPtr(a), ConstValue::LLPtr(b)) => {
                     a._hashable_identity() == b._hashable_identity()
                 }
@@ -4901,6 +4915,7 @@ impl Hash for Constant {
                 ConstValue::AddressAsInt(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
                 ConstValue::AddressOffset(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
                 ConstValue::LLPtr(p) => p._hashable_identity().hash(state),
+                ConstValue::LLInteriorPtr(p) => (Arc::as_ptr(p) as *const () as usize).hash(state),
                 other => unreachable!("{} has a hash", const_value_variant_name(other)),
             }
         } else if let ConstValue::Tuple(_) = &self.value {
@@ -5234,6 +5249,8 @@ impl ConstValue {
             ConstValue::Graphs(graphs) => Some(!graphs.is_empty()),
             ConstValue::LowLevelType(_) => Some(true),
             ConstValue::LLPtr(ptr) => Some(ptr.nonzero()),
+            // `_interior_ptr.__nonzero__` (`lltype.py`) raises.
+            ConstValue::LLInteriorPtr(_) => None,
             // `fakeaddress.__nonzero__` (llmemory.py) = `ptr is not None`.
             // `IntCast(0)` is NULL. Single-sourced on `nonzero`.
             ConstValue::LLAddress(addr) => Some(addr.nonzero()),
@@ -5356,6 +5373,7 @@ impl ConstValue {
             | ConstValue::Graphs(_)
             | ConstValue::LowLevelType(_)
             | ConstValue::LLPtr(_)
+            | ConstValue::LLInteriorPtr(_)
             | ConstValue::LLAddress(_)
             | ConstValue::AddressAsInt(_)
             | ConstValue::AddressOffset(_)

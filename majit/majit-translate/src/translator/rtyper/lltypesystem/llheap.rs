@@ -10,7 +10,7 @@ pub use crate::translator::rtyper::lltypesystem::lltype::{
 };
 
 use crate::translator::rtyper::lltypesystem::lltype::{
-    self, _address, _ptr, InteriorOffset, LowLevelType, LowLevelValue, typeOf_value,
+    self, _address, _ptr, InteriorOffset, LowLevelType, LowLevelValue, try_typeOf_value,
 };
 
 /// `LLInterpreter.heap`: "module or object that provides malloc, etc for
@@ -139,7 +139,7 @@ pub fn setinterior(
     newvalue: LowLevelValue,
     _offsets: Option<&[InteriorOffset]>,
 ) -> Result<(), String> {
-    let actual = typeOf_value(&newvalue);
+    let actual = try_typeOf_value(&newvalue)?;
     if &actual != INNERTYPE {
         return Err(format!(
             "setinterior: expected {INNERTYPE:?}, got {actual:?}"

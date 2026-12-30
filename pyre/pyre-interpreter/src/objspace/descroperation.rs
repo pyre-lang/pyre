@@ -7,7 +7,11 @@
 #![allow(non_camel_case_types, non_snake_case)]
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use majit_rlib::rbigint::{RBigInt as BigInt, RBigIntGcRoot, live_rbigint};
+use majit_rlib::rbigint::{
+    RBigInt as BigInt, RBigIntGcRoot, jit_bigint_add, jit_bigint_int_add, jit_bigint_int_mul,
+    jit_bigint_int_sub, jit_bigint_sign_i64, jit_bigint_sub, jit_bigint_to_f64_or_inf,
+    jit_bigint_to_i64_fits, jit_bigint_to_i64_value, live_rbigint,
+};
 use num_traits::ToPrimitive;
 
 use pyre_object::rint::{ll_int_py_div, ll_int_py_mod};
@@ -352,7 +356,7 @@ fn bigint_to_f64(a: BigInt) -> f64 {
 pub extern "C" fn jit_bigint_div(
     a: *const BigInt,
     b: *const BigInt,
-) -> pyre_object::longobject::JitBigIntResult {
+) -> majit_rlib::rbigint::JitBigIntResult {
     let (a, b) = (a, b);
     unsafe {
         let ptr = match majit_rlib::rbigint::_divrem(&*a, &*b) {
@@ -366,7 +370,7 @@ pub extern "C" fn jit_bigint_div(
                 std::ptr::null_mut()
             }
         };
-        pyre_object::longobject::encode_jit_bigint_result(ptr)
+        majit_rlib::rbigint::encode_jit_bigint_result(ptr)
     }
 }
 
@@ -378,11 +382,11 @@ pub extern "C" fn jit_bigint_div(
 pub extern "C" fn jit_bigint_rem(
     a: *const BigInt,
     b: *const BigInt,
-) -> pyre_object::longobject::JitBigIntResult {
+) -> majit_rlib::rbigint::JitBigIntResult {
     let (a, b) = (a, b);
     unsafe {
         if (&*b).get_sign() != 0 && divrem_returns_input_as_remainder(&*a, &*b) {
-            return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
+            return majit_rlib::rbigint::encode_jit_bigint_result(a as *mut BigInt);
         }
         let ptr = match majit_rlib::rbigint::_divrem(&*a, &*b) {
             Ok(v) => pyre_object::longobject::alloc_bigint_nursery_collecting(v.1),
@@ -395,7 +399,7 @@ pub extern "C" fn jit_bigint_rem(
                 std::ptr::null_mut()
             }
         };
-        pyre_object::longobject::encode_jit_bigint_result(ptr)
+        majit_rlib::rbigint::encode_jit_bigint_result(ptr)
     }
 }
 
@@ -407,12 +411,12 @@ pub extern "C" fn jit_bigint_rem(
 pub extern "C" fn jit_bigint_int_div_floor(
     a: *const BigInt,
     b: i64,
-) -> pyre_object::longobject::JitBigIntResult {
+) -> majit_rlib::rbigint::JitBigIntResult {
     unsafe {
         // rbigint.int_floordiv: a positive bigint divided by +1 returns
         // `self`, i.e. the identical translated GC reference.
         if b == 1 && (&*a).get_sign() == 1 {
-            return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
+            return majit_rlib::rbigint::encode_jit_bigint_result(a as *mut BigInt);
         }
         let ptr = match (&*a).int_floordiv(b) {
             Ok(v) => pyre_object::longobject::alloc_bigint_nursery_collecting(v),
@@ -425,7 +429,7 @@ pub extern "C" fn jit_bigint_int_div_floor(
                 std::ptr::null_mut()
             }
         };
-        pyre_object::longobject::encode_jit_bigint_result(ptr)
+        majit_rlib::rbigint::encode_jit_bigint_result(ptr)
     }
 }
 
@@ -550,235 +554,6 @@ pub extern "C" fn jit_bigint_divmod(
 // rooted across the alloc. These wrappers retain RPython's elidable effect:
 // allocation-only operations use `EF_ELIDABLE_OR_MEMORYERROR`.
 
-/// `rbigint.and_` payload — `&BigInt & &BigInt`. See the module note above.
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_and(
-    a: *const BigInt,
-    b: *const BigInt,
-) -> pyre_object::longobject::JitBigIntResult {
-    let (a, b) = (a, b);
-    unsafe {
-        pyre_object::longobject::encode_jit_bigint_result(
-            pyre_object::longobject::alloc_bigint_nursery_collecting(BigInt::and_(&*a, &*b)),
-        )
-    }
-}
-
-/// `rbigint.or_` payload — `&BigInt | &BigInt`. See [`jit_bigint_and`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_or(
-    a: *const BigInt,
-    b: *const BigInt,
-) -> pyre_object::longobject::JitBigIntResult {
-    let (a, b) = (a, b);
-    unsafe {
-        pyre_object::longobject::encode_jit_bigint_result(
-            pyre_object::longobject::alloc_bigint_nursery_collecting(BigInt::or_(&*a, &*b)),
-        )
-    }
-}
-
-/// `rbigint.xor_` payload — `&BigInt ^ &BigInt`. See [`jit_bigint_and`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_xor(
-    a: *const BigInt,
-    b: *const BigInt,
-) -> pyre_object::longobject::JitBigIntResult {
-    let (a, b) = (a, b);
-    unsafe {
-        pyre_object::longobject::encode_jit_bigint_result(
-            pyre_object::longobject::alloc_bigint_nursery_collecting(BigInt::xor(&*a, &*b)),
-        )
-    }
-}
-
-/// `rbigint.sub` payload — `&BigInt - &BigInt`. See [`jit_bigint_and`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_sub(
-    a: *const BigInt,
-    b: *const BigInt,
-) -> pyre_object::longobject::JitBigIntResult {
-    let (a, b) = (a, b);
-    unsafe {
-        if (&*b).get_sign() == 0 {
-            return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
-        }
-        pyre_object::longobject::encode_jit_bigint_result(
-            pyre_object::longobject::alloc_bigint_nursery_collecting(BigInt::sub(&*a, &*b)),
-        )
-    }
-}
-
-/// `rbigint.mul` payload — `&BigInt * &BigInt`. See [`jit_bigint_and`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_mul(
-    a: *const BigInt,
-    b: *const BigInt,
-) -> pyre_object::longobject::JitBigIntResult {
-    let (a, b) = (a, b);
-    unsafe {
-        pyre_object::longobject::encode_jit_bigint_result(
-            pyre_object::longobject::alloc_bigint_nursery_collecting(BigInt::mul(&*a, &*b)),
-        )
-    }
-}
-
-/// `rbigint.add` payload — `&BigInt + &BigInt`. See [`jit_bigint_and`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_add(
-    a: *const BigInt,
-    b: *const BigInt,
-) -> pyre_object::longobject::JitBigIntResult {
-    let (a, b) = (a, b);
-    unsafe {
-        if (&*a).get_sign() == 0 {
-            return pyre_object::longobject::encode_jit_bigint_result(b as *mut BigInt);
-        }
-        if (&*b).get_sign() == 0 {
-            return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
-        }
-        pyre_object::longobject::encode_jit_bigint_result(
-            pyre_object::longobject::alloc_bigint_nursery_collecting(BigInt::add(&*a, &*b)),
-        )
-    }
-}
-
-/// `rbigint.add_int_int_bigint_result` payload — the exact bigint sum of two
-/// machine ints, with no rbigint built for either operand. Pointer-ABI form of
-/// [`bigint_add_int_int`]; see [`jit_bigint_and`] for the result encoding.
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_add_int_int(
-    a: i64,
-    b: i64,
-) -> pyre_object::longobject::JitBigIntResult {
-    pyre_object::longobject::encode_jit_bigint_result(
-        pyre_object::longobject::alloc_bigint_nursery_collecting(
-            BigInt::add_int_int_bigint_result(a, b),
-        ),
-    )
-}
-
-/// `rbigint.sub_int_int_bigint_result` payload. See [`jit_bigint_add_int_int`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_sub_int_int(
-    a: i64,
-    b: i64,
-) -> pyre_object::longobject::JitBigIntResult {
-    pyre_object::longobject::encode_jit_bigint_result(
-        pyre_object::longobject::alloc_bigint_nursery_collecting(
-            BigInt::sub_int_int_bigint_result(a, b),
-        ),
-    )
-}
-
-/// `rbigint.mul_int_int_bigint_result` payload. See [`jit_bigint_add_int_int`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_mul_int_int(
-    a: i64,
-    b: i64,
-) -> pyre_object::longobject::JitBigIntResult {
-    pyre_object::longobject::encode_jit_bigint_result(
-        pyre_object::longobject::alloc_bigint_nursery_collecting(
-            BigInt::mul_int_int_bigint_result(a, b),
-        ),
-    )
-}
-
-// ── BigInt/machine-int arithmetic residuals ─────────────────────────
-//
-// pypy/objspace/std/longobject.py:_make_generic_descr_binop and descr_sub
-// call rbigint.int_{add,sub,mul,and_,or_,xor} whenever the other operand is
-// a W_IntObject.  Those methods are @jit.elidable and return one rbigint GC
-// reference.  The interpreter LLBC sees RBigInt as an opaque dependency ADT,
-// so front::mir retargets the inherent method calls to these pointer-ABI
-// residuals instead of allocating a temporary RBigInt for the machine word.
-
-macro_rules! bigint_int_residual {
-    ($name:ident, $method:ident) => {
-        #[doc = "Bare-RBigInt/machine-int residual using the translated GC-reference ABI."]
-        #[majit_macros::elidable_or_memerror]
-        pub extern "C" fn $name(
-            a: *const BigInt,
-            b: i64,
-        ) -> pyre_object::longobject::JitBigIntResult {
-            unsafe {
-                pyre_object::longobject::encode_jit_bigint_result(
-                    pyre_object::longobject::alloc_bigint_nursery_collecting((&*a).$method(b)),
-                )
-            }
-        }
-    };
-}
-
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_int_add(
-    a: *const BigInt,
-    b: i64,
-) -> pyre_object::longobject::JitBigIntResult {
-    unsafe {
-        if b == 0 && (&*a).get_sign() != 0 {
-            return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
-        }
-        pyre_object::longobject::encode_jit_bigint_result(
-            pyre_object::longobject::alloc_bigint_nursery_collecting((&*a).int_add(b)),
-        )
-    }
-}
-
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_int_sub(
-    a: *const BigInt,
-    b: i64,
-) -> pyre_object::longobject::JitBigIntResult {
-    unsafe {
-        if b == 0 {
-            return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
-        }
-        pyre_object::longobject::encode_jit_bigint_result(
-            pyre_object::longobject::alloc_bigint_nursery_collecting((&*a).int_sub(b)),
-        )
-    }
-}
-
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_int_mul(
-    a: *const BigInt,
-    b: i64,
-) -> pyre_object::longobject::JitBigIntResult {
-    unsafe {
-        if b == 1 && (&*a).get_sign() != 0 {
-            return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
-        }
-        pyre_object::longobject::encode_jit_bigint_result(
-            pyre_object::longobject::alloc_bigint_nursery_collecting((&*a).int_mul(b)),
-        )
-    }
-}
-
-bigint_int_residual!(jit_bigint_int_and, int_and_);
-bigint_int_residual!(jit_bigint_int_or, int_or_);
-bigint_int_residual!(jit_bigint_int_xor, int_xor);
-
-macro_rules! bigint_int_comparison_residual {
-    ($name:ident, $method:ident) => {
-        #[doc = "Bare-RBigInt/machine-int comparison residual using the translated GC-reference ABI."]
-        // rbigint.py `_make_int_comparison`: these helpers only inspect the
-        // existing digits and return a bool; unlike the arithmetic int_*
-        // family above, they allocate nothing and cannot raise.
-        #[majit_macros::elidable_cannot_raise]
-        pub extern "C" fn $name(a: *const BigInt, b: i64) -> i64 {
-            unsafe { (&*a).$method(b) as i64 }
-        }
-    };
-}
-
-bigint_int_comparison_residual!(jit_bigint_int_eq, int_eq);
-bigint_int_comparison_residual!(jit_bigint_int_ne, int_ne);
-bigint_int_comparison_residual!(jit_bigint_int_lt, int_lt);
-bigint_int_comparison_residual!(jit_bigint_int_le, int_le);
-bigint_int_comparison_residual!(jit_bigint_int_gt, int_gt);
-bigint_int_comparison_residual!(jit_bigint_int_ge, int_ge);
-
 /// `rbigint.pow(a, b, None)` after `longobject._pow_nomod` has rejected a
 /// negative exponent and handled the 0/±1 fast paths.  In that domain the
 /// only remaining explicit rbigint failure is MemoryError.  RPython carries
@@ -788,11 +563,11 @@ bigint_int_comparison_residual!(jit_bigint_int_ge, int_ge);
 pub extern "C" fn jit_bigint_pow_nomod(
     a: *const BigInt,
     b: *const BigInt,
-) -> pyre_object::longobject::JitBigIntResult {
+) -> majit_rlib::rbigint::JitBigIntResult {
     let (a, b) = (a, b);
     // rbigint.pow(..., modulus=None): exponent +1 returns `self`.
     if unsafe { (&*a).get_sign() != 0 && (&*b).int_eq(1) } {
-        return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
+        return majit_rlib::rbigint::encode_jit_bigint_result(a as *mut BigInt);
     }
     // The residual call can collect inside `rbigint.pow`; mirror the roots
     // inserted for both arguments by RPython's GC transform instead of
@@ -800,14 +575,14 @@ pub extern "C" fn jit_bigint_pow_nomod(
     let a = RBigIntGcRoot::new(unsafe { (&*a).translated_alias() });
     let b = RBigIntGcRoot::new(unsafe { (&*b).translated_alias() });
     match a.pow(&b, None) {
-        Ok(value) => pyre_object::longobject::encode_jit_bigint_result(
+        Ok(value) => majit_rlib::rbigint::encode_jit_bigint_result(
             pyre_object::longobject::alloc_bigint_nursery_collecting(value),
         ),
         Err(_) => {
             crate::runtime_ops::jit_publish_exception(
                 pyre_object::interp_exceptions::memory_error_singleton(),
             );
-            pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
+            majit_rlib::rbigint::encode_jit_bigint_result(std::ptr::null_mut())
         }
     }
 }
@@ -818,22 +593,22 @@ pub extern "C" fn jit_bigint_pow_nomod(
 pub extern "C" fn jit_bigint_int_pow_nomod(
     a: *const BigInt,
     b: i64,
-) -> pyre_object::longobject::JitBigIntResult {
+) -> majit_rlib::rbigint::JitBigIntResult {
     // rbigint.int_pow(..., modulus=None): exponent 1 returns `self`.
     if b == 1 && unsafe { (&*a).get_sign() != 0 } {
-        return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
+        return majit_rlib::rbigint::encode_jit_bigint_result(a as *mut BigInt);
     }
     // `int_pow` retains the base across intermediate collecting allocations.
     let a = RBigIntGcRoot::new(unsafe { (&*a).translated_alias() });
     match a.int_pow(b, None) {
-        Ok(value) => pyre_object::longobject::encode_jit_bigint_result(
+        Ok(value) => majit_rlib::rbigint::encode_jit_bigint_result(
             pyre_object::longobject::alloc_bigint_nursery_collecting(value),
         ),
         Err(_) => {
             crate::runtime_ops::jit_publish_exception(
                 pyre_object::interp_exceptions::memory_error_singleton(),
             );
-            pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
+            majit_rlib::rbigint::encode_jit_bigint_result(std::ptr::null_mut())
         }
     }
 }
@@ -844,20 +619,20 @@ pub extern "C" fn jit_bigint_int_pow_nomod(
 pub extern "C" fn jit_bigint_lshift_count(
     a: *const BigInt,
     shift: i64,
-) -> pyre_object::longobject::JitBigIntResult {
+) -> majit_rlib::rbigint::JitBigIntResult {
     // rbigint.lshift returns `self` for both a zero count and a zero base.
     if shift == 0 || unsafe { (&*a).get_sign() == 0 } {
-        return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
+        return majit_rlib::rbigint::encode_jit_bigint_result(a as *mut BigInt);
     }
     match unsafe { (&*a).lshift(shift) } {
-        Ok(value) => pyre_object::longobject::encode_jit_bigint_result(
+        Ok(value) => majit_rlib::rbigint::encode_jit_bigint_result(
             pyre_object::longobject::alloc_bigint_nursery_collecting(value),
         ),
         Err(_) => {
             crate::runtime_ops::jit_publish_exception(
                 pyre_object::interp_exceptions::memory_error_singleton(),
             );
-            pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
+            majit_rlib::rbigint::encode_jit_bigint_result(std::ptr::null_mut())
         }
     }
 }
@@ -868,54 +643,17 @@ pub extern "C" fn jit_bigint_lshift_count(
 pub extern "C" fn jit_bigint_lshift_int_int_result(
     iself: i64,
     shift: i64,
-) -> pyre_object::longobject::JitBigIntResult {
+) -> majit_rlib::rbigint::JitBigIntResult {
     match BigInt::lshift_int_int_bigint_result(iself, shift) {
-        Ok(value) => pyre_object::longobject::encode_jit_bigint_result(
+        Ok(value) => majit_rlib::rbigint::encode_jit_bigint_result(
             pyre_object::longobject::alloc_bigint_nursery_collecting(value),
         ),
         Err(_) => {
             crate::runtime_ops::jit_publish_exception(
                 pyre_object::interp_exceptions::memory_error_singleton(),
             );
-            pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
+            majit_rlib::rbigint::encode_jit_bigint_result(std::ptr::null_mut())
         }
-    }
-}
-
-/// `rbigint.neg` payload — `-&BigInt`. A unary operator, so a single operand
-/// pointer; the result is a fresh negated `BigInt`. See [`jit_bigint_and`].
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_neg(a: *const BigInt) -> pyre_object::longobject::JitBigIntResult {
-    unsafe {
-        pyre_object::longobject::encode_jit_bigint_result(
-            // rbigint.py always constructs a fresh rbigint handle,
-            // including for zero; only its immutable digits are shared.
-            majit_rlib::rbigint::alloc_rbigint_clone_nursery_collecting((&*a).neg()),
-        )
-    }
-}
-
-/// Pointer-ABI residual of [`bigint_divrem_returns_lhs_remainder`].
-///
-/// Keeping it residual avoids rebuilding the opaque RBigInt field graph in
-/// `long_mod` while retaining an elidable/cannot-raise operation.
-#[majit_macros::elidable_cannot_raise]
-pub extern "C" fn jit_bigint_divrem_returns_lhs_remainder(
-    a: *const BigInt,
-    b: *const BigInt,
-) -> i64 {
-    let (a, b) = (a, b);
-    unsafe { bigint_divrem_returns_lhs_remainder(&*a, &*b) as i64 }
-}
-
-/// `rbigint.invert` payload. Zero returns the canonical -1 prebuilt; every
-/// other input follows `int_add(1)` and sign inversion.
-#[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_invert(a: *const BigInt) -> pyre_object::longobject::JitBigIntResult {
-    unsafe {
-        pyre_object::longobject::encode_jit_bigint_result(
-            pyre_object::longobject::alloc_bigint_nursery_collecting((&*a).invert()),
-        )
     }
 }
 
@@ -933,23 +671,20 @@ pub extern "C" fn jit_bigint_invert(a: *const BigInt) -> pyre_object::longobject
 /// represent publishes MemoryError and answers null, as
 /// [`jit_bigint_lshift_count`] does; `Shl` would panic instead.
 #[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_shl(
-    a: *const BigInt,
-    b: i64,
-) -> pyre_object::longobject::JitBigIntResult {
+pub extern "C" fn jit_bigint_shl(a: *const BigInt, b: i64) -> majit_rlib::rbigint::JitBigIntResult {
     unsafe {
         if b == 0 || (&*a).get_sign() == 0 {
-            return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
+            return majit_rlib::rbigint::encode_jit_bigint_result(a as *mut BigInt);
         }
         match (&*a).lshift(b) {
-            Ok(value) => pyre_object::longobject::encode_jit_bigint_result(
+            Ok(value) => majit_rlib::rbigint::encode_jit_bigint_result(
                 pyre_object::longobject::alloc_bigint_nursery_collecting(value),
             ),
             Err(_) => {
                 crate::runtime_ops::jit_publish_exception(
                     pyre_object::interp_exceptions::memory_error_singleton(),
                 );
-                pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
+                majit_rlib::rbigint::encode_jit_bigint_result(std::ptr::null_mut())
             }
         }
     }
@@ -962,23 +697,20 @@ pub extern "C" fn jit_bigint_shl(
 /// publishes MemoryError and answers null rather than panicking through
 /// `Shr`; the JIT arm guards it non-negative before the call.
 #[majit_macros::elidable_or_memerror]
-pub extern "C" fn jit_bigint_shr(
-    a: *const BigInt,
-    b: i64,
-) -> pyre_object::longobject::JitBigIntResult {
+pub extern "C" fn jit_bigint_shr(a: *const BigInt, b: i64) -> majit_rlib::rbigint::JitBigIntResult {
     unsafe {
         if b == 0 {
-            return pyre_object::longobject::encode_jit_bigint_result(a as *mut BigInt);
+            return majit_rlib::rbigint::encode_jit_bigint_result(a as *mut BigInt);
         }
         match (&*a).rshift(b, false) {
-            Ok(value) => pyre_object::longobject::encode_jit_bigint_result(
+            Ok(value) => majit_rlib::rbigint::encode_jit_bigint_result(
                 pyre_object::longobject::alloc_bigint_nursery_collecting(value),
             ),
             Err(_) => {
                 crate::runtime_ops::jit_publish_exception(
                     pyre_object::interp_exceptions::memory_error_singleton(),
                 );
-                pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
+                majit_rlib::rbigint::encode_jit_bigint_result(std::ptr::null_mut())
             }
         }
     }
@@ -1697,7 +1429,7 @@ fn alloc_result_bigint(value: BigInt, collecting: bool) -> i64 {
 /// publishes the exception and returns 0 so the trailing `GUARD_NO_EXCEPTION`
 /// deopts.
 fn bigint_floordiv_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
-    if pyre_object::longobject::jit_bigint_sign_i64(b) == 0 {
+    if jit_bigint_sign_i64(b) == 0 {
         crate::runtime_ops::jit_publish_residual_error(PyError::zero_division(ZERO_DIVISION_MSG));
         return 0;
     }
@@ -1709,12 +1441,12 @@ fn bigint_floordiv_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
 }
 
 fn bigint_mod_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
-    if pyre_object::longobject::jit_bigint_sign_i64(b) == 0 {
+    if jit_bigint_sign_i64(b) == 0 {
         crate::runtime_ops::jit_publish_residual_error(PyError::zero_division(ZERO_DIVISION_MSG));
         return 0;
     }
-    let selfsign = pyre_object::longobject::jit_bigint_sign_i64(a);
-    let othersign = pyre_object::longobject::jit_bigint_sign_i64(b);
+    let selfsign = jit_bigint_sign_i64(a);
+    let othersign = jit_bigint_sign_i64(b);
     if selfsign != 0
         && selfsign == othersign
         && b.numdigits() != 1
@@ -1731,7 +1463,7 @@ fn bigint_mod_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
 }
 
 fn bigint_lshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
-    if pyre_object::longobject::jit_bigint_sign_i64(b) < 0 {
+    if jit_bigint_sign_i64(b) < 0 {
         crate::runtime_ops::jit_publish_residual_error(PyError::value_error(
             "negative shift count",
         ));
@@ -1742,7 +1474,7 @@ fn bigint_lshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
     let shift = if jit_bigint_to_i64_fits(b) != 0 {
         jit_bigint_to_i64_value(b)
     } else {
-        if pyre_object::longobject::jit_bigint_sign_i64(a) == 0 {
+        if jit_bigint_sign_i64(a) == 0 {
             return a as *const BigInt as i64;
         }
         crate::runtime_ops::jit_publish_residual_error(PyError::overflow_error(
@@ -1750,7 +1482,7 @@ fn bigint_lshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
         ));
         return 0;
     };
-    if shift == 0 || pyre_object::longobject::jit_bigint_sign_i64(a) == 0 {
+    if shift == 0 || jit_bigint_sign_i64(a) == 0 {
         return a as *const BigInt as i64;
     }
     match bigint_lshift(a, shift) {
@@ -1764,7 +1496,7 @@ fn bigint_lshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
 }
 
 fn bigint_rshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
-    if pyre_object::longobject::jit_bigint_sign_i64(b) < 0 {
+    if jit_bigint_sign_i64(b) < 0 {
         crate::runtime_ops::jit_publish_residual_error(PyError::value_error(
             "negative shift count",
         ));
@@ -1775,11 +1507,7 @@ fn bigint_rshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
     let shift = if jit_bigint_to_i64_fits(b) != 0 {
         jit_bigint_to_i64_value(b)
     } else {
-        let val = if pyre_object::longobject::jit_bigint_sign_i64(a) < 0 {
-            -1
-        } else {
-            0
-        };
+        let val = if jit_bigint_sign_i64(a) < 0 { -1 } else { 0 };
         return alloc_result_bigint(BigInt::from(val), collecting);
     };
     if shift == 0 {
@@ -2595,11 +2323,8 @@ unsafe fn sequence_repeat(seq: PyObjectRef, count: PyObjectRef) -> PyResult {
 
 /// unicodeobject.py descr_mul
 pub unsafe fn str_repeat(s: PyObjectRef, n: PyObjectRef) -> PyResult {
-    // Repeat at the WTF-8 byte level — a repetition of valid WTF-8 is valid
-    // WTF-8 — so a surrogate-bearing string repeats without going through
-    // `w_str_get_value`.
-    let bytes = w_str_get_wtf8(s).as_bytes();
-    let count = repeat_count(n)?;
+    let mut s = s;
+    let count = pyre_object::with_roots!(s => repeat_count(n))?;
     if count == 1 {
         return Ok(crate::type_methods::str_result_unchanged(s));
     }
@@ -2615,22 +2340,22 @@ pub unsafe fn str_repeat(s: PyObjectRef, n: PyObjectRef) -> PyResult {
             "repeated string is too long",
         ));
     }
-    let Some(total) = bytes.len().checked_mul(count) else {
-        return Err(PyError::new(PyErrorKind::MemoryError, ""));
-    };
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(total)
-        .map_err(|_| PyError::new(PyErrorKind::MemoryError, ""))?;
-    // `unicode_repeat` answers a receiver of no characters before it copies,
-    // so an empty one never walks the count as a trip count.
-    if !bytes.is_empty() {
-        for _ in 0..count {
-            out.extend_from_slice(bytes);
-        }
+    if count == 0 {
+        return Ok(pyre_object::unicodeobject::w_str_empty());
     }
-    let buf = Wtf8Buf::from_bytes(out).expect("repetition of WTF-8 is WTF-8");
-    // Repetition churns fresh dynamic strings; make the result collectable.
-    Ok(w_str_from_wtf8_managed(buf))
+    let bytes = w_str_get_wtf8(s).as_bytes();
+    let out = if bytes.len() == 1 {
+        pyre_object::lowlevel_string::jit_ll_char_mul(bytes[0] as i64, count as i64)
+    } else {
+        pyre_object::lowlevel_string::jit_ll_str_mul(w_str_storage(s), count as i64)
+    };
+    if out.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    crate::runtime_ops::fresh_alloc_or_memory_error!(w_str_from_storage_and_length(
+        out,
+        char_len * count,
+    ))
 }
 
 pub(crate) unsafe fn bytes_concat(a: PyObjectRef, b: PyObjectRef) -> PyResult {
@@ -2659,9 +2384,11 @@ pub(crate) unsafe fn bytes_concat(a: PyObjectRef, b: PyObjectRef) -> PyResult {
         if out.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        return Ok(pyre_object::bytesobject::w_bytes_from_block(
-            out as *const pyre_object::bytesobject::BytesBlock,
-        ));
+        return crate::runtime_ops::fresh_alloc_or_memory_error!(
+            pyre_object::bytesobject::w_bytes_from_block(
+                out as *const pyre_object::bytesobject::BytesBlock,
+            )
+        );
     }
     bytes_concat_mixed(a, b_src)
 }
@@ -2743,7 +2470,7 @@ unsafe fn bytes_repeat_bytes(s: PyObjectRef, count: usize) -> PyResult {
     if out.is_null() {
         return Err(crate::runtime_ops::fetch_memory_error());
     }
-    Ok(pyre_object::bytesobject::w_bytes_from_block(
+    crate::runtime_ops::fresh_alloc_or_memory_error!(pyre_object::bytesobject::w_bytes_from_block(
         out as *const pyre_object::bytesobject::BytesBlock,
     ))
 }
@@ -4892,7 +4619,7 @@ pub(crate) unsafe fn user_overridden_class(obj: PyObjectRef) -> bool {
 /// `descroperation.py _make_binop_impl`: the interp-level class, not the
 /// app-level `w_class`.  Tagged immediates are `W_IntObject`.
 #[majit_macros::always_inline]
-unsafe fn rpy_type_of(obj: PyObjectRef) -> *const PyType {
+pub(crate) unsafe fn rpy_type_of(obj: PyObjectRef) -> *const PyType {
     if tagged_int::CAN_BE_TAGGED && tagged_int::is_tagged_int(obj) {
         return &INT_TYPE;
     }
@@ -8718,12 +8445,12 @@ mod tests {
     use super::*;
 
     #[cfg(target_pointer_width = "64")]
-    fn decoded_bigint_result(value: pyre_object::longobject::JitBigIntResult) -> *mut BigInt {
+    fn decoded_bigint_result(value: majit_rlib::rbigint::JitBigIntResult) -> *mut BigInt {
         value
     }
 
     #[cfg(target_pointer_width = "32")]
-    fn decoded_bigint_result(value: pyre_object::longobject::JitBigIntResult) -> *mut BigInt {
+    fn decoded_bigint_result(value: majit_rlib::rbigint::JitBigIntResult) -> *mut BigInt {
         value as usize as *mut BigInt
     }
 
@@ -9170,7 +8897,7 @@ mod tests {
         assert!(!pair.is_null());
         assert_eq!(unsafe { (*pair).item1 }, a);
 
-        let null_bigint = pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut());
+        let null_bigint = majit_rlib::rbigint::encode_jit_bigint_result(std::ptr::null_mut());
         let null_pair =
             pyre_object::longobject::encode_jit_bigint_pair_result(std::ptr::null_mut());
         assert_eq!(jit_bigint_div(a, zero), null_bigint);

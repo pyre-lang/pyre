@@ -231,6 +231,12 @@ pub struct W_MemberDescr {
     pub doc: *mut crate::unicodeobject::UnicodeValueStorage,
 }
 
+/// `typedef.py Member._immutable_ = True`. `#[jit_immutable_fields]` cannot
+/// wrap `#[pyre_class]` (both consume the item), so this is the harvest marker
+/// `harvest_immutable_fields_from_llbcs` reads.
+#[allow(non_upper_case_globals)]
+pub const _immutable_fields_W_MemberDescr: &str = "index,name,w_cls,doc";
+
 /// Python 3.14's function type exposes five direct `PyMemberDef` entries.
 /// PyPy represents the same values with GetSetProperty, while ordinary PyPy
 /// `Member` objects use `index` for `__slots__`.  Reserve the high bit so the

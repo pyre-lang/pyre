@@ -17,7 +17,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use crate::lowlevel_string::{
     LOWLEVEL_STR_BASE_SIZE, LOWLEVEL_STRING_CHARS_OFFSET, LOWLEVEL_STRING_LEN_OFFSET,
-    bh_lowlevel_string_len, lowlevel_str_gc_type_id, malloc_str_nofill,
+    bh_lowlevel_string_len, lowlevel_str_gc_type_id, malloc_str_nofill, mallocstr,
 };
 use crate::pyobject::*;
 
@@ -694,29 +694,32 @@ pub unsafe fn w_str_from_wtf8_managed_collecting(value: Wtf8Buf) -> PyObjectRef 
     }
     let byte_len = value.len();
     let char_len = utf8_codepoint_len(&value);
-    let value = alloc_utf8_payload(value.as_bytes(), true);
-    if value.is_null() {
+    let payload = mallocstr(byte_len);
+    if payload.is_null() {
+        crate::lowlevel_string::raise_ll_memory_error();
         return crate::PY_NULL;
     }
+    let payload = fill_utf8_payload_chars(payload, value.as_bytes());
+    let roots = crate::gc_roots::push_roots();
+    let value_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(payload as PyObjectRef);
+    let class_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(get_instantiate(&STR_TYPE));
+    let raw = crate::gc_hook::try_gc_alloc_collecting(W_UNICODE_GC_TYPE_ID, W_UNICODE_OBJECT_SIZE);
+    let raw = crate::gc_hook::GcAllocOutcome::from_hook(raw)
+        .allocated_or_raise()
+        .unwrap_or(std::ptr::null_mut());
     let mut unicode = W_UnicodeObject {
         ob_header: PyObject {
             ob_type: &STR_TYPE as *const PyType,
-            w_class: get_instantiate(&STR_TYPE),
+            w_class: roots.get(class_slot),
         },
-        value,
+        value: roots.get(value_slot) as *mut UnicodeValueStorage,
         byte_len,
         len: char_len,
         index_storage: std::ptr::null_mut(),
         hash: 0,
     };
-    let roots = crate::gc_roots::push_roots();
-    let value_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(unicode.value as PyObjectRef);
-    let raw = crate::gc_hook::try_gc_alloc_collecting(W_UNICODE_GC_TYPE_ID, W_UNICODE_OBJECT_SIZE);
-    let raw = crate::gc_hook::GcAllocOutcome::from_hook(raw)
-        .allocated_or_raise()
-        .unwrap_or(std::ptr::null_mut());
-    unicode.value = roots.get(value_slot) as *mut UnicodeValueStorage;
     if raw.is_null() {
         if crate::gc_hook::gc_alloc_failed_pending() {
             return crate::PY_NULL;
@@ -731,6 +734,7 @@ pub unsafe fn w_str_from_wtf8_managed_collecting(value: Wtf8Buf) -> PyObjectRef 
     let _ = crate::gc_roots::pin_root(raw as PyObjectRef);
     crate::gc_hook::try_gc_write_barrier(roots.get(raw_slot) as crate::gc_hook::GCREF);
     unicode.value = roots.get(value_slot) as *mut UnicodeValueStorage;
+    unicode.ob_header.w_class = roots.get(class_slot);
     let raw = roots.get(raw_slot) as crate::gc_hook::GCREF;
     unsafe {
         std::ptr::write(raw as *mut W_UnicodeObject, unicode);
@@ -821,6 +825,16 @@ pub fn w_str_from_wtf8_immortal(value: Wtf8Buf) -> PyObjectRef {
         index_storage: std::ptr::null_mut(),
         hash: 0,
     }) as PyObjectRef
+}
+
+static EMPTY_SINGLETON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// `unicodeobject.py` `W_UnicodeObject.EMPTY`, the prebuilt `''` that
+/// `_empty` returns.
+#[inline]
+pub fn w_str_empty() -> PyObjectRef {
+    *EMPTY_SINGLETON.get_or_init(|| w_str_from_wtf8_immortal(Wtf8Buf::new()) as usize)
+        as PyObjectRef
 }
 
 /// Allocate a `str` subclass instance through the stable GC allocator.
@@ -2385,6 +2399,18 @@ pub fn int_str_text(v: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w_str_empty_is_one_prebuilt_object() {
+        let a = w_str_empty();
+        let b = w_str_empty();
+        assert_eq!(a, b);
+        unsafe {
+            assert_eq!(w_str_len(a), 0);
+            assert!(w_str_get_wtf8(a).as_bytes().is_empty());
+            assert!(w_str_is_ascii(a));
+        }
+    }
 
     /// `typedef.py _getusercls(W_UnicodeObject)`: a str subclass instance
     /// carries `STR_USER_TYPE` and is not an exact str by typeptr.

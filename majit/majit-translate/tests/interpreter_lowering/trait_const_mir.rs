@@ -122,17 +122,6 @@ fn nursery_spec_folds_gc_type_size() {
             "{} still allocates a raw cell after the collecting hook lost its bool out-parameter",
             function.name
         );
-        let has_tuple_spill = function
-            .graph()
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .any(|op| matches!(&op.kind, OpKind::RawMalloc { owner, .. } if owner == "Tuple<i64>"));
-        assert!(
-            !has_tuple_spill,
-            "{} still uses a per-call Tuple spill for the bool",
-            function.name
-        );
     }
     assert!(
         sizes.len() >= 2,

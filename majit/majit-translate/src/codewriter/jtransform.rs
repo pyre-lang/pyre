@@ -4624,6 +4624,10 @@ impl<'a> Transformer<'a> {
             }
         }
 
+        if let Some(cc) = self.callcontrol.as_deref() {
+            check_elidable_result_tuple_stores(&rewritten, &cc.elidable_result_tuples);
+        }
+
         let exceptblock = rewritten.exceptblock;
         let graph_name = rewritten.name.clone();
         self.graph = Some(graph_name.clone());
@@ -7281,8 +7285,9 @@ impl<'a> Transformer<'a> {
             // path from helper builders such as rstr.rs
             // `emit_record_exact_value_and_return`). The helper
             // `majit_rlib::jit::record_exact_value` is `rlib/jit.py
-            // record_exact_value`; pyre has no ExtRegistryEntry, so the
-            // helper arm inlines `Entry.specialize_call` here.
+            // record_exact_value`. This graph still names the call, so the
+            // helper arm does what `Entry.specialize_call`
+            // (`rbuiltin.rs rtype_record_exact_value`) does.
             OpKind::Call { target, args, .. } if is_jit_record_exact_value_llop(target) => {
                 self.rewrite_op_jit_record_exact_value(args, graph, graph_name, None)
             }
@@ -17189,24 +17194,24 @@ impl<'a> Transformer<'a> {
     /// `#[oopspec("list.int_{len,getitem,setitem}")]`).
     ///
     /// Lowers the oopspec call into the typed field / array ops the
-    /// heapcache understands instead of an opaque residual call.  pyre's
-    /// Integer storage is a nested inline `IntArray`
-    /// (`W_ListObject.int_items: IntArray { block: Ptr(GcArray(Signed)),
-    /// ptr, len, .. }`), so the items live behind the `int_items.block`
-    /// GC array:
-    ///   `list.int_len(l)`         → getfield_gc_i(l, int_items.len)
-    ///   `list.int_items(l)`       → getfield_gc_r(l, int_items.block)
-    ///   `list.float_items(l)`     → getfield_gc_r(l, float_items.block)
-    ///   `list.int_getitem(l, i)`  → getfield_gc_r(l, int_items.block);
+    /// heapcache understands instead of an opaque residual call. Every
+    /// strategy keeps its array in the one `W_ListObject.items` slot and its
+    /// count in `W_ListObject.length` (`rlist.py` `LIST = GcStruct("list",
+    /// ("length", Signed), ("items", Ptr(ITEMARRAY)))`); the leaf names the
+    /// array type of the strategy it belongs to:
+    ///   `list.int_len(l)`         → getfield_gc_i(l, length)
+    ///   `list.int_items(l)`       → getfield_gc_r(l, items)
+    ///   `list.float_items(l)`     → getfield_gc_r(l, items)
+    ///   `list.int_getitem(l, i)`  → getfield_gc_r(l, items);
     ///                                getarrayitem_gc_i(block, i)
-    ///   `list.int_setitem(l,i,v)` → getfield_gc_r(l, int_items.block);
+    ///   `list.int_setitem(l,i,v)` → getfield_gc_r(l, items);
     ///                                setarrayitem_gc(block, i, v)
     ///
     /// pyre splits the fused `getlistitem_gc` / `setlistitem_gc` resops
     /// (`do_resizable_list_getitem/setitem`, jtransform.py)
     /// into the explicit getfield(block) + get/setarrayitem pair because
     /// the runtime exposes the backing GC array through the
-    /// `int_items.block` field (`Ptr(GcArray(Signed))`) rather than a
+    /// `items` field (`Ptr(GcArray(Signed))`) rather than a
     /// fused interior descr.
     ///
     /// The `_fast` leaves carry a non-negative index by contract
@@ -17416,27 +17421,19 @@ impl<'a> Transformer<'a> {
         {
             return self._do_fixed_list_array_op(oopspec_name, op, args, graph, graph_name, array);
         }
-        // Field owner for the `W_ListObject` storage struct.  The dotted
-        // names address the fused offsets the runtime descr group
-        // exposes (`int_items.len` → `list_int_items_len_descr`,
-        // `int_items.block` → `list_int_items_block_descr`); the
-        // descr-resolution layer maps them to the matching
-        // `W_LIST_DESCR_GROUP` entries.
+        // `rlist.py` LIST: every strategy's array is `items`, its count `length`.
         const LIST_OWNER: &str = "W_ListObject";
 
         let (detail, ops): (&str, Vec<SpaceOperation>) = match oopspec_name {
             "list.int_len" => {
                 let l = args.first()?.clone();
                 (
-                    "list.int_len → getfield_gc_i(int_items.len)",
+                    "list.int_len → getfield_gc_i(length)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldRead {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "int_items.len",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("length", Some(LIST_OWNER.to_string())),
                             ty: ValueType::Int,
                             pure: false,
                         },
@@ -17448,15 +17445,12 @@ impl<'a> Transformer<'a> {
             "list.int_items" => {
                 let l = args.first()?.clone();
                 (
-                    "list.int_items → getfield_gc_r(int_items.block)",
+                    "list.int_items → getfield_gc_r(items)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldRead {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "int_items.block",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                             ty: ValueType::Ref(None),
                             pure: false,
                         },
@@ -17467,15 +17461,12 @@ impl<'a> Transformer<'a> {
             "list.float_items" => {
                 let l = args.first()?.clone();
                 (
-                    "list.float_items → getfield_gc_r(float_items.block)",
+                    "list.float_items → getfield_gc_r(items)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldRead {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "float_items.block",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                             ty: ValueType::Ref(None),
                             pure: false,
                         },
@@ -17488,16 +17479,13 @@ impl<'a> Transformer<'a> {
                 let index = args.get(1)?.clone();
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.int_getitem → getfield_gc_r(int_items.block) + getarrayitem_gc_i",
+                    "list.int_getitem → getfield_gc_r(items) + getarrayitem_gc_i",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "int_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -17525,7 +17513,7 @@ impl<'a> Transformer<'a> {
             // (rlist.py:256-258).  Same block-then-element decomposition
             // as `list.int_getitem`, except the element load is the
             // foldable `getarrayitem_gc_i_pure` (`pure: true`).  The
-            // `int_items.block` FieldRead stays `pure: false` — only the
+            // `items` FieldRead stays `pure: false` — only the
             // element load is foldable; the backing block pointer may
             // still move under a resize.
             "list.int_getitem_foldable" => {
@@ -17534,16 +17522,13 @@ impl<'a> Transformer<'a> {
                 let index = args.get(1)?.clone();
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.int_getitem_foldable → getfield_gc_r(int_items.block) + getarrayitem_gc_i_pure",
+                    "list.int_getitem_foldable → getfield_gc_r(items) + getarrayitem_gc_i_pure",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "int_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -17572,16 +17557,13 @@ impl<'a> Transformer<'a> {
                 let value = args.get(2)?.clone();
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.int_setitem → getfield_gc_r(int_items.block) + setarrayitem_gc",
+                    "list.int_setitem → getfield_gc_r(items) + setarrayitem_gc",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "int_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -17611,7 +17593,7 @@ impl<'a> Transformer<'a> {
                 // that to `getarraysize`, which
                 // `jtransform.py rewrite_op_getarraysize` rewrites to
                 // `arraylen_gc` — an ARRAY length, never a struct field read.
-                // Load `int_items.block` then take that block's length header,
+                // Load `items` then take that block's length header,
                 // exactly as `list.obj_capacity` does; reading it as a struct
                 // field instead classified the block pointer as a
                 // `StructPtrInfo` and exported an unrelated struct identity.
@@ -17619,16 +17601,13 @@ impl<'a> Transformer<'a> {
                 let items_array = crate::codewriter::call::array_from_list_items(&l);
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.int_capacity → getfield_gc_r(int_items.block) + arraylen_gc(block)",
+                    "list.int_capacity → getfield_gc_r(items) + arraylen_gc(block)",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "int_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -17650,15 +17629,12 @@ impl<'a> Transformer<'a> {
                 let l = args.first()?.clone();
                 let n = args.get(1)?.clone();
                 (
-                    "list.int_set_len → setfield_gc_i(int_items.len)",
+                    "list.int_set_len → setfield_gc_i(length)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldWrite {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "int_items.len",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("length", Some(LIST_OWNER.to_string())),
                             value: crate::model::LinkArg::Value(n),
                             ty: ValueType::Int,
                         },
@@ -17669,15 +17645,12 @@ impl<'a> Transformer<'a> {
                 let l = args.first()?.clone();
                 let items = args.get(1)?.clone();
                 (
-                    "list.int_set_items → setfield_gc_r(int_items.block)",
+                    "list.int_set_items → setfield_gc_r(items)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldWrite {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "int_items.block",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                             value: crate::model::LinkArg::Value(items),
                             ty: ValueType::Ref(None),
                         },
@@ -17691,15 +17664,12 @@ impl<'a> Transformer<'a> {
             "list.float_len" => {
                 let l = args.first()?.clone();
                 (
-                    "list.float_len → getfield_gc_i(float_items.len)",
+                    "list.float_len → getfield_gc_i(length)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldRead {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "float_items.len",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("length", Some(LIST_OWNER.to_string())),
                             ty: ValueType::Int,
                             pure: false,
                         },
@@ -17712,16 +17682,13 @@ impl<'a> Transformer<'a> {
                 let index = args.get(1)?.clone();
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.float_getitem → getfield_gc_r(float_items.block) + getarrayitem_gc_f",
+                    "list.float_getitem → getfield_gc_r(items) + getarrayitem_gc_f",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "float_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -17750,16 +17717,13 @@ impl<'a> Transformer<'a> {
                 let value = args.get(2)?.clone();
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.float_setitem → getfield_gc_r(float_items.block) + setarrayitem_gc_f",
+                    "list.float_setitem → getfield_gc_r(items) + setarrayitem_gc_f",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "float_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -17789,16 +17753,13 @@ impl<'a> Transformer<'a> {
                 let items_array = crate::codewriter::call::array_from_list_items(&l);
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.float_capacity → getfield_gc_r(float_items.block) + arraylen_gc(block)",
+                    "list.float_capacity → getfield_gc_r(items) + arraylen_gc(block)",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "float_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -17820,15 +17781,12 @@ impl<'a> Transformer<'a> {
                 let l = args.first()?.clone();
                 let n = args.get(1)?.clone();
                 (
-                    "list.float_set_len → setfield_gc_i(float_items.len)",
+                    "list.float_set_len → setfield_gc_i(length)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldWrite {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "float_items.len",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("length", Some(LIST_OWNER.to_string())),
                             value: crate::model::LinkArg::Value(n),
                             ty: ValueType::Int,
                         },
@@ -17839,15 +17797,12 @@ impl<'a> Transformer<'a> {
                 let l = args.first()?.clone();
                 let items = args.get(1)?.clone();
                 (
-                    "list.float_set_items → setfield_gc_r(float_items.block)",
+                    "list.float_set_items → setfield_gc_r(items)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldWrite {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "float_items.block",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                             value: crate::model::LinkArg::Value(items),
                             ty: ValueType::Ref(None),
                         },
@@ -18113,15 +18068,12 @@ impl<'a> Transformer<'a> {
             "list.bytes_len" => {
                 let l = args.first()?.clone();
                 (
-                    "list.bytes_len → getfield_gc_i(bytes_items.len)",
+                    "list.bytes_len → getfield_gc_i(length)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldRead {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "bytes_items.len",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("length", Some(LIST_OWNER.to_string())),
                             ty: ValueType::Int,
                             pure: false,
                         },
@@ -18131,15 +18083,12 @@ impl<'a> Transformer<'a> {
             "list.bytes_items" => {
                 let l = args.first()?.clone();
                 (
-                    "list.bytes_items → getfield_gc_r(bytes_items.block)",
+                    "list.bytes_items → getfield_gc_r(items)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldRead {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "bytes_items.block",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                             ty: ValueType::Ref(None),
                             pure: false,
                         },
@@ -18152,16 +18101,13 @@ impl<'a> Transformer<'a> {
                 let index = args.get(1)?.clone();
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.bytes_getitem → getfield_gc_r(bytes_items.block) + getarrayitem_gc_r",
+                    "list.bytes_getitem → getfield_gc_r(items) + getarrayitem_gc_r",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "bytes_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -18190,16 +18136,13 @@ impl<'a> Transformer<'a> {
                 let items_array = crate::codewriter::call::array_from_list_items(&l);
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.bytes_capacity → getfield_gc_r(bytes_items.block) + arraylen_gc(block)",
+                    "list.bytes_capacity → getfield_gc_r(items) + arraylen_gc(block)",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "bytes_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -18223,15 +18166,12 @@ impl<'a> Transformer<'a> {
                 let l = args.first()?.clone();
                 let n = args.get(1)?.clone();
                 (
-                    "list.bytes_set_len → setfield_gc_i(bytes_items.len)",
+                    "list.bytes_set_len → setfield_gc_i(length)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldWrite {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "bytes_items.len",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("length", Some(LIST_OWNER.to_string())),
                             value: crate::model::LinkArg::Value(n),
                             ty: ValueType::Int,
                         },
@@ -18242,15 +18182,12 @@ impl<'a> Transformer<'a> {
                 let l = args.first()?.clone();
                 let items = args.get(1)?.clone();
                 (
-                    "list.bytes_set_items → setfield_gc_r(bytes_items.block)",
+                    "list.bytes_set_items → setfield_gc_r(items)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldWrite {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "bytes_items.block",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                             value: crate::model::LinkArg::Value(items),
                             ty: ValueType::Ref(None),
                         },
@@ -18264,16 +18201,13 @@ impl<'a> Transformer<'a> {
                 let value = args.get(2)?.clone();
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.bytes_setitem → getfield_gc_r(bytes_items.block) + setarrayitem_gc_r",
+                    "list.bytes_setitem → getfield_gc_r(items) + setarrayitem_gc_r",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "bytes_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -18299,15 +18233,12 @@ impl<'a> Transformer<'a> {
             "list.ascii_len" => {
                 let l = args.first()?.clone();
                 (
-                    "list.ascii_len → getfield_gc_i(ascii_items.len)",
+                    "list.ascii_len → getfield_gc_i(length)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldRead {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "ascii_items.len",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("length", Some(LIST_OWNER.to_string())),
                             ty: ValueType::Int,
                             pure: false,
                         },
@@ -18320,16 +18251,13 @@ impl<'a> Transformer<'a> {
                 let index = args.get(1)?.clone();
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.ascii_getitem → getfield_gc_r(ascii_items.block) + getarrayitem_gc_r",
+                    "list.ascii_getitem → getfield_gc_r(items) + getarrayitem_gc_r",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "ascii_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -18356,15 +18284,12 @@ impl<'a> Transformer<'a> {
             "list.ascii_items" => {
                 let l = args.first()?.clone();
                 (
-                    "list.ascii_items → getfield_gc_r(ascii_items.block)",
+                    "list.ascii_items → getfield_gc_r(items)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldRead {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "ascii_items.block",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                             ty: ValueType::Ref(None),
                             pure: false,
                         },
@@ -18379,16 +18304,13 @@ impl<'a> Transformer<'a> {
                 let items_array = crate::codewriter::call::array_from_list_items(&l);
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.ascii_capacity → getfield_gc_r(ascii_items.block) + arraylen_gc(block)",
+                    "list.ascii_capacity → getfield_gc_r(items) + arraylen_gc(block)",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "ascii_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -18412,15 +18334,12 @@ impl<'a> Transformer<'a> {
                 let l = args.first()?.clone();
                 let n = args.get(1)?.clone();
                 (
-                    "list.ascii_set_len → setfield_gc_i(ascii_items.len)",
+                    "list.ascii_set_len → setfield_gc_i(length)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldWrite {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "ascii_items.len",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("length", Some(LIST_OWNER.to_string())),
                             value: crate::model::LinkArg::Value(n),
                             ty: ValueType::Int,
                         },
@@ -18431,15 +18350,12 @@ impl<'a> Transformer<'a> {
                 let l = args.first()?.clone();
                 let items = args.get(1)?.clone();
                 (
-                    "list.ascii_set_items → setfield_gc_r(ascii_items.block)",
+                    "list.ascii_set_items → setfield_gc_r(items)",
                     vec![SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::FieldWrite {
                             base: l,
-                            field: FieldDescriptor::new(
-                                "ascii_items.block",
-                                Some(LIST_OWNER.to_string()),
-                            ),
+                            field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                             value: crate::model::LinkArg::Value(items),
                             ty: ValueType::Ref(None),
                         },
@@ -18453,16 +18369,13 @@ impl<'a> Transformer<'a> {
                 let value = args.get(2)?.clone();
                 let block = graph.alloc_value_var_with_type(ConcreteType::GcRef);
                 (
-                    "list.ascii_setitem → getfield_gc_r(ascii_items.block) + setarrayitem_gc_r",
+                    "list.ascii_setitem → getfield_gc_r(items) + setarrayitem_gc_r",
                     vec![
                         SpaceOperation {
                             result: Some(block.clone()),
                             kind: OpKind::FieldRead {
                                 base: l,
-                                field: FieldDescriptor::new(
-                                    "ascii_items.block",
-                                    Some(LIST_OWNER.to_string()),
-                                ),
+                                field: FieldDescriptor::new("items", Some(LIST_OWNER.to_string())),
                                 ty: ValueType::Ref(None),
                                 pure: false,
                             },
@@ -22241,7 +22154,7 @@ fn rewrite_shaped_array_field(
 
 /// `Vec::set_len(n)` / `l.length = n` (`lltypesystem/rlist.py` `ll_newlist`).
 /// The owner is the raw header (`RustVec` from `rust_vec_lltype`, or
-/// `alloc::vec::Vec` from the front end), not a GC list's `int_items.len`.
+/// `alloc::vec::Vec` from the front end), not a GC list's `length`.
 /// An inline `Vec` field (`inline_vec` / parent+`vec_part`) has a parent
 /// SizeDescr (`get_field_descr`) and is not this write.
 fn is_rust_vec_header_len_write(field: &FieldDescriptor) -> bool {
@@ -24258,6 +24171,72 @@ fn link_arg_const_str_in_graph(
 fn is_jit_record_exact_value_llop(target: &CallTarget) -> bool {
     matches!(target, CallTarget::FunctionPath { segments, .. }
         if segments.as_slice() == ["jit_record_exact_value"])
+}
+
+/// Refuse a graph that stores into an item of a tuple shape an elidable
+/// call returns.
+///
+/// `SomeTuple` has no `setitem` (`binaryop.py`): the only stores a tuple
+/// takes are the ones `rtuple.py newtuple` emits right after its `malloc`.
+/// A Rust tuple place takes `pair.1 = x`, which would change the object the
+/// elidable call shares and a constant-folded read of it would miss.
+fn check_elidable_result_tuple_stores(
+    graph: &FunctionGraph,
+    shapes: &std::collections::HashSet<String>,
+) {
+    if shapes.is_empty() {
+        return;
+    }
+    let shape_of = |field: &FieldDescriptor| {
+        field
+            .owner_root
+            .as_ref()
+            .filter(|owner| shapes.contains(owner.as_str()))
+            .cloned()
+    };
+    for block in &graph.blocks {
+        for (index, op) in block.operations.iter().enumerate() {
+            match &op.kind {
+                OpKind::FieldWrite { base, field, .. } => {
+                    let Some(shape) = shape_of(field) else {
+                        continue;
+                    };
+                    let mut constructed = false;
+                    let mut stored = false;
+                    for earlier in &block.operations[..index] {
+                        if earlier.result.as_ref() == Some(base) {
+                            constructed = matches!(
+                                earlier.kind,
+                                OpKind::New { .. } | OpKind::NewWithVtable { .. }
+                            ) || crate::model::is_fresh_aggregate_ctor(&earlier.kind);
+                        }
+                        stored |= matches!(
+                            &earlier.kind,
+                            OpKind::FieldWrite { base: b, field: f, .. }
+                                if b == base && f.name == field.name
+                        );
+                    }
+                    assert!(
+                        constructed && !stored,
+                        "{}: `{shape}` is returned by an elidable function, so \
+                         `{}` cannot be stored after construction",
+                        graph.name,
+                        field.name,
+                    );
+                }
+                OpKind::FieldRead { field, .. } if field.taken_by_address => {
+                    if let Some(shape) = shape_of(field) {
+                        panic!(
+                            "{}: `{shape}` is returned by an elidable function, so \
+                             `{}` has no address",
+                            graph.name, field.name,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// `rlib/jit.py record_exact_value` (`majit_rlib::jit::record_exact_value`).
@@ -28094,6 +28073,131 @@ mod tests {
         assert!(
             !asm.insns.keys().any(|k| k.starts_with("getfield_gc_")),
             "a flavor-raw &T field read must not emit getfield_gc, got {:?}",
+            asm.insns.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// A FieldRead of `*mut Inner` on CStruct `Outer`. `tyref_to_value_type_with`
+    /// banks a RawPtr to a storage-raw owner as `ValueType::Int`
+    /// (`ty_is_raw_address`). `jtransform.py rewrite_op_getfield`
+    /// `getkind(RESULT)` of that Ptr is `'int'`; `descr.py get_type_flag` of
+    /// the field is FLAG_UNSIGNED / Int (`rffi.py` `CStruct`).
+    #[test]
+    fn raw_struct_ptr_field_read_is_int_kinded() {
+        use crate::call::CallControl;
+        use crate::codewriter::assembler::{Assembler, AssemblerExt};
+        use crate::model::FieldDescriptor;
+
+        let outer = "m::Outer";
+        let inner = "m::Inner";
+        let outer_id = majit_ir::descr::StructId::from_canonical(outer);
+        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (outer.to_string(), Some(outer_id)),
+                (inner.to_string(), Some(inner_id)),
+            ]));
+
+        let mut cc = CallControl::new();
+        let mut registry = crate::front::StructFieldRegistry::default();
+        registry.fields.insert(
+            outer.to_string(),
+            vec![
+                ("n".to_string(), "isize".to_string()),
+                ("ty".to_string(), format!("*mut {inner}")),
+            ],
+        );
+        registry.fields.insert(
+            inner.to_string(),
+            vec![("flags".to_string(), "u64".to_string())],
+        );
+        registry.raw_word_owners.insert(outer.to_string());
+        registry.raw_word_owners.insert(inner.to_string());
+        cc.set_known_struct_names([outer.to_string(), inner.to_string()].into());
+        cc.set_struct_fields(registry);
+
+        let mut graph = FunctionGraph::new("read_ty");
+        let p = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "p".into(),
+                    ty: ValueType::Int,
+                    class_root: Some(outer.into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&p, ConcreteType::Signed);
+        graph.push_inputarg_var(graph.startblock, p.clone());
+        let ty = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: p.clone(),
+                    field: FieldDescriptor::new("ty", Some(outer.into()))
+                        .with_owner_id(Some(outer_id))
+                        .with_owner_declared_gc(Some(false)),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(ty.clone()));
+
+        let out = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let mut graph = out.graph;
+        crate::codewriter::type_state::promote_gc_field_bases(&mut graph, Some(&cc));
+        let ty_after = graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .find(|op| match &op.kind {
+                OpKind::FieldRead { field, .. } => field.name == "ty",
+                _ => false,
+            })
+            .expect("ty read");
+        match &ty_after.kind {
+            OpKind::FieldRead { ty, .. } => {
+                assert_eq!(*ty, ValueType::Int, "rewritten getfield stays int-kinded");
+            }
+            other => panic!("ty read is {other:?}"),
+        }
+        let ty_var = ty_after.result.clone().expect("ty result");
+        assert_eq!(
+            FunctionGraph::concretetype_of(&ty_var),
+            ConcreteType::Signed,
+            "getkind of the rewritten getfield is int"
+        );
+
+        let descr = cc
+            .fielddescrof(0, outer, Some(outer_id), "ty")
+            .expect("ty descr");
+        let fd = descr.as_field_descr().expect("field descr");
+        assert_eq!(
+            fd.field_type(),
+            majit_ir::value::Type::Int,
+            "CStruct pointer field descr is Int"
+        );
+        assert_eq!(fd.field_flag(), majit_ir::descr::ArrayFlag::Unsigned);
+
+        crate::regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
+        let mut regallocs = crate::regalloc::perform_all_register_allocations(&graph);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let mut asm = Assembler::new();
+        let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
+        assert!(
+            asm.insns.contains_key("getfield_raw_i/id>i"),
+            "getfield_raw_i missing, got {:?}",
+            asm.insns.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !asm.insns.keys().any(|k| k.starts_with("getfield_gc_")),
+            "a CStruct pointer field read must not emit getfield_gc, got {:?}",
             asm.insns.keys().collect::<Vec<_>>()
         );
     }
@@ -50210,7 +50314,7 @@ mod tests {
     }
 
     /// `jtransform.py _handle_list_call` rewrites `list.int_set_items` to
-    /// `setfield_gc_r(int_items.block)`. The drop must see that FieldWrite,
+    /// `setfield_gc_r(items)`. The drop must see that FieldWrite,
     /// not the unlowered Call (`rewrite.py handle_write_barrier_setfield`
     /// barriers the setfield).
     #[test]
@@ -52054,6 +52158,63 @@ mod tests {
             )),
             "synthetic ctor must not remain, ops={ops:?}"
         );
+    }
+
+    /// A graph that builds a `Tuple<usize,*mut PyObject>` and, when `extra`,
+    /// stores `__pos_1` a second time (`pair.1 = x`).
+    fn elidable_tuple_store_graph(extra: bool) -> FunctionGraph {
+        let shape = "Tuple<usize,*mut PyObject>";
+        let mut graph = FunctionGraph::new("elidable_tuple_store");
+        let pair = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let number = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let holder = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let start = graph.startblock;
+        let ctor = SpaceOperation {
+            result: Some(pair.clone()),
+            kind: OpKind::New {
+                owner: shape.to_string(),
+                owner_id: None,
+            },
+        };
+        let store =
+            |item: &str, value: &crate::flowspace::model::Variable, ty: ValueType| SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: pair.clone(),
+                    field: FieldDescriptor::new(item, Some(shape.to_string())),
+                    value: value.clone().into(),
+                    ty,
+                },
+            };
+        let mut ops = vec![
+            ctor,
+            store("__pos_0", &number, ValueType::Unsigned),
+            store("__pos_1", &holder, ValueType::Ref(None)),
+        ];
+        if extra {
+            ops.push(store("__pos_1", &holder, ValueType::Ref(None)));
+        }
+        graph.block_mut(start).operations.extend(ops);
+        graph
+    }
+
+    /// `rtuple.py newtuple` stores each item once, right after the malloc.
+    #[test]
+    fn elidable_result_tuple_takes_its_construction_stores() {
+        let shapes = std::collections::HashSet::from(["Tuple<usize,*mut PyObject>".to_string()]);
+        super::check_elidable_result_tuple_stores(&elidable_tuple_store_graph(false), &shapes);
+        // Another shape is an ordinary mutable Rust tuple.
+        super::check_elidable_result_tuple_stores(
+            &elidable_tuple_store_graph(true),
+            &std::collections::HashSet::from(["Tuple<usize,usize>".to_string()]),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "`__pos_1` cannot be stored after construction")]
+    fn elidable_result_tuple_refuses_an_item_store() {
+        let shapes = std::collections::HashSet::from(["Tuple<usize,*mut PyObject>".to_string()]);
+        super::check_elidable_result_tuple_stores(&elidable_tuple_store_graph(true), &shapes);
     }
 
     fn leftover_lltype_malloc_rewrite(
@@ -59306,60 +59467,96 @@ mod tests {
         );
     }
 
-    /// Same owner as `rewrite_op_setfield_gc_tuple_ref_is_kept`: a mutable
-    /// Ref load is `getfield_gc_r`, not `getfield_raw_r`.
+    /// Same owner as `rewrite_op_setfield_gc_tuple_ref_is_kept`: a Ref load
+    /// from a GC aggregate is `getfield_gc_r`, not `getfield_raw_r`. An item
+    /// of a tuple an elidable call returns is immutable (`rtuple.py
+    /// TUPLE_TYPE`), so its load is pure; an item of another tuple shape and
+    /// an enum variant's payload are mutable.
     #[test]
     fn rewrite_op_getfield_gc_tuple_ref_is_kept() {
-        use crate::call::CallControl;
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
 
-        let owner = "Tuple<*mut PyObject,i64>";
-        let mut cc = CallControl::new();
-        let mut graph = FunctionGraph::new("tuple_load");
-        let bb = graph.startblock;
-        let base =
-            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
-        graph.block_mut(bb).inputargs.push(base.clone());
-        let result = graph
-            .push_op_var(
-                bb,
-                OpKind::FieldRead {
-                    base,
-                    field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
-                    ty: ValueType::Ref(None),
-                    pure: false,
+        let variant = "cellread_fixture::CellRead::Object";
+        let variant_id = majit_ir::descr::StructId::from_canonical(variant);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (variant.to_string(), Some(variant_id)),
+            ]));
+        let word = crate::layout::target_word_size();
+        let elidable_result = "Tuple<*mut PyObject,i64>";
+        for (owner, expected_pure) in [
+            (elidable_result, true),
+            ("Tuple<*mut PyObject,usize>", false),
+            (variant, false),
+        ] {
+            let mut cc = CallControl::new();
+            cc.elidable_result_tuples
+                .insert(elidable_result.to_string());
+            cc.set_struct_layout(
+                variant_id,
+                StructLayout {
+                    size: word,
+                    align: word,
+                    gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+                    repr_transparent: false,
+                    fields: vec![StructFieldLayout {
+                        name: "__pos_0".to_string(),
+                        offset: 0,
+                        size: word,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    }],
+                    host: None,
+                    ll_struct: std::cell::RefCell::new(None),
+                    ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
                 },
-                true,
-            )
-            .unwrap();
-        FunctionGraph::set_concretetype_of_inline(
-            &result,
-            crate::codewriter::type_state::ConcreteType::GcRef,
-        );
-        graph.set_return(bb, Some(result));
-        let transformed = Transformer::new(&GraphTransformConfig::default())
-            .with_callcontrol(&mut cc)
-            .transform(&graph);
-        assert!(
-            transformed.graph.blocks.iter().all(|block| {
-                block
-                    .operations
-                    .iter()
-                    .all(|op| !matches!(op.kind, OpKind::Abort { .. }))
-            }),
-            "a GC tuple Ref load must not abort"
-        );
-        assert!(
-            transformed.graph.blocks.iter().any(|block| {
-                block.operations.iter().any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::FieldRead { field, ty: ValueType::Ref(_), pure: false, .. }
-                            if field.name == "__pos_0"
-                    )
-                })
-            }),
-            "a GC tuple Ref load must stay a FieldRead"
-        );
+            );
+            let mut graph = FunctionGraph::new("gc_ref_load");
+            let bb = graph.startblock;
+            let base =
+                graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+            graph.block_mut(bb).inputargs.push(base.clone());
+            let result = graph
+                .push_op_var(
+                    bb,
+                    OpKind::FieldRead {
+                        base,
+                        field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
+                        ty: ValueType::Ref(None),
+                        pure: false,
+                    },
+                    true,
+                )
+                .unwrap();
+            FunctionGraph::set_concretetype_of_inline(
+                &result,
+                crate::codewriter::type_state::ConcreteType::GcRef,
+            );
+            graph.set_return(bb, Some(result));
+            let transformed = Transformer::new(&GraphTransformConfig::default())
+                .with_callcontrol(&mut cc)
+                .transform(&graph);
+            let ops: Vec<_> = transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .map(|op| &op.kind)
+                .collect();
+            assert!(
+                !ops.iter().any(|kind| matches!(kind, OpKind::Abort { .. })),
+                "{owner}: a GC Ref load must not abort: {ops:?}"
+            );
+            assert!(
+                ops.iter().any(|kind| matches!(
+                    kind,
+                    OpKind::FieldRead { field, ty: ValueType::Ref(_), pure, .. }
+                        if field.name == "__pos_0" && *pure == expected_pure
+                )),
+                "{owner}: expected a FieldRead with pure={expected_pure}: {ops:?}"
+            );
+        }
     }
 
     /// An enum variant that holds a Ref payload is a GC owner even when
@@ -61427,7 +61624,7 @@ mod tests {
     }
 
     /// `list.int_len(l)` lowers to a single `getfield_gc_i(l,
-    /// int_items.len)` (`do_resizable_list_len`).
+    /// length)` (`do_resizable_list_len`).
     #[test]
     fn handle_list_call_int_len_lowers_to_getfield_len() {
         let config = GraphTransformConfig::default();
@@ -61460,7 +61657,7 @@ mod tests {
                 pure,
             } => {
                 assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.len");
+                assert_eq!(field.name, "length");
                 assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
                 assert!(matches!(ty, ValueType::Int));
                 assert!(!pure);
@@ -62844,10 +63041,10 @@ mod tests {
     #[test]
     fn handle_list_call_typed_items_lowers_to_getfield_block() {
         for (oopspec, field_name) in [
-            ("list.int_items", "int_items.block"),
-            ("list.float_items", "float_items.block"),
-            ("list.bytes_items", "bytes_items.block"),
-            ("list.ascii_items", "ascii_items.block"),
+            ("list.int_items", "items"),
+            ("list.float_items", "items"),
+            ("list.bytes_items", "items"),
+            ("list.ascii_items", "items"),
         ] {
             let config = GraphTransformConfig::default();
             let mut graph = FunctionGraph::new("list_typed_items");
@@ -62891,7 +63088,7 @@ mod tests {
     }
 
     /// `list.int_getitem(l, i)` lowers to `getfield_gc_r(l,
-    /// int_items.block)` feeding `getarrayitem_gc_i(block, i)`.
+    /// items)` feeding `getarrayitem_gc_i(block, i)`.
     #[test]
     fn handle_list_call_int_getitem_lowers_to_block_plus_getarrayitem() {
         let config = GraphTransformConfig::default();
@@ -62922,7 +63119,7 @@ mod tests {
                 base, field, ty, ..
             } => {
                 assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.block");
+                assert_eq!(field.name, "items");
                 assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
                 assert!(matches!(ty, ValueType::Ref(None)));
                 ops[0].result.clone().expect("block result var")
@@ -62956,7 +63153,7 @@ mod tests {
     }
 
     /// `list.int_getitem_foldable(l, i)` lowers to `getfield_gc_r(l,
-    /// int_items.block)` feeding the foldable `getarrayitem_gc_i_pure(block,
+    /// items)` feeding the foldable `getarrayitem_gc_i_pure(block,
     /// i)` (rlist.py `ll_getitem_foldable_nonneg`, oopspec
     /// `list.getitem_foldable`).  The element load is `pure: true`; the
     /// block FieldRead stays `pure: false`.
@@ -62993,7 +63190,7 @@ mod tests {
                 pure,
             } => {
                 assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.block");
+                assert_eq!(field.name, "items");
                 assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
                 assert!(matches!(ty, ValueType::Ref(None)));
                 // Only the element load is foldable; the block pointer read
@@ -63038,14 +63235,14 @@ mod tests {
                 "list.int_setitem",
                 "list_int_setitem",
                 ConcreteType::Signed,
-                "int_items.block",
+                "items",
                 LIST_INT_ITEMS_ARRAY,
             ),
             (
                 "list.float_setitem",
                 "list_float_setitem",
                 ConcreteType::Float,
-                "float_items.block",
+                "items",
                 LIST_FLOAT_ITEMS_ARRAY, // unboxed f64 store, no write barrier
             ),
         ] {
@@ -63121,12 +63318,8 @@ mod tests {
     #[test]
     fn handle_list_call_int_float_capacity_lowers_to_block_arraylen() {
         for (oopspec, graph_name, field_name) in [
-            ("list.int_capacity", "list_int_capacity", "int_items.block"),
-            (
-                "list.float_capacity",
-                "list_float_capacity",
-                "float_items.block",
-            ),
+            ("list.int_capacity", "list_int_capacity", "items"),
+            ("list.float_capacity", "list_float_capacity", "items"),
         ] {
             let config = GraphTransformConfig::default();
             let mut graph = FunctionGraph::new(graph_name);
@@ -63180,22 +63373,10 @@ mod tests {
     #[test]
     fn handle_list_call_set_len_lowers_to_len_field_write() {
         for (oopspec, graph_name, field_name) in [
-            ("list.int_set_len", "list_int_set_len", "int_items.len"),
-            (
-                "list.bytes_set_len",
-                "list_bytes_set_len",
-                "bytes_items.len",
-            ),
-            (
-                "list.ascii_set_len",
-                "list_ascii_set_len",
-                "ascii_items.len",
-            ),
-            (
-                "list.float_set_len",
-                "list_float_set_len",
-                "float_items.len",
-            ),
+            ("list.int_set_len", "list_int_set_len", "length"),
+            ("list.bytes_set_len", "list_bytes_set_len", "length"),
+            ("list.ascii_set_len", "list_ascii_set_len", "length"),
+            ("list.float_set_len", "list_float_set_len", "length"),
         ] {
             let config = GraphTransformConfig::default();
             let mut graph = FunctionGraph::new(graph_name);
@@ -63237,7 +63418,7 @@ mod tests {
         }
     }
 
-    /// `list.bytes_setitem(l, i, v)` lowers to `getfield_gc_r(bytes_items.block)`
+    /// `list.bytes_setitem(l, i, v)` lowers to `getfield_gc_r(items)`
     /// feeding `setarrayitem_gc_r` of the erased bytes array.
     #[test]
     fn handle_list_call_bytes_setitem_lowers_to_block_plus_setarrayitem() {
@@ -63267,7 +63448,7 @@ mod tests {
         let block = match &ops[0].kind {
             OpKind::FieldRead { base, field, .. } => {
                 assert_eq!(base, &l);
-                assert_eq!(field.name, "bytes_items.block");
+                assert_eq!(field.name, "items");
                 ops[0].result.clone().expect("block result var")
             }
             other => panic!("expected FieldRead, got {other:?}"),
@@ -63304,26 +63485,10 @@ mod tests {
     #[test]
     fn handle_list_call_set_items_lowers_to_block_field_write() {
         for (oopspec, graph_name, field_name) in [
-            (
-                "list.bytes_set_items",
-                "list_bytes_set_items",
-                "bytes_items.block",
-            ),
-            (
-                "list.ascii_set_items",
-                "list_ascii_set_items",
-                "ascii_items.block",
-            ),
-            (
-                "list.int_set_items",
-                "list_int_set_items",
-                "int_items.block",
-            ),
-            (
-                "list.float_set_items",
-                "list_float_set_items",
-                "float_items.block",
-            ),
+            ("list.bytes_set_items", "list_bytes_set_items", "items"),
+            ("list.ascii_set_items", "list_ascii_set_items", "items"),
+            ("list.int_set_items", "list_int_set_items", "items"),
+            ("list.float_set_items", "list_float_set_items", "items"),
         ] {
             let config = GraphTransformConfig::default();
             let mut graph = FunctionGraph::new(graph_name);
@@ -63370,7 +63535,7 @@ mod tests {
         }
     }
 
-    /// `list.ascii_setitem(l, i, v)` lowers to `getfield_gc_r(ascii_items.block)`
+    /// `list.ascii_setitem(l, i, v)` lowers to `getfield_gc_r(items)`
     /// feeding `setarrayitem_gc_r` of the erased `STR` array.
     #[test]
     fn handle_list_call_ascii_setitem_lowers_to_block_plus_setarrayitem() {
@@ -63400,7 +63565,7 @@ mod tests {
         let block = match &ops[0].kind {
             OpKind::FieldRead { base, field, .. } => {
                 assert_eq!(base, &l);
-                assert_eq!(field.name, "ascii_items.block");
+                assert_eq!(field.name, "items");
                 ops[0].result.clone().expect("block result var")
             }
             other => panic!("expected FieldRead, got {other:?}"),
@@ -63438,16 +63603,8 @@ mod tests {
     #[test]
     fn handle_list_call_ascii_bytes_capacity_lowers_to_block_arraylen() {
         for (oopspec, graph_name, field_name) in [
-            (
-                "list.ascii_capacity",
-                "list_ascii_capacity",
-                "ascii_items.block",
-            ),
-            (
-                "list.bytes_capacity",
-                "list_bytes_capacity",
-                "bytes_items.block",
-            ),
+            ("list.ascii_capacity", "list_ascii_capacity", "items"),
+            ("list.bytes_capacity", "list_bytes_capacity", "items"),
         ] {
             let config = GraphTransformConfig::default();
             let mut graph = FunctionGraph::new(graph_name);
@@ -63513,8 +63670,8 @@ mod tests {
     #[test]
     fn handle_list_call_bytes_ascii_set_items_lowers_to_block_field_write() {
         for (oopspec, field_name) in [
-            ("list.bytes_set_items", "bytes_items.block"),
-            ("list.ascii_set_items", "ascii_items.block"),
+            ("list.bytes_set_items", "items"),
+            ("list.ascii_set_items", "items"),
         ] {
             let config = GraphTransformConfig::default();
             let mut graph = FunctionGraph::new("list_erased_set_items");
@@ -63558,7 +63715,7 @@ mod tests {
     }
 
     /// `list.float_len(l)` lowers to a single `getfield_gc_i(l,
-    /// float_items.len)` (mirrors `int_len`, addressing the Float block).
+    /// length)` (mirrors `int_len`, addressing the Float block).
     #[test]
     fn handle_list_call_float_len_lowers_to_len_field() {
         let config = GraphTransformConfig::default();
@@ -63588,7 +63745,7 @@ mod tests {
                 base, field, ty, ..
             } => {
                 assert_eq!(base, &l);
-                assert_eq!(field.name, "float_items.len");
+                assert_eq!(field.name, "length");
                 assert!(matches!(ty, ValueType::Int));
             }
             other => panic!("expected FieldRead, got {other:?}"),

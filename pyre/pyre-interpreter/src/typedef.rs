@@ -1150,6 +1150,138 @@ pub fn init_subclass_ranges() {
     });
 }
 
+/// The `shortcut_*` attributes of one builtin class
+/// (`typedef.py use_special_method_shortcut`): the class table that extends
+/// [`pyre_object::pyobject::SpecialMethodShortcuts`] with the methods.
+#[repr(C)]
+#[majit_macros::jit_immutable_fields("super_", "shortcut_next")]
+pub struct RootShortcuts {
+    pub super_: pyre_object::pyobject::SpecialMethodShortcuts,
+    pub shortcut_next: unsafe fn(PyObjectRef) -> crate::PyResult,
+}
+
+#[expect(non_upper_case_globals, reason = "rclass getgcflavor marker")]
+pub const _alloc_flavor_RootShortcuts: &str = "raw";
+
+// Safety: a class table is written once, by its static initialiser, and every
+// word of it names a static or a function.
+unsafe impl Sync for RootShortcuts {}
+
+/// The shortcut table of `w_obj`'s class, null for a class that has none.
+///
+/// # Safety
+/// `w_obj` must be a valid non-null `PyObjectRef`.
+#[majit_macros::always_inline]
+pub(crate) unsafe fn shortcuts_of(w_obj: PyObjectRef) -> *const RootShortcuts {
+    unsafe {
+        pyre_object::pyobject::get_shortcuts(&*crate::objspace::descroperation::rpy_type_of(w_obj))
+            as *const RootShortcuts
+    }
+}
+
+/// One module per builtin class with a `__next__`: the method
+/// `gateway.py interp2app._make_descroperation_shortcut` generates and the
+/// class table that holds it.
+macro_rules! special_method_shortcuts {
+    ($($module:ident: $ty:path => |$w_obj:ident| $next:expr;)*) => {
+        pub mod shortcuts {
+            $(pub mod $module {
+                use pyre_object::PyObjectRef;
+
+                #[inline(never)]
+                unsafe fn shortcut_next($w_obj: PyObjectRef) -> crate::PyResult {
+                    majit_ir::icf_identity!(concat!(module_path!(), "::shortcut_next"));
+                    #[allow(unused_unsafe)]
+                    unsafe { $next }
+                }
+
+                pub static VTABLE: crate::typedef::RootShortcuts = crate::typedef::RootShortcuts {
+                    super_: pyre_object::pyobject::SpecialMethodShortcuts {
+                        source_typedef: &$ty,
+                    },
+                    shortcut_next,
+                };
+                pub(in crate::typedef) const SHORTCUT_NEXT_PATH: &str =
+                    concat!(module_path!(), "::shortcut_next");
+            })*
+        }
+
+        /// `TypeDef._install_shortcuts` of every class above.
+        pub fn install_shortcuts() {
+            $(pyre_object::pyobject::set_shortcuts(&$ty, &shortcuts::$module::VTABLE.super_);)*
+        }
+
+        /// Every method of every class table, with the path of its source
+        /// function (`FunctionReprBase.call` `getfunctionptr`).
+        pub fn for_each_shortcut_function(
+            mut visit: impl FnMut(&'static str, pyre_object::lltype::FnPtrFieldFunction),
+        ) {
+            $(visit(
+                shortcuts::$module::SHORTCUT_NEXT_PATH,
+                pyre_object::lltype::FnPtrFieldFunction::of1(
+                    shortcuts::$module::VTABLE.shortcut_next,
+                ),
+            );)*
+        }
+    };
+}
+
+special_method_shortcuts! {
+    list_iter: pyre_object::LIST_ITER_TYPE => |w_obj| crate::baseobjspace::list_iter_shortcut_next(w_obj);
+    list_reverse_iter: pyre_object::LIST_REVERSE_ITER_TYPE => |w_obj| crate::baseobjspace::reverse_seq_iter_descr_next(w_obj);
+    tuple_iter: pyre_object::TUPLE_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(crate::baseobjspace::tuple_iter_descr_next(w_obj));
+    str_iter: pyre_object::iterobject::STR_ITER_TYPE => |w_obj| crate::baseobjspace::fast_unicode_iter_descr_next(w_obj);
+    str_ascii_iter: pyre_object::iterobject::STR_ASCII_ITER_TYPE => |w_obj| crate::baseobjspace::fast_unicode_iter_descr_next(w_obj);
+    bytes_iter: crate::objspace::std::iterobject::BYTES_ITER_TYPE => |w_obj| crate::baseobjspace::string_iter_descr_next(w_obj);
+    bytearray_iter: crate::objspace::std::iterobject::BYTEARRAY_ITER_TYPE => |w_obj| crate::baseobjspace::string_iter_descr_next(w_obj);
+    seq_iter: pyre_object::iterobject::SEQ_ITER_TYPE => |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj);
+    memory_iter: pyre_object::iterobject::MEMORY_ITER_TYPE => |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj);
+    array_iter: pyre_object::iterobject::ARRAY_ITER_TYPE => |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj);
+    set_iterator: pyre_object::setobject::SET_ITERATOR_TYPE => |w_obj| crate::baseobjspace::set_iter_descr_next(w_obj);
+    range_iter: pyre_object::functional::RANGE_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_general_next(w_obj));
+    range_iter_step_one: pyre_object::functional::RANGE_ITER_STEP_ONE_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_step_one_next(w_obj));
+    range_iter_one_arg: pyre_object::functional::RANGE_ITER_ONE_ARG_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_one_arg_next(w_obj));
+    long_range_iter: pyre_object::functional::LONG_RANGE_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::w_long_range_iter_next(w_obj).unwrap_or(pyre_object::PY_NULL));
+    generator: pyre_object::generator::GENERATOR_TYPE => |w_obj| crate::baseobjspace::generator_next(w_obj);
+    count: pyre_object::interp_itertools::COUNT_TYPE => |w_obj| crate::baseobjspace::count_next_w(w_obj);
+    repeat: pyre_object::interp_itertools::REPEAT_TYPE => |w_obj| crate::baseobjspace::repeat_next_w(w_obj);
+    takewhile: pyre_object::interp_itertools::TAKEWHILE_TYPE => |w_obj| crate::baseobjspace::takewhile_next_w(w_obj);
+    dropwhile: pyre_object::interp_itertools::DROPWHILE_TYPE => |w_obj| crate::baseobjspace::dropwhile_next_w(w_obj);
+    filterfalse: pyre_object::interp_itertools::FILTERFALSE_TYPE => |w_obj| crate::baseobjspace::filterfalse_next_w(w_obj);
+    islice: pyre_object::interp_itertools::ISLICE_TYPE => |w_obj| crate::baseobjspace::islice_next_w(w_obj);
+    batched: pyre_object::interp_itertools::BATCHED_TYPE => |w_obj| crate::baseobjspace::batched_next_w(w_obj);
+    product: pyre_object::interp_itertools::PRODUCT_TYPE => |w_obj| crate::baseobjspace::product_next_w(w_obj);
+    groupby: pyre_object::interp_itertools::GROUPBY_TYPE => |w_obj| crate::baseobjspace::groupby_next_w(w_obj);
+    groupby_iterator: pyre_object::interp_itertools::GROUPBY_ITERATOR_TYPE => |w_obj| crate::baseobjspace::groupby_iterator_next_w(w_obj);
+    tee_iterable: pyre_object::interp_itertools::TEE_ITERABLE_TYPE => |w_obj| crate::baseobjspace::tee_iterable_next_w(w_obj);
+    compress: pyre_object::interp_itertools::COMPRESS_TYPE => |w_obj| crate::baseobjspace::compress_next_w(w_obj);
+    starmap: pyre_object::interp_itertools::STARMAP_TYPE => |w_obj| crate::baseobjspace::starmap_next_w(w_obj);
+    accumulate: pyre_object::interp_itertools::ACCUMULATE_TYPE => |w_obj| crate::baseobjspace::accumulate_next_w(w_obj);
+    zip_longest: pyre_object::interp_itertools::ZIP_LONGEST_TYPE => |w_obj| crate::baseobjspace::zip_longest_next_w(w_obj);
+    pairwise: pyre_object::interp_itertools::PAIRWISE_TYPE => |w_obj| crate::baseobjspace::pairwise_next_w(w_obj);
+    cycle: pyre_object::interp_itertools::CYCLE_TYPE => |w_obj| crate::baseobjspace::cycle_next_w(w_obj);
+    chain: pyre_object::interp_itertools::CHAIN_TYPE => |w_obj| crate::baseobjspace::chain_next_w(w_obj);
+    combinations: pyre_object::interp_itertools::COMBINATIONS_TYPE => |w_obj| crate::baseobjspace::combinations_descr_next(w_obj);
+    combinations_with_replacement: pyre_object::interp_itertools::COMBINATIONS_WITH_REPLACEMENT_TYPE => |w_obj| crate::baseobjspace::combinations_with_replacement_descr_next(w_obj);
+    permutations: pyre_object::interp_itertools::PERMUTATIONS_TYPE => |w_obj| crate::baseobjspace::permutations_descr_next(w_obj);
+    filter: pyre_object::functional::FILTER_TYPE => |w_obj| crate::baseobjspace::filter_next_w(w_obj);
+    map: pyre_object::functional::MAP_TYPE => |w_obj| crate::baseobjspace::map_next_w(w_obj);
+    zip: pyre_object::functional::ZIP_TYPE => |w_obj| crate::baseobjspace::zip_next_w(w_obj);
+    dict_keyiterator: pyre_object::dictmultiobject::DICT_KEYITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    dict_valueiterator: pyre_object::dictmultiobject::DICT_VALUEITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    dict_itemiterator: pyre_object::dictmultiobject::DICT_ITEMITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    dict_reversekeyiterator: pyre_object::dictmultiobject::DICT_REVERSEKEYITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    dict_reversevalueiterator: pyre_object::dictmultiobject::DICT_REVERSEVALUEITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    dict_reverseitemiterator: pyre_object::dictmultiobject::DICT_REVERSEITEMITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    callable_iterator: pyre_object::operation::CALLABLE_ITERATOR_TYPE => |w_obj| crate::baseobjspace::callable_iter_descr_next(w_obj);
+    enumerate: pyre_object::functional::ENUMERATE_TYPE => |w_obj| crate::baseobjspace::enumerate_descr_next(w_obj);
+    reversed: pyre_object::functional::REVERSED_TYPE => |w_obj| crate::baseobjspace::reversed_descr_next(w_obj);
+    sre_scanner: pyre_object::interp_sre::SRE_SCANNER_TYPE => |w_obj| crate::module::_sre::interp_sre::sre_scanner_next(w_obj);
+    unpack_iter: crate::module::r#struct::unpack_iter::UNPACKITER_TYPE => |w_obj| crate::baseobjspace::unpack_iter_descr_next(w_obj);
+    deque_iter: crate::module::_collections::deque_iter::DEQUEITER_TYPE => |w_obj| crate::module::_collections::deque_iter_descr_next(w_obj);
+    deque_rev_iter: crate::module::_collections::deque_rev_iter::DEQUEREVITER_TYPE => |w_obj| crate::module::_collections::deque_rev_iter_descr_next(w_obj);
+}
+
 /// Initialize the type registry with all builtin types.
 ///
 /// PyPy: each W_XxxObject.typedef = TypeDef("xxx", ...) is set at
@@ -1159,6 +1291,7 @@ pub fn init_subclass_ranges() {
 pub fn init_typeobjects() {
     crate::runtime_ops::register_sandbox_stub_publisher();
     crate::objspace::descroperation::init_interned_binop_names();
+    install_shortcuts();
     // The object-space store site can see that a `locals_cells_stack_w` array
     // has already moved, but not who still points at it; this crate owns the
     // frame chain, so it supplies the holder scan.
@@ -4209,18 +4342,21 @@ fn new_typeobject_with_base_and_layout(
 /// `W_TypeObject.__init__` for [`new_typeobject_with_metatype_and_layout`]:
 /// everything up to, but not including, `W_TypeObject.ready`.
 ///
+/// When `w_bases` is non-null the caller computes the MRO over that tuple.
 /// Returns null when an allocation failed.
 fn init_typeobject_with_metatype_and_layout(
     name: &str,
     init: impl FnOnce(PyObjectRef),
     base: PyObjectRef,
+    w_bases: PyObjectRef,
+    force_new_layout: bool,
     layout_pytype: *const PyType,
     w_metatype: PyObjectRef,
     overridetypedef: *const pyre_object::typedef::TypeDef,
     method_descriptor: bool,
 ) -> PyObjectRef {
     let _roots = pyre_object::gc_roots::push_roots();
-    let param_base = pyre_object::gc_roots::pin_roots(&[base, w_metatype]);
+    let param_base = pyre_object::gc_roots::pin_roots(&[base, w_metatype, w_bases]);
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
     let ns = pyre_object::w_dict_new_nonmoving();
     let _ = pyre_object::gc_roots::pin_root(ns);
@@ -4262,7 +4398,11 @@ fn init_typeobject_with_metatype_and_layout(
         let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
         unsafe { stamp_method_owners(ns, owner) };
     }
-    let bases = w_tuple_new(vec![pyre_object::gc_roots::shadow_stack_get(param_base)]);
+    let bases = if pyre_object::gc_roots::shadow_stack_get(param_base + 2).is_null() {
+        w_tuple_new(vec![pyre_object::gc_roots::shadow_stack_get(param_base)])
+    } else {
+        pyre_object::gc_roots::shadow_stack_get(param_base + 2)
+    };
     let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
     // The type object it allocates is what the namespace has to survive: the
     // word handed over is stored in the new type, but this frame's copy is
@@ -4317,17 +4457,26 @@ fn init_typeobject_with_metatype_and_layout(
             // base's layout plus that slot rather than an instance layout of
             // its own -- everything else is inherited, not re-derived from
             // the namespace.
-            match crate::type_methods::base_owes_dict_backing(
+            // `create_all_slots` mints a layout for `force_new_layout` too: a C
+            // type with fields of its own must not share the layout of its base,
+            // or `find_best_base` could prefer a base without those fields.
+            let owes_dict = crate::type_methods::base_owes_dict_backing(
                 pyre_object::gc_roots::shadow_stack_get(param_base),
-            ) {
-                false => parent_layout,
-                true => pyre_object::typeobject::leak_layout(pyre_object::typeobject::Layout {
+            );
+            if !owes_dict && !force_new_layout {
+                parent_layout
+            } else {
+                pyre_object::typeobject::leak_layout(pyre_object::typeobject::Layout {
                     typedef: (*parent_layout).typedef,
-                    nslots: (*parent_layout).nslots + 1,
-                    newslotnames: vec![crate::type_methods::DICT_DATA_SLOT.to_string()],
+                    nslots: (*parent_layout).nslots + if owes_dict { 1u32 } else { 0 },
+                    newslotnames: if owes_dict {
+                        vec![crate::type_methods::DICT_DATA_SLOT.to_string()]
+                    } else {
+                        vec![]
+                    },
                     base_layout: parent_layout,
                     dict_data_slot: pyre_object::typeobject::DICT_DATA_SLOT_UNRESOLVED,
-                }),
+                })
             }
         } else {
             pyre_object::typeobject::leak_layout(pyre_object::typeobject::Layout {
@@ -4353,22 +4502,35 @@ fn init_typeobject_with_metatype_and_layout(
             pyre_object::gc_roots::shadow_stack_get(type_slot),
             has_weakref || base_weakrefable,
         );
+        if !pyre_object::gc_roots::shadow_stack_get(param_base + 2).is_null() {
+            crate::call::copy_flags_from_bases(
+                pyre_object::gc_roots::shadow_stack_get(type_slot),
+                pyre_object::gc_roots::shadow_stack_get(param_base + 2),
+            );
+            pyre_object::typeobject::inherit_flag_map_or_seq(
+                pyre_object::gc_roots::shadow_stack_get(type_slot),
+                pyre_object::gc_roots::shadow_stack_get(param_base + 2),
+            );
+        }
         // typeobject.py `W_TypeObject.__init__`: layout → hasdict → terminator.
         crate::objspace::std::mapdict::install_type_terminator(
             pyre_object::gc_roots::shadow_stack_get(type_slot),
         );
     }
 
-    // MRO = [self] + base_mro
-    let base_mro = unsafe { w_type_get_mro(pyre_object::gc_roots::shadow_stack_get(param_base)) };
-    let mut mro = vec![pyre_object::gc_roots::shadow_stack_get(type_slot)];
-    if !base_mro.is_null() {
-        mro.extend_from_slice(unsafe { (*base_mro).as_slice() });
-    } else {
-        mro.push(pyre_object::gc_roots::shadow_stack_get(param_base));
-    }
-    if !unsafe { w_type_set_mro(pyre_object::gc_roots::shadow_stack_get(type_slot), mro) } {
-        return PY_NULL;
+    // MRO = [self] + base_mro. A non-null `w_bases` leaves this to the caller.
+    if pyre_object::gc_roots::shadow_stack_get(param_base + 2).is_null() {
+        let base_mro =
+            unsafe { w_type_get_mro(pyre_object::gc_roots::shadow_stack_get(param_base)) };
+        let mut mro = vec![pyre_object::gc_roots::shadow_stack_get(type_slot)];
+        if !base_mro.is_null() {
+            mro.extend_from_slice(unsafe { (*base_mro).as_slice() });
+        } else {
+            mro.push(pyre_object::gc_roots::shadow_stack_get(param_base));
+        }
+        if !unsafe { w_type_set_mro(pyre_object::gc_roots::shadow_stack_get(type_slot), mro) } {
+            return PY_NULL;
+        }
     }
     let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
     unsafe { stamp_new_descr_self(ns, pyre_object::gc_roots::shadow_stack_get(type_slot)) };
@@ -4393,6 +4555,8 @@ fn new_typeobject_with_metatype_and_layout(
         name,
         init,
         base,
+        PY_NULL,
+        false,
         layout_pytype,
         w_metatype,
         overridetypedef,
@@ -4641,29 +4805,47 @@ pub fn mark_cpython_static_extension_type(type_obj: PyObjectRef) {
 ///
 /// The type is not registered with its base yet: the caller writes the
 /// remaining flags and then calls `w_type_ready`, as `_type_realize` runs
-/// `W_PyCTypeObject.__init__` before `ready()`.
+/// `W_PyCTypeObject.__init__` before `ready()`. `compute_mro` over all of
+/// `bases_w` runs here.
 pub fn init_builtin_type_with_metatype(
     name: &str,
     init: impl FnOnce(PyObjectRef),
     base: PyObjectRef,
+    w_bases: PyObjectRef,
+    force_new_layout: bool,
     layout_pytype: *const PyType,
     w_metatype: PyObjectRef,
-) -> PyObjectRef {
+) -> Result<PyObjectRef, crate::PyError> {
+    debug_assert!(!w_bases.is_null() && unsafe { pyre_object::is_tuple(w_bases) });
     let parent_layout = unsafe { pyre_object::w_type_get_layout_ptr(base) };
     let overridetypedef = if parent_layout.is_null() {
         std::ptr::null()
     } else {
         unsafe { (*parent_layout).typedef }
     };
-    init_typeobject_with_metatype_and_layout(
+    let w_type = init_typeobject_with_metatype_and_layout(
         name,
         init,
         base,
+        w_bases,
+        force_new_layout,
         layout_pytype,
         w_metatype,
         overridetypedef,
         false,
-    )
+    );
+    if w_type.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    unsafe {
+        crate::baseobjspace::compute_and_set_mro(pyre_object::gc_roots::shadow_stack_get(
+            type_slot,
+        ))?;
+    }
+    Ok(pyre_object::gc_roots::shadow_stack_get(type_slot))
 }
 
 /// `intobject.py` `_new_baseint` for the shapes this trace records.
@@ -17835,8 +18017,20 @@ fn type_set_bases(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         // acceptable-as-base check and checks every secondary base for a
         // conflicting layout before comparing the two complete layouts.
         let saved_bases = pyre_object::typeobject::w_type_get_bases(w_type);
-        let w_oldbestbase = crate::call::check_and_find_best_base(saved_bases)?;
-        let w_newbestbase = crate::call::check_and_find_best_base(w_value)?;
+        // PyPy's `saved_bases_w`, `newbases_w`, and `temp` list keep every
+        // rollback value GC-visible while custom mro() methods execute.
+        let _mro_roots = pyre_object::gc_roots::push_roots();
+        let w_type_root = pyre_object::gc_roots::pin_roots(&[w_type, saved_bases, w_value]);
+        let saved_bases_root = w_type_root + 1;
+        let new_bases_root = w_type_root + 2;
+        let w_oldbestbase = crate::call::check_and_find_best_base(
+            pyre_object::gc_roots::shadow_stack_get(saved_bases_root),
+        )?;
+        let oldbestbase_root = pyre_object::gc_roots::pin_roots(&[w_oldbestbase]);
+        let w_newbestbase = crate::call::check_and_find_best_base(
+            pyre_object::gc_roots::shadow_stack_get(new_bases_root),
+        )?;
+        let w_oldbestbase = pyre_object::gc_roots::shadow_stack_get(oldbestbase_root);
         let layouts_match = pyre_object::typeobject::Layout::expands_equal(
             pyre_object::w_type_get_layout_ptr(w_oldbestbase),
             pyre_object::w_type_get_hasdict(w_oldbestbase),
@@ -17852,12 +18046,6 @@ fn type_set_bases(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
                 pyre_object::w_type_get_name(w_oldbestbase),
             )));
         }
-        // PyPy's `saved_bases_w`, `newbases_w`, and `temp` list keep every
-        // rollback value GC-visible while custom mro() methods execute.
-        let _mro_roots = pyre_object::gc_roots::push_roots();
-        let w_type_root = pyre_object::gc_roots::pin_roots(&[w_type, saved_bases, w_value]);
-        let saved_bases_root = w_type_root + 1;
-        let new_bases_root = w_type_root + 2;
         // Invalidate the method cache of w_type and every subclass before the
         // hierarchy changes (typeobject.py `w_type.mutated(None)`).
         let w_type = pyre_object::gc_roots::shadow_stack_get(w_type_root);
@@ -26574,8 +26762,8 @@ fn float_descr_as_integer_ratio(args: &[PyObjectRef]) -> Result<PyObjectRef, cra
     // Boxing `numer` collects.
     let denom = RBigIntGcRoot::new(denom);
     let to_pyint = |b: BigInt| {
-        if pyre_object::jit_bigint_to_i64_fits(&b) != 0 {
-            pyre_object::w_int_new(pyre_object::jit_bigint_to_i64_value(&b))
+        if majit_rlib::rbigint::jit_bigint_to_i64_fits(&b) != 0 {
+            pyre_object::w_int_new(majit_rlib::rbigint::jit_bigint_to_i64_value(&b))
         } else {
             pyre_object::w_long_new(b)
         }
@@ -26681,9 +26869,9 @@ pub fn float_to_pyint(v: f64, mode: FloatToIntMode) -> Result<PyObjectRef, crate
     }
     use num_traits::FromPrimitive;
     let big = BigInt::from_f64(reduced).expect("finite already checked");
-    if pyre_object::jit_bigint_to_i64_fits(&big) != 0 {
+    if majit_rlib::rbigint::jit_bigint_to_i64_fits(&big) != 0 {
         Ok(pyre_object::w_int_new(
-            pyre_object::jit_bigint_to_i64_value(&big),
+            majit_rlib::rbigint::jit_bigint_to_i64_value(&big),
         ))
     } else {
         Ok(pyre_object::w_long_new(big))
@@ -29841,7 +30029,11 @@ fn bytes_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
             };
             out.extend_from_slice(unsafe { pyre_object::bytesobject::bytes_like_data(src) });
         }
-        Ok(new_bytes_like(recv(), &out))
+        if unsafe { pyre_object::bytearrayobject::is_bytearray(recv()) } {
+            Ok(pyre_object::bytearrayobject::w_bytearray_from_bytes(&out))
+        } else {
+            unsafe { crate::builtins::newbytes_collecting(&out) }
+        }
     })();
     if acquired_export {
         unsafe { crate::builtins::buffer_export_decref(recv()) };
@@ -31600,7 +31792,9 @@ pub(crate) fn descr_decode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
         _ => "strict".to_string(),
     };
     let s = decode_bytes_to_wtf8(&data, &encoding, &errors)?;
-    Ok(pyre_object::w_str_from_wtf8_managed(s))
+    crate::runtime_ops::obj_or_memory_error(unsafe {
+        pyre_object::w_str_from_wtf8_managed_collecting(s)
+    })
 }
 
 /// `unicode_check_encoding_errors` — the name check `PyUnicode_Decode` runs
@@ -31811,7 +32005,7 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
                 "strict"
             };
             let encoded = crate::type_methods::encode_object(arg, encoding, errors)?;
-            return Ok(pyre_object::bytesobject::w_bytes_from_bytes(&encoded));
+            return crate::builtins::newbytes_collecting(&encoded);
         }
         if has_codec {
             let which = if w_encoding.is_some() {
@@ -31862,12 +32056,14 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
             if !pyre_object::bytesobject::bytes_length_fits(count) {
                 return Err(crate::PyError::overflow_error("byte string is too large"));
             }
-            // The block is the only copy: `w_bytes_from_bytes` would allocate
-            // a second one of the same size, and it ends the process rather
-            // than raising when that one cannot be met.
-            let block = pyre_object::bytesobject::try_alloc_bytes_block_zeroed(count)
-                .ok_or_else(crate::builtins::reservation_failed)?;
-            return Ok(pyre_object::bytesobject::w_bytes_from_block(block));
+            // newbytesdata_w_tail: `'\0' * count` is `LLHelpers.ll_char_mul`.
+            let block = pyre_object::lowlevel_string::jit_ll_char_mul(0, count as i64);
+            if block.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            return crate::runtime_ops::fresh_alloc_or_memory_error!(
+                pyre_object::bytesobject::w_bytes_from_block(block)
+            );
         }
         // `_convert_from_buffer_or_iterable`: acquire a read-only buffer
         // before trying the iterable path.  This includes Python 3.14's
@@ -31878,7 +32074,7 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
             crate::baseobjspace::full_ro_buffer_bytes(arg)
                 .map(|buffer| buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes)))?
         {
-            return Ok(new_bytes_like(_cls_root.get(cls_slot), &data));
+            return crate::builtins::newbytes_collecting(&data);
         }
     }
     // `_from_byte_sequence_loop`: iterate the source, coercing each element
@@ -31914,7 +32110,7 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
                 }
             }
         }
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(&buf))
+        crate::builtins::newbytes_collecting(&buf)
     }
 }
 

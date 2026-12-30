@@ -327,9 +327,14 @@ pub fn call_external_function<R>(f: impl FnOnce() -> R) -> (R, i32) {
 }
 
 /// `interp_has_threads` (`pylifecycle.c`): a non-daemon thread started
-/// through `start_joinable_thread` that `_shutdown` has not joined yet.
+/// through `start_joinable_thread` is still running. Only `_shutdown` empties
+/// the list, and nothing calls it when `threading` was never imported, so a
+/// finished handle found here does not count.
 pub fn has_shutdown_handles() -> bool {
-    !SHUTDOWN_HANDLES.lock().is_empty()
+    SHUTDOWN_HANDLES.lock().iter().any(|&handle| {
+        W_ThreadHandle::from_obj(handle as PyObjectRef)
+            .is_some_and(|handle| !lock_state(&handle.state).done)
+    })
 }
 
 pub fn set_finalizing() {
@@ -2154,12 +2159,48 @@ fn get_native_id() -> i64 {
     current_ident()
 }
 
-fn new_lock(_: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+#[crate::pyre_function]
+fn new_lock() -> Result<PyObjectRef, crate::PyError> {
     Ok(W_Lock::allocate_stable(W_Lock::default()))
 }
 
-fn make_thread_handle(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let ident = unsafe { w_int_get_value(args[0]) };
+#[crate::pyre_function]
+fn _count() -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_int_new(THREAD_COUNT.load(Ordering::SeqCst)))
+}
+
+#[crate::pyre_function]
+fn _is_main_interpreter() -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(true))
+}
+
+#[crate::pyre_function]
+fn daemon_threads_allowed() -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(true))
+}
+
+#[crate::pyre_function]
+fn _get_main_thread_ident() -> Result<PyObjectRef, crate::PyError> {
+    let ident = MAIN_THREAD_IDENT.load(Ordering::Acquire);
+    Ok(w_int_new(if ident == 0 { current_ident() } else { ident }))
+}
+
+#[crate::pyre_function]
+fn make_thread_handle(ident: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { crate::baseobjspace::isinstance_int_w(ident) } {
+        return Err(crate::PyError::type_error("ident must be an integer"));
+    }
+    // An ident is read as an unsigned long long: a negative one is out of
+    // range (`OverflowError`), where `uint_w` raises `ValueError`.
+    let ident = crate::baseobjspace::uint_w(ident).map_err(|err| match err.kind {
+        crate::PyErrorKind::ValueError => {
+            crate::PyError::overflow_error("can't convert negative int to unsigned")
+        }
+        crate::PyErrorKind::OverflowError => {
+            crate::PyError::overflow_error("int too big to convert")
+        }
+        _ => err,
+    })? as i64;
     let obj = W_ThreadHandle::allocate_stable(W_ThreadHandle::default());
     W_ThreadHandle::from_obj(obj).unwrap().start(ident)?;
     Ok(obj)
@@ -2559,80 +2600,78 @@ fn spawn_thread(
     result.map_err(crate::PyError::runtime_error)
 }
 
-fn start_new_thread(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+// [3.15-spec] `thread.start_new_thread(function, args, kwargs=None, /)`
+// — positional-only (`_threadmodule.c` clinic). PyPy accepts the
+// names as keywords. Measured on python3.15t.
+#[crate::pyre_function]
+fn start_new_thread(
+    mut function: PyObjectRef,
+    mut args: PyObjectRef,
+    kwargs: Option<PyObjectRef>,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
     if is_finalizing() {
         return Err(crate::PyError::runtime_error(
             "can't create new thread at interpreter shutdown",
         ));
     }
-    // Bound scope: required `function`/`args`, optional `kwargs` (`PY_NULL`
-    // omitted).  Direct tests may pass an unpadded slice.
-    let bound = |i: usize| args.get(i).copied().filter(|value| !value.is_null());
-    let callable = bound(0)
-        .ok_or_else(|| crate::PyError::type_error("start_new_thread expected 2 or 3 arguments"))?;
-    if !crate::baseobjspace::callable_w(callable) {
+    let kwargs_present = kwargs.is_some();
+    let mut kwargs_w = kwargs.unwrap_or(pyre_object::PY_NULL);
+    if !pyre_object::with_roots!(function, args, kwargs_w => {
+        crate::baseobjspace::callable_w(function)
+    }) {
         return Err(crate::PyError::type_error("first arg must be callable"));
     }
-    let w_args = bound(1)
-        .ok_or_else(|| crate::PyError::type_error("start_new_thread expected 2 or 3 arguments"))?;
     // `is_tuple` includes `TUPLE_USER_TYPE`, so a tuple subclass is accepted
     // the way `os_thread.py start_new_thread` uses
     // `space.isinstance_w(w_args, space.w_tuple)`.
-    if unsafe { !is_tuple(w_args) } {
+    if unsafe { !is_tuple(args) } {
         return Err(crate::PyError::type_error("2nd arg must be a tuple"));
     }
-    let kwargs = bound(2);
     // `os_thread.py start_new_thread`: `space.isinstance_w(w_kwargs, space.w_dict)`.
     // `is_dict` is the exact tag; a dict subclass is a wrapper object.
-    if kwargs.is_some_and(|d| unsafe { !crate::baseobjspace::isinstance_dict_w(d) }) {
+    if kwargs_present && unsafe { !crate::baseobjspace::isinstance_dict_w(kwargs_w) } {
         return Err(crate::PyError::type_error(
             "optional 3rd arg must be a dictionary",
         ));
     }
-    Ok(w_int_new(spawn_thread(
-        callable,
-        w_args,
-        kwargs.unwrap_or(PY_NULL),
-        PY_NULL,
-    )?))
+    Ok(w_int_new(spawn_thread(function, args, kwargs_w, PY_NULL)?))
 }
 
-fn start_joinable_thread(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+#[crate::pyre_function]
+fn start_joinable_thread(
+    function: PyObjectRef,
+    #[default(w_none())] handle: PyObjectRef,
+    #[default(w_bool_from(true))] daemon: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
     if is_finalizing() {
         return Err(crate::PyError::runtime_error(
             "can't create new thread at interpreter shutdown",
         ));
     }
-    // Bound scope: `function` required; `handle=None` / `daemon=True`
-    // from `Function.defs_w`.
-    let bound = |i: usize| args.get(i).copied().filter(|value| !value.is_null());
-    let mut callable =
-        bound(0).ok_or_else(|| crate::PyError::type_error("missing function argument"))?;
-    if !crate::baseobjspace::callable_w(callable) {
-        return Err(crate::PyError::type_error("function must be callable"));
-    }
-    let requested = bound(1);
-    let has_requested = requested.is_some();
     let req_roots = pyre_object::gc_roots::push_roots();
-    let req_slot = req_roots.pin_roots(&[requested.unwrap_or(PY_NULL)]);
-    let daemon = match bound(2) {
-        Some(value) => pyre_object::with_roots!(callable => crate::baseobjspace::is_true(value))?,
-        None => false,
-    };
-    let requested = has_requested.then(|| req_roots.get(req_slot));
-    let handle = match requested {
-        Some(obj) if unsafe { !is_none(obj) } => {
-            if W_ThreadHandle::from_obj(obj).is_none() {
-                return Err(crate::PyError::type_error("handle must be a _ThreadHandle"));
-            }
-            obj
+    let req_slot = req_roots.pin_roots(&[function, handle]);
+    let daemon = crate::baseobjspace::is_true(daemon)?;
+    if !crate::baseobjspace::callable_w(req_roots.get(req_slot)) {
+        return Err(crate::PyError::type_error(
+            "thread function must be callable",
+        ));
+    }
+    let requested = req_roots.get(req_slot + 1);
+    let handle = if unsafe { !is_none(requested) } {
+        if W_ThreadHandle::from_obj(requested).is_none() {
+            return Err(crate::PyError::type_error(
+                "'handle' must be a _ThreadHandle",
+            ));
         }
-        _ => W_ThreadHandle::allocate_stable(W_ThreadHandle::default()),
+        requested
+    } else {
+        W_ThreadHandle::allocate_stable(W_ThreadHandle::default())
     };
     if let Some(handle_obj) = W_ThreadHandle::from_obj(handle) {
         lock_state(&handle_obj.state).daemon = daemon;
     }
-    let spawn_base = req_roots.pin_roots(&[handle, callable]);
+    let spawn_base = req_roots.pin_roots(&[handle, req_roots.get(req_slot)]);
     spawn_thread(
         req_roots.get(spawn_base + 1),
         PY_NULL,
@@ -2646,7 +2685,8 @@ fn start_joinable_thread(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     Ok(handle)
 }
 
-fn shutdown_threads(_: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+#[crate::pyre_function]
+fn shutdown_threads() -> Result<PyObjectRef, crate::PyError> {
     // CPython `thread_shutdown` and PyPy's bootstrapper shutdown both include
     // non-daemon threads started by a thread which is itself being joined.
     // Drain repeatedly because joining one snapshot may publish another.
@@ -2664,14 +2704,10 @@ fn shutdown_threads(_: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     Ok(w_none())
 }
 
-fn stack_size(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() > 1 {
-        return Err(crate::PyError::type_error(
-            "stack_size() takes at most 1 argument",
-        ));
-    }
+#[crate::pyre_function]
+fn stack_size(size: Option<PyObjectRef>, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
     let old = STACK_SIZE.load(Ordering::Relaxed);
-    if let Some(&arg) = args.first() {
+    if let Some(arg) = size {
         // `@unwrap_spec(size=int)` (os_thread.py) unwraps through
         // `space.int_w`, which rejects a non-integer instead of reading its
         // payload word as one.
@@ -2686,17 +2722,16 @@ fn stack_size(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     Ok(w_int_new(old as i64))
 }
 
-fn interrupt_main(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() > 1 {
-        return Err(crate::PyError::type_error(
-            "interrupt_main() takes at most 1 argument",
-        ));
-    }
+#[crate::pyre_function]
+fn interrupt_main(
+    signum: Option<PyObjectRef>,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
     // `PyArg_ParseTuple("|i:interrupt_main")`: a non-integer is a TypeError
     // and a number too large for a C int an OverflowError, so `(1 << 32) |
     // SIGINT` does not interrupt the main thread.
-    let signum = match args.first() {
-        Some(&arg) => crate::baseobjspace::getargs_int_w(arg)?,
+    let signum = match signum {
+        Some(arg) => crate::baseobjspace::getargs_int_w(arg)?,
         #[cfg(not(target_arch = "wasm32"))]
         None => libc::SIGINT,
         #[cfg(target_arch = "wasm32")]
@@ -2722,7 +2757,7 @@ fn interrupt_main(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         ));
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if ec.is_null() || unsafe { (*ec).check_signal_action.is_none() } {
+    if ec.is_null() || unsafe { (*ec).check_signal_action.is_null() } {
         let cls = crate::builtins::lookup_exc_class("KeyboardInterrupt")
             .expect("KeyboardInterrupt must be installed");
         return Err(crate::PyError::from_type_and_value(
@@ -2875,11 +2910,9 @@ fn thread_excepthook_file(
 }
 
 /// CPython 3.14 `thread_excepthook`.
-fn thread_excepthook(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let hook_args = args
-        .first()
-        .copied()
-        .ok_or_else(|| crate::PyError::type_error("_excepthook() missing argument"))?;
+#[crate::pyre_function]
+fn thread_excepthook(args: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
+    let hook_args = args;
     let _roots = pyre_object::gc_roots::push_roots();
     let hook_args_slot = pin_root_slot(hook_args);
     let hook_args = pyre_object::gc_roots::shadow_stack_get(hook_args_slot);
@@ -2960,7 +2993,8 @@ fn thread_excepthook(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
 /// `os_thread.py:exit` — ending a thread is expressed as `SystemExit`, so the
 /// bootstrapper's normal exception path performs the same handle/count/TLS
 /// cleanup as a function which returned normally.
-fn exit_thread(_args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+#[crate::pyre_function]
+fn exit_thread() -> Result<PyObjectRef, crate::PyError> {
     let cls = crate::builtins::lookup_exc_class("SystemExit")
         .expect("SystemExit must be installed before _thread init");
     Err(crate::PyError::from_type_and_value(
@@ -2969,164 +3003,180 @@ fn exit_thread(_args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     ))
 }
 
-/// `_thread._NAME_MAXLEN` — the platform's own ceiling on a thread name and
-/// the unit it counts in: UTF-16 code units for `SetThreadDescription`,
-/// encoded bytes for `pthread_setname_np`.  Defined only where a ceiling
-/// exists: a platform without one publishes no such attribute at all, and
-/// `test_threading.test_set_name` reads that absence as "do not truncate".
+/// `_thread._get_name` / `_thread.set_name`, on the platforms that have the
+/// calls behind them.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-const NAME_MAXLEN: usize = if cfg!(windows) {
-    32_766
-} else if cfg!(target_os = "linux") {
-    15
-} else {
-    63
-};
+mod thread_name {
+    use super::*;
 
-#[cfg(windows)]
-fn current_thread_name() -> Result<PyObjectRef, crate::PyError> {
-    // An unnamed thread is reported as absent by older Windows builds;
-    // that state is reported as the empty string.
-    let units = rustpython_host_env::thread::current_thread_name_wide().unwrap_or_default();
-    Ok(pyre_object::w_str_from_wtf8_managed(
-        rustpython_wtf8::Wtf8Buf::from_wide(&units),
-    ))
-}
+    /// `_thread._NAME_MAXLEN` — the platform's own ceiling on a thread name and
+    /// the unit it counts in: UTF-16 code units for `SetThreadDescription`,
+    /// encoded bytes for `pthread_setname_np`.  Defined only where a ceiling
+    /// exists: a platform without one publishes no such attribute at all, and
+    /// `test_threading.test_set_name` reads that absence as "do not truncate".
+    pub(super) const NAME_MAXLEN: usize = if cfg!(windows) {
+        32_766
+    } else if cfg!(target_os = "linux") {
+        15
+    } else {
+        63
+    };
 
-#[cfg(windows)]
-fn set_current_thread_name(w_name: PyObjectRef) -> Result<(), crate::PyError> {
-    // Windows counts UTF-16 code units, stops at the first NUL, and
-    // truncates without splitting a surrogate pair.
-    let all: Vec<u16> = unsafe { pyre_object::w_str_get_wtf8(w_name) }
-        .encode_wide()
-        .collect();
-    let nul = all.iter().position(|&unit| unit == 0).unwrap_or(all.len());
-    let mut end = nul.min(NAME_MAXLEN);
-    if end < all.len()
-        && end > 0
-        && (0xD800..=0xDBFF).contains(&all[end - 1])
-        && (0xDC00..=0xDFFF).contains(&all[end])
-    {
-        end -= 1;
-    }
-    let wide: Vec<u16> = all[..end].iter().copied().chain([0]).collect();
-    rustpython_host_env::thread::set_current_thread_name_wide(&wide).map_err(|error| {
-        crate::PyError::os_error(format!(
-            "SetThreadDescription failed with HRESULT 0x{:08x}",
-            error.raw_os_error().unwrap_or(0) as u32
+    #[cfg(windows)]
+    fn current_thread_name() -> Result<PyObjectRef, crate::PyError> {
+        // An unnamed thread is reported as absent by older Windows builds;
+        // that state is reported as the empty string.
+        let units = rustpython_host_env::thread::current_thread_name_wide().unwrap_or_default();
+        Ok(pyre_object::w_str_from_wtf8_managed(
+            rustpython_wtf8::Wtf8Buf::from_wide(&units),
         ))
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn current_thread_name() -> Result<Vec<u8>, crate::PyError> {
-    let mut buffer = [0u8; NAME_MAXLEN + 1];
-    let status = unsafe {
-        libc::pthread_getname_np(
-            libc::pthread_self(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-        )
-    };
-    if status != 0 {
-        return Err(crate::PyError::os_error_syscall(status, PY_NULL));
     }
-    let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
-    Ok(buffer[..len].to_vec())
-}
 
-#[cfg(target_os = "macos")]
-fn current_thread_name() -> Result<Vec<u8>, crate::PyError> {
-    let mut buffer = [0u8; NAME_MAXLEN + 1];
-    let status = unsafe {
-        libc::pthread_getname_np(
-            libc::pthread_self(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-        )
-    };
-    if status != 0 {
-        return Err(crate::PyError::os_error_syscall(status, PY_NULL));
-    }
-    let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
-    Ok(buffer[..len].to_vec())
-}
-
-/// The filesystem encoding of a name under the `replace` error handler, which
-/// is what `_thread.set_name` encodes with: no str can fail to encode, and a
-/// lone surrogate - which has no UTF-8 spelling - becomes `?` rather than an
-/// exception.  `threading.Thread._bootstrap_inner` guards `_set_os_name` for
-/// `OSError` alone, so a name that raised anything else would leave the thread
-/// unregistered and its `_started` event unset, hanging `Thread.start()`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn fsencode_name_replace(w_name: PyObjectRef) -> Vec<u8> {
-    let wtf8 = unsafe { pyre_object::w_str_get_wtf8(w_name) };
-    let mut encoded = Vec::with_capacity(wtf8.len());
-    let mut buffer = [0u8; 4];
-    for code_point in wtf8.code_points() {
-        match code_point.to_char() {
-            Some(ch) => encoded.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes()),
-            None => encoded.push(b'?'),
+    #[cfg(windows)]
+    fn set_current_thread_name(w_name: PyObjectRef) -> Result<(), crate::PyError> {
+        // Windows counts UTF-16 code units, stops at the first NUL, and
+        // truncates without splitting a surrogate pair.
+        let all: Vec<u16> = unsafe { pyre_object::w_str_get_wtf8(w_name) }
+            .encode_wide()
+            .collect();
+        let nul = all.iter().position(|&unit| unit == 0).unwrap_or(all.len());
+        let mut end = nul.min(NAME_MAXLEN);
+        if end < all.len()
+            && end > 0
+            && (0xD800..=0xDBFF).contains(&all[end - 1])
+            && (0xDC00..=0xDFFF).contains(&all[end])
+        {
+            end -= 1;
         }
+        let wide: Vec<u16> = all[..end].iter().copied().chain([0]).collect();
+        rustpython_host_env::thread::set_current_thread_name_wide(&wide).map_err(|error| {
+            crate::PyError::os_error(format!(
+                "SetThreadDescription failed with HRESULT 0x{:08x}",
+                error.raw_os_error().unwrap_or(0) as u32
+            ))
+        })
     }
-    encoded
-}
 
-/// `pthread_setname_np` takes the encoded name, so the ceiling counts BYTES
-/// and the cut lands wherever `NAME_MAXLEN` falls - mid-sequence included.
-/// `_get_name` decodes what the platform kept with `surrogateescape`, so a
-/// severed trailing sequence comes back as the lone surrogates spelling those
-/// bytes; backing the cut off to a character boundary would answer a different
-/// name than the one the platform holds.
-///
-/// Called through `libc` rather than `rustpython_host_env::thread`, whose
-/// setter takes a `&str` and so can express neither the lossy encoding nor a
-/// byte-exact cut; `current_thread_name` reads its counterpart the same way.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn set_current_thread_name(w_name: PyObjectRef) -> Result<(), crate::PyError> {
-    let mut encoded = fsencode_name_replace(w_name);
-    if let Some(nul) = encoded.iter().position(|&byte| byte == 0) {
-        encoded.truncate(nul);
-    }
-    encoded.truncate(NAME_MAXLEN);
-    let name = std::ffi::CString::new(encoded).expect("truncated at the first NUL above");
     #[cfg(target_os = "linux")]
-    let status = unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()) };
+    fn current_thread_name() -> Result<Vec<u8>, crate::PyError> {
+        let mut buffer = [0u8; NAME_MAXLEN + 1];
+        let status = unsafe {
+            libc::pthread_getname_np(
+                libc::pthread_self(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if status != 0 {
+            return Err(crate::PyError::os_error_syscall(status, PY_NULL));
+        }
+        let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+        Ok(buffer[..len].to_vec())
+    }
+
     #[cfg(target_os = "macos")]
-    let status = unsafe { libc::pthread_setname_np(name.as_ptr()) };
-    if status != 0 {
-        return Err(crate::PyError::os_error_syscall(status, PY_NULL));
+    fn current_thread_name() -> Result<Vec<u8>, crate::PyError> {
+        let mut buffer = [0u8; NAME_MAXLEN + 1];
+        let status = unsafe {
+            libc::pthread_getname_np(
+                libc::pthread_self(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if status != 0 {
+            return Err(crate::PyError::os_error_syscall(status, PY_NULL));
+        }
+        let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+        Ok(buffer[..len].to_vec())
     }
-    Ok(())
-}
 
-#[cfg(windows)]
-fn get_thread_name(_args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    current_thread_name()
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn get_thread_name(_args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    // `PyUnicode_DecodeFSDefault` - `surrogateescape`, so a name the platform
-    // truncated mid-sequence reads back as the lone surrogates spelling the
-    // bytes that survived.
-    Ok(crate::gateway::fsdecode_filename_bytes(
-        &current_thread_name()?,
-    ))
-}
-
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-fn set_thread_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if unsafe { !pyre_object::is_str(args[0]) } {
-        let type_name = crate::type_methods::clinic_arg_type_name(args[0]);
-        return Err(crate::PyError::type_error(format!(
-            "set_name() argument 'name' must be str, not {type_name}"
-        )));
+    /// The filesystem encoding of a name under the `replace` error handler, which
+    /// is what `_thread.set_name` encodes with: no str can fail to encode, and a
+    /// lone surrogate - which has no UTF-8 spelling - becomes `?` rather than an
+    /// exception.  `threading.Thread._bootstrap_inner` guards `_set_os_name` for
+    /// `OSError` alone, so a name that raised anything else would leave the thread
+    /// unregistered and its `_started` event unset, hanging `Thread.start()`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn fsencode_name_replace(w_name: PyObjectRef) -> Vec<u8> {
+        let wtf8 = unsafe { pyre_object::w_str_get_wtf8(w_name) };
+        let mut encoded = Vec::with_capacity(wtf8.len());
+        let mut buffer = [0u8; 4];
+        for code_point in wtf8.code_points() {
+            match code_point.to_char() {
+                Some(ch) => encoded.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes()),
+                None => encoded.push(b'?'),
+            }
+        }
+        encoded
     }
-    // Both hosts take the string object itself: each counts the ceiling in its
-    // own unit and encodes for its own call.
-    set_current_thread_name(args[0])?;
-    Ok(w_none())
+
+    /// `pthread_setname_np` takes the encoded name, so the ceiling counts BYTES
+    /// and the cut lands wherever `NAME_MAXLEN` falls - mid-sequence included.
+    /// `_get_name` decodes what the platform kept with `surrogateescape`, so a
+    /// severed trailing sequence comes back as the lone surrogates spelling those
+    /// bytes; backing the cut off to a character boundary would answer a different
+    /// name than the one the platform holds.
+    ///
+    /// Called through `libc` rather than `rustpython_host_env::thread`, whose
+    /// setter takes a `&str` and so can express neither the lossy encoding nor a
+    /// byte-exact cut; `current_thread_name` reads its counterpart the same way.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn set_current_thread_name(w_name: PyObjectRef) -> Result<(), crate::PyError> {
+        let mut encoded = fsencode_name_replace(w_name);
+        if let Some(nul) = encoded.iter().position(|&byte| byte == 0) {
+            encoded.truncate(nul);
+        }
+        encoded.truncate(NAME_MAXLEN);
+        let name = std::ffi::CString::new(encoded).expect("truncated at the first NUL above");
+        #[cfg(target_os = "linux")]
+        let status = unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()) };
+        #[cfg(target_os = "macos")]
+        let status = unsafe { libc::pthread_setname_np(name.as_ptr()) };
+        if status != 0 {
+            return Err(crate::PyError::os_error_syscall(status, PY_NULL));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[crate::pyre_function]
+    pub(super) fn get_thread_name() -> Result<PyObjectRef, crate::PyError> {
+        current_thread_name()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[crate::pyre_function]
+    pub(super) fn get_thread_name() -> Result<PyObjectRef, crate::PyError> {
+        // `PyUnicode_DecodeFSDefault` - `surrogateescape`, so a name the platform
+        // truncated mid-sequence reads back as the lone surrogates spelling the
+        // bytes that survived.
+        Ok(crate::gateway::fsdecode_filename_bytes(
+            &current_thread_name()?,
+        ))
+    }
+
+    #[crate::pyre_function]
+    pub(super) fn set_thread_name(name: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+        if unsafe { !pyre_object::is_str(name) } {
+            let type_name = crate::type_methods::clinic_arg_type_name(name);
+            return Err(crate::PyError::type_error(format!(
+                "set_name() argument 'name' must be str, not {type_name}"
+            )));
+        }
+        // Both hosts take the string object itself: each counts the ceiling in its
+        // own unit and encodes for its own call.
+        set_current_thread_name(name)?;
+        Ok(w_none())
+    }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module__thread__thread_name.rs"
+        ));
+    }
 }
 
 crate::py_module! {
@@ -3160,63 +3210,26 @@ crate::py_module! {
                                .unwrap_or_else(crate::typedef::w_object),
     },
     interp2app: {
-        "get_ident"     => get_ident,
-        "get_native_id" => get_native_id,
-    },
-    functions: {
-        "allocate_lock"          / 0 = new_lock,
-        "allocate"               / 0 = new_lock,
-        "_make_thread_handle"    / 1 = make_thread_handle,
-        "_count"                 / 0 = |_| Ok(w_int_new(THREAD_COUNT.load(Ordering::SeqCst))),
-        "_is_main_interpreter"   / 0 = |_| Ok(w_bool_from(true)),
-        "daemon_threads_allowed" / 0 = |_| Ok(w_bool_from(true)),
-        "_shutdown"              / 0 = shutdown_threads,
-        "stack_size"             / * = stack_size,
-        "interrupt_main"         / * = interrupt_main,
-        "exit"                   / 0 = exit_thread,
-        "exit_thread"            / 0 = exit_thread,
-        "_excepthook"            / 1 = thread_excepthook,
-        "_get_main_thread_ident" / 0 = |_| {
-            let ident = MAIN_THREAD_IDENT.load(Ordering::Acquire);
-            Ok(w_int_new(if ident == 0 {
-                current_ident()
-            } else {
-                ident
-            }))
-        },
-        "start_joinable_thread"  / * = start_joinable_thread; crate::Signature::new(vec!["function", "handle", "daemon"], None, None, 0, 0),
-        // [3.15-spec] `thread.start_new_thread(function, args, kwargs=None, /)`
-        // — positional-only (`_threadmodule.c` clinic). PyPy accepts the
-        // names as keywords. Measured on python3.15t.
-        "start_new_thread"       / * = start_new_thread; crate::Signature::new(vec!["function", "args", "kwargs"], None, None, 0, 3),
-        "start_new"              / * = start_new_thread; crate::Signature::new(vec!["function", "args", "kwargs"], None, None, 0, 3),
+        "get_ident"              => get_ident,
+        "get_native_id"          => get_native_id,
+        "allocate_lock"          => new_lock,
+        "allocate"               => new_lock,
+        "_make_thread_handle"    => make_thread_handle,
+        "_count"                 => _count,
+        "_is_main_interpreter"   => _is_main_interpreter,
+        "daemon_threads_allowed" => daemon_threads_allowed,
+        "_shutdown"              => shutdown_threads,
+        "stack_size"             => stack_size,
+        "interrupt_main"         => interrupt_main,
+        "exit"                   => exit_thread,
+        "exit_thread"            => exit_thread,
+        "_excepthook"            => thread_excepthook,
+        "_get_main_thread_ident" => _get_main_thread_ident,
+        "start_joinable_thread"  => start_joinable_thread,
+        "start_new_thread"       => start_new_thread,
+        "start_new"              => start_new_thread,
     },
     extra_init: |ns| {
-        // `start_joinable_thread($module, /, function, handle=None, daemon=True)`:
-        // function/handle/daemon are positional-or-keyword; trailing defaults
-        // live on `Function.defs_w` (`interp2app._getdefaults`).
-        if let Some(mut function) =
-            pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "start_joinable_thread") })
-        {
-            function = pyre_object::with_roots!(ns => {
-                crate::gateway::function_set_positional_defaults(
-                    function,
-                    &[pyre_object::w_none(), pyre_object::w_bool_from(true)],
-                )
-            });
-            crate::__pyre_store!(ns, "start_joinable_thread", function);
-        }
-        // extra_init's `ns` is a copy of the outer pin; publish it into the
-        // same `_root_scope` so the collecting defaults helper cannot move it.
-        let extra_ns_slot = pyre_object::gc_roots::shadow_stack_len();
-        ns = pyre_object::gc_roots::pin_root(ns);
-        for name in ["start_new_thread", "start_new"] {
-            if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, name) }) {
-                function = crate::gateway::function_set_null_positional_defaults(function, 1);
-                ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);
-                crate::__pyre_store!(ns, name, function);
-            }
-        }
         // `os_lock.py Lock.typedef` binds the obsolete synonyms to the same
         // `interp2app(Lock.descr_lock_*)`, which `GatewayCache` wraps once, so
         // `acquire_lock` is the very function object `acquire` is.
@@ -3256,14 +3269,14 @@ crate::py_module! {
         // name the platform never stored.
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
-            crate::__pyre_store!(ns, "_NAME_MAXLEN", w_int_new(NAME_MAXLEN as i64));
+            crate::__pyre_store!(ns, "_NAME_MAXLEN", w_int_new(thread_name::NAME_MAXLEN as i64));
             crate::__pyre_store!(ns, "_get_name", crate::gateway::with_module(
                     "_thread",
-                    crate::py_module_fn!("_get_name", 0, get_thread_name),
+                    crate::interp2app!("_get_name", thread_name::get_thread_name),
                 ));
             crate::__pyre_store!(ns, "set_name", crate::gateway::with_module(
                     "_thread",
-                    crate::py_module_fn!("set_name", 1, set_thread_name),
+                    crate::interp2app!("set_name", thread_name::set_thread_name),
                 ));
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

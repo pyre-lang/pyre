@@ -2075,6 +2075,9 @@ fn field_spelling_lltype(
         {
             return crate::translator::rtyper::lltypesystem::rffi::VOIDPP.clone();
         }
+        if let Some(array) = raw_number_array_ptr_lltype(spelling) {
+            return array;
+        }
         if pointee == "i8" && (spelling.starts_with("*const ") || parent_gckind == GcKind::Raw) {
             return LowLevelType::Address;
         }
@@ -2145,6 +2148,21 @@ fn field_spelling_lltype(
     } else {
         LowLevelType::Address
     }
+}
+
+/// `rffi.CArrayPtr(T)` of a `*mut T` / `*const T` field whose `T` is a number
+/// that [`scalar_lltype`] gives its own width: `direct_ptradd` and the load
+/// after it need the item type. The narrower integers are not listed, since
+/// `scalar_lltype` widens them to a word. A `&T` field is not an array.
+pub(crate) fn raw_number_array_ptr_lltype(
+    spelling: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    let item = spelling
+        .strip_prefix("*mut ")
+        .or_else(|| spelling.strip_prefix("*const "))?;
+    matches!(item, "usize" | "isize" | "i64" | "u64" | "f64")
+        .then(|| scalar_lltype(item).map(crate::translator::rtyper::lltypesystem::rffi::CArrayPtr))
+        .flatten()
 }
 
 /// Whether [`field_spelling_lltype`] inlines the owner `spelling` names:
@@ -2253,7 +2271,8 @@ fn pointer_field_lltype(
     }
     // `*mut i8` in a managed owner stays the Ref erasure. `*mut u8` is
     // `rffi.py` `CCHARP` in `field_spelling_lltype` for any owner.
-    // A wider scalar pointer is the raw address word.
+    // A wider scalar pointer is the raw address word, unless
+    // `raw_number_array_ptr_lltype` took it.
     if pointee == "i8" {
         return crate::translator::rtyper::lltypesystem::lltype::GCREF.clone();
     }
@@ -2894,6 +2913,22 @@ fn flexible_gcarray_block_annotation(items_ty: &str) -> Option<SomeValue> {
             TO: PtrTarget::Array(Array::gc(item)),
         }),
     )
+}
+
+/// `SomePtr(GcArray(ITEM))` for the array id of an integer or float
+/// list storage. `GcArray` is an lltype (`lltype.py` `GcArray`,
+/// `rlist.py` `get_itemarray_lowleveltype`), so it has no ClassDef.
+fn list_items_array_ptr_annotation(root: &str) -> Option<SomeValue> {
+    use majit_jitcode::codewriter::jtransform::{LIST_FLOAT_ITEMS_ARRAY, LIST_INT_ITEMS_ARRAY};
+    let items_ty = match crate::front::typestr::peel_pointer_prefix(root)
+        .unwrap_or(root)
+        .trim()
+    {
+        LIST_INT_ITEMS_ARRAY => "[i64; 0]",
+        LIST_FLOAT_ITEMS_ARRAY => "[f64; 0]",
+        _ => return None,
+    };
+    flexible_gcarray_block_annotation(items_ty)
 }
 
 struct InternedPrebuilt {
@@ -4204,8 +4239,26 @@ impl Bookkeeper {
         None
     }
 
+    /// Nullable instance of a harvested `_alloc_flavor_ = raw` class
+    /// (`rclass.py` `getgcflavor`). Its `InstanceRepr` is a raw `Ptr`
+    /// whose kind is int (`history.py` `getkind`), the word the front
+    /// end reads for a `_copaque_` handle (`rffi.py` `COpaquePtr`).
+    fn raw_opaque_ptr_annotation(self: &Rc<Self>, pointee: &str) -> Option<SomeValue> {
+        if !self.is_raw_alloc_flavor(pointee) {
+            return None;
+        }
+        let classdef = self.classdef_for_known_struct_root(pointee)?;
+        Some(SomeValue::Instance(super::model::SomeInstance::new(
+            Some(classdef),
+            true,
+            std::collections::BTreeMap::new(),
+        )))
+    }
+
     /// Classdef-less `SomeInstance(can_be_None=True)` for a `*mut T` /
-    /// `*const T` whose pointee has no harvested owner layout.
+    /// `*const T` whose pointee has no harvested owner layout, unless
+    /// that pointee is in the raw set — then the raw class's nullable
+    /// instance (`rclass.py` `getgcflavor`).
     ///
     /// `llannotation.py` `lltype_to_annotation` of
     /// `lltype.Ptr(lltype.OpaqueType(T))` (`rffi.py` `COpaquePtr`) is
@@ -4215,15 +4268,21 @@ impl Bookkeeper {
     /// of the same undeclared spelling is already this classdef-less
     /// instance (`project_struct_field_type` Impossible pointee).
     pub fn undeclared_raw_ptr_nullable_annotation(
-        &self,
+        self: &Rc<Self>,
         class_root: &str,
     ) -> Option<super::model::SomeValue> {
-        let layouts = self.struct_layouts.borrow();
-        raw_ptr_undeclared_opaque_pointee(layouts.as_ref(), class_root)?;
-        let pointee = raw_ptr_adt_pointee(class_root)?;
-        let fields = self.struct_fields.borrow();
-        if struct_root_is_gcarray_ptr_wrapper(pointee, fields.as_deref()) {
-            return None;
+        let pointee = {
+            let layouts = self.struct_layouts.borrow();
+            raw_ptr_undeclared_opaque_pointee(layouts.as_ref(), class_root)?
+        };
+        {
+            let fields = self.struct_fields.borrow();
+            if struct_root_is_gcarray_ptr_wrapper(pointee, fields.as_deref()) {
+                return None;
+            }
+        }
+        if let Some(s) = self.raw_opaque_ptr_annotation(pointee) {
+            return Some(s);
         }
         Some(undeclared_raw_ptr_nullable_instance())
     }
@@ -5907,6 +5966,10 @@ impl Bookkeeper {
                     .insert_const(x.clone(), entry.clone());
                 Ok(entry)
             }
+            // `_abstract_ptr.__call__`.
+            ConstValue::LLInteriorPtr(_) => Err(AnnotatorError::new(format!(
+                "object with a __call__ is not RPython: {x:?}"
+            ))),
             other => Err(AnnotatorError::new(format!(
                 "Bookkeeper.getdesc({other:?}): unexpected prebuilt constant"
             ))),
@@ -7382,51 +7445,6 @@ impl Bookkeeper {
                 }
             }
         }
-        // Flattened nested storage leaves (`W_ListObject.int_items.block`)
-        // are the same `{name}.{leaf}` getfields a Vec field seeds as
-        // `{name}.len`. The nested `block` is the `_arrayfld` pointer
-        // (`SomePtr(GcArray(ITEM))`); `len` is the Signed count.
-        let nested_leaves: Vec<(String, String)> = {
-            let guard = self.struct_fields.borrow();
-            let Some(reg) = guard.as_ref() else {
-                return Ok(());
-            };
-            let mut leaves = Vec::new();
-            for row in &fields {
-                let Some(nested_rows) = reg.field_rows(&row.ty) else {
-                    continue;
-                };
-                for nested in nested_rows {
-                    if crate::front::mir::is_flattened_storage_leaf(n, &row.name, &nested.name) {
-                        leaves.push((format!("{}.{}", row.name, nested.name), nested.ty.clone()));
-                    }
-                }
-            }
-            leaves
-        };
-        for (leaf_name, leaf_ty) in nested_leaves {
-            let s_value = if leaf_name.rsplit('.').next() == Some("len") {
-                SomeValue::Integer(SomeInteger::new(true, false))
-            } else {
-                self.project_struct_field_type(&leaf_ty)
-            };
-            let mut classdef_mut = classdef.borrow_mut();
-            let attr = classdef_mut
-                .attrs
-                .entry(leaf_name.clone())
-                .or_insert_with(|| super::classdesc::Attribute::new(leaf_name.clone()));
-            let is_untyped_force_shell = matches!(
-                &attr.s_value,
-                SomeValue::Instance(inst)
-                    if inst.classdef.is_none()
-                        && !inst.can_be_none
-                        && inst.flags.is_empty()
-                        && inst.base.const_box.is_none()
-            );
-            if matches!(attr.s_value, SomeValue::Impossible) || is_untyped_force_shell {
-                attr.s_value = s_value;
-            }
-        }
         Ok(())
     }
 
@@ -8596,6 +8614,15 @@ impl Bookkeeper {
                 return crate::translator::rtyper::llannotation::lltype_to_annotation(ll);
             }
             let s_pointee = self.project_struct_field_type(pointee);
+            // The class is raw (`rclass.py` `getgcflavor`), so its repr
+            // is a raw `Ptr` whose kind is int (`history.py` `getkind`),
+            // the word the front end reads. When it is `None`, fall
+            // through to the existing classdef-less arm.
+            if matches!(s_pointee, SomeValue::Impossible)
+                && let Some(s) = self.raw_opaque_ptr_annotation(pointee)
+            {
+                return s;
+            }
             if matches!(
                 s_pointee,
                 SomeValue::Integer(_)
@@ -8985,6 +9012,12 @@ impl Bookkeeper {
             if parts.len() == 2 {
                 return self.project_struct_field_type(parts[1]);
             }
+        }
+        // The front end names a list storage by its array id
+        // (`registered_gc_ptr_class_root_with`). It is the same array as the
+        // declared wrapper below.
+        if let Some(s_ptr) = list_items_array_ptr_annotation(stripped) {
+            return s_ptr;
         }
         // `Bookkeeper.getdesc` keys on the class object: a GcArray
         // (`ItemsBlock` ↔ `object_array::ItemsBlock`) is resolved
@@ -10146,6 +10179,12 @@ impl Bookkeeper {
                 }
                 Ok(result)
             }
+            // No `ExtRegistryEntry` for `_interior_ptr`, only for `_ptr`.
+            // `callable(x)`: `SomePBC([self.getdesc(x)])`, which raises.
+            ConstValue::LLInteriorPtr(_) => Ok(SomeValue::PBC(SomePBC::new(
+                vec![self.getdesc_for_const(x)?],
+                false,
+            ))),
             ConstValue::AddressOffset(_) | ConstValue::AddressAsInt(_) => {
                 // AddressOffset.annotation() / AddressAsInt.annotation()
                 // return SomeInteger().
@@ -12700,7 +12739,7 @@ impl Drop for PositionGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::model::{SomeChar, SomeFloat, SomeValue};
@@ -17562,8 +17601,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn production_dictentry_item_is_someptr_not_classdef() {
+    pub(crate) fn check_production_dictentry_item_is_someptr_not_classdef(
+        program: &crate::front::semantic::SemanticProgram,
+    ) {
         // Production harvest of `rordereddict.py` `DICTENTRY` /
         // `DICTENTRYARRAY`. The fixture above seeds two-field `GcEntries`
         // rows by hand; Charon may add a header field, which would make
@@ -17572,19 +17612,6 @@ mod tests {
         // (`mergeinputargs` Instance ∪ Ptr on `RDict::get_slot`).
         use crate::annotator::model::SomeValue;
         use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
-
-        let Some(object) = crate::test_support::load_ullbc_if_present(
-            crate::runtime_names::artifacts::OBJECT_ULLBC,
-        ) else {
-            return;
-        };
-        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-            &[object],
-            crate::HostStaticAddrs::default(),
-            &[],
-            &["get_slot"],
-        )
-        .expect("lower rordereddict get_slot");
 
         let dump_owner = |needle: &str| -> String {
             let mut lines: Vec<String> = program
@@ -17730,8 +17757,14 @@ mod tests {
             &fields.gc_struct_ids,
             "rordereddict_entries::Entry",
         );
+        let get_slots: Vec<_> = program
+            .functions
+            .iter()
+            .filter(|function| function.name.contains("get_slot"))
+            .collect();
+        assert!(!get_slots.is_empty(), "the program holds RDict::get_slot");
         let mut item_casts = Vec::new();
-        for function in &program.functions {
+        for function in get_slots {
             for (bi, block) in function.graph().blocks.iter().enumerate() {
                 for (oi, op) in block.operations.iter().enumerate() {
                     let Some(root) = crate::model::cast_instance_root(&op.kind) else {
@@ -18712,6 +18745,53 @@ mod tests {
     }
 
     #[test]
+    fn list_items_array_id_projects_to_gcarray_ptr() {
+        use crate::annotator::model::SomeValue;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+        use majit_jitcode::codewriter::jtransform::{LIST_FLOAT_ITEMS_ARRAY, LIST_INT_ITEMS_ARRAY};
+
+        let bk = bk();
+        for (spelling, want) in [
+            (LIST_INT_ITEMS_ARRAY, LowLevelType::Signed),
+            ("*mut GcArray<i64>", LowLevelType::Signed),
+            (LIST_FLOAT_ITEMS_ARRAY, LowLevelType::Float),
+            ("*mut GcArray<f64>", LowLevelType::Float),
+        ] {
+            let SomeValue::Ptr(ptr) = bk.project_struct_field_type(spelling) else {
+                panic!(
+                    "{spelling} must project to SomePtr(GcArray), got {:?}",
+                    bk.project_struct_field_type(spelling)
+                );
+            };
+            match &ptr.ll_ptrtype.TO {
+                PtrTarget::Array(arr) => {
+                    assert_eq!(&arr.OF, &want, "{spelling} ITEM")
+                }
+                other => panic!("{spelling} must be Ptr(GcArray), got {other:?}"),
+            }
+        }
+
+        let array_id = bk.project_struct_field_type(LIST_INT_ITEMS_ARRAY);
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "lltypesystem::rlist::TypedItemsBlock".to_string(),
+            vec![
+                ("capacity".to_string(), "usize".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
+            ],
+        );
+        note_declared_gc(
+            &mut reg,
+            &["lltypesystem::rlist::TypedItemsBlock", "TypedItemsBlock"],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let wrapper = bk.project_struct_field_type("lltypesystem::rlist::TypedItemsBlock");
+        union(&array_id, &wrapper)
+            .expect("GcArray<i64> ∪ TypedItemsBlock is one ARRAY (lltype.py GcArray)");
+    }
+
+    #[test]
     fn declared_flexible_gcarray_item_follows_of() {
         use crate::annotator::model::SomeValue;
         use crate::front::StructFieldRegistry;
@@ -18785,76 +18865,6 @@ mod tests {
                 "{spelling} must keep its ClassDef, not collapse to a byte list"
             );
         }
-    }
-
-    #[test]
-    fn w_list_object_seeds_flattened_int_items_block_as_gcarray_ptr() {
-        use crate::annotator::model::SomeValue;
-        use crate::front::StructFieldRegistry;
-        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
-
-        let bk = bk();
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            "W_ListObject".to_string(),
-            vec![
-                ("length".to_string(), "i64".to_string()),
-                ("int_items".to_string(), "IntArray".to_string()),
-                ("float_items".to_string(), "FloatArray".to_string()),
-            ],
-        );
-        reg.fields.insert(
-            "IntArray".to_string(),
-            vec![
-                ("block".to_string(), "*mut TypedItemsBlock".to_string()),
-                ("len".to_string(), "usize".to_string()),
-            ],
-        );
-        reg.fields.insert(
-            "FloatArray".to_string(),
-            vec![
-                ("block".to_string(), "*mut TypedItemsBlock".to_string()),
-                ("len".to_string(), "usize".to_string()),
-            ],
-        );
-        reg.fields.insert(
-            "TypedItemsBlock".to_string(),
-            vec![
-                ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[i64; 0]".to_string()),
-            ],
-        );
-        note_declared_gc(&mut reg, &["TypedItemsBlock"]);
-        bk.set_struct_fields(Rc::new(reg));
-
-        let classdef = bk
-            .getuniqueclassdef_for_struct_root("W_ListObject")
-            .expect("W_ListObject registers");
-        let guard = classdef.borrow();
-        let block = guard
-            .attrs
-            .get("int_items.block")
-            .expect("int_items.block attr projected");
-        let SomeValue::Ptr(ptr) = &block.s_value else {
-            panic!(
-                "int_items.block must be SomePtr(GcArray), got {:?}",
-                block.s_value
-            );
-        };
-        assert!(
-            matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
-            "int_items.block must be Ptr(GcArray), got {:?}",
-            ptr.ll_ptrtype.TO
-        );
-        let len = guard
-            .attrs
-            .get("int_items.len")
-            .expect("int_items.len attr projected");
-        assert!(
-            matches!(len.s_value, SomeValue::Integer(_)),
-            "int_items.len must be Signed, got {:?}",
-            len.s_value
-        );
     }
 
     #[test]
@@ -18970,6 +18980,143 @@ mod tests {
                 assert!(inst.can_be_none, "a stored raw pointer can be null");
             }
             other => panic!("expected classdef-less instance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_struct_field_type_raw_ptr_to_declared_opaque_is_the_raw_class() {
+        // `rffi.py` `COpaquePtr`: a `_copaque_` / `_alloc_flavor_ = raw`
+        // handle is the raw class (`rclass.py` `getgcflavor`). Its
+        // InstanceRepr is a raw `Ptr` whose kind is int (`history.py`
+        // `getkind`).
+        use crate::annotator::model::SomeValue;
+        use crate::model::{ConcreteType, getkind};
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
+        use crate::translator::rtyper::rclass::{Flavor, getgcflavor, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+        use crate::translator::rtyper::rtyper::RPythonTyper;
+        use std::collections::HashSet;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        bk.set_raw_alloc_flavor_structs(HashSet::from(["ssl::NativeSession".to_string()]));
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        for spelling in ["*mut ssl::NativeSession", "*mut native::ssl::NativeSession"] {
+            match bk.project_struct_field_type(spelling) {
+                SomeValue::Instance(inst) => {
+                    assert!(inst.can_be_none, "{spelling} can be null");
+                    let classdef = inst
+                        .classdef
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{spelling} has a classdef"));
+                    assert_eq!(
+                        getgcflavor(classdef).expect("flavor"),
+                        Flavor::Raw,
+                        "{spelling} class is raw"
+                    );
+                    let repr = getinstancerepr(&rtyper, Some(classdef), Flavor::Raw)
+                        .expect("InstanceRepr");
+                    assert_eq!(repr.gc_flavor_str(), Some("raw"));
+                    let ll = repr.lowleveltype();
+                    match ll {
+                        crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(ptr) => {
+                            match &ptr.TO {
+                                PtrTarget::ForwardReference(fwd) => {
+                                    assert_eq!(fwd._gckind, GcKind::Raw, "{spelling} Ptr is raw");
+                                }
+                                other => {
+                                    panic!("{spelling} Ptr.TO is ForwardReference, got {other:?}")
+                                }
+                            }
+                        }
+                        other => panic!("{spelling} lowleveltype is Ptr, got {other:?}"),
+                    }
+                    assert_eq!(
+                        getkind(ll),
+                        ConcreteType::Signed,
+                        "{spelling} getkind is int"
+                    );
+                }
+                other => panic!("expected Instance, got {other:?} for {spelling}"),
+            }
+        }
+    }
+
+    #[test]
+    fn project_struct_field_type_printer_copaque_spelling_is_the_raw_class() {
+        // The printer spelling of a `_copaque_` Opaque (`rffi.py`
+        // `COpaquePtr`) plus the harvest set is the joint
+        // `project_struct_field_type` / `undeclared_raw_ptr_nullable_annotation`
+        // consume. Hand-written strings miss that joint.
+        use crate::annotator::model::SomeValue;
+        use crate::test_support::mir_json;
+        use crate::translator::rtyper::rclass::{Flavor, getgcflavor};
+        use majit_charon_reader::Llbc;
+
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |path: &[&str]| {
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
+        };
+        let context_adt = serde_json::json!({
+            "Adt": {"id": 0, "generics": mir_json::no_generics(), "builtin": null}
+        });
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["some_crate", "ssl", "Context"]),
+                    "kind": "Opaque"
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["fixture", "_copaque_Context"]),
+                    "global_kind": "NamedConst",
+                    "value": {"Value": [1, [{"Str": "some_crate::ssl::Context"}, {"Deduplicated": 1}]]}
+                }]
+            }),
+        );
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+        let harvested = crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(
+            std::slice::from_ref(&llbc),
+        );
+        let ptr = serde_json::json!({"RawPtr": [context_adt, "Mut"]});
+        let spelling = crate::front::mir::charon_type_value_to_ast_string(&ptr, &llbc, 0);
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        bk.set_raw_alloc_flavor_structs(harvested);
+        for got in [
+            bk.project_struct_field_type(&spelling),
+            bk.undeclared_raw_ptr_nullable_annotation(&spelling)
+                .unwrap_or_else(|| panic!("{spelling} undeclared_raw_ptr_nullable_annotation")),
+        ] {
+            match got {
+                SomeValue::Instance(inst) => {
+                    assert!(inst.can_be_none, "{spelling} can be null");
+                    let classdef = inst
+                        .classdef
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{spelling} has a classdef"));
+                    assert_eq!(
+                        getgcflavor(classdef).expect("flavor"),
+                        Flavor::Raw,
+                        "{spelling} class is raw"
+                    );
+                }
+                other => panic!("expected Instance, got {other:?} for {spelling}"),
+            }
         }
     }
 
@@ -25492,6 +25639,21 @@ mod tests {
         );
     }
 
+    /// `callable(x)`: `getdesc` refuses an object with a `__call__`.
+    #[test]
+    fn immutablevalue_interior_ptr_raises_from_getdesc() {
+        use crate::translator::rtyper::lltypesystem::{lltype, rstr};
+        let s = lltype::malloc(rstr::STR.clone(), Some(3), lltype::MallocFlavor::Gc, false)
+            .expect("malloc(STR, 3)");
+        let chars = s.getattr("chars").unwrap().to_constvalue().unwrap();
+        assert!(matches!(chars, ConstValue::LLInteriorPtr(_)));
+        let message = bk().immutablevalue(&chars).unwrap_err().msg.unwrap();
+        assert!(
+            message.starts_with("object with a __call__ is not RPython: "),
+            "{message}"
+        );
+    }
+
     #[test]
     fn immutablevalue_module_with_freeze_routes_to_some_pbc() {
         // upstream bookkeeper.py Bookkeeper.immutablevalue — any host with `_freeze_`
@@ -28027,6 +28189,29 @@ mod tests {
             utf8_ptr, *STRPTR,
             "*mut Utf8Str: raw owner thin STR-layout pointer is STRPTR"
         );
+    }
+
+    /// `CPyListStorage.elems`: `(*storage).elems.add(index)` needs the item
+    /// type (`lltype.py` `ann_direct_ptradd` asserts `SomePtr`).
+    #[test]
+    fn raw_number_pointer_field_is_a_c_array() {
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+        use crate::translator::rtyper::lltypesystem::rffi::CArrayPtr;
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        for (spelling, expected) in [
+            ("*mut usize", CArrayPtr(LowLevelType::Unsigned)),
+            ("*const isize", CArrayPtr(LowLevelType::Signed)),
+            ("*mut f64", CArrayPtr(LowLevelType::Float)),
+            // `scalar_lltype` has no four-byte integer.
+            ("*const u32", LowLevelType::Address),
+            ("&usize", LowLevelType::Address),
+            ("*mut *mut usize", LowLevelType::Address),
+        ] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Raw, 0, &mut building);
+            assert_eq!(field_t, expected, "{spelling}");
+        }
     }
 
     #[test]

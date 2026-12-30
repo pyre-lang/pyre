@@ -625,7 +625,7 @@ assert result == 126, result
 /// container sits in the remembered set, populated by the write barrier
 /// (`try_gc_write_barrier`).
 /// Regression for the missing list write barriers in `w_list_append` /
-/// `w_list_setitem` / `w_list_insert` / `w_list_setslice` and
+/// `w_list_setitem` / `w_list_insert` / `list_setslice` and
 /// `w_list_new_with_strategy` creation. Proven non-vacuous: without the
 /// barriers the checksum is corrupted / the process faults; with them it is
 /// exact.

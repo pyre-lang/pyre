@@ -16,9 +16,7 @@ use majit_translate::{
     HostStaticAddrs,
     LayoutProvider,
     SemanticProgram,
-    annotator::classdesc::{
-        register_flattened_list_storage_leaves, register_struct_fields_with_layout,
-    },
+    annotator::classdesc::register_struct_fields_with_layout,
     codewriter::{
         CodeWriter,
         call::CallControl,
@@ -56,18 +54,33 @@ fn default_address_graphs() {
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[interpreter_llbc, object_llbc],
         HostStaticAddrs::default(),
-        &["importing", "descroperation", "pycode", "baseobjspace"],
+        &[
+            "importing",
+            "descroperation",
+            "pycode",
+            "baseobjspace",
+            "shared_opcode",
+            "eval",
+            "pyopcode",
+        ],
         &[
             "dunder_import_absolute_head",
             "pin_free_builtin_ord",
             "compare_slot_rest",
             "w_code_get_ptr",
             "w_code_addr2line",
+            // Called by `w_code_addr2line`; its annotation needs the callee.
             "w_code_firstlineno_raw",
             "w_code_filename_obj",
             "code_filename_bytes",
             "is_coroutine",
             "dunder_import_inner",
+            "pop_n",
+            // The callers that instantiate the checked `pop_n` for `PyFrame`.
+            "opcode_build_list",
+            "opcode_build_tuple",
+            "opcode_build_map",
+            "eval_loop",
         ],
     )
     .expect("lower the default-address graphs");
@@ -75,6 +88,7 @@ fn default_address_graphs() {
     check_bytes_ordering_leaves_ll_strcmp_to_w_bytes_object_methods(&program);
     check_dunder_import_inner_erases_pin_roots(&program);
     check_pycode_code_ptr_is_raw_int_kind(&program);
+    crate::shared_opcode_pop_n::check_pop_n_reverse_lowers_to_ll_vec_reverse_r(&program);
 }
 
 /// `dunder_import_absolute_head` is the empty-fromlist arm that holds
@@ -394,7 +408,6 @@ fn check_pycode_code_ptr_is_raw_int_kind(program: &SemanticProgram) {
                 });
             register_struct_fields_with_layout(qualified, fields, layout_pairs.as_deref());
         }
-        register_flattened_list_storage_leaves(&program.struct_field_attrs);
     }
     let is_coroutine = program
         .functions
@@ -618,6 +631,11 @@ fn production_address_graphs() {
             "eval",
             "typedef",
             "module::_warnings",
+            "pyopcode",
+            "pyframe",
+            "pycode",
+            "gc_roots",
+            "unicodeobject",
         ],
         &[
             "sre_pattern_flag_tail",
@@ -628,6 +646,18 @@ fn production_address_graphs() {
             "dict_merge",
             "utf8_error_handler",
             "do_warn_explicit",
+            "load_name_from_code",
+            "w_code_const",
+            "code_constants",
+            "pyobject_from_constant",
+            "realize_code_constant",
+            "w_code_qualname_obj",
+            "w_code_get_ptr",
+            "publish_code_slot_store_rooting",
+            "push_roots",
+            "pin_root",
+            "root_scope_close",
+            "w_str_new",
         ],
     )
     .expect("lower the production-address graphs");
@@ -636,6 +666,56 @@ fn production_address_graphs() {
     check_oefmt_expected_fmt_arg_args_come_from_unichr_or_char_const(&program);
     check_raising_op_result_does_not_flow_into_exception_link(&program);
     check_utf8_error_handler_and_do_warn_explicit_have_graphs(&program);
+    check_execute_store_name_names_index_is_raw_item_address(&program);
+    check_w_code_const_constants_index_is_raw_item_address(&program);
+    check_w_code_qualname_obj_get_ptr_call_result_is_raw_int(&program);
+}
+
+/// Raw cells that nothing reads, or that only a fmt `Argument::new_*`
+/// takes. A local's cell is read by a `raw_load` or by another call.
+fn raw_mallocs_without_a_reader(graph: &majit_translate::model::FunctionGraph) -> usize {
+    use majit_translate::model::LinkArg;
+    let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
+    ops()
+        .filter(|op| matches!(op.kind, OpKind::RawMalloc { .. }))
+        .filter(|malloc| {
+            let mut names = vec![malloc.result.clone().expect("RawMalloc result")];
+            let mut next = 0;
+            while next < names.len() {
+                let name = names[next].clone();
+                next += 1;
+                for exit in graph.blocks.iter().flat_map(|block| &block.exits) {
+                    let target = graph
+                        .blocks
+                        .iter()
+                        .find(|block| block.id == exit.target)
+                        .expect("link target");
+                    for (arg, input) in exit.args.iter().zip(&target.inputargs) {
+                        if matches!(arg, LinkArg::Value(v) if *v == name) && !names.contains(input)
+                        {
+                            names.push(input.clone());
+                        }
+                    }
+                }
+            }
+            !ops().any(|op| match &op.kind {
+                OpKind::Call { target, args, .. } => {
+                    let is_fmt_argument = matches!(
+                        target,
+                        CallTarget::FunctionPath { segments, .. }
+                            if segments.iter().any(|segment| segment == "Argument")
+                    );
+                    !is_fmt_argument
+                        && args
+                            .iter()
+                            .filter_map(|arg| arg.as_variable())
+                            .any(|arg| names.contains(arg))
+                }
+                OpKind::RawLoad { base, .. } => names.contains(base),
+                _ => false,
+            })
+        })
+        .count()
 }
 
 /// Default-spec `{:x}` (`sre_pattern_flag_tail`, `unknown_code_point_display`)
@@ -665,14 +745,7 @@ fn check_default_spec_lower_hex_collapses_to_mod_pct_x(program: &SemanticProgram
         }) {
             leftover_fmt.push(function.name.clone());
         }
-        if graph.blocks.iter().any(|block| {
-            block.operations.iter().any(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::RawMalloc { owner, .. } if owner == "Tuple<i64>"
-                )
-            })
-        }) {
+        if raw_mallocs_without_a_reader(graph) > 0 {
             leftover_spill.push(function.name.clone());
         }
         let getslice = paths
@@ -725,7 +798,7 @@ fn check_default_spec_lower_hex_collapses_to_mod_pct_x(program: &SemanticProgram
     );
     assert!(
         leftover_spill.is_empty(),
-        "collapsed Argument::new_* must delete its call-scoped Tuple<i64> cell, leftover {leftover_spill:?}"
+        "collapsed Argument::new_* must delete its call-scoped cell, leftover {leftover_spill:?}"
     );
     assert!(
         missing_pct_x.is_empty(),
@@ -1275,50 +1348,6 @@ fn lower_native_raw_malloc(llbc: &'static Llbc) -> FunctionGraph {
         call_leaves(&graph)
     );
     graph
-}
-
-/// Interpreter graphs lowered once with the error-carrier static addresses
-/// and checked by the helpers it calls.
-#[test]
-fn error_carrier_graphs() {
-    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        HostStaticAddrs {
-            error_carrier: ERROR_CARRIER,
-            ..Default::default()
-        },
-        &[
-            "pyopcode",
-            "eval",
-            "pyframe",
-            "pycode",
-            "gc_roots",
-            "unicodeobject",
-        ],
-        &[
-            "load_name_from_code",
-            "w_code_const",
-            "code_constants",
-            "pyobject_from_constant",
-            "realize_code_constant",
-            "w_code_qualname_obj",
-            "w_code_get_ptr",
-            "publish_code_slot_store_rooting",
-            "push_roots",
-            "pin_root",
-            "root_scope_close",
-            "w_str_new",
-            "base",
-            "get",
-            "owner",
-        ],
-    )
-    .expect("lower the error-carrier graphs");
-    check_execute_store_name_names_index_is_raw_item_address(&program);
-    check_w_code_const_constants_index_is_raw_item_address(&program);
-    check_w_code_qualname_obj_get_ptr_call_result_is_raw_int(&program);
 }
 
 /// Production `getcalldescr` panics in `w_code_qualname_obj` calling

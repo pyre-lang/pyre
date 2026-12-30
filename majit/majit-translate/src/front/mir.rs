@@ -65,7 +65,7 @@
 //!     `&T` of a parameter or field uses one extra Char-varsize cell
 //!     for the enclosing function, freed on every modeled exit. A raw
 //!     `*const T` of a parameter or projection still materializes a
-//!     per-call `Tuple<i64>` spill. The local cell is freed at
+//!     per-call Char-varsize cell. The local cell is freed at
 //!     `StorageDead` and at each modeled scope exit. A result that
 //!     carries a pointer or a reference is
 //!     not lowered: the result itself, a payload, a field, or an
@@ -1000,6 +1000,7 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
             immutable_fields: std::collections::HashMap::new(),
             freeze_classes: std::collections::HashMap::new(),
             raw_alloc_flavor_structs: std::collections::HashSet::new(),
+            elidable_result_tuples: std::collections::HashSet::new(),
             exception_class_hints: Vec::new(),
             enum_variant_by_discriminant: std::collections::HashMap::new(),
             struct_origins: std::collections::HashMap::new(),
@@ -1384,7 +1385,7 @@ fn collect_ref_enum_instantiations(
             }
             let (module_path, name) = decl_module_path_and_name(fd);
             if !should_lower_module(module_filter, &module_path)
-                || !should_lower_function(function_filter, &name)
+                || !should_lower_function(function_filter, &name, fd.item_meta.name_path_stripped())
             {
                 continue;
             }
@@ -5765,7 +5766,7 @@ impl<'l> CrateLowering<'l> {
         if !should_lower_module(module_filter, &module_path) {
             return false;
         }
-        if !should_lower_function(function_filter, &name) {
+        if !should_lower_function(function_filter, &name, fd.item_meta.name_path_stripped()) {
             return false;
         }
         // `rlib/jit.py` `ConditionalCallEntry` is an ExtRegistry object, not
@@ -6785,6 +6786,7 @@ impl CrateLoweringState {
             immutable_fields: std::collections::HashMap::new(),
             freeze_classes: std::collections::HashMap::new(),
             raw_alloc_flavor_structs: self.raw_alloc_flavor_structs.clone(),
+            elidable_result_tuples: std::collections::HashSet::new(),
             exception_class_hints: self.exception_class_hints.clone(),
             enum_variant_by_discriminant,
             struct_origins,
@@ -7717,11 +7719,15 @@ fn should_lower_module(
 /// `None` lowers every name the module gate admitted — the production
 /// pipeline's shape, where the entry-point closure rather than a name list
 /// decides what matters.
+/// An entry is either a leaf name, which admits that leaf in every admitted
+/// module, or the crate-relative path `name_path_stripped` spells, which
+/// admits only that path.
 fn should_lower_function(
     function_filter: Option<&std::collections::HashSet<String>>,
     name: &str,
+    path: &str,
 ) -> bool {
-    function_filter.is_none_or(|names| names.contains(name))
+    function_filter.is_none_or(|names| names.contains(name) || names.contains(path))
 }
 
 /// The `__pos_N` rows and attribute shells of the positional aggregate
@@ -8353,20 +8359,6 @@ fn record_tagged_raw_option_field_offsets(
     field_offsets.set_type_size(&disc, word);
     field_offsets.insert(fname.to_string(), off + word);
     field_offsets.set_type_size(fname, word);
-}
-
-/// `IntArray::as_slice` / `FloatArray::as_slice` items-view spelling
-/// (`rlist.py` `GcArray(Signed)` / `GcArray(Float)`). The wrapper's
-/// ITEM is recovered here (`numeric_array_slice_view_owner`), not by
-/// rewriting `FloatArray.block` / `IntArray.block` to a slice row.
-pub(in crate::front::mir) fn numeric_array_slice_spelling(
-    owner_leaf: &str,
-) -> Option<&'static str> {
-    match owner_leaf.rsplit("::").next().unwrap_or(owner_leaf) {
-        "IntArray" => Some("[i64]"),
-        "FloatArray" => Some("[f64]"),
-        _ => None,
-    }
 }
 
 /// ARRAY identity of an `_arrayfld` tail item. `[u64]` is not
@@ -13354,8 +13346,7 @@ pub use shadow_stack_erase::census as shadow_stack_erase_census;
 pub use shadow_stack_erase::erase_named as shadow_stack_erase_named;
 pub(crate) use shadow_stack_erase::retype_paired_raw_owned_root_guard_fields;
 pub use shadow_stack_erase::{
-    discover_depth_neutral_fns, discover_stack_fn_effects, discover_stack_leaves_above_fns,
-    discover_stack_param_slots_fns, discover_stack_returns_index_fns, discover_stack_sensitive_fns,
+    discover_stack_fn_effects, discover_stack_leaves_above_fns, discover_stack_sensitive_fns,
     ensure_stack_sensitive_fns,
 };
 
@@ -13390,7 +13381,6 @@ mod simplify;
 mod strformat;
 mod views;
 
-pub(crate) use self::address::is_raw_scalar_spill_owner;
 use self::address::*;
 use self::consteval::*;
 pub(in crate::front::mir) use self::desugar::std_call::regular_call_is_fn_family;
@@ -13405,6 +13395,7 @@ pub(crate) use self::lltype::callable_trait_input_root;
 pub(crate) use self::lltype::fieldless_enum_variant_discriminant;
 pub(crate) use self::lltype::type_decl_borrow_is_its_integer;
 pub(crate) use self::lltype::tyref_borrow_is_its_word;
+pub(crate) use self::lltype::tyref_by_value_tuple_root;
 pub(crate) use self::lltype::tyref_nullable_str_enum;
 pub(in crate::front::mir) use self::lltype::*;
 use self::malloc::*;
@@ -13479,15 +13470,15 @@ pub(crate) use self::lltype::{
     gcarray_item_struct_ptr_lltype, graph_is_items_block_base_accessor,
     harvest_freeze_classes_from_llbcs_with_known, host_rthread_threadlocalref_llop,
     impl_method_owner_for_fundecl, impl_owner_from_item_meta, int_result_token_kind,
-    is_cow_str_family_class_root, is_flattened_storage_leaf, is_mut_ref_cell_name,
-    is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling, is_os_path_family_root,
-    is_raw_ptr_to_str_family_spelling, is_refcount_header_or_thin_handle_path,
-    is_rstr_str_family_spelling, is_rstr_str_layout_declaration, is_rust_heap_string_root,
-    is_rustc_pointer_niche_spelling, is_str_family_class_root, is_str_length_field_class_root,
-    is_str_oopspec_class_root, is_str_oopspec_class_root_or_canonical,
-    items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
-    output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
-    refcount_header_struct_ptr_annotation, resolve_trait_assoc_type, same_nominal_adt,
+    is_cow_str_family_class_root, is_mut_ref_cell_name, is_niche_option_gc_payload_spelling,
+    is_oparg_newtype_spelling, is_os_path_family_root, is_raw_ptr_to_str_family_spelling,
+    is_refcount_header_or_thin_handle_path, is_rstr_str_family_spelling,
+    is_rstr_str_layout_declaration, is_rust_heap_string_root, is_rustc_pointer_niche_spelling,
+    is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root,
+    is_str_oopspec_class_root_or_canonical, items_block_accessor_returns_its_block,
+    list_storage_record, llbc_exception_class_hints, nonzero_option_zero, output_type_is_objectptr,
+    push_unichr, raw_ptr_pointee_is_non_adt_spelling, refcount_header_struct_ptr_annotation,
+    resolve_trait_assoc_type, same_nominal_adt, seed_program_copaque_identities,
     seed_program_exception_class_hints, seed_program_immutable_fields, stamp_fn_ptr_spelling,
     strip_crate_prefix, strip_ty_indirections, struct_item_flexible_gcarray_block_annotation,
     trait_impl_assoc_value, trait_payload_node, trait_type_projection_args, traitref_impl_id,

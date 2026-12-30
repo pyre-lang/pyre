@@ -228,17 +228,9 @@ pub unsafe fn terminator_force_allow_unboxing_qmut(terminator: *const Terminator
     unsafe { (*terminator).force_allow_unboxing_qmut() };
 }
 
-/// The unbox type of an `UnboxedPlainAttribute` (`UnboxedPlainAttribute.typ`,
-/// `space.IntObjectCls` / `space.FloatObjectCls`). pyre exposes no per-type
-/// impl-class object, so the int/float distinction is captured by this enum
-/// and resolved through `is_int`/`is_float`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum UnboxType {
-    /// `space.IntObjectCls`.
-    Int,
-    /// `space.FloatObjectCls`.
-    Float,
-}
+/// `UnboxedPlainAttribute.typ`: the address of `INT_TYPE` (`space.IntObjectCls`)
+/// or of `FLOAT_TYPE` (`space.FloatObjectCls`); null is None.
+pub type UnboxType = *const crate::pyobject::PyType;
 
 /// mapdict.py `PlainAttribute(AbstractAttribute)` — one stored attribute.
 ///
@@ -567,9 +559,9 @@ pub struct CachedAttributeHolder {
     pub mutate_attr: std::sync::atomic::AtomicPtr<QuasiImmut>,
     pub mutate_attr_lock: std::sync::atomic::AtomicPtr<QuasiImmutLock>,
     /// mapdict.py:669 `_immutable_fields_` declares `typ?`; mapdict.py:676
-    /// `typ` is the unbox type (`None` means boxed). [`Self::set_typ`]
+    /// `typ` is the unbox type (null means boxed). [`Self::set_typ`]
     /// invalidates watchers before changing it.
-    pub typ: Cell<Option<UnboxType>>,
+    pub typ: Cell<UnboxType>,
     /// Hidden `mutate_typ` field (`quasiimmut.py get_mutate_field_name` of
     /// pyre `typ`; `mapdict.py CachedAttributeHolder._immutable_fields_ =
     /// ['attr?', 'typ?']`). The owner is a GC [`CachedAttributeHolder`].
@@ -650,7 +642,7 @@ impl CachedAttributeHolder {
 
     /// Change mapdict.py:676 `typ` using the ordering, fast path, and
     /// repeated-value guard documented on [`Terminator::set_allow_unboxing`].
-    pub fn set_typ(&self, t: Option<UnboxType>) {
+    pub fn set_typ(&self, t: UnboxType) {
         if self.typ.get() == t {
             return;
         }
@@ -773,6 +765,64 @@ pub struct MapdictStorageMixin {
 const _: () = {
     assert!(std::mem::offset_of!(MapdictStorageMixin, storage) == std::mem::size_of::<MapRef>());
 };
+
+/// `mapdict.py Object(W_Root)`: "a fake object that can be used to back
+/// instance dictionaries. also for the result of delete, copy, etc". It has
+/// no typedef; `getclass` is `BaseUserClassMapdict.getclass`
+/// (`_share_methods`).
+#[repr(C)]
+pub struct Object {
+    pub ob_header: crate::pyobject::PyObject,
+    pub map: MapRef,
+    pub storage: *mut crate::object_array::ItemsBlock,
+}
+
+const _: () = {
+    assert!(
+        std::mem::offset_of!(Object, storage)
+            == std::mem::offset_of!(Object, map) + std::mem::size_of::<MapRef>()
+    );
+};
+
+crate::mapdict_mixin_access! {
+    /// `Object`'s `import_from_mixin(MapdictStorageMixin)` accessors.
+    pub static MAPDICT_OBJECT_ACCESS for Object;
+}
+
+/// Typeptr of [`Object`].
+pub static MAPDICT_OBJECT_TYPE: crate::pyobject::PyType =
+    crate::pyobject::new_pytype_with_mapdict_mixin_access(
+        "Object",
+        std::mem::offset_of!(Object, map),
+        &MAPDICT_OBJECT_ACCESS,
+    );
+
+/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for [`Object`].
+/// `build_gc` assigns the id.
+pub static MAPDICT_OBJECT_GC_TYPE_ID_CELL: TypeIdCell = TypeIdCell::auto();
+
+impl GcType for Object {
+    fn type_id() -> u32 {
+        MAPDICT_OBJECT_GC_TYPE_ID_CELL.get()
+    }
+    const SIZE: usize = std::mem::size_of::<Object>();
+}
+
+/// `result = Object(); result._mapdict_init_empty(map)`. Null when the
+/// allocation failed. Can collect.
+pub fn mapdict_object_new(map: MapRef) -> PyObjectRef {
+    let _roots = crate::gc_roots::push_roots();
+    let map_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(map as PyObjectRef);
+    crate::lltype::malloc_typed_managed(Object {
+        ob_header: crate::pyobject::PyObject {
+            ob_type: &MAPDICT_OBJECT_TYPE,
+            w_class: crate::PY_NULL,
+        },
+        map: crate::gc_roots::shadow_stack_get(map_slot) as MapRef,
+        storage: std::ptr::null_mut(),
+    }) as PyObjectRef
+}
 
 /// Per-class copies of `MapdictStorageMixin._get_mapdict_map` /
 /// `_set_mapdict_map` / `_mapdict_read_storage` field accessors
@@ -1448,7 +1498,7 @@ mod first_field_inheritance_tests {
                 mutate_ever_mutated_lock: null_mutate_lock(),
                 order: 0,
             },
-            typ: UnboxType::Int,
+            typ: &crate::pyobject::INT_TYPE as *const _,
             listindex: 0,
             firstunwrapped: true,
         }
@@ -1542,7 +1592,7 @@ mod first_field_inheritance_tests {
             attr: Cell::new(std::ptr::null()),
             mutate_attr: null_mutate_word(),
             mutate_attr_lock: null_mutate_lock(),
-            typ: Cell::new(None),
+            typ: Cell::new(std::ptr::null()),
             mutate_typ: null_mutate_word(),
             mutate_typ_lock: null_mutate_lock(),
         };

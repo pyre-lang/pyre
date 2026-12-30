@@ -84,8 +84,11 @@ eq('and it makes instances', type(made()) is made, True)
 try:
     m.reject_int_metaclass()
 except TypeError as error:
+    # `object`, the base of a spec that names none, is a `type`, which neither
+    # derives from `int` nor is derived from by it.
     eq('a metaclass that is not a subclass of type', str(error),
-       "Metaclass '<class 'int'>' is not a subclass of 'type'.")
+       'metaclass conflict: the metaclass of a derived class must be a '
+       '(non-strict) subclass of the metaclasses of all its bases')
 else:
     raise AssertionError('a metaclass that is not a subclass of type was accepted')
 

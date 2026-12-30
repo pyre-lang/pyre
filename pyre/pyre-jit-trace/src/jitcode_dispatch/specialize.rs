@@ -4401,36 +4401,6 @@ pub(crate) fn try_walker_fold_super_attr_unwrap<Sym: WalkSym>(
     Ok(Some(()))
 }
 
-/// How the add-transition fold pins the stored value's type, resolved before
-/// any guard is emitted so a decline falls cleanly to the residual.
-enum StoreAttrAddValuePin {
-    Boxed,
-    /// Fresh unboxed int slot; `Some` pins a heap operand's canonical
-    /// `w_class`, `None` means tagged (the unbox's tag guard is the pin).
-    UnboxedInt(Option<pyre_object::PyObjectRef>),
-}
-
-/// `None` (unpinnable `w_class`, or a float pick) keeps the residual.
-fn store_attr_add_value_pin(
-    add: &pyre_interpreter::objspace::std::mapdict::StoreAttrAdd,
-    concrete_value: pyre_object::PyObjectRef,
-) -> Option<StoreAttrAddValuePin> {
-    match add.unbox_type {
-        None => Some(StoreAttrAddValuePin::Boxed),
-        Some(pyre_interpreter::objspace::std::mapdict::UnboxType::Int) => {
-            if pyre_object::tagged_int::CAN_BE_TAGGED
-                && pyre_object::tagged_int::is_tagged_int(concrete_value)
-            {
-                return Some(StoreAttrAddValuePin::UnboxedInt(None));
-            }
-            unsafe { walker_exact_builtin_class(concrete_value) }
-                .map(|canonical| StoreAttrAddValuePin::UnboxedInt(Some(canonical)))
-        }
-        // `store_attr_add_fast_path` never resolves a float pick; defensive.
-        Some(pyre_interpreter::objspace::std::mapdict::UnboxType::Float) => None,
-    }
-}
-
 pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -4462,26 +4432,24 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
     if let Some((w_type, _, map, storageindex, listindex, unbox_type, attr)) = unsafe {
         pyre_interpreter::objspace::std::mapdict::store_attr_unboxed_fast_path(concrete_obj, &name)
     } {
-        match unbox_type {
-            pyre_interpreter::objspace::std::mapdict::UnboxType::Int => {
-                // Match mapdict.py `_direct_write` exactly, through the same
-                // predicate the interpreter's own store uses: `is_int` reads
-                // `ob_type`, which an `int` subclass shares, so unboxing on it
-                // would take the raw payload and lose `w_class`.
-                if !unsafe {
-                    pyre_interpreter::objspace::std::mapdict::is_unboxable_int(concrete_value)
-                } {
-                    return Ok(None);
-                }
+        if std::ptr::eq(unbox_type, &pyre_object::pyobject::INT_TYPE) {
+            // Match mapdict.py `_direct_write` exactly, through the same
+            // predicate the interpreter's own store uses: `is_int` reads
+            // `ob_type`, which an `int` subclass shares, so unboxing on it
+            // would take the raw payload and lose `w_class`.
+            if !unsafe {
+                pyre_interpreter::objspace::std::mapdict::is_unboxable_int(concrete_value)
+            } {
+                return Ok(None);
             }
-            pyre_interpreter::objspace::std::mapdict::UnboxType::Float => {
-                // Match mapdict.py `_direct_write` exactly: subclasses and
-                // NaNs convert the slot to boxed storage.
-                if !unsafe {
-                    pyre_interpreter::objspace::std::mapdict::is_unboxable_float(concrete_value)
-                } {
-                    return Ok(None);
-                }
+        } else {
+            debug_assert!(std::ptr::eq(unbox_type, &pyre_object::pyobject::FLOAT_TYPE));
+            // Match mapdict.py `_direct_write` exactly: subclasses and
+            // NaNs convert the slot to boxed storage.
+            if !unsafe {
+                pyre_interpreter::objspace::std::mapdict::is_unboxable_float(concrete_value)
+            } {
+                return Ok(None);
             }
         }
 
@@ -4514,58 +4482,46 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
         });
         let slot =
             crate::state::trace_mapdict_storage_getitem(ctx.trace_ctx, block, storageindex_const);
-        let raw_live = match unbox_type {
-            pyre_interpreter::objspace::std::mapdict::UnboxType::Int => {
-                let int_type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
-                let concrete_value =
-                    live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
-                let raw = walker_unbox_int_exact(
-                    ctx,
-                    op_pc,
-                    value,
-                    int_type_addr,
-                    crate::descr::int_intval_descr(),
-                    value_class,
-                )?;
-                crate::state::trace_int_block_setitem_value(
-                    ctx.trace_ctx,
-                    slot,
-                    listindex_const,
-                    raw,
-                );
-                // `walker_unbox_int_exact` can minor-collect. The value box is
-                // `value` (`RefFrontendOp` / `getref_base`).
-                let concrete_value =
-                    live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
-                unsafe { pyre_object::w_int_get_value(concrete_value) }
-            }
-            pyre_interpreter::objspace::std::mapdict::UnboxType::Float => {
-                let float_type_addr = &pyre_object::pyobject::FLOAT_TYPE as *const _ as i64;
-                let raw = walker_unbox_float(ctx, op_pc, value, float_type_addr)?;
-                let concrete_value =
-                    live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
-                // A subclass shares the builtin's `ob_type`, which is all the unbox
-                // guard proves; the operand gate read `w_class`, so pin that too.
-                walker_guard_exact_w_class(ctx, op_pc, value, value_class)?;
-                // The unbox and `w_class` pin can minor-collect. The value box
-                // is `value` (`RefFrontendOp` / `getref_base`).
-                let concrete_value =
-                    live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
-                let live_f = unsafe { pyre_object::w_float_get_value(concrete_value) };
-                ctx.trace_ctx
-                    .set_opref_concrete(raw, majit_ir::Value::Float(live_f));
-                walker_guard_float_not_nan(ctx, op_pc, raw)?;
-                // mapdict.py `UnboxedPlainAttribute._unbox`:
-                // `float2longlong(space.float_w(w_value))`.
-                let raw = record_convert_float_bytes_to_longlong(ctx, raw);
-                crate::state::trace_int_block_setitem_value(
-                    ctx.trace_ctx,
-                    slot,
-                    listindex_const,
-                    raw,
-                );
-                live_f.to_bits() as i64
-            }
+        let raw_live = if std::ptr::eq(unbox_type, &pyre_object::pyobject::INT_TYPE) {
+            let int_type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
+            let concrete_value =
+                live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
+            let raw = walker_unbox_int_exact(
+                ctx,
+                op_pc,
+                value,
+                int_type_addr,
+                crate::descr::int_intval_descr(),
+                value_class,
+            )?;
+            crate::state::trace_int_block_setitem_value(ctx.trace_ctx, slot, listindex_const, raw);
+            // `walker_unbox_int_exact` can minor-collect. The value box is
+            // `value` (`RefFrontendOp` / `getref_base`).
+            let concrete_value =
+                live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
+            unsafe { pyre_object::w_int_get_value(concrete_value) }
+        } else {
+            debug_assert!(std::ptr::eq(unbox_type, &pyre_object::pyobject::FLOAT_TYPE));
+            let float_type_addr = &pyre_object::pyobject::FLOAT_TYPE as *const _ as i64;
+            let raw = walker_unbox_float(ctx, op_pc, value, float_type_addr)?;
+            let concrete_value =
+                live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
+            // A subclass shares the builtin's `ob_type`, which is all the unbox
+            // guard proves; the operand gate read `w_class`, so pin that too.
+            walker_guard_exact_w_class(ctx, op_pc, value, value_class)?;
+            // The unbox and `w_class` pin can minor-collect. The value box
+            // is `value` (`RefFrontendOp` / `getref_base`).
+            let concrete_value =
+                live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
+            let live_f = unsafe { pyre_object::w_float_get_value(concrete_value) };
+            ctx.trace_ctx
+                .set_opref_concrete(raw, majit_ir::Value::Float(live_f));
+            walker_guard_float_not_nan(ctx, op_pc, raw)?;
+            // mapdict.py `UnboxedPlainAttribute._unbox`:
+            // `float2longlong(space.float_w(w_value))`.
+            let raw = record_convert_float_bytes_to_longlong(ctx, raw);
+            crate::state::trace_int_block_setitem_value(ctx.trace_ctx, slot, listindex_const, raw);
+            live_f.to_bits() as i64
         };
         // The walk is the authoritative execution path, so apply the write
         // now (`_direct_write`'s same-type arm, mapdict.py); the ops above
@@ -4737,212 +4693,6 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
         return Ok(Some(()));
     }
 
-    // The attribute is not in the map yet: fold the `map -> PlainAttribute`
-    // transition and the grow-by-one storage rewrite into trace ops instead of
-    // leaving the generic `setattr` residual, which would force the receiver.
-    //
-    // Only for a receiver this trace allocated and has not let escape.  The
-    // emitted transition is a pair of raw field stores, so unlike the
-    // interpreter's it does not hold the striped `instance_lock`, and unlike
-    // the single-slot in-place write it publishes two fields: a concurrent
-    // mutator of the same instance could pair one thread's `map` with
-    // another's `storage`.  `is_unescaped` is what rules that out — no other
-    // thread has a reference yet.  It costs almost nothing, because the fold's
-    // payoff is exactly the unescaped case: an escaped receiver is one the
-    // optimizer cannot remove anyway.
-    if ctx.trace_ctx.heap_cache().is_unescaped(obj)
-        && let Some(add) = unsafe {
-            pyre_interpreter::objspace::std::mapdict::store_attr_add_fast_path(
-                concrete_obj,
-                &name,
-                concrete_value,
-            )
-        }
-        && let Some(value_pin) = store_attr_add_value_pin(&add, concrete_value)
-    {
-        // Mint before the shape guard (`history.py` `ConstPtr`); that guard
-        // can minor-collect. `const_ref` only interns. Integers
-        // (`storageindex`, `picked_unbox`) need nothing.
-        let map_const = ctx.trace_ctx.const_ref(add.map() as i64);
-        let holder_const = ctx.trace_ctx.const_ref(add.holder() as i64);
-        let new_map_const = ctx.trace_ctx.const_ref(add.new_map() as i64);
-        let shape = walker_guard_mapdict_instance_shape(
-            ctx,
-            op_pc,
-            obj,
-            concrete_obj,
-            add.w_type,
-            add.map(),
-        )?;
-        let concrete_obj = shape.concrete_obj;
-        let map = walker_concrete_ref_object(ctx, map_const)
-            .map(|p| p as pyre_interpreter::objspace::std::mapdict::MapRef)
-            .unwrap_or(shape.map);
-        let holder = walker_concrete_ref_object(ctx, holder_const)
-            .map(|p| p as *const pyre_interpreter::objspace::std::mapdict::CachedAttributeHolder)
-            .unwrap_or(add.holder());
-        walker_pin_holder_typ(ctx, op_pc, holder)?;
-        // This marker is not redundant with the instance-map GuardValue. The
-        // fold bakes the `new_map` ConstPtr minted before the shape guard,
-        // while that guard pins `add.map()`, the instance map before the
-        // transition. `holder_pick_attr` can replace `holder.attr` with a
-        // fresh `PlainAttribute` without changing any instance's current
-        // map; this marker protects the baked target. The typ pin can
-        // collect; re-read the holder off the ConstPtr minted above.
-        let holder = walker_concrete_ref_object(ctx, holder_const)
-            .map(|p| p as *const pyre_interpreter::objspace::std::mapdict::CachedAttributeHolder)
-            .unwrap_or(holder);
-        walker_pin_holder_attr(ctx, op_pc, holder)?;
-        // General rule: plant the `allow_unboxing` marker only where the fold
-        // read the flag as true. Marking a false read re-arms a permanently
-        // dead field and lets later writes invalidate without bound.
-        // Holder pins append to `Trace._ops` and can collect again; re-read
-        // the map off the ConstPtr minted from the forwarded shape.
-        let map = walker_concrete_ref_object(ctx, map_const)
-            .map(|p| p as pyre_interpreter::objspace::std::mapdict::MapRef)
-            .unwrap_or(map);
-        let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
-        // Intern the receiver before the terminator pin (`history.py`
-        // `ConstPtr`). A New-op box's recorder concrete is a raw snapshot;
-        // the interned slot is what a minor updates. `const_ref` only interns.
-        let obj_const = ctx.trace_ctx.const_ref(concrete_obj as i64);
-        if add.picked_unbox.is_some() {
-            let term = unsafe { pyre_object::mapdict::map_terminator(map) };
-            walker_pin_terminator_allow_unboxing(ctx, op_pc, term)?;
-        }
-        // The terminator pin can minor-collect. Re-read before descr
-        // selection (`mapdict.py` `_get_mapdict_map`; `history.py`
-        // `ConstPtr.value`).
-        let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
-        let concrete_obj = walker_concrete_ref_object(ctx, obj_const).unwrap_or(concrete_obj);
-        let map_descr = unsafe { crate::descr::mapdict_map_descr(concrete_obj) };
-        let storage_descr = unsafe { crate::descr::mapdict_storage_descr(concrete_obj) };
-        let unboxed_raw = match value_pin {
-            StoreAttrAddValuePin::Boxed => None,
-            StoreAttrAddValuePin::UnboxedInt(canonical) => {
-                // Only an exactly-`int` runtime value may unbox: the tag
-                // guard pins a tagged operand, the `w_class` pin a heap one
-                // (a subclass shares `W_IntObject`'s `ob_type`).
-                let int_type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
-                let raw = if let Some(canonical) = canonical {
-                    walker_unbox_int_exact(
-                        ctx,
-                        op_pc,
-                        value,
-                        int_type_addr,
-                        crate::descr::int_intval_descr(),
-                        canonical,
-                    )?
-                } else {
-                    walker_unbox_int(ctx, op_pc, value, int_type_addr)?
-                };
-                Some(raw)
-            }
-        };
-        // The walk is the authoritative execution path, so apply the resolved
-        // transition now; the emitted operations reproduce it in compiled code.
-        // Commit before emit: a failed grow must not leave a successful
-        // STORE_ATTR in the trace (`MapdictStorageMixin._set_mapdict_increase_storage1`).
-        // Contended `instance_lock` in `store_attr_add_commit` can
-        // minor-collect. `obj` / `value` are copies of their boxes
-        // (`RefFrontendOp` / `getref_base`); `add`'s map/holder/new_map
-        // reload from their shadow-stack slots. Old storage is read before
-        // the transition, as in `_set_mapdict_increase_storage1`; the
-        // existing `live_box_ref` lines after it already cover a collection
-        // the GETFIELD recording may trigger.
-        let old_block = (add.storageindex > 0)
-            .then(|| crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, obj, storage_descr.clone()));
-        // Unbox / GETFIELD recording can collect again. Re-read before commit.
-        let concrete_obj = live_box_ref(ctx, obj, pinned_obj(&receiver_pin, concrete_obj));
-        let concrete_obj = walker_concrete_ref_object(ctx, obj_const).unwrap_or(concrete_obj);
-        let concrete_value = live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
-        let committed = unsafe {
-            pyre_interpreter::objspace::std::mapdict::store_attr_add_commit(
-                concrete_obj,
-                &add,
-                concrete_value,
-            )
-        };
-        if !committed {
-            // The declined walk falls back to the generic STORE_ATTR, which
-            // retries the transition and raises its own MemoryError; drop the
-            // pending one so no stale flag survives a retry that succeeds.
-            drop(pyre_interpreter::runtime_ops::fetch_memory_error());
-            return Ok(None);
-        }
-        // Contended `instance_lock` in `store_attr_add_commit` can collect.
-        let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
-        let concrete_obj = walker_concrete_ref_object(ctx, obj_const).unwrap_or(concrete_obj);
-        // `MetaInterp.execute_and_record` / `History.record` / `_make_op(..., value)`:
-        // the recorded `NewArrayClear` is born with the block commit installed.
-        let (new_block_value, new_block_ptr) = match ctx.trace_ctx.field_sanity_load(
-            majit_gc::gc_current_object_address(concrete_obj as usize) as i64,
-            &storage_descr,
-            majit_ir::Type::Ref,
-        ) {
-            Some(majit_ir::Value::Ref(r)) if !r.is_null() => {
-                (majit_ir::Value::Ref(r), r.as_usize() as i64)
-            }
-            got => panic!(
-                "mapdict store_attr_add fold: store_attr_add_commit installed \
-                 W_ObjectObject.storage, field_sanity_load returned {got:?}"
-            ),
-        };
-        match unboxed_raw {
-            None => {
-                crate::helpers::emit_mapdict_add_attr_inline(
-                    ctx.trace_ctx,
-                    obj,
-                    add.storageindex,
-                    old_block,
-                    new_block_value,
-                    new_map_const,
-                    value,
-                    map_descr,
-                    storage_descr,
-                );
-            }
-            Some(raw) => {
-                // The unboxed helper records NewArray + setitem before
-                // NewArrayClear; those can minor-collect. Pin the committed
-                // storage the way `history.py *FrontendOp.value` keeps the
-                // execute result. The int list is read from the storage word
-                // `pin_root` returns, so neither copy predates the pin.
-                let _storage_roots = pyre_object::gc_roots::push_roots();
-                let storage_slot = pyre_object::gc_roots::shadow_stack_len();
-                let storage_ptr =
-                    pyre_object::gc_roots::pin_root(new_block_ptr as pyre_object::PyObjectRef)
-                        as usize as i64;
-                let list_block_value = match ctx.trace_ctx.array_sanity_load(
-                    storage_ptr,
-                    add.storageindex as i64,
-                    &crate::state::pyobject_gcarray_descr(),
-                    majit_ir::Type::Ref,
-                ) {
-                    Some(majit_ir::Value::Ref(r)) if !r.is_null() => majit_ir::Value::Ref(r),
-                    got => panic!(
-                        "mapdict store_attr_add unboxed fold: committed int list \
-                         block in slot {} is {got:?}",
-                        add.storageindex
-                    ),
-                };
-                crate::helpers::emit_mapdict_add_unboxed_attr_inline(
-                    ctx.trace_ctx,
-                    obj,
-                    add.storageindex,
-                    old_block,
-                    storage_slot,
-                    list_block_value,
-                    new_map_const,
-                    raw,
-                    map_descr,
-                    storage_descr,
-                );
-            }
-        }
-        return Ok(Some(()));
-    }
-
     let Some((w_type, _, map, storageindex, attr)) = (unsafe {
         pyre_interpreter::objspace::std::mapdict::store_attr_boxed_fast_path(concrete_obj, &name)
     }) else {
@@ -5001,9 +4751,9 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
 /// `list_strategy_for` / `w_list_new` does at runtime, so the traced object
 /// matches the strategy the blackhole rebuilds on deopt:
 ///   * `list_strategy_for` → Integer AND every element an exact
-///     `W_IntObject` → Integer (`int_items` typed block, elements unboxed
+///     `W_IntObject` → Integer (`GcArray(Signed)` block, elements unboxed
 ///     via `walker_unbox_int`);
-///   * → Float → Float (`float_items` typed block, strict `W_FloatObject`
+///   * → Float → Float (`GcArray(Float)` block, strict `W_FloatObject`
 ///     elements only, so exact-type by construction);
 ///   * → Object → Object (boxed refs into an `ItemsBlock`).
 ///
@@ -5199,8 +4949,6 @@ pub(crate) fn try_walker_specialize_newlist<Sym: WalkSym>(
                 &mut *ctx.trace_ctx,
                 &raws,
                 crate::state::int_gcarray_descr(),
-                crate::descr::list_int_items_len_descr(),
-                crate::descr::list_int_items_block_descr(),
                 ListStrategy::Integer,
             )
         }
@@ -5231,8 +4979,6 @@ pub(crate) fn try_walker_specialize_newlist<Sym: WalkSym>(
                 &mut *ctx.trace_ctx,
                 &raws,
                 crate::state::float_gcarray_descr(),
-                crate::descr::list_float_items_len_descr(),
-                crate::descr::list_float_items_block_descr(),
                 ListStrategy::Float,
             )
         }
@@ -6585,7 +6331,7 @@ const BINARY_OP_DESCENT: HelperDescent = HelperDescent {
 /// bracket (`w_range_iter_one_arg_new`), so the walk never sees `push_roots`.
 /// List copy walks `ll_listslice_inner` → `ll_listslice_{int,float,items}`
 /// (`rlist.py ll_listslice_startstop`): `newlist(length)` becomes `new_array`,
-/// `list.int_items` a getfield, `list.ll_arraycopy` `OS_ARRAYCOPY` as CallN.
+/// `list.items` a getfield, `list.ll_arraycopy` `OS_ARRAYCOPY` as CallN.
 /// `w_list_adopt_int_items` is `from_storage_and_strategy` (`instantiate` plus
 /// field stores): `malloc_typed_managed` so `fuse_boxing_alloc` records
 /// `new_with_vtable` + `setfield_gc`.
@@ -6770,16 +6516,33 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
     if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
-    let name_const_op = ctx.trace_ctx.const_ref(w_name as i64);
-    try_walker_orthodox_descent(
+    // STORE_ATTR has nothing left to do once `space.setattr` returns, so the
+    // helper is its own `MIFrame` (`pyjitpl.py` `perform_call` / `newframe`)
+    // and `capture_resumedata` numbers it. `UnboxedPlainAttribute.
+    // _switch_map_and_write_increase_storage1` (`mapdict.py`) sets the map
+    // and then appends to the unboxed list: a guard between the two that
+    // resumed at the STORE_ATTR would find the attribute on the map and
+    // write past the list.
+    let Some(prep) = prepare_orthodox_descent_with_return(
         ctx,
         op_pc,
+        &SETATTR_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    let name_const_op = ctx.trace_ctx.const_ref(w_name as i64);
+    run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
         &[],
         &[(obj_op, obj), (name_const_op, w_name), (value_op, value)],
         &[],
         dst,
         dst_bank,
         &SETATTR_DESCENT,
+        None,
     )
 }
 
@@ -12882,25 +12645,6 @@ fn walker_guard_fold_value_w_class<Sym: WalkSym>(
     walker_guard_fold_callable(ctx, pc, w_class_ref, pyclass)
 }
 
-/// Emit an unstamped `GuardClass` when the box's class is not yet known.
-/// Stamps `class_now_known` with the guard.
-fn walker_guard_fold_class_if_unknown<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    pc: usize,
-    obj: OpRef,
-    type_addr: i64,
-) -> Result<(), DispatchError> {
-    if ctx.trace_ctx.heap_cache().is_class_known(obj) {
-        return Ok(());
-    }
-    let type_const = ctx.trace_ctx.const_int(type_addr);
-    ctx.trace_ctx
-        .record_guard(OpCode::GuardClass, &[obj, type_const]);
-    walker_capture_snapshot_for_last_guard(ctx, pc)?;
-    ctx.trace_ctx.heap_cache_mut().class_now_known(obj);
-    Ok(())
-}
-
 /// Emit a stamped `GuardClass` when the box's class is not yet known.
 fn walker_guard_stamped_class<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -18150,6 +17894,97 @@ fn walker_guard_exact_str<Sym: WalkSym>(
     )
 }
 
+/// Exact lists, and `None` or exact `int` slice parts: `__index__` and
+/// `__iter__` of anything else run Python, which a walk that then declines
+/// would have run twice.
+///
+/// # Safety
+/// Every argument must be a live object.
+unsafe fn setslice_operands_run_no_python(
+    list: pyre_object::PyObjectRef,
+    parts: &[pyre_object::PyObjectRef],
+    value: pyre_object::PyObjectRef,
+) -> bool {
+    unsafe {
+        pyre_object::is_exact_list(list)
+            && pyre_object::is_exact_list(value)
+            && parts.iter().all(|&w_part| {
+                pyre_object::is_none(w_part)
+                    || (pyre_object::is_int(w_part)
+                        && pyre_object::is_exact_builtin_instance(w_part))
+            })
+    }
+}
+
+/// STORE_SLICE: walk `runtime_ops::store_slice_values`.
+///
+/// `STORE_SUBSCR` over the slice `BUILD_SLICE` made (`pyopcode.py`): the
+/// slice object is virtual, and `listobject.py descr_setitem` is recorded
+/// down to `strategy.setslice`. Not a spec-fold row.
+const STORE_SLICE_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::runtime_ops::store_slice_values",
+    decline_tag: "STORE-SLICE-SUBWALK",
+};
+
+/// Walk `store_slice_values` for `list[start:stop] = list`. Other operands
+/// keep the residual ([`setslice_operands_run_no_python`]).
+pub(crate) fn try_walker_orthodox_store_slice<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    r_args: &[OpRef],
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    let &[list_op, start_op, stop_op, value_op] = r_args else {
+        return Ok(None);
+    };
+    let (Some(list_obj), Some(start_obj), Some(stop_obj), Some(value_obj)) = (
+        walker_concrete_ref_object(ctx, list_op),
+        walker_concrete_ref_object(ctx, start_op),
+        walker_concrete_ref_object(ctx, stop_op),
+        walker_concrete_ref_object(ctx, value_op),
+    ) else {
+        return Ok(None);
+    };
+    if !unsafe { setslice_operands_run_no_python(list_obj, &[start_obj, stop_obj], value_obj) }
+        || take_operator_residual_decline::<Sym>(op_pc)
+    {
+        return Ok(None);
+    }
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &STORE_SLICE_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    walker_guard_exact_instance(
+        ctx,
+        op_pc,
+        list_op,
+        &pyre_object::pyobject::LIST_TYPE as *const _ as i64,
+        pyre_object::pyobject::get_instantiate(&pyre_object::pyobject::LIST_TYPE),
+    )?;
+    run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
+        &[],
+        &[
+            (list_op, list_obj),
+            (start_op, start_obj),
+            (stop_op, stop_obj),
+            (value_op, value_obj),
+        ],
+        &[],
+        dst,
+        dst_bank,
+        &STORE_SLICE_DESCENT,
+        None,
+    )
+}
+
 /// STORE_SUBSCR of a list slice: walk `baseobjspace::setitem_list_slice`.
 ///
 /// `listobject.py descr_setitem` is recorded down to `_base_setslice`, whose
@@ -18161,9 +17996,7 @@ const SETSLICE_DESCENT: HelperDescent = HelperDescent {
 
 /// Walk `setitem_list_slice` for `list[slice] = list`.
 ///
-/// Only exact lists, and `None` or exact `int` slice parts: `__index__` and
-/// `__iter__` of anything else run Python, which a walk that then declines
-/// would have run twice. Those sites keep the residual.
+/// Other operands keep the residual ([`setslice_operands_run_no_python`]).
 pub(crate) fn try_walker_orthodox_setslice<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -18183,16 +18016,16 @@ pub(crate) fn try_walker_orthodox_setslice<Sym: WalkSym>(
         return Ok(None);
     };
     let admitted = unsafe {
-        let part = |w_part: pyre_object::PyObjectRef| {
-            pyre_object::is_none(w_part)
-                || (pyre_object::is_int(w_part) && pyre_object::is_exact_builtin_instance(w_part))
-        };
-        pyre_object::is_exact_list(list_obj)
-            && pyre_object::is_slice(key_obj)
-            && pyre_object::is_exact_list(value_obj)
-            && part(pyre_object::w_slice_get_start(key_obj))
-            && part(pyre_object::w_slice_get_stop(key_obj))
-            && part(pyre_object::w_slice_get_step(key_obj))
+        pyre_object::is_slice(key_obj)
+            && setslice_operands_run_no_python(
+                list_obj,
+                &[
+                    pyre_object::w_slice_get_start(key_obj),
+                    pyre_object::w_slice_get_stop(key_obj),
+                    pyre_object::w_slice_get_step(key_obj),
+                ],
+                value_obj,
+            )
     };
     if !admitted || take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);

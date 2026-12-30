@@ -6712,6 +6712,10 @@ pub struct CallControl {
     /// receive `class_set("_alloc_flavor_", "raw")` (`rclass.py
     /// getgcflavor`).
     pub raw_alloc_flavor_structs: HashSet<String>,
+    /// `Tuple<...>` shapes an `@jit.elidable` function returns by value.
+    /// Their items are immutable (`rtuple.py TUPLE_TYPE`), and
+    /// `jtransform` refuses a graph that stores into one.
+    pub elidable_result_tuples: HashSet<String>,
     /// `_exception_class_<Enum>` rows. `CodeWriter::dual_gate_registry`
     /// mints each hierarchy on the bookkeeper after the error carrier.
     pub exception_class_hints: Vec<crate::front::llbc_hints::ExceptionClassHint>,
@@ -7131,23 +7135,24 @@ fn nested_struct_name_keys(type_str: &str) -> Vec<String> {
 /// `core::option::Option`) so an instantiated field still finds the
 /// template's registered rows.
 fn nested_struct_field_rows<'a>(
-    type_str: &str,
+    spellings: &[String],
     nested_fields: &'a std::collections::HashMap<String, Vec<(String, String)>>,
 ) -> Option<&'a [(String, String)]> {
-    for key in nested_struct_name_keys(type_str) {
-        if let Some(fields) = nested_fields.get(&key) {
+    for key in spellings {
+        if let Some(fields) = nested_fields.get(key) {
             return Some(fields.as_slice());
         }
     }
     None
 }
 
-/// True when `key` is a variant subclass of `type_str` (`LoopResult::Done`,
-/// `pyre_jit::eval::LoopResult::Done`). The enum base's own rows are only
+/// True when `key` is a variant subclass of the type named by `spellings`
+/// ([`nested_struct_name_keys`]): `LoopResult::Done`,
+/// `pyre_jit::eval::LoopResult::Done`. The enum base's own rows are only
 /// the tag; payload FLAG_POINTER fields live on the variant keys.
-fn nested_fields_key_is_variant_of(key: &str, type_str: &str) -> bool {
-    for prefix in nested_struct_name_keys(type_str) {
-        let rest = match key.strip_prefix(&prefix) {
+fn nested_fields_key_is_variant_of(key: &str, spellings: &[String]) -> bool {
+    for prefix in spellings {
+        let rest = match key.strip_prefix(prefix.as_str()) {
             Some(rest) => rest,
             None => continue,
         };
@@ -7306,7 +7311,8 @@ fn type_str_holds_gc_pointer(
             visiting,
         )
     });
-    let rows = nested_struct_field_rows(type_str, nested_fields);
+    let spellings = nested_struct_name_keys(type_str);
+    let rows = nested_struct_field_rows(&spellings, nested_fields);
     let rows_hold = rows.into_iter().flatten().any(|(name, nested_ty)| {
         name != "typeptr"
             && !name.starts_with("c__pad")
@@ -7321,7 +7327,7 @@ fn type_str_holds_gc_pointer(
     });
     let mut saw_variant = false;
     let variants_hold = nested_fields.iter().any(|(key, variant_rows)| {
-        if !nested_fields_key_is_variant_of(key, type_str) {
+        if !nested_fields_key_is_variant_of(key, &spellings) {
             return false;
         }
         saw_variant = true;
@@ -8247,6 +8253,7 @@ impl CallControl {
             immutable_fields_by_struct: HashMap::new(),
             freeze_classes: HashMap::new(),
             raw_alloc_flavor_structs: HashSet::new(),
+            elidable_result_tuples: HashSet::new(),
             exception_class_hints: Vec::new(),
             field0_parents: HashSet::new(),
             unsafe_fn_stubs: Vec::new(),
@@ -8393,8 +8400,14 @@ impl CallControl {
         // `STRUCT._immutable_field` is asked of the struct that declares the
         // leaf. A quasi-immutable leaf stays a plain read: its mutate word is
         // not a leaf of the object that holds the struct.
+        // A tuple is the exception: `TUPLE_TYPE` is a GC pointer, so storing a
+        // new tuple in `container` replaces the pointer. The Rust field holds
+        // the items inline and the same store overwrites them.
         let (container, leaf) = field_name.split_once('.')?;
         let inlined = self.struct_fields.field_type(owner, container)?;
+        if majit_ir::descr::is_shaped_tuple_name(inlined) {
+            return None;
+        }
         self.field_immutability(Some(inlined), leaf)
             .filter(|rank| !rank.is_quasi_immutable())
     }
@@ -9126,6 +9139,16 @@ impl CallControl {
             );
             if is_ll_tuple || layout.holds_gc_pointer() {
                 layout.gckind = crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc;
+                // `TUPLE_TYPE` hints the STRUCT `{'immutable': True}`, so
+                // `STRUCT._immutable_field` holds for every item. A Rust
+                // tuple place is mutable (`pair.1 = x`), so a `Tuple<...>`
+                // has the hint only for the shapes an elidable call returns.
+                // A Rust array `[T; N]` is a mutable aggregate and has none.
+                if is_ll_tuple || self.elidable_result_tuples.contains(name) {
+                    for field in &mut layout.fields {
+                        field.rank = Some(crate::model::ImmutableRank::Immutable);
+                    }
+                }
             }
             std::rc::Rc::new(layout)
         };
@@ -10692,10 +10715,10 @@ impl CallControl {
     ///
     /// `heaptracker.py all_fielddescrs` flattens a nested STRUCT's leaves
     /// into its GC owner, and the trace caches that owner's dotted leaf. A
-    /// body reaching the nested struct through a reference (`&l.int_items`)
+    /// body reaching the nested struct through a reference (`&obj.field`)
     /// reads or writes the same bytes, while `effectinfo.py consider_struct`
-    /// keeps no effect on a non-GC STRUCT. The dotted leaves are the ones
-    /// [`crate::front::mir::is_flattened_storage_leaf`] names.
+    /// keeps no effect on a non-GC STRUCT. A struct at offset 0 is the
+    /// `_first_struct` header and keeps its own leaf names.
     fn by_value_embedding_leaves(&self, owner: &str, path: &str) -> Vec<(String, String)> {
         let rows = self.by_value_embedders.get_or_init(|| {
             // Dual-publish clones the same field rows under the leaf and a
@@ -10735,14 +10758,8 @@ impl CallControl {
             .iter()
             .take_while(|(inner, _, _)| inner == &owner_canon)
             .filter(|(_, outer, fname)| {
-                crate::front::mir::is_flattened_storage_leaf(outer, fname, path)
-                    || self
-                        .layout_field_offset(
-                            majit_ir::descr::struct_id_for_name(outer),
-                            outer,
-                            fname,
-                        )
-                        .is_some_and(|offset| offset != 0)
+                self.layout_field_offset(majit_ir::descr::struct_id_for_name(outer), outer, fname)
+                    .is_some_and(|offset| offset != 0)
             })
             .map(|(_, outer, fname)| (outer.clone(), format!("{fname}.{path}")))
             .collect()
@@ -21518,19 +21535,16 @@ impl CallControl {
         if let Some(fty) = self.field_type(owner, &field.name)
             && self.is_known_struct(fty)
             && let Some(rows) = self.struct_field_entries(fty)
+            && self
+                .layout_field_offset(
+                    majit_ir::descr::struct_id_for_name(owner),
+                    owner,
+                    &field.name,
+                )
+                .is_some_and(|offset| offset != 0)
         {
             leaves.extend(
                 rows.iter()
-                    .filter(|row| {
-                        crate::front::mir::is_flattened_storage_leaf(owner, &field.name, &row.name)
-                            || self
-                                .layout_field_offset(
-                                    majit_ir::descr::struct_id_for_name(owner),
-                                    owner,
-                                    &field.name,
-                                )
-                                .is_some_and(|offset| offset != 0)
-                    })
                     .map(|row| (owner.to_string(), format!("{}.{}", field.name, row.name))),
             );
         }
@@ -24406,10 +24420,9 @@ pub(crate) fn describe_call(target: &CallTarget) -> Option<EffectInfo> {
 /// Convert an rtyped helper graph into a rich-`OpKind` graph for
 /// [`CallControl::getcalldescr`] (`call.py`). `dont_look_inside` /
 /// `_elidable_function_` refuse `look_inside_graph`; the collect / write /
-/// raise analyzers still walk the real body. Spine B `lower_graph` fuses
-/// `getsubstruct` only inside one block and panics on `gc_can_move` /
-/// `gc_move_out_of_nursery`, so a residual registers this conversion
-/// instead of a constant-return stub.
+/// raise analyzers still walk the real body. Spine B `lower_graph` panics on
+/// `gc_can_move` / `gc_move_out_of_nursery`, so a residual registers this
+/// conversion instead of a constant-return stub.
 pub(crate) fn effect_graph_from_rtyped_helper(
     graph: &crate::flowspace::model::FunctionGraph,
 ) -> FunctionGraph {
@@ -24825,9 +24838,9 @@ fn try_array_type_id_of_lltype(
 /// `path_hash` of `LIST_INT_ITEMS_ARRAY` / `LIST_FLOAT_ITEMS_ARRAY` /
 /// `LIST_OBJ_ITEMS_ARRAY` so `state.rs` `int_gcarray_descr` /
 /// `float_gcarray_descr` / `pyobject_gcarray_descr` share the slot.
-/// Every other ARRAY is the 64-bit `Hash` of the interned `Array`
-/// (`lltype.py` `LowLevelType.__hash__`) through `DefaultHasher::new()`,
-/// with 0 reserved (`array_identity_hash`).
+/// Every other ARRAY is `hash_array_across_processes` of the interned
+/// `Array`, because the key is written into the generated files and must
+/// not contain an address, with 0 reserved (`array_identity_hash`).
 pub(crate) fn interned_array_gccache_key_of(
     arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
 ) -> u64 {
@@ -24874,9 +24887,9 @@ fn is_canonical_list_obj_array(
 fn interned_array_lltype_hash_key(
     arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
 ) -> u64 {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    arr.hash(&mut hasher);
+    crate::translator::rtyper::lltypesystem::lltype::hash_array_across_processes(arr, &mut hasher);
     match hasher.finish() {
         0 => 1,
         h => h,
@@ -25358,7 +25371,9 @@ fn effect_array_of_base(
 }
 
 /// `ARRAY._hints['nolength']` (`Transformer.rewrite_op_getarrayitem`).
-fn effect_array_nolength(arr: &crate::translator::rtyper::lltypesystem::lltype::Array) -> bool {
+pub(crate) fn effect_array_nolength(
+    arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
+) -> bool {
     use crate::flowspace::model::ConstValue;
     matches!(arr._hints.get("nolength"), Some(ConstValue::Bool(true)))
 }
@@ -25560,6 +25575,23 @@ fn effect_interior_owner(base: &crate::flowspace::model::Variable) -> Option<Str
         LowLevelType::Struct(s) => Some(s._name),
         _ => None,
     }
+}
+
+/// The `chars` array of an operation on a string, unicode or bytearray
+/// (`s.chars`, whose `op.args[1]` is the field name). `_getinteriorname`
+/// (`writeanalyze.py`) tells the two argument orders apart in the same way.
+fn effect_interior_chars(
+    op: &crate::flowspace::model::SpaceOperation,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::Array> {
+    use crate::flowspace::model::{ConstValue, Hlvalue};
+    let Hlvalue::Constant(name) = &op.args[1] else {
+        return None;
+    };
+    if name.value != ConstValue::byte_str("chars") {
+        return None;
+    }
+    let base = effect_expect_var(&op.args[0]).concretetype()?;
+    crate::codewriter::jtransform_opname::chars_array_of_string_like(&base)
 }
 
 /// FIELD lltype of `setinteriorfield`: `ARRAY.OF` of `op.args[0]` plus
@@ -26074,6 +26106,64 @@ fn effect_transduce_op(
                 result,
             );
         }
+        // An access to the `chars` of a string is one to a raw array inlined in
+        // a GcStruct: `effectinfo_from_writeanalyze` (`effectinfo.py`)
+        // `add_interiorfield` records no descr for it.
+        "getinteriorarraysize" => {
+            let array = effect_interior_chars(op).unwrap_or_else(|| {
+                panic!("getinteriorarraysize supports the chars of a string only: {op:?}")
+            });
+            let result = effect_expect_var(&op.result);
+            out.push_op_with_result_var(
+                block,
+                OpKind::ArrayLen {
+                    base: effect_expect_var(&op.args[0]),
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
+                },
+                result,
+            );
+        }
+        "getinteriorfield" if effect_interior_chars(op).is_some() => {
+            let array = effect_interior_chars(op).expect("the chars of a string");
+            let index = effect_materialize(out, block, &op.args[2]);
+            let result = effect_expect_var(&op.result);
+            out.push_op_with_result_var(
+                block,
+                OpKind::ArrayRead {
+                    base: effect_expect_var(&op.args[0]),
+                    index,
+                    item_ty: effect_value_type_of(&result),
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
+                    pure: false,
+                    taken_by_address: false,
+                },
+                result,
+            );
+        }
+        "setinteriorfield" if effect_interior_chars(op).is_some() => {
+            let array = effect_interior_chars(op).expect("the chars of a string");
+            let index = effect_materialize(out, block, &op.args[2]);
+            out.push_op_var(
+                block,
+                OpKind::ArrayWrite {
+                    base: effect_expect_var(&op.args[0]),
+                    index,
+                    value: effect_linkarg(&op.args[3]),
+                    item_ty: ValueType::Int,
+                    array_type_id: Some(array_type_id_of_lltype(&array)),
+                    nolength: effect_array_nolength(&array),
+                    gckind: effect_array_gckind(&array),
+                    array: Some(array),
+                },
+                false,
+            );
+        }
         "getinteriorfield" => {
             // `jtransform.py rewrite_op_getinteriorfield`: GcArray of
             // Struct → `getinteriorfield_gc_*` with
@@ -26279,6 +26369,50 @@ mod tests {
         );
         assert_eq!(cc.field_immutability(Some("m::Holder"), "lock.other"), None);
         assert_eq!(cc.field_immutability(Some("m::Holder"), "count"), None);
+    }
+
+    /// `rtuple.py TUPLE_TYPE` hints the STRUCT `{'immutable': True}`: every
+    /// item of a tuple an elidable call returns is immutable. Another Rust
+    /// tuple shape can be stored into (`pair.1 = x`). A tuple held inline in
+    /// another object is overwritten in place by a store to that field, and
+    /// an array is mutable.
+    #[test]
+    fn field_immutability_of_an_elidable_result_tuple_holds_for_every_item() {
+        use crate::model::ImmutableRank;
+        let tuple = "Tuple<usize,*mut PyObject>";
+        let mutable_tuple = "Tuple<*mut PyObject,usize>";
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "m::Holder".to_string(),
+            vec![("pair".to_string(), tuple.to_string())],
+        );
+        let mut cc = CallControl::new();
+        cc.set_struct_fields(fields);
+        cc.elidable_result_tuples.insert(tuple.to_string());
+        for item in ["__pos_0", "__pos_1"] {
+            assert_eq!(
+                cc.field_immutability(Some(tuple), item),
+                Some(ImmutableRank::Immutable),
+                "{item}"
+            );
+            assert_eq!(
+                cc.field_immutability(Some(mutable_tuple), item),
+                None,
+                "{item}"
+            );
+        }
+        assert_eq!(
+            cc.field_immutability(Some("m::Holder"), "pair.__pos_1"),
+            None
+        );
+        assert_eq!(
+            cc.field_immutability(Some("Array<*mut PyObject;2>"), "__pos_0"),
+            None
+        );
+        assert_eq!(
+            cc.field_immutability(Some("tuple2<GCREF,isize>"), "item1"),
+            Some(ImmutableRank::Immutable)
+        );
     }
 
     /// `rclass.py _immutable_fields_` lives on the class object. A suffixed
@@ -29325,6 +29459,41 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
         let a = Array::gc(LowLevelType::Char);
         let b = Array::gc(LowLevelType::Char);
+        assert_eq!(
+            interned_array_gccache_key_of(&a),
+            interned_array_gccache_key_of(&b)
+        );
+    }
+
+    /// Two interned ARRAYs that differ only by process identities in
+    /// nested `_adtmeths` (fresh `HostObject` allocations) share the
+    /// `_cache_array` key (`hash_array_across_processes`).
+    #[test]
+    fn interned_array_gccache_key_ignores_process_identities() {
+        use crate::flowspace::model::{ConstValue, HostObject};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        fn gcarray_of_ptr_to_adtmeth_struct(host: HostObject) -> Array {
+            let inner = Struct::gc_with_adtmeths_and_hints(
+                "Inner",
+                vec![],
+                vec![("malloc".into(), ConstValue::HostObject(host))],
+                vec![],
+            );
+            Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+                "Item",
+                vec![(
+                    "p".into(),
+                    LowLevelType::Ptr(Box::new(Ptr {
+                        TO: PtrTarget::Struct(inner),
+                    })),
+                )],
+            ))))
+        }
+        let a = gcarray_of_ptr_to_adtmeth_struct(HostObject::new_opaque("malloc_a"));
+        let b = gcarray_of_ptr_to_adtmeth_struct(HostObject::new_opaque("malloc_b"));
+        assert_ne!(a, b);
         assert_eq!(
             interned_array_gccache_key_of(&a),
             interned_array_gccache_key_of(&b)
@@ -37464,7 +37633,7 @@ mod tests {
     }
 
     /// `rtuple.py` `GcStruct`: a positional tuple that holds a GC pointer
-    /// is a GC owner. A scalar-only tuple stays Raw (`Tuple<i64>` spill).
+    /// is a GC owner. A scalar-only tuple stays Raw.
     #[test]
     fn from_type_strings_gckind_follows_pointer_fields() {
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
@@ -45114,6 +45283,71 @@ mod tests {
         assert!(!type_str_leaf_is_void_zst("crate::foo::Never"));
     }
 
+    /// `descr.py get_type_flag` `FLAG_UNSIGNED`: a field `*mut T` whose
+    /// pointee is a `_copaque_` Opaque (`rffi.py` `COpaquePtr`) is an
+    /// unsigned int word. An undeclared Opaque pointee keeps FLAG_POINTER.
+    #[test]
+    fn copaque_ptr_field_descr_is_unsigned_not_gc() {
+        use crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs;
+        use crate::test_support::mir_json;
+        use majit_charon_reader::Llbc;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |path: &[&str]| {
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
+        };
+        let file = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "localcrate",
+                "fun_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["some_crate", "ssl", "Context"]),
+                    "kind": "Opaque"
+                }, {
+                    "def_id": 1,
+                    "item_meta": item_meta(&["some_crate", "ssl", "OtherHandle"]),
+                    "kind": "Opaque"
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["localcrate", "ssl", "_copaque_Context"]),
+                    "global_kind": "NamedConst",
+                    "value": {"Value": [1, [{"Str": "some_crate::ssl::Context"}, {"Deduplicated": 1}]]}
+                }]
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+        let harvested = harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+        let word = crate::layout::target_word_size();
+        let expected = (ArrayFlag::Unsigned, Type::Int, word);
+        let present = (ArrayFlag::Pointer, Type::Ref, word);
+        assert_eq!(
+            get_type_flag("*mut some_crate::ssl::Context", &harvested),
+            expected
+        );
+        assert_eq!(
+            get_type_flag("*mut some_crate::ssl::OtherHandle", &harvested),
+            present
+        );
+    }
+
     /// `Option<uninhabited-atom>` is Void (`_names_without_voids`).
     /// `Option` of a pointer or generic container keeps its non-Void flag
     /// (`get_type_flag`). `PhantomData<Infallible>` is Void via PhantomData.
@@ -48467,7 +48701,7 @@ mod tests {
     /// adaptation for generic *trait* receivers with no RPython
     /// counterpart — would bind every closure invocation to whichever
     /// unrelated graph happens to be the only registered `call`. Observed
-    /// in pyre: `longobject::jit_bigint_is_zero`'s `($body)(value)` bound
+    /// in pyre: `majit_rlib::rbigint::jit_bigint_is_zero`'s `($body)(value)` bound
     /// to `<default methods of OpcodeStepExecutor>::call`, grafting the
     /// whole opcode dispatcher onto a function that only reads a bigint.
     ///
@@ -50675,49 +50909,88 @@ mod tests {
         }
     }
 
+    fn rw_embedder_ids() -> HashMap<String, Option<majit_ir::descr::StructId>> {
+        ["Holder", "other::Holder"]
+            .into_iter()
+            .map(|owner| {
+                let id = majit_ir::descr::StructId::from_canonical(owner);
+                (owner.to_string(), Some(id))
+            })
+            .collect()
+    }
+
+    fn rw_register_embedders() -> crate::test_support::StructRegistryTestGuard {
+        crate::test_support::register_struct_registries_serialized(
+            rw_embedder_ids(),
+            HashMap::new(),
+        )
+    }
+
+    /// Both holders store `part` inline after a one-word header.
+    fn rw_embed_part_behind_header(cc: &mut CallControl) {
+        for (owner, id) in rw_embedder_ids() {
+            let layout = StructLayout {
+                size: 24,
+                align: 8,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "part".into(),
+                    offset: 8,
+                    size: 16,
+                    flag: majit_ir::descr::ArrayFlag::Struct,
+                    field_type: majit_ir::value::Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(HashMap::new()),
+            };
+            cc.set_struct_layout(id.unwrap_or_else(|| panic!("{owner} has an id")), layout);
+        }
+    }
+
     /// A write of a by-value nested struct's field through a reference to
     /// it is a write of the owner's dotted leaf too: the owner stores the
     /// struct inline, and the trace caches the dotted `(STRUCT, "f.leaf")`.
     /// A write of the whole nested struct field writes every dotted leaf.
     #[test]
     fn readwrite_nested_struct_field_names_the_owner_dotted_leaf() {
+        let _registry = rw_register_embedders();
         let mut cc = CallControl::new();
         let mut cache = AnalysisCache::default();
         let mut fields = crate::front::StructFieldRegistry::default();
         fields.fields.insert(
-            "IntArray".to_string(),
+            "Inner".to_string(),
             vec![
                 ("block".to_string(), "*mut u8".to_string()),
                 ("len".to_string(), "usize".to_string()),
             ],
         );
         fields.fields.insert(
-            "W_ListObject".to_string(),
+            "Holder".to_string(),
             vec![
                 ("strategy".to_string(), "usize".to_string()),
-                ("int_items".to_string(), "IntArray".to_string()),
+                ("part".to_string(), "Inner".to_string()),
             ],
         );
         cc.set_struct_fields(fields);
-        cc.set_known_struct_names(["IntArray".to_string()].into_iter().collect());
-        let list = Some("W_ListObject".to_string());
-        rw_register(&mut cc, "set_len", vec![rw_write_field("IntArray", "len")]);
+        rw_embed_part_behind_header(&mut cc);
+        cc.set_known_struct_names(["Inner".to_string()].into_iter().collect());
+        let list = Some("Holder".to_string());
+        rw_register(&mut cc, "set_len", vec![rw_write_field("Inner", "len")]);
         let effects = rw_of(&cc, &mut cache, "set_len");
         let own = cc
             .descr_indices
-            .field_index(&Some("IntArray".to_string()), "len");
-        let len = cc.descr_indices.field_index(&list, "int_items.len");
+            .field_index(&Some("Inner".to_string()), "len");
+        let len = cc.descr_indices.field_index(&list, "part.len");
         assert_eq!(write_fields(&effects), vec![own, len]);
 
         // Storing the whole nested struct stores each of its leaves.
-        rw_register(
-            &mut cc,
-            "set_items",
-            vec![rw_write_field("W_ListObject", "int_items")],
-        );
+        rw_register(&mut cc, "set_items", vec![rw_write_field("Holder", "part")]);
         let effects = rw_of(&cc, &mut cache, "set_items");
-        let whole = cc.descr_indices.field_index(&list, "int_items");
-        let block = cc.descr_indices.field_index(&list, "int_items.block");
+        let whole = cc.descr_indices.field_index(&list, "part");
+        let block = cc.descr_indices.field_index(&list, "part.block");
         assert_eq!(write_fields(&effects), vec![whole, block, len]);
     }
 
@@ -50728,51 +51001,50 @@ mod tests {
     /// that shares the leaf name is a different identity.
     #[test]
     fn readwrite_method_on_embedded_struct_names_the_owner_dotted_leaf() {
+        let _registry = rw_register_embedders();
         let mut cc = CallControl::new();
         let mut cache = AnalysisCache::default();
         let mut fields = crate::front::StructFieldRegistry::default();
         fields.fields.insert(
-            "int_array::IntArray".to_string(),
+            "inner::Inner".to_string(),
             vec![
                 ("block".to_string(), "*mut u8".to_string()),
                 ("len".to_string(), "usize".to_string()),
             ],
         );
         fields.fields.insert(
-            "W_ListObject".to_string(),
+            "Holder".to_string(),
             vec![
                 ("strategy".to_string(), "usize".to_string()),
-                ("int_items".to_string(), "int_array::IntArray".to_string()),
+                ("part".to_string(), "inner::Inner".to_string()),
             ],
         );
         fields.fields.insert(
-            "other::IntArray".to_string(),
+            "other::Inner".to_string(),
             vec![
                 ("block".to_string(), "*mut u8".to_string()),
                 ("len".to_string(), "usize".to_string()),
             ],
         );
         fields.fields.insert(
-            "other::W_ListObject".to_string(),
+            "other::Holder".to_string(),
             vec![
                 ("strategy".to_string(), "usize".to_string()),
-                ("int_items".to_string(), "other::IntArray".to_string()),
+                ("part".to_string(), "other::Inner".to_string()),
             ],
         );
         cc.set_struct_fields(fields);
+        rw_embed_part_behind_header(&mut cc);
         cc.set_known_struct_names(
-            [
-                "int_array::IntArray".to_string(),
-                "other::IntArray".to_string(),
-            ]
-            .into_iter()
-            .collect(),
+            ["inner::Inner".to_string(), "other::Inner".to_string()]
+                .into_iter()
+                .collect(),
         );
 
-        let registered = CallPath::for_impl_method("int_array::IntArray", "set_len");
+        let registered = CallPath::for_impl_method("inner::Inner", "set_len");
         let mut set_len = FunctionGraph::new("set_len");
         let entry = set_len.startblock;
-        let write = rw_write_field("int_array::IntArray", "len");
+        let write = rw_write_field("inner::Inner", "len");
         if let OpKind::FieldWrite { base, .. } = &write {
             set_len.push_inputarg_var(entry, base.clone());
         }
@@ -50784,7 +51056,7 @@ mod tests {
         helper.push_op_var(
             entry,
             OpKind::Call {
-                target: CallTarget::method("set_len", Some("int_array::IntArray".into()))
+                target: CallTarget::method("set_len", Some("inner::Inner".into()))
                     .with_resolved_path(registered),
                 args: Vec::new(),
                 result_ty: ValueType::Void,
@@ -50794,14 +51066,14 @@ mod tests {
         cc.register_function_graph(CallPath::from_segments(["ll_set_len"]), helper);
 
         let effects = rw_of(&cc, &mut cache, "ll_set_len");
-        let list = Some("W_ListObject".to_string());
-        let dotted = cc.descr_indices.field_index(&list, "int_items.len");
+        let list = Some("Holder".to_string());
+        let dotted = cc.descr_indices.field_index(&list, "part.len");
         assert!(
             write_fields(&effects).contains(&dotted),
-            "Method set_len write of IntArray.len is W_ListObject.int_items.len"
+            "Method set_len write of Inner.len is Holder.part.len"
         );
-        let other = Some("other::W_ListObject".to_string());
-        let other_dotted = cc.descr_indices.field_index(&other, "int_items.len");
+        let other = Some("other::Holder".to_string());
+        let other_dotted = cc.descr_indices.field_index(&other, "part.len");
         assert!(
             !write_fields(&effects).contains(&other_dotted),
             "a same-leaf STRUCT in another module is not this owner's dotted leaf"
@@ -50810,39 +51082,41 @@ mod tests {
 
     /// A process-global origin rewrite of the GC owner's leaf is not a
     /// dual-publish alias in this CallControl. `canonical_struct_name`
-    /// would spell `other::W_ListObject`; that key is absent here, so
-    /// the registered leaf still names `int_items.len`.
+    /// would spell `other::Holder`; that key is absent here, so
+    /// the registered leaf still names `part.len`.
     #[test]
     fn readwrite_nested_struct_field_keeps_owner_leaf_under_foreign_origin() {
-        let _origins = crate::test_support::register_struct_origins_serialized(
-            std::collections::HashMap::from([("W_ListObject".to_string(), "other".to_string())]),
+        let _registry = crate::test_support::register_struct_registries_serialized(
+            rw_embedder_ids(),
+            std::collections::HashMap::from([("Holder".to_string(), "other".to_string())]),
         );
         let mut cc = CallControl::new();
         let mut cache = AnalysisCache::default();
         let mut fields = crate::front::StructFieldRegistry::default();
         fields.fields.insert(
-            "IntArray".to_string(),
+            "Inner".to_string(),
             vec![
                 ("block".to_string(), "*mut u8".to_string()),
                 ("len".to_string(), "usize".to_string()),
             ],
         );
         fields.fields.insert(
-            "W_ListObject".to_string(),
+            "Holder".to_string(),
             vec![
                 ("strategy".to_string(), "usize".to_string()),
-                ("int_items".to_string(), "IntArray".to_string()),
+                ("part".to_string(), "Inner".to_string()),
             ],
         );
         cc.set_struct_fields(fields);
-        cc.set_known_struct_names(["IntArray".to_string()].into_iter().collect());
-        let list = Some("W_ListObject".to_string());
-        rw_register(&mut cc, "set_len", vec![rw_write_field("IntArray", "len")]);
+        rw_embed_part_behind_header(&mut cc);
+        cc.set_known_struct_names(["Inner".to_string()].into_iter().collect());
+        let list = Some("Holder".to_string());
+        rw_register(&mut cc, "set_len", vec![rw_write_field("Inner", "len")]);
         let effects = rw_of(&cc, &mut cache, "set_len");
         let own = cc
             .descr_indices
-            .field_index(&Some("IntArray".to_string()), "len");
-        let len = cc.descr_indices.field_index(&list, "int_items.len");
+            .field_index(&Some("Inner".to_string()), "len");
+        let len = cc.descr_indices.field_index(&list, "part.len");
         assert_eq!(write_fields(&effects), vec![own, len]);
     }
 
@@ -50850,20 +51124,18 @@ mod tests {
     /// follows STRUCT identity, so both embedders still receive the effect.
     #[test]
     fn readwrite_equal_layout_distinct_declarations_keep_both_embedders() {
-        let _origins = crate::test_support::register_struct_origins_serialized(
-            std::collections::HashMap::new(),
-        );
+        let _registry = rw_register_embedders();
         let mut cc = CallControl::new();
         let mut cache = AnalysisCache::default();
         let mut fields = crate::front::StructFieldRegistry::default();
         fields.fields.insert(
-            "IntArray".to_string(),
+            "Inner".to_string(),
             vec![("len".to_string(), "usize".to_string())],
         );
-        for owner in ["W_ListObject", "other::W_ListObject"] {
+        for owner in ["Holder", "other::Holder"] {
             fields.fields.insert(
                 owner.to_string(),
-                vec![("int_items".to_string(), "IntArray".to_string())],
+                vec![("part".to_string(), "Inner".to_string())],
             );
             fields.class_identity.insert(
                 owner.to_string(),
@@ -50875,16 +51147,17 @@ mod tests {
             );
         }
         cc.set_struct_fields(fields);
-        cc.set_known_struct_names(["IntArray".to_string()].into_iter().collect());
-        rw_register(&mut cc, "set_len", vec![rw_write_field("IntArray", "len")]);
+        rw_embed_part_behind_header(&mut cc);
+        cc.set_known_struct_names(["Inner".to_string()].into_iter().collect());
+        rw_register(&mut cc, "set_len", vec![rw_write_field("Inner", "len")]);
         let effects = rw_of(&cc, &mut cache, "set_len");
-        for owner in ["W_ListObject", "other::W_ListObject"] {
+        for owner in ["Holder", "other::Holder"] {
             let dotted = cc
                 .descr_indices
-                .field_index(&Some(owner.to_string()), "int_items.len");
+                .field_index(&Some(owner.to_string()), "part.len");
             assert!(
                 write_fields(&effects).contains(&dotted),
-                "missing {owner}.int_items.len"
+                "missing {owner}.part.len"
             );
         }
     }
@@ -51889,6 +52162,64 @@ mod tests {
                 .map(|(_, op)| format!("{:?}", op.kind))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// The `chars` of a string are a raw array inlined in a GcStruct:
+    /// `effectinfo.py` `add_interiorfield` returns for a TYPE that is not an
+    /// Array, so reading or writing them records no array and no interior
+    /// field.
+    #[test]
+    fn effect_graph_of_string_chars_records_no_effect() {
+        use crate::flowspace::model::{ConstValue, Hlvalue};
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::{rbytearray, rstr};
+        use crate::translator::rtyper::rtyper::{constant_with_lltype, variable_with_lltype};
+        for (string, char_type) in [
+            (rstr::STRPTR.clone(), LowLevelType::Char),
+            (rstr::UNICODEPTR.clone(), LowLevelType::UniChar),
+            (rbytearray::BYTEARRAYPTR.clone(), LowLevelType::Char),
+        ] {
+            let s = Hlvalue::Variable(variable_with_lltype("s", string));
+            let chars = constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void);
+            let index = Hlvalue::Variable(variable_with_lltype("i", LowLevelType::Signed));
+            let ch = variable_with_lltype("c", char_type);
+            let void = variable_with_lltype("v", LowLevelType::Void);
+            let length = variable_with_lltype("n", LowLevelType::Signed);
+            for (opname, rest, result) in [
+                ("getinteriorarraysize", vec![], length),
+                ("getinteriorfield", vec![index.clone()], ch.clone()),
+                (
+                    "setinteriorfield",
+                    vec![index.clone(), Hlvalue::Variable(ch)],
+                    void,
+                ),
+            ] {
+                let mut args = vec![s.clone(), chars.clone()];
+                args.extend(rest);
+                let graph = rtyped_one_op("chars", opname, args, result);
+                let converted = effect_graph_from_rtyped_helper(&graph);
+                let raw_array_ops = converted
+                    .iter_block_ops()
+                    .filter(|(_, op)| {
+                        matches!(
+                            &op.kind,
+                            OpKind::ArrayLen { gckind, .. }
+                                | OpKind::ArrayRead { gckind, .. }
+                                | OpKind::ArrayWrite { gckind, .. }
+                                if *gckind == crate::model::ArrayGcKind::Raw
+                        )
+                    })
+                    .count();
+                assert_eq!(raw_array_ops, 1, "{opname}");
+                assert!(
+                    !converted.iter_block_ops().any(|(_, op)| matches!(
+                        op.kind,
+                        OpKind::InteriorFieldRead { .. } | OpKind::InteriorFieldWrite { .. }
+                    )),
+                    "{opname}"
+                );
+            }
+        }
     }
 
     /// `lloperation.py`: `raw_memcopy` / `raw_memmove` is

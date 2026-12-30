@@ -1447,8 +1447,8 @@ fn result_str_eq_lowers_to_disc_switch_and_string_binop() {
 }
 
 /// `Result<&str, E>` whose `E` is a derived two-field struct: the
-/// `StructuralPartialEq` marker plus TypeDecl fields lower to a
-/// field-wise `eq` AND-chain. No unresolved `FunctionPath`.
+/// `StructuralPartialEq` marker plus TypeDecl fields short-circuit
+/// (`rtuple.py` `gen_eq_function` `ll_eq`). No unresolved `FunctionPath`.
 #[test]
 fn result_derived_two_field_err_lowers_without_unresolved_path() {
     use crate::model::{CallTarget, OpKind};
@@ -1481,10 +1481,7 @@ fn result_derived_two_field_err_lowers_without_unresolved_path() {
         ops().any(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "b")),
         "derived Err reads field b"
     );
-    assert!(
-        ops().any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "and")),
-        "derived Err AND-chains field eq"
-    );
+    crate::front::mir::tests::assert_field_read_reached_only_from_true_edge(&graph, "b");
 }
 
 /// A Result whose Err payload kind cannot be decided declines: the

@@ -932,142 +932,6 @@ pub fn emit_instance_inline(
     new_op
 }
 
-/// Emit `_set_mapdict_increase_storage1` (`mapdict.py`) as trace
-/// operations: allocate the one-slot-longer storage block, copy the
-/// `old_len` live slots over, append the new value, then install the block
-/// and the transition map on the instance.
-///
-/// `old_len` and `new_map` are trace-time constants, established by the map
-/// guard `store_attr_add_fast_path`'s caller emits; a fresh instance has
-/// `old_len == 0`, so the loop body disappears and only the allocation and
-/// the two field stores remain.
-///
-/// The walk applies the transition with `store_attr_add_commit` first.
-/// `MetaInterp.execute_and_record` (`pyjitpl.py`) executes every recorded
-/// op and the box is born with that result (`history.py` `History.record` /
-/// `_make_op(..., value)`), so `NewArrayClear` is recorded with
-/// `new_block_value`, the block commit installed. The caller records
-/// `old_block` as the `GETFIELD` of `storage` before the commit, the same
-/// order `MapdictStorageMixin._set_mapdict_increase_storage1` reads
-/// `old_storage = self.storage` before installing the grown block.
-///
-/// The point of emitting this rather than calling a residual is virtualization:
-/// with the store folded, an instance built and thrown away inside one loop
-/// iteration escapes nowhere and the optimizer removes it, its storage block,
-/// and the value box along with it.
-///
-/// The old block is left to the collector.  `grow_instance_items_block` frees
-/// the block it replaces, but that free is a no-op for a GC-owned block, which
-/// `store_attr_add_fast_path` requires.
-///
-/// GC: the block is the same `GcArray(GCREF)` as list items
-/// ([`crate::state::pyobject_gcarray_descr`]), so a `SetarrayitemGc` barrier
-/// names the block itself.  Storing `new_block` into the instance's
-/// `storage` field is a reference store, so the GC rewriter also emits
-/// `CondCallGcWb(obj)` for it, and it is emitted after the item stores, so a
-/// young value already in the block is remembered with the instance.
-///
-/// Free threading: these are raw stores, so unlike the interpreter's transition
-/// they do not hold the striped `instance_lock`, and unlike the single-slot
-/// in-place write they publish two fields.  The caller is what makes that
-/// sound — it folds only an `is_unescaped` receiver, one this trace allocated
-/// and no other thread can name yet.  The two stores are still ordered
-/// `storage` before `map`, so the only intermediate a later reader can observe
-/// is the longer block under the shorter map, which over-allocates by one slot;
-/// the reverse order would publish a map claiming an index the installed block
-/// does not have.
-pub fn emit_mapdict_add_attr_inline(
-    ctx: &mut TraceCtx,
-    obj: OpRef,
-    old_len: usize,
-    old_block: Option<OpRef>,
-    new_block_value: majit_ir::Value,
-    new_map: OpRef,
-    value: OpRef,
-    map_descr: majit_ir::DescrRef,
-    storage_descr: majit_ir::DescrRef,
-) {
-    debug_assert_eq!(old_block.is_some(), old_len > 0);
-    let new_len = ctx.const_int(old_len as i64 + 1);
-    let new_block = ctx.record_op_with_descr_value(
-        OpCode::NewArrayClear,
-        &[new_len],
-        crate::state::pyobject_gcarray_descr(),
-        Some(new_block_value),
-    );
-    ctx.heap_cache_mut().new_object(new_block);
-
-    if old_len > 0 {
-        let old_block = old_block.expect(
-            "mapdict add fold: old storage GETFIELD precedes \
-             MapdictStorageMixin._set_mapdict_increase_storage1",
-        );
-        for index in 0..old_len {
-            let index_op = ctx.const_int(index as i64);
-            let item = crate::state::trace_mapdict_storage_getitem(ctx, old_block, index_op);
-            crate::state::trace_mapdict_storage_setitem(ctx, new_block, index_op, item);
-        }
-    }
-
-    let value_index = ctx.const_int(old_len as i64);
-    crate::state::trace_mapdict_storage_setitem(ctx, new_block, value_index, value);
-
-    for (field_descr, stored) in [(storage_descr, new_block), (map_descr, new_map)] {
-        let index = field_descr.index();
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[obj, stored], field_descr);
-        ctx.heapcache_setfield_cached(obj, index, stored);
-    }
-}
-
-/// Unboxed twin of [`emit_mapdict_add_attr_inline`]: the fresh-slot unboxed
-/// int attribute stores a one-element longlong list — the same int GcArray
-/// `erase_unboxed` allocates — in the new slot, emitted inline so
-/// OptVirtualize removes it with the instance when nothing escapes.
-///
-/// `list_block_value` is that one-element int list, already installed in
-/// slot `old_len` of the committed storage; `NewArray` is born with it
-/// (`history.py` `_make_op(..., value)` / `MetaInterp.execute_and_record`).
-/// The committed storage is rooted by the caller (`new_block_slot`) and
-/// re-read after the int-list recordings, which can collect (`history.py`
-/// `*FrontendOp.value`).
-pub fn emit_mapdict_add_unboxed_attr_inline(
-    ctx: &mut TraceCtx,
-    obj: OpRef,
-    old_len: usize,
-    old_block: Option<OpRef>,
-    new_block_slot: usize,
-    list_block_value: majit_ir::Value,
-    new_map: OpRef,
-    raw: OpRef,
-    map_descr: majit_ir::DescrRef,
-    storage_descr: majit_ir::DescrRef,
-) {
-    let one = ctx.const_int(1);
-    let list_block = ctx.record_op_with_descr_value(
-        OpCode::NewArray,
-        &[one],
-        crate::state::int_gcarray_descr(),
-        Some(list_block_value),
-    );
-    ctx.heap_cache_mut().new_array(list_block, one, true);
-    let zero = ctx.const_int(0);
-    crate::state::trace_int_block_setitem_value(ctx, list_block, zero, raw);
-    let new_block_value = majit_ir::Value::Ref(majit_ir::GcRef(
-        pyre_object::gc_roots::shadow_stack_get(new_block_slot) as usize,
-    ));
-    emit_mapdict_add_attr_inline(
-        ctx,
-        obj,
-        old_len,
-        old_block,
-        new_block_value,
-        new_map,
-        list_block,
-        map_descr,
-        storage_descr,
-    );
-}
-
 /// Emit inline Object-strategy `W_ListObject` creation as traced
 /// `NewArrayClear` + `SetarrayitemGc` + `NewWithVtable` + `SetfieldGc`
 /// ops the optimizer can virtualize when the list never escapes — instead
@@ -1081,19 +945,15 @@ pub fn emit_mapdict_add_unboxed_attr_inline(
 ///     `pyobject_gcarray_descr` is byte-compatible with the runtime
 ///     `ItemsBlock` (both read `ITEMS_BLOCK_TOKEN`).
 ///   - `length` = `items.len()`.
-///   - `strategy` = `Object` (0). The inactive typed blocks are cleared by the
-///     GC rewriter and their lengths are stored as zero; the explicit stores
-///     keep the heap cache and optimizer field model in agreement.
+///   - `strategy` = `Object` (0).
 ///
 /// A `BUILD_LIST` caller must restrict to Object-strategy-eligible args
 /// (non-empty AND not all-int AND not all-float), since an app-level list
-/// picks its representation from the element types and the typed Integer /
-/// Float and Bytes strategies use their typed storage with `items` null.
+/// picks its representation from the element types and the Integer / Float and
+/// Bytes strategies store another array type in `items`.
 pub fn emit_object_list_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
     use crate::descr::{
-        list_ascii_items_len_descr, list_bytes_items_len_descr, list_float_items_len_descr,
-        list_int_items_len_descr, list_items_descr, list_length_descr, list_strategy_descr,
-        w_list_size_descr,
+        list_items_descr, list_length_descr, list_strategy_descr, w_list_size_descr,
     };
     use crate::state::pyobject_gcarray_descr;
 
@@ -1129,18 +989,6 @@ pub fn emit_object_list_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
     let length_idx = length_descr.index();
     ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, len_ref], length_descr);
     ctx.heapcache_setfield_cached(list, length_idx, len_ref);
-
-    let zero = ctx.const_int(0);
-    for inactive_len_descr in [
-        list_int_items_len_descr(),
-        list_float_items_len_descr(),
-        list_bytes_items_len_descr(),
-        list_ascii_items_len_descr(),
-    ] {
-        let inactive_len_idx = inactive_len_descr.index();
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, zero], inactive_len_descr);
-        ctx.heapcache_setfield_cached(list, inactive_len_idx, zero);
-    }
 
     let items_descr = list_items_descr();
     let items_idx = items_descr.index();
@@ -1181,19 +1029,14 @@ pub fn emit_rlist_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
 /// wrapper; a zero-argument constructor stores the 0-length array from
 /// [`emit_rlist_inline`].
 ///
-/// `items` and the typed `int_items` / `float_items` / `bytes_items` blocks
-/// stay null because
-/// they are GC-pointer fields of the size descr, so `rewrite.py:498-504
-/// clear_gc_fields` zeroes them behind the `NewWithVtable`.  `length` gets no
+/// `items` stays null because it is a GC-pointer field of the size descr, so
+/// `rewrite.py clear_gc_fields` zeroes it behind the `NewWithVtable`.  `length` gets no
 /// such pending zero — the recycled nursery bytes a `CALL_MALLOC_NURSERY`
 /// hands back are not zero-filled (`incminimark.py:211 malloc_zero_filled =
 /// False`) — so it is stored explicitly here, as `rlist.py ll_newlist` does.
 /// OptVirtualize folds the whole wrapper when the list never escapes.
 pub fn emit_empty_list_inline(ctx: &mut TraceCtx) -> OpRef {
-    use crate::descr::{
-        list_ascii_items_len_descr, list_bytes_items_len_descr, list_float_items_len_descr,
-        list_int_items_len_descr, list_length_descr, list_strategy_descr, w_list_size_descr,
-    };
+    use crate::descr::{list_length_descr, list_strategy_descr, w_list_size_descr};
 
     let list = ctx.record_op_with_descr(OpCode::NewWithVtable, &[], w_list_size_descr());
     ctx.heap_cache_mut().new_object(list);
@@ -1203,17 +1046,6 @@ pub fn emit_empty_list_inline(ctx: &mut TraceCtx) -> OpRef {
     let length_idx = length_descr.index();
     ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, zero], length_descr);
     ctx.heapcache_setfield_cached(list, length_idx, zero);
-
-    for inactive_len_descr in [
-        list_int_items_len_descr(),
-        list_float_items_len_descr(),
-        list_bytes_items_len_descr(),
-        list_ascii_items_len_descr(),
-    ] {
-        let inactive_len_idx = inactive_len_descr.index();
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, zero], inactive_len_descr);
-        ctx.heapcache_setfield_cached(list, inactive_len_idx, zero);
-    }
 
     let strategy_const = ctx.const_int(pyre_object::listobject::ListStrategy::Empty as i64);
     let strategy_descr = list_strategy_descr();
@@ -1303,30 +1135,23 @@ pub fn emit_object_tuple_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
 /// Emit inline Integer / Float-strategy `W_ListObject` creation: a typed
 /// length-prefixed backing block (`NewArray` + per-element `SetarrayitemGc`)
 /// holding the already-unboxed machine values in `raws`, then the
-/// `W_ListObject` wrapper (`NewWithVtable` + `strategy` / `int_items.len` /
-/// `int_items.block` — or the `float_items` pair — `SetfieldGc`).  Mirrors the
+/// `W_ListObject` wrapper (`NewWithVtable` + `strategy` / `length` / `items`
+/// `SetfieldGc`).  Mirrors the
 /// Integer / Float arm of `listobject.rs::w_list_new` (`IntArray::from_vec` /
 /// `FloatArray::from_vec`), so OptVirtualize can fold the whole list (wrapper +
 /// block) when it never escapes — the orthodox `newlist` shape
 /// (`rlist.py ll_newlist`, two mallocs).
 ///
-/// The typed strategy keeps `length = 0` and `items = null`
-/// (`w_list_new_with_strategy` non-Object arm): `length` is stored explicitly
-/// and the GC rewriter clears `items`. `items_len_descr` / `items_block_descr`
-/// select the `int_items` / `float_items` sub-struct fields and `array_descr`
-/// the matching `int_gcarray_descr` / `float_gcarray_descr`. Caller must have
-/// guarded + unboxed each element into `raws` already.
+/// `array_descr` is the matching `int_gcarray_descr` / `float_gcarray_descr`.
+/// Caller must have guarded + unboxed each element into `raws` already.
 pub fn emit_typed_list_inline(
     ctx: &mut TraceCtx,
     raws: &[OpRef],
     array_descr: majit_ir::DescrRef,
-    items_len_descr: majit_ir::DescrRef,
-    items_block_descr: majit_ir::DescrRef,
     strategy: pyre_object::listobject::ListStrategy,
 ) -> OpRef {
     use crate::descr::{
-        list_ascii_items_len_descr, list_bytes_items_len_descr, list_float_items_len_descr,
-        list_int_items_len_descr, list_length_descr, list_strategy_descr, w_list_size_descr,
+        list_items_descr, list_length_descr, list_strategy_descr, w_list_size_descr,
     };
 
     let len = raws.len();
@@ -1356,34 +1181,22 @@ pub fn emit_typed_list_inline(
     let list = ctx.record_op_with_descr(OpCode::NewWithVtable, &[], w_list_size_descr());
     ctx.heap_cache_mut().new_object(list);
 
-    // Step 4 — initialize every scalar field, then install the active typed
-    // storage. The pointer fields are cleared by the GC rewriter.
-    let zero = ctx.const_int(0);
-    for scalar_descr in [
-        list_length_descr(),
-        list_int_items_len_descr(),
-        list_float_items_len_descr(),
-        list_bytes_items_len_descr(),
-        list_ascii_items_len_descr(),
-    ] {
-        let scalar_idx = scalar_descr.index();
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, zero], scalar_descr);
-        ctx.heapcache_setfield_cached(list, scalar_idx, zero);
-    }
-
+    // Step 4 — strategy / length / items SetfieldGc.
     let strategy_const = ctx.const_int(strategy as i64);
     let strategy_descr = list_strategy_descr();
     let strategy_idx = strategy_descr.index();
     ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, strategy_const], strategy_descr);
     ctx.heapcache_setfield_cached(list, strategy_idx, strategy_const);
 
-    let items_len_idx = items_len_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, len_ref], items_len_descr);
-    ctx.heapcache_setfield_cached(list, items_len_idx, len_ref);
+    let length_descr = list_length_descr();
+    let length_idx = length_descr.index();
+    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, len_ref], length_descr);
+    ctx.heapcache_setfield_cached(list, length_idx, len_ref);
 
-    let items_block_idx = items_block_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, block], items_block_descr);
-    ctx.heapcache_setfield_cached(list, items_block_idx, block);
+    let items_descr = list_items_descr();
+    let items_idx = items_descr.index();
+    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, block], items_descr);
+    ctx.heapcache_setfield_cached(list, items_idx, block);
 
     list
 }
@@ -1400,148 +1213,50 @@ pub fn emit_promote_empty_list_inline(
     list_op: OpRef,
     strategy: pyre_object::listobject::ListStrategy,
 ) {
-    use crate::descr::{
-        list_ascii_items_block_descr, list_ascii_items_len_descr, list_float_items_block_descr,
-        list_float_items_len_descr, list_int_items_block_descr, list_int_items_len_descr,
-        list_items_descr, list_length_descr, list_strategy_descr,
-    };
+    use crate::descr::{list_items_descr, list_length_descr, list_strategy_descr};
     use crate::state::{float_gcarray_descr, int_gcarray_descr, pyobject_gcarray_descr};
+    use pyre_object::listobject::ListStrategy;
 
     let cap_ref = ctx.const_int(4);
     let zero_ref = ctx.const_int(0);
 
-    match strategy {
-        pyre_object::listobject::ListStrategy::Integer => {
-            let array_descr = int_gcarray_descr();
-            let block = ctx.record_op_with_descr(OpCode::NewArray, &[cap_ref], array_descr);
-            ctx.heap_cache_mut().new_array(block, cap_ref, true);
-
-            let strategy_const = ctx.const_int(strategy as i64);
-            let strategy_descr = list_strategy_descr();
-            let strategy_idx = strategy_descr.index();
-            ctx.record_op_with_descr(
-                OpCode::SetfieldGc,
-                &[list_op, strategy_const],
-                strategy_descr,
-            );
-            ctx.heapcache_setfield_cached(list_op, strategy_idx, strategy_const);
-
-            let items_len_descr = list_int_items_len_descr();
-            let items_len_idx = items_len_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, zero_ref], items_len_descr);
-            ctx.heapcache_setfield_cached(list_op, items_len_idx, zero_ref);
-
-            let items_block_descr = list_int_items_block_descr();
-            let items_block_idx = items_block_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, block], items_block_descr);
-            ctx.heapcache_setfield_cached(list_op, items_block_idx, block);
-            let cap_idx = crate::descr::items_block_capacity_descr().index();
-            ctx.heapcache_setfield_cached(block, cap_idx, cap_ref);
+    // Erased `STR` pointers share the object ItemsBlock shape, so an Ascii
+    // block is `NewArrayClear` (null spare slots) like the Object one.
+    let (new_array, array_descr) = match strategy {
+        ListStrategy::Integer => (OpCode::NewArray, int_gcarray_descr()),
+        ListStrategy::Float => (OpCode::NewArray, float_gcarray_descr()),
+        ListStrategy::Object | ListStrategy::Ascii => {
+            (OpCode::NewArrayClear, pyobject_gcarray_descr())
         }
-        pyre_object::listobject::ListStrategy::Float => {
-            let array_descr = float_gcarray_descr();
-            let block = ctx.record_op_with_descr(OpCode::NewArray, &[cap_ref], array_descr);
-            ctx.heap_cache_mut().new_array(block, cap_ref, true);
+        // The specialized first-append path admits Integer, Float, Ascii,
+        // or Object. Exact bytes are declined before this emitter;
+        // IntOrFloat is reached later by a numeric strategy transition.
+        // BaseRangeListStrategy append materialises first, so compact
+        // range storage cannot enter this Empty-to-typed emitter.
+        ListStrategy::Empty
+        | ListStrategy::Size
+        | ListStrategy::SimpleRange
+        | ListStrategy::Range
+        | ListStrategy::IntOrFloat
+        | ListStrategy::Bytes
+        | ListStrategy::CPy => return,
+    };
+    let block = ctx.record_op_with_descr(new_array, &[cap_ref], array_descr);
+    ctx.heap_cache_mut().new_array(block, cap_ref, true);
 
-            let strategy_const = ctx.const_int(strategy as i64);
-            let strategy_descr = list_strategy_descr();
-            let strategy_idx = strategy_descr.index();
-            ctx.record_op_with_descr(
-                OpCode::SetfieldGc,
-                &[list_op, strategy_const],
-                strategy_descr,
-            );
-            ctx.heapcache_setfield_cached(list_op, strategy_idx, strategy_const);
-
-            let items_len_descr = list_float_items_len_descr();
-            let items_len_idx = items_len_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, zero_ref], items_len_descr);
-            ctx.heapcache_setfield_cached(list_op, items_len_idx, zero_ref);
-
-            let items_block_descr = list_float_items_block_descr();
-            let items_block_idx = items_block_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, block], items_block_descr);
-            ctx.heapcache_setfield_cached(list_op, items_block_idx, block);
-            let cap_idx = crate::descr::items_block_capacity_descr().index();
-            ctx.heapcache_setfield_cached(block, cap_idx, cap_ref);
-        }
-        pyre_object::listobject::ListStrategy::Object => {
-            let array_descr = pyobject_gcarray_descr();
-            let block = ctx.record_op_with_descr(OpCode::NewArrayClear, &[cap_ref], array_descr);
-            ctx.heap_cache_mut().new_array(block, cap_ref, true);
-
-            let strategy_const = ctx.const_int(strategy as i64);
-            let strategy_descr = list_strategy_descr();
-            let strategy_idx = strategy_descr.index();
-            ctx.record_op_with_descr(
-                OpCode::SetfieldGc,
-                &[list_op, strategy_const],
-                strategy_descr,
-            );
-            ctx.heapcache_setfield_cached(list_op, strategy_idx, strategy_const);
-
-            let length_descr = list_length_descr();
-            let length_idx = length_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, zero_ref], length_descr);
-            ctx.heapcache_setfield_cached(list_op, length_idx, zero_ref);
-
-            let items_descr = list_items_descr();
-            let items_idx = items_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, block], items_descr);
-            ctx.heapcache_setfield_cached(list_op, items_idx, block);
-        }
-        pyre_object::listobject::ListStrategy::Ascii => {
-            // Erased `STR` pointers share the object ItemsBlock shape, so the
-            // block is `NewArrayClear` (null spare slots), not an unboxed
-            // int/float array. Header `length` / `items` stay 0 / null; the
-            // live length is `ascii_items.len`.
-            let array_descr = pyobject_gcarray_descr();
-            let block = ctx.record_op_with_descr(OpCode::NewArrayClear, &[cap_ref], array_descr);
-            ctx.heap_cache_mut().new_array(block, cap_ref, true);
-
-            let strategy_const = ctx.const_int(strategy as i64);
-            let strategy_descr = list_strategy_descr();
-            let strategy_idx = strategy_descr.index();
-            ctx.record_op_with_descr(
-                OpCode::SetfieldGc,
-                &[list_op, strategy_const],
-                strategy_descr,
-            );
-            ctx.heapcache_setfield_cached(list_op, strategy_idx, strategy_const);
-
-            let items_len_descr = list_ascii_items_len_descr();
-            let items_len_idx = items_len_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, zero_ref], items_len_descr);
-            ctx.heapcache_setfield_cached(list_op, items_len_idx, zero_ref);
-
-            let items_block_descr = list_ascii_items_block_descr();
-            let items_block_idx = items_block_descr.index();
-            ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, block], items_block_descr);
-            ctx.heapcache_setfield_cached(list_op, items_block_idx, block);
-        }
-        pyre_object::listobject::ListStrategy::Empty
-        | pyre_object::listobject::ListStrategy::Size
-        | pyre_object::listobject::ListStrategy::SimpleRange
-        | pyre_object::listobject::ListStrategy::Range
-        | pyre_object::listobject::ListStrategy::IntOrFloat
-        | pyre_object::listobject::ListStrategy::Bytes
-        | pyre_object::listobject::ListStrategy::CPy => {
-            // The specialized first-append path admits Integer, Float, Ascii,
-            // or Object. Exact bytes are declined before this emitter;
-            // IntOrFloat is reached later by a numeric strategy transition.
-            // BaseRangeListStrategy append materialises first, so compact
-            // range storage cannot enter this Empty-to-typed emitter.
-            debug_assert!(matches!(
-                strategy,
-                pyre_object::listobject::ListStrategy::Empty
-                    | pyre_object::listobject::ListStrategy::Size
-                    | pyre_object::listobject::ListStrategy::SimpleRange
-                    | pyre_object::listobject::ListStrategy::Range
-                    | pyre_object::listobject::ListStrategy::IntOrFloat
-                    | pyre_object::listobject::ListStrategy::Bytes
-                    | pyre_object::listobject::ListStrategy::CPy
-            ));
-        }
+    let strategy_const = ctx.const_int(strategy as i64);
+    for (descr, value) in [
+        (list_strategy_descr(), strategy_const),
+        (list_length_descr(), zero_ref),
+        (list_items_descr(), block),
+    ] {
+        let index = descr.index();
+        ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, value], descr);
+        ctx.heapcache_setfield_cached(list_op, index, value);
+    }
+    if matches!(strategy, ListStrategy::Integer | ListStrategy::Float) {
+        let cap_idx = crate::descr::items_block_capacity_descr().index();
+        ctx.heapcache_setfield_cached(block, cap_idx, cap_ref);
     }
 }
 
@@ -1678,12 +1393,8 @@ pub fn emit_box_float_inline(
 /// of the body are cleared by the GC rewriter, exactly as they are initialized
 /// in a frame the interpreter builds.
 ///
-/// `None` when `w_globals` is not a constant Ref, so the namespace check
-/// cannot be decided. A published match (or unpublished / null operands)
-/// stores PY_NULL into `debugdata` and `get_w_globals` reads the code
-/// object's namespace. A published mismatch stores a `FrameDebugData`
-/// whose `w_globals` is this operand (`createframe_obj` /
-/// `set_w_globals`).
+/// `None` when [`inline_frame_debugdata_kind`] cannot tell what
+/// `PyFrame.__init__` stores into `debugdata`.
 pub fn emit_new_pyframe_inline_with_params(
     ctx: &mut TraceCtx,
     param_boxes: &[OpRef],
@@ -1805,7 +1516,8 @@ pub fn emit_new_pyframe_inline_with_params(
     ctx.heapcache_setfield_cached(new_frame, last_instr_idx, neg_one);
 
     // `pyframe.py` leaves `debugdata` unset unless `frame_stores_global`
-    // installs the rare namespace override. Store PY_NULL or a New
+    // installs the rare namespace override or `initialize_frame_scopes`
+    // binds the locals mapping of unoptimized code. Store PY_NULL or a New
     // `FrameDebugData` so a `getfield_vable_r` of that slot on this virtual
     // folds to the constructor value (`dispatch_bytecode`'s jitted arm).
     store_inline_frame_debugdata(ctx, new_frame, pycode, w_globals, debugdata_kind);
@@ -1854,7 +1566,13 @@ fn store_inline_frame_debugdata(
 ) {
     let debugdata = match kind {
         InlineFrameDebugdata::Null => ctx.const_ref(0),
-        InlineFrameDebugdata::Override => emit_new_frame_debug_data_inline(ctx, pycode, w_globals),
+        InlineFrameDebugdata::Globals => {
+            let w_locals = ctx.const_ref(0);
+            emit_new_frame_debug_data_inline(ctx, pycode, w_globals, w_locals)
+        }
+        InlineFrameDebugdata::GlobalsAndLocals => {
+            emit_new_frame_debug_data_inline(ctx, pycode, w_globals, w_globals)
+        }
     };
     let debugdata_descr = crate::descr::pyframe_debugdata_descr();
     let debugdata_idx = debugdata_descr.index();
@@ -1871,11 +1589,12 @@ fn store_debugdata_field(ctx: &mut TraceCtx, obj: OpRef, descr: DescrRef, value:
 /// Trace-allocate a `FrameDebugData` whose fields match `FrameDebugData::init`
 /// (`pyframe.py FrameDebugData.__init__`) with `init_lineno = -1` (the
 /// lineno `set_w_globals` / `createframe_obj` pass to `getorcreatedebug`),
-/// except `w_globals` is `w_globals_op`.
+/// except `w_globals` is `w_globals_op` and `w_locals` is `w_locals_op`.
 pub fn emit_new_frame_debug_data_inline(
     ctx: &mut TraceCtx,
     _w_code: OpRef,
     w_globals_op: OpRef,
+    w_locals_op: OpRef,
 ) -> OpRef {
     use crate::descr::{
         frame_debug_data_alloc_size_descr, frame_debug_data_f_lineno_descr,
@@ -1900,7 +1619,7 @@ pub fn emit_new_frame_debug_data_inline(
         frame_debug_data_w_globals_descr(),
         w_globals_op,
     );
-    store_debugdata_field(ctx, new_op, frame_debug_data_w_locals_descr(), null_ref);
+    store_debugdata_field(ctx, new_op, frame_debug_data_w_locals_descr(), w_locals_op);
     store_debugdata_field(
         ctx,
         new_op,
@@ -1938,14 +1657,48 @@ pub fn emit_new_frame_debug_data_inline(
     new_op
 }
 
-/// Whether this frame stores PY_NULL `debugdata` or a `FrameDebugData`
-/// override for `w_globals`. `None` when either operand is not a constant
-/// Ref, so the namespace check cannot be decided.
-enum InlineFrameDebugdata {
-    Null,
-    Override,
+/// Pair the `debugdata` box recorded for `frame` with the block that its
+/// concrete frame holds.
+///
+/// # Safety
+/// `concrete` is null or a live frame.
+pub(crate) unsafe fn stamp_inline_frame_debugdata(
+    ctx: &mut TraceCtx,
+    frame: OpRef,
+    concrete: *const pyre_interpreter::PyFrame,
+) {
+    if concrete.is_null() {
+        return;
+    }
+    let debugdata = unsafe { (*concrete).debugdata };
+    let descr_idx = crate::descr::pyframe_debugdata_descr().index();
+    if let Some(op) = ctx.heapcache_getfield_cached(frame, descr_idx)
+        && !debugdata.is_null()
+        && !op.is_constant()
+    {
+        ctx.try_set_opref_concrete(
+            op,
+            majit_ir::Value::Ref(majit_ir::GcRef(debugdata as usize)),
+        );
+    }
 }
 
+/// What `PyFrame.__init__` stores into `debugdata`.
+enum InlineFrameDebugdata {
+    /// `code.frame_stores_global(w_globals)` is false and the code is
+    /// `CO_OPTIMIZED`: the class-level `None`.
+    Null,
+    /// The globals override alone.
+    Globals,
+    /// `initialize_frame_scopes` of code without `CO_OPTIMIZED` and
+    /// `CO_NEWLOCALS`: the locals mapping is the globals.
+    GlobalsAndLocals,
+}
+
+/// `None` when either operand is not a constant Ref, so the namespace check
+/// cannot be decided, and for `CO_NEWLOCALS` without `CO_OPTIMIZED`, whose
+/// `space.newdict(module=True)` is not recorded here. The compiler gives no
+/// code object that combination: a module and a class body have neither flag.
 fn inline_frame_debugdata_kind(
     ctx: &TraceCtx,
     pycode: OpRef,
@@ -1959,13 +1712,18 @@ fn inline_frame_debugdata_kind(
     if code.as_usize() == 0 || globals.as_usize() == 0 {
         return Some(InlineFrameDebugdata::Null);
     }
+    let flags = unsafe { (*(code.as_usize() as *const pyre_interpreter::pycode::PyCode)).co_flags };
+    if flags & pyre_interpreter::astcompiler::consts::CO_OPTIMIZED == 0 {
+        return (flags & pyre_interpreter::astcompiler::consts::CO_NEWLOCALS == 0)
+            .then_some(InlineFrameDebugdata::GlobalsAndLocals);
+    }
     let published = unsafe {
         pyre_interpreter::w_code_get_w_globals(code.as_usize() as pyre_object::PyObjectRef)
     };
     if published.is_null() || published as usize == globals.as_usize() {
         Some(InlineFrameDebugdata::Null)
     } else {
-        Some(InlineFrameDebugdata::Override)
+        Some(InlineFrameDebugdata::Globals)
     }
 }
 

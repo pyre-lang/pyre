@@ -98,8 +98,9 @@ pub struct W_Pickler {
     /// `fast` mode — when non-zero, memoization is skipped. Stored as the
     /// assigned integer (`space.int_w`) so `Pickler.fast` round-trips.
     fast: i64,
-    /// User-set `dispatch_table` mapping, or `PY_NULL` when unset; the dump
-    /// path falls back to `copyreg.dispatch_table` when unset.
+    /// `dispatch_table` mapping, set by the user or read from the subclass by
+    /// `__init__`; `PY_NULL` when unset, and `dump` then uses
+    /// `copyreg.dispatch_table`.
     w_dispatch_table: PyObjectRef,
     /// `persistent_id` callable set on the instance, or `PY_NULL` when unset
     /// (a subclass may instead override the `persistent_id` method).
@@ -557,6 +558,19 @@ impl W_Pickler {
         }
         cur_pickler(self_slot).running = true;
         let _running = RunningGuard { self_slot };
+        // [3.15-spec] only a repeated `__init__` clears the previous state, so
+        // hooks assigned before `super().__init__()` stay <->
+        // `interp_pickle.py W_Pickler.__init__` resets them; evidence: v3.15.0
+        // `Modules/_pickle.c _pickle_Pickler___init___impl` (`Pickler_clear`
+        // when `write` is set).
+        let current = cur_pickler(self_slot);
+        if !unsafe { pyre_object::is_none(current.w_file) } {
+            current.w_file = pyre_object::w_none();
+            current.w_write = pyre_object::w_none();
+            current.buffer_callback = pyre_object::w_none();
+            current.w_dispatch_table = pyre_object::PY_NULL;
+            current.w_pers_func = pyre_object::PY_NULL;
+        }
         // `fix_imports` gates the `_compat_pickle` py3→py2 name remap that the
         // protocol-< 3 save path would otherwise always apply.
         let proto = normalize_protocol(pyre_object::gc_roots::shadow_stack_get(protocol_slot))?;
@@ -595,11 +609,22 @@ impl W_Pickler {
         current.buffer_callback = pyre_object::gc_roots::shadow_stack_get(buffer_callback_slot);
         current.w_memo = memo;
         current.fast = 0;
-        current.w_dispatch_table = pyre_object::PY_NULL;
-        current.w_pers_func = pyre_object::PY_NULL;
         pyre_object::gc_hook::try_gc_write_barrier(pyre_object::gc_roots::shadow_stack_get(
             self_slot,
         ) as pyre_object::gc_hook::GCREF);
+        // [3.15-spec] the attribute of a subclass is read once, here <->
+        // `interp_pickle.py save` reads it when an object needs a reducer;
+        // evidence: v3.15.0 `Modules/_pickle.c _pickle_Pickler___init___impl`.
+        if cur_pickler(self_slot).w_dispatch_table.is_null() {
+            if let Some(w_table) = pyre_interpreter::baseobjspace::findattr_result(
+                pyre_object::gc_roots::shadow_stack_get(self_slot),
+                "dispatch_table",
+            )? {
+                let current = cur_pickler(self_slot);
+                current.w_dispatch_table = w_table;
+                pickler_write_barrier(current as *mut W_Pickler as PyObjectRef);
+            }
+        }
         Ok(())
     }
 
@@ -669,9 +694,8 @@ impl W_Pickler {
         }
 
         // Pin everything that must survive the `persistent_id` /
-        // `reducer_override` / `dispatch_table` lookups below: each runs Python
-        // (a property / `__getattr__` / `copyreg` import) and can relocate
-        // objects under the moving GC.
+        // `reducer_override` lookups below: each runs Python (a property /
+        // `__getattr__`) and can relocate objects under the moving GC.
         let _ = pyre_object::gc_roots::pin_root(w_obj);
         let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let _ = pyre_object::gc_roots::pin_root(w_file);
@@ -686,19 +710,37 @@ impl W_Pickler {
         let configured_dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
 
         // `persistent_id` resolves to a subclass method override or the
-        // instance value set through the getter (its getter raises while
-        // unset, so a base pickler resolves to `PY_NULL`); `reducer_override`
-        // is a subclass hook only (absent on a base pickler).  An explicit
-        // `persistent_id = None` / `reducer_override = None` is kept as the
+        // instance value set through the getter (unset, it is the base method);
+        // `reducer_override` is a subclass hook only (absent on a base
+        // pickler).  An explicit `persistent_id = None` /
+        // `reducer_override = None` is kept as the
         // hook: `dump` then calls `None(obj)` and raises `TypeError`, matching
         // `_pickle` (only deleting/leaving it unset disables the hook).
-        // `findattr_result` propagates a hook property's own error instead of
-        // panicking; each resolved hook is pinned before the next lookup.
-        let pers_func = pyre_interpreter::baseobjspace::findattr_result(
+        // Each resolved hook is pinned before the next lookup.
+        // [3.15-spec] the base type has the method, so an AttributeError is the
+        // getter's own and propagates; the base method of this pickler is dropped
+        // here, so `save` does not call it for every object <->
+        // `interp_pickle.py W_Pickler.__init__` uses `space.findattr`; evidence:
+        // v3.15.0 `Modules/_pickle.c dump` (`PyObject_GetAttr`, then the
+        // `PyCFunction_GET_SELF` / `PyCFunction_GET_FUNCTION` test).
+        let pers_func = pyre_interpreter::baseobjspace::getattr_str(
             pyre_object::gc_roots::shadow_stack_get(self_slot),
             "persistent_id",
-        )?
-        .unwrap_or(pyre_object::PY_NULL);
+        )?;
+        let is_base_method = unsafe {
+            pyre_object::is_method(pers_func)
+                && pyre_object::w_method_get_self(pers_func)
+                    == pyre_object::gc_roots::shadow_stack_get(self_slot)
+                && pyre_interpreter::runtime_ops::type_dict_lookup(
+                    type_object(),
+                    "__persistent_id_default",
+                ) == Some(pyre_object::w_method_get_func(pers_func))
+        };
+        let pers_func = if is_base_method {
+            pyre_object::PY_NULL
+        } else {
+            pers_func
+        };
         let _ = pyre_object::gc_roots::pin_root(pers_func);
         let pers_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let reducer_override = pyre_interpreter::baseobjspace::findattr_result(
@@ -708,28 +750,20 @@ impl W_Pickler {
         .unwrap_or(pyre_object::PY_NULL);
         let _ = pyre_object::gc_roots::pin_root(reducer_override);
         let reducer_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        // `interp_pickle.py:686-690` — the internal `dispatch_table` field,
-        // else a dynamically-resolved `dispatch_table` attribute (a subclass
-        // class attr / property), else the global `copyreg.dispatch_table`.  An
-        // explicit `dispatch_table = None` is honored as the table (later
-        // subscripting `None[type]` raises `TypeError`); only an absent
-        // attribute falls back to `copyreg`.
+        // The table `__init__` read or the setter stored, else the global
+        // `copyreg.dispatch_table`.  An explicit None is honored as the table:
+        // subscripting it raises TypeError.
         let configured_dispatch_table = pyre_object::gc_roots::shadow_stack_get(configured_dt_slot);
-        let dispatch_table = if !configured_dispatch_table.is_null() {
-            configured_dispatch_table
-        } else if let Some(dt) = pyre_interpreter::baseobjspace::findattr_result(
-            pyre_object::gc_roots::shadow_stack_get(self_slot),
-            "dispatch_table",
-        )? {
-            dt
-        } else {
+        let dispatch_table = if configured_dispatch_table.is_null() {
             copyreg_dispatch_table()
+        } else {
+            configured_dispatch_table
         };
         let _ = pyre_object::gc_roots::pin_root(dispatch_table);
         let dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
 
-        // Re-read every pinned value: the lookups / `copyreg` import above may
-        // have collected. `pickle_core` streams the frames to `w_file`.
+        // Re-read every pinned value: the lookups above may have collected.
+        // `pickle_core` streams the frames to `w_file`.
         let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
         let w_memo = pyre_object::gc_roots::shadow_stack_get(memo_slot);
         let w_file = pyre_object::gc_roots::shadow_stack_get(file_slot);
@@ -792,6 +826,15 @@ impl W_Pickler {
     fn set_dispatch_table(&mut self, w_value: PyObjectRef) {
         self.w_dispatch_table = w_value;
         pickler_write_barrier(self as *mut W_Pickler as PyObjectRef);
+    }
+
+    #[deleter("dispatch_table")]
+    fn del_dispatch_table(&mut self) -> Result<(), PyError> {
+        if self.w_dispatch_table.is_null() {
+            return Err(PyError::attribute_error("dispatch_table".to_string()));
+        }
+        self.w_dispatch_table = pyre_object::PY_NULL;
+        Ok(())
     }
 
     /// `_pickle.c:persistent_id` — the base implementation deliberately

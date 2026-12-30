@@ -1225,14 +1225,12 @@ fn fixup_op_result(opname: &str, result: ConstValue) -> ConstValue {
 /// [`lltype::fixup_solid`]: pyre's `_setparentstructure` already holds the
 /// parent strongly (the `ParentLink` model), so the `_keepparent` keepalive is
 /// structurally satisfied; it validates the container is a `_parentable` and
-/// rebuilds a solid pointer. A non-pointer fold result, or a pointer whose
+/// rebuilds a solid pointer, also for an interior pointer, which holds the
+/// container's parent. A non-pointer fold result, or a pointer whose
 /// container is not a `_parentable`, is a producer bug and panics loudly.
 fn fixup_solid(p: ConstValue) -> ConstValue {
-    let ConstValue::LLPtr(ptr) = &p else {
-        panic!("fixup_solid: expected a low-level pointer fold result, got {p:?}");
-    };
-    let fixed =
-        lltype::fixup_solid(ptr).expect("fixup_solid: container must be a live _parentable");
+    let fixed = lltype::fixup_solid(&p)
+        .unwrap_or_else(|e| panic!("fixup_solid: expected a live _parentable: {e}"));
     ConstValue::LLPtr(Box::new(fixed))
 }
 
@@ -1758,7 +1756,7 @@ mod tests {
     /// bug and panics loudly (the parentable-pointer success path is covered
     /// by `lltype::tests::fixup_solid_keeps_parentable_pointer_unchanged`).
     #[test]
-    #[should_panic(expected = "expected a low-level pointer fold result")]
+    #[should_panic(expected = "is not a pointer")]
     fn fixup_op_result_getsubstruct_rejects_non_pointer_result() {
         let _ = fixup_op_result("getsubstruct", ConstValue::Int(0));
     }

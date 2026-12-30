@@ -1029,12 +1029,14 @@ pub fn descr_insert(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
         crate::baseobjspace::getindex_w_index(pyre_object::gc_roots::shadow_stack_get(base + 1))?
     };
     unsafe {
-        pyre_object::listobject::w_list_insert(
-            pyre_object::gc_roots::shadow_stack_get(base),
-            index,
-            pyre_object::gc_roots::shadow_stack_get(base + 2),
-        )
-    };
+        let obj = pyre_object::gc_roots::shadow_stack_get(base);
+        let w_item = pyre_object::gc_roots::shadow_stack_get(base + 2);
+        if pyre_object::gil_ready::gil_ready_word() != 0 {
+            pyre_object::listobject::w_list_insert_locked(obj, index, w_item);
+        } else {
+            pyre_object::listobject::w_list_insert(obj, index, w_item);
+        }
+    }
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return Err(crate::runtime_ops::fetch_memory_error());
     }
@@ -1133,7 +1135,13 @@ pub fn descr_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 pub fn descr_reverse(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     require_list_receiver(args, "reverse", true)?;
     arity_no_args(args, "reverse")?;
-    unsafe { pyre_object::listobject::w_list_reverse(args[0]) };
+    unsafe {
+        if pyre_object::gil_ready::gil_ready_word() != 0 {
+            pyre_object::listobject::w_list_reverse_locked(args[0]);
+        } else {
+            pyre_object::listobject::w_list_reverse(args[0]);
+        }
+    }
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return Err(crate::runtime_ops::fetch_memory_error());
     }
@@ -2958,12 +2966,14 @@ struct ParsedSpec {
     /// point — including a lone surrogate, which has no `char` — so it is kept
     /// as a `CodePoint`.  Every other position is ASCII.
     fill: CodePoint,
-    align: Option<char>,
-    sign: Option<char>,
+    /// The four single-character positions hold `'\0'` when the spec does not
+    /// name them (`newformat.py` `_parse_spec`).
+    align: char,
+    sign: char,
     alt_form: bool,
     width: usize,
-    grouping: Option<char>,
-    fractional_grouping: Option<char>,
+    grouping: char,
+    fractional_grouping: char,
     precision: Option<usize>,
     ty: char,
     /// The `z` option (PEP 682): coerce a negative-zero result to positive
@@ -2981,11 +2991,33 @@ struct ParsedSpec {
     invalid_trailing: bool,
 }
 
+impl ParsedSpec {
+    fn align_or(&self, default: char) -> char {
+        if self.align == '\0' {
+            default
+        } else {
+            self.align
+        }
+    }
+
+    fn sign_or(&self, default: char) -> char {
+        if self.sign == '\0' {
+            default
+        } else {
+            self.sign
+        }
+    }
+}
+
 /// The lossy `char` view of a spec, for the scans that only test for ASCII
 /// delimiters.  A code point with no `char` (a lone surrogate) matches none of
 /// them, so substituting it changes no decision.
 fn spec_chars(spec: &Wtf8) -> Vec<char> {
-    spec.code_points().map(|cp| cp.to_char_lossy()).collect()
+    let mut chars = Vec::new();
+    for cp in spec.code_points() {
+        chars.push(cp.to_char_lossy());
+    }
+    chars
 }
 
 /// PyPy `newformat.py:_parse_int`: accumulate a decimal field only while it
@@ -3008,7 +3040,10 @@ fn parse_spec_int(chars: &[char], i: &mut usize) -> Result<usize, crate::PyError
 }
 
 fn parse_spec(spec: &Wtf8) -> Result<ParsedSpec, crate::PyError> {
-    let cps: Vec<CodePoint> = spec.code_points().collect();
+    let mut cps = Vec::new();
+    for cp in spec.code_points() {
+        cps.push(cp);
+    }
     // The structural scan below tests for ASCII delimiters only, so it runs on
     // the lossy `char` view; a code point with no `char` matches none of them
     // either way.  `cps` keeps the true code points for the fill and for the
@@ -3017,18 +3052,18 @@ fn parse_spec(spec: &Wtf8) -> Result<ParsedSpec, crate::PyError> {
     let mut i = 0;
     let n = chars.len();
     let mut fill = CodePoint::from_char(' ');
-    let mut align: Option<char> = None;
+    let mut align: char = '\0';
     if n >= 2 && matches!(chars[1], '<' | '>' | '=' | '^') {
         fill = cps[0];
-        align = Some(chars[1]);
+        align = chars[1];
         i = 2;
     } else if n >= 1 && matches!(chars[0], '<' | '>' | '=' | '^') {
-        align = Some(chars[0]);
+        align = chars[0];
         i = 1;
     }
-    let mut sign: Option<char> = None;
+    let mut sign: char = '\0';
     if i < n && matches!(chars[i], '+' | '-' | ' ') {
-        sign = Some(chars[i]);
+        sign = chars[i];
         i += 1;
     }
     // PEP 682 `z`: sits after the sign and before `#`. The engine does not
@@ -3047,8 +3082,8 @@ fn parse_spec(spec: &Wtf8) -> Result<ParsedSpec, crate::PyError> {
     }
     if i < n && chars[i] == '0' {
         // The `0` flag implies `fill='0', align='='` when neither was given.
-        if align.is_none() {
-            align = Some('=');
+        if align == '\0' {
+            align = '=';
         }
         if fill == ' ' {
             fill = CodePoint::from_char('0');
@@ -3058,13 +3093,13 @@ fn parse_spec(spec: &Wtf8) -> Result<ParsedSpec, crate::PyError> {
     let width_start = i;
     let width = parse_spec_int(&chars, &mut i)?;
     let width_end = i;
-    let mut grouping: Option<char> = None;
+    let mut grouping: char = '\0';
     if i < n && matches!(chars[i], ',' | '_') {
-        grouping = Some(chars[i]);
+        grouping = chars[i];
         i += 1;
     }
     let mut precision: Option<usize> = None;
-    let mut fractional_grouping: Option<char> = None;
+    let mut fractional_grouping: char = '\0';
     let mut empty_precision_dot: Option<usize> = None;
     let mut fractional_grouping_index: Option<usize> = None;
     if i < n && chars[i] == '.' {
@@ -3073,7 +3108,7 @@ fn parse_spec(spec: &Wtf8) -> Result<ParsedSpec, crate::PyError> {
         let precision_start = i;
         let p = parse_spec_int(&chars, &mut i)?;
         if i < n && matches!(chars[i], ',' | '_') {
-            fractional_grouping = Some(chars[i]);
+            fractional_grouping = chars[i];
             fractional_grouping_index = Some(i);
             if i == precision_start {
                 // Python 3.14's `._f` means default precision plus
@@ -3144,9 +3179,8 @@ fn validate_python314_spec_shape(
     type_name: &str,
     default_type: char,
 ) -> Result<(), crate::PyError> {
-    if let Some(first) = p.grouping
-        && matches!(p.ty, ',' | '_')
-    {
+    if p.grouping != '\0' && matches!(p.ty, ',' | '_') {
+        let first = p.grouping;
         if first != p.ty {
             return Err(crate::PyError::value_error(
                 "Cannot specify both ',' and '_'.",
@@ -3159,9 +3193,8 @@ fn validate_python314_spec_shape(
             )));
         }
     }
-    if let Some(first) = p.fractional_grouping
-        && matches!(p.ty, ',' | '_')
-    {
+    if p.fractional_grouping != '\0' && matches!(p.ty, ',' | '_') {
+        let first = p.fractional_grouping;
         if first != p.ty {
             return Err(crate::PyError::value_error(
                 "Cannot specify both ',' and '_'.",
@@ -3190,16 +3223,14 @@ fn validate_python314_spec_shape(
     // and `'s'` for a string, both of which decide the pairing differently
     // from the float lanes' `'\0'`.
     let ty = if p.ty == '\0' { default_type } else { p.ty };
-    if let Some(separator) = p.grouping
+    if p.grouping != '\0'
         && !matches!(ty, 'd' | 'e' | 'f' | 'g' | 'E' | 'G' | '%' | 'F' | '\0')
-        && !(separator == '_' && matches!(ty, 'b' | 'o' | 'x' | 'X'))
+        && !(p.grouping == '_' && matches!(ty, 'b' | 'o' | 'x' | 'X'))
     {
-        return Err(invalid_thousands_separator_type(separator, ty));
+        return Err(invalid_thousands_separator_type(p.grouping, ty));
     }
-    if ty == 'n'
-        && let Some(separator) = p.fractional_grouping
-    {
-        return Err(invalid_thousands_separator_type(separator, ty));
+    if ty == 'n' && p.fractional_grouping != '\0' {
+        return Err(invalid_thousands_separator_type(p.fractional_grouping, ty));
     }
     Ok(())
 }
@@ -3228,18 +3259,18 @@ fn complex_component_spec(p: &ParsedSpec, sign: char) -> String {
     if p.alt_form {
         spec.push('#');
     }
-    if let Some(grouping) = p.grouping {
-        spec.push(grouping);
+    if p.grouping != '\0' {
+        spec.push(p.grouping);
     }
     if let Some(precision) = p.precision {
         spec.push('.');
         spec.push_str(&precision.to_string());
-        if let Some(grouping) = p.fractional_grouping {
-            spec.push(grouping);
+        if p.fractional_grouping != '\0' {
+            spec.push(p.fractional_grouping);
         }
-    } else if let Some(grouping) = p.fractional_grouping {
+    } else if p.fractional_grouping != '\0' {
         spec.push('.');
-        spec.push(grouping);
+        spec.push(p.fractional_grouping);
     }
     // `format_complex_internal` turns an omitted presentation type into `'r'`
     // and only then, when a precision was supplied, into `'g'`.  The float
@@ -3291,7 +3322,10 @@ fn format_complex_component(
 /// the engine width by the number of inserted separators keeps Python's width
 /// measured against the final grouped result.
 fn float_engine_spec_with_width(p: &ParsedSpec, width: Option<usize>) -> Wtf8Buf {
-    let cps: Vec<CodePoint> = p.engine_spec.code_points().collect();
+    let mut cps = Vec::new();
+    for cp in p.engine_spec.code_points() {
+        cps.push(cp);
+    }
     let mut out = Wtf8Buf::new();
     for cp in &cps[..p.width_start] {
         out.push(*cp);
@@ -3311,10 +3345,27 @@ fn fractional_digit_count(s: &str) -> usize {
     let Some(dot) = s.find('.') else {
         return 0;
     };
-    s[dot + 1..]
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit())
-        .count()
+    let bytes = s.as_bytes();
+    let start = dot + 1;
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    end - start
+}
+
+/// `_parse_number`: whether the digit run of `s` starting at `i` is followed
+/// by a decimal point, and the index of the first character past that point,
+/// or of the end of the run.
+fn parse_number(s: &str, mut i: usize) -> (bool, usize) {
+    let bytes = s.as_bytes();
+    let length = bytes.len();
+    while i < length && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let dec_point = i < length && bytes[i] == b'.';
+    let rest = if dec_point { i + 1 } else { i };
+    (dec_point, rest)
 }
 
 fn group_fractional_digits(s: String, separator: char, digits: usize) -> String {
@@ -3417,10 +3468,7 @@ fn pad_to_width(
 /// `String`.  Upstream holds them as the bytes `charp2str` returned, RPython
 /// strings being byte strings; a separator that is not valid UTF-8 is the one
 /// input on which the two disagree.
-fn get_locale(
-    ty: char,
-    thousands_sep: Option<char>,
-) -> Result<(String, String, Vec<u8>), crate::PyError> {
+fn get_locale(ty: char, thousands_sep: char) -> Result<(String, String, Vec<u8>), crate::PyError> {
     if ty == 'n' {
         let (dec, sep, grouping) =
             crate::module::_locale::rlocale::numeric_formatting().map_err(|e| {
@@ -3432,16 +3480,15 @@ fn get_locale(
             grouping,
         ));
     }
-    Ok(match thousands_sep {
-        Some(separator) => {
-            let group = if matches!(ty, 'b' | 'o' | 'x' | 'X') {
-                4
-            } else {
-                3
-            };
-            (".".to_string(), separator.to_string(), vec![group])
-        }
-        None => (".".to_string(), String::new(), vec![0xFF]),
+    Ok(if thousands_sep != '\0' {
+        let group = if matches!(ty, 'b' | 'o' | 'x' | 'X') {
+            4
+        } else {
+            3
+        };
+        (".".to_string(), thousands_sep.to_string(), vec![group])
+    } else {
+        (".".to_string(), String::new(), vec![0xFF])
     })
 }
 
@@ -3586,19 +3633,19 @@ mod group_digits_tests {
     fn get_locale_sizes_the_group_by_presentation_code() {
         for ty in ['b', 'o', 'x', 'X'] {
             assert_eq!(
-                get_locale(ty, Some('_')).unwrap(),
+                get_locale(ty, '_').unwrap(),
                 (".".into(), "_".into(), vec![4])
             );
         }
         for ty in ['\0', 'd'] {
             assert_eq!(
-                get_locale(ty, Some(',')).unwrap(),
+                get_locale(ty, ',').unwrap(),
                 (".".into(), ",".into(), vec![3])
             );
         }
         // No separator asked for: nothing is separated.
         assert_eq!(
-            get_locale('d', None).unwrap(),
+            get_locale('d', '\0').unwrap(),
             (".".into(), String::new(), vec![0xFF])
         );
     }
@@ -3770,8 +3817,8 @@ fn format_int_or_long_kind(
         "-"
     } else {
         match p.sign {
-            Some('+') => "+",
-            Some(' ') => " ",
+            '+' => "+",
+            ' ' => " ",
             _ => "",
         }
     };
@@ -3782,7 +3829,7 @@ fn format_int_or_long_kind(
     // the sign and the base prefix travels in as `n_min_width` so the zero fill
     // is separated along with them.
     if !loc_thousands.is_empty() && !magnitude.is_empty() {
-        let n_min_width = if p.fill == '0' && p.align == Some('=') {
+        let n_min_width = if p.fill == '0' && p.align == '=' {
             p.width as i32 - sign_prefix.chars().count() as i32
         } else {
             0
@@ -3798,7 +3845,7 @@ fn format_int_or_long_kind(
     pad_to_width(
         format!("{sign_prefix}{magnitude}"),
         p.fill,
-        p.align.unwrap_or('>'),
+        p.align_or('>'),
         p.width,
     )
 }
@@ -4357,7 +4404,7 @@ fn format_with_spec(mut val: PyObjectRef, spec: &Wtf8) -> Result<Wtf8Buf, crate:
                     "Zero padding is not allowed in complex format specifier",
                 ));
             }
-            if p.align == Some('=') {
+            if p.align == '=' {
                 return Err(crate::PyError::value_error(
                     "'=' alignment flag is not allowed in complex format specifier",
                 ));
@@ -4371,15 +4418,15 @@ fn format_with_spec(mut val: PyObjectRef, spec: &Wtf8) -> Result<Wtf8Buf, crate:
                     unknown_code_display(p.ty)
                 )));
             }
-            let align = p.align.unwrap_or('>');
+            let align = p.align_or('>');
             // With no component-affecting flags, the default presentation is
             // exactly str(self), padded as a single complex value.
             if p.ty == '\0'
                 && p.precision.is_none()
-                && p.fractional_grouping.is_none()
-                && p.grouping.is_none()
+                && p.fractional_grouping == '\0'
+                && p.grouping == '\0'
                 && !p.alt_form
-                && !matches!(p.sign, Some('+') | Some(' '))
+                && !matches!(p.sign, '+' | ' ')
             {
                 let body = unsafe { crate::display::py_str_wtf8(val)? };
                 return pad_wtf8(&body, p.fill, align, p.width);
@@ -4392,10 +4439,10 @@ fn format_with_spec(mut val: PyObjectRef, spec: &Wtf8) -> Result<Wtf8Buf, crate:
             // given; a precision demotes the lanes to plain `'g'`.  The parens
             // and the omitted real part are decided by the type alone.
             let repr_type = default_type && p.precision.is_none();
-            let real_sign = p.sign.unwrap_or('-');
+            let real_sign = p.sign_or('-');
             let real_spec = complex_component_spec(&p, real_sign);
             let imag_sign = if default_type && re == 0.0 && re.is_sign_positive() {
-                p.sign.unwrap_or('-')
+                p.sign_or('-')
             } else {
                 '+'
             };
@@ -4585,7 +4632,8 @@ fn format_char(num: IntOrLong<'_>, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyErro
     let p = parse_spec(spec)?;
     // Rejection order matches the reference: grouping, then precision, then
     // sign, then alternate form — each beats the value range check.
-    if let Some(sep) = p.grouping {
+    if p.grouping != '\0' {
+        let sep = p.grouping;
         return Err(crate::PyError::value_error(format!(
             "Cannot specify '{sep}' with 'c'."
         )));
@@ -4595,7 +4643,7 @@ fn format_char(num: IntOrLong<'_>, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyErro
             "Precision not allowed in integer format specifier",
         ));
     }
-    if p.sign.is_some() {
+    if p.sign != '\0' {
         return Err(crate::PyError::value_error(
             "Sign not allowed with integer format specifier 'c'",
         ));
@@ -4613,8 +4661,8 @@ fn format_char(num: IntOrLong<'_>, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyErro
     // conversion failing rather than as a code point out of range.
     let code = match num {
         IntOrLong::Int(v) => Some(v),
-        IntOrLong::Long(big) => (pyre_object::jit_bigint_to_i64_fits(big) != 0)
-            .then(|| pyre_object::jit_bigint_to_i64_value(big)),
+        IntOrLong::Long(big) => (majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0)
+            .then(|| majit_rlib::rbigint::jit_bigint_to_i64_value(big)),
     }
     .filter(|code| core::ffi::c_long::try_from(*code).is_ok());
     let Some(code) = code else {
@@ -4639,7 +4687,7 @@ fn format_char(num: IntOrLong<'_>, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyErro
     let mut body = Wtf8Buf::new();
     body.push(cp);
     // `c` keeps the integer default alignment (right).
-    pad_wtf8(&body, p.fill, p.align.unwrap_or('>'), p.width)
+    pad_wtf8(&body, p.fill, p.align_or('>'), p.width)
 }
 
 /// Format `inf` / `nan`: validate the presentation type, then emit the
@@ -4666,13 +4714,13 @@ fn format_nonfinite(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
         "-"
     } else {
         match p.sign {
-            Some('+') => "+",
-            Some(' ') => " ",
+            '+' => "+",
+            ' ' => " ",
             _ => "",
         }
     };
     let body = format!("{sign}{magnitude}");
-    pad_to_width(body, p.fill, p.align.unwrap_or('>'), p.width)
+    pad_to_width(body, p.fill, p.align_or('>'), p.width)
 }
 
 /// Validate a float presentation spec against the reference rules,
@@ -4736,32 +4784,27 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
         // integer digit run is separated on its own; the fraction and any
         // exponent are the remainder `_parse_number` splits off, and neither is
         // ever separated.
-        let (loc_dec, loc_thousands, loc_grouping) = get_locale('n', None)?;
+        let (loc_dec, loc_thousands, loc_grouping) = get_locale('n', '\0')?;
         let unpadded_spec = float_engine_spec_with_width(&p, None);
         let rendered = rustpython_common::format::FormatSpec::parse(&unpadded_spec)
             .map_err(|e| format_spec_err(e, spec, "float", false))?
             .format_float(v)
             .map_err(|e| format_spec_err(e, spec, "float", false))?;
-        let bytes = rendered.as_bytes();
-        let to_number = usize::from(matches!(bytes.first(), Some(b'-' | b'+' | b' ')));
-        let mut to_dec = to_number;
-        while bytes.get(to_dec).is_some_and(u8::is_ascii_digit) {
-            to_dec += 1;
-        }
-        // `_parse_number:984-991`: the remainder begins past the decimal point
-        // when there is one, leaving the point itself to be re-emitted as the
-        // locale's.
-        let has_dec = bytes.get(to_dec) == Some(&b'.');
-        let to_remainder = to_dec + usize::from(has_dec);
+        let text: &str = &rendered;
+        let bytes = text.as_bytes();
+        let to_number = usize::from(!bytes.is_empty() && matches!(bytes[0], b'-' | b'+' | b' '));
+        let (has_dec, to_remainder) = parse_number(text, to_number);
+        let to_dec = to_remainder - usize::from(has_dec);
         let sign = &rendered[..to_number];
         let int_digits = &rendered[to_number..to_dec];
         let remainder = &rendered[to_remainder..];
+        let align = p.align_or('>');
         let grouped = if !loc_thousands.is_empty() && !int_digits.is_empty() {
             // `_calc_num_width:696-704`: everything that is not padding or an
             // integer digit is `extra_length`, and a `0=` spec owes the rest of
             // the width in separated zeros.
             let extra_length = to_number + usize::from(has_dec) + remainder.chars().count();
-            let n_min_width = if p.fill == '0' && p.align == Some('=') {
+            let n_min_width = if p.fill == '0' && align == '=' {
                 p.width as i32 - extra_length as i32
             } else {
                 0
@@ -4783,7 +4826,7 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
             body.push_str(&loc_dec);
         }
         body.push_str(remainder);
-        return pad_to_width(body, p.fill, p.align.unwrap_or('>'), p.width);
+        return pad_to_width(body, p.fill, align, p.width);
     }
     if p.fill.to_char().is_none() {
         // A fill with no `char` cannot come back out of the `String`-typed
@@ -4793,16 +4836,17 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
             .map_err(|e| format_spec_err(e, spec, "float", false))?
             .format_float(v)
             .map_err(|e| format_spec_err(e, spec, "float", false))?;
-        let body = match p.fractional_grouping {
-            Some(separator) => {
-                let digits = fractional_digit_count(&body);
-                group_fractional_digits(body, separator, digits)
-            }
-            None => body,
+        let body = if p.fractional_grouping != '\0' {
+            let separator = p.fractional_grouping;
+            let digits = fractional_digit_count(&body);
+            group_fractional_digits(body, separator, digits)
+        } else {
+            body
         };
-        return pad_to_width(body, p.fill, p.align.unwrap_or('>'), p.width);
+        return pad_to_width(body, p.fill, p.align_or('>'), p.width);
     }
-    if let Some(separator) = p.fractional_grouping {
+    if p.fractional_grouping != '\0' {
+        let separator = p.fractional_grouping;
         let unpadded_spec = float_engine_spec_with_width(&p, None);
         let unpadded = rustpython_common::format::FormatSpec::parse(&unpadded_spec)
             .map_err(|e| format_spec_err(e, spec, "float", false))?
@@ -4820,7 +4864,8 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
             rendered, separator, digits,
         )));
     }
-    let parsed = rustpython_common::format::FormatSpec::parse(&p.engine_spec)
+    let engine_spec = p.engine_spec;
+    let parsed = rustpython_common::format::FormatSpec::parse(&engine_spec)
         .map_err(|e| format_spec_err(e, spec, "float", false))?;
     let s = parsed
         .format_float(v)
@@ -4927,11 +4972,8 @@ pub fn str_method_encode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     } else {
         Some(errors_buf.as_str())
     };
-    Ok(pyre_object::w_bytes_from_bytes(&encode_object_with_errors(
-        reload(0),
-        &encoding,
-        errors,
-    )?))
+    let encoded = encode_object_with_errors(reload(0), &encoding, errors)?;
+    unsafe { crate::builtins::newbytes_collecting(&encoded) }
 }
 
 /// `unicodeobject.py W_UnicodeObject.descr_encode` → `encode_object`.
@@ -4953,6 +4995,19 @@ fn encode_object_with_errors(
     encoding: &str,
     errors: Option<&str>,
 ) -> Result<Vec<u8>, crate::PyError> {
+    // `encode_object`'s fast path: only ascii, since the other cases can
+    // reach the error handler.
+    if matches!(errors, None | Some("strict"))
+        && matches!(
+            encoding,
+            "utf-8" | "utf8" | "UTF-8" | "latin1" | "latin-1" | "ascii"
+        )
+        && unsafe {
+            pyre_object::is_str(w_object) && pyre_object::unicodeobject::w_str_is_ascii(w_object)
+        }
+    {
+        return Ok(unsafe { w_str_get_wtf8(w_object) }.as_bytes().to_vec());
+    }
     let errors_s = errors.unwrap_or("strict");
     // The name is matched with case folded and `_` read as `-`.  Every caller
     // inside the runtime, and `str.encode`'s own default, already spells it
@@ -8171,6 +8226,29 @@ mod dict_method_tests {
                 12_000
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod format_spec_tests {
+    use super::*;
+
+    #[test]
+    fn parsed_spec_absent_characters_are_nul() {
+        let empty = parse_spec(&Wtf8Buf::from("")).unwrap();
+        assert_eq!(empty.align, '\0');
+        assert_eq!(empty.sign, '\0');
+        assert_eq!(empty.grouping, '\0');
+        assert_eq!(empty.fractional_grouping, '\0');
+
+        let full = parse_spec(&Wtf8Buf::from("=+012,.3_f")).unwrap();
+        assert_eq!(full.align, '=');
+        assert_eq!(full.sign, '+');
+        assert_eq!(full.grouping, ',');
+        assert_eq!(full.fractional_grouping, '_');
+
+        let zero = parse_spec(&Wtf8Buf::from("05d")).unwrap();
+        assert_eq!(zero.align, '=');
     }
 }
 

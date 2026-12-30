@@ -144,6 +144,10 @@ pub(crate) mod shims {
     pub(crate) const NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST: &str =
         "__majit_nonmoving_raw_ptr_for_resizable_list";
     pub(crate) const STRINGBUILDER_NEW: &str = "__majit_stringbuilder_new";
+    /// `rstring.py` `INIT_SIZE` / `rbuilder.py`
+    /// `AbstractStringBuilderRepr.rtyper_new`. `ll_new` always takes this
+    /// constant when the source constructor gives no size.
+    pub(crate) const STRINGBUILDER_INIT_SIZE: i64 = 100;
     pub(crate) const STRINGBUILDER_APPEND: &str = "__majit_stringbuilder_append";
     pub(crate) const STRINGBUILDER_BUILD: &str = "__majit_stringbuilder_build";
     /// `__majit_cast_signed_to_unsigned(SRC, DST, x)`, an attribute of

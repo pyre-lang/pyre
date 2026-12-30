@@ -619,6 +619,14 @@ fn real_main() {
                     "baseobjspace",
                     "setitem_list_slice",
                 ]),
+                // STORE_SLICE residual `bh_store_slice_fn`. The portal never
+                // calls this; the descent looks the body up by this graph
+                // key (`specialize.rs try_walker_orthodox_store_slice`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "runtime_ops",
+                    "store_slice_values",
+                ]),
                 // UNPACK_SEQUENCE `lower_unpack_sequence_hlop_to_insn`. The
                 // portal handler is residual, so the lowering looks the body
                 // up by this graph key.
@@ -945,6 +953,18 @@ fn real_main() {
                     "argument",
                     "Arguments",
                     "match_signature",
+                ]),
+                // CALL_FUNCTION_EX walker descends `call_function_ex_arguments_w`
+                // (`argument.py` `Arguments.__init__`;
+                // `COMBINE_STARARGS_DESCENT`). Flatten residualizes the
+                // opcode to `bh_call_function_ex_fn`; the portal never
+                // names this graph (`call.py`
+                // `CallControl.register_helper_graph` /
+                // `grab_initial_jitcodes`). Path is the crate-stripped
+                // owner (`argument::call_function_ex_arguments_w`).
+                majit_translate::CallPath::from_segments([
+                    "argument",
+                    "call_function_ex_arguments_w",
                 ]),
                 // Seeded so `BuiltinCode.funcrun_obj` (`gateway.py`) and
                 // the `BuiltinActivation.run` family get jitcodes: the

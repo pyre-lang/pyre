@@ -6,7 +6,8 @@
 //! W_BytearrayObject but provides no mutation functions.
 
 use crate::lowlevel_string::{
-    LOWLEVEL_STR_BASE_SIZE, LOWLEVEL_STRING_CHARS_OFFSET, lowlevel_str_gc_type_id,
+    LOWLEVEL_STR_BASE_SIZE, LOWLEVEL_STRING_CHARS_OFFSET, copy_raw_to_string,
+    lowlevel_str_gc_type_id, mallocstr,
 };
 use crate::pyobject::*;
 
@@ -58,7 +59,7 @@ pub type BytesBlock = crate::unicodeobject::Utf8Str;
 /// Allocate a [`BytesBlock`] holding `bytes`.
 ///
 /// `incminimark.malloc_varsize` goes through the nursery hook
-/// `try_gc_alloc_nursery_raw`, which collects, or takes `external_malloc`
+/// `try_gc_alloc_nursery_raw`, which does not collect, or takes `external_malloc`
 /// for a large request. Only NoRoute (no GC allocator installed) falls
 /// back to `try_gc_alloc_young_nonmoving_no_collect`, then the raw block.
 /// A failed request returns null with MemoryError pending (`transform.py`
@@ -163,35 +164,6 @@ pub fn try_alloc_bytes_block(bytes: &[u8]) -> Option<*mut BytesBlock> {
 /// which `_PyBytes_FromSize` refuses with `OverflowError` before it allocates.
 pub fn bytes_length_fits(len: usize) -> bool {
     len <= isize::MAX as usize - LOWLEVEL_STR_BASE_SIZE
-}
-
-/// [`try_alloc_bytes_block`] for a block of `len` NUL bytes, which is the one
-/// allocation `_PyBytes_FromSize(size, 1)` makes.
-pub fn try_alloc_bytes_block_zeroed(len: usize) -> Option<*mut BytesBlock> {
-    let size = LOWLEVEL_STR_BASE_SIZE + len;
-    let block = match route_bytes_block(size) {
-        BlockRoute::Managed(raw) => {
-            // SAFETY: `raw` names `size` writable bytes, and the managed heap
-            // makes no promise about what they hold.
-            unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, size) };
-            raw
-        }
-        BlockRoute::Refused => return None,
-        BlockRoute::Raw => majit_gc::header::alloc_varsize_with_gc_header_immortal_zeroed(
-            size,
-            lowlevel_str_gc_type_id(),
-        )
-        .cast::<BytesBlock>(),
-    };
-    if block.is_null() {
-        return None;
-    }
-    // SAFETY: `block` names the STR header followed by `len` zeroed char
-    // slots and the trailing NUL. Zero-fill already wrote `hash = 0`.
-    unsafe {
-        (*block).length = len;
-        Some(block)
-    }
 }
 
 /// The `[GcHeader | hash | length | chars | NUL]` layout of a raw-fallback
@@ -362,6 +334,34 @@ pub fn w_bytes_from_bytes(bytes: &[u8]) -> PyObjectRef {
         return crate::PY_NULL;
     }
     build_bytes(bytes.len(), data)
+}
+
+/// Collecting `bytes` from a raw slice (`rstr.py` `mallocstr` then wrap).
+///
+/// The allocation may collect. `bytes` must not point into the GC heap.
+/// Callers root every managed reference they read afterwards. A null result
+/// means a MemoryError is pending.
+///
+/// # Safety
+/// `bytes` is readable for its length and does not point into a GC object.
+/// Every `PyObjectRef` or GC pointer the caller uses after this returns must
+/// be re-read from a root slot.
+#[majit_macros::dont_look_inside]
+pub unsafe fn w_bytes_from_raw_collecting(bytes: &[u8]) -> PyObjectRef {
+    let block = mallocstr(bytes.len());
+    if block.is_null() {
+        crate::lowlevel_string::raise_ll_memory_error();
+        return crate::PY_NULL;
+    }
+    unsafe {
+        copy_raw_to_string(
+            bytes.as_ptr(),
+            block as crate::gc_hook::GCREF,
+            0,
+            bytes.len(),
+        );
+    }
+    w_bytes_from_block(block)
 }
 
 /// Word-ABI residual of [`w_bytes_from_bytes`] for a 1-byte payload.

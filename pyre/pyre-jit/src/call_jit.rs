@@ -3463,16 +3463,31 @@ fn handle_jitexc_from_bh_for(
 /// bytecode arm; `PortalRunnerFailure` carries that GCREF.
 fn invoke_handle_jitexc_from_bh(
     hook: majit_metainterp::blackhole::PortalRunnerHook,
-    mut exc: majit_metainterp::jitexc::JitException,
+    exc: majit_metainterp::jitexc::JitException,
 ) -> Option<i64> {
+    match run_handle_jitexc_from_bh(hook, exc)? {
+        Ok((_, v)) => Some(v),
+        Err(exc_ref) => {
+            publish_residual_call_exception(exc_ref);
+            Some(0)
+        }
+    }
+}
+
+/// `warmspot.py handle_jitexception`: call the driver's portal until it
+/// returns (`Ok`) or raises (`Err`). `None` is the bail that leaves the
+/// frame to its caller.
+fn run_handle_jitexc_from_bh(
+    hook: majit_metainterp::blackhole::PortalRunnerHook,
+    mut exc: majit_metainterp::jitexc::JitException,
+) -> Option<Result<(majit_metainterp::blackhole::BhReturnType, i64), PyObjectRef>> {
     use majit_metainterp::jitexc::JitException;
     loop {
         match hook(&exc) {
-            Ok((_, v)) => return Some(v),
+            Ok(done) => return Some(Ok(done)),
             Err(failure) => match failure.into_exception() {
                 JitException::ExitFrameWithExceptionRef(gcref) => {
-                    publish_residual_call_exception(gcref.0 as PyObjectRef);
-                    return Some(0);
+                    return Some(Err(gcref.0 as PyObjectRef));
                 }
                 JitException::BailToInterpreter => return None,
                 next => exc = next,
@@ -3698,12 +3713,12 @@ pub enum BridgeResolution {
     /// (`ContinueRunningNormally`).  The legacy `true` return.
     /// The pypyjit arm re-enters through the live frame.
     CompiledContinue,
-    /// Generatorentry `ContinueRunningNormally`: concrete merge-point
-    /// args (`pycode`, `gen`, `w_arg`) the walk closed on.
+    /// `ContinueRunningNormally` of a driver without a virtualizable: the
+    /// concrete merge-point args the walk closed on.
     /// `pyjitpl.py compile_trace` / `raise_continue_running_normally`
     /// (`live_arg_boxes`) then `warmspot.py handle_jitexception`
     /// `portal_ptr(*args)`.
-    CompiledContinueLive(Vec<majit_ir::Value>),
+    CompiledContinueLive(ContinueLive),
     /// Resume the region in the blackhole interpreter
     /// (`SwitchToBlackhole`).  The legacy `false` return.
     ResumeBlackhole,
@@ -3720,6 +3735,82 @@ pub enum BridgeResolution {
     /// (`jitexc.py` `ExitFrameWithExceptionRef`). The caller propagates
     /// it and does not resume the frame.
     FinishedException(pyre_jit_trace::state::ConcreteValue),
+}
+
+/// `jitexc.py ContinueRunningNormally`: the greens and the reds of the
+/// merge point, each in bank order (ints, refs, floats).
+pub struct ContinueLive {
+    args: Vec<majit_ir::Value>,
+    num_greens: usize,
+}
+
+impl ContinueLive {
+    fn new(greens: Vec<majit_ir::Value>, reds: Vec<majit_ir::Value>) -> Self {
+        let num_greens = greens.len();
+        let mut args = greens;
+        args.extend(reds);
+        Self { args, num_greens }
+    }
+
+    /// The banks `bhimpl_jit_merge_point` raised.
+    fn from_banks(banks: majit_metainterp::jitexc::ContinueRunningNormallyArgs) -> Self {
+        Self::new(
+            bank_values(&banks.green_int, &banks.green_ref, &banks.green_float),
+            bank_values(&banks.red_int, &banks.red_ref, &banks.red_float),
+        )
+    }
+
+    pub(crate) fn greens(&self) -> &[majit_ir::Value] {
+        &self.args[..self.num_greens]
+    }
+
+    pub(crate) fn reds(&self) -> &[majit_ir::Value] {
+        &self.args[self.num_greens..]
+    }
+
+    fn into_jitexception(self) -> majit_metainterp::jitexc::JitException {
+        let (green_int, green_ref, green_float) = value_banks(self.greens());
+        let (red_int, red_ref, red_float) = value_banks(self.reds());
+        majit_metainterp::jitexc::JitException::ContinueRunningNormally(Box::new(
+            majit_metainterp::jitexc::ContinueRunningNormallyArgs {
+                green_int,
+                green_ref,
+                green_float,
+                red_int,
+                red_ref,
+                red_float,
+            },
+        ))
+    }
+}
+
+fn bank_values(ints: &[i64], refs: &[i64], floats: &[i64]) -> Vec<majit_ir::Value> {
+    ints.iter()
+        .map(|&i| majit_ir::Value::Int(i))
+        .chain(
+            refs.iter()
+                .map(|&r| majit_ir::Value::Ref(majit_ir::GcRef(r as usize))),
+        )
+        .chain(
+            floats
+                .iter()
+                .map(|&f| majit_ir::Value::Float(f64::from_bits(f as u64))),
+        )
+        .collect()
+}
+
+/// Inverse of [`bank_values`]. A float travels as its floatstorage bits.
+fn value_banks(values: &[majit_ir::Value]) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+    let (mut ints, mut refs, mut floats) = (Vec::new(), Vec::new(), Vec::new());
+    for value in values {
+        match *value {
+            majit_ir::Value::Int(i) => ints.push(i),
+            majit_ir::Value::Ref(r) => refs.push(r.0 as i64),
+            majit_ir::Value::Float(f) => floats.push(f.to_bits() as i64),
+            majit_ir::Value::Void => {}
+        }
+    }
+    (ints, refs, floats)
 }
 
 /// Map the legacy bool bridge outcome (`true` = continue in compiled code,
@@ -4848,6 +4939,39 @@ fn portal_red_jump_args(
     Some(reds)
 }
 
+/// Concretes of the greens the portal frame holds at its `jit_merge_point`,
+/// in bank order.
+fn portal_green_values(
+    mainjitcode: &majit_metainterp::JitCode,
+    portal_pc: usize,
+) -> Option<Vec<majit_ir::Value>> {
+    if portal_pc + 2 >= mainjitcode.code.len() {
+        return None;
+    }
+    let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
+    let (driver, _) = crate::eval::driver_pair();
+    let meta = driver.read_attempt()?;
+    let green_ops: Vec<majit_ir::OpRef> = {
+        let framestack = meta.framestack.borrow();
+        let frame = framestack
+            .frames
+            .iter()
+            .find(|frame| frame.jitcode.try_index() == mainjitcode.try_index())?;
+        let ints = banks.green_i.iter().map(|&reg| frame.int_regs.get(reg));
+        let refs = banks.green_r.iter().map(|&reg| frame.ref_regs.get(reg));
+        let floats = banks.green_f.iter().map(|&reg| frame.float_regs.get(reg));
+        ints.chain(refs)
+            .chain(floats)
+            .map(|op| op.copied().flatten())
+            .collect::<Option<_>>()?
+    };
+    let ctx = meta.trace_ctx_ref()?;
+    green_ops
+        .into_iter()
+        .map(|op| ctx.concrete_of_opref(op))
+        .collect()
+}
+
 /// The no-virtualizable portal a bridge walk runs on.
 #[derive(Clone, Copy)]
 enum NovablePortal {
@@ -4915,10 +5039,15 @@ fn live_red_values(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Value>
 fn continue_live_args(
     jump_args: &[majit_ir::OpRef],
     args: ContinueArgs,
-) -> Option<Vec<majit_ir::Value>> {
+    mainjitcode: &majit_metainterp::JitCode,
+    portal_pc: usize,
+) -> Option<ContinueLive> {
     match args {
         ContinueArgs::GenEntry { pycode } => live_merge_point_args(jump_args, pycode),
-        ContinueArgs::Reds => live_red_values(jump_args),
+        ContinueArgs::Reds => Some(ContinueLive::new(
+            portal_green_values(mainjitcode, portal_pc)?,
+            live_red_values(jump_args)?,
+        )),
     }
 }
 
@@ -5012,15 +5141,15 @@ fn is_live_generator(ptr: PyObjectRef) -> bool {
 fn live_merge_point_args(
     jump_args: &[majit_ir::OpRef],
     pycode: PyObjectRef,
-) -> Option<Vec<majit_ir::Value>> {
+) -> Option<ContinueLive> {
     if !is_live_code(pycode) || jump_args.len() < 2 {
         return None;
     }
     let (driver, _) = crate::eval::driver_pair();
     let meta = driver.read_attempt()?;
     let ctx = meta.trace_ctx_ref()?;
-    let mut live = Vec::with_capacity(1 + jump_args.len());
-    live.push(majit_ir::Value::Ref(majit_ir::GcRef(pycode as usize)));
+    let greens = vec![majit_ir::Value::Ref(majit_ir::GcRef(pycode as usize))];
+    let mut live = Vec::with_capacity(jump_args.len());
     for (i, &op) in jump_args.iter().enumerate() {
         match ctx.concrete_of_opref(op) {
             Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => {
@@ -5041,21 +5170,21 @@ fn live_merge_point_args(
             _ => return None,
         }
     }
-    Some(live)
+    Some(ContinueLive::new(greens, live))
 }
 
 /// Green (`pycode`) and reds (`gen`, `w_arg`) of a generatorentry
 /// merge-point live bank: the `*args` `pyjitpl.py
 /// raise_continue_running_normally` hands to `portal_ptr`.
 pub(crate) fn genentry_continue_args(
-    live_args: &[majit_ir::Value],
+    live: &ContinueLive,
 ) -> Option<(PyObjectRef, PyObjectRef, PyObjectRef)> {
-    let pycode = value_as_ref(live_args.first()?)?;
-    let w_gen = value_as_ref(live_args.get(1)?)?;
+    let pycode = value_as_ref(live.greens().first()?)?;
+    let w_gen = value_as_ref(live.reds().first()?)?;
     if !is_live_generator(w_gen) {
         return None;
     }
-    let w_arg = match live_args.get(2) {
+    let w_arg = match live.reds().get(1) {
         Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if *ptr != 0 => {
             plausible_pyobject(*ptr as PyObjectRef)?
         }
@@ -5065,28 +5194,27 @@ pub(crate) fn genentry_continue_args(
     Some((pycode, w_gen, w_arg))
 }
 
-/// `jitexc.py ContinueRunningNormally` / `warmspot.py handle_jitexception`
-/// for `generatorentry_driver`: `portal_ptr(pycode, gen, w_arg)`.
-fn continue_generatorentry_portal(
-    live_args: &[majit_ir::Value],
-) -> Option<Result<PyObjectRef, pyre_interpreter::error::PyError>> {
-    let pycode = value_as_ref(live_args.first()?)?;
-    let w_gen = value_as_ref(live_args.get(1)?)?;
-    if !is_live_code(pycode) || !is_live_generator(w_gen) {
-        return None;
+/// `warmspot.py handle_jitexception` for the `ContinueRunningNormally` an
+/// assembler-called frame's bridge walk raised: `portal_ptr(*args)` of the
+/// failing loop's own driver. The walk executed everything up to the merge
+/// point, so the frame does not resume from its guard.
+fn continue_ca_portal(live: ContinueLive, jd_index: Option<usize>) -> BridgeResolution {
+    use majit_metainterp::blackhole::BhReturnType;
+    use pyre_jit_trace::state::ConcreteValue;
+
+    let hook = jd_index
+        .and_then(handle_jitexc_from_bh_for)
+        .expect("a driver without a virtualizable registers handle_jitexc_from_bh");
+    match run_handle_jitexc_from_bh(hook, live.into_jitexception()) {
+        Some(Ok((kind, word))) => BridgeResolution::Finished(match kind {
+            BhReturnType::Void => ConcreteValue::Null,
+            BhReturnType::Int => ConcreteValue::Int(word),
+            BhReturnType::Ref => ConcreteValue::Ref(word as PyObjectRef),
+            BhReturnType::Float => ConcreteValue::Float(f64::from_bits(word as u64)),
+        }),
+        Some(Err(exc_ref)) => BridgeResolution::FinishedException(ConcreteValue::Ref(exc_ref)),
+        None => BridgeResolution::ResumeBlackhole,
     }
-    let w_arg = match live_args.get(2) {
-        Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if *ptr != 0 => {
-            plausible_pyobject(*ptr as PyObjectRef)?
-        }
-        _ => pyre_object::w_none(),
-    };
-    let _pycode_root = majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(pycode as usize));
-    let _gen_root = majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(w_gen as usize));
-    let _arg_root = majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(w_arg as usize));
-    Some(pyre_interpreter::generatorentry_portal(
-        pycode, w_gen, w_arg,
-    ))
 }
 
 fn abort_active_bridge_trace(reason: &str) {
@@ -5572,16 +5700,20 @@ fn trace_tuple_hash_bridge_via_interpret(
                 use majit_metainterp::JitState;
                 let jump_args =
                     pyre_jit_trace::tuplehash_state::TupleHashJitState::collect_jump_args(&sym);
-                if let Some(resolution) = compile_tuple_hash_bridge_close(green_key, &jump_args) {
+                if let Some(resolution) =
+                    compile_tuple_hash_bridge_close(green_key, &jump_args, mainjitcode, portal_pc)
+                {
                     return resolution;
                 }
             }
             majit_metainterp::TraceAction::CloseLoopWithArgs { jump_args, .. } => {
-                if let Some(resolution) = compile_tuple_hash_bridge_close(green_key, &jump_args) {
+                if let Some(resolution) =
+                    compile_tuple_hash_bridge_close(green_key, &jump_args, mainjitcode, portal_pc)
+                {
                     return resolution;
                 }
             }
-            other => return apply_tuple_hash_bridge_action(other, &sym),
+            other => return apply_tuple_hash_bridge_action(other, &sym, mainjitcode, portal_pc),
         }
     }
 }
@@ -5661,6 +5793,8 @@ fn tuple_hash_sym_from_rebuilt_portal(
 fn apply_tuple_hash_bridge_action(
     action: majit_metainterp::TraceAction,
     sym: &pyre_jit_trace::tuplehash_state::TupleHashSym,
+    mainjitcode: &majit_metainterp::JitCode,
+    portal_pc: usize,
 ) -> BridgeResolution {
     use majit_metainterp::JitState;
     let jump_args_from_sym =
@@ -5668,7 +5802,7 @@ fn apply_tuple_hash_bridge_action(
     match action {
         majit_metainterp::TraceAction::CompileTrace => {
             let jump_args = jump_args_from_sym();
-            let Some(live_args) = live_tuple_hash_args(&jump_args) else {
+            let Some(live_args) = live_tuple_hash_args(&jump_args, mainjitcode, portal_pc) else {
                 return cancel_tuple_hash_bridge_walk(majit_metainterp::SwitchToBlackhole::giveup());
             };
             finish_bridge_compiled(live_args)
@@ -5751,7 +5885,11 @@ fn tuple_hash_finish_int(finish_args: &[majit_ir::OpRef]) -> i64 {
         .unwrap_or(0)
 }
 
-fn live_tuple_hash_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Value>> {
+fn live_tuple_hash_args(
+    jump_args: &[majit_ir::OpRef],
+    mainjitcode: &majit_metainterp::JitCode,
+    portal_pc: usize,
+) -> Option<ContinueLive> {
     let n = pyre_jit_trace::jitcode_runtime::compiled_jit_driver_for_key(
         pyre_jit_trace::tuplehash_state::TUPLEHASH_PORTAL_KEY,
     )?
@@ -5761,13 +5899,15 @@ fn live_tuple_hash_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::V
     if jump_args.len() < n {
         return None;
     }
+    let greens = portal_green_values(mainjitcode, portal_pc)?;
     let (driver, _) = crate::eval::driver_pair();
     let meta = driver.read_attempt()?;
     let ctx = meta.trace_ctx_ref()?;
-    jump_args[..n]
+    let reds = jump_args[..n]
         .iter()
         .map(|op| ctx.concrete_of_opref(*op))
-        .collect()
+        .collect::<Option<_>>()?;
+    Some(ContinueLive::new(greens, reds))
 }
 
 /// `pyjitpl.py MetaInterp.reached_loop_header` for a `hash_driver` bridge
@@ -5789,6 +5929,8 @@ fn live_tuple_hash_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::V
 fn compile_tuple_hash_bridge_close(
     green_key: u64,
     jump_args: &[majit_ir::OpRef],
+    mainjitcode: &majit_metainterp::JitCode,
+    portal_pc: usize,
 ) -> Option<BridgeResolution> {
     let boxes: Vec<Operand> = {
         let (driver, _) = crate::eval::driver_pair();
@@ -5814,13 +5956,13 @@ fn compile_tuple_hash_bridge_close(
     // Collect live reds before a compile takes the tracer
     // (`compile_loop_body` `self.tracing.take()`), and root them across it.
     // Without them only the live frames can go on.
-    let Some(mut live_args) = live_tuple_hash_args(jump_args) else {
+    let Some(mut live_args) = live_tuple_hash_args(jump_args, mainjitcode, portal_pc) else {
         return Some(cancel_tuple_hash_bridge_walk(
             majit_metainterp::SwitchToBlackhole::giveup(),
         ));
     };
     let roots = pyre_object::gc_roots::push_roots();
-    let live_base = crate::eval::publish_close_live(&live_args, &roots);
+    let live_base = crate::eval::publish_close_live(&live_args.args, &roots);
     if has_targets && !has_partial_trace {
         let outcome = {
             let (driver, _) = crate::eval::driver_pair();
@@ -5829,7 +5971,7 @@ fn compile_tuple_hash_bridge_close(
                 .meta_mut()
                 .compile_trace(green_key, &boxes, true)
         };
-        crate::eval::refresh_close_live(&mut live_args, &roots, live_base);
+        crate::eval::refresh_close_live(&mut live_args.args, &roots, live_base);
         match outcome {
             majit_metainterp::CompileOutcome::Compiled { .. } => {
                 return Some(finish_bridge_compiled(live_args));
@@ -5852,7 +5994,7 @@ fn compile_tuple_hash_bridge_close(
         let (driver, _) = crate::eval::driver_pair();
         driver.tracing_session().meta_mut().compile_loop(&boxes)
     };
-    crate::eval::refresh_close_live(&mut live_args, &roots, live_base);
+    crate::eval::refresh_close_live(&mut live_args.args, &roots, live_base);
     if majit_metainterp::majit_log_enabled() {
         eprintln!("[tuple.hash] bridge compile_loop outcome={outcome:?} key={green_key}");
     }
@@ -5896,7 +6038,7 @@ fn compile_tuple_hash_bridge_close(
 
 /// `raise_continue_running_normally(live_arg_boxes, loop_token)` after a
 /// bridge close compiled.
-fn finish_bridge_compiled(live_args: Vec<majit_ir::Value>) -> BridgeResolution {
+fn finish_bridge_compiled(live_args: ContinueLive) -> BridgeResolution {
     let (driver, _) = crate::eval::driver_pair();
     driver.tracing_session().meta_mut().finish_trace_live();
     driver.tracing_session().meta_mut().clear_pending_abort();
@@ -6007,7 +6149,9 @@ fn trace_sortkey_bridge_via_interpret(
                         })
                 };
                 if let Some(jump_args) = jump_args {
-                    if let Some(resolution) = compile_sortkey_bridge_close(green_key, &jump_args) {
+                    if let Some(resolution) =
+                        compile_sortkey_bridge_close(green_key, &jump_args, mainjitcode, portal_pc)
+                    {
                         return resolution;
                     }
                 } else {
@@ -6016,11 +6160,13 @@ fn trace_sortkey_bridge_via_interpret(
                 }
             }
             majit_metainterp::TraceAction::CloseLoopWithArgs { jump_args, .. } => {
-                if let Some(resolution) = compile_sortkey_bridge_close(green_key, &jump_args) {
+                if let Some(resolution) =
+                    compile_sortkey_bridge_close(green_key, &jump_args, mainjitcode, portal_pc)
+                {
                     return resolution;
                 }
             }
-            other => return apply_sortkey_bridge_action(other, &sym),
+            other => return apply_sortkey_bridge_action(other, &sym, mainjitcode, portal_pc),
         }
     }
 }
@@ -6126,6 +6272,8 @@ fn sortkey_sym_from_rebuilt_portal(
 fn apply_sortkey_bridge_action(
     action: majit_metainterp::TraceAction,
     sym: &pyre_jit_trace::sortkey_state::SortkeySym,
+    mainjitcode: &majit_metainterp::JitCode,
+    portal_pc: usize,
 ) -> BridgeResolution {
     use majit_metainterp::JitState;
     let jump_args_from_sym =
@@ -6133,7 +6281,7 @@ fn apply_sortkey_bridge_action(
     match action {
         majit_metainterp::TraceAction::CompileTrace => {
             let jump_args = jump_args_from_sym();
-            let Some(live_args) = live_sortkey_args(&jump_args) else {
+            let Some(live_args) = live_sortkey_args(&jump_args, mainjitcode, portal_pc) else {
                 return cancel_sortkey_bridge_walk(majit_metainterp::SwitchToBlackhole::giveup());
             };
             finish_bridge_compiled(live_args)
@@ -6193,7 +6341,11 @@ fn apply_sortkey_bridge_action(
     }
 }
 
-fn live_sortkey_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Value>> {
+fn live_sortkey_args(
+    jump_args: &[majit_ir::OpRef],
+    mainjitcode: &majit_metainterp::JitCode,
+    portal_pc: usize,
+) -> Option<ContinueLive> {
     let n = pyre_jit_trace::jitcode_runtime::compiled_jit_driver_for_key(
         pyre_jit_trace::sortkey_state::SORTKEY_PORTAL_KEY,
     )?
@@ -6203,13 +6355,15 @@ fn live_sortkey_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Valu
     if jump_args.len() < n {
         return None;
     }
+    let greens = portal_green_values(mainjitcode, portal_pc)?;
     let (driver, _) = crate::eval::driver_pair();
     let meta = driver.read_attempt()?;
     let ctx = meta.trace_ctx_ref()?;
-    jump_args[..n]
+    let reds = jump_args[..n]
         .iter()
         .map(|op| ctx.concrete_of_opref(*op))
-        .collect()
+        .collect::<Option<_>>()?;
+    Some(ContinueLive::new(greens, reds))
 }
 
 /// `pyjitpl.py MetaInterp.reached_loop_header` for a `sortkey_jmp` bridge
@@ -6231,6 +6385,8 @@ fn live_sortkey_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Valu
 fn compile_sortkey_bridge_close(
     green_key: u64,
     jump_args: &[majit_ir::OpRef],
+    mainjitcode: &majit_metainterp::JitCode,
+    portal_pc: usize,
 ) -> Option<BridgeResolution> {
     let boxes: Vec<Operand> = {
         let (driver, _) = crate::eval::driver_pair();
@@ -6256,13 +6412,13 @@ fn compile_sortkey_bridge_close(
     // Collect live reds before a compile takes the tracer
     // (`compile_loop_body` `self.tracing.take()`), and root them across it.
     // Without them only the live frames can go on.
-    let Some(mut live_args) = live_sortkey_args(jump_args) else {
+    let Some(mut live_args) = live_sortkey_args(jump_args, mainjitcode, portal_pc) else {
         return Some(cancel_sortkey_bridge_walk(
             majit_metainterp::SwitchToBlackhole::giveup(),
         ));
     };
     let roots = pyre_object::gc_roots::push_roots();
-    let live_base = crate::eval::publish_close_live(&live_args, &roots);
+    let live_base = crate::eval::publish_close_live(&live_args.args, &roots);
     if has_targets && !has_partial_trace {
         let outcome = {
             let (driver, _) = crate::eval::driver_pair();
@@ -6271,7 +6427,7 @@ fn compile_sortkey_bridge_close(
                 .meta_mut()
                 .compile_trace(green_key, &boxes, true)
         };
-        crate::eval::refresh_close_live(&mut live_args, &roots, live_base);
+        crate::eval::refresh_close_live(&mut live_args.args, &roots, live_base);
         match outcome {
             majit_metainterp::CompileOutcome::Compiled { .. } => {
                 return Some(finish_bridge_compiled(live_args));
@@ -6294,7 +6450,7 @@ fn compile_sortkey_bridge_close(
         let (driver, _) = crate::eval::driver_pair();
         driver.tracing_session().meta_mut().compile_loop(&boxes)
     };
-    crate::eval::refresh_close_live(&mut live_args, &roots, live_base);
+    crate::eval::refresh_close_live(&mut live_args.args, &roots, live_base);
     if majit_metainterp::majit_log_enabled() {
         eprintln!("[sortkey] bridge compile_loop outcome={outcome:?} key={green_key}");
     }
@@ -6353,7 +6509,9 @@ fn apply_bridge_interpret_action(
             // the action itself carries none. Prefer the portal frame's
             // reds after the walk (`opimpl_jit_merge_point` listed them).
             let jump_args = jump_args_from_frame();
-            let Some(live_args) = continue_live_args(&jump_args, continue_args) else {
+            let Some(live_args) =
+                continue_live_args(&jump_args, continue_args, mainjitcode, portal_pc)
+            else {
                 return cancel_novable_bridge_walk(
                     majit_metainterp::SwitchToBlackhole::giveup(),
                     continue_args,
@@ -6429,10 +6587,10 @@ fn apply_bridge_interpret_action(
         }
         majit_metainterp::TraceAction::CloseLoop => {
             let jump_args = jump_args_from_frame();
-            compile_bridge_jump(green_key, &jump_args, continue_args)
+            compile_bridge_jump(green_key, &jump_args, continue_args, mainjitcode, portal_pc)
         }
         majit_metainterp::TraceAction::CloseLoopWithArgs { jump_args, .. } => {
-            compile_bridge_jump(green_key, &jump_args, continue_args)
+            compile_bridge_jump(green_key, &jump_args, continue_args, mainjitcode, portal_pc)
         }
         // `pyjitpl.py _create_segmented_trace_and_blackhole` ends in
         // `SwitchToBlackhole(ABORT_SEGMENTED_TRACE)`.
@@ -6467,20 +6625,9 @@ fn cancel_novable_bridge_walk(
     continue_args: ContinueArgs,
 ) -> BridgeResolution {
     cancel_novable_bridge_walk_with(stb, |args| match continue_args {
-        // The reds the blackhole reached the merge point with, in bank
-        // order.
+        // The args the blackhole reached the merge point with.
         ContinueArgs::Reds => {
-            let reds = args
-                .red_int
-                .iter()
-                .map(|&i| majit_ir::Value::Int(i))
-                .chain(
-                    args.red_ref
-                        .iter()
-                        .map(|&r| majit_ir::Value::Ref(majit_ir::GcRef(r as usize))),
-                )
-                .collect();
-            BridgeResolution::CompiledContinueLive(reds)
+            BridgeResolution::CompiledContinueLive(ContinueLive::from_banks(args))
         }
         // `warmspot.py handle_jitexception`: `generatorentry_driver` restarts
         // `portal_ptr(pycode, gen, w_arg)` from the merge point the blackhole
@@ -6501,11 +6648,10 @@ fn cancel_novable_bridge_walk(
             } else {
                 w_arg
             };
-            BridgeResolution::CompiledContinueLive(vec![
-                majit_ir::Value::Ref(majit_ir::GcRef(pycode as usize)),
-                majit_ir::Value::Ref(majit_ir::GcRef(w_gen as usize)),
-                majit_ir::Value::Ref(majit_ir::GcRef(w_arg as usize)),
-            ])
+            BridgeResolution::CompiledContinueLive(ContinueLive::new(
+                bank_values(&[], &[pycode as i64], &[]),
+                bank_values(&[], &[w_gen as i64, w_arg as i64], &[]),
+            ))
         }
     })
 }
@@ -6515,13 +6661,14 @@ fn cancel_tuple_hash_bridge_walk(stb: majit_metainterp::SwitchToBlackhole) -> Br
         // `warmspot.py handle_jitexception`: `hash_driver` restarts
         // `portal_ptr` from the merge point the blackhole reached.
         // I/R banks are flattened through the rewritten red list.
-        BridgeResolution::CompiledContinueLive(
+        BridgeResolution::CompiledContinueLive(ContinueLive::new(
+            bank_values(&args.green_int, &args.green_ref, &args.green_float),
             pyre_jit_trace::jitcode_runtime::compiled_red_values_from_kind_banks(
                 pyre_jit_trace::tuplehash_state::TUPLEHASH_PORTAL_KEY,
                 &args.red_int,
                 &args.red_ref,
             ),
-        )
+        ))
     })
 }
 
@@ -6530,13 +6677,14 @@ fn cancel_sortkey_bridge_walk(stb: majit_metainterp::SwitchToBlackhole) -> Bridg
         // `warmspot.py handle_jitexception`: `sortkey_jmp` restarts
         // `portal_ptr` from the merge point the blackhole reached.
         // I/R banks are flattened through the rewritten red list.
-        BridgeResolution::CompiledContinueLive(
+        BridgeResolution::CompiledContinueLive(ContinueLive::new(
+            bank_values(&args.green_int, &args.green_ref, &args.green_float),
             pyre_jit_trace::jitcode_runtime::compiled_red_values_from_kind_banks(
                 pyre_jit_trace::sortkey_state::SORTKEY_PORTAL_KEY,
                 &args.red_int,
                 &args.red_ref,
             ),
-        )
+        ))
     })
 }
 
@@ -6661,17 +6809,20 @@ fn compile_bridge_jump(
     green_key: u64,
     jump_args: &[majit_ir::OpRef],
     continue_args: ContinueArgs,
+    mainjitcode: &majit_metainterp::JitCode,
+    portal_pc: usize,
 ) -> BridgeResolution {
     // `live_arg_boxes`, read before a compile takes the tracer and rooted
     // across it. Without them only the live frames can go on.
-    let Some(mut live_args) = continue_live_args(jump_args, continue_args) else {
+    let Some(mut live_args) = continue_live_args(jump_args, continue_args, mainjitcode, portal_pc)
+    else {
         return cancel_novable_bridge_walk(
             majit_metainterp::SwitchToBlackhole::giveup(),
             continue_args,
         );
     };
     let roots = pyre_object::gc_roots::push_roots();
-    let live_base = crate::eval::publish_close_live(&live_args, &roots);
+    let live_base = crate::eval::publish_close_live(&live_args.args, &roots);
     let outcome = {
         let (driver, _) = crate::eval::driver_pair();
         // recorder → compile edge (`MetaInterp.compile_trace` jumpargs).
@@ -6709,7 +6860,7 @@ fn compile_bridge_jump(
             driver.tracing_session().meta_mut().compile_loop(&boxes)
         }
     };
-    crate::eval::refresh_close_live(&mut live_args, &roots, live_base);
+    crate::eval::refresh_close_live(&mut live_args.args, &roots, live_base);
     match outcome {
         majit_metainterp::CompileOutcome::Compiled { .. } => finish_bridge_compiled(live_args),
         _ if crate::eval::driver_pair().0.is_tracing() => {
@@ -6731,14 +6882,14 @@ fn compile_bridge_jump(
 /// references in `live_args` are read again from their `publish_close_live`
 /// slots after it.
 fn end_drained_bridge_close(
-    mut live_args: Vec<majit_ir::Value>,
+    mut live_args: ContinueLive,
     roots: &pyre_object::gc_roots::RootScope,
     live_base: usize,
 ) -> BridgeResolution {
     let (driver, _) = crate::eval::driver_pair();
     driver.tracing_session().meta_mut().abort_trace(false);
     driver.discard_pending_abort_blackhole();
-    crate::eval::refresh_close_live(&mut live_args, roots, live_base);
+    crate::eval::refresh_close_live(&mut live_args.args, roots, live_base);
     continue_from_merge_point(live_args)
 }
 
@@ -6750,7 +6901,7 @@ fn end_drained_bridge_close(
 /// `jit_merge_point`, whose `bhimpl` raises `ContinueRunningNormally` with
 /// those values. Resuming the guard instead would run the walk's residual
 /// calls a second time.
-fn continue_from_merge_point(live_args: Vec<majit_ir::Value>) -> BridgeResolution {
+fn continue_from_merge_point(live_args: ContinueLive) -> BridgeResolution {
     BridgeResolution::CompiledContinueLive(live_args)
 }
 
@@ -6964,6 +7115,11 @@ fn jit_ca_handle_guard_failure(
         // The callee completes here; no blackhole hook reads the stamp.
         reset_ca_walk_handshake();
     }
+    let jd_index = failing_loop_jitdriver_index(&descr_arc);
+    let resolution = match resolution {
+        BridgeResolution::CompiledContinueLive(live) => continue_ca_portal(live, jd_index),
+        other => other,
+    };
     match resolution {
         BridgeResolution::CompiledContinue => {
             // compile.py handle_fail must_compile arm raises
@@ -6981,17 +7137,8 @@ fn jit_ca_handle_guard_failure(
                 Some(run_frame_through_portal(frame, PortalEntry::Resume))
             }
         }
-        BridgeResolution::CompiledContinueLive(live) => {
-            match continue_generatorentry_portal(&live) {
-                Some(Ok(result)) => {
-                    clear_residual_call_exception();
-                    Some(result as i64)
-                }
-                Some(Err(err)) => Some(ca_finish_raise_word(
-                    pyre_jit_trace::state::ConcreteValue::Ref(error_carrier_for_publication(err)),
-                )),
-                None => None,
-            }
+        BridgeResolution::CompiledContinueLive(_) => {
+            unreachable!("continue_ca_portal ran the portal to its end")
         }
         BridgeResolution::ResumeBlackhole => None,
         // `blackhole.py` `_exit_frame_with_exception` /
@@ -7002,10 +7149,7 @@ fn jit_ca_handle_guard_failure(
         // an exception the walk published and caught is not its outcome.
         BridgeResolution::Finished(cv) => {
             clear_residual_call_exception();
-            Some(ca_finish_return_word(
-                cv,
-                failing_loop_jitdriver_index(&descr_arc),
-            ))
+            Some(ca_finish_return_word(cv, jd_index))
         }
     }
 }
@@ -7084,26 +7228,22 @@ fn try_compile_ca_bridge(
         }
     };
     *guard_exc = guard_exc_root.get();
+    let resolution = match resolution {
+        BridgeResolution::CompiledContinueLive(live) => {
+            continue_ca_portal(live, failing_loop_jitdriver_index(descr_arc))
+        }
+        other => other,
+    };
     // `blackhole.py` `_exit_frame_with_exception` /
     // `jitexc.py` `ExitFrameWithExceptionRef` leaves the assembler-called
     // frame.
     match resolution {
         BridgeResolution::FinishedException(cv) => Some(CaFrameCompletion::Raised(cv)),
         BridgeResolution::Finished(cv) => Some(CaFrameCompletion::Returned(cv)),
-        BridgeResolution::CompiledContinueLive(live) if no_vinfo => {
-            match continue_generatorentry_portal(&live) {
-                Some(Ok(result)) => Some(CaFrameCompletion::Returned(
-                    pyre_jit_trace::state::ConcreteValue::Ref(result),
-                )),
-                Some(Err(err)) => Some(CaFrameCompletion::Raised(
-                    pyre_jit_trace::state::ConcreteValue::Ref(error_carrier_for_publication(err)),
-                )),
-                None => None,
-            }
+        BridgeResolution::CompiledContinueLive(_) => {
+            unreachable!("continue_ca_portal ran the portal to its end")
         }
-        BridgeResolution::CompiledContinue
-        | BridgeResolution::CompiledContinueLive(_)
-        | BridgeResolution::ResumeBlackhole => None,
+        BridgeResolution::CompiledContinue | BridgeResolution::ResumeBlackhole => None,
     }
 }
 

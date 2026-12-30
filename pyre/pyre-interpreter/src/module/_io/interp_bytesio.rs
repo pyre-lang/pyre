@@ -369,9 +369,8 @@ impl W_BytesIO {
         let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(slot));
         let this = Self::from_slot(slot);
         this.check_closed()?;
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(
-            &this.read_bytes(size),
-        ))
+        let bytes = this.read_bytes(size);
+        unsafe { crate::builtins::newbytes_collecting(&bytes) }
     }
 
     fn read1(
@@ -401,9 +400,8 @@ impl W_BytesIO {
         let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(slot));
         let this = Self::from_slot(slot);
         this.check_closed()?;
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(
-            &this.readline_bytes(limit),
-        ))
+        let bytes = this.readline_bytes(limit);
+        unsafe { crate::builtins::newbytes_collecting(&bytes) }
     }
 
     fn readinto(&mut self, buffer: PyObjectRef, __slash__: ()) -> Result<i64, crate::PyError> {
@@ -509,9 +507,8 @@ impl W_BytesIO {
         let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(slot));
         let this = Self::from_slot(slot);
         this.check_closed()?;
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(unsafe {
-            pyre_object::bytearrayobject::w_bytearray_data(this.buffer)
-        }))
+        let data = unsafe { pyre_object::bytearrayobject::w_bytearray_data(this.buffer) };
+        unsafe { crate::builtins::newbytes_collecting(data) }
     }
 
     fn seek(

@@ -5834,7 +5834,7 @@ where
         ctx.store_slice_fn_idx,
         vec![obj_operand, start_operand, stop_operand, value_operand],
         CallFlavor::MayForce,
-        majit_ir::RuntimeHelperKind::None,
+        majit_ir::RuntimeHelperKind::StoreSlice,
     ))
 }
 

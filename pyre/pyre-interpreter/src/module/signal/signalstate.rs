@@ -645,3 +645,11 @@ pub fn pypysig_ignore(_signum: i32) -> bool {
 }
 #[cfg(not(any(unix, windows)))]
 pub fn pypysig_reinstall(_signum: i32) {}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module__signal__signalstate.rs"
+    ));
+}

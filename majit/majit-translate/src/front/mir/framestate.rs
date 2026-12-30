@@ -1380,6 +1380,15 @@ pub(in crate::front::mir) fn compute_index_write_extra_live(
                 &raw_alloc_flavor_structs,
                 struct_fields,
             ) && index_mut_result_is_element(llbc, body, p as usize))
+            || is_string_items_elem_ptr_add_parts(
+                reg,
+                call.args.len(),
+                operand_local(call.args.first()),
+                call.args.first().and_then(operand_tyref),
+                p as usize,
+                body,
+                llbc,
+            )
             || is_list_items_elem_ptr_add_parts(
                 reg,
                 call.args.len(),
@@ -1398,15 +1407,6 @@ pub(in crate::front::mir) fn compute_index_write_extra_live(
                 body,
                 llbc,
                 struct_fields,
-            )
-            || is_string_items_elem_ptr_add_parts(
-                reg,
-                call.args.len(),
-                operand_local(call.args.first()),
-                call.args.first().and_then(operand_tyref),
-                p as usize,
-                body,
-                llbc,
             );
         if !is_deferred_write_producer {
             continue;

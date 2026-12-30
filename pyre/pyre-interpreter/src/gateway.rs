@@ -4008,24 +4008,26 @@ pub fn fsencode(obj: pyre_object::PyObjectRef) -> Result<Vec<u8>, crate::PyError
         return Ok(wtf8.as_bytes().to_vec());
     }
     let mut out = Vec::with_capacity(wtf8.len());
-    for (pos, cp) in wtf8.code_points().enumerate() {
+    let mut pos = 0usize;
+    for cp in wtf8.code_points() {
         if let Some(ch) = cp.to_char() {
             let mut buf = [0; 4];
             out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-            continue;
-        }
-        let code = cp.to_u32();
-        if (0xDC80..=0xDCFF).contains(&code) {
-            out.push((code - 0xDC00) as u8);
         } else {
-            return Err(crate::typedef::unicode_encode_error(
-                "utf-8",
-                obj,
-                pos as i64,
-                (pos + 1) as i64,
-                "surrogates not allowed",
-            ));
+            let code = cp.to_u32();
+            if (0xDC80..=0xDCFF).contains(&code) {
+                out.push((code - 0xDC00) as u8);
+            } else {
+                return Err(crate::typedef::unicode_encode_error(
+                    "utf-8",
+                    obj,
+                    pos as i64,
+                    (pos + 1) as i64,
+                    "surrogates not allowed",
+                ));
+            }
         }
+        pos += 1;
     }
     Ok(out)
 }

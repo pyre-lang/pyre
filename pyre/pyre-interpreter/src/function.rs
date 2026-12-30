@@ -4218,26 +4218,33 @@ pub unsafe fn descr_method_getattribute(
     obj: PyObjectRef,
     name: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let mut obj = require_method(obj, "__getattribute__")?;
+    let obj = require_method(obj, "__getattribute__")?;
     if !unsafe { pyre_object::is_str(name) } {
         return Err(crate::PyError::type_error("attribute name must be string"));
     }
-    let Some(name) = (unsafe { pyre_object::w_str_get_value_opt(name) }) else {
-        return Err(crate::PyError::type_error("attribute name must be string"));
+    // The first lookup collects, so the name is held as its string object and
+    // its text is read again for the fall-back.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let operands =
+        pyre_object::gc_roots::pin_roots(&[unsafe { pyre_object::w_method_get_func(obj) }, name]);
+    let text = || {
+        unsafe {
+            pyre_object::w_str_get_value_opt(pyre_object::gc_roots::shadow_stack_get(operands + 1))
+        }
+        .ok_or_else(|| crate::PyError::type_error("attribute name must be string"))
     };
-    let mut function = unsafe { pyre_object::w_method_get_func(obj) };
+    let name = text()?;
     // function.py _Method.descr_method_getattribute — method attributes win,
     // except `__doc__`; an AttributeError falls back to the wrapped function.
     if name != "__doc__" {
-        match pyre_object::with_roots!(function =>
-            crate::baseobjspace::object_getattribute(obj, name)
-        ) {
+        match crate::baseobjspace::object_getattribute(obj, name) {
             Ok(value) => return Ok(value),
             Err(err) if err.kind == crate::PyErrorKind::AttributeError => {}
             Err(err) => return Err(err),
         }
     }
-    crate::baseobjspace::getattr_str(function, name)
+    let name = text()?;
+    crate::baseobjspace::getattr_str(pyre_object::gc_roots::shadow_stack_get(operands), name)
 }
 
 #[inline]

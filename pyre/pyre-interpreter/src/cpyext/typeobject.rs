@@ -775,6 +775,16 @@ fn mirror_basicsize(w_type: PyObjectRef) -> isize {
     }
 }
 
+/// `Py_TPFLAGS_SEQUENCE` or `Py_TPFLAGS_MAPPING`, for the pattern the
+/// instances of `w_type` match.
+fn pattern_flags(w_type: PyObjectRef) -> TpFlags {
+    match unsafe { pyre_object::typeobject::w_type_get_flag_patma_collection(w_type) } {
+        b'S' => TpFlags::PY_TPFLAGS_SEQUENCE,
+        b'M' => TpFlags::PY_TPFLAGS_MAPPING,
+        _ => TpFlags::empty(),
+    }
+}
+
 pub(super) fn describe_interpreter_type(mirror: *mut CPyTypeObject, w_type: PyObjectRef) {
     let name = unsafe { pyre_object::typeobject::w_type_get_name(w_type) };
     let name = CString::new(name).unwrap_or_default();
@@ -808,7 +818,8 @@ pub(super) fn describe_interpreter_type(mirror: *mut CPyTypeObject, w_type: PyOb
             | TpFlags::PY_TPFLAGS_BASETYPE
             | heaptype
             | static_builtin
-            | immutabletype;
+            | immutabletype
+            | pattern_flags(w_type);
         // `typeobject.py type_attach`.  A `tp_new` written for C ends
         // in `t->tp_alloc(t, 0)`, with `t` the type being built rather than
         // the one that declared the constructor, so a class derived in Python
@@ -2360,41 +2371,24 @@ fn inherit_vectorcall(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
     }
 }
 
-/// `typeobject.py inherit_slots` — what a mirror takes from its base.
-///
-/// Narrower than the [`inherit_slots`] `PyType_Ready` runs: the slots left out
-/// here are the ones a type's own Python-level methods answer for, and copying
-/// a base's would cover an override the subclass defines.
-fn inherit_mirror_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
+/// The suites of `inherit_slots`. `tp_as_number`, `tp_as_sequence`,
+/// `tp_as_mapping`, `tp_as_async` and `tp_as_buffer` are taken from `base`:
+/// the pointer when `tp` has none, otherwise each null entry. `own` allocates
+/// a zeroed suite first so a heap type does not write into a base's table.
+fn inherit_suites(tp: *mut CPyTypeObject, base: *mut CPyTypeObject, own: bool) {
     if base.is_null() {
         return;
     }
-    macro_rules! inherit {
-        ($($field:ident),* $(,)?) => {
-            $(
-                unsafe {
-                    if (*tp).$field.is_null() {
-                        (*tp).$field = (*base).$field;
-                    }
-                }
-            )*
-        };
-    }
-    inherit!(
-        tp_dealloc,
-        tp_init,
-        tp_alloc,
-        tp_free,
-        tp_setattro,
-        tp_getattro,
-    );
-    // `typeobject.py inherit_slots`.  A mirror allocated as a heap
-    // type already names suites of its own, so the pointer is taken from the
-    // base only when there is none; otherwise what a subclass inherits is the
-    // entries, one at a time.
+    // `typeobject.py inherit_slots`. A mirror allocated as a heap type already
+    // names suites of its own, so the pointer is taken from the base only when
+    // there is none; otherwise what a subclass inherits is the entries, one at
+    // a time.
     macro_rules! suite {
-        ($field:ident, $($entry:ident),* $(,)?) => {
+        ($field:ident, $shape:ty, $($entry:ident),* $(,)?) => {
             unsafe {
+                if own && (*tp).$field.is_null() && !(*base).$field.is_null() {
+                    let _ = table_of!(tp, $field, $shape);
+                }
                 if (*tp).$field.is_null() {
                     (*tp).$field = (*base).$field;
                 } else if !(*base).$field.is_null() {
@@ -2407,9 +2401,10 @@ fn inherit_mirror_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
             }
         };
     }
-    suite!(tp_as_buffer, bf_getbuffer, bf_releasebuffer);
+    suite!(tp_as_buffer, CPyBufferProcs, bf_getbuffer, bf_releasebuffer);
     suite!(
         tp_as_number,
+        CPyNumberMethods,
         nb_add,
         nb_subtract,
         nb_multiply,
@@ -2446,9 +2441,10 @@ fn inherit_mirror_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
         nb_matrix_multiply,
         nb_inplace_matrix_multiply,
     );
-    suite!(tp_as_async, am_await, am_aiter, am_anext);
+    suite!(tp_as_async, CPyAsyncMethods, am_await, am_aiter, am_anext);
     suite!(
         tp_as_sequence,
+        CPySequenceMethods,
         sq_length,
         sq_concat,
         sq_repeat,
@@ -2458,7 +2454,44 @@ fn inherit_mirror_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
         sq_inplace_concat,
         sq_inplace_repeat,
     );
-    suite!(tp_as_mapping, mp_length, mp_subscript, mp_ass_subscript);
+    suite!(
+        tp_as_mapping,
+        CPyMappingMethods,
+        mp_length,
+        mp_subscript,
+        mp_ass_subscript
+    );
+}
+
+/// `typeobject.py inherit_slots` — what a mirror takes from its base.
+///
+/// Narrower than the [`inherit_slots`] `PyType_Ready` runs: the slots left out
+/// here are the ones a type's own Python-level methods answer for, and copying
+/// a base's would cover an override the subclass defines.
+fn inherit_mirror_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
+    if base.is_null() {
+        return;
+    }
+    macro_rules! inherit {
+        ($($field:ident),* $(,)?) => {
+            $(
+                unsafe {
+                    if (*tp).$field.is_null() {
+                        (*tp).$field = (*base).$field;
+                    }
+                }
+            )*
+        };
+    }
+    inherit!(
+        tp_dealloc,
+        tp_init,
+        tp_alloc,
+        tp_free,
+        tp_setattro,
+        tp_getattro,
+    );
+    inherit_suites(tp, base, false);
     // `fill_interpreter_slots` runs after this and installs the trampoline in
     // `tp_call`, so the vectorcall inheritance has to happen here.
     inherit_vectorcall(tp, base);
@@ -5437,59 +5470,39 @@ fn publish_with_args(
     );
 }
 
-/// Copy every slot `tp` leaves null from its base -- CPython `inherit_slots`.
-fn inherit_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
+/// What a type takes from its best base alone: the constructor, sizes, offsets
+/// and the GC flag with its two slots.
+fn inherit_special(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
     if base.is_null() {
         return;
     }
-    // Before the copy below fills `tp_call` in, because afterwards every
-    // subclass reads as having declared one.
-    inherit_vectorcall(tp, base);
-    macro_rules! inherit {
-        ($($field:ident),* $(,)?) => {
-            $(
-                unsafe {
-                    if (*tp).$field.is_null() {
-                        (*tp).$field = (*base).$field;
-                    }
-                }
-            )*
-        };
-    }
-    inherit!(
-        tp_dealloc,
-        tp_repr,
-        tp_hash,
-        tp_call,
-        tp_str,
-        tp_traverse,
-        tp_clear,
-        tp_richcompare,
-        tp_iter,
-        tp_iternext,
-        tp_descr_get,
-        tp_descr_set,
-        tp_init,
-        tp_alloc,
-        tp_new,
-        tp_free,
-        tp_finalize,
-    );
-    // `inherit_slots` takes each legacy attribute hook together with its
-    // object-key twin: a type that filled either one has declared an attribute
-    // hook of its own, and copying the twin over it would cover that hook,
-    // because `PyObject_GetAttr` and `PyObject_SetAttr` reach the legacy slot
-    // only while the twin is null.
     unsafe {
-        if (*tp).tp_getattr.is_null() && (*tp).tp_getattro.is_null() {
-            (*tp).tp_getattr = (*base).tp_getattr;
-            (*tp).tp_getattro = (*base).tp_getattro;
+        if (*tp).tp_new.is_null() {
+            (*tp).tp_new = (*base).tp_new;
         }
-        if (*tp).tp_setattr.is_null() && (*tp).tp_setattro.is_null() {
-            (*tp).tp_setattr = (*base).tp_setattr;
-            (*tp).tp_setattro = (*base).tp_setattro;
+        // `subtype_dealloc`, which a spec without a `tp_dealloc` gets, calls
+        // the one of `tp_base`. Here the slot holds that function itself.
+        if is_heap_type(tp) && (*tp).tp_dealloc.is_null() {
+            (*tp).tp_dealloc = (*base).tp_dealloc;
         }
-        if (*tp).tp_basicsize == 0 {
+    }
+    // `tp_traverse` and `tp_clear` come with `Py_TPFLAGS_HAVE_GC`, and only
+    // for a type that defines neither.
+    unsafe {
+        if !(*tp).tp_flags.contains(TpFlags::PY_TPFLAGS_HAVE_GC)
+            && (*base).tp_flags.contains(TpFlags::PY_TPFLAGS_HAVE_GC)
+            && (*tp).tp_traverse.is_null()
+            && (*tp).tp_clear.is_null()
+        {
+            (*tp).tp_flags |= TpFlags::PY_TPFLAGS_HAVE_GC;
+            (*tp).tp_traverse = (*base).tp_traverse;
+            (*tp).tp_clear = (*base).tp_clear;
+        }
+    }
+    unsafe {
+        // Zero or too small: a block smaller than the base's has no room
+        // for the fields the inherited methods write.
+        if (*tp).tp_basicsize < (*base).tp_basicsize {
             (*tp).tp_basicsize = (*base).tp_basicsize;
         }
         if (*tp).tp_itemsize == 0 {
@@ -5502,6 +5515,68 @@ fn inherit_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject) {
         }
         if (*tp).tp_weaklistoffset == 0 {
             (*tp).tp_weaklistoffset = (*base).tp_weaklistoffset;
+        }
+    }
+}
+
+/// Copy every slot `tp` leaves null from its base.
+///
+/// When `defined_only`, a field other than the attribute hooks is copied only
+/// if the base defines it: it is non-null, and `tp_base` is null or the field
+/// differs from `tp_base`'s.
+fn inherit_slots(tp: *mut CPyTypeObject, base: *mut CPyTypeObject, defined_only: bool) {
+    if base.is_null() {
+        return;
+    }
+    // Before the copy below fills `tp_call` in, because afterwards every
+    // subclass reads as having declared one.
+    inherit_vectorcall(tp, base);
+    macro_rules! inherit {
+        ($($field:ident),* $(,)?) => {
+            $(
+                unsafe {
+                    if (*tp).$field.is_null()
+                        && (!defined_only
+                            || (!(*base).$field.is_null()
+                                && ((*base).tp_base.is_null()
+                                    || (*(*base).tp_base).$field != (*base).$field)))
+                    {
+                        (*tp).$field = (*base).$field;
+                    }
+                }
+            )*
+        };
+    }
+    inherit!(
+        tp_dealloc,
+        tp_repr,
+        tp_hash,
+        tp_call,
+        tp_str,
+        tp_richcompare,
+        tp_iter,
+        tp_iternext,
+        tp_descr_get,
+        tp_descr_set,
+        tp_init,
+        tp_alloc,
+        tp_free,
+        tp_finalize,
+    );
+    // `inherit_slots` takes each legacy attribute hook together with its
+    // object-key twin: a type that filled either one has declared an attribute
+    // hook of its own, and copying the twin over it would cover that hook,
+    // because `PyObject_GetAttr` and `PyObject_SetAttr` reach the legacy slot
+    // only while the twin is null.
+    // The first base supplies the pair, whether it defines it or not.
+    unsafe {
+        if (*tp).tp_getattr.is_null() && (*tp).tp_getattro.is_null() {
+            (*tp).tp_getattr = (*base).tp_getattr;
+            (*tp).tp_getattro = (*base).tp_getattro;
+        }
+        if (*tp).tp_setattr.is_null() && (*tp).tp_setattro.is_null() {
+            (*tp).tp_setattr = (*base).tp_setattr;
+            (*tp).tp_setattro = (*base).tp_setattro;
         }
     }
 }
@@ -6045,6 +6120,8 @@ fn stamp_objclass(w_type: PyObjectRef, tp: *mut CPyTypeObject) {
     }
 }
 
+/// `typeobject.py type_realize`. A type that could not be made ready no longer
+/// carries `Py_TPFLAGS_READYING`, so the next attempt reports the same error.
 fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::PyError> {
     if tp.is_null() {
         return Err(crate::PyError::new(
@@ -6065,6 +6142,19 @@ fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::
         ));
     }
     unsafe { (*tp).tp_flags |= TpFlags::PY_TPFLAGS_READYING };
+    let result = realize(tp, w_metaclass);
+    if result.is_err() {
+        unsafe { (*tp).tp_flags &= !TpFlags::PY_TPFLAGS_READYING };
+    }
+    result
+}
+
+/// `typeobject.py _type_realize`: the part of [`ready`] that runs while `tp`
+/// carries `Py_TPFLAGS_READYING`.
+fn realize(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let metaclass_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_metaclass);
     // CPython 3.14 `PyType_Ready`: legacy non-heap extension statics are
     // immutable, but do not receive the private STATIC_BUILTIN bit reserved
     // for interpreter-core `_PyStaticType_InitBuiltin` owners.
@@ -6072,21 +6162,102 @@ fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::
         unsafe { (*tp).tp_flags |= TpFlags::PY_TPFLAGS_IMMUTABLETYPE };
     }
 
+    if unsafe { (*tp).tp_base.is_null() } {
+        // `_type_realize` fills an absent `tp_base` with `object`.
+        unsafe {
+            (*tp).tp_base = pyobject::make_ref(crate::typedef::w_object()) as *mut CPyTypeObject;
+        }
+    }
     let base = unsafe { (*tp).tp_base };
     if !base.is_null() {
         // A base is readied for itself, so it derives its own metatype.
         ready(base, PY_NULL)?;
     }
-    inherit_slots(tp, base);
+    // `finish_type_1` fills `c_tp_bases` before the interpreter type is built.
+    // A type that declared none gets the one base it was readied on.
+    if unsafe { (*tp).tp_bases.is_null() } {
+        let w_base = interpreter_type(base);
+        if w_base.is_null() {
+            return Err(crate::PyError::new(
+                crate::PyErrorKind::SystemError,
+                "PyType_Ready(): tp_base is not a ready type",
+            ));
+        }
+        let w_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(w_base);
+        let one_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(pyre_object::w_tuple_new(vec![
+            pyre_object::gc_roots::shadow_stack_get(w_slot),
+        ]));
+        unsafe {
+            (*tp).tp_bases = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(one_slot));
+        }
+    }
+    let raw = unsafe { pyobject::from_ref((*tp).tp_bases) };
+    let raw_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(raw);
+    let raw = pyre_object::gc_roots::shadow_stack_get(raw_slot);
+    let ctor = if !raw.is_null()
+        && unsafe { pyre_object::is_tuple(raw) && pyre_object::w_tuple_len(raw) > 0 }
+    {
+        raw
+    } else if !raw.is_null() && unsafe { !pyre_object::is_tuple(raw) } {
+        let items = unsafe {
+            (*crate::baseobjspace::fixedview(
+                pyre_object::gc_roots::shadow_stack_get(raw_slot),
+                -1,
+            )?)
+            .as_slice()
+        };
+        let n = items.len();
+        let first = pyre_object::gc_roots::pin_roots(items);
+        let mut rebuilt = Vec::with_capacity(n);
+        for i in 0..n {
+            rebuilt.push(pyre_object::gc_roots::shadow_stack_get(first + i));
+        }
+        let built = pyre_object::w_tuple_new(rebuilt);
+        let built_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(built);
+        if unsafe { pyre_object::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(built_slot)) }
+            == 0
+        {
+            pyre_object::w_tuple_new(vec![crate::typedef::w_object()])
+        } else {
+            pyre_object::gc_roots::shadow_stack_get(built_slot)
+        }
+    } else {
+        pyre_object::w_tuple_new(vec![crate::typedef::w_object()])
+    };
+    let bases_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(ctor);
+    let several_bases = unsafe {
+        pyre_object::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(bases_slot)) > 1
+    };
+    inherit_special(tp, base);
+    if !several_bases {
+        inherit_slots(tp, base, false);
+    }
     if unsafe { (*tp).tp_basicsize } == 0 {
         unsafe { (*tp).tp_basicsize = size_of::<CPyObject>() as isize };
     }
-    if unsafe { (*tp).tp_alloc.is_null() } {
-        unsafe { (*tp).tp_alloc = PyType_GenericAlloc as *const c_void };
-    }
-    if unsafe { (*tp).tp_free.is_null() } {
-        unsafe { (*tp).tp_free = PyObject_Free as *const c_void };
-    }
+    // [3.15-spec] `shape_differs`: a type whose size differs from its base's
+    // is a solid base of its own, and two unrelated solid bases conflict.
+    // `W_PyCTypeObject.__init__` leaves the header, the dict and the weakref
+    // pointer out of `new_layout`, and `_layouts_equivalent` lets two types
+    // of equal size combine.
+    // `test_multiple_inheritance_ctypes_with_weakref_or_dict` and the
+    // conflicts in `cpyext/test_multiple_bases.py`, measured on 3.15t,
+    // require a `TypeError`. No JIT hint reads the flag: the layout is
+    // final before the type is published.
+    let (base_basicsize, base_itemsize) = unsafe {
+        if base.is_null() || (*base).tp_basicsize == 0 {
+            (size_of::<CPyObject>() as isize, 0)
+        } else {
+            ((*base).tp_basicsize, (*base).tp_itemsize)
+        }
+    };
+    let force_new_layout =
+        unsafe { (*tp).tp_basicsize != base_basicsize || (*tp).tp_itemsize != base_itemsize };
     // `type_ready_set_new`.  A static type that declared no constructor and
     // derives straight from `object` does not take `object`'s: the plain
     // instance it builds is not the storage the type's own methods are written
@@ -6127,6 +6298,8 @@ fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::
             "PyType_Ready(): tp_base is not a ready type",
         ));
     }
+    let base_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_base);
     let qualified = if unsafe { (*tp).tp_name.is_null() } {
         String::new()
     } else {
@@ -6144,7 +6317,11 @@ fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::
     // publishes the leading component as the type's `__module__`, which is
     // where `tp_name`'s prefix is meant to end up.
 
-    let w_metatype = resolve_metatype(tp, w_metaclass, w_base)?;
+    let w_metatype = resolve_metatype(
+        tp,
+        pyre_object::gc_roots::shadow_stack_get(metaclass_slot),
+        pyre_object::gc_roots::shadow_stack_get(base_slot),
+    )?;
 
     // `typeobject.c:type_add_method` refuses a row declaring both, because
     // each of the two names a different receiver.
@@ -6169,51 +6346,62 @@ fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::
         ));
     }
 
-    let roots = pyre_object::gc_roots::push_roots();
-    let base_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(w_base);
     let metatype_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_metatype);
-    // `finish_type_1`, which fills `c_tp_bases` before the interpreter type is
-    // built.  An extension that declared none gets the single base it was
-    // readied on; `single_base` has already collapsed a `Py_tp_bases` tuple to
-    // that base, so this is where the tuple form comes back.
-    if unsafe { (*tp).tp_bases.is_null() } {
-        let bases_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(pyre_object::w_tuple_new(vec![
-            pyre_object::gc_roots::shadow_stack_get(base_slot),
-        ]));
-        unsafe {
-            (*tp).tp_bases =
-                pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(bases_slot));
-        }
-    }
     let w_type = crate::typedef::init_builtin_type_with_metatype(
         &qualified,
         |ns| install_namespace(ns, tp),
         pyre_object::gc_roots::shadow_stack_get(base_slot),
+        pyre_object::gc_roots::shadow_stack_get(bases_slot),
+        force_new_layout,
         instance_layout(pyre_object::gc_roots::shadow_stack_get(base_slot)),
         pyre_object::gc_roots::shadow_stack_get(metatype_slot),
-    );
-    // `W_TypeObject.__init__` / `compute_default_mro` / `ready` propagate
-    // collector failure; the C-extension entry fetches and returns null.
-    if pyre_object::gc_hook::gc_alloc_failed_pending() && w_type.is_null() {
-        return Err(crate::runtime_ops::fetch_memory_error());
-    }
+    )?;
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_type);
     unsafe {
         pyre_object::w_type_set_cpython_type_flags(
-            w_type,
+            pyre_object::gc_roots::shadow_stack_get(type_slot),
             (*tp).tp_flags.contains(TpFlags::PY_TPFLAGS_HEAPTYPE),
             false,
             (*tp).tp_flags.contains(TpFlags::PY_TPFLAGS_IMMUTABLETYPE),
         );
+        if !(*tp).tp_flags.contains(TpFlags::PY_TPFLAGS_BASETYPE) {
+            pyre_object::w_type_suppress_cpython_basetype(pyre_object::gc_roots::shadow_stack_get(
+                type_slot,
+            ));
+        }
+        // `W_PyCTypeObject.__init__`: the slots the type itself declares say
+        // whether it is a sequence or a mapping.
+        let w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
+        if !(*tp).tp_as_sequence.is_null() && !(*(*tp).tp_as_sequence).sq_item.is_null() {
+            pyre_object::typeobject::w_type_set_flag_map_or_seq(w_type, b'S');
+        } else if !(*tp).tp_as_mapping.is_null() && !(*(*tp).tp_as_mapping).mp_subscript.is_null() {
+            pyre_object::typeobject::w_type_set_flag_map_or_seq(w_type, b'M');
+        }
+        // [3.15-spec] `W_PyCTypeObject` leaves `flag_patma_collection` to the
+        // bases. `MATCH_SEQUENCE` and `MATCH_MAPPING` test the flags of the
+        // type, and `inherit_patma_flags` gives a type that declares neither
+        // those of its bases. `cpyext/test_type_suites.py`, measured on 3.15t,
+        // requires both.
+        if (*tp).tp_flags.contains(TpFlags::PY_TPFLAGS_SEQUENCE) {
+            pyre_object::typeobject::w_type_set_flag_patma_collection(w_type, b'S');
+        } else if (*tp).tp_flags.contains(TpFlags::PY_TPFLAGS_MAPPING) {
+            pyre_object::typeobject::w_type_set_flag_patma_collection(w_type, b'M');
+        }
+        // The stores above can wait and collect.
+        (*tp).tp_flags |= pattern_flags(pyre_object::gc_roots::shadow_stack_get(type_slot));
     }
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(w_type);
     unsafe {
+        let w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
+        let hasdict =
+            (*tp).tp_dictoffset != 0 || (several_bases && pyre_object::w_type_get_hasdict(w_type));
+        let weakrefable = (*tp).tp_weaklistoffset != 0
+            || (*tp).tp_flags.contains(TpFlags::PY_TPFLAGS_HEAPTYPE)
+            || (several_bases && pyre_object::w_type_get_weakrefable(w_type));
         crate::objspace::std::mapdict::set_type_hasdict(
             pyre_object::gc_roots::shadow_stack_get(type_slot),
-            (*tp).tp_dictoffset != 0,
+            hasdict,
         );
         // `typeobject.py create_all_slots` gives a C heap type's namespace the
         // default weakref support even when its `PyType_FromSpec` layout has
@@ -6223,7 +6411,7 @@ fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::
         // behaviour the PyPy cpyext oracle exposes.
         pyre_object::typeobject::w_type_set_weakrefable(
             pyre_object::gc_roots::shadow_stack_get(type_slot),
-            (*tp).tp_weaklistoffset != 0 || (*tp).tp_flags.contains(TpFlags::PY_TPFLAGS_HEAPTYPE),
+            weakrefable,
         );
         // `type_call`'s own test, which is the slot rather than the flag: a
         // subtype of a type that carries the flag inherits the empty slot
@@ -6267,6 +6455,54 @@ fn ready(tp: *mut CPyTypeObject, w_metaclass: PyObjectRef) -> Result<(), crate::
                     pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(mro_slot));
             }
         }
+    }
+    if several_bases {
+        // [3.15-spec] `finish_type_2` walks `tp_bases` and takes any slot
+        // that is set, so a `tp_init` the first base only inherited hides the
+        // one a second base defines. `SLOTDEFINED` takes a slot from the
+        // first class of the MRO that defines it. The `hooks` cases of
+        // `cpyext/test_multiple_bases.py`, measured on 3.15t, require that.
+        let mro = unsafe {
+            pyre_object::typeobject::w_type_get_mro(pyre_object::gc_roots::shadow_stack_get(
+                type_slot,
+            ))
+        };
+        if !mro.is_null() {
+            let items = unsafe { (*mro).to_vec() };
+            let n = items.len();
+            let first = pyre_object::gc_roots::pin_roots(&items);
+            for i in 1..n {
+                let item = pyre_object::gc_roots::shadow_stack_get(first + i);
+                if unsafe { !pyre_object::is_type(item) } {
+                    continue;
+                }
+                let mirror = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(first + i))
+                    as *mut CPyTypeObject;
+                inherit_slots(tp, mirror, true);
+                if is_heap_type(tp) {
+                    inherit_suites(tp, mirror, true);
+                }
+                unsafe { pyobject::decref(mirror as *mut CPyObject) };
+            }
+        }
+        if !is_heap_type(tp) {
+            // [3.15-spec] `type_ready_inherit_as_structs`: a static type has no
+            // suites of its own and shares those of `tp_base`. `inherit_slots`
+            // copies the entries of every base into them. The `slots of Both`
+            // case of `cpyext/test_multiple_bases.py`, measured on 3.15t,
+            // requires that `nb_index` stays unset.
+            inherit_suites(tp, base, false);
+        }
+    } else {
+        // A heap type names suites of its own, so a slot written to it does
+        // not reach the base.
+        inherit_suites(tp, base, is_heap_type(tp));
+    }
+    if unsafe { (*tp).tp_alloc.is_null() } {
+        unsafe { (*tp).tp_alloc = PyType_GenericAlloc as *const c_void };
+    }
+    if unsafe { (*tp).tp_free.is_null() } {
+        unsafe { (*tp).tp_free = PyObject_Free as *const c_void };
     }
     stamp_tp_dict(tp, pyre_object::gc_roots::shadow_stack_get(type_slot));
     stamp_objclass(pyre_object::gc_roots::shadow_stack_get(type_slot), tp);
@@ -6436,9 +6672,6 @@ pub unsafe extern "C" fn PyType_Ready(tp: *mut CPyTypeObject) -> c_int {
     match ready(tp, PY_NULL) {
         Ok(()) => 0,
         Err(error) => {
-            if !tp.is_null() {
-                unsafe { (*tp).tp_flags &= !TpFlags::PY_TPFLAGS_READYING };
-            }
             super::pyerrors::set_pending_error(error);
             -1
         }
@@ -6677,7 +6910,6 @@ fn apply_slot(tp: *mut CPyTypeObject, id: c_int, value: *mut c_void) -> Result<(
         AM_ANEXT => asynchronous!(am_anext),
         AM_SEND => asynchronous!(am_send),
         TP_ALLOC => own!(tp_alloc, *const c_void),
-        TP_BASE => own!(tp_base, *mut CPyTypeObject),
         TP_CALL => own!(tp_call, *const c_void),
         TP_CLEAR => own!(tp_clear, *const c_void),
         TP_DEALLOC => own!(tp_dealloc, *const c_void),
@@ -6708,12 +6940,6 @@ fn apply_slot(tp: *mut CPyTypeObject, id: c_int, value: *mut c_void) -> Result<(
         // tp_vectorcall)}`: the field is written like any other, and it is
         // `PyType_Ready` that arms the type for it.
         TP_VECTORCALL => own!(tp_vectorcall, *const c_void),
-        // `Py_tp_bases` is a tuple, which the caller may also pass through
-        // `PyType_FromSpecWithBases`; both land in `single_base`.
-        TP_BASES => {
-            let bases = unsafe { pyobject::from_ref(value as *mut CPyObject) };
-            unsafe { (*tp).tp_base = single_base(bases)? };
-        }
         other => {
             return Err(crate::PyError::new(
                 crate::PyErrorKind::SystemError,
@@ -6838,26 +7064,114 @@ unsafe fn resolve_relative_members(
     Ok(())
 }
 
-/// The one base pyre can build a type on.
-///
-/// `make_builtin_type_with_base` takes a single base, so a spec naming more
-/// than one is rejected rather than silently losing the rest.
-fn single_base(bases: PyObjectRef) -> Result<*mut CPyTypeObject, crate::PyError> {
-    if bases.is_null() {
-        return Ok(std::ptr::null_mut());
-    }
-    let items: Vec<PyObjectRef> = if unsafe { pyre_object::is_tuple(bases) } {
-        unsafe { pyre_object::tupleobject::w_tuple_items_copy_as_vec(bases) }
+/// Wrap a spec base as a tuple: a non-tuple becomes a one-tuple, and an empty
+/// tuple becomes a one-tuple of `object`.
+fn spec_bases_as_tuple(w: PyObjectRef) -> PyObjectRef {
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w);
+    let w = pyre_object::gc_roots::shadow_stack_get(slot);
+    if !w.is_null() && unsafe { pyre_object::is_tuple(w) } {
+        if unsafe { pyre_object::w_tuple_len(w) } == 0 {
+            pyre_object::w_tuple_new(vec![crate::typedef::w_object()])
+        } else {
+            w
+        }
+    } else if w.is_null() {
+        pyre_object::w_tuple_new(vec![crate::typedef::w_object()])
     } else {
-        vec![bases]
-    };
-    match items.len() {
-        0 => Ok(std::ptr::null_mut()),
-        1 => Ok(pyobject::make_ref(items[0]) as *mut CPyTypeObject),
-        _ => Err(crate::PyError::type_error(
-            "PyType_FromSpec() with more than one base is not supported yet",
-        )),
+        pyre_object::w_tuple_new(vec![pyre_object::gc_roots::shadow_stack_get(slot)])
     }
+}
+
+/// `PyType_FromModuleAndSpec`: the bases of a spec, as a tuple. The argument
+/// wins over the `Py_tp_bases` slot, and that wins over `Py_tp_base`.
+fn spec_bases(
+    spec: *mut CPyTypeSpec,
+    bases: *mut CPyObject,
+) -> Result<PyObjectRef, crate::PyError> {
+    if !bases.is_null() {
+        let w = unsafe { pyobject::from_ref(bases) };
+        return Ok(spec_bases_as_tuple(w));
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    let mut tp_base: *mut CPyTypeObject = std::ptr::null_mut();
+    let mut found_tp_bases = false;
+    let mut tp_bases_slot = 0usize;
+    unsafe {
+        if !(*spec).slots.is_null() {
+            let mut index = 0isize;
+            loop {
+                let entry = (*spec).slots.offset(index);
+                if (*entry).slot == 0 {
+                    break;
+                }
+                if let Some(id) = resolve_type_slot((*entry).slot) {
+                    if id == slot_id::TP_BASE {
+                        tp_base = (*entry).pfunc as *mut CPyTypeObject;
+                    } else if id == slot_id::TP_BASES {
+                        // [3.15-spec] `PyType_FromModuleAndSpec` unpacks the
+                        // slot with `fixedview`; `type_from_slots_or_spec`
+                        // packs a value that is not a tuple as the one base,
+                        // as it does for the argument.
+                        let pfunc = (*entry).pfunc;
+                        if !pfunc.is_null() {
+                            let w = pyobject::from_ref(pfunc as *mut CPyObject);
+                            if !w.is_null() {
+                                let wrapped = if unsafe { pyre_object::is_tuple(w) } {
+                                    w
+                                } else {
+                                    let w_slot = pyre_object::gc_roots::shadow_stack_len();
+                                    let _ = roots.pin_root(w);
+                                    pyre_object::w_tuple_new(vec![
+                                        pyre_object::gc_roots::shadow_stack_get(w_slot),
+                                    ])
+                                };
+                                tp_bases_slot = pyre_object::gc_roots::shadow_stack_len();
+                                let _ = roots.pin_root(wrapped);
+                                found_tp_bases = true;
+                            }
+                        }
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    if found_tp_bases {
+        let w = pyre_object::gc_roots::shadow_stack_get(tp_bases_slot);
+        let empty =
+            !w.is_null() && unsafe { pyre_object::is_tuple(w) && pyre_object::w_tuple_len(w) == 0 };
+        if !empty {
+            return Ok(w);
+        }
+    }
+    if !tp_base.is_null() {
+        // [3.15-spec] `PyType_FromModuleAndSpec` casts the slot to a type.
+        // `type_from_slots_or_spec` reads an object: a tuple holds the bases,
+        // and anything else that is not a type is refused with them.
+        // `test_bases_slots` in `test_capi/test_slots.py` requires both. A
+        // static type that is not ready yet may have no `ob_type`.
+        let raw = tp_base as *mut CPyObject;
+        let ob_type = unsafe { (*raw).ob_type };
+        if !ob_type.is_null()
+            && !unsafe {
+                (*ob_type)
+                    .tp_flags
+                    .contains(TpFlags::PY_TPFLAGS_TYPE_SUBCLASS)
+            }
+        {
+            return Ok(spec_bases_as_tuple(unsafe { pyobject::from_ref(raw) }));
+        }
+        ready(tp_base, PY_NULL)?;
+        let w = interpreter_type(tp_base);
+        let slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(w);
+        return Ok(pyre_object::w_tuple_new(vec![
+            pyre_object::gc_roots::shadow_stack_get(slot),
+        ]));
+    }
+    Ok(pyre_object::w_tuple_new(vec![crate::typedef::w_object()]))
 }
 
 /// A type's `ht_module` and `ht_token`, which pyre has no heap-type struct to
@@ -6918,7 +7232,6 @@ fn from_spec(
         (*tp).tp_itemsize = (*spec).itemsize as isize;
         (*tp).tp_flags = TpFlags::from_bits_retain((*spec).flags as std::ffi::c_ulong)
             | TpFlags::PY_TPFLAGS_HEAPTYPE;
-        (*tp).tp_base = single_base(pyobject::from_ref(bases))?;
     }
     let mut token: *mut c_void = std::ptr::null_mut();
     let mut index = 0isize;
@@ -6942,10 +7255,27 @@ fn from_spec(
                 pfunc if pfunc.is_null() => spec as *mut c_void,
                 pfunc => pfunc,
             };
+        } else if id == slot_id::TP_BASE || id == slot_id::TP_BASES {
+            // read by `spec_bases`
         } else {
             apply_slot(tp, id, unsafe { (*entry).pfunc })?;
         }
         index += 1;
+    }
+
+    // `PyType_FromModuleAndSpec` checks every slot before it reads the bases.
+    let roots = pyre_object::gc_roots::push_roots();
+    let bases_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(spec_bases(spec, bases)?);
+    let w_best = unsafe {
+        crate::call::check_and_find_best_base(pyre_object::gc_roots::shadow_stack_get(bases_slot))
+    }?;
+    let best_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_best);
+    unsafe {
+        (*tp).tp_bases = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(bases_slot));
+        (*tp).tp_base = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(best_slot))
+            as *mut CPyTypeObject;
     }
 
     // The base's own size is what a relative or inherited `basicsize` is
@@ -6954,9 +7284,12 @@ fn from_spec(
     if !base.is_null() {
         ready(base, PY_NULL)?;
     }
-    // The bases are only final here: `single_base` resolved them before the
-    // slot loop, whose `Py_tp_base`/`Py_tp_bases` arms may have replaced them.
-    let w_metaclass = winning_metaclass(metaclass, base)?;
+    let w_metaclass = winning_metaclass(
+        metaclass,
+        pyre_object::gc_roots::shadow_stack_get(bases_slot),
+    )?;
+    let metaclass_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_metaclass);
     let base_basicsize = if base.is_null() {
         size_of::<CPyObject>() as isize
     } else {
@@ -6987,7 +7320,7 @@ fn from_spec(
     // declares as members instead.
     unsafe { adopt_offset_members(tp)? };
 
-    ready(tp, w_metaclass)?;
+    ready(tp, pyre_object::gc_roots::shadow_stack_get(metaclass_slot))?;
     if !token.is_null() {
         TYPE_TOKENS.lock().insert(tp as usize, token as usize);
     }
@@ -7871,25 +8204,18 @@ pub unsafe extern "C" fn PyType_GetFullyQualifiedName(tp: *mut CPyTypeObject) ->
 /// them would invent a rule the spec does not have.
 fn winning_metaclass(
     metaclass: *mut CPyTypeObject,
-    base: *mut CPyTypeObject,
+    w_bases: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
+    let bases_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_bases);
     let metaclass_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(interpreter_type(metaclass));
-    let w_base = interpreter_type(base);
-    let bases = match w_base.is_null() {
-        true => PY_NULL,
-        false => {
-            let _ = roots.pin_root(w_base);
-            let w_base = pyre_object::gc_roots::shadow_stack_get(metaclass_slot + 1);
-            pyre_object::w_tuple_new(vec![w_base])
-        }
-    };
-    // A null metaclass is `type`, and the base's own metatype wins over it —
+    // A null metaclass is `type`, and the bases' own metatypes win over it —
     // which is how a type derived from one built through a metaclass keeps it.
     let w_winner = crate::call::calculate_metaclass(
         pyre_object::gc_roots::shadow_stack_get(metaclass_slot),
-        bases,
+        pyre_object::gc_roots::shadow_stack_get(bases_slot),
     )?;
     let w_type_type = crate::typedef::w_type();
     if w_winner.is_null() || w_type_type.is_null() || std::ptr::eq(w_winner, w_type_type) {

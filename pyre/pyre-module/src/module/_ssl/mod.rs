@@ -138,6 +138,29 @@ pub struct W_Certificate {
     pub hash: i64,
 }
 
+/// These are `rffi.COpaquePtr` handles, allocated and freed by the native
+/// library; the collector never sees them.
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _copaque_MemoryBio: &str = "rustpython_host_env::ssl::bio::MemoryBio";
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _copaque_Context: &str = "pyre_native::ssl::Context";
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _copaque_NativeSession: &str = "pyre_native::ssl::NativeSession";
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _copaque_TlsConnection: &str = "pyre_native::ssl::TlsConnection";
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+#[cfg(feature = "host_env")]
+pub const _copaque_DecodedCertificate: &str = "rustpython_host_env::ssl::cert::DecodedCertificate";
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+#[cfg(not(feature = "host_env"))]
+pub const _copaque_DecodedCertificate: &str = "pyre_native::ssl::DecodedCertificate";
+
 /// The `library` and `reason` an OpenSSL-shaped `[library: reason] text` or
 /// `[library] text` message carries.
 fn split_library_reason(message: &str) -> (Option<&str>, Option<&str>) {

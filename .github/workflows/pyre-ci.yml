@@ -878,27 +878,34 @@ jobs:
         fi
         if [ "${{ runner.os }}" = "Linux" ]; then
           set -o pipefail
-          # Phase 1: isolate `pyre-jit-trace`'s build script via `cargo check`
+          # On a warm `target/pyre-jit-trace-cache`, run Phase 2 directly in
+          # `cache-restore` mode instead of running a separate Phase 1
+          # `cargo check -p pyre-jit-trace --lib ... cache-restore`, which
+          # duplicated ~3 min of dependency compilation and a second
+          # `pyre-jit-trace` check. On a missing cache or cache-restore miss,
+          # fall back to isolated Phase 1 (`prepass-module`) via `cargo check`
           # (no target LLVM codegen or test-binary links, so the ~6.7 GiB
-          # `prepass-module` fallback runs alone on the 16 GiB runner without
-          # duplicating target compiles of `pyre-object`, `pyre-interpreter`,
-          # `pyre-module`, and `pyre-jit-trace` under a non-workspace dev-dep
-          # feature hash). Phase 1 runs uncapped at all 4 vCPUs, whereas Phase 2
-          # caps `-j 2` because 4-way concurrent LLVM codegen of `majit-translate`
-          # (`opt-level = 2`, 16 CGUs), `pyre-interpreter` (with `cpyext`),
-          # `pyre-module`, and `majit` can exceed the 16 GiB runner memory budget
-          # (`exit code 143` / runner shutdown in runs 50953361778 and 50962097125).
-          # Once Phase 1 succeeds, `target/pyre-jit-trace-cache` holds the exact
-          # `pyre-module` entry for this host/target, so Phase 2 always builds
-          # the full workspace once in `cache-restore` mode.
-          cache_ready=0
+          # prepass runs alone on the 16 GiB runner without duplicating target
+          # compiles of `pyre-object`, `pyre-interpreter`, `pyre-module`, and
+          # `pyre-jit-trace` under a non-workspace dev-dep feature hash). Phase 1
+          # runs uncapped at all 4 vCPUs, whereas Phase 2 caps `-j 2` because
+          # 4-way concurrent LLVM codegen of `majit-translate` (`opt-level = 2`,
+          # 16 CGUs), `pyre-interpreter` (with `cpyext`), `pyre-module`, and
+          # `majit` can exceed the 16 GiB runner memory budget (`exit code 143`
+          # / runner shutdown in runs 50953361778 and 50962097125). Once Phase 1
+          # succeeds, `target/pyre-jit-trace-cache` holds the exact
+          # `pyre-module` entry for this host/target, so Phase 2 builds the full
+          # workspace once in `cache-restore` mode.
+          prepass_feature="cache-restore"
+          phase2_done=0
           shopt -s nullglob
           linux_cache_entries=(target/pyre-jit-trace-cache/*/*/jitcodes.bin)
           if [ "${#linux_cache_entries[@]}" -gt 0 ]; then
             log="$(mktemp)"
-            if cargo check -p pyre-jit-trace --lib --no-default-features \
-              --features "dynasm,cpyext,pyre-module,cache-restore" 2>&1 | tee "$log"; then
-              cache_ready=1
+            if cargo test --all --no-run -j 2 --no-default-features \
+              --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
+              --exclude majit-backend-wasm "${extra_excludes[@]}" 2>&1 | tee "$log"; then
+              phase2_done=1
             elif grep -Eq "no cached prepass entry exists for key|cache-restore mode cannot run while" "$log"; then
               echo "::notice::Linux cargo-test prepass cache-restore missed; falling back to full prepass-module"
             else
@@ -907,14 +914,13 @@ jobs:
             fi
             rm -f "$log"
           fi
-          if [ "$cache_ready" -eq 0 ]; then
+          if [ "$phase2_done" -eq 0 ]; then
             cargo check -p pyre-jit-trace --lib --no-default-features \
               --features "dynasm,cpyext,pyre-module,prepass-module"
+            cargo test --all --no-run -j 2 --no-default-features \
+              --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
+              --exclude majit-backend-wasm "${extra_excludes[@]}"
           fi
-          prepass_feature="cache-restore"
-          cargo test --all --no-run -j 2 --no-default-features \
-            --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
-            --exclude majit-backend-wasm "${extra_excludes[@]}"
         else
           cargo test --all --no-run --no-default-features --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
             --exclude majit-backend-wasm "${extra_excludes[@]}"
@@ -1628,7 +1634,11 @@ jobs:
       # `decline_census.txt` for `check-rtyper-skip-subjects.py` while
       # `PYRE_PREPASS_CACHE_ONLY=auto` falls back to `prepass-module` if
       # `decline_census.txt` is absent. `pyre-wasm` strips `MAJIT_DECLINE_LOG`
-      # in `check.py` and restores its cached wasm32 prepass outputs in-process.
+      # in `check.py` and also honors `PYRE_PREPASS_CACHE_ONLY=auto`
+      # (`wasm-host-base,cache-restore` with fallback to `wasm-host` on miss),
+      # so an exact `jit-trace-cache-Linux-X64-dynasm-*` hit skips compiling
+      # host `majit-translate`, `pyre-interpreter`, and `pyre-module` for both
+      # `pyre-dynasm` and `pyre-wasm`.
       # Cache keys cannot contain commas.
       id: jit-trace-cache-key
       shell: bash

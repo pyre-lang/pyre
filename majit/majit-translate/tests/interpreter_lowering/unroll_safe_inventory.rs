@@ -546,12 +546,6 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // is harvested ⊆ reviewed.
     ("action_dispatcher", "executioncontext.py action_dispatcher"),
     ("match_signature", "argument.py _match_signature"),
-    // `starargs_w = args_w[args_left:]` + `space.newtuple(starargs_w)`
-    // step of `_match_signature`, split out of the `match_signature` graph.
-    (
-        "starargs_newtuple",
-        "argument.py _match_signature starargs / space.newtuple",
-    ),
     // `baseobjspace.py call_function` `list(args_w)` and `pyframe.py
     // popvalues` (`@jit.unroll_safe`): copy n items into a
     // `make_sure_not_resized` list. n is the call site's argument count.
@@ -659,22 +653,13 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // `@jit.look_inside_iff(lambda self, map, value: jit.isconstant(map))`,
     // and `rlib/jit.py` `look_inside_iff` applies `unroll_safe` to the
     // wrapped function. Its copy loop is bounded by the current map's
-    // `storage_needed()`. The rows are the `MapdictStorageMixin` carriers:
-    // the two live ones and `mapdict.py Object`.
+    // `storage_needed()`.
     //
     // Evidence: the synth corpus on dynasm/cranelift/wasm keeps
     // `fbw_rolled_back_with_effects=0` (a `JITSTATS_BADNESS_FIELDS`
     // member, gated corpus-wide).
     (
-        "_orig_w_object_set_mapdict_increase_storage1",
-        "mapdict.py _set_mapdict_increase_storage1",
-    ),
-    (
-        "_orig_mapdict_carrier_set_mapdict_increase_storage1",
-        "mapdict.py _set_mapdict_increase_storage1",
-    ),
-    (
-        "_orig_object_set_mapdict_increase_storage1",
+        "_orig__set_mapdict_increase_storage1",
         "mapdict.py _set_mapdict_increase_storage1",
     ),
 ];

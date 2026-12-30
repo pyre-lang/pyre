@@ -567,6 +567,15 @@ pub trait RuntimeDescrTable: Sync {
         self.jitcodes().get(index).cloned()
     }
 
+    /// `pyjitpl.py MetaInterpStaticData.bytecode_for_address` over the
+    /// build's `Assembler.indirectcalltargets`.
+    ///
+    /// A table that carries no such set answers `None`: every indirect call
+    /// is then a residual one.
+    fn bytecode_for_address(&self, _fnaddress: usize) -> Option<std::sync::Arc<JitCode>> {
+        None
+    }
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -726,6 +735,8 @@ pub struct JitCode {
     /// [`JitCode::blackhole_may_reject_unresolved_call`], memoized on the
     /// JitCode it describes for the reason `reachable_symbolic_residuals` is.
     blackhole_may_reject_unresolved_call: std::sync::OnceLock<bool>,
+    /// [`JitCode::must_be_called_by_tracer`], memoized likewise.
+    must_be_called_by_tracer: std::sync::OnceLock<bool>,
 }
 
 /// The static residual-call refusal facts reachable from one JitCode.
@@ -758,6 +769,7 @@ impl JitCode {
             uses_global_descr_pool: false,
             reachable_symbolic_residuals: std::sync::OnceLock::new(),
             blackhole_may_reject_unresolved_call: std::sync::OnceLock::new(),
+            must_be_called_by_tracer: std::sync::OnceLock::new(),
         }
     }
 
@@ -789,6 +801,7 @@ impl JitCode {
             uses_global_descr_pool: true,
             reachable_symbolic_residuals: std::sync::OnceLock::new(),
             blackhole_may_reject_unresolved_call: std::sync::OnceLock::new(),
+            must_be_called_by_tracer: std::sync::OnceLock::new(),
         }
     }
 
@@ -851,6 +864,7 @@ impl Clone for JitCode {
             uses_global_descr_pool: self.uses_global_descr_pool,
             reachable_symbolic_residuals: self.reachable_symbolic_residuals.clone(),
             blackhole_may_reject_unresolved_call: self.blackhole_may_reject_unresolved_call.clone(),
+            must_be_called_by_tracer: self.must_be_called_by_tracer.clone(),
         }
     }
 }
@@ -913,6 +927,28 @@ impl JitCode {
     /// at their start, so they keep the whole-body answer.
     pub fn blackhole_may_reject_unresolved_call_at(&self, starts: &[usize]) -> bool {
         compute_blackhole_may_reject_unresolved_call(self, Some(starts))
+    }
+
+    /// Whether the tracer calls this callee instead of entering it, because
+    /// the blackhole could not finish a frame of it.
+    ///
+    /// The effects of a trace have run, so the blackhole resumes every frame
+    /// of an aborted one. It cannot get past a call it has no address for
+    /// ([`Self::blackhole_may_reject_unresolved_call`]) nor an `abort` marker.
+    /// Its own `bhimpl_inline_call_*` calls `jitcode.fnaddr`, and so can the
+    /// tracer. A callee without a callable address has to be entered; it
+    /// makes its caller answer true instead. Callees with an address are
+    /// asked when the trace reaches them.
+    pub fn must_be_called_by_tracer(&self) -> bool {
+        *self.must_be_called_by_tracer.get_or_init(|| {
+            majit_jitcode::codewriter::call::is_callable_fnaddr(self.fnaddr)
+                && (self.blackhole_may_reject_unresolved_call()
+                    || self.startpoints.as_ref().is_some_and(|starts| {
+                        starts
+                            .iter()
+                            .any(|&pc| self.code.get(pc) == Some(&insns::BC_ABORT))
+                    }))
+        })
     }
 }
 
@@ -1878,6 +1914,7 @@ impl JitCode {
             }
         }
         self.blackhole_may_reject_unresolved_call = std::sync::OnceLock::new();
+        self.must_be_called_by_tracer = std::sync::OnceLock::new();
         self
     }
 }
@@ -2284,6 +2321,54 @@ mod tests {
             "abort in the root alone does not change the answer"
         );
     }
+
+    /// A callee with a callable address is called when its body has a call
+    /// without one, or an `abort` marker; the body that calls it is entered.
+    #[test]
+    fn must_be_called_by_tracer_asks_each_body_for_itself() {
+        let _test_gil = crate::test_gil();
+        let address = build_callee_address as *const () as i64;
+        let build = |fnaddr: i64, body: &dyn Fn(&mut JitCodeBuilder)| {
+            let mut builder = JitCodeBuilder::new();
+            body(&mut builder);
+            builder.void_return();
+            let mut jitcode = builder.finish();
+            jitcode.core_mut().fnaddr = fnaddr;
+            jitcode
+        };
+        let calls = |target: i64| {
+            move |builder: &mut JitCodeBuilder| {
+                let func = builder.add_fn_ptr(target as *const ());
+                builder.residual_call_void_canonical_via_target(func, &[]);
+            }
+        };
+        let symbolic =
+            majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["unlinked_callee"]);
+        let unbound = build(address, &calls(symbolic));
+        assert!(unbound.must_be_called_by_tracer());
+        assert!(!build(address, &calls(address)).must_be_called_by_tracer());
+        assert!(build(address, &|builder| builder.abort()).must_be_called_by_tracer());
+
+        let unbound = std::sync::Arc::new(unbound);
+        let caller = build(address, &|builder| {
+            let descr = builder.add_sub_jitcode_arc(unbound.clone());
+            builder.inline_call(descr);
+        });
+        assert!(!caller.must_be_called_by_tracer());
+
+        // Without an address the callee can only be entered, so its caller is
+        // the one to call.
+        let entered = build(0, &calls(symbolic));
+        assert!(!entered.must_be_called_by_tracer());
+        let entered = std::sync::Arc::new(entered);
+        let caller = build(address, &|builder| {
+            let descr = builder.add_sub_jitcode_arc(entered.clone());
+            builder.inline_call(descr);
+        });
+        assert!(caller.must_be_called_by_tracer());
+    }
+
+    extern "C" fn build_callee_address() {}
 
     /// A body with no marker keeps `None`, so "has no merge point" stays
     /// distinguishable from "has one at offset 0".

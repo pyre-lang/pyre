@@ -283,6 +283,36 @@ pub(in crate::front::mir) fn tyref_result_ok_is_leftover_f1(
             .is_some_and(|ok| tyref_is_leftover_f1_slice_value(&ok, llbc))
 }
 
+/// FunDecl slots that take the two-word pair/window ABI
+/// (`callparse.py` `getrinputs` / `InputArg::{Whole, Data, Length}`).
+/// `substituted` is true when the FunDecl has an unstructured body whose
+/// signature was rewritten at the call's generic arguments.
+pub(in crate::front::mir) fn is_pair_or_window(
+    ty: &TyRef,
+    llbc: &Llbc,
+    error_carrier: crate::ErrorCarrierSpec<'_>,
+    substituted: bool,
+) -> bool {
+    if tyref_is_u8_window(ty, llbc) {
+        return true;
+    }
+    // `&[[u8; N]]` is the same two-word ABI as a window: rustc
+    // fat pointer (`ll_fixed_items` + `ll_fixed_length`).
+    if tyref_u8_array_slice_n(ty, llbc).is_some() {
+        return true;
+    }
+    if tyref_fat_dyn_takes_pair_abi(ty, llbc) {
+        return true;
+    }
+    if !substituted && tyref_slice_item_is_generic_param(ty, llbc) {
+        return false;
+    }
+    tyref_pair_slice_item_kind(ty, llbc).is_some_and(|kind| PAIR_SLICE_ITEM_KINDS.contains(&kind))
+        || tyref_result_pair_slice_item_kind(ty, llbc, error_carrier).is_some()
+        || tyref_is_leftover_f1_slice_value(ty, llbc)
+        || tyref_option_payload_is_leftover_f1(ty, llbc)
+}
+
 /// `ControlFlow<B, C>` whose Continue payload `C` (type argument 1) is
 /// leftover F1. The enum stays tagged; the payload field is `{data, len}`
 /// (`rtuple.py` `TupleRepr.getitem_internal`).
@@ -3871,17 +3901,9 @@ impl<'a> Lowering<'a> {
     }
 
     /// Whether MIR local `base` holds an `ItemsBlock` header: the result of
-    /// `items_block_items_base`, or of `BytesArray::base` /
-    /// `UnicodeArray::base` over the same block. Item 0 is
-    /// `ITEMS_BLOCK_ITEMS_OFFSET` past it.
+    /// `items_block_items_base`. Item 0 is `ITEMS_BLOCK_ITEMS_OFFSET` past it.
     fn local_is_items_block_header(&self, base: usize) -> bool {
         base_traces_to_items_block_accessor(self.body, base, self.llbc)
-            || base_traces_to_items_block_accessor_matching(
-                self.body,
-                base,
-                self.llbc,
-                regular_call_is_string_items_block_accessor,
-            )
     }
 
     /// Item address for `ptr::copy_nonoverlapping`. A
@@ -4401,11 +4423,6 @@ impl<'a> Lowering<'a> {
             kept.insert(id, info);
         }
         self.exception_disc_vars = kept;
-        for (_, var) in &mut self.string_array_view_locals {
-            if let Some(copy) = remap.get(&var.id()) {
-                *var = copy.clone();
-            }
-        }
         for (_, var) in &mut self.numeric_array_view_locals {
             if let Some(copy) = remap.get(&var.id()) {
                 *var = copy.clone();
@@ -7930,26 +7947,8 @@ impl<'a> Lowering<'a> {
         // one pointer to it (`symbolic.py` `get_size`).
         let lowers_ref_to_window = crate::front::clause_spec::decl_has_unstructured_body(fd)
             && !fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside);
-        let is_pair_or_window = |ty: &TyRef| {
-            if tyref_is_u8_window(ty, self.llbc) {
-                return true;
-            }
-            // `&[[u8; N]]` is the same two-word ABI as a window: rustc
-            // fat pointer (`ll_fixed_items` + `ll_fixed_length`).
-            if tyref_u8_array_slice_n(ty, self.llbc).is_some() {
-                return true;
-            }
-            if tyref_fat_dyn_takes_pair_abi(ty, self.llbc) {
-                return true;
-            }
-            if substituted.is_none() && tyref_slice_item_is_generic_param(ty, self.llbc) {
-                return false;
-            }
-            self.pair_slice_kind(ty).is_some()
-                || self.result_pair_slice_kind(ty).is_some()
-                || tyref_is_leftover_f1_slice_value(ty, self.llbc)
-                || tyref_option_payload_is_leftover_f1(ty, self.llbc)
-        };
+        let error_carrier = self.static_addrs.error_carrier;
+        let substituted_sig = substituted.is_some();
         (
             inputs
                 .iter()
@@ -7957,16 +7956,12 @@ impl<'a> Lowering<'a> {
                     if tyref_is_shared_ref_to_u8_window(ty, self.llbc) {
                         lowers_ref_to_window
                     } else {
-                        is_pair_or_window(ty)
+                        is_pair_or_window(ty, self.llbc, error_carrier, substituted_sig)
                     }
                 })
                 .collect(),
-            is_pair_or_window(output)
-                || tyref_result_ok_is_leftover_f1(
-                    output,
-                    self.llbc,
-                    self.static_addrs.error_carrier,
-                ),
+            is_pair_or_window(output, self.llbc, error_carrier, substituted_sig)
+                || tyref_result_ok_is_leftover_f1(output, self.llbc, error_carrier),
         )
     }
 

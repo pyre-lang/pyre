@@ -262,8 +262,11 @@ impl std::hash::Hasher for ObjectKeyHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for (shift, byte) in bytes.iter().copied().take(8).enumerate() {
-            self.0 |= (byte as u64) << (shift * 8);
+        let n = bytes.len().min(8);
+        let mut shift = 0;
+        while shift < n {
+            self.0 |= (bytes[shift] as u64) << (shift * 8);
+            shift += 1;
         }
     }
 
@@ -7632,6 +7635,50 @@ pub unsafe fn w_dict_items_unicode_strategy(obj: PyObjectRef) -> Vec<(PyObjectRe
     items
 }
 
+/// `dictmultiobject.py UNROLL_CUTOFF`.
+const UNROLL_CUTOFF: usize = 5;
+
+/// `AbstractTypedStrategy._unrolling_heuristic` for
+/// `UnicodeDictStrategy.view_as_kwargs`.
+fn w_dict_view_as_kwargs_unicode_strategy_iff(obj: PyObjectRef) -> bool {
+    unsafe {
+        let storage = w_dict_unicode_storage(obj);
+        majit_rlib::jit::loop_unrolling_heuristic(storage, storage.len(), UNROLL_CUTOFF)
+    }
+}
+
+/// `UnicodeDictStrategy.view_as_kwargs`:
+/// `@jit.look_inside_iff(lambda self, w_dict: w_dict._unrolling_heuristic())`.
+///
+/// # Safety
+/// Same as [`w_dict_unicode_storage`].
+#[majit_macros::look_inside_iff(w_dict_view_as_kwargs_unicode_strategy_iff)]
+pub unsafe fn w_dict_view_as_kwargs_unicode_strategy(
+    obj: PyObjectRef,
+) -> (*mut crate::FixedObjectArray, *mut crate::FixedObjectArray) {
+    lock_dict_refs!(_dict_guard, obj);
+    let entries = w_dict_unicode_storage(obj);
+    let l = entries.len();
+    let keys = crate::object_array::alloc_object_array_young_nonmoving_clear(l as i64);
+    if keys.is_null() {
+        return (std::ptr::null_mut(), std::ptr::null_mut());
+    }
+    let values = crate::object_array::alloc_object_array_young_nonmoving_clear(l as i64);
+    if values.is_null() {
+        return (std::ptr::null_mut(), std::ptr::null_mut());
+    }
+    let mut i = 0;
+    let mut slot = 0;
+    while let Some(s) = entries.next_valid_slot(slot) {
+        let (k, v) = entries.get_slot(s).unwrap();
+        (*keys).set_ref(i, k.0);
+        (*values).set_ref(i, *v);
+        i += 1;
+        slot = s + 1;
+    }
+    (keys, values)
+}
+
 /// `dictmultiobject.py UnicodeDictStrategy.w_keys` — the stored key objects,
 /// without reading the values.
 ///
@@ -9289,21 +9336,17 @@ pub trait DictStrategyMethods {
         None
     }
 
-    /// `dictmultiobject.py DictStrategy.view_as_kwargs` —
-    /// abstract base returns `([], [])` in PyPy's EmptyDictStrategy
-    /// override and the upstream default `(None, None)` for non-
-    /// kwarg/non-unicode strategies (`:568-569`).  Concrete strategies
-    /// override: KwargsDictStrategy returns the parallel arrays
-    /// (`kwargsdict.py`), UnicodeDictStrategy mints arrays
-    /// from its r_dict storage (`dictmultiobject.py`).
+    /// `dictmultiobject.py DictStrategy.view_as_kwargs` — `(None, None)`.
+    /// EmptyDictStrategy answers `([], [])`; KwargsDictStrategy and
+    /// UnicodeDictStrategy override with two fixed-size arrays.
     ///
     /// # Safety
     /// `w_dict` must be a valid PyObjectRef.
     unsafe fn view_as_kwargs(
         &self,
         _w_dict: PyObjectRef,
-    ) -> (Option<Vec<PyObjectRef>>, Option<Vec<PyObjectRef>>) {
-        (None, None)
+    ) -> (*mut crate::FixedObjectArray, *mut crate::FixedObjectArray) {
+        (std::ptr::null_mut(), std::ptr::null_mut())
     }
 
     /// Strategy-side GC trace dispatch for `W_DictObject.dstorage`.
@@ -9714,7 +9757,7 @@ impl DictStrategyMethods for EmptyKwargsDictStrategy {
     unsafe fn view_as_kwargs(
         &self,
         w_dict: PyObjectRef,
-    ) -> (Option<Vec<PyObjectRef>>, Option<Vec<PyObjectRef>>) {
+    ) -> (*mut crate::FixedObjectArray, *mut crate::FixedObjectArray) {
         crate::dictmultiobject::EmptyDictStrategy::cached().view_as_kwargs(w_dict)
     }
 
@@ -9913,16 +9956,20 @@ impl DictStrategyMethods for EmptyDictStrategy {
     }
 
     /// `dictmultiobject.py EmptyDictStrategy.view_as_kwargs`:
-    /// ```python
-    /// def view_as_kwargs(self, w_dict):
-    ///     return ([], [])
-    /// ```
-    /// Empty kwarg fast path succeeds with zero entries.
+    /// `return ([], [])`. Empty kwarg fast path succeeds with zero entries.
     unsafe fn view_as_kwargs(
         &self,
         _w_dict: PyObjectRef,
-    ) -> (Option<Vec<PyObjectRef>>, Option<Vec<PyObjectRef>>) {
-        (Some(Vec::new()), Some(Vec::new()))
+    ) -> (*mut crate::FixedObjectArray, *mut crate::FixedObjectArray) {
+        let keys = crate::object_array::alloc_object_array_young_nonmoving_clear(0);
+        if keys.is_null() {
+            return (std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        let values = crate::object_array::alloc_object_array_young_nonmoving_clear(0);
+        if values.is_null() {
+            return (std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        (keys, values)
     }
 
     /// Copying an empty dict yields a fresh empty dict on the same
@@ -10617,37 +10664,13 @@ impl DictStrategyMethods for UnicodeDictStrategy {
         crate::dictmultiobject::w_dict_clear_unicode_strategy(w_dict);
     }
 
-    /// `dictmultiobject.py view_as_kwargs` override.
-    ///
-    /// ```python
-    /// @jit.look_inside_iff(lambda self, w_dict: w_dict._unrolling_heuristic())
-    /// def view_as_kwargs(self, w_dict):
-    ///     d = self.unerase(w_dict.dstorage)
-    ///     l = len(d)
-    ///     keys, values = [None] * l, [None] * l
-    ///     i = 0
-    ///     for w_key, val in d.iteritems():
-    ///         keys[i] = w_key
-    ///         values[i] = val
-    ///         i += 1
-    ///     return keys, values
-    /// ```
-    ///
-    /// All keys on a UnicodeDictStrategy dict are W_UnicodeObjects, so the
-    /// parallel arrays go straight to `argument.py:109-119`'s kwargs
-    /// fast path without re-checking types.
+    /// `UnicodeDictStrategy.view_as_kwargs` —
+    /// [`w_dict_view_as_kwargs_unicode_strategy`].
     unsafe fn view_as_kwargs(
         &self,
         w_dict: PyObjectRef,
-    ) -> (Option<Vec<PyObjectRef>>, Option<Vec<PyObjectRef>>) {
-        let items = crate::dictmultiobject::w_dict_items_unicode_strategy(w_dict);
-        let mut keys = Vec::with_capacity(items.len());
-        let mut values = Vec::with_capacity(items.len());
-        for (w_key, w_val) in items {
-            keys.push(w_key);
-            values.push(w_val);
-        }
-        (Some(keys), Some(values))
+    ) -> (*mut crate::FixedObjectArray, *mut crate::FixedObjectArray) {
+        w_dict_view_as_kwargs_unicode_strategy(w_dict)
     }
 
     /// `UnicodeDictStrategy` storage is `r_dict(unicode_eq, unicode_hash)`:
@@ -10954,6 +10977,32 @@ mod tests {
         let mut hasher = ObjectKeyHasher::default();
         std::hash::Hasher::write_i64(&mut hasher, 0x1234_5678);
         assert_eq!(std::hash::Hasher::finish(&hasher), 0x1234_5678);
+    }
+
+    #[test]
+    fn object_key_hasher_write_packs_at_most_eight_bytes() {
+        let mut short = ObjectKeyHasher::default();
+        std::hash::Hasher::write(&mut short, &[0x11, 0x22, 0x33]);
+        assert_eq!(
+            std::hash::Hasher::finish(&short),
+            0x11 | (0x22 << 8) | (0x33 << 16)
+        );
+
+        let mut long = ObjectKeyHasher::default();
+        std::hash::Hasher::write(
+            &mut long,
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09],
+        );
+        assert_eq!(
+            std::hash::Hasher::finish(&long),
+            0x01 | (0x02 << 8)
+                | (0x03 << 16)
+                | (0x04 << 24)
+                | (0x05 << 32)
+                | (0x06 << 40)
+                | (0x07 << 48)
+                | (0x08 << 56)
+        );
     }
 
     /// Install the single hash path on this test thread.  pyre-object

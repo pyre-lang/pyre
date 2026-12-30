@@ -3727,7 +3727,7 @@ pub fn add_sys_path_0() {
     if !unsafe { pyre_object::is_list(w_path) } {
         return;
     }
-    unsafe { pyre_object::listobject::w_list_insert(w_path, 0, shadow_stack_get(slot)) };
+    unsafe { pyre_object::listobject::w_list_insert_locked(w_path, 0, shadow_stack_get(slot)) };
 }
 
 // ── check_sys_modules ────────────────────────────────────────────────
@@ -4406,12 +4406,18 @@ pub(crate) unsafe fn walk_process_import_roots(visitor: &mut dyn FnMut(&mut PyOb
 /// cannot spell arrives as the surrogate escape rather than being rejected or
 /// replaced. The arguments stay in the host's own spelling until here for that
 /// reason: a Rust `String` cannot hold the escape.
+///
+/// Each decoded argument is freshly allocated and the next decode allocates
+/// again, so they are pinned as they arrive (`build_list_storage`).
 pub fn set_sys_argv(args: &[std::ffi::OsString]) {
-    let items: Vec<pyre_object::PyObjectRef> = args
-        .iter()
-        .map(|s| crate::gateway::fsdecode_os_str(s))
-        .collect();
-    let argv = pyre_object::w_list_new(items);
+    let mut items = pyre_object::gc_roots::RootedItems::new();
+    for arg in args {
+        items.push(crate::gateway::fsdecode_os_str(arg));
+    }
+    let argv = pyre_object::w_list_new(items.take());
+    // Young `sys.argv` list into a walked process slot
+    // (`incminimark.py remember_young_pointer_from_prebuilt`).
+    pyre_object::gc_roots::mark_prebuilt_roots_dirty();
     SYS_ARGV_PENDING.with(|p| p.set(argv));
 }
 
@@ -5890,7 +5896,11 @@ fn install_importlib_bootstrap(
         let w_path_hooks =
             crate::baseobjspace::getattr_str(shadow_stack_get(sys_slot), "path_hooks")?;
         unsafe {
-            pyre_object::w_list_insert(w_path_hooks, 0, shadow_stack_get(zipimporter_slot));
+            pyre_object::listobject::w_list_insert_locked(
+                w_path_hooks,
+                0,
+                shadow_stack_get(zipimporter_slot),
+            );
         }
     }
     crate::baseobjspace::setattr_str(
@@ -9419,19 +9429,6 @@ where
         Err(e) => return Err(e),
     };
 
-    // pyopcode.py — `module_name = module.__name__` with str check.
-    let module_name_w = pyre_object::with_roots!(module, w_iterable => crate::baseobjspace::getattr_str(module, "__name__"))?;
-    if !unsafe { is_str(module_name_w) } {
-        return Err(crate::PyError::type_error(format!(
-            "module __name__ must be a string, not {}",
-            type_name_for_err(module_name_w),
-        )));
-    }
-    // Diagnostic only (`pyopcode.py` interpolates it into the TypeError).
-    // A lone surrogate must not fail the import of the names in `__all__`.
-    let mut module_name = Wtf8Buf::new();
-    module_name.push_wtf8(unsafe { pyre_object::w_str_get_wtf8(module_name_w) });
-
     // pyopcode.py — `for name in all:` lazy iteration.
     let mut w_iter =
         pyre_object::with_roots!(module, w_iterable => crate::baseobjspace::iter(w_iterable))?;
@@ -9456,6 +9453,17 @@ where
         let mut w_name = w_name.unwrap();
         // pyopcode.py — per-name str check.
         if !unsafe { is_str(w_name) } {
+            // [3.15-spec] `__name__` is read only for this message <->
+            // `pyopcode.py import_all_from` reads it before the loop, so a module
+            // object without one fails there; evidence: v3.15.0
+            // `Python/intrinsics.c import_all_from`.
+            let module_name_w = pyre_object::with_roots!(w_name => crate::baseobjspace::getattr_str(module, "__name__"))?;
+            if !unsafe { is_str(module_name_w) } {
+                return Err(crate::PyError::type_error(format!(
+                    "module __name__ must be a string, not {}",
+                    type_name_for_err(module_name_w),
+                )));
+            }
             let (container, accessor) = if skip_leading_underscores {
                 ("__dict__", "Key")
             } else {
@@ -9464,7 +9472,7 @@ where
             let mut msg = Wtf8Buf::new();
             msg.push_str(accessor);
             msg.push_str(" in ");
-            msg.push_wtf8(&module_name);
+            msg.push_wtf8(unsafe { pyre_object::w_str_get_wtf8(module_name_w) });
             msg.push_str(".");
             msg.push_str(container);
             msg.push_str(" must be str, not ");

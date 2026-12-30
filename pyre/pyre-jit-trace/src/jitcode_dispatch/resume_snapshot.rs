@@ -1856,21 +1856,24 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                         }
                     }
                 }
-                let heap_moved = ctx
-                    .fbw_mode
-                    .transparent_helper_heap_writing_at_entry
+            }
+            // The guard resumes at the CALL that entered the outermost
+            // helper of the chain, so an effect of any helper since that CALL
+            // refuses it: a nested helper's own entry marks are taken after
+            // the stores its callers made.
+            if ctx.fbw_mode.transparent_helper_subwalk
+                && matches!(helper_chain, HelperChain::NoHelper | HelperChain::Collapsed)
+            {
+                let heap_moved = outermost_helper_heap_writing_at_entry(ctx)
                     .is_some_and(|n| fbw_heap_writing_effect_count() != n);
-                let journal_moved = ctx
-                    .fbw_mode
-                    .transparent_helper_journal_at_entry
-                    .is_some_and(|m| {
-                        fbw_journaled_effect_delta_since(m) != 0
-                            || fbw_declined_residual_count() > m.declined
-                    });
+                let journal_moved = outermost_helper_journal_mark(ctx).is_some_and(|m| {
+                    fbw_journaled_effect_delta_since(m) != 0
+                        || fbw_declined_residual_count() > m.declined
+                });
                 if heap_moved || journal_moved {
                     if fbw_debug_abort_enabled() {
                         eprintln!(
-                            "[looked-inside-guard] refuse op_pc={op_pc} converted={converted}"
+                            "[looked-inside-guard] refuse op_pc={op_pc} chain={helper_chain:?}"
                         );
                     }
                     return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
@@ -1879,7 +1882,9 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                     });
                 }
                 if fbw_debug_abort_enabled() {
-                    eprintln!("[looked-inside-guard] collapse op_pc={op_pc} converted={converted}");
+                    eprintln!(
+                        "[looked-inside-guard] collapse op_pc={op_pc} chain={helper_chain:?}"
+                    );
                 }
             }
             if helper_chain != HelperChain::Numbered
@@ -3401,6 +3406,9 @@ fn caller_non_call_operand_count(
         // `[value, obj, key]`. `opcode_store_subscr` pops key, obj, then
         // value, so `value` is the deepest of the three.
         pyre_interpreter::Instruction::StoreSubscr => 3,
+        // `[value, obj, start, stop]`. `store_slice` pops stop, start, obj,
+        // then value, so `value` is the deepest of the four.
+        pyre_interpreter::Instruction::StoreSlice => 4,
         // `[global_super, cls, self]`. `load_super_attr_with` pops self,
         // cls, then global_super, so `global_super` is the deepest of the
         // three.

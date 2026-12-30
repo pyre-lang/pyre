@@ -3492,6 +3492,16 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     ) {
         return Some("skip-ll-assert-not-none-extregistry-entry");
     }
+    // `rlib/jit.py record_exact_value` is an `ExtRegistryEntry`, not a graph:
+    // one shared graph would merge the operands of every callsite into the
+    // same two slots.
+    if crate::flowspace::model::is_host_env_jit_path(canonical_strip)
+        && canonical_strip.last().is_some_and(|leaf| {
+            crate::front::clause_spec::template_callable_leaf(leaf) == "record_exact_value"
+        })
+    {
+        return Some("skip-record-exact-value-extregistry-entry");
+    }
     // `rlib/jit.py ConditionalCallEntry` is an ExtRegistry object
     // (`_about_ = _jit_conditional_call, _jit_conditional_call_value`),
     // not a graph. The residual `majit_rlib::jit::conditional_call*`
@@ -8362,6 +8372,10 @@ fn foreign_opaque_method_return_shell(
     if matches!(result_ty, crate::model::ValueType::Void) {
         return default_someshell_for_lltype(&LowLevelType::Void);
     }
+    // `annotator/model.py` `SomeString.__init__` default `no_nul=False`.
+    if matches!(result_ty, crate::model::ValueType::Str) {
+        return Some(crate::annotator::model::s_str());
+    }
     if let crate::model::ValueType::Ref(Some(root)) = result_ty {
         if crate::front::mir::is_str_family_class_root(root) {
             return Some(crate::annotator::model::s_str());
@@ -8393,6 +8407,11 @@ fn foreign_opaque_method_return_shell(
                     root,
                 ),
             );
+        }
+        // A flavor-raw class is the nullable field annotation
+        // (`rffi.py` `COpaquePtr` / `project_struct_field_type`).
+        if bk.is_raw_alloc_flavor(root) {
+            return Some(bk.project_struct_field_type(&format!("*mut {root}")));
         }
         let host = bk.intern_class_by_qualname(root);
         if let Ok(classdef) = bk.getuniqueclassdef(&host) {
@@ -15470,6 +15489,23 @@ mod tests {
         )
         .expect("core.slice.raw.from_raw_parts_mut resolves in HOST_ENV");
         assert!(crate::annotator::builtin::is_registered(host.qualname()));
+    }
+
+    #[test]
+    fn record_exact_value_is_declined_for_its_extregistry_entry() {
+        for path in [
+            vec!["jit", "record_exact_value"],
+            vec!["majit_rlib", "jit", "record_exact_value"],
+            vec!["jit", "record_exact_value__spec_deadbeefdeadbeef"],
+        ] {
+            let path: Vec<String> = path.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                registration_decline(&path),
+                Some("skip-record-exact-value-extregistry-entry"),
+                "{path:?}"
+            );
+        }
+        assert_eq!(registration_decline(&["record_exact_value".into()]), None);
     }
 
     /// Residual `majit_rlib::jit::conditional_call*` bodies are
@@ -29578,6 +29614,63 @@ mod tests {
     }
 
     #[test]
+    fn foreign_opaque_str_result_annotates_somestring() {
+        use crate::annotator::model::SomeValue;
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let shell = foreign_opaque_method_return_shell(&registry, &crate::model::ValueType::Str)
+            .expect("a Str residual has a shell");
+        let SomeValue::String(s) = &shell else {
+            panic!("Str residual is SomeString, got {shell:?}");
+        };
+        assert!(
+            !s.inner.no_nul,
+            "Str residual is SomeString(no_nul=False) (SomeString.__init__ default)"
+        );
+    }
+
+    #[test]
+    fn foreign_opaque_raw_ptr_shell_unions_with_field_and_kind_is_int() {
+        // Harvest shell of opaque `*mut T` (`rffi.py` `COpaquePtr`) is
+        // the nullable field annotation. Call-site kind stays int
+        // (`tyref_to_value_type_with` / `history.py` `getkind`).
+        use crate::annotator::model::{SomeValue, union};
+        use crate::model::{ConcreteType, getkind};
+        use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+        use crate::translator::rtyper::rtyper::RPythonTyper;
+        use std::collections::HashSet;
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let root = "ssl::MemoryBio";
+        ann.bookkeeper
+            .set_raw_alloc_flavor_structs(HashSet::from([root.to_string()]));
+        let result_ty = crate::model::ValueType::Ref(Some(root.to_string()));
+        let shell = foreign_opaque_method_return_shell(&registry, &result_ty)
+            .expect("raw opaque Ref has a field-shaped shell");
+        let field = registry
+            .bookkeeper()
+            .project_struct_field_type(&format!("*mut {root}"));
+        union(&shell, &field).expect("setattr of backend: shell ∪ field");
+        let SomeValue::Instance(inst) = &shell else {
+            panic!("raw opaque shell is SomeInstance, got {shell:?}");
+        };
+        assert!(inst.can_be_none, "a stored raw pointer can be null");
+        let classdef = inst
+            .classdef
+            .as_ref()
+            .expect("raw opaque shell has a classdef");
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        let repr = getinstancerepr(&rtyper, Some(classdef), Flavor::Raw).expect("InstanceRepr");
+        assert_eq!(
+            getkind(repr.lowleveltype()),
+            ConcreteType::Signed,
+            "raw InstanceRepr getkind is int"
+        );
+    }
+
+    #[test]
     fn foreign_opaque_str_family_result_annotates_somestring_and_unions_with_string_new() {
         // Harvested residual `String::new` / `Default::default` on an
         // opaque rust-heap `String` keeps `Ref(Some(string::String))`
@@ -30267,6 +30360,21 @@ mod tests {
             "TypedItemsBlock result must be Ptr(GcArray), got {:?}",
             ptr.ll_ptrtype.TO
         );
+
+        use majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY;
+        let mut array_id_graph = LegacyGraph::new("int_ll_newlist");
+        array_id_graph.return_type = Some("ref".into());
+        array_id_graph.return_class_root = Some(LIST_INT_ITEMS_ARRAY.into());
+        let declared = declared_return_annotation(&registry, &array_id_graph)
+            .expect("a GcArray residual declares its annotation");
+        let SomeValue::Ptr(ptr) = declared else {
+            panic!("GcArray<i64> result is SomePtr(GcArray), got {declared:?}");
+        };
+        assert!(
+            matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
+            "GcArray<i64> result must be Ptr(GcArray), got {:?}",
+            ptr.ll_ptrtype.TO
+        );
     }
 
     /// `rordereddict.py` `_ll_dict_setitem_lookup_done` binds
@@ -30654,7 +30762,7 @@ mod tests {
             &[object],
             crate::HostStaticAddrs::default(),
             &["listobject"],
-            &["switch_to_object_strategy", "int_or_float_encode_ints"],
+            &["switch_to_object_strategy", "w_list_getitems_int"],
         )
         .expect("lower the i64 Vec producers");
         let producer = |name: &str, helper: &str| {
@@ -30680,7 +30788,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} calls {helper}"))
         };
         let copied = producer("switch_to_object_strategy", "ll_slice_to_vec_signed_i");
-        let reserved = producer("int_or_float_encode_ints", "ll_vec_newlist_hint_i");
+        let reserved = producer("w_list_getitems_int", "ll_vec_newlist_hint_i");
         let expected = rust_vec_lltype(&LowLevelType::Signed);
         assert_eq!(copied.concretetype(), Some(expected.clone()));
         assert_eq!(reserved.concretetype(), Some(expected));

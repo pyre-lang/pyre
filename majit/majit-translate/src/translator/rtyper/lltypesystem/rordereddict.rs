@@ -11648,9 +11648,7 @@ fn dict_entry_getattr(entry: &LowLevelValue, name: &str) -> Result<LowLevelValue
 
 fn write_dict_entry_value(entry: LowLevelValue, value: LowLevelValue) -> Result<(), TyperError> {
     match entry {
-        LowLevelValue::InteriorPtr(mut ip) => {
-            ip.setattr("value", value).map_err(TyperError::message)
-        }
+        LowLevelValue::InteriorPtr(ip) => ip.setattr("value", value).map_err(TyperError::message),
         LowLevelValue::Ptr(mut p) => p.setattr("value", value).map_err(TyperError::message),
         other => Err(TyperError::message(format!(
             "dict entry is not a struct pointer: {other:?}"
@@ -12031,7 +12029,7 @@ fn write_dict_entry_fields(
     f_hash: Option<i64>,
 ) -> Result<(), TyperError> {
     match entry {
-        LowLevelValue::InteriorPtr(mut ip) => {
+        LowLevelValue::InteriorPtr(ip) => {
             ip.setattr("key", key).map_err(TyperError::message)?;
             ip.setattr("value", value).map_err(TyperError::message)?;
             if set_valid {
@@ -12103,7 +12101,7 @@ fn entries_entry_hash(d: &_ptr, entries: &_ptr, i: usize) -> Result<i64, TyperEr
 fn entries_mark_deleted(entries: &_ptr, i: usize) -> Result<(), TyperError> {
     let entry = entries.getitem(i as i64).map_err(TyperError::message)?;
     match entry {
-        LowLevelValue::InteriorPtr(mut ip) => ip
+        LowLevelValue::InteriorPtr(ip) => ip
             .setattr("f_valid", LowLevelValue::Bool(false))
             .map_err(TyperError::message),
         LowLevelValue::Ptr(mut p) => p
@@ -12145,7 +12143,7 @@ fn write_entry_named_field(
     value: LowLevelValue,
 ) -> Result<(), TyperError> {
     match entry {
-        LowLevelValue::InteriorPtr(mut ip) => ip.setattr(name, value).map_err(TyperError::message),
+        LowLevelValue::InteriorPtr(ip) => ip.setattr(name, value).map_err(TyperError::message),
         LowLevelValue::Ptr(mut p) => p.setattr(name, value).map_err(TyperError::message),
         other => Err(TyperError::message(format!(
             "dict entry is not a struct pointer: {other:?}"

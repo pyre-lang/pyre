@@ -1928,6 +1928,41 @@ pub(super) fn rtype_non_constant(
     Ok(Some(hop.inputarg(&r_result, 0)?))
 }
 
+/// `rlib/jit.py` `Entry(_about_=record_exact_value).specialize_call`:
+///
+/// ```python
+/// r_common = hop.r_result    # from the union of the two annotations
+/// v_inst = hop.inputarg(r_common, arg=0)
+/// v_const_inst = hop.inputarg(r_common, arg=1)
+/// hop.exception_is_here()
+/// return hop.gendirectcall(ll_record_exact_value, v_inst, v_const_inst)
+/// ```
+///
+/// `ll_record_exact_value` is `ll_assert(ll_value == ll_const_value)`, the
+/// void `jit_record_exact_value` and `return ll_const_value`. The llop is
+/// emitted here, as `Transformer.rewrite_op_jit_record_exact_value` does for
+/// the graph the JIT reads; the assert is the `debug_assert_eq!` of the Rust
+/// body.
+pub(super) fn rtype_record_exact_value(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    let r_common = hop.r_result.borrow().clone().ok_or_else(|| {
+        TyperError::message("rtype_record_exact_value: r_result missing".to_string())
+    })?;
+    let v_inst = hop.inputarg(&r_common, 0)?;
+    let v_const_inst = hop.inputarg(&r_common, 1)?;
+    hop.exception_is_here()?;
+    let _ = hop.genop(
+        "jit_record_exact_value",
+        vec![v_inst, v_const_inst.clone()],
+        GenopResult::Void,
+    );
+    Ok(Some(v_const_inst))
+}
+
 /// rlib/jit.py `Entry(_about_=hint).specialize_call`:
 ///
 /// ```python
@@ -8724,6 +8759,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rtype_record_exact_value_emits_the_llop_and_returns_the_constant() {
+        use crate::annotator::model::SomeInteger;
+        use crate::flowspace::model::Variable;
+        use crate::translator::rtyper::rint::IntegerRepr;
+
+        let hop = dummy_hop();
+        let signed_repr: Arc<dyn Repr> =
+            Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
+        let args: Vec<Hlvalue> = ["v_value", "v_const"]
+            .into_iter()
+            .map(|name| {
+                let v = Variable::named(name);
+                v.set_concretetype(Some(LowLevelType::Signed));
+                Hlvalue::Variable(v)
+            })
+            .collect();
+        for v in &args {
+            hop.args_v.borrow_mut().push(v.clone());
+            hop.args_s
+                .borrow_mut()
+                .push(SomeValue::Integer(SomeInteger::new(false, false)));
+            hop.args_r.borrow_mut().push(Some(signed_repr.clone()));
+        }
+        *hop.r_result.borrow_mut() = Some(signed_repr);
+
+        let result = rtype_record_exact_value(&hop, &HashMap::new()).unwrap();
+        assert_eq!(result.as_ref(), Some(&args[1]));
+        let llops = hop.llops.borrow();
+        let last = llops.ops.last().expect("jit_record_exact_value is emitted");
+        assert_eq!(last.opname, "jit_record_exact_value");
+        assert_eq!(last.args, args);
+        assert!(llops._called_exception_is_here_or_cannot_occur);
+    }
+
+    #[test]
+    fn findbltintyper_resolves_record_exact_value_from_extregistry() {
+        let host = HOST_ENV
+            .import_module("majit_rlib.jit")
+            .and_then(|m| m.module_get("record_exact_value"))
+            .expect("HOST_ENV missing majit_rlib.jit.record_exact_value");
+        assert_findbltintyper(
+            host,
+            rtype_record_exact_value,
+            "majit_rlib.jit.record_exact_value",
+        );
+    }
+
+    #[test]
     fn findbltintyper_resolves_ll_assert_not_none_from_extregistry() {
         let host = host_bltin("majit_rlib.debug.ll_assert_not_none");
         assert_findbltintyper(
@@ -11362,7 +11445,7 @@ pub(crate) mod tests {
         let dest_lltype = r_result.lowleveltype().clone();
         *hop.r_result.borrow_mut() = Some(r_result);
 
-        let _out = rtype_cast_instance_intrinsic(&hop, &HashMap::new())
+        let out = rtype_cast_instance_intrinsic(&hop, &HashMap::new())
             .expect("Raw → unrelated Raw")
             .expect("force_cast result");
         let ops = hop.llops.borrow();
@@ -11373,6 +11456,7 @@ pub(crate) mod tests {
             "unrelated raw structs emit one force_cast, ops={opnames:?}"
         );
         assert_eq!(ops.ops[0].opname, "force_cast");
+        assert_eq!(out, ops.ops[0].result);
         let Hlvalue::Variable(produced) = &ops.ops[0].result else {
             panic!(
                 "force_cast result is a Variable, got {:?}",

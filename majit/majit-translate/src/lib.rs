@@ -290,6 +290,7 @@ fn build_semantic_program_via_active_frontend(
             let mut repr_transparent = std::collections::HashSet::new();
             let mut raw_alloc_flavor_structs = std::collections::HashSet::new();
             let mut fn_ptr_aliases = front::mir::FnPtrAliasDecls::default();
+            let mut elidable_result_tuples = std::collections::HashSet::new();
             // `_exception_class_<Enum>` is a program-wide class property.
             // Each artefact appends its own harvest once, in dependency
             // order. A repeated `enum_path` panics. `exception_class_hint_ends[i]`
@@ -297,6 +298,7 @@ fn build_semantic_program_via_active_frontend(
             // then its own markers. Later crates stay out of that prefix.
             let mut exception_class_hints: Vec<front::llbc_hints::ExceptionClassHint> = Vec::new();
             let mut exception_class_hint_ends: Vec<usize> = Vec::new();
+            let mut copaque_identities: Vec<String> = Vec::new();
             // `_immutable_fields_` is a class attribute, and the marker const
             // stays in the declaring crate. Keyed as `program.immutable_fields`.
             let mut program_immutable_fields = std::collections::HashMap::new();
@@ -340,6 +342,14 @@ fn build_semantic_program_via_active_frontend(
                     &llbc,
                     exception_class_hints.clone(),
                 );
+                copaque_identities.extend(
+                    front::llbc_hints::harvest_copaque_identities_from_llbcs(std::slice::from_ref(
+                        &llbc,
+                    )),
+                );
+                copaque_identities.sort();
+                copaque_identities.dedup();
+                front::mir::seed_program_copaque_identities(&llbc, copaque_identities.clone());
                 exception_class_hint_ends.push(exception_class_hints.len());
                 for (name, fields) in front::llbc_hints::harvest_immutable_fields_from_llbcs(
                     std::slice::from_ref(&llbc),
@@ -416,9 +426,12 @@ fn build_semantic_program_via_active_frontend(
                     }
                 }
                 foldable_impl_by_ord.push(impl_folds);
-                for (k, v) in
-                    front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc))
-                {
+                let own_hints =
+                    front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
+                elidable_result_tuples.extend(front::llbc_hints::harvest_elidable_result_tuples(
+                    &llbc, &own_hints,
+                ));
+                for (k, v) in own_hints {
                     hints.entry(k).or_default().extend(v);
                 }
                 freeze_classes.extend(front::mir::harvest_freeze_classes_from_llbcs_with_known(
@@ -536,6 +549,7 @@ fn build_semantic_program_via_active_frontend(
                     &llbc,
                     exception_class_hints[..exception_class_hint_ends[ord]].to_vec(),
                 );
+                front::mir::seed_program_copaque_identities(&llbc, copaque_identities.clone());
                 front::mir::seed_program_immutable_fields(&llbc, program_immutable_fields.clone());
                 if !eval_hook_graphs.is_empty() {
                     llbc.set_eval_hook_graphs(eval_hook_graphs.clone());
@@ -623,6 +637,7 @@ fn build_semantic_program_via_active_frontend(
                 immutable_fields: std::collections::HashMap::new(),
                 freeze_classes: std::collections::HashMap::new(),
                 raw_alloc_flavor_structs: std::collections::HashSet::new(),
+                elidable_result_tuples: std::collections::HashSet::new(),
                 exception_class_hints: Vec::new(),
                 enum_variant_by_discriminant: std::collections::HashMap::new(),
                 struct_origins: std::collections::HashMap::new(),
@@ -651,6 +666,7 @@ fn build_semantic_program_via_active_frontend(
             program.immutable_fields = immutable_fields;
             program.freeze_classes = freeze_classes;
             program.raw_alloc_flavor_structs = raw_alloc_flavor_structs;
+            program.elidable_result_tuples = elidable_result_tuples;
             program.unsafe_fn_stubs = unsafe_fn_stubs;
             program.fun_decl_identity_aliases = fun_decl_identity_aliases;
             program.foreign_opaque_method_externals = foreign_opaque_method_externals;
@@ -7063,9 +7079,6 @@ fn analyze_pipeline_from_module_paths(
                 &program.struct_fields,
             );
         }
-        crate::annotator::classdesc::register_flattened_list_storage_leaves(
-            &program.struct_field_attrs,
-        );
     }
     mark_phase!("build_semantic_program_from_parsed_files");
     // A clause specialization is another graph of its generic funcobj
@@ -7485,6 +7498,7 @@ fn analyze_pipeline_from_module_paths(
     call_control.immutable_fields_by_struct = immutable_fields;
     call_control.freeze_classes = program.freeze_classes.clone();
     call_control.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
+    call_control.elidable_result_tuples = program.elidable_result_tuples.clone();
     call_control.exception_class_hints = program.exception_class_hints.clone();
     call_control.field0_parents = field0_parents;
     // Historical `unsafe_fn_stubs` carrier for every annotator-only residual

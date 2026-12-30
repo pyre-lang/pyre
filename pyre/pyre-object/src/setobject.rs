@@ -3681,73 +3681,113 @@ unsafe fn callback_free_set_op<T>(
     Some(Ok(result))
 }
 
-/// Find `key` by scanning same-hash entries of a *captured* storage box one at
-/// a time.  `items` is the box the caller snapshotted at operation entry and
-/// pinned, mirroring `AbstractUnwrappedSetStrategy.add`'s
-/// `d = self.unerase(w_set.sstorage)`: the whole probe runs
-/// against that box, so if a probing `__eq__` swaps the set's live storage
-/// (`AbstractUnwrappedSetStrategy.clear` → `switch_to_empty_strategy`) the
-/// scan completes against the now-orphaned snapshot. The live word is
-/// `EmptySetStrategy.get_empty_storage` (`erase(None)`), not a new table.
+/// Find `key` by following the hash-index probe sequence of a *captured*
+/// storage box, matching `rordereddict.py ll_dict_lookup`.  `items` is the box
+/// the caller snapshotted at operation entry and pinned, mirroring
+/// `AbstractUnwrappedSetStrategy.add`'s `d = self.unerase(w_set.sstorage)`: the
+/// whole probe runs against that box, so if a probing `__eq__` swaps the set's
+/// live storage (`AbstractUnwrappedSetStrategy.clear` →
+/// `switch_to_empty_strategy`) the probe completes against the now-orphaned
+/// snapshot. The live word is `EmptySetStrategy.get_empty_storage`
+/// (`erase(None)`), not a new table.
 ///
-/// The storage box has a stable address (`gc_alloc_storage_box` →
-/// `try_gc_alloc_stable_raw`), so `items` never moves; the caller's pin only
-/// keeps an orphaned box alive across the callbacks.  The table borrow ends
-/// before equality can call user code; a callback that grows or reorders the
-/// captured box restarts the scan (`ll_dict_lookup` paranoia,
-/// `rordereddict.py`).  The generation counter is exact here, not a
-/// proxy: it is bumped by every compaction and reindex, the only two things
-/// that move an entry out from under a slot number.
+/// Each valid candidate slot is first checked for pointer identity
+/// (`checkingkey == key`) before comparing `slot_hash` against `hash`, matching
+/// `ll_dict_lookup`.  The storage box has a stable address
+/// (`gc_alloc_storage_box` → `try_gc_alloc_stable_raw`), so `items` never
+/// moves; the caller's pin only keeps an orphaned box alive across the
+/// callbacks.  The table borrow ends before equality can call user code; a
+/// callback that grows, reindexes, or replaces the candidate restarts the probe
+/// (`ll_dict_lookup` paranoia, `rordereddict.py`).  The generation counter is
+/// bumped by every compaction, reindex, clear, and reallocating growth.
 unsafe fn scan_set_key_reentrant(
     items: *mut SetItemsStorage,
     mut key: crate::dictmultiobject::ObjectKey,
     hash: i64,
+    store_flag: i64,
 ) -> Result<(Option<usize>, crate::dictmultiobject::ObjectKey), crate::dictmultiobject::DictKeyError>
 {
+    let hash_u64 = hash as u64;
     'restart: loop {
-        let generation = (*items).generation();
-        let mut i = 0;
-        loop {
-            let Some((slot, stored_hash, stored_obj)) = (*items)
-                .next_entry(i)
-                .map(|(slot, stored, _)| (slot, (*items).slot_hash(slot).unwrap_or(0), stored.0))
-            else {
+        let mut n = (*items).index_len();
+        if n == 0 {
+            if store_flag != crate::rordereddict::FLAG_STORE {
                 return Ok((None, key));
-            };
-
-            if stored_hash == hash as u64 {
-                // `ll_keyeq_custom` copies `fnkeyeq` before the invoke.
-                let _roots = crate::gc_roots::push_roots();
-                let stored_slot = crate::gc_roots::shadow_stack_len();
-                let stored_obj = crate::gc_roots::pin_root(stored_obj);
-                let key_slot = crate::gc_roots::shadow_stack_len();
-                key.0 = crate::gc_roots::pin_root(key.0);
-
-                let equal =
-                    (*items).ll_keyeq_custom(crate::dictmultiobject::ObjectKey(stored_obj), key);
-                let stored_obj = crate::gc_roots::shadow_stack_get(stored_slot);
-                key.0 = crate::gc_roots::shadow_stack_get(key_slot);
-                if crate::dictmultiobject::take_dict_key_error() {
-                    return Err(crate::dictmultiobject::DictKeyError);
-                }
-                // Validate the paranoia condition before acting on the result:
-                // `ll_dict_lookup` restarts even when the comparison answered
-                // `true`, because a callback that reallocated the buffer or moved
-                // the candidate leaves the matched index stale
-                // (`rordereddict.py`).
-                let disturbed = (*items).generation() != generation
-                    // `entries.valid(index) && entries[index].key == checkingkey`.
-                    || !(*items).get_slot(slot).is_some_and(|(stored, _)| {
-                        (*items).slot_hash(slot) == Some(stored_hash) && stored.0 == stored_obj
-                    });
-                if disturbed {
-                    continue 'restart;
-                }
-                if equal {
-                    return Ok((Some(slot), key));
-                }
             }
-            i = slot + 1;
+            let _roots = crate::gc_roots::push_roots();
+            let key_slot = crate::gc_roots::pin_roots(&[key.0]);
+            let created = crate::rordereddict::ll_dict_create_initial_index(&mut *items);
+            key.0 = crate::gc_roots::shadow_stack_get(key_slot);
+            if !created {
+                return Ok((None, key));
+            }
+            n = (*items).index_len();
+            if n == 0 {
+                return Ok((None, key));
+            }
+        }
+        let generation = (*items).generation();
+        let mask = n - 1;
+        let mut i = (hash_u64 as usize) & mask;
+        let mut perturb = hash_u64;
+        let mut deletedslot: isize = -1;
+        loop {
+            let index = (*items).index_at(i);
+            if index == crate::rordereddict::FREE {
+                if store_flag == crate::rordereddict::FLAG_STORE {
+                    if deletedslot == -1 {
+                        deletedslot = i as isize;
+                    }
+                    let claim = (*items).entry_slots() as u32 + crate::rordereddict::VALID_OFFSET;
+                    (*items).set_index_at(deletedslot as usize, claim);
+                }
+                return Ok((None, key));
+            }
+            if index >= crate::rordereddict::VALID_OFFSET {
+                let slot = (index - crate::rordereddict::VALID_OFFSET) as usize;
+                if let Some((stored, _)) = (*items).get_slot(slot) {
+                    let stored_obj = stored.0;
+                    // `ll_dict_lookup`: `if direct_compare and checkingkey == key`
+                    // runs before testing `entries.entry_hash(d, slot) == hash`.
+                    if stored_obj == key.0 {
+                        return Ok((Some(slot), key));
+                    }
+                    if (*items).slot_hash(slot) == Some(hash_u64) {
+                        // `ll_keyeq_custom` copies `fnkeyeq` before the invoke.
+                        let _roots = crate::gc_roots::push_roots();
+                        let base = crate::gc_roots::pin_roots(&[stored_obj, key.0]);
+                        let stored_obj = crate::gc_roots::shadow_stack_get(base);
+                        key.0 = crate::gc_roots::shadow_stack_get(base + 1);
+
+                        let equal = (*items)
+                            .ll_keyeq_custom(crate::dictmultiobject::ObjectKey(stored_obj), key);
+                        let stored_obj = crate::gc_roots::shadow_stack_get(base);
+                        key.0 = crate::gc_roots::shadow_stack_get(base + 1);
+                        if crate::dictmultiobject::take_dict_key_error() {
+                            return Err(crate::dictmultiobject::DictKeyError);
+                        }
+                        // Validate the paranoia condition before acting on the result:
+                        // `ll_dict_lookup` restarts even when the comparison answered
+                        // `true`, because a callback that reallocated the buffer or moved
+                        // the candidate leaves the matched index stale (`rordereddict.py`).
+                        let disturbed = (*items).generation() != generation
+                            // `entries.valid(index) && entries[index].key == checkingkey`.
+                            || !(*items)
+                                .get_slot(slot)
+                                .is_some_and(|(stored, _)| stored.0 == stored_obj);
+                        if disturbed {
+                            continue 'restart;
+                        }
+                        if equal {
+                            return Ok((Some(slot), key));
+                        }
+                    }
+                }
+            } else if deletedslot == -1 {
+                deletedslot = i as isize;
+            }
+            i = SetItemsStorage::probe_next(i, perturb, mask);
+            perturb >>= crate::rordereddict::PERTURB_SHIFT;
         }
     }
 }
@@ -4493,17 +4533,18 @@ pub unsafe fn w_set_insert_key_into_status(
     }
 
     key.0 = crate::gc_roots::shadow_stack_get(key_slot);
-    let (found, key) = match scan_set_key_reentrant(items, key, hash) {
-        Ok(pair) => pair,
-        Err(_) => return SET_INSERT_KEY_ERROR,
-    };
+    let (found, key) =
+        match scan_set_key_reentrant(items, key, hash, crate::rordereddict::FLAG_STORE) {
+            Ok(pair) => pair,
+            Err(_) => return SET_INSERT_KEY_ERROR,
+        };
     if found.is_some() {
         return SET_INSERT_OK;
     }
-    // The scan above proved the key absent, and repeating the probe here would
-    // repeat its comparisons — the ones that can re-enter this table.  Place it
-    // on the digest alone (`ll_call_insert_clean_function`).
-    (*items).insert_known_absent_with_hash(hash as u64, key, ());
+    // `scan_set_key_reentrant(..., FLAG_STORE)` already claimed the first
+    // `DELETED` slot encountered during the probe or the terminating `FREE`
+    // slot, matching `ll_dict_lookup` + `_ll_dict_setitem_lookup_done`.
+    crate::rordereddict::ll_dict_setitem_lookup_done(&mut *items, hash as u64, -1, key, ());
     if crate::gc_hook::gc_alloc_failed_pending() {
         return SET_INSERT_MEMORY;
     }
@@ -5208,7 +5249,8 @@ impl SetStrategy for ObjectSetStrategy {
             return result;
         }
         let items = capture_set_items(obj);
-        let (found, _) = scan_set_key_reentrant(items, key, hash)?;
+        let (found, _) =
+            scan_set_key_reentrant(items, key, hash, crate::rordereddict::FLAG_LOOKUP)?;
         if let Some(index) = found {
             // Remove from the captured box; a `clear` during the probe orphans
             // it. A removal that empties the live box runs
@@ -5511,7 +5553,7 @@ unsafe fn object_storage_contains_key(
     if let Some(result) = callback_free_set_op(|| (*items).contains_with_hash(hash as u64, &key)) {
         return result;
     }
-    let (found, _) = scan_set_key_reentrant(items, key, hash)?;
+    let (found, _) = scan_set_key_reentrant(items, key, hash, crate::rordereddict::FLAG_LOOKUP)?;
     Ok(found.is_some())
 }
 
@@ -8083,6 +8125,131 @@ mod tests {
             assert_eq!(strategy_kind(right), SetStrategyKind::Empty);
 
             CLEAR_SET.with(|cell| cell.set(std::ptr::null_mut()));
+        }
+    }
+
+    thread_local! {
+        static PROBE_LOG: std::cell::RefCell<Vec<PyObjectRef>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe fn eq_record_false(stored: PyObjectRef, _probe: PyObjectRef) -> bool {
+        PROBE_LOG.with(|log| log.borrow_mut().push(stored));
+        false
+    }
+
+    #[test]
+    fn reentrant_lookup_follows_hash_probe_order_after_delete_and_reinsert() {
+        crate::interp_exceptions::install_test_rpyexc();
+        unsafe {
+            let set = set_with_key_callbacks(eq_record_false, collision_hash_42);
+            let sq = set_with_key_callbacks(eq_record_false, collision_hash_42);
+            let a = huge_long(0);
+            let b = huge_long(1);
+            let c = huge_long(2);
+            let d = huge_long(3);
+            let q = huge_long(4);
+            assert_eq!(w_set_add_checked(set, a), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(set, b), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(set, c), SET_ADD_OK);
+            assert!(w_set_discard(set, a));
+            assert_eq!(w_set_add_checked(set, d), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(sq, q), SET_ADD_OK);
+
+            PROBE_LOG.with(|log| log.borrow_mut().clear());
+            assert!(!w_set_contains(set, q));
+            assert_eq!(PROBE_LOG.with(|log| log.borrow().clone()), vec![d, b, c]);
+
+            PROBE_LOG.with(|log| log.borrow_mut().clear());
+            assert_eq!(w_set_issubset(sq, set).unwrap(), false);
+            assert_eq!(PROBE_LOG.with(|log| log.borrow().clone()), vec![d, b, c]);
+
+            PROBE_LOG.with(|log| log.borrow_mut().clear());
+            assert_eq!(w_set_isdisjoint(sq, set).unwrap(), true);
+            assert_eq!(PROBE_LOG.with(|log| log.borrow().clone()), vec![d, b, c]);
+        }
+    }
+
+    #[test]
+    fn reentrant_lookup_checks_identity_before_hash() {
+        crate::interp_exceptions::install_test_rpyexc();
+        unsafe {
+            let set = set_with_key_callbacks(eq_record_false, collision_hash_42);
+            let trigger = huge_long(0);
+            let m = huge_long(1);
+            // On DICT_INITSIZE = 16, 17 & 15 == 1 == 1 & 15; `trigger` takes
+            // index 1 and `m` takes index (5*1 + 1 + 1) & 15 == 7, which is
+            // also (5*1 + 1 + 17) & 15 == 7 when probing `m` under hash 17.
+            assert!(
+                w_set_insert_key_checked(set, crate::dictmultiobject::ObjectKey(trigger), 17)
+                    .is_ok()
+            );
+            assert!(w_set_insert_key_checked(set, crate::dictmultiobject::ObjectKey(m), 1).is_ok());
+
+            PROBE_LOG.with(|log| log.borrow_mut().clear());
+            assert_eq!(
+                w_set_contains_key_checked(set, crate::dictmultiobject::ObjectKey(m), 17).unwrap(),
+                true
+            );
+            assert_eq!(PROBE_LOG.with(|log| log.borrow().clone()), vec![trigger]);
+
+            assert_eq!(
+                w_set_discard_key_checked(set, crate::dictmultiobject::ObjectKey(m), 17).unwrap(),
+                true
+            );
+            assert_eq!(w_set_len(set), 1);
+        }
+    }
+
+    thread_local! {
+        static REMOVE_A_SET: Cell<PyObjectRef> = const { Cell::new(std::ptr::null_mut()) };
+        static REMOVE_A_KEY: Cell<PyObjectRef> = const { Cell::new(std::ptr::null_mut()) };
+        static REMOVE_A_TRIGGER: Cell<PyObjectRef> = const { Cell::new(std::ptr::null_mut()) };
+    }
+
+    unsafe fn eq_remove_a_on_b(stored: PyObjectRef, _probe: PyObjectRef) -> bool {
+        PROBE_LOG.with(|log| log.borrow_mut().push(stored));
+        let trigger = REMOVE_A_TRIGGER.with(Cell::get);
+        if !trigger.is_null() && stored == trigger {
+            REMOVE_A_TRIGGER.with(|c| c.set(std::ptr::null_mut()));
+            let set = REMOVE_A_SET.with(Cell::get);
+            let a = REMOVE_A_KEY.with(Cell::get);
+            w_set_discard(set, a);
+        }
+        false
+    }
+
+    #[test]
+    fn reentrant_insert_does_not_revisit_tombstone_created_behind_probe() {
+        crate::interp_exceptions::install_test_rpyexc();
+        unsafe {
+            let set = set_with_key_callbacks(eq_remove_a_on_b, collision_hash_42);
+            let a = huge_long(0);
+            let b = huge_long(1);
+            let c = huge_long(2);
+            let q = huge_long(3);
+            REMOVE_A_SET.with(|cell| cell.set(std::ptr::null_mut()));
+            REMOVE_A_KEY.with(|cell| cell.set(std::ptr::null_mut()));
+            REMOVE_A_TRIGGER.with(|cell| cell.set(std::ptr::null_mut()));
+            assert_eq!(w_set_add_checked(set, a), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(set, b), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(set, c), SET_ADD_OK);
+
+            // Comparing `b` against `q` removes `a` behind the probe; `q` must
+            // land at the terminating FREE slot instead of reusing `a`'s slot.
+            REMOVE_A_SET.with(|cell| cell.set(set));
+            REMOVE_A_KEY.with(|cell| cell.set(a));
+            REMOVE_A_TRIGGER.with(|cell| cell.set(b));
+            assert_eq!(w_set_add_checked(set, q), SET_ADD_OK);
+            assert_eq!(w_set_len(set), 3);
+
+            PROBE_LOG.with(|log| log.borrow_mut().clear());
+            assert!(w_set_contains(set, q));
+            assert_eq!(PROBE_LOG.with(|log| log.borrow().clone()), vec![b, c]);
+
+            REMOVE_A_SET.with(|cell| cell.set(std::ptr::null_mut()));
+            REMOVE_A_KEY.with(|cell| cell.set(std::ptr::null_mut()));
+            REMOVE_A_TRIGGER.with(|cell| cell.set(std::ptr::null_mut()));
         }
     }
 }

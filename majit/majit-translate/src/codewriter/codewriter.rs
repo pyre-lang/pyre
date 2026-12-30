@@ -1613,7 +1613,7 @@ impl CodeWriter {
         // block (one block per former call) without being threaded along the
         // linear chain between them.  Without threading the colourer sees no
         // interference between two values simultaneously live across such a
-        // chain (e.g. `w_list_append`'s `length` from `int_items.len` and
+        // chain (e.g. `w_list_append`'s `length` from `W_ListObject.length` and
         // `capacity` from the backing block's `capacity` header, both live
         // into the `int_lt` capacity check) and aliases them to one register
         // — the body miscompiles to `int_lt(cap, cap)` and always takes the resize
@@ -3093,53 +3093,6 @@ fn legacy_adapter_layout_defer_reason(
     None
 }
 
-/// The reason a graph that calls `callee` cannot assemble once
-/// `prejit_inline_helpers` has inlined it, `None` when the call stays.
-///
-/// `_always_inline_ = 'try'` tolerates a refusal: a callee whose rtyped graph
-/// lost a layout stays a call there, so only its other shapes count.
-fn inlined_callee_defer_reason(
-    callee: &crate::flowspace::model::GraphRef,
-    callcontrol: &CallControl,
-    config: &GraphTransformConfig,
-    rtyper: Option<&crate::translator::rtyper::rtyper::RPythonTyper>,
-    subject_paths: &indexmap::IndexMap<crate::flowspace::model::GraphKey, crate::parse::CallPath>,
-    seen_helpers: &mut std::collections::HashSet<usize>,
-) -> Option<&'static str> {
-    let key = crate::flowspace::model::GraphKey::of(callee);
-    let path = subject_paths.get(&key)?;
-    let callee = callee.borrow();
-    let func = callee.func.as_ref()?;
-    if !func._always_inline_.is_enabled()
-        || func._dont_inline_
-        || func.oopspec.is_some()
-        || !seen_helpers.insert(key.as_usize())
-    {
-        return None;
-    }
-    let layout = callcontrol
-        .function_graphs()
-        .get(path)
-        .and_then(|legacy| legacy_adapter_layout_defer_reason(&legacy, callcontrol));
-    if let Some(reason) = layout {
-        if spine_b_defer_detail_enabled() {
-            eprintln!(
-                "[SPINE_B_DEFER_DETAIL] inlined_callee\t{}\t{reason}",
-                path.display_name()
-            );
-        }
-        return func._always_inline_.is_strict().then_some(reason);
-    }
-    opname_spine_defer_reason_in_graph(
-        &callee,
-        callcontrol,
-        config,
-        rtyper,
-        subject_paths,
-        seen_helpers,
-    )
-}
-
 fn has_unspellable_tuple_owner(hlv: &crate::flowspace::model::Hlvalue) -> bool {
     let Some(ty) = hlv_lltype(hlv) else {
         return false;
@@ -3237,8 +3190,11 @@ fn opname_spine_defer_reason_in_graph(
                 "getinteriorfield" | "setinteriorfield" => {
                     if let Some(base) = op.args.first() {
                         let ty = hlv_lltype(base);
-                        let is_bytearray = ty.as_ref().is_some_and(|t| {
-                            *t == *crate::translator::rtyper::lltypesystem::rbytearray::BYTEARRAYPTR
+                        let is_string_like = ty.as_ref().is_some_and(|t| {
+                            use crate::translator::rtyper::lltypesystem::{rbytearray, rstr};
+                            *t == *rstr::STRPTR
+                                || *t == *rstr::UNICODEPTR
+                                || *t == *rbytearray::BYTEARRAYPTR
                         });
                         let is_gc_array = matches!(
                             ty,
@@ -3249,7 +3205,7 @@ fn opname_spine_defer_reason_in_graph(
                                         crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Array(_)
                                     )
                         );
-                        if !is_bytearray && !is_gc_array {
+                        if !is_string_like && !is_gc_array {
                             return Some("unsupported_interiorfield");
                         }
                     }
@@ -3258,38 +3214,27 @@ fn opname_spine_defer_reason_in_graph(
                     if let (Some(base), Some(fname_hlv)) = (op.args.first(), op.args.get(1)) {
                         let ll_fname =
                             crate::codewriter::jtransform_opname::field_name_of(fname_hlv);
-                        let is_str_chars = ll_fname == "chars"
-                            && matches!(
-                                hlv_lltype(base).as_ref(),
-                                Some(ty)
-                                    if *ty
-                                        == *crate::translator::rtyper::lltypesystem::rstr::STRPTR
-                                        || *ty
-                                            == *crate::translator::rtyper::lltypesystem::rstr::UNICODEPTR
+                        let is_raw = matches!(
+                            hlv_lltype(base),
+                            Some(LowLevelType::Ptr(p)) if p._gckind() == GcKind::Raw
+                        );
+                        if !is_raw {
+                            return Some("gc_getsubstruct");
+                        }
+                        if has_unspellable_tuple_owner(base) {
+                            return Some("unmapped_struct_field");
+                        }
+                        let field =
+                            crate::codewriter::jtransform_opname::field_descriptor_of_hlvalue(
+                                base,
+                                &ll_fname,
+                                "getsubstruct",
                             );
-                        if !is_str_chars {
-                            let is_raw = matches!(
-                                hlv_lltype(base),
-                                Some(LowLevelType::Ptr(p)) if p._gckind() == GcKind::Raw
-                            );
-                            if !is_raw {
-                                return Some("gc_getsubstruct");
-                            }
-                            if has_unspellable_tuple_owner(base) {
-                                return Some("unmapped_struct_field");
-                            }
-                            let field =
-                                crate::codewriter::jtransform_opname::field_descriptor_of_hlvalue(
-                                    base,
-                                    &ll_fname,
-                                    "getsubstruct",
-                                );
-                            if !crate::codewriter::assembler::has_resolved_field_layout(
-                                callcontrol,
-                                &field,
-                            ) {
-                                return Some("unmapped_struct_field");
-                            }
+                        if !crate::codewriter::assembler::has_resolved_field_layout(
+                            callcontrol,
+                            &field,
+                        ) {
+                            return Some("unmapped_struct_field");
                         }
                     }
                 }
@@ -3539,21 +3484,6 @@ fn opname_spine_defer_reason_in_graph(
                                 }
                                 return Some("oopspec_residual_no_fnaddr");
                             }
-                        }
-                        // `prejit_inline_helpers` puts the body of a marked
-                        // callee into this graph, so a shape that defers the
-                        // callee defers this graph too.
-                        if let Some(callee_rc) = resolved_callee_rc.as_ref()
-                            && let Some(reason) = inlined_callee_defer_reason(
-                                callee_rc,
-                                callcontrol,
-                                config,
-                                rtyper,
-                                subject_paths,
-                                seen_helpers,
-                            )
-                        {
-                            return Some(reason);
                         }
                         // Transitive lowlevel helper callees registered by
                         // `strfind::register_lowlevel_helper_callees` will also
@@ -7361,79 +7291,6 @@ mod opname_spine_prejit_tests {
             ),
             Some("access_directly_callee_not_specialized"),
         );
-    }
-
-    /// A graph that inlines a callee of Spine A goes to Spine A with it.
-    #[test]
-    fn spine_b_defers_the_caller_of_an_inlined_callee_on_spine_a() {
-        use crate::codewriter::call::CallControl;
-        use crate::flowspace::model::{AlwaysInline, GraphKey};
-        use crate::model::{FieldDescriptor, ValueType, VecFieldPart};
-
-        let defer = |hint: AlwaysInline, part: Option<VecFieldPart>, nested: bool| {
-            let callee = marked_int_graph("reads_a_field", true);
-            callee.borrow_mut().func.as_mut().unwrap()._always_inline_ = hint;
-            let wrapper = marked_int_graph("wrapper", true);
-            replace_int_body_with_calls(&wrapper, std::slice::from_ref(&callee));
-            let caller = marked_int_graph("caller", false);
-            replace_int_body_with_calls(
-                &caller,
-                std::slice::from_ref(if nested { &wrapper } else { &callee }),
-            );
-
-            let mut cc = CallControl::new();
-            let mut subject_paths = indexmap::IndexMap::new();
-            for (graph, reads) in [(&callee, true), (&wrapper, false)] {
-                let name = graph.borrow().name.clone();
-                let path = CallPath::from_segments(["m", name.as_str()]);
-                let mut legacy = crate::model::FunctionGraph::new(name.as_str());
-                let entry = legacy.startblock;
-                let base = crate::flowspace::model::Variable::named("x");
-                base.set_concretetype(Some(LowLevelType::Signed));
-                legacy.push_inputarg_var(entry, base.clone());
-                let mut result = base.clone();
-                if reads {
-                    let mut field = FieldDescriptor::new("names", Some("m::Code".to_string()));
-                    if let Some(part) = part {
-                        field = field.with_vec_part(part);
-                    }
-                    result = legacy
-                        .push_op_var(
-                            entry,
-                            OpKind::FieldRead {
-                                base,
-                                field,
-                                ty: ValueType::Int,
-                                pure: false,
-                            },
-                            true,
-                        )
-                        .unwrap();
-                    result.set_concretetype(Some(LowLevelType::Signed));
-                }
-                legacy.set_return(entry, Some(result));
-                cc.register_function_graph(path.clone(), legacy);
-                subject_paths.insert(GraphKey::of(graph), path);
-            }
-            let result = super::opname_spine_defer_reason_in_graph(
-                &caller.borrow(),
-                &cc,
-                &GraphTransformConfig::default(),
-                None,
-                &subject_paths,
-                &mut std::collections::HashSet::new(),
-            );
-            result
-        };
-        let len = Some(VecFieldPart::FatLen);
-        let erased = Some("adapter_erased_vec_part");
-        for nested in [false, true] {
-            assert_eq!(defer(AlwaysInline::True, len, nested), erased, "{nested}");
-            assert_eq!(defer(AlwaysInline::True, None, nested), None, "{nested}");
-            // The call of a callee that only asks for a try stays.
-            assert_eq!(defer(AlwaysInline::Try, len, nested), None, "{nested}");
-            assert_eq!(defer(AlwaysInline::Absent, len, nested), None, "{nested}");
-        }
     }
 
     /// A `lltype::malloc*` that takes the value to store stays on Spine A;

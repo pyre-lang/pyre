@@ -1026,8 +1026,8 @@ impl wire::MarshalBag for PyreMarshalBag {
 
     fn make_int(&self, value: malachite_bigint::BigInt) -> Rooted {
         let value = crate::compiler_bigint_to_rbigint(&value);
-        let obj = if longobject::jit_bigint_to_i64_fits(&value) != 0 {
-            w_int_new(longobject::jit_bigint_to_i64_value(&value))
+        let obj = if majit_rlib::rbigint::jit_bigint_to_i64_fits(&value) != 0 {
+            w_int_new(majit_rlib::rbigint::jit_bigint_to_i64_value(&value))
         } else {
             longobject::w_long_new(value)
         };

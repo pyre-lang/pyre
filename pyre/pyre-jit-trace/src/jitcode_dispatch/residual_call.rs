@@ -203,15 +203,13 @@ fn list_wb_records_before_invalidate<Sym: WalkSym>(
 /// so `CondCallGcWb` on the array.
 ///
 /// Emit the array half only on the Object arm. `list_write_barrier_impl`
-/// Phase L2 barriers `list_gc_ref_items_block` (Object `items`, Ascii
-/// `ascii_items.block`, Bytes `bytes_items.block`) when the block is
-/// non-null and GC-owned. VOID install paths (Empty/Integer) and an
-/// empty Ascii/Bytes list leave that block null.
+/// Phase L2 barriers `list_gc_ref_items_block` (`items` of an Object, Ascii
+/// or Bytes list) when the block is non-null and GC-owned. An Empty list has
+/// no block, and the block of an Integer or Float list holds no references.
 /// `assembler.py` `_write_barrier_fastpath` does `TEST8` at
 /// `base + jit_wb_if_flag_byteofs` with no null check (aarch64
 /// `emit_write_barrier_fastpath_for_base` `LDRB` the same), so a
-/// Getfield of `items` / `ascii_items.block` / `bytes_items.block` that
-/// is not on the Object arm must not be barred.
+/// Getfield of `items` that is not on the Object arm must not be barred.
 fn record_list_and_items_cond_call_gc_wb<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     list_op: OpRef,
@@ -3820,6 +3818,35 @@ pub(crate) fn latch_operator_tail_return<Sym: WalkSym>(
     census_record("OperatorTailReturnLatched");
     if fbw_debug_abort_enabled() {
         eprintln!("[operator-tail-return-latched] tail={}", tail.name());
+    }
+    true
+}
+
+/// Latch the enclosing frames, the immediate caller, and the operator tail
+/// after the dunder has already raised.
+///
+/// `_inline_frame` has dropped, so the session framestack no longer holds
+/// the tail. `convert_and_run_from_pyjitpl` (`blackhole.py`) copies every
+/// frame with `raising_exception` set, so `handle_exception_in_frame` finds
+/// the tail's `catch_exception` and runs the handler. Getattr's handler is
+/// `bh_getattr_except`.
+pub(crate) fn latch_operator_tail_raise<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    caller: &InlineParentFrame,
+    tail: crate::operator_continuation::OperatorTail,
+    receiver: Option<OpRef>,
+) -> bool {
+    let Some(mut image) = prepare_operator_tail_latch(ctx, Some(caller), tail, None, receiver)
+    else {
+        return false;
+    };
+    image.raising_exception = true;
+    FBW_MULTI_FRAME_BLACKHOLE.with(|slot| {
+        *slot.borrow_mut() = Some(image);
+    });
+    census_record("OperatorTailRaiseLatched");
+    if fbw_debug_abort_enabled() {
+        eprintln!("[operator-tail-raise-latched] tail={}", tail.name());
     }
     true
 }
@@ -10458,7 +10485,10 @@ pub(crate) fn record_operator_tail_residual<Sym: WalkSym>(
     value: OpRef,
     receiver: OpRef,
 ) -> Result<OperatorTailResidual, DispatchError> {
-    let call = (tail.tail_call().0, tail.effect_info());
+    let call = (
+        tail.tail_call().expect("the tail has a helper"),
+        tail.effect_info(),
+    );
     record_operator_tail_residual_inner(ctx, op, dst, dst_bank, call, &[value, receiver], None)
 }
 
@@ -10477,6 +10507,26 @@ pub(crate) fn record_operator_tail_except_residual<Sym: WalkSym>(
     record_operator_tail_residual_inner(ctx, op, 0, 'v', call, &[w_func, exc], None)
 }
 
+/// Returning sibling of [`record_operator_tail_except_residual`]: the
+/// handler ([`crate::operator_continuation::OperatorTail::except_call`]) on
+/// `(receiver, exc)` writes `dst`. Getattr's helper may return the answer of
+/// `__getattr__`. Exception guards resume at the handler's own after-call
+/// `-live-`.
+pub(crate) fn record_operator_tail_except_residual_r<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op: &DecodedOp,
+    dst: usize,
+    dst_bank: char,
+    tail: crate::operator_continuation::OperatorTail,
+    receiver: OpRef,
+    exc: OpRef,
+    caller: &InlineParentFrame,
+) -> Result<OperatorTailResidual, DispatchError> {
+    let call = tail.except_call().expect("the level catches exceptions");
+    let after_call = Some((tail, caller));
+    record_operator_tail_residual_inner(ctx, op, dst, dst_bank, call, &[receiver, exc], after_call)
+}
+
 /// One-arg sibling of [`record_operator_tail_residual`]: `bh_len_tail` on the
 /// dunder result (`descroperation.py` `len` after `_len`: `index` then
 /// `_check_len_result`). Exception guards resume at the tail's after-call
@@ -10490,7 +10540,10 @@ pub(crate) fn record_operator_tail_residual_r<Sym: WalkSym>(
     value: OpRef,
     caller: &InlineParentFrame,
 ) -> Result<OperatorTailResidual, DispatchError> {
-    let call = (tail.tail_call().0, tail.effect_info());
+    let call = (
+        tail.tail_call().expect("the tail has a helper"),
+        tail.effect_info(),
+    );
     let after_call = Some((tail, caller));
     record_operator_tail_residual_inner(ctx, op, dst, dst_bank, call, &[value], after_call)
 }
@@ -12879,6 +12932,18 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
                 op.pc
             );
         }
+    }
+
+    // STORE_SLICE walks `runtime_ops::store_slice_values`: the slice object
+    // and `space.setitem` down to the strategy's `setslice`.
+    if ctx.is_authoritative_executor
+        && dst_bank == 'v'
+        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::StoreSlice
+        && let Some(outcome) = try_walker_orthodox_store_slice(ctx, op.pc, &r_args, dst, dst_bank)?
+    {
+        fbw_mark_foriter_body_effect_since_consume();
+        fbw_bump_executed_effect("store_slice_descent");
+        return Ok((outcome, op.next_pc));
     }
 
     // GET_ITER records `W_Range.descr_iter` (`RANGE_ITER_DESCENT`) for

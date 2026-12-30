@@ -5985,42 +5985,10 @@ fn extract_fmt_chain_sees_through_convertvar_on_tuple_and_args_array() {
     assert_eq!(chain.args[0].value.id(), ctx.id());
 }
 
-/// Call-scoped residual `&T` cell the front emits around `Argument::new_*`
-/// (`address.rs` `RAW_SCALAR_SPILL_OWNER`): RawMalloc + ConstInt(0) +
-/// RawStore of `stored`. The caller emits the `new_*` call and RawFree.
-fn push_call_scoped_fmt_arg_spill(
-    graph: &mut crate::model::FunctionGraph,
-    bb: crate::model::BlockId,
-    stored: crate::flowspace::model::Variable,
-) -> crate::flowspace::model::Variable {
-    use crate::model::{OpKind, SpaceOperation, ValueType};
-    let ptr = crate::flowspace::model::Variable::new();
-    graph.block_mut(bb).operations.push(SpaceOperation {
-        result: Some(ptr.clone()),
-        kind: OpKind::raw_malloc(super::super::RAW_SCALAR_SPILL_OWNER, false, None),
-    });
-    let offset = crate::flowspace::model::Variable::new();
-    graph.block_mut(bb).operations.push(SpaceOperation {
-        result: Some(offset.clone()),
-        kind: OpKind::ConstInt(0),
-    });
-    graph.block_mut(bb).operations.push(SpaceOperation {
-        result: None,
-        kind: OpKind::RawStore {
-            base: ptr.clone(),
-            offset,
-            value: stored,
-            item_ty: ValueType::Int,
-            itemsize: 8,
-            is_item_signed: true,
-        },
-    });
-    ptr
-}
-
-/// Function-scope Char-varsize cell (`RAW_SCALAR_CELL_OWNER`) the front
-/// emits for a residual `&T` of a parameter or field.
-fn push_function_scope_fmt_arg_spill(
+/// Char-varsize cell (`RAW_SCALAR_CELL_OWNER`) the front emits for a
+/// residual `&T` of a parameter or field. The caller emits the `new_*`
+/// call and RawFree.
+fn push_fmt_arg_spill(
     graph: &mut crate::model::FunctionGraph,
     bb: crate::model::BlockId,
     stored: crate::flowspace::model::Variable,
@@ -6055,22 +6023,6 @@ fn graph_has_raw_cell_ops(graph: &crate::model::FunctionGraph) -> bool {
 
 fn single_arg_display_fmt_fixture(
     ctx_input_root: Option<&str>,
-) -> (
-    crate::model::FunctionGraph,
-    crate::model::BlockId,
-    crate::model::BlockId,
-    crate::model::BlockId,
-    crate::flowspace::model::Variable,
-    crate::flowspace::model::Variable,
-    crate::flowspace::model::Variable,
-    crate::flowspace::model::Variable,
-) {
-    single_arg_display_fmt_fixture_spill(ctx_input_root, false)
-}
-
-fn single_arg_display_fmt_fixture_spill(
-    ctx_input_root: Option<&str>,
-    char_cell: bool,
 ) -> (
     crate::model::FunctionGraph,
     crate::model::BlockId,
@@ -6134,14 +6086,9 @@ fn single_arg_display_fmt_fixture_spill(
             pure: false,
         },
     });
-    // Residual `&T` spill: FieldRead stored in a per-call `Tuple<i64>`
-    // cell or a function-scope Char-varsize cell; `new_display` receives
-    // the malloc pointer.
-    let spilled = if char_cell {
-        push_function_scope_fmt_arg_spill(&mut graph, b0, arg_ref)
-    } else {
-        push_call_scoped_fmt_arg_spill(&mut graph, b0, arg_ref)
-    };
+    // Residual `&T` spill: FieldRead stored in a Char-varsize cell;
+    // `new_display` receives the malloc pointer.
+    let spilled = push_fmt_arg_spill(&mut graph, b0, arg_ref);
     let new_display = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_display.clone()),
@@ -7034,7 +6981,7 @@ fn single_arg_lower_hex_fmt_graph(
         },
     });
     let new_arg = if spill {
-        push_call_scoped_fmt_arg_spill(&mut graph, b0, arg_ref)
+        push_fmt_arg_spill(&mut graph, b0, arg_ref)
     } else {
         arg_ref
     };
@@ -7248,7 +7195,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_function_scope_cell() {
             pure: false,
         },
     });
-    let spilled = push_function_scope_fmt_arg_spill(&mut graph, b0, arg_ref.clone());
+    let spilled = push_fmt_arg_spill(&mut graph, b0, arg_ref.clone());
     let new_display = crate::flowspace::model::Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_display.clone()),
@@ -7333,7 +7280,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_join_phi_cell() {
             pure: false,
         },
     });
-    let spilled = push_function_scope_fmt_arg_spill(&mut graph, alloc_bb, arg_ref.clone());
+    let spilled = push_fmt_arg_spill(&mut graph, alloc_bb, arg_ref.clone());
 
     let ok_h = crate::flowspace::model::Variable::new();
     graph.block_mut(ok_bb).inputargs = vec![ok_h.clone()];
@@ -7430,7 +7377,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_loop_carried_cell() {
             pure: false,
         },
     });
-    let spilled = push_function_scope_fmt_arg_spill(&mut graph, alloc_bb, arg_ref.clone());
+    let spilled = push_fmt_arg_spill(&mut graph, alloc_bb, arg_ref.clone());
 
     let carried = crate::flowspace::model::Variable::new();
     graph.block_mut(header_bb).inputargs = vec![carried.clone()];
@@ -7481,13 +7428,13 @@ fn peel_call_scoped_fmt_arg_spill_sees_loop_carried_cell() {
 }
 
 #[test]
-fn collapse_fmt_chains_sees_through_function_scope_char_cell() {
+fn collapse_fmt_chains_sees_through_char_cell() {
     use super::collapse_fmt_chains;
 
-    let (mut graph, _, _, _, _, _, _, _) = single_arg_display_fmt_fixture_spill(None, true);
+    let (mut graph, _, _, _, _, _, _, _) = single_arg_display_fmt_fixture(None);
     assert!(
         graph_has_raw_cell_ops(&graph),
-        "fixture must install the function-scope cell"
+        "fixture must install the cell"
     );
     collapse_fmt_chains(&mut graph);
     assert!(
@@ -7526,11 +7473,11 @@ fn collapse_fmt_chains_keeps_spill_when_chain_does_not_collapse() {
             block.operations.iter().any(|op| {
                 matches!(
                     &op.kind,
-                    OpKind::RawMalloc { owner, .. } if owner == super::super::RAW_SCALAR_SPILL_OWNER
+                    OpKind::RawMalloc { owner, .. } if owner == super::super::RAW_SCALAR_CELL_OWNER
                 )
             })
         }),
-        "spill owner Tuple<i64> must remain"
+        "the raw cell must remain"
     );
 }
 
@@ -14072,17 +14019,17 @@ fn result_as_ref_keeps_regular_call_to_core_body() {
     });
 }
 
-/// Tagged Option caller (`view_as_kwargs` pair). The caller keeps one
-/// regular call of the extracted core body
+/// Tagged Option caller (`format_wtf8_repr`: `char::from_u32(code).expect`).
+/// The caller keeps one regular call of the extracted core body
 /// `match self { Some(v) => v, None => <diverging Never call> }`.
 /// That body lowers; its None arm is `RaiseImplicit` and
 /// `remove_assertion_errors` prunes it (`guess_call_kind` regular).
 #[test]
-fn combine_starstarargs_keeps_regular_call_to_core_expect() {
+fn format_wtf8_repr_keeps_regular_call_to_core_expect() {
     let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
-    let caller = crate::test_support::lower_function(llbc, "combine_starstarargs_wrapped")
-        .expect("lower combine_starstarargs_wrapped");
+    let caller = crate::test_support::lower_function(llbc, "format_wtf8_repr")
+        .expect("lower format_wtf8_repr");
     assert_eq!(
         core_option_impl_expect_call_count(&caller),
         1,
@@ -14225,9 +14172,9 @@ fn range_list_length_keeps_regular_call_to_core_result_unwrap() {
 /// `lower_fun_decl` alone already aliases `Arg::<LoadAttr>::get`; the
 /// harvest with its specialization queue is what unique look-inside of
 /// LOAD_ATTR walks (`try_lower_oparg_try_from`).
-#[test]
-fn harvested_execute_load_attr_aliases_arg_get() {
-    let program = harvest_functions(&[], &["execute_load_attr"]);
+fn check_harvested_execute_load_attr_aliases_arg_get(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let harvested = |path: &str| {
         let leaf = path.rsplit("::").next().unwrap_or(path);
         program.functions.iter().any(|func| {
@@ -14398,12 +14345,6 @@ fn eval_cast_int_to_ptr_of_codeobject_is_int_identity() {
     }
 }
 
-/// Harvest `names` of `modules` from the rlib, object and interpreter
-/// artefacts together.
-fn harvest_functions(modules: &[&str], names: &[&str]) -> crate::front::semantic::SemanticProgram {
-    harvest_functions_with(crate::HostStaticAddrs::default(), modules, names)
-}
-
 /// The product's exception carrier: `?` on `PyError` is an exception exit.
 fn interpreter_static_addrs() -> crate::HostStaticAddrs<'static> {
     crate::HostStaticAddrs {
@@ -14418,6 +14359,8 @@ fn interpreter_static_addrs() -> crate::HostStaticAddrs<'static> {
     }
 }
 
+/// Harvest `names` of `modules` from the rlib, object and interpreter
+/// artefacts together.
 fn harvest_functions_with(
     static_addrs: crate::HostStaticAddrs<'_>,
     modules: &[&str],
@@ -14457,25 +14400,12 @@ fn harvested_callcontrol(
 /// The portal calls `bytecode_only_trace` inside its exception handler, and
 /// `BaseInliner.inline_once` splices it there only when each operation that
 /// raises has an exception exit of its own.
-#[test]
-fn bytecode_only_trace_raises_only_through_its_exception_exits() {
-    // `run_trace_func` raises through an exit only when `PyError` is declared
-    // as the exception carrier.
-    let static_addrs = interpreter_static_addrs();
-    let program = harvest_functions_with(
-        static_addrs,
-        &["pyframe", "executioncontext"],
-        &[
-            "bytecode_only_trace",
-            "run_trace_func",
-            "gettrace",
-            "get_w_f_trace",
-            "getdebug_data",
-        ],
-    );
+fn check_harvested_bytecode_only_trace_raises_only_through_its_exception_exits(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let _origins =
         crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = harvested_callcontrol(&program);
+    let mut cc = harvested_callcontrol(program);
     crate::local_crates::with_local_crate_root("pyre_interpreter", || {
         for func in &program.functions {
             let (Some(graph), Some(owner)) =
@@ -14514,15 +14444,20 @@ fn bytecode_only_trace_raises_only_through_its_exception_exits() {
 /// Interpreter helpers harvested once and checked by the functions it calls.
 #[test]
 fn harvested_helper_graphs() {
-    let program = harvest_functions(
+    // `run_trace_func` raises through an exit only when `PyError` is declared
+    // as the exception carrier.
+    let program = harvest_functions_with(
+        interpreter_static_addrs(),
         &[
             "call",
             "dictmultiobject",
             "eval",
             "executioncontext",
             "pyframe",
+            "pyopcode",
         ],
         &[
+            "bytecode_only_trace",
             "cached_root_raw",
             "charge_recursive_frame",
             "dispatch_frame",
@@ -14530,6 +14465,10 @@ fn harvested_helper_graphs() {
             "enter_recursive_frame",
             "eval_frame_plain_with_resume",
             "execute_frame",
+            "execute_load_attr",
+            "get_w_f_trace",
+            "getdebug_data",
+            "gettrace",
             "index_of",
             "new_malloc_typed",
             "object_key_for_checked",
@@ -14537,6 +14476,8 @@ fn harvested_helper_graphs() {
             "recursion_saved_depth",
             "restore_recursive_frame",
             "root_stack_slot_raw",
+            "run_trace_func",
+            "to_bool",
             "w_dict_delitem_object_strategy_checked",
             "w_module_dict_is_object_strategy",
         ],
@@ -14546,6 +14487,9 @@ fn harvested_helper_graphs() {
     check_harvested_recursion_helpers_are_dont_look_inside(&program);
     check_harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame(&program);
     check_harvested_w_dict_delitem_index_of_keeps_object_key_pointer(&program);
+    check_harvested_execute_load_attr_aliases_arg_get(&program);
+    check_harvested_bytecode_only_trace_raises_only_through_its_exception_exits(&program);
+    check_harvested_to_bool_direct_path_is_the_frame_override(&program);
 }
 
 /// A heap frame stays a GCREF through these look-inside bodies.
@@ -15932,13 +15876,10 @@ fn frame_anchor_live_input_is_the_frame_ref() {
 /// `PyFrame` override.  The census printed in a failure names which
 /// uniqueness miss is live: several owner strings of one StructId, a
 /// missing override row, or a direct path that stayed the trait default.
-#[test]
-fn opcode_step_executor_to_bool_direct_path_is_pyframe_override() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
+fn check_harvested_to_bool_direct_path_is_the_frame_override(
+    program: &crate::front::semantic::SemanticProgram,
+) {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
     let mut owners = std::collections::BTreeSet::new();
     let mut to_bool_override = false;
     let mut to_bool_default = false;
@@ -15958,13 +15899,6 @@ fn opcode_step_executor_to_bool_direct_path_is_pyframe_override() {
             to_bool_default = true;
         }
     }
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["to_bool"],
-    )
-    .expect("build filtered to_bool program");
     let mut ids = Vec::new();
     for owner in &owners {
         let id = program
@@ -15977,9 +15911,9 @@ fn opcode_step_executor_to_bool_direct_path_is_pyframe_override() {
             ids.push(id);
         }
     }
-    let leaf_identities = crate::distinct_struct_identities_by_leaf(&program);
+    let leaf_identities = crate::distinct_struct_identities_by_leaf(program);
     let mut call_control = crate::call::CallControl::new();
-    crate::bind_trait_default_direct_paths(&program, &mut call_control, &leaf_identities);
+    crate::bind_trait_default_direct_paths(program, &mut call_control, &leaf_identities);
     let graph = call_control
         .function_graphs()
         .get(&crate::CallPath::from_segments([

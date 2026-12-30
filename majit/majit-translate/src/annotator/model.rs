@@ -2884,6 +2884,7 @@ impl SomeValue {
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::LongLong2Float
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::NonConstant
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::AssertNotNone
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::RecordExactValue
                     ) {
                         return entry
                             .compute_result_annotation(bk.as_ref(), &args_s_opt, &kwds_s)

@@ -15186,10 +15186,10 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                         "can't convert negative int to unsigned",
                     ));
                 }
-                if pyre_object::longobject::jit_bigint_to_u64_fits(big) == 0 {
+                if majit_rlib::rbigint::jit_bigint_to_u64_fits(big) == 0 {
                     return Err(crate::PyError::overflow_error("int too big to convert"));
                 }
-                return Ok(pyre_object::longobject::jit_bigint_to_u64_value(big));
+                return Ok(majit_rlib::rbigint::jit_bigint_to_u64_value(big));
             }
             Err(crate::PyError::type_error("an integer is required"))
         }

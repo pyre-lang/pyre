@@ -882,7 +882,7 @@ pub(crate) fn walk_check_signal_action_roots(visitor: &mut dyn FnMut(&mut majit_
 /// action, matching `space.check_signal_action` rather than registering a
 /// duplicate periodic action.
 pub fn install_signal_handling(ec: &mut ExecutionContext) {
-    if ec.check_signal_action.is_some() {
+    if !ec.check_signal_action.is_null() {
         return;
     }
     let action_addr = *CHECK_SIGNAL_ACTION.get_or_init(|| {
@@ -931,9 +931,7 @@ pub fn install_signal_handling(ec: &mut ExecutionContext) {
         }
         action as *mut CheckSignalAction as usize
     });
-    let action = action_addr as *mut CheckSignalAction;
-    let async_ptr: *mut dyn AsyncActionOps = action;
-    ec.check_signal_action = Some(async_ptr);
+    ec.check_signal_action = action_addr as *mut CheckSignalAction;
 }
 
 /// _signal module — PyPy: pypy/module/signal/.
@@ -1983,4 +1981,12 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         crate::__pyre_store!(ns, "CTRL_BREAK_EVENT", pyre_object::w_int_new(1));
     }
     Ok(())
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module__signal__interp_signal.rs"
+    ));
 }

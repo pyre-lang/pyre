@@ -44,6 +44,54 @@ if sys.argv[1:] == ['pressure']:
     sys.exit()
 
 
+if sys.argv[1:] == ['threads']:
+    # One thread stores through C what others take the array away from.
+    shared = [0] * 8
+
+    def store():
+        for i in range(20000):
+            m.list_store(shared, i % 8, i)
+
+    def resize():
+        for i in range(20000):
+            shared.append(i)
+            shared.pop()
+            shared.insert(0, i)
+            del shared[:1]
+            shared.reverse()
+            shared[2:4] = (i, i)
+
+    class ListSubclass(list):
+        pass
+
+    # `len` takes no lock, and a copy of the list is made while its array comes and
+    # goes, also into a list whose class has another lock.
+    seen = set()
+
+    def measure():
+        for i in range(20000):
+            seen.add(len(shared))
+            seen.add(len(shared.copy()))
+            seen.add(len([*shared]))
+            empty, short = [], ListSubclass([i])
+            empty[:] = shared
+            short[:] = shared
+            seen.update((len(empty), len(short)))
+            seen.add(len(','.join(map(str, shared)).split(',')))
+
+    errors = []
+    threading.excepthook = errors.append
+    workers = [threading.Thread(target=target) for target in (store, resize, measure) * 2]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    eq('what the threads raised', errors, [])
+    eq('a list several threads wrote', (len(shared), {type(item) for item in shared}), (8, {int}))
+    eq('the lengths other threads saw', seen <= {8, 9, 10}, True)
+    sys.exit()
+
+
 a, b, c = object(), object(), object()
 
 eq('a slot read through its address', m.first_through_address((a, b, c)), a)
@@ -293,40 +341,11 @@ for i in range(6000):
 eq('a loop that unpacks both', (total, third), (42000, 'x'))
 
 
-# One thread stores through C what others take the array away from.
-shared = [0] * 8
-
-
-def store():
-    for i in range(20000):
-        m.list_store(shared, i % 8, i)
-
-
-def resize():
-    for i in range(20000):
-        shared.append(i)
-        shared.pop()
-
-
-# `len` takes no lock, and a copy of the list is made while its array comes and goes.
-seen = set()
-
-
-def measure():
-    for i in range(20000):
-        seen.add(len(shared))
-        seen.add(len(shared.copy()))
-        seen.add(len([*shared]))
-        seen.add(len(','.join(map(str, shared)).split(',')))
-
-
-workers = [threading.Thread(target=target) for target in (store, resize, measure, store, resize, measure)]
-for worker in workers:
-    worker.start()
-for worker in workers:
-    worker.join()
-eq('a list several threads wrote', (len(shared), {type(item) for item in shared}), (8, {int}))
-eq('the lengths other threads saw', seen <= {8, 9, 10}, True)
+# Without the GIL only the locks of the lists keep the threads apart. The JIT
+# is off there: compiled code appends to a list without taking its lock.
+for env in {'PYRE_GIL': '1'}, {'PYRE_GIL': '0', 'PYRE_NO_JIT': '1'}:
+    subprocess.run([sys.executable, '-S', os.path.abspath(__file__), 'threads'],
+                   env={**os.environ, **env}, check=True)
 
 
 def released(name, action):

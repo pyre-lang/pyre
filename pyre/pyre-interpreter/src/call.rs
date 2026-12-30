@@ -2620,19 +2620,10 @@ fn call_function_ex_impl(
     // function in that shape so its AccessDirect copy stays loop-free while
     // still carrying `profile_frame`.  A non-null `self_or_null` is the
     // pre-callable stack slot and prepends as arg0 before the stararg items.
-    let args_arr = if !self_or_null().is_null() {
-        crate::argument::list_from_slice(&[self_or_null()])?
-    } else {
-        pyre_object::object_array::prebuilt_empty_object_array()
-    };
+    let args_arr =
+        crate::argument::call_function_ex_arguments_w(self_or_null(), starargs(), callable())?;
     let args_slot = pyre_object::gc_roots::publish_roots(&[args_arr as PyObjectRef]);
     pyre_object::gc_roots::normalize_roots(args_slot, 1);
-    let args_arr = crate::argument::combine_starargs_wrapped(
-        pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut pyre_object::FixedObjectArray,
-        starargs(),
-        callable(),
-    )?;
-    pyre_object::gc_roots::shadow_stack_set(args_slot, args_arr as PyObjectRef);
 
     // AST tp_init is the one builtin constructor that receives its raw
     // kwargs dict before enforcing string keys. Preserve that narrow
@@ -4118,9 +4109,15 @@ fn rewrite_builtin_keyword_error(
             // `_match_keywords` raises at the first keyword that names a
             // positional argument already filled.
             let filled = sig.posonlyargcount..npos.min(sig.num_argnames());
-            let twice = keyword_names_w.iter().find_map(|&w_name| {
-                keyword_argname_index(sig, w_name).filter(|i| filled.contains(i))
-            });
+            let mut twice = None;
+            for &w_name in keyword_names_w {
+                if let Some(i) = keyword_argname_index(sig, w_name)
+                    && filled.contains(&i)
+                {
+                    twice = Some(i);
+                    break;
+                }
+            }
             let Some(idx) = twice else {
                 return parse_obj_except_arg_err(fname, sig, err);
             };
@@ -5306,9 +5303,10 @@ pub(crate) fn rooted_object_slice(base: usize, len: usize) -> Vec<PyObjectRef> {
 macro_rules! live_slice {
     ($($name:ident @ $base:expr),+ $(,)?) => {
         $(
-            let mut reloaded: Option<Vec<PyObjectRef>> = None;
+            let reloaded: Vec<PyObjectRef>;
             let $name: &[PyObjectRef] = if pyre_object::gc_roots::roots_moved($base, $name) {
-                reloaded.insert($crate::call::rooted_object_slice($base, $name.len()))
+                reloaded = $crate::call::rooted_object_slice($base, $name.len());
+                reloaded.as_slice()
             } else {
                 $name
             };
@@ -6523,7 +6521,7 @@ pub fn pack_varargs(
         } else {
             0
         };
-        // `starargs_newtuple_copy`: the `*args` items are the tuple's own
+        // `args_w[args_left:]`: the `*args` items are the tuple's own
         // `newlist_clear` block, then `wraptuple`.
         let block = unsafe { crate::baseobjspace::tuple_ll_newlist(extra_len as i64) };
         if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
@@ -8313,7 +8311,7 @@ pub fn mangle(name: &str, klass: &str) -> String {
 ///   w_self.hasdict |= w_base.hasdict
 ///   w_self.weakrefable |= w_base.weakrefable
 ///   typeobject.py:1406 w_self.hasuserdel |= w_base.hasuserdel
-unsafe fn copy_flags_from_bases(
+pub(crate) unsafe fn copy_flags_from_bases(
     w_type: pyre_object::PyObjectRef,
     w_bases: pyre_object::PyObjectRef,
 ) {
@@ -8685,7 +8683,28 @@ pub(crate) unsafe fn check_and_find_best_base(
                 continue;
             };
             if !pyre_object::is_type(w_base) {
-                return Err(crate::PyError::type_error("bases must be types"));
+                let got = match crate::typedef::r#type(w_base) {
+                    Some(tp) => crate::baseobjspace::type_fully_qualified_name(tp.as_ptr()),
+                    None => Wtf8Buf::from("object"),
+                };
+                return Err(crate::PyError::type_error(crate::display::wtf8_format!(
+                    "bases must be types; got '",
+                    got,
+                    "'",
+                )));
+            }
+            // [3.15-spec] `find_best_base` refuses every base without
+            // `Py_TPFLAGS_BASETYPE`; `check_and_find_best_base` looks at the
+            // best one alone, and lets a C type extend a C type that lacks the
+            // flag. `cpyext/test_multiple_bases.py`, measured on 3.15t,
+            // requires the `TypeError` in each case.
+            // typedef.py: acceptable = '__new__' in rawdict.
+            // bool and NoneType are not acceptable in Python 3.
+            if !is_acceptable_base_class(w_base) {
+                return Err(crate::PyError::type_error(format!(
+                    "type '{}' is not an acceptable base type",
+                    pyre_object::w_type_get_name(w_base),
+                )));
             }
         }
         let w_bestbase = find_best_base(w_bases)?;
@@ -8694,15 +8713,6 @@ pub(crate) unsafe fn check_and_find_best_base(
             return Err(crate::PyError::type_error(
                 "a new-style class can't have only classic bases".to_string(),
             ));
-        }
-        // typeobject.py:1116-1118: acceptable_as_base_class check.
-        // typedef.py:43: acceptable = '__new__' in rawdict.
-        // bool and NoneType are not acceptable in Python 3.
-        if !is_acceptable_base_class(w_bestbase) {
-            return Err(crate::PyError::type_error(format!(
-                "type '{}' is not an acceptable base type",
-                pyre_object::w_type_get_name(w_bestbase),
-            )));
         }
         // typeobject.py:1122-1128: check layout conflicts
         let best_layout = pyre_object::w_type_get_layout_ptr(w_bestbase);

@@ -1,5 +1,8 @@
-//! Byte layout of `rustpython_compiler_core::bytecode::UnverifiedCodeObject`.
+//! Byte layout of `rustpython_compiler_core::bytecode::UnverifiedCodeObject`
+//! and of `bytecode::CodeObject`.
 //!
+//! `CodeObject` is `repr(transparent)` over `UnverifiedCodeObject`, so each
+//! field has the same offset in both, and the wrapped value is at 0.
 //! Charon's `field_offsets` for this struct stay unresolved (`chosen`
 //! null), so `layout_for_target` records nothing and the heuristic sizes
 //! every `Box<_>` as one word. The real layout is `repr(Rust)`.
@@ -13,22 +16,30 @@ use crate::front::semantic::{ExactFieldMap, ExactLayout};
 
 pub fn exact_layout_for(canonical_name: &str) -> Option<ExactLayout> {
     // `descr.py get_field_descr` / `llmemory.offsetof` read the real
-    // STRUCT. A generic instantiation (`UnverifiedCodeObject<ConstantData>`) is
-    // that same host layout; the bare leaf is not this type.
-    if majit_ir::descr::strip_generic_args(canonical_name).as_ref()
-        != "bytecode::UnverifiedCodeObject"
-    {
-        return None;
-    }
+    // STRUCT. `CodeObject` is `repr(transparent)` over
+    // `UnverifiedCodeObject`, so each field has the same offset in both,
+    // and the wrapped value is at 0. A generic instantiation
+    // (`UnverifiedCodeObject<ConstantData>` / `CodeObject<ConstantData>`)
+    // is that same host layout; the bare leaf is not this type.
+    let stripped = majit_ir::descr::strip_generic_args(canonical_name);
+    let wrapper = match stripped.as_ref() {
+        "bytecode::UnverifiedCodeObject" => false,
+        "bytecode::CodeObject" => true,
+        _ => return None,
+    };
     let word = crate::layout::target_word_size();
     let host_word = std::mem::size_of::<usize>();
-    if word == host_word {
+    let mut layout = if word == host_word {
         Some(host_layout())
     } else if word == 4 && host_word == 8 {
         wasm32_layout()
     } else {
         None
+    }?;
+    if wrapper {
+        layout.field_offsets.insert("__pos_0".to_string(), 0);
     }
+    Some(layout)
 }
 
 fn host_layout() -> ExactLayout {
@@ -231,5 +242,22 @@ mod tests {
             template.field_offsets["localspluskinds"]
         );
         assert!(exact_layout_for("CodeObject<ConstantData>").is_none());
+    }
+
+    #[test]
+    fn codeobject_has_the_layout_of_the_value_it_wraps() {
+        use rustpython_compiler_core::bytecode::CodeObject;
+        let inner = exact_layout_for("bytecode::UnverifiedCodeObject")
+            .expect("native word must record UnverifiedCodeObject");
+        for name in ["bytecode::CodeObject", "bytecode::CodeObject<ConstantData>"] {
+            let Some(layout) = exact_layout_for(name) else {
+                panic!("native word must record CodeObject");
+            };
+            assert_eq!(layout.size, Some(size_of::<CodeObject>() as u64));
+            assert_eq!(layout.field_offsets["__pos_0"], 0);
+            for (field, offset) in &inner.field_offsets {
+                assert_eq!(layout.field_offsets[field], *offset, "{name} {field}");
+            }
+        }
     }
 }

@@ -2569,54 +2569,10 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
         // back to the variant's cached fielddescrs when descr lacks it.
         let canonical_fielddescrs: Vec<majit_ir::DescrRef> =
             varraystruct_visitor_fielddescrs(arraydescr, fielddescrs).to_vec();
-        let mut fo = Vec::new();
-        let mut fs = Vec::new();
-        let mut ft = Vec::new();
-        for fd in &canonical_fielddescrs {
-            let field = fd
-                .as_field_descr()
-                .or_else(|| fd.as_interior_field_descr().map(|ifd| ifd.field_descr()));
-            let (offset, field_size, field_type) = match field {
-                Some(f) => {
-                    let field_type = if f.is_pointer_field() {
-                        majit_ir::Type::Ref
-                    } else if f.is_float_field() {
-                        majit_ir::Type::Float
-                    } else {
-                        f.field_type()
-                    };
-                    (f.offset(), f.field_size(), field_type)
-                }
-                None => (
-                    0,
-                    crate::jitcode::scalar_size(majit_ir::Type::Int),
-                    majit_ir::Type::Int,
-                ),
-            };
-            fo.push(offset);
-            fs.push(field_size);
-            // resume.py setinteriorfield: is_pointer_field / is_float_field.
-            ft.push(match field_type {
-                majit_ir::Type::Float => 2u8,
-                majit_ir::Type::Int => 1u8,
-                _ => 0u8,
-            });
-        }
-        if ft.is_empty() {
-            ft = vec![0u8; canonical_fielddescrs.len()];
-        }
-        let ad = arraydescr.as_array_descr();
-        let fielddescr_count = canonical_fielddescrs.len();
         Some(majit_ir::RdVirtualInfo::VArrayStructInfo {
             arraydescr: arraydescr.clone(),
             size: length,
             fielddescrs: canonical_fielddescrs,
-            fielddescr_indices: (0..fielddescr_count).map(|i| i as u32).collect(),
-            field_types: ft,
-            base_size: ad.map(|a| a.base_size()).unwrap_or(0),
-            item_size: ad.map(|a| a.item_size()).unwrap_or(0),
-            field_offsets: fo,
-            field_sizes: fs,
             fieldnums: Vec::new(),
         })
     }
@@ -3187,11 +3143,11 @@ impl OptContext {
         op: majit_ir::OpRc,
     ) -> OpRef {
         if let Some(opt) = optimizer.as_deref_mut() {
-            if let Err(crate::optimize::InvalidLoop(reason)) = opt.send_extra_operation_after(
-                self.optstring_idx.unwrap_or(self.current_pass_idx),
-                &op,
-                self,
-            ) {
+            let after_idx = self.optstring_idx.unwrap_or(self.current_pass_idx);
+            opt.note_pass_emit_extra(after_idx, &op);
+            if let Err(crate::optimize::InvalidLoop(reason)) =
+                opt.send_extra_operation_after(after_idx, &op, self)
+            {
                 self.signal_invalid_loop(reason);
             }
             op.pos().get()
@@ -11581,16 +11537,23 @@ mod rd_virtual_info_builder_tests {
         assert!(vf.field_boxes[1].same_box(&ref_val.get_box_replacement(false)));
 
         let mut builder = RdVirtualInfoBuilder;
-        let Some(majit_ir::RdVirtualInfo::VArrayStructInfo {
-            field_types,
-            fielddescrs,
-            ..
-        }) = builder.visit_varraystruct(&arraydescr, 1, &[], &[int_ifd, ref_ifd])
+        let Some(majit_ir::RdVirtualInfo::VArrayStructInfo { fielddescrs, .. }) =
+            builder.visit_varraystruct(&arraydescr, 1, &[], &[int_ifd, ref_ifd])
         else {
             panic!("expected VArrayStructInfo");
         };
-        assert_eq!(field_types, vec![1u8, 0u8]);
         assert_eq!(fielddescrs.len(), 2);
+        let fd0 = fielddescrs[0]
+            .as_interior_field_descr()
+            .unwrap()
+            .field_descr();
+        let fd1 = fielddescrs[1]
+            .as_interior_field_descr()
+            .unwrap()
+            .field_descr();
+        assert!(!fd0.is_pointer_field());
+        assert!(!fd0.is_float_field());
+        assert!(fd1.is_pointer_field());
         assert_eq!(vf.field_boxes[0].type_(), Type::Int);
         assert_eq!(vf.field_boxes[1].type_(), Type::Ref);
     }

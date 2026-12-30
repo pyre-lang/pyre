@@ -13,9 +13,9 @@
 //! into the caller. `rpython/rlib/rutf8.py` `first_non_ascii_char` is an
 //! `@jit.elidable` loop over the byte string (`ord(s[i]) > 0x7F`), and
 //! `check_ascii` is `first_non_ascii_char(s) < 0`.  The codewriter turns
-//! that call into `call_pure` / `EF_ELIDABLE_*`.  This pass plants the
-//! same shape: one helper graph holds the loop, each call site holds a
-//! call to it plus `lt 0`.
+//! the string helper's call into `call_pure` / `EF_ELIDABLE_*`.  This
+//! pass plants the same shape: one helper graph holds the loop, each
+//! call site holds a call to it plus `lt 0`.
 //!
 //! The helper is a translator-built rich-model graph, the same construction
 //! [`crate::codewriter::minmax::build_ll_minmax_graph`] / [`crate::codewriter::minmax::minmax_path`]
@@ -35,18 +35,22 @@
 //! its extra-effect through `mark_oopspec` because upstream
 //! `LLHelpers.ll_str2unicode` owns `@oopspec`.  `first_non_ascii_char`
 //! owns `@jit.elidable` and no oopspec, so the stamp is `mark_elidable`.
+//! Only the string helper is stamped: its argument is an immutable
+//! RPython string.  The GcArray helper and the Window helper read a
+//! `[u8]` whose bytes can change between two calls with the same
+//! arguments.
 //!
-//! Two helper graphs, one per receiver representation, matching how
+//! Three helper graphs, one per receiver representation, matching how
 //! `ll_min__int` / `ll_min__uint` specialize `ll_*` helpers by bank:
 //! a `String|str|Wtf8::as_bytes` view is a `StringRepr`
-//! (`__strlen` / `__string_byte_getitem`); any other `[u8]` receiver is
-//! a length-prefixed GcArray (`__len` / `ArrayRead`).  Pair-slice
-//! `{ptr,len}` never applies: `rust_slice_item_kind_for_spelling("&[u8]", 8)`
-//! is `None`.
+//! (`__strlen` / `__string_byte_getitem`); a one-word `[u8]` receiver is
+//! a length-prefixed GcArray (`__len` / `ArrayRead`); a two-word
+//! `&[u8]` window is `(ptr, len)` scanned with `raw_load`.
 //!
 //! The rewrite is **fail-safe**: a site whose producer is not a 1-arg
-//! call returns `Err`, the caller leaves the residual call untouched,
-//! and the unregistered `is_ascii` callee keeps the rtyper census Skip.
+//! call (or a 2-arg window call) returns `Err`, the caller leaves the
+//! residual call untouched, and the unregistered `is_ascii` callee
+//! keeps the rtyper census Skip.
 
 use crate::codewriter::call::CallControl;
 use crate::flowspace::model::Variable;
@@ -58,10 +62,20 @@ pub(crate) const LL_FIRST_NON_ASCII_CHAR: &str = "ll_first_non_ascii_char";
 /// Same helper specialized to a `[u8]` GcArray receiver
 /// (`ll_min__int` / `ll_min__uint` bank split).
 pub(crate) const LL_FIRST_NON_ASCII_CHAR_ARRAY: &str = "ll_first_non_ascii_char__u8";
+/// Same helper specialized to a two-word `&[u8]` window (`ptr`, `len`).
+pub(crate) const LL_FIRST_NON_ASCII_CHAR_WINDOW: &str = "ll_first_non_ascii_char__u8_window";
+
+/// How [`build_ll_first_non_ascii_char_graph`] loads length and bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstNonAsciiKind {
+    StringByteView,
+    GcArray,
+    Window,
+}
 
 /// A recognized `<[u8]>::is_ascii(slice)` call site captured during body
 /// lowering.  The post-pass reads the slice operand from the located call's
-/// `args[0]`.
+/// `args[0]` (and `args[1]` when [`Self::window`]).
 #[derive(Clone)]
 pub(crate) struct SliceIsAsciiSite {
     /// The `is_ascii` call result (the `bool`) — locates the producer op.
@@ -70,6 +84,8 @@ pub(crate) struct SliceIsAsciiSite {
     /// base is a `StringRepr`, so the call is to [`LL_FIRST_NON_ASCII_CHAR`]
     /// rather than [`LL_FIRST_NON_ASCII_CHAR_ARRAY`].
     pub string_byte_view: bool,
+    /// True when the receiver is a two-word `&[u8]` window (`ptr`, `len`).
+    pub window: bool,
 }
 
 /// `true` iff `segments` name `<[u8]>::is_ascii`.
@@ -94,46 +110,55 @@ pub(crate) fn is_slice_is_ascii_segments(segments: &[String]) -> bool {
     segments[n - 3] == "slice" && (n < 4 || segments[n - 4] != "index")
 }
 
-/// Mint and register the two `first_non_ascii_char` helper graphs, then
-/// stamp `func._elidable_function_` (`CallControl::mark_elidable`).
+/// Mint and register the `first_non_ascii_char` helper graphs.
+///
+/// Only the string helper is stamped `func._elidable_function_`
+/// (`CallControl::mark_elidable`): its argument is an immutable RPython
+/// string (`rutf8.first_non_ascii_char`). The GcArray helper and the
+/// Window helper read a `[u8]` whose bytes can change between two calls
+/// with the same arguments.
 ///
 /// Called from the translator setup next to the other synthesized-helper
 /// marks (`ll_str2unicode` oopspec), before `find_all_graphs`, so prepass
 /// lookups of the rewritten call sites resolve.
 pub(crate) fn register_first_non_ascii_char_helpers(cc: &mut CallControl) {
-    for (name, string_byte_view) in [
-        (LL_FIRST_NON_ASCII_CHAR, true),
-        (LL_FIRST_NON_ASCII_CHAR_ARRAY, false),
+    for (name, kind) in [
+        (LL_FIRST_NON_ASCII_CHAR, FirstNonAsciiKind::StringByteView),
+        (LL_FIRST_NON_ASCII_CHAR_ARRAY, FirstNonAsciiKind::GcArray),
+        (LL_FIRST_NON_ASCII_CHAR_WINDOW, FirstNonAsciiKind::Window),
     ] {
         let path = CallPath::from_segments([name]);
         if cc.has_function_graph(&path) {
             continue;
         }
-        let graph =
-            build_ll_first_non_ascii_char_graph(name, string_byte_view).with_return_type("i64");
+        let graph = build_ll_first_non_ascii_char_graph(name, kind).with_return_type("i64");
         cc.register_function_graph(path.clone(), graph);
-        cc.mark_elidable(path);
+        if kind == FirstNonAsciiKind::StringByteView {
+            cc.mark_elidable(path);
+        }
     }
 }
 
 /// `rutf8.first_non_ascii_char` in the rich model, following
 /// [`crate::codewriter::minmax::build_ll_minmax_graph`]: one argument `s`,
 /// loop `for i in range(len(s))`, return the first `i` with `ord(s[i]) > 0x7F`
-/// or `-1`.
-pub(crate) fn build_ll_first_non_ascii_char_graph(
-    name: &str,
-    string_byte_view: bool,
-) -> FunctionGraph {
+/// or `-1`. A window takes `(ptr, len)` instead of computing length.
+fn build_ll_first_non_ascii_char_graph(name: &str, kind: FirstNonAsciiKind) -> FunctionGraph {
     let mut graph = FunctionGraph::new(name);
     let start = graph.startblock;
 
     let s = graph.alloc_value_var();
     graph.push_inputarg_var(start, s.clone());
+    let s_ty = if kind == FirstNonAsciiKind::Window {
+        ValueType::Int
+    } else {
+        ValueType::Ref(None)
+    };
     graph.push_op_with_result_var(
         start,
         OpKind::Input {
             name: "s".to_string(),
-            ty: ValueType::Ref(None),
+            ty: s_ty,
             class_root: None,
             param: None,
         },
@@ -141,10 +166,28 @@ pub(crate) fn build_ll_first_non_ascii_char_graph(
     );
 
     let n = graph.alloc_value_var();
-    graph.block_mut(start).operations.push(SpaceOperation {
-        result: Some(n.clone()),
-        kind: crate::front::option_variant::slice_len_op(s.clone(), None, string_byte_view),
-    });
+    if kind == FirstNonAsciiKind::Window {
+        graph.push_inputarg_var(start, n.clone());
+        graph.push_op_with_result_var(
+            start,
+            OpKind::Input {
+                name: "n".to_string(),
+                ty: ValueType::Int,
+                class_root: None,
+                param: None,
+            },
+            n.clone(),
+        );
+    } else {
+        graph.block_mut(start).operations.push(SpaceOperation {
+            result: Some(n.clone()),
+            kind: crate::front::option_variant::slice_len_op(
+                s.clone(),
+                None,
+                kind == FirstNonAsciiKind::StringByteView,
+            ),
+        });
+    }
     let i = graph.alloc_value_var();
     graph.block_mut(start).operations.push(SpaceOperation {
         result: Some(i.clone()),
@@ -186,7 +229,7 @@ pub(crate) fn build_ll_first_non_ascii_char_graph(
     let byte = graph.alloc_value_var();
     graph.block_mut(body_bb).operations.push(SpaceOperation {
         result: Some(byte.clone()),
-        kind: byte_at(string_byte_view, s_body.clone(), i_body.clone()),
+        kind: byte_at(kind, s_body.clone(), i_body.clone()),
     });
     let limit = graph.alloc_value_var();
     graph.block_mut(body_bb).operations.push(SpaceOperation {
@@ -242,8 +285,8 @@ pub(crate) fn build_ll_first_non_ascii_char_graph(
 
 /// Rewrite every recorded `<[u8]>::is_ascii` call site into
 /// `first_non_ascii_char(s) < 0`.  Fail-safe: a site whose producer is not
-/// a 1-arg call is left untouched (Skip).  Returns the number of sites
-/// rewritten.
+/// a 1-arg call (or a 2-arg window call) is left untouched (Skip).
+/// Returns the number of sites rewritten.
 pub(crate) fn rewire_slice_is_ascii_call_sites(
     graph: &mut FunctionGraph,
     sites: &[SliceIsAsciiSite],
@@ -282,16 +325,26 @@ fn rewire_one_slice_is_ascii_site(
         .position(|op| op.result.as_ref() == Some(&site.result_var))
         .ok_or_else(|| format!("{name}: slice::is_ascii call op not found in block {a}"))?;
 
-    let slice = match &graph.blocks[a].operations[ci].kind {
-        OpKind::Call { args, .. } if args.len() == 1 => args[0].clone().into_variable(),
+    let helper_args = match &graph.blocks[a].operations[ci].kind {
+        OpKind::Call { args, .. } if site.window && args.len() == 2 => {
+            vec![
+                args[0].clone().into_variable(),
+                args[1].clone().into_variable(),
+            ]
+        }
+        OpKind::Call { args, .. } if !site.window && args.len() == 1 => {
+            vec![args[0].clone().into_variable()]
+        }
         other => {
             return Err(format!(
-                "{name}: slice::is_ascii producer is not a 1-arg call: {other:?}"
+                "{name}: slice::is_ascii producer is not a matching call: {other:?}"
             ));
         }
     };
 
-    let helper = if site.string_byte_view {
+    let helper = if site.window {
+        LL_FIRST_NON_ASCII_CHAR_WINDOW
+    } else if site.string_byte_view {
         LL_FIRST_NON_ASCII_CHAR
     } else {
         LL_FIRST_NON_ASCII_CHAR_ARRAY
@@ -300,7 +353,7 @@ fn rewire_one_slice_is_ascii_site(
     let zero = graph.alloc_value_var();
     graph.blocks[a].operations[ci].kind = OpKind::Call {
         target: CallTarget::function_path([helper]),
-        args: crate::model::call_args(vec![slice]),
+        args: crate::model::call_args(helper_args),
         result_ty: ValueType::Int,
     };
     graph.blocks[a].operations[ci].result = Some(idx.clone());
@@ -326,18 +379,19 @@ fn rewire_one_slice_is_ascii_site(
     Ok(())
 }
 
-fn byte_at(string_byte_view: bool, slice: Variable, index: Variable) -> OpKind {
-    if string_byte_view {
-        // `as_bytes()` aliases the slice to the `StringRepr`; a generic
-        // ArrayRead would address the string object as a GC array.  The
-        // adapter builds `ord(s[i])` from this marker.
-        OpKind::Call {
-            target: CallTarget::function_path(["__string_byte_getitem"]),
-            args: crate::model::call_args(vec![slice, index]),
-            result_ty: ValueType::Int,
+fn byte_at(kind: FirstNonAsciiKind, slice: Variable, index: Variable) -> OpKind {
+    match kind {
+        FirstNonAsciiKind::StringByteView => {
+            // `as_bytes()` aliases the slice to the `StringRepr`; a generic
+            // ArrayRead would address the string object as a GC array.  The
+            // adapter builds `ord(s[i])` from this marker.
+            OpKind::Call {
+                target: CallTarget::function_path(["__string_byte_getitem"]),
+                args: crate::model::call_args(vec![slice, index]),
+                result_ty: ValueType::Int,
+            }
         }
-    } else {
-        OpKind::ArrayRead {
+        FirstNonAsciiKind::GcArray => OpKind::ArrayRead {
             base: slice,
             item_ty: ValueType::Int,
             index,
@@ -347,14 +401,22 @@ fn byte_at(string_byte_view: bool, slice: Variable, index: Variable) -> OpKind {
             gckind: crate::front::typestr::gckind_from_array_type_id(Some("[u8]")),
             pure: false,
             taken_by_address: false,
-        }
+        },
+        FirstNonAsciiKind::Window => OpKind::RawLoad {
+            base: slice,
+            offset: index,
+            item_ty: ValueType::Unsigned,
+            itemsize: 1,
+            is_item_signed: false,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codewriter::call::{AnalysisCache, CallControl};
+    use crate::codewriter::call::{AnalysisCache, CallControl, CallDescriptor};
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
     use crate::model::CallTarget;
     use majit_ir::descr::{ExtraEffect, OopSpecIndex};
     use majit_ir::value::Type;
@@ -427,6 +489,7 @@ mod tests {
         let site = SliceIsAsciiSite {
             result_var: ok.clone(),
             string_byte_view,
+            window: false,
         };
         assert_eq!(rewire_slice_is_ascii_call_sites(&mut g, &[site]), 1);
         (g, ok)
@@ -508,7 +571,10 @@ mod tests {
 
     #[test]
     fn helper_graph_holds_the_scan_loop_on_a_string_byte_view() {
-        let g = build_ll_first_non_ascii_char_graph(LL_FIRST_NON_ASCII_CHAR, true);
+        let g = build_ll_first_non_ascii_char_graph(
+            LL_FIRST_NON_ASCII_CHAR,
+            FirstNonAsciiKind::StringByteView,
+        );
         assert!(
             has_path(&g, "__strlen"),
             "string-byte-view length is __strlen"
@@ -549,7 +615,10 @@ mod tests {
 
     #[test]
     fn helper_graph_holds_the_scan_loop_on_a_u8_gcarray() {
-        let g = build_ll_first_non_ascii_char_graph(LL_FIRST_NON_ASCII_CHAR_ARRAY, false);
+        let g = build_ll_first_non_ascii_char_graph(
+            LL_FIRST_NON_ASCII_CHAR_ARRAY,
+            FirstNonAsciiKind::GcArray,
+        );
         assert!(has_path(&g, "__len"), "GcArray [u8] length is __len");
         assert!(
             g.blocks.iter().any(|block| {
@@ -571,38 +640,91 @@ mod tests {
         assert!(has_loop_back_edge(&g));
     }
 
+    fn helper_calldescr(
+        cc: &CallControl,
+        name: &str,
+        arg_tys: Vec<Type>,
+        arg_vars: Vec<Variable>,
+    ) -> CallDescriptor {
+        let mut cache = AnalysisCache::default();
+        cc.getcalldescr(
+            &SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: CallTarget::function_path([name]),
+                    args: crate::model::call_args(arg_vars),
+                    result_ty: ValueType::Int,
+                },
+            },
+            arg_tys,
+            Type::Int,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+            None,
+        )
+    }
+
     #[test]
     fn helper_call_is_elidable_in_getcalldescr() {
         let mut cc = CallControl::new();
         register_first_non_ascii_char_helpers(&mut cc);
         cc.find_all_graphs_for_tests();
 
-        for name in [LL_FIRST_NON_ASCII_CHAR, LL_FIRST_NON_ASCII_CHAR_ARRAY] {
+        let name = LL_FIRST_NON_ASCII_CHAR;
+        let target = CallTarget::function_path([name]);
+        assert!(
+            cc.is_elidable(&target),
+            "{name} carries func._elidable_function_"
+        );
+        let descriptor = helper_calldescr(&cc, name, vec![Type::Ref], vec![Variable::new()]);
+        assert!(
+            matches!(
+                descriptor.extra_info.extraeffect,
+                ExtraEffect::ElidableCannotRaise
+                    | ExtraEffect::ElidableOrMemoryError
+                    | ExtraEffect::ElidableCanRaise
+            ),
+            "{name} extraeffect was {:?}",
+            descriptor.extra_info.extraeffect
+        );
+    }
+
+    #[test]
+    fn mutable_byte_helper_calls_are_not_elidable() {
+        let mut cc = CallControl::new();
+        register_first_non_ascii_char_helpers(&mut cc);
+        cc.find_all_graphs_for_tests();
+
+        for (name, arg_tys, arg_vars, graph) in [
+            (
+                LL_FIRST_NON_ASCII_CHAR_ARRAY,
+                vec![Type::Ref],
+                vec![Variable::new()],
+                build_ll_first_non_ascii_char_graph(
+                    LL_FIRST_NON_ASCII_CHAR_ARRAY,
+                    FirstNonAsciiKind::GcArray,
+                ),
+            ),
+            (
+                LL_FIRST_NON_ASCII_CHAR_WINDOW,
+                vec![Type::Int, Type::Int],
+                vec![Variable::new(), Variable::new()],
+                build_ll_first_non_ascii_char_graph(
+                    LL_FIRST_NON_ASCII_CHAR_WINDOW,
+                    FirstNonAsciiKind::Window,
+                ),
+            ),
+        ] {
             let target = CallTarget::function_path([name]);
             assert!(
-                cc.is_elidable(&target),
-                "{name} carries func._elidable_function_"
+                !cc.is_elidable(&target),
+                "{name} must not carry func._elidable_function_"
             );
-            let mut cache = AnalysisCache::default();
-            let descriptor = cc.getcalldescr(
-                &SpaceOperation {
-                    result: None,
-                    kind: OpKind::Call {
-                        target: target.clone(),
-                        args: crate::model::call_args(vec![Variable::new()]),
-                        result_ty: ValueType::Int,
-                    },
-                },
-                vec![Type::Ref],
-                Type::Int,
-                OopSpecIndex::None,
-                None,
-                &mut cache,
-                None,
-                None,
-            );
+            let descriptor = helper_calldescr(&cc, name, arg_tys, arg_vars);
             assert!(
-                matches!(
+                !matches!(
                     descriptor.extra_info.extraeffect,
                     ExtraEffect::ElidableCannotRaise
                         | ExtraEffect::ElidableOrMemoryError
@@ -610,6 +732,10 @@ mod tests {
                 ),
                 "{name} extraeffect was {:?}",
                 descriptor.extra_info.extraeffect
+            );
+            assert!(
+                !DefaultJitPolicy::new().look_inside_graph(&graph),
+                "{name} is a residual call: look_inside_graph declines the loop"
             );
         }
     }
@@ -637,6 +763,122 @@ mod tests {
         assert!(!is_slice_is_ascii_segments(&segs(&["is_ascii"])));
     }
 
+    fn residual_is_ascii_window(g: &mut FunctionGraph, ptr: Variable, len: Variable) -> Variable {
+        let a = g.startblock;
+        g.push_op_var(
+            a,
+            OpKind::Call {
+                target: CallTarget::function_path(is_ascii_segments()),
+                args: crate::model::call_args(vec![ptr, len]),
+                result_ty: ValueType::Bool,
+            },
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rewrite_lifts_is_ascii_on_a_u8_window() {
+        let mut g = FunctionGraph::new("test_slice_is_ascii_window");
+        let a = g.startblock;
+        let ptr = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let len = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let ok = residual_is_ascii_window(&mut g, ptr, len);
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(a, b, vec![ok.clone()]);
+        let site = SliceIsAsciiSite {
+            result_var: ok.clone(),
+            string_byte_view: false,
+            window: true,
+        };
+        assert_eq!(rewire_slice_is_ascii_call_sites(&mut g, &[site]), 1);
+        assert!(!has_path(&g, "is_ascii"));
+        assert!(has_path(&g, LL_FIRST_NON_ASCII_CHAR_WINDOW));
+        assert!(!has_path(&g, LL_FIRST_NON_ASCII_CHAR));
+        assert!(!has_path(&g, LL_FIRST_NON_ASCII_CHAR_ARRAY));
+        assert!(has_binop(&g, "lt"));
+        let helper_call = g
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .find(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => segments.last().map(String::as_str) == Some(LL_FIRST_NON_ASCII_CHAR_WINDOW),
+                _ => false,
+            })
+            .expect("window helper call");
+        match &helper_call.kind {
+            OpKind::Call { args, .. } => {
+                assert_eq!(args.len(), 2, "window helper takes ptr and len")
+            }
+            other => panic!("expected Call, got {other:?}"),
+        }
+        let producer = g
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .find(|op| op.result.as_ref() == Some(&ok))
+            .expect("bool result still produced");
+        assert!(
+            matches!(&producer.kind, OpKind::BinOp { op, .. } if op == "lt"),
+            "is_ascii result is idx < 0, got {:?}",
+            producer.kind
+        );
+    }
+
+    #[test]
+    fn helper_graph_holds_the_scan_loop_on_a_u8_window() {
+        let g = build_ll_first_non_ascii_char_graph(
+            LL_FIRST_NON_ASCII_CHAR_WINDOW,
+            FirstNonAsciiKind::Window,
+        );
+        assert_eq!(
+            g.block(g.startblock).inputargs.len(),
+            2,
+            "window helper takes ptr and len"
+        );
+        assert!(
+            g.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::RawLoad {
+                            itemsize: 1,
+                            is_item_signed: false,
+                            ..
+                        }
+                    )
+                })
+            }),
+            "window byte is raw_load of size 1"
+        );
+        assert!(!has_path(&g, "__len"));
+        assert!(!has_path(&g, "__strlen"));
+        assert!(!has_path(&g, "__string_byte_getitem"));
+        assert!(
+            !g.blocks.iter().any(|block| {
+                block
+                    .operations
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::ArrayRead { .. } | OpKind::ArrayLen { .. }))
+            }),
+            "a window does not read a GC array"
+        );
+        assert!(has_binop(&g, "lt"), "loop condition is i < n");
+        assert!(has_binop(&g, "gt"), "byte test is ord(s[i]) > 0x7F");
+        assert!(
+            g.blocks.iter().any(|block| block
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstInt(-1)))),
+            "empty window and miss path return -1"
+        );
+        assert!(has_loop_back_edge(&g));
+    }
+
     #[test]
     fn mismatch_leaves_the_residual() {
         let mut g = FunctionGraph::new("test_slice_is_ascii_mismatch");
@@ -649,6 +891,7 @@ mod tests {
         let site = SliceIsAsciiSite {
             result_var: ok,
             string_byte_view: true,
+            window: false,
         };
         assert_eq!(rewire_slice_is_ascii_call_sites(&mut g, &[site]), 0);
         assert!(

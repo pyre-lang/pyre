@@ -2003,12 +2003,9 @@ pub fn isinstance(obj: PyObjectRef, classinfo: PyObjectRef) -> Result<bool, PyEr
         // `space.lookup(w_klass_or_tuple, "__instancecheck__")`, which
         // is a metaclass-MRO lookup (`lookup_in_type(type(cls), …)`),
         // not `getattr(cls, …)`. The distinction matters for the
-        // weakproxy proxy_typedef_dict row: pyre's `getattr` runs the
-        // `force()` fast path at entry and would dereference the proxy
-        // before the typedef row ever gets a chance to fire. Going
-        // through `lookup_in_type` on `type(classinfo)` keeps the
-        // proxy's typedef wrapper installed via `proxy_typedef_dict`
-        // visible. For a real type object the metaclass is `type`, which
+        // weakproxy proxy_typedef_dict row: `getattr` on the proxy reads the
+        // referent, while `lookup_in_type` on `type(classinfo)` finds the
+        // wrapper `proxy_typedef_dict` installs. For a real type object the metaclass is `type`, which
         // carries an `__instancecheck__` slot, so an ordinary `isinstance(x,
         // C)` takes the descriptor call here rather than the
         // `p_recursive_isinstance_w` fall-through below; that slot is the one
@@ -4871,7 +4868,7 @@ fn iter_setstate_index(state: PyObjectRef) -> Result<i64, PyError> {
     }
     if unsafe { pyre_object::is_long(state) } {
         let big = unsafe { pyre_object::longobject::w_long_get_value(state) };
-        if pyre_object::longobject::jit_bigint_to_i64_fits(big) == 0 {
+        if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) == 0 {
             return Err(PyError::overflow_error(
                 "Python int too large to convert to C ssize_t",
             ));
@@ -6340,10 +6337,64 @@ pub unsafe fn setitem_list_slice(
     } else {
         pyre_object::with_roots!(obj, value => setslice_sequence(value))?
     };
+    // As in `getitem_list`: once threads exist, one call locks, reads the
+    // length, stores, and releases.
+    if pyre_object::gil_ready::gil_ready_word() != 0 {
+        return setslice_locked(obj, start, stop, step, w_other);
+    }
     let len = w_list_len(obj) as i64;
     let (start, _stop, step, slicelength) =
         crate::sliceobject::slice_adjust_indices(start, stop, step, len);
     list_setslice(obj, start, step, slicelength, w_other)
+}
+
+/// The slice arm of `W_ListObject.descr_setitem` once threads exist, as
+/// [`getslice_locked`]. The guards cover both lists: the source can be a list
+/// other threads change too.
+///
+/// # Safety
+/// `obj` and `w_other` must point to valid lists. `start`, `stop` and `step`
+/// are the result of `W_SliceObject.unpack`.
+#[majit_macros::dont_look_inside]
+pub(crate) unsafe fn setslice_locked(
+    obj: PyObjectRef,
+    start: i64,
+    stop: i64,
+    step: i64,
+    w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.publish(&[obj, w_other]);
+    roots.normalize(base, 2);
+    let _list_guards = pyre_object::listobject::lock_lists(roots.get(base), roots.get(base + 1));
+    let len = w_list_len(roots.get(base)) as i64;
+    let (start, _stop, step, slicelength) =
+        crate::sliceobject::slice_adjust_indices(start, stop, step, len);
+    list_setslice(
+        roots.get(base),
+        start,
+        step,
+        slicelength,
+        roots.get(base + 1),
+    )
+}
+
+/// The slice arm of `W_ListObject.descr_delitem` once threads exist, as
+/// [`getslice_locked`].
+///
+/// # Safety
+/// `obj` must point to a valid list. `start`, `stop` and `step` are the
+/// result of `W_SliceObject.unpack`.
+#[majit_macros::dont_look_inside]
+pub(crate) unsafe fn deleteslice_locked(obj: PyObjectRef, start: i64, stop: i64, step: i64) {
+    let roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = roots.base();
+    let obj = roots.pin_root(obj);
+    let _list_guard = pyre_object::listobject::w_list_lock(obj);
+    let len = w_list_len(roots.get(obj_slot)) as i64;
+    let (start, _stop, step, slicelength) =
+        crate::sliceobject::slice_adjust_indices(start, stop, step, len);
+    pyre_object::listobject::w_list_deleteslice(roots.get(obj_slot), start, step, slicelength);
 }
 
 /// `listobject.py descr_setitem`: `W_ListObject(space, space.listview(w_any))`.
@@ -6379,7 +6430,7 @@ fn setslice_sequence(value: PyObjectRef) -> PyResult {
 
 /// `W_ListObject.setslice`: `self.strategy.setslice(self, start, step,
 /// slicelength, w_other)`.
-fn list_setslice(
+pub(crate) fn list_setslice(
     obj: PyObjectRef,
     start: i64,
     step: i64,
@@ -6387,10 +6438,80 @@ fn list_setslice(
     w_other: PyObjectRef,
 ) -> Result<(), PyError> {
     match unsafe { w_list_strategy(obj) } {
+        ListStrategy::Empty | ListStrategy::Size => empty_list_setslice(obj, step, w_other),
+        ListStrategy::SimpleRange | ListStrategy::Range => {
+            range_list_setslice(obj, start, step, slicelength, w_other)
+        }
         ListStrategy::Integer => integer_list_setslice(obj, start, step, slicelength, w_other),
         ListStrategy::Float => float_list_setslice(obj, start, step, slicelength, w_other),
-        _ => list_base_setslice(obj, start, step, slicelength, w_other),
+        ListStrategy::IntOrFloat => {
+            int_or_float_list_setslice(obj, start, step, slicelength, w_other)
+        }
+        ListStrategy::Bytes => bytes_base_setslice(obj, start, step, slicelength, w_other),
+        ListStrategy::Ascii => ascii_base_setslice(obj, start, step, slicelength, w_other),
+        ListStrategy::Object => object_base_setslice(obj, start, step, slicelength, w_other),
+        ListStrategy::CPy => cpy_list_setslice(obj, start, step, slicelength, w_other),
     }
+}
+
+fn extended_slice_size_error(len2: i64, slicelength: i64) -> PyError {
+    PyError::value_error(format!(
+        "attempt to assign sequence of size {len2} to extended slice of size {slicelength}"
+    ))
+}
+
+/// `EmptyListStrategy.setslice`.
+fn empty_list_setslice(obj: PyObjectRef, step: i64, w_other: PyObjectRef) -> Result<(), PyError> {
+    unsafe {
+        if step != 1 {
+            let len2 = w_list_len(w_other) as i64;
+            if len2 == 0 {
+                return Ok(());
+            }
+            return Err(extended_slice_size_error(len2, 0));
+        }
+        pyre_object::listobject::w_list_empty_setslice(obj, w_other);
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    Ok(())
+}
+
+/// `BaseRangeListStrategy.setslice`.
+fn range_list_setslice(
+    mut obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    mut w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    let w_list = pyre_object::with_roots!(obj, w_other => unsafe {
+        pyre_object::listobject::w_list_materialize_range(obj)
+    });
+    if w_list.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    integer_list_setslice(obj, start, step, slicelength, w_other)
+}
+
+/// `CPyListStrategy.setslice`.
+fn cpy_list_setslice(
+    mut obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    mut w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    let w_list = pyre_object::with_roots!(obj, w_other => unsafe {
+        pyre_object::listobject::switch_to_object_strategy(
+            &mut *(obj as *mut pyre_object::listobject::W_ListObject),
+        )
+    });
+    if w_list.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    object_base_setslice(obj, start, step, slicelength, w_other)
 }
 
 /// `IntegerListStrategy.setslice`.
@@ -6415,7 +6536,7 @@ fn integer_list_setslice(
                 if pyre_object::with_roots!(obj, w_other => {
                     pyre_object::listobject::integer_to_int_or_float(obj)
                 }) {
-                    return list_base_setslice(obj, start, step, slicelength, w_other);
+                    return int_or_float_list_setslice(obj, start, step, slicelength, w_other);
                 }
                 if pyre_object::gc_hook::gc_alloc_failed_pending() {
                     return Err(crate::runtime_ops::fetch_memory_error());
@@ -6443,7 +6564,7 @@ fn float_list_setslice(
             if pyre_object::with_roots!(obj, w_other => {
                 pyre_object::listobject::float_to_int_or_float(obj)
             }) {
-                return list_base_setslice(obj, start, step, slicelength, w_other);
+                return int_or_float_list_setslice(obj, start, step, slicelength, w_other);
             }
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
@@ -6453,37 +6574,174 @@ fn float_list_setslice(
     float_base_setslice(obj, start, step, slicelength, w_other)
 }
 
-/// `AbstractUnwrappedStrategy.setslice` as `import_from_mixin` copies it into
-/// one strategy (`_base_setslice`). The loop keeps it a call in a trace. This
-/// copy stores `delta == 0`; a donor of another type, a resize, an error and
-/// `items.reverse()` go to `list_base_setslice`.
+/// `IntOrFloatListStrategy.setslice`.
+fn int_or_float_list_setslice(
+    mut obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    mut w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    unsafe {
+        if matches!(
+            w_list_strategy(w_other),
+            ListStrategy::Integer | ListStrategy::Float
+        ) {
+            let w_longlong = pyre_object::with_roots!(obj, w_other => {
+                pyre_object::listobject::w_list_temporary_longlong_list(w_other)
+            });
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            if !w_longlong.is_null() {
+                w_other = w_longlong;
+            }
+        }
+    }
+    int_or_float_base_setslice(obj, start, step, slicelength, w_other)
+}
+
+/// `AbstractUnwrappedStrategy.setslice`, copied into each strategy the way
+/// `import_from_mixin` does (`_base_setslice` where the strategy overrides
+/// it). The loops keep every copy a call in a trace.
+///
+/// `items` evaluates to what `get` and `set` index; it is read again after
+/// anything that can replace the storage.
 macro_rules! base_setslice {
-    ($name:ident, $strategy:path, $items:ident) => {
+    (
+        $name:ident, $strategy:path, $resize_ge:path,
+        items = |$list:ident| $items:expr,
+        get = |$from:ident, $src:ident| $get:expr,
+        set = |$to:ident, $dst:ident, $value:ident| $set:expr $(,)?
+    ) => {
         pub(crate) fn $name(
-            obj: PyObjectRef,
-            start: i64,
+            mut obj: PyObjectRef,
+            mut start: i64,
             step: i64,
             slicelength: i64,
-            w_other: PyObjectRef,
+            mut w_other: PyObjectRef,
         ) -> Result<(), PyError> {
+            debug_assert!(slicelength >= 0);
             unsafe {
-                let list = obj as *mut pyre_object::listobject::W_ListObject;
-                let other = w_other as *const pyre_object::listobject::W_ListObject;
-                let len2 = slicelength as usize;
-                if (*other).strategy != $strategy
-                    || (*other).$items.len() != len2
-                    || (step < 0 && std::ptr::eq(obj, w_other))
-                {
-                    return list_base_setslice(obj, start, step, slicelength, w_other);
+                if $strategy == ListStrategy::Object {
+                    w_other = pyre_object::with_roots!(obj, w_other => {
+                        pyre_object::listobject::w_list_temporarily_as_objects(w_other)
+                    });
+                    if w_other.is_null() {
+                        return Err(crate::runtime_ops::fetch_memory_error());
+                    }
+                } else if w_list_strategy(w_other) != $strategy && w_list_len(w_other) != 0 {
+                    let w_list = pyre_object::with_roots!(obj, w_other => {
+                        pyre_object::listobject::switch_to_object_strategy(
+                            &mut *(obj as *mut pyre_object::listobject::W_ListObject),
+                        )
+                    });
+                    if w_list.is_null() {
+                        return Err(crate::runtime_ops::fetch_memory_error());
+                    }
+                    return object_base_setslice(obj, start, step, slicelength, w_other);
                 }
-                let other_items = (*other).$items.as_slice().as_ptr();
-                let items = (*list).$items.as_mut_slice().as_mut_ptr();
-                // `start` is not read after the last item, where the addition
-                // may wrap.
-                let mut start = start;
+
+                // `items = self.unerase(w_list.lstorage)`, `oldsize = len(items)`.
+                let list = &*(obj as *const pyre_object::listobject::W_ListObject);
+                let oldsize = list.length_relaxed() as i64;
+                // The test above leaves `w_other` in this strategy or empty.
+                let other = &*(w_other as *const pyre_object::listobject::W_ListObject);
+                let len2 = if other.strategy == $strategy {
+                    other.length_relaxed() as i64
+                } else {
+                    0
+                };
+                if step == 1 {
+                    // Support list resizing for non-extended slices.
+                    let delta = slicelength - len2;
+                    if delta < 0 {
+                        let delta = -delta;
+                        let newsize = oldsize + delta;
+                        pyre_object::with_roots!(obj, w_other => {
+                            $resize_ge(obj, newsize as usize)
+                        });
+                        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                            return Err(crate::runtime_ops::fetch_memory_error());
+                        }
+                        // `items += [self._none_value] * delta` needs no fill:
+                        // this loop and the copy below store every new slot.
+                        let $list = obj as *mut pyre_object::listobject::W_ListObject;
+                        let items = $items;
+                        let lim = start + len2;
+                        let mut i = newsize - 1;
+                        while i >= lim {
+                            let $from = items;
+                            let $src = (i - delta) as usize;
+                            let $value = $get;
+                            let $to = items;
+                            let $dst = i as usize;
+                            $set;
+                            i -= 1;
+                        }
+                    } else if delta > 0 {
+                        // start < 0 is only possible with slicelength == 0
+                        debug_assert!(start >= 0);
+                        pyre_object::with_roots!(obj, w_other => {
+                            pyre_object::listobject::w_list_delslice(
+                                obj,
+                                start as usize,
+                                (start + delta) as usize,
+                            )
+                        });
+                        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                            return Err(crate::runtime_ops::fetch_memory_error());
+                        }
+                    }
+                } else if len2 != slicelength {
+                    // No resize for extended slices.
+                    return Err(extended_slice_size_error(len2, slicelength));
+                }
+
+                if len2 == 0 {
+                    return Ok(());
+                }
+                // At this point both lists have the same type.
+                if std::ptr::eq(obj, w_other) {
+                    if step > 0 {
+                        // Always copy starting from the right to avoid having
+                        // to make a shallow copy in the case where the source
+                        // and destination lists are the same list.
+                        let $list = obj as *mut pyre_object::listobject::W_ListObject;
+                        let items = $items;
+                        let mut i = len2 - 1;
+                        start += i * step;
+                        while i >= 0 {
+                            let $from = items;
+                            let $src = i as usize;
+                            let $value = $get;
+                            let $to = items;
+                            let $dst = start as usize;
+                            $set;
+                            start -= step;
+                            i -= 1;
+                        }
+                    } else {
+                        // other_items is items and step is < 0, therefore
+                        // step == -1: `items.reverse()`.
+                        pyre_object::listobject::w_list_reverse(obj);
+                    }
+                    return Ok(());
+                }
+                let $list = w_other as *mut pyre_object::listobject::W_ListObject;
+                let other_items = $items;
+                let $list = obj as *mut pyre_object::listobject::W_ListObject;
+                let items = $items;
                 let mut i = 0;
-                while i < len2 {
-                    *items.add(start as usize) = *other_items.add(i);
+                while i < len2 as usize {
+                    let $from = other_items;
+                    let $src = i;
+                    let $value = $get;
+                    let $to = items;
+                    let $dst = start as usize;
+                    $set;
+                    // `start` is not read after the last item, where the
+                    // addition may wrap.
                     start = start.wrapping_add(step);
                     i += 1;
                 }
@@ -6493,83 +6751,65 @@ macro_rules! base_setslice {
     };
 }
 
-base_setslice!(integer_base_setslice, ListStrategy::Integer, int_items);
-base_setslice!(float_base_setslice, ListStrategy::Float, float_items);
-
-/// `AbstractUnwrappedStrategy.setslice` for every strategy, with the donor
-/// conversions of `IntOrFloatListStrategy.setslice`. The loop keeps it a call
-/// in a trace.
-pub(crate) fn list_base_setslice(
-    mut obj: PyObjectRef,
-    start: i64,
-    step: i64,
-    slicelength: i64,
-    mut w_other: PyObjectRef,
-) -> Result<(), PyError> {
-    unsafe {
-        // `CPyListStrategy.setslice` switches the receiver to Object first.
-        // Its `setitem` gives back a C reference, whose deallocator could
-        // change the list between two stores.
-        if !pyre_object::with_roots!(obj, w_other => {
-            pyre_object::listobject::take_back_cpy_items(obj)
-        }) {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let len2 = w_list_len(w_other) as i64;
-        if len2 == slicelength {
-            if step < 0 && std::ptr::eq(obj, w_other) {
-                // `other_items is items and step is < 0`: `items.reverse()`.
-                pyre_object::listobject::w_list_reverse(obj);
-                if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                    return Err(crate::runtime_ops::fetch_memory_error());
-                }
-                return Ok(());
-            }
-            if pyre_object::listobject::w_list_setslice_same_length(
-                obj,
-                start,
-                step,
-                slicelength,
-                w_other,
-            ) {
-                return Ok(());
-            }
-        } else if step != 1 {
-            // No resize for extended slices.
-            return Err(PyError::value_error(format!(
-                "attempt to assign sequence of size {len2} to extended slice of size {slicelength}"
-            )));
-        }
-        if step == 1 {
-            return pyre_object::listobject::w_list_setslice(
-                obj,
-                start as usize,
-                (start + slicelength) as usize,
-                w_other,
-            )
-            .map_err(|_| crate::runtime_ops::fetch_memory_error());
-        }
-        let mut i = 0;
-        while i < len2 {
-            // Wrapping an unboxed item allocates, and so does the store when
-            // it switches the strategy of the receiver.
-            let item = pyre_object::with_roots!(obj, w_other => w_list_getitem(w_other, i));
-            let stored = match item {
-                Some(mut item) if !item.is_null() => {
-                    pyre_object::with_roots!(obj, w_other, item => {
-                        w_list_setitem(obj, start + i * step, item)
-                    })
-                }
-                _ => false,
-            };
-            if !stored {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            i += 1;
-        }
-        Ok(())
-    }
-}
+base_setslice!(
+    integer_base_setslice,
+    ListStrategy::Integer,
+    pyre_object::listobject::ll_list_int_resize_ge,
+    items = |list| pyre_object::object_array::typed_items_block_items_base(
+        (*list).items as *mut pyre_object::object_array::TypedItemsBlock
+    ) as *mut i64,
+    get = |items, i| *items.add(i),
+    set = |items, i, item| *items.add(i) = item,
+);
+base_setslice!(
+    float_base_setslice,
+    ListStrategy::Float,
+    pyre_object::listobject::ll_list_float_resize_ge,
+    items = |list| pyre_object::object_array::typed_items_block_items_base(
+        (*list).items as *mut pyre_object::object_array::TypedItemsBlock
+    ) as *mut f64,
+    get = |items, i| *items.add(i),
+    set = |items, i, item| *items.add(i) = item,
+);
+base_setslice!(
+    int_or_float_base_setslice,
+    ListStrategy::IntOrFloat,
+    pyre_object::listobject::ll_list_int_resize_ge,
+    items = |list| pyre_object::object_array::typed_items_block_items_base(
+        (*list).items as *mut pyre_object::object_array::TypedItemsBlock
+    ) as *mut i64,
+    get = |items, i| *items.add(i),
+    set = |items, i, item| *items.add(i) = item,
+);
+base_setslice!(
+    bytes_base_setslice,
+    ListStrategy::Bytes,
+    pyre_object::listobject::ll_list_bytes_resize_ge,
+    items = |list| list,
+    get = |list, i| pyre_object::listobject::ll_list_bytes_getitem_fast(&*list, i),
+    set = |list, i, item| {
+        pyre_object::listobject::ll_list_bytes_setitem_fast(&mut *list, i, item)
+    },
+);
+base_setslice!(
+    ascii_base_setslice,
+    ListStrategy::Ascii,
+    pyre_object::listobject::ll_list_ascii_resize_ge,
+    items = |list| list,
+    get = |list, i| pyre_object::listobject::ll_list_ascii_getitem_fast(&*list, i),
+    set = |list, i, item| {
+        pyre_object::listobject::ll_list_ascii_setitem_fast(&mut *list, i, item)
+    },
+);
+base_setslice!(
+    object_base_setslice,
+    ListStrategy::Object,
+    pyre_object::listobject::ll_list_obj_resize_ge,
+    items = |list| list,
+    get = |list, i| pyre_object::listobject::ll_list_obj_getitem_fast(&*list, i),
+    set =
+        |list, i, item| { pyre_object::listobject::ll_list_obj_setitem_fast(&mut *list, i, item) },
+);
 
 /// Resolve a sequence subscript index (`getindex_w(index, IndexError, descr)`):
 /// honor `__index__`, raise the "indices must be integers or slices" TypeError
@@ -9068,6 +9308,74 @@ pub fn getattr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
     }
 }
 
+/// What `space.getattr` still does when reading `w_name` from `obj` raised
+/// `err`: an AttributeError runs `__getattr__` of `w_type`, and an
+/// AttributeError that leaves gets the receiver and the name. A null
+/// `w_type` means that no hook applies.
+/// `descroperation.py getattr` (`except OperationError` calls
+/// `enrich_attribute_error`, `error.py`) around `_handle_getattribute`
+/// (its `except` runs `__getattr__`).
+pub fn getattr_except(
+    obj: PyObjectRef,
+    w_type: PyObjectRef,
+    w_name: PyObjectRef,
+    mut err: PyError,
+) -> PyResult {
+    let roots = pyre_object::gc_roots::push_roots();
+    let operands = pyre_object::gc_roots::pin_roots(&[obj, w_name, w_type]);
+    let err_base = err.pin(&roots);
+    let w_type = pyre_object::gc_roots::shadow_stack_get(operands + 2);
+    let result = if err.kind == PyErrorKind::AttributeError && !w_type.is_null() {
+        unsafe {
+            instance_getattr_hook_or_err_wtf8(
+                w_type,
+                pyre_object::gc_roots::shadow_stack_get(operands),
+                pyre_object::gc_roots::shadow_stack_get(operands + 1),
+                err,
+            )
+        }
+    } else {
+        err.reload(&roots, err_base);
+        Err(err)
+    };
+    match result {
+        Ok(value) => Ok(value),
+        Err(mut err) => {
+            err.enrich_attribute_error(
+                pyre_object::gc_roots::shadow_stack_get(operands),
+                pyre_object::gc_roots::shadow_stack_get(operands + 1),
+            );
+            Err(err)
+        }
+    }
+}
+
+/// What `space.getattr` still does after `space.get(w_descr, w_obj)` of a
+/// `__getattr__` hook answered `w_impl`: call it with the name, and give an
+/// AttributeError that leaves the receiver and the name.
+/// `descroperation.py get_and_call_function` (`space.call_args(w_impl, args)`)
+/// under `getattr`.
+pub fn getattr_hook_after_get(
+    w_impl: PyObjectRef,
+    obj: PyObjectRef,
+    w_name: PyObjectRef,
+) -> PyResult {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let operands = pyre_object::gc_roots::pin_roots(&[w_impl, obj, w_name]);
+    match crate::call::call_function_impl_result(
+        pyre_object::gc_roots::shadow_stack_get(operands),
+        &[pyre_object::gc_roots::shadow_stack_get(operands + 2)],
+    ) {
+        Ok(value) => Ok(value),
+        Err(err) => getattr_except(
+            pyre_object::gc_roots::shadow_stack_get(operands + 1),
+            pyre_object::PY_NULL,
+            pyre_object::gc_roots::shadow_stack_get(operands + 2),
+            err,
+        ),
+    }
+}
+
 /// `_PyObject_LookupAttr` — the full `space.getattr` protocol for a caller
 /// about to swallow the AttributeError (`hasattr`, `getattr` with a default):
 /// a terminal module miss skips the `__spec__` shadowing diagnosis.
@@ -9334,10 +9642,11 @@ unsafe fn instance_getattr_hook_or_err_wtf8(
     w_type: PyObjectRef,
     obj: PyObjectRef,
     w_name: PyObjectRef,
-    err: PyError,
+    mut err: PyError,
 ) -> PyResult {
-    let _roots = pyre_object::gc_roots::push_roots();
+    let roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[w_type, obj, w_name]);
+    let err_base = err.pin(&roots);
     if let Some(hook) =
         lookup_in_type_where(pyre_object::gc_roots::shadow_stack_get(base), "__getattr__")
     {
@@ -9348,6 +9657,7 @@ unsafe fn instance_getattr_hook_or_err_wtf8(
             &[pyre_object::gc_roots::shadow_stack_get(base + 2)],
         );
     }
+    err.reload(&roots, err_base);
     Err(err)
 }
 
@@ -11790,8 +12100,8 @@ pub fn int_w_allow_conversion(obj: PyObjectRef, allow_conversion: bool) -> Resul
     // OverflowError if the bigint does not fit in a machine word. Fast path.
     if unsafe { pyre_object::pyobject::is_long(obj) } {
         let big = unsafe { pyre_object::longobject::w_long_get_value(obj) };
-        if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-            return Ok(pyre_object::longobject::jit_bigint_to_i64_value(big));
+        if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+            return Ok(majit_rlib::rbigint::jit_bigint_to_i64_value(big));
         }
         return Err(PyError::overflow_error("int too large to convert to int"));
     }
@@ -11811,8 +12121,8 @@ pub fn int_w_allow_conversion(obj: PyObjectRef, allow_conversion: bool) -> Resul
     }
     if unsafe { pyre_object::pyobject::is_long(w_obj) } {
         let big = unsafe { pyre_object::longobject::w_long_get_value(w_obj) };
-        if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-            return Ok(pyre_object::longobject::jit_bigint_to_i64_value(big));
+        if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+            return Ok(majit_rlib::rbigint::jit_bigint_to_i64_value(big));
         }
         return Err(PyError::overflow_error("int too large to convert to int"));
     }
@@ -11861,8 +12171,8 @@ pub fn uint_w(obj: PyObjectRef) -> Result<u64, PyError> {
                 "cannot convert negative integer to unsigned int",
             ));
         }
-        if pyre_object::longobject::jit_bigint_to_u64_fits(big) != 0 {
-            return Ok(pyre_object::longobject::jit_bigint_to_u64_value(big));
+        if majit_rlib::rbigint::jit_bigint_to_u64_fits(big) != 0 {
+            return Ok(majit_rlib::rbigint::jit_bigint_to_u64_value(big));
         }
         return Err(PyError::overflow_error(
             "int too large to convert to unsigned int",
@@ -15662,7 +15972,14 @@ pub unsafe fn validate_c3_mro(
             .any(|other| std::ptr::eq(base, other))
         {
             let name = if is_type_like_w(base) {
-                w_type_get_name(base).to_string()
+                let base = w_tuple_getitem(
+                    pyre_object::gc_roots::shadow_stack_get(bases_slot),
+                    i as i64,
+                )
+                .unwrap_or(base);
+                w_str_get_wtf8(pyre_object::w_type_get_name_obj(base))
+                    .to_string_lossy()
+                    .into_owned()
             } else {
                 "?".to_string()
             };
@@ -15752,15 +16069,21 @@ pub unsafe fn validate_c3_mro(
             // `(L, Base, R)` with `L(Base)` and `R(Base)` the remaining heads
             // are `Base, Base, R, Base`, so the message names `Base, R`.
             let mut seen: Vec<PyObjectRef> = Vec::with_capacity(lists.len());
-            let mut names: Vec<String> = Vec::with_capacity(lists.len());
             for list in &lists {
                 let head = list[0];
                 if seen.iter().any(|&s| std::ptr::eq(s, head)) {
                     continue;
                 }
                 seen.push(head);
+            }
+            let head_slots: Vec<usize> = seen.into_iter().map(pin_slot).collect();
+            let mut names: Vec<String> = Vec::with_capacity(head_slots.len());
+            for slot in head_slots {
+                let head = pyre_object::gc_roots::shadow_stack_get(slot);
                 names.push(if is_type_like_w(head) {
-                    w_type_get_name(head).to_string()
+                    w_str_get_wtf8(pyre_object::w_type_get_name_obj(head))
+                        .to_string_lossy()
+                        .into_owned()
                 } else {
                     "?".to_string()
                 });
@@ -15816,7 +16139,14 @@ pub(crate) unsafe fn compute_mro(w_type: PyObjectRef) -> Vec<PyObjectRef> {
         if let Some(base) = w_tuple_getitem(bases, i as i64)
             && is_type_like_w(base)
         {
-            lists.push(compute_mro(base));
+            // `get_mro` copies the `mro_w` a base has, which the `mro()` of its
+            // metaclass may have chosen.
+            let mro = w_type_get_mro(base);
+            lists.push(if mro.is_null() {
+                compute_mro(base)
+            } else {
+                (*mro).to_vec()
+            });
         }
     }
     let mut bases_list = Vec::with_capacity(n);
@@ -16662,8 +16992,7 @@ pub fn setattr_str(obj: PyObjectRef, name: &str, value: PyObjectRef) -> PyResult
 /// not just this call, but on every later call with the same `(obj,
 /// name)` pair.
 ///
-/// The raise-path decision consults, in order: the weakref-proxy
-/// `force` (identity for a type receiver), the metaclass
+/// The raise-path decision consults, in order: the metaclass
 /// `__setattr__` / `__delattr__` resolution, the metaclass-MRO data
 /// descriptor walk for `name`, and finally `is_heaptype`.  Each input
 /// is frozen once the conditions below hold:
@@ -17812,25 +18141,38 @@ pub(crate) fn raiseattrerror(
     // `_PyObject_GenericSetAttrWithDict` appends the suffix on the store and
     // delete paths, where a receiver with no dict slot could not have held the
     // name, and only when `tp->tp_setattro == PyObject_GenericSetAttr`; a type
-    // with its own `__setattr__` (`setattr_if_not_from_object` is Some) gets
-    // the plain message. A read reports the plain form.
-    let no_dict_suffix = if site != AttrErrorSite::Get && no_dict_slot {
-        let generic_setattro = pyre_object::with_roots!(obj => {
-            match crate::typedef::r#type(obj) {
-                Some(w_type) => unsafe { setattr_if_not_from_object(w_type.as_ptr()) }.is_none(),
-                None => true,
-            }
-        });
-        if generic_setattro {
-            " and no __dict__ for setting new attributes"
-        } else {
-            ""
-        }
+    // with its own `__setattr__` or `__delattr__` gets the plain message. A
+    // read reports the plain form.
+    let has_suffix = site != AttrErrorSite::Get
+        && no_dict_slot
+        && (site == AttrErrorSite::Namespace
+            || pyre_object::with_roots!(obj => has_generic_setattro(obj)));
+    let no_dict_suffix = if has_suffix {
+        " and no __dict__ for setting new attributes"
     } else {
         ""
     };
     let message = format!("{subject} has no attribute '{name}'{no_dict_suffix}");
     PyError::attribute_error_with_context(message, obj, name)
+}
+
+/// `Py_TYPE(obj)->tp_setattro == PyObject_GenericSetAttr`: the type overrides
+/// neither `__setattr__` nor `__delattr__`, the two names that fill the slot.
+fn has_generic_setattro(obj: PyObjectRef) -> bool {
+    let Some(w_type) = crate::typedef::r#type(obj) else {
+        return true;
+    };
+    let w_type = w_type.as_ptr();
+    unsafe {
+        setattr_if_not_from_object(w_type).is_none()
+            && match (
+                lookup_in_type(w_type, "__delattr__"),
+                lookup_in_type(crate::typedef::w_object(), "__delattr__"),
+            ) {
+                (Some(own), Some(default)) => std::ptr::eq(own, default),
+                _ => true,
+            }
+    }
 }
 
 fn missing_attribute_subject(obj: PyObjectRef) -> String {
@@ -18420,16 +18762,16 @@ pub fn call_valuestack(
 
 /// Root the GC children of a `malloc_typed` exception the collector does not
 /// trace. A managed exception is reached through its own pinned slot.
-/// Returns the shadow-stack base and the offset table written back after the
-/// hook. No heap allocation: publishing after a `Vec` would collect before
-/// the children were visible.
+/// Returns whether children were rooted; they start at the shadow-stack
+/// length the caller read before the call. No heap allocation: publishing
+/// after a `Vec` would collect before the children were visible.
 #[majit_macros::dont_look_inside]
-fn pin_unmanaged_exception_children(exc: PyObjectRef) -> Option<(usize, &'static [usize])> {
+fn pin_unmanaged_exception_children(exc: PyObjectRef) -> bool {
     if exc.is_null() || unsafe { !pyre_object::interp_exceptions::is_exception(exc) } {
-        return None;
+        return false;
     }
     if pyre_object::gc_hook::try_gc_owns_object(exc as pyre_object::gc_hook::GCREF) {
-        return None;
+        return false;
     }
     let offsets =
         unsafe { pyre_object::interp_exceptions::exception_unmanaged_gc_ptr_offsets(exc) };
@@ -18444,14 +18786,16 @@ fn pin_unmanaged_exception_children(exc: PyObjectRef) -> Option<(usize, &'static
     }
     let base = pyre_object::gc_roots::publish_roots(&buf[..offsets.len()]);
     pyre_object::gc_roots::normalize_roots(base, offsets.len());
-    Some((base, offsets))
+    true
 }
 
 #[majit_macros::dont_look_inside]
-fn write_unmanaged_exception_children(exc: PyObjectRef, base: usize, offsets: &[usize]) {
+fn write_unmanaged_exception_children(exc: PyObjectRef, base: usize) {
     if exc.is_null() {
         return;
     }
+    let offsets =
+        unsafe { pyre_object::interp_exceptions::exception_unmanaged_gc_ptr_offsets(exc) };
     for index in 0..offsets.len() {
         let offset = offsets[index];
         let live = pyre_object::gc_roots::shadow_stack_get(base + index);
@@ -18618,7 +18962,8 @@ pub fn call_args_and_c_profile_args(
             let traced = if let Some(err) = parked {
                 let mut err = err;
                 let parked_base = err.pin(&roots);
-                let exc_children = pin_unmanaged_exception_children(err.exc_object);
+                let child_base = pyre_object::gc_roots::shadow_stack_len();
+                let children_pinned = pin_unmanaged_exception_children(err.exc_object);
                 let traced = unsafe {
                     (*ec).c_exception_trace(
                         frame_anchor.live(),
@@ -18626,8 +18971,8 @@ pub fn call_args_and_c_profile_args(
                     )
                 };
                 err.reload(&roots, parked_base);
-                if let Some((child_base, offsets)) = exc_children {
-                    write_unmanaged_exception_children(err.exc_object, child_base, offsets);
+                if children_pinned {
+                    write_unmanaged_exception_children(err.exc_object, child_base);
                 }
                 crate::call::set_call_error(err);
                 traced
@@ -20089,7 +20434,7 @@ pub fn float_w(mut obj: PyObjectRef) -> Result<f64, PyError> {
                 // longobject.py `tofloat` — `rbigint.tofloat()` raises
                 // OverflowError "int too large to convert to float" when the
                 // value does not fit a C double.
-                let f = pyre_object::longobject::jit_bigint_to_f64_or_inf(
+                let f = majit_rlib::rbigint::jit_bigint_to_f64_or_inf(
                     pyre_object::longobject::w_long_get_value(obj),
                 );
                 if !f.is_finite() {
@@ -20210,10 +20555,10 @@ pub fn index_c_int_w(obj: PyObjectRef) -> Result<i32, PyError> {
     let value = unsafe {
         if pyre_object::is_long(w_index) {
             let big = pyre_object::w_long_get_value(w_index);
-            if pyre_object::longobject::jit_bigint_to_i64_fits(big) == 0 {
+            if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) == 0 {
                 return Err(too_large());
             }
-            pyre_object::longobject::jit_bigint_to_i64_value(big)
+            majit_rlib::rbigint::jit_bigint_to_i64_value(big)
         } else {
             int_w(w_index)?
         }
@@ -20503,76 +20848,21 @@ fn unpack_length_error(w_iterable: PyObjectRef, expected: usize, got: usize) -> 
     })
 }
 
-/// pypy/interpreter/baseobjspace.py:1159-1163 base default + the
-/// `StdObjSpace` override at `pypy/objspace/std/objspace.py`.
-///
-/// ```python
-/// # baseobjspace.py:1159-1163 (base default)
-/// def view_as_kwargs(self, w_dict):
-///     """ if w_dict is a kwargs-dict, return two lists, one of unwrapped
-///     strings and one of wrapped values. otherwise return (None, None)
-///     """
-///     return (None, None)
-///
-/// # objspace.py (StdObjSpace override)
-/// def view_as_kwargs(self, w_dict):
-///     # ... it never fails for dict subclasses; this emulates CPython's
-///     # behavior which often won't call custom __iter__() or keys()
-///     # methods in dict subclasses.
-///     if isinstance(w_dict, W_DictObject):
-///         return w_dict.view_as_kwargs()
-///     return (None, None)
-///
-/// # dictmultiobject.py (W_DictObject.view_as_kwargs)
-/// def view_as_kwargs(self):
-///     if not self.user_overridden_class:
-///         return self.get_strategy().view_as_kwargs(self)
-///     return None, None
-///
-/// # dictmultiobject.py (kwargs strategy)
-/// def view_as_kwargs(self, w_dict):
-///     d = self.unerase(w_dict.dstorage)
-///     l = len(d)
-///     keys, values = [None] * l, [None] * l
-///     i = 0
-///     for w_key, val in d.iteritems():
-///         keys[i] = w_key
-///         values[i] = val
-///         i += 1
-///     return keys, values
-/// ```
-///
-/// Pyre's `W_DictObject` does not carry the multi-strategy dispatch
-/// (Object/Bytes/Int/Unicode/Kwargs), so the strategy-level
-/// `view_as_kwargs` is open-coded here: walk the entries vector and
-/// require every key to be a unicode string for the fast path to
-/// apply, otherwise return `(None, None)` so callers fall through to
-/// the slow `keys()` iteration arm at `argument.py:121-150`.
-///
-/// `user_overridden_class` (typeobject.py term for "type is exact
-/// dict, not a subclass") corresponds to pyre's `is_dict(w_dict)` —
-/// pyre dict subclasses live as `W_ObjectObject` with a backing
-/// dict (`typedef.rs`'s `dict_descr_new`), so an exact-type check on
-/// the wrapper rules out user subclasses.  Both tuple slots are
-/// `Option` so callers distinguish "no fast path" (None) from "fast
-/// path with zero entries" (Some(empty)).
-pub fn view_as_kwargs(w_dict: PyObjectRef) -> (Option<Vec<PyObjectRef>>, Option<Vec<PyObjectRef>>) {
+/// `objspace.py` `StdObjSpace.view_as_kwargs`. An exact dict dispatches to
+/// `get_strategy().view_as_kwargs(self)`; anything else is `(None, None)`.
+/// The pair is two fixed-size GC arrays. `(null, null)` is `(None, None)`.
+/// An empty dict answers two zero-length arrays, never null.
+pub fn view_as_kwargs(
+    w_dict: PyObjectRef,
+) -> (
+    *mut pyre_object::FixedObjectArray,
+    *mut pyre_object::FixedObjectArray,
+) {
     if w_dict.is_null() || !unsafe { pyre_object::is_any_dict(w_dict) } {
-        return (None, None);
+        return (std::ptr::null_mut(), std::ptr::null_mut());
     }
     // `dictmultiobject.py W_DictMultiObject.view_as_kwargs`:
-    //
-    // ```python
-    // def view_as_kwargs(self):
-    //     return self.get_strategy().view_as_kwargs(self)
-    // ```
-    //
-    // Polymorphic dispatch via `w_dict_get_strategy(obj).view_as_kwargs`:
-    // UnicodeDictStrategy and KwargsDictStrategy override to return
-    // parallel arrays directly (`:1323-1334`, `kwargsdict.py`);
-    // every other strategy returns `(None, None)` from the trait
-    // default (`:568-569`), forcing the slow `keys()` path in
-    // `argument.py:121-150`.
+    // `return self.get_strategy().view_as_kwargs(self)`
     unsafe { pyre_object::dictmultiobject::w_dict_get_strategy(w_dict).view_as_kwargs(w_dict) }
 }
 
@@ -20976,10 +21266,7 @@ pub fn fixedview(
                 }
             }
             let items = pyre_object::with_roots!(w_obj => {
-                pyre_object::listobject::w_list_getitems_fixedsize(
-                    w_obj,
-                    majit_metainterp::jit::we_are_jitted(),
-                )
+                pyre_object::listobject::w_list_getitems_fixedsize(w_obj)
             });
             if items.is_null() {
                 return Err(crate::runtime_ops::fetch_memory_error());
@@ -21028,11 +21315,7 @@ pub fn fixedview_unroll(
                 let _ = majit_metainterp::jit::promote(length);
             }
             let items = pyre_object::with_roots!(w_obj => {
-                pyre_object::listobject::w_list_getitems_unroll(
-                    w_obj,
-                    length,
-                    majit_metainterp::jit::we_are_jitted(),
-                )
+                pyre_object::listobject::w_list_getitems_unroll(w_obj, length)
             });
             if items.is_null() {
                 if pyre_object::gc_hook::gc_alloc_failed_pending() {
@@ -21790,7 +22073,7 @@ fn groupby_step(obj: PyObjectRef) -> Result<(), PyError> {
 
 /// `iterobject.py` `W_FastTupleIterObject.descr_next`.
 ///
-/// Exhaustion clears `seq` and answers null. `shortcut_next` raises
+/// Exhaustion clears `seq` and answers null. `item_or_stop_iteration` raises
 /// `OperationError(space.w_StopIteration, space.w_None)` for that null
 /// (`operation_error_stop_iteration`). A negative cursor and any seq that
 /// is not a `W_TupleObject` take `tuple_iter_descr_next_other`
@@ -22386,7 +22669,7 @@ unsafe fn zip_two_tuple_fast_pyresult(zip_obj: PyObjectRef) -> Option<PyResult> 
 /// exhausted sentinel; it keeps the source list so an in-range
 /// `__setstate__` can revive the iterator.
 ///
-/// The null is the traced result. `shortcut_next` raises
+/// The null is the traced result. `list_iter_shortcut_next` raises
 /// `OperationError(space.w_StopIteration, space.w_None)` for that null
 /// (`operation_error_stop_iteration` / `W_FastListIterObject.descr_next`).
 unsafe fn list_iter_descr_next(obj: PyObjectRef) -> PyObjectRef {
@@ -25173,184 +25456,47 @@ fn operation_error_stop_iteration() -> PyError {
     )
 }
 
-/// `typedef.py use_special_method_shortcut('__next__')` as installed on
-/// builtin iterator types: the type-specific descr, not the generic lookup.
-/// `@try_inline` (`objectmodel.py`) so the backend inliner can fold this
-/// into `next`.
+/// `W_FastListIterObject.descr_next` for `space.next`: a null item is the
+/// exhausted arm, or the allocation that boxes the item failed.
 #[majit_macros::always_inline_try]
-unsafe fn shortcut_next(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, PyError> {
-    if pyre_object::is_list_iter(w_obj) {
-        let item = list_iter_descr_next(w_obj);
-        if item.is_null() {
-            if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            return Err(operation_error_stop_iteration());
+pub(crate) unsafe fn list_iter_shortcut_next(w_obj: PyObjectRef) -> PyResult {
+    let item = list_iter_descr_next(w_obj);
+    if item.is_null() {
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
         }
-        return Ok(Some(item));
+        return Err(operation_error_stop_iteration());
     }
-    if pyre_object::is_list_reverse_iter(w_obj) {
-        return reverse_seq_iter_descr_next(w_obj).map(Some);
+    Ok(item)
+}
+
+/// The `raise OperationError(space.w_StopIteration, space.w_None)` arm of an
+/// iterator body that answers null when it is exhausted.
+#[majit_macros::always_inline_try]
+pub(crate) unsafe fn item_or_stop_iteration(item: PyObjectRef) -> PyResult {
+    if item.is_null() {
+        return Err(operation_error_stop_iteration());
     }
-    if pyre_object::is_tuple_iter(w_obj) {
-        let item = tuple_iter_descr_next(w_obj);
-        if item.is_null() {
-            return Err(operation_error_stop_iteration());
-        }
-        return Ok(Some(item));
-    }
-    if pyre_object::is_str_iter(w_obj) {
-        return fast_unicode_iter_descr_next(w_obj).map(Some);
-    }
-    if is_string_iter(w_obj) {
-        return string_iter_descr_next(w_obj).map(Some);
-    }
-    if is_seq_iter(w_obj) {
-        return seq_iter_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::is_set_iterator(w_obj) {
-        return set_iter_descr_next(w_obj).map(Some);
-    }
-    // Range iterator. `w_range_iter_next` dispatches on the iterator
-    // class once (`functional.py space.next`).
-    if is_range_iter(w_obj) {
-        return match pyre_object::w_range_iter_next(w_obj) {
-            Some(v) => Ok(Some(v)),
-            None => Err(operation_error_stop_iteration()),
-        };
-    }
-    // `functional.py W_LongRangeIterator.descr_next` — bignum-bound
-    // range cursor (`start + index*step`).
-    if pyre_object::is_long_range_iter(w_obj) {
-        return match pyre_object::w_long_range_iter_next(w_obj) {
-            Some(v) => Ok(Some(v)),
-            None => Err(operation_error_stop_iteration()),
-        };
-    }
-    // Generator __next__ — PyPy: generator.py GeneratorIterator.next
-    if pyre_object::generator::is_generator(w_obj) {
-        return generator_next(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_count(w_obj) {
-        return count_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_repeat(w_obj) {
-        return repeat_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_takewhile(w_obj) {
-        return takewhile_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_dropwhile(w_obj) {
-        return dropwhile_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_filterfalse(w_obj) {
-        return filterfalse_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_islice(w_obj) {
-        return islice_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_batched(w_obj) {
-        return batched_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_product(w_obj) {
-        return product_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_combinations(w_obj) {
-        return combinations_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_combinations_with_replacement(w_obj) {
-        return combinations_with_replacement_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_permutations(w_obj) {
-        return permutations_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_groupby(w_obj) {
-        return groupby_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_groupby_iterator(w_obj) {
-        return groupby_iterator_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_tee_iterable(w_obj) {
-        return tee_iterable_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_compress(w_obj) {
-        return compress_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_starmap(w_obj) {
-        return starmap_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_accumulate(w_obj) {
-        return accumulate_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_zip_longest(w_obj) {
-        return zip_longest_next_w(w_obj).map(Some);
-    }
-    if pyre_object::functional::is_filter(w_obj) {
-        return filter_next_w(w_obj).map(Some);
-    }
-    if pyre_object::functional::is_map(w_obj) {
-        return map_next_w(w_obj).map(Some);
-    }
-    if pyre_object::functional::is_zip(w_obj) {
-        return zip_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_pairwise(w_obj) {
-        return pairwise_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_cycle(w_obj) {
-        return cycle_next_w(w_obj).map(Some);
-    }
-    if pyre_object::interp_itertools::is_chain(w_obj) {
-        return chain_next_w(w_obj).map(Some);
-    }
-    if pyre_object::dictmultiobject::is_dict_view_iterator(w_obj) {
-        return dict_iter_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::operation::is_callable_iterator(w_obj) {
-        return callable_iter_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::functional::is_enumerate(w_obj) {
-        return enumerate_descr_next(w_obj).map(Some);
-    }
-    if pyre_object::functional::is_reversed(w_obj) {
-        return reversed_descr_next(w_obj).map(Some);
-    }
-    // `pypy/module/_sre/interp_sre.py W_SRE_Scanner.next_w` —
-    // search from the current position, yielding the match object.
-    if pyre_object::interp_sre::is_sre_scanner(w_obj) {
-        return crate::module::_sre::interp_sre::sre_scanner_next(w_obj).map(Some);
-    }
-    if crate::module::r#struct::is_unpack_iter(w_obj) {
-        return unpack_iter_descr_next(w_obj).map(Some);
-    }
-    if crate::module::_collections::is_deque_iter(w_obj) {
-        return crate::module::_collections::deque_iter_descr_next(w_obj).map(Some);
-    }
-    if crate::module::_collections::is_deque_rev_iter(w_obj) {
-        return crate::module::_collections::deque_rev_iter_descr_next(w_obj).map(Some);
-    }
-    Ok(None)
+    Ok(item)
 }
 
 /// `next(iterator)` — PyPy: space.next(w_iter)
-pub fn next(w_obj: PyObjectRef) -> PyResult {
-    // `use_special_method_shortcut('__next__')` / `call_shortcut`
-    // (`typedef.py`): an exact builtin runs `shortcut_next`.
-    // `_get_unique_interplevel_subclass` installs `shortcut_fallback`
-    // on every user subclass (`user_overridden_class`). `w_obj` is a
-    // livevar across `shortcut_next`.
+pub fn next(mut w_obj: PyObjectRef) -> PyResult {
+    // `descroperation.py next` under `use_special_method_shortcut('__next__')`:
+    // `call_shortcut` is `getattr(self, 'shortcut___next__')(space)`, a slot of
+    // the class table. A user subclass without its own class table shares the
+    // builtin's, so `user_overridden_class` selects the `shortcut_fallback`
+    // that `_get_unique_interplevel_subclass` installs.
     unsafe {
-        if !user_overridden_class(w_obj) {
-            let _roots = pyre_object::gc_roots::push_roots();
-            let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_obj);
-            if let Some(w_res) = shortcut_next(pyre_object::gc_roots::shadow_stack_get(obj_slot))? {
-                return Ok(w_res);
-            }
-            return shortcut_fallback_next(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+        if user_overridden_class(w_obj) {
+            return shortcut_fallback_next(w_obj);
         }
+        let shortcuts = crate::typedef::shortcuts_of(w_obj);
+        if shortcuts.is_null() {
+            return shortcut_fallback_next(w_obj);
+        }
+        pyre_object::with_roots!(w_obj => ((*shortcuts).shortcut_next)(w_obj))
     }
-    shortcut_fallback_next(w_obj)
 }
 
 /// `descroperation.py next`: lookup `__next__` on the type; missing is
@@ -26555,7 +26701,7 @@ pub unsafe fn generator_resume_fast_path(w_obj: PyObjectRef) -> Option<Generator
 }
 
 /// PyPy: GeneratorIterator.next() — equivalent to __next__
-fn generator_next(gen_obj: PyObjectRef) -> PyResult {
+pub(crate) fn generator_next(gen_obj: PyObjectRef) -> PyResult {
     generator_send_ex(gen_obj, w_none())
 }
 
@@ -28723,12 +28869,16 @@ pub(crate) fn list_descr_delitem(obj: PyObjectRef, index: PyObjectRef) -> Result
                 obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
                 unpacked
             };
-            let len = w_list_len(obj) as i64;
-            let (start, _stop, step, slicelength) =
-                crate::sliceobject::slice_adjust_indices(raw_start, raw_stop, step, len);
-            // `W_ListObject.descr_delitem` → `self.deleteslice` for every
-            // slice, including `step == 1`.
-            pyre_object::listobject::w_list_deleteslice(obj, start, step, slicelength);
+            if pyre_object::gil_ready::gil_ready_word() != 0 {
+                deleteslice_locked(obj, raw_start, raw_stop, step);
+            } else {
+                let len = w_list_len(obj) as i64;
+                let (start, _stop, step, slicelength) =
+                    crate::sliceobject::slice_adjust_indices(raw_start, raw_stop, step, len);
+                // `W_ListObject.descr_delitem` → `self.deleteslice` for every
+                // slice, including `step == 1`.
+                pyre_object::listobject::w_list_deleteslice(obj, start, step, slicelength);
+            }
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
@@ -29842,8 +29992,10 @@ mod tests {
             unsafe { pyre_object::object_array::items_block_capacity(items) },
             2
         );
+        // Once `gil_ready` is published the list is read item by item. The
+        // word never returns to 0, so 0 here means it was 0 during the unpack.
         assert!(
-            std::ptr::eq(item(0), item(1)),
+            pyre_object::gil_ready::gil_ready_is_set() || std::ptr::eq(item(0), item(1)),
             "exact-list arm must reuse the storage wrapper"
         );
     }
@@ -30048,25 +30200,70 @@ mod tests {
     }
 
     /// `objspace.py` / `dictmultiobject.py view_as_kwargs`: empty exact
-    /// dict, non-string keys, and a non-dict.
+    /// dict, non-string keys, a non-dict, unicode insertion order, and
+    /// kwargs copies that are not the dict's own storage.
     #[test]
     fn view_as_kwargs_empty_int_key_and_non_dict() {
+        crate::test_hooks::install_hash_hook();
         let empty = pyre_object::dictmultiobject::w_dict_new();
         let (names, values) = view_as_kwargs(empty);
-        assert_eq!(names.as_ref().map(|v| v.len()), Some(0));
-        assert_eq!(values.as_ref().map(|v| v.len()), Some(0));
+        assert!(!names.is_null());
+        assert!(!values.is_null());
+        assert_eq!(unsafe { (*names).len() }, 0);
+        assert_eq!(unsafe { (*values).len() }, 0);
+        assert_ne!(names, values);
 
         unsafe {
             let d = pyre_object::dictmultiobject::w_dict_new();
             pyre_object::dictmultiobject::w_dict_store(d, w_int_new(1), w_int_new(2));
             let (names, values) = view_as_kwargs(d);
-            assert!(names.is_none());
-            assert!(values.is_none());
+            assert!(names.is_null());
+            assert!(values.is_null());
         }
 
         let (names, values) = view_as_kwargs(w_int_new(42));
-        assert!(names.is_none());
-        assert!(values.is_none());
+        assert!(names.is_null());
+        assert!(values.is_null());
+
+        unsafe {
+            let ka = pyre_object::w_str_new("a");
+            let kb = pyre_object::w_str_new("b");
+            let kc = pyre_object::w_str_new("c");
+            let va = w_int_new(1);
+            let vb = w_int_new(2);
+            let vc = w_int_new(3);
+            let d = pyre_object::dictmultiobject::w_dict_new();
+            pyre_object::dictmultiobject::w_dict_store(d, ka, va);
+            pyre_object::dictmultiobject::w_dict_store(d, kb, vb);
+            pyre_object::dictmultiobject::w_dict_store(d, kc, vc);
+            let (names, values) = view_as_kwargs(d);
+            assert_eq!((*names).len(), 3);
+            assert_eq!((*values).len(), 3);
+            assert_eq!((*names).as_slice(), &[ka, kb, kc]);
+            assert_eq!((*values).as_slice(), &[va, vb, vc]);
+
+            pyre_object::dictmultiobject::w_dict_delitem(d, kb);
+            let (names, values) = view_as_kwargs(d);
+            assert_eq!((*names).len(), 2);
+            assert_eq!((*values).len(), 2);
+            assert_eq!((*names).as_slice(), &[ka, kc]);
+            assert_eq!((*values).as_slice(), &[va, vc]);
+
+            let kd = pyre_object::w_str_new("a");
+            let vd = w_int_new(1);
+            let kwargs = pyre_object::dictmultiobject::w_dict_new_kwargs();
+            pyre_object::dictmultiobject::w_dict_store(kwargs, kd, vd);
+            let (names, values) = view_as_kwargs(kwargs);
+            assert_eq!((*names).len(), 1);
+            assert_eq!((*values).len(), 1);
+            assert_eq!((*names).as_slice()[0], kd);
+            assert_eq!((*values).as_slice()[0], vd);
+            (*names).set_ref(0, w_int_new(99));
+            assert_eq!(
+                pyre_object::dictmultiobject::w_dict_lookup(kwargs, kd),
+                Some(vd)
+            );
+        }
     }
 
     /// pypy/interpreter/baseobjspace.py `object_functionstr`
@@ -30578,6 +30775,96 @@ mod tests {
         got.release();
         unsafe {
             assert_eq!(pyre_object::interp_array::w_array_exports(array), 0);
+        }
+    }
+
+    fn setslice(obj: PyObjectRef, start: i64, stop: i64, w_other: PyObjectRef) {
+        assert!(list_setslice(obj, start, 1, stop - start, w_other).is_ok());
+    }
+
+    fn int_list(items: &[i64]) -> PyObjectRef {
+        w_list_new(items.iter().map(|&item| w_int_new(item)).collect())
+    }
+
+    fn list_as_floats(obj: PyObjectRef) -> Vec<f64> {
+        unsafe {
+            (0..w_list_len(obj))
+                .map(|i| {
+                    let item = w_list_getitem(obj, i as i64).unwrap();
+                    if is_float(item) {
+                        w_float_get_value(item)
+                    } else {
+                        w_int_get_value(item) as f64
+                    }
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn setslice_to_empty_zeros_capacity() {
+        // [3.15-spec] `list_ass_slice_lock_held`: `Py_SIZE(a) + d == 0` is `list_clear`.
+        let list = int_list(&[1, 2, 3]);
+        setslice(list, 0, 3, w_list_new(Vec::new()));
+        unsafe {
+            assert_eq!(w_list_strategy(list), ListStrategy::Integer);
+            assert_eq!(w_list_len(list), 0);
+            assert_eq!(pyre_object::listobject::w_list_physical_size(list), Some(0));
+        }
+    }
+
+    /// `delta == 0` leaves the storage alone, the reserved slots included.
+    #[test]
+    fn setslice_of_nothing_keeps_the_reserved_slots() {
+        for (item, strategy) in [
+            (w_int_new(1), ListStrategy::Integer),
+            (w_float_new(1.5), ListStrategy::Float),
+            (w_none(), ListStrategy::Object),
+        ] {
+            let list = w_list_new(vec![item]);
+            setslice(list, 0, 1, w_list_new(Vec::new()));
+            unsafe {
+                assert!(pyre_object::listobject::w_list_resize_hint(list, 20));
+                let reserved = pyre_object::listobject::w_list_physical_size(list);
+                assert!(reserved.is_some_and(|slots| slots >= 20));
+                setslice(list, 0, 0, w_list_new(Vec::new()));
+                assert_eq!(w_list_strategy(list), strategy);
+                assert_eq!(
+                    pyre_object::listobject::w_list_physical_size(list),
+                    reserved
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int_or_float_setslice_accepts_integer_and_float_strategies() {
+        let list = w_list_new(vec![w_int_new(1), w_float_new(4.0)]);
+        setslice(list, 1, 1, int_list(&[2, 3]));
+        assert_eq!(unsafe { w_list_strategy(list) }, ListStrategy::IntOrFloat);
+        assert_eq!(list_as_floats(list), [1.0, 2.0, 3.0, 4.0]);
+        setslice(list, 1, 3, w_list_new(vec![w_float_new(2.5)]));
+        assert_eq!(unsafe { w_list_strategy(list) }, ListStrategy::IntOrFloat);
+        assert_eq!(list_as_floats(list), [1.0, 2.5, 4.0]);
+    }
+
+    /// `list[1:2] = list` on each unwrapped strategy: the resize replaces the
+    /// donor's storage too, and the copy starts from the right.
+    #[test]
+    fn setslice_of_itself_keeps_typed_strategy() {
+        let ints = || vec![w_int_new(1), w_int_new(2), w_int_new(3)];
+        let floats = || vec![w_float_new(1.0), w_float_new(2.0), w_float_new(3.0)];
+        let mixed = || vec![w_int_new(1), w_float_new(2.0), w_int_new(3)];
+        for (items, strategy) in [
+            (ints(), ListStrategy::Integer),
+            (floats(), ListStrategy::Float),
+            (mixed(), ListStrategy::IntOrFloat),
+        ] {
+            let list = w_list_new(items);
+            assert_eq!(unsafe { w_list_strategy(list) }, strategy);
+            setslice(list, 1, 2, list);
+            assert_eq!(unsafe { w_list_strategy(list) }, strategy);
+            assert_eq!(list_as_floats(list), [1.0, 1.0, 2.0, 3.0, 3.0]);
         }
     }
 }

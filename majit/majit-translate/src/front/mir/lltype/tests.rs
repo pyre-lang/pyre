@@ -189,9 +189,9 @@ use crate::front::mir::tests::{
     empty_llbc, fixture_item_meta, fixture_llbc, fixture_span, fixture_ty, gctype_impl_row,
     gctype_trait_decl, graph_ops, i64_field, i64_ty, ident_path, interior_c_struct, interior_i64,
     interior_meta, item_meta_json, kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys,
-    llbc_with_trait_impls, llbc_with_types, llbc_with_types_impls, llbc_with_types_traits,
-    mut_ref_value_field, mut_u8_ty_json, named_adt, opaque_type_decl, option_adt_node,
-    option_adt_node_from_types, option_enum, option_int_arg, option_shared_ref,
+    llbc_with_trait_impls, llbc_with_types, llbc_with_types_funs_globals, llbc_with_types_impls,
+    llbc_with_types_traits, mut_ref_value_field, mut_u8_ty_json, named_adt, opaque_type_decl,
+    option_adt_node, option_adt_node_from_types, option_enum, option_int_arg, option_shared_ref,
     range_contains_fixture, result_adt_node, result_enum, span_json, struct_decl,
     struct_field_json, trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout,
     type_decl_alias, type_decl_c_struct, type_decl_meta, type_decl_struct,
@@ -3380,7 +3380,11 @@ fn opaque_refcell_residual_class_root_is_layout_present_cell_class() {
         "foreign-opaque residual of layout-present RefCell keeps the cell class"
     );
 
-    let harvested = super::collect_foreign_opaque_method_externals(&opaque_llbc, Some(&fields));
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &opaque_llbc,
+        crate::ErrorCarrierSpec::default(),
+        Some(&fields),
+    );
     let row = harvested
         .iter()
         .find(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("new"));
@@ -5266,6 +5270,214 @@ fn flavor_raw_struct_borrow_is_int_banked_with_class_root() {
         crate::model::ConcreteType::GcRef,
         "empty flavor set cannot int-bank at the legacy layer"
     );
+}
+
+/// `rffi.py` `COpaquePtr`: `*mut T` of a `_copaque_` Opaque TypeDecl is
+/// `history.py` `getkind` `'int'`. An external returning it is harvested
+/// with `Int`; an undeclared Opaque pointee is still declined. `&T` /
+/// `&mut T` keep the flavor-raw class-root Ref paint; `get_type_flag`
+/// int-banks every spelling so a `&mut *p` reborrow stays in the int bank.
+#[test]
+fn copaque_foreign_raw_ptr_projects_to_int_and_harvests() {
+    let context_adt = serde_json::json!({
+        "Adt": {"id": 0, "generics": mir_json::no_generics(), "builtin": null}
+    });
+    let other_adt = serde_json::json!({
+        "Adt": {"id": 1, "generics": mir_json::no_generics(), "builtin": null}
+    });
+    let mut_ptr = |adt: &serde_json::Value| serde_json::json!({"RawPtr": [adt, "Mut"]});
+    let shared_ref = serde_json::json!({"Ref": ["Erased", context_adt.clone(), "Shared"]});
+    let mut_ref = serde_json::json!({"Ref": ["Erased", context_adt.clone(), "Mut"]});
+    let context_new = serde_json::json!({
+        "def_id": 0,
+        "item_meta": foreign_meta(&["some_crate", "ssl", "context_new"]),
+        "signature": mir_json::signature(serde_json::json!([]), &mut_ptr(&context_adt)),
+        "body": "Opaque",
+    });
+    let other_new = serde_json::json!({
+        "def_id": 1,
+        "item_meta": foreign_meta(&["some_crate", "ssl", "other_new"]),
+        "signature": mir_json::signature(serde_json::json!([]), &mut_ptr(&other_adt)),
+        "body": "Opaque",
+    });
+    let marker = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "_copaque_Context"]),
+        "global_kind": "NamedConst",
+        "value": {"Value": [1, [{"Str": "some_crate::ssl::Context"}, {"Deduplicated": 1}]]}
+    });
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        vec![
+            opaque_type(0, &["some_crate", "ssl", "Context"]),
+            opaque_type(1, &["some_crate", "ssl", "OtherHandle"]),
+            opaque_type(2, &["some_crate", "other", "Context"]),
+        ],
+        vec![context_new, other_new],
+        vec![marker],
+    );
+    let harvested =
+        crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+    let identity =
+        crate::front::llbc_hints::alloc_flavor_class_intern_key("some_crate::ssl::Context");
+    let sibling =
+        crate::front::llbc_hints::alloc_flavor_class_intern_key("some_crate::other::Context");
+    assert_eq!(
+        harvested,
+        std::collections::HashSet::from([identity.clone()])
+    );
+    assert_ne!(identity, sibling);
+    assert_eq!(
+        crate::front::llbc_hints::harvest_copaque_identities_from_llbcs(std::slice::from_ref(
+            &llbc
+        )),
+        vec![identity.clone()]
+    );
+    let sibling_adt = serde_json::json!({
+        "Adt": {"id": 2, "generics": mir_json::no_generics(), "builtin": null}
+    });
+    assert_eq!(
+        charon_type_value_to_ast_string(&mut_ptr(&context_adt), &llbc, 0),
+        format!("*mut {identity}"),
+        "marked Opaque prints the intern key"
+    );
+    assert_eq!(
+        charon_type_value_to_ast_string(&mut_ptr(&other_adt), &llbc, 0),
+        "*mut OtherHandle",
+        "unmarked Opaque keeps its leaf"
+    );
+    assert_eq!(
+        charon_type_value_to_ast_string(&mut_ptr(&sibling_adt), &llbc, 0),
+        "*mut Context",
+        "unmarked Opaque that shares the leaf Context keeps the leaf"
+    );
+
+    let context_fd = llbc.fn_by_id(0).expect("context_new");
+    let other_fd = llbc.fn_by_id(1).expect("other_new");
+    assert_eq!(
+        tyref_to_value_type(&context_fd.signature.output, &llbc),
+        ValueType::Int,
+        "*mut Context of a _copaque_ Opaque is Int"
+    );
+    assert!(
+        matches!(
+            tyref_to_value_type(&other_fd.signature.output, &llbc),
+            ValueType::Ref(_)
+        ),
+        "undeclared Opaque *mut OtherHandle stays Ref, got {:?}",
+        tyref_to_value_type(&other_fd.signature.output, &llbc)
+    );
+    let shared_ty = TyRef::Other(shared_ref.into());
+    let mut_ty = TyRef::Other(mut_ref.into());
+    assert!(
+        matches!(
+            tyref_to_value_type(&shared_ty, &llbc),
+            ValueType::Ref(Some(ref root)) if root.contains("Context")
+        ),
+        "&Context of a _copaque_ Opaque is Ref(Some(root)), got {:?}",
+        tyref_to_value_type(&shared_ty, &llbc)
+    );
+    assert!(
+        matches!(
+            tyref_to_value_type(&mut_ty, &llbc),
+            ValueType::Ref(Some(ref root)) if root.contains("Context")
+        ),
+        "&mut Context of a _copaque_ Opaque is Ref(Some(root)), got {:?}",
+        tyref_to_value_type(&mut_ty, &llbc)
+    );
+
+    let harvested_rows = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
+    let context_row = harvested_rows
+        .iter()
+        .find(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("context_new"));
+    assert!(
+        context_row.is_some(),
+        "external returning *mut Context is harvested: {harvested_rows:?}"
+    );
+    assert_eq!(
+        context_row.map(|(_, _, result_ty, _)| result_ty),
+        Some(&ValueType::Ref(Some(identity.clone()))),
+        "harvest shell of *mut Context is Ref(Some(intern key))"
+    );
+    assert!(
+        harvested_rows
+            .iter()
+            .all(|(segments, _, _, _)| segments.last().map(String::as_str) != Some("other_new")),
+        "undeclared Opaque *mut OtherHandle is declined: {harvested_rows:?}"
+    );
+
+    let word = crate::layout::target_word_size();
+    let unsigned = (
+        majit_ir::descr::ArrayFlag::Unsigned,
+        majit_ir::value::Type::Int,
+        word,
+    );
+    for spelling in [
+        "*mut some_crate::ssl::Context",
+        &format!("*mut {identity}"),
+        "&some_crate::ssl::Context",
+        "&mut some_crate::ssl::Context",
+    ] {
+        assert_eq!(
+            crate::codewriter::call::get_type_flag(spelling, &harvested),
+            unsigned,
+            "{spelling}"
+        );
+    }
+}
+
+/// A harvested field of `*mut some_crate::ssl::Context` spells the intern
+/// key when the TypeDecl is `_copaque_` (`rffi.py` `COpaquePtr`).
+#[test]
+fn copaque_struct_field_row_spells_intern_key() {
+    let context_adt = serde_json::json!({
+        "Adt": {"id": 0, "generics": mir_json::no_generics(), "builtin": null}
+    });
+    let marker = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "_copaque_Context"]),
+        "global_kind": "NamedConst",
+        "value": {"Value": [1, [{"Str": "some_crate::ssl::Context"}, {"Deduplicated": 1}]]}
+    });
+    let holder = type_decl_struct(
+        1,
+        &["fixture", "W_SSLContext"],
+        vec![named_copy_field(
+            "backend",
+            serde_json::json!({"RawPtr": [context_adt, "Mut"]}),
+        )],
+    );
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        vec![opaque_type(0, &["some_crate", "ssl", "Context"]), holder],
+        vec![],
+        vec![marker],
+    );
+    let harvested =
+        crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+    let identity =
+        crate::front::llbc_hints::alloc_flavor_class_intern_key("some_crate::ssl::Context");
+    let (_, _, fields, _, _, _, _, _) = super::derive_program_metadata(
+        &llbc,
+        &super::harvest_declared_gc_facts(&llbc).gc_struct_ids(),
+        super::no_immutable_fields(),
+        &harvested,
+        &[],
+    );
+    let rows = fields
+        .fields
+        .get("W_SSLContext")
+        .or_else(|| fields.fields.get("fixture::W_SSLContext"))
+        .expect("holder field rows");
+    let backend = rows
+        .iter()
+        .find(|row| row.name == "backend")
+        .unwrap_or_else(|| panic!("backend row in {rows:?}"));
+    assert_eq!(backend.ty, format!("*mut {identity}"));
 }
 
 /// A flavor-raw tagged enum stays a front `Ref` (`rclass.py InstanceRepr`
@@ -8792,33 +9004,6 @@ fn the_two_bricks_agree_on_every_reference_items_base_accessor() {
     assert!(!graph_is_items_block_base_accessor(neighbour_typed));
 }
 
-/// `BytesArray` / `UnicodeArray` methods share `items_block_items_base`
-/// with object lists. The `[PyObject]` call-result narrow must not fire
-/// on those graphs (`SomeString` items, `string_items_elem_ptr_add`).
-#[test]
-fn string_array_graphs_skip_the_object_items_list_narrow() {
-    use super::graph_is_string_items_owner;
-
-    assert!(graph_is_string_items_owner(
-        "pyre_object::bytes_array::<Impl>::push"
-    ));
-    assert!(graph_is_string_items_owner(
-        "pyre_object::bytes_array::<Impl>::set"
-    ));
-    assert!(graph_is_string_items_owner(
-        "pyre_object::unicode_array::<Impl>::set"
-    ));
-    assert!(!graph_is_string_items_owner(
-        "pyre_object::tupleobject::wraptuple"
-    ));
-    assert!(!graph_is_string_items_owner(
-        "pyre_object::listobject::w_list_make_empty"
-    ));
-    assert!(!graph_is_string_items_owner(
-        "pyre_object::my_bytes_array::<Impl>::push"
-    ));
-}
-
 /// Two impls bind the associated type differently. A `TraitImpl` ref
 /// reads that impl's binding; anything else is not unique.
 #[test]
@@ -11610,6 +11795,27 @@ fn payload_tuple_suffix_of_ref_to_raw_storage_keeps_ampersand() {
         payload_tuple_suffix(&scalar, &llbc),
         "<i64>",
         "Tuple intern KEY of &i64 erases scalar &"
+    );
+}
+
+/// The error of an integer conversion that cannot fail is the bare `Never`
+/// type kind. `map_err(|_| ..)` over it still builds a one-item tuple, under
+/// the name the closure body reads.
+#[test]
+fn payload_tuple_suffix_of_never_is_the_shape_the_closure_reads() {
+    let llbc = llbc_with_types("fixture", vec![], vec![]);
+    let never = serde_json::json!({"Value": [7, "Never"]});
+    let args = TyRef::Other(
+        serde_json::json!({
+            "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": [never.clone()]}}
+        })
+        .into(),
+    );
+    let written = payload_tuple_suffix(&TyRef::Other(never.into()), &llbc);
+    assert_eq!(written, "<Never>");
+    assert_eq!(
+        written,
+        super::tyref_closure_args_tuple_suffix(&args, &llbc)
     );
 }
 
@@ -17485,7 +17691,11 @@ fn foreign_payload_enum_associated_fn_is_harvested_as_function_path() {
     // class root so the residual intern's a ClassDef, not a
     // classdef-less `SomeInstance`.
     let llbc = gc_alloc_outcome_from_hook_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     let row = harvested.iter().find(|(segments, _, _, _)| {
         segments == &["GcAllocOutcome".to_string(), "from_hook".to_string()]
     });
@@ -17550,7 +17760,11 @@ fn string_new_opaque_fixture() -> Llbc {
 #[test]
 fn foreign_opaque_string_new_keeps_str_family_root() {
     let llbc = string_new_opaque_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     let row = harvested.iter().find(|(segments, _, _, _)| {
         segments.last().map(String::as_str) == Some("new")
             && segments.iter().any(|s| s == "String" || s == "string")
@@ -17614,7 +17828,11 @@ fn opaque_associated_constructor_fixture() -> Llbc {
 #[test]
 fn foreign_opaque_associated_constructor_is_harvested() {
     let llbc = opaque_associated_constructor_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     let row = harvested.iter().find(|(segments, _, _, _)| {
         segments.last().map(String::as_str) == Some("new") && segments.iter().any(|s| s == "Mutex")
     });
@@ -17632,6 +17850,339 @@ fn foreign_opaque_associated_constructor_is_harvested() {
         result_ty,
         &crate::model::ValueType::Ref(None),
         "opaque constructor residual is classdef-less SomeInstance, got {result_ty:?}"
+    );
+}
+
+fn i64_scalar() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})
+}
+
+fn foreign_free_function_fixture(
+    path: &[&str],
+    generics: Option<serde_json::Value>,
+    body: serde_json::Value,
+) -> Llbc {
+    let i64_ty = i64_scalar();
+    let mut fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": foreign_meta(path),
+        "signature": mir_json::signature(serde_json::json!([i64_ty.clone()]), &i64_ty),
+        "body": body,
+    });
+    if let Some(generics) = generics {
+        fun.as_object_mut()
+            .expect("fun decl object")
+            .insert("generics".to_string(), generics);
+    }
+    let file = mir_json::krate("fixture", serde_json::json!({"fun_decls": [fun]}));
+    Llbc::from_slice(file.to_string().as_bytes())
+        .expect("foreign free function fixture Llbc parses")
+}
+
+fn opaque_free_fn_body() -> serde_json::Value {
+    serde_json::json!("Opaque")
+}
+
+fn unstructured_identity_i64_body() -> serde_json::Value {
+    let ty = i64_scalar();
+    let span = span();
+    mir_json::unstructured(
+        &span,
+        1,
+        serde_json::json!([local(0, None, &ty), local(1, Some("x"), &ty)]),
+        serde_json::json!([mir_json::block(&span, serde_json::json!([]), "Return")]),
+    )
+}
+
+/// Foreign bodyless non-generic free function: `extfunc.py`
+/// `register_external` / `rffi.py` `llexternal` of one symbol.
+#[test]
+fn foreign_opaque_free_function_is_harvested() {
+    let llbc =
+        foreign_free_function_fixture(&["othercrate", "m", "f"], None, opaque_free_fn_body());
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
+    assert_eq!(
+        harvested.len(),
+        1,
+        "one row for othercrate::m::f: {harvested:?}"
+    );
+    let (segments, _, result_ty, _) = &harvested[0];
+    assert_eq!(
+        segments,
+        &["othercrate".to_string(), "m".to_string(), "f".to_string()]
+    );
+    assert_eq!(result_ty, &crate::model::ValueType::Int);
+}
+
+#[test]
+fn foreign_opaque_generic_free_function_is_not_harvested() {
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T", "variance": "Covariant"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    let llbc = foreign_free_function_fixture(
+        &["othercrate", "m", "f"],
+        Some(generics),
+        opaque_free_fn_body(),
+    );
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
+    assert!(
+        harvested.is_empty(),
+        "a generic template has no single symbol: {harvested:?}"
+    );
+}
+
+#[test]
+fn sysroot_opaque_free_function_is_not_harvested() {
+    let llbc = foreign_free_function_fixture(&["core", "m", "f"], None, opaque_free_fn_body());
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
+    assert!(
+        harvested.is_empty(),
+        "core rows are FOREIGN_STDLIB_EXTERNALS: {harvested:?}"
+    );
+}
+
+#[test]
+fn bodyful_foreign_free_function_is_not_harvested() {
+    let llbc = foreign_free_function_fixture(
+        &["othercrate", "m", "f"],
+        None,
+        unstructured_identity_i64_body(),
+    );
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
+    assert!(
+        harvested.is_empty(),
+        "a function with a body is not an Opaque import: {harvested:?}"
+    );
+}
+
+fn harvest_foreign(
+    llbc: &Llbc,
+) -> Vec<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal> {
+    super::collect_foreign_opaque_method_externals(llbc, crate::ErrorCarrierSpec::default(), None)
+}
+
+fn u32_scalar() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}})
+}
+
+fn shared_str_ref() -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Static", {"Adt": {"builtin": "Str", "generics": empty_generics()}}, "Shared"]
+    })
+}
+
+fn generic_t_slice_ref() -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Shared"]
+    })
+}
+
+fn foreign_opaque_free_fn(
+    path: &[&str],
+    inputs: serde_json::Value,
+    output: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+) -> Llbc {
+    let fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": foreign_meta(path),
+        "signature": mir_json::signature(inputs, &output),
+        "body": opaque_free_fn_body(),
+    });
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": type_decls, "fun_decls": [fun]}),
+    );
+    Llbc::from_slice(file.to_string().as_bytes())
+        .expect("foreign opaque free function fixture Llbc parses")
+}
+
+/// `callparse.py` `getrinputs`: `&[u8]` is pointer then length.
+#[test]
+fn foreign_opaque_u8_window_and_u32_is_three_argnames() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "m", "f"],
+        serde_json::json!([window_shared_slice(), u32_scalar()]),
+        i64_scalar(),
+        vec![],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    let names = &harvested[0].1.argnames;
+    assert_eq!(
+        names,
+        &[
+            "arg0".to_string(),
+            "arg0_len".to_string(),
+            "arg1".to_string()
+        ],
+        "window then scalar: {names:?}"
+    );
+}
+
+/// Unsubstituted `&[T]` stays one word (`pair_or_window_fun_inputs`).
+#[test]
+fn foreign_opaque_generic_slice_is_one_argname() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "m", "f"],
+        serde_json::json!([generic_t_slice_ref()]),
+        i64_scalar(),
+        vec![],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    let names = &harvested[0].1.argnames;
+    assert_eq!(names.len(), 1, "generic slice is one word: {names:?}");
+}
+
+/// `&str` is one STR word (`tyref_pair_slice_item_kind` answers None).
+#[test]
+fn foreign_opaque_str_view_arg_keeps_call_site_arity() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "m", "f"],
+        serde_json::json!([shared_str_ref()]),
+        i64_scalar(),
+        vec![],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    let names = &harvested[0].1.argnames;
+    assert_eq!(names.len(), 1, "&str is one STR word: {names:?}");
+}
+
+/// Inherent method `(&self, &[u8])` on an opaque owner: self plus window.
+#[test]
+fn foreign_opaque_method_self_and_u8_window_is_three_argnames() {
+    let item_meta =
+        |name: Vec<serde_json::Value>, is_local: bool| mir_json::item_meta(span(), &name, is_local);
+    let generics = empty_generics();
+    let owner_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics.clone()}
+    });
+    let impl_seg = serde_json::json!({"Impl": {"Ty": {
+        "skip_binder": {"Value": [0, owner_ty.clone()]},
+        "kind": "InherentImplBlock"
+    }}});
+    let owner_decl = opaque_type_decl(0, &["othercrate", "lzma", "Compressor"]);
+    let method = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta(
+            vec![
+                ident("othercrate"),
+                ident("lzma"),
+                impl_seg,
+                ident("compress"),
+            ],
+            false,
+        ),
+        "signature": mir_json::signature(
+            serde_json::json!([
+                {"Ref": ["Erased", owner_ty, "Shared"]},
+                window_shared_slice(),
+            ]),
+            i64_scalar(),
+        ),
+        "body": "Opaque",
+    });
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": [owner_decl], "fun_decls": [method]}),
+    );
+    let llbc = Llbc::from_slice(file.to_string().as_bytes())
+        .expect("opaque method window fixture Llbc parses");
+    let harvested = harvest_foreign(&llbc);
+    let row = harvested
+        .iter()
+        .find(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("compress"));
+    assert!(row.is_some(), "compress must be harvested: {harvested:?}");
+    let names = &row.unwrap().1.argnames;
+    assert_eq!(
+        names.len(),
+        3,
+        "self plus window pointer and length: {names:?}"
+    );
+}
+
+/// `&'static str` result is one STR word (`rstr.py`).
+#[test]
+fn foreign_opaque_static_str_result_is_harvested() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        shared_str_ref(),
+        vec![],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+}
+
+/// `Wtf8Buf` result is rstr `STR` (`is_rstr_str_layout_declaration`).
+#[test]
+fn foreign_opaque_wtf8buf_result_is_harvested() {
+    let wtf8buf = serde_json::json!({
+        "def_id": 0,
+        "item_meta": foreign_meta(&["rustpython_wtf8", "Wtf8Buf"]),
+        "kind": "Opaque",
+    });
+    let wtf8buf_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": empty_generics()}
+    });
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "json", "encode_string"],
+        serde_json::json!([]),
+        wtf8buf_ty,
+        vec![wtf8buf],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+}
+
+/// `&T` of a struct is not a string residual.
+#[test]
+fn foreign_opaque_ref_to_struct_result_is_declined() {
+    let owner = serde_json::json!({
+        "def_id": 0,
+        "item_meta": foreign_meta(&["othercrate", "Owner"]),
+        "kind": {"Struct": [{
+            "name": "n",
+            "ty": {"Scalar": {"Integer": {"Unsigned": "U64"}}},
+            "attr_info": null
+        }]},
+    });
+    let owner_ref = serde_json::json!({
+        "Ref": ["Erased", {"Adt": {"id": 0, "generics": empty_generics()}}, "Shared"]
+    });
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "m", "as_ref"],
+        serde_json::json!([]),
+        owner_ref,
+        vec![owner],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert!(
+        harvested.is_empty(),
+        "&T of a struct stays declined: {harvested:?}"
     );
 }
 
@@ -17737,7 +18288,11 @@ fn hashmap_get_mut_option_mut_i64_fixture() -> Llbc {
 #[test]
 fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
     let llbc = hashmap_get_option_ref_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     let row = harvested.iter().find(|(segments, _, _, _)| {
         segments.last().map(String::as_str) == Some("get")
             && segments.iter().any(|s| s == "HashMap" || s == "hashmap")
@@ -17759,7 +18314,11 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
 #[test]
 fn foreign_opaque_hashmap_get_mut_scalar_is_not_harvested() {
     let llbc = hashmap_get_mut_option_mut_i64_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     // `Option<&mut i64>` is no GC pointer, so the method has no row at all.
     let mut leaves = harvested.iter().map(|(segments, ..)| segments.last());
     assert!(leaves.all(|leaf| leaf.is_none_or(|leaf| leaf != "get_mut")));
@@ -17770,7 +18329,11 @@ fn range_contains_is_not_harvested_as_function_path() {
     // A bodyless `Range::contains` is not harvested as an opaque
     // external; the FunctionPath stays unregistered (census Skip).
     let llbc = range_contains_fixture();
-    let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
     assert!(
         !harvested
             .iter()
@@ -36154,14 +36717,12 @@ fn live_w_code_get_ptr_result_kind() {
         ValueType::Int => {}
         other => panic!("front dest of *const CodeObject is Ref or Int; got {other:?}"),
     }
+}
 
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc],
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["w_code_get_ptr"],
-    )
-    .expect("header of w_code_get_ptr");
+/// The harvested header of `w_code_get_ptr` stamps the same raw pointer.
+pub(crate) fn check_w_code_get_ptr_header_is_a_raw_pointer(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let func = program
         .functions
         .iter()

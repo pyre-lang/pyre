@@ -463,8 +463,7 @@ pub(in crate::front::mir) fn fmt_argument_ctor_kind(segments: &[String]) -> Opti
 /// Residual `&T` spill wrapping a fmt `Argument::new_*` operand. Residual
 /// ABI for `&T` of a copy word stores the aliased FieldRead in a
 /// Char-varsize cell (`RAW_SCALAR_CELL_OWNER`) that lives for the
-/// source's storage scope, or a leftover per-call `Tuple<i64>` cell
-/// (`RAW_SCALAR_SPILL_OWNER`). The collapser's recognized chain still
+/// source's storage scope or for the call. The collapser's recognized chain still
 /// starts at that FieldRead; this recovers it when the cell's only op
 /// users are the store, the `new_*` call, and at least one RawFree.
 /// Link / exitswitch threading of the pointer is SSA of the cell, not
@@ -579,7 +578,7 @@ fn find_raw_cell_malloc_op(
             let OpKind::RawMalloc { owner, .. } = &op.kind else {
                 continue;
             };
-            if owner != super::RAW_SCALAR_SPILL_OWNER && owner != super::RAW_SCALAR_CELL_OWNER {
+            if owner != super::RAW_SCALAR_CELL_OWNER {
                 continue;
             }
             let Some(ptr) = op.result.as_ref() else {
@@ -608,7 +607,7 @@ fn raw_cell_malloc_owner(
     matches!(
         &op.kind,
         OpKind::RawMalloc { owner, .. }
-            if owner == super::RAW_SCALAR_SPILL_OWNER || owner == super::RAW_SCALAR_CELL_OWNER
+            if owner == super::RAW_SCALAR_CELL_OWNER
     )
 }
 

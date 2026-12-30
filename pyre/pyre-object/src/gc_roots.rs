@@ -1094,15 +1094,19 @@ pub fn pin_roots(roots: &[PyObjectRef]) -> usize {
         let base = stack.len();
         let first = stack.incr_stack_by(roots.len());
         if let Some(window) = safepoint_free_window() {
-            for (offset, &root) in roots.iter().enumerate() {
+            let mut offset = 0;
+            while offset < roots.len() {
                 // SAFETY: `incr_stack_by` claimed `roots.len()` slots from `first`.
-                unsafe { *first.add(offset) = current_in_window(root, window) };
+                unsafe { *first.add(offset) = current_in_window(roots[offset], window) };
+                offset += 1;
             }
             return base;
         }
-        for (offset, &root) in roots.iter().enumerate() {
+        let mut offset = 0;
+        while offset < roots.len() {
             // SAFETY: `incr_stack_by` claimed `roots.len()` slots from `first`.
-            unsafe { *first.add(offset) = root };
+            unsafe { *first.add(offset) = roots[offset] };
+            offset += 1;
         }
         let _ = normalize_published_run(stack, base, roots.len());
         base

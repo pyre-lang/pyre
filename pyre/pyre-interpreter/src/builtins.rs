@@ -1678,7 +1678,7 @@ fn memoryview_tobytes(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
         } else {
             memoryview_gather_bytes(mv)
         };
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(&bytes))
+        newbytes_collecting(&bytes)
     }
 }
 
@@ -6816,15 +6816,13 @@ pub fn space_index_w(mut obj: PyObjectRef) -> Result<i64, crate::PyError> {
             }
             if pyre_object::is_long(o) {
                 let big = pyre_object::longobject::w_long_get_value(o);
-                return Some(
-                    if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-                        Ok(pyre_object::longobject::jit_bigint_to_i64_value(big))
-                    } else {
-                        Err(crate::PyError::overflow_error(
-                            "int too large to convert to int",
-                        ))
-                    },
-                );
+                return Some(if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+                    Ok(majit_rlib::rbigint::jit_bigint_to_i64_value(big))
+                } else {
+                    Err(crate::PyError::overflow_error(
+                        "int too large to convert to int",
+                    ))
+                });
             }
         }
         None
@@ -7675,14 +7673,19 @@ fn type_create_new_type(
         // advertising `__mro_entries__` gets the dedicated diagnostic before
         // metaclass calculation; class statements resolve it earlier in
         // `__build_class__` and therefore never reach this branch.
-        let bases = pyre_object::gc_roots::shadow_stack_get(bases_slot);
-        let n_bases = unsafe { w_tuple_len(bases) };
+        // [3.15-spec] the base itself is asked: an instance attribute counts and an
+        // error of the getter propagates <-> `_create_new_type` uses `space.lookup`;
+        // evidence: v3.15.0 `Objects/typeobject.c type_new_get_bases`
+        // (`PyObject_HasAttrWithError`).
+        let n_bases = unsafe { w_tuple_len(pyre_object::gc_roots::shadow_stack_get(bases_slot)) };
         for index in 0..n_bases {
+            // The lookup runs Python; read the tuple again each time.
+            let bases = pyre_object::gc_roots::shadow_stack_get(bases_slot);
             let Some(base) = (unsafe { pyre_object::w_tuple_getitem(bases, index as i64) }) else {
                 continue;
             };
             if !unsafe { pyre_object::is_type(base) }
-                && unsafe { crate::baseobjspace::lookup(base, "__mro_entries__") }.is_some()
+                && crate::baseobjspace::findattr(base, "__mro_entries__")?.is_some()
             {
                 return Err(crate::PyError::type_error(
                     "type() doesn't support MRO entry resolution; use types.new_class()",
@@ -11704,9 +11707,9 @@ fn exc_system_exit_descr_init(
         }
     } else if npos > 2 {
         // `space.newtuple(args_w)` shares that list for every length other
-        // than 2. Adopt `args_w` as `w_code`, then store the same array.
+        // than 2. `w_code` takes `args_w`, then the same array is stored.
         let code = unsafe {
-            pyre_object::tupleobject::w_tuple_adopt_fixed_items(
+            pyre_object::tupleobject::wraptuple(
                 roots.get(args_slot) as *mut pyre_object::object_array::ItemsBlock
             )
         };
@@ -14369,7 +14372,9 @@ pub fn builtin_str(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
     // `StdObjSpace.str` returns the ordinary movable `space.newtext` result.
     // The input is fully consumed above, so only the newly built WTF-8 value
     // must be rooted across this terminal collecting header allocation.
-    Ok(unsafe { pyre_object::w_str_from_wtf8_managed_collecting(w) })
+    crate::runtime_ops::obj_or_memory_error(unsafe {
+        pyre_object::w_str_from_wtf8_managed_collecting(w)
+    })
 }
 
 unsafe fn py_repr_obj(mut obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
@@ -14674,15 +14679,13 @@ pub fn getindex_w(mut w_obj: PyObjectRef) -> Result<i64, crate::PyError> {
             // baseobjspace.py: try int_w, on overflow clamp to
             // -sys.maxint-1 for a negative value, sys.maxint otherwise.
             let big = pyre_object::longobject::w_long_get_value(w_obj);
-            return Ok(
-                if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-                    pyre_object::longobject::jit_bigint_to_i64_value(big)
-                } else if pyre_object::longobject::jit_bigint_sign_i64(big) < 0 {
-                    i64::MIN
-                } else {
-                    i64::MAX
-                },
-            );
+            return Ok(if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+                majit_rlib::rbigint::jit_bigint_to_i64_value(big)
+            } else if majit_rlib::rbigint::jit_bigint_sign_i64(big) < 0 {
+                i64::MIN
+            } else {
+                i64::MAX
+            });
         }
         // baseobjspace.py: w_index = self.index(w_obj)
         if let Some(method) = crate::baseobjspace::lookup(w_obj, "__index__") {
@@ -14692,15 +14695,13 @@ pub fn getindex_w(mut w_obj: PyObjectRef) -> Result<i64, crate::PyError> {
             }
             if pyre_object::pyobject::is_long(w_index) {
                 let big = pyre_object::longobject::w_long_get_value(w_index);
-                return Ok(
-                    if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-                        pyre_object::longobject::jit_bigint_to_i64_value(big)
-                    } else if pyre_object::longobject::jit_bigint_sign_i64(big) < 0 {
-                        i64::MIN
-                    } else {
-                        i64::MAX
-                    },
-                );
+                return Ok(if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+                    majit_rlib::rbigint::jit_bigint_to_i64_value(big)
+                } else if majit_rlib::rbigint::jit_bigint_sign_i64(big) < 0 {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                });
             }
         }
     }
@@ -15171,7 +15172,8 @@ pub fn int_payload_as_f64(obj: PyObjectRef) -> Option<Result<f64, crate::PyError
         }
         if pyre_object::is_long(obj) {
             // `rbigint.tofloat()` raises when the value does not fit a double.
-            let v = pyre_object::jit_bigint_to_f64_or_nan(pyre_object::w_long_get_value(obj));
+            let v =
+                majit_rlib::rbigint::jit_bigint_to_f64_or_nan(pyre_object::w_long_get_value(obj));
             if !v.is_finite() {
                 return Some(Err(crate::PyError::overflow_error(
                     "int too large to convert to float",
@@ -15247,7 +15249,8 @@ pub fn builtin_float(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
         if pyre_object::is_long(obj) && is_exact_type(obj, &INT_TYPE) {
             // A Python int is finite, so a non-finite conversion means the
             // magnitude exceeds f64 range.
-            let v = pyre_object::jit_bigint_to_f64_or_nan(pyre_object::w_long_get_value(obj));
+            let v =
+                majit_rlib::rbigint::jit_bigint_to_f64_or_nan(pyre_object::w_long_get_value(obj));
             if !v.is_finite() {
                 return Err(crate::PyError::overflow_error(
                     "int too large to convert to float",
@@ -15537,6 +15540,39 @@ pub fn builtin_list_ctor(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
 /// The message-less `MemoryError` an unsatisfiable reservation raises.
 pub fn reservation_failed() -> crate::PyError {
     crate::PyError::memory_error("")
+}
+
+/// Collecting `bytes` from a raw slice. Null means a MemoryError is pending.
+///
+/// # Safety
+/// `bytes` must not point into the GC heap. Callers root every managed
+/// reference they read afterwards.
+pub(crate) unsafe fn newbytes_collecting(bytes: &[u8]) -> Result<PyObjectRef, crate::PyError> {
+    crate::runtime_ops::obj_or_memory_error(unsafe {
+        pyre_object::bytesobject::w_bytes_from_raw_collecting(bytes)
+    })
+}
+
+/// Collecting rstr `STR` from a raw slice. `mallocstr` publishes nothing;
+/// a refused request is [`reservation_failed`].
+///
+/// # Safety
+/// `bytes` must not point into the GC heap. Callers root the returned STR
+/// before the next allocation.
+unsafe fn str_from_raw_collecting(bytes: &[u8]) -> Result<majit_ir::GcRef, crate::PyError> {
+    let block = pyre_object::lowlevel_string::mallocstr(bytes.len());
+    if block.is_null() {
+        return Err(reservation_failed());
+    }
+    unsafe {
+        pyre_object::lowlevel_string::copy_raw_to_string(
+            bytes.as_ptr(),
+            block as pyre_object::gc_hook::GCREF,
+            0,
+            bytes.len(),
+        );
+    }
+    Ok(majit_ir::GcRef(block as usize))
 }
 
 /// `_PY_READ_MAX` — the largest count one raw read is asked for.
@@ -21457,6 +21493,16 @@ pub fn exec_or_eval(
             }
         }
     }
+    // `exec_` rejects a closure for a non-code source ahead of
+    // `source_as_str`, so an unusable source does not mask the TypeError.
+    if !is_eval && !reload_ns(3).is_null() {
+        let source = reload_ns(0);
+        if source.is_null() || !unsafe { crate::is_code(source) } {
+            return Err(crate::PyError::type_error(
+                "closure can only be used when source is a code object",
+            ));
+        }
+    }
     // Resolve a runnable code object: accept a precompiled W_Code or
     // compile a str on the fly.  `source_is_code` records whether the
     // original argument was already a code object (vs a compiled str /
@@ -21681,38 +21727,30 @@ pub fn exec_or_eval(
     // frame; the `outer_func` carrier is built just before createframe so it
     // needs no GC rooting across the namespace-setup allocations below.
     let mut inject_closure = false;
-    if !is_eval {
-        if source_is_code {
-            let num_free = unsafe { (&*raw_code).freevars.len() };
-            if num_free == 0 {
-                // A code object without free variables accepts no closure.
-                if !closure.is_null() {
-                    return Err(crate::PyError::type_error(
-                        "cannot use a closure with this code object",
-                    ));
-                }
-            } else {
-                // The closure must be an exact tuple of `num_free` cells.
-                let closure_ok = !closure.is_null()
-                    && unsafe { pyre_object::is_tuple(closure) }
-                    && unsafe { pyre_object::w_tuple_len(closure) } == num_free
-                    && (0..num_free).all(|i| unsafe {
-                        pyre_object::w_tuple_getitem(closure, i as i64)
-                            .is_some_and(|cell| pyre_object::is_cell(cell))
-                    });
-                if !closure_ok {
-                    return Err(crate::PyError::type_error(format!(
-                        "code object requires a closure of exactly length {num_free}"
-                    )));
-                }
-                inject_closure = true;
+    if !is_eval && source_is_code {
+        let num_free = unsafe { (&*raw_code).freevars.len() };
+        if num_free == 0 {
+            // A code object without free variables accepts no closure.
+            if !closure.is_null() {
+                return Err(crate::PyError::type_error(
+                    "cannot use a closure with this code object",
+                ));
             }
-        } else if !closure.is_null() {
-            // A str/bytes source is compiled fresh (no free variables), so a
-            // closure is meaningless here.
-            return Err(crate::PyError::type_error(
-                "closure can only be used when source is a code object",
-            ));
+        } else {
+            // The closure must be an exact tuple of `num_free` cells.
+            let closure_ok = !closure.is_null()
+                && unsafe { pyre_object::is_tuple(closure) }
+                && unsafe { pyre_object::w_tuple_len(closure) } == num_free
+                && (0..num_free).all(|i| unsafe {
+                    pyre_object::w_tuple_getitem(closure, i as i64)
+                        .is_some_and(|cell| pyre_object::is_cell(cell))
+                });
+            if !closure_ok {
+                return Err(crate::PyError::type_error(format!(
+                    "code object requires a closure of exactly length {num_free}"
+                )));
+            }
+            inject_closure = true;
         }
     }
 
@@ -27813,13 +27851,12 @@ fn fd_bytes_to_obj(
     data: Vec<u8>,
 ) -> Result<PyObjectRef, crate::PyError> {
     if pyre_object::with_roots!(self_obj => file_is_binary(self_obj)) {
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(&data))
+        unsafe { newbytes_collecting(&data) }
     } else {
         let (encoding, errors) = unsafe { stream_encoding_errors(self_obj) };
         let _roots = pyre_object::gc_roots::push_roots();
         let bytes_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ =
-            pyre_object::gc_roots::pin_root(pyre_object::bytesobject::w_bytes_from_bytes(&data));
+        let _ = pyre_object::gc_roots::pin_root(unsafe { newbytes_collecting(&data) }?);
         let enc_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(&encoding));
         let err_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -28067,9 +28104,7 @@ pub(crate) unsafe fn file_write_as_str(
             ));
         }
         let data = file_write_buffer_bytes(obj)?;
-        let block = pyre_object::bytesobject::try_alloc_bytes_block(&data)
-            .ok_or_else(reservation_failed)?;
-        Ok(majit_ir::GcRef(block as usize))
+        str_from_raw_collecting(&data)
     }
 }
 
@@ -28174,9 +28209,7 @@ fn file_method_write(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
                             &encoding,
                             &errors,
                         )?;
-                        let block = pyre_object::bytesobject::try_alloc_bytes_block(&encoded)
-                            .ok_or_else(reservation_failed)?;
-                        majit_ir::GcRef(block as usize)
+                        str_from_raw_collecting(&encoded)?
                     } else {
                         file_write_as_str(roots.get(base + 1))?
                     }
@@ -29828,8 +29861,10 @@ fn round_receiver(args: &[PyObjectRef], slot: bool) -> Result<PyObjectRef, crate
                 RBigIntGcRoot::new(q.int_add(1))
             };
             let result = RBigIntGcRoot::new(q.mul(&b));
-            return if pyre_object::jit_bigint_to_i64_fits(&result) != 0 {
-                Ok(w_int_new(pyre_object::jit_bigint_to_i64_value(&result)))
+            return if majit_rlib::rbigint::jit_bigint_to_i64_fits(&result) != 0 {
+                Ok(w_int_new(majit_rlib::rbigint::jit_bigint_to_i64_value(
+                    &result,
+                )))
             } else {
                 Ok(w_long_new(result.translated_alias()))
             };
@@ -30927,7 +30962,7 @@ mod tests {
                 pyre_object::listobject::ListStrategy::Ascii
             );
             pyre_object::listobject::w_list_delslice(list, 1, 2);
-            pyre_object::listobject::w_list_setslice(list, 1, 1, donor).unwrap();
+            crate::baseobjspace::list_setslice(list, 1, 1, 0, donor).unwrap();
             assert!(sort_ascii_list_storage(list, false));
             assert_eq!(
                 pyre_object::w_str_get_wtf8(
@@ -30960,7 +30995,7 @@ mod tests {
             );
 
             let empty = pyre_object::w_list_new(Vec::new());
-            pyre_object::listobject::w_list_setslice(empty, 0, 0, list).unwrap();
+            crate::baseobjspace::list_setslice(empty, 0, 1, 0, list).unwrap();
             assert_eq!(
                 (*(empty as *const pyre_object::listobject::W_ListObject)).strategy,
                 pyre_object::listobject::ListStrategy::Ascii

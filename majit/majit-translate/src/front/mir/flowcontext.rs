@@ -67,10 +67,6 @@ pub(in crate::front::mir) struct IndexElemAlias {
     /// does not read as a list, so `getitem` would stay on the
     /// classdef-less pointer.
     pub(in crate::front::mir) list_root: Option<String>,
-    /// `BytesArray` / `UnicodeArray` when the paired read substituted
-    /// `ll_items` (`block`) for the `{ block, len }` wrapper. The write
-    /// repeats that FieldRead off the remapped wrapper (`ll_setitem_fast`).
-    pub(in crate::front::mir) items_owner: Option<&'static str>,
     /// Write-only `index_mut`. `ll_setitem_fast` stores the item and does
     /// not read the old one, so the local's Variable is not an element
     /// value and `edge_args` does not pass it.
@@ -670,24 +666,16 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// its word is the registered GC object, so a later `*local as *mut T`
     /// is that reference unchanged rather than a `cast_int_to_ptr`.
     pub(in crate::front::mir) prebuilt_once_value_locals: Vec<usize>,
-    /// MIR locals holding the `ll_items(l)` view returned by the string-list
-    /// slice adapters, each paired with the list's LOGICAL length.  Rust
-    /// spells the element as a concrete raw pointer, but both byte and
-    /// unicode strategies expose the same external `str` over one internal
-    /// `GcArray(GCREF)`.
+    /// Dest locals of the `IntArray` / `W_ListObject::{int,float}_items_as_slice`
+    /// views, each paired with the list's LOGICAL length.
     ///
     /// The pair exists because the fold drops the fat slice's second word.
     /// That word is `l.length`, which upstream keeps strictly apart from the
-    /// array header's `ll_fixed_length` / `arraylen_gc`
-    /// (`rlist.py, 395-397`: `ll_length` reads `l.length` while
-    /// `ll_getitem_fast` asserts against it).  A `Rvalue::Len` over one of
-    /// these locals answers with the recorded length, never with `__len` of
-    /// the header, which is the CAPACITY.
-    pub(in crate::front::mir) string_array_view_locals: Vec<(usize, Variable)>,
-    /// Twin of [`Self::string_array_view_locals`] for `IntArray` /
-    /// `FloatArray` slice views. Float pair slices are outside
-    /// [`PAIR_SLICE_ITEM_KINDS`], so a length read of the `[f64]` view
-    /// would otherwise be `ll_fixed_length` of the items block.
+    /// array header's `ll_fixed_length` / `arraylen_gc` (`rlist.py`:
+    /// `ll_length` reads `l.length` while `ll_getitem_fast` asserts against
+    /// it).  A `Rvalue::Len` over one of these locals answers with the
+    /// recorded length, never with `__len` of the header, which is the
+    /// CAPACITY.  Float pair slices are outside [`PAIR_SLICE_ITEM_KINDS`].
     pub(in crate::front::mir) numeric_array_view_locals: Vec<(usize, Variable)>,
     /// `(header, items, len)` of a kind-None native Vec already split by
     /// `pair_of_native_vec` (`rlist.py` `ll_items` / `ll_length`). A later
@@ -3204,7 +3192,6 @@ impl<'a> Lowering<'a> {
             rust_heap_string_attr_call_results: Vec::new(),
             projection_base_depth: 0,
             prebuilt_once_value_locals: Vec::new(),
-            string_array_view_locals: Vec::new(),
             numeric_array_view_locals: Vec::new(),
             native_vec_windows: Vec::new(),
             native_vec_window_locals: Vec::new(),

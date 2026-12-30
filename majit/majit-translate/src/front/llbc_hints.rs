@@ -437,18 +437,28 @@ pub fn harvest_immutable_fields_from_llbcs(
 /// getgcflavor` / `classdesc.py ClassDesc.get_param`).
 const ALLOC_FLAVOR_PREFIX: &str = "_alloc_flavor_";
 
+/// Marker-const prefix for `rffi.COpaquePtr(name)` (`rffi.py`). The
+/// const value is the TypeDecl's full `name_path`; the leaf after this
+/// prefix is not the identity (`Context` is shared by several types).
+const COPAQUE_PREFIX: &str = "_copaque_";
+
 /// Build the set of structs whose `_alloc_flavor_<Struct>` marker is
-/// `"raw"`.
+/// `"raw"`, and of TypeDecls named by a `_copaque_` marker.
 ///
-/// Each marker is resolved to the struct `TypeDecl` in the same `Llbc`
-/// whose name-path leaf (generics stripped) equals the marker's struct
-/// name. One candidate, or the unique candidate in the marker's own
-/// module, is the identity; several distinct candidates panic as a
-/// marker encoding drift. The stored string is the class intern key
-/// `canonical_struct_name` of the crate-stripped TypeDecl path, the
-/// same key `Bookkeeper::stamp_raw_alloc_flavor` receives.
-/// `rclass.py getgcflavor` / `classdesc.py ClassDesc.get_param` read
-/// `_alloc_flavor_` off that classdesc.
+/// Each `_alloc_flavor_` marker is resolved to the struct `TypeDecl` in
+/// the same `Llbc` whose name-path leaf (generics stripped) equals the
+/// marker's struct name. One candidate, or the unique candidate in the
+/// marker's own module, is the identity; several distinct candidates
+/// panic as a marker encoding drift.
+///
+/// Each `_copaque_` identity is [`harvest_copaque_identities_from_llbcs`].
+///
+/// The stored string is the class intern key `canonical_struct_name` of
+/// the crate-stripped TypeDecl path, the same key
+/// `Bookkeeper::stamp_raw_alloc_flavor` receives. `rclass.py getgcflavor`
+/// / `classdesc.py ClassDesc.get_param` read `_alloc_flavor_` off that
+/// classdesc. A raw pointer to a harvested type is an int word
+/// (`history.py` `getkind`, `descr.py` `get_type_flag` `FLAG_UNSIGNED`).
 pub fn harvest_alloc_flavor_raw_from_llbcs(llbcs: &[Llbc]) -> HashSet<String> {
     let mut out = HashSet::new();
     for llbc in llbcs {
@@ -464,12 +474,43 @@ pub fn harvest_alloc_flavor_raw_from_llbcs(llbcs: &[Llbc]) -> HashSet<String> {
                      initializer; this signals a marker encoding/decoder drift"
                 )
             });
-            if flavor != "raw" {
-                continue;
+            if flavor == "raw" {
+                out.insert(resolve_alloc_flavor_raw_identity(llbc, path, struct_name));
             }
-            out.insert(resolve_alloc_flavor_raw_identity(llbc, &path, struct_name));
         }
     }
+    out.extend(harvest_copaque_identities_from_llbcs(llbcs));
+    out
+}
+
+/// Intern keys of TypeDecls named by a `_copaque_` marker.
+///
+/// Each `_copaque_` marker's string value is the TypeDecl's full path
+/// (`rffi.py` `COpaquePtr`). It resolves to the `Opaque` or struct
+/// `TypeDecl` in the same `Llbc` whose `item_meta.name_path()` (generics
+/// stripped) equals that value; a missing TypeDecl, an undecodable
+/// string, or any other kind panics as a marker encoding drift. Sorted
+/// and deduplicated.
+pub fn harvest_copaque_identities_from_llbcs(llbcs: &[Llbc]) -> Vec<String> {
+    let mut out = Vec::new();
+    for llbc in llbcs {
+        for gd in llbc.iter_global_decls() {
+            let path = gd.item_meta.name_path_str();
+            let leaf = path.rsplit("::").next().unwrap_or(path);
+            if !leaf.starts_with(COPAQUE_PREFIX) {
+                continue;
+            }
+            let type_path = global_marker_str(llbc, gd).unwrap_or_else(|| {
+                panic!(
+                    "_copaque_ marker `{path}` has an undecodable string \
+                     initializer; this signals a marker encoding/decoder drift"
+                )
+            });
+            out.push(resolve_copaque_identity(llbc, path, &type_path));
+        }
+    }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -536,6 +577,43 @@ fn resolve_alloc_flavor_raw_identity(llbc: &Llbc, marker_path: &str, struct_name
         "_alloc_flavor_ marker `{marker_path}` does not resolve to a unique \
          struct or enum TypeDecl (candidates: {named:?}); this signals a marker \
          encoding/decoder drift"
+    );
+}
+
+/// Resolve a `_copaque_` marker to one intern-key identity in `llbc`.
+///
+/// `type_path` is the marker's string value, the TypeDecl's full
+/// `name_path` (`rffi.py` `COpaquePtr`). Generics are stripped the same
+/// way `item_meta.name_path()` omits `Instantiated` segments.
+fn resolve_copaque_identity(llbc: &Llbc, marker_path: &str, type_path: &str) -> String {
+    let mut identities: Vec<(String, String)> = Vec::new();
+    for td in llbc.iter_type_decls() {
+        let td_path = td.item_meta.name_path();
+        if majit_ir::descr::strip_generic_args(&td_path).as_ref() != type_path {
+            continue;
+        }
+        match &td.kind {
+            TypeDeclKind::Struct(_) | TypeDeclKind::Opaque => {
+                let identity = alloc_flavor_class_intern_key(&td_path);
+                if !identities.iter().any(|(id, _)| id == &identity) {
+                    identities.push((identity, td_path));
+                }
+            }
+            _ => panic!(
+                "_copaque_ marker `{marker_path}` names TypeDecl `{td_path}` \
+                 which is not an Opaque or struct; this signals a marker \
+                 encoding/decoder drift"
+            ),
+        }
+    }
+    if identities.len() == 1 {
+        return identities.pop().expect("len == 1").0;
+    }
+    let named: Vec<&str> = identities.iter().map(|(_, path)| path.as_str()).collect();
+    panic!(
+        "_copaque_ marker `{marker_path}` does not resolve to a TypeDecl \
+         whose name_path is `{type_path}` (candidates: {named:?}); this \
+         signals a marker encoding/decoder drift"
     );
 }
 
@@ -1657,6 +1735,26 @@ pub(crate) fn fun_decl_has_harvested_hint(
         || (!fd.item_meta.is_local && set.contains(fd.item_meta.name_path_str()))
 }
 
+/// The `Tuple<...>` shapes `llbc`'s `@jit.elidable` functions return by
+/// value. `hints` is this artefact's [`harvest_hints_from_llbcs`].
+///
+/// An elidable call's result is shared by every caller that passes the same
+/// arguments, so those tuples are `rtuple.py TUPLE_TYPE` objects.
+pub fn harvest_elidable_result_tuples(
+    llbc: &Llbc,
+    hints: &HashMap<String, Vec<String>>,
+) -> HashSet<String> {
+    let elidable: HashSet<String> = hints
+        .iter()
+        .filter(|(_, hints)| hints.iter().any(|hint| hint == "elidable"))
+        .map(|(path, _)| path.clone())
+        .collect();
+    llbc.iter_local_fns()
+        .filter(|fd| fun_decl_has_harvested_hint(llbc, fd, &elidable))
+        .filter_map(|fd| crate::front::mir::tyref_by_value_tuple_root(&fd.signature.output, llbc))
+        .collect()
+}
+
 /// Whether `fd` is a function a `_register_external_function_` marker
 /// registers. A registration names one function: `registered` holds the
 /// crate-qualified paths of the declarations the markers point to
@@ -2702,6 +2800,104 @@ mod tests {
     }
 
     #[test]
+    fn copaque_marker_selects_type_of_given_path_when_two_types_share_a_leaf() {
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |path: &[&str]| {
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
+        };
+        let file = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "localcrate",
+                "fun_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["some_crate", "ssl", "Context"]),
+                    "kind": "Opaque"
+                }, {
+                    "def_id": 1,
+                    "item_meta": item_meta(&["some_crate", "other", "Context"]),
+                    "kind": "Opaque"
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["localcrate", "ssl", "_copaque_Context"]),
+                    "global_kind": "NamedConst",
+                    "value": {"Value": [1, [{"Str": "some_crate::ssl::Context"}, {"Deduplicated": 1}]]}
+                }]
+            }
+        });
+        let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("fixture Llbc parses");
+        let harvested = super::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+        let identity = super::alloc_flavor_class_intern_key("some_crate::ssl::Context");
+        let other = super::alloc_flavor_class_intern_key("some_crate::other::Context");
+        assert_eq!(harvested, HashSet::from([identity.clone()]));
+        assert_ne!(identity, other);
+        assert!(!harvested.contains(&other));
+        assert_eq!(
+            super::harvest_copaque_identities_from_llbcs(std::slice::from_ref(&llbc)),
+            vec![identity]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not resolve to a TypeDecl")]
+    fn copaque_marker_wrong_path_panics() {
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |path: &[&str]| {
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
+        };
+        let file = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "localcrate",
+                "fun_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["some_crate", "ssl", "Context"]),
+                    "kind": "Opaque"
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["localcrate", "ssl", "_copaque_Context"]),
+                    "global_kind": "NamedConst",
+                    "value": {"Value": [1, [{"Str": "some_crate::ssl::Missing"}, {"Deduplicated": 1}]]}
+                }]
+            }
+        });
+        let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("fixture Llbc parses");
+        let _ = super::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+    }
+
+    #[test]
     fn alloc_flavor_raw_enum_variant_inherits_enum_identity() {
         let raw = HashSet::from(["shape::Kind".to_string()]);
         assert!(super::alloc_flavor_raw_contains(
@@ -2965,6 +3161,50 @@ mod tests {
         );
         majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
             .expect("hint fixture parses")
+    }
+
+    /// Only an elidable function's by-value tuple is a shared result. A
+    /// reference to a tuple is not one, and neither is the tuple of a
+    /// function without the hint.
+    #[test]
+    fn harvest_elidable_result_tuples_reads_by_value_outputs() {
+        let int =
+            |signed: &str, name: &str| serde_json::json!({"Scalar": {"Integer": {signed: name}}});
+        let tuple = |items: Vec<serde_json::Value>| {
+            serde_json::json!({"Adt": {"id": 0, "builtin": "Tuple", "generics": {
+                "regions": [], "types": items, "const_generics": [], "trait_refs": []
+            }}})
+        };
+        let opaque = |id: u64, name: &str, output: serde_json::Value| {
+            serde_json::json!({
+                "def_id": id,
+                "item_meta": item_meta(&["fixture", name]),
+                "signature": {"is_unsafe": false, "inputs": [], "output": output},
+                "body": "Opaque"
+            })
+        };
+        let shared = tuple(vec![int("Unsigned", "Usize"), int("Signed", "I64")]);
+        let plain = tuple(vec![int("Signed", "I64"), int("Signed", "I64")]);
+        let referent = tuple(vec![int("Unsigned", "Usize"), int("Unsigned", "Usize")]);
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({"fun_decls": [
+                opaque(1, "find", shared),
+                opaque(2, "ordinary", plain),
+                opaque(3, "borrowed", serde_json::json!({"Ref": ["Erased", referent, "Shared"]})),
+            ]}),
+        );
+        let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("fixture parses");
+        let hints = HashMap::from([
+            ("find".to_string(), vec!["elidable".to_string()]),
+            ("ordinary".to_string(), vec!["dont_look_inside".to_string()]),
+            ("borrowed".to_string(), vec!["elidable".to_string()]),
+        ]);
+        assert_eq!(
+            super::harvest_elidable_result_tuples(&llbc, &hints),
+            HashSet::from(["Tuple<usize,i64>".to_string()])
+        );
     }
 
     #[test]

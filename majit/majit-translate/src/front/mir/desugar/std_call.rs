@@ -2932,6 +2932,15 @@ impl<'a> Lowering<'a> {
                         let fresh = self
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        let size = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(size.clone()),
+                            kind: OpKind::ConstInt(
+                                crate::runtime_names::shims::STRINGBUILDER_INIT_SIZE,
+                            ),
+                        });
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(fresh.clone()),
                             kind: OpKind::Call {
@@ -2945,7 +2954,7 @@ impl<'a> Lowering<'a> {
                                     specialization: crate::parse::GraphSpecialization::Regular,
                                     is_closure_body: false,
                                 },
-                                args: Vec::new(),
+                                args: crate::model::call_args(vec![size]),
                                 // `AbstractStringBuilderRepr.rtyper_new`.
                                 result_ty: ValueType::StringBuilder,
                             },
@@ -6172,21 +6181,18 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// PyPy's unwrapped byte / ASCII list storage.  Rust reaches the shared
-    /// `ItemsBlock` through `BytesArray::base` / `UnicodeArray::base`, but the
-    /// source-level element remains `str`: `AbstractUnwrappedStrategy`
-    /// appends the result of `bytes_w` / `utf8_w`, and
-    /// `externalvsinternal(..., gcref=True)` alone changes its physical
-    /// storage to GCREF.  Return the logical `[str]` ARRAY identity so the
-    /// ordinary ListRepr performs that recast.
-    pub(in crate::front::mir) fn string_items_elem_ptr_add(
+    /// `l.items[index]` of a `BytesListStrategy` / `AsciiListStrategy` list.
+    /// The block is the `ItemsBlock` an object list uses; the element pointer
+    /// is `*const STR`, so the list item is `str` and only its storage is
+    /// GCREF (`rmodel.externalvsinternal(..., gcref=True)`).
+    pub(in crate::front::mir) fn is_string_items_elem_ptr_add(
         &self,
         reg: &RegularCall,
         args_len: usize,
         arg_locals: &[Option<usize>],
         first_arg_ty: Option<&TyRef>,
         dest_local: usize,
-    ) -> Option<(ValueType, String)> {
+    ) -> bool {
         is_string_items_elem_ptr_add_parts(
             reg,
             args_len,
@@ -6196,7 +6202,6 @@ impl<'a> Lowering<'a> {
             self.body,
             self.llbc,
         )
-        .then(|| (ValueType::Str, STRING_GCREF_GCARRAY_TYPE_ID.to_string()))
     }
 
     /// Scalar `GcArray(Signed|Float)` counterpart of
@@ -12377,9 +12382,13 @@ impl<'a> Lowering<'a> {
         dest_local: usize,
     ) -> bool {
         (args_len == 2 && self.is_items_block_base_ptr_add(reg))
-            || self
-                .string_items_elem_ptr_add(reg, args_len, arg_locals, first_arg_ty, dest_local)
-                .is_some()
+            || self.is_string_items_elem_ptr_add(
+                reg,
+                args_len,
+                arg_locals,
+                first_arg_ty,
+                dest_local,
+            )
             || self.is_list_items_elem_ptr_add(reg, args_len, arg_locals, first_arg_ty, dest_local)
             || self
                 .typed_items_elem_ptr_add(reg, args_len, arg_locals, first_arg_ty, dest_local)
@@ -13805,9 +13814,9 @@ impl<'a> Lowering<'a> {
     /// routing [`is_concrete_iter_constructor`] gives the container
     /// `iter`.
     ///
-    /// The length-prefixed containers `IntArray` / `FloatArray`
-    /// (`pyre-object/src/int_array.rs` / `float_array.rs`) expose the same
-    /// inherent `len()` whose body reads the nested LIST `length` word
+    /// The length-prefixed container `IntArray`
+    /// (`pyre-object/src/int_array.rs`) exposes the same
+    /// inherent `len()` whose body reads the LIST `length` word
     /// (`rlist.py` `("length", Signed)`).  The receiver is the
     /// `{ block, len }` struct, not a `SomeList`, so the read is that
     /// field ([`Self::typed_array_len_owner`]), not `ListRepr.rtype_len`.
@@ -13822,7 +13831,7 @@ impl<'a> Lowering<'a> {
     /// `l.length`, and a field named `"len"` is not that attribute.
     ///
     /// The FunDecl path is the container (`alloc::vec::<Impl>::len` /
-    /// `IntArray` / `FloatArray`). `rordereddict::RDict::len` is a
+    /// `IntArray`). `rordereddict::RDict::len` is a
     /// different declaration, so it cannot take this arm;
     /// `rordereddict.rtype_len` / `ll_dict_len` records
     /// `d.num_live_items` from its own body.
@@ -13833,9 +13842,7 @@ impl<'a> Lowering<'a> {
         self.llbc.fn_by_id(*id).is_some_and(|fd| {
             matches!(
                 fd.item_meta.name_path_str(),
-                "alloc::vec::<Impl>::len"
-                    | "pyre_object::int_array::<Impl>::len"
-                    | "pyre_object::float_array::<Impl>::len"
+                "alloc::vec::<Impl>::len" | "pyre_object::int_array::<Impl>::len"
             )
         })
     }
@@ -14012,7 +14019,7 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// Owner leaf of `IntArray::len` / `FloatArray::len` — the nested
+    /// Owner leaf of `IntArray::len` — the
     /// LIST `length` field (`rlist.py` `GcStruct("list", ("length", Signed),
     /// …)`).  `None` for `Vec::len`, which stays on `__len`.
     pub(in crate::front::mir) fn typed_array_len_owner(
@@ -14024,7 +14031,6 @@ impl<'a> Lowering<'a> {
         };
         match self.llbc.fn_by_id(*id)?.item_meta.name_path_str() {
             "pyre_object::int_array::<Impl>::len" => Some("IntArray"),
-            "pyre_object::float_array::<Impl>::len" => Some("FloatArray"),
             _ => None,
         }
     }
@@ -14514,8 +14520,8 @@ impl<'a> Lowering<'a> {
     ///
     /// `FixedObjectArray::as_slice` is the same view over a receiver
     /// that is already the object list, so the alias applies.
-    /// `IntArray` / `FloatArray` are `{ block, len }` structs
-    /// (`rlist.py` `("length", Signed)` plus `items`). Their `len` stays
+    /// `IntArray` is a `{ block, len }` struct
+    /// (`rlist.py` `("length", Signed)` plus `items`). Its `len` stays
     /// the `FieldRead` in [`Self::is_container_len`]
     /// ([`Self::typed_array_len_owner`]); the view is
     /// [`Self::numeric_array_slice_view_owner`] (`block`), not an alias
@@ -14549,27 +14555,8 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// Return the source owner for the string-list items-view adapters.
-    /// RPython's `ll_items(l)` reads the `items` field from the resized list;
-    /// pyre's source spelling calls that field `block`.
-    pub(in crate::front::mir) fn string_array_slice_view_owner(
-        &self,
-        reg: &RegularCall,
-    ) -> Option<&'static str> {
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return None;
-        };
-        match self.llbc.fn_by_id(*id)?.item_meta.name_path_str() {
-            "pyre_object::bytes_array::<Impl>::as_slice"
-            | "pyre_object::bytes_array::<Impl>::as_mut_slice" => Some("BytesArray"),
-            "pyre_object::unicode_array::<Impl>::as_slice"
-            | "pyre_object::unicode_array::<Impl>::as_mut_slice" => Some("UnicodeArray"),
-            _ => None,
-        }
-    }
-
-    /// `IntArray::as_slice` / `FloatArray::as_slice` — the `block`
-    /// pointer, narrowed to `[i64]` / `[f64]`.
+    /// `IntArray::as_slice` and `W_ListObject::{int,float}_items_as_slice` —
+    /// the array pointer, narrowed to `[i64]` / `[f64]`.
     pub(in crate::front::mir) fn numeric_array_slice_view_owner(
         &self,
         reg: &RegularCall,
@@ -14579,15 +14566,15 @@ impl<'a> Lowering<'a> {
         };
         match self.llbc.fn_by_id(*id)?.item_meta.name_path_str() {
             "pyre_object::int_array::<Impl>::as_slice"
-            | "pyre_object::int_array::<Impl>::as_mut_slice" => Some((
-                "IntArray",
-                super::super::numeric_array_slice_spelling("IntArray")?,
-            )),
-            "pyre_object::float_array::<Impl>::as_slice"
-            | "pyre_object::float_array::<Impl>::as_mut_slice" => Some((
-                "FloatArray",
-                super::super::numeric_array_slice_spelling("FloatArray")?,
-            )),
+            | "pyre_object::int_array::<Impl>::as_mut_slice" => Some(("IntArray", "[i64]")),
+            "pyre_object::listobject::<Impl>::int_items_as_slice"
+            | "pyre_object::listobject::<Impl>::int_items_as_mut_slice" => {
+                Some(("W_ListObject", "[i64]"))
+            }
+            "pyre_object::listobject::<Impl>::float_items_as_slice"
+            | "pyre_object::listobject::<Impl>::float_items_as_mut_slice" => {
+                Some(("W_ListObject", "[f64]"))
+            }
             _ => None,
         }
     }
@@ -14611,64 +14598,6 @@ impl<'a> Lowering<'a> {
                 "core::ptr::null_mut" | "std::ptr::null_mut" | "core::ptr::null" | "std::ptr::null"
             )
         })
-    }
-
-    /// The body-side `from_raw_parts` half of
-    /// [`Self::string_array_slice_view_owner`].
-    pub(in crate::front::mir) fn is_string_array_view_from_raw_parts(
-        &self,
-        reg: &RegularCall,
-    ) -> bool {
-        if !(self.graph.name.ends_with("bytes_array::<Impl>::as_slice")
-            || self
-                .graph
-                .name
-                .ends_with("bytes_array::<Impl>::as_mut_slice")
-            || self.graph.name.ends_with("unicode_array::<Impl>::as_slice")
-            || self
-                .graph
-                .name
-                .ends_with("unicode_array::<Impl>::as_mut_slice"))
-        {
-            return false;
-        }
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return false;
-        };
-        self.llbc.fn_by_id(*id).is_some_and(|fd| {
-            matches!(
-                fd.item_meta.name_path_str(),
-                "core::slice::raw::from_raw_parts" | "core::slice::raw::from_raw_parts_mut"
-            )
-        })
-    }
-
-    pub(in crate::front::mir) fn emit_string_array_items_read(
-        &mut self,
-        bb_id: BlockId,
-        base: Variable,
-        owner: &str,
-    ) -> Variable {
-        let result = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        let canonical_owner = match owner {
-            "BytesArray" => "bytes_array::BytesArray",
-            "UnicodeArray" => "unicode_array::UnicodeArray",
-            _ => unreachable!("string array owner is closed"),
-        };
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::FieldRead {
-                base,
-                field: FieldDescriptor::new("block", Some(owner.to_string())).with_owner_id(Some(
-                    majit_ir::descr::StructId::from_canonical(canonical_owner),
-                )),
-                ty: ValueType::Ref(None),
-                pure: false,
-            },
-        });
-        result
     }
 
     /// Logical `[str]` view of a GCREF-backed string-list items block.
@@ -14706,65 +14635,6 @@ impl<'a> Lowering<'a> {
         .as_variable()
         .expect("a string-items view stays a Variable")
         .clone()
-    }
-
-    /// `ll_items(l)` for BytesArray / UnicodeArray: field-read `block`,
-    /// then the GCREF→`[str]` view [`Self::narrow_gcref_items_to_str_list`].
-    pub(in crate::front::mir) fn emit_string_array_items_view(
-        &mut self,
-        bb_id: BlockId,
-        list: Variable,
-        owner: &str,
-    ) -> Variable {
-        let block = self.emit_string_array_items_read(bb_id, list, owner);
-        self.narrow_gcref_items_to_str_list(bb_id, block)
-    }
-
-    /// The logical `l.length` of a string-list storage record — the second
-    /// word the `from_raw_parts` view fold drops.  Upstream reads it as the
-    /// list's own field (`ll_length`, `rlist.py`), strictly apart
-    /// from the array header's `ll_fixed_length` / `arraylen_gc`.
-    pub(in crate::front::mir) fn emit_string_array_len_read(
-        &mut self,
-        bb_id: BlockId,
-        base: Variable,
-        owner: &str,
-    ) -> Variable {
-        let result = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        let canonical_owner = match owner {
-            "BytesArray" => "bytes_array::BytesArray",
-            "UnicodeArray" => "unicode_array::UnicodeArray",
-            _ => unreachable!("string array owner is closed"),
-        };
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::FieldRead {
-                base,
-                field: FieldDescriptor::new("len", Some(owner.to_string())).with_owner_id(Some(
-                    majit_ir::descr::StructId::from_canonical(canonical_owner),
-                )),
-                ty: ValueType::Unsigned,
-                pure: false,
-            },
-        });
-        result
-    }
-
-    pub(in crate::front::mir) fn record_string_array_view_len(
-        &mut self,
-        dest_local: usize,
-        logical_len: Variable,
-    ) {
-        if !self
-            .string_array_view_locals
-            .iter()
-            .any(|(local, _)| *local == dest_local)
-        {
-            self.string_array_view_locals
-                .push((dest_local, logical_len));
-        }
     }
 
     pub(in crate::front::mir) fn record_numeric_array_view_len(
@@ -14849,9 +14719,8 @@ impl<'a> Lowering<'a> {
         &self,
         place: &Place,
     ) -> Option<Variable> {
-        self.string_array_view_locals
+        self.numeric_array_view_locals
             .iter()
-            .chain(self.numeric_array_view_locals.iter())
             .find(|(local, _)| place_references_local(place, *local))
             .map(|(_, len)| len.clone())
     }
@@ -14860,9 +14729,8 @@ impl<'a> Lowering<'a> {
         &self,
         arg: &Variable,
     ) -> Option<Variable> {
-        self.string_array_view_locals
+        self.numeric_array_view_locals
             .iter()
-            .chain(self.numeric_array_view_locals.iter())
             .find(|(local, _)| {
                 self.local_var
                     .get(*local)
@@ -14909,13 +14777,24 @@ impl<'a> Lowering<'a> {
         }
         if self.graph.name.ends_with("int_array::<Impl>::as_slice")
             || self.graph.name.ends_with("int_array::<Impl>::as_mut_slice")
-        {
-            Some("[i64]")
-        } else if self.graph.name.ends_with("float_array::<Impl>::as_slice")
             || self
                 .graph
                 .name
-                .ends_with("float_array::<Impl>::as_mut_slice")
+                .ends_with("listobject::<Impl>::int_items_as_slice")
+            || self
+                .graph
+                .name
+                .ends_with("listobject::<Impl>::int_items_as_mut_slice")
+        {
+            Some("[i64]")
+        } else if self
+            .graph
+            .name
+            .ends_with("listobject::<Impl>::float_items_as_slice")
+            || self
+                .graph
+                .name
+                .ends_with("listobject::<Impl>::float_items_as_mut_slice")
         {
             Some("[f64]")
         } else {
@@ -14923,8 +14802,7 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// `IntArray` / `FloatArray` items pointer. Same `block` field as
-    /// [`Self::emit_string_array_items_read`].
+    /// Items pointer of an `IntArray` record or an Integer / Float list.
     pub(in crate::front::mir) fn emit_numeric_array_items_read(
         &mut self,
         bb_id: BlockId,
@@ -14934,16 +14812,12 @@ impl<'a> Lowering<'a> {
         let result = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        let canonical_owner = match owner {
-            "IntArray" => "int_array::IntArray",
-            "FloatArray" => "float_array::FloatArray",
-            _ => unreachable!("numeric array owner is closed"),
-        };
+        let (canonical_owner, items, _) = list_storage_record(owner);
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(result.clone()),
             kind: OpKind::FieldRead {
                 base,
-                field: FieldDescriptor::new("block", Some(owner.to_string())).with_owner_id(Some(
+                field: FieldDescriptor::new(items, Some(owner.to_string())).with_owner_id(Some(
                     majit_ir::descr::StructId::from_canonical(canonical_owner),
                 )),
                 ty: ValueType::Ref(None),
@@ -14953,7 +14827,7 @@ impl<'a> Lowering<'a> {
         result
     }
 
-    /// The logical `l.length` of an `IntArray` / `FloatArray` storage
+    /// The logical `l.length` of an `IntArray` or Integer / Float list
     /// record. Upstream reads it as the list's own field (`ll_length`),
     /// strictly apart from `ll_fixed_length` / `arraylen_gc`.
     pub(in crate::front::mir) fn emit_numeric_array_len_read(
@@ -14965,16 +14839,12 @@ impl<'a> Lowering<'a> {
         let result = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        let canonical_owner = match owner {
-            "IntArray" => "int_array::IntArray",
-            "FloatArray" => "float_array::FloatArray",
-            _ => unreachable!("numeric array owner is closed"),
-        };
+        let (canonical_owner, _, length) = list_storage_record(owner);
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(result.clone()),
             kind: OpKind::FieldRead {
                 base,
-                field: FieldDescriptor::new("len", Some(owner.to_string())).with_owner_id(Some(
+                field: FieldDescriptor::new(length, Some(owner.to_string())).with_owner_id(Some(
                     majit_ir::descr::StructId::from_canonical(canonical_owner),
                 )),
                 ty: ValueType::Int,

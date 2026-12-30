@@ -513,6 +513,7 @@ pub(crate) fn const_truthy(value: &ConstValue) -> bool {
         ConstValue::ModuleDict(dict) => dict.len() != 0,
         ConstValue::LLAddress(addr) => addr.nonzero(),
         ConstValue::AddressAsInt(addr) => addr.nonzero(),
+        ConstValue::LLInteriorPtr(ptr) => ptr.nonzero(),
         ConstValue::Atom(_)
         | ConstValue::Code(_)
         | ConstValue::Function(_)
@@ -10637,21 +10638,15 @@ pub(crate) mod tests {
     /// Every `_immutable_fields_` list declared on an extracted class passes
     /// `_parse_field_list`: a `[*]` names a list field, not a wrapper struct
     /// around one.
-    #[test]
-    fn real_llbc_immutable_fields_lists_parse() {
+    pub(crate) fn check_real_llbc_immutable_fields_lists_parse(
+        program: crate::front::semantic::SemanticProgram,
+    ) {
         use crate::runtime_names::artifacts::{INTERPRETER_ULLBC, OBJECT_ULLBC};
 
         let llbcs = [
             crate::test_support::load_ullbc(OBJECT_ULLBC),
             crate::test_support::load_ullbc(INTERPRETER_ULLBC),
         ];
-        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-            &llbcs,
-            crate::HostStaticAddrs::default(),
-            &["pyframe"],
-            &["__metadata_only__"],
-        )
-        .expect("derive real interpreter metadata");
         // The filtered builder leaves `immutable_fields` empty, and the
         // spelling expansion resolves names through both struct registries.
         let _registry = crate::test_support::register_struct_registries_serialized(

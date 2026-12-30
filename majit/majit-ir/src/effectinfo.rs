@@ -1365,6 +1365,9 @@ pub enum RuntimeHelperKind {
     /// `_unicode_sliced` (`ll_int2dec` sibling: elidable cut + residual
     /// wrap).  A custom `__index__`, subclass, or non-str stays residual.
     BinarySlice,
+    /// `bh_store_slice_fn(obj, start, stop, value)` — STORE_SLICE.  The walker
+    /// records `store_slice_values` for an exact list receiver and source.
+    StoreSlice,
 }
 
 impl EffectInfo {

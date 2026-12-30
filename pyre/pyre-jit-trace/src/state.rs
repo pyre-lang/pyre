@@ -5679,7 +5679,7 @@ pub(crate) fn wrapfloat(ctx: &mut TraceCtx, value: OpRef) -> OpRef {
 /// pyre-specific length FIELDS off the host wrapper struct via
 /// getfield (TODO: bring to parity) and is reserved for callers
 /// that still go through that path (`str_len`, `dict_len`,
-/// `list_length`, typed list `int_items.len`).
+/// `list_length`).
 pub(crate) fn opimpl_arraylen_gc(ctx: &mut TraceCtx, array: OpRef, descr: DescrRef) -> OpRef {
     if let Some(cached) = ctx.heapcache_arraylen(array) {
         // pyjitpl.py opimpl_getinteriorfield_gc_i `_opimpl_arraylen_gc` cache hit:
@@ -12041,62 +12041,59 @@ fn setinteriorfield_concrete_from_tagged(
         .as_interior_field_descr()
         .expect("VArrayStructInfo: fielddescr is not an InteriorFieldDescr");
     let bh = majit_jitcode::jitcode::BhDescr::from_interior_field_descr(ifd);
-    match ifd.field_descr().field_type() {
-        Type::Ref => {
-            let value = decode_tagged_for_kind(
-                fieldnum,
-                Type::Ref,
-                rd_virtuals,
-                fail_values,
-                num_failargs,
-                storage,
-                backend,
-                callinfocollection,
-                cache,
-            );
-            let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
-            backend.bh_setinteriorfield_gc_r(
-                array_ptr,
-                index as i64,
-                majit_ir::GcRef(value as usize),
-                &bh,
-            );
-        }
-        Type::Float => {
-            let value = decode_tagged_for_kind(
-                fieldnum,
-                Type::Float,
-                rd_virtuals,
-                fail_values,
-                num_failargs,
-                storage,
-                backend,
-                callinfocollection,
-                cache,
-            );
-            let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
-            backend.bh_setinteriorfield_gc_f(
-                array_ptr,
-                index as i64,
-                f64::from_bits(value as u64),
-                &bh,
-            );
-        }
-        _ => {
-            let value = decode_tagged_for_kind(
-                fieldnum,
-                Type::Int,
-                rd_virtuals,
-                fail_values,
-                num_failargs,
-                storage,
-                backend,
-                callinfocollection,
-                cache,
-            );
-            let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
-            backend.bh_setinteriorfield_gc_i(array_ptr, index as i64, value, &bh);
-        }
+    let fd = ifd.field_descr();
+    if fd.is_pointer_field() {
+        let value = decode_tagged_for_kind(
+            fieldnum,
+            Type::Ref,
+            rd_virtuals,
+            fail_values,
+            num_failargs,
+            storage,
+            backend,
+            callinfocollection,
+            cache,
+        );
+        let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
+        backend.bh_setinteriorfield_gc_r(
+            array_ptr,
+            index as i64,
+            majit_ir::GcRef(value as usize),
+            &bh,
+        );
+    } else if fd.is_float_field() {
+        let value = decode_tagged_for_kind(
+            fieldnum,
+            Type::Float,
+            rd_virtuals,
+            fail_values,
+            num_failargs,
+            storage,
+            backend,
+            callinfocollection,
+            cache,
+        );
+        let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
+        backend.bh_setinteriorfield_gc_f(
+            array_ptr,
+            index as i64,
+            f64::from_bits(value as u64),
+            &bh,
+        );
+    } else {
+        let value = decode_tagged_for_kind(
+            fieldnum,
+            Type::Int,
+            rd_virtuals,
+            fail_values,
+            num_failargs,
+            storage,
+            backend,
+            callinfocollection,
+            cache,
+        );
+        let array_ptr = live_concrete_addr(cache, vidx, array_ptr);
+        backend.bh_setinteriorfield_gc_i(array_ptr, index as i64, value, &bh);
     }
 }
 
@@ -21050,9 +21047,23 @@ pub(crate) fn setup_reconstructed_callee_frame(
             let value = reconstructed_stack_slot_value(captured, orig_value)?;
             let _ = pyre_object::gc_roots::pin_root(value);
         }
+        // `debugdata.w_locals`, as `emit_reconstructed_callee_pyframe` stored it
+        // into `frame_vable`: the globals for unoptimized code. Code
+        // with `CO_NEWLOCALS` alone has no recorded frame to rebuild
+        // (`inline_frame_debugdata_kind`).
+        let w_globals = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
+        let w_locals = if code_ref
+            .flags
+            .contains(pyre_interpreter::CodeFlags::OPTIMIZED)
+        {
+            pyre_object::PY_NULL
+        } else {
+            w_globals
+        };
         let mut concrete_frame = match pyre_interpreter::PyFrame::allocate_for_resume(
             pyre_object::gc_roots::shadow_stack_get(root_base) as *const (),
-            pyre_object::gc_roots::shadow_stack_get(root_base + 1),
+            w_globals,
+            w_locals,
         ) {
             Ok(frame) => frame,
             Err(err) => {
@@ -21114,6 +21125,9 @@ pub(crate) fn setup_reconstructed_callee_frame(
             frame_vable,
             majit_ir::Value::Ref(majit_ir::GcRef(concrete_frame_ptr as usize)),
         );
+        unsafe {
+            crate::helpers::stamp_inline_frame_debugdata(ctx, frame_vable, concrete_frame_ptr)
+        };
         // Pins sit at `slot_root+k`. Later
         // `stack_slot_root + (k - stack_base)` therefore equals `slot_root+k`
         // for every live register, locals included.

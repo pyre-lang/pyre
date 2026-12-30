@@ -15,9 +15,9 @@ use majit_ir::helper_fnaddr::NATIVE_ENTRY_SUFFIX;
 use majit_translate::fnaddr_publication::{
     AdapterPlan, ArgConversion, CallPathError, PlannedArg, ResultConversion, RtypedShape,
     SliceElem, adapter_call_path, arg_reject_detail, arity_reject_detail, fn_ptr_rust_type,
-    is_pyerror_adt, parse_abi, plan_adapter, plan_fn_ptr_stub, record_result_is_drop_unowned,
-    result_needs_gc_ctor, result_needs_pyerror_word, result_reject_detail, spell_instance_arg,
-    spell_rtyped_copy_ty, unnameable_call_reason,
+    is_pyerror_adt, is_unsized_spelling, parse_abi, plan_adapter, plan_fn_ptr_stub,
+    record_result_is_drop_unowned, result_needs_gc_ctor, result_needs_pyerror_word,
+    result_reject_detail, spell_instance_arg, spell_rtyped_copy_ty, unnameable_call_reason,
 };
 use majit_translate::jitcode::{BhFieldSpec, BhSizeSpec};
 use majit_translate::pipeline::{
@@ -2026,6 +2026,13 @@ fn option_payload_may_be_tagged(payload: &str) -> bool {
     payload.starts_with('*') || matches!(payload, "usize" | "isize" | "u64" | "i64" | "u32" | "i32")
 }
 
+/// Whether `type_str` is a `&T` / `&mut T` of one word.
+fn is_thin_ref_spelling(type_str: &str) -> bool {
+    type_str
+        .strip_prefix('&')
+        .is_some_and(|referent| !is_unsized_spelling(referent.trim_start_matches("mut ")))
+}
+
 /// Width `StructLayout::from_type_strings_for_owner` gives a tuple field
 /// spelled `type_str` whose element converts by `conv`.
 ///
@@ -2050,8 +2057,10 @@ fn shell_field_width(type_str: &str, conv: &ResultConversion) -> Option<ShellFie
             _ => return None,
         }),
         ResultConversion::F64 => (type_str == "f64").then_some(ShellFieldWidth::SizeOf("f64")),
-        ResultConversion::GcRef => (type_str.starts_with("*mut ")
-            || type_str.starts_with("NonNull<"))
+        ResultConversion::GcRef => (["*mut ", "*const ", "NonNull<"]
+            .iter()
+            .any(|prefix| type_str.starts_with(prefix))
+            || is_thin_ref_spelling(type_str))
         .then_some(SHELL_WORD),
         ResultConversion::OptionNiche => option_spelling_payload(type_str)
             .is_some_and(|payload| payload == "PyError" || payload.starts_with("NonNull<"))
@@ -6489,7 +6498,12 @@ mod tests {
             ("usize", ResultConversion::Word, word),
             ("Mode", ResultConversion::Word, None),
             ("*mut PyObject", ResultConversion::GcRef, word),
+            ("*const PyObject", ResultConversion::GcRef, word),
+            ("&AbstractAttribute", ResultConversion::GcRef, word),
+            ("&mut AbstractAttribute", ResultConversion::GcRef, word),
             ("&[u8]", ResultConversion::GcRef, None),
+            ("&mut [u8]", ResultConversion::GcRef, None),
+            ("&str", ResultConversion::GcRef, None),
             (
                 "Option<NonNull<PyObject>>",
                 ResultConversion::OptionNiche,

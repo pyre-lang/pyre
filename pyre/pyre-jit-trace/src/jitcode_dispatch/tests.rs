@@ -803,6 +803,8 @@ fn every_continuation_parent_carries_the_pending_result_placeholder() {
         crate::operator_continuation::OperatorTail::Truth,
         crate::operator_continuation::OperatorTail::Bool,
         crate::operator_continuation::OperatorTail::FuncRun,
+        crate::operator_continuation::OperatorTail::Getattr,
+        crate::operator_continuation::OperatorTail::GetattrHook,
     ] {
         let parent = operator_continuation_parent_frame(tail, &[]).expect("tail installs");
         assert_eq!(
@@ -14798,10 +14800,6 @@ struct MapdictShapeForwardPlan {
     new_map: usize,
     old_term: usize,
     new_term: usize,
-    /// Extra GC pointer interned before the guard (attribute node, store-add
-    /// `new_map`). Zero means unused.
-    extra_old: usize,
-    extra_new: usize,
     instance: usize,
 }
 
@@ -14821,8 +14819,6 @@ fn run_mapdict_shape_forward() {
                 gcref.0 = plan.new_map;
             } else if gcref.0 == plan.old_term {
                 gcref.0 = plan.new_term;
-            } else if plan.extra_old != 0 && gcref.0 == plan.extra_old {
-                gcref.0 = plan.extra_new;
             }
         });
         if plan.instance != 0 {
@@ -14845,7 +14841,6 @@ impl Drop for ClearMapdictShapeForward {
 thread_local! {
     static PTR_FORWARD: std::cell::Cell<Option<(usize, usize)>> =
         const { std::cell::Cell::new(None) };
-    static INSTANCE_POISON: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn rewrite_const_ptr(old: usize, new: usize) {
@@ -14868,24 +14863,11 @@ fn run_ptr_forward() {
     });
 }
 
-fn run_ptr_forward_and_poison_int() {
-    run_ptr_forward();
-    INSTANCE_POISON.with(|slot| {
-        let addr = slot.get();
-        if addr != 0 {
-            unsafe {
-                (*(addr as pyre_object::PyObjectRef)).ob_type = &pyre_object::pyobject::INT_TYPE;
-            }
-        }
-    });
-}
-
 struct ClearPtrForward;
 
 impl Drop for ClearPtrForward {
     fn drop(&mut self) {
         PTR_FORWARD.with(|slot| slot.set(None));
-        INSTANCE_POISON.with(|slot| slot.set(0));
     }
 }
 
@@ -14907,17 +14889,6 @@ unsafe fn copy_unboxed_attr(
 ) -> pyre_interpreter::objspace::std::mapdict::MapRef {
     let mut copy = std::ptr::read(old as *const pyre_object::mapdict::UnboxedPlainAttribute);
     copy.base.base.terminator = new_term;
-    let raw = pyre_object::lltype::malloc_typed_managed(copy);
-    assert!(!raw.is_null(), "forwarded map node must allocate");
-    raw as pyre_interpreter::objspace::std::mapdict::MapRef
-}
-
-unsafe fn copy_plain_attr(
-    old: pyre_interpreter::objspace::std::mapdict::MapRef,
-    new_term: pyre_interpreter::objspace::std::mapdict::MapRef,
-) -> pyre_interpreter::objspace::std::mapdict::MapRef {
-    let mut copy = std::ptr::read(old as *const pyre_object::mapdict::PlainAttribute);
-    copy.base.terminator = new_term;
     let raw = pyre_object::lltype::malloc_typed_managed(copy);
     assert!(!raw.is_null(), "forwarded map node must allocate");
     raw as pyre_interpreter::objspace::std::mapdict::MapRef
@@ -14984,8 +14955,6 @@ fn load_attr_unboxed_pins_forwarded_terminator_after_shape_guard_collects() {
             new_map: new_map as usize,
             old_term: old_term as usize,
             new_term: new_term as usize,
-            extra_old: 0,
-            extra_new: 0,
             instance: inst as usize,
         }));
     });
@@ -15042,136 +15011,6 @@ fn load_attr_unboxed_pins_forwarded_terminator_after_shape_guard_collects() {
         attr_ptrs,
         [new_map as u64],
         "pinned attribute node must be the forwarded map, not the pre-guard address {old_map:?}"
-    );
-}
-
-#[test]
-fn store_attr_add_bakes_forwarded_new_map_after_shape_guard_collects() {
-    // `try_walker_specialize_store_attr` interned `add.new_map()` after
-    // `walker_guard_mapdict_instance_shape`. That guard can minor-collect;
-    // the add fold must bake the forwarded transition target
-    // (`history.py` `ConstPtr`).
-    use crate::state::ConcreteValue;
-    use pyre_interpreter::{compile_exec, w_code_new};
-
-    let _hook_guard = WalkerQmutHookGuard::install();
-    pyre_interpreter::typedef::init_typeobjects();
-    let w_type = pyre_object::typeobject::w_type_new(
-        "MapdictShapeFwdAdd",
-        pyre_object::PY_NULL,
-        std::ptr::null_mut(),
-    );
-    unsafe {
-        pyre_object::typeobject::w_type_set_uses_object_getattribute(w_type, true);
-    }
-    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        w_type,
-        pyre_object::mapdict::TerminatorKind::Dict,
-    );
-    unsafe {
-        pyre_object::typeobject::w_type_set_terminator(w_type, term);
-    }
-    let inst = pyre_object::w_instance_new(w_type);
-    let value = pyre_object::w_str_new("v");
-    let add = unsafe {
-        pyre_interpreter::objspace::std::mapdict::store_attr_add_fast_path(inst, "obj", value)
-    };
-    let Some(add) = add else {
-        panic!("store_attr_add fast path must accept a fresh instance");
-    };
-    let old_map = add.map();
-    let old_new_map = add.new_map();
-    drop(add);
-    let old_term = unsafe { pyre_object::mapdict::map_terminator(old_map) };
-    let new_term = unsafe { copy_terminator(old_term as _) };
-    let new_map = unsafe { copy_terminator(old_map) };
-    let forwarded_new_map = unsafe { copy_plain_attr(old_new_map, new_term) };
-    let py_code = compile_exec("x.obj = y").expect("test code should compile");
-    let name_idx = py_code
-        .names
-        .iter()
-        .position(|n| n.as_str() == "obj")
-        .expect("STORE_ATTR name is in co_names");
-    let w_code = w_code_new(Box::into_raw(Box::new(py_code)) as *const ()).unwrap();
-    let _restore = [
-        RestoreConstPtr::intern(old_map as usize),
-        RestoreConstPtr::intern(old_term as usize),
-        RestoreConstPtr::intern(new_map as usize),
-        RestoreConstPtr::intern(new_term as usize),
-        RestoreConstPtr::intern(old_new_map as usize),
-        RestoreConstPtr::intern(forwarded_new_map as usize),
-        RestoreConstPtr::intern(inst as usize),
-        RestoreConstPtr::intern(w_type as usize),
-        RestoreConstPtr::intern(value as usize),
-    ];
-    MAPDICT_SHAPE_FORWARD.with(|slot| {
-        slot.set(Some(MapdictShapeForwardPlan {
-            old_map: old_map as usize,
-            new_map: new_map as usize,
-            old_term: old_term as usize,
-            new_term: new_term as usize,
-            extra_old: old_new_map as usize,
-            extra_new: forwarded_new_map as usize,
-            // Leave the instance map on the pre-guard terminator. The hook
-            // cannot rewrite `StoreAttrAdd`'s shadow-stack slots, and
-            // `store_attr_add_commit` `debug_assert`s they still match.
-            instance: 0,
-        }));
-    });
-    super::mapdict_shape_collect_hook::set(Some(run_mapdict_shape_forward));
-    let _clear_hook = super::mapdict_shape_collect_hook::ClearOnDrop;
-    let _clear_plan = ClearMapdictShapeForward;
-
-    // `store_attr_add` commit reads the installed storage through
-    // `field_sanity_load`, which needs a wired cpu. `AllocTestCpu` uses
-    // the default `bh_getfield_gc_r` (a real pointer-width load).
-    let dummy_block: Box<[usize; 8]> = Box::new([0; 8]);
-    let cpu = AllocTestCpu::new([dummy_block.as_ref().as_ptr() as i64]);
-    let mut tc = fresh_trace_ctx();
-    tc.set_cpu(Some(&cpu));
-    let obj = tc.record_op(majit_ir::OpCode::New, &[]);
-    tc.heap_cache_mut().new_object(obj);
-    tc.set_opref_concrete(obj, majit_ir::Value::Ref(majit_ir::GcRef(inst as usize)));
-    let value_op = tc.const_ref(value as i64);
-    let mut regs_r = [OpRef::NONE];
-    let mut concrete_r = [ConcreteValue::Null];
-    let folded = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
-        super::specialize::try_walker_specialize_store_attr(
-            wc,
-            0,
-            obj,
-            value_op,
-            w_code as usize,
-            name_idx,
-        )
-        .expect("fold")
-    });
-    assert_eq!(
-        folded,
-        Some(()),
-        "store_attr_add fold must accept this instance"
-    );
-
-    let recorder = tc.into_recorder();
-    let baked: Vec<usize> = recorder
-        .ops()
-        .iter()
-        .filter(|op| op.opcode == majit_ir::OpCode::SetfieldGc)
-        .filter_map(|op| {
-            let stored = op.getarglist().get(1)?.to_opref();
-            match stored {
-                OpRef::ConstPtr(idx) => Some(majit_ir::const_ptr_table::resolve(idx).0),
-                _ => None,
-            }
-        })
-        .collect();
-    assert!(
-        baked.contains(&(forwarded_new_map as usize)),
-        "baked new_map must be the forwarded node {forwarded_new_map:?}, got {baked:?}"
-    );
-    assert!(
-        !baked.contains(&(old_new_map as usize)),
-        "baked new_map must not be the pre-guard address {old_new_map:?}"
     );
 }
 
@@ -15963,127 +15802,6 @@ fn unboxed_float_attr_store_and_read_share_the_longlong_array_descr() {
 }
 
 #[test]
-fn store_attr_add_rereads_receiver_after_terminator_pin_collects() {
-    // `try_walker_specialize_store_attr` store-add refreshed the
-    // receiver, then `walker_pin_terminator_allow_unboxing` can collect
-    // before `mapdict_map_descr` / `mapdict_storage_descr`. Re-read the
-    // interned receiver after the pin (`history.py` `ConstPtr`).
-    use crate::state::ConcreteValue;
-    use pyre_interpreter::{compile_exec, w_code_new};
-
-    let _hook_guard = WalkerQmutHookGuard::install();
-    pyre_interpreter::typedef::init_typeobjects();
-    let w_type = pyre_object::typeobject::w_type_new(
-        "LaterCollectStoreAdd",
-        pyre_object::PY_NULL,
-        std::ptr::null_mut(),
-    );
-    unsafe {
-        pyre_object::typeobject::w_type_set_uses_object_getattribute(w_type, true);
-    }
-    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        w_type,
-        pyre_object::mapdict::TerminatorKind::Dict,
-    );
-    unsafe {
-        pyre_object::typeobject::w_type_set_terminator(w_type, term);
-    }
-    let inst = pyre_object::w_instance_new(w_type);
-    let value = pyre_object::w_int_new(1);
-    let add = unsafe {
-        pyre_interpreter::objspace::std::mapdict::store_attr_add_fast_path(inst, "obj", value)
-    };
-    let Some(add) = add else {
-        panic!("store_attr_add fast path must accept a fresh instance");
-    };
-    assert!(
-        add.picked_unbox.is_some(),
-        "fresh int store must pick unbox so the terminator pin runs"
-    );
-    drop(add);
-    let new_inst = pyre_object::w_instance_new(w_type);
-    unsafe {
-        let src = inst as *const pyre_object::W_ObjectObject;
-        let dst = new_inst as *mut pyre_object::W_ObjectObject;
-        (*dst).map = (*src).map;
-        (*dst).storage = (*src).storage;
-    }
-    let py_code = compile_exec("x.obj = y").expect("test code should compile");
-    let name_idx = py_code
-        .names
-        .iter()
-        .position(|n| n.as_str() == "obj")
-        .expect("STORE_ATTR name is in co_names");
-    let w_code = w_code_new(Box::into_raw(Box::new(py_code)) as *const ()).unwrap();
-    let int_probe = pyre_object::w_int_new(0);
-    let int_map_descr = unsafe { crate::descr::mapdict_map_descr(int_probe) };
-    let object_map_descr = crate::descr::object_map_descr();
-    assert!(
-        !std::sync::Arc::ptr_eq(&int_map_descr, &object_map_descr),
-        "poisoned-int and instance map descrs must differ"
-    );
-    let _restore = [
-        RestoreConstPtr::intern(inst as usize),
-        RestoreConstPtr::intern(new_inst as usize),
-        RestoreConstPtr::intern(w_type as usize),
-        RestoreConstPtr::intern(value as usize),
-        RestoreConstPtr::intern(int_probe as usize),
-    ];
-    PTR_FORWARD.with(|slot| slot.set(Some((inst as usize, new_inst as usize))));
-    INSTANCE_POISON.with(|slot| slot.set(inst as usize));
-    super::later_collect_hook::set_after_pin(Some(run_ptr_forward_and_poison_int));
-    let _clear_hook = super::later_collect_hook::ClearOnDrop;
-    let _clear_plan = ClearPtrForward;
-
-    let dummy_block: Box<[usize; 8]> = Box::new([0; 8]);
-    let cpu = AllocTestCpu::new([dummy_block.as_ref().as_ptr() as i64]);
-    let mut tc = fresh_trace_ctx();
-    tc.set_cpu(Some(&cpu));
-    let obj = tc.record_op(majit_ir::OpCode::New, &[]);
-    tc.heap_cache_mut().new_object(obj);
-    tc.set_opref_concrete(obj, majit_ir::Value::Ref(majit_ir::GcRef(inst as usize)));
-    let value_op = tc.const_ref(value as i64);
-    let mut regs_r = [OpRef::NONE];
-    let mut concrete_r = [ConcreteValue::Null];
-    let folded = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
-        super::specialize::try_walker_specialize_store_attr(
-            wc,
-            0,
-            obj,
-            value_op,
-            w_code as usize,
-            name_idx,
-        )
-        .expect("fold")
-    });
-    assert_eq!(
-        folded,
-        Some(()),
-        "store_attr_add fold must accept this instance"
-    );
-
-    let recorder = tc.into_recorder();
-    let descrs: Vec<_> = recorder
-        .ops()
-        .iter()
-        .filter(|op| op.opcode == majit_ir::OpCode::SetfieldGc)
-        .filter_map(|op| op.getdescr())
-        .collect();
-    assert!(
-        descrs
-            .iter()
-            .any(|d| std::sync::Arc::ptr_eq(d, &object_map_descr)),
-        "map descr must be the forwarded instance descr, got {descrs:?}"
-    );
-    assert!(
-        descrs
-            .iter()
-            .all(|d| !std::sync::Arc::ptr_eq(d, &int_map_descr)),
-        "map descr must not be the poisoned receiver's int descr"
-    );
-}
-
-#[test]
 fn walker_pin_plain_ever_mutated_records_quasiimmut_from_mutate_descr() {
     let _test_gil = crate::TestGilGuard::acquire();
     // `mapdict.py PlainAttribute._immutable_fields_` `ever_mutated?`.
@@ -16124,7 +15842,7 @@ fn walker_pin_holder_attr_records_quasiimmut_from_mutate_descr() {
         attr: std::cell::Cell::new(std::ptr::null()),
         mutate_attr: pyre_object::quasiimmut::null_mutate_word(),
         mutate_attr_lock: pyre_object::quasiimmut::null_mutate_lock(),
-        typ: std::cell::Cell::new(None),
+        typ: std::cell::Cell::new(std::ptr::null()),
         mutate_typ: pyre_object::quasiimmut::null_mutate_word(),
         mutate_typ_lock: pyre_object::quasiimmut::null_mutate_lock(),
     }));
@@ -16148,7 +15866,7 @@ fn walker_pin_holder_typ_records_quasiimmut_from_mutate_descr() {
         attr: std::cell::Cell::new(std::ptr::null()),
         mutate_attr: pyre_object::quasiimmut::null_mutate_word(),
         mutate_attr_lock: pyre_object::quasiimmut::null_mutate_lock(),
-        typ: std::cell::Cell::new(None),
+        typ: std::cell::Cell::new(std::ptr::null()),
         mutate_typ: pyre_object::quasiimmut::null_mutate_word(),
         mutate_typ_lock: pyre_object::quasiimmut::null_mutate_lock(),
     }));
@@ -19378,10 +19096,8 @@ fn append_journal_rollback_rewinds_object_length() {
     let _test_gil = crate::TestGilGuard::acquire();
     // #171 object-append: the orthodox fold journals object-strategy
     // appends through the SAME `FBW_LIST_EFFECT_JOURNAL` as the int spec, so a
-    // non-commit rollback must rewind the strategy-correct length — the
-    // `W_ListObject.length` header (`ll_list_obj_set_len`), not
-    // `int_items.len`.  Rewinding via the int leaf would leave the object
-    // header grown (legacy replay double-appends) and trip the
+    // non-commit rollback must rewind `W_ListObject.length` through the
+    // object leaf (`ll_list_obj_set_len`).  The int leaf trips the
     // `w_list_int_set_len` strategy assert.
     use pyre_object::listobject::{w_list_can_append_without_realloc, w_list_len};
     use pyre_object::{w_list_append, w_none};

@@ -78,6 +78,56 @@ pub(super) fn raw_readinto_size(
     Ok(size as usize)
 }
 
+/// The raw half of `BufferedMixin._write`: call `raw.write(data)` until it is
+/// not interrupted, and check the count it answers. The caller adds the count
+/// to its own `abs_pos`.
+///
+/// `current_raw` reads the object's `w_raw` again for every attempt, as `_write`
+/// does: a raw `write` can re-initialise the object before it is interrupted.
+///
+/// [3.15-spec] A result that is no index, or one past a machine word, is
+/// `_bufferedwriter_raw_write`'s OSError with length -1; `_write` lets the
+/// TypeError through and words the overflow differently.
+pub(super) fn raw_write(
+    current_raw: impl Fn() -> PyObjectRef,
+    data: &[u8],
+) -> Result<usize, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let w_data = unsafe { crate::builtins::newbytes_collecting(data)? };
+    let data_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_data);
+    let w_written = loop {
+        let w_raw = current_raw();
+        let w_raw = if w_raw.is_null() {
+            pyre_object::w_none()
+        } else {
+            w_raw
+        };
+        match super::call_method_result(w_raw, "write", &[roots.get(data_slot)]) {
+            Ok(w_written) => break w_written,
+            Err(mut error) => {
+                if !super::trap_eintr(&mut error) {
+                    return Err(error);
+                }
+            }
+        }
+    };
+    if unsafe { pyre_object::is_none(w_written) } {
+        return Err(super::buffered_writer::make_write_blocking_error(0));
+    }
+    let written = crate::builtins::space_index_w(w_written)
+        .ok()
+        .and_then(|written| isize::try_from(written).ok())
+        .unwrap_or(-1);
+    let length = data.len();
+    if written < 0 || written as usize > length {
+        return Err(crate::PyError::os_error(format!(
+            "raw write() returned invalid length {written} (should have been between 0 and {length})"
+        )));
+    }
+    Ok(written as usize)
+}
+
 // CPython 3.14 Modules/_io/_iomodule.c:ADD_TYPE creates the immutable
 // BufferedReader heap spec.
 #[crate::pyre_class("_io.BufferedReader", cpython_heaptype, user_layout, weakrefable)]
@@ -385,7 +435,7 @@ impl W_BufferedReader {
                 return if output.is_empty() {
                     Ok(data)
                 } else {
-                    Ok(pyre_object::bytesobject::w_bytes_from_bytes(&output))
+                    unsafe { crate::builtins::newbytes_collecting(&output) }
                 };
             }
             if !unsafe { crate::baseobjspace::isinstance_bytes_w(data) } {
@@ -400,7 +450,7 @@ impl W_BufferedReader {
             if this.abs_pos != -1 {
                 this.abs_pos += chunk.len() as i64;
             }
-            return Ok(pyre_object::bytesobject::w_bytes_from_bytes(&output));
+            return unsafe { crate::builtins::newbytes_collecting(&output) };
         }
 
         loop {
@@ -431,7 +481,7 @@ impl W_BufferedReader {
                 this.abs_pos += chunk.len() as i64;
             }
         }
-        Ok(pyre_object::bytesobject::w_bytes_from_bytes(&output))
+        unsafe { crate::builtins::newbytes_collecting(&output) }
     }
 
     fn read_generic_unlocked(&mut self, n: usize) -> Result<Option<Vec<u8>>, crate::PyError> {
@@ -546,11 +596,11 @@ impl W_BufferedReader {
             let _lock_roots = pyre_object::gc_roots::push_roots();
             let lock_slot = this.pin_self();
             if let Some(result) = Self::from_slot(lock_slot).read_fast(size) {
-                return Ok(pyre_object::bytesobject::w_bytes_from_bytes(&result));
+                return unsafe { crate::builtins::newbytes_collecting(&result) };
             }
             Ok(
                 match Self::from_slot(lock_slot).read_generic_unlocked(size)? {
-                    Some(data) => pyre_object::bytesobject::w_bytes_from_bytes(&data),
+                    Some(data) => unsafe { crate::builtins::newbytes_collecting(&data)? },
                     None => w_none(),
                 },
             )
@@ -595,7 +645,7 @@ impl W_BufferedReader {
                             Err(error) => return Err(error),
                         };
                     unsafe { out.set_len(read) };
-                    return Ok(pyre_object::bytesobject::w_bytes_from_bytes(&out));
+                    return unsafe { crate::builtins::newbytes_collecting(&out) };
                 }
                 this.reader_reset_buf();
                 this.pos = 0;
@@ -610,7 +660,7 @@ impl W_BufferedReader {
             let start = this.pos as usize;
             let data = this.buffer_bytes(start, start + take);
             this.pos += take as i64;
-            Ok(pyre_object::bytesobject::w_bytes_from_bytes(&data))
+            unsafe { crate::builtins::newbytes_collecting(&data) }
         })
     }
 
@@ -825,7 +875,7 @@ impl W_BufferedReader {
             }
             let this = Self::from_slot(lock_slot);
             let data = this.buffer_bytes(this.pos as usize, this.pos as usize + have);
-            Ok(pyre_object::bytesobject::w_bytes_from_bytes(&data))
+            unsafe { crate::builtins::newbytes_collecting(&data) }
         })
     }
 
@@ -848,13 +898,11 @@ impl W_BufferedReader {
             if let Some(index) = buffered.iter().position(|byte| *byte == b'\n') {
                 let end = index + 1;
                 this.pos += end as i64;
-                return Ok(pyre_object::bytesobject::w_bytes_from_bytes(
-                    &buffered[..end],
-                ));
+                return unsafe { crate::builtins::newbytes_collecting(&buffered[..end]) };
             }
             if limit >= 0 && have == limit as usize {
                 this.pos += have as i64;
-                return Ok(pyre_object::bytesobject::w_bytes_from_bytes(&buffered));
+                return unsafe { crate::builtins::newbytes_collecting(&buffered) };
             }
             buffered
         };
@@ -895,7 +943,7 @@ impl W_BufferedReader {
                     limit -= end as i64;
                 }
             }
-            Ok(pyre_object::bytesobject::w_bytes_from_bytes(&output))
+            unsafe { crate::builtins::newbytes_collecting(&output) }
         })
     }
 

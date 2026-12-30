@@ -144,19 +144,31 @@ pub(crate) fn bigint_comparison_residual_for_method(leaf: &str) -> Option<Vec<St
         "ge" => "jit_bigint_ge",
         _ => return None,
     };
-    let mut path = vec![
-        crate::runtime_names::crates::OBJECT.to_string(),
-        "longobject".to_string(),
-    ];
-    path.push(residual_leaf.to_string());
-    Some(path)
+    Some(rlib_residual_path(residual_leaf))
 }
 
 /// Build the fully-qualified residual path for a `jit_bigint_*` leaf.
 fn residual_path(leaf: &str) -> Vec<String> {
+    match leaf {
+        "jit_bigint_div" | "jit_bigint_rem" | "jit_bigint_shl" | "jit_bigint_shr" => {
+            desc_residual_path(leaf)
+        }
+        _ => rlib_residual_path(leaf),
+    }
+}
+
+fn desc_residual_path(leaf: &str) -> Vec<String> {
     let mut path: Vec<String> = RESIDUAL_MODULE.iter().map(|s| s.to_string()).collect();
     path.push(leaf.to_string());
     path
+}
+
+fn rlib_residual_path(leaf: &str) -> Vec<String> {
+    vec![
+        "majit_rlib".to_string(),
+        "rbigint".to_string(),
+        leaf.to_string(),
+    ]
 }
 
 /// Charon uses `<Impl>` for a trait shim owned by the current crate; an
@@ -191,6 +203,10 @@ mod tests {
         ])
     }
 
+    fn rlib(residual: &str) -> Vec<String> {
+        segs(&["majit_rlib", "rbigint", residual])
+    }
+
     #[test]
     fn maps_each_retargetable_operator_to_its_residual() {
         for (op, residual) in [
@@ -203,9 +219,12 @@ mod tests {
             ("sub", "jit_bigint_sub"),
             ("mul", "jit_bigint_mul"),
             ("add", "jit_bigint_add"),
-            ("div", "jit_bigint_div"),
-            ("rem", "jit_bigint_rem"),
         ] {
+            let path = bigint_binop_residual_path(&segs(&["majit_rlib", "rbigint", "<Impl>", op]))
+                .unwrap_or_else(|| panic!("{op} must map"));
+            assert_eq!(path, rlib(residual));
+        }
+        for (op, residual) in [("div", "jit_bigint_div"), ("rem", "jit_bigint_rem")] {
             let path = bigint_binop_residual_path(&segs(&["majit_rlib", "rbigint", "<Impl>", op]))
                 .unwrap_or_else(|| panic!("{op} must map"));
             assert_eq!(path, desc(residual));
@@ -234,14 +253,14 @@ mod tests {
     fn maps_unary_operations_to_their_residuals() {
         let path = bigint_unop_residual_path(&segs(&["majit_rlib", "rbigint", "<Impl>", "neg"]))
             .expect("neg must map");
-        assert_eq!(path, desc("jit_bigint_neg"));
+        assert_eq!(path, rlib("jit_bigint_neg"));
         assert_eq!(
             bigint_unop_residual_path(&segs(&["rbigint", "RBigInt", "invert"])),
-            Some(desc("jit_bigint_invert"))
+            Some(rlib("jit_bigint_invert"))
         );
         assert_eq!(
             bigint_unop_residual_path(&segs(&["majit_rlib", "rbigint", "<Impl>", "not"])),
-            Some(desc("jit_bigint_invert"))
+            Some(rlib("jit_bigint_invert"))
         );
         // Binary operators / shifts are not in the unary map.
         assert!(
@@ -249,7 +268,7 @@ mod tests {
         );
         assert_eq!(
             bigint_unop_residual_path(&segs(&["rbigint", "RBigInt", "neg"])),
-            Some(desc("jit_bigint_neg"))
+            Some(rlib("jit_bigint_neg"))
         );
     }
 
@@ -258,7 +277,7 @@ mod tests {
         // Dependency LLBC owner-resolves the same trait shim.
         assert_eq!(
             bigint_binop_residual_path(&segs(&["rbigint", "RBigInt", "sub"])),
-            Some(desc("jit_bigint_sub"))
+            Some(rlib("jit_bigint_sub"))
         );
         assert_eq!(
             bigint_binop_residual_path(&segs(&[
@@ -267,7 +286,7 @@ mod tests {
                 "<impl core::ops::bit::BitAnd<majit_rlib::rbigint::RBigInt,majit_rlib::rbigint::RBigInt>>",
                 "bitand",
             ])),
-            Some(desc("jit_bigint_and"))
+            Some(rlib("jit_bigint_and"))
         );
         // An operator not in either retarget set.
         assert!(
@@ -291,11 +310,7 @@ mod tests {
         ] {
             assert_eq!(
                 bigint_comparison_residual_path(&segs(&["rbigint", "RBigInt", op])),
-                Some(segs(&[
-                    crate::runtime_names::crates::OBJECT,
-                    "longobject",
-                    residual
-                ]))
+                Some(segs(&["majit_rlib", "rbigint", residual]))
             );
         }
     }
