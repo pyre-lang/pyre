@@ -923,7 +923,11 @@ impl ObjectConverter {
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        for mut item in items {
+        // Converting an item can run Python code and collect.
+        let _roots = pyre_object::gc_roots::push_roots();
+        let base = pyre_object::gc_roots::pin_roots(&items);
+        for index in 0..items.len() {
+            let mut item = pyre_object::gc_roots::shadow_stack_get(base + index);
             if unsafe { pyre_object::is_none(item) } {
                 continue;
             }
@@ -1180,8 +1184,13 @@ impl ObjectConverter {
             let mut elif_else_clauses = Vec::new();
             let mut orelse = self.list(object, "orelse", "If")?;
             while !orelse.is_empty() {
-                if orelse.len() == 1 && self.is_node(orelse[0], "If")? {
-                    let mut nested = orelse[0];
+                // Converting an item can run Python code and collect.
+                let _roots = pyre_object::gc_roots::push_roots();
+                let base = pyre_object::gc_roots::pin_roots(&orelse);
+                if orelse.len() == 1
+                    && self.is_node(pyre_object::gc_roots::shadow_stack_get(base), "If")?
+                {
+                    let mut nested = pyre_object::gc_roots::shadow_stack_get(base);
                     let clause_test =
                         pyre_object::with_roots!(nested => self.req_expr(nested, "test", "If"))?;
                     let clause_body =
@@ -1199,9 +1208,9 @@ impl ObjectConverter {
                     orelse = self.list(nested, "orelse", "If")?;
                 } else {
                     let values = std::mem::take(&mut orelse);
-                    let clause_body = values
-                        .into_iter()
-                        .map(|value| {
+                    let clause_body = (0..values.len())
+                        .map(|index| {
+                            let value = pyre_object::gc_roots::shadow_stack_get(base + index);
                             self.require_node(value, "statement")?;
                             self.recurse(|this| this.stmt(value))
                         })

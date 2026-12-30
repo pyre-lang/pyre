@@ -7646,7 +7646,11 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                 )));
             }
             let mut argv = Vec::with_capacity(items.len());
-            for item in items {
+            // Converting an item can run Python code and collect.
+            let _roots = pyre_object::gc_roots::push_roots();
+            let base = pyre_object::gc_roots::pin_roots(&items);
+            for index in 0..items.len() {
+                let item = pyre_object::gc_roots::shadow_stack_get(base + index);
                 // An element is converted on the sequence's behalf, not as an
                 // argument of the call, so the caller-less message is the one
                 // it reports — measured, and the same for the environment
@@ -14314,7 +14318,11 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                 )));
             }
             let mut argv = Vec::with_capacity(items.len());
-            for item in items {
+            // Converting an item can run Python code and collect.
+            let _roots = pyre_object::gc_roots::push_roots();
+            let base = pyre_object::gc_roots::pin_roots(&items);
+            for index in 0..items.len() {
+                let item = pyre_object::gc_roots::shadow_stack_get(base + index);
                 // An element is converted on the sequence's behalf, not as an
                 // argument of the call, so the caller-less message is the one
                 // it reports — the same for the environment below.
@@ -14465,7 +14473,11 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             name_element_errors: bool,
         ) -> Result<Vec<widestring::WideCString>, crate::PyError> {
             let mut argv = Vec::with_capacity(items.len());
-            for (index, item) in items.into_iter().enumerate() {
+            // Converting an item can run Python code and collect.
+            let _roots = pyre_object::gc_roots::push_roots();
+            let base = pyre_object::gc_roots::pin_roots(&items);
+            for index in 0..items.len() {
+                let item = pyre_object::gc_roots::shadow_stack_get(base + index);
                 let converted = extract_path(item).and_then(|value| {
                     widestring::WideCString::from_os_str(&*os_str_from_bytes(&value))
                         .map_err(|_| crate::PyError::value_error("embedded null character"))
