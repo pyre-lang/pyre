@@ -9,7 +9,7 @@
 use pyre_object::*;
 
 fn generate_suggestions(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let (Some(candidates), Some(item)) = (args.first().copied(), args.get(1).copied()) else {
+    let (Some(candidates), Some(mut item)) = (args.first().copied(), args.get(1).copied()) else {
         return Err(pyre_interpreter::PyError::type_error(
             "_generate_suggestions expected 2 arguments",
         ));
@@ -29,7 +29,8 @@ fn generate_suggestions(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interp
             "candidates must be a list",
         ));
     }
-    let items = unsafe { w_list_items_copy_as_vec(candidates) };
+    // The copy allocates and can move `item`.
+    let items = with_roots!(item => unsafe { w_list_items_copy_as_vec(candidates) });
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return Err(crate::runtime_ops::fetch_memory_error());
     }
