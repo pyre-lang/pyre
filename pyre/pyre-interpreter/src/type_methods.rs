@@ -754,6 +754,28 @@ pub(crate) fn list_descr_inplace_add(
     Ok(list)
 }
 
+/// `listobject.py W_ListObject.descr_inplace_mul`: repeat in place, then the
+/// list itself.
+///
+/// [3.15-spec] `wrap_indexargfunc` reduces the count through `__index__`
+/// before the slot runs, so a count without `__index__` raises its TypeError
+/// here; `descr_inplace_mul` answers NotImplemented.
+pub(crate) fn list_descr_inplace_mul(
+    mut list: PyObjectRef,
+    mut w_times: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let w_count = pyre_object::with_roots!(list, w_times => {
+        crate::baseobjspace::getindex_repeat(w_times)
+    })?;
+    // `getindex_w` answers an unboxed integer: `w_count` is dead before the
+    // next root bracket opens.
+    let times = unsafe { crate::objspace::descroperation::repeat_count(w_count) }? as i64;
+    pyre_object::with_roots!(list => unsafe {
+        crate::objspace::descroperation::list_inplace_repeat(list, times)
+    })?;
+    Ok(list)
+}
+
 /// `ListStrategy.extend` without the gateway arity/receiver checks.
 /// `descr_init` calls this after its own receiver check so the descent
 /// scan of `list((i, 3, 1))` does not inherit `args.first` / `format!`

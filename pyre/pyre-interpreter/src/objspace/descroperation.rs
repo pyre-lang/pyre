@@ -2240,7 +2240,7 @@ pub(crate) unsafe fn str_concat(a: PyObjectRef, b: PyObjectRef) -> PyResult {
 }
 
 /// Extract a non-negative repeat count from an int or long.
-unsafe fn repeat_count(n: PyObjectRef) -> Result<usize, PyError> {
+pub(crate) unsafe fn repeat_count(n: PyObjectRef) -> Result<usize, PyError> {
     let overflow = || {
         PyError::new(
             PyErrorKind::OverflowError,
@@ -2551,77 +2551,17 @@ pub unsafe fn list_repeat(mut list: PyObjectRef, n: PyObjectRef) -> PyResult {
     crate::runtime_ops::obj_or_memory_error(repeated)
 }
 
-/// listobject.py descr_inplace_mul — repeat the list in place; the
-/// list object identity is preserved.  Count and overflow handling mirror
-/// `list_repeat`, but the extra copies are appended into the existing
-/// storage instead of building a fresh list.
-pub(crate) unsafe fn list_inplace_repeat(list: PyObjectRef, n: PyObjectRef) -> Result<(), PyError> {
-    let count = repeat_count(n)?;
-    // BaseRangeListStrategy.inplace_mul materialises before delegating for
-    // every multiplier, including 0 and 1.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let list_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(list);
-    let list = pyre_object::listobject::w_list_materialize_range(
-        pyre_object::gc_roots::shadow_stack_get(list_slot),
-    );
-    pyre_object::gc_roots::shadow_stack_set(list_slot, list);
-    // So does `CPyListStrategy.inplace_mul`, to the Object strategy.
-    if !pyre_object::listobject::w_list_take_back_cpy_items(
-        pyre_object::gc_roots::shadow_stack_get(list_slot),
-    ) {
-        return Err(crate::runtime_ops::fetch_memory_error());
-    }
-    if pyre_object::listobject::w_list_sizehint(pyre_object::gc_roots::shadow_stack_get(list_slot))
-        .is_some()
-    {
-        return Ok(());
-    }
-    let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
-    if count == 0 {
-        w_list_clear(list);
-        return Ok(());
-    }
-    let len = w_list_len(list);
-    if count == 1 || len == 0 {
-        return Ok(());
-    }
-    let cap = len
-        .checked_mul(count)
-        .ok_or_else(|| PyError::new(PyErrorKind::OverflowError, "list is too large"))?;
-    if cap > (isize::MAX as usize) / std::mem::size_of::<PyObjectRef>() {
-        return Err(PyError::new(PyErrorKind::MemoryError, ""));
-    }
-    // Snapshot the original items so the growing list is not re-read while
-    // the copies are appended.  Holding the refs across `w_list_append` is
-    // the same idiom `list_method_extend` uses for its iterable branch.
-    let snapshot = w_list_items_copy_as_vec(pyre_object::gc_roots::shadow_stack_get(list_slot));
-    // `AbstractUnwrappedStrategy.getitems_copy`: wrap failure stays pending
-    // and the snapshot is empty; fetch before treating that as a real empty list.
+/// `self.inplace_mul(times)` of `listobject.py W_ListObject.descr_inplace_mul`.
+pub(crate) unsafe fn list_inplace_repeat(mut list: PyObjectRef, times: i64) -> Result<(), PyError> {
+    pyre_object::with_roots!(list => {
+        if pyre_object::gil_ready::gil_disabled_word() != 0 {
+            pyre_object::listobject::w_list_inplace_mul(list, times)
+        } else {
+            pyre_object::listobject::w_list_inplace_mul_inner(list, times)
+        }
+    });
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return Err(crate::runtime_ops::fetch_memory_error());
-    }
-    // The snapshot is a plain `Vec` and roots nothing, and the resize below
-    // allocates: publish both the receiver -- a `W_List` header, one of the two
-    // kinds a minor collection relocates -- and the snapshot, then address them
-    // through their slots.
-    let roots = pyre_object::gc_roots::push_roots();
-    let list_slot = roots.publish(&[pyre_object::gc_roots::shadow_stack_get(list_slot)]);
-    let base = roots.publish(&snapshot);
-    roots.normalize(list_slot, 1 + snapshot.len());
-    // `list_inplace_repeat_lock_held` sizes the whole result with one
-    // `list_resize` before it copies, so a count the machine cannot meet is
-    // refused here rather than walked as a trip count by the loop below.
-    if !pyre_object::listobject::w_list_try_resize(roots.get(list_slot), cap) {
-        return Err(PyError::new(PyErrorKind::MemoryError, ""));
-    }
-    for _ in 1..count {
-        for k in 0..snapshot.len() {
-            pyre_object::listobject::w_list_append_preallocated(
-                roots.get(list_slot),
-                roots.get(base + k),
-            );
-        }
     }
     Ok(())
 }

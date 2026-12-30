@@ -4064,6 +4064,37 @@ fn list_storage_bodies_do_not_reach_a_blocker() {
     }
 }
 
+/// `rewrite.py _optimize_call_arrayop` unrolls a constant-length copy only
+/// when `extrainfo.single_write_descr_array` names the array it writes.
+#[test]
+fn arraycopy_calls_name_the_array_they_write() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _ = crate::jitcode_runtime::all_jitcodes();
+    crate::jitcode_runtime::install_global_build_descr_pool();
+    crate::jitcode_runtime::rehydrate_build_descr_raw_sets();
+    let mut unnamed = Vec::new();
+    let mut named = 0;
+    for (index, bh) in crate::jitcode_runtime::all_descrs().iter().enumerate() {
+        let majit_jitcode::jitcode::BhDescr::Call { calldescr } = bh else {
+            continue;
+        };
+        let descr = crate::descr::make_call_descr_from_bh(calldescr);
+        let ei = descr
+            .as_call_descr()
+            .expect("a call descr")
+            .get_extra_info();
+        if ei.oopspecindex != majit_ir::OopSpecIndex::Arraycopy {
+            continue;
+        }
+        match &ei.single_write_descr_array {
+            Some(_) => named += 1,
+            None => unnamed.push((index, calldescr.arg_classes.clone(), ei.clone())),
+        }
+    }
+    assert!(named > 0);
+    assert!(unnamed.is_empty(), "{named} named, unnamed: {unnamed:#?}");
+}
+
 /// `os_lock.py acquire_timed` is a nameable graph (`call.py getfunctionptr`).
 /// `W_RLock::acquire` residuals that wait as `bhimpl_residual_call_*` on a
 /// real funcptr, so a numbered after-poll resume (`acquire@` trailing live)

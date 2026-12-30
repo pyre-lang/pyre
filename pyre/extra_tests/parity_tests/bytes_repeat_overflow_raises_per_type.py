@@ -68,4 +68,39 @@ for n in (sys.maxsize, sys.maxsize // 2):
     assert result is not None and result[0] == "MemoryError", (n, result)
     assert ba == bytearray(b"ab"), ba
 
+
+# `list *= n` resizes the list, which reserves more slots than it fills;
+# `list * n` makes a list with exactly the slots it needs.
+def slots(items):
+    return (items.__sizeof__() - [].__sizeof__()) // tuple.__itemsize__
+
+
+def repeated(base, n, times):
+    for _ in range(times):
+        items = base[:]
+        items *= n
+    return items, base * n
+
+
+for base in (
+    [1, 2, 3],
+    [1.5, 2.5, 3.5],
+    ["a", "b", "c"],
+    [b"a", b"b", b"c"],
+    [None, (), 1],
+    list(range(3)),
+    [],
+):
+    for n in (-1, 0, 1, 2, 3, 40):
+        items, fresh = repeated(base, n, 1500)
+        assert items == fresh == [x for _ in range(n) for x in base], (base, n)
+        print(n, len(items), slots(items), slots(fresh))
+
+# A count without `__index__` is a TypeError of the method itself.
+for count in ("a", 1.5, None):
+    try:
+        print([1].__imul__(count))
+    except TypeError as e:
+        print(e)
+
 print("OK")

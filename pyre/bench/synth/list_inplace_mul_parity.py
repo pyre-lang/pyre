@@ -1,4 +1,4 @@
-# pyre-check: max-pypy-ratio=195
+# pyre-check: max-pypy-ratio=40
 # In-place list repeat (`list *= n`) and concatenation (`list += x`) parity.
 # CPython and PyPy both mutate the list in place (listobject descr_inplace_mul,
 # descr_inplace_add), so the list object identity is preserved; only `*` and `+`
@@ -61,6 +61,34 @@ def drive():
         total += len(h)
         k += 1
     out.append(("hot", total))
+
+    # One loop per storage strategy; the range switches to the integer one.
+    for name, base in (
+        ("float", [1.5, 2.5]),
+        ("str", ["a", "b"]),
+        ("bytes", [b"a", b"b"]),
+        ("object", [None, (1,)]),
+        ("range", list(range(3))),
+    ):
+        total = 0
+        k = 0
+        while k < 5000:
+            h = base.copy()
+            alias = h
+            h *= 3
+            if h is alias:
+                total += len(h)
+            k += 1
+        out.append((name, total, h, base))
+
+    # A length no list can have leaves the list alone.  The type is not
+    # printed: `1 << 62` is an index on a 64-bit host only.
+    for count in (1 << 62, 1 << 70):
+        big = [1, 2]
+        try:
+            big *= count
+        except (MemoryError, OverflowError):
+            out.append(("too_long", big))
 
     return out
 
