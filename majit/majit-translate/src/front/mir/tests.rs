@@ -7907,13 +7907,16 @@ fn address_pair_slice_item_has_one_type_in_both_paths() {
 }
 
 /// The variable the links forward into `var`, following the first incoming
-/// link of each block.
+/// link of each block. A formal of `graph` is its own source.
 fn through_links(graph: &FunctionGraph, var: &Variable) -> Variable {
     let mut var = var.clone();
     while let Some((block, index)) = graph.blocks.iter().find_map(|block| {
         let index = block.inputargs.iter().position(|arg| *arg == var)?;
         Some((block, index))
     }) {
+        if block.id == graph.startblock {
+            break;
+        }
         let link = graph
             .blocks
             .iter()
@@ -7928,8 +7931,8 @@ fn through_links(graph: &FunctionGraph, var: &Variable) -> Variable {
     var
 }
 
-/// `switch_to_object_strategy` boxes `i64` items through
-/// `boxed_from_ints(&[i64], ..)`, and `ll_find_char` calls the `u8` instance
+/// `contiguous_strides` passes its `&[i64]` to
+/// `strides_from_shape(&[i64], ..)`, and `ll_find_char` calls the `u8` instance
 /// of `ll_find_char_loop<C>(&[C], ..)`. Each call passes the word its callee
 /// declares (`callparse.py` `getrinputs`): the address of the items. It is an
 /// integer for `i64` items and the raw `CArrayPtr(Char)` for `u8` items;
@@ -7951,9 +7954,9 @@ fn each_item_slice_call_passes_its_declared_word() {
     for (artifact, module, name, callee_name, declares_items) in [
         (
             OBJECT_ULLBC,
-            "listobject",
-            "switch_to_object_strategy",
-            "boxed_from_ints",
+            "bufferview",
+            "contiguous_strides",
+            "strides_from_shape",
             integer,
         ),
         (
@@ -37095,7 +37098,7 @@ fn as_slice_cast_ptr_to_int_operand_is_ptr() {
     }
 }
 
-/// `from_raw_parts(base, length)` over an Integer / Float list starts at item 0.
+/// `from_raw_parts(base, len)` over an `IntArray` starts at item 0.
 /// `typed_items_block_items_base` lowers to the `TypedItemsBlock` header, so
 /// the pair pointer is `cast_ptr_to_int(header)` plus the items offset;
 /// without the add, item 0 is the `capacity` word.
@@ -37106,8 +37109,8 @@ fn typed_items_slice_pair_pointer_adds_the_items_offset() {
     // `TypedItemsBlock` is `{ capacity: usize, items: [u64; 0] }`.
     let offset = crate::layout::target_word_size() as i64;
     for name in [
-        "listobject::<Impl>::int_items_as_slice",
-        "listobject::<Impl>::int_items_as_mut_slice",
+        "int_array::<Impl>::as_slice",
+        "int_array::<Impl>::as_mut_slice",
     ] {
         let graph = crate::test_support::lower_function(llbc, name)
             .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
@@ -111780,61 +111783,21 @@ fn items_block_capacity_on_an_items_block_stays_a_call() {
     );
 }
 
-/// `w_list_find_or_count_fast` is `items = list.float_items_as_slice();
-/// stop.min(items.len())`. The as_slice fold used to keep only the items
-/// (`ll_items`); `items.len()` then became `ll_fixed_length`. Record
-/// `l.length` (`ll_length`).
+/// `self.as_slice().to_vec()` is `rlist.py` `ll_copy`: a new list of
+/// `ll_length` items. `as_slice` returns the address of `items[0]` and stores
+/// the logical length through the length slot, so the copy takes those two
+/// words and never the capacity of the items block.
 #[test]
-fn float_array_slice_len_reads_logical_len() {
-    let graph = lower_object_fn("pyre_object::listobject::w_list_find_or_count_fast");
-    let ops = graph_ops(&graph);
-    let has_len = ops.iter().any(|op| {
-        matches!(
-            &op.kind,
-            OpKind::FieldRead { field, ty: ValueType::Int, .. }
-                if field.name == "length"
-                    && field.owner_root.as_deref() == Some("W_ListObject")
-        )
-    });
-    let has_block = ops.iter().any(|op| {
-        matches!(
-            &op.kind,
-            OpKind::FieldRead { field, .. }
-                if field.name == "items"
-                    && field.owner_root.as_deref() == Some("W_ListObject")
-        )
-    });
-    let has_arraylen = ops
-        .iter()
-        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
-    assert!(
-        has_len,
-        "as_slice().len() must read W_ListObject.length (ll_length); ops={ops:?}"
-    );
-    assert!(
-        has_block,
-        "as_slice must read W_ListObject.items (ll_items); ops={ops:?}"
-    );
-    assert!(
-        !has_arraylen,
-        "view length is ll_length, not ll_fixed_length; ops={ops:?}"
-    );
-}
-
-/// `list.float_items_as_slice().to_vec()` is `rlist.py` `ll_copy`: a new list of
-/// `ll_length` items copied from `items[0]` of the GcArray. The length is
-/// `W_ListObject.length`, not the capacity of the items block.
-#[test]
-fn float_array_slice_to_vec_copies_logical_len_items() {
-    let graph = lower_object_fn("pyre_object::listobject::temporarily_as_objects");
+fn int_array_slice_to_vec_copies_logical_len_items() {
+    let graph = lower_object_fn("pyre_object::int_array::<Impl>::to_vec");
     let ops = graph_ops(&graph);
     let copy_args = ops
         .iter()
         .find_map(|op| match &op.kind {
-            OpKind::Call { args, .. } if call_is_leaf(op, "ll_slice_to_vec_f") => Some(args),
+            OpKind::Call { args, .. } if call_is_leaf(op, "ll_slice_to_vec_signed_i") => Some(args),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("ll_slice_to_vec_f missing; ops={ops:?}"));
+        .unwrap_or_else(|| panic!("ll_slice_to_vec_signed_i missing; ops={ops:?}"));
     // A value of another block arrives as an inputarg: read the link that
     // carries it.
     let producer = |arg: &LinkArg| {
@@ -111867,23 +111830,12 @@ fn float_array_slice_to_vec_copies_logical_len_items() {
     };
     assert_eq!(copy_args.len(), 2, "(items, length); ops={ops:?}");
     assert!(
-        call_is_leaf(producer(&copy_args[0]), "r_uint"),
-        "items is the Unsigned address of items[0]; ops={ops:?}"
+        call_is_leaf(producer(&copy_args[0]), "as_slice"),
+        "items is the address as_slice returns; ops={ops:?}"
     );
-    let length = producer(&copy_args[1]);
-    let length = match &length.kind {
-        OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
-            producer(&LinkArg::Value(operand.clone()))
-        }
-        _ => length,
-    };
     assert!(
-        matches!(
-            &length.kind,
-            OpKind::FieldRead { field, .. }
-                if field.name == "length" && field.owner_root.as_deref() == Some("W_ListObject")
-        ),
-        "length is W_ListObject.length; ops={ops:?}"
+        call_is_leaf(producer(&copy_args[1]), "ll_slice_len_slot_take"),
+        "length is the word as_slice stores; ops={ops:?}"
     );
     assert!(
         !ops.iter()

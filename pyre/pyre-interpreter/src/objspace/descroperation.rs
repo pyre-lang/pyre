@@ -2595,10 +2595,7 @@ pub(crate) unsafe fn list_inplace_repeat(list: PyObjectRef, n: PyObjectRef) -> R
     // Snapshot the original items so the growing list is not re-read while
     // the copies are appended.  Holding the refs across `w_list_append` is
     // the same idiom `list_method_extend` uses for its iterable branch.
-    let snapshot = w_list_items_copy_as_vec_mode(
-        pyre_object::gc_roots::shadow_stack_get(list_slot),
-        majit_metainterp::jit::we_are_jitted(),
-    );
+    let snapshot = w_list_items_copy_as_vec(pyre_object::gc_roots::shadow_stack_get(list_slot));
     // `AbstractUnwrappedStrategy.getitems_copy`: wrap failure stays pending
     // and the snapshot is empty; fetch before treating that as a real empty list.
     if pyre_object::gc_hook::gc_alloc_failed_pending() {

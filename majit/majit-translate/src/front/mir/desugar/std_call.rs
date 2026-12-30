@@ -14555,8 +14555,7 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// `IntArray::as_slice` and `W_ListObject::{int,float}_items_as_slice` —
-    /// the array pointer, narrowed to `[i64]` / `[f64]`.
+    /// `IntArray::as_slice` — the array pointer, narrowed to `[i64]`.
     pub(in crate::front::mir) fn numeric_array_slice_view_owner(
         &self,
         reg: &RegularCall,
@@ -14567,14 +14566,6 @@ impl<'a> Lowering<'a> {
         match self.llbc.fn_by_id(*id)?.item_meta.name_path_str() {
             "pyre_object::int_array::<Impl>::as_slice"
             | "pyre_object::int_array::<Impl>::as_mut_slice" => Some(("IntArray", "[i64]")),
-            "pyre_object::listobject::<Impl>::int_items_as_slice"
-            | "pyre_object::listobject::<Impl>::int_items_as_mut_slice" => {
-                Some(("W_ListObject", "[i64]"))
-            }
-            "pyre_object::listobject::<Impl>::float_items_as_slice"
-            | "pyre_object::listobject::<Impl>::float_items_as_mut_slice" => {
-                Some(("W_ListObject", "[f64]"))
-            }
             _ => None,
         }
     }
@@ -14775,34 +14766,12 @@ impl<'a> Lowering<'a> {
         if !self.is_from_raw_parts_call(reg) {
             return None;
         }
-        if self.graph.name.ends_with("int_array::<Impl>::as_slice")
-            || self.graph.name.ends_with("int_array::<Impl>::as_mut_slice")
-            || self
-                .graph
-                .name
-                .ends_with("listobject::<Impl>::int_items_as_slice")
-            || self
-                .graph
-                .name
-                .ends_with("listobject::<Impl>::int_items_as_mut_slice")
-        {
-            Some("[i64]")
-        } else if self
-            .graph
-            .name
-            .ends_with("listobject::<Impl>::float_items_as_slice")
-            || self
-                .graph
-                .name
-                .ends_with("listobject::<Impl>::float_items_as_mut_slice")
-        {
-            Some("[f64]")
-        } else {
-            None
-        }
+        (self.graph.name.ends_with("int_array::<Impl>::as_slice")
+            || self.graph.name.ends_with("int_array::<Impl>::as_mut_slice"))
+        .then_some("[i64]")
     }
 
-    /// Items pointer of an `IntArray` record or an Integer / Float list.
+    /// Items pointer of an `IntArray` record.
     pub(in crate::front::mir) fn emit_numeric_array_items_read(
         &mut self,
         bb_id: BlockId,
@@ -14827,8 +14796,7 @@ impl<'a> Lowering<'a> {
         result
     }
 
-    /// The logical `l.length` of an `IntArray` or Integer / Float list
-    /// record. Upstream reads it as the list's own field (`ll_length`),
+    /// The logical `l.length` of an `IntArray` record. Upstream reads it as the list's own field (`ll_length`),
     /// strictly apart from `ll_fixed_length` / `arraylen_gc`.
     pub(in crate::front::mir) fn emit_numeric_array_len_read(
         &mut self,

@@ -7828,12 +7828,10 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                // `IntArray::as_slice` and
-                // `W_ListObject::{int,float}_items_as_slice` are
-                // `from_raw_parts(base, length)`. The receiver is the
+                // `IntArray::as_slice` is `from_raw_parts(base, length)`. The receiver is the
                 // record that holds the array, so aliasing it makes the
                 // following index `getitem_SomeInstance`. Read the array
-                // field and narrow it to `[i64]` / `[f64]`, the GcArray the
+                // field and narrow it to `[i64]`, the GcArray the
                 // unwrapped push sites write. Record the length field so a
                 // length read of the view is `ll_length`, not
                 // `ll_fixed_length` of the items block.

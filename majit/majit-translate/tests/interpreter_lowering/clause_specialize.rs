@@ -2650,26 +2650,27 @@ fn graph_calls_object_key_eq(graph: &majit_translate::model::FunctionGraph) -> b
 
 /// `ll_slice_getitem_fast_i` returns the unsigned helper word. A signed
 /// i64 item retypes through `rarithmetic.intmask` before it is passed to
-/// `w_int_new` (`IntegerRepr.convert_from_to`).
+/// `setitem` (`IntegerRepr.convert_from_to`).
 #[test]
-fn boxed_from_ints_passes_intmask_of_slice_getitem_to_w_int_new() {
+fn int_storage_passes_intmask_of_slice_getitem_to_setitem() {
     let llbc = load_llbc(OBJECT_LLBC);
-    let graph = lower_function(llbc, "listobject::_orig_boxed_from_ints")
-        .expect("lower _orig_boxed_from_ints");
-    let mut boxed = None;
+    let graph = lower_function(llbc, "setobject::_orig_int_storage_from_unwrapped")
+        .expect("lower _orig_int_storage_from_unwrapped");
+    let mut key = None;
     let mut by_result = std::collections::HashMap::new();
     for op in graph.blocks.iter().flat_map(|b| &b.operations) {
         if let Some(result) = op.result.as_ref() {
             by_result.insert(result.id(), op);
         }
-        if let OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } = &op.kind
-            && segments.last().map(String::as_str) == Some("w_int_new")
-        {
-            boxed = args[0].as_variable().cloned();
+        if let OpKind::Call { target, args, .. } = &op.kind {
+            let leaf = match target {
+                CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str),
+                CallTarget::Method { name, .. } => Some(name.as_str()),
+                _ => None,
+            };
+            if leaf == Some("setitem") {
+                key = args[1].as_variable().cloned();
+            }
         }
     }
     // The value the links forward into a block's inputarg.
@@ -2692,17 +2693,17 @@ fn boxed_from_ints_passes_intmask_of_slice_getitem_to_w_int_new() {
         }
         var
     };
-    let arg = source_of(&boxed.expect("calls w_int_new"));
+    let arg = source_of(&key.expect("calls setitem"));
     let producer = *by_result
         .get(&arg.id())
-        .expect("w_int_new argument has a producer");
+        .expect("the setitem key has a producer");
     let OpKind::Call {
         target: CallTarget::FunctionPath { segments, .. },
         args,
         ..
     } = &producer.kind
     else {
-        panic!("w_int_new argument producer is not a call");
+        panic!("the setitem key producer is not a call");
     };
     assert_eq!(
         segments.last().map(String::as_str),

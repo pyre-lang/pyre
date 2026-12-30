@@ -6325,6 +6325,10 @@ pub unsafe fn setitem_list_slice(
     mut index: PyObjectRef,
     mut value: PyObjectRef,
 ) -> Result<(), PyError> {
+    // The special case for `l[:] = l2`.
+    let whole = is_none(w_slice_get_start(index))
+        && is_none(w_slice_get_stop(index))
+        && is_none(w_slice_get_step(index));
     let (start, stop, step) = pyre_object::with_roots!(obj, index, value => {
         crate::sliceobject::slice_unpack(
             w_slice_get_start(index),
@@ -6340,7 +6344,10 @@ pub unsafe fn setitem_list_slice(
     // As in `getitem_list`: once threads exist, one call locks, reads the
     // length, stores, and releases.
     if pyre_object::gil_ready::gil_ready_word() != 0 {
-        return setslice_locked(obj, start, stop, step, w_other);
+        return setslice_locked(obj, whole, start, stop, step, w_other);
+    }
+    if whole {
+        return setslice_whole(obj, w_other);
     }
     let len = w_list_len(obj) as i64;
     let (start, _stop, step, slicelength) =
@@ -6348,9 +6355,24 @@ pub unsafe fn setitem_list_slice(
     list_setslice(obj, start, step, slicelength, w_other)
 }
 
+/// The special case for `l[:] = l2` in `W_ListObject.descr_setitem`:
+/// `self.clear(space)` then `w_other.copy_into(self)`.
+///
+/// # Safety
+/// `obj` and `w_other` must point to valid lists.
+unsafe fn setslice_whole(obj: PyObjectRef, w_other: PyObjectRef) -> Result<(), PyError> {
+    if !std::ptr::eq(obj, w_other) {
+        pyre_object::listobject::w_list_assign_all(obj, w_other);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+    }
+    Ok(())
+}
+
 /// The slice arm of `W_ListObject.descr_setitem` once threads exist, as
 /// [`getslice_locked`]. The guards cover both lists: the source can be a list
-/// other threads change too.
+/// other threads change too. `whole` is the `l[:] = l2` case.
 ///
 /// # Safety
 /// `obj` and `w_other` must point to valid lists. `start`, `stop` and `step`
@@ -6358,6 +6380,7 @@ pub unsafe fn setitem_list_slice(
 #[majit_macros::dont_look_inside]
 pub(crate) unsafe fn setslice_locked(
     obj: PyObjectRef,
+    whole: bool,
     start: i64,
     stop: i64,
     step: i64,
@@ -6367,6 +6390,9 @@ pub(crate) unsafe fn setslice_locked(
     let base = roots.publish(&[obj, w_other]);
     roots.normalize(base, 2);
     let _list_guards = pyre_object::listobject::lock_lists(roots.get(base), roots.get(base + 1));
+    if whole {
+        return setslice_whole(roots.get(base), roots.get(base + 1));
+    }
     let len = w_list_len(roots.get(base)) as i64;
     let (start, _stop, step, slicelength) =
         crate::sliceobject::slice_adjust_indices(start, stop, step, len);
@@ -6609,7 +6635,8 @@ fn int_or_float_list_setslice(
 /// anything that can replace the storage.
 macro_rules! base_setslice {
     (
-        $name:ident, $strategy:path, $resize_ge:path,
+        $name:ident, $strategy:path,
+        none = |$delta:ident| $none:expr, extend = $extend:path,
         items = |$list:ident| $items:expr,
         get = |$from:ident, $src:ident| $get:expr,
         set = |$to:ident, $dst:ident, $value:ident| $set:expr $(,)?
@@ -6658,14 +6685,20 @@ macro_rules! base_setslice {
                     if delta < 0 {
                         let delta = -delta;
                         let newsize = oldsize + delta;
-                        pyre_object::with_roots!(obj, w_other => {
-                            $resize_ge(obj, newsize as usize)
+                        // `items += [self._none_value] * delta`
+                        let $delta = delta;
+                        let mut none_items = pyre_object::with_roots!(obj, w_other => {
+                            $none as PyObjectRef
+                        });
+                        if none_items.is_null() {
+                            return Err(crate::runtime_ops::fetch_memory_error());
+                        }
+                        pyre_object::with_roots!(obj, w_other, none_items => {
+                            $extend(obj, none_items as *mut _, delta)
                         });
                         if pyre_object::gc_hook::gc_alloc_failed_pending() {
                             return Err(crate::runtime_ops::fetch_memory_error());
                         }
-                        // `items += [self._none_value] * delta` needs no fill:
-                        // this loop and the copy below store every new slot.
                         let $list = obj as *mut pyre_object::listobject::W_ListObject;
                         let items = $items;
                         let lim = start + len2;
@@ -6754,7 +6787,8 @@ macro_rules! base_setslice {
 base_setslice!(
     integer_base_setslice,
     ListStrategy::Integer,
-    pyre_object::listobject::ll_list_int_resize_ge,
+    none = |delta| pyre_object::listobject::ll_alloc_and_set_int(delta, 0),
+    extend = pyre_object::listobject::ll_extend_int_items,
     items = |list| pyre_object::object_array::typed_items_block_items_base(
         (*list).items as *mut pyre_object::object_array::TypedItemsBlock
     ) as *mut i64,
@@ -6764,7 +6798,8 @@ base_setslice!(
 base_setslice!(
     float_base_setslice,
     ListStrategy::Float,
-    pyre_object::listobject::ll_list_float_resize_ge,
+    none = |delta| pyre_object::listobject::ll_alloc_and_set_float(delta, 0.0),
+    extend = pyre_object::listobject::ll_extend_float_items,
     items = |list| pyre_object::object_array::typed_items_block_items_base(
         (*list).items as *mut pyre_object::object_array::TypedItemsBlock
     ) as *mut f64,
@@ -6774,7 +6809,8 @@ base_setslice!(
 base_setslice!(
     int_or_float_base_setslice,
     ListStrategy::IntOrFloat,
-    pyre_object::listobject::ll_list_int_resize_ge,
+    none = |delta| pyre_object::listobject::ll_alloc_and_set_int(delta, 0),
+    extend = pyre_object::listobject::ll_extend_int_items,
     items = |list| pyre_object::object_array::typed_items_block_items_base(
         (*list).items as *mut pyre_object::object_array::TypedItemsBlock
     ) as *mut i64,
@@ -6784,7 +6820,8 @@ base_setslice!(
 base_setslice!(
     bytes_base_setslice,
     ListStrategy::Bytes,
-    pyre_object::listobject::ll_list_bytes_resize_ge,
+    none = |delta| pyre_object::listobject::ll_alloc_and_set_items(delta, PY_NULL),
+    extend = pyre_object::listobject::ll_extend_ref_items,
     items = |list| list,
     get = |list, i| pyre_object::listobject::ll_list_bytes_getitem_fast(&*list, i),
     set = |list, i, item| {
@@ -6794,7 +6831,8 @@ base_setslice!(
 base_setslice!(
     ascii_base_setslice,
     ListStrategy::Ascii,
-    pyre_object::listobject::ll_list_ascii_resize_ge,
+    none = |delta| pyre_object::listobject::ll_alloc_and_set_items(delta, PY_NULL),
+    extend = pyre_object::listobject::ll_extend_ref_items,
     items = |list| list,
     get = |list, i| pyre_object::listobject::ll_list_ascii_getitem_fast(&*list, i),
     set = |list, i, item| {
@@ -6804,7 +6842,8 @@ base_setslice!(
 base_setslice!(
     object_base_setslice,
     ListStrategy::Object,
-    pyre_object::listobject::ll_list_obj_resize_ge,
+    none = |delta| pyre_object::listobject::ll_alloc_and_set_items(delta, PY_NULL),
+    extend = pyre_object::listobject::ll_extend_ref_items,
     items = |list| list,
     get = |list, i| pyre_object::listobject::ll_list_obj_getitem_fast(&*list, i),
     set =
@@ -21355,10 +21394,7 @@ pub fn listview_no_unpack(w_obj: PyObjectRef) -> Result<Option<Vec<PyObjectRef>>
     let current = || pyre_object::gc_roots::shadow_stack_get(slot);
     unsafe {
         if is_exact_type(current(), &pyre_object::LIST_TYPE) {
-            let items = pyre_object::listobject::w_list_items_copy_as_vec_mode(
-                current(),
-                majit_metainterp::jit::we_are_jitted(),
-            );
+            let items = pyre_object::listobject::w_list_items_copy_as_vec(current());
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
@@ -21372,10 +21408,7 @@ pub fn listview_no_unpack(w_obj: PyObjectRef) -> Result<Option<Vec<PyObjectRef>>
         } else if is_list(current())
             && builtin_iter_replacement(current(), &pyre_object::LIST_TYPE).is_none()
         {
-            let items = pyre_object::listobject::w_list_items_copy_as_vec_mode(
-                current(),
-                majit_metainterp::jit::we_are_jitted(),
-            );
+            let items = pyre_object::listobject::w_list_items_copy_as_vec(current());
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(crate::runtime_ops::fetch_memory_error());
             }

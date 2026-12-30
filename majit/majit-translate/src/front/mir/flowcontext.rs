@@ -666,8 +666,7 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// its word is the registered GC object, so a later `*local as *mut T`
     /// is that reference unchanged rather than a `cast_int_to_ptr`.
     pub(in crate::front::mir) prebuilt_once_value_locals: Vec<usize>,
-    /// Dest locals of the `IntArray` / `W_ListObject::{int,float}_items_as_slice`
-    /// views, each paired with the list's LOGICAL length.
+    /// Dest locals of the `IntArray::as_slice` views, each paired with the list's LOGICAL length.
     ///
     /// The pair exists because the fold drops the fat slice's second word.
     /// That word is `l.length`, which upstream keeps strictly apart from the
