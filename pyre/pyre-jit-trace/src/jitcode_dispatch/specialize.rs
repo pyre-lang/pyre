@@ -14254,8 +14254,11 @@ unsafe fn orthodox_list_append_recognize(
     // type using switch_to_correct_strategy's int -> float -> bytes ->
     // ascii -> object order (listobject.py) and let the commit path install
     // the typed storage. Exact bytes still decline: this descent has no
-    // BytesBlock store.
-    if pyre_object::w_list_uses_empty_storage(inner_self) {
+    // BytesBlock store. A `SizeListStrategy` list takes the same items; there
+    // the descended body runs the switch itself.
+    if pyre_object::w_list_uses_empty_storage(inner_self)
+        || pyre_object::w_list_uses_size_storage(inner_self)
+    {
         let int_ok = pyre_object::is_plain_int1(value)
             && !(pyre_object::tagged_int::CAN_BE_TAGGED
                 && pyre_object::tagged_int::is_tagged_int(value));
@@ -15124,11 +15127,16 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     // Object-storage append stores the value as a
     // plain GC ref with no unboxing, so it carries no type precondition —
     // skip the class pin (the sub-walk's object-storage store path does
-    // not read the value's class).
+    // not read the value's class). A `SizeListStrategy` list has no storage
+    // yet: the body's `switch_to_correct_strategy` tests the item's type, and
+    // the trace takes its guards from those tests.
     inner_self = live_box_ref(ctx, self_ref, inner_self);
     value = live_box_ref(ctx, value_op, value);
-    let is_obj_storage = unsafe { pyre_object::w_list_uses_object_storage(inner_self) };
-    if !is_obj_storage {
+    let pins_class = unsafe {
+        !pyre_object::w_list_uses_object_storage(inner_self)
+            && !pyre_object::w_list_uses_size_storage(inner_self)
+    };
+    if pins_class {
         // Integer, Float, and Ascii storage pin the value's class so the
         // body's strict type test folds during the sub-walk. The ob_type
         // const is FLOAT_TYPE for float storage, STR_TYPE for ascii storage

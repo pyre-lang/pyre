@@ -561,6 +561,9 @@ pub struct Cpu {
     /// `bh_list_to_tuple_fn(value)` — CALL_INTRINSIC_1 ListToTuple residual
     /// (`list_to_tuple`, allocates a fresh tuple; non-list → TypeError).
     pub list_to_tuple_fn: extern "C" fn(pyre_object::PyObjectRef) -> pyre_object::PyObjectRef,
+    /// `runtime_ops::build_list_from_arg(w_iterable)`: BUILD_LIST 0 of a
+    /// comprehension, where the JIT cannot name the body.
+    pub build_list_from_arg_fn: extern "C" fn(pyre_object::PyObjectRef) -> pyre_object::PyObjectRef,
     /// `bh_get_len_fn(subject)` — GET_LEN residual; pushes `len(subject)`
     /// without consuming it (runs `__len__`).
     pub get_len_fn: extern "C" fn(pyre_object::PyObjectRef) -> pyre_object::PyObjectRef,
@@ -1012,6 +1015,10 @@ impl Cpu {
             unary_invert_fn: cpu_word!(1, crate::call_jit::bh_unary_invert_fn),
             unary_positive_fn: cpu_word!(1, crate::call_jit::bh_unary_positive_fn),
             list_to_tuple_fn: cpu_word!(1, crate::call_jit::bh_list_to_tuple_fn),
+            build_list_from_arg_fn: cpu_word!(
+                1,
+                pyre_interpreter::opcode_ops::jit_runtime_ops_build_list_from_arg
+            ),
             get_len_fn: cpu_word!(1, crate::call_jit::bh_get_len_fn),
             match_sequence_fn: cpu_word!(1, crate::call_jit::bh_match_sequence_fn),
             match_mapping_fn: cpu_word!(1, crate::call_jit::bh_match_mapping_fn),

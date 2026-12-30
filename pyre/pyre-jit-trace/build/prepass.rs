@@ -556,6 +556,12 @@ fn real_main() {
                     "runtime_ops",
                     "is_op",
                 ]),
+                // BUILD_LIST 0 of a comprehension over a sized iterable.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "runtime_ops",
+                    "build_list_from_arg",
+                ]),
                 majit_translate::CallPath::from_segments([
                     "pyre_interpreter",
                     "type_methods",

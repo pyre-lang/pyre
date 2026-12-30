@@ -2156,6 +2156,38 @@ pub fn w_list_make_empty() -> PyObjectRef {
     crate::lltype::malloc_typed_managed(full) as PyObjectRef
 }
 
+/// `listobject.py make_empty_list_with_size`: an empty list with
+/// `SizeListStrategy(space, hint)`. [`w_list_new_with_sizehint`] is the
+/// residual form; this body is one a trace records, split off for the reason
+/// given on [`w_list_make_empty`].
+///
+/// Null with MemoryError stored when either allocation is refused.
+#[inline(never)]
+pub fn w_list_make_empty_with_size(sizehint: i64) -> PyObjectRef {
+    let _roots = crate::gc_roots::push_roots();
+    let obj = w_list_make_empty();
+    if obj.is_null() {
+        return obj;
+    }
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(obj);
+    unsafe {
+        let state = alloc_sizehint_state(sizehint);
+        if crate::gc_hook::gc_alloc_failed_pending() && state.is_null() {
+            return crate::PY_NULL;
+        }
+        let state_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(state as PyObjectRef);
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        list_write_barrier(obj);
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        let list = &mut *(obj as *mut W_ListObject);
+        list.strategy = ListStrategy::Size;
+        list.items = crate::gc_roots::shadow_stack_get(state_slot) as *mut ItemsBlock;
+        obj
+    }
+}
+
 /// One-item Object-strategy list. `listobject.py from_storage_and_strategy`
 /// plus `rlist.py ll_newlist` of length 1. `w_list_new` is
 /// `dont_look_inside`; this body is `new_array_clear(1)`
@@ -7712,6 +7744,14 @@ pub unsafe fn w_list_uses_int_or_float_storage(obj: PyObjectRef) -> bool {
 pub unsafe fn w_list_uses_empty_storage(obj: PyObjectRef) -> bool {
     let list = &*(obj as *const W_ListObject);
     list.strategy == ListStrategy::Empty
+}
+
+/// # Safety
+/// The caller must uphold every validity, runtime-type, aliasing, and lifetime
+/// invariant required by the object and pointer arguments for the entire call.
+pub unsafe fn w_list_uses_size_storage(obj: PyObjectRef) -> bool {
+    let list = &*(obj as *const W_ListObject);
+    list.strategy == ListStrategy::Size
 }
 
 /// True when the next `w_list_append` on `obj` takes the Object strategy's

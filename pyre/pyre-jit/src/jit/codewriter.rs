@@ -6406,6 +6406,7 @@ struct FnPtrIndices {
     call_intrinsic_1_fn: HelperHandle,
     call_intrinsic_2_fn: HelperHandle,
     check_eg_match_fn: HelperHandle,
+    build_list_from_arg_fn: HelperHandle,
 }
 
 /// Register every blackhole helper fn pointer with the assembler in
@@ -7181,6 +7182,13 @@ fn register_helper_fn_pointers(
         cpu.check_eg_match_fn as *const (),
         CallFlavor::MayForce,
     );
+    // Allocates a list and at most one hint cell; it runs no user code →
+    // `Plain`, as `newlist_from_array_fn`.
+    let build_list_from_arg_fn = bind(
+        assembler,
+        cpu.build_list_from_arg_fn as *const (),
+        CallFlavor::Plain,
+    );
     FnPtrIndices {
         call_fn,
         load_global_fn,
@@ -7295,6 +7303,7 @@ fn register_helper_fn_pointers(
         call_intrinsic_1_fn,
         call_intrinsic_2_fn,
         check_eg_match_fn,
+        build_list_from_arg_fn,
     }
 }
 
@@ -9530,6 +9539,11 @@ impl CodeWriter {
                     idx: list_to_tuple_fn_idx,
                     flavor: _list_to_tuple_fn_flavor,
                 },
+            build_list_from_arg_fn:
+                HelperHandle {
+                    idx: build_list_from_arg_fn_idx,
+                    flavor: _build_list_from_arg_fn_flavor,
+                },
             get_len_fn:
                 HelperHandle {
                     idx: get_len_fn_idx,
@@ -9868,6 +9882,7 @@ impl CodeWriter {
             unary_invert_fn_idx,
             unary_positive_fn_idx,
             list_to_tuple_fn_idx,
+            build_list_from_arg_fn_idx,
             get_len_fn_idx,
             match_sequence_fn_idx,
             match_mapping_fn_idx,
@@ -13077,12 +13092,34 @@ impl CodeWriter {
                             // `newlist` (`jtransform.py` plants `-live-`
                             // after the pops, before the residual).
                             emit_after_pop_live!(py_pc, items.clone());
-                            let result_value = emit_frontend_newlist(
-                                &mut graph,
-                                &current_block.block(),
-                                items,
-                                py_pc as i64,
-                            );
+                            // `codegen.py ListComp.build_container_and_load_iter`
+                            // emits BUILD_LIST_FROM_ARG for this BUILD_LIST 0.
+                            let sized_comprehension =
+                                pyre_interpreter::loop_headers::build_list_is_sized_comprehension(
+                                    code, py_pc,
+                                );
+                            let iterable = current_state
+                                .stack
+                                .last()
+                                .filter(|_| sized_comprehension)
+                                .cloned();
+                            let result_value = if let Some(iterable) = iterable {
+                                emit_graph_op_with_result(
+                                    &mut graph,
+                                    &current_block.block(),
+                                    "build_list_from_arg",
+                                    vec![iterable.into()],
+                                    Kind::Ref,
+                                    py_pc as i64,
+                                )
+                            } else {
+                                emit_frontend_newlist(
+                                    &mut graph,
+                                    &current_block.block(),
+                                    items,
+                                    py_pc as i64,
+                                )
+                            };
                             // Physically write the list into its value-stack slot
                             // (`pyframe.py pushvalue` → `setarrayitem_vable_r`
                             // via `jtransform.py do_fixed_list_setitem`), not

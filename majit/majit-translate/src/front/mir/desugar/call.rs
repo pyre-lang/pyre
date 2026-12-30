@@ -12158,7 +12158,7 @@ impl<'a> Lowering<'a> {
                     Some(ty) => ty,
                     None => i_ty,
                 };
-                let item_tyref = self.iterator_item_tyref(&iter_ty, &f_ty);
+                let item_tyref = self.iterator_item_tyref(&iter_ty, &f_ty, false);
                 let payload_ty = self.value_type_of(&item_tyref);
                 let payload_class_root = enum_payload_instance_class_root(
                     &item_tyref,
@@ -12291,7 +12291,7 @@ impl<'a> Lowering<'a> {
                     Some(ty) => ty,
                     None => recv_ty.clone(),
                 };
-                let item_tyref = self.iterator_item_tyref(&iter_ty, pred_ty);
+                let item_tyref = self.iterator_item_tyref(&iter_ty, pred_ty, false);
                 let payload_ty = tyref_to_value_type_with(
                     &item_tyref,
                     self.llbc,
@@ -12360,17 +12360,8 @@ impl<'a> Lowering<'a> {
                     Some(ty) => ty,
                     None => recv_ty.clone(),
                 };
-                let item_tyref = self.iterator_item_tyref(&iter_ty, pred_ty);
-                // `find`'s predicate takes `&I::Item`. An item read from the
-                // iterator's own type argument is `I::Item` already.
-                let item_tyref = if find_kind == crate::front::iter_adapter::IteratorFindKind::Find
-                    && self.tyref_adt_type_arg(&iter_ty, 0).is_none()
-                {
-                    self.tyref_peel_ref_to_pointee(&item_tyref)
-                        .unwrap_or(item_tyref)
-                } else {
-                    item_tyref
-                };
+                let takes_ref = find_kind == crate::front::iter_adapter::IteratorFindKind::Find;
+                let item_tyref = self.iterator_item_tyref(&iter_ty, pred_ty, takes_ref);
                 let payload_ty = tyref_to_value_type_with(
                     &item_tyref,
                     self.llbc,
@@ -12452,7 +12443,7 @@ impl<'a> Lowering<'a> {
                         Some(ty) => ty,
                         None => recv_ty.clone(),
                     };
-                    let item_tyref = self.iterator_item_tyref(&iter_ty, pred_ty);
+                    let item_tyref = self.iterator_item_tyref(&iter_ty, pred_ty, false);
                     let payload_ty = tyref_to_value_type_with(
                         &item_tyref,
                         self.llbc,
@@ -15713,12 +15704,16 @@ impl Lowering<'_> {
     /// `I::Item` of the iterator `iter_ty` consumed by the callable `f_ty`
     /// (a closure or a function item that takes `I::Item`). An iterator
     /// with no type argument (`Chars`, `Wtf8CodePoints`) names its item
-    /// only in the callable's signature.
-    fn iterator_item_tyref(&mut self, iter_ty: &TyRef, f_ty: &TyRef) -> TyRef {
+    /// only in the callable's signature. `takes_ref` says that the callable
+    /// is a predicate over `&I::Item` (`find`).
+    fn iterator_item_tyref(&mut self, iter_ty: &TyRef, f_ty: &TyRef, takes_ref: bool) -> TyRef {
         if let Some(item) = self.tyref_adt_type_arg(iter_ty, 0) {
             return item;
         }
-        let item = crate::front::mir::std_call::callable_item_tyref(f_ty, self.llbc);
+        let mut item = crate::front::mir::std_call::callable_item_tyref(f_ty, self.llbc);
+        if takes_ref {
+            item = item.map(|item| self.tyref_peel_ref_to_pointee(&item).unwrap_or(item));
+        }
         if self.tyref_is_code_point_iter(iter_ty)
             && let Some(item) = &item
         {

@@ -3339,7 +3339,13 @@ impl SharedOpcodeHandler for PyFrame {
         // directly (loop-free), so `[]` virtualizes instead of calling into
         // `build_list_from_refs` as a residual.
         if items.is_empty() {
-            return Ok(pyre_object::listobject::w_list_make_empty());
+            let build_pc = self.last_instr as usize;
+            if crate::loop_headers::build_list_is_sized_comprehension(self.code(), build_pc) {
+                return crate::runtime_ops::build_list_from_arg(self.peek());
+            }
+            return crate::runtime_ops::obj_or_memory_error(
+                pyre_object::listobject::w_list_make_empty(),
+            );
         }
         Ok(build_list_from_refs(items))
     }

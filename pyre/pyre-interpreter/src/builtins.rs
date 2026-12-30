@@ -14734,9 +14734,10 @@ pub fn unicode_to_decimal_w(w_unistr: PyObjectRef) -> String {
 ///
 /// [3.15-spec] A lone surrogate becomes `?`, which no number contains, so the
 /// parser raises its own `ValueError` with the source's repr
-/// (`_PyUnicode_TransformDecimalAndSpaceToASCII`, v3.15.2
-/// Objects/unicodeobject.c: `float('\ud800')` is "could not convert string to
-/// float: '\ud800'"). `_unicode_to_decimal_w` raises `UnicodeEncodeError`.
+/// (`_PyUnicode_TransformDecimalAndSpaceToASCII`, v3.15.0
+/// Objects/unicodeobject.c, writes `?` for `Py_UNICODE_TODECIMAL(ch) < 0`:
+/// `float('\ud800')` is "could not convert string to float: '\ud800'").
+/// `_unicode_to_decimal_w` raises `UnicodeEncodeError`.
 #[majit_macros::dont_look_inside]
 fn _unicode_to_decimal_w(w_unistr: PyObjectRef) -> String {
     let utf8 = unsafe { w_str_get_wtf8(w_unistr) };

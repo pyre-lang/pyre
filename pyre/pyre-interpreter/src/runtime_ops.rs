@@ -1574,6 +1574,56 @@ fn binary_slice_getitem_fallback(
     crate::baseobjspace::getitem(pyre_object::gc_roots::shadow_stack_get(obj_slot), slice_obj)
 }
 
+/// `space.length_hint(w_iterable, 0)` as `pyopcode.py BUILD_LIST_FROM_ARG`
+/// uses it, for the iterable of a list comprehension.
+///
+/// [3.15-spec] `Python/codegen.c codegen_comprehension` at v3.15.0 emits
+/// `BUILD_LIST 0` and asks for no hint, and two consequences are visible. A
+/// `__len__` or `__length_hint__` written in Python must not run, so only exact
+/// builtin containers and dict views answer. A comprehension over
+/// `range(10**13)` that raises at its fifth item must raise that exception and
+/// not MemoryError, so a hint above `MAX_SIZEHINT` is dropped and the list
+/// grows as it is filled. `for_iter_call_bearing_comprehension.py` holds both
+/// against the 3.15 interpreter.
+fn comprehension_sizehint(w_iterable: PyObjectRef) -> i64 {
+    const MAX_SIZEHINT: i64 = 1 << 24;
+    let length = unsafe {
+        if pyre_object::functional::is_w_range(w_iterable) {
+            pyre_object::functional::w_range_length_i64(w_iterable).unwrap_or(0)
+        } else if pyre_object::is_exact_list(w_iterable) {
+            pyre_object::w_list_len(w_iterable) as i64
+        } else if pyre_object::is_exact_tuple(w_iterable) {
+            pyre_object::w_tuple_len(w_iterable) as i64
+        } else if pyre_object::is_dict_view(w_iterable) {
+            pyre_object::w_dict_len(pyre_object::w_dict_view_get_dict(w_iterable)) as i64
+        } else if pyre_object::is_exact_type(w_iterable, &pyre_object::DICT_TYPE) {
+            pyre_object::w_dict_len(w_iterable) as i64
+        } else if pyre_object::is_exact_type(w_iterable, &pyre_object::STR_TYPE) {
+            pyre_object::w_str_len(w_iterable) as i64
+        } else if pyre_object::is_exact_type(w_iterable, &pyre_object::SET_TYPE)
+            || pyre_object::is_exact_type(w_iterable, &pyre_object::FROZENSET_TYPE)
+        {
+            pyre_object::w_set_len(w_iterable) as i64
+        } else if pyre_object::is_exact_type(w_iterable, &pyre_object::BYTES_TYPE) {
+            pyre_object::w_bytes_len(w_iterable) as i64
+        } else {
+            0
+        }
+    };
+    if length > MAX_SIZEHINT { 0 } else { length }
+}
+
+/// `pyopcode.py BUILD_LIST_FROM_ARG`: `space.newlist([], sizehint=hint)`.
+pub fn build_list_from_arg(w_iterable: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let sizehint = comprehension_sizehint(w_iterable);
+    let w_list = if sizehint == 0 {
+        pyre_object::listobject::w_list_make_empty()
+    } else {
+        pyre_object::listobject::w_list_make_empty_with_size(sizehint)
+    };
+    obj_or_memory_error(w_list)
+}
+
 fn build_list_from_args(args: &[PyObjectRef]) -> PyObjectRef {
     build_list_from_refs(args)
 }

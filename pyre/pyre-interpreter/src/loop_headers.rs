@@ -136,6 +136,74 @@ pub fn backward_jump_is_handler_only_target(
     !target_dominates(&code_successors(code), target_pc, source_pc)
 }
 
+/// True when the `BUILD_LIST 0` at `build_pc` starts a list comprehension with
+/// one generator and no `if`: the case in which `codegen.py`
+/// `ListComp.build_container_and_load_iter` emits `BUILD_LIST_FROM_ARG`, so
+/// that every item of the iterable appends once.
+///
+/// The bytecode for it is `BUILD_LIST 0; SWAP 2; GET_ITER; FOR_ITER`, and the
+/// only backward jump to that `FOR_ITER` follows `LIST_APPEND 3`. An `if`
+/// clause adds a backward jump of its own; the outer loop of a second
+/// generator jumps back after `POP_ITER`. The scan ends at the loop's exit,
+/// and at the second opcode of any other `BUILD_LIST 0`.
+#[majit_macros::dont_look_inside]
+pub fn build_list_is_sized_comprehension(code: &CodeObject, build_pc: usize) -> bool {
+    let num_instrs = code.instructions.len();
+    let mut scan_state = OpArgState::default();
+    let mut matched = 0;
+    // A jump to an opcode with an `EXTENDED_ARG` prefix lands on the prefix.
+    let mut extended_from = None;
+    let mut header_pc = None;
+    let mut loop_end = num_instrs;
+    let mut previous_is_append = false;
+    let mut appends = false;
+    for pc in build_pc..num_instrs {
+        let (instr, op_arg) = scan_state.get(code.instructions[pc]);
+        if pc >= loop_end {
+            break;
+        }
+        match instr {
+            Instruction::Cache => continue,
+            Instruction::ExtendedArg => {
+                extended_from.get_or_insert(pc);
+                continue;
+            }
+            _ => {}
+        }
+        let first_unit = extended_from.take().unwrap_or(pc);
+        let Some(header) = header_pc else {
+            let expected = match (matched, instr) {
+                (0, Instruction::BuildList { count }) => count.get(op_arg) == 0,
+                (1, Instruction::Swap { i }) => i.get(op_arg) == 2,
+                (2, Instruction::GetIter { mode }) => mode.get(op_arg) == 0,
+                (3, Instruction::ForIter { delta }) => {
+                    header_pc = Some(first_unit);
+                    let delta = delta.get(op_arg).as_usize();
+                    loop_end = jump_target_forward(&code.instructions, pc + 1, delta);
+                    true
+                }
+                _ => false,
+            };
+            if !expected {
+                return false;
+            }
+            matched += 1;
+            continue;
+        };
+        if backward_jump_target(code, pc, instr, op_arg) == Some(header) {
+            if !previous_is_append || appends {
+                return false;
+            }
+            appends = true;
+        }
+        previous_is_append = matches!(
+            instr,
+            Instruction::ListAppend { i } if i.get(op_arg) == 3
+        );
+    }
+    appends
+}
+
 /// Scan `code` for JUMP_BACKWARD targets — the PCs where
 /// `transform_graph_to_jitcode` would emit `BC_JUMP_TARGET` and where
 /// `jit_merge_point` is evaluated.
@@ -321,6 +389,60 @@ mod tests {
         targets.sort_unstable();
         targets.dedup();
         targets
+    }
+
+    /// The answer for each `BUILD_LIST 0` of `source`'s function, in order.
+    fn sized_comprehensions(source: &str) -> Vec<bool> {
+        let code = first_function_code(source);
+        let mut scan_state = OpArgState::default();
+        let mut answers = Vec::new();
+        for pc in 0..code.instructions.len() {
+            let (instr, op_arg) = scan_state.get(code.instructions[pc]);
+            if matches!(instr, Instruction::BuildList { count } if count.get(op_arg) == 0) {
+                answers.push(build_list_is_sized_comprehension(&code, pc));
+            }
+        }
+        answers
+    }
+
+    #[test]
+    fn a_comprehension_without_a_filter_is_sized() {
+        let sized = |body: &str| sized_comprehensions(&format!("def f(n, c):\n    {body}\n"));
+        assert_eq!(sized("return [j & 3 for j in n]"), [true]);
+        assert_eq!(sized("return [j if j else c for j in n]"), [true]);
+        assert_eq!(sized("return [[k for k in j] for j in n]"), [true, true]);
+        assert_eq!(
+            sized("return [[k for k in j if k] for j in n]"),
+            [true, false]
+        );
+        assert_eq!(sized("return [j for j in n if j]"), [false]);
+        assert_eq!(sized("return [j for j in n if j if c]"), [false]);
+        assert_eq!(sized("return [k for j in n for k in j]"), [false]);
+        assert_eq!(sized("return []"), [false]);
+        // `BUILD_LIST 0` followed by one `LIST_APPEND` per item.
+        assert_eq!(sized(&format!("return [{}]", "c, ".repeat(40))), [false]);
+        assert_eq!(
+            sized("l = []\n    for j in n:\n        l.append(j)\n    return l"),
+            [false]
+        );
+    }
+
+    #[test]
+    fn a_comprehension_whose_loop_opcodes_are_extended_is_sized() {
+        // More than 255 code units between `FOR_ITER` and its target.
+        let element = "j + c + ".repeat(80) + "j";
+        assert_eq!(
+            sized_comprehensions(&format!(
+                "def f(n, c):\n    return [{element} for j in n]\n"
+            )),
+            [true]
+        );
+        assert_eq!(
+            sized_comprehensions(&format!(
+                "def f(n, c):\n    return [{element} for j in n if j]\n"
+            )),
+            [false]
+        );
     }
 
     #[test]

@@ -4225,6 +4225,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::eval::store_global_value_w",
         crate::opcode_ops::jit_eval_store_global_value_w,
     );
+    // BUILD_LIST 0's `inline_call_r_r` (`flatten.rs inline_call_targets`).
+    cp1!(
+        &mut entries,
+        "pyre_interpreter::runtime_ops::build_list_from_arg",
+        crate::opcode_ops::jit_runtime_ops_build_list_from_arg,
+    );
     cp1!(
         &mut entries,
         "pyre_interpreter::type_methods::format_simple_w",
@@ -13742,6 +13748,10 @@ mod tests {
             (
                 "pyre_interpreter::runtime_ops::binary_slice_values",
                 crate::opcode_ops::jit_runtime_ops_binary_slice_values as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::runtime_ops::build_list_from_arg",
+                crate::opcode_ops::jit_runtime_ops_build_list_from_arg as *const () as usize as i64,
             ),
             (
                 "pyre_interpreter::type_methods::format_simple_w",

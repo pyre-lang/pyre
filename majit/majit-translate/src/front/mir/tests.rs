@@ -72537,6 +72537,118 @@ fn wtf8_code_points_count_of_a_parameter_stays_a_call_on_the_iterator() {
     assert!(graph_calls_leaf(&graph, "count"));
 }
 
+/// `find`'s predicate takes `&CodePoint`, and the item is the `CodePoint`:
+/// `next` builds the instance around the integer, as it does for `any`.
+#[test]
+fn wtf8_code_points_find_builds_the_code_point_its_predicate_borrows() {
+    let s_ty = str_ref_ty();
+    let cp_ty = interior_adt(1);
+    let it_ty = interior_adt(2);
+    let it_ref = interior_mut_ref(it_ty.clone());
+    let env_ty = interior_adt(3);
+    let env_ref = interior_mut_ref(env_ty.clone());
+    let opt_ty = option_adt_node(0, cp_ty.clone());
+    let cp_ref = interior_shared(cp_ty);
+    let code_points = interior_opaque(
+        1,
+        &["rustpython_wtf8", "Wtf8", "code_points"],
+        vec![s_ty.clone()],
+        it_ty.clone(),
+    );
+    let find = interior_opaque(
+        2,
+        &["rustpython_wtf8", "Wtf8CodePoints", "find"],
+        vec![it_ref.clone(), env_ty.clone()],
+        opt_ty.clone(),
+    );
+    let predicate = interior_fun(
+        3,
+        "call_mut",
+        2,
+        vec![env_ref.clone(), cp_ref.clone()],
+        interior_bool(),
+        vec![
+            interior_local(0, None, &interior_bool()),
+            interior_local(1, None, &env_ref),
+            interior_local(2, Some("cp"), &cp_ref),
+        ],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let caller = interior_caller(
+        "find_site",
+        2,
+        vec![s_ty.clone(), env_ty.clone()],
+        opt_ty.clone(),
+        vec![
+            interior_local(0, None, &opt_ty),
+            interior_local(1, Some("s"), &s_ty),
+            interior_local(2, Some("f"), &env_ty),
+            interior_local(3, None, &it_ty),
+            interior_local(4, None, &it_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &s_ty))],
+                    interior_place(3, &it_ty),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(4, &it_ref),
+                    interior_mut_ref_rvalue(interior_place(3, &it_ty)),
+                )],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(4, &it_ref)),
+                        interior_copy(interior_place(2, &env_ty)),
+                    ],
+                    interior_place(0, &opt_ty),
+                    3,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let code_point = interior_struct(
+        1,
+        &["rustpython_wtf8", "CodePoint"],
+        &[("value", interior_u32())],
+        4,
+        &[0],
+        false,
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            option_enum(0),
+            code_point,
+            code_points_iterator_type(),
+            interior_closure_env(3, "Predicate", &[], 3),
+        ],
+        vec![caller, code_points, find, predicate],
+    );
+    let graph = lower_interior(&llbc, "find_site");
+    assert!(graph_calls_leaf(&graph, "__iter_next"), "{}", graph.dump());
+    assert!(!graph_calls_leaf(&graph, "find"), "{}", graph.dump());
+    assert!(
+        graph_ops(&graph).iter().any(|op| matches!(
+            &op.kind,
+            crate::model::OpKind::FieldWrite { field, .. } if field.name == "value"
+                && field.owner_root.as_deref().is_some_and(|root| root.ends_with("CodePoint"))
+        )),
+        "the item is a CodePoint: {}",
+        graph.dump()
+    );
+}
+
 /// Only `rustpython_wtf8::Wtf8CodePoints` is the string iterator. Another
 /// type whose name ends the same way keeps its class.
 #[test]

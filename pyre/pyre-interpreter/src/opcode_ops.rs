@@ -1974,6 +1974,14 @@ pub extern "C" fn jit_type_methods_format_simple_w(value: PyObjectRef) -> PyObje
 }
 
 #[inline(never)]
+pub extern "C" fn jit_runtime_ops_build_list_from_arg(w_iterable: PyObjectRef) -> PyObjectRef {
+    match crate::runtime_ops::build_list_from_arg(w_iterable) {
+        Ok(result) => result,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err),
+    }
+}
+
+#[inline(never)]
 pub extern "C" fn jit_runtime_ops_convert_value(value: PyObjectRef, conv: i64) -> PyObjectRef {
     match crate::runtime_ops::convert_value(value, conv) {
         Ok(result) => result,

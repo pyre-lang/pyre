@@ -2903,6 +2903,7 @@ pub fn graph_op_can_raise(op: &super::flow::SpaceOperation) -> bool {
             | "newlist"
             | "newtuple"
             | "newlist_from_array"
+            | "build_list_from_arg"
             | "newtuple_from_array"
             | "build_map_from_array"
             | "build_map_from_empty_array"
@@ -3905,6 +3906,10 @@ pub struct LoweringContext {
     /// FORMAT_SIMPLE shape); `bh_list_to_tuple_fn` allocates a fresh tuple
     /// (non-list → TypeError → `MayForce`).
     pub list_to_tuple_fn_idx: u16,
+    /// `build_list_from_arg_fn` descrs-pool index: the residual of
+    /// `build_list_from_arg(w_iterable)` when the body of
+    /// `runtime_ops::build_list_from_arg` is not fully bound.
+    pub build_list_from_arg_fn_idx: u16,
     /// `get_len_fn` descrs-pool index.  GET_LEN records `get_len(subject)`
     /// lowered to `residual_call_r_r` by [`lower_get_len_hlop_to_insn`];
     /// `bh_get_len_fn` runs the type's `__len__` → `MayForce`.
@@ -5359,6 +5364,31 @@ where
                 dst_reg,
             ))
         }
+        "build_list_from_arg" => {
+            if op.args.len() != 1 {
+                return None;
+            }
+            let iterable = flatten_arg_with_lowering(&op.args[0], get_register, lower_constant);
+            let dst_reg = match &op.result {
+                Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
+                _ => return None,
+            };
+            // `space.newlist([], sizehint=space.length_hint(w_iterable, 0))`.
+            if let Some(insn) = build_orthodox_inline_call_r_r(
+                inline_call_targets::BUILD_LIST_FROM_ARG,
+                iterable.clone(),
+                dst_reg,
+            ) {
+                return Some(insn);
+            }
+            Some(build_residual_call_r_r_insn_from_operands(
+                ctx.build_list_from_arg_fn_idx,
+                vec![iterable],
+                CallFlavor::Plain,
+                majit_ir::RuntimeHelperKind::None,
+                dst_reg,
+            ))
+        }
         "dict_display_new" => {
             if !op.args.is_empty() {
                 return None;
@@ -6774,6 +6804,8 @@ pub(crate) mod inline_call_targets {
     pub const LEN: &str = "pyre_interpreter::baseobjspace::len";
     /// DELETE_SUBSCR — `lower_delsubscr_hlop_to_insn`.
     pub const DELITEM: &str = "pyre_interpreter::baseobjspace::delitem";
+    /// BUILD_LIST 0 of a sized comprehension — `lower_tuple_build_hlop_to_insn`.
+    pub const BUILD_LIST_FROM_ARG: &str = "pyre_interpreter::runtime_ops::build_list_from_arg";
     /// BUILD_MAP allocation — `lower_tuple_build_hlop_to_insn`.
     pub const DICT_DISPLAY_NEW: &str = "pyre_object::dictmultiobject::w_dict_new";
     /// BUILD_MAP insert — `lower_tuple_build_hlop_to_insn`.
@@ -12916,6 +12948,7 @@ mod tests {
             map_add_fn_idx: 122,
             dict_merge_fn_idx: 123,
             list_to_tuple_fn_idx: 124,
+            build_list_from_arg_fn_idx: 137,
             load_from_dict_or_globals_fn_idx: 125,
             call_function_ex_fn_idx: 126,
             call_kw_idx_by_nargs: {
@@ -14566,6 +14599,14 @@ mod tests {
             118,
             |op, ctx, gr, lc| {
                 super::lower_unary_positive_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
+            },
+        );
+        assert_unary_lowering_inlines_bound_body(
+            "build_list_from_arg",
+            super::inline_call_targets::BUILD_LIST_FROM_ARG,
+            137,
+            |op, ctx, gr, lc| {
+                super::lower_tuple_build_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
             },
         );
         assert_unary_lowering_inlines_bound_body(
