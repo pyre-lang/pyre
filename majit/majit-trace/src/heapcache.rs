@@ -111,9 +111,16 @@ pub struct HeapcRecord {
     /// `RefFrontendOp._heapc_deps` — `deps[0]` is the cached array length,
     /// `deps[1:]` are escape dependencies from `_escape_from_write`.
     pub deps: Option<Vec<Option<OpRef>>>,
-    /// `FrontendOp.position_and_flags & FO_REPLACED_WITH_CONST`.
+    /// `FrontendOp.position_and_flags & FO_REPLACED_WITH_CONST`, holding the
+    /// `likely_virtual_version` of the `replace_box` that set it.
     /// The replacement Const is `constant_from_op(box)` of this box's value.
-    pub replaced_with_const: bool,
+    ///
+    /// `MetaInterp.replace_box` rewrites every holder of the box, so the box
+    /// is not among the `live_arg_boxes` of a later loop header. A caller here
+    /// that marks only the heap cache leaves the box in `virtualizable_boxes`:
+    /// it becomes a LABEL argument while its GUARD_VALUE is before the cut.
+    /// `HeapCache.reset` therefore ends the mark.
+    pub replaced_with_const: Option<u32>,
 }
 
 impl HeapcRecord {
@@ -171,13 +178,17 @@ fn constant_from_op(opref: OpRef, boxes: &dyn HeapcBoxes) -> OpRef {
 }
 
 /// heapcache.py `maybe_replace_with_const(box)`.
-fn maybe_replace_with_const(opref: OpRef, boxes: &dyn HeapcBoxes) -> OpRef {
+fn maybe_replace_with_const(
+    opref: OpRef,
+    likely_virtual_version: u32,
+    boxes: &dyn HeapcBoxes,
+) -> OpRef {
     if opref.is_constant() {
         return opref;
     }
     if boxes
         .heapc(opref)
-        .is_some_and(|rec| rec.replaced_with_const)
+        .is_some_and(|rec| rec.replaced_with_const == Some(likely_virtual_version))
     {
         let replaced = constant_from_op(opref, boxes);
         if replaced.ty() == opref.ty() {
@@ -307,6 +318,7 @@ impl CacheEntry {
         &mut self,
         ref_box: OpRef,
         head_version: u32,
+        likely_virtual_version: u32,
         boxes: &dyn HeapcBoxes,
         oracle: &dyn SameConstantOracle,
     ) -> Option<OpRef> {
@@ -314,7 +326,7 @@ impl CacheEntry {
         let seen_alloc = self._seen_alloc(ref_box, head_version, boxes);
         self._getdict(seen_alloc)
             .get(&ref_box)
-            .map(|fieldbox| maybe_replace_with_const(*fieldbox, boxes))
+            .map(|fieldbox| maybe_replace_with_const(*fieldbox, likely_virtual_version, boxes))
     }
 
     /// heapcache.py read_now_known
@@ -520,7 +532,7 @@ impl HeapCache {
 
     /// heapcache.py `maybe_replace_with_const(box)`.
     pub(crate) fn maybe_replace_with_const(&self, opref: OpRef, boxes: &dyn HeapcBoxes) -> OpRef {
-        maybe_replace_with_const(opref, boxes)
+        maybe_replace_with_const(opref, self.likely_virtual_version, boxes)
     }
 
     fn flags_for_ref(&self, opref: OpRef, boxes: &dyn HeapcBoxes) -> u32 {
@@ -824,8 +836,9 @@ impl HeapCache {
             return None;
         }
         let head_version = self.head_version;
+        let likely_virtual_version = self.likely_virtual_version;
         let entry = self.heap_cache.get_mut(&field_index)?;
-        entry.read(obj, head_version, boxes, oracle)
+        entry.read(obj, head_version, likely_virtual_version, boxes, oracle)
     }
 
     /// heapcache.py `setfield(self, box, fieldbox, descr)`.
@@ -1016,7 +1029,7 @@ impl HeapCache {
             && new.is_constant()
             && let Some(rec) = boxes.heapc_mut(old)
         {
-            rec.replaced_with_const = true;
+            rec.replaced_with_const = Some(self.likely_virtual_version);
         }
     }
 
@@ -1735,8 +1748,9 @@ impl HeapCache {
         boxes: &'a mut dyn HeapcBoxes,
     ) -> FieldUpdater<'a> {
         let head_version = self.head_version;
+        let likely_virtual_version = self.likely_virtual_version;
         let entry = self.heap_cache.entry(descr_index).or_default();
-        let fieldbox = entry.read(obj, head_version, boxes, oracle);
+        let fieldbox = entry.read(obj, head_version, likely_virtual_version, boxes, oracle);
         FieldUpdater::with_cache(obj, self, boxes, descr_index, fieldbox)
     }
 
@@ -2192,8 +2206,7 @@ impl HeapCache {
         self.loopinvariant_arg0 = None;
         self.loopinvariant_result = None;
         // Per-box `_heapc_flags` / `_heapc_deps` / FO_REPLACED_WITH_CONST live
-        // on the FrontendOp record. The version bump marks them outdated;
-        // a cut drops records past the cut point together with their flags.
+        // on the FrontendOp record. The version bump marks all three outdated.
     }
 
     /// heapcache.py:176: check and consume need_guard_not_invalidated.
@@ -3318,6 +3331,23 @@ mod tests {
         cache.replace_box(old, new);
 
         assert_eq!(cache.arraylen(old), Some(new));
+    }
+
+    #[test]
+    fn test_reset_ends_the_replacement_of_a_box() {
+        let mut fx = Fixture::new();
+        let old = OpRef::ref_op(5);
+        let new = OpRef::const_ptr(GcRef(0xDEAD));
+        fx.boxes.set_value(old, Value::Ref(GcRef(0xDEAD)));
+        let mut cache = fx.view();
+
+        cache.replace_box(old, new);
+        cache.reset_keep_likely_virtuals();
+        assert_eq!(cache.maybe_replace_with_const(old), new);
+
+        cache.reset();
+        cache.arraylen_now_known(old, old);
+        assert_eq!(cache.arraylen(old), Some(old));
     }
 
     #[test]
