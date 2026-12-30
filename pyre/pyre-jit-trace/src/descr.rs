@@ -6097,9 +6097,10 @@ pub fn is_module_dict_version_field(descr: &DescrRef) -> bool {
 /// `quasiimmut.py get_mutate_field_name`). The cache_key is the
 /// crate-stripped STRUCT spelling `canonical_struct_name` yields for
 /// `pyre_object::mapdict::<Struct>` (`mapdict::Terminator` and siblings).
-/// `Terminator` / `PlainAttribute` / `UnboxedPlainAttribute` /
-/// `CachedAttributeHolder` / `CellFamily` are GC objects (`mapdict.py` /
-/// `nestedscope.py`); walker pins intern the object start.
+/// `Terminator` / `PlainAttribute` / `UnboxedPlainAttribute` are
+/// `rclass.OBJECT` instances (`mapdict.py`); `CachedAttributeHolder` /
+/// `CellFamily` are GC objects (`mapdict.py` / `nestedscope.py`); walker
+/// pins intern the object start.
 ///
 /// The header is named once `build_gc` has published the type id. A map
 /// node is read through the descrs of every struct it inlines, and
