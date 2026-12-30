@@ -2708,9 +2708,9 @@ fn default_order_key(v: &ConstValue) -> Option<(bool, &'static str)> {
     }
 }
 
-/// `a < b`, or the comparison `kind`, when one of them is a `Symbolic` or a
-/// `fakeaddress`; `None` when neither is. The method of `a`, the reflected
-/// method of `b`, then `__cmp__`.
+/// `a < b`, or the comparison `kind`, when one of them is a `Symbolic`, a
+/// `fakeaddress`, an `r_singlefloat` or an `r_longfloat`; `None` when none is.
+/// The method of `a`, the reflected method of `b`, then `__cmp__`.
 fn lowlevel_order(kind: OpKind, a: &ConstValue, b: &ConstValue) -> Result<Option<bool>, NoResult> {
     use ConstValue as C;
     let reflected = match kind {
@@ -2727,6 +2727,19 @@ fn lowlevel_order(kind: OpKind, a: &ConstValue, b: &ConstValue) -> Result<Option
         return Ok(Some(result));
     }
     let is_symbolic = |v: &ConstValue| matches!(v, C::AddressAsInt(_) | C::AddressOffset(_));
+    // `r_singlefloat.__cmp__` and `r_longfloat.__cmp__` (`rarithmetic.py`)
+    // raise. The method of `a` comes first.
+    for v in [a, b] {
+        let name = match v {
+            C::SingleFloat(_) => "r_singlefloat",
+            C::LongFloat(_) => "r_longfloat",
+            v if is_symbolic(v) => break,
+            _ => continue,
+        };
+        return Err(NoResult::Raises(format!(
+            "TypeError: not supported on {name} instances"
+        )));
+    }
     let (symbolic, other) = match (is_symbolic(a), is_symbolic(b)) {
         (true, _) => (a, b),
         (false, true) => (b, a),
@@ -5824,6 +5837,35 @@ mod tests {
     }
 
     const ORDERINGS: [OpKind; 4] = [OpKind::Lt, OpKind::Le, OpKind::Gt, OpKind::Ge];
+
+    /// `r_singlefloat.__cmp__` and `r_longfloat.__cmp__`; an item of a tuple
+    /// is compared with `==` first. The results are those of PyPy 2.7.18.
+    #[test]
+    fn constfold_ordering_of_the_c_float_types_raises() {
+        let single = |x: f32| ConstValue::SingleFloat(x.to_bits());
+        let long = |x: f64| ConstValue::LongFloat(x.to_bits());
+        let tuple = |v: &ConstValue| ConstValue::Tuple(vec![v.clone()].into());
+        let of_single = "TypeError: not supported on r_singlefloat instances";
+        let of_long = "TypeError: not supported on r_longfloat instances";
+        let others = [
+            ConstValue::None,
+            ConstValue::Int(3),
+            ConstValue::byte_str("a"),
+        ];
+        for (v, message, other_float) in [
+            (single(1.0), of_single, long(1.0)),
+            (long(1.0), of_long, single(1.0)),
+        ] {
+            assert_order_raises(&v, &other_float, [message; 4]);
+            assert_order_raises(&tuple(&v), &tuple(&other_float), [message; 4]);
+            assert_order(&tuple(&v), &tuple(&v), [false, true, false, true]);
+            for other in &others {
+                assert_order_raises(&v, other, [message; 4]);
+                assert_order_raises(other, &v, [message; 4]);
+                assert_order_raises(&tuple(other), &tuple(&v), [message; 4]);
+            }
+        }
+    }
 
     fn assert_order(a: &ConstValue, b: &ConstValue, expected: [bool; 4]) {
         for (kind, expected) in ORDERINGS.into_iter().zip(expected) {

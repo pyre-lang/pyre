@@ -1543,23 +1543,24 @@ fn array_index(opname: &str, index: &ConstValue) -> Result<i64, OpimplError> {
     })
 }
 
-/// `T._immutable_field(offset)`.
-fn immutable_field(container: LowLevelType, offset: &ConstValue) -> bool {
+/// The truth value of `T._immutable_field(offset)`.
+fn immutable_field(container: LowLevelType, offset: &ConstValue) -> Result<bool, OpimplError> {
+    // The `immutable` hint covers any offset; an index names no field.
+    let field = assert_field(offset).ok();
     match container.become_container() {
-        LowLevelType::Array(t) => t._immutable_field(),
-        LowLevelType::FixedSizeArray(t) => t._immutable_field(),
-        // The `immutable` hint covers any offset; an index names no field.
-        LowLevelType::Struct(t) => t
-            ._immutable_field(assert_field(offset).unwrap_or_default())
-            .is_truthy(),
-        _ => false,
+        LowLevelType::Array(t) => return t._try_immutable_field().map_err(opimpl_error),
+        LowLevelType::FixedSizeArray(t) => t._try_immutable_field(field),
+        LowLevelType::Struct(t) => t._try_immutable_field(field),
+        _ => return Ok(false),
     }
+    .map(|immutable| immutable.is_truthy())
+    .map_err(opimpl_error)
 }
 
 /// RPython `op_getfield` (`opimpl.py`).
 pub fn op_getfield(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
     let p = checkptr(&args[0])?;
-    if !immutable_field(p._TYPE.TO.clone().into(), &args[1]) {
+    if !immutable_field(p._TYPE.TO.clone().into(), &args[1])? {
         return Err(opimpl_error(
             "TypeError: cannot fold getfield on mutable struct",
         ));
@@ -1572,7 +1573,7 @@ pub fn op_getfield(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
 /// RPython `op_getarrayitem` (`opimpl.py`).
 pub fn op_getarrayitem(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
     let p = checkptr(&args[0])?;
-    if !immutable_field(p._TYPE.TO.clone().into(), &args[1]) {
+    if !immutable_field(p._TYPE.TO.clone().into(), &args[1])? {
         return Err(opimpl_error(
             "TypeError: cannot fold getarrayitem on mutable array",
         ));
@@ -1648,7 +1649,7 @@ pub fn op_getinteriorfield(args: &[ConstValue]) -> Result<ConstValue, OpimplErro
     let LowLevelValue::Ptr(innermostcontainer) = innermostcontainer else {
         return Err(opimpl_error("TypeError: typeOf('_interior_ptr' object)"));
     };
-    if !immutable_field(innermostcontainer._TYPE.TO.clone().into(), offset) {
+    if !immutable_field(innermostcontainer._TYPE.TO.clone().into(), offset)? {
         return Err(opimpl_error(
             "TypeError: cannot fold getinteriorfield on mutable struct",
         ));
@@ -3421,10 +3422,19 @@ mod tests {
     /// pointers.
     #[test]
     fn reads_of_immutable_containers_fold() {
+        use crate::flowspace::model::{HostObject, OpaqueConst};
         use crate::translator::rtyper::lltypesystem::lltype::{
-            Array, FixedSizeArray, MallocFlavor, Struct, frozendict, malloc, nullptr,
+            Array, FixedSizeArray, MallocFlavor, Struct, free, frozendict, malloc, nullptr,
         };
+        use crate::translator::rtyper::rclass::{FieldListAccessor, IR_IMMUTABLE};
         let immutable = || vec![("immutable".to_string(), ConstValue::Bool(true))];
+        let immutable_fields = |accessor: FieldListAccessor| {
+            let accessor = std::sync::Arc::new(parking_lot::Mutex::new(accessor));
+            vec![(
+                "immutable_fields".to_string(),
+                ConstValue::Opaque(OpaqueConst::from_arc(accessor)),
+            )]
+        };
         let array = |t: Array| LowLevelType::Array(Box::new(t));
         let alloc = |t: LowLevelType, n: Option<usize>| {
             malloc(t, n, MallocFlavor::Raw, true).expect("malloc")
@@ -3444,15 +3454,15 @@ mod tests {
             assert!(message.contains(exception), "{message}");
         };
 
-        let A = array(Array::with_hints(LowLevelType::Signed, immutable()));
-        let mut a = alloc(A.clone(), Some(2));
+        let array_t = array(Array::with_hints(LowLevelType::Signed, immutable()));
+        let mut a = alloc(array_t.clone(), Some(2));
         a.setitem(1, LowLevelValue::Signed(5)).unwrap();
         assert_eq!(read("getarrayitem", &[ptr(&a), i(1)]), Ok(i(5)));
         assert_eq!(read("getarraysize", &[ptr(&a)]), Ok(i(2)));
         for index in [7, -1] {
             raises("out of bounds", read("getarrayitem", &[ptr(&a), i(index)]));
         }
-        let null = nullptr(A).unwrap();
+        let null = nullptr(array_t).unwrap();
         raises("AttributeError", read("getarrayitem", &[ptr(&null), i(0)]));
         raises("AttributeError", read("getarraysize", &[ptr(&null)]));
 
@@ -3464,15 +3474,69 @@ mod tests {
         );
         assert_eq!(read("getarraysize", &[ptr(&mutable)]), Ok(i(1)));
 
-        let nolength = vec![("nolength".to_string(), ConstValue::Bool(true))];
-        let nolength = alloc(
-            array(Array::with_hints(LowLevelType::Char, nolength)),
+        // `_hints.get('nolength', False)` is a truth value.
+        for (hint, has_length) in [(ConstValue::Bool(true), false), (i(1), false), (i(0), true)] {
+            let hints = vec![("nolength".to_string(), hint)];
+            let a = alloc(array(Array::with_hints(LowLevelType::Char, hints)), Some(2));
+            let size = read("getarraysize", &[ptr(&a)]);
+            match has_length {
+                true => assert_eq!(size, Ok(i(2))),
+                false => raises("no length attribute", size),
+            }
+        }
+
+        // The truth value of an instance is what its class returns.
+        let class = HostObject::new_class("Falsy", vec![]);
+        class.class_set("__nonzero__", ConstValue::None);
+        let instance = ConstValue::HostObject(HostObject::new_instance(class, vec![]));
+        let single = ConstValue::SingleFloat(1.0f32.to_bits());
+        for (hint, exception) in [
+            (instance, "no truth value"),
+            (
+                single,
+                "TypeError: not supported on r_singlefloat instances",
+            ),
+        ] {
+            for (hint_name, opname, args) in [
+                ("immutable", "getarrayitem", vec![i(0)]),
+                ("nolength", "getarraysize", vec![]),
+            ] {
+                let hints = vec![(hint_name.to_string(), hint.clone())];
+                let mut a = alloc(
+                    array(Array::with_hints(LowLevelType::Signed, hints)),
+                    Some(2),
+                );
+                a.setitem(0, LowLevelValue::Signed(5)).unwrap();
+                let args: Vec<_> = std::iter::once(ptr(&a)).chain(args).collect();
+                raises(exception, read(opname, &args));
+            }
+        }
+        let class = HostObject::new_class("NativeFalsy", vec![]);
+        class.class_set(
+            "__nonzero__",
+            ConstValue::HostObject(HostObject::new_native_callable(
+                "NativeFalsy.__nonzero__",
+                std::sync::Arc::new(|_| Ok(ConstValue::Bool(false))),
+            )),
+        );
+        let hint = ConstValue::HostObject(HostObject::new_instance(class, vec![]));
+        let mut a = alloc(
+            array(Array::with_hints(
+                LowLevelType::Signed,
+                vec![("immutable".to_string(), hint.clone())],
+            )),
             Some(2),
         );
-        raises(
-            "no length attribute",
-            read("getarraysize", &[ptr(&nolength)]),
+        a.setitem(0, LowLevelValue::Signed(5)).unwrap();
+        raises("mutable array", read("getarrayitem", &[ptr(&a), i(0)]));
+        let a = alloc(
+            array(Array::with_hints(
+                LowLevelType::Signed,
+                vec![("nolength".to_string(), hint)],
+            )),
+            Some(2),
         );
+        assert_eq!(read("getarraysize", &[ptr(&a)]), Ok(i(2)));
 
         let mut fixed = FixedSizeArray::new(LowLevelType::Signed, 3);
         fixed._hints = frozendict::new(immutable());
@@ -3481,7 +3545,59 @@ mod tests {
         assert_eq!(read("getarrayitem", &[ptr(&fixed), i(1)]), Ok(i(6)));
         assert_eq!(read("getfield", &[ptr(&fixed), name("item1")]), Ok(i(6)));
 
-        let S = LowLevelType::Struct(Box::new(Struct::gc_with_hints(
+        // `immutable_fields` names items of a `FixedSizeArray`.
+        let mut fixed = FixedSizeArray::new(LowLevelType::Signed, 2);
+        let ranks = HashMap::from([("item0".to_string(), IR_IMMUTABLE)]);
+        let mut accessor = FieldListAccessor::default();
+        accessor.initialize(LowLevelType::FixedSizeArray(Box::new(fixed.clone())), ranks);
+        fixed._hints = frozendict::new(immutable_fields(accessor));
+        let mut fixed = alloc(LowLevelType::FixedSizeArray(Box::new(fixed)), None);
+        for index in [0, 1] {
+            fixed.setitem(index, LowLevelValue::Signed(7)).unwrap();
+        }
+        for opname in ["getfield", "getinteriorfield"] {
+            assert_eq!(read(opname, &[ptr(&fixed), name("item0")]), Ok(i(7)));
+            raises(
+                "mutable struct",
+                read(opname, &[ptr(&fixed), name("item1")]),
+            );
+        }
+        raises("mutable array", read("getarrayitem", &[ptr(&fixed), i(0)]));
+        // An index is not the key `""`.
+        let mut blank = FixedSizeArray::new(LowLevelType::Signed, 1);
+        let mut accessor = FieldListAccessor::default();
+        accessor.initialize(
+            LowLevelType::FixedSizeArray(Box::new(blank.clone())),
+            HashMap::from([("".to_string(), IR_IMMUTABLE)]),
+        );
+        blank._hints = frozendict::new(immutable_fields(accessor));
+        let mut blank = alloc(LowLevelType::FixedSizeArray(Box::new(blank)), None);
+        blank.setitem(0, LowLevelValue::Signed(9)).unwrap();
+        raises("mutable array", read("getarrayitem", &[ptr(&blank), i(0)]));
+
+        let hints = immutable_fields(FieldListAccessor::default());
+        let fields = vec![("x".into(), LowLevelType::Signed)];
+        let uninitialized = Struct::with_hints("U", fields, hints);
+        let uninitialized = alloc(LowLevelType::Struct(Box::new(uninitialized)), None);
+        raises(
+            "AttributeError",
+            read("getfield", &[ptr(&uninitialized), name("x")]),
+        );
+        let freed = alloc(
+            array(Array::with_hints(LowLevelType::Signed, immutable())),
+            Some(2),
+        );
+        free(&freed, "raw", false).unwrap();
+        for (opname, args) in [
+            ("getarraysize", vec![ptr(&freed)]),
+            ("getinteriorarraysize", vec![ptr(&freed)]),
+            ("getarrayitem", vec![ptr(&freed), i(0)]),
+            ("getinteriorfield", vec![ptr(&freed), i(0)]),
+        ] {
+            raises("RuntimeError: accessing freed", read(opname, &args));
+        }
+
+        let struct_t = LowLevelType::Struct(Box::new(Struct::gc_with_hints(
             "S",
             vec![
                 ("x".into(), LowLevelType::Signed),
@@ -3492,7 +3608,7 @@ mod tests {
             ],
             immutable(),
         )));
-        let mut s = malloc(S, Some(3), MallocFlavor::Gc, false).expect("malloc");
+        let mut s = malloc(struct_t, Some(3), MallocFlavor::Gc, false).expect("malloc");
         raises("Uninitialized", read("getfield", &[ptr(&s), name("x")]));
         s.setattr("x", LowLevelValue::Signed(8)).unwrap();
         for opname in ["getfield", "getinteriorfield"] {
@@ -3601,12 +3717,15 @@ mod tests {
             let p = malloc(ty.clone(), None, MallocFlavor::Gc, true).unwrap();
             ConstValue::LLPtr(Box::new(p))
         };
-        let S = gcstruct("S", vec![("x".into(), LowLevelType::Signed)]);
-        let T = gcstruct(
+        let struct_s = gcstruct("S", vec![("x".into(), LowLevelType::Signed)]);
+        let struct_t = gcstruct(
             "T",
-            vec![("s".into(), S.clone()), ("y".into(), LowLevelType::Signed)],
+            vec![
+                ("s".into(), struct_s.clone()),
+                ("y".into(), LowLevelType::Signed),
+            ],
         );
-        let (ptr_S, ptr_T) = (ptr_to(&S), ptr_to(&T));
+        let (ptr_s, ptr_t) = (ptr_to(&struct_s), ptr_to(&struct_t));
         let cast = |ty: &LowLevelType, p: &ConstValue| op_cast_pointer(ty, std::slice::from_ref(p));
 
         // `Constant(p)` compares the pointer objects, `p1 == p2` the containers.
@@ -3614,17 +3733,17 @@ mod tests {
             (Some(ConstValue::LLPtr(p)), ConstValue::LLPtr(q)) => p == *q,
             _ => false,
         };
-        let t = new(&T);
-        let up = cast(&ptr_S, &t).expect("the first field of T is S");
-        assert_eq!(typeOf_const(&up).unwrap(), ptr_S);
-        assert!(same(cast(&ptr_T, &up), &t));
-        let s = new(&S);
-        assert!(same(cast(&ptr_S, &s), &s));
+        let t = new(&struct_t);
+        let up = cast(&ptr_s, &t).expect("the first field of T is S");
+        assert_eq!(typeOf_const(&up).unwrap(), ptr_s);
+        assert!(same(cast(&ptr_t, &up), &t));
+        let s = new(&struct_s);
+        assert!(same(cast(&ptr_s, &s), &s));
         let null = ConstValue::LLPtr(Box::new(
-            Ptr::from_container_type(S.clone()).unwrap()._defl(),
+            Ptr::from_container_type(struct_s.clone()).unwrap()._defl(),
         ));
-        let null = cast(&ptr_T, &null).expect("a null pointer");
-        assert_eq!(typeOf_const(&null).unwrap(), ptr_T);
+        let null = cast(&ptr_t, &null).expect("a null pointer");
+        assert_eq!(typeOf_const(&null).unwrap(), ptr_t);
         assert_eq!(null.truthy(), Some(false));
 
         // "widening to trash", another gc status, and no pointers.
@@ -3632,11 +3751,11 @@ mod tests {
             "R",
             vec![("x".into(), LowLevelType::Signed)],
         )));
-        assert_eq!(cast(&ptr_T, &s), None);
+        assert_eq!(cast(&ptr_t, &s), None);
         assert_eq!(cast(&ptr_to(&raw), &s), None);
         assert_eq!(cast(&LowLevelType::Signed, &s), None);
-        assert_eq!(cast(&ptr_S, &i(3)), None);
-        assert_eq!(cast(&ptr_S, &ConstValue::byte_str("ab")), None);
+        assert_eq!(cast(&ptr_s, &i(3)), None);
+        assert_eq!(cast(&ptr_s, &ConstValue::byte_str("ab")), None);
     }
 
     #[test]

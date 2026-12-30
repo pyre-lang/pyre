@@ -627,12 +627,7 @@ pub(crate) fn alloc_array_name(name: &str) -> Result<_ptr, String> {
 /// new `Ptr(UNICODE)` with `mallocunicode`'s zero `hash`.
 /// [`const_unicode_cache_llunicode`] is `CONST_UNICODE_CACHE`
 /// (`BaseLLStringRepr.convert_const`).
-pub(crate) fn llunicode(value: &str) -> Result<_ptr, String> {
-    let chars: Vec<char> = value.chars().collect();
-    alloc_array_unicode_chars(&chars)
-}
-
-fn alloc_array_unicode_chars<C: Copy + Into<u32>>(chars_in: &[C]) -> Result<_ptr, String> {
+pub(crate) fn llunicode<C: Copy + Into<u32>>(chars_in: &[C]) -> Result<_ptr, String> {
     let unicode_body = match UNICODE.clone() {
         LowLevelType::ForwardReference(fwd) => fwd
             .resolved()
@@ -684,7 +679,7 @@ pub(crate) fn const_unicode_cache_llunicode(key: &ConstUnicodeCacheKey) -> Resul
         || key.clone(),
         || {
             let chars = unicode_cache_chars(key);
-            let mut p = alloc_array_unicode_chars(&chars)?;
+            let mut p = llunicode(&chars)?;
             p.setattr("hash", LowLevelValue::Signed(ll_unicodehash_value(&chars)))?;
             Ok(p)
         },
@@ -15101,7 +15096,7 @@ mod tests {
         assert_eq!(bytes, "α".as_bytes());
         assert_eq!(hash, ll_unicodehash_value(&['α']));
         assert_ne!(hash, 0);
-        let fresh = llunicode("α").expect("uncached malloc");
+        let fresh = llunicode(&['α']).expect("uncached malloc");
         assert_ne!(p1, fresh, "llunicode must not consult the cache");
         let empty =
             const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unicode("")).expect("empty");
@@ -15317,7 +15312,7 @@ mod tests {
     /// `hash` slot is read back.
     #[test]
     fn prebuilt_unicode_bytes_and_hash_round_trips_llunicode() {
-        let p = llunicode("αβγ").expect("llunicode");
+        let p = llunicode(&['α', 'β', 'γ']).expect("llunicode");
         let (got_bytes, got_hash) =
             prebuilt_unicode_bytes_and_hash(&p).expect("prebuilt UNICODE must decode");
         assert_eq!(got_bytes, "αβγ".as_bytes());
@@ -15326,7 +15321,7 @@ mod tests {
             prebuilt_unicode_chars_and_hash(&p),
             Some((vec![0x3b1, 0x3b2, 0x3b3], Some(0)))
         );
-        let empty = llunicode("").expect("empty unicode");
+        let empty = llunicode::<char>(&[]).expect("empty unicode");
         assert_eq!(
             prebuilt_unicode_bytes_and_hash(&empty),
             Some((Vec::new(), 0))
@@ -15402,7 +15397,7 @@ mod tests {
     /// truncated to a single byte.
     #[test]
     fn llunicode_returns_live_unicode_with_unichar_codepoints() {
-        let p = llunicode("αβγ").expect("llunicode");
+        let p = llunicode(&['α', 'β', 'γ']).expect("llunicode");
         assert!(p.nonzero());
         let LowLevelValue::Signed(0) = p.getattr("hash").unwrap() else {
             panic!("hash field must be Signed(0)");

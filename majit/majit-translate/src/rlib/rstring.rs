@@ -28,8 +28,8 @@ use crate::codewriter::call::{
     effect_malloc_flavor_is_raw, effect_malloc_owner, effect_malloc_raw_flags, effect_malloc_type,
 };
 use crate::flowspace::model::{
-    Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue,
-    HostObject, Link, SpaceOperation, Variable,
+    Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, HOST_ENV,
+    Hlvalue, HostObject, Link, SpaceOperation, Variable, host_class_mro_lookup, host_getattr,
 };
 use crate::flowspace::pygraph::PyGraph;
 use crate::model::{
@@ -102,33 +102,88 @@ pub const TWOWAY_TABLE_SIZE: i64 = 64;
 /// `rstring.py` `TWOWAY_TABLE_MASK`.
 pub const TWOWAY_TABLE_MASK: i64 = TWOWAY_TABLE_SIZE - 1;
 
-/// `rpython/rlib/rarithmetic.py` `LONG_BIT`, bound as `BLOOM_WIDTH`.
-/// `AbstractStringBuilder.build` of a prebuilt `StringBuilder` or
-/// `UnicodeBuilder`: joins `_l` and keeps the result as its only item.
-pub fn builder_build(builder: &HostObject) -> Result<ConstValue, TyperError> {
-    let error = |what: String| TyperError::message(format!("{builder:?}.build: {what}"));
-    let attr = |name: &str| {
-        builder
-            .instance_get(name)
-            .map_err(|err| error(format!("no attribute {name}: {err:?}")))
-    };
-    let (ConstValue::List(pieces), ConstValue::Int(size)) = (attr("_l")?, attr("_size")?) else {
-        return Err(error("_l is a list and _size an integer".to_string()));
-    };
-    let is_unicode = builder
-        .instance_class()
-        .is_some_and(|class| class.simple_name() == "UnicodeBuilder");
-    let (result, length) = if is_unicode {
-        let mut joined = String::new();
-        for piece in pieces.iter() {
-            let ConstValue::UniStr(piece) = piece else {
-                return Err(error(format!("not a unicode: {piece:?}")));
-            };
-            joined.push_str(piece);
+/// What `AbstractStringBuilder.build` returns: a `str`, or the code points of
+/// a `unicode`, which may hold surrogates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuiltString {
+    Str(Vec<u8>),
+    Unicode(Vec<u32>),
+}
+
+impl BuiltString {
+    pub(crate) fn length(&self) -> usize {
+        match self {
+            Self::Str(s) => s.len(),
+            Self::Unicode(s) => s.len(),
         }
-        let length = joined.chars().count();
-        (ConstValue::UniStr(joined), length)
-    } else {
+    }
+
+    /// The constant; `None` for surrogates among other characters, which
+    /// [`ConstValue`] does not represent.
+    fn to_constvalue(&self) -> Option<ConstValue> {
+        match self {
+            Self::Str(s) => Some(ConstValue::ByteStr(s.clone())),
+            Self::Unicode(s) => s
+                .iter()
+                .map(|c| char::from_u32(*c))
+                .collect::<Option<String>>()
+                .map(ConstValue::UniStr)
+                .or_else(|| match s[..] {
+                    [c] => Some(ConstValue::UniChar(c)),
+                    _ => None,
+                }),
+        }
+    }
+}
+
+/// `value.build()` of a prebuilt string builder:
+/// `AbstractStringBuilder.build` joins `_l` with an empty `self._tp` and keeps
+/// the result as its only item.
+pub(crate) fn builder_build(builder: &HostObject) -> Result<BuiltString, TyperError> {
+    let error = |what: String| TyperError::message(format!("{builder:?}.build: {what}"));
+    let class = builder
+        .instance_class()
+        .ok_or_else(|| error("not an instance".to_string()))?;
+    // `build` is the method of `AbstractStringBuilder`, under whatever class
+    // it is found; this port cannot call another one.
+    let base = HOST_ENV
+        .import_module("rpython.rlib.rstring")
+        .and_then(|module| module.module_get("AbstractStringBuilder"))
+        .expect("rstring.AbstractStringBuilder");
+    let build = host_class_mro_lookup(class, "build").map(|(build, _)| build);
+    if build.is_none() {
+        return Err(error("AttributeError: no attribute build".to_string()));
+    }
+    if build != base.class_get("build") || builder.instance_get("build").is_ok() {
+        return Err(error("a build method of a user class".to_string()));
+    }
+    let attr = |name: &str| {
+        host_getattr(builder, name).map_err(|err| error(format!("no attribute {name}: {err:?}")))
+    };
+    // `AbstractStringBuilder.build`: `self._tp`, then `self._l`, the
+    // join, and only then `self._size`.
+    let ConstValue::HostObject(tp) = attr("_tp")? else {
+        return Err(error("_tp is a class".to_string()));
+    };
+    let ConstValue::List(pieces) = attr("_l")? else {
+        return Err(error("_l is a list".to_string()));
+    };
+    // `self._tp("").join` is that of the builtin type, also for a subclass
+    // that defines none of the methods it calls.
+    let mro = tp.mro().unwrap_or_default();
+    let is_builtin = |name: &str| {
+        let builtin = HOST_ENV.lookup_builtin(name).expect("a builtin type");
+        mro.iter()
+            .position(|class| *class == builtin)
+            .is_some_and(|derived| {
+                !mro[..derived].iter().any(|class| {
+                    ["__new__", "__init__", "join"]
+                        .iter()
+                        .any(|name| class.class_has(name))
+                })
+            })
+    };
+    let result = if is_builtin("str") {
         let mut joined = Vec::new();
         for piece in pieces.iter() {
             let ConstValue::ByteStr(piece) = piece else {
@@ -136,18 +191,49 @@ pub fn builder_build(builder: &HostObject) -> Result<ConstValue, TyperError> {
             };
             joined.extend_from_slice(piece);
         }
-        let length = joined.len();
-        (ConstValue::ByteStr(joined), length)
+        BuiltString::Str(joined)
+    } else if is_builtin("unicode") {
+        let mut joined = Vec::new();
+        for piece in pieces.iter() {
+            match piece {
+                ConstValue::UniStr(piece) => joined.extend(piece.chars().map(u32::from)),
+                ConstValue::UniChar(piece) => joined.push(*piece),
+                _ => return Err(error(format!("not a unicode: {piece:?}"))),
+            }
+        }
+        BuiltString::Unicode(joined)
+    } else {
+        return Err(error(format!("_tp is str or unicode, not {tp:?}")));
     };
-    if length as i64 != size {
-        return Err(error(format!("{length} characters, but _size is {size}")));
+    let size = attr("_size")?;
+    if !size.python_eq(&ConstValue::Int(result.length() as i64)) {
+        return Err(error(format!(
+            "AssertionError: {} characters, but _size is {size:?}",
+            result.length()
+        )));
     }
-    builder
-        .instance_set("_l", ConstValue::List(Arc::new(vec![result.clone()])))
-        .map_err(|err| error(format!("cannot set _l: {err:?}")))?;
+    // A result without a constant leaves the items, which join to it again.
+    if let Some(result) = result.to_constvalue() {
+        builder
+            .instance_set("_l", ConstValue::List(Arc::new(vec![result])))
+            .map_err(|err| error(format!("cannot set _l: {err:?}")))?;
+    }
     Ok(result)
 }
 
+/// `AbstractStringBuilder.build` (`rstring.py`) as a host callable: the
+/// builder, then the constant `builder_build` returns.
+pub(crate) fn builder_build_host(args: &[ConstValue]) -> Result<ConstValue, String> {
+    let [ConstValue::HostObject(builder)] = args else {
+        return Err("TypeError: build() takes the builder".to_string());
+    };
+    let built = builder_build(builder).map_err(|err| err.to_string())?;
+    built
+        .to_constvalue()
+        .ok_or_else(|| "a unicode with surrogates has no constant".to_string())
+}
+
+/// `rpython/rlib/rarithmetic.py` `LONG_BIT`, bound as `BLOOM_WIDTH`.
 fn bloom_width() -> i64 {
     (crate::layout::target_signed_size() * 8) as i64
 }

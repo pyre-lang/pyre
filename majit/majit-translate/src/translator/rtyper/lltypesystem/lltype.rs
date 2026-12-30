@@ -4769,16 +4769,19 @@ impl _ptr {
     /// `_abstract_ptr.__len__` (`lltype.py`).
     pub fn len(&self) -> Result<usize, String> {
         match self._TYPE.TO.array_of_length() {
-            Some((_, HasLength::Yes)) => self._container("getlength")?.container_getlength(),
-            Some((_, HasLength::No)) => Err(no_length_attribute(&self._TYPE.TO)),
+            Some((_, has_length)) => match has_length? {
+                HasLength::Yes => self._container("getlength")?.container_getlength(),
+                HasLength::No => Err(no_length_attribute(&self._TYPE.TO)),
+            },
             None => Err(format!("{:?} instance is not an array", self._TYPE)),
         }
     }
 
     /// `self._obj`, of which the caller reads `attribute`: `None` and the
-    /// integer of a cast pointer have none.
+    /// integer of a cast pointer have none, and a container that was freed or
+    /// collected raises.
     fn _container(&self, attribute: &str) -> Result<_ptr_obj, String> {
-        let type_name = match self._getobj(true) {
+        let type_name = match self._try_getobj(true)? {
             Ok(Some(_ptr_obj::IntCast(_))) => "int",
             Ok(Some(obj)) => return Ok(obj),
             Ok(None) => "NoneType",
@@ -4969,10 +4972,12 @@ impl _interior_ptr {
 
     /// `_abstract_ptr.__len__` (`lltype.py`).
     pub fn len(&self) -> Result<usize, String> {
-        match self._T.array_of_length() {
-            Some((_, HasLength::No)) => Err(no_length_attribute(&self._T)),
-            _ => Ok(self._array()?.getlength()),
+        if let Some((_, has_length)) = self._T.array_of_length()
+            && has_length? == HasLength::No
+        {
+            return Err(no_length_attribute(&self._T));
         }
+        Ok(self._array()?.getlength())
     }
 
     pub fn is_empty(&self) -> Result<bool, String> {
@@ -4984,12 +4989,79 @@ impl _interior_ptr {
     }
 }
 
-/// `_interior_ptr._get_obj` and `_get_TYPE` without a parent.
-const NO_PARENT: &str = "RuntimeError: the interior pointer has no parent";
+/// `_interior_ptr._get_obj` and `_get_TYPE` without a parent: `raise
+/// RuntimeError`.
+const NO_PARENT: &str = "RuntimeError: ";
 
 /// The annotator resolves an ADT member before anything reads it as a value.
 const ADT_MEMBER_READ: &str =
     "_abstract_ptr.__getattr__ adtmethod path must be handled by SomePtr.getattr first";
+
+/// The truth value of `T._hints.get(name, False)`, with what the truth test
+/// raises as a result.
+pub(crate) fn try_hint(hints: &frozendict<ConstValue>, name: &str) -> Result<bool, String> {
+    let Some(value) = hints.get(name) else {
+        return Ok(false);
+    };
+    value.try_truthy()
+}
+
+/// [`try_hint`] where nothing catches the exception.
+fn has_hint(hints: &frozendict<ConstValue>, name: &str) -> bool {
+    try_hint(hints, name).unwrap_or_else(|exception| panic!("{exception}"))
+}
+
+/// `Struct._immutable_field` (`lltype.py`) for the `_hints` of the struct
+/// `name`, with the `AttributeError` of a `FieldListAccessor` that is not
+/// initialized as a result.
+fn struct_immutable_field(
+    hints: &frozendict<ConstValue>,
+    name: &str,
+    field: Option<&str>,
+) -> Result<ImmutableField, String> {
+    if try_hint(hints, "immutable")? {
+        return Ok(ImmutableField::True);
+    }
+    match hints.get("immutable_fields") {
+        Some(ConstValue::Opaque(opaque)) => {
+            if let Some(accessor) = opaque.downcast_ref::<Mutex<FieldListAccessor>>() {
+                let accessor = accessor.lock();
+                // `Struct._immutable_field` reads `accessor.fields[field]`
+                // and catches `KeyError`. `FieldListAccessor.initialize`
+                // has not run when `TYPE` is None.
+                if accessor.TYPE.is_none() {
+                    let field = field.unwrap_or("None");
+                    return Err(format!(
+                        "AttributeError: FieldListAccessor not initialized: STRUCT {name} field {field}"
+                    ));
+                }
+                // No string key equals an index.
+                if let Some(field) = field
+                    && let Some(rank) = accessor.fields.get(field)
+                {
+                    return Ok(ImmutableField::Rank(*rank));
+                }
+            }
+        }
+        Some(ConstValue::Dict(fields)) => {
+            if let Some(field) = field
+                && let Some(value) = fields.get(&ConstValue::byte_str(field))
+            {
+                let Some(name) = value.as_pystr() else {
+                    panic!(
+                        "_hints['immutable_fields'][{field:?}] is not a rank name, got {value:?}"
+                    );
+                };
+                let Some(rank) = ImmutableRanking::by_name(name) else {
+                    panic!("unknown ImmutableRanking name {name:?}");
+                };
+                return Ok(ImmutableField::Rank(rank));
+            }
+        }
+        _ => {}
+    }
+    Ok(ImmutableField::False)
+}
 
 /// The negation of `T._hints.get('nolength', False)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4999,18 +5071,18 @@ enum HasLength {
 }
 
 impl HasLength {
-    fn of(hints: &frozendict<ConstValue>) -> Self {
-        match hints.get("nolength") {
-            Some(ConstValue::Bool(true)) => Self::No,
-            _ => Self::Yes,
-        }
+    fn of(hints: &frozendict<ConstValue>) -> Result<Self, String> {
+        try_hint(hints, "nolength").map(|nolength| match nolength {
+            true => Self::No,
+            false => Self::Yes,
+        })
     }
 }
 
 impl LowLevelType {
     /// `isinstance(T, (Array, FixedSizeArray))`: the item type `T.OF`, and
     /// whether the array has a length.
-    fn array_of_length(&self) -> Option<(LowLevelType, HasLength)> {
+    fn array_of_length(&self) -> Option<(LowLevelType, Result<HasLength, String>)> {
         match self {
             LowLevelType::Array(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
             LowLevelType::FixedSizeArray(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
@@ -5022,7 +5094,7 @@ impl LowLevelType {
 
 impl PtrTarget {
     /// [`LowLevelType::array_of_length`] of the pointed-to type.
-    fn array_of_length(&self) -> Option<(LowLevelType, HasLength)> {
+    fn array_of_length(&self) -> Option<(LowLevelType, Result<HasLength, String>)> {
         match self {
             PtrTarget::Array(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
             PtrTarget::FixedSizeArray(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
@@ -5701,43 +5773,17 @@ impl Struct {
     /// `True` if `_hints['immutable']`, else the accessor ranking for
     /// `field`, else `False`.
     pub fn _immutable_field(&self, field: &str) -> ImmutableField {
-        if matches!(self._hints.get("immutable"), Some(ConstValue::Bool(true))) {
-            return ImmutableField::True;
-        }
-        match self._hints.get("immutable_fields") {
-            Some(ConstValue::Opaque(opaque)) => {
-                if let Some(accessor) = opaque.downcast_ref::<Mutex<FieldListAccessor>>() {
-                    let accessor = accessor.lock();
-                    // `Struct._immutable_field` reads `accessor.fields[field]`
-                    // and catches `KeyError`. `FieldListAccessor.initialize`
-                    // has not run when `TYPE` is None (`AttributeError`).
-                    if accessor.TYPE.is_none() {
-                        panic!(
-                            "FieldListAccessor not initialized: STRUCT {} field {field}",
-                            self._name
-                        );
-                    }
-                    if let Some(rank) = accessor.fields.get(field) {
-                        return ImmutableField::Rank(*rank);
-                    }
-                }
-            }
-            Some(ConstValue::Dict(fields)) => {
-                if let Some(value) = fields.get(&ConstValue::byte_str(field)) {
-                    let Some(name) = value.as_pystr() else {
-                        panic!(
-                            "_hints['immutable_fields'][{field:?}] is not a rank name, got {value:?}"
-                        );
-                    };
-                    let Some(rank) = ImmutableRanking::by_name(name) else {
-                        panic!("unknown ImmutableRanking name {name:?}");
-                    };
-                    return ImmutableField::Rank(rank);
-                }
-            }
-            _ => {}
-        }
-        ImmutableField::False
+        self._try_immutable_field(Some(field))
+            .unwrap_or_else(|exception| panic!("{exception}"))
+    }
+
+    /// [`Self::_immutable_field`] with what it raises as a result.
+    /// `None` is an index: no string key equals it.
+    pub(crate) fn _try_immutable_field(
+        &self,
+        field: Option<&str>,
+    ) -> Result<ImmutableField, String> {
+        struct_immutable_field(&self._hints, &self._name, field)
     }
 
     /// RPython `Struct._container_example` (`lltype.py`).
@@ -5953,8 +5999,8 @@ impl Array {
             parent,
             LowLevelType::Struct(parent_t) if parent_t._gckind == GcKind::Gc
         );
-        let has_nolength = matches!(self._hints.get("nolength"), Some(ConstValue::Bool(true)));
-        if parent_is_gc_struct && has_nolength {
+        // `Array._note_inlined_into`: the hint is read only for a GC struct.
+        if parent_is_gc_struct && try_hint(&self._hints, "nolength")? {
             return Err("cannot inline a no-length array inside a GcStruct".to_string());
         }
         Ok(())
@@ -5963,15 +6009,29 @@ impl Array {
     /// RPython `Array._immutable_field` (`lltype.py`). Returns
     /// the `immutable` hint flag.
     pub fn _immutable_field(&self) -> bool {
-        matches!(self._hints.get("immutable"), Some(ConstValue::Bool(true)))
+        has_hint(&self._hints, "immutable")
+    }
+
+    /// [`Self::_immutable_field`] with what it raises as a result.
+    pub(crate) fn _try_immutable_field(&self) -> Result<bool, String> {
+        try_hint(&self._hints, "immutable")
     }
 }
 
 impl FixedSizeArray {
-    /// RPython `Struct._immutable_field` (`lltype.py`), inherited: the
-    /// `immutable` hint, which covers every item.
-    pub fn _immutable_field(&self) -> bool {
-        matches!(self._hints.get("immutable"), Some(ConstValue::Bool(true)))
+    /// RPython `Struct._immutable_field(field)` (`lltype.py`), inherited.
+    pub fn _immutable_field(&self, field: &str) -> ImmutableField {
+        self._try_immutable_field(Some(field))
+            .unwrap_or_else(|exception| panic!("{exception}"))
+    }
+
+    /// [`Self::_immutable_field`] with what it raises as a result.
+    /// `None` is an index: no string key equals it.
+    pub(crate) fn _try_immutable_field(
+        &self,
+        field: Option<&str>,
+    ) -> Result<ImmutableField, String> {
+        struct_immutable_field(&self._hints, "array_of_length", field)
     }
 
     pub fn new(of: ConcretetypePlaceholder, length: usize) -> Self {
@@ -11342,6 +11402,20 @@ mod tests {
             ._note_inlined_into(&parent_struct, false)
             .expect_err("array inlined in non-last position must be rejected");
         assert!(err.contains("last field"));
+        // `nolength` is read only when the parent is a GC struct.
+        let nolength = Array::with_hints(
+            LowLevelType::Signed,
+            vec![(
+                "nolength".to_string(),
+                ConstValue::SingleFloat(1.0f32.to_bits()),
+            )],
+        );
+        assert!(nolength._note_inlined_into(&parent_struct, true).is_ok());
+        let gc_struct = LowLevelType::Struct(Box::new(Struct::gc("G", vec![])));
+        let err = nolength
+            ._note_inlined_into(&gc_struct, true)
+            .expect_err("the hint has no truth value");
+        assert!(err.contains("r_singlefloat"), "{err}");
     }
 
     #[test]
