@@ -300,7 +300,6 @@ pub trait StrPtrInfoExt {
         ctx: &crate::optimizeopt::OptContext,
         mode: u8,
     ) -> Option<Vec<i64>>;
-    fn strgetitem(&self, index: i64, ctx: &crate::optimizeopt::OptContext) -> Option<Operand>;
 }
 
 impl StrPtrInfoExt for StrPtrInfo {
@@ -409,47 +408,6 @@ impl StrPtrInfoExt for StrPtrInfo {
             }
         }
     }
-
-    /// vstring.py `OptString.strgetitem` / `VStringPlainInfo.strgetitem` shape,
-    /// collapsed into a single variant-dispatch method on the Rust side.
-    fn strgetitem(&self, index: i64, ctx: &crate::optimizeopt::OptContext) -> Option<Operand> {
-        let index = usize::try_from(index).ok()?;
-        match &self.variant {
-            VStringVariant::Ptr => None,
-            // vstring.py: `isinstance(sinfo, VStringPlainInfo)` — even if no
-            // longer virtual.
-            VStringVariant::Plain(info) => info._chars.get(index).and_then(|o| o.clone()),
-            // vstring.py: `isinstance(sinfo, VStringSliceInfo) and sinfo.is_virtual()`
-            VStringVariant::Slice(info) if self.is_virtual() => {
-                // vstring.py: index = _int_add(sinfo.start, index), then
-                // the fold proceeds on `getintbound(index).is_constant()` — the
-                // IntBound of the COMPUTED index, not `isinstance(index, ConstInt)`.
-                // So a start whose IntBound is constant (even if the box is not a
-                // literal ConstInt) still yields a constant index and folds. Read
-                // the start via the intbound-aware accessor, not ConstInt-only.
-                let start_box = ctx.resolve_operand_operand_opt(&info.start)?;
-                let start = ctx.get_constant_int_or_bound_box(&start_box)?;
-                let s_box = ctx.resolve_operand_operand_opt(&info.s);
-                let source = s_box.as_ref().and_then(|b| ctx.getptrinfo(b))?;
-                source.strgetitem(index as i64 + start, ctx)
-            }
-            VStringVariant::Slice(_) => None,
-            // vstring.py: `isinstance(sinfo, VStringConcatInfo) and vindex.is_constant()`
-            // — no `is_virtual()` on the concat itself.
-            VStringVariant::Concat(info) => {
-                let vleft_box = ctx.resolve_operand_operand_opt(&info.vleft);
-                let left = vleft_box.as_ref().and_then(|b| ctx.getptrinfo(b))?;
-                let left_len = usize::try_from(left.get_known_str_length(ctx, self.mode)?).ok()?;
-                if index < left_len {
-                    left.strgetitem(index as i64, ctx)
-                } else {
-                    let vright_box = ctx.resolve_operand_operand_opt(&info.vright);
-                    let right = vright_box.as_ref().and_then(|b| ctx.getptrinfo(b))?;
-                    right.strgetitem((index - left_len) as i64, ctx)
-                }
-            }
-        }
-    }
 }
 
 /// Extension trait carrying the `OptContext` / `majit_gc` /
@@ -485,10 +443,6 @@ pub trait PtrInfoExt {
         ctx: &crate::optimizeopt::OptContext,
         mode: u8,
     ) -> Option<Vec<i64>>;
-
-    /// vstring.py / 230 `strgetitem()` on string ptrinfo —
-    /// virtual dispatch only.
-    fn strgetitem(&self, index: i64, ctx: &crate::optimizeopt::OptContext) -> Option<Operand>;
 
     /// info.py visitor_dispatch_virtual_type / 369 / 376 / 445 / 485 / 598 / 701 +
     /// vstring.py / 263 / 333 `visitor_dispatch_virtual_type`.
@@ -986,7 +940,20 @@ impl PtrInfoExt for PtrInfo {
             PtrInfo::Constant(gcref) if !gcref.is_null() => ctx
                 .string_length_resolver
                 .as_deref()
-                .and_then(|resolver| resolver(*gcref, mode)),
+                .and_then(|resolver| resolver(*gcref, mode))
+                .or_else(|| match mode {
+                    crate::optimizeopt::vstring::mode_string => ctx
+                        .cpu
+                        .protect_speculative_string(*gcref)
+                        .ok()
+                        .and_then(|()| ctx.cpu.bh_strlen(*gcref)),
+                    crate::optimizeopt::vstring::mode_unicode => ctx
+                        .cpu
+                        .protect_speculative_unicode(*gcref)
+                        .ok()
+                        .and_then(|()| ctx.cpu.bh_unicodelen(*gcref)),
+                    _ => None,
+                }),
             _ => None,
         }
     }
@@ -1008,16 +975,6 @@ impl PtrInfoExt for PtrInfo {
                 .as_deref()
                 .and_then(|resolver| resolver(*gcref, mode)),
             PtrInfo::Constant(_) => None,
-            _ => None,
-        }
-    }
-
-    /// vstring.py / 230 `strgetitem()` on string ptrinfo — virtual dispatch only.
-    /// ConstPtr constant resolution is handled by `OptString::strgetitem`
-    /// (vstring.py `_strgetitem`), which needs `&mut OptContext`.
-    fn strgetitem(&self, index: i64, ctx: &crate::optimizeopt::OptContext) -> Option<Operand> {
-        match self {
-            PtrInfo::Str(info) => info.strgetitem(index, ctx),
             _ => None,
         }
     }
@@ -1209,14 +1166,40 @@ fn strptrinfo_getstrlen(
         }
         Action::Slice(lgtop) => ctx.resolve_operand_operand_opt(&lgtop).unwrap_or(lgtop),
         Action::Concat { vleft, vright } => {
-            let left_len = ctx.getstrlen_with(optimizer, &vleft, mode);
-            let right_len = ctx.getstrlen_with(optimizer, &vright, mode);
+            fn force_child_getstrlen(
+                child: &Operand,
+                optimizer: &mut Option<&mut crate::optimizeopt::optimizer::Optimizer>,
+                ctx: &mut crate::optimizeopt::OptContext,
+                mode: u8,
+            ) -> Operand {
+                if let Some(len) = ctx.getstrlen_with(optimizer, child, mode) {
+                    return len;
+                }
+                let resolved = child.get_box_replacement(false);
+                if let Some(PtrInfo::Str(sinfo)) = ctx.getptrinfo(&resolved)
+                    && let VStringVariant::Concat(c) = sinfo.variant
+                {
+                    let left_len = force_child_getstrlen(&c.vleft, optimizer, ctx, mode);
+                    let right_len = force_child_getstrlen(&c.vright, optimizer, ctx, mode);
+                    let result = crate::optimizeopt::vstring::_int_add_with(
+                        optimizer, &left_len, &right_len, ctx,
+                    );
+                    ctx.set_str_lgtop(&resolved, result.clone());
+                    return result;
+                }
+                ctx.emit_strlen_for_box_with(optimizer, &resolved, &resolved, mode)
+            }
+            let left_len = force_child_getstrlen(&vleft, optimizer, ctx, mode);
+            let right_len = force_child_getstrlen(&vright, optimizer, ctx, mode);
             let result =
                 crate::optimizeopt::vstring::_int_add_with(optimizer, &left_len, &right_len, ctx);
             sinfo.lgtop = Some(result.clone());
             result
         }
-        Action::Ptr => ctx.getstrlen_with(optimizer, op, mode),
+        // `force_box_emit` replaces `op`'s `PtrInfo` with `PtrInfo::nonnull()`
+        // before calling `strptrinfo_getstrlen`, so emit `STRLEN`/`UNICODELEN`
+        // directly rather than going through `getstrlen_with`.
+        Action::Ptr => ctx.emit_strlen_for_box_with(optimizer, op, op, mode),
     }
 }
 
@@ -3032,7 +3015,15 @@ mod tests {
             Some(vec![97, 98, 99])
         );
         assert_eq!(info.get_known_str_length(&ctx, 0), Some(3));
-        assert!(info.strgetitem(1, &ctx).is_some_and(|b| b.same_box(&b11)));
+        match &info {
+            PtrInfo::Str(sinfo) => match &sinfo.variant {
+                VStringVariant::Plain(plain) => {
+                    assert!(plain._chars[1].as_ref().is_some_and(|b| b.same_box(&b11)));
+                }
+                other => panic!("expected Plain variant, got {other:?}"),
+            },
+            other => panic!("expected PtrInfo::Str, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3113,7 +3104,6 @@ mod tests {
         });
         assert_eq!(slice.get_known_str_length(&ctx, 0), Some(2));
         assert_eq!(slice.get_constant_string_spec(&ctx, 0), Some(vec![98, 99]));
-        assert!(slice.strgetitem(0, &ctx).is_some_and(|b| b.same_box(&b11)));
 
         let pos2 = field_op(Type::Int, 2);
         let concat = PtrInfo::Str(StrPtrInfo {
@@ -3149,7 +3139,6 @@ mod tests {
             concat.get_constant_string_spec(&ctx, 0),
             Some(vec![97, 98, 99, 98, 99])
         );
-        assert!(concat.strgetitem(3, &ctx).is_some_and(|b| b.same_box(&b11)));
     }
 
     #[test]

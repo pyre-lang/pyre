@@ -145,8 +145,9 @@ pub(crate) fn copy_str_content_with(
                 // recursion, virtual / ConstPtr fold, residual); residual
                 // emissions go through `ctx.emit_for_force_rc_with` ->
                 // `note_pass_emit_extra` on the installed `OptString` pass.
-                let charbox =
-                    OptString::new().strgetitem_emit_box(opt, &srcbox, &src_offset, mode, ctx);
+                let charbox = OptString::new()
+                    .strgetitem(opt, None, &srcbox, &src_offset, mode, ctx)
+                    .0;
                 src_offset = _int_add_with(opt, &src_offset, &one, ctx);
                 let arg_target = ctx.resolve_operand_operand(targetbox);
                 let arg_dst_off = ctx.resolve_operand_operand(&dst_offset);
@@ -303,7 +304,9 @@ pub(crate) fn string_copy_parts_with(
             // vstring.py StrPtrInfo.string_copy_parts (base class)
             // lengthbox = self.getstrlen(op, optstring, mode)
             // srcbox = self.force_box(op, optstring)
-            let lengthbox = ctx.getstrlen_with(opt, opref, mode);
+            let lengthbox = ctx
+                .getstrlen_with(opt, opref, mode)
+                .unwrap_or_else(|| ctx.emit_strlen_for_box_with(opt, opref, opref, mode));
             let srcbox = force_child_for_string_with(opt, opref, ctx);
             let zero = Operand::const_in(Const::Int(0), &ctx.arena);
             copy_str_content_with(
@@ -464,44 +467,18 @@ impl OptString {
         }
     }
 
-    /// vstring.py `StrPtrInfo.force_box` — `force_box_impl` when the owning
-    /// optimizer is present (`optforce.optimizer`), so `emit_extra` runs
-    /// immediately. Does not call `Optimizer::force_box`: that would pop
-    /// `potential_extra_ops` a second time. Without an optimizer, extras
-    /// append at `Optimizer.emit`.
-    fn force_box(
-        &self,
-        opt: &mut Option<&mut Optimizer>,
-        op: &Operand,
-        ctx: &mut OptContext,
-    ) -> Operand {
-        match ctx.resolve_operand_operand_opt(op) {
-            Some(resolved) if ctx.is_virtual(&resolved) => {
-                let mut info = ctx.take_ptr_info(&resolved).unwrap();
-                let forced = if let Some(optimizer) = opt.as_deref_mut() {
-                    crate::optimizeopt::info::force_box_impl(&mut info, &resolved, ctx, optimizer)
-                } else {
-                    info.force_box(&resolved, ctx)
-                };
-                ctx.resolve_operand_operand(&forced)
-            }
-            Some(resolved) => resolved,
-            None => op.clone(),
-        }
-    }
-
-    /// vstring.py `StrPtrInfo.getstrlen` — routes through
-    /// `OptContext::getstrlen_with` and clears `last_emitted_removed` when a
-    /// standalone pass emits a residual `STRLEN` (`opt = None`). With a live
-    /// `Optimizer`, `emit_for_force_rc_with` calls `note_pass_emit_extra` on
-    /// the installed `OptString` pass instead.
+    /// vstring.py `StrPtrInfo.getstrlen` / `info.py` `PtrInfo.getstrlen` —
+    /// routes through `OptContext::getstrlen_with` and clears
+    /// `last_emitted_removed` when a standalone pass emits a residual `STRLEN`
+    /// (`opt = None`). With a live `Optimizer`, `emit_for_force_rc_with` calls
+    /// `note_pass_emit_extra` on the installed `OptString` pass instead.
     fn getstrlen_with(
         &self,
         opt: &mut Option<&mut Optimizer>,
         op: &Operand,
         mode: u8,
         ctx: &mut OptContext,
-    ) -> Operand {
+    ) -> Option<Operand> {
         let ops_before = ctx.new_operations.len();
         let res = ctx.getstrlen_with(opt, op, mode);
         if opt.is_none() && ctx.new_operations.len() > ops_before {
@@ -519,7 +496,7 @@ impl OptString {
         opt: &mut Option<&mut Optimizer>,
         op: &Operand,
         ctx: &mut OptContext,
-    ) -> Operand {
+    ) -> Option<Operand> {
         let mode = self.get_mode(op, ctx);
         ctx.getstrlen_with(opt, op, mode)
     }
@@ -558,176 +535,128 @@ impl OptString {
         None
     }
 
-    /// vstring.py OptString.strgetitem
-    ///
-    /// `mode` is threaded from the caller (mode_string / mode_unicode) rather
-    /// than recovered from the receiver's PtrInfo, so make_nonnull_str installs
-    /// the correct string flavour even on a not-yet-typed receiver.
-    ///
-    /// Tries virtual dispatch (Plain/Slice/Concat), then the ConstPtr fold of
-    /// `_strgetitem`. Returns None when the char is not statically known: the
-    /// `_optimize_STRGETITEM` dispatcher keeps the op in that case (resbox=op),
-    /// while the string-compare callers route through `strgetitem_emit`.
+    /// vstring.py `OptString.strgetitem` — single unified entry point matching
+    /// upstream dispatch:
+    /// 1. `make_nonnull_str(s, mode)`
+    /// 2. virtual `VStringSliceInfo`: rebase `index = _int_add(start, index)`, `s = slice.s`
+    /// 3. `VStringPlainInfo` (even if non-virtual) with constant `IntBound` index
+    /// 4. `VStringConcatInfo` (even if non-virtual) with constant `IntBound` index
+    ///    and `ConstInt` left length
+    /// 5. `_strgetitem` (`ConstPtr` + `ConstInt` fold, or residual emission).
     fn strgetitem(
         &self,
-        s: &Operand,
-        index: i64,
-        mode: u8,
-        ctx: &mut OptContext,
-    ) -> Option<Operand> {
-        let resolved_box = ctx.resolve_operand_operand_opt(s);
-        // vstring.py:487: self.make_nonnull_str(s, mode) — ensure the receiver
-        // carries a (nonnull) string PtrInfo before it is read. A no-op when the
-        // box is constant or already a virtual string; otherwise it installs the
-        // non-virtual StrPtrInfo{Ptr} so nonnull-ness reaches later passes.
-        if let Some(b) = &resolved_box {
-            ctx.make_nonnull_str(b, mode);
-        }
-        // vstring.py:488-503: sinfo = getptrinfo(s). Virtual dispatch:
-        // PtrInfo::Str → VStringInfo.strgetitem (Plain/Slice/Concat); Ptr → None.
-        let from_virtual = resolved_box
-            .as_ref()
-            .and_then(|b| ctx.getptrinfo(b))
-            .and_then(|info| info.strgetitem(index, &*ctx));
-        if from_virtual.is_some() {
-            return from_virtual;
-        }
-        // vstring.py _strgetitem: isinstance(strbox, ConstPtr)
-        match resolved_box.as_ref().and_then(|b| ctx.getconst(b)) {
-            Some((raw, majit_ir::Type::Ref)) if raw != 0 => {
-                let r = majit_ir::GcRef(raw as usize);
-                let ch_val = ctx
-                    .string_content_resolver
-                    .as_deref()
-                    .and_then(|resolver| resolver(r, mode))
-                    .and_then(|chars| chars.get(index as usize).copied())?;
-                Some(Operand::const_in(Const::Int(ch_val), &ctx.arena))
-            }
-            _ => None,
-        }
-    }
-
-    /// vstring.py strgetitem invoked with resbox=None — the
-    /// string-compare and inline-copy callers. Resolves a virtual/constant char
-    /// via `strgetitem`, otherwise emits a residual STRGETITEM. Always returns a
-    /// box, matching `strgetitem(None, ...)`.
-    fn strgetitem_emit(
-        &self,
         opt: &mut Option<&mut Optimizer>,
+        resbox: Option<(&Op, &majit_ir::OpRc)>,
         s: &Operand,
-        index: i64,
+        index: &Operand,
         mode: u8,
         ctx: &mut OptContext,
-    ) -> Operand {
-        if let Some(r) = self.strgetitem(s, index, mode, ctx) {
-            return r;
+    ) -> (Operand, OptimizationResult) {
+        let mut s = ctx.resolve_operand_operand(s);
+        let mut index = ctx.resolve_operand_operand(index);
+        ctx.make_nonnull_str(&s, mode);
+
+        if let Some(slice) = self.get_virtual_slice_info(&s, ctx) {
+            index = _int_add_with(opt, &slice.start, &index, ctx);
+            s = ctx.resolve_operand_operand(&slice.s);
         }
-        // vstring.py:490-493: a virtual slice's residual STRGETITEM reads the
-        // source string at `_int_add(slice.start, index)`, not the slice box —
-        // emitting STRGETITEM(slice, index) would force the slice instead. The
-        // index becomes a box: a non-constant INT_ADD when the slice start is
-        // not constant, and `start + 0` collapses back to `start`.
-        let resolved_s = ctx.resolve_operand_operand(s);
-        let index_const_box = Operand::const_in(Const::Int(index), &ctx.arena);
-        // vstring.py: `isinstance(sinfo, VStringSliceInfo) and sinfo.is_virtual()`
-        let (strbox, index_box) = if let Some(slice) = self.get_virtual_slice_info(&resolved_s, ctx)
+
+        let vindex = self.get_constant_int_bound(&index, ctx);
+        if let Some(idx) = vindex
+            && idx >= 0
         {
-            let index_box = _int_add_with(opt, &slice.start, &index_const_box, ctx);
-            (ctx.resolve_operand_operand(&slice.s), index_box)
-        } else {
-            (resolved_s, index_const_box)
-        };
-        // vstring.py: `isinstance(sinfo, VStringConcatInfo) and vindex.is_constant()`
-        // — no `is_virtual()` on the concat. Recurse into the child holding
-        // that position so the residual STRGETITEM reads that child.
-        if let Some(idx) = ctx
-            .resolve_operand_operand_opt(&index_box)
-            .and_then(|b| ctx.get_constant_int_box(&b))
-            && let Some(concat) = self.get_concat_info(&strbox, ctx)
-        {
-            // vstring.py: len1box = leftinfo.getstrlen(...); recurse
-            // only when it is an actual ConstInt. A non-constant length —
-            // including a variable whose IntBound merely happens to be
-            // constant — is not `isinstance(len1box, ConstInt)`, so it falls
-            // through to the residual STRGETITEM on the whole concat.
-            let len1box = self.getstrlen_with(opt, &concat.vleft, mode, ctx);
-            if let Some(len1) = len1box.const_int() {
-                return if idx < len1 {
-                    self.strgetitem_emit(opt, &concat.vleft, idx, mode, ctx)
-                } else {
-                    self.strgetitem_emit(opt, &concat.vright, idx - len1, mode, ctx)
-                };
+            let plain_char = match ctx.peek_ptr_info(&s) {
+                Some(PtrInfo::Str(sinfo)) => match sinfo.variant {
+                    VStringVariant::Plain(plain) => {
+                        plain._chars.get(idx as usize).and_then(|c| c.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(result) = plain_char {
+                if let Some((_, op_rc)) = resbox {
+                    let b_old = Operand::from_bound_op(op_rc);
+                    let b_new = ctx.resolve_operand_operand(&result);
+                    ctx.make_equal_to(&b_old, &b_new);
+                }
+                return (result, OptimizationResult::Remove);
             }
         }
-        self._strgetitem(opt, &strbox, &index_box, mode, ctx)
+
+        if let Some(idx) = vindex
+            && let Some(concat) = self.get_concat_info(&s, ctx)
+            && let Some(len1) = self
+                .getstrlen_with(opt, &concat.vleft, mode, ctx)
+                .and_then(|b| b.const_int())
+        {
+            if idx < len1 {
+                return self.strgetitem(opt, resbox, &concat.vleft, &index, mode, ctx);
+            }
+            let right_idx = Operand::const_in(Const::Int(idx - len1), &ctx.arena);
+            return self.strgetitem(opt, resbox, &concat.vright, &right_idx, mode, ctx);
+        }
+
+        self._strgetitem(opt, &s, &index, mode, resbox, ctx)
     }
 
-    /// vstring.py _strgetitem residual emission — `strgetitem` already
-    /// folded a ConstPtr read, so this only emits the STRGETITEM op (the
-    /// resbox=None branch) with the resolved string and index boxes, and routes
-    /// it through `emit_extra` to the downstream passes.
+    /// vstring.py `_strgetitem` — folds `ConstPtr` + `ConstInt` reads via
+    /// `string_content_resolver`, otherwise replaces `resbox` or emits a
+    /// residual `STRGETITEM`/`UNICODEGETITEM` through `emit_extra`.
     fn _strgetitem(
         &self,
         opt: &mut Option<&mut Optimizer>,
         strbox: &Operand,
-        index_box: &Operand,
+        indexbox: &Operand,
         mode: u8,
+        resbox: Option<(&Op, &majit_ir::OpRc)>,
         ctx: &mut OptContext,
-    ) -> Operand {
+    ) -> (Operand, OptimizationResult) {
+        let strbox = ctx.resolve_operand_operand(strbox);
+        let indexbox = ctx.resolve_operand_operand(indexbox);
+        if let Some((raw, majit_ir::Type::Ref)) = ctx.getconst(&strbox)
+            && raw != 0
+            && let Some(idx) = indexbox.const_int()
+            && idx >= 0
+            && let Some(ch_val) = ctx
+                .string_content_resolver
+                .as_deref()
+                .and_then(|resolver| resolver(majit_ir::GcRef(raw as usize), mode))
+                .and_then(|chars| chars.get(idx as usize).copied())
+        {
+            let resnewbox = Operand::const_in(Const::Int(ch_val), &ctx.arena);
+            if let Some((_, op_rc)) = resbox {
+                let b_old = Operand::from_bound_op(op_rc);
+                ctx.make_equal_to(&b_old, &resnewbox);
+            }
+            return (resnewbox, OptimizationResult::Remove);
+        }
+
         let get_opcode = if mode == mode_unicode {
             OpCode::Unicodegetitem
         } else {
             OpCode::Strgetitem
         };
-        let arg_str = ctx.resolve_operand_operand(strbox);
-        let arg_index = ctx.resolve_operand_operand(index_box);
-        // vstring.py `_strgetitem` `emit_extra(resbox)` always uses
-        // `optstring.emit_extra` (`emit_for_force_rc_with`), walking the
-        // passes after OptString during force too.
-        let getop = OpRc::new_in(
-            &ctx.arena,
-            Op::new(get_opcode, &[arg_str.clone(), arg_index.clone()]),
-        );
-        ctx.arena.adopt_op(&getop);
-        // vstring.py `_strgetitem`: `optstring.emit_extra(resbox)`.
-        self.last_emitted_removed.set(false);
-        ctx.emit_for_force_rc_with(opt, getop.clone());
-        Operand::from_bound_op(&getop)
-    }
-
-    /// vstring.py strgetitem(None, s, index, mode) with a box-valued
-    /// index — the copy_str_content reader. A constant index folds through the
-    /// `strgetitem_emit` path (static virtual/ConstPtr fold, slice rebase,
-    /// concat recursion); a non-constant index rebases a virtual slice to its
-    /// source at `start + index` (vstring.py) and residualizes
-    /// (vstring.py: vindex non-constant, so the Plain/Concat folds are
-    /// skipped).
-    fn strgetitem_emit_box(
-        &self,
-        opt: &mut Option<&mut Optimizer>,
-        s: &Operand,
-        index: &Operand,
-        mode: u8,
-        ctx: &mut OptContext,
-    ) -> Operand {
-        if let Some(idx) = ctx
-            .resolve_operand_operand_opt(index)
-            .and_then(|b| ctx.get_constant_int_box(&b))
-        {
-            return self.strgetitem_emit(opt, s, idx, mode, ctx);
-        }
-        // vstring.py:487: make_nonnull_str(s, mode)
-        let resolved_s = ctx.resolve_operand_operand(s);
-        ctx.make_nonnull_str(&resolved_s, mode);
-        // vstring.py: `isinstance(sinfo, VStringSliceInfo) and sinfo.is_virtual()`
-        let (strbox, index_box) = if let Some(slice) = self.get_virtual_slice_info(&resolved_s, ctx)
-        {
-            let new_index = _int_add_with(opt, &slice.start, index, ctx);
-            (ctx.resolve_operand_operand(&slice.s), new_index)
+        if let Some((orig_op, _)) = resbox {
+            if orig_op.opcode == get_opcode
+                && orig_op.arg(0).same_box(&strbox)
+                && orig_op.arg(1).same_box(&indexbox)
+            {
+                return (Operand::None, OptimizationResult::PassOn);
+            }
+            let getitem = Op::new(get_opcode, &[strbox, indexbox]);
+            if let Some(descr) = orig_op.getdescr() {
+                getitem.setdescr(descr);
+            }
+            getitem.pos().set(orig_op.pos().get());
+            (Operand::None, OptimizationResult::Replace(getitem))
         } else {
-            (resolved_s, index.clone())
-        };
-        self._strgetitem(opt, &strbox, &index_box, mode, ctx)
+            let getop = OpRc::new_in(&ctx.arena, Op::new(get_opcode, &[strbox, indexbox]));
+            ctx.arena.adopt_op(&getop);
+            self.last_emitted_removed.set(false);
+            ctx.emit_for_force_rc_with(opt, getop.clone());
+            (Operand::from_bound_op(&getop), OptimizationResult::PassOn)
+        }
     }
 
     /// Get the known length of a virtual string as a constant, if available.
@@ -835,7 +764,7 @@ impl OptString {
         OptimizationResult::PassOn
     }
 
-    /// Handle STRGETITEM: if source is virtual, resolve the character.
+    /// vstring.py `_optimize_STRGETITEM` -> `OptString.strgetitem`.
     fn optimize_strgetitem(
         &self,
         op: &Op,
@@ -844,112 +773,8 @@ impl OptString {
         opt: &mut Option<&mut Optimizer>,
         ctx: &mut OptContext,
     ) -> OptimizationResult {
-        let str_ref = ctx.resolve_operand_operand(&op.arg(0));
-        // `vstring.py` `OptString.strgetitem`: mark the receiver non-null
-        // unconditionally, even for dynamic-index reads.
-        ctx.make_nonnull_str(&str_ref, mode);
-
-        if let Some(idx) = self.get_constant_int_bound(&op.arg(1), ctx)
-            && let Some(ch_ref) = self.strgetitem(&str_ref, idx, mode, ctx)
-        {
-            let b_old = Operand::from_bound_op(op_rc);
-            let b_new = ctx.resolve_operand_operand(&ch_ref);
-            ctx.make_equal_to(&b_old, &b_new);
-            return OptimizationResult::Remove;
-        }
-        // `strgetitem`: the char could not be folded. Continue the dispatch
-        // on the residual — unwrap a virtual slice to its source
-        // (index → start+index) and recurse a virtual concat into the child
-        // that holds the position — then build STRGETITEM on that target.
-        // The slice/concat stays unreferenced.
-        if let Some((target, index_box)) =
-            self.strgetitem_rebase_residual(opt, &str_ref, &op.arg(1), mode, ctx)
-        {
-            // The residual STRGETITEM keeps the (possibly virtual) target.
-            // `OptEarlyForce::propagate_forward` force_boxes every argument of
-            // a general op, and `Optimizer::emit_operation_inner` force_boxes
-            // them again before the op is appended.
-            let arg_s = ctx.resolve_operand_operand(&target);
-            let arg_i = ctx.resolve_operand_operand(&index_box);
-            let get_opcode = if mode == mode_unicode {
-                OpCode::Unicodegetitem
-            } else {
-                OpCode::Strgetitem
-            };
-            let getitem = Op::new(get_opcode, &[arg_s.clone(), arg_i.clone()]);
-            getitem.pos().set(op.pos().get());
-            // vstring.py `_strgetitem`: resbox = replace_op_with(resbox,
-            // STRGETITEM, ...); emit_extra(resbox). emit_extra =
-            // send_extra_operation(op, self.next_optimization) — the rewritten
-            // op flows through the passes AFTER OptString (OptPure/OptHeap), not
-            // a final Emit. pyre's Replace re-runs current_op through the rest
-            // of the chain and emits at the end.
-            return OptimizationResult::Replace(getitem);
-        }
-        // Plain / non-virtual: keep the op and force the string.
-        self.force_if_virtual(opt, &str_ref, ctx);
-        OptimizationResult::PassOn
-    }
-
-    /// vstring.py:490-512: resolve the residual STRGETITEM target after a
-    /// static fold miss, mirroring the rest of `strgetitem` past the Plain
-    /// fold. A virtual slice rebases `index → start+index`, `s → source`, then
-    /// the dispatch CONTINUES on the rebased string (vstring.py onward); a
-    /// virtual concat with a constant index recurses into the child holding
-    /// that position (vstring.py). Returns `Some((string, index))` when
-    /// rebasing moved the target off `s`, and `None` when `s` is a plain /
-    /// non-virtual string the residual should read directly (the caller then
-    /// keeps the op and forces it).
-    fn strgetitem_rebase_residual(
-        &self,
-        opt: &mut Option<&mut Optimizer>,
-        s: &Operand,
-        index: &Operand,
-        mode: u8,
-        ctx: &mut OptContext,
-    ) -> Option<(Operand, Operand)> {
-        let resolved_s = ctx.resolve_operand_operand(s);
-        // vstring.py: `isinstance(sinfo, VStringSliceInfo) and sinfo.is_virtual()`
-        // — slice → rebase to source, then continue dispatch.
-        if let Some(slice) = self.get_virtual_slice_info(&resolved_s, ctx) {
-            let new_index = _int_add_with(opt, &slice.start, index, ctx);
-            let source = ctx.resolve_operand_operand(&slice.s);
-            return Some(
-                self.strgetitem_rebase_residual(opt, &source, &new_index, mode, ctx)
-                    .unwrap_or((source, new_index)),
-            );
-        }
-        // vstring.py: `isinstance(sinfo, VStringConcatInfo) and vindex.is_constant()`
-        // — no `is_virtual()` on the concat. Recurse into the child holding
-        // the position (vleft if index < len1, else vright at index - len1).
-        if let Some(idx) = self.get_constant_int_bound(index, ctx)
-            && let Some(concat) = self.get_concat_info(&resolved_s, ctx)
-        {
-            // vstring.py: recurse only when getstrlen is an actual
-            // ConstInt, matching strgetitem_emit's concat gate; a constant
-            // IntBound on a non-ConstInt length is not enough.
-            let len1box = self.getstrlen_with(opt, &concat.vleft, mode, ctx);
-            if let Some(len1) = len1box.const_int() {
-                let (child, child_idx) = if idx < len1 {
-                    (concat.vleft.clone(), idx)
-                } else {
-                    (concat.vright.clone(), idx - len1)
-                };
-                let child_idx_box = Operand::const_in(Const::Int(child_idx), &ctx.arena);
-                let child_resolved = ctx.resolve_operand_operand(&child);
-                return Some(
-                    self.strgetitem_rebase_residual(
-                        opt,
-                        &child_resolved,
-                        &child_idx_box,
-                        mode,
-                        ctx,
-                    )
-                    .unwrap_or((child_resolved, child_idx_box)),
-                );
-            }
-        }
-        None
+        self.strgetitem(opt, Some((op, op_rc)), &op.arg(0), &op.arg(1), mode, ctx)
+            .1
     }
 
     /// vstring.py _optimize_STRLEN
@@ -966,12 +791,10 @@ impl OptString {
             0u8
         };
         // vstring.py OptString._optimize_STRLEN
-        let has_info = ctx
-            .getptrinfo(&op.arg(0).get_box_replacement(false))
-            .is_some();
-        if has_info {
-            // vstring.py: lgtop = opinfo.getstrlen(arg1, self, mode)
-            let lgtop = self.getstrlen_with(opt, &op.arg(0), mode, ctx);
+        let arg1 = op.arg(0).get_box_replacement(false);
+        if ctx.getptrinfo(&arg1).is_some()
+            && let Some(lgtop) = self.getstrlen_with(opt, &arg1, mode, ctx)
+        {
             // vstring.py OptString._optimize_STRLEN: self.make_equal_to(op, lgtop)
             let b_old = Operand::from_bound_op(op_rc);
             let b_lgtop = ctx.resolve_operand_operand(&lgtop);
@@ -1036,7 +859,10 @@ impl OptString {
             for index in 0..length {
                 // vstring.py: vresult = self.strgetitem(None, ...) —
                 // const-folds a virtual/constant char or emits a STRGETITEM.
-                let ch_ref = self.strgetitem_emit(opt, &src_ref_box, src_start + index, mode, ctx);
+                let idx_box = Operand::const_in(Const::Int(src_start + index), &ctx.arena);
+                let ch_ref = self
+                    .strgetitem(opt, None, &src_ref_box, &idx_box, mode, ctx)
+                    .0;
                 let char_box = ctx.resolve_operand_operand(&ch_ref);
                 if dst_virtual {
                     // vstring.py `_optimize_COPYSTRCONTENT`: `dst.strsetitem`
@@ -1085,23 +911,6 @@ impl OptString {
         OptimizationResult::Remove
     }
 
-    /// Force a string if it is virtual.
-    fn force_if_virtual(
-        &self,
-        opt: &mut Option<&mut Optimizer>,
-        op: &Operand,
-        ctx: &mut OptContext,
-    ) {
-        if self.is_virtual(op, ctx) {
-            self.force_box(opt, op, ctx);
-        }
-    }
-
-    /// Check if a box references a virtual string (after forwarding).
-    fn is_virtual(&self, op: &Operand, ctx: &OptContext) -> bool {
-        ctx.is_virtual(op)
-    }
-
     /// vstring.py `_int_sub`
     ///
     /// Constant-folding INT_SUB: folds sub-0 and const-const at the optimizer
@@ -1141,35 +950,6 @@ impl OptString {
         Operand::from_bound_op(&op)
     }
 
-    fn force_args_if_virtual(
-        &self,
-        opt: &mut Option<&mut Optimizer>,
-        op: &Op,
-        ctx: &mut OptContext,
-    ) {
-        // earlyforce.py exempt set: SETFIELD_GC, SETARRAYITEM_GC, SAME_AS_*,
-        // QUASIIMMUT_FIELD, raw_free do NOT force their args (the value of a
-        // store can stay virtual). OptString is not RPython's forcing pass —
-        // earlyforce is — so it must honor the same exemptions, else a virtual
-        // stored into a non-virtual object (e.g. the exc published to the EC)
-        // gets materialized here at pass 3 instead of routed to pendingfields.
-        if !crate::optimizeopt::earlyforce::OptEarlyForce::should_force_args(op) {
-            return;
-        }
-        // `op` is borrowed immutably and independent of `ctx`, so walk args
-        // directly without collecting a `SmallVec` and only force when the
-        // terminal carries a virtual `PtrInfo`.
-        for a in op.args_slice() {
-            if a.is_constant() || a.is_none() {
-                continue;
-            }
-            let resolved = a.resolve_with_forwarded(false);
-            if resolved.is_fwd_ptr_info() && self.is_virtual(&resolved.operand, ctx) {
-                self.force_box(opt, &resolved.operand, ctx);
-            }
-        }
-    }
-
     /// vstring.py optimize_CALL_I — dispatch oopspec calls to
     /// specialized handlers. Str* variants get `mode_string`, Uni* variants
     /// get `mode_unicode`, paralleling the RPython table walk via
@@ -1207,12 +987,41 @@ impl OptString {
             OopSpecIndex::UniCmp => {
                 self.opt_call_stroruni_str_cmp(op, op_rc, mode_unicode, opt, ctx)
             }
+            OopSpecIndex::Str2Unicode => self.opt_call_str_str2unicode(op, op_rc, ctx),
             OopSpecIndex::ShrinkArray => self.opt_call_shrink_array(op, op_rc, opt, ctx),
-            _ => {
-                self.force_args_if_virtual(opt, op, ctx);
-                OptimizationResult::PassOn
-            }
+            _ => OptimizationResult::PassOn,
         }
+    }
+
+    /// `vstring.py` `OptString.opt_call_str_STR2UNICODE` — constant-fold
+    /// ASCII `str -> unicode` conversions (`rstr.py` `ll_str2unicode` raises
+    /// `UnicodeDecodeError` for any byte > 127).
+    fn opt_call_str_str2unicode(
+        &self,
+        op: &Op,
+        op_rc: &majit_ir::OpRc,
+        ctx: &mut OptContext,
+    ) -> OptimizationResult {
+        if op.num_args() < 2 {
+            return OptimizationResult::PassOn;
+        }
+        let arg1 = ctx.resolve_operand_operand(&op.arg(1));
+        let Some(chars) = ctx
+            .getptrinfo(&arg1)
+            .and_then(|info| info.get_constant_string_spec(ctx, mode_string))
+        else {
+            return OptimizationResult::PassOn;
+        };
+        if !chars.iter().all(|&b| (0..=127).contains(&b)) {
+            return OptimizationResult::PassOn;
+        }
+        let Some(gcref) = crate::history::get_const_ptr_for_unicode(&chars, ctx) else {
+            return OptimizationResult::PassOn;
+        };
+        let b = Operand::from_bound_op(op_rc);
+        ctx.make_constant_box(&b, Value::Ref(gcref));
+        self.last_emitted_removed.set(true);
+        OptimizationResult::Remove
     }
 
     /// vstring.py opt_call_stroruni_STR_CONCAT
@@ -1224,6 +1033,7 @@ impl OptString {
         opt: &mut Option<&mut Optimizer>,
         ctx: &mut OptContext,
     ) -> OptimizationResult {
+        let _ = opt;
         if op.num_args() >= 3 {
             // vstring.py:654-655: make_nonnull_str on each concat operand,
             // unconditionally. The resolved string boxes are the PtrInfo hosts.
@@ -1252,7 +1062,6 @@ impl OptString {
             self.last_emitted_removed.set(true);
             return OptimizationResult::Remove;
         }
-        self.force_args_if_virtual(opt, op, ctx);
         OptimizationResult::PassOn
     }
 
@@ -1304,7 +1113,6 @@ impl OptString {
             self.last_emitted_removed.set(true);
             return OptimizationResult::Remove;
         }
-        self.force_args_if_virtual(opt, op, ctx);
         OptimizationResult::PassOn
     }
 
@@ -1318,7 +1126,6 @@ impl OptString {
         ctx: &mut OptContext,
     ) -> OptimizationResult {
         if op.num_args() < 3 {
-            self.force_args_if_virtual(opt, op, ctx);
             return OptimizationResult::PassOn;
         }
         // vstring.py OptString.opt_call_stroruni_STR_EQUAL
@@ -1328,12 +1135,12 @@ impl OptString {
         let i2 = ctx.getptrinfo(&arg2).is_some();
         // vstring.py: l1box = i1.getstrlen(arg1, self, mode)
         let l1box = if i1 {
-            Some(self.getstrlen_with(opt, &arg1, mode, ctx))
+            self.getstrlen_with(opt, &arg1, mode, ctx)
         } else {
             None
         };
         let l2box = if i2 {
-            Some(self.getstrlen_with(opt, &arg2, mode, ctx))
+            self.getstrlen_with(opt, &arg2, mode, ctx)
         } else {
             None
         };
@@ -1389,7 +1196,6 @@ impl OptString {
                 return result;
             }
         }
-        self.force_args_if_virtual(opt, op, ctx);
         OptimizationResult::PassOn
     }
 
@@ -1407,7 +1213,7 @@ impl OptString {
         // vstring.py: l2box = i2.getstrlen(arg2, self, mode)
         let i2 = ctx.getptrinfo(arg2).is_some();
         let l2box = if i2 {
-            Some(self.getstrlen_with(opt, &arg2, mode, ctx))
+            self.getstrlen_with(opt, arg2, mode, ctx)
         } else {
             None
         };
@@ -1420,21 +1226,22 @@ impl OptString {
                     // vstring.py OptString.handle_str_equal_level1: self.make_nonnull_str(arg1, mode)
                     ctx.make_nonnull_str(arg1, mode);
                     // vstring.py: lengthbox = i1.getstrlen(arg1, self, mode)
-                    let arg_len = self.getstrlen_with(opt, arg1, mode, ctx);
-                    let arg_zero = Operand::const_in(Const::Int(0), &ctx.arena);
-                    let eq_op = Op::new(OpCode::IntEq, &[arg_len.clone(), arg_zero.clone()]);
-                    eq_op.pos().set(op.pos().get());
-                    // vstring.py OptString.handle_str_equal_level1: replace_op_with(INT_EQ, [len, 0]) then
-                    // seo(op) = send_extra_operation(op, opt=None) restarts from
-                    // first_optimization. Restart, not a final Emit.
-                    return Some(OptimizationResult::Restart(eq_op));
+                    if let Some(arg_len) = self.getstrlen_with(opt, arg1, mode, ctx) {
+                        let arg_zero = Operand::const_in(Const::Int(0), &ctx.arena);
+                        let eq_op = Op::new(OpCode::IntEq, &[arg_len.clone(), arg_zero.clone()]);
+                        eq_op.pos().set(op.pos().get());
+                        // vstring.py OptString.handle_str_equal_level1: replace_op_with(INT_EQ, [len, 0]) then
+                        // seo(op) = send_extra_operation(op, opt=None) restarts from
+                        // first_optimization. Restart, not a final Emit.
+                        return Some(OptimizationResult::Restart(eq_op));
+                    }
                 }
             }
             if l2val == 1 {
                 // vstring.py: l1box = i1.getstrlen(arg1, self, mode)
                 let i1 = ctx.getptrinfo(arg1).is_some();
                 let l1box = if i1 {
-                    Some(self.getstrlen_with(opt, &arg1, mode, ctx))
+                    self.getstrlen_with(opt, arg1, mode, ctx)
                 } else {
                     None
                 };
@@ -1443,8 +1250,9 @@ impl OptString {
                     // vstring.py OptString.handle_str_equal_level1: both length 1 → compare chars. Each
                     // strgetitem either folds a virtual/const char or emits a
                     // STRGETITEM, so both operands are always available.
-                    let arg_ch1 = self.strgetitem_emit(opt, arg1, 0, mode, ctx);
-                    let arg_ch2 = self.strgetitem_emit(opt, arg2, 0, mode, ctx);
+                    let zero = Operand::const_in(Const::Int(0), &ctx.arena);
+                    let arg_ch1 = self.strgetitem(opt, None, arg1, &zero, mode, ctx).0;
+                    let arg_ch2 = self.strgetitem(opt, None, arg2, &zero, mode, ctx).0;
                     let eq_op = Op::new(OpCode::IntEq, &[arg_ch1.clone(), arg_ch2.clone()]);
                     eq_op.pos().set(op.pos().get());
                     // vstring.py OptString.handle_str_equal_level1: replace_op_with(INT_EQ, [c1, c2]) then
@@ -1458,7 +1266,8 @@ impl OptString {
                     let source = info.s.clone();
                     let start = info.start.clone();
                     let length = info.lgtop.clone();
-                    let vchar = self.strgetitem_emit(opt, arg2, 0, mode, ctx);
+                    let zero = Operand::const_in(Const::Int(0), &ctx.arena);
+                    let vchar = self.strgetitem(opt, None, arg2, &zero, mode, ctx).0;
                     return self.generate_modified_call(
                         OopSpecIndex::StreqSliceChar,
                         &[source, start, length, vchar],
@@ -1514,7 +1323,8 @@ impl OptString {
             };
             if l2info.is_constant() && l2info.get_constant_int() == 1 {
                 // vstring.py: vchar = self.strgetitem(None, arg2, CONST_0, mode)
-                let vchar = self.strgetitem_emit(opt, arg2, 0, mode, ctx);
+                let zero = Operand::const_in(Const::Int(0), &ctx.arena);
+                let vchar = self.strgetitem(opt, None, arg2, &zero, mode, ctx).0;
                 // vstring.py:800-804
                 let oopspec = if self.is_known_nonnull(arg1, ctx) {
                     OopSpecIndex::StreqNonnullChar
@@ -1633,7 +1443,6 @@ impl OptString {
         ctx: &mut OptContext,
     ) -> OptimizationResult {
         if op.num_args() < 3 {
-            self.force_args_if_virtual(opt, op, ctx);
             return OptimizationResult::PassOn;
         }
         // vstring.py OptString.opt_call_stroruni_str_cmp: bail out if either info is missing
@@ -1644,15 +1453,16 @@ impl OptString {
             .getptrinfo(&op.arg(2).get_box_replacement(false))
             .is_some();
         if !i1 || !i2 {
-            self.force_args_if_virtual(opt, op, ctx);
             return OptimizationResult::PassOn;
         }
         // vstring.py: l1box = i1.getstrlen(arg1, self, mode)
-        let l1box = self.getstrlen_with(opt, &op.arg(1), mode, ctx);
-        let l2box = self.getstrlen_with(opt, &op.arg(2), mode, ctx);
+        let l1c = self
+            .getstrlen_with(opt, &op.arg(1), mode, ctx)
+            .and_then(|b| b.const_int());
+        let l2c = self
+            .getstrlen_with(opt, &op.arg(2), mode, ctx)
+            .and_then(|b| b.const_int());
         // vstring.py OptString.opt_call_stroruni_str_cmp: isinstance(ConstInt) and both == 1
-        let l1c = l1box.const_int();
-        let l2c = l2box.const_int();
         if l1c == Some(1) && l2c == Some(1) {
             // vstring.py OptString.opt_call_stroruni_str_cmp: comparing two single chars. `replace_op_with`
             // rewrites the original op into INT_SUB(char1, char2) preserving its
@@ -1662,13 +1472,13 @@ impl OptString {
             // a final Emit, which would skip every subsequent pass. Mirror that
             // with a new op whose pos is the original result position
             // (replace_op_with) and a Restart result (send_extra_operation).
-            let arg_char1 = self.strgetitem_emit(opt, &op.arg(1), 0, mode, ctx);
-            let arg_char2 = self.strgetitem_emit(opt, &op.arg(2), 0, mode, ctx);
+            let zero = Operand::const_in(Const::Int(0), &ctx.arena);
+            let arg_char1 = self.strgetitem(opt, None, &op.arg(1), &zero, mode, ctx).0;
+            let arg_char2 = self.strgetitem(opt, None, &op.arg(2), &zero, mode, ctx).0;
             let sub_op = Op::new(OpCode::IntSub, &[arg_char1.clone(), arg_char2.clone()]);
             sub_op.pos().set(op.pos().get());
             return OptimizationResult::Restart(sub_op);
         }
-        self.force_args_if_virtual(opt, op, ctx);
         OptimizationResult::PassOn
     }
 
@@ -1712,6 +1522,7 @@ impl OptString {
         opt: &mut Option<&mut Optimizer>,
         ctx: &mut OptContext,
     ) -> OptimizationResult {
+        let _ = opt;
         if op.num_args() >= 3 {
             let arg1_box = ctx.resolve_operand_operand_opt(&op.arg(1));
             let length = ctx
@@ -1746,7 +1557,6 @@ impl OptString {
                 }
             }
         }
-        self.force_args_if_virtual(opt, op, ctx);
         OptimizationResult::PassOn
     }
 }
@@ -1782,12 +1592,9 @@ impl OptString {
             OpCode::Unicodelen => self.optimize_strlen(op, op_rc, opt, ctx),
             OpCode::Copyunicodecontent => self.optimize_copystrcontent(opt, op, mode_unicode, ctx),
 
-            // vstring.py: STRHASH/UNICODEHASH — force virtual string and emit.
-            OpCode::Strhash | OpCode::Unicodehash => {
-                let src = ctx.resolve_operand_operand(&op.arg(0));
-                self.force_if_virtual(opt, &src, ctx);
-                OptimizationResult::PassOn
-            }
+            // `vstring.py` `dispatch_opt` default is `emit`; forcing belongs to
+            // `OptEarlyForce` / `Optimizer._emit_operation`.
+            OpCode::Strhash | OpCode::Unicodehash => OptimizationResult::PassOn,
 
             // `vstring.py` `OptString.optimize_GUARD_NO_EXCEPTION`: if the
             // last emitted operation was a removed string oopspec call, skip
@@ -1821,15 +1628,12 @@ impl OptString {
                         return self.optimize_oopspec_call(op, op_rc, ei, opt, ctx);
                     }
                 }
-                self.force_args_if_virtual(opt, op, ctx);
                 OptimizationResult::PassOn
             }
 
-            _ => {
-                // For any other op, force virtual strings that appear as arguments.
-                self.force_args_if_virtual(opt, op, ctx);
-                OptimizationResult::PassOn
-            }
+            // `vstring.py` `dispatch_opt` default is `emit`; forcing belongs to
+            // `OptEarlyForce` / `Optimizer._emit_operation`.
+            _ => OptimizationResult::PassOn,
         }
     }
 }
@@ -2013,15 +1817,29 @@ mod tests {
             }
             match pass.propagate_forward(rc, rc, &mut None, &mut ctx) {
                 OptimizationResult::Emit(emitted) => {
+                    for i in 0..emitted.num_args() {
+                        let forced = ctx.force_box_inline(&emitted.arg(i));
+                        emitted.setarg(i, forced);
+                    }
                     ctx.emit(emitted);
                 }
                 OptimizationResult::Replace(replaced) | OptimizationResult::Restart(replaced) => {
+                    for i in 0..replaced.num_args() {
+                        let forced = ctx.force_box_inline(&replaced.arg(i));
+                        replaced.setarg(i, forced);
+                    }
                     ctx.emit(replaced);
                 }
                 OptimizationResult::Remove => {
                     // Op removed, nothing emitted.
                 }
                 OptimizationResult::PassOn => {
+                    // Mirror `Optimizer::emit_operation_inner`: forcing belongs
+                    // to `OptEarlyForce` / emission, not `OptString`.
+                    for i in 0..rc.num_args() {
+                        let forced = ctx.force_box_inline(&rc.arg(i));
+                        rc.setarg(i, forced);
+                    }
                     ctx.emit_rc(rc.clone());
                 }
                 OptimizationResult::InvalidLoop(_) => {
@@ -2265,52 +2083,103 @@ mod tests {
         set_vstring_slice(&mut ctx, &slice, src.clone(), start, length);
 
         // Get char at index 0 of the slice -> should be source[1] = c201
-        let ch = pass.strgetitem(&slice, 0, mode_string, &mut ctx);
-        assert!(ch.as_ref().is_some_and(|b| b.same_box(&c201)));
+        let idx0 = Operand::const_in(Const::Int(0), &ctx.arena);
+        let ch = pass
+            .strgetitem(&mut None, None, &slice, &idx0, mode_string, &mut ctx)
+            .0;
+        assert!(ch.same_box(&c201));
 
         // Get char at index 1 of the slice -> should be source[2] = c202
-        let ch = pass.strgetitem(&slice, 1, mode_string, &mut ctx);
-        assert!(ch.as_ref().is_some_and(|b| b.same_box(&c202)));
+        let idx1 = Operand::const_in(Const::Int(1), &ctx.arena);
+        let ch = pass
+            .strgetitem(&mut None, None, &slice, &idx1, mode_string, &mut ctx)
+            .0;
+        assert!(ch.same_box(&c202));
+        assert!(ctx.new_operations.is_empty());
     }
 
     #[test]
     fn test_slice_get_char_with_intbound_constant_start() {
-        use crate::optimizeopt::intutils::IntBound;
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
+        opt.add_pass(Box::new(crate::optimizeopt::rewrite::OptRewrite::new()));
+        opt.add_pass(Box::new(OptString::new()));
 
-        let pass = OptString::new();
-        let mut ctx = OptContext::new(10);
+        let c200 = Operand::const_in(Const::Int(200), &opt.arena);
+        let c201 = Operand::const_in(Const::Int(201), &opt.arena);
+        let c202 = Operand::const_in(Const::Int(202), &opt.arena);
+        let c0 = Operand::const_in(Const::Int(0), &opt.arena);
+        let c1 = Operand::const_in(Const::Int(1), &opt.arena);
+        let c2 = Operand::const_in(Const::Int(2), &opt.arena);
+        let c3 = Operand::const_in(Const::Int(3), &opt.arena);
 
-        let c200 = iop(200);
-        let c201 = iop(201);
-        let c202 = iop(202);
-        let src = rop(10);
-        set_vstring_plain(
-            &mut ctx,
-            &src,
-            vec![Some(c200.clone()), Some(c201.clone()), Some(c202.clone())],
-        );
+        let src = OpRc::new(Op::new(OpCode::Newstr, &[c3]));
+        src.pos().set(OpRef::ref_op(10));
+        let src_opnd = Operand::from_bound_op(&src);
+        let s0 = OpRc::new(Op::new(
+            OpCode::Strsetitem,
+            &[src_opnd.clone(), c0.clone(), c200],
+        ));
+        s0.pos().set(OpRef::void_op(11));
+        let s1 = OpRc::new(Op::new(
+            OpCode::Strsetitem,
+            &[src_opnd.clone(), c1.clone(), c201],
+        ));
+        s1.pos().set(OpRef::void_op(12));
+        let s2 = OpRc::new(Op::new(
+            OpCode::Strsetitem,
+            &[src_opnd.clone(), c2.clone(), c202],
+        ));
+        s2.pos().set(OpRef::void_op(13));
 
-        // start is not a literal ConstInt box; it is only known via IntBound.
-        let start = iop(300);
-        ctx.with_intbound_mut(&start, |b| {
-            *b = IntBound::from_constant(1);
-        });
-        let length = iop(301);
-        ctx.make_constant_box(&length, Value::Int(2));
+        // Prove `1 <= start <= 1` through `OptIntBounds` (`INT_GE` / `INT_LE` +
+        // `GUARD_TRUE`), so `start` has a constant `IntBound` without being a
+        // literal `ConstInt` box.
+        let start = iop(0);
+        let ge = OpRc::new(Op::new(OpCode::IntGe, &[start.clone(), c1.clone()]));
+        ge.pos().set(OpRef::int_op(14));
+        let guard_ge = OpRc::new(Op::new(OpCode::GuardTrue, &[Operand::from_bound_op(&ge)]));
+        guard_ge.pos().set(OpRef::void_op(15));
+        let le = OpRc::new(Op::new(OpCode::IntLe, &[start.clone(), c1.clone()]));
+        le.pos().set(OpRef::int_op(16));
+        let guard_le = OpRc::new(Op::new(OpCode::GuardTrue, &[Operand::from_bound_op(&le)]));
+        guard_le.pos().set(OpRef::void_op(17));
+        let fn_slice = Operand::const_in(Const::Int(0x5000), &opt.arena);
+        let slice = OpRc::new(Op::with_descr(
+            OpCode::CallR,
+            &[fn_slice, src_opnd, start, c2],
+            make_oopspec_call_descr(50, OopSpecIndex::StrSlice),
+        ));
+        slice.pos().set(OpRef::ref_op(18));
+        let slice_opnd = Operand::from_bound_op(&slice);
+        let g0 = OpRc::new(Op::new(OpCode::Strgetitem, &[slice_opnd.clone(), c0]));
+        g0.pos().set(OpRef::int_op(19));
+        let g1 = OpRc::new(Op::new(OpCode::Strgetitem, &[slice_opnd, c1]));
+        g1.pos().set(OpRef::int_op(20));
+        let finish = OpRc::new(Op::new(
+            OpCode::Finish,
+            &[Operand::from_bound_op(&g0), Operand::from_bound_op(&g1)],
+        ));
+        finish.pos().set(OpRef::void_op(21));
 
-        let slice = rop(11);
-        set_vstring_slice(&mut ctx, &slice, src.clone(), start, length);
-
+        let ops = [
+            src, s0, s1, s2, ge, guard_ge, le, guard_le, slice, g0, g1, finish,
+        ];
+        seed_guard_snapshots(&mut opt, &ops);
+        let mut consts = majit_ir::ConstMap::default();
+        let out = opt
+            .optimize_with_constants_and_inputs_oprc(&ops, &mut consts, 1)
+            .expect("optimize must succeed");
         assert!(
-            pass.strgetitem(&slice, 0, mode_string, &mut ctx)
-                .as_ref()
-                .is_some_and(|b| b.same_box(&c201))
+            !out.iter().any(|op| op.opcode == OpCode::Strgetitem),
+            "slice with IntBound-constant start must fold STRGETITEM via OptIntBounds + OptString"
         );
-        assert!(
-            pass.strgetitem(&slice, 1, mode_string, &mut ctx)
-                .as_ref()
-                .is_some_and(|b| b.same_box(&c202))
-        );
+        let finish_out = out
+            .iter()
+            .find(|op| op.opcode == OpCode::Finish)
+            .expect("Finish must remain");
+        assert_eq!(finish_out.arg(0).const_int(), Some(201));
+        assert_eq!(finish_out.arg(1).const_int(), Some(202));
     }
 
     #[test]
@@ -2334,12 +2203,15 @@ mod tests {
         let slice = rop(11);
         set_vstring_slice(&mut ctx, &slice, src.clone(), start.clone(), length);
 
-        let res = pass.strgetitem_emit(&mut None, &slice, 0, mode_string, &mut ctx);
+        let idx0 = Operand::const_in(Const::Int(0), &ctx.arena);
+        let res = pass
+            .strgetitem(&mut None, None, &slice, &idx0, mode_string, &mut ctx)
+            .0;
 
         let op = ctx
             .new_operations
             .last()
-            .expect("strgetitem_emit must emit a residual STRGETITEM");
+            .expect("strgetitem must emit a residual STRGETITEM");
         assert!(res.same_box(&Operand::from_bound_op(op)));
         assert_eq!(op.opcode, OpCode::Strgetitem);
         // arg0 is the SOURCE, not the slice; arg1 is `start + 0`, which
@@ -2367,13 +2239,16 @@ mod tests {
         set_vstring_concat(&mut ctx, &concat, vleft.clone(), vright.clone());
 
         // index 3 lands in vright at offset 3 - len(vleft) = 1.
-        let res = pass.strgetitem_emit(&mut None, &concat, 3, mode_string, &mut ctx);
+        let idx3 = Operand::const_in(Const::Int(3), &ctx.arena);
+        let res = pass
+            .strgetitem(&mut None, None, &concat, &idx3, mode_string, &mut ctx)
+            .0;
 
         let (res_box, opcode, arg0, arg1) = {
             let op = ctx
                 .new_operations
                 .last()
-                .expect("strgetitem_emit must emit a residual STRGETITEM");
+                .expect("strgetitem must emit a residual STRGETITEM");
             (
                 Operand::from_bound_op(op),
                 op.opcode,
@@ -2514,7 +2389,9 @@ mod tests {
         // selects UNICODELEN instead of STRLEN.
         ctx.make_nonnull_str(&unicode_box, 1);
 
-        let len_ref = pass.getstrlen(&mut None, &unicode_box, &mut ctx);
+        let len_ref = pass
+            .getstrlen(&mut None, &unicode_box, &mut ctx)
+            .expect("non-virtual StrPtrInfo must emit UNICODELEN");
         // getstrlen delegates to ctx.getstrlen_with which emits via
         // emit_for_force (downstream pipeline), so check new_operations.
         let last_op = ctx
@@ -2676,12 +2553,11 @@ mod tests {
             b'e' as i64,
         ];
         for (i, expected) in want.iter().enumerate() {
-            let ch = pass.strgetitem(&s, i as i64, mode_string, &mut ctx);
-            assert_eq!(
-                ch.as_ref().and_then(|b| b.const_int()),
-                Some(*expected),
-                "virtual char at {i}"
-            );
+            let idx = Operand::const_in(Const::Int(i as i64), &ctx.arena);
+            let ch = pass
+                .strgetitem(&mut None, None, &s, &idx, mode_string, &mut ctx)
+                .0;
+            assert_eq!(ch.const_int(), Some(*expected), "virtual char at {i}");
         }
     }
 
@@ -2823,29 +2699,34 @@ mod tests {
         set_vstring_concat(&mut ctx, &concat, left, right);
 
         // Index 0 -> left[0] = c200
+        let idx0 = Operand::const_in(Const::Int(0), &ctx.arena);
         assert!(
-            pass.strgetitem(&concat, 0, mode_string, &mut ctx)
-                .as_ref()
-                .is_some_and(|b| b.same_box(&c200))
+            pass.strgetitem(&mut None, None, &concat, &idx0, mode_string, &mut ctx)
+                .0
+                .same_box(&c200)
         );
         // Index 1 -> left[1] = c201
+        let idx1 = Operand::const_in(Const::Int(1), &ctx.arena);
         assert!(
-            pass.strgetitem(&concat, 1, mode_string, &mut ctx)
-                .as_ref()
-                .is_some_and(|b| b.same_box(&c201))
+            pass.strgetitem(&mut None, None, &concat, &idx1, mode_string, &mut ctx)
+                .0
+                .same_box(&c201)
         );
         // Index 2 -> right[0] = c202
+        let idx2 = Operand::const_in(Const::Int(2), &ctx.arena);
         assert!(
-            pass.strgetitem(&concat, 2, mode_string, &mut ctx)
-                .as_ref()
-                .is_some_and(|b| b.same_box(&c202))
+            pass.strgetitem(&mut None, None, &concat, &idx2, mode_string, &mut ctx)
+                .0
+                .same_box(&c202)
         );
         // Index 3 -> right[1] = c203
+        let idx3 = Operand::const_in(Const::Int(3), &ctx.arena);
         assert!(
-            pass.strgetitem(&concat, 3, mode_string, &mut ctx)
-                .as_ref()
-                .is_some_and(|b| b.same_box(&c203))
+            pass.strgetitem(&mut None, None, &concat, &idx3, mode_string, &mut ctx)
+                .0
+                .same_box(&c203)
         );
+        assert!(ctx.new_operations.is_empty());
     }
 
     #[test]
@@ -2882,7 +2763,7 @@ mod tests {
         // Process NEWSTR → creates virtual Plain
         let left_op_rc = OpRc::new(left_op.clone());
         let _ = pass.propagate_forward(&left_op, &left_op_rc, &mut None, &mut ctx);
-        assert!(pass.is_virtual(&Operand::from_bound_op(&left_op_rc), &ctx));
+        assert!(ctx.is_virtual(&Operand::from_bound_op(&left_op_rc)));
     }
 
     // ── Box/state parity tests ──
@@ -2899,8 +2780,12 @@ mod tests {
             vec![Some(iop(10)), Some(iop(11)), Some(iop(12))],
         );
 
-        let first = ctx.getstrlen_with(&mut None, &p0, 0);
-        let second = ctx.getstrlen_with(&mut None, &p0, 0);
+        let first = ctx
+            .getstrlen_with(&mut None, &p0, 0)
+            .expect("plain virtual string has known length");
+        let second = ctx
+            .getstrlen_with(&mut None, &p0, 0)
+            .expect("cached lgtop must return Some");
         // vstring.py VStringPlainInfo.getstrlen: self.lgtop = ConstInt(len(self._chars))
         // Both calls must return the SAME cached box.
         assert!(
@@ -2934,8 +2819,12 @@ mod tests {
             }),
         );
 
-        let first = ctx.getstrlen_with(&mut None, &p0, 0);
-        let second = ctx.getstrlen_with(&mut None, &p0, 0);
+        let first = ctx
+            .getstrlen_with(&mut None, &p0, 0)
+            .expect("non-virtual StrPtrInfo emits STRLEN");
+        let second = ctx
+            .getstrlen_with(&mut None, &p0, 0)
+            .expect("cached lgtop must return Some");
         // vstring.py StrPtrInfo.getstrlen: self.lgtop = lengthop — cached STRLEN result
         assert!(
             first.same_box(&second),
@@ -3080,7 +2969,9 @@ mod tests {
             }),
         );
 
-        let strlen_ref = ctx.getstrlen_with(&mut None, &arg2, 0);
+        let strlen_ref = ctx
+            .getstrlen_with(&mut None, &arg2, 0)
+            .expect("non-virtual StrPtrInfo emits STRLEN");
 
         let strlen_op = ctx
             .new_operations
@@ -3091,7 +2982,9 @@ mod tests {
         assert!(strlen_ref.same_box(&Operand::from_bound_op(strlen_op)));
 
         // Subsequent call must return the cached lgtop.
-        let strlen_ref2 = ctx.getstrlen_with(&mut None, &arg2, 0);
+        let strlen_ref2 = ctx
+            .getstrlen_with(&mut None, &arg2, 0)
+            .expect("cached lgtop must return Some");
         assert!(strlen_ref.same_box(&strlen_ref2));
     }
 
@@ -3108,11 +3001,15 @@ mod tests {
         );
 
         // getstrlen_with should cache lgtop = ConstInt(3).
-        let len1 = ctx.getstrlen_with(&mut None, &p0, 0);
+        let len1 = ctx
+            .getstrlen_with(&mut None, &p0, 0)
+            .expect("plain virtual string has known length");
         assert_eq!(len1.const_int(), Some(3));
 
         // Query again — must return the same cached box.
-        let len2 = ctx.getstrlen_with(&mut None, &p0, 0);
+        let len2 = ctx
+            .getstrlen_with(&mut None, &p0, 0)
+            .expect("cached lgtop must return Some");
         assert!(
             len1.same_box(&len2),
             "force-then-strlen: lgtop must be reused"
@@ -3568,5 +3465,347 @@ mod tests {
             out.iter().any(|op| op.opcode == OpCode::GuardNoException),
             "restarted INT_EQ emitted by OptString must clear last_emitted_removed"
         );
+    }
+
+    #[test]
+    fn test_getstrlen_returns_none_for_null_and_non_string_ptrinfo() {
+        // `STR_EQUAL(s, NULL)` must rewrite to `PTR_EQ(s, NULL)` without
+        // emitting `STRLEN(NULL)`.
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(OptString::new()));
+        let fn_eq = Operand::const_in(Const::Int(0x5100), &opt.arena);
+        let null_ptr = Operand::const_in(Const::from_gcref(majit_ir::GcRef::NULL), &opt.arena);
+        let s = rop(0);
+        let str_eq = OpRc::new(Op::with_descr(
+            OpCode::CallI,
+            &[fn_eq, s, null_ptr],
+            make_oopspec_call_descr(51, OopSpecIndex::StrEqual),
+        ));
+        str_eq.pos().set(OpRef::int_op(10));
+        let finish = OpRc::new(Op::new(OpCode::Finish, &[Operand::from_bound_op(&str_eq)]));
+        finish.pos().set(OpRef::void_op(11));
+
+        let mut consts = majit_ir::ConstMap::default();
+        let out = opt
+            .optimize_with_constants_and_inputs_oprc(&[str_eq, finish], &mut consts, 1)
+            .expect("optimize must succeed");
+        assert!(
+            !out.iter().any(|op| op.opcode == OpCode::Strlen),
+            "STR_EQUAL against NULL must never emit STRLEN(NULL)"
+        );
+        assert!(
+            out.iter().any(|op| op.opcode == OpCode::PtrEq),
+            "STR_EQUAL against unknown s and NULL must rewrite to PtrEq"
+        );
+
+        // Non-string PtrInfo (`NonNull`) must return `None` from `getstrlen_with`
+        // and pass `STRLEN` onward without emitting a duplicate extra `STRLEN`.
+        let pass = OptString::new();
+        pass.setup();
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(4, 0, 0, 50);
+        let p0 = rop(0);
+        ctx.set_ptr_info(&p0, PtrInfo::nonnull());
+        assert!(ctx.getstrlen_with(&mut None, &p0, mode_string).is_none());
+        let strlen = OpRc::new(Op::new(OpCode::Strlen, &[p0]));
+        strlen.pos().set(OpRef::int_op(10));
+        let res = pass.propagate_forward(&strlen, &strlen, &mut None, &mut ctx);
+        assert!(matches!(res, OptimizationResult::PassOn));
+        assert!(ctx.new_operations.is_empty());
+    }
+
+    #[test]
+    fn test_str2unicode_constant_folds_and_drops_guard_and_rejects_non_ascii() {
+        let ascii_ref = majit_ir::GcRef(0x1111_0000);
+        let non_ascii_ref = majit_ir::GcRef(0x2222_0000);
+        let uni_out_ref = majit_ir::GcRef(0x3333_0000);
+        let resolver: crate::optimizeopt::info::StringContentResolver =
+            std::sync::Arc::new(move |r, mode| {
+                if mode != mode_string {
+                    return None;
+                }
+                if r == ascii_ref {
+                    Some(vec![b'h' as i64, b'i' as i64])
+                } else if r == non_ascii_ref {
+                    Some(vec![b'a' as i64, 0x80])
+                } else {
+                    None
+                }
+            });
+        let alloc: crate::optimizeopt::info::StringConstantAllocator =
+            std::sync::Arc::new(move |chars, is_unicode| {
+                if is_unicode && chars == [b'h' as i64, b'i' as i64] {
+                    uni_out_ref
+                } else {
+                    majit_ir::GcRef::NULL
+                }
+            });
+
+        // Case 1: ASCII constant folds and drops trailing GuardNoException.
+        let mut opt = Optimizer::new();
+        opt.string_content_resolver = Some(resolver.clone());
+        opt.string_constant_alloc = Some(alloc.clone());
+        opt.add_pass(Box::new(OptString::new()));
+        let fn_s2u = Operand::const_in(Const::Int(0x5200), &opt.arena);
+        let c_ascii = Operand::const_in(Const::from_gcref(ascii_ref), &opt.arena);
+        let call = OpRc::new(Op::with_descr(
+            OpCode::CallR,
+            &[fn_s2u, c_ascii],
+            make_oopspec_call_descr(52, OopSpecIndex::Str2Unicode),
+        ));
+        call.pos().set(OpRef::ref_op(10));
+        let guard = OpRc::new(Op::new(OpCode::GuardNoException, &[]));
+        guard.pos().set(OpRef::void_op(11));
+        let finish = OpRc::new(Op::new(OpCode::Finish, &[Operand::from_bound_op(&call)]));
+        finish.pos().set(OpRef::void_op(12));
+        let ops = [call, guard, finish];
+        seed_guard_snapshots(&mut opt, &ops);
+        let mut consts = majit_ir::ConstMap::default();
+        let out = opt
+            .optimize_with_constants_and_inputs_oprc(&ops, &mut consts, 0)
+            .expect("optimize must succeed");
+        assert!(
+            !out.iter().any(|op| op.opcode == OpCode::CallR),
+            "ASCII STR2UNICODE must fold away"
+        );
+        assert!(
+            !out.iter().any(|op| op.opcode == OpCode::GuardNoException),
+            "folded STR2UNICODE must drop its trailing GuardNoException"
+        );
+        let finish_out = out
+            .iter()
+            .find(|op| op.opcode == OpCode::Finish)
+            .expect("Finish must remain");
+        assert_eq!(
+            finish_out.arg(0).const_value(),
+            Some(Value::Ref(uni_out_ref))
+        );
+
+        // Case 2: Non-ASCII constant (> 127) must keep CallR and GuardNoException.
+        let mut opt2 = Optimizer::new();
+        opt2.string_content_resolver = Some(resolver);
+        opt2.string_constant_alloc = Some(alloc);
+        opt2.add_pass(Box::new(OptString::new()));
+        let fn_s2u = Operand::const_in(Const::Int(0x5201), &opt2.arena);
+        let c_non_ascii = Operand::const_in(Const::from_gcref(non_ascii_ref), &opt2.arena);
+        let call2 = OpRc::new(Op::with_descr(
+            OpCode::CallR,
+            &[fn_s2u, c_non_ascii],
+            make_oopspec_call_descr(53, OopSpecIndex::Str2Unicode),
+        ));
+        call2.pos().set(OpRef::ref_op(10));
+        let guard2 = OpRc::new(Op::new(OpCode::GuardNoException, &[]));
+        guard2.pos().set(OpRef::void_op(11));
+        let ops2 = [call2, guard2];
+        seed_guard_snapshots(&mut opt2, &ops2);
+        let mut consts2 = majit_ir::ConstMap::default();
+        let out2 = opt2
+            .optimize_with_constants_and_inputs_oprc(&ops2, &mut consts2, 0)
+            .expect("optimize must succeed");
+        assert!(
+            out2.iter().any(|op| op.opcode == OpCode::CallR),
+            "non-ASCII STR2UNICODE must remain residual"
+        );
+        assert!(
+            out2.iter().any(|op| op.opcode == OpCode::GuardNoException),
+            "residual STR2UNICODE must keep its trailing GuardNoException"
+        );
+    }
+
+    #[test]
+    fn test_strgetitem_slice_rebase_retries_plain_and_constptr_folds() {
+        let src_ref = majit_ir::GcRef(0x4444_0000);
+        let resolver: crate::optimizeopt::info::StringContentResolver =
+            std::sync::Arc::new(move |r, mode| {
+                if r == src_ref && mode == mode_string {
+                    Some(vec![b'x' as i64, b'y' as i64, b'z' as i64])
+                } else {
+                    None
+                }
+            });
+
+        // Slice of a ConstPtr rebases through `_int_add` and folds via `_strgetitem`.
+        let mut opt = Optimizer::new();
+        opt.string_content_resolver = Some(resolver);
+        opt.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
+        opt.add_pass(Box::new(OptString::new()));
+        let fn_slice = Operand::const_in(Const::Int(0x5300), &opt.arena);
+        let c_src = Operand::const_in(Const::from_gcref(src_ref), &opt.arena);
+        let c1 = Operand::const_in(Const::Int(1), &opt.arena);
+        let c3 = Operand::const_in(Const::Int(3), &opt.arena);
+        let slice = OpRc::new(Op::with_descr(
+            OpCode::CallR,
+            &[fn_slice, c_src, c1.clone(), c3],
+            make_oopspec_call_descr(54, OopSpecIndex::StrSlice),
+        ));
+        slice.pos().set(OpRef::ref_op(10));
+        let getitem = OpRc::new(Op::new(
+            OpCode::Strgetitem,
+            &[Operand::from_bound_op(&slice), c1],
+        ));
+        getitem.pos().set(OpRef::int_op(11));
+        let finish = OpRc::new(Op::new(OpCode::Finish, &[Operand::from_bound_op(&getitem)]));
+        finish.pos().set(OpRef::void_op(12));
+
+        let mut consts = majit_ir::ConstMap::default();
+        let out = opt
+            .optimize_with_constants_and_inputs_oprc(&[slice, getitem, finish], &mut consts, 0)
+            .expect("optimize must succeed");
+        assert!(
+            !out.iter().any(|op| op.opcode == OpCode::Strgetitem),
+            "slice of ConstPtr must rebase and fold STRGETITEM"
+        );
+        let finish_out = out
+            .iter()
+            .find(|op| op.opcode == OpCode::Finish)
+            .expect("Finish must remain");
+        assert_eq!(finish_out.arg(0).const_int(), Some(b'z' as i64));
+    }
+
+    #[test]
+    fn test_optstring_does_not_force_virtual_before_optpure() {
+        let pass = OptString::new();
+        pass.setup();
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(4, 0, 0, 50);
+        let vstr = rop(0);
+        set_vstring_plain(&mut ctx, &vstr, vec![Some(iop(1)), Some(iop(2))]);
+
+        let call = OpRc::new(Op::new(OpCode::CallN, &[vstr.clone()]));
+        call.pos().set(OpRef::void_op(10));
+        let res = pass.propagate_forward(&call, &call, &mut None, &mut ctx);
+        assert!(matches!(res, OptimizationResult::PassOn));
+        assert!(
+            ctx.is_virtual(&vstr),
+            "OptString must leave virtual string forcing to OptEarlyForce / emit"
+        );
+        assert!(ctx.new_operations.is_empty());
+    }
+
+    #[test]
+    fn test_nested_concat_force_with_unresolved_const_emits_strlen_before_newstr() {
+        let mut opt = Optimizer::default_pipeline();
+        let fn_concat = Operand::const_in(Const::Int(0x5400), &opt.arena);
+        let c_left = Operand::const_in(Const::from_gcref(majit_ir::GcRef(0x1111)), &opt.arena);
+        let c_right = Operand::const_in(Const::from_gcref(majit_ir::GcRef(0x2222)), &opt.arena);
+        let dyn_str = crate::history::test_support::rooted_inputarg_operand(majit_ir::Type::Ref, 0);
+
+        let v1 = OpRc::new(Op::with_descr(
+            OpCode::CallPureR,
+            &[fn_concat.clone(), c_left, dyn_str.clone()],
+            make_oopspec_call_descr(55, OopSpecIndex::StrConcat),
+        ));
+        v1.pos().set(OpRef::ref_op(10));
+        let v2 = OpRc::new(Op::with_descr(
+            OpCode::CallPureR,
+            &[fn_concat.clone(), Operand::from_bound_op(&v1), c_right],
+            make_oopspec_call_descr(55, OopSpecIndex::StrConcat),
+        ));
+        v2.pos().set(OpRef::ref_op(11));
+        let use_v2 = OpRc::new(Op::new(
+            OpCode::CallR,
+            &[fn_concat, Operand::from_bound_op(&v2)],
+        ));
+        use_v2.pos().set(OpRef::ref_op(12));
+
+        let mut consts = majit_ir::ConstMap::default();
+        let out = opt
+            .optimize_with_constants_and_inputs_oprc(&[v1, v2, use_v2], &mut consts, 1)
+            .expect("optimize must succeed");
+
+        let mut defined = std::collections::HashSet::new();
+        let mut newstr_indices = Vec::new();
+        let mut strlen_indices = Vec::new();
+        for (idx, op) in out.iter().enumerate() {
+            for arg in op.args_slice() {
+                if arg.is_resop() {
+                    let pos = arg.to_opref();
+                    assert!(
+                        defined.contains(&pos),
+                        "op[{idx}] {:?} uses {pos:?} before its definition in trace: {:?}",
+                        op.opcode,
+                        out.iter()
+                            .map(|o| (o.opcode, o.pos().get()))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+            if op.opcode == OpCode::Newstr {
+                newstr_indices.push(idx);
+            } else if op.opcode == OpCode::Strlen {
+                strlen_indices.push(idx);
+            }
+            let pos = op.pos().get();
+            if !pos.is_none() {
+                defined.insert(pos);
+            }
+        }
+        assert_eq!(
+            newstr_indices.len(),
+            1,
+            "inner virtual concat must not be forced separately; ops={:?}",
+            out.iter().map(|o| o.opcode).collect::<Vec<_>>()
+        );
+        assert!(
+            !strlen_indices.is_empty(),
+            "unresolved leaves must emit STRLEN; ops={:?}",
+            out.iter().map(|o| o.opcode).collect::<Vec<_>>()
+        );
+        let newstr_at = newstr_indices[0];
+        assert!(
+            strlen_indices.iter().all(|&i| i < newstr_at),
+            "all STRLEN ops must precede NEWSTR: strlen={strlen_indices:?}, newstr={newstr_at}"
+        );
+    }
+
+    #[test]
+    fn test_strgetitem_preserves_descr_and_passes_on_when_unchanged() {
+        let pass = OptString::new();
+        pass.setup();
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(4, 0, 0, 50);
+        let str_descr = majit_ir::descr::make_array_descr(17, 1, majit_ir::Type::Int);
+
+        // Case 1: unchanged residual STRGETITEM returns PassOn (keeping op and descr).
+        let s = rop(0);
+        let idx = iop(1);
+        let getitem = OpRc::new(Op::with_descr(
+            OpCode::Strgetitem,
+            &[s.clone(), idx.clone()],
+            str_descr.clone(),
+        ));
+        getitem.pos().set(OpRef::int_op(10));
+        let res = pass.propagate_forward(&getitem, &getitem, &mut None, &mut ctx);
+        assert!(
+            matches!(res, OptimizationResult::PassOn),
+            "unchanged residual STRGETITEM must PassOn"
+        );
+        assert!(
+            getitem
+                .getdescr()
+                .is_some_and(|d| std::sync::Arc::ptr_eq(&d, &str_descr)),
+            "original STRGETITEM must keep its ArrayDescr"
+        );
+
+        // Case 2: virtual-slice rebase returns Replace and preserves ArrayDescr.
+        let slice = rop(2);
+        let start = Operand::const_in(Const::Int(3), &ctx.arena);
+        let len = Operand::const_in(Const::Int(5), &ctx.arena);
+        set_vstring_slice(&mut ctx, &slice, s, start, len);
+        let getitem2 = OpRc::new(Op::with_descr(
+            OpCode::Strgetitem,
+            &[slice, idx],
+            str_descr.clone(),
+        ));
+        getitem2.pos().set(OpRef::int_op(11));
+        match pass.propagate_forward(&getitem2, &getitem2, &mut None, &mut ctx) {
+            OptimizationResult::Replace(replaced) => {
+                assert_eq!(replaced.opcode, OpCode::Strgetitem);
+                assert!(
+                    replaced
+                        .getdescr()
+                        .is_some_and(|d| std::sync::Arc::ptr_eq(&d, &str_descr)),
+                    "rebased STRGETITEM must preserve its ArrayDescr"
+                );
+            }
+            other => panic!("expected Replace for virtual-slice STRGETITEM, got {other:?}"),
+        }
     }
 }
