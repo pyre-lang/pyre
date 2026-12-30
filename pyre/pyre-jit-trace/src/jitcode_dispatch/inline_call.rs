@@ -16830,8 +16830,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // vable) cannot be served by the fast-path register seeding.  Emitting
     // the residual leaves it re-interpreted per iteration and lets its short
     // inner loops compile + deopt-storm — strictly slower than interpreting.
-    // Decline the enclosing key to interpretation
-    // (`FBW_DECLINED_KEYS`) instead of recording the slow residual.
+    // Abort the enclosing trace instead of recording the slow residual.
     // Resolve the callee's own portal frame register up-front so both the
     // strict predicate (own-frame vable acceptance) and the multiframe gate
     // share one `ensure_jitcode_index` + `portal_red_regs_at` lookup.  A
@@ -16962,8 +16961,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // (`pyjitpl.py`) still pushes its MIFrame: parameter count is not an
     // admission test. A body neither `try_multiframe` nor `strict_seed`
     // accepts residualizes at the `!seeded_inline` decline below (`Ok(None)`),
-    // which records a residual call instead of stamping the caller key into
-    // `FBW_DECLINED_KEYS`.
+    // which records a residual call.
 
     // A self-recursive callee unrolls until its own frame count reaches
     // `max_unroll_recursion`, then routes to the direct `CALL_ASSEMBLER` arm
@@ -19166,10 +19164,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // did-not-inline answer, which every caller follows to the ordinary
     // residual call.  It must not be `Err`: that is
     // `LoopBearingCalleeInlineUnsupported`, which `trace.rs` maps to
-    // `TraceAction::Abort`, discarding the whole enclosing loop trace.  And
-    // because the arm does not call `fbw_decline`, the same static, callee-shaped
-    // precondition failed identically on every retrace, so the loop kept
-    // re-tracing and re-aborting instead of settling.
+    // `TraceAction::Abort`, discarding the whole enclosing loop trace.  The same
+    // static, callee-shaped precondition then fails identically on every
+    // retrace, so the loop keeps re-tracing and re-aborting.
     //
     // Both paths decline the callee locally here. Upstream never has this state:
     // `pyjitpl.py` `do_residual_or_indirect_call` residualizes the callee it

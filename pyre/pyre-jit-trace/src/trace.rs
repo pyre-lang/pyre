@@ -835,21 +835,6 @@ fn finish_trace_namespace_dependency(meta: &mut MetaInterp<PyreMeta>) {
     }
 }
 
-/// Green keys whose full-body walk deterministically re-reaches a structural
-/// walk decline that must skip future walks of the same entry. This set is
-/// intentionally narrow: transient walker capability gaps return a plain
-/// abort and rely on the normal hotness/abort machinery.
-static FBW_DECLINED_KEYS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<u64>>> =
-    std::sync::LazyLock::new(Default::default);
-
-pub(crate) fn fbw_declined(key: u64) -> bool {
-    FBW_DECLINED_KEYS.lock().contains(&key)
-}
-
-pub(crate) fn fbw_decline(key: u64) {
-    FBW_DECLINED_KEYS.lock().insert(key);
-}
-
 fn p2_drain_abort() -> TraceAction {
     TraceAction::Abort
 }
@@ -1526,37 +1511,16 @@ pub fn trace_bytecode<Sym: WalkSym>(
     // The per-CodeObject JitCode body is traced via the authoritative
     // full-body walk — the walker-as-tracer path that makes
     // `miframe.pc == jitcode_pc`.
-    //
-    // A green key in `FBW_DECLINED_KEYS` had a prior walk fail on a
-    // structural walker limitation (the recurring error classes in
-    // `full_body_walk_trace`).  `FBW_DECLINED_KEYS` is insert/contains only,
-    // so the decline is permanent for this process: retraces bypass the
-    // walker and the key re-interprets without JIT instead of being
-    // permanently blacklisted (`DONT_TRACE_HERE`).
-    if carrier.is_none()
-        && !fbw_declined(crate::driver::make_green_key(
-            trace_code_root.get() as *const (),
-            start_pc,
-            concrete_frame.get_is_being_profiled(),
-        ))
-    {
-        let action = full_body_walk_trace(
-            meta,
-            &flush_committed,
-            sym,
-            trace_code_root.get() as *const (),
-            start_pc,
-            cf_addr,
-            WalkJournals::Reset,
-            None,
-        );
-        finish_trace_namespace_dependency(meta);
-        return (action, flush_committed.get());
-    }
-    // Any path the walker did not trace above re-interprets without JIT for
-    // this key. The location stays trace-eligible (no `DONT_TRACE_HERE`).
-    crate::jitcode_dispatch::census_record("Trait::DeclinedAbort");
-    let action = TraceAction::Decline;
+    let action = full_body_walk_trace(
+        meta,
+        &flush_committed,
+        sym,
+        trace_code_root.get() as *const (),
+        start_pc,
+        cf_addr,
+        WalkJournals::Reset,
+        None,
+    );
     finish_trace_namespace_dependency(meta);
     (action, flush_committed.get())
 }
@@ -6026,22 +5990,13 @@ fn run_perfn_walk<Sym: WalkSym>(
     };
     let Some(entry_coord) = entry_coord else {
         // This already-built body does not encode
-        // `start_pc` as a resume coordinate, so the same body walked from
-        // the same entry recurs identically on every retrace.  Decline the
-        // key so retraces interpret without JIT instead of re-walking and
-        // re-aborting each iteration; mirrors the `built_as_portal=false`
-        // structural decline below.
+        // `start_pc` as a resume coordinate, so there is nothing to walk.
         if crate::jitcode_dispatch::fbw_debug_abort_enabled() {
             eprintln!(
-                "[walk-perfn] no jitcode entry for start_pc={start_pc} (n_py_instrs={}); declining walk",
+                "[walk-perfn] no jitcode entry for start_pc={start_pc} (n_py_instrs={}); aborting walk",
                 pjc.metadata.n_py_instrs as usize
             );
         }
-        fbw_decline(crate::driver::make_green_key(
-            perfn_code_root.get() as *const (),
-            start_pc,
-            is_being_profiled,
-        ));
         return None;
     };
     // A kept-stack branch-guard bridge resumes at the guard's OWN mid-opcode
@@ -6083,21 +6038,16 @@ fn run_perfn_walk<Sym: WalkSym>(
     // portal entry INPUT SHAPE (`FrameInputs::Portal`: `[frame, ec]` red inputs
     // + the frame-vable locals prologue). Every drained per-code jitcode is
     // Portal-shaped (`built_as_portal` records the
-    // input shape, independent of true-portal-ness), so this decline narrows to
+    // input shape, independent of true-portal-ness), so this abort narrows to
     // the only remaining shapeless case: a skeleton jitcode with no portal
     // input shape (pyjitcode.rs `skeleton`).
     if !pjc.metadata.built_as_portal {
         if crate::jitcode_dispatch::fbw_debug_abort_enabled() {
             eprintln!(
                 "[fbw-abort] start_pc={start_pc} jitcode has no portal input shape \
-                 (built_as_portal=false); declining walk"
+                 (built_as_portal=false); aborting walk"
             );
         }
-        fbw_decline(crate::driver::make_green_key(
-            perfn_code_root.get() as *const (),
-            start_pc,
-            is_being_profiled,
-        ));
         return None;
     }
 
@@ -6541,9 +6491,8 @@ fn run_perfn_walk<Sym: WalkSym>(
     // resume.py:1049-1056 constructs a frame and consumes its register stream
     // against that frame's JitCode body. Do not interpret a carried offset in
     // another installed body for the same code object: its register colors are
-    // a foreign coordinate space. Returning None aborts this attempt rather
-    // than green-key disabling the location, because a later bridge may carry
-    // a matching body identity.
+    // a foreign coordinate space. A later bridge may carry a matching body
+    // identity.
     if is_bridge_trace
         && sym.bridge_walk_entry_pc().is_some()
         && pjc.jitcode.index() as i32 != sym.bridge_walk_entry_jitcode_index()
@@ -8337,19 +8286,13 @@ fn full_body_walk_trace<Sym: WalkSym>(
     // corruption and returns to interpretation.
     if let Some(abort_pc) = loop_body_abort_permanent_pc(w_code, start_pc) {
         // Tag the decline so `PYRE_FBW_DEBUG_ABORT` census attributes it to the
-        // up-front `abort_permanent` scan, not the trait retry fall-through
-        // (`Trait::DeclinedAbort`).  Without this the real declining class is
-        // invisible to the census.
+        // up-front `abort_permanent` scan.  Without this the real declining
+        // class is invisible to the census.
         crate::jitcode_dispatch::census_record("FullBodyWalk::LoopBodyAbortPermanent");
         if std::env::var_os("PYRE_FBW_DEBUG_ABORT").is_some() {
             let owner = describe_abort_permanent_owner(w_code, abort_pc);
             eprintln!("[fbw-abort] start_pc={start_pc} abort_permanent_pc={abort_pc} {owner}");
         }
-        fbw_decline(crate::driver::make_green_key(
-            fbw_code_root.get() as *const (),
-            start_pc,
-            is_being_profiled,
-        ));
         return TraceAction::Decline;
     }
     if loop_iterates_send_generator(cf_addr, start_pc) {
@@ -8359,11 +8302,6 @@ fn full_body_walk_trace<Sym: WalkSym>(
                 "[fbw-abort] start_pc={start_pc} SEND generator iterator; declining before delegation"
             );
         }
-        fbw_decline(crate::driver::make_green_key(
-            fbw_code_root.get() as *const (),
-            start_pc,
-            is_being_profiled,
-        ));
         return TraceAction::Decline;
     }
     // Sibling defense to the above, transitively through inlined callees: a
@@ -8381,11 +8319,6 @@ fn full_body_walk_trace<Sym: WalkSym>(
                 hit.callee_name, hit.marker_jit_pc
             );
         }
-        fbw_decline(crate::driver::make_green_key(
-            fbw_code_root.get() as *const (),
-            start_pc,
-            is_being_profiled,
-        ));
         return TraceAction::Decline;
     }
     // Register the initial merge point with typed input-arg boxes so the trace head
@@ -8644,11 +8577,6 @@ fn full_body_walk_trace<Sym: WalkSym>(
             }
         },
         Some((_entry, _code_len, Err(e))) => {
-            // Record the key in `FBW_DECLINED_KEYS` only for errors that
-            // deterministically re-reach a structural decline of the same
-            // entry.  Transient walker capability gaps retain the plain
-            // `Abort` without declining so a capability that lands mid-run can
-            // still pick the location up.
             use crate::jitcode_dispatch::DispatchError as DE;
             crate::jitcode_dispatch::census_record(e.variant_name());
             if crate::jitcode_dispatch::fbw_debug_abort_enabled() {
@@ -8701,33 +8629,6 @@ fn full_body_walk_trace<Sym: WalkSym>(
                 // ran. The next attempt traces a stabilised namespace;
                 // retiring the location would be strictly wrong.
                 DE::ForceQuasiImmutable { .. } => abort_force_quasi_immut_action(),
-                // #68 multiframe: a data-dependent
-                // `goto_if_not` whose branch input is not concrete at trace-time
-                // recurs identically on every retrace of this entry (the same
-                // jitcode walked from the same start_pc reaches the same
-                // non-concrete branch operand).  Relaxing the inline predicate
-                // lets a portal trace (e.g. a callee independently traced as its
-                // own origin) walk PAST its prior `LoopBearing` decline and reach
-                // such a branch, which would otherwise re-trace unbounded (each
-                // re-walk executes the body's residual calls before failing) —
-                // an unbounded slowdown. Decline it so the location interprets
-                // instead.
-                // The green-key decline retires the portal location. A bridge
-                // entry is keyed on the guard descr, which that cell does not
-                // gate, so this attempt aborts and `jitcounter.tick` leaves
-                // the guard to be traced again.
-                // `ForceQuasiImmutableValueNotConcrete` is the same class: an
-                // unobserved mutate-field value cannot choose invalidate vs
-                // `GUARD_ISNULL`, and retracing the entry meets the same hole.
-                DE::GotoIfNotValueNotConcrete { .. }
-                | DE::ForceQuasiImmutableValueNotConcrete { .. } => {
-                    fbw_decline(crate::driver::make_green_key(
-                        fbw_code_root.get() as *const (),
-                        start_pc,
-                        is_being_profiled,
-                    ));
-                    TraceAction::Abort
-                }
                 // `find_catch_for_exc_resume` over `(jitcode, position)` is the
                 // same answer on every retrace, but the abort is raised before
                 // any recording so the guard resumes via the blackhole. That
@@ -8741,15 +8642,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
             if crate::jitcode_dispatch::fbw_debug_abort_enabled() {
                 eprintln!("[fbw-abort] start_pc={start_pc} run_perfn_walk returned None");
             }
-            if fbw_declined(crate::driver::make_green_key(
-                fbw_code_root.get() as *const (),
-                start_pc,
-                is_being_profiled,
-            )) {
-                TraceAction::Decline
-            } else {
-                TraceAction::Abort
-            }
+            TraceAction::Abort
         }
     };
     action
@@ -9979,10 +9872,11 @@ mod tests {
             code_ref,
         ));
         crate::state::install_jitcode_for(code_ref, pyjit);
-        assert!(
-            crate::state::pyjitcode_for_code(code_ref).is_some(),
-            "fixture must install a non-skeleton PyJitCode keyed by the frame's CodeObject"
-        );
+        // The install stamps the index.
+        let jitcode_index = crate::state::pyjitcode_for_code(code_ref)
+            .expect("fixture must install a non-skeleton PyJitCode keyed by the frame's CodeObject")
+            .jitcode
+            .index() as i32;
 
         pyre_interpreter::module::thread::ensure_runtime_thread();
         extern "C" fn portal_runner_helper() -> i64 {
@@ -10022,11 +9916,9 @@ mod tests {
         sym.nlocals = stack_base;
         sym.valuestackdepth = stack_base + START_OPERAND_DEPTH;
         sym.bridge_walk_entry_pc = Some(ENTRY);
-        // Leave bridge_walk_entry_jitcode_index unmatched so dispatch does not
-        // run; the assertion is that the marker-twin depth check must not decline.
+        sym.bridge_walk_entry_jitcode_index = jitcode_index;
         let flush_committed = std::cell::Cell::new(false);
-        let key = crate::driver::make_green_key(code_ref, ENTRY, false);
-        let _ = super::run_perfn_walk(
+        let walk = super::run_perfn_walk(
             &mut meta,
             &flush_committed,
             &mut sym,
@@ -10038,7 +9930,7 @@ mod tests {
             None,
         );
         assert!(
-            !super::fbw_declined(key),
+            walk.is_some(),
             "marker-entry bridge with captured START vsd below the twin must walk"
         );
     }

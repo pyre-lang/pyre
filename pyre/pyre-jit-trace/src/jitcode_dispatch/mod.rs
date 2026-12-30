@@ -3566,8 +3566,7 @@ pub enum DispatchError {
     /// slower than interpreting. The retired MIFrame tracer inlined such
     /// callees via `push_inline_frame` + the `recursive-call-assembler` loop back-edge
     /// (`pyjitpl.rs` opimpl_recursive_call_assembler).  Surface a typed
-    /// abort so the key interprets without JIT (`FBW_DECLINED_KEYS`) until
-    /// the walker itself covers loop-callee inlining.
+    /// abort until the walker itself covers loop-callee inlining.
     LoopBearingCalleeInlineUnsupported {
         pc: usize,
         /// Whether the aborting MIFrame has applied an effect since its caller
