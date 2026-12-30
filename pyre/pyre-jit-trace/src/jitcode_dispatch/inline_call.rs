@@ -7474,7 +7474,7 @@ struct StarKwargsInline {
 /// When the star tuple is virtual at the call — the `args = (...)` /
 /// `f(*args, **mapping)` pair the walker just recorded, whose `wrappeditems`
 /// block and per-index stores are still cached
-/// (`try_walker_specialize_newtuple_object`) — the elements come out of the
+/// (`try_walker_orthodox_newtuple` / `wraptuple`) — the elements come out of the
 /// heap cache and the tuple keeps no consumer. Any other exact tuple is read
 /// the way `space.fixedview` reads it; those reads are recorded by the
 /// resolved half, so the argument boxes returned here are the tuple itself as
@@ -21177,8 +21177,8 @@ fn emit_walker_instance<Sym: WalkSym>(
     let terminator = pinned_obj(&terminator_pin, terminator as pyre_object::PyObjectRef);
     // `emit_instance_inline` appends to `opencoder.py Trace._ops`. Pin the
     // allocation the way `history.py *FrontendOp.value` keeps the execute
-    // result — the same holder `try_walker_specialize_newlist` uses for
-    // `w_list_new`.
+    // result — the same holder `emit_object_tuple_inline` uses
+    // for `w_tuple_new_array_backed`.
     let _instance_roots = pyre_object::gc_roots::push_roots();
     let instance_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(concrete_instance);

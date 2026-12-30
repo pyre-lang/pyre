@@ -268,7 +268,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
             "getpwall",
             |_| {
                 // Every entry is freshly allocated and the next one allocates
-                // again, so they are pinned as they arrive (`build_list_storage`).
+                // again, so they are pinned as they arrive (`alloc_list_items_block_gc`).
                 unsafe { ll::c_setpwent() };
                 let _endpwent = EndpwentOnDrop;
                 let mut items = pyre_object::gc_roots::RootedItems::new();

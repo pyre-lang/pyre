@@ -1726,7 +1726,7 @@ pub fn fill_user_function_args(
     // on a specialised defaults tuple, and the kwonly fill's colliding-key
     // `__eq__` can run Python.  A plain `Vec<PyObjectRef>` is not a root
     // area, so each parameter's current word lives in a shadow-stack slot
-    // named by a `Vec<usize>` of indices — `build_list_storage`'s contract,
+    // named by a `Vec<usize>` of indices — `alloc_list_items_block_gc`'s contract,
     // applied to the argument vector.  A fill publishes a new slot
     // (`pin_root`) rather than overwriting one (`RootScope::set`).
     let roots = pyre_object::gc_roots::push_roots();

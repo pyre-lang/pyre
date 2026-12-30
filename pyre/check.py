@@ -2677,7 +2677,7 @@ def synth_ungated_jitstats(path):
 
 def synth_spec_folds(path):
     """Read an optional list of trace-time folds a fixture must make fire:
-        # pyre-check: spec-folds=newtuple,newlist
+        # pyre-check: spec-folds=make_function,sys_exc_info
 
     A throughput ceiling cannot gate one fold out of several. The legs of a
     multi-fold fixture sum into one number, so retiring the least valuable one

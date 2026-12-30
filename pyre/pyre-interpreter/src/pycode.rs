@@ -3365,7 +3365,7 @@ pub unsafe fn line_iter_next(obj: PyObjectRef) -> Option<PyObjectRef> {
         let end = bounds.ar_end;
         line_iter_store(it, bounds.cursor());
         // Each field is freshly allocated and the next one allocates again,
-        // so they are pinned as they arrive (`build_list_storage`).
+        // so they are pinned as they arrive (`alloc_list_items_block_gc`).
         let mut fields = pyre_object::gc_roots::RootedItems::new();
         fields.push(w_int_new(start as i64));
         fields.push(w_int_new(end as i64));

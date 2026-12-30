@@ -13049,65 +13049,18 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }
 
-    // #195 / #73: virtualize an arity-2 plain-int BUILD_TUPLE
-    // (`newtuple_from_array`) by descending `w_specialised_tuple_ii_new`
-    // (`makespecialisedtuple2` `Cls_ii`). `fuse_boxing_alloc` records
-    // `new_with_vtable` + `value0` / `value1`, so the backing array and the
-    // partner UNPACK_SEQUENCE reads DCE to a pure-int loop. Falls through
-    // to the opaque residual for any other shape (SAFE — never declined).
-    if ctx.is_authoritative_executor
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::NewtupleFromArray
-        && spec_gate(SpecFold::Newtuple, || {
-            try_walker_specialize_newtuple(ctx, op.pc, &r_args, dst, dst_bank)
-        })?
-        .is_some()
-    {
-        // Dest is the boxed `makespecialisedtuple2` result; `_interpret`
-        // checks after that write (`finishframe` / `make_result_of_lastop`).
-        return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
+    // BUILD_TUPLE residual: walk `wraptuple`.
+    if foldable_runtime_helper == majit_ir::RuntimeHelperKind::NewtupleFromArray {
+        match try_walker_orthodox_newtuple(ctx, op.pc, &r_args, dst, dst_bank) {
+            Ok(Some(outcome)) => return Ok((outcome, op.next_pc)),
+            Ok(None) => {}
+            Err(error) => return Err(error),
+        }
     }
 
-    // The arities `makespecialisedtuple2` does not claim take the canonical
-    // array-backed `W_TupleObject` shape instead, so a non-escaping BUILD_TUPLE
-    // of any width folds away rather than allocating through the opaque
-    // residual.  Reached only after the `spec_ii` fold above declines; falls
-    // through to the residual for any shape it cannot reproduce (SAFE — never
-    // declined).
-    if ctx.is_authoritative_executor
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::NewtupleFromArray
-        && spec_gate(SpecFold::NewtupleObject, || {
-            try_walker_specialize_newtuple_object(ctx, op.pc, &r_args, dst, dst_bank)
-        })?
-        .is_some()
-    {
-        return Ok((DispatchOutcome::Continue, op.next_pc));
-    }
-
-    // #171: virtualize a non-escaping BUILD_LIST (`newlist_from_array`) by
-    // decomposing it into the `opimpl_newlist` shape (`pyjitpl.py`) —
-    // `new_with_vtable` + `new_array` + `setarrayitem_gc` + `setfield_gc` —
-    // choosing the storage strategy from the concrete element shadows exactly
-    // like `w_list_new` / `list_strategy_for`, so the traced object matches what
-    // the blackhole rebuilds on deopt.  Falls through to the opaque residual
-    // for any shape it cannot reproduce faithfully (empty list, non-const
-    // array length, an element without a concrete Ref shadow) — SAFE, never
-    // declined.
-    if ctx.is_authoritative_executor
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::NewlistFromArray
-        && spec_gate(SpecFold::Newlist, || {
-            try_walker_specialize_newlist(ctx, op.pc, &r_args, dst, dst_bank)
-        })?
-        .is_some()
-    {
-        return Ok((DispatchOutcome::Continue, op.next_pc));
-    }
-    // `make_empty_list`. The hand fold above declines length 0; this walks
-    // the interpreter body instead. Not a spec-fold row.
+    // BUILD_LIST residual: walk `w_list_from_list_w`.
     if foldable_runtime_helper == majit_ir::RuntimeHelperKind::NewlistFromArray {
-        match try_walker_orthodox_empty_newlist(ctx, op.pc, &r_args, dst, dst_bank) {
+        match try_walker_orthodox_newlist(ctx, op.pc, &r_args, dst, dst_bank) {
             Ok(Some(outcome)) => return Ok((outcome, op.next_pc)),
             Ok(None) => {}
             Err(error) => return Err(error),

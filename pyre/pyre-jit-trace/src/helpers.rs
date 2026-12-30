@@ -932,78 +932,6 @@ pub fn emit_instance_inline(
     new_op
 }
 
-/// Emit inline Object-strategy `W_ListObject` creation as traced
-/// `NewArrayClear` + `SetarrayitemGc` + `NewWithVtable` + `SetfieldGc`
-/// ops the optimizer can virtualize when the list never escapes — instead
-/// of the opaque residual `jit_build_list` CallR.  Shared by the
-/// `BUILD_LIST` decomposition (`try_walker_specialize_newlist`, Object
-/// strategy). Exception `args_w` uses [`emit_rlist_inline`].
-///
-/// Mirrors `listobject.rs::w_list_new` for the Object strategy:
-///   - `items` points at an `ItemsBlock` GcArray whose capacity is
-///     `len.max(1)`, the capacity `alloc_list_items_block_gc` picks;
-///     `pyobject_gcarray_descr` is byte-compatible with the runtime
-///     `ItemsBlock` (both read `ITEMS_BLOCK_TOKEN`).
-///   - `length` = `items.len()`.
-///   - `strategy` = `Object` (0).
-///
-/// A `BUILD_LIST` caller must restrict to Object-strategy-eligible args
-/// (non-empty AND not all-int AND not all-float), since an app-level list
-/// picks its representation from the element types and the Integer / Float and
-/// Bytes strategies store another array type in `items`.
-pub fn emit_object_list_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
-    use crate::descr::{
-        list_items_descr, list_length_descr, list_strategy_descr, w_list_size_descr,
-    };
-    use crate::state::pyobject_gcarray_descr;
-
-    let len = items.len();
-    // Step 1 — allocate the ItemsBlock GcArray. `alloc_list_items_block_gc`
-    // takes `len.max(1)` as the capacity, so an empty list still owns a
-    // one-slot block. Clear so the GcArray walker sees valid refs in every slot.
-    let cap_ref = ctx.const_int(len.max(1) as i64);
-    let len_ref = ctx.const_int(len as i64);
-    let array_descr = pyobject_gcarray_descr();
-    let items_block =
-        ctx.record_op_with_descr(OpCode::NewArrayClear, &[cap_ref], array_descr.clone());
-    ctx.heap_cache_mut().new_array(items_block, cap_ref, true);
-
-    // Step 2 — items_block[i] = items[i].
-    for (i, &item) in items.iter().enumerate() {
-        let idx = ctx.const_int(i as i64);
-        ctx.record_op_with_descr(
-            OpCode::SetarrayitemGc,
-            &[items_block, idx, item],
-            array_descr.clone(),
-        );
-        ctx.heapcache_setarrayitem(items_block, idx, array_descr.index(), item);
-    }
-
-    // Step 3 — allocate the W_ListObject wrapper.
-    let list = ctx.record_op_with_descr(OpCode::NewWithVtable, &[], w_list_size_descr());
-    ctx.heap_cache_mut().new_object(list);
-
-    // Step 4 — length / items / strategy SetfieldGc, mirroring the
-    // Object-strategy arm of `w_list_new`.
-    let length_descr = list_length_descr();
-    let length_idx = length_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, len_ref], length_descr);
-    ctx.heapcache_setfield_cached(list, length_idx, len_ref);
-
-    let items_descr = list_items_descr();
-    let items_idx = items_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, items_block], items_descr);
-    ctx.heapcache_setfield_cached(list, items_idx, items_block);
-
-    let strategy_const = ctx.const_int(pyre_object::listobject::ListStrategy::Object as i64);
-    let strategy_descr = list_strategy_descr();
-    let strategy_idx = strategy_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, strategy_const], strategy_descr);
-    ctx.heapcache_setfield_cached(list, strategy_idx, strategy_const);
-
-    list
-}
-
 /// Emit the fixed-size list stored in `W_BaseException.args_w`.
 ///
 /// `FixedSizeListRepr` is the item `GcArray` (`ll_fixed_newlist`): one
@@ -1021,39 +949,6 @@ pub fn emit_rlist_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
         crate::state::trace_items_block_setitem_value(ctx, items_block, idx, item);
     }
     items_block
-}
-
-/// Emit inline Empty-strategy `W_ListObject` creation as a bare `NewWithVtable`
-/// wrapper plus the `strategy` store, mirroring `w_list_new(vec![])` /
-/// `w_list_new_with_strategy(vec![], Empty)`. Exception `args_w` is not this
-/// wrapper; a zero-argument constructor stores the 0-length array from
-/// [`emit_rlist_inline`].
-///
-/// `items` stays null because it is a GC-pointer field of the size descr, so
-/// `rewrite.py clear_gc_fields` zeroes it behind the `NewWithVtable`.  `length` gets no
-/// such pending zero — the recycled nursery bytes a `CALL_MALLOC_NURSERY`
-/// hands back are not zero-filled (`incminimark.py:211 malloc_zero_filled =
-/// False`) — so it is stored explicitly here, as `rlist.py ll_newlist` does.
-/// OptVirtualize folds the whole wrapper when the list never escapes.
-pub fn emit_empty_list_inline(ctx: &mut TraceCtx) -> OpRef {
-    use crate::descr::{list_length_descr, list_strategy_descr, w_list_size_descr};
-
-    let list = ctx.record_op_with_descr(OpCode::NewWithVtable, &[], w_list_size_descr());
-    ctx.heap_cache_mut().new_object(list);
-
-    let zero = ctx.const_int(0);
-    let length_descr = list_length_descr();
-    let length_idx = length_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, zero], length_descr);
-    ctx.heapcache_setfield_cached(list, length_idx, zero);
-
-    let strategy_const = ctx.const_int(pyre_object::listobject::ListStrategy::Empty as i64);
-    let strategy_descr = list_strategy_descr();
-    let strategy_idx = strategy_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, strategy_const], strategy_descr);
-    ctx.heapcache_setfield_cached(list, strategy_idx, strategy_const);
-
-    list
 }
 
 /// Initialize the tuple hash cache on a trace-visible allocation.
@@ -1130,75 +1025,6 @@ pub fn emit_object_tuple_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
     );
     ctx.heapcache_setfield_cached(tuple, items_descr.index(), items_block);
     tuple
-}
-
-/// Emit inline Integer / Float-strategy `W_ListObject` creation: a typed
-/// length-prefixed backing block (`NewArray` + per-element `SetarrayitemGc`)
-/// holding the already-unboxed machine values in `raws`, then the
-/// `W_ListObject` wrapper (`NewWithVtable` + `strategy` / `length` / `items`
-/// `SetfieldGc`).  Mirrors the
-/// Integer / Float arm of `listobject.rs::w_list_new` (`IntArray::from_vec` /
-/// `FloatArray::from_vec`), so OptVirtualize can fold the whole list (wrapper +
-/// block) when it never escapes — the orthodox `newlist` shape
-/// (`rlist.py ll_newlist`, two mallocs).
-///
-/// `array_descr` is the matching `int_gcarray_descr` / `float_gcarray_descr`.
-/// Caller must have guarded + unboxed each element into `raws` already.
-pub fn emit_typed_list_inline(
-    ctx: &mut TraceCtx,
-    raws: &[OpRef],
-    array_descr: majit_ir::DescrRef,
-    strategy: pyre_object::listobject::ListStrategy,
-) -> OpRef {
-    use crate::descr::{
-        list_items_descr, list_length_descr, list_strategy_descr, w_list_size_descr,
-    };
-
-    let len = raws.len();
-    let len_ref = ctx.const_int(len as i64);
-
-    // Step 1 — allocate the typed backing block (length-prefixed
-    // `[capacity][i64|f64 ...]`, capacity == len).  The elements are machine
-    // ints / floats (not refs), so `NewArray` (no GC-safe zeroing) matches
-    // `IntArray::from_vec` / `FloatArray::from_vec`; every slot is filled
-    // immediately below.
-    let block = ctx.record_op_with_descr(OpCode::NewArray, &[len_ref], array_descr.clone());
-    ctx.heap_cache_mut().new_array(block, len_ref, true);
-
-    // Step 2 — block[i] = raws[i].
-    let block_descr_idx = array_descr.index();
-    for (i, &raw) in raws.iter().enumerate() {
-        let idx = ctx.const_int(i as i64);
-        ctx.record_op_with_descr(
-            OpCode::SetarrayitemGc,
-            &[block, idx, raw],
-            array_descr.clone(),
-        );
-        ctx.heapcache_setarrayitem(block, idx, block_descr_idx, raw);
-    }
-
-    // Step 3 — allocate the W_ListObject wrapper.
-    let list = ctx.record_op_with_descr(OpCode::NewWithVtable, &[], w_list_size_descr());
-    ctx.heap_cache_mut().new_object(list);
-
-    // Step 4 — strategy / length / items SetfieldGc.
-    let strategy_const = ctx.const_int(strategy as i64);
-    let strategy_descr = list_strategy_descr();
-    let strategy_idx = strategy_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, strategy_const], strategy_descr);
-    ctx.heapcache_setfield_cached(list, strategy_idx, strategy_const);
-
-    let length_descr = list_length_descr();
-    let length_idx = length_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, len_ref], length_descr);
-    ctx.heapcache_setfield_cached(list, length_idx, len_ref);
-
-    let items_descr = list_items_descr();
-    let items_idx = items_descr.index();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[list, block], items_descr);
-    ctx.heapcache_setfield_cached(list, items_idx, block);
-
-    list
 }
 
 /// Empty->typed in-place promotion of an existing `W_ListObject` wrapper (the

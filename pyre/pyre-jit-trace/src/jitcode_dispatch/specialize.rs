@@ -4735,512 +4735,6 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
     Ok(Some(()))
 }
 
-/// #171: FBW virtualization of a non-escaping BUILD_LIST.
-/// `lower_tuple_build_hlop_to_insn` lowers BUILD_LIST to `new_array_clear` + per-index `setarrayitem_gc` + a `newlist_from_array` residual
-/// (oopspec [`majit_ir::RuntimeHelperKind::NewlistFromArray`]) whose single
-/// r-arg is the already-built backing array.  Decompose that residual into
-/// the virtualizable `opimpl_newlist` shape (`pyjitpl.py`) —
-/// `new_with_vtable` + `new_array` + `setarrayitem_gc` + `setfield_gc` —
-/// so the optimizer folds the whole list (wrapper + block) when it never
-/// escapes and the array build + residual DCE.
-///
-/// The element boxes are recovered from the backing array (its const length
-/// from `heapcache.arraylen`, then per-index element shadows via
-/// `heapcache_getarrayitem`), NOT from residual args.  The storage strategy
-/// is chosen from the concrete element shadows exactly as
-/// `list_strategy_for` / `w_list_new` does at runtime, so the traced object
-/// matches the strategy the blackhole rebuilds on deopt:
-///   * `list_strategy_for` → Integer AND every element an exact
-///     `W_IntObject` → Integer (`GcArray(Signed)` block, elements unboxed
-///     via `walker_unbox_int`);
-///   * → Float → Float (`GcArray(Float)` block, strict `W_FloatObject`
-///     elements only, so exact-type by construction);
-///   * → Object → Object (boxed refs into an `ItemsBlock`).
-///
-/// Returns `Ok(None)` to fall through to the opaque residual (always
-/// byte-correct) for any shape it cannot reproduce faithfully: empty list
-/// (Empty strategy), a non-const / unrecoverable array length, an element
-/// without a concrete Ref shadow, or an Integer-strategy list that carries a
-/// tagged immediate (which has no `&INT_TYPE`/`&LONG_TYPE` header for the
-/// unbox guard). A fits-in-word `W_LongObject` is accepted: `is_plain_int1`
-/// covers it and `walker_unbox_long` supplies the `&LONG_TYPE` + `_fits_int`
-/// guarded extraction.
-pub(crate) fn try_walker_specialize_newlist<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    r_args: &[OpRef],
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<()>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' {
-        return Ok(None);
-    }
-    if r_args.len() != 1 {
-        return Ok(None);
-    }
-    let arr = r_args[0];
-
-    // Const backing-array length (`new_array_clear(Const(len))` seeded
-    // `heapcache.arraylen` — a cleared array has every slot set, so read the
-    // length directly rather than probing getarrayitem until a miss).  Empty
-    // list → Empty strategy: decline (the residual reproduces it).
-    let len = {
-        let Some(len_op) = ctx.trace_ctx.heapcache_arraylen(arr) else {
-            return Ok(None);
-        };
-        match len_op.inline_const_to_value() {
-            Some(majit_ir::Value::Int(n)) if n >= 1 => n as usize,
-            _ => return Ok(None),
-        }
-    };
-
-    // Recover the element boxes from the array heap-cache (the values the
-    // BUILD_LIST `setarrayitem_gc` ops stored); a cache miss (clobbered array)
-    // bails to the opaque residual.
-    let descr_idx = crate::state::pyobject_gcarray_descr().index();
-    let mut items: Vec<OpRef> = Vec::with_capacity(len);
-    for i in 0..len {
-        let Some(elem) =
-            ctx.trace_ctx
-                .heapcache_getarrayitem(arr, OpRef::ConstInt(i as i64), descr_idx)
-        else {
-            return Ok(None);
-        };
-        items.push(elem);
-    }
-
-    // Concrete element objects (needed to classify the strategy and extract
-    // the payloads before any allocation).  An element without a concrete Ref
-    // shadow declines to the residual.
-    let mut concretes: Vec<pyre_object::PyObjectRef> = Vec::with_capacity(len);
-    for &it in &items {
-        let Some(obj) = walker_concrete_ref_object(ctx, it) else {
-            return Ok(None);
-        };
-        concretes.push(obj);
-    }
-
-    // Strategy the runtime `w_list_new` would pick — the source of truth for
-    // the concrete shadow, so the traced storage matches on deopt.
-    let strategy = pyre_object::listobject::list_strategy_for(&concretes);
-    use pyre_object::listobject::ListStrategy;
-
-    // Pre-extract the machine payloads BEFORE `build_list_from_refs` allocates
-    // (a minor collection there could move the boxed elements, so the raw
-    // pointers must not be dereferenced afterwards).
-    enum Emit {
-        // Per element: `(unboxed i64, is_fits_long)`.  `is_fits_long` selects
-        // `walker_unbox_long` (`&LONG_TYPE` + `_fits_int` guard) over the
-        // plain `walker_unbox_int`.
-        Int(Vec<(i64, bool)>),
-        Float(Vec<f64>),
-        Object,
-    }
-    let int_ty = &pyre_object::pyobject::INT_TYPE as *const pyre_object::pyobject::PyType;
-    let emit = match strategy {
-        ListStrategy::Integer => {
-            // `IntegerListStrategy.is_correct_type` is `is_plain_int1`, which
-            // accepts an exact `W_IntObject` or a fits-in-word `W_LongObject`;
-            // both store the unboxed i64 (`plain_int_w`). A tagged immediate
-            // has no header for the unbox guard, so decline it to the residual
-            // (correct for any element).
-            let mut vals = Vec::with_capacity(len);
-            for &p in &concretes {
-                if pyre_object::tagged_int::CAN_BE_TAGGED
-                    && pyre_object::tagged_int::is_tagged_int(p)
-                {
-                    return Ok(None);
-                }
-                if !unsafe { pyre_object::is_plain_int1(p) } {
-                    return Ok(None);
-                }
-                let is_fits_long = unsafe { pyre_object::pyobject::is_long(p) };
-                let val = if is_fits_long {
-                    pyre_object::longobject::jit_w_long_toint(p)
-                } else {
-                    unsafe { pyre_object::w_int_get_value(p) }
-                };
-                vals.push((val, is_fits_long));
-            }
-            Emit::Int(vals)
-        }
-        ListStrategy::Float => {
-            // `list_strategy_for` admits only exact, non-NaN floats here.  Its
-            // subclass term is enforced on replay by pinning each element's
-            // `w_class`; `is_plain_float_strict` also admits the null spelling
-            // of "exact float", which no pin can express, so decline such an
-            // element rather than emit a guard it would fail itself.
-            let mut vals = Vec::with_capacity(len);
-            for &p in &concretes {
-                if unsafe { walker_exact_builtin_class(p) }.is_none() {
-                    return Ok(None);
-                }
-                vals.push(unsafe { pyre_object::w_float_get_value(p) });
-            }
-            Emit::Float(vals)
-        }
-        ListStrategy::Object => Emit::Object,
-        // The interpreter stores this as encoded signed-longlong values.
-        // The walker does not yet have an encoded numeric payload variant;
-        // leave construction to the ordinary residual instead of emitting an
-        // Integer array whose values would have the wrong representation.
-        ListStrategy::IntOrFloat => return Ok(None),
-        // The generic residual constructs the erased rpython-string array.
-        // The walker has no BytesBlock payload emitter yet.
-        ListStrategy::Bytes => return Ok(None),
-        // The generic residual constructs AsciiListStrategy's erased UTF-8
-        // storage; the walker has no raw UnicodeValueStorage emitter yet.
-        ListStrategy::Ascii => return Ok(None),
-        // Empty is impossible here (len >= 1); decline defensively. Range
-        // storage is built only by the interpreter-internal `make_range_list`
-        // seam and has no walker-native erased-tuple emitter yet.
-        ListStrategy::Empty
-        | ListStrategy::Size
-        | ListStrategy::SimpleRange
-        | ListStrategy::Range
-        | ListStrategy::CPy => return Ok(None),
-    };
-
-    // Concrete shadow: a fresh list built from the element shadows
-    // (`w_list_new` parity — picks the same strategy). A new allocation with
-    // no heap mutation, safe during the walk like `wrapint`.
-    let result_concrete = pyre_interpreter::build_list_from_refs(&concretes);
-    if result_concrete.is_null() {
-        return Ok(None);
-    }
-    // `walker_unbox_*` / `emit_typed_list_inline` append to
-    // `opencoder.py Trace._ops` and can minor-collect. Pin the allocation
-    // the way `history.py *FrontendOp.value` keeps the execute result —
-    // the same holder `try_walker_specialize_newtuple_object` already
-    // uses for `w_tuple_new_array_backed`.
-    let _list_roots = pyre_object::gc_roots::push_roots();
-    let list_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(result_concrete);
-
-    let object_storage = matches!(emit, Emit::Object);
-    // emit the virtualizable decomposed newlist (walker-native)
-    let list_op = match emit {
-        Emit::Int(vals) => {
-            let int_type_addr = int_ty as i64;
-            let long_type_addr = &pyre_object::pyobject::LONG_TYPE as *const _ as i64;
-            let mut raws: Vec<OpRef> = Vec::with_capacity(len);
-            for (&it, &(v, is_fits_long)) in items.iter().zip(vals.iter()) {
-                let exact_class = walker_concrete_ref_object(ctx, it)
-                    .map(walker_numeric_builtin_class)
-                    .unwrap_or(pyre_object::PY_NULL);
-                let raw = if is_fits_long {
-                    walker_guard_exact_w_class(ctx, op_pc, it, exact_class)?;
-                    walker_unbox_long(ctx, op_pc, it, long_type_addr)?
-                } else {
-                    walker_unbox_int_exact(
-                        ctx,
-                        op_pc,
-                        it,
-                        int_type_addr,
-                        crate::descr::int_intval_descr(),
-                        exact_class,
-                    )?
-                };
-                ctx.trace_ctx
-                    .set_opref_concrete(raw, majit_ir::Value::Int(v));
-                raws.push(raw);
-            }
-            crate::helpers::emit_typed_list_inline(
-                &mut *ctx.trace_ctx,
-                &raws,
-                crate::state::int_gcarray_descr(),
-                ListStrategy::Integer,
-            )
-        }
-        Emit::Float(vals) => {
-            let float_type_addr = &pyre_object::pyobject::FLOAT_TYPE as *const _ as i64;
-            let mut raws: Vec<OpRef> = Vec::with_capacity(len);
-            for (&it, &v) in items.iter().zip(vals.iter()) {
-                if let Some(obj) = walker_concrete_ref_object(ctx, it) {
-                    walker_guard_exact_w_class(ctx, op_pc, it, walker_numeric_builtin_class(obj))?;
-                }
-                let raw = walker_unbox_float(ctx, op_pc, it, float_type_addr)?;
-                ctx.trace_ctx
-                    .set_opref_concrete(raw, majit_ir::Value::Float(v));
-                // `walker_unbox_float` guards `ob_type` only, which a float
-                // SUBCLASS instance shares; pin `w_class` so it side-exits
-                // instead of being unboxed into Float storage the interpreter
-                // would have declined (`all_floats` is strict).
-                walker_guard_exact_w_class(
-                    ctx,
-                    op_pc,
-                    it,
-                    pyre_object::pyobject::get_instantiate(&pyre_object::pyobject::FLOAT_TYPE),
-                )?;
-                walker_guard_float_not_nan(ctx, op_pc, raw)?;
-                raws.push(raw);
-            }
-            crate::helpers::emit_typed_list_inline(
-                &mut *ctx.trace_ctx,
-                &raws,
-                crate::state::float_gcarray_descr(),
-                ListStrategy::Float,
-            )
-        }
-        Emit::Object => crate::helpers::emit_object_list_inline(&mut *ctx.trace_ctx, &items),
-    };
-
-    ctx.trace_ctx.set_opref_concrete(
-        list_op,
-        majit_ir::Value::Ref(majit_ir::GcRef(
-            pyre_object::gc_roots::shadow_stack_get(list_slot) as usize,
-        )),
-    );
-    if object_storage {
-        // `pyjitpl.py MIFrame.opimpl_newlist` executes both allocations:
-        // the list and its items array each retain their concrete value.
-        // The cached `items` edge must name that same array here. Otherwise
-        // a descended append can update length without being able to write
-        // its element through the cached array box.
-        let descr = crate::descr::list_items_descr();
-        if let Some(items_block) = ctx
-            .trace_ctx
-            .heapcache_getfield_cached(list_op, descr.index())
-        {
-            let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
-            if let Some(value) =
-                ctx.trace_ctx
-                    .field_sanity_load(list as usize as i64, &descr, majit_ir::Type::Ref)
-            {
-                ctx.trace_ctx.set_opref_concrete(items_block, value);
-            }
-        }
-    }
-    write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, list_op)?;
-    Ok(Some(()))
-}
-
-/// FBW virtualization of the array-backed BUILD_TUPLE — the arities
-/// `makespecialisedtuple2` does not claim.  Sibling of
-/// [`try_walker_specialize_newtuple`] (arity-2 `makespecialisedtuple2`) and
-/// [`try_walker_specialize_newlist`], reached only after the arity-2 descent
-/// declines, so that path stays byte-identical.
-///
-/// `lower_tuple_build_hlop_to_insn` lowers BUILD_TUPLE to `new_array_clear` +
-/// per-index `setarrayitem_gc` + a `newtuple_from_array` residual.  Re-emit the
-/// canonical `W_TupleObject` shape walker-native (`new_with_vtable` +
-/// `w_class` / `wrappeditems` `setfield_gc` over a fresh items block), reading
-/// the elements straight out of the array heap-cache so the array build keeps
-/// no consumer and DCEs.  A tuple that never escapes then folds away entirely,
-/// and one that does escape materializes from the same fields the residual
-/// would have written.
-///
-/// Arity 2 is `makespecialisedtuple2` territory (`Cls_ii` / `Cls_ff` /
-/// `Cls_oo`, `specialisedtupleobject.py`): the runtime never builds an
-/// array-backed tuple there, so emitting one would diverge from what the
-/// blackhole rebuilds on deopt.  Declined here — [`try_walker_specialize_newtuple`]
-/// owns arity 2.  The empty tuple is declined too (no element to recover a
-/// length from).
-///
-/// Lifting that decline is not a trace-local question: the trace stays
-/// self-consistent, but a side exit hands a real pair — inline `value0` /
-/// `value1`, no `wrappeditems` block — to whatever consumer the trace picked
-/// for the canonical layout, and
-/// the tuple getitem reached through `binary_value_from_tag` then reads a field that is
-/// not there.
-///
-/// Returns `Ok(Some(()))` when folded; `Ok(None)` falls through to the opaque
-/// residual, which stays correct for any shape — a non-const array length or
-/// an element without a concrete Ref shadow is not declined, just not folded.
-pub(crate) fn try_walker_specialize_newtuple_object<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    r_args: &[OpRef],
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<()>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' {
-        return Ok(None);
-    }
-    if r_args.len() != 1 {
-        return Ok(None);
-    }
-    let arr = r_args[0];
-    // Const backing-array length (`new_array_clear(Const(len))` seeded
-    // `heapcache.arraylen`; a cleared array has every slot set, so read the
-    // length directly rather than probing getarrayitem until a miss).
-    let len = {
-        let Some(len_op) = ctx.trace_ctx.heapcache_arraylen(arr) else {
-            return Ok(None);
-        };
-        match len_op.inline_const_to_value() {
-            Some(majit_ir::Value::Int(n)) if n >= 1 => n as usize,
-            _ => return Ok(None),
-        }
-    };
-    if len == 2 {
-        return Ok(None);
-    }
-
-    // Element boxes the BUILD_TUPLE `setarrayitem_gc` ops stored; a cache miss
-    // (clobbered array / non-const index) bails to the opaque residual.
-    let descr_idx = crate::state::pyobject_gcarray_descr().index();
-    let mut items: Vec<OpRef> = Vec::with_capacity(len);
-    for i in 0..len {
-        let Some(elem) =
-            ctx.trace_ctx
-                .heapcache_getarrayitem(arr, OpRef::ConstInt(i as i64), descr_idx)
-        else {
-            return Ok(None);
-        };
-        items.push(elem);
-    }
-    let mut concretes: Vec<pyre_object::PyObjectRef> = Vec::with_capacity(len);
-    for &it in &items {
-        let Some(obj) = walker_concrete_ref_object(ctx, it) else {
-            return Ok(None);
-        };
-        concretes.push(obj);
-    }
-
-    // Concrete shadow: a fresh array-backed tuple from the element shadows
-    // (`w_tuple_new` parity for every arity but 2). A new allocation with no
-    // heap mutation, safe during the walk like `wrapint`.  Built before the
-    // emit so a failure leaves no orphan ops in the trace.
-    let result_concrete = pyre_object::w_tuple_new_array_backed(concretes);
-    if result_concrete.is_null() {
-        return Ok(None);
-    }
-    // `emit_object_tuple_inline` records NEW/SETFIELD ops and can
-    // minor-collect (`stress_trace_pool_alloc`). Pin the allocation the
-    // way `history.py *FrontendOp.value` keeps the execute result.
-    let _tuple_roots = pyre_object::gc_roots::push_roots();
-    let tuple_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(result_concrete);
-
-    let tuple_op = crate::helpers::emit_object_tuple_inline(ctx.trace_ctx, &items);
-    ctx.trace_ctx.set_opref_concrete(
-        tuple_op,
-        majit_ir::Value::Ref(majit_ir::GcRef(
-            pyre_object::gc_roots::shadow_stack_get(tuple_slot) as usize,
-        )),
-    );
-    write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, tuple_op)?;
-    Ok(Some(()))
-}
-
-const SPECIALISED_TUPLE2_DESCENT: HelperDescent = HelperDescent {
-    path: "pyre_object::tupleobject::makespecialisedtuple2",
-    decline_tag: "TUPLE2-SUBWALK",
-};
-
-/// #195 / #73: FBW virtualization of an arity-2 BUILD_TUPLE.
-/// `lower_tuple_build_hlop_to_insn` lowers BUILD_TUPLE to `new_array_clear` + per-index `setarrayitem_gc` + a `newtuple_from_array` residual
-/// (oopspec [`majit_ir::RuntimeHelperKind::NewtupleFromArray`]).  Descend
-/// [`SPECIALISED_TUPLE2_DESCENT`] (`specialisedtupleobject.py
-/// makespecialisedtuple2`) with the two element boxes; the walk records
-/// the `is_plain_int1` / float guards and the chosen arm's `new_with_vtable`
-/// (`Cls_ii` / `Cls_ff` / `Cls_oo`) via `fuse_boxing_alloc`.  The elements
-/// come straight out of the array heap-cache, so the array build keeps no
-/// consumer and DCEs.  A following UNPACK_SEQUENCE descends
-/// `w_tuple_tolist`, whose field reads fold against those stores.
-///
-/// Returns `Ok(Some(()))` when folded (the caller returns `Continue`);
-/// `Ok(None)` to fall through to the opaque residual, which stays correct
-/// for any other shape (arity ≠ 2, cache miss) — so a non-foldable build
-/// is not declined.
-pub(crate) fn try_walker_specialize_newtuple<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    r_args: &[OpRef],
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<()>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' {
-        return Ok(None);
-    }
-    if r_args.len() != 1 {
-        return Ok(None);
-    }
-    let arr = r_args[0];
-    // Read the two backing-array element boxes out of the heap-cache (the
-    // values the BUILD_TUPLE `setarrayitem_gc` ops stored); a cache miss
-    // (non-const index / clobbered array) bails to the opaque residual.
-    let descr_idx = crate::state::pyobject_gcarray_descr().index();
-    let (Some(e0), Some(e1)) = (
-        ctx.trace_ctx
-            .heapcache_getarrayitem(arr, OpRef::ConstInt(0), descr_idx),
-        ctx.trace_ctx
-            .heapcache_getarrayitem(arr, OpRef::ConstInt(1), descr_idx),
-    ) else {
-        return Ok(None);
-    };
-    // Arity must be exactly 2 (`makespecialisedtuple2`).  A BUILD_TUPLE
-    // array sets every index before `newtuple_from_array`, so a cached element
-    // at index 2 means arity ≥ 3 → fall through to the residual (a wrongly
-    // built arity-2 specialised pair would length-mismatch the arity-N unpack).
-    if ctx
-        .trace_ctx
-        .heapcache_getarrayitem(arr, OpRef::ConstInt(2), descr_idx)
-        .is_some()
-    {
-        return Ok(None);
-    }
-    let (Some(c0), Some(c1)) = (
-        walker_concrete_ref_object(ctx, e0),
-        walker_concrete_ref_object(ctx, e1),
-    ) else {
-        return Ok(None);
-    };
-
-    let pre_body = ctx.trace_ctx.get_trace_position();
-    let Some(prep) = prepare_orthodox_descent_with_return(
-        ctx,
-        op_pc,
-        &SPECIALISED_TUPLE2_DESCENT,
-        HelperReturn::CallResult,
-    ) else {
-        return Ok(None);
-    };
-    // `makespecialisedtuple2` return is the BUILD_TUPLE dest
-    // (`make_result_of_lastop`). Dest-write so a nested helper that
-    // suspends does not replay the CALL.
-    let outcome = run_prepared_orthodox_descent_cut(
-        ctx,
-        op_pc,
-        prep,
-        &[],
-        &[(e0, c0), (e1, c1)],
-        &[],
-        dst,
-        dst_bank,
-        &SPECIALISED_TUPLE2_DESCENT,
-        None,
-        true,
-        true,
-    )?;
-    if !matches!(outcome, Some(DispatchOutcome::Continue)) {
-        ctx.trace_ctx.cut_trace_with_snapshots(pre_body);
-        return Ok(None);
-    }
-    // `setfield_gc` cached `value0` / `value1`. Stamp the pair when the walk
-    // published no concrete, so a star-call unpack still sees this allocation.
-    let Some(tuple) = ctx.registers_r.get(dst) else {
-        return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc });
-    };
-    if !matches!(
-        walker_concrete_ref_object(ctx, tuple),
-        Some(obj) if !obj.is_null()
-    ) {
-        let c0 = live_box_ref(ctx, e0, c0);
-        let c1 = live_box_ref(ctx, e1, c1);
-        let tuple_ptr = pyre_object::makespecialisedtuple2(c0, c1);
-        if tuple_ptr.is_null() {
-            return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op_pc });
-        }
-        ctx.trace_ctx.set_opref_concrete(
-            tuple,
-            majit_ir::Value::Ref(majit_ir::GcRef(tuple_ptr as usize)),
-        );
-    }
-    Ok(Some(()))
-}
-
 /// Walker-native fold of the CHECK_EXC_MATCH
 /// residual (`compare_value_from_tag(exc, match_type, op_tag=10)`,
 /// `call_jit.rs`). Computes the match concretely from
@@ -6546,33 +6040,35 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
     )
 }
 
-/// Empty BUILD_LIST residual: walk `make_empty_list` (`listobject.py`).
+/// BUILD_LIST residual: walk `W_ListObject.__init__`.
 ///
-/// Flatten / the bytecode codewriter lower BUILD_LIST to `new_array_clear`
-/// plus `newlist_from_array`, a MayForce pointer with no jitcode of its own.
-/// The interpreter body is `space.newlist([])` → `W_ListObject.__init__` →
-/// `get_strategy_from_list_object` → `EmptyListStrategy` /
-/// `from_storage_and_strategy`; this walks the last of those
-/// (`w_list_make_empty`), seeded in `helper_graphs` so the path lookup finds
-/// a graph. Tracing it records `new_with_vtable` of `W_ListObject` plus the
-/// Empty-strategy field stores, the same ops PyPy inlines. Admission is a
-/// const-zero backing array so a non-empty BUILD_LIST stays on the existing
-/// newlist fold. `inline_subwalk` is allowed: the BUILD_LIST that needs this
-/// path lives in the inlined list-comp (`f` on
-/// `comprehension_param_range_call_flush`). Not a spec-fold row.
-const NEWLIST_EMPTY_DESCENT: HelperDescent = HelperDescent {
-    path: "pyre_object::listobject::w_list_make_empty",
-    decline_tag: "NEWLIST-EMPTY-SUBWALK",
+/// `objspace.py newlist` → `listobject.py W_ListObject.__init__` →
+/// `get_strategy_from_list_object` → `strategy.init_from_list_w`. Flatten /
+/// the bytecode codewriter lower BUILD_LIST to `new_array_clear` plus
+/// `newlist_from_array`. This walks `w_list_from_list_w`, seeded in
+/// `helper_graphs`. Admission is a const Int backing-array length (>= 0)
+/// plus a concrete array. `inline_subwalk` is allowed. Not a spec-fold row.
+const NEWLIST_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_object::listobject::w_list_from_list_w",
+    decline_tag: "NEWLIST-SUBWALK",
 };
 
-/// Walk `w_list_make_empty` for BUILD_LIST 0. Declines when the body is
-/// missing or the walk does not finish; the residual stays.
-pub(crate) fn try_walker_orthodox_empty_newlist<Sym: WalkSym>(
+/// BUILD_TUPLE residual: walk `wraptuple`.
+///
+/// `objspace.py newtuple` → `tupleobject.py wraptuple` →
+/// `specialisedtupleobject.py makespecialisedtuple2` / `W_TupleObject.__init__`.
+const WRAPTUPLE_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_object::tupleobject::wraptuple",
+    decline_tag: "WRAPTUPLE-SUBWALK",
+};
+
+fn try_walker_orthodox_array_from_block<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     r_args: &[OpRef],
     dst: usize,
     dst_bank: char,
+    descent: &HelperDescent,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 1 {
         return Ok(None);
@@ -6582,9 +6078,12 @@ pub(crate) fn try_walker_orthodox_empty_newlist<Sym: WalkSym>(
         return Ok(None);
     };
     match len_op.inline_const_to_value() {
-        Some(majit_ir::Value::Int(0)) => {}
+        Some(majit_ir::Value::Int(n)) if n >= 0 => {}
         _ => return Ok(None),
     }
+    let Some(concrete) = walker_concrete_ref_object(ctx, arr) else {
+        return Ok(None);
+    };
     if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
@@ -6592,12 +6091,36 @@ pub(crate) fn try_walker_orthodox_empty_newlist<Sym: WalkSym>(
         ctx,
         op_pc,
         &[],
-        &[],
+        &[(arr, concrete)],
         &[],
         dst,
         dst_bank,
-        &NEWLIST_EMPTY_DESCENT,
+        descent,
     )
+}
+
+/// Walk `w_list_from_list_w` for BUILD_LIST. Declines when the body is
+/// missing or the walk does not finish; the residual stays.
+pub(crate) fn try_walker_orthodox_newlist<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    r_args: &[OpRef],
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    try_walker_orthodox_array_from_block(ctx, op_pc, r_args, dst, dst_bank, &NEWLIST_DESCENT)
+}
+
+/// Walk `wraptuple` for BUILD_TUPLE. Declines when the body is missing
+/// or the walk does not finish; the residual stays.
+pub(crate) fn try_walker_orthodox_newtuple<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    r_args: &[OpRef],
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    try_walker_orthodox_array_from_block(ctx, op_pc, r_args, dst, dst_bank, &WRAPTUPLE_DESCENT)
 }
 
 const WRITE_CELL_DESCENT: HelperDescent = HelperDescent {

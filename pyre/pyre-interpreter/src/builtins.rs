@@ -1092,7 +1092,7 @@ fn memoryview_pack_value(
 /// Element-value list of a 1-D view (format-aware per `value_from_bytes`).
 /// Each element is pinned as built and read back inside the scope
 /// `w_list_new` runs in, so neither a later element's allocation nor the
-/// list's own can strand an earlier one (`build_list_storage`).
+/// list's own can strand an earlier one (`alloc_list_items_block_gc`).
 unsafe fn memoryview_value_list(mv: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     unsafe {
         let itemsize = pyre_object::memoryview::w_memoryview_itemsize(mv) as usize;
@@ -1837,7 +1837,7 @@ unsafe fn memoryview_tolist_rec(
     unsafe {
         let dimshape = shape.get(idim).copied().unwrap_or(0).max(0);
         // Every element is pinned as built, the sublists included, and read
-        // back inside the scope `w_list_new` runs in (`build_list_storage`).
+        // back inside the scope `w_list_new` runs in (`alloc_list_items_block_gc`).
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::shadow_stack_len();
         let mut count = 0;
@@ -13383,7 +13383,7 @@ fn exception_group_split_inner(
     // still recursing and allocating, so every kept child is pinned as it
     // arrives; both sides share one bracket, because two open brackets pin onto
     // the same shadow stack and would read each other's slots back
-    // (`build_list_storage`).  The source children are pinned too: `derive`
+    // (`alloc_list_items_block_gc`).  The source children are pinned too: `derive`
     // collects, and a bare tuple-copy would leave the next sibling's address
     // stale.
     let (children_base, n_children) = pin_exception_group_children(exceptions);
@@ -28009,7 +28009,7 @@ fn file_method_readlines(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     let args_roots = pyre_object::gc_roots::push_roots();
     let args_base = args_roots.pin_roots(args);
     // Every line is freshly allocated and the next `readline` allocates again,
-    // so they are pinned as they arrive (`build_list_storage`).
+    // so they are pinned as they arrive (`alloc_list_items_block_gc`).
     let mut lines = pyre_object::gc_roots::RootedItems::new();
     loop {
         let mut live_args = Vec::with_capacity(args.len());

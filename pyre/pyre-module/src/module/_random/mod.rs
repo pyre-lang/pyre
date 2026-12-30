@@ -246,7 +246,7 @@ impl W_Random {
     fn getstate(&self) -> PyObjectRef {
         let rnd = self.rnd();
         // 625 successive allocations, each over the words already produced,
-        // and a plain `Vec` is not a root area (`build_list_storage`).
+        // and a plain `Vec` is not a root area (`alloc_list_items_block_gc`).
         let mut state = pyre_object::gc_roots::RootedItems::new();
         for i in 0..N {
             state.push(w_int_new(rnd.state[i] as i64));
