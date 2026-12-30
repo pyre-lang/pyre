@@ -2326,15 +2326,18 @@ fn is_runtime_newlist_hint_segments(segments: &[String]) -> bool {
 /// `alloc_and_set` and `rtype_alloc_and_set` (`rlist.py`) lowers
 /// through `ll_alloc_and_set` (`rlist.py`).
 ///
-/// Charon emits this call as `alloc::vec::from_elem`, while the constructor
-/// recognizer above omits the foreign crate prefix. Match the trailing
-/// `vec::from_elem` spelling defensively, but require the exact two-argument
-/// `(elem, count)` shape.
+/// Charon emits this call as `alloc::vec::from_elem` (or
+/// `alloc::vec::from_elem_global` on Rust nightly-2026-11-25), while the
+/// constructor recognizer above omits the foreign crate prefix. Match the
+/// trailing `vec::from_elem{,_global}` spelling defensively, but require the
+/// exact two-argument `(elem, count)` shape.
 fn is_vec_from_elem_segments(segments: &[String], arg_count: usize) -> bool {
     segments.len() >= 2
         && segments[segments.len() - 2] == "vec"
-        && crate::front::clause_spec::template_callable_leaf(&segments[segments.len() - 1])
-            == "from_elem"
+        && matches!(
+            crate::front::clause_spec::template_callable_leaf(&segments[segments.len() - 1]),
+            "from_elem" | "from_elem_global"
+        )
         && arg_count == 2
 }
 

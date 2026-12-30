@@ -5572,6 +5572,8 @@ pub(in crate::front::mir) fn adt_path_is_gc_container(llbc: &Llbc, def_id: u64) 
             | "std::string::String"
             | "alloc::rc::Rc"
             | "alloc::sync::Arc"
+            | "alloc::rcs::rc::Rc"
+            | "alloc::rcs::arc::Arc"
             | "core::cell::RefCell"
     ) || path.contains("::collections::")
         || path.ends_with("pyobject::PyObject")
@@ -27500,19 +27502,31 @@ fn is_refcount_header_template(template: &str) -> bool {
         template,
         "alloc::sync::ArcInner"
             | "sync::ArcInner"
+            | "alloc::rcs::arc::ArcInner"
+            | "rcs::arc::ArcInner"
             | "alloc::rc::RcBox"
             | "rc::RcBox"
+            | "alloc::rcs::rc::RcBox"
+            | "rcs::rc::RcBox"
             | "alloc::rc::RcInner"
             | "rc::RcInner"
+            | "alloc::rcs::rc::RcInner"
+            | "rcs::rc::RcInner"
     )
 }
 
 fn is_thin_arc_template(template: &str) -> bool {
-    matches!(template, "alloc::sync::Arc" | "sync::Arc")
+    matches!(
+        template,
+        "alloc::sync::Arc" | "sync::Arc" | "alloc::rcs::arc::Arc" | "rcs::arc::Arc"
+    )
 }
 
 fn is_thin_rc_template(template: &str) -> bool {
-    matches!(template, "alloc::rc::Rc" | "rc::Rc")
+    matches!(
+        template,
+        "alloc::rc::Rc" | "rc::Rc" | "alloc::rcs::rc::Rc" | "rcs::rc::Rc"
+    )
 }
 
 fn refcount_header_family_template(name: &str) -> Option<String> {

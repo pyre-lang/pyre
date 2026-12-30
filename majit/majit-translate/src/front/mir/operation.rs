@@ -6485,6 +6485,14 @@ impl<'a> Lowering<'a> {
             // bank-crossing cast lowers to a `simple_call` against the
             // matching host cast callable (see the in-arm comment).
             Rvalue::UnaryOp(op_json, operand) => {
+                // Charon PR #1611 (`nightly-2026.11.30`) reads vtable slots
+                // through `UnOp::VTableLookup(vtable_ty, field)` instead of a
+                // direct `Field` projection on the dereferenced metadata pointer.
+                if let Some(field_place) = vtable_lookup_field_place(self.llbc, &op_json, &operand)
+                {
+                    let val = self.resolve_operand(mir_bb, Operand::Copy(field_place))?;
+                    return Ok((None, val));
+                }
                 // A `Cast(..)` reinterprets the operand. When the operand
                 // and the destination share a register bank (ptr→ptr,
                 // int→int of any width, float→float, `Unsize`, `FnPtr` —

@@ -1767,10 +1767,20 @@ fn alloc_vec_from_elem_requires_the_allocator_namespace() {
         "vec".into(),
         "from_elem".into(),
     ]));
+    assert!(super::is_alloc_vec_from_elem(&[
+        "alloc".into(),
+        "vec".into(),
+        "from_elem_global".into(),
+    ]));
     assert!(!super::is_alloc_vec_from_elem(&[
         "application".into(),
         "vec".into(),
         "from_elem".into(),
+    ]));
+    assert!(!super::is_alloc_vec_from_elem(&[
+        "application".into(),
+        "vec".into(),
+        "from_elem_global".into(),
     ]));
     assert!(!super::is_alloc_vec_from_elem(&[
         "core".into(),

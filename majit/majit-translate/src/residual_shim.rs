@@ -1744,6 +1744,8 @@ fn std_type_path_writable(path: &str) -> bool {
             | "alloc::boxed"
             | "alloc::rc"
             | "alloc::sync"
+            | "alloc::rcs::rc"
+            | "alloc::rcs::arc"
             | "alloc::collections"
     )
 }

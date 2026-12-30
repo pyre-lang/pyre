@@ -13449,7 +13449,7 @@ pub(crate) use self::desugar::callee::{
     fnptr_field_family_member_fn_ids, fnptr_field_under_use, fnptr_stored_field_target,
     fnptr_struct_field_target, inherent_callable_rust_path, publish_fnptr_field_families_across,
     release_declared_vable_array_address, resolve_fnptr_field_families, seed_fnptr_field_families,
-    vtable_slot_under_fn_ptr_cast,
+    vtable_lookup_field_place, vtable_slot_under_fn_ptr_cast,
 };
 pub use self::desugar::callee::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
 pub(crate) use self::desugar::rewire::{

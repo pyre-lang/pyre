@@ -3567,6 +3567,80 @@ fn a_mono_vtable_call_reads_the_slot_under_its_fn_ptr_cast() {
     );
 }
 
+#[test]
+fn vtable_slot_under_fn_ptr_cast_peels_vtable_lookup() {
+    let ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let vtable_tref = serde_json::json!({
+        "id": 0,
+        "builtin": null,
+        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+    });
+    let vtable_ty = serde_json::json!({"Adt": vtable_tref});
+    let vtable_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "Trait", "{vtable}"], "", true),
+        "src": {"VTable": {"field_map": ["Size", "Align", "Drop", {"Method": [0, []]}]}},
+        "kind": {"Struct": [
+            {"name": "size", "ty": ty, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}},
+            {"name": "align", "ty": ty, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}},
+            {"name": "drop", "ty": ty, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}},
+            {"name": "method_run", "ty": ty, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}}
+        ]}
+    });
+    let ptr = serde_json::json!({"Read": {"kind": {"Local": 1}, "ty": ty}});
+    let assign = |dst: u64, rvalue: serde_json::Value| {
+        serde_json::json!({"span": span_json(), "kind": {"Assign": [
+            {"kind": {"Local": dst}, "ty": ty},
+            rvalue
+        ]}})
+    };
+    let local = |index: u64| serde_json::json!({"index": index, "name": null, "span": span_json(), "ty": ty});
+    let fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "dyn_call"], "", true),
+        "signature": {"is_unsafe": true, "inputs": [ty], "output": ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": [local(0), local(1), local(2), local(3)]},
+            "body": [{
+                "statements": [
+                    assign(2, serde_json::json!({"UnaryOp": [
+                        {"VTableLookup": [vtable_tref, {"Method": [0, []]}]},
+                        ptr
+                    ]})),
+                    assign(3, serde_json::json!({"UnaryOp": [
+                        {"Cast": {"RawPtr": [ty, ty]}},
+                        {"Read": {"kind": {"Local": 2}, "ty": ty}}
+                    ]}))
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = fnptr_family_llbc(vec![vtable_decl], vec![fun], vec![]);
+    let fd = llbc.iter_local_fns().next().expect("fixture fn");
+    let body = fd.unstructured().expect("fixture body");
+    let operand = |index: u64| {
+        serde_json::from_value::<majit_charon_reader::ullbc::Operand>(serde_json::json!(
+            {"Read": {"kind": {"Local": index}, "ty": ty}}
+        ))
+        .unwrap()
+    };
+    let expected = serde_json::from_value::<majit_charon_reader::ullbc::Operand>(serde_json::json!(
+        {"Read": {"kind": {"Projection": [
+            {"kind": {"Projection": [{"kind": {"Local": 1}, "ty": ty}, "Deref"]}, "ty": vtable_ty},
+            {"Field": [null, 3]}
+        ]}, "ty": ty}}
+    ))
+    .unwrap();
+    for local_idx in [2, 3] {
+        let peeled = super::vtable_slot_under_fn_ptr_cast(&llbc, &body, &operand(local_idx))
+            .expect("VTableLookup peels to its vtable field");
+        assert_eq!(format!("{peeled:?}"), format!("{expected:?}"));
+    }
+}
+
 /// The `Vec` index fold must accept a `usize` index.
 ///
 /// `usize` types as `Unsigned`, not `Int`, so gating on `Int` alone left

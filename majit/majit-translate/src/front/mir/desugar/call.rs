@@ -8547,11 +8547,14 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                // `alloc::vec::from_elem` crate-strips to `vec::from_elem`;
-                // `is_alloc_vec_from_elem` still wants the three-segment
-                // alloc path. A residual instance leaf is `from_elem__inst_*`.
+                // `alloc::vec::from_elem` (and Rust nightly-2026-11-25's
+                // `alloc::vec::from_elem_global`) crate-strips to
+                // `vec::from_elem{,_global}`; `is_alloc_vec_from_elem` still
+                // wants the three-segment alloc path. A residual instance leaf
+                // is `from_elem__inst_*` / `from_elem_global__inst_*`.
                 let (segments, method_hint) = if args.len() == 2
-                    && call_path_ends_with(&original_segments, &["vec", "from_elem"])
+                    && (call_path_ends_with(&original_segments, &["vec", "from_elem"])
+                        || call_path_ends_with(&original_segments, &["vec", "from_elem_global"]))
                     && let Some(kind) = tyref_rust_vec_item_kind(&call.dest.ty, self.llbc)
                 {
                     args.swap(0, 1);

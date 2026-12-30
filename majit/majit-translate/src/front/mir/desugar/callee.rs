@@ -6126,9 +6126,52 @@ pub(in crate::front::mir) fn defining_call(
     defining_call_ref(llbc, body, local).cloned()
 }
 
+/// Desugar Charon PR #1611's `UnOp::VTableLookup(TypeDeclRef, VTableField)`
+/// applied to `vtable_ptr` back into the equivalent `(*vtable_ptr).Field[null, idx]`
+/// projection using `TypeSource::VTable.field_map`.
+pub(crate) fn vtable_lookup_field_place(
+    llbc: &Llbc,
+    op: &serde_json::Value,
+    vtable_ptr: &Operand,
+) -> Option<Place> {
+    let arr = op.get("VTableLookup")?.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let vtable_tref = &arr[0];
+    let vtable_id = vtable_tref.get("id")?.as_u64()?;
+    let td = llbc.type_by_id(vtable_id)?;
+    let field_idx = td.vtable_field_index(&arr[1])?;
+    let TypeDeclKind::Struct(fields) = &td.kind else {
+        return None;
+    };
+    let field_ty = fields.get(field_idx)?.ty.clone();
+    let ptr_place = operand_place(vtable_ptr)?.clone();
+    let vtable_adt_ty = TyRef::Other(serde_json::json!({ "Adt": vtable_tref.clone() }).into());
+    let deref_place = Place {
+        kind: PlaceKind::Projection(
+            Box::new(ptr_place),
+            ProjectionElem::Atom("Deref".to_string()),
+        ),
+        ty: vtable_adt_ty,
+    };
+    let field_elem = ProjectionElem::Tagged(
+        serde_json::json!({
+            "Field": [serde_json::Value::Null, field_idx]
+        })
+        .into(),
+    );
+    Some(Place {
+        kind: PlaceKind::Projection(Box::new(deref_place), field_elem),
+        ty: field_ty,
+    })
+}
+
 /// The vtable slot a monomorphized `dyn` call reads: `operand` is a
 /// temporary whose single producer is a raw-pointer cast of that slot
-/// (`_t = copy (*ptr_metadata(recv)).method_<name> as fn(..)`).
+/// (`_t = copy (*ptr_metadata(recv)).method_<name> as fn(..)`), or on Charon
+/// `nightly-2026.11.30` (PR #1611) either a direct `UnOp::VTableLookup` or a
+/// `Cast::RawPtr` of a `VTableLookup` temporary.
 pub(crate) fn vtable_slot_under_fn_ptr_cast(
     llbc: &Llbc,
     body: &Unstructured,
@@ -6140,12 +6183,26 @@ pub(crate) fn vtable_slot_under_fn_ptr_cast(
     let Rvalue::UnaryOp(op, slot) = defining_assign(llbc, body, local as usize)? else {
         return None;
     };
+    if let Some(place) = vtable_lookup_field_place(llbc, &op, &slot) {
+        return Some(Operand::Copy(place));
+    }
     op.get("Cast")?.get("RawPtr")?;
-    let PlaceKind::Projection(_, ProjectionElem::Tagged(elem)) = &operand_place(slot)?.kind else {
-        return None;
-    };
-    elem.get("Field")?;
-    Some(slot.clone())
+    if let Some(place) = operand_place(&slot) {
+        if matches!(
+            &place.kind,
+            PlaceKind::Projection(_, ProjectionElem::Tagged(elem)) if elem.get("Field").is_some()
+        ) {
+            return Some(slot.clone());
+        }
+        if let PlaceKind::Local(inner_local) = place.kind
+            && let Some(Rvalue::UnaryOp(inner_op, vtable_ptr)) =
+                defining_assign(llbc, body, inner_local as usize)
+            && let Some(field_place) = vtable_lookup_field_place(llbc, &inner_op, &vtable_ptr)
+        {
+            return Some(Operand::Copy(field_place));
+        }
+    }
+    None
 }
 
 /// The Field operand a Dynamic call copies out of a struct slot into a

@@ -15650,14 +15650,18 @@ pub(in crate::front::mir) fn path_is_build_refs_pair_abi(path: &str) -> bool {
         || path == "build_tuple_from_refs"
 }
 
-/// `alloc::vec::from_elem`, the call `vec![item; count]` lowers to.
+/// `alloc::vec::from_elem` (or Rust nightly-2026-11-25's
+/// `alloc::vec::from_elem_global`), the call `vec![item; count]` lowers to.
 pub(in crate::front::mir) fn is_alloc_vec_from_elem(segments: &[String]) -> bool {
     matches!(
         segments,
         [a, b, c]
             if a == "alloc"
                 && b == "vec"
-                && crate::front::clause_spec::template_callable_leaf(c) == "from_elem"
+                && matches!(
+                    crate::front::clause_spec::template_callable_leaf(c),
+                    "from_elem" | "from_elem_global"
+                )
     )
 }
 

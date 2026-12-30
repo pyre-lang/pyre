@@ -139,7 +139,7 @@ fn loads_fixture_corpus() {
     // + 1 for `gcref_raw_local_to_callback`, the raw address of a bare
     // GCREF local passed to a `*mut GCREF` callback.
     //
-    // Measured on Charon 0.1.325 (nightly-2026.11.25) with
+    // Measured on Charon 0.1.332 (nightly-2026.11.30) with
     // `--reconstruct-panic-calls --inline-anon-consts`: drop glue is no
     // longer its own local item, and this artefact holds 116.
     assert_eq!(local_count, 116, "116 local fns expected");

@@ -1596,6 +1596,58 @@ pub struct TypeDecl {
     pub published_struct_copy: bool,
 }
 
+/// Entry of Charon's `TypeSource::VTable.field_map` (Charon PR #1611,
+/// `nightly-2026.11.30`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VTableFieldKind {
+    Size,
+    Align,
+    Drop,
+    Method(u64, Vec<u64>),
+    SuperTrait(u64),
+    Other,
+}
+
+impl VTableFieldKind {
+    pub fn from_json(value: &Value) -> Option<Self> {
+        if let Some(s) = value.as_str() {
+            return Some(match s {
+                "Size" => Self::Size,
+                "Align" => Self::Align,
+                "Drop" => Self::Drop,
+                _ => Self::Other,
+            });
+        }
+        let obj = value.as_object()?;
+        if let Some(arr) = obj.get("Method").and_then(Value::as_array) {
+            let method_idx = arr.first()?.as_u64()?;
+            let path = arr
+                .get(1)
+                .and_then(Value::as_array)
+                .map(|elems| elems.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            return Some(Self::Method(method_idx, path));
+        }
+        if let Some(clause_id) = obj.get("SuperTrait").and_then(Value::as_u64) {
+            return Some(Self::SuperTrait(clause_id));
+        }
+        Some(Self::Other)
+    }
+}
+
+impl<'de> Deserialize<'de> for VTableFieldKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Ok(Self::from_json(&value).unwrap_or(Self::Other))
+    }
+}
+
+#[derive(Deserialize)]
+struct VTableSrcRow {
+    #[serde(default)]
+    field_map: Vec<VTableFieldKind>,
+}
+
 /// Origin of a [`TypeDecl`]: the first JSON key or string label. A Closure
 /// keeps `info.kind`, `info.closure_body.id`, and
 /// `info.fn_mut_impl.skip_binder.id`; a Builtin payload is kept only when
@@ -1606,7 +1658,9 @@ pub enum TypeDeclSrc {
     Normal,
     Closure(ClosureSrc),
     Builtin(Option<String>),
-    VTable,
+    VTable {
+        field_map: Vec<VTableFieldKind>,
+    },
     Other(String),
 }
 
@@ -1670,8 +1724,10 @@ impl<'de> serde::de::Visitor<'de> for TypeDeclSrcVisitor {
         let src = match key.as_str() {
             "Closure" => TypeDeclSrc::Closure(map.next_value::<ClosureSrcRow>()?.into_src()),
             "VTable" => {
-                let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                TypeDeclSrc::VTable
+                let row = map.next_value::<VTableSrcRow>()?;
+                TypeDeclSrc::VTable {
+                    field_map: row.field_map,
+                }
             }
             "Builtin" => {
                 #[derive(Deserialize)]
@@ -1883,6 +1939,19 @@ impl VariantLayout {
 }
 
 impl TypeDecl {
+    /// Struct field index matching a Charon `VTableField` JSON value from
+    /// `UnOp::VTableLookup(TypeDeclRef, VTableField)`.
+    pub fn vtable_field_index(&self, target: &Value) -> Option<usize> {
+        let TypeDeclSrc::VTable { field_map } = &self.src else {
+            return None;
+        };
+        let needle = VTableFieldKind::from_json(target)?;
+        if needle == VTableFieldKind::Other {
+            return None;
+        }
+        field_map.iter().position(|entry| entry == &needle)
+    }
+
     /// The parsed [`Self::layout`] entries, parsed once.
     fn layout_entries(&self) -> Option<&[TargetLayout]> {
         self.layout_entries
@@ -7776,7 +7845,24 @@ mod tests {
         );
         assert_eq!(
             parse(serde_json::json!({"VTable": {"ty": 1}})),
-            TypeDeclSrc::VTable
+            TypeDeclSrc::VTable {
+                field_map: Vec::new()
+            }
+        );
+        assert_eq!(
+            parse(serde_json::json!({"VTable": {
+                "field_map": ["Size", "Align", "Drop", {"Method": [0, []]}, {"SuperTrait": 2}, "Future"]
+            }})),
+            TypeDeclSrc::VTable {
+                field_map: vec![
+                    VTableFieldKind::Size,
+                    VTableFieldKind::Align,
+                    VTableFieldKind::Drop,
+                    VTableFieldKind::Method(0, vec![]),
+                    VTableFieldKind::SuperTrait(2),
+                    VTableFieldKind::Other,
+                ]
+            }
         );
         assert_eq!(
             parse(Value::String("AdtConstructor".into())),

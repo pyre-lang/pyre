@@ -41107,6 +41107,64 @@ fn refcount_header_rc_uses_declared_header_name() {
 }
 
 #[test]
+fn refcount_header_supports_alloc_rcs_paths() {
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "rcs::arc::Arc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "NonNull<rcs::arc::ArcInner<??TypeVar#0>>".to_string(),
+        )],
+    );
+    reg.fields.insert(
+        "rcs::arc::ArcInner".to_string(),
+        vec![
+            ("strong".to_string(), "usize".to_string()),
+            ("weak".to_string(), "usize".to_string()),
+            ("data".to_string(), "??TypeVar#0".to_string()),
+        ],
+    );
+    reg.fields.insert(
+        "rcs::rc::Rc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "NonNull<rcs::rc::RcInner<??TypeVar#0>>".to_string(),
+        )],
+    );
+    reg.fields.insert(
+        "rcs::rc::RcInner".to_string(),
+        vec![
+            ("strong".to_string(), "usize".to_string()),
+            ("weak".to_string(), "usize".to_string()),
+            ("value".to_string(), "usize".to_string()),
+        ],
+    );
+    reg.fields.insert(
+        "Payload".to_string(),
+        vec![("value".to_string(), "usize".to_string())],
+    );
+    let arc_handle = super::refcount_header_struct_ptr_lltype(
+        &reg,
+        "rcs::arc::Arc<Payload,alloc::alloc::Global>",
+    )
+    .expect("rcs::arc::Arc handle");
+    let arc_header = super::refcount_header_struct_ptr_lltype(&reg, "rcs::arc::ArcInner<Payload>")
+        .expect("rcs::arc::ArcInner header");
+    assert_eq!(arc_handle, arc_header);
+    let rc_handle =
+        super::refcount_header_struct_ptr_lltype(&reg, "rcs::rc::Rc<usize>").expect("rcs::rc::Rc");
+    let rc_header =
+        super::refcount_header_struct_ptr_lltype(&reg, "rcs::rc::RcInner<usize>").expect("header");
+    assert_eq!(rc_handle, rc_header);
+    assert!(super::is_refcount_header_or_thin_handle_path(
+        "NonNull<rcs::arc::ArcInner<Payload>>"
+    ));
+    assert!(super::is_refcount_header_or_thin_handle_path(
+        "NonNull<rcs::rc::RcInner<usize>>"
+    ));
+}
+
+#[test]
 fn spelling_type_args_keep_return_arrow() {
     assert_eq!(
         super::spelling_type_args("Foo<fn() -> u8>"),

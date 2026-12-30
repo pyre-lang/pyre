@@ -64750,7 +64750,9 @@ fn repeat_vec_lowers_to_alloc_and_set() {
             "{name}: {calls:?}"
         );
         assert!(
-            !calls.iter().any(|(got, _)| got == "from_elem"),
+            !calls
+                .iter()
+                .any(|(got, _)| matches!(got.as_str(), "from_elem" | "from_elem_global")),
             "{name}: {calls:?}"
         );
     }
@@ -74341,9 +74343,14 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         leaf.split("::<").next().unwrap_or(leaf)
     }
     fn is_alloc_sync_impl(path: &str) -> bool {
-        // CallTarget: `sync::Arc::<impl Deref<...>>::deref`.
-        // FunDecl `name_path`: `alloc::sync::<Impl>::deref`.
-        path.contains("sync::Arc") || path.contains("alloc::sync::<Impl>")
+        // CallTarget: `sync::Arc::<impl Deref<...>>::deref` (or
+        // `rcs::arc::Arc::<...>::deref` on Rust nightly-2026-11-25).
+        // FunDecl `name_path`: `alloc::sync::<Impl>::deref` (or
+        // `alloc::rcs::arc::<Impl>::deref`).
+        path.contains("sync::Arc")
+            || path.contains("alloc::sync::<Impl>")
+            || path.contains("rcs::arc::Arc")
+            || path.contains("alloc::rcs::arc::<Impl>")
     }
     fn is_arc_deref(path: &str) -> bool {
         // `<Arc<T> as Deref>::deref` (`core::ops::deref::Deref`).
