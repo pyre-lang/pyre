@@ -467,24 +467,6 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "pyre_interpreter::function::sys_exc_info_code",
         sys_exc_info_code_w_root,
     );
-    // Residual `sys_exc_info_direct_fn` (`function.py` `funccall_valuestack`
-    // JIT-direct helper). Looking inside lifts `OnceLock::get`. Result is
-    // nullable `fn(&mut PyFrame) -> PyObjectRef` (`lltype.py` `nullptr(FUNC)`).
-    analyzer_for(
-        &mut reg,
-        "sys_exc_info_direct_fn",
-        sys_exc_info_direct_fn_pbc,
-    );
-    analyzer_for(
-        &mut reg,
-        "pyre_interpreter.function.sys_exc_info_direct_fn",
-        sys_exc_info_direct_fn_pbc,
-    );
-    analyzer_for(
-        &mut reg,
-        "pyre_interpreter::function::sys_exc_info_direct_fn",
-        sys_exc_info_direct_fn_pbc,
-    );
     // Residual `dummy_family` (`nestedscope.py` `CellFamily` dummy). Looking
     // inside lifts `DUMMY_FAMILY` OnceLock as a FunctionPath. Result is
     // `*const CellFamily` (`lltype.malloc` of a classed T).
@@ -4336,28 +4318,6 @@ fn sys_exc_info_code_w_root(
         false,
         std::collections::BTreeMap::new(),
     )))
-}
-
-/// Residual `sys_exc_info_direct_fn() -> Option<fn(&mut PyFrame) -> PyObjectRef>`
-/// (`function.py` `funccall_valuestack`). Body reads `OnceLock::get`;
-/// looking inside lifts that path as a FunctionPath with no CallRegistry
-/// entry. `dont_look_inside`. Option wrapping does not change FuncType
-/// (`fn_ptr_somevalue_for_spelling` of `Option<fn>`).
-fn sys_exc_info_direct_fn_pbc(
-    bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    if !kwds.is_empty() || !args_s.is_empty() {
-        return Err(AnnotatorError::new(
-            "sys_exc_info_direct_fn() expects no arguments",
-        ));
-    }
-    super::bookkeeper::fn_ptr_somevalue_for_spelling_in(
-        "Option<fn(&mut PyFrame) -> PyObjectRef>",
-        Some(bk.as_ref()),
-    )
-    .ok_or_else(|| AnnotatorError::new("sys_exc_info_direct_fn: fn-pointer spelling"))
 }
 
 /// Residual `dummy_family() -> *const CellFamily` (`nestedscope.py`
@@ -9971,20 +9931,6 @@ mod tests {
         match result {
             SomeValue::Instance(_) => {}
             other => panic!("sys_exc_info_code is Instance(PyObject), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn sys_exc_info_direct_fn_returns_fn_ptr() {
-        let bk = bk();
-        let result = call_builtin(&bk, "sys_exc_info_direct_fn", &[], &no_kwds())
-            .expect("sys_exc_info_direct_fn annotates");
-        match result {
-            SomeValue::Ptr(p) => match &p.ll_ptrtype.TO {
-                crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Func(_) => {}
-                other => panic!("sys_exc_info_direct_fn is FuncType Ptr, got {other:?}"),
-            },
-            other => panic!("sys_exc_info_direct_fn is SomePtr(FuncType), got {other:?}"),
         }
     }
 

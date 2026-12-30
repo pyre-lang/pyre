@@ -22205,10 +22205,10 @@ unsafe fn zip_two_tuple_fast_pyresult(zip_obj: PyObjectRef) -> Option<PyResult> 
 /// exhausted sentinel; it keeps the source list so an in-range
 /// `__setstate__` can revive the iterator.
 ///
-/// The null is the traced result. `list_iter_shortcut_next` raises
+/// The null is the traced result. `item_or_stop_iteration` raises
 /// `OperationError(space.w_StopIteration, space.w_None)` for that null
 /// (`operation_error_stop_iteration` / `W_FastListIterObject.descr_next`).
-unsafe fn list_iter_descr_next(obj: PyObjectRef) -> PyObjectRef {
+pub(crate) unsafe fn list_iter_descr_next(obj: PyObjectRef) -> PyObjectRef {
     // `w_list_iter_item` boxes (`w_int_new` / `w_float_new` / bytes / str)
     // and that malloc can collect. The iterator is born in the nursery
     // (`malloc_fixedsize`), so re-read it after the item fetch.
@@ -24992,25 +24992,15 @@ fn operation_error_stop_iteration() -> PyError {
     )
 }
 
-/// `W_FastListIterObject.descr_next` for `space.next`: a null item is the
-/// exhausted arm, or the allocation that boxes the item failed.
+/// The `raise OperationError(space.w_StopIteration, space.w_None)` arm of an
+/// iterator body that answers null when it is exhausted. The null is a
+/// MemoryError when the allocation that boxes the item failed.
 #[majit_macros::always_inline_try]
-pub(crate) unsafe fn list_iter_shortcut_next(w_obj: PyObjectRef) -> PyResult {
-    let item = list_iter_descr_next(w_obj);
+pub(crate) unsafe fn item_or_stop_iteration(item: PyObjectRef) -> PyResult {
     if item.is_null() {
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        return Err(operation_error_stop_iteration());
-    }
-    Ok(item)
-}
-
-/// The `raise OperationError(space.w_StopIteration, space.w_None)` arm of an
-/// iterator body that answers null when it is exhausted.
-#[majit_macros::always_inline_try]
-pub(crate) unsafe fn item_or_stop_iteration(item: PyObjectRef) -> PyResult {
-    if item.is_null() {
         return Err(operation_error_stop_iteration());
     }
     Ok(item)

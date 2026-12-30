@@ -914,6 +914,45 @@ pub(crate) extern "C" fn getdictvalue_native_word(obj: i64, name: i64) -> i64 {
         .unwrap_or(pyre_object::PY_NULL) as usize as i64
 }
 
+/// Word-ABI residual for `user_function_too_many_error`: `args` is one
+/// length-prefixed object array word.
+#[inline(never)]
+extern "C" fn user_function_too_many_error_word(
+    callable: i64,
+    code: i64,
+    args: i64,
+    methodcall: i64,
+) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::user_function_too_many_error_word");
+    crate::call::user_function_too_many_error(
+        callable as usize as pyre_object::PyObjectRef,
+        unsafe { &*(code as usize as *const crate::CodeObject) },
+        unsafe { majit_ir::helper_fnaddr::object_gcarray_slice(args) },
+        methodcall != 0,
+    )
+    .as_raw() as usize as i64
+}
+
+/// Word-ABI residual for `user_function_missing_error`.
+#[inline(never)]
+extern "C" fn user_function_missing_error_word(
+    callable: i64,
+    code: i64,
+    params: i64,
+    args: i64,
+) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::user_function_missing_error_word");
+    unsafe {
+        crate::call::user_function_missing_error(
+            callable as usize as pyre_object::PyObjectRef,
+            &*(code as usize as *const crate::CodeObject),
+            params as usize as *mut pyre_object::FixedObjectArray,
+            args as usize as *mut pyre_object::FixedObjectArray,
+        )
+    }
+    .as_raw() as usize as i64
+}
+
 /// Word-ABI residual for `finditem_str_named`;
 /// `llmodel.py bh_call_r` passes the `&str` as one rstr STR word.
 #[inline(never)]
@@ -9052,6 +9091,27 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::sys_exc_info_code",
         crate::function::sys_exc_info_code,
     );
+    // `funccall_valuestack` calls `exc_info_direct` for that code object.
+    pa1!(
+        &mut entries,
+        "pyre_interpreter::module::sys::vm::exc_info_direct",
+        "module::sys::vm::exc_info_direct",
+        crate::module::sys::vm::exc_info_direct,
+    );
+    // The error arms of `fill_user_function_args`. The blackhole finishes a
+    // frame of that body only when every call in it has an address.
+    cpa4!(
+        &mut entries,
+        "pyre_interpreter::call::user_function_too_many_error",
+        "call::user_function_too_many_error",
+        user_function_too_many_error_word,
+    );
+    cpa4!(
+        &mut entries,
+        "pyre_interpreter::call::user_function_missing_error",
+        "call::user_function_missing_error",
+        user_function_missing_error_word,
+    );
     // `ExecutionContext._get_topmost_exception` is the loop-bearing cold arm
     // of `ExecutionContext.sys_exc_info` (`pypy/interpreter/executioncontext.py`).
     // PyPy's JitPolicy leaves that graph out of an inline trace because it
@@ -14408,6 +14468,28 @@ mod tests {
             found,
             "SYS_EXC_INFO_CODE getter must be registered at arity 0"
         );
+    }
+
+    /// The driver tracer enters `getattr_impl`, `fill_user_function_args`,
+    /// `funccall_valuestack` and the code name getters only while each cold
+    /// call in them has an address.
+    #[test]
+    fn cold_callees_of_entered_bodies_are_published() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        for path in [
+            "pyre_interpreter::baseobjspace::invoke_instance_getattr_hook",
+            "pyre_interpreter::baseobjspace::getattr_miss_error",
+            "pyre_interpreter::call::user_function_too_many_error",
+            "pyre_interpreter::call::user_function_missing_error",
+            "pyre_interpreter::module::sys::vm::exc_info_direct",
+            "pyre_interpreter::pycode::newtext_code_name",
+            "pyre_interpreter::pycode::newtext_code_qualname",
+        ] {
+            let addr = helper_adapter_by_path()
+                .get(path)
+                .or_else(|| bindings.get(path));
+            assert!(addr.is_some_and(|&addr| addr != 0), "{path} has no address");
+        }
     }
 
     /// The struct-keyed table names each class exactly once, and names

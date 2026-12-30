@@ -1597,7 +1597,8 @@ pub fn register_depth_bump(f: DepthBumpFn) {
 /// `fill_user_function_args` is `_match_signature`'s positional analog;
 /// `methodcall` is the `Arguments.methodcall` field that site reads.
 #[cold]
-fn user_function_too_many_error(
+#[majit_macros::dont_look_inside]
+pub(crate) fn user_function_too_many_error(
     callable: PyObjectRef,
     code_ref: &crate::CodeObject,
     args: &[PyObjectRef],
@@ -1629,6 +1630,47 @@ fn user_function_too_many_error(
     msg.push_str("() ");
     msg.push_str(&body);
     crate::builtins::applevel_binding_error(callable, args, &[], crate::PyError::type_error(msg))
+}
+
+/// `argument.py ArgErrMissing.getmsg` for a user function: `params` holds the
+/// value of each parameter after the default fills, null where a required one
+/// is missing. A missing positional is reported before a missing keyword-only
+/// argument.
+///
+/// # Safety
+/// `params` and `args` must be live argument lists (`alloc_args_array`).
+#[cold]
+#[majit_macros::dont_look_inside]
+pub(crate) unsafe fn user_function_missing_error(
+    callable: PyObjectRef,
+    code_ref: &crate::CodeObject,
+    params: *mut pyre_object::FixedObjectArray,
+    args: *mut pyre_object::FixedObjectArray,
+) -> crate::PyError {
+    let nparams = code_ref.arg_count as usize;
+    let missing_in = |slots: std::ops::Range<usize>| -> Vec<&str> {
+        slots
+            .filter(|&slot| unsafe { (*params).as_slice() }[slot].is_null())
+            .map(|slot| code_ref.varnames[slot].as_str())
+            .collect()
+    };
+    let missing_positional = missing_in(0..nparams);
+    let positional = !missing_positional.is_empty();
+    let missing = if positional {
+        missing_positional
+    } else {
+        missing_in(nparams..nparams + code_ref.kwonlyarg_count as usize)
+    };
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[callable, args as PyObjectRef]);
+    let fname = unsafe { crate::function_get_qualname(roots.get(base)) };
+    let err = crate::PyError::type_error(format_missing_err(&fname, &missing, positional));
+    crate::builtins::applevel_binding_error(
+        roots.get(base),
+        unsafe { (*(roots.get(base + 1) as *mut pyre_object::FixedObjectArray)).as_slice() },
+        &[],
+        err,
+    )
 }
 
 /// Fill positional defaults, kw-only defaults, and pack varargs for a
@@ -1803,39 +1845,27 @@ pub fn fill_user_function_args(
     }
 
     // argument.py:302-338 — missing-required after defaults fill.
-    let mut missing_positional: Vec<&str> = Vec::new();
-    for i in 0..nparams {
+    let mut missing = false;
+    for i in 0..total_params {
         if roots.get(param_slots[i]).is_null() {
-            missing_positional.push(code_ref.varnames[i].as_str());
+            missing = true;
+            break;
         }
     }
-    let mut missing_kwonly: Vec<&str> = Vec::new();
-    for ki in 0..nkwonly {
-        let slot = nparams + ki;
-        if roots.get(param_slots[slot]).is_null() {
-            missing_kwonly.push(code_ref.varnames[slot].as_str());
-        }
-    }
-    if !missing_positional.is_empty() || !missing_kwonly.is_empty() {
-        let (missing, positional) = if !missing_positional.is_empty() {
-            (missing_positional.as_slice(), true)
-        } else {
-            (missing_kwonly.as_slice(), false)
-        };
+    if missing {
         let live = crate::argument::alloc_args_array(nargs)?;
         let live = roots.pin_root(live as PyObjectRef) as *mut pyre_object::FixedObjectArray;
         for i in 0..nargs {
             unsafe { (*live).set_ref(i, roots.get(args_base + i)) }
         }
-        // The error is a GC object: build it after the last allocation here.
-        let fname = unsafe { crate::function_get_qualname(roots.get(header_base)) };
-        let err = crate::PyError::type_error(format_missing_err(&fname, missing, positional));
-        return Err(crate::builtins::applevel_binding_error(
-            roots.get(header_base),
-            unsafe { (*live).as_slice() },
-            &[],
-            err,
-        ));
+        let params = crate::argument::alloc_args_array(total_params)?;
+        let params = roots.pin_root(params as PyObjectRef) as *mut pyre_object::FixedObjectArray;
+        for i in 0..total_params {
+            unsafe { (*params).set_ref(i, roots.get(param_slots[i])) }
+        }
+        return Err(unsafe {
+            user_function_missing_error(roots.get(header_base), code_ref, params, live)
+        });
     }
 
     // Append positional overflow AFTER kwonly slots so `pack_varargs` sees

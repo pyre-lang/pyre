@@ -1197,7 +1197,7 @@ macro_rules! special_method_shortcuts {
 
                 pub static VTABLE: crate::typedef::RootShortcuts = crate::typedef::RootShortcuts {
                     super_: pyre_object::pyobject::SpecialMethodShortcuts {
-                        source_typedef: &$ty,
+                        rpy_cls: &$ty,
                     },
                     shortcut_next,
                 };
@@ -1208,7 +1208,7 @@ macro_rules! special_method_shortcuts {
 
         /// `TypeDef._install_shortcuts` of every class above.
         pub fn install_shortcuts() {
-            $(pyre_object::pyobject::set_shortcuts(&$ty, &shortcuts::$module::VTABLE.super_);)*
+            $(pyre_object::pyobject::install_shortcuts(&shortcuts::$module::VTABLE.super_);)*
         }
 
         /// Every method of every class table, with the path of its source
@@ -1227,7 +1227,7 @@ macro_rules! special_method_shortcuts {
 }
 
 special_method_shortcuts! {
-    list_iter: pyre_object::LIST_ITER_TYPE => |w_obj| crate::baseobjspace::list_iter_shortcut_next(w_obj);
+    list_iter: pyre_object::LIST_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(crate::baseobjspace::list_iter_descr_next(w_obj));
     list_reverse_iter: pyre_object::LIST_REVERSE_ITER_TYPE => |w_obj| crate::baseobjspace::reverse_seq_iter_descr_next(w_obj);
     tuple_iter: pyre_object::TUPLE_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(crate::baseobjspace::tuple_iter_descr_next(w_obj));
     str_iter: pyre_object::iterobject::STR_ITER_TYPE => |w_obj| crate::baseobjspace::fast_unicode_iter_descr_next(w_obj);

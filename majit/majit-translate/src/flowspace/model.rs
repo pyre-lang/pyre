@@ -3251,22 +3251,12 @@ impl HostEnv {
             "sys_exc_info_code",
             HostObject::new_builtin_callable("sys_exc_info_code"),
         );
-        function_mod.module_set(
-            "sys_exc_info_direct_fn",
-            HostObject::new_builtin_callable("sys_exc_info_direct_fn"),
-        );
         let function_stripped = HostObject::new_module("function");
         function_stripped.module_set(
             "sys_exc_info_code",
             function_mod
                 .module_get("sys_exc_info_code")
                 .expect("sys_exc_info_code bound above"),
-        );
-        function_stripped.module_set(
-            "sys_exc_info_direct_fn",
-            function_mod
-                .module_get("sys_exc_info_direct_fn")
-                .expect("sys_exc_info_direct_fn bound above"),
         );
         let nestedscope = HostObject::new_module("pyre_object.nestedscope");
         nestedscope.module_set(
@@ -9523,18 +9513,6 @@ mod tests {
             let host = host_env_callable(&segs)
                 .unwrap_or_else(|| panic!("{segments:?} resolves in HOST_ENV"));
             assert_eq!(host.qualname(), "sys_exc_info_code");
-        }
-        for segments in [
-            vec!["pyre_interpreter", "function", "sys_exc_info_direct_fn"],
-            vec!["function", "sys_exc_info_direct_fn"],
-        ] {
-            let segs = segments
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect::<Vec<_>>();
-            let host = host_env_callable(&segs)
-                .unwrap_or_else(|| panic!("{segments:?} resolves in HOST_ENV"));
-            assert_eq!(host.qualname(), "sys_exc_info_direct_fn");
         }
         for segments in [
             vec!["pyre_object", "nestedscope", "dummy_family"],

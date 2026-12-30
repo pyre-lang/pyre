@@ -2280,7 +2280,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // sys.exc_info() → (type, value, traceback)
     //
     // Tuple construction is shared with `exc_info_direct` (the JIT fast-path
-    // entry registered below), so the regular call path and the JIT bypass
+    // entry), so the regular call path and the JIT bypass
     // observe the same value.  The `BuiltinCode.func` is the named
     // `__majit_wrap_exc_info` rather than a closure so the tracer can descend
     // into it.
@@ -2292,7 +2292,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // (function.py:146-150). The builtin code pointer lives on the
     // `BuiltinCode` object backing `exc_info_fn`; `getcode` returns it.
     let exc_info_code = unsafe { crate::getcode(roots.get(exc_info_fn_slot)) };
-    crate::function::register_sys_exc_info_path(exc_info_code, exc_info_direct);
+    crate::function::register_sys_exc_info_code(exc_info_code);
     // sys.flags — pypy/module/sys/app.py `class sysflags` with
     // `__metaclass__ = structseqtype`: an immutable tuple subclass whose
     // first `n_sequence_fields` entries are also indexable, so

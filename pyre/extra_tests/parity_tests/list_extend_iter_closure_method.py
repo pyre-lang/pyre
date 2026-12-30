@@ -57,4 +57,50 @@ for cls, error in ((NoArguments, TypeError), (NoGetter, AttributeError)):
                 pass
             else:
                 assert False, "no error"
+
+
+# The same errors when the class changes while the drain runs, at each step
+# around the one that is traced. The new `__next__` is the first function made
+# from its code object, so its name strings are made there too: every round
+# compiles the source again.
+source = """
+class Changing:
+    i = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.i += 1
+        if self.i == at:
+            Changing.__next__ = NEXT
+        if self.i > 4000:
+            raise StopIteration
+        return self.i
+"""
+for new_next, message in (
+    ("lambda: 1", "takes 0 positional arguments but 1 was given"),
+    ("lambda self, a: 1", "missing 1 required positional argument: 'a'"),
+):
+    for at in range(1034, 1047):
+        namespace = {"at": at}
+        exec(source.replace("NEXT", new_next), namespace)
+        try:
+            list(namespace["Changing"]())
+        except TypeError as e:
+            assert str(e) == "Changing.__next__.<locals>.<lambda>() " + message, str(e)
+        else:
+            assert False, at
+
+
+# A set drained from bytes: the item of the iterator is read through a function
+# pointer that has no address while the drain is traced.
+def union(items):
+    for _ in range(6000):
+        result = {1, 2}.union(items)
+    return result
+
+
+for items in (b"ab", bytearray(b"ab")):
+    assert union(items) == {1, 2, 97, 98}
 print("OK")

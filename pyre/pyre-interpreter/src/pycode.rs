@@ -993,6 +993,26 @@ pub unsafe fn w_code_firstlineno_raw(w_code: PyObjectRef) -> i32 {
     unsafe { (*(w_code as *const PyCode)).co_firstlineno_raw }
 }
 
+/// `space.newtext` of the compiler's qualified name. The field is a Rust
+/// `String` header, not an rstr `STR`, so a traced caller hands over the code
+/// body and leaves the read of the bytes to this call.
+///
+/// # Safety
+/// `code_ptr` must point at a live `CodeObject`.
+#[majit_macros::dont_look_inside]
+pub(crate) unsafe fn newtext_code_qualname(code_ptr: *const crate::CodeObject) -> PyObjectRef {
+    w_str_new(unsafe { &(*code_ptr).qualname })
+}
+
+/// The `co_name` counterpart of [`newtext_code_qualname`].
+///
+/// # Safety
+/// `code_ptr` must point at a live `CodeObject`.
+#[majit_macros::dont_look_inside]
+pub(crate) unsafe fn newtext_code_name(code_ptr: *const crate::CodeObject) -> PyObjectRef {
+    w_str_new(unsafe { &(*code_ptr).obj_name })
+}
+
 /// `pycode.py self.co_qualname = qualname` — the shared wrapped qualified
 /// name, realized on first demand and retained on the code object.
 ///
@@ -1018,10 +1038,10 @@ pub unsafe fn w_code_qualname_obj(w_code: PyObjectRef) -> PyObjectRef {
         if code_ptr.is_null() {
             return pyre_object::PY_NULL;
         }
-        // `w_str_new` is a collection point. RPython keeps the live `self`
+        // `newtext` is a collection point. RPython keeps the live `self`
         // reference in the shadow stack across it; reload the possibly moved
         // wrapper before publishing the cache field.
-        let w_qualname = w_str_new(&(*code_ptr).qualname);
+        let w_qualname = newtext_code_qualname(code_ptr as *const crate::CodeObject);
         let published = publish_code_slot_store_rooting(roots.get(code_slot), &[w_qualname]);
         let w_qualname = published.get(0);
         (*(published.owner() as *mut PyCode)).w_qualname = w_qualname;
@@ -1055,10 +1075,10 @@ pub unsafe fn w_code_name_obj(w_code: PyObjectRef) -> PyObjectRef {
         if code_ptr.is_null() {
             return pyre_object::PY_NULL;
         }
-        // `w_str_new` is a collection point. RPython keeps the live `self`
+        // `newtext` is a collection point. RPython keeps the live `self`
         // reference in the shadow stack across it; reload the possibly moved
         // wrapper before publishing the cache field.
-        let w_name = w_str_new(&(*code_ptr).obj_name);
+        let w_name = newtext_code_name(code_ptr as *const crate::CodeObject);
         let published = publish_code_slot_store_rooting(roots.get(code_slot), &[w_name]);
         let w_name = published.get(0);
         (*(published.owner() as *mut PyCode)).w_name = w_name;
