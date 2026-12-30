@@ -6148,10 +6148,12 @@ mod tests {
     /// once `return_trace` has run, and `finally: leave(self, w_exitvalue,
     /// got_exception)`. The try body is inline in
     /// `eval_frame_plain_with_resume`, so `got_exception` is one int
-    /// register: every `ExecutionContext::leave` call takes it. A path that
-    /// does not run `return_trace` passes `1`, and `0` comes only from a path
-    /// that does. The test follows the jumps, because `constfold.py` puts the
-    /// constants on the links and the order of the blocks says nothing.
+    /// register: every `ExecutionContext::leave` call takes it. A path passes
+    /// `0` if `err` is `None` after `return_trace`, and `1` otherwise; it is
+    /// never `None` when `return_trace` raised. The test follows the jumps,
+    /// because `constfold.py` puts the constants on the links and the order
+    /// of the blocks says nothing. `err` is what a path tests last before
+    /// `return_trace`, and is followed from there to its next test.
     ///
     /// `ExecutionContext.leave` has no `@jit.dont_look_inside`;
     /// `policy.look_inside_graph` looks inside it, so the call is an
@@ -6338,62 +6340,228 @@ mod tests {
         );
         let by_pc: std::collections::HashMap<usize, &ResolvedOp> =
             ops.iter().map(|op| (op.decoded.pc, op)).collect();
-        // The values of `got_exception` that reach a `leave` call; `None` is
-        // a value other than a constant.
-        let values_at_leave = |through_return_trace: bool| {
-            let mut values = std::collections::BTreeSet::new();
-            let mut seen = std::collections::HashSet::new();
-            let mut work = vec![(0usize, None::<i64>)];
-            while let Some((pc, mut value)) = work.pop() {
-                if pc >= jc.code.len() || !seen.insert((pc, value)) {
-                    continue;
+        let by_pc_callee = |pc: usize| {
+            let i = ops.iter().position(|op| op.decoded.pc == pc)?;
+            callee_path(i)
+        };
+        let n_r = jc.c_num_regs_r;
+        // Whether a ref operand is null, as far as the path knows it.
+        let is_null = |nulls: &std::collections::BTreeMap<u8, bool>, op: &ResolvedOp| {
+            let Some(ResolvedOperand::RefReg { reg, .. }) = op.operands.first() else {
+                return None;
+            };
+            match reg.checked_sub(n_r) {
+                Some(slot) => jc
+                    .constants_r
+                    .get(slot as usize)
+                    .map(|slot| slot.get() == 0),
+                None => nulls.get(reg).copied(),
+            }
+        };
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct State {
+            // `None` is a value other than a constant.
+            got_exception: Option<i64>,
+            nulls: std::collections::BTreeMap<u8, bool>,
+            returned: bool,
+            return_trace_raised: bool,
+            // The ref register that the last null test read.
+            tested: Option<u8>,
+            // The registers with `err`, and with a box that `err` was stored
+            // into, from `return_trace` on; and whether `err` is `None`.
+            err: std::collections::BTreeSet<u8>,
+            err_boxes: std::collections::BTreeSet<u8>,
+            err_is_none: Option<bool>,
+            // The outcome of `err.is_none()` after `return_trace`.
+            completed: Option<bool>,
+        }
+        let mut at_leave = std::collections::BTreeSet::new();
+        let mut seen = std::collections::HashSet::new();
+        let start = State {
+            got_exception: None,
+            nulls: Default::default(),
+            returned: false,
+            return_trace_raised: false,
+            tested: None,
+            err: Default::default(),
+            err_boxes: Default::default(),
+            err_is_none: None,
+            completed: None,
+        };
+        let mut work = vec![(0usize, start)];
+        while let Some((pc, state)) = work.pop() {
+            if pc >= jc.code.len() || !seen.insert((pc, state.clone())) {
+                continue;
+            }
+            if leave_sites.iter().any(|(site, ..)| *site == pc) {
+                assert!(
+                    !state.returned || state.completed.is_some(),
+                    "a path from return_trace to leave at {pc} does not test err"
+                );
+                at_leave.insert((
+                    state.return_trace_raised,
+                    state.completed == Some(true),
+                    state.got_exception,
+                ));
+                continue;
+            }
+            let op = by_pc[&pc];
+            let opname = op.decoded.opname;
+            let is_return_trace = return_trace_sites.contains(&pc);
+            // `handle_exception_in_frame`: the result is not written.
+            if !matches!(opname, "live" | "catch_exception" | "goto")
+                && let Some(handler) = landing_catch_handler_pc(&jc.code, op.decoded.next_pc)
+                    .expect("a whole catch_exception")
+            {
+                let mut raised = state.clone();
+                if is_return_trace {
+                    raised.returned = true;
+                    raised.return_trace_raised = true;
+                    // `err = Some(rt_err)`, once the handler has made it.
+                    raised.err_is_none = Some(false);
                 }
-                if !through_return_trace && return_trace_sites.contains(&pc) {
-                    continue;
-                }
-                if leave_sites.iter().any(|(site, ..)| *site == pc) {
-                    values.insert(value);
-                }
-                let op = by_pc[&pc];
-                if matches!(op.result, Some(ResolvedResult::Int { reg }) if reg == got_exception) {
-                    value = (op.decoded.opname == "int_copy")
+                work.push((handler, raised));
+            }
+            let mut next = state;
+            if is_return_trace {
+                next.returned = true;
+                next.err.extend(next.tested);
+                next.err_is_none = next.tested.and_then(|reg| next.nulls.get(&reg).copied());
+            }
+            match op.result {
+                Some(ResolvedResult::Int { reg }) if reg == got_exception => {
+                    next.got_exception = (opname == "int_copy")
                         .then(|| op.operands.first().and_then(int_const))
                         .flatten();
                 }
+                Some(ResolvedResult::Ref { reg }) => {
+                    let source = match op.operands.first() {
+                        Some(ResolvedOperand::RefReg { reg, .. }) => Some(*reg),
+                        _ => None,
+                    };
+                    let is_in = |regs: &std::collections::BTreeSet<u8>| {
+                        source.is_some_and(|reg| regs.contains(&reg))
+                    };
+                    // It returns a `PyError`, not an `Option`.
+                    let is_new_error = by_pc_callee(pc)
+                        .is_some_and(|path| path.ends_with("PyError::from_exc_object"));
+                    let is_copy = opname == "ref_copy";
+                    let is_err = match opname {
+                        "ref_copy" => {
+                            // A folded `err` is the constant `None`.
+                            let is_constant = source.is_some_and(|reg| reg >= n_r);
+                            is_in(&next.err)
+                                || is_constant
+                                    && next.err_is_none == Some(true)
+                                    && is_null(&next.nulls, op) == Some(true)
+                        }
+                        "getfield_gc_r" | "getfield_gc_r_pure" => is_in(&next.err_boxes),
+                        _ => is_new_error && next.return_trace_raised,
+                    };
+                    let is_err_box = is_copy && is_in(&next.err_boxes);
+                    let null = match opname {
+                        _ if is_err => next.err_is_none,
+                        "ref_copy" => is_null(&next.nulls, op),
+                        "new" => Some(false),
+                        _ => is_new_error.then_some(false),
+                    };
+                    for (regs, holds) in
+                        [(&mut next.err, is_err), (&mut next.err_boxes, is_err_box)]
+                    {
+                        if holds {
+                            regs.insert(reg);
+                        } else {
+                            regs.remove(&reg);
+                        }
+                    }
+                    match null {
+                        Some(null) => next.nulls.insert(reg, null),
+                        None => next.nulls.remove(&reg),
+                    };
+                }
+                _ => {}
+            }
+            if let (
+                "setfield_gc_r",
+                [
+                    ResolvedOperand::RefReg { reg: base, .. },
+                    ResolvedOperand::RefReg { reg: value, .. },
+                    ..,
+                ],
+            ) = (opname, &op.operands[..])
+                && next.err.contains(value)
+            {
+                next.err_boxes.insert(*base);
+            }
+            if let "goto_if_not_ptr_iszero" | "goto_if_not_ptr_nonzero" = opname {
+                let [
+                    ResolvedOperand::RefReg { reg, .. },
+                    ResolvedOperand::Label { target },
+                ] = op.operands[..]
+                else {
+                    panic!("operands of {:?}", op.decoded);
+                };
+                let known = is_null(&next.nulls, op);
+                for null in [false, true] {
+                    if known.is_some_and(|known| known != null) {
+                        continue;
+                    }
+                    let mut branch = next.clone();
+                    branch.nulls.insert(reg, null);
+                    if !branch.returned {
+                        branch.tested = Some(reg);
+                    } else if branch.err.contains(&reg) && branch.completed.is_none() {
+                        branch.completed = Some(null);
+                    }
+                    let falls_through = null == (opname == "goto_if_not_ptr_iszero");
+                    let to = if falls_through {
+                        op.decoded.next_pc
+                    } else {
+                        target
+                    };
+                    work.push((to, branch));
+                }
+                continue;
+            }
+            // `bhimpl_catch_exception` does nothing.
+            if opname != "catch_exception" {
                 for operand in &op.operands {
                     if let ResolvedOperand::Label { target } = operand {
-                        work.push((*target, value));
-                    }
-                }
-                match op.decoded.opname {
-                    "goto" | "int_return" | "ref_return" | "float_return" | "void_return"
-                    | "abort" | "abort_permanent" => {}
-                    "raise" | "reraise" => {
-                        let handler = landing_catch_handler_pc(&jc.code, op.decoded.next_pc)
-                            .expect("a whole catch_exception");
-                        work.extend(handler.map(|handler| (handler, value)));
-                    }
-                    opname => {
-                        if opname == "switch" {
-                            let arms = switch_resume_arm_targets(&jc.code, &op.decoded)
-                                .expect("the arms of a switch");
-                            work.extend(arms.into_iter().map(|arm| (arm, value)));
-                        }
-                        work.push((op.decoded.next_pc, value));
+                        work.push((*target, next.clone()));
                     }
                 }
             }
-            values
-        };
+            if opname == "switch" {
+                let arms =
+                    switch_resume_arm_targets(&jc.code, &op.decoded).expect("the arms of a switch");
+                work.extend(arms.into_iter().map(|arm| (arm, next.clone())));
+            }
+            if !matches!(
+                opname,
+                "goto"
+                    | "int_return"
+                    | "ref_return"
+                    | "float_return"
+                    | "void_return"
+                    | "raise"
+                    | "reraise"
+                    | "unreachable"
+                    | "abort"
+                    | "abort_permanent"
+            ) {
+                work.push((op.decoded.next_pc, next));
+            }
+        }
         assert_eq!(
-            values_at_leave(false),
-            [Some(1)].into(),
-            "a path without return_trace must pass got_exception = 1; sites={leave_sites:?}"
-        );
-        assert_eq!(
-            values_at_leave(true),
-            [Some(0), Some(1)].into(),
-            "return_trace clears got_exception on the normal path only; sites={leave_sites:?}"
+            at_leave,
+            [
+                (false, false, Some(1)),
+                (false, true, Some(0)),
+                (true, false, Some(1)),
+            ]
+            .into(),
+            "(return_trace raised, err is None after it, got_exception) at the leave calls; \
+             sites={leave_sites:?}"
         );
     }
 

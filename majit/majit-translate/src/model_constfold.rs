@@ -23,26 +23,60 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::codewriter::call::array_of_lltype_identity_for;
 use crate::flowspace::model::{ConstValue, Constant, Variable};
 use crate::inline::op_variable_refs;
 use crate::model::{
     Block, BlockId, ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, SpaceOperation,
-    ValueType,
+    ValueType, overflowerror_exitcase,
 };
 use crate::model_ssa::{is_ssi, iterblocks_of_all_entries, iterlinks_of_all_entries, ssa_to_ssi};
+use crate::rlib::rarithmetic::rint_new;
 use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 use crate::translator::rtyper::lltypesystem::opimpl::get_op_impl;
 
 /// The Variables that are a `Constant` to upstream, with their values.
 type KnownConstants = HashMap<Variable, ConstValue>;
 
-/// The constants a switch or an integer operation can be decided by.
-fn foldable(value: &ConstValue) -> Option<ConstValue> {
-    matches!(
-        value,
-        ConstValue::Bool(_) | ConstValue::Int(_) | ConstValue::UInt(_)
-    )
-    .then(|| value.clone())
+/// The constants a switch or an integer operation can be decided by: those that
+/// [`constant_op`] defines.  It has no operation for one of another integer
+/// type, which would become a word in the block it is defined in.
+fn foldable(c: &Constant) -> Option<ConstValue> {
+    foldable_for(c, crate::layout::target_signed_size())
+}
+
+/// `lltype.SignedLongLong is lltype.Signed` when `Signed` has 8 bytes.
+fn foldable_for(c: &Constant, signed_size: usize) -> Option<ConstValue> {
+    let defined = defined_type(&c.value)?;
+    let is_defined = c.concretetype.as_ref().is_none_or(|concretetype| {
+        array_of_lltype_identity_for(concretetype, signed_size) == defined
+    });
+    is_defined.then(|| c.value.clone())
+}
+
+/// The type that the rtyper's adapter reads from the operation of
+/// [`constant_op`].
+fn defined_type(value: &ConstValue) -> Option<LowLevelType> {
+    match value {
+        ConstValue::Bool(_) => Some(LowLevelType::Bool),
+        ConstValue::Int(_) => Some(LowLevelType::Signed),
+        ConstValue::UInt(_) => Some(LowLevelType::Unsigned),
+        _ => None,
+    }
+}
+
+/// How the case of a switch on a variable of type `concretetype` is held.
+fn foldable_type(concretetype: &LowLevelType) -> Option<ValueType> {
+    match concretetype {
+        LowLevelType::Bool => Some(ValueType::Bool),
+        LowLevelType::Signed | LowLevelType::SignedLongLong => Some(ValueType::Int),
+        LowLevelType::Unsigned | LowLevelType::UnsignedLongLong => Some(ValueType::Unsigned),
+        LowLevelType::Number(n) if n._type.bits <= 64 => Some(match n._type.sign {
+            true => ValueType::Int,
+            false => ValueType::Unsigned,
+        }),
+        _ => None,
+    }
 }
 
 /// The operation that defines a constant operand.
@@ -55,16 +89,17 @@ fn constant_op(value: &ConstValue) -> OpKind {
     }
 }
 
-/// `Constant(value, concretetype)`, as the operation of [`constant_op`] is
-/// read by the rtyper's adapter.
-fn constant_arg(value: &ConstValue) -> LinkArg {
-    let concretetype = match value {
-        ConstValue::Bool(_) => LowLevelType::Bool,
-        ConstValue::Int(_) => LowLevelType::Signed,
-        ConstValue::UInt(_) => LowLevelType::Unsigned,
-        _ => unreachable!("not a foldable constant: {value:?}"),
+/// `Constant(value, v.concretetype)`, or None if that type has no such value.
+/// Before the rtyper sets the type of `v`, it is [`defined_type`].
+fn constant_arg(v: &Variable, value: &ConstValue) -> Option<LinkArg> {
+    let concretetype = v.concretetype().or_else(|| defined_type(value))?;
+    let value = match &concretetype {
+        LowLevelType::Number(n) => rint_new(n._type, value.python_int_eq_key()?).ok()?,
+        _ => value.clone(),
     };
-    LinkArg::from(Constant::with_concretetype(value.clone(), concretetype))
+    concretetype
+        .contains_value(&value)
+        .then(|| LinkArg::from(Constant::with_concretetype(value, concretetype)))
 }
 
 /// The constant that `arg` is, if it is one.
@@ -74,7 +109,7 @@ fn constant_arg(value: &ConstValue) -> LinkArg {
 )]
 fn constant_of(arg: &LinkArg, known: &KnownConstants) -> Option<ConstValue> {
     match arg {
-        LinkArg::Const(c) => foldable(&c.value),
+        LinkArg::Const(c) => foldable(c),
         LinkArg::Value(v) => known.get(v).cloned(),
     }
 }
@@ -217,8 +252,9 @@ fn fold_ovf_op(
 }
 
 /// The exit that an `_ovf` operation with this outcome takes, if `block` has
-/// the exits of one.  The exception is not raised then, so the exit cannot be
-/// taken if it passes on `last_exception` or `last_exc_value`.
+/// the exits of one.  The exception is not raised then, so an exit that passes
+/// on `last_exception` or `last_exc_value` is kept: taking it would leave a
+/// link that reads an undefined Variable.
 fn exit_for_ovf(block: &Block, folded: &FoldedOvf) -> Option<usize> {
     let [normal, overflow] = block.exits.as_slice() else {
         return None;
@@ -232,15 +268,16 @@ fn exit_for_ovf(block: &Block, folded: &FoldedOvf) -> Option<usize> {
     match folded {
         FoldedOvf::Result(_) => normal.exitcase.is_none().then_some(0),
         FoldedOvf::AlwaysOverflows => {
+            assert_eq!(overflow.exitcase, Some(overflowerror_exitcase()));
             let mut args = overflow.args.iter().filter_map(LinkArg::as_variable);
             (!args.any(is_exception)).then_some(1)
         }
     }
 }
 
-/// `vexit.concretetype`, from the operation that defines `vexit` or from what
-/// all links into `block` pass for it.  None if it is not a type of a foldable
-/// constant.
+/// `vexit.concretetype`.  Before the rtyper sets it, the type is that of the
+/// operation that defines `vexit`, or of what all links into `block` pass for
+/// it.  None if it is not a type of a foldable constant.
 fn exitswitch_type(
     graph: &FunctionGraph,
     entries: &[Vec<(BlockId, usize)>],
@@ -260,6 +297,7 @@ fn exitswitch_type(
             .iter()
             .find(|op| op.result.as_ref() == Some(&v));
         let ty = match defined.map(|op| &op.kind) {
+            _ if v.has_concretetype() => foldable_type(&v.concretetype()?)?,
             Some(OpKind::UnaryOp { op, .. }) if op == "bool" => ValueType::Bool,
             Some(OpKind::BinOp { op, .. })
                 if matches!(op.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "is_") =>
@@ -290,7 +328,7 @@ fn exitswitch_type(
                     match &graph.block(source).exits[exit].args[slot] {
                         LinkArg::Value(passed) => pending.push((source, passed.clone())),
                         LinkArg::Const(c) => {
-                            let ty = match foldable(&c.value)? {
+                            let ty = match foldable(c)? {
                                 ConstValue::Bool(_) => ValueType::Bool,
                                 ConstValue::UInt(_) => ValueType::Unsigned,
                                 _ => ValueType::Int,
@@ -333,13 +371,12 @@ fn exitcase_constant(link: &Link, ty: Option<&ValueType>) -> Option<ConstValue> 
     }
 }
 
-/// `mkentrymap`: the links into every block.
+/// `mkentrymap`: the reachable links into every block.
 fn entry_links(graph: &FunctionGraph) -> Vec<Vec<(BlockId, usize)>> {
     let mut entries = vec![Vec::new(); graph.blocks.len()];
-    for block in &graph.blocks {
-        for (exit, link) in block.exits.iter().enumerate() {
-            entries[link.target.0].push((block.id, exit));
-        }
+    for (source, exit) in iterlinks_of_all_entries(graph) {
+        let target = graph.block(source).exits[exit].target;
+        entries[target.0].push((source, exit));
     }
     entries
 }
@@ -356,14 +393,7 @@ fn fold_block(
     block: BlockId,
     constants: &mut Vec<Variable>,
 ) {
-    let block = graph.block_mut(block);
-    let mut operations = block.operations.as_mut_slice();
-    if matches!(block.exitswitch, Some(ExitSwitch::LastException))
-        && let [before @ .., _raising] = operations
-    {
-        operations = before;
-    }
-    for op in operations {
+    for op in &mut graph.block_mut(block).operations {
         if let Some(result) = &op.result
             && !known.contains_key(result)
             && let Some(value) = fold_op(&op.kind, |v| known.get(v).cloned())
@@ -380,7 +410,9 @@ fn fold_block(
 
 /// The end of `constant_fold_block`: `[constants.get(v, v) for v in link.args]`
 /// for the exits of `block`.  A constant that nothing reads then is not an
-/// operand of the block, so its operation goes.
+/// operand of the block, so its operation goes.  The last operation of a block
+/// with exception exits stays until [`fold_exits`] has taken them off: the one
+/// before it does not raise into them.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -398,8 +430,9 @@ fn pass_constants(
     for arg in block.exits.iter_mut().flat_map(|link| &mut link.args) {
         if let LinkArg::Value(v) = arg
             && constants.contains(v)
+            && let Some(constant) = constant_arg(v, &known[v])
         {
-            *arg = constant_arg(&known[v]);
+            *arg = constant;
         }
     }
     let mut read: HashSet<Variable> = block
@@ -411,6 +444,11 @@ fn pass_constants(
     read.extend(passed.filter_map(LinkArg::as_variable).cloned());
     if let Some(ExitSwitch::Value(vexit)) = &block.exitswitch {
         read.insert(vexit.clone());
+    }
+    if matches!(block.exitswitch, Some(ExitSwitch::LastException))
+        && let Some(raising) = block.operations.last()
+    {
+        read.extend(raising.result.clone());
     }
     block.operations.retain(|op| match &op.result {
         Some(result) => read.contains(result) || !known.contains_key(result),
@@ -496,7 +534,8 @@ fn known_constants(graph: &FunctionGraph) -> KnownConstants {
                 constant_of(arg, &known).or_else(|| match &graph.block(source).exitswitch {
                     Some(ExitSwitch::Value(vexit)) if arg.as_variable() == Some(vexit) => {
                         let ty = exitswitch_type(graph, &entries, source, vexit);
-                        exitcase_constant(link, ty.as_ref())
+                        let constant = constant_arg(vexit, &exitcase_constant(link, ty.as_ref())?)?;
+                        constant_of(&constant, &known)
                     }
                     _ => None,
                 })
@@ -546,12 +585,14 @@ fn constant_diffuse(graph: &mut FunctionGraph, known: &mut KnownConstants) -> bo
             continue;
         };
         for link in &mut block.exits {
-            let Some(value) = exitcase_constant(link, ty.as_ref()) else {
+            let constant =
+                exitcase_constant(link, ty.as_ref()).and_then(|value| constant_arg(vexit, &value));
+            let Some(constant) = constant else {
                 continue;
             };
             for arg in &mut link.args {
                 if arg.as_variable() == Some(vexit) {
-                    *arg = constant_arg(&value);
+                    *arg = constant.clone();
                     found = true;
                 }
             }
@@ -718,6 +759,30 @@ fn fold_ovf_exit(
     true
 }
 
+/// The normal exit of `block`, if its last operation is `folded`: that one
+/// raises nothing then, and `RPythonTyper.specialize_block` keeps `exits[0]`
+/// of such a block.
+fn exit_for_folded(block: &Block) -> Option<usize> {
+    let normal = block.exits.first()?;
+    normal.exitcase.is_none().then_some(0)
+}
+
+/// An operation that ended `block` and could raise is folded.
+fn fold_raising_exit(graph: &mut FunctionGraph, block: BlockId, constants: &[Variable]) -> bool {
+    let block = graph.block_mut(block);
+    let raising = block.operations.last().and_then(|op| op.result.as_ref());
+    if !matches!(block.exitswitch, Some(ExitSwitch::LastException))
+        || !raising.is_some_and(|result| constants.contains(result))
+    {
+        return false;
+    }
+    let exit = exit_for_folded(block);
+    if let Some(exit) = exit {
+        close_with_exit(block, exit);
+    }
+    exit.is_some()
+}
+
 /// The exits of `block` once its operations are folded.
 #[expect(
     clippy::mutable_key_type,
@@ -729,7 +794,9 @@ fn fold_exits(
     block: BlockId,
     constants: &mut Vec<Variable>,
 ) -> bool {
-    let folded = fold_switch(graph, known, block) || fold_ovf_exit(graph, known, block, constants);
+    let folded = fold_switch(graph, known, block)
+        || fold_raising_exit(graph, block, constants)
+        || fold_ovf_exit(graph, known, block, constants);
     if folded {
         pass_constants(graph, known, block, constants);
     }
@@ -740,7 +807,8 @@ fn fold_exits(
 enum FoldedLink {
     /// `rewire_link_for_known_exitswitch`: `link.target` does nothing but
     /// switch on a constant of the link, so the link goes to this target with
-    /// these args.  The same for a lone `_ovf` operation on constants.
+    /// these args.  The same for a lone operation on constants that has
+    /// exception exits.
     Rewire(BlockId, Vec<LinkArg>),
     /// They decide the operations before this position.
     Split(usize, HashMap<Variable, LinkArg>),
@@ -759,7 +827,8 @@ fn complete_constants(
 ) {
     let inputargs = &graph.block(link.target).inputargs;
     for (v1, v2) in link.args.iter().zip(inputargs) {
-        constants.insert(v2.clone(), v1.clone());
+        let constant = constants.entry(v2.clone()).or_insert_with(|| v1.clone());
+        assert_eq!(constant, v1);
     }
 }
 
@@ -805,18 +874,17 @@ fn prepare_constant_fold_link(
         };
         // The definition of a constant is an operand to upstream; passing over
         // it folds nothing.
-        let value = match known.get(result) {
-            Some(value) => value.clone(),
-            None => {
-                let value_of = |v: &Variable| values.get(v).or_else(|| known.get(v)).cloned();
-                let Some(value) = fold_op(&op.kind, value_of) else {
-                    break;
-                };
-                folded_count += 1;
-                value
-            }
+        let value = known.get(result).cloned().or_else(|| {
+            let value_of = |v: &Variable| values.get(v).or_else(|| known.get(v)).cloned();
+            fold_op(&op.kind, value_of)
+        });
+        let Some((value, constant)) =
+            value.and_then(|value| constant_arg(result, &value).map(|constant| (value, constant)))
+        else {
+            break;
         };
-        constants.insert(result.clone(), constant_arg(&value));
+        folded_count += usize::from(!known.contains_key(result));
+        constants.insert(result.clone(), constant);
         values.insert(result.clone(), value);
         position += 1;
     }
@@ -834,10 +902,19 @@ fn prepare_constant_fold_link(
         }
         (_, Some(op)) => {
             let value_of = |v: &Variable| values.get(v).or_else(|| known.get(v)).cloned();
-            let folded = fold_ovf_op(&op.kind, value_of)?;
-            let exit = exit_for_ovf(block, &folded)?;
-            if let (FoldedOvf::Result(value), Some(result)) = (folded, &op.result) {
-                constants.insert(result.clone(), constant_arg(&value));
+            let (exit, value) = match fold_op(&op.kind, value_of) {
+                Some(value) => (exit_for_folded(block)?, Some(value)),
+                None => {
+                    let folded = fold_ovf_op(&op.kind, value_of)?;
+                    let exit = exit_for_ovf(block, &folded)?;
+                    match folded {
+                        FoldedOvf::Result(value) => (exit, Some(value)),
+                        FoldedOvf::AlwaysOverflows => (exit, None),
+                    }
+                }
+            };
+            if let (Some(value), Some(result)) = (value, &op.result) {
+                constants.insert(result.clone(), constant_arg(result, &value)?);
             }
             exit
         }
@@ -1040,6 +1117,7 @@ fn is_foldable(graph: &FunctionGraph) -> bool {
 mod tests {
     use super::*;
     use crate::model::clear_unreachable_blocks;
+    use crate::translator::rtyper::lltypesystem::rffi;
 
     fn push(graph: &mut FunctionGraph, block: BlockId, kind: OpKind) -> Variable {
         graph.push_op_var(block, kind, true).unwrap()
@@ -1060,6 +1138,11 @@ mod tests {
             operand: operand.clone(),
             result_ty: ValueType::Bool,
         }
+    }
+
+    /// A constant on a link before the rtyper has run.
+    fn untyped(value: ConstValue) -> LinkArg {
+        constant_arg(&Variable::new(), &value).unwrap()
     }
 
     /// An operation no fold removes.
@@ -1184,8 +1267,8 @@ mod tests {
         }
     }
 
-    /// A ring that feeds a `bool` back into its own operand has no constant;
-    /// one that is only entered through its own false exit does
+    /// A ring entered with False that feeds a `bool` back into its own operand
+    /// has no constant; one that does so on its own false exit does
     /// (`constant_diffuse`).
     #[test]
     fn a_bool_fed_by_its_own_ring_is_known_only_on_its_exits() {
@@ -1194,7 +1277,11 @@ mod tests {
             let (ring, args) = graph.create_block_with_arg_vars(2);
             let out = graph.create_block();
             graph.block_mut(graph.returnblock).inputargs.clear();
-            graph.set_goto(graph.startblock, graph.returnblock, vec![]);
+            let entry = graph.startblock;
+            let cond = graph.alloc_value_var();
+            graph.push_inputarg_var(entry, cond.clone());
+            let entered = push(&mut graph, entry, OpKind::ConstBool(false));
+            graph.set_goto(entry, ring, vec![entered, cond]);
             let flag = push(&mut graph, ring, truth(&args[0]));
             let back = vec![flag.clone(), args[1].clone()];
             graph.set_branch(ring, args[1].clone(), out, vec![], ring, back);
@@ -1346,7 +1433,7 @@ mod tests {
         assert!(graph.block(ok).exits[0].args.is_empty());
         for (block, expected) in [(drop_block, true), (err, false)] {
             let passed = &graph.block(block).exits[0].args;
-            assert_eq!(*passed, vec![constant_arg(&ConstValue::Bool(expected))]);
+            assert_eq!(*passed, vec![untyped(ConstValue::Bool(expected))]);
         }
     }
 
@@ -1526,13 +1613,38 @@ mod tests {
                 match expected {
                     Some(n) => {
                         assert_eq!(exit.target, graph.returnblock);
-                        assert_eq!(exit.args, vec![constant_arg(&ConstValue::Int(n))]);
+                        assert_eq!(exit.args, vec![untyped(ConstValue::Int(n))]);
                     }
                     None => assert_eq!((exit.target, exit.args.len()), (overflow, 0)),
                 }
                 assert!(exit.exitcase.is_none() && exit.last_exception.is_none());
                 assert_eq!(graph.block(join).exits.is_empty(), !along_one_path);
             }
+        }
+    }
+
+    /// An operation that could raise and is folded leaves the normal exit, in
+    /// the block itself and along one path into it.
+    #[test]
+    fn a_folded_last_operation_takes_the_normal_exit() {
+        for along_one_path in [false, true] {
+            let (mut graph, [known, unknown], join, arg) = integer_join();
+            if !along_one_path {
+                let three = push(&mut graph, unknown, OpKind::ConstInt(3));
+                graph.block_mut(unknown).exits[0].args = vec![LinkArg::Value(three)];
+            }
+            let failed = graph.create_block();
+            let value = push(&mut graph, failed, effect());
+            graph.set_goto(failed, graph.returnblock, vec![value]);
+            let four = push(&mut graph, join, OpKind::ConstInt(4));
+            close_with_ovf(&mut graph, join, "add", &arg, &four, failed);
+            assert!(constant_fold_graph(&mut graph));
+            let [exit] = graph.block(known).exits.as_slice() else {
+                panic!("one exit");
+            };
+            assert_eq!(exit.target, graph.returnblock);
+            assert_eq!(exit.args, vec![untyped(ConstValue::Int(7))]);
+            assert_eq!(graph.block(failed).exits.is_empty(), !along_one_path);
         }
     }
 
@@ -1595,11 +1707,11 @@ mod tests {
                 .any(|op| op.result.as_ref() == Some(&arg) && op.kind == OpKind::ConstInt(3));
             assert_eq!(defined, read);
             let passed = &graph.block(join).exits[0].args;
-            assert_eq!(*passed, vec![constant_arg(&ConstValue::Int(3))]);
+            assert_eq!(*passed, vec![untyped(ConstValue::Int(3))]);
         }
     }
 
-    /// `loop {}` over a constant flag has no exit to go to.
+    /// A loop over a constant flag has no exit to go to.
     #[test]
     fn a_ring_of_constant_switches_terminates() {
         let mut graph = FunctionGraph::new("ring");
@@ -1614,6 +1726,7 @@ mod tests {
         graph.set_branch(entry, cond.clone(), a, vec![flag], b, vec![cond]);
         graph.set_branch(a, a_args[0].clone(), b, a_args.clone(), out, vec![]);
         graph.set_branch(b, b_args[0].clone(), a, b_args.clone(), out, vec![]);
+        push(&mut graph, b, effect());
         push(&mut graph, out, effect());
         graph.set_goto(out, graph.returnblock, vec![]);
         assert!(constant_fold_graph(&mut graph));
@@ -1948,11 +2061,12 @@ mod tests {
 
     /// The constant that `user` gets for a variable of type `ty` which is
     /// switched on with an unsigned case and passed on.
-    fn switched_field(ty: ValueType) -> Option<ConstValue> {
+    fn switched_field(ty: ValueType, concretetype: Option<LowLevelType>) -> Option<ConstValue> {
         let mut graph = FunctionGraph::new("switched_field");
         graph.block_mut(graph.returnblock).inputargs.clear();
         let entry = graph.startblock;
         let v = push(&mut graph, entry, OpKind::input("strategy", ty));
+        v.set_concretetype(concretetype);
         let (user, user_args) = graph.create_block_with_arg_vars(1);
         let (other, _) = graph.create_block_with_arg_vars(1);
         for block in [user, other] {
@@ -1973,17 +2087,97 @@ mod tests {
         constant_diffuse(&mut graph, &mut known);
         let written = known.get(&user_args[0]).cloned();
         assert_eq!(read, written);
-        written
+        // A constant that no operation defines stays on the link.
+        let passed = graph.block(entry).exits.iter().find(|e| e.target == user);
+        written.or_else(|| match passed?.args.first()? {
+            LinkArg::Const(c) => Some(c.value.clone()),
+            LinkArg::Value(_) => None,
+        })
     }
 
     #[test]
     fn an_exit_case_has_the_type_of_the_switched_variable() {
-        assert_eq!(switched_field(ValueType::Int), Some(ConstValue::Int(3)));
-        assert_eq!(
-            switched_field(ValueType::Unsigned),
-            Some(ConstValue::UInt(3))
-        );
+        let (int, uint) = (Some(ConstValue::Int(3)), Some(ConstValue::UInt(3)));
+        let number = |concretetype: &LowLevelType| match concretetype {
+            LowLevelType::Number(n) => Some(rint_new(n._type, 3).unwrap()),
+            _ => unreachable!(),
+        };
+        assert_eq!(switched_field(ValueType::Int, None), int);
+        assert_eq!(switched_field(ValueType::Unsigned, None), uint);
+        for ty in [ValueType::Unknown, ValueType::Int] {
+            for (concretetype, constant) in [
+                (LowLevelType::Signed, &int),
+                (LowLevelType::SignedLongLong, &int),
+                (LowLevelType::Unsigned, &uint),
+                (LowLevelType::UnsignedLongLong, &uint),
+                ((*rffi::INT).clone(), &number(&rffi::INT)),
+                ((*rffi::UCHAR).clone(), &number(&rffi::UCHAR)),
+                (LowLevelType::Float, &None),
+            ] {
+                assert_eq!(switched_field(ty.clone(), Some(concretetype)), *constant);
+            }
+        }
         // Without a type there is no `Constant(llexitcase, concretetype)`.
-        assert_eq!(switched_field(ValueType::Unknown), None);
+        assert_eq!(switched_field(ValueType::Unknown, None), None);
+    }
+
+    /// `Constant(result, RESTYPE)`; a type that does not have the value gets
+    /// no constant.
+    #[test]
+    fn a_link_constant_has_the_type_of_its_variable() {
+        let constant = |concretetype: LowLevelType, value| {
+            let v = Variable::new();
+            v.set_concretetype(Some(concretetype.clone()));
+            let LinkArg::Const(c) = constant_arg(&v, &value)? else {
+                panic!("a constant");
+            };
+            assert_eq!(c.concretetype, Some(concretetype));
+            Some(c.value.clone())
+        };
+        let long = constant(LowLevelType::SignedLongLong, ConstValue::Int(-3));
+        assert_eq!(long, Some(ConstValue::Int(-3)));
+        let LowLevelType::Number(uchar) = &*rffi::UCHAR else {
+            unreachable!()
+        };
+        let byte = constant((*rffi::UCHAR).clone(), ConstValue::UInt(3));
+        assert_eq!(byte, Some(rint_new(uchar._type, 3).unwrap()));
+        assert_eq!(constant(LowLevelType::Float, ConstValue::Int(3)), None);
+    }
+
+    /// `same_as [Constant(3, UCHAR)]` keeps the type.  No operation here does,
+    /// so the constant stays on the links, and nothing is folded by it: a sum
+    /// of two `r_uchar` wraps at 8 bits.
+    #[test]
+    fn a_constant_of_a_narrow_type_stays_on_the_link() {
+        let passes = |constant: Constant| {
+            let mut graph = FunctionGraph::new("passes");
+            graph.block_mut(graph.returnblock).inputargs.clear();
+            let (user, user_args) = graph.create_block_with_arg_vars(1);
+            let v = &user_args[0];
+            let sum = push(&mut graph, user, binop("add", v, v, ValueType::Unsigned));
+            let (last, _) = graph.create_block_with_arg_vars(1);
+            push(&mut graph, last, effect());
+            graph.set_goto(user, last, vec![sum]);
+            graph.set_goto(last, graph.returnblock, vec![]);
+            let entry = graph.startblock;
+            let passed = push(&mut graph, entry, effect());
+            graph.set_goto(entry, user, vec![passed]);
+            graph.block_mut(entry).exits[0].args = vec![LinkArg::from(constant)];
+            constant_fold_graph(&mut graph)
+        };
+        let word = |concretetype| Constant::with_concretetype(ConstValue::UInt(200), concretetype);
+        assert!(passes(word(LowLevelType::Unsigned)));
+        // `r_ulonglong is r_uint` on a 64-bit word only.
+        let long = word(LowLevelType::UnsignedLongLong);
+        assert_eq!(foldable_for(&long, 8), Some(ConstValue::UInt(200)));
+        assert_eq!(foldable_for(&long, 4), None);
+        let LowLevelType::Number(uchar) = &*rffi::UCHAR else {
+            unreachable!()
+        };
+        let byte = rint_new(uchar._type, 200).unwrap();
+        assert!(!passes(Constant::with_concretetype(
+            byte,
+            (*rffi::UCHAR).clone()
+        )));
     }
 }
