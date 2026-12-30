@@ -13117,16 +13117,18 @@ fn init_frame_type(ns: PyObjectRef) {
     );
     let code_getter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(code_getter);
+    let descr = make_getset_descriptor_named(
+        pyre_object::gc_roots::shadow_stack_get(code_getter_slot),
+        "f_code",
+    );
     unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "f_code",
-            make_getset_descriptor_named(
-                pyre_object::gc_roots::shadow_stack_get(code_getter_slot),
-                "f_code"
-            )
+        w_getset_set_accessors(
+            descr,
+            crate::pyframe::frame_fget_f_code,
+            getset_fset_function,
         )
     };
+    unsafe { crate::__pyre_put_new!(ns_slot, "f_code", descr) };
 
     // f_globals — read-only (pyframe.py fget_w_globals).
     let globals_getter = make_builtin_function_with_arity(
@@ -13136,16 +13138,18 @@ fn init_frame_type(ns: PyObjectRef) {
     );
     let globals_getter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(globals_getter);
+    let descr = make_getset_descriptor_named(
+        pyre_object::gc_roots::shadow_stack_get(globals_getter_slot),
+        "f_globals",
+    );
     unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "f_globals",
-            make_getset_descriptor_named(
-                pyre_object::gc_roots::shadow_stack_get(globals_getter_slot),
-                "f_globals"
-            )
+        w_getset_set_accessors(
+            descr,
+            crate::pyframe::frame_fget_f_globals,
+            getset_fset_function,
         )
     };
+    unsafe { crate::__pyre_put_new!(ns_slot, "f_globals", descr) };
 
     // f_locals — read-only.  Python 3.14 exposes a fresh write-through
     // FrameLocalsProxy for optimized frames; module/class frames retain their
@@ -13158,16 +13162,18 @@ fn init_frame_type(ns: PyObjectRef) {
     );
     let locals_getter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(locals_getter);
+    let descr = make_getset_descriptor_named(
+        pyre_object::gc_roots::shadow_stack_get(locals_getter_slot),
+        "f_locals",
+    );
     unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "f_locals",
-            make_getset_descriptor_named(
-                pyre_object::gc_roots::shadow_stack_get(locals_getter_slot),
-                "f_locals"
-            )
+        w_getset_set_accessors(
+            descr,
+            crate::pyframe::frame_fget_f_locals,
+            getset_fset_function,
         )
     };
+    unsafe { crate::__pyre_put_new!(ns_slot, "f_locals", descr) };
 
     // f_back — read-only; the next non-hidden frame (pyframe.py fget_f_back).
     let back_getter = make_builtin_function_with_arity(
@@ -13177,16 +13183,18 @@ fn init_frame_type(ns: PyObjectRef) {
     );
     let back_getter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(back_getter);
+    let descr = make_getset_descriptor_named(
+        pyre_object::gc_roots::shadow_stack_get(back_getter_slot),
+        "f_back",
+    );
     unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "f_back",
-            make_getset_descriptor_named(
-                pyre_object::gc_roots::shadow_stack_get(back_getter_slot),
-                "f_back"
-            )
+        w_getset_set_accessors(
+            descr,
+            crate::pyframe::frame_fget_f_back,
+            getset_fset_function,
         )
     };
+    unsafe { crate::__pyre_put_new!(ns_slot, "f_back", descr) };
 
     // Python 3.14 frame.f_generator — owning generator/coroutine/async
     // generator, or None for an ordinary frame. PyPy already keeps this
@@ -13199,20 +13207,21 @@ fn init_frame_type(ns: PyObjectRef) {
     );
     let generator_getter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(generator_getter);
+    let descr = make_getset_descriptor_named(
+        pyre_object::gc_roots::shadow_stack_get(generator_getter_slot),
+        "f_generator",
+    );
     unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "f_generator",
-            make_getset_descriptor_named(
-                pyre_object::gc_roots::shadow_stack_get(generator_getter_slot),
-                "f_generator"
-            )
+        w_getset_set_accessors(
+            descr,
+            crate::pyframe::frame_fget_f_generator,
+            getset_fset_function,
         )
     };
+    unsafe { crate::__pyre_put_new!(ns_slot, "f_generator", descr) };
 
     // f_lasti — read-only bytecode offset (pyframe.py fget_f_lasti).  Both
-    // adaptations live on the wrapper; see
-    // [`crate::pyframe::__majit_wrap_descr_typecheck_fget_f_lasti`].
+    // adaptations live on [`crate::pyframe::descr_get_f_lasti`].
     let lasti_getter = make_builtin_function_with_arity(
         "f_lasti",
         crate::pyframe::__majit_wrap_descr_typecheck_fget_f_lasti,
@@ -13220,16 +13229,18 @@ fn init_frame_type(ns: PyObjectRef) {
     );
     let lasti_getter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(lasti_getter);
+    let descr = make_getset_descriptor_named(
+        pyre_object::gc_roots::shadow_stack_get(lasti_getter_slot),
+        "f_lasti",
+    );
     unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "f_lasti",
-            make_getset_descriptor_named(
-                pyre_object::gc_roots::shadow_stack_get(lasti_getter_slot),
-                "f_lasti"
-            )
+        w_getset_set_accessors(
+            descr,
+            crate::pyframe::frame_fget_f_lasti,
+            getset_fset_function,
         )
     };
+    unsafe { crate::__pyre_put_new!(ns_slot, "f_lasti", descr) };
 
     // f_builtins — read-only builtin dict (pyframe.py fget_f_builtins).
     let builtins_getter = make_builtin_function_with_arity(
@@ -13239,16 +13250,18 @@ fn init_frame_type(ns: PyObjectRef) {
     );
     let builtins_getter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(builtins_getter);
+    let descr = make_getset_descriptor_named(
+        pyre_object::gc_roots::shadow_stack_get(builtins_getter_slot),
+        "f_builtins",
+    );
     unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "f_builtins",
-            make_getset_descriptor_named(
-                pyre_object::gc_roots::shadow_stack_get(builtins_getter_slot),
-                "f_builtins"
-            )
+        w_getset_set_accessors(
+            descr,
+            crate::pyframe::frame_fget_f_builtins,
+            getset_fset_function,
         )
     };
+    unsafe { crate::__pyre_put_new!(ns_slot, "f_builtins", descr) };
 
     // f_lineno — read/write (pyframe.py fget_f_lineno / :666 fset).
     // The getter returns `None` for an untraced frame whose line is -1;
@@ -13276,18 +13289,20 @@ fn init_frame_type(ns: PyObjectRef) {
     );
     let lineno_deleter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(lineno_deleter);
+    let descr = make_getset_property_named(
+        pyre_object::gc_roots::shadow_stack_get(lineno_getter_slot),
+        pyre_object::gc_roots::shadow_stack_get(lineno_setter_slot),
+        pyre_object::gc_roots::shadow_stack_get(lineno_deleter_slot),
+        "f_lineno",
+    );
     unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "f_lineno",
-            make_getset_property_named(
-                pyre_object::gc_roots::shadow_stack_get(lineno_getter_slot),
-                pyre_object::gc_roots::shadow_stack_get(lineno_setter_slot),
-                pyre_object::gc_roots::shadow_stack_get(lineno_deleter_slot),
-                "f_lineno",
-            )
+        w_getset_set_accessors(
+            descr,
+            crate::pyframe::frame_fget_f_lineno,
+            getset_fset_function,
         )
     };
+    unsafe { crate::__pyre_put_new!(ns_slot, "f_lineno", descr) };
 
     // f_trace — read/write/delete (pyframe.py fget_f_trace).
     let trace_getter = make_builtin_function_with_arity(
@@ -13311,18 +13326,20 @@ fn init_frame_type(ns: PyObjectRef) {
     );
     let trace_deleter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(trace_deleter);
+    let descr = make_getset_property_named(
+        pyre_object::gc_roots::shadow_stack_get(trace_getter_slot),
+        pyre_object::gc_roots::shadow_stack_get(trace_setter_slot),
+        pyre_object::gc_roots::shadow_stack_get(trace_deleter_slot),
+        "f_trace",
+    );
     unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "f_trace",
-            make_getset_property_named(
-                pyre_object::gc_roots::shadow_stack_get(trace_getter_slot),
-                pyre_object::gc_roots::shadow_stack_get(trace_setter_slot),
-                pyre_object::gc_roots::shadow_stack_get(trace_deleter_slot),
-                "f_trace"
-            )
+        w_getset_set_accessors(
+            descr,
+            crate::pyframe::frame_fget_f_trace,
+            getset_fset_function,
         )
     };
+    unsafe { crate::__pyre_put_new!(ns_slot, "f_trace", descr) };
 
     // f_trace_lines — read/write bool (pyframe.py fget_f_trace_lines).
     let trace_lines_getter = make_builtin_function_with_arity(
@@ -41997,6 +42014,58 @@ mod tests {
     }
 
     #[test]
+    fn frame_type_getsets_install_fget_fn_accessors() {
+        super::init_typeobjects();
+        let frame_type = super::gettypeobject(&crate::pyframe::FRAME_TYPE);
+        let default_fget = super::getset_fget_function as *const () as usize;
+        let expected: [(&str, usize); 9] = [
+            (
+                "f_code",
+                crate::pyframe::frame_fget_f_code as *const () as usize,
+            ),
+            (
+                "f_globals",
+                crate::pyframe::frame_fget_f_globals as *const () as usize,
+            ),
+            (
+                "f_locals",
+                crate::pyframe::frame_fget_f_locals as *const () as usize,
+            ),
+            (
+                "f_back",
+                crate::pyframe::frame_fget_f_back as *const () as usize,
+            ),
+            (
+                "f_generator",
+                crate::pyframe::frame_fget_f_generator as *const () as usize,
+            ),
+            (
+                "f_lasti",
+                crate::pyframe::frame_fget_f_lasti as *const () as usize,
+            ),
+            (
+                "f_builtins",
+                crate::pyframe::frame_fget_f_builtins as *const () as usize,
+            ),
+            (
+                "f_lineno",
+                crate::pyframe::frame_fget_f_lineno as *const () as usize,
+            ),
+            (
+                "f_trace",
+                crate::pyframe::frame_fget_f_trace as *const () as usize,
+            ),
+        ];
+        for (name, accessor) in expected {
+            let descr = crate::type_dict_lookup(frame_type, name)
+                .unwrap_or_else(|| panic!("frame type dict missing {name}"));
+            let fget = unsafe { (*(descr as *const super::GetSetProperty)).fget_fn as usize };
+            assert_eq!(fget, accessor, "{name}");
+            assert_ne!(fget, default_fget, "{name}");
+        }
+    }
+
+    #[test]
     fn getset_without_set_accessors_calls_function_objects() {
         use pyre_object::*;
         super::init_typeobjects();
@@ -42037,7 +42106,7 @@ mod tests {
         super::for_each_getset_accessor_descriptor(|descr| {
             seen.push((descr.path, descr.accessor.as_ptr() as usize));
         });
-        assert_eq!(seen.len(), 16);
+        assert_eq!(seen.len(), 25);
         for i in 0..seen.len() {
             for j in (i + 1)..seen.len() {
                 assert_ne!(seen[i].1, seen[j].1, "{} vs {}", seen[i].0, seen[j].0);
