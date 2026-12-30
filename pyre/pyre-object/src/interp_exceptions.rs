@@ -2347,6 +2347,29 @@ pub fn w_exception_args_new1(msg: PyObjectRef) -> *mut crate::object_array::Fixe
     roots.get(args_slot) as *mut crate::object_array::FixedObjectArray
 }
 
+/// `interp_exceptions.py W_OSError._init_error` when a filename is present:
+/// `self.args_w = [w_errno, w_strerror]`. `rlist.py ll_fixed_newlist` of
+/// length 2 followed by two item stores.
+#[inline(never)]
+pub fn w_exception_args_new2(
+    first: PyObjectRef,
+    second: PyObjectRef,
+) -> *mut crate::object_array::FixedObjectArray {
+    let roots = crate::gc_roots::push_roots();
+    let first_slot = roots.pin_roots(&[first, second]);
+    let second_slot = first_slot + 1;
+    let args = unsafe { crate::lltype::malloc_varsize_clear::<crate::object_array::ItemsBlock>(2) };
+    if args.is_null() {
+        return std::ptr::null_mut();
+    }
+    let args_slot = roots.pin_roots(&[args as PyObjectRef]);
+    let args = roots.get(args_slot) as *mut crate::object_array::ItemsBlock;
+    // The varsize malloc collects; fill from the restored item roots.
+    unsafe { crate::object_array::items_block_set_ref(args, 0, roots.get(first_slot)) };
+    unsafe { crate::object_array::items_block_set_ref(args, 1, roots.get(second_slot)) };
+    roots.get(args_slot) as *mut crate::object_array::FixedObjectArray
+}
+
 /// `ll_fixed_newlist` — `malloc` the item array, including length 0.
 ///
 /// `Arguments.__init__` fixes `arguments_w` with `make_sure_not_resized`,
