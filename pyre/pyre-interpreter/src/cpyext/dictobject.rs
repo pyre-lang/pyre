@@ -443,7 +443,12 @@ pub unsafe extern "C" fn PyDict_SetDefaultRef(
             pyre_object::gc_roots::shadow_stack_get(default_slot),
         )
     }
-    .map_err(|_| crate::baseobjspace::take_pending_dict_key_error(key));
+    .map_err(|_| {
+        // The key's `__hash__` or `__eq__` ran, and either can move it.
+        crate::baseobjspace::take_pending_dict_key_error(pyre_object::gc_roots::shadow_stack_get(
+            key_slot,
+        ))
+    });
     let Some(found) = trap(found) else {
         return -1;
     };
@@ -498,7 +503,12 @@ unsafe fn pop_from(dict: PyObjectRef, key: PyObjectRef, result: *mut *mut CPyObj
             key,
         )
     }
-    .map_err(|_| crate::baseobjspace::take_pending_dict_key_error(key));
+    .map_err(|_| {
+        // The key's `__hash__` or `__eq__` ran, and either can move it.
+        crate::baseobjspace::take_pending_dict_key_error(pyre_object::gc_roots::shadow_stack_get(
+            key_slot,
+        ))
+    });
     unsafe { get_item_ref(found, result) }
 }
 
