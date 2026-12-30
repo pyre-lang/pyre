@@ -28169,14 +28169,15 @@ fn bytearray_descr_init_value(
             let mut errors_obj = w_errors.unwrap_or(pyre_object::PY_NULL);
             let encoding = pyre_object::with_roots!(arg, errors_obj, encoding_obj => crate::baseobjspace::str_utf8_w(encoding_obj))?;
             let errors = if has_errors {
-                pyre_object::with_roots!(arg, errors_obj => crate::baseobjspace::str_utf8_w(errors_obj))?
+                Some(
+                    pyre_object::with_roots!(arg, errors_obj => crate::baseobjspace::str_utf8_w(errors_obj))?,
+                )
             } else {
-                "strict"
+                None
             };
-            let encoded = crate::type_methods::encode_object(arg, encoding, errors)?;
-            return Ok(pyre_object::bytearrayobject::w_bytearray_from_bytes(
-                &encoded,
-            ));
+            let w_encoded = crate::type_methods::encode_object_with_errors(arg, encoding, errors)?;
+            let copy = unsafe { pyre_object::bytesobject::bytes_like_data(w_encoded) }.to_vec();
+            return Ok(pyre_object::bytearrayobject::w_bytearray_from_bytes(&copy));
         }
         if has_codec {
             let which = if w_encoding.is_some() {
@@ -31787,11 +31788,11 @@ pub(crate) fn descr_decode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
     };
     let errors = match w_errors {
         Some(e) if unsafe { pyre_object::is_str(e) } => {
-            crate::baseobjspace::str_utf8_w(e)?.to_string()
+            Some(crate::baseobjspace::str_utf8_w(e)?.to_string())
         }
-        _ => "strict".to_string(),
+        _ => None,
     };
-    let s = decode_bytes_to_wtf8(&data, &encoding, &errors)?;
+    let s = decode_bytes_to_wtf8(&data, &encoding, errors.as_deref())?;
     crate::runtime_ops::obj_or_memory_error(unsafe {
         pyre_object::w_str_from_wtf8_managed_collecting(s)
     })
@@ -31840,16 +31841,16 @@ fn unicode_check_encoding_errors(encoding: &str, errors: &str) -> Result<(), cra
 pub fn decode_bytes_to_wtf8(
     data: &[u8],
     encoding: &str,
-    errors: &str,
+    errors: Option<&str>,
 ) -> Result<Wtf8Buf, crate::PyError> {
-    let err_mode = errors;
+    let err_mode = errors.unwrap_or("strict");
     // [3.14-spec] `PyUnicode_Decode` orders the name check, then the empty-input
     // return, then the dispatch, so nothing below is reached for empty `data`
     // and the codec name goes unread there.  `str_decode_utf_8` and its
     // neighbours are entered from `PyUnicode_Decode` only once the size test has
     // passed, so PyPy has no counterpart to the return and answers
     // `LookupError` for every name.
-    unicode_check_encoding_errors(encoding, errors)?;
+    unicode_check_encoding_errors(encoding, err_mode)?;
     if data.is_empty() {
         return Ok(Wtf8Buf::new());
     }
@@ -31877,8 +31878,7 @@ pub fn decode_bytes_to_wtf8(
                 result?
             } else {
                 let w_data = pyre_object::bytesobject::w_bytes_from_bytes(data);
-                let w_text =
-                    crate::module::_codecs::decode_text_codec(w_data, encoding, Some(err_mode))?;
+                let w_text = crate::module::_codecs::decode_text_codec(w_data, encoding, errors)?;
                 unsafe { pyre_object::w_str_get_wtf8(w_text) }.to_wtf8_buf()
             }
         }
@@ -32000,11 +32000,13 @@ fn bytes_descr_new_impl(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
             let mut errors_obj = w_errors.unwrap_or(pyre_object::PY_NULL);
             let encoding = pyre_object::with_roots!(arg, errors_obj, encoding_obj => crate::baseobjspace::str_utf8_w(encoding_obj))?;
             let errors = if has_errors {
-                pyre_object::with_roots!(arg, errors_obj => crate::baseobjspace::str_utf8_w(errors_obj))?
+                Some(
+                    pyre_object::with_roots!(arg, errors_obj => crate::baseobjspace::str_utf8_w(errors_obj))?,
+                )
             } else {
-                "strict"
+                None
             };
-            return crate::type_methods::encode_object_w(arg, encoding, Some(errors));
+            return crate::type_methods::encode_object_with_errors(arg, encoding, errors);
         }
         if has_codec {
             let which = if w_encoding.is_some() {

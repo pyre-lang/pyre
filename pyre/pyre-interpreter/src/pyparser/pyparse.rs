@@ -539,8 +539,8 @@ fn decode_source_bytes_impl(
         }
     } else {
         let encoding = encoding.as_deref().unwrap();
-        let decoded =
-            crate::typedef::decode_bytes_to_wtf8(source, encoding, "strict").map_err(|exc| {
+        let decoded = crate::typedef::decode_bytes_to_wtf8(source, encoding, Some("strict"))
+            .map_err(|exc| {
                 // `pyparse.py:130-139` — a declared codec that does not exist
                 // and one that rejects the bytes are both the tokenizer's
                 // SyntaxError; the decoder's own text becomes the message and

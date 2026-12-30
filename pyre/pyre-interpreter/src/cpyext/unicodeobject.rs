@@ -919,7 +919,7 @@ fn decode_through(
     let bytes = unsafe { std::slice::from_raw_parts(string as *const u8, length as usize) };
     let handler = error_handler(errors);
     super::object::result(
-        crate::typedef::decode_bytes_to_wtf8(bytes, encoding, &handler)
+        crate::typedef::decode_bytes_to_wtf8(bytes, encoding, Some(&handler))
             .map(pyre_object::w_str_from_wtf8_managed),
     )
 }

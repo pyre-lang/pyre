@@ -5092,57 +5092,25 @@ pub fn str_method_encode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     } else {
         Some(errors_buf.as_str())
     };
-    encode_object_w(reload(0), &encoding, errors)
+    encode_object_with_errors(reload(0), &encoding, errors)
 }
 
-/// `unicodeobject.py` `encode_object`: the codec's own result object is the answer.
-pub fn encode_object_w(
-    w_object: PyObjectRef,
-    encoding: &str,
-    errors: Option<&str>,
-) -> Result<PyObjectRef, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_object);
-    match encode_object_with_errors(w_object, encoding, errors)? {
-        Some(encoded) => unsafe { crate::builtins::newbytes_collecting(&encoded) },
-        None => crate::module::_codecs::encode_text_codec(
-            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            encoding,
-            errors,
-        ),
-    }
-}
-
-/// The form for byte consumers and `bytearray(str, ..)`.
-/// `str.encode` and `bytes(str, ..)` use [`encode_object_w`].
+/// The payload of [`encode_object_with_errors`] for byte consumers inside the runtime.
 pub fn encode_object(
     w_object: PyObjectRef,
     encoding: &str,
     errors: &str,
 ) -> Result<Vec<u8>, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_object);
-    match encode_object_with_errors(w_object, encoding, Some(errors))? {
-        Some(encoded) => Ok(encoded),
-        None => {
-            let encoded = crate::module::_codecs::encode_text_codec(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                encoding,
-                Some(errors),
-            )?;
-            Ok(unsafe { pyre_object::bytesobject::bytes_like_data(encoded) }.to_vec())
-        }
-    }
+    let w_encoded = encode_object_with_errors(w_object, encoding, Some(errors))?;
+    Ok(unsafe { pyre_object::bytesobject::bytes_like_data(w_encoded) }.to_vec())
 }
 
-/// `None` means the name belongs to the codec registry.
-fn encode_object_with_errors(
+/// `unicodeobject.py` `encode_object`: a registered codec's own result object is the answer. `str.encode`, `bytes(str, ..)` and `bytearray(str, ..)` use this form.
+pub fn encode_object_with_errors(
     mut w_object: PyObjectRef,
     encoding: &str,
     errors: Option<&str>,
-) -> Result<Option<Vec<u8>>, crate::PyError> {
+) -> Result<PyObjectRef, crate::PyError> {
     // `encode_object`'s fast path: only ascii, since the other cases can
     // reach the error handler.
     if matches!(errors, None | Some("strict"))
@@ -5154,9 +5122,8 @@ fn encode_object_with_errors(
             pyre_object::is_str(w_object) && pyre_object::unicodeobject::w_str_is_ascii(w_object)
         }
     {
-        return Ok(Some(
-            unsafe { w_str_get_wtf8(w_object) }.as_bytes().to_vec(),
-        ));
+        let encoded = unsafe { w_str_get_wtf8(w_object) }.as_bytes().to_vec();
+        return unsafe { crate::builtins::newbytes_collecting(&encoded) };
     }
     let errors_s = errors.unwrap_or("strict");
     // The name is matched with case folded and `_` read as `-`.  Every caller
@@ -5205,20 +5172,17 @@ fn encode_object_with_errors(
     // `w_object` to the registry untouched, so a name the built-ins do not
     // own must not pay for a copy of the whole input first.
     let Some(builtin) = builtin_encoder(enc_lower) else {
-        return Ok(None);
+        return crate::module::_codecs::encode_text_codec(w_object, encoding, errors);
     };
     let s = unsafe { w_str_get_wtf8(w_object) }.to_wtf8_buf();
-    match builtin {
-        BuiltinEncoder::Utf8 => encode_utf8_with_errors(&s, w_object, errors_s).map(Some),
-        BuiltinEncoder::Ascii => {
-            crate::codec_engine::encode_ascii(&s, w_object, errors_s).map(Some)
-        }
-        BuiltinEncoder::Latin1 => {
-            crate::codec_engine::encode_latin1(&s, w_object, errors_s).map(Some)
-        }
-        BuiltinEncoder::RawUnicodeEscape => Ok(Some(encode_raw_unicode_escape(&s))),
-        BuiltinEncoder::Utf16Or32(form) => encode_utf16_32(&s, form, w_object, errors_s).map(Some),
-    }
+    let encoded = match builtin {
+        BuiltinEncoder::Utf8 => encode_utf8_with_errors(&s, w_object, errors_s)?,
+        BuiltinEncoder::Ascii => crate::codec_engine::encode_ascii(&s, w_object, errors_s)?,
+        BuiltinEncoder::Latin1 => crate::codec_engine::encode_latin1(&s, w_object, errors_s)?,
+        BuiltinEncoder::RawUnicodeEscape => encode_raw_unicode_escape(&s),
+        BuiltinEncoder::Utf16Or32(form) => encode_utf16_32(&s, form, w_object, errors_s)?,
+    };
+    unsafe { crate::builtins::newbytes_collecting(&encoded) }
 }
 
 /// The built-in encoder a `lower`-normalized codec name selects, or `None`
@@ -6131,7 +6095,7 @@ fn pad_fillchar(args: &[PyObjectRef], method: &str) -> Result<CodePoint, crate::
                     let result = crate::typedef::decode_bytes_to_wtf8(
                         buffer.as_bytes(),
                         "utf-8",
-                        "strict",
+                        Some("strict"),
                     );
                     buffer.release();
                     result

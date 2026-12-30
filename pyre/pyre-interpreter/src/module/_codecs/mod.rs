@@ -1188,13 +1188,7 @@ pub(crate) fn encode_text_codec(
     let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     let w_codec_info = pyre_object::gc_roots::shadow_stack_get(info_slot);
     let w_encfunc = unsafe { pyre_object::w_tuple_getitem(w_codec_info, 0).unwrap_or_else(w_none) };
-    let w_retval = call_codec(
-        w_encfunc,
-        w_obj,
-        "encoding",
-        encoding,
-        Some(errors.unwrap_or("strict")),
-    )?;
+    let w_retval = call_codec(w_encfunc, w_obj, "encoding", encoding, errors)?;
     if unsafe { pyre_object::bytesobject::is_bytes(w_retval) } {
         return Ok(w_retval);
     }
@@ -1250,13 +1244,7 @@ pub(crate) fn decode_text_codec(
     let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     let w_codec_info = pyre_object::gc_roots::shadow_stack_get(info_slot);
     let w_decfunc = unsafe { pyre_object::w_tuple_getitem(w_codec_info, 1).unwrap_or_else(w_none) };
-    let w_retval = call_codec(
-        w_decfunc,
-        w_obj,
-        "decoding",
-        encoding,
-        Some(errors.unwrap_or("strict")),
-    )?;
+    let w_retval = call_codec(w_decfunc, w_obj, "decoding", encoding, errors)?;
     if !unsafe { pyre_object::is_str(w_retval) } {
         // The name is the Python-visible one: `ob_type` names the storage
         // layout, which a plain class shares with `object` and a `str` or

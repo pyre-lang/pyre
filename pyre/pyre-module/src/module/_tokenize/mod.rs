@@ -147,7 +147,8 @@ fn read_line(self_obj: PyObjectRef) -> Result<String, pyre_interpreter::PyError>
                     msg,
                 ));
             };
-            let decoded = pyre_interpreter::typedef::decode_bytes_to_wtf8(&bytes, name, "strict")?;
+            let decoded =
+                pyre_interpreter::typedef::decode_bytes_to_wtf8(&bytes, name, Some("strict"))?;
             pyre_interpreter::typedef::utf8_strict_w(decoded)
         },
         None => unsafe {
