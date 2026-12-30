@@ -7572,7 +7572,8 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     // could commit an irreversible heap mutation the journals do not cover,
     // while an in-flight FOR_ITER item is already captured (a consume ran
     // earlier this iteration).  The journaled list ops (setitem / append) run
-    // OUTSIDE this executor (`try_walker_orthodox_list_append`) and roll back
+    // OUTSIDE this executor (`try_walker_orthodox_list_append_opcode`,
+    // `try_walker_orthodox_proxy_list_append`) and roll back
     // on abort, so they are not body-effect candidates here.
     //
     // The OLD allow-list (`StoreSubscr` / `CallFn` / `SetCurrentException`
@@ -13083,64 +13084,24 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         }
     }
 
-    // #171: specialize `lst.append(x)` so its array ops reach the trace,
-    // replacing the opaque `bh_call_fn` residual (orthodox descent of the
-    // real `w_list_append` body; see `try_walker_orthodox_list_append`).  The
-    // call arrives as `CallFn` with `dst_bank == 'r'` (the None result is a
-    // Ref, not void) and `r_args = [bound-method, PY_NULL, value]`.  Falls
-    // through to the residual for any non-matching shape (SAFE).  The eager append rides
-    // `FBW_LIST_EFFECT_JOURNAL`, whose commit/rollback epilogues run on FBW walk
-    // ends (same lifecycle as the STORE_SUBSCR store journal).
-    //
-    // Both loop and function-entry (no-loop) traces are eligible.  A
-    // no-loop helper compiled from entry (e.g. `def push(a, v): a.append(v)`
-    // called in a hot loop) traces with `header_pc == 0`; its spare-capacity
-    // guard's resume reconstructs the receiver from the call-site coordinate
-    // published below (`collect_outer_active_boxes` at the CALL py_pc), which
-    // preserves the receiver local across the fold's mid-statement guards in
-    // both trace kinds.  The earlier loop-only restriction was a carryover
-    // from the retired hand-rolled fold (#227), whose function-entry exit
-    // layout dropped the receiver; the orthodox descent's resume coordinate
-    // does not, verified by a two-list alternating-receiver append stress
-    // (any wrong receiver box corrupts the cross-checked lists) and the
-    // parity suite folding function-entry helper appends on both backends.
-    // Inside an inlined callee the same descent runs only when
-    // `walker_inline_guard_resumes_in_callee` holds.  `w_list_append_inner`
-    // is a transparent helper: `walker_capture_transparent_helper_snapshot`
-    // appends a helper section and the paused Python CALL sits at `next_pc`
-    // dest-cleared (`compute_inline_caller_frame`). A shorter parent chain
-    // still collapses onto `entry_py_pc` / `outer_active_boxes` and stays on
-    // the residual, whose resume is past the call.
-    // #171 ORTHODOX descent: descend the real `w_list_append` body,
-    // recording its array ops native.
-    // A recognition or body-sub-walk decline falls through to the generic
-    // residual below.
+    // Inside an inlined callee the LIST_APPEND / proxy-list-append descent
+    // runs only when `walker_inline_guard_resumes_in_callee` holds.
+    // `w_list_append_inner` is a transparent helper:
+    // `walker_capture_transparent_helper_snapshot` appends a helper section
+    // and the paused Python CALL sits at `next_pc` dest-cleared
+    // (`compute_inline_caller_frame`). A shorter parent chain still collapses
+    // onto `entry_py_pc` / `outer_active_boxes` and stays on the residual,
+    // whose resume is past the call.
     let list_append_inline_ok =
         !ctx.fbw_mode.inline_subwalk || walker_inline_guard_resumes_in_callee(ctx);
-    if ctx.is_authoritative_executor
-        && list_append_inline_ok
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
-        && try_walker_orthodox_list_append(ctx, code, op, &r_args, dst)?.is_some()
-    {
-        apply_inlined_call_stack_effect_after_success(
-            ctx,
-            &r_args,
-            dst_bank,
-            dst,
-            &DispatchOutcome::Continue,
-            op.pc,
-        );
-        return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
-    }
 
     // #171 ORTHODOX descent for the LIST_APPEND opcode (comprehension append,
     // e.g. `[f(x) for x in xs]`).  The codewriter lowers LIST_APPEND to a void
     // `jit_list_append(list, value)` residual tagged `ListAppendValue` (the
     // list is the peeked receiver, the value the popped operand — no
     // bound-method callable), so it arrives with `dst_bank == 'v'`.  Fold it
-    // through the same `w_list_append` descent as the CallFn method-call form.
-    // Same inline resume gate as the CallFn form (`list_append_inline_ok`).
+    // through the `w_list_append` descent.
+    // Same inline resume gate (`list_append_inline_ok`).
     if ctx.is_authoritative_executor
         && list_append_inline_ok
         && dst_bank == 'v'

@@ -13760,8 +13760,9 @@ fn sub_jitcode_body_by_index_builds_w_list_append() {
     // The shared by-index `SubJitCodeBody` builder must resolve a
     // build-time charon body (`w_list_append`) to a well-formed body —
     // non-empty bytecode and >= 2 ref registers for the (list, value)
-    // params (calldescr arg_classes 'rr').  This body is descended by the
-    // shipping `lst.append` arm (`try_walker_orthodox_list_append`).
+    // params (calldescr arg_classes 'rr').  This body is descended by
+    // `try_walker_orthodox_list_append_opcode` and
+    // `try_walker_orthodox_proxy_list_append`.
     let idx = crate::jitcode_runtime::list_append_jitcode()
         .expect("w_list_append must be present in ALL_JITCODES")
         .index();
@@ -19299,7 +19300,7 @@ fn append_journal_rollback_rewinds_length() {
     );
 
     // Rollback path: journal push + eager append (production order, see
-    // try_walker_orthodox_list_append), then a non-commit exit rewinds
+    // orthodox_list_append_commit), then a non-commit exit rewinds
     // the length. Spare-capacity in-place append leaves physical capacity
     // unchanged (`rlist.py`: a rolled-back append leaves `len(l.items)` grown
     // only when the append itself grew the backing).

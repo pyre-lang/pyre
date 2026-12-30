@@ -1454,8 +1454,9 @@ pub(crate) fn fbw_store_journal_pop() {
 /// length rewind when the walk does not commit its end state.  `list` must
 /// be an Integer-strategy list whose backing array had spare capacity (the
 /// append's gate), so the rewind is allocation-free.
-// Consumed by the #171 `list.append` orthodox descent
-// (`try_walker_orthodox_list_append`).
+// Consumed by the #171 orthodox list-append descent
+// (`try_walker_orthodox_list_append_opcode`,
+// `try_walker_orthodox_proxy_list_append`).
 pub(crate) fn fbw_list_journal_push_append(list: pyre_object::PyObjectRef, length_before: usize) {
     FBW_LIST_EFFECT_JOURNAL.with(|j| {
         j.borrow_mut().push(FbwListEffect::Append {
@@ -2162,13 +2163,9 @@ impl ForiterPendingHelperConsume {
 }
 
 /// Dest a list-append CALL still owes after the helper `finishframe`.
-/// Opcode form is void; method form writes `None`; proxy writes the list.
+/// Opcode form is void; proxy writes the list.
 pub(crate) enum ListAppendCallDest {
     Void,
-    None {
-        caller_pc: usize,
-        dst: usize,
-    },
     List {
         caller_pc: usize,
         dst: usize,
@@ -2320,10 +2317,6 @@ pub(crate) fn apply_pending_helper_consume<Sym: WalkSym>(
             }
             match dest {
                 ListAppendCallDest::Void => {}
-                ListAppendCallDest::None { caller_pc, dst } => {
-                    let none_ref = ctx.trace_ctx.const_ref(pyre_object::w_none() as i64);
-                    write_residual_call_result_to_dst(ctx, caller_pc, dst, 'r', none_ref)?;
-                }
                 ListAppendCallDest::List {
                     caller_pc,
                     dst,

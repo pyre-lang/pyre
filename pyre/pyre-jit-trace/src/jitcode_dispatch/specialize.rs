@@ -2882,11 +2882,10 @@ pub(crate) fn try_walker_specialize_load_type_attr<Sym: WalkSym>(
 /// Inside an inlined callee sub-walk the fold is restricted to a depth whose
 /// guards resume at their own callee coordinate
 /// ([`walker_inline_guard_resumes_in_callee`]).  Under the single-frame
-/// collapse the reason [`try_walker_orthodox_list_append`] documents applies: a
-/// guard resumes at the caller's CALL boundary, so a failure re-runs the callee
-/// from its entry and doubles any side effect it sequenced before this
-/// `LOAD_ATTR`. The residual resumes past the call instead, so declining there
-/// re-runs nothing extra.
+/// collapse a guard resumes at the caller's CALL boundary, so a failure
+/// re-runs the callee from its entry and doubles any side effect it sequenced
+/// before this `LOAD_ATTR`. The residual resumes past the call instead, so
+/// declining there re-runs nothing extra.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_walker_specialize_load_bound_method_attr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -13658,186 +13657,6 @@ fn rollback_list_append_attempt<Sym: WalkSym>(
     discard_staged_abort(ctx.session);
 }
 
-/// `Ok(false)` rolls the attempt back to the residual.  A resume coordinate
-/// the inlined callee cannot name is that decline; anything else still aborts
-/// the walk.
-fn list_append_capture_guard<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    pre_fold_pos: majit_metainterp::recorder::TracePosition,
-    list: pyre_object::PyObjectRef,
-    len_before: usize,
-    promote_journal_before: usize,
-) -> Result<bool, DispatchError> {
-    let list_pin = residual_call::owner_root_if_gc(list as usize);
-    match walker_capture_snapshot_for_last_guard(ctx, op_pc) {
-        Ok(()) => Ok(true),
-        Err(error) if list_append_resume_declines(&error) => {
-            rollback_list_append_attempt(
-                ctx,
-                pre_fold_pos,
-                pinned_obj(&list_pin, list),
-                len_before,
-                promote_journal_before,
-            );
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    code: &[u8],
-    op: &DecodedOp,
-    r_args: &[OpRef],
-    dst: usize,
-) -> Result<Option<()>, DispatchError> {
-    if live_frame_is_being_profiled(ctx) {
-        return Ok(None);
-    }
-    let Some((callable, [value, _])) = plain_builtin_call_concretes(ctx, code, op, r_args, 1)
-    else {
-        return Ok(None);
-    };
-
-    // Recognition: the callable must be the bound builtin `list.append`; the
-    // receiver + value then pass the shared storage/spare-capacity gate.
-    let (inner_func, inner_self, len_before) = unsafe {
-        if !pyre_object::function::is_method(callable) {
-            return Ok(None);
-        }
-        let inner_func = pyre_object::function::w_method_get_func(callable);
-        let inner_self = pyre_object::function::w_method_get_self(callable);
-        if inner_func.is_null() || inner_self.is_null() {
-            return Ok(None);
-        }
-        let list_type = pyre_interpreter::typedef::gettypeobject(&pyre_object::pyobject::LIST_TYPE);
-        if pyre_interpreter::lookup_in_type(list_type, "append") != Some(inner_func) {
-            return Ok(None);
-        }
-        let Some(len_before) = orthodox_list_append_recognize(inner_self, value) else {
-            return Ok(None);
-        };
-        (inner_func, inner_self, len_before)
-    };
-
-    // Resolve the compiled `w_list_append` body + the full-body sym (the
-    // resume-coordinate source) BEFORE emitting any guard — a decline must
-    // leave the trace untouched.
-    let Some((sub_body, sym_ptr)) = orthodox_list_append_body_and_sym(ctx) else {
-        return Ok(None);
-    };
-    // SAFETY: `sym_ptr` is non-null with a set `jitcode` (checked in the
-    // resolver) and stays live for the enclosing full-body walk.
-    let sym = unsafe { &*sym_ptr };
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
-
-    // The guards and the append descent below append to `opencoder.py
-    // Trace._ops` and can minor-collect; every later use of the operands
-    // re-reads them from these pins.
-    let func_pin = residual_call::owner_root_if_gc(inner_func as usize);
-    let self_pin = residual_call::owner_root_if_gc(inner_self as usize);
-    let value_pin = residual_call::owner_root_if_gc(value as usize);
-    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    // Sampled before any guard. The commit promotes and may store before a
-    // later resume decline; these are the rewind inputs for that decline.
-    let promote_journal_before = fbw_append_promote_journal_len();
-
-    // ── tentative commit ──
-    let callable_op = r_args[0];
-    let value_op = r_args[2];
-
-    // Pin the callable to `list.append`: guard_class METHOD + guard_value on
-    // the stable function slot.  `list_append_capture_guard` uses
-    // `walker_capture_snapshot_for_last_guard`, so an inlined callee resumes
-    // at its Python CALL and a top frame resumes at this op.
-    let method_type_addr = &pyre_object::function::METHOD_TYPE as *const _ as i64;
-    if !callable_op.is_constant() && !ctx.trace_ctx.heap_cache().is_class_known(callable_op) {
-        let type_const = ctx.trace_ctx.const_int(method_type_addr);
-        ctx.trace_ctx
-            .record_guard(OpCode::GuardClass, &[callable_op, type_const]);
-        if !list_append_capture_guard(
-            ctx,
-            op.pc,
-            pre_fold_pos,
-            pinned_obj(&self_pin, inner_self),
-            len_before,
-            promote_journal_before,
-        )? {
-            return Ok(None);
-        }
-    }
-    ctx.trace_ctx.heap_cache_mut().class_now_known(callable_op);
-    let func_ref = crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        callable_op,
-        crate::descr::method_w_function_descr(),
-    );
-    let func_const = ctx
-        .trace_ctx
-        .const_ref(pinned_obj(&func_pin, inner_func) as i64);
-    ctx.trace_ctx
-        .record_guard(OpCode::GuardValue, &[func_ref, func_const]);
-    if !list_append_capture_guard(
-        ctx,
-        op.pc,
-        pre_fold_pos,
-        pinned_obj(&self_pin, inner_self),
-        len_before,
-        promote_journal_before,
-    )? {
-        return Ok(None);
-    }
-    ctx.trace_ctx
-        .heap_cache_mut()
-        .replace_box(func_ref, func_const);
-
-    // Recover the receiver list OpRef; the sub-walk reads it as ref-arg 0.
-    let self_ref = crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        callable_op,
-        crate::descr::method_w_self_descr(),
-    );
-
-    let commit_result = orthodox_list_append_commit(
-        ctx,
-        op,
-        sym,
-        &sub_body,
-        self_ref,
-        value_op,
-        pinned_obj(&self_pin, inner_self),
-        pinned_obj(&value_pin, value),
-        len_before,
-        promote_journal_before,
-        ListAppendCallDest::None {
-            caller_pc: op.pc,
-            dst,
-        },
-    );
-    match commit_result {
-        Ok(()) => Ok(Some(())),
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => Err(error),
-        Err(error) if list_append_resume_declines(&error) => {
-            if fbw_debug_abort_enabled() {
-                eprintln!("[decline-why] LIST-APPEND-SUBWALK {}", error.variant_name());
-            }
-            rollback_list_append_attempt(
-                ctx,
-                pre_fold_pos,
-                pinned_obj(&self_pin, inner_self),
-                len_before,
-                promote_journal_before,
-            );
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// The substituted residual a re-routing arm hands back: the funcbox, a minted
 /// MayForce call descr, and the arglist that goes with them (the funcbox
 /// first, as the generic path builds it).  The generic residual path records
@@ -14461,7 +14280,7 @@ fn run_orthodox_helper_subwalk_pinned<Sym: WalkSym>(
     // as a symbolic residual (`try_execute_residual_call_via_executor_inner` →
     // `OrthodoxSubWalkTraceUnsupported`). Propagating `AbortMarkerReached`
     // kills the enclosing portal/bridge walk; the fold contract
-    // (`try_walker_orthodox_list_append` / `_opcode`) is to residualize
+    // (`try_walker_orthodox_list_append_opcode` / proxy) is to residualize
     // the helper instead, matching `inline_call.rs` rolling a declined
     // descent back to the ordinary residual.
     //
@@ -14655,18 +14474,23 @@ pub(crate) fn pinned_obj(
 }
 
 /// Commit core of the #171 orthodox list-append fold, shared by the
-/// method-call (`try_walker_orthodox_list_append`) and LIST_APPEND-opcode
-/// (`try_walker_orthodox_list_append_opcode`) forms.  Stamps the receiver
+/// LIST_APPEND-opcode (`try_walker_orthodox_list_append_opcode`) and
+/// proxy (`try_walker_orthodox_proxy_list_append`) forms.  Stamps the receiver
 /// concrete, pins the value's class (Integer/Float storage), publishes the
 /// single append-site resume coordinate, descends the real `w_list_append`
 /// body as a sub-jitcode walk recording its native array store, then
-/// journals the rewind. Dest write of `None` / the list / void is the
-/// consume (`MIFrame.make_result_of_lastop`). `self_ref` is the receiver
-/// list OpRef the caller supplies (the bound method's `w_self` field, or
-/// the opcode's list operand); `sym` / `sub_body` are the pre-resolved
-/// resume source + callee body. Records IR unconditionally — a body
-/// sub-walk abort propagates as `DispatchError` (graceful interpreter
-/// fallback), never a wrong trace.
+/// journals the rewind. `ListAppendCallDest::Void` (LIST_APPEND) leaves an
+/// Empty receiver Empty so `w_list_append_inner` runs
+/// `EmptyListStrategy.append`: `switch_to_correct_strategy` then
+/// `w_list.append`. The `List` form installs typed storage first
+/// (`HelperReturn::Converted`; a guard after a helper store is refused).
+/// Dest write of the list / void is the consume
+/// (`MIFrame.make_result_of_lastop`). `self_ref` is the receiver list
+/// OpRef the caller supplies (the opcode's list operand, or the proxy
+/// wrapper's list); `sym` / `sub_body` are the pre-resolved resume
+/// source + callee body. Records IR unconditionally — a body sub-walk
+/// abort propagates as `DispatchError` (graceful interpreter fallback),
+/// never a wrong trace.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -14700,16 +14524,23 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         majit_ir::Value::Ref(majit_ir::GcRef(inner_self as usize)),
     );
 
-    // Empty-strategy first-append promotion (gated): install typed storage on
-    // the receiver BEFORE the value-class pin / storage read below, so those
-    // observe the post-promotion strategy. Classify the target strategy from
-    // the value with recognize's int -> float -> ascii -> object guards
-    // (switch_to_correct_strategy, listobject.py), then emit the
-    // transition IR mutating the existing wrapper, promote the concrete list,
-    // and journal the rewind to Empty. Exact bytes never reach here.
+    // Empty-strategy first-append promotion for `ListAppendCallDest::List`:
+    // that form passes
+    // `HelperReturn::Converted`, so a guard inside the helper re-runs the
+    // whole CALL and `resume_snapshot` refuses it once the helper has stored
+    // (`[looked-inside-guard] refuse`). Install typed storage on the
+    // receiver before the value-class pin / storage read below, so those
+    // observe the post-promotion strategy. Classify the target strategy
+    // from the value with recognize's int -> float -> ascii -> object
+    // order (`EmptyListStrategy.switch_to_correct_strategy`), then emit
+    // the transition IR mutating the existing wrapper, promote the
+    // concrete list, and journal the rewind to Empty. Exact bytes never
+    // reach here. `ListAppendCallDest::Void` skips this:
+    // `HelperReturn::CallResult` numbers the helper, and
+    // `w_list_append_inner` runs `EmptyListStrategy.append` itself.
     use pyre_object::listobject::ListStrategy;
     let promote_empty = unsafe { pyre_object::w_list_uses_empty_storage(inner_self) };
-    if promote_empty {
+    if promote_empty && matches!(dest, ListAppendCallDest::List { .. }) {
         let target = unsafe {
             let int_ok = pyre_object::is_plain_int1(value)
                 && !(pyre_object::tagged_int::CAN_BE_TAGGED
@@ -14758,12 +14589,17 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     // skip the class pin (the sub-walk's object-storage store path does
     // not read the value's class). A `SizeListStrategy` list has no storage
     // yet: the body's `switch_to_correct_strategy` tests the item's type, and
-    // the trace takes its guards from those tests.
+    // the trace takes its guards from those tests. `ListAppendCallDest::Void`
+    // does the same for `EmptyListStrategy`: the body still holds Empty, so
+    // `w_list_append_inner` runs `switch_to_correct_strategy` and those
+    // type tests are the guards. The `List` form has left Empty
+    // in the promotion block above.
     inner_self = live_box_ref(ctx, self_ref, inner_self);
     value = live_box_ref(ctx, value_op, value);
     let pins_class = unsafe {
         !pyre_object::w_list_uses_object_storage(inner_self)
             && !pyre_object::w_list_uses_size_storage(inner_self)
+            && !pyre_object::w_list_uses_empty_storage(inner_self)
     };
     if pins_class {
         // Integer, Float, and Ascii storage pin the value's class so the
@@ -14806,18 +14642,16 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
 
     // Pre-publish the ONE append-site resume coordinate the sub-walk's guards
     // collapse to (mirror the full-body path's last_instr / valuestackdepth
-    // publication, keyed to the append op's py_pc — the CALL for the method
-    // form, the LIST_APPEND for the opcode form). The helper returns unit.
+    // publication, keyed to the append op's py_pc — the LIST_APPEND for the
+    // opcode form, the CALL for the proxy form). The helper returns unit.
     // `LIST_APPEND` has no result, so the helper is numbered and its caller
     // resumes past the opcode: a guard after `switch_to_correct_strategy`
-    // stored the new strategy must not run the append again. The method form
-    // still owes the CALL its `None` and the proxy form its list, which no
+    // stored the new strategy must not run the append again. The proxy form
+    // still owes the CALL its list, which no
     // frame holds (`HelperReturn::Converted` — collapse, do not number).
     let (helper_return, result_use) = match dest {
         ListAppendCallDest::Void => (HelperReturn::CallResult, HelperResultUse::OpcodeResult),
-        ListAppendCallDest::None { .. } | ListAppendCallDest::List { .. } => {
-            (HelperReturn::Converted, HelperResultUse::TakenBack)
-        }
+        ListAppendCallDest::List { .. } => (HelperReturn::Converted, HelperResultUse::TakenBack),
     };
     let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, helper_return)
         .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op.pc })?;
@@ -14913,8 +14747,8 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
 /// `jit_list_append(list, value)` residual tagged `ListAppendValue`; here
 /// `r_args = [list, value]` (the peeked receiver + the popped value — no
 /// bound-method callable).  Recognises the receiver/value against the shared
-/// gate and descends the same `w_list_append` body as the method-call form
-/// ([`try_walker_orthodox_list_append`]).  Returns `None` (fall through to the
+/// gate and descends `w_list_append` through [`orthodox_list_append_commit`].
+/// Returns `None` (fall through to the
 /// generic residual, SAFE — identical to the retired MIFrame tracer's `jit_list_append`)
 /// for any non-matching shape, and likewise after rolling the tentative IR back
 /// when the body sub-walk hits an un-lowered helper; the residual is void so no
