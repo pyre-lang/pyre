@@ -1941,6 +1941,7 @@ fn build_ll_record_exact_value_graph(
         LowLevelType::Void => None,
         lltype => Some(super::rlist::primitive_item_eq_op(lltype)?),
     };
+    let is_bool = lltype == LowLevelType::Bool;
     let ll_value = variable_with_lltype("ll_value", lltype.clone());
     let ll_const_value = variable_with_lltype("ll_const_value", lltype.clone());
     let startblock = Block::shared(vec![
@@ -1962,9 +1963,22 @@ fn build_ll_record_exact_value_graph(
     let same = match eq_op {
         Some(eq_op) => {
             let same = Hlvalue::Variable(variable_with_lltype("same", LowLevelType::Bool));
+            let mut compared = operands();
+            // `BoolRepr.as_int`: `_rtype_compare_template` compares integers.
+            if is_bool {
+                for operand in &mut compared {
+                    let as_int = Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Signed));
+                    startblock.borrow_mut().operations.push(SpaceOperation::new(
+                        "cast_bool_to_int",
+                        vec![operand.clone()],
+                        as_int.clone(),
+                    ));
+                    *operand = as_int;
+                }
+            }
             startblock.borrow_mut().operations.push(SpaceOperation::new(
                 eq_op,
-                operands(),
+                compared,
                 same.clone(),
             ));
             same
@@ -8850,14 +8864,18 @@ pub(crate) mod tests {
 
     #[test]
     fn ll_record_exact_value_asserts_records_and_returns_the_constant() {
-        for (lltype, eq_op) in [
-            (LowLevelType::Signed, Some("int_eq")),
+        for (lltype, eq_ops) in [
+            (LowLevelType::Signed, vec!["int_eq"]),
+            (
+                LowLevelType::Bool,
+                vec!["cast_bool_to_int", "cast_bool_to_int", "int_eq"],
+            ),
             (
                 crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone(),
-                Some("ptr_eq"),
+                vec!["ptr_eq"],
             ),
-            (LowLevelType::Address, Some("adr_eq")),
-            (LowLevelType::Void, None),
+            (LowLevelType::Address, vec!["adr_eq"]),
+            (LowLevelType::Void, vec![]),
         ] {
             let helper = build_ll_record_exact_value_graph(lltype).unwrap();
             let graph = helper.graph.borrow();
@@ -8867,7 +8885,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|op| op.opname.as_str())
                 .collect();
-            let expected: Vec<_> = eq_op
+            let expected: Vec<_> = eq_ops
                 .into_iter()
                 .chain(["debug_assert", "jit_record_exact_value"])
                 .collect();

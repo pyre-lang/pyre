@@ -24499,6 +24499,7 @@ pub fn sort_list_in_place(
             .map(|index| sorter_item(items_slot, index))
             .collect();
         pyre_object::listobject::w_list_init_items(list, restored);
+        sorter_release_items(items_slot);
         let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
         let live = pyre_object::listobject::w_list_len(list);
         let saved = saved_allocated.max(0) as usize;
@@ -24995,6 +24996,15 @@ unsafe fn sorter_item(items_slot: usize, index: usize) -> PyObjectRef {
     )
 }
 
+/// Drop the sorter's reference to the items block rooted at `items_slot`. The
+/// collector reclaims a block of its own; a host block is freed here.
+unsafe fn sorter_release_items(items_slot: usize) {
+    let block = pyre_object::gc_roots::shadow_stack_get(items_slot)
+        as *mut pyre_object::object_array::ItemsBlock;
+    pyre_object::gc_roots::shadow_stack_set(items_slot, pyre_object::PY_NULL);
+    pyre_object::object_array::dealloc_list_items_block(block);
+}
+
 /// Sort the first `item_len` items of the block rooted at `items_slot` and
 /// return the resulting permutation.  The block stays in place across every
 /// Python call; the sort itself only moves integer indices.
@@ -25094,6 +25104,7 @@ fn sort_rooted_items(
             }
         }
         order = (0..item_len).collect();
+        unsafe { sorter_release_items(sorter_slot) };
     }
     (order, result)
 }
