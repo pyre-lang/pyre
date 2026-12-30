@@ -14216,6 +14216,8 @@ fn attribute_and_funccall_path_erases_push_roots() {
         "pyre_interpreter::baseobjspace::getattr_str",
         "pyre_interpreter::baseobjspace::getattr_str_impl",
         "pyre_interpreter::baseobjspace::getattr_impl",
+        "pyre_interpreter::baseobjspace::getattr_through_slot",
+        "pyre_interpreter::baseobjspace::getattr_default",
         "pyre_interpreter::baseobjspace::getattr_str_module",
         "pyre_interpreter::baseobjspace::getattr_str_module_lookup",
         "pyre_interpreter::baseobjspace::getattr_str_instance_like_override",

@@ -76,7 +76,7 @@
 //!
 //! ```text
 //!   0:          inline_call_r_r <placeholder> -> r0
-//!   resume_pc:  -live-                        [r0, r1 = (w_obj, w_type, w_name)]
+//!   resume_pc:  -live-                        [r0, r1 = (w_obj, w_name[, w_hook])]
 //!               catch_exception    handler
 //!               ref_return         r0
 //!   handler:    last_exc_value     -> r0
@@ -92,7 +92,7 @@
 //!
 //! ```text
 //!   0:          inline_call_r_r <placeholder> -> r0
-//!   resume_pc:  -live-                        [r0, r1 = (w_obj, w_type, w_name)]
+//!   resume_pc:  -live-                        [r0, r1 = (w_obj, w_name[, w_hook])]
 //!               catch_exception    handler
 //!               residual_call_r_r  bh_getattr_hook_tail(r0, r1) -> r0
 //!               -live-                        [r0]
@@ -234,10 +234,10 @@ impl OperatorTail {
     /// Refs the resume `-live-` names next to the returned value in r0. In r1:
     /// Format's formatted value, TypeCallNew's `(w_type, *args)` tuple,
     /// BinopLast's `(lhs, rhs, w_op_tag)` operand tuple, Getattr's
-    /// `(w_obj, w_type, w_name)` lookup tuple (`w_type` is None when no
-    /// `__getattr__` applies), GetattrHook's same tuple (`w_type` is always
-    /// None). In r1 and r2: FuncRun's function and its scope
-    /// array. In r3: the function's code, read before the arguments are bound.
+    /// `(w_obj, w_name[, w_hook])` lookup tuple, GetattrHook's same tuple
+    /// (the GetattrHook tuple never has a `w_hook`). In r1 and r2: FuncRun's
+    /// function and its scope array. In r3: the function's code, read before
+    /// the arguments are bound.
     pub(crate) fn extra_refs(self) -> usize {
         match self {
             OperatorTail::Len | OperatorTail::Truth | OperatorTail::Bool => 0,
@@ -268,7 +268,8 @@ impl OperatorTail {
     /// The helper the level runs when its callee raised, with
     /// [`RECEIVER_REG`] and the exception as arguments, and its effects.
     /// FuncRun's helper always raises, and so does GetattrHook's, whose
-    /// `w_type` is None; Getattr's may return the answer of `__getattr__`.
+    /// tuple never has a `w_hook`; Getattr's may return the answer of
+    /// `__getattr__`.
     pub(crate) fn except_call(self) -> Option<(i64, majit_ir::EffectInfo)> {
         match self {
             OperatorTail::FuncRun => {
@@ -362,10 +363,9 @@ const DUNDER_RESULT_REG: u16 = 0;
 /// not %T`. TypeCallNew: the `(w_type, *args)` tuple `descr_call` keeps
 /// across `__init__`. BinopLast: the `(lhs, rhs, w_op_tag)` tuple
 /// `descroperation.py binop_impl` keeps for the unsupported-operand TypeError.
-/// Getattr: the `(w_obj, w_type, w_name)` tuple `descroperation.py getattr`
-/// keeps for `__getattr__` and `enrich_attribute_error`. GetattrHook: the
-/// same tuple, with `w_type` always None. FuncRun: the function
-/// being called.
+/// Getattr: the `(w_obj, w_name[, w_hook])` tuple `descroperation.py getattr`
+/// keeps for `__getattr__` and `enrich_attribute_error`. GetattrHook: the same
+/// tuple, always without a `w_hook`. FuncRun: the function being called.
 const RECEIVER_REG: u16 = 1;
 
 /// FuncRun's second extra ref: the array `_match_signature` binds the
@@ -593,20 +593,15 @@ pub extern "C" fn bh_getattr_except(
         return 0;
     }
     let items = unsafe { pyre_object::w_tuple_items_copy_as_vec(w_lookup) };
-    if items.len() != 3 {
+    if !matches!(items.len(), 2 | 3) {
         pyre_interpreter::PyError::from_raw(exc).publish_residual();
         return 0;
     }
     let w_obj = items[0];
-    let w_type = items[1];
-    let w_name = items[2];
-    let w_type = if w_type.is_null() || unsafe { pyre_object::is_none(w_type) } {
-        pyre_object::PY_NULL
-    } else {
-        w_type
-    };
+    let w_name = items[1];
+    let w_hook = items.get(2).copied().unwrap_or(pyre_object::PY_NULL);
     let err = pyre_interpreter::PyError::from_raw(exc);
-    match pyre_interpreter::baseobjspace::getattr_except(w_obj, w_type, w_name, err) {
+    match pyre_interpreter::baseobjspace::getattr_except(w_obj, w_hook, w_name, err) {
         Ok(v) => v as i64,
         Err(err) => {
             err.publish_residual();
@@ -627,10 +622,10 @@ pub extern "C" fn bh_getattr_hook_tail(
         return w_impl as i64;
     }
     let items = unsafe { pyre_object::w_tuple_items_copy_as_vec(w_lookup) };
-    if items.len() != 3 {
+    if !matches!(items.len(), 2 | 3) {
         return w_impl as i64;
     }
-    match pyre_interpreter::baseobjspace::getattr_hook_after_get(w_impl, items[0], items[2]) {
+    match pyre_interpreter::baseobjspace::getattr_hook_after_get(w_impl, items[0], items[1]) {
         Ok(value) => value as i64,
         Err(err) => {
             use majit_ir::helper_fnaddr::ResidualError;
@@ -725,10 +720,10 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
     // keeps r1 live, the `(w_type, *args)` tuple `descr_call` names for
     // `__init__`. BinopLast keeps r1 live, the `(lhs, rhs, w_op_tag)` tuple
     // `descroperation.py binop_impl` names for the unsupported-operand
-    // TypeError. Getattr keeps r1 live, the `(w_obj, w_type, w_name)` tuple
+    // TypeError. Getattr keeps r1 live, the `(w_obj, w_name[, w_hook])` tuple
     // `descroperation.py getattr` names for `__getattr__` and
-    // `enrich_attribute_error`. GetattrHook keeps the same r1 live, with
-    // `w_type` always None. FuncRun keeps r1 to r3 live, the function,
+    // `enrich_attribute_error`. GetattrHook keeps the same r1 live; the
+    // GetattrHook tuple never has a `w_hook`. FuncRun keeps r1 to r3 live, the function,
     // its scope and its code, for the call and the handler. An in-dunder abort
     // still fills r0 through `_setup_return_value_r` (`blackhole.py`). The
     // residual's trailing `-live-` keeps its answer for the return:
@@ -757,8 +752,9 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
             // format`). TypeCallNew: that box and the `(w_type, *args)` tuple
             // (`typeobject.py descr_call`). BinopLast: that box and the
             // `(lhs, rhs, w_op_tag)` tuple (`descroperation.py binop_impl`).
-            // GetattrHook: that box and the `(w_obj, w_type, w_name)` tuple
-            // (`descroperation.py get_and_call_function` under `getattr`).
+            // GetattrHook: that box and the `(w_obj, w_name[, w_hook])` tuple
+            // (`descroperation.py get_and_call_function` under `getattr`;
+            // the GetattrHook tuple never has a `w_hook`).
             // FuncRun: the function, the scope array and the code
             // (`pycode.py funcrun`).
             // The result bank is the caller's own call-result register.
@@ -997,8 +993,8 @@ mod tests {
     /// carry the dunder result. Format also names r1, the formatted
     /// receiver. TypeCallNew names r1, the `(w_type, *args)` tuple.
     /// BinopLast names r1, the `(lhs, rhs, w_op_tag)` operand tuple. Getattr
-    /// names r1, the `(w_obj, w_type, w_name)` lookup tuple. GetattrHook names
-    /// the same r1, with `w_type` always None. FuncRun
+    /// names r1, the `(w_obj, w_name[, w_hook])` lookup tuple. GetattrHook names
+    /// the same r1; the GetattrHook tuple never has a `w_hook`. FuncRun
     /// names r1 to r3, the function, its scope and its code. An in-dunder abort
     /// still fills r0 through `_setup_return_value_r`.
     #[test]
@@ -1138,9 +1134,8 @@ mod tests {
         let w_obj = pyre_object::w_int_new(0);
         let w_name = pyre_object::w_str_new("attr");
         let base = pyre_object::gc_roots::pin_roots(&[w_obj, w_name]);
-        let w_lookup = pyre_object::w_tuple_new(vec![
+        let w_lookup = pyre_object::w_tuple_new_array_backed(vec![
             pyre_object::gc_roots::shadow_stack_get(base),
-            pyre_object::w_none(),
             pyre_object::gc_roots::shadow_stack_get(base + 1),
         ]);
         let lookup_slot = pyre_object::gc_roots::pin_roots(&[w_lookup]);
@@ -1207,6 +1202,48 @@ mod tests {
         cell.with(|c| c.set(0));
     }
 
+    /// `None` is a legal `__getattr__`. Length 3 carries that hook, and calling
+    /// it raises TypeError instead of leaving the AttributeError.
+    #[test]
+    fn a_none_getattr_hook_is_called() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::typedef::init_typeobjects();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
+        cell.with(|c| c.set(0));
+
+        let roots = pyre_object::gc_roots::push_roots();
+        let w_obj = pyre_object::w_int_new(0);
+        let w_name = pyre_object::w_str_new("attr");
+        let base = pyre_object::gc_roots::pin_roots(&[w_obj, w_name]);
+        let w_lookup = pyre_object::w_tuple_new_array_backed(vec![
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
+            pyre_object::w_none(),
+        ]);
+        let lookup_slot = pyre_object::gc_roots::pin_roots(&[w_lookup]);
+
+        let mut attr_err = pyre_interpreter::PyError::attribute_error("missing");
+        let err_base = attr_err.pin(&roots);
+        let _ = attr_err.to_exc_object();
+        attr_err.reload(&roots, err_base);
+        let attr_raw = attr_err.as_raw() as pyre_object::PyObjectRef;
+        assert_eq!(
+            bh_getattr_except(
+                pyre_object::gc_roots::shadow_stack_get(lookup_slot),
+                attr_raw
+            ),
+            0
+        );
+        let published = cell.with(|c| c.get()) as pyre_object::PyObjectRef;
+        assert_ne!(published, attr_err.as_raw() as pyre_object::PyObjectRef,);
+        assert_eq!(
+            pyre_interpreter::PyError::from_raw(published).kind,
+            pyre_interpreter::PyErrorKind::TypeError,
+        );
+        cell.with(|c| c.set(0));
+    }
+
     /// A `w_impl` that is not callable publishes the TypeError the residual's
     /// exception guard reads, and returns 0.
     #[test]
@@ -1221,9 +1258,8 @@ mod tests {
         let w_obj = pyre_object::w_int_new(0);
         let w_name = pyre_object::w_str_new("attr");
         let base = pyre_object::gc_roots::pin_roots(&[w_obj, w_name]);
-        let w_lookup = pyre_object::w_tuple_new(vec![
+        let w_lookup = pyre_object::w_tuple_new_array_backed(vec![
             pyre_object::gc_roots::shadow_stack_get(base),
-            pyre_object::w_none(),
             pyre_object::gc_roots::shadow_stack_get(base + 1),
         ]);
         let lookup_slot = pyre_object::gc_roots::pin_roots(&[w_lookup]);

@@ -9822,7 +9822,7 @@ pub(crate) fn ctor_continuation_assembler_parent_frame(
 /// `(w_type, *args)` tuple `typeobject.py descr_call` keeps for `__init__`.
 /// BinopLast names r1, the `(lhs, rhs, w_op_tag)` tuple
 /// `descroperation.py binop_impl` keeps for the unsupported-operand TypeError.
-/// Getattr and GetattrHook name r1, the `(w_obj, w_type, w_name)` lookup
+/// Getattr and GetattrHook name r1, the `(w_obj, w_name[, w_hook])` lookup
 /// tuple `descroperation.py getattr` keeps.
 /// FuncRun names r1 to r3, the function, the scope array
 /// `pycode.py PyCode.funcrun` runs it over and the code.

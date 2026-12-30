@@ -338,7 +338,7 @@ fn lazy_import_add_exception_cause(lz: PyObjectRef, mut err: crate::PyError) -> 
         let note_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(note);
         let exc = pyre_object::gc_roots::shadow_stack_get(exc_slot);
-        let notes = crate::baseobjspace::getattr_str_impl(exc, "__notes__", true, true);
+        let notes = crate::baseobjspace::getattr_str_impl(exc, "__notes__", true);
         let add = match notes {
             Ok(notes) if notes.is_null() => true,
             Ok(notes) => {

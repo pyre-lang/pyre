@@ -2223,11 +2223,11 @@ pub unsafe fn class_descr_fast_path(w_obj: PyObjectRef) -> Option<(PyObjectRef, 
 /// inlining the receiver type's `__getattr__` hook when `name` resolves
 /// nowhere.
 ///
-/// `baseobjspace::instance_getattr_hook_or_err` is the tail this stands in for
-/// (`descroperation.py:242-245`): once the descriptor protocol has produced an
-/// AttributeError, the type's `__getattr__` is looked up and called with the
-/// receiver and the name. Reaching that tail is what the two returned pins
-/// prove, and both are guards the caller owes:
+/// `baseobjspace::getattr_impl` is what this stands in for: it looks the
+/// type's `__getattr__` up, and calls it with the receiver and the name when
+/// the read raised an AttributeError
+/// (`descroperation.py _handle_getattribute`). Reaching that call is what
+/// the two returned pins prove, and both are guards the caller owes:
 ///
 ///   * `version_tag` — the class lookup stays constant, so `name` keeps
 ///     resolving to nothing on the type and `__getattr__` keeps resolving to

@@ -14273,18 +14273,24 @@ mod tests {
                 5,
                 "call_non_function_callable_with_mode must be registered at arity 5",
             ),
-            // getattr_miss takes a name (arity 5); builtin_code_call is words only.
+            // getattr_miss takes a name (arity 2); builtin_code_call is words only.
             (
                 "pyresult-getattr",
                 "pyre_interpreter::baseobjspace::object_getattr_miss",
-                5,
-                "object_getattr_miss must be registered at arity 5",
+                2,
+                "object_getattr_miss must be registered at arity 2",
+            ),
+            (
+                "pyresult-getattr-miss-error",
+                "pyre_interpreter::baseobjspace::getattr_miss_error",
+                2,
+                "getattr_miss_error must be registered at arity 2",
             ),
             (
                 "pyresult-getattr-special",
                 "pyre_interpreter::baseobjspace::object_getattr_special",
-                5,
-                "object_getattr_special must be registered at arity 5",
+                2,
+                "object_getattr_special must be registered at arity 2",
             ),
             (
                 "pyresult-local-getdict",

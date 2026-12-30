@@ -2306,9 +2306,8 @@ fn new_instance(w_cls: PyObjectRef, args: &[PyObjectRef]) -> Result<PyObjectRef,
     live.extend_from_slice(args);
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&live);
-    let w_new =
-        pyre_interpreter::baseobjspace::getattr_str_impl(roots.get(base), "__new__", true, false)
-            .map_err(|mut err| {
+    let w_new = pyre_interpreter::baseobjspace::getattr_str_impl(roots.get(base), "__new__", false)
+        .map_err(|mut err| {
             err.enrich_attribute_error_str(roots.get(base), "__new__");
             err
         })?;
@@ -2371,7 +2370,6 @@ fn new_instance_star(
     let w_new = pyre_interpreter::baseobjspace::getattr_str_impl(
         pyre_object::gc_roots::shadow_stack_get(cls_slot),
         "__new__",
-        true,
         false,
     )
     .map_err(|mut err| {

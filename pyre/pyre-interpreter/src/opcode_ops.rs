@@ -1104,7 +1104,7 @@ pub fn dict_update_value(dict: PyObjectRef, source: PyObjectRef) -> Result<(), P
             // AttributeError; a non-AttributeError from the lookup propagates.
             let mut e = e;
             let e_slot = e.pin(&roots);
-            match crate::baseobjspace::getattr_str_impl(roots.get(base + 1), "keys", true, true) {
+            match crate::baseobjspace::getattr_str_impl(roots.get(base + 1), "keys", true) {
                 Ok(value) if value.is_null() => {}
                 Err(e2) if e2.kind == crate::PyErrorKind::AttributeError => {}
                 Ok(_) => {

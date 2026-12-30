@@ -2518,7 +2518,7 @@ pub(crate) fn try_walker_specialize_load_classmethod_attr<Sym: WalkSym>(
     Ok(Some(()))
 }
 
-fn walker_read_object_mutable_cell<Sym: WalkSym>(
+pub(super) fn walker_read_object_mutable_cell<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     cell_op: OpRef,
 ) -> OpRef {

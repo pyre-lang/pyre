@@ -3140,6 +3140,98 @@ fn helper_resume_abort_from_a_raise_reaches_the_handler() {
     );
 }
 
+/// A resume pc inside an exception handler is reached only through the
+/// exception edge of the call before it.
+#[test]
+fn a_resume_pc_inside_an_exception_handler_is_walked() {
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let real = 0x1234_5678i64;
+    assert!(!majit_jitcode::codewriter::call::is_symbolic_fnaddr(real));
+
+    let body = |with_blocker: bool| -> (Vec<u8>, usize) {
+        let mut code = residual_call_with_funcbox(1);
+        let handler = code.len() + catch_exception(0).len() + void_return().len();
+        code.extend(catch_exception(handler));
+        code.extend(void_return());
+        assert_eq!(code.len(), handler);
+        code.extend(live());
+        if with_blocker {
+            code.extend(residual_call_with_funcbox(2));
+        }
+        code.extend(void_return());
+        (code, handler)
+    };
+
+    let (code, handler) = body(false);
+    let summary = super::inline_call::summarize_body_blockers_resume_must_execute(
+        handler,
+        &code,
+        1,
+        &[real, symbolic],
+        |_| None,
+    );
+    assert!(!summary.body_not_walked);
+    assert_eq!(summary.blocker_effect_free, None);
+    assert_eq!(summary.blocker_after_effect, None);
+
+    let (code, handler) = body(true);
+    let summary = super::inline_call::summarize_body_blockers_resume_must_execute(
+        handler,
+        &code,
+        1,
+        &[real, symbolic],
+        |_| None,
+    );
+    assert!(!summary.body_not_walked);
+    assert_eq!(
+        summary.blocker_after_effect.or(summary.blocker_effect_free),
+        Some(symbolic)
+    );
+}
+
+/// The handler of a completed call joins the body again past the resume pc.
+/// What it knows there does not weaken what the resumed path knows.
+#[test]
+fn a_state_from_before_the_resume_pc_does_not_join_the_remaining_body() {
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let real = 0x1234_5678i64;
+    assert!(!majit_jitcode::codewriter::call::is_symbolic_fnaddr(real));
+
+    let call1 = residual_call_with_funcbox(1);
+    let catch = catch_exception(0);
+    let copy0 = int_copy_const(0, 0);
+    let branch = goto_if_not(0, 0);
+    let call2 = residual_call_with_funcbox(2);
+    let ret = void_return();
+    let resume = call1.len();
+    let merge = resume + catch.len() + copy0.len();
+    let clean = merge + branch.len() + call2.len();
+    let handler = clean + ret.len();
+
+    let mut code = call1;
+    code.extend(catch_exception(handler));
+    code.extend(int_copy_const(0, 0));
+    assert_eq!(code.len(), merge);
+    code.extend(goto_if_not(0, clean));
+    code.extend(residual_call_with_funcbox(2));
+    assert_eq!(code.len(), clean);
+    code.extend(void_return());
+    assert_eq!(code.len(), handler);
+    code.extend(int_copy_const(1, 0));
+    code.extend(goto_l(merge));
+
+    let summary = super::inline_call::summarize_body_blockers_resume_must_execute(
+        resume,
+        &code,
+        1,
+        &[real, symbolic],
+        |_| None,
+    );
+    assert!(!summary.body_not_walked);
+    assert_eq!(summary.blocker_effect_free, None);
+    assert_eq!(summary.blocker_after_effect, None);
+}
+
 /// `bhimpl_catch_exception` is fallthrough. A completed call sitting
 /// before the seated pc is not a remaining-body raising predecessor, so
 /// an abort only in that call's handler is not reachable.
