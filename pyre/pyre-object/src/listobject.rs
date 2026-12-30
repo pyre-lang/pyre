@@ -444,6 +444,7 @@ unsafe fn cpy_list_storage(list: &W_ListObject) -> *mut CPyListStorage {
 
 /// `cpyext/pyobject.py from_ref`, a call in a trace (`@jit.dont_look_inside`).
 #[majit_macros::dont_look_inside]
+#[majit_macros::random_effects_on_gcobjs]
 pub fn cpy_from_ref(entry: usize) -> PyObjectRef {
     match CPY_LIST_FROM_REF_HOOK.get() {
         Some(from_ref) if entry != 0 => from_ref(entry),
@@ -453,6 +454,7 @@ pub fn cpy_from_ref(entry: usize) -> PyObjectRef {
 
 /// `cpyext/pyobject.py make_ref`, a call in a trace: the hook leaves this crate.
 #[majit_macros::dont_look_inside]
+#[majit_macros::random_effects_on_gcobjs]
 pub fn cpy_make_ref(w_item: PyObjectRef) -> usize {
     CPY_LIST_MAKE_REF_HOOK
         .get()
@@ -461,6 +463,7 @@ pub fn cpy_make_ref(w_item: PyObjectRef) -> usize {
 
 /// `cpyext/pyobject.py decref`, a call in a trace: the hook leaves this crate.
 #[majit_macros::dont_look_inside]
+#[majit_macros::random_effects_on_gcobjs]
 pub fn cpy_decref(entry: usize) {
     if let Some(decref) = CPY_LIST_DECREF_HOOK.get() {
         decref(entry);
@@ -10063,6 +10066,7 @@ unsafe fn detach_cpy_storage(obj: PyObjectRef) -> *mut CPyListStorage {
 
 /// `CPyListStorage.__del__` of what [`detach_cpy_storage`] answered.
 #[majit_macros::dont_look_inside]
+#[majit_macros::random_effects_on_gcobjs]
 unsafe fn release_cpy_storage(storage: *mut CPyListStorage) {
     if let Some(release) = CPY_LIST_RELEASE_HOOK.get()
         && !storage.is_null()

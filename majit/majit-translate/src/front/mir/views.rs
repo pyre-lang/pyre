@@ -143,14 +143,6 @@ pub(in crate::front::mir) fn tyref_returns_address_pair(ty: &TyRef, llbc: &Llbc)
     tyref_is_leftover_f1_slice_value(ty, llbc) || tyref_option_payload_is_leftover_f1(ty, llbc)
 }
 
-/// `core::slice::<Impl>::first` / `last`.
-pub(in crate::front::mir) fn decl_is_slice_first_or_last(fd: &FunDecl) -> bool {
-    matches!(
-        fd.item_meta.name_path_str(),
-        "core::slice::<Impl>::first" | "core::slice::<Impl>::last"
-    )
-}
-
 /// Leftover F1 slice value: `&[T]`, or Charon's peeled `[T]` referent.
 /// A field `&[T]` peels to `[T]` (`spelling_pair_field_kind`); that
 /// referent is `two_word_fat_struct` (`rtuple.py` `TupleRepr`), so the
@@ -6190,6 +6182,7 @@ impl<'a> Lowering<'a> {
                 "core::slice::<Impl>::reverse"
                 | "core::slice::<Impl>::rotate_left"
                 | "core::slice::<Impl>::rotate_right"
+                | "core::slice::<Impl>::fill"
                 | "core::slice::<Impl>::first"
                 | "core::slice::<Impl>::last"
                 | "alloc::slice::<Impl>::to_vec" => !window_recv && !mut_u8_recv,
@@ -6256,7 +6249,8 @@ impl<'a> Lowering<'a> {
     ///
     /// - `<[T]>::len` is the length word, `is_empty` compares it with 0 and
     ///   `reverse` is `ll_slice_reverse`. `rotate_left` / `rotate_right` are
-    ///   `ll_slice_rotate_*` of the pair plus the count. `copy_from_slice` is
+    ///   `ll_slice_rotate_*` of the pair plus the count. `fill` is
+    ///   `ll_slice_buffer_fill_*` of the pair plus the item. `copy_from_slice` is
     ///   `ll_slice_arraycopy` of the destination length. `as_ptr` and
     ///   `as_mut_ptr` are the pointer word.
     /// - `Vec::deref` / `deref_mut` / `as_slice` / `as_mut_slice` and
@@ -6976,6 +6970,7 @@ impl<'a> Lowering<'a> {
                             | "reverse"
                             | "rotate_left"
                             | "rotate_right"
+                            | "fill"
                             | "contains"
                             | "copy_from_slice"
                     )
@@ -7056,6 +7051,28 @@ impl<'a> Lowering<'a> {
                         mir_bb,
                         majit_ir::rvec::slice_helper_path(op, kind),
                         vec![args[0].clone(), len, count],
+                        ValueType::Void,
+                    )
+                }
+                // `rgc.ll_arrayfill` of the pair.
+                "core::slice::<Impl>::fill" => {
+                    let kind = stride_kind.ok_or_else(|| {
+                        LowerError::Unsupported(format!(
+                            "bb{mir_bb}: {name} of a non-word pair slice"
+                        ))
+                    })?;
+                    let Some(item) = args.get(1).cloned() else {
+                        return Err(LowerError::Schema(format!(
+                            "bb{mir_bb}: {name} without an item"
+                        )));
+                    };
+                    self.emit_path_call(
+                        mir_bb,
+                        majit_ir::rvec::slice_helper_path(
+                            majit_ir::rvec::SliceOp::BufferFill,
+                            kind,
+                        ),
+                        vec![args[0].clone(), len, item],
                         ValueType::Void,
                     )
                 }
@@ -8107,28 +8124,36 @@ impl<'a> Lowering<'a> {
     /// way. A callee that returns a tuple (`align_to`, `split_at`) has none:
     /// a residual call returns one word.
     ///
-    /// `<[u8]>::first` / `last` read an item of a `{data, len}` window below
-    /// its length, so they take the window's two words the same way.
-    fn opaque_f1_slice_inputs(&self, fd: &FunDecl, generics: &serde_json::Value) -> Vec<bool> {
+    /// `first` / `last` / a scalar `get` bound an item read by the length, so
+    /// a byte window is two words there too. Every other generic callee
+    /// lowers from the data word of a byte window.
+    fn opaque_f1_slice_inputs(&self, fd: &FunDecl, reg: &RegularCall) -> Vec<bool> {
         if crate::front::clause_spec::decl_has_unstructured_body(fd)
             || self.takes_the_generic_body(fd)
         {
             return Vec::new();
         }
         let Some((types, consts)) =
-            crate::front::clause_spec::concrete_type_args(generics, self.llbc)
+            crate::front::clause_spec::concrete_type_args(&reg.generics, self.llbc)
         else {
             return Vec::new();
         };
         if tyref_tuple_arity(&fd.signature.output, self.llbc) > 0 {
             return Vec::new();
         }
-        crate::front::clause_spec::substituted_signature(&fd.signature, self.llbc, &types, &consts)
-            .inputs
+        let inputs = crate::front::clause_spec::substituted_signature(
+            &fd.signature,
+            self.llbc,
+            &types,
+            &consts,
+        )
+        .inputs;
+        let reads_item = self.is_slice_item_option_call(reg, inputs.get(1));
+        inputs
             .iter()
             .map(|ty| {
                 tyref_is_leftover_f1_slice_value(ty, self.llbc)
-                    || (decl_is_slice_first_or_last(fd) && tyref_is_u8_window(ty, self.llbc))
+                    || (reads_item && tyref_is_u8_window(ty, self.llbc))
             })
             .collect()
     }
@@ -8188,7 +8213,7 @@ impl<'a> Lowering<'a> {
             .and_then(|id| self.llbc.fn_by_id(id))
             .ok_or_else(mismatch)?;
         let (input_flags, output_is_pair) = self.pair_or_window_fun_inputs(fd, &reg.generics);
-        let opaque_f1 = self.opaque_f1_slice_inputs(fd, &reg.generics);
+        let opaque_f1 = self.opaque_f1_slice_inputs(fd, reg);
         let params_match = input_flags.iter().enumerate().all(|(index, declared)| {
             let wants = *declared || opaque_f1.get(index).copied().unwrap_or(false);
             wants == pair_lens.iter().any(|(at, _)| *at == index)
@@ -10849,9 +10874,7 @@ pub(in crate::front::mir) fn tyref_ref_to_pair_slice_item_kind(
 /// [`tyref_pair_field_kind`] over a rendered field spelling, where a
 /// reference renders as its referent: `[T]` is a borrowed slice, since no
 /// field holds an unsized slice by value.
-pub(in crate::front::mir) fn spelling_pair_field_kind(
-    spelling: &str,
-) -> Option<majit_ir::rvec::VecItemKind> {
+pub(crate) fn spelling_pair_field_kind(spelling: &str) -> Option<majit_ir::rvec::VecItemKind> {
     let spelling = spelling.trim();
     // Same shapes as [`tyref_pair_field_kind`]: one `Ref` / `RawPtr` over
     // a slice ([`tyref_pair_slice_item_kind`]). `&&[T]` / `&mut &[T]` is

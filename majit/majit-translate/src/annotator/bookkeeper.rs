@@ -2696,6 +2696,20 @@ pub(crate) fn address_pair_annotation(spelling: &str) -> Option<SomeValue> {
     .map(data_len_pair_annotation)
 }
 
+/// Annotation of a tuple item that is a slice of one-word items. The front
+/// end lays the item out as its data word and its length word
+/// (`front::mir::positional_shape_metadata`) and passes the data word where
+/// a slice formal takes it, so the item is the same pair as an
+/// [`address_pair_annotation`] slot, not the `SomeList` of its items.
+/// `None` for every other item.
+fn word_slice_item_annotation(spelling: &str) -> Option<SomeValue> {
+    crate::front::mir::spelling_pair_field_kind(spelling)?;
+    crate::codewriter::annotation_state::valuetype_to_someshell(
+        &crate::front::mir::f1_stored_data_value_type(),
+    )
+    .map(data_len_pair_annotation)
+}
+
 /// `*mut dyn Trait` / `*const [T]` / `&dyn Trait` / `Option<*mut dyn ..>`:
 /// data + metadata. `Box<[T]>` stays on `fat_box_field_lltype`.
 fn fat_dyn_pointer_field_lltype(
@@ -8643,6 +8657,18 @@ impl Bookkeeper {
                 if let Some(s_ptr) = self.raw_pointer_annotation(t) {
                     return s_ptr;
                 }
+                // `rclass.py` `getgcflavor` reads `_alloc_flavor_` off the
+                // class: a class that declares it is one whether or not its
+                // fields are known here.
+                if self.is_raw_alloc_flavor(pointee)
+                    && let Ok(classdef) = self.getuniqueclassdef_for_struct_root(pointee)
+                {
+                    return SomeValue::Instance(super::model::SomeInstance::new(
+                        Some(classdef),
+                        true,
+                        std::collections::BTreeMap::new(),
+                    ));
+                }
                 crate::codewriter::annotation_state::record_classdef_less_mint(
                     "project_struct_field_type.raw_ptr_scalar",
                     t,
@@ -8976,6 +9002,7 @@ impl Bookkeeper {
                     .iter()
                     .map(|p| {
                         address_pair_annotation(p)
+                            .or_else(|| word_slice_item_annotation(p))
                             .unwrap_or_else(|| self.project_struct_field_type(p))
                     })
                     .collect();

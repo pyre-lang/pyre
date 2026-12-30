@@ -76,6 +76,7 @@ use crate::flowspace::model::{ConstValue, Constant, GraphFunc, GraphKey, HostCal
 use crate::flowspace::pygraph::PyGraph;
 use crate::model::{FunctionGraph, OpKind, PrebuiltConst, PrebuiltGlobalKey};
 use crate::parse::{CallPath, GraphSpecialization};
+use crate::translator::rtyper::cutover::StubSpecialization;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::unit_variant_fold::stamp_unit_variant_discriminant;
 
@@ -679,6 +680,10 @@ pub struct CallRegistry {
     /// (`find_global` → `const(value)`). Keyed by artefact identity so
     /// the bookkeeper and reprs share that object.
     prebuilt_globals: RefCell<IndexMap<PrebuiltGlobalKey, ConstValue>>,
+    /// Generic functions with no body in any artefact, with how their calls
+    /// are specialized (`extregistry.py` `EXT_REGISTRY_BY_VALUE`).
+    /// `cutover::generic_external_entry` makes the entry of a call.
+    generic_externals: RefCell<IndexMap<FunctionPathKey, (Signature, bool, StubSpecialization)>>,
     /// `JitPolicy.look_inside_function`. A function `look_inside_graph` does
     /// not see gets no jitcode, so its body is not annotated either
     /// (`cutover::install_source_graph`). `None` until `find_all_graphs` has
@@ -829,6 +834,7 @@ impl CallRegistry {
             memo_host_call: RefCell::new(None),
             graphs: RefCell::new(None),
             prebuilt_globals: RefCell::new(IndexMap::new()),
+            generic_externals: RefCell::new(IndexMap::new()),
             look_inside_function: RefCell::new(None),
         }
     }
@@ -1608,6 +1614,27 @@ impl CallRegistry {
             }
         }
         self.describe_or_materialize_residual_inst(key)
+    }
+
+    pub(crate) fn declare_generic_external(
+        &self,
+        key: FunctionPathKey,
+        signature: Signature,
+        can_be_none: bool,
+        specialization: StubSpecialization,
+    ) {
+        self.generic_externals.borrow_mut().entry(key).or_insert((
+            signature,
+            can_be_none,
+            specialization,
+        ));
+    }
+
+    pub(crate) fn generic_external(
+        &self,
+        key: &FunctionPathKey,
+    ) -> Option<(Signature, bool, StubSpecialization)> {
+        self.generic_externals.borrow().get(key).cloned()
     }
 
     /// One identity rule for [`Self::lookup`] and [`Self::lookup_existing`].

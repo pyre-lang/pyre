@@ -1966,6 +1966,20 @@ impl FunctionDesc {
                     self.residual_signature_result(),
                 )
             };
+            // An external function has one address and no graph of its own:
+            // `ExternalFunctionRepr.get_funcptr` (`extfunc.py`) names the
+            // pointer after the function for any argument types. Force that
+            // name (`_llfnobjattrs_`, `lltype.py getfunctionptr`), so the
+            // copy's own name does not hide the address.
+            if self.has_external_registration()
+                && let Some(template) = self.built_source_template()
+                && !Rc::ptr_eq(&template, &graph)
+            {
+                let name = ConstValue::byte_str(template.graph.borrow().name.as_str());
+                if let Some(func) = graph.graph.borrow_mut().func.as_mut() {
+                    func._llfnobjattrs_.insert("_name".to_string(), name);
+                }
+            }
             self.cache.borrow_mut().insert(key, graph.clone());
             self.remember_in_translator_graphs(&graph);
             return Ok(graph);

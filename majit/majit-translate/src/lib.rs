@@ -7732,19 +7732,6 @@ fn analyze_pipeline_from_module_paths(
             None,
             None,
         ),
-        // The overflow and refused-allocation arms of the list bodies
-        // (`ll_extend_int`, `ll_mul_items`, `typed_items_block_or_raise`)
-        // store the pending MemoryError through this hook. `majit_gc` is
-        // not extracted, so the call has no graph. It returns `()`.
-        (
-            vec!["majit_gc".into(), "raise_memory_error".into()],
-            Signature::new(vec![], None, None),
-            Some("()".into()),
-            None,
-            None,
-            None,
-            None,
-        ),
     ]);
     // Parallel carrier for foreign opaque-ADT method externals
     // (`<BigInt as Add>::add`, …) — `populate_call_registry_from_call_graphs`

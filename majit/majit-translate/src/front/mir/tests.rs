@@ -12196,7 +12196,8 @@ fn residual_slice_method_arities(graph: &FunctionGraph, method: &str) -> Vec<usi
 }
 
 /// `first` / `last` / `get` of a primitive item of an address pair
-/// (`fat_ptr_layout::slice_repr`) are bounded by the length word and read the
+/// (`fat_ptr_layout::slice_repr`) or of a `&[u8]` window are bounded by the
+/// length word and read the
 /// item at its own width from the data word (`rffi.py` `CArrayPtr`).
 #[test]
 fn f1_scalar_slice_option_methods_are_bounded_by_the_length_word() {
@@ -12204,7 +12205,8 @@ fn f1_scalar_slice_option_methods_are_bounded_by_the_length_word() {
 
     let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
     let u16_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U16"}}});
-    for (item, width) in [(u32_ty, 4), (u16_ty, 2)] {
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    for (item, width) in [(u32_ty, 4), (u16_ty, 2), (u8_ty, 1)] {
         let item_ref = serde_json::json!({"Ref": ["Erased", item.clone(), "Shared"]});
         for (method, index_ty) in [
             ("first", None),
@@ -22510,7 +22512,7 @@ fn primitive_self_trait_associated_function_names_impl_identity() {
         None,
     );
     assert!(
-        harvested.iter().any(|(segments, _, result_ty, _, _)| {
+        harvested.iter().any(|(segments, _, result_ty, ..)| {
             segments == &expected && *result_ty == crate::model::ValueType::Unsigned
         }),
         "bodyless primitive-Self associated function must be harvested under spec_segments={expected:?}; got {harvested:?}"
@@ -39169,10 +39171,28 @@ fn object_pointer_vec_tys() -> (
 }
 
 #[test]
-fn object_vec_deref_mut_rotate_calls_ll_slice_rotate() {
-    use majit_ir::rvec::{SliceOp, VecItemKind, slice_helper_path};
-    let (recv, slice, unit, types) = object_pointer_vec_tys();
+fn object_vec_deref_mut_slice_method_calls_its_helper() {
+    use majit_ir::rvec::SliceOp;
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let object = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
+    let objptr = serde_json::json!({"RawPtr": [object, "Mut"]});
+    for (method, arg_ty, op) in [
+        ("rotate_right", usize_ty, SliceOp::RotateRight),
+        ("fill", objptr, SliceOp::BufferFill),
+    ] {
+        assert_object_vec_slice_method_calls_helper(method, arg_ty, op);
+    }
+}
+
+/// `v.deref_mut().method(k)` of a `Vec<PyObjectRef>` calls the helper of
+/// `op` on the pair and `k`.
+fn assert_object_vec_slice_method_calls_helper(
+    method: &str,
+    arg_ty: serde_json::Value,
+    op: majit_ir::rvec::SliceOp,
+) {
+    use majit_ir::rvec::{VecItemKind, slice_helper_path};
+    let (recv, slice, unit, types) = object_pointer_vec_tys();
     let item_meta = |path: &[&str], is_local: bool| {
         let mut meta = fixture_item_meta(ident_path(path));
         meta["is_local"] = serde_json::json!(is_local);
@@ -39184,9 +39204,9 @@ fn object_vec_deref_mut_rotate_calls_ll_slice_rotate() {
     let copy = |i: u64, ty: &serde_json::Value| serde_json::json!({"Read": place(i, ty)});
     let caller = serde_json::json!({
         "def_id": 0,
-        "item_meta": item_meta(&["fixture", "object_vec_deref_mut_rotate"], true),
+        "item_meta": item_meta(&["fixture", "object_vec_deref_mut_method"], true),
         "signature": mir_json::signature(
-            serde_json::json!([recv.clone(), usize_ty.clone()]),
+            serde_json::json!([recv.clone(), arg_ty.clone()]),
             unit.clone(),
         ),
         "body": mir_json::unstructured(
@@ -39195,7 +39215,7 @@ fn object_vec_deref_mut_rotate_calls_ll_slice_rotate() {
             serde_json::json!([
                         local(0, None, &unit),
                         local(1, Some("v"), &recv),
-                        local(2, Some("k"), &usize_ty),
+                        local(2, Some("k"), &arg_ty),
                         local(3, Some("s"), &slice)
                     ]),
             serde_json::json!([
@@ -39216,7 +39236,7 @@ fn object_vec_deref_mut_rotate_calls_ll_slice_rotate() {
                     serde_json::json!([]),
                     mir_json::call(
                         mir_json::fun(2, generics.clone()),
-                        serde_json::json!([copy(3, &slice), copy(2, &usize_ty)]),
+                        serde_json::json!([copy(3, &slice), copy(2, &arg_ty)]),
                         place(0, &unit),
                         4,
                         3,
@@ -39237,25 +39257,25 @@ fn object_vec_deref_mut_rotate_calls_ll_slice_rotate() {
         },
         "body": "Opaque"
     });
-    let rotate = serde_json::json!({
+    let callee = serde_json::json!({
         "def_id": 2,
-        "item_meta": item_meta(&["core", "slice", "<Impl>", "rotate_right"], false),
+        "item_meta": item_meta(&["core", "slice", "<Impl>", method], false),
         "signature": {
             "is_unsafe": true,
-            "inputs": [slice.clone(), usize_ty.clone()],
+            "inputs": [slice.clone(), arg_ty.clone()],
             "output": unit.clone()
         },
         "body": "Opaque"
     });
     let file = mir_json::krate(
         "fixture",
-        serde_json::json!({"type_decls": types, "fun_decls": [caller, deref_mut, rotate]}),
+        serde_json::json!({"type_decls": types, "fun_decls": [caller, deref_mut, callee]}),
     );
-    let llbc = Llbc::from_slice(file.to_string().as_bytes())
-        .expect("object vec deref_mut rotate fixture parses");
-    let graph = crate::test_support::lower_function(&llbc, "object_vec_deref_mut_rotate")
-        .expect("lower deref_mut then <[T]>::rotate_right of Vec<PyObjectRef>");
-    let expected: Vec<String> = slice_helper_path(SliceOp::RotateRight, VecItemKind::Ref)
+    let llbc =
+        Llbc::from_slice(file.to_string().as_bytes()).expect("object vec deref_mut fixture parses");
+    let graph = crate::test_support::lower_function(&llbc, "object_vec_deref_mut_method")
+        .expect("lower deref_mut then a slice method of Vec<PyObjectRef>");
+    let expected: Vec<String> = slice_helper_path(op, VecItemKind::Ref)
         .split("::")
         .map(str::to_string)
         .collect();
@@ -39269,7 +39289,7 @@ fn object_vec_deref_mut_rotate_calls_ll_slice_rotate() {
                 ..
             } if *segments == expected && args.len() == 3
         )),
-        "<[T]>::rotate_right after Vec<PyObjectRef>::deref_mut must call {expected:?}; ops={ops:?}"
+        "<[T]>::{method} after Vec<PyObjectRef>::deref_mut must call {expected:?}; ops={ops:?}"
     );
     assert!(
         !ops.iter().any(|op| matches!(
@@ -39278,10 +39298,10 @@ fn object_vec_deref_mut_rotate_calls_ll_slice_rotate() {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
             } if segments.last().map(String::as_str) == Some("deref_mut")
-                || segments.last().map(String::as_str) == Some("rotate_right")
+                || segments.last().map(String::as_str) == Some(method)
                 && segments != &expected
         )),
-        "deref_mut / slice rotate_right must not remain residual; ops={ops:?}"
+        "deref_mut / slice {method} must not remain residual; ops={ops:?}"
     );
 }
 
@@ -40460,6 +40480,18 @@ fn f64_to_bits_projects_to_float2longlong() {
             )),
             "f64::to_bits must become float2longlong; ops={ops:?}"
         );
+    // The bits are a `u64`, so the `r_int64` word is converted.
+    assert!(
+        matches!(
+            &ops.last().expect("an operation").kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                result_ty: ValueType::Unsigned,
+                ..
+            } if segments.last().is_some_and(|leaf| leaf == "r_uint")
+        ),
+        "f64::to_bits is unsigned; ops={ops:?}"
+    );
 }
 
 #[test]
@@ -66390,6 +66422,75 @@ fn format_string_as_bytes_into_window_param_binds_the_str() {
     assert!(
         g_or_str_window_fed_by(&graph, &format_ids),
         "g (or the STR→window conversion feeding it) must take the format result: {graph:#?}"
+    );
+}
+
+/// `String::new` ends one block and `as_bytes` reads its result in the next:
+/// the window is the header's two words there as well.
+#[test]
+fn heap_string_as_bytes_after_a_block_boundary_is_the_header_pair() {
+    let string = string_adt();
+    let unit = unit_ty();
+    let shared = ref_string("Shared");
+    let window = window_shared_slice();
+    let slice = window_slice();
+    let name = "heap_string_as_bytes_next_block";
+    let graph = lower_owned_concat(
+        name,
+        vec![string_decl()],
+        vec![
+            subject_decl(
+                name,
+                0,
+                vec![],
+                unit.clone(),
+                vec![
+                    local_of(0, &unit),
+                    local_of(1, &string),
+                    local_of(2, &shared),
+                    local_of(3, &window),
+                    local_of(4, &window),
+                ],
+                vec![
+                    bb(vec![], call_term(1, vec![], place_of(1, &string), 1, 4)),
+                    bb(
+                        vec![assign_stmt(
+                            place_of(2, &shared),
+                            ref_rvalue(place_of(1, &string), "Shared"),
+                        )],
+                        call_term(
+                            3,
+                            vec![move_op(place_of(2, &shared))],
+                            place_of(3, &window),
+                            2,
+                            4,
+                        ),
+                    ),
+                    bb(
+                        vec![assign_stmt(
+                            place_of(4, &window),
+                            ref_rvalue(deref_place(3, &window, &slice), "Shared"),
+                        )],
+                        call_term(
+                            2,
+                            vec![move_op(place_of(4, &window))],
+                            place_of(0, &unit),
+                            3,
+                            4,
+                        ),
+                    ),
+                    bb(vec![], json!("Return")),
+                    bb(vec![], json!("UnwindResume")),
+                ],
+            ),
+            string_new_decl(),
+            opaque_decl(2, &["fixture", "g"], vec![window], unit),
+            string_as_bytes_decl(),
+        ],
+    );
+    assert!(
+        !has_path_leaf(&graph, "as_bytes"),
+        "the window must be read off the String header: {graph:#?}"
     );
 }
 
@@ -113240,6 +113341,75 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
         "pending_loop_exit take must store emit_option_none's None (null_raw for this niche), not a scalar zero: {}",
         graph.dump()
     );
+}
+
+/// `slot.insert(items)` of an `Option<Vec<i64>>` is `slot = items` and
+/// returns that list: the Option of a list is the nullable list, and the
+/// borrow of its payload is the list.
+#[test]
+fn option_insert_of_a_vec_returns_the_stored_list() {
+    use crate::model::LinkArg;
+
+    let vec_ty = interior_vec_of(&interior_i64());
+    let vec_mut = interior_mut_ref(vec_ty.clone());
+    let opt_ty = option_adt_node(0, vec_ty.clone());
+    let opt_mut = interior_mut_ref(opt_ty.clone());
+    let insert = interior_opaque(
+        1,
+        &["core", "option", "<Impl>", "insert"],
+        vec![opt_mut.clone(), vec_ty.clone()],
+        vec_mut.clone(),
+    );
+    let borrow = serde_json::json!({
+        "Ref": {
+            "place": interior_place(1, &opt_ty),
+            "kind": "Mut",
+            "ptr_metadata": null
+        }
+    });
+    let caller = interior_caller(
+        "store_list",
+        2,
+        vec![opt_ty.clone(), vec_ty.clone()],
+        vec_mut.clone(),
+        vec![
+            interior_local(0, None, &vec_mut),
+            interior_local(1, Some("slot"), &opt_ty),
+            interior_local(2, Some("items"), &vec_ty),
+            interior_local(3, None, &opt_mut),
+        ],
+        single_call_blocks(
+            vec![interior_assign(interior_place(3, &opt_mut), borrow)],
+            1,
+            vec![
+                interior_copy(interior_place(3, &opt_mut)),
+                interior_copy(interior_place(2, &vec_ty)),
+            ],
+            interior_place(0, &vec_mut),
+        ),
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![option_enum(0), interior_vec_decl()],
+        vec![caller, insert],
+    );
+    let graph = super::lower_function(&llbc, "store_list")
+        .unwrap_or_else(|err| panic!("lower store_list: {err:?}"));
+    let ops = graph_ops(&graph);
+    assert!(
+        !ops.iter().any(|op| call_is_leaf(op, "insert")
+            || matches!(&op.kind, OpKind::Call { target: CallTarget::Method { name, .. }, .. } if name == "insert")),
+        "insert is the store and the list; {}",
+        graph.dump()
+    );
+    let returned = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.exits)
+        .find(|link| link.target == graph.returnblock)
+        .and_then(|link| link.args.first())
+        .and_then(LinkArg::as_variable);
+    assert!(returned.is_some(), "the list is returned; {}", graph.dump());
 }
 
 /// `Option::take` of a boxed (nullable-GCREF) Option is a pointer

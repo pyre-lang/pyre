@@ -1212,15 +1212,14 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// `true` when `reg` is `<[u8]>::first` / `last`: an item read bounded by
-    /// the length word, so a window receiver passes both of its words.
-    pub(in crate::front::mir) fn is_window_first_or_last_call(&self, reg: &RegularCall) -> bool {
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return false;
-        };
-        self.llbc
-            .fn_by_id(*id)
-            .is_some_and(decl_is_slice_first_or_last)
+    /// `first` / `last` / a scalar `get`: an item read bounded by the length
+    /// of the slice.
+    pub(in crate::front::mir) fn is_slice_item_option_call(
+        &self,
+        reg: &RegularCall,
+        index_ty: Option<&TyRef>,
+    ) -> bool {
+        self.is_slice_first_or_last_call(reg) || self.is_slice_get_scalar_call(reg, index_ty)
     }
 
     /// ARRAY identity proof for the scalar-index `<[T]>::get` rewrite.
@@ -3173,12 +3172,23 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         dest_ty: &TyRef,
     ) -> Result<Option<Variable>, LowerError> {
-        let Some(kind) = self.option_none_aggregate_kind(dest_ty) else {
+        self.emit_option_variant(mir_bb, dest_ty, "None", Vec::new())
+    }
+
+    /// The `variant` aggregate of the Option `dest_ty` over `fields`.
+    fn emit_option_variant(
+        &mut self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        variant: &str,
+        fields: Vec<Operand>,
+    ) -> Result<Option<Variable>, LowerError> {
+        let Some(kind) = self.option_variant_aggregate_kind(dest_ty, variant) else {
             return Ok(None);
         };
         let (op, var) = self.build_rvalue(
             mir_bb,
-            Rvalue::Aggregate(kind.into(), Vec::new()),
+            Rvalue::Aggregate(kind.into(), fields),
             dest_ty,
             None,
         )?;
@@ -3192,11 +3202,12 @@ impl<'a> Lowering<'a> {
         Ok(Some(var))
     }
 
-    /// Charon `AggregateKind::Adt` head for `dest_ty`'s `None` variant.
+    /// Charon `AggregateKind::Adt` head for the `variant` of `dest_ty`.
     /// Same encoding `constructor_fn_item_shape` feeds `aggregate_shape`.
-    pub(in crate::front::mir) fn option_none_aggregate_kind(
+    pub(in crate::front::mir) fn option_variant_aggregate_kind(
         &self,
         dest_ty: &TyRef,
+        variant: &str,
     ) -> Option<serde_json::Value> {
         let dest = self
             .tyref_peel_ref_to_pointee(dest_ty)
@@ -3214,8 +3225,63 @@ impl<'a> Lowering<'a> {
         let TypeDeclKind::Enum(variants) = &td.kind else {
             return None;
         };
-        let variant_idx = variants.iter().position(|v| v.name == "None")?;
+        let variant_idx = variants.iter().position(|v| v.name == variant)?;
         Some(serde_json::json!({ "Adt": [head, variant_idx, null] }))
+    }
+
+    /// `Option::insert(&mut self, value) -> &mut T`: `*self = Some(value)`,
+    /// then a borrow of the payload.
+    ///
+    /// Only a `Vec` payload is inlined. The Option of a list is that list or
+    /// `None` (`rlist.py` `AbstractBaseListRepr`), and a `&mut Vec` is the
+    /// same list, so the borrow is `value`. A borrow of any other payload is
+    /// an address inside the Option and the call stays.
+    pub(in crate::front::mir) fn try_lower_option_insert(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        args: &[Variable],
+        arg_locals: &[Option<usize>],
+        call_args: &[Operand],
+        dest_local: usize,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return Ok(false);
+        };
+        let is_insert = self.llbc.fn_by_id(*id).is_some_and(|fd| {
+            matches!(
+                fd.item_meta.name_path_str(),
+                "core::option::<Impl>::insert" | "std::option::<Impl>::insert"
+            )
+        });
+        let (true, [_, value], [_, payload]) = (is_insert, args, call_args) else {
+            return Ok(false);
+        };
+        let Some(place) =
+            self.resolved_option_receiver_place(arg_locals.first().copied().flatten(), call_args)
+        else {
+            return Ok(false);
+        };
+        let option_ty = self
+            .tyref_peel_ref_to_pointee(&place.ty)
+            .unwrap_or_else(|| clone_tyref(&place.ty));
+        if !tyref_is_option_of_inline_vec(&option_ty, self.llbc) {
+            return Ok(false);
+        }
+        let value = value.clone();
+        let Some(some) =
+            self.emit_option_variant(mir_bb, &option_ty, "Some", vec![payload.clone()])?
+        else {
+            return Ok(false);
+        };
+        self.write_mem_slot(mir_bb, MemSlot::Place(place), some)?;
+        self.bind_local_word(mir_bb, dest_local, value)?;
+        let bb_id = self.emit_bb(mir_bb);
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
     }
 
     /// `Option::take(&mut self) -> Option<T>`: read the slot, write `None`,
@@ -16154,6 +16220,29 @@ impl<'a> Lowering<'a> {
                 result_ty,
             },
         });
+        // `float2longlong` answers an `r_int64`; `to_bits` is the same word
+        // as a `u64`.
+        let res = if to_float {
+            res
+        } else {
+            let mask = if crate::codewriter::longlong::is_64_bit() {
+                "r_uint"
+            } else {
+                "r_ulonglong"
+            };
+            let bits = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(bits.clone()),
+                kind: crate::front::mir::operation::rarithmetic_mask(
+                    mask,
+                    res,
+                    ValueType::Unsigned,
+                ),
+            });
+            bits
+        };
         self.local_var[dest_local] = Some(LocalValue::One(res));
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;

@@ -1257,12 +1257,12 @@ fn every_reaching_definition(
             found = true;
             continue;
         }
-        let Some((owner, pos)) = graph.blocks.iter().find_map(|block| {
+        let Some((owner, pos, arity)) = graph.blocks.iter().find_map(|block| {
             block
                 .inputargs
                 .iter()
                 .position(|arg| arg.id() == var.id())
-                .map(|pos| (block.id, pos))
+                .map(|pos| (block.id, pos, block.inputargs.len()))
         }) else {
             return false;
         };
@@ -1271,6 +1271,11 @@ fn every_reaching_definition(
         for link in graph.blocks.iter().flat_map(|block| &block.exits) {
             if link.target != owner {
                 continue;
+            }
+            // A target that is still being lowered has inputs its links do
+            // not pass yet, so a position names nothing.
+            if link.args.len() != arity {
+                return false;
             }
             let Some(LinkArg::Value(value)) = link.args.get(pos) else {
                 return false;

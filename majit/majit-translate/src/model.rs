@@ -10587,9 +10587,9 @@ pub struct FuncEffects {
     /// `func._gctransformer_hint_cannot_collect_` (collectanalyze.py:15)
     /// — `analyze_can_collect` returns False immediately.
     pub cannot_collect: bool,
-    /// `funcobj.random_effects_on_gcobjs` (collectanalyze.py). Only
-    /// meaningful for an external (graph-less) funcobj; a graph-bearing
-    /// function derives can-collect by walking the graph instead.
+    /// `funcobj.random_effects_on_gcobjs` (effectinfo.py, collectanalyze.py):
+    /// a C function, or a function that calls one through a host-registered
+    /// pointer (`#[random_effects_on_gcobjs]`), which has a graph too.
     pub random_effects_on_gcobjs: bool,
     /// `funcobj.random_effects_on_gcobjs = False` declared on a function
     /// with a body (`#[no_random_effects_on_gcobjs]`). `rffi.py llexternal`

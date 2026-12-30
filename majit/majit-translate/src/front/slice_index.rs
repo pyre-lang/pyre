@@ -3250,6 +3250,15 @@ mod tests {
     /// `getslice(start, stop)` (`ll_stringslice_startstop`).
     #[test]
     fn range_rewrites_string_inherent_index() {
+        for target in [
+            string_index_call_target(),
+            CallTarget::function_path(["core", "str", "traits", "<Impl>", "index"]),
+        ] {
+            assert_range_index_is_getslice(target);
+        }
+    }
+
+    fn assert_range_index_is_getslice(target: CallTarget) {
         let mut g = FunctionGraph::new("test_string_inherent_range");
         let a = g.startblock;
         let slice = g
@@ -3280,7 +3289,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: string_index_call_target(),
+                    target,
                     args: crate::model::call_args(vec![slice.clone(), range.clone()]),
                     result_ty: ValueType::Ref(None),
                 },

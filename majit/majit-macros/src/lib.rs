@@ -850,6 +850,7 @@ fn rpython_attribute_markers(attr_name: &str) -> Option<&'static [(&'static str,
         "jit_may_force" => &[("_MAJIT_MAY_FORCE_", true), ("_jit_look_inside_", false)],
         "unroll_safe" => &[("_jit_unroll_safe_", true)],
         "no_random_effects_on_gcobjs" => &[("_no_random_effects_on_gcobjs_", true)],
+        "random_effects_on_gcobjs" => &[("_fn_random_effects_on_gcobjs_", true)],
         _ => return None,
     })
 }
@@ -4864,11 +4865,25 @@ fn expand_jit_llop_item(opname: &str, func: &ItemFn) -> proc_macro2::TokenStream
 #[proc_macro_attribute]
 pub fn no_random_effects_on_gcobjs(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let func = parse_macro_input!(item as ItemFn);
-    expand_no_random_effects_on_gcobjs(&func).into()
+    expand_random_effects_marker("no_random_effects_on_gcobjs", &func).into()
 }
 
-fn expand_no_random_effects_on_gcobjs(func: &ItemFn) -> proc_macro2::TokenStream {
-    let name = "no_random_effects_on_gcobjs";
+/// `rffi.py llexternal(random_effects_on_gcobjs=True)` for a Rust helper.
+///
+/// For a function that calls C code through a host-registered function
+/// pointer. The C code can call back and store anywhere, so the call and all
+/// its callers have random effects (`effectinfo.py`
+/// `RandomEffectsAnalyzer.analyze_external_call`), whether or not the body
+/// has a graph.
+///
+/// It is not a JIT policy; see [`macro@no_random_effects_on_gcobjs`].
+#[proc_macro_attribute]
+pub fn random_effects_on_gcobjs(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let func = parse_macro_input!(item as ItemFn);
+    expand_random_effects_marker("random_effects_on_gcobjs", &func).into()
+}
+
+fn expand_random_effects_marker(name: &str, func: &ItemFn) -> proc_macro2::TokenStream {
     let (attrs, vis, sig, block) = (&func.attrs, &func.vis, &func.sig, &func.block);
     let body_markers = rpython_attribute_body_markers(name, sig);
     let sibling = rpython_attribute_const_for(name, sig, vis);
@@ -7342,15 +7357,28 @@ mod tests {
     }
 
     #[test]
+    fn random_effects_on_gcobjs_has_its_own_marker() {
+        let free = parse_fn("pub fn decref(n: usize) {}");
+        let items = parse_expansion_items(expand_random_effects_marker(
+            "random_effects_on_gcobjs",
+            &free,
+        ));
+        let marker = "_fn_random_effects_on_gcobjs_decref".to_string();
+        assert!(fn_const_names(expansion_fn(&items, "decref")).contains(&marker));
+        assert!(sibling_const_names(&items).contains(&marker));
+    }
+
+    #[test]
     fn no_random_effects_on_gcobjs_marks_functions_and_methods() {
+        let name = "no_random_effects_on_gcobjs";
         let free = parse_fn("pub fn alloc(n: i64) -> i64 { n }");
-        let items = parse_expansion_items(expand_no_random_effects_on_gcobjs(&free));
+        let items = parse_expansion_items(expand_random_effects_marker(name, &free));
         let marker = "_no_random_effects_on_gcobjs_alloc";
         assert!(fn_const_names(expansion_fn(&items, "alloc")).contains(&marker.to_string()));
         assert!(sibling_const_names(&items).contains(&marker.to_string()));
 
         let method = parse_fn("fn get(&self) -> u32 { 0 }");
-        let tokens = expand_no_random_effects_on_gcobjs(&method).to_string();
+        let tokens = expand_random_effects_marker(name, &method).to_string();
         assert_eq!(
             tokens.matches("_no_random_effects_on_gcobjs_get").count(),
             1
