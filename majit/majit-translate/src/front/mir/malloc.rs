@@ -481,7 +481,7 @@ fn interior_malloc_fields(
     if struct_t._names.is_empty() {
         return None;
     }
-    let layout = crate::translator::backendopt::malloc::layout_from_concretetype(var, false)?;
+    let layout = crate::model_malloc::layout_from_concretetype(var, false)?;
     if layout.names.is_empty() {
         return None;
     }
@@ -710,9 +710,7 @@ fn try_inline_interior_lifetime(
     // `malloc.py` `LLTypeMallocRemover.flatten`: `constant.concretetype = FIELDTYPE`.
     let zeros: Vec<FieldCur> = flatnames
         .iter()
-        .map(|(_, _, ll)| {
-            FieldCur::Arg(crate::translator::backendopt::malloc::zero_linkarg_from_lltype(ll))
-        })
+        .map(|(_, _, ll)| FieldCur::Arg(crate::model_malloc::zero_linkarg_from_lltype(ll)))
         .collect();
     // Op fields stay bank `ValueType`s. The variable concretetype is FIELDTYPE.
     let value_fields: Vec<(String, ValueType)> = flatnames
@@ -730,8 +728,7 @@ fn try_inline_interior_lifetime(
                     let mut map = Vec::with_capacity(flatnames.len());
                     for (_, _, ll) in &flatnames {
                         // `malloc.py` `_try_inline_malloc`: `newvar.concretetype = FIELDTYPE`.
-                        let fresh =
-                            crate::translator::backendopt::malloc::alloc_field_var_ll(graph, ll);
+                        let fresh = crate::model_malloc::alloc_field_var_ll(graph, ll);
                         map.push(FieldCur::Arg(LinkArg::Value(fresh.clone())));
                         new_inputargs.push(fresh);
                     }

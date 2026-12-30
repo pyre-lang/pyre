@@ -103,6 +103,7 @@ pub use local_crates::register_local_crate_roots;
 pub mod memory;
 pub mod model;
 pub mod model_constfold;
+pub mod model_malloc;
 pub mod model_ssa;
 pub mod module_path;
 mod parse;

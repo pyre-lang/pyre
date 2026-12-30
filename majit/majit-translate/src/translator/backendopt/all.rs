@@ -312,44 +312,7 @@ pub(crate) fn inline_malloc_removal_phase(
     }
 
     // Upstream `:158-164 if config.mallocs: log.malloc(...) ;
-    // remove_mallocs(translator, graphs); ...`.
-    //
-    // `malloc.py` is a 566-LOC escape-analysis pass. The driver
-    // `remove_mallocs(translator, graphs)` (`malloc.py`) wraps
-    // a `LLTypeMallocRemover` (`:333-547`, subclass of
-    // `BaseMallocRemover`, `:26-332`) that:
-    //
-    //   1. Builds a per-graph `LifeTime` UnionFind (`:9-24` +
-    //      `:121-?compute_lifetimes`) over malloc result vars, tracking
-    //      creation- and use-points.
-    //   2. Walks operations to identify `malloc` ops whose result
-    //      never escapes (no aliasing into a non-removable use), then
-    //      replaces field reads/writes with direct local-var access.
-    //   3. Calls `removenoops.remove_same_as`,
-    //      `simplify.eliminate_empty_blocks`, and
-    //      `simplify.transform_dead_op_vars` to clean up.
-    //
-    // Local availability of deps:
-    //
-    //   * `tool::algo::unionfind::UnionFind` — already ported.
-    //   * `simplify::transform_dead_op_vars` /
-    //     `eliminate_empty_blocks` — already ported.
-    //   * `removenoops::remove_same_as` — already ported.
-    //   * `lltype::Struct` / array type introspection — partially
-    //     ported (struct kinds + immutable_field landed; the
-    //     `_arrayfld` / nested-struct interior layout the malloc
-    //     remover relies on is gated on the same `_parentable` /
-    //     `_parent_link` work `constfold.rs::fixup_solid` cites).
-    //
-    // The actual blocker is the 566 LOC of `malloc.py` itself, not a
-    // missing dep — the port is a self-contained ~3-4 day chunk that
-    // mostly mirrors line-by-line. It stays gated as a `TaskError`
-    // because the upstream default has `mallocs=True`, so silently
-    // returning `Ok(())` would mask a real configuration mismatch
-    // (regression catcher: `inline_malloc_phase_surfaces_mallocs_taskerror_when_enabled`).
-    //
-    // Convergence path: fill `backendopt/malloc.rs` with a line-by-line
-    // port of `malloc.py` ~`:9-566`.
+    // remove_mallocs(translator, graphs)`.
     if boolopt(config, "mallocs")? {
         malloc::remove_mallocs(translator, graphs)?;
     }
@@ -526,12 +489,9 @@ mod tests {
     }
 
     /// Default backendopt config has `inline`, `mallocs` True.
-    /// `mallocs` remains unported locally — the malloc.py port has
-    /// not landed, so `inline_malloc_removal_phase` surfaces it as a
-    /// `TaskError` at upstream `:160`. Tests disable `mallocs` so the
-    /// structural shell exercises every other pass — including the
-    /// now-ported `inline.auto_inline_graphs`, `storesink`, and
-    /// `merge_if_blocks`.
+    /// Tests disable `mallocs` so the structural shell exercises every
+    /// other pass — including the now-ported `inline.auto_inline_graphs`,
+    /// `storesink`, and `merge_if_blocks`.
     fn ported_only_kwds() -> Vec<(String, OptionValue)> {
         vec![("mallocs".to_string(), OptionValue::Bool(false))]
     }
@@ -562,10 +522,10 @@ mod tests {
     #[test]
     fn backendopt_runs_to_terminal_gilanalysis() {
         // Upstream `all.py backend_optimizations` runs the full pipeline. The
-        // local port has `inline` / `mallocs` /
-        // `profile_based_inline` gated off via config kwds in
-        // `ported_only_kwds`; every other pass — including
-        // `gilanalysis::analyze` at the tail (`:130`) — is ported.
+        // local port has `profile_based_inline` gated off, and this fixture
+        // turns `mallocs` off via `ported_only_kwds` so the graph stays
+        // malloc-free; every other pass — including
+        // `gilanalysis::analyze` at the tail (`all.py`) — is ported.
         // This fixture carries no `_no_release_gil_` marker, so the
         // freethreaded safepoint analysis has no roots to reject.
         let start = Block::shared(vec![]);
@@ -685,17 +645,68 @@ mod tests {
     }
 
     #[test]
-    fn inline_malloc_phase_surfaces_mallocs_taskerror_when_enabled() {
-        // `mallocs=true` (the upstream default) is unported because
-        // `malloc.py::remove_mallocs` has not landed.
-        // `inline_malloc_removal_phase` surfaces a `TaskError` when
-        // the gate runs, matching the convention of every other
-        // unported pass in this module.
+    fn inline_malloc_phase_removes_malloc_setfield_getfield() {
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, Struct};
+        use indexmap::IndexMap;
+        use std::sync::Arc;
+
+        let st = Struct::gc("S", vec![("x".to_string(), LowLevelType::Signed)]);
+        let p = Variable::named("p");
+        p.set_concretetype(Some(LowLevelType::Ptr(Box::new(
+            Ptr::from_container_type(LowLevelType::Struct(Box::new(st.clone()))).unwrap(),
+        ))));
+        let r = Variable::named("r");
+        r.set_concretetype(Some(LowLevelType::Signed));
         let start = Block::shared(vec![]);
+        let flags = ConstValue::Dict(Arc::new(IndexMap::from([(
+            ConstValue::byte_str("flavor"),
+            ConstValue::byte_str("gc"),
+        )])));
+        start.borrow_mut().operations.extend([
+            SpaceOperation::new(
+                "malloc",
+                vec![
+                    Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::LowLevelType(Box::new(LowLevelType::Struct(Box::new(
+                            st.clone(),
+                        )))),
+                        LowLevelType::Void,
+                    )),
+                    Hlvalue::Constant(Constant::with_concretetype(flags, LowLevelType::Void)),
+                ],
+                Hlvalue::Variable(p.clone()),
+            ),
+            SpaceOperation::new(
+                "setfield",
+                vec![
+                    Hlvalue::Variable(p.clone()),
+                    Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::byte_str("x"),
+                        LowLevelType::Void,
+                    )),
+                    Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::Int(42),
+                        LowLevelType::Signed,
+                    )),
+                ],
+                Hlvalue::Variable(Variable::new()),
+            ),
+            SpaceOperation::new(
+                "getfield",
+                vec![
+                    Hlvalue::Variable(p),
+                    Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::byte_str("x"),
+                        LowLevelType::Void,
+                    )),
+                ],
+                Hlvalue::Variable(r.clone()),
+            ),
+        ]);
         let graph = FunctionGraph::new("f", start.clone());
         start.closeblock(vec![
             Link::new(
-                vec![Hlvalue::Constant(Constant::new(ConstValue::None))],
+                vec![Hlvalue::Variable(r)],
                 Some(graph.returnblock.clone()),
                 None,
             )
@@ -703,23 +714,23 @@ mod tests {
         ]);
         let graph = graph_ref(graph);
 
-        let result = backend_optimizations(
+        backend_optimizations(
             fixture_translator(),
-            Some(vec![graph]),
+            Some(vec![graph.clone()]),
             false,
             false,
-            // Default `mallocs=true`, default `inline=true`.
             Vec::new(),
             None,
-        );
+        )
+        .expect("backend_optimizations with default mallocs");
 
-        match result {
-            Err(e) => assert!(
-                e.message.contains("remove_mallocs"),
-                "expected remove_mallocs TaskError, got {:?}",
-                e.message
-            ),
-            Ok(()) => panic!("expected TaskError when mallocs=true is enabled"),
+        let borrowed = graph.borrow();
+        for block in borrowed.iterblocks() {
+            for op in &block.borrow().operations {
+                assert_ne!(op.opname, "malloc");
+                assert_ne!(op.opname, "setfield");
+                assert_ne!(op.opname, "getfield");
+            }
         }
     }
 

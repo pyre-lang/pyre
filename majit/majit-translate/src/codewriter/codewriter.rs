@@ -295,8 +295,6 @@ fn prejit_backend_optimizations(
                 "replace_we_are_jitted".to_string(),
                 OptionValue::Bool(false),
             ),
-            // `remove_mallocs` (`backendopt/malloc.rs`) is not ported and returns an error.
-            ("mallocs".to_string(), OptionValue::Bool(false)),
         ],
         None,
     )?;
@@ -3822,24 +3820,22 @@ fn struct_is_repr_transparent(callcontrol: &CallControl, name: &str) -> bool {
 fn interior_struct_layout(
     callcontrol: &CallControl,
     name: &str,
-) -> Option<crate::translator::backendopt::malloc::MallocStructLayout> {
+) -> Option<crate::model_malloc::MallocStructLayout> {
     let layout = callcontrol.struct_layout_for(name)?;
-    Some(
-        crate::translator::backendopt::malloc::MallocStructLayout::from_fields(
-            layout.fields.iter().map(|f| {
-                (
-                    f.name.clone(),
-                    match f.field_type {
-                        majit_ir::value::Type::Int => crate::model::ValueType::Int,
-                        majit_ir::value::Type::Ref => crate::model::ValueType::Ref(None),
-                        majit_ir::value::Type::Float => crate::model::ValueType::Float,
-                        majit_ir::value::Type::Void => crate::model::ValueType::Void,
-                    },
-                )
-            }),
-            crate::codewriter::assembler::minted_exception_has_destructor(callcontrol, name),
-        ),
-    )
+    Some(crate::model_malloc::MallocStructLayout::from_fields(
+        layout.fields.iter().map(|f| {
+            (
+                f.name.clone(),
+                match f.field_type {
+                    majit_ir::value::Type::Int => crate::model::ValueType::Int,
+                    majit_ir::value::Type::Ref => crate::model::ValueType::Ref(None),
+                    majit_ir::value::Type::Float => crate::model::ValueType::Float,
+                    majit_ir::value::Type::Void => crate::model::ValueType::Void,
+                },
+            )
+        }),
+        crate::codewriter::assembler::minted_exception_has_destructor(callcontrol, name),
+    ))
 }
 
 /// Codewriter-time producer for `CallTarget::Method.resolved_path`.

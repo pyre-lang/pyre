@@ -1524,7 +1524,7 @@ fn interior_malloc_results(graph: &FunctionGraph) -> HashSet<Variable> {
 /// zero default); the Interior malloc is dropped when it does not escape.
 fn cleanup_virtual_interior_mallocs(
     graph: &mut FunctionGraph,
-    layout: &dyn Fn(&str) -> Option<crate::translator::backendopt::malloc::MallocStructLayout>,
+    layout: &dyn Fn(&str) -> Option<crate::model_malloc::MallocStructLayout>,
     is_raw_flavor: &dyn Fn(&str) -> bool,
 ) {
     remove_same_as_ops(graph);
@@ -1532,9 +1532,7 @@ fn cleanup_virtual_interior_mallocs(
     // leftovers with `removenoops.remove_same_as` and
     // `simplify.eliminate_empty_blocks`; the codewriter's later
     // `transform_dead_op_vars` is the third step.
-    if crate::translator::backendopt::malloc::remove_simple_mallocs(graph, layout, is_raw_flavor)
-        > 0
-    {
+    if crate::model_malloc::remove_simple_mallocs(graph, layout, is_raw_flavor) > 0 {
         remove_same_as_ops(graph);
         crate::model::eliminate_empty_blocks(graph);
     }
@@ -1551,10 +1549,7 @@ pub(crate) fn rewrite_store_through_ptr(
     graph: &mut FunctionGraph,
     value_to_var: &LegacyToTyped,
     struct_is_repr_transparent: &dyn Fn(&str) -> bool,
-    struct_layout: &dyn Fn(
-        &str,
-    )
-        -> Option<crate::translator::backendopt::malloc::MallocStructLayout>,
+    struct_layout: &dyn Fn(&str) -> Option<crate::model_malloc::MallocStructLayout>,
     is_raw_flavor: &dyn Fn(&str) -> bool,
 ) {
     rewrite_interior_accesses(
@@ -1571,10 +1566,7 @@ fn rewrite_interior_accesses(
     graph: &mut FunctionGraph,
     value_to_var: &LegacyToTyped,
     struct_is_repr_transparent: &dyn Fn(&str) -> bool,
-    struct_layout: &dyn Fn(
-        &str,
-    )
-        -> Option<crate::translator::backendopt::malloc::MallocStructLayout>,
+    struct_layout: &dyn Fn(&str) -> Option<crate::model_malloc::MallocStructLayout>,
     is_raw_flavor: &dyn Fn(&str) -> bool,
     reject_through_ptr: bool,
 ) {
@@ -1595,10 +1587,7 @@ fn rewrite_interior_accesses(
 pub(crate) fn lower_unannotated_interior_accesses(
     graph: &mut FunctionGraph,
     struct_is_repr_transparent: &dyn Fn(&str) -> bool,
-    struct_layout: &dyn Fn(
-        &str,
-    )
-        -> Option<crate::translator::backendopt::malloc::MallocStructLayout>,
+    struct_layout: &dyn Fn(&str) -> Option<crate::model_malloc::MallocStructLayout>,
     is_raw_flavor: &dyn Fn(&str) -> bool,
     callee_return_type: &dyn Fn(&CallTarget) -> Option<LowLevelType>,
 ) {

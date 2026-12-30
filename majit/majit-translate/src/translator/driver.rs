@@ -2524,14 +2524,8 @@ mod tests {
         td.setup(None, None, None, HashMap::new(), None)
             .expect("setup");
 
-        let err = td
-            .task_backendopt_lltype()
-            .expect_err("backendopt leaf should report the missing upstream leaf");
-        assert!(
-            err.message.contains("malloc.py:553"),
-            "expected `malloc.py:553` citation, got: {}",
-            err.message
-        );
+        td.task_backendopt_lltype()
+            .expect("backendopt leaf runs `all.backend_optimizations` including mallocs");
 
         let err = td
             .task_compile_c()
@@ -2545,20 +2539,13 @@ mod tests {
         // `rpython.translator.backendopt.all.backend_optimizations(
         // self.translator, replace_we_are_jitted=True)`. The local port
         // dispatches into `crate::translator::backendopt::all`; default
-        // backendopt config has `mallocs=True`, so the first unported
-        // subpass to fire after the implemented `all.py` scaffolding is
-        // `malloc.py remove_mallocs`.
+        // backendopt config has `mallocs=True`, and
+        // `malloc.py remove_mallocs` is ported.
         let td = TranslationDriver::new_default().expect("driver");
         td.setup(None, None, None, HashMap::new(), None)
             .expect("setup");
-        let err = td
-            .task_backendopt_lltype()
-            .expect_err("backendopt leaf is still missing");
-        assert!(
-            err.message.contains("malloc.py:553"),
-            "task_backendopt_lltype must reach `malloc.py remove_mallocs`, got: {}",
-            err.message
-        );
+        td.task_backendopt_lltype()
+            .expect("task_backendopt_lltype must run `all.backend_optimizations`");
     }
 
     /// Re-enabling this test requires injectable input and output as well as an
