@@ -24999,10 +24999,16 @@ unsafe fn sorter_item(items_slot: usize, index: usize) -> PyObjectRef {
 /// Drop the sorter's reference to the items block rooted at `items_slot`. The
 /// collector reclaims a block of its own; a host block is freed here.
 unsafe fn sorter_release_items(items_slot: usize) {
-    let block = pyre_object::gc_roots::shadow_stack_get(items_slot)
-        as *mut pyre_object::object_array::ItemsBlock;
+    let block = pyre_object::gc_roots::shadow_stack_get(items_slot);
+    // The query can wait behind a collection: the slot keeps the block until
+    // the answer is known.
+    if pyre_object::gc_hook::try_gc_owns_object(block as pyre_object::gc_hook::GCREF) {
+        return;
+    }
     pyre_object::gc_roots::shadow_stack_set(items_slot, pyre_object::PY_NULL);
-    pyre_object::object_array::dealloc_list_items_block(block);
+    pyre_object::object_array::dealloc_list_items_block(
+        block as *mut pyre_object::object_array::ItemsBlock,
+    );
 }
 
 /// Sort the first `item_len` items of the block rooted at `items_slot` and

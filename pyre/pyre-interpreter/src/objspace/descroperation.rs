@@ -2989,14 +2989,17 @@ macro_rules! make_tuple_comparison {
                 crate::stack_check::stack_check()?;
             }
             unsafe {
-                let mut b = b;
+                // Publishing can wait behind a collection of another thread, so
+                // each bracket publishes what its body reads, and the items are
+                // read inside the bracket that reloads the arrays.
+                let (mut a, mut b) = (a, b);
                 let mut items1 =
-                    pyre_object::with_roots!(b => w_tuple_tolist(a)) as PyObjectRef;
+                    pyre_object::with_roots!(a, b => w_tuple_tolist(a)) as PyObjectRef;
                 if items1.is_null() {
                     return Err(crate::runtime_ops::fetch_memory_error());
                 }
                 let mut items2 =
-                    pyre_object::with_roots!(items1 => w_tuple_tolist(b)) as PyObjectRef;
+                    pyre_object::with_roots!(b, items1 => w_tuple_tolist(b)) as PyObjectRef;
                 if items2.is_null() {
                     return Err(crate::runtime_ops::fetch_memory_error());
                 }
@@ -3006,10 +3009,11 @@ macro_rules! make_tuple_comparison {
                 // Search for the first index where items are different.
                 let mut p = 0usize;
                 while p < ncmp {
-                    let w_item1 = items_block_get_ref(items1 as *mut ItemsBlock, p);
-                    let w_item2 = items_block_get_ref(items2 as *mut ItemsBlock, p);
                     let equal = pyre_object::with_roots!(items1, items2 => {
-                        crate::baseobjspace::eq_w(w_item1, w_item2)
+                        crate::baseobjspace::eq_w(
+                            items_block_get_ref(items1 as *mut ItemsBlock, p),
+                            items_block_get_ref(items2 as *mut ItemsBlock, p),
+                        )
                     })?;
                     if !equal {
                         return compare(
