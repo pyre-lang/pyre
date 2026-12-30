@@ -6711,7 +6711,7 @@ pub(crate) fn and_impl(mut a: PyObjectRef, mut b: PyObjectRef, symbol: &str) -> 
             && pyre_object::is_set_or_frozenset(a)
             && pyre_object::is_set_or_frozenset(b)
         {
-            return crate::typedef::set_method_intersection(&[a, b]);
+            return crate::typedef::set_intersect(a, b);
         }
         if !numeric_override
             && let Some(result) = pyre_object::with_roots!(a, b => try_dispatch_binary_special(a, b, BinopDunder::And))?

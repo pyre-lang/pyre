@@ -34658,7 +34658,7 @@ fn set_op_and(
     if set_op_requires_set(args) {
         return Ok(pyre_object::w_not_implemented());
     }
-    set_method_intersection(args)
+    set_intersect(args[0], args[1])
 }
 fn set_op_sub(
     args: &[pyre_object::PyObjectRef],
@@ -34804,90 +34804,24 @@ fn set_operand_as_set(
     set_newobj(w_other)
 }
 
-/// Keep only the elements the two sides share.
-///
-/// `setobject.py AbstractUnwrappedSetStrategy.intersect_update` swaps the
-/// operands when self is the longer, and `setobject.py _intersect_base`
-/// swaps again on the way through, so either way the shorter side is walked
-/// and it is that side's objects the result holds. Equal elements can be
-/// distinct objects, so which side is walked is observable; a tie walks self.
-///
-/// `setobject.py _intersect_unwrapped` walks the storage as
-/// `(key, keyhash)` pairs and probes the other side with `contains_with_hash`,
-/// so the elements are neither re-hashed nor handed to a user `__hash__` again;
-/// only `eq_w` runs, from the bucket probes.
-fn set_intersect_update(
+/// `setobject.py W_BaseSetObject.intersect` — dispatches on the set strategy.
+pub fn set_intersect(
     w_set: pyre_object::PyObjectRef,
     w_other: pyre_object::PyObjectRef,
 ) -> Result<pyre_object::PyObjectRef, crate::PyError> {
-    unsafe {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let set_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_set);
-        let other_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_other);
-        let (keep_slot, probe_slot) =
-            if pyre_object::w_set_len(pyre_object::gc_roots::shadow_stack_get(set_slot))
-                > pyre_object::w_set_len(pyre_object::gc_roots::shadow_stack_get(other_slot))
-            {
-                (other_slot, set_slot)
-            } else {
-                (set_slot, other_slot)
-            };
-        // `result` has no referrer yet, and the `eq_w` a bucket probe runs is a
-        // collection point that would sweep it.  The operand bodies relocate,
-        // so each walk step reloads them; each key is re-read from the table
-        // the collector rewrites rather than carried across that probe.
-        let result_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_set_new());
-        let mut i = 0;
-        while let Some(slot) =
-            pyre_object::w_set_next_slot(pyre_object::gc_roots::shadow_stack_get(keep_slot), i)
-        {
-            let keep = pyre_object::gc_roots::shadow_stack_get(keep_slot);
-            let key_obj = pyre_object::w_set_key_at(keep, slot);
-            if key_obj.is_null() {
-                break;
-            }
-            let _key_roots = pyre_object::gc_roots::push_roots();
-            let key_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(key_obj);
-            let keep = pyre_object::gc_roots::shadow_stack_get(keep_slot);
-            let hash = pyre_object::w_set_iterkey_hash_at(keep, slot);
-            let key = pyre_object::dictmultiobject::ObjectKey(
-                pyre_object::gc_roots::shadow_stack_get(key_slot),
-            );
-            if pyre_object::w_set_contains_key_checked(
-                pyre_object::gc_roots::shadow_stack_get(probe_slot),
-                key,
-                hash,
-            )
-            .map_err(|_| crate::baseobjspace::take_pending_hash_error())?
-            {
-                let keep = pyre_object::gc_roots::shadow_stack_get(keep_slot);
-                let key_obj = pyre_object::w_set_key_at(keep, slot);
-                if key_obj.is_null() {
-                    break;
-                }
-                let _key_roots = pyre_object::gc_roots::push_roots();
-                let key_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(key_obj);
-                let keep = pyre_object::gc_roots::shadow_stack_get(keep_slot);
-                let hash = pyre_object::w_set_iterkey_hash_at(keep, slot);
-                let key = pyre_object::dictmultiobject::ObjectKey(
-                    pyre_object::gc_roots::shadow_stack_get(key_slot),
-                );
-                pyre_object::w_set_insert_key_checked(
-                    pyre_object::gc_roots::shadow_stack_get(result_slot),
-                    key,
-                    hash,
-                )
-                .map_err(crate::baseobjspace::map_set_update_error)?;
-            }
-            i = slot + 1;
-        }
-        Ok(pyre_object::gc_roots::shadow_stack_get(result_slot))
-    }
+    unsafe { pyre_object::w_set_intersect(w_set, w_other) }
+        .map_err(crate::baseobjspace::map_set_update_error)
+}
+
+/// Keep only the elements the two sets share.
+///
+/// `setobject.py W_BaseSetObject.intersect_update` dispatches on the set strategy.
+fn set_intersect_update(
+    w_set: pyre_object::PyObjectRef,
+    w_other: pyre_object::PyObjectRef,
+) -> Result<(), crate::PyError> {
+    unsafe { pyre_object::w_set_intersect_update(w_set, w_other) }
+        .map_err(crate::baseobjspace::map_set_update_error)
 }
 
 /// `W_BaseSetObject.descr_intersection`: `e.match(space, space.w_TypeError)`
@@ -34969,9 +34903,10 @@ pub fn set_method_intersection(
     // call reloads it; they also have to survive the iterable drain and the
     // `__eq__` a bucket probe runs.
     let _roots = pyre_object::gc_roots::push_roots();
-    let mut result_slot = pyre_object::gc_roots::shadow_stack_len();
+    let result_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(set_newobj_intersection(operand(0))?);
     for position in 1..args.len() {
+        let _step_roots = pyre_object::gc_roots::push_roots();
         let w_other = operand(position);
         let other_slot = pyre_object::gc_roots::shadow_stack_len();
         if unsafe { pyre_object::is_set_or_frozenset(w_other) } {
@@ -34979,12 +34914,10 @@ pub fn set_method_intersection(
         } else {
             let _ = pyre_object::gc_roots::pin_root(set_newobj_intersection(w_other)?);
         };
-        let next = set_intersect_update(
+        set_intersect_update(
             pyre_object::gc_roots::shadow_stack_get(result_slot),
             pyre_object::gc_roots::shadow_stack_get(other_slot),
         )?;
-        result_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(next);
     }
     unsafe {
         if pyre_object::is_frozenset(operand_roots.get(operand_base)) {
