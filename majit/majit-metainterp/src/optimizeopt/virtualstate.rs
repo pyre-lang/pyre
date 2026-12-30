@@ -2911,7 +2911,7 @@ fn export_single_value_inner(
                     .collect();
                 return VirtualStateInfo::VArrayStruct {
                     descr: vinfo.descr.clone(),
-                    fielddescrs: vinfo.fielddescrs.clone(),
+                    fielddescrs: vinfo.all_fielddescrs().to_vec(),
                     element_fields,
                 };
             }

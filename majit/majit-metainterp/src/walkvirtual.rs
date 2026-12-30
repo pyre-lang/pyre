@@ -28,38 +28,19 @@ pub trait VirtualVisitor {
     fn visit_not_virtual(&mut self, value: OpRef) -> Self::VInfo;
 
     /// walkvirtual.py visit_virtual; info.py visitor_dispatch_virtual_type.
-    ///
-    /// `fielddescr_indices` is a remaining Rust-side compatibility shim for
-    /// call sites that still thread slot numbers explicitly. The canonical
-    /// shape now matches RPython again: `fielddescrs` contains the full
-    /// descriptor-order slot list and the paired `fieldnums` list uses
-    /// UNINITIALIZED tags for holes.
-    fn visit_virtual(
-        &mut self,
-        descr: &DescrRef,
-        fielddescr_indices: &[u32],
-        fielddescrs: &[DescrRef],
-    ) -> Self::VInfo;
+    fn visit_virtual(&mut self, descr: &DescrRef, fielddescrs: &[DescrRef]) -> Self::VInfo;
 
-    /// walkvirtual.py; info.py. See `visit_virtual` for the
-    /// compatibility note on `fielddescr_indices`.
-    fn visit_vstruct(
-        &mut self,
-        typedescr: &DescrRef,
-        fielddescr_indices: &[u32],
-        fielddescrs: &[DescrRef],
-    ) -> Self::VInfo;
+    /// walkvirtual.py visit_vstruct; info.py visitor_dispatch_virtual_type.
+    fn visit_vstruct(&mut self, typedescr: &DescrRef, fielddescrs: &[DescrRef]) -> Self::VInfo;
 
     /// walkvirtual.py visit_varray; info.py:597-599  allow-line-citation
     fn visit_varray(&mut self, arraydescr: &DescrRef, clear: bool) -> Self::VInfo;
 
-    /// walkvirtual.py; info.py. See `visit_virtual` for the
-    /// compatibility note on `fielddescr_indices`.
+    /// walkvirtual.py visit_varraystruct; info.py visitor_dispatch_virtual_type.
     fn visit_varraystruct(
         &mut self,
         arraydescr: &DescrRef,
         length: usize,
-        fielddescr_indices: &[u32],
         fielddescrs: &[DescrRef],
     ) -> Self::VInfo;
 

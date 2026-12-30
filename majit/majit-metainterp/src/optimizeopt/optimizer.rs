@@ -833,7 +833,7 @@ impl Optimizer {
             }
             VirtualStateInfo::VArrayStruct {
                 descr,
-                fielddescrs,
+                fielddescrs: _,
                 element_fields,
             } => {
                 let imported_elements = element_fields
@@ -860,7 +860,6 @@ impl Optimizer {
                     crate::optimizeopt::info::PtrInfo::VirtualArrayStruct(
                         crate::optimizeopt::info::ArrayStructInfo {
                             descr: descr.clone(),
-                            fielddescrs: fielddescrs.clone(),
                             element_fields: imported_elements,
                             last_guard_pos: -1,
                             avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
@@ -1324,7 +1323,7 @@ impl Optimizer {
             }
             VirtualStateInfo::VArrayStruct {
                 descr,
-                fielddescrs,
+                fielddescrs: _,
                 element_fields,
             } => {
                 // unroll.py:454 Box carries its type. VArrayStruct heads
@@ -1363,7 +1362,6 @@ impl Optimizer {
                     crate::optimizeopt::info::PtrInfo::VirtualArrayStruct(
                         crate::optimizeopt::info::ArrayStructInfo {
                             descr: descr.clone(),
-                            fielddescrs: fielddescrs.clone(),
                             element_fields: imported_elements,
                             last_guard_pos: -1,
                             avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
