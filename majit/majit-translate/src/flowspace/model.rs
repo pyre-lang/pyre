@@ -7072,13 +7072,18 @@ fn is_exception_exitcase(exitcase: &Hlvalue) -> bool {
 /// and `-1` stay distinct (`base_int` numeric equality).
 pub(crate) fn exitcase_numeric_i128(exitcase: &Option<Hlvalue>) -> Option<i128> {
     match exitcase {
-        Some(Hlvalue::Constant(c)) => match &c.value {
-            ConstValue::Int(n) => Some(*n as i128),
-            ConstValue::UInt(n) => Some(*n as i128),
-            ConstValue::RInt(c, n, _) => crate::rlib::rarithmetic::rint_value(*c, n).as_i128(),
-            ConstValue::Bool(flag) => Some(i128::from(*flag)),
-            _ => None,
-        },
+        Some(Hlvalue::Constant(c)) => constvalue_numeric_i128(&c.value),
+        _ => None,
+    }
+}
+
+/// The number that Python's `==` compares.
+pub(crate) fn constvalue_numeric_i128(value: &ConstValue) -> Option<i128> {
+    match value {
+        ConstValue::Int(n) => Some(*n as i128),
+        ConstValue::UInt(n) => Some(*n as i128),
+        ConstValue::RInt(c, n, _) => crate::rlib::rarithmetic::rint_value(*c, n).as_i128(),
+        ConstValue::Bool(flag) => Some(i128::from(*flag)),
         _ => None,
     }
 }
@@ -7098,6 +7103,7 @@ fn is_valid_switch_exitcase(exitcase: &Hlvalue) -> bool {
                 | ConstValue::UInt(_)
                 | ConstValue::RInt(_, _, _)
                 | ConstValue::Bool(_)
+                | ConstValue::UniChar(_)
                 | ConstValue::None,
             ..
         })

@@ -951,7 +951,7 @@ impl RPythonTyper {
         }
 
         let graph = builder(self, &args, &result)?;
-        self.convert_helper_exception_links(&graph)?;
+        self.convert_helper_links(&graph)?;
         let graph = Rc::new(graph);
         self.lowlevel_helper_graphs
             .borrow_mut()
@@ -1006,12 +1006,13 @@ impl RPythonTyper {
     /// links so the helper raises the same low-level pair a converted
     /// caller catches.
     ///
-    /// Blocks that are not `canraise` are left untouched for
-    /// `llexitcase`: their Variable exitswitches are not annotated, so
-    /// `_convert_link` cannot run on them. Graphs with neither a
-    /// `canraise` block nor exceptblock host-object Constants still
-    /// construct when `rootclass_repr` is unset.
-    fn convert_helper_exception_links(&self, graph: &PyGraph) -> Result<(), TyperError> {
+    /// Any other switch of a helper graph is on a low-level Variable without
+    /// an annotation, so `_convert_link` cannot look up its repr. The
+    /// `exitcase` the builder wrote is the low-level value already:
+    /// `convert_const` of a primitive repr returns it unchanged. Graphs
+    /// with neither a `canraise` block nor exceptblock host-object Constants
+    /// still construct when `rootclass_repr` is unset.
+    fn convert_helper_links(&self, graph: &PyGraph) -> Result<(), TyperError> {
         let (exceptblock, blocks) = {
             let inner = graph.graph.borrow();
             (inner.exceptblock.clone(), inner.iterblocks())
@@ -1025,6 +1026,15 @@ impl RPythonTyper {
             };
             if canraise {
                 canraise_exits.push((block.clone(), exits.clone()));
+            } else {
+                for link in &exits {
+                    let mut link = link.borrow_mut();
+                    if link.llexitcase.is_none() {
+                        link.llexitcase = link.exitcase.clone().filter(|case| {
+                            !matches!(case, Hlvalue::Constant(c) if c.value.string_eq("default"))
+                        });
+                    }
+                }
             }
             for link in &exits {
                 let targets_except = match link.borrow().target.as_ref() {
@@ -8723,6 +8733,78 @@ mod tests {
                 Some(exceptiondata.lltype_of_exception_value.clone()),
             ]
         );
+    }
+
+    #[test]
+    fn helper_builder_fills_the_llexitcase_of_a_bool_switch() {
+        use crate::flowspace::model::BlockRefExt;
+        use crate::translator::backendopt::constfold::constant_fold_block;
+
+        let (_ann, rtyper) = make_live_rtyper();
+        let llfn = rtyper
+            .lowlevel_helper_function_with_builder(
+                "ll_bool_switch",
+                vec![LowLevelType::Bool],
+                LowLevelType::Signed,
+                |_, args, result| {
+                    let argnames = vec!["flag".to_string()];
+                    let signed = |n| constant_with_lltype(ConstValue::Int(n), LowLevelType::Signed);
+                    let flag = variable_with_lltype("flag", args[0].clone());
+                    let start = Block::shared(vec![Hlvalue::Variable(flag.clone())]);
+                    let mut graph = FunctionGraph::with_return_var(
+                        "ll_bool_switch",
+                        start.clone(),
+                        Hlvalue::Variable(variable_with_lltype("result", result.clone())),
+                    );
+                    start.borrow_mut().exitswitch = Some(Hlvalue::Variable(flag));
+                    let exits = [(false, 10), (true, 20)].map(|(case, value)| {
+                        let case = constant_with_lltype(ConstValue::Bool(case), LowLevelType::Bool);
+                        Link::new(
+                            vec![signed(value)],
+                            Some(graph.returnblock.clone()),
+                            Some(case),
+                        )
+                        .into_ref()
+                    });
+                    start.closeblock(exits.to_vec());
+                    let func = GraphFunc::new(
+                        "ll_bool_switch",
+                        Constant::new(ConstValue::Dict(Default::default())),
+                    );
+                    graph.func = Some(func.clone());
+                    Ok(helper_pygraph_from_graph(graph, argnames, func))
+                },
+            )
+            .expect("helper with a bool switch");
+        let start = (llfn.graph.expect("helper graph").graph.borrow())
+            .startblock
+            .clone();
+        for link in &start.borrow().exits {
+            let link = link.borrow();
+            assert_eq!(link.llexitcase, link.exitcase);
+        }
+
+        // `flag = bool(1)` folds, and the switch keeps the True exit.
+        let flag = start.borrow().exitswitch.clone().expect("a switch");
+        start.borrow_mut().inputargs.clear();
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "int_is_true",
+            vec![constant_with_lltype(
+                ConstValue::Int(1),
+                LowLevelType::Signed,
+            )],
+            flag,
+        ));
+        constant_fold_block(&start);
+        let start = start.borrow();
+        assert!(start.exitswitch.is_none());
+        let [exit] = start.exits.as_slice() else {
+            panic!("one exit is left, not {:?}", start.exits);
+        };
+        assert!(matches!(
+            exit.borrow().args.as_slice(),
+            [Some(Hlvalue::Constant(c))] if c.value == ConstValue::Int(20)
+        ));
     }
 
     #[test]

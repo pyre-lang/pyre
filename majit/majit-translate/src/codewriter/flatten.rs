@@ -2260,6 +2260,47 @@ mod tests {
             "UniChar switch keys must be ord() of the unichar llexitcase: {:?}",
             flat_u.insns
         );
+
+        // Char llexitcase is a one-byte str; `cast_primitive(Signed, …)` keys
+        // the switch by `ord`.
+        let mut graph_c = FunctionGraph::new("switch_char_llexitcase");
+        let entry_c = graph_c.startblock;
+        let cond_c = graph_c
+            .push_op_var(entry_c, OpKind::ConstInt(1), true)
+            .unwrap();
+        let case_b = graph_c.create_block();
+        let case_a = graph_c.create_block();
+        graph_c.set_return(case_b, None);
+        graph_c.set_return(case_a, None);
+        graph_c.set_control_flow_metadata(
+            entry_c,
+            Some(ExitSwitch::Value(cond_c)),
+            vec![
+                Link::new_mixed(
+                    Vec::new(),
+                    case_b,
+                    Some(ExitCase::Const(ConstValue::byte_str("b"))),
+                )
+                .with_llexitcase(ConstValue::byte_str("b")),
+                Link::new_mixed(
+                    Vec::new(),
+                    case_a,
+                    Some(ExitCase::Const(ConstValue::byte_str("a"))),
+                )
+                .with_llexitcase(ConstValue::byte_str("a")),
+            ],
+        );
+        let mut regallocs_c = identity_regallocs(&graph_c, 8);
+        let flat_c = flatten_graph(&graph_c, &mut regallocs_c);
+        assert!(
+            flat_c.insns.iter().any(|op| matches!(
+                op,
+                FlatOp::Switch { targets, .. }
+                    if targets.iter().map(|(key, _)| *key).collect::<Vec<_>>() == vec![97, 98]
+            )),
+            "Char switch keys must be ord() of the char llexitcase: {:?}",
+            flat_c.insns
+        );
     }
 
     #[test]

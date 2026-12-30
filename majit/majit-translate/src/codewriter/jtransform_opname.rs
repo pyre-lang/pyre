@@ -505,8 +505,8 @@ fn transduce_op(
         // `copystrcontent(src, dst, srcstart, dststart, length)` /
         // `copyunicodecontent(...)` — bulk char copy.  Void result.
         "copystrcontent" | "copyunicodecontent" => {
-            let src = expect_var(&op.args[0]);
-            let dst = expect_var(&op.args[1]);
+            let src = materialize(out, block, &op.args[0]);
+            let dst = materialize(out, block, &op.args[1]);
             let srcstart = materialize(out, block, &op.args[2]);
             let dststart = materialize(out, block, &op.args[3]);
             let length = materialize(out, block, &op.args[4]);
@@ -2957,7 +2957,7 @@ fn emit_getsubstruct(
     op: &crate::flowspace::model::SpaceOperation,
 ) {
     let field = field_name_of(&op.args[1]);
-    let base = expect_var(&op.args[0]);
+    let base = materialize(out, block, &op.args[0]);
     let st = owner_struct_of(&base).unwrap_or_else(|| {
         panic!("jtransform_opname::lower_graph: getsubstruct base has no STRUCT: {base:?}")
     });
@@ -4782,6 +4782,175 @@ mod tests {
             .find(|l| l.exitcase == Some(ExitCase::Bool(false)))
             .expect("false exit");
         assert_eq!(false_link.target, model.returnblock);
+    }
+
+    /// Two-way `*_eq` chain `if x == c1 … elif x == c2 … else`, the shape
+    /// `merge_if_blocks.py merge_chain` collapses into a switch.
+    fn eq_chain_flow(
+        name: &str,
+        opname: &str,
+        ty: LowLevelType,
+        case1: Hlvalue,
+        case2: Hlvalue,
+    ) -> FlowGraph {
+        let x = variable_with_lltype("x", ty.clone());
+        let cmp1 = variable_with_lltype("cmp1", LowLevelType::Bool);
+        let cmp2 = variable_with_lltype("cmp2", LowLevelType::Bool);
+        let x2 = variable_with_lltype("x2", ty.clone());
+
+        let start = Block::shared(vec![Hlvalue::Variable(x.clone())]);
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            opname,
+            vec![Hlvalue::Variable(x.clone()), case1],
+            Hlvalue::Variable(cmp1.clone()),
+        ));
+        start.borrow_mut().exitswitch = Some(Hlvalue::Variable(cmp1));
+
+        let case_a = Block::shared(vec![Hlvalue::Variable(variable_with_lltype(
+            "a",
+            ty.clone(),
+        ))]);
+        let case_b = Block::shared(vec![Hlvalue::Variable(variable_with_lltype(
+            "b",
+            ty.clone(),
+        ))]);
+        let case_c = Block::shared(vec![Hlvalue::Variable(variable_with_lltype(
+            "c",
+            ty.clone(),
+        ))]);
+
+        let mid = Block::shared(vec![Hlvalue::Variable(x2.clone())]);
+        mid.borrow_mut().operations.push(SpaceOperation::new(
+            opname,
+            vec![Hlvalue::Variable(x2.clone()), case2],
+            Hlvalue::Variable(cmp2.clone()),
+        ));
+        mid.borrow_mut().exitswitch = Some(Hlvalue::Variable(cmp2));
+
+        start.closeblock(vec![
+            Link::new(
+                vec![Hlvalue::Variable(x.clone())],
+                Some(mid.clone()),
+                Some(bool_const(false)),
+            )
+            .into_ref(),
+            Link::new(
+                vec![Hlvalue::Variable(x.clone())],
+                Some(case_a.clone()),
+                Some(bool_const(true)),
+            )
+            .into_ref(),
+        ]);
+        mid.closeblock(vec![
+            Link::new(
+                vec![Hlvalue::Variable(x2.clone())],
+                Some(case_c.clone()),
+                Some(bool_const(false)),
+            )
+            .into_ref(),
+            Link::new(
+                vec![Hlvalue::Variable(x2)],
+                Some(case_b.clone()),
+                Some(bool_const(true)),
+            )
+            .into_ref(),
+        ]);
+
+        let graph = FlowGraph::with_return_var(
+            name,
+            start,
+            Hlvalue::Variable(variable_with_lltype("return_value", ty)),
+        );
+        for leaf in [&case_a, &case_b, &case_c] {
+            let arg = leaf.borrow().inputargs[0].clone();
+            leaf.closeblock(vec![
+                Link::new(vec![arg], Some(graph.returnblock.clone()), None).into_ref(),
+            ]);
+        }
+        graph
+    }
+
+    fn flatten_switch_keys(model: &crate::model::FunctionGraph) -> Vec<i64> {
+        use crate::codewriter::flatten::{FlatOp, RegKind, flatten_graph};
+        use crate::regalloc::RegAllocator;
+
+        let mut coloring = crate::regalloc::Coloring::default();
+        for var in model.iter_variables() {
+            let color = coloring.len();
+            coloring.entry(var).or_insert(color);
+        }
+        let num_regs = coloring.len().max(1);
+        let mut regallocs = std::collections::HashMap::new();
+        regallocs.insert(RegKind::Int, RegAllocator { coloring, num_regs });
+        let flat = flatten_graph(model, &mut regallocs);
+        flat.insns
+            .iter()
+            .find_map(|op| match op {
+                FlatOp::Switch { targets, .. } => {
+                    Some(targets.iter().map(|(key, _)| *key).collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("merged block must flatten to a switch: {:?}", flat.insns))
+    }
+
+    fn assert_merged_lowers_to_switch(flow: FlowGraph, keys: Vec<i64>) {
+        crate::translator::backendopt::merge_if_blocks::merge_if_blocks(&flow, false);
+        crate::flowspace::model::checkgraph(&flow);
+        let model = lower_graph(&flow);
+        let start = model.block(model.startblock);
+        assert!(matches!(start.exitswitch, Some(ExitSwitch::Value(_))));
+        assert!(
+            start.exits.iter().any(|link| matches!(
+                &link.exitcase,
+                Some(ExitCase::Const(value)) if value.string_eq("default")
+            )),
+            "merged block must carry the default exit: {:?}",
+            start.exits
+        );
+        assert_eq!(flatten_switch_keys(&model), keys);
+    }
+
+    #[test]
+    fn lower_graph_merged_signed_block_is_a_switch() {
+        assert_merged_lowers_to_switch(
+            eq_chain_flow(
+                "switch_signed",
+                "int_eq",
+                LowLevelType::Signed,
+                signed_const(1),
+                signed_const(2),
+            ),
+            vec![1, 2],
+        );
+    }
+
+    #[test]
+    fn lower_graph_merged_char_block_is_a_switch() {
+        assert_merged_lowers_to_switch(
+            eq_chain_flow(
+                "switch_char",
+                "char_eq",
+                LowLevelType::Char,
+                constant_with_lltype(ConstValue::byte_str("a"), LowLevelType::Char),
+                constant_with_lltype(ConstValue::byte_str("b"), LowLevelType::Char),
+            ),
+            vec![i64::from(b'a'), i64::from(b'b')],
+        );
+    }
+
+    #[test]
+    fn lower_graph_merged_unichar_block_is_a_switch() {
+        assert_merged_lowers_to_switch(
+            eq_chain_flow(
+                "switch_unichar",
+                "unichar_eq",
+                LowLevelType::UniChar,
+                constant_with_lltype(ConstValue::UniChar(u32::from('a')), LowLevelType::UniChar),
+                constant_with_lltype(ConstValue::UniChar(u32::from('b')), LowLevelType::UniChar),
+            ),
+            vec![i64::from(u32::from('a')), i64::from(u32::from('b'))],
+        );
     }
 
     /// End-to-end: register the opname helper through Spine B and drive the

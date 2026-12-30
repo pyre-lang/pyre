@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::flowspace::model::{
     BlockKey, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, Hlvalue, LinkArg,
-    LinkRef, SpaceOperation, Variable,
+    LinkRef, SpaceOperation, Variable, constvalue_numeric_i128,
 };
 use crate::translator::rtyper::lltypesystem::lloperation::ll_operations;
 use crate::translator::rtyper::lltypesystem::lltype;
@@ -271,10 +271,7 @@ pub fn constant_fold_block(block: &BlockRef) {
         let exits_snapshot: Vec<LinkRef> = block.borrow().exits.to_vec();
         let mut remaining_exits: Vec<LinkRef> = exits_snapshot
             .iter()
-            .filter(|link| match &link.borrow().llexitcase {
-                Some(Hlvalue::Constant(lc)) => lc.value == c.value,
-                _ => false,
-            })
+            .filter(|link| llexitcase_is(&link.borrow().llexitcase, &c.value))
             .cloned()
             .collect();
         if remaining_exits.is_empty() {
@@ -292,7 +289,15 @@ pub fn constant_fold_block(block: &BlockRef) {
                 );
                 assert!(
                     is_default,
-                    "constfold.py:126 expected last exit to be 'default' fallback"
+                    "a switch on {:?} has no such case and no 'default': {:?}",
+                    c.value,
+                    exits_snapshot
+                        .iter()
+                        .map(|link| {
+                            let link = link.borrow();
+                            (link.exitcase.clone(), link.llexitcase.clone())
+                        })
+                        .collect::<Vec<_>>()
                 );
                 remaining_exits.push(last.clone());
             }
@@ -320,6 +325,21 @@ pub fn constant_fold_block(block: &BlockRef) {
                 *arg = Some(Hlvalue::Constant(c.clone()));
             }
         }
+    }
+}
+
+/// `link.llexitcase == value`. Python compares numbers by value, so
+/// `1`, `True` and `r_uint(1)` are the same case.
+fn llexitcase_is(llexitcase: &Option<Hlvalue>, value: &ConstValue) -> bool {
+    let Some(Hlvalue::Constant(case)) = llexitcase else {
+        return false;
+    };
+    match (
+        constvalue_numeric_i128(&case.value),
+        constvalue_numeric_i128(value),
+    ) {
+        (Some(case), Some(value)) => case == value,
+        _ => case.value == *value,
     }
 }
 
@@ -466,12 +486,7 @@ pub(crate) fn rewire_link_for_known_exitswitch(link1: &LinkRef, llexitvalue: &Co
 
     let nextlink = nondefaultexits
         .iter()
-        .find(|link| {
-            matches!(
-                &link.borrow().llexitcase,
-                Some(Hlvalue::Constant(c)) if &c.value == llexitvalue,
-            )
-        })
+        .find(|link| llexitcase_is(&link.borrow().llexitcase, llexitvalue))
         .cloned()
         .or(defaultexit);
 
@@ -1451,6 +1466,28 @@ mod tests {
             &l.args[0],
             Some(Hlvalue::Variable(v)) if v.id() == v_caller.id()
         ));
+    }
+
+    #[test]
+    fn llexitcase_compares_numbers_by_value() {
+        let case = |value| Some(Hlvalue::Constant(Constant::new(value)));
+        assert!(llexitcase_is(
+            &case(ConstValue::Bool(true)),
+            &ConstValue::Int(1)
+        ));
+        assert!(llexitcase_is(
+            &case(ConstValue::Int(3)),
+            &ConstValue::UInt(3)
+        ));
+        assert!(!llexitcase_is(
+            &case(ConstValue::Int(-1)),
+            &ConstValue::UInt(u64::MAX)
+        ));
+        assert!(llexitcase_is(
+            &case(ConstValue::byte_str("a")),
+            &ConstValue::byte_str("a")
+        ));
+        assert!(!llexitcase_is(&None, &ConstValue::Int(0)));
     }
 
     /// When no exit's `llexitcase` matches, fall through to the
