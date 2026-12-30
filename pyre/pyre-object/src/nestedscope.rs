@@ -340,10 +340,10 @@ pub unsafe fn w_cell_family(obj: PyObjectRef) -> *const CellFamily {
 // hash, which survives a move.
 static CELL_LOCKS: crate::objlock::LockFamily = crate::objlock::LockFamily::new();
 
-/// The guard is the zero word while `gil_ready` is unpublished.
+/// The guard is the zero word while `gil_disabled` is unpublished.
 unsafe fn w_cell_lock(obj: PyObjectRef) -> crate::objlock::ObjectLockGuard {
-    let ready = crate::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = crate::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         unsafe { w_cell_lock_acquire(obj) }
     } else {
         0
@@ -372,7 +372,7 @@ pub fn cell_locks_after_fork_child() {
 /// `obj` must point to a valid `Cell`.
 #[inline]
 pub unsafe fn w_cell_set(obj: PyObjectRef, value: PyObjectRef) -> PyObjectRef {
-    if crate::gil_ready::gil_ready_word() != 0 {
+    if crate::gil_ready::gil_disabled_word() != 0 {
         return unsafe { w_cell_set_locked(obj, value) };
     }
     unsafe { w_cell_set_unlocked(obj, value) };
@@ -560,8 +560,8 @@ mod tests {
     /// (`Cell` is not `Sync`) can stay on this thread.
     #[test]
     fn cell_rebinding_race_records_the_mutation() {
-        // The stripe is skipped while `gil_ready` is 0; test threads do not hold the GIL.
-        crate::gil_ready::publish_gil_ready_for_test();
+        // The stripe is skipped while `gil_disabled` is 0; test threads do not hold the GIL.
+        crate::gil_ready::publish_gil_disabled_for_test();
         let value = 0xBEEF as PyObjectRef;
         let value_addr = value as usize;
         for i in 0..2000 {

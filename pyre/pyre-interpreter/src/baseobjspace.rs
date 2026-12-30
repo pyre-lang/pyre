@@ -3289,9 +3289,10 @@ pub(crate) unsafe fn getitem_list(obj: PyObjectRef, index: PyObjectRef) -> PyRes
             obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             unpacked
         };
-        // Unpublished `gil_ready` is lock-free; once threads exist, one
-        // residual acquires, reads the length, copies, and releases.
-        if pyre_object::gil_ready::gil_ready_word() != 0 {
+        // Unpublished `gil_disabled` is lock-free; once mutators can run at
+        // the same time, one residual acquires, reads the length, copies, and
+        // releases.
+        if pyre_object::gil_ready::gil_disabled_word() != 0 {
             return crate::runtime_ops::obj_or_memory_error(getslice_locked(obj, rs, rp, st));
         }
         // The length is read after the unpack, not before: a component's
@@ -3371,14 +3372,14 @@ pub(crate) unsafe fn getitem_list(obj: PyObjectRef, index: PyObjectRef) -> PyRes
     }
     // `listobject.py` `W_ListObject.descr_getitem` calls `self.getitem(index)`
     // with no list lock. `w_list_getitem` is opaque (`dont_look_inside` pairs
-    // acquire/release), so the `gil_ready == 0` arm's look-inside call is
+    // acquire/release), so the `gil_disabled == 0` arm's look-inside call is
     // what `grab_initial_jitcodes` uses to reach `w_list_getitem_inner`.
     // Publication fails the guard and the retrace takes the locked wrapper.
     // The BINARY_SUBSCR walker descends this `getitem_list` body
     // (`getitem_list_jitcode`) so a helper-innermost guard still runs
     // the `match` that maps `None` to IndexError.
-    let ready = pyre_object::gil_ready::gil_ready_word();
-    let item = if ready != 0 {
+    let disabled = pyre_object::gil_ready::gil_disabled_word();
+    let item = if disabled != 0 {
         w_list_getitem(obj, idx)
     } else {
         pyre_object::w_list_getitem_inner(obj, idx)
@@ -22688,13 +22689,13 @@ unsafe fn list_iter_descr_next(obj: PyObjectRef) -> PyObjectRef {
             PY_NULL
         } else {
             let index = pyre_object::w_list_iter_index(obj);
-            // `gil.py` `GILThreadLocals.gil_ready` (`_immutable_fields_ =
-            // ['gil_ready?']`). While that word is still 0 the process has no
-            // other thread (`setup_threads` publishes it before `spawn`), so the
-            // stripe lock stays out of the step. Publication fails the guard and
-            // the retrace takes `list_iter_descr_next_locked`.
-            let ready = pyre_object::gil_ready::gil_ready_word();
-            if ready != 0 {
+            // `pyre_object::gil_ready`: while the quasi-immutable
+            // `gil_disabled` is 0 no other mutator can run (`setup_threads`
+            // publishes it before `spawn`), so the stripe lock stays out of
+            // the step. Publication fails the guard and the retrace takes
+            // `list_iter_descr_next_locked`.
+            let disabled = pyre_object::gil_ready::gil_disabled_word();
+            if disabled != 0 {
                 if index < 0 {
                     PY_NULL
                 } else {
@@ -22737,7 +22738,7 @@ unsafe fn list_iter_stop(obj: PyObjectRef, index: isize) -> PyObjectRef {
 }
 
 /// Acquire, read, and release as one residual. PyPy serialises this step
-/// under the GIL (`gil.py` `GILThreadLocals.gil_ready`) and has no per-list
+/// under the GIL and has no per-list
 /// lock. Looking inside `w_list_getitem_inner` while the stripe is held
 /// records a guard that resumes at `FOR_ITER` and never releases, so a
 /// later thread unpacking a list stararg waits forever. BINARY_SUBSCR
@@ -22759,7 +22760,7 @@ unsafe fn list_iter_getitem_locked(seq: PyObjectRef, index: isize) -> Option<PyO
     item
 }
 
-/// Published `gil_ready`: the same step under the stripe lock.
+/// Published `gil_disabled`: the same step under the stripe lock.
 ///
 /// A contended stripe parks in `before_external_block`, and the inner get
 /// boxes an int or a float. Both collect. The pins stay up through that

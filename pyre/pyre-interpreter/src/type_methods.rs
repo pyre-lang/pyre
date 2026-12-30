@@ -680,7 +680,7 @@ pub(crate) fn list_extend_items(
 fn extend_from_list(mut list: PyObjectRef, mut other: PyObjectRef) -> Result<(), crate::PyError> {
     unsafe {
         pyre_object::with_roots!(list, other => {
-            if pyre_object::gil_ready::gil_ready_word() != 0 {
+            if pyre_object::gil_ready::gil_disabled_word() != 0 {
                 pyre_object::listobject::w_list_extend_from_list(list, other)
             } else {
                 pyre_object::listobject::w_list_extend_from_list_inner(list, other)
@@ -1121,7 +1121,7 @@ pub fn descr_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let mut list = args[0];
     unsafe {
         let cloned = pyre_object::with_roots!(list => {
-            if pyre_object::gil_ready::gil_ready_word() != 0 {
+            if pyre_object::gil_ready::gil_disabled_word() != 0 {
                 pyre_object::listobject::w_list_clone(list)
             } else {
                 pyre_object::listobject::w_list_clone_inner(list)

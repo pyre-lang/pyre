@@ -2339,10 +2339,10 @@ pub unsafe fn w_exception_set_traceback(obj: PyObjectRef, value: PyObjectRef) {
 // mutator that has dropped the GIL. Keyed on instance_getclass: exceptions move.
 static EXCEPTION_DICT_LOCKS: crate::objlock::LockFamily = crate::objlock::LockFamily::new();
 
-/// The guard is the zero word while `gil_ready` is unpublished.
+/// The guard is the zero word while `gil_disabled` is unpublished.
 unsafe fn w_exception_dict_lock(obj: PyObjectRef) -> crate::objlock::ObjectLockGuard {
-    let ready = crate::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = crate::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         unsafe { w_exception_dict_lock_acquire(obj) }
     } else {
         0

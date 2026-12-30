@@ -17,10 +17,10 @@ pub type CountGuard = crate::objlock::ObjectLockGuard;
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
-/// The guard is the zero word while `gil_ready` is unpublished.
+/// The guard is the zero word while `gil_disabled` is unpublished.
 pub unsafe fn w_count_lock(obj: PyObjectRef) -> CountGuard {
-    let ready = crate::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = crate::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         unsafe { w_count_lock_acquire(obj) }
     } else {
         0

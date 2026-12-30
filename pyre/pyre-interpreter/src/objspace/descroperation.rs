@@ -2500,7 +2500,7 @@ pub unsafe fn bytearray_repeat(s: PyObjectRef, count: usize) -> PyResult {
 pub unsafe fn list_concat(mut a: PyObjectRef, mut b: PyObjectRef) -> PyResult {
     // `W_ListObject.descr_add`.
     let summed = pyre_object::with_roots!(a, b => {
-        if pyre_object::gil_ready::gil_ready_word() != 0 {
+        if pyre_object::gil_ready::gil_disabled_word() != 0 {
             pyre_object::listobject::w_list_add(a, b)
         } else {
             pyre_object::listobject::w_list_add_inner(a, b)
@@ -2542,7 +2542,7 @@ pub unsafe fn list_repeat(mut list: PyObjectRef, n: PyObjectRef) -> PyResult {
     let count = repeat_count(n)?;
     let factor = count as i64;
     let repeated = pyre_object::with_roots!(list => {
-        if pyre_object::gil_ready::gil_ready_word() != 0 {
+        if pyre_object::gil_ready::gil_disabled_word() != 0 {
             pyre_object::listobject::w_list_mul(list, factor)
         } else {
             pyre_object::listobject::w_list_mul_inner(list, factor)

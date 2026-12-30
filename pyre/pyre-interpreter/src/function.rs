@@ -2332,10 +2332,10 @@ pub unsafe fn function_set_kwdefaults_from_definition(obj: PyObjectRef, kwdefaul
 static FUNCTION_ATTR_LOCKS: pyre_object::objlock::LockFamily =
     pyre_object::objlock::LockFamily::new();
 
-/// The guard is the zero word while `gil_ready` is unpublished.
+/// The guard is the zero word while `gil_disabled` is unpublished.
 unsafe fn function_attr_lock(obj: PyObjectRef) -> pyre_object::objlock::ObjectLockGuard {
-    let ready = pyre_object::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = pyre_object::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         unsafe { function_attr_lock_acquire(obj) }
     } else {
         0

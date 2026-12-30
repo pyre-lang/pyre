@@ -637,8 +637,8 @@ pub struct DescentBlockerSummary {
     pub body_not_walked: bool,
     /// The byte position of the first op of this body that made some path
     /// effectful — a residual call, a heap write, or an `inline_call` into a
-    /// callee that may execute an effect (a cycle or an unread body answers
-    /// so too).  Diagnostic only: it names what turned a body's blockers into
+    /// callee that may execute an effect (an unread body answers so
+    /// too).  Diagnostic only: it names what turned a body's blockers into
     /// declines.
     pub first_effect_pc: Option<usize>,
     /// Whether an `abort` opcode is reachable from this body's entry,
@@ -650,6 +650,11 @@ pub struct DescentBlockerSummary {
     /// Whether a `*_return` opcode is reachable from this body's entry,
     /// including through `inline_call_*` callees.
     pub has_reachable_return: bool,
+    /// Whether this answer comes from a dependency that is still open
+    /// (`graphanalyze.py` `Dependency._result` before the last member left).
+    /// The facts can only grow from here, so nothing may be concluded from one
+    /// that is not set. A stored summary never has it.
+    pub provisional: bool,
 }
 
 impl DescentBlockerSummary {
@@ -665,6 +670,7 @@ impl DescentBlockerSummary {
             first_effect_pc: self.first_effect_pc.or(other.first_effect_pc),
             has_reachable_abort: self.has_reachable_abort || other.has_reachable_abort,
             has_reachable_return: self.has_reachable_return || other.has_reachable_return,
+            provisional: self.provisional || other.provisional,
         }
     }
 
@@ -683,6 +689,7 @@ impl DescentBlockerSummary {
             }
         }
         closed.first_effect_pc = None;
+        closed.provisional = false;
         closed
     }
 }

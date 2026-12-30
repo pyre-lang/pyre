@@ -2647,10 +2647,10 @@ type SubclassesGuard = crate::objlock::ObjectLockGuard;
 
 /// Only the acquire is opaque to the tracer, the same split `w_list_lock` uses:
 /// the guard-holding bodies stay look-inside.
-/// The guard is the zero word while `gil_ready` is unpublished.
+/// The guard is the zero word while `gil_disabled` is unpublished.
 unsafe fn w_type_subclasses_lock(w_parent: PyObjectRef) -> SubclassesGuard {
-    let ready = crate::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = crate::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         w_type_subclasses_lock_acquire(w_parent)
     } else {
         0
@@ -3338,7 +3338,7 @@ mod tests {
     #[test]
     fn subclass_registry_survives_concurrent_mutation() {
         // Test threads do not hold the GIL; publish so acquire takes the stripe.
-        crate::gil_ready::publish_gil_ready_for_test();
+        crate::gil_ready::publish_gil_disabled_for_test();
         let w_parent = w_type_new("SharedParent", PY_NULL, std::ptr::null_mut());
         let parent_addr = w_parent as usize;
 

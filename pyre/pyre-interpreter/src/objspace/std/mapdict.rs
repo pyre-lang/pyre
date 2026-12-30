@@ -48,8 +48,8 @@ fn class_stripe_acquire(w_class: PyObjectRef) -> usize {
 }
 
 pub(crate) fn lock_class_stripe(w_class: PyObjectRef) -> MapDictGuard {
-    let ready = pyre_object::gil_ready::gil_ready_word();
-    let lock = if ready != 0 {
+    let disabled = pyre_object::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
         class_stripe_acquire(w_class)
     } else {
         0
@@ -608,7 +608,7 @@ pub unsafe fn instance_setclass(obj: PyObjectRef, w_cls: PyObjectRef) {
 /// Returns `map.write`'s flag: `false` when the map is rooted at a
 /// `NoDictTerminator` (`__slots__`, no instance `__dict__`), which is the
 /// AttributeError signal `object_setattr` raises on. `instance_lock` is a
-/// no-op while `gil_ready_word() == 0`; then `ensure_mapdict_initialized`,
+/// no-op while `gil_disabled_word() == 0`; then `ensure_mapdict_initialized`,
 /// `_get_mapdict_map` (`jit.promote(self.map)`), and `node_write`.
 /// `erase_unboxed` allocates a leaf GcArray (`alloc_typed_items_block`).
 ///

@@ -10616,6 +10616,9 @@ pub fn restamp_execution_context_size_descr_if_unresolved(published_tid: u32) {
 /// `is_gc_managed` is false so the read does not emit `GUARD_GC_TYPE`
 /// against the bytes before the static. HeapCache `index` is the interned
 /// `(STRUCT, fieldname)` identity.
+///
+/// `gil_disabled` is a second word of the same shape in the same static; the
+/// object locks (`pyre_object::objlock`) read it.
 static GIL_READY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::new(|| {
     use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
     use pyre_object::gil_ready::GilReadyState;
@@ -10677,6 +10680,36 @@ static GIL_READY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = Lazy
             ArrayFlag::Pointer,
             2,
         ),
+        field(
+            "gil_disabled",
+            std::mem::offset_of!(GilReadyState, gil_disabled),
+            8,
+            Type::Int,
+            true,
+            true,
+            ArrayFlag::Signed,
+            3,
+        ),
+        field(
+            "mutate_gil_disabled",
+            std::mem::offset_of!(GilReadyState, mutate_gil_disabled),
+            WORD,
+            Type::Ref,
+            false,
+            false,
+            ArrayFlag::Pointer,
+            4,
+        ),
+        field(
+            "mutate_gil_disabled_lock",
+            std::mem::offset_of!(GilReadyState, mutate_gil_disabled_lock),
+            WORD,
+            Type::Ref,
+            false,
+            false,
+            ArrayFlag::Pointer,
+            5,
+        ),
     ];
     // `descr.py get_field_descr` caches `(STRUCT, fieldname)`. The opcode
     // EffectInfo member names this STRUCT by `path_hash("gil_ready::GilReadyState")`.
@@ -10703,6 +10736,24 @@ pub fn gil_ready_descr() -> DescrRef {
 
 pub fn gil_ready_mutate_descr() -> DescrRef {
     field_descr_from_group_named(&*GIL_READY_DESCR_GROUP, "mutate_gil_ready")
+}
+
+pub fn gil_disabled_descr() -> DescrRef {
+    field_descr_from_group_named(&*GIL_READY_DESCR_GROUP, "gil_disabled")
+}
+
+pub fn gil_disabled_mutate_descr() -> DescrRef {
+    field_descr_from_group_named(&*GIL_READY_DESCR_GROUP, "mutate_gil_disabled")
+}
+
+/// The quasi-immutable words of `GilReadyState`: `gil_ready?` and
+/// `gil_disabled?`.
+fn gil_state_quasi_descr(field_name: &str) -> Option<DescrRef> {
+    match field_name {
+        "gil_ready" => Some(gil_ready_descr()),
+        "gil_disabled" => Some(gil_disabled_descr()),
+        _ => None,
+    }
 }
 
 /// Size descriptor for W_SliceObject allocation via NewWithVtable.
@@ -13667,6 +13718,16 @@ mod tests {
                 &*GIL_READY_DESCR_GROUP,
                 true,
             ),
+            (
+                gil_disabled_descr(),
+                gil_disabled_mutate_descr(),
+                "gil_disabled",
+                core::mem::offset_of!(pyre_object::gil_ready::GilReadyState, gil_disabled),
+                8,
+                Type::Int,
+                &*GIL_READY_DESCR_GROUP,
+                true,
+            ),
         ];
         for (field, expected_mutate, key, offset, field_size, field_type, group, headerless) in
             cases
@@ -16378,13 +16439,23 @@ mod tests {
         use majit_jitcode::jitcode::BhDescr;
 
         let canonical = gil_ready_descr();
-        for owner in [
+        let disabled = gil_disabled_descr();
+        let disabled_offset = disabled.as_field_descr().expect("field descr").offset();
+        assert_ne!(disabled_offset, 0);
+        for (owner, name, offset, canonical) in [
             "GilReadyState",
             "gil_ready::GilReadyState",
             "pyre_object::gil_ready::GilReadyState",
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|owner| {
+            [
+                (owner, "gil_ready", 0, &canonical),
+                (owner, "gil_disabled", disabled_offset, &disabled),
+            ]
+        }) {
             let descr = make_descr_from_bh(&BhDescr::Field {
-                offset: 0,
+                offset,
                 field_size: 8,
                 field_type: Type::Int,
                 field_flag: ArrayFlag::Signed,
@@ -16393,14 +16464,14 @@ mod tests {
                 is_quasi_immutable: false,
                 index_in_parent: Some(0),
                 parent: None,
-                name: "gil_ready".into(),
+                name: name.into(),
                 owner: owner.into(),
                 load_is_acquire: false,
                 store_is_release: false,
             });
             assert!(
-                std::sync::Arc::ptr_eq(&descr, &canonical),
-                "{owner}.gil_ready must bridge to the quasi descr",
+                std::sync::Arc::ptr_eq(&descr, canonical),
+                "{owner}.{name} must bridge to the quasi descr",
             );
         }
 
@@ -16428,29 +16499,24 @@ mod tests {
     #[test]
     fn descr_from_set_member_bridges_gil_ready() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let canonical = gil_ready_descr();
-        let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
-            struct_id: majit_ir::descr::path_hash("pyre_object::gil_ready::GilReadyState"),
-            field_name: "gil_ready".into(),
-        });
-        let SetMemberLookup::Resolved(descr) = lookup else {
-            panic!("gil_ready Field member must resolve");
-        };
-        assert!(
-            std::sync::Arc::ptr_eq(&descr, &canonical),
-            "gil_ready Field member must bridge to the quasi descr",
-        );
-        let mutate_lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
-            struct_id: majit_ir::descr::path_hash("pyre_object::gil_ready::GilReadyState"),
-            field_name: "mutate_gil_ready".into(),
-        });
-        let SetMemberLookup::Resolved(mutate) = mutate_lookup else {
-            panic!("mutate_gil_ready Field member must resolve");
-        };
-        assert!(
-            std::sync::Arc::ptr_eq(&mutate, &gil_ready_mutate_descr()),
-            "mutate_gil_ready Field member must bridge to the group row",
-        );
+        for (field_name, canonical) in [
+            ("gil_ready", gil_ready_descr()),
+            ("mutate_gil_ready", gil_ready_mutate_descr()),
+            ("gil_disabled", gil_disabled_descr()),
+            ("mutate_gil_disabled", gil_disabled_mutate_descr()),
+        ] {
+            let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
+                struct_id: majit_ir::descr::path_hash("pyre_object::gil_ready::GilReadyState"),
+                field_name: field_name.into(),
+            });
+            let SetMemberLookup::Resolved(descr) = lookup else {
+                panic!("{field_name} Field member must resolve");
+            };
+            assert!(
+                std::sync::Arc::ptr_eq(&descr, &canonical),
+                "{field_name} Field member must bridge to the group row",
+            );
+        }
     }
 
     #[test]
@@ -17467,6 +17533,19 @@ mod tests {
                 Type::Ref,
                 false,
                 gil_ready_mutate_descr(),
+            ),
+            (
+                &[
+                    "GilReadyState",
+                    "gil_ready::GilReadyState",
+                    "pyre_object::gil_ready::GilReadyState",
+                ],
+                "gil_disabled",
+                std::mem::offset_of!(pyre_object::gil_ready::GilReadyState, gil_disabled),
+                8,
+                Type::Int,
+                true,
+                gil_disabled_descr(),
             ),
             (
                 &[
@@ -21089,16 +21168,16 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                 return canonical;
             }
             // `GilReadyState.gil_ready` is the process-wide `gil_ready?`
-            // word (`gil.py GILThreadLocals._immutable_fields_`).
-            // `#[jit_immutable_fields("gil_ready?")]` is on the STRUCT, so
+            // word (`gil.py GILThreadLocals._immutable_fields_`);
+            // `gil_disabled` is the second such word.
+            // `#[jit_immutable_fields]` is on the STRUCT, so
             // `jtransform.py rewrite_op_getfield` emits
             // `record_quasiimmut_field`. The owner is named by leaf or by
             // module path. Bridge to the interned group row before the
             // generic parent lookup mints a mutable twin.
             if (owner.as_str() == "GilReadyState" || owner.as_str().ends_with("::GilReadyState"))
-                && name.as_str() == "gil_ready"
+                && let Some(canonical) = gil_state_quasi_descr(name)
             {
-                let canonical = gil_ready_descr();
                 if let Some(field) = canonical.as_field_descr()
                     && field.offset() == *offset
                     && field.field_size() == *field_size
@@ -22192,14 +22271,14 @@ fn mint_field(
     else {
         return None;
     };
-    if field_name == "gil_ready"
+    if matches!(field_name, "gil_ready" | "gil_disabled")
         && let majit_ir::descr::LLType::Struct(struct_id) = &struct_key
         && is_gil_ready_struct(*struct_id)
     {
         if let Some(canonical) = GIL_READY_DESCR_GROUP
             .field_descrs
             .iter()
-            .find(|descr| descr.field_key() == "gil_ready")
+            .find(|descr| descr.field_key() == field_name)
             && canonical.offset() == *offset
             && canonical.field_size() == *field_size
             && canonical.field_type() == *field_type
@@ -22857,12 +22936,14 @@ pub(crate) fn descr_from_set_member(m: &majit_ir::effectinfo::DescrSetMember) ->
             field_name,
             ..
         } => {
-            // `GilReadyState.gil_ready` lives in a non-GC static, so no
-            // `gc_cache` slot names its struct.  A residual call that reads
-            // the word publishes it in its read set; resolve it to the one
+            // `GilReadyState.gil_ready` and `gil_disabled` live in a non-GC
+            // static, so no `gc_cache` slot names their struct.  A residual
+            // call that reads the word publishes it in its read set; resolve it to the one
             // quasi descr, as `make_descr_from_bh` does for the opcode.
-            if field_name.as_str() == "gil_ready" && is_gil_ready_struct(*struct_id) {
-                return SetMemberLookup::Resolved(gil_ready_descr());
+            if is_gil_ready_struct(*struct_id)
+                && let Some(descr) = gil_state_quasi_descr(field_name)
+            {
+                return SetMemberLookup::Resolved(descr);
             }
             if field_name.as_str() == "version" && is_module_dict_strategy_struct(*struct_id) {
                 return SetMemberLookup::Resolved(module_dict_version_descr());

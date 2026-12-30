@@ -3417,12 +3417,12 @@ fn helper_resume_recursive_components_memoise_every_member() {
             native.helper_resume_body_summary.get().is_none(),
             "native body was not scanned"
         );
-        // Admission has a distinct view: it descends native bodies and
-        // retains the conservative effect fact at recursive edges. Cache
+        // Admission has a distinct view: it descends native bodies. No body
+        // here executes an effect, and a recursive edge adds none. Cache
         // both its fact-free and argument-length-specialised SCCs.
         for entry in [None, Some(2)] {
             let admission = super::inline_call::descent_summary_for_payload(&nodes[0].1, entry);
-            assert!(admission.may_execute_effect);
+            assert!(!admission.may_execute_effect);
             assert_eq!(admission.has_reachable_abort, blocked || native_effect);
             assert!(!admission.body_not_walked);
             if entry.is_none() {
@@ -3446,6 +3446,140 @@ fn helper_resume_recursive_components_memoise_every_member() {
             ),
             "completed calls do not block the saved-pc continuation"
         );
+    }
+}
+
+/// `graphanalyze.py` `DependencyTracker`: the graphs of a cycle share the join
+/// of their results, and the recursive call itself contributes nothing.
+#[test]
+fn a_recursive_component_has_an_effect_only_when_a_member_has_one() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    use std::sync::Arc;
+    let real = 0x1234_5678i64;
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+
+    /// `edge` is the body's own index and its callee's.
+    fn body(
+        code: Vec<u8>,
+        constants_i: Vec<i64>,
+        edge: Option<(usize, usize)>,
+    ) -> crate::PyJitCode {
+        let mut jc = majit_metainterp::jitcode::JitCode::new("recursive_component");
+        jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code,
+            constants_i,
+            c_num_regs_i: 1,
+            ..Default::default()
+        });
+        if let Some((index, callee)) = edge {
+            jc.set_index(index);
+            jc.exec
+                .descrs
+                .push(majit_metainterp::jitcode::RuntimeBhDescr::JitCode(
+                    super::residual_call::helper_jitcode_arc(callee).expect("installed callee"),
+                ));
+        }
+        crate::PyJitCode::from_core_degenerate(Arc::new(jc), std::ptr::null(), false)
+    }
+
+    for members in [1, 2] {
+        for effect in [false, true] {
+            let nodes: Vec<_> = (0..members)
+                .map(|_| {
+                    let payload = Arc::new(body(void_return(), Vec::new(), None));
+                    let index = crate::state::install_codeless_jitcode(payload.clone()) as usize;
+                    (index, payload)
+                })
+                .collect();
+            for (i, (index, payload)) in nodes.iter().enumerate() {
+                let mut code = Vec::new();
+                if effect && i == members - 1 {
+                    code.extend(residual_call_with_funcbox(1));
+                }
+                code.extend(inline_call_with_descr(0));
+                if i == 0 {
+                    code.extend(residual_call_with_funcbox(2));
+                }
+                code.extend(void_return());
+                let next = nodes[(i + 1) % members].0;
+                // Setup fills the stable JitCode identities before any query.
+                unsafe {
+                    payload.replace_with(body(code, vec![real, symbolic], Some((*index, next))))
+                };
+            }
+            let summary = super::inline_call::descent_summary_for_payload(&nodes[0].1, None);
+            assert_eq!(summary.may_execute_effect, effect);
+            assert!(!summary.body_not_walked);
+            if effect {
+                assert_eq!(summary.blocker_after_effect, Some(symbolic));
+            } else {
+                assert_eq!(summary.blocker_effect_free, Some(symbolic));
+                assert_eq!(summary.blocker_after_effect, None);
+            }
+            for (_, payload) in &nodes {
+                assert_eq!(
+                    super::inline_call::descent_summary_for_payload(payload, None),
+                    summary
+                );
+            }
+        }
+    }
+}
+
+/// The handler of a recursive call writes to the heap and then reaches a
+/// blocker. The answer for the recursive call is not final while its handler
+/// is scanned, so the write counts, for build-time and for installed bodies.
+#[test]
+fn a_write_in_the_handler_of_a_recursive_call_is_an_effect() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    use super::inline_call::{CountingDescentBodies, DependencyTracker, analyze_direct_call_in};
+    use std::sync::Arc;
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let setfield = *insns_opname_to_byte()
+        .get("setfield_gc_i/rid")
+        .expect("`setfield_gc_i/rid` must be in insns table");
+    // inline_call(self); catch handler; return
+    // handler: setfield_gc r0; residual(symbolic); return
+    let mut code = inline_call_with_descr(0);
+    let handler = code.len() + 4 + 1;
+    code.extend(catch_exception(handler));
+    code.extend(void_return());
+    assert_eq!(code.len(), handler, "the handler follows the return");
+    code.extend([setfield, 0, 0, 0, 0]);
+    code.extend(residual_call_with_funcbox(0));
+    code.extend(void_return());
+
+    let bodies = CountingDescentBodies::new(vec![code.clone()], vec![vec![Some(0)]])
+        .with_constants(vec![vec![symbolic]]);
+    let built = analyze_direct_call_in(0, &mut DependencyTracker::with_len(1), &bodies);
+
+    let body = |code: Vec<u8>, edge: Option<usize>| {
+        let mut jc = majit_metainterp::jitcode::JitCode::new("recursive_handler");
+        jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code,
+            constants_i: vec![symbolic],
+            ..Default::default()
+        });
+        if let Some(index) = edge {
+            jc.set_index(index);
+            jc.exec
+                .descrs
+                .push(majit_metainterp::jitcode::RuntimeBhDescr::JitCode(
+                    super::residual_call::helper_jitcode_arc(index).expect("installed callee"),
+                ));
+        }
+        crate::PyJitCode::from_core_degenerate(Arc::new(jc), std::ptr::null(), false)
+    };
+    let payload = Arc::new(body(void_return(), None));
+    let index = crate::state::install_codeless_jitcode(payload.clone()) as usize;
+    // Setup fills the stable JitCode identity before any query.
+    unsafe { payload.replace_with(body(code, Some(index))) };
+    let installed = super::inline_call::descent_summary_for_payload(&payload, None);
+
+    for summary in [built, installed] {
+        assert!(summary.may_execute_effect);
+        assert_eq!(summary.blocker_after_effect, Some(symbolic));
+        assert!(!summary.body_not_walked && !summary.provisional);
     }
 }
 
@@ -14004,6 +14138,13 @@ fn assembled_struct_quasi_descrs_are_the_group_mutate_rows() {
             "mutate_gil_ready",
             crate::descr::gil_ready_descr,
         ),
+        // The second word of the same static, read by the object locks.
+        (
+            "GilReadyState",
+            "gil_disabled",
+            "mutate_gil_disabled",
+            crate::descr::gil_disabled_descr,
+        ),
         // `pycode.py PyCode._immutable_fields_` `w_globals?`.
         // `jtransform.py rewrite_op_getfield` emits `record_quasiimmut_field`
         // with mutate_field `mutate_w_globals`.
@@ -14025,7 +14166,11 @@ fn assembled_struct_quasi_descrs_are_the_group_mutate_rows() {
             expected_field,
             expected_mutate,
         );
-        let bank = if field == "gil_ready" { "idd" } else { "rdd" };
+        let bank = if struct_name == "GilReadyState" {
+            "idd"
+        } else {
+            "rdd"
+        };
         assert!(
             seen > 0,
             "translation must assemble at least one {struct_name}.{field}? /{bank} with {mutate_leaf}"
