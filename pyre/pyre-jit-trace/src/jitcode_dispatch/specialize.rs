@@ -15178,19 +15178,20 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     // Pre-publish the ONE append-site resume coordinate the sub-walk's guards
     // collapse to (mirror the full-body path's last_instr / valuestackdepth
     // publication, keyed to the append op's py_pc — the CALL for the method
-    // form, the LIST_APPEND for the opcode form). The helper returns unit;
-    // the method form writes None after the walk, so dest is not the helper
-    // return (`HelperReturn::Converted` — collapse, do not number).
-    let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, HelperReturn::Converted)
-        .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op.pc })?;
-    // `LIST_APPEND` has no result. The method form still owes the CALL its
-    // `None` and the proxy form its list.
-    let result_use = match dest {
-        ListAppendCallDest::Void => HelperResultUse::OpcodeResult,
+    // form, the LIST_APPEND for the opcode form). The helper returns unit.
+    // `LIST_APPEND` has no result, so the helper is numbered and its caller
+    // resumes past the opcode: a guard after `switch_to_correct_strategy`
+    // stored the new strategy must not run the append again. The method form
+    // still owes the CALL its `None` and the proxy form its list, which no
+    // frame holds (`HelperReturn::Converted` — collapse, do not number).
+    let (helper_return, result_use) = match dest {
+        ListAppendCallDest::Void => (HelperReturn::CallResult, HelperResultUse::OpcodeResult),
         ListAppendCallDest::None { .. } | ListAppendCallDest::List { .. } => {
-            HelperResultUse::TakenBack
+            (HelperReturn::Converted, HelperResultUse::TakenBack)
         }
     };
+    let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, helper_return)
+        .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op.pc })?;
     // Nested in an active `SubWalkDriver` (list.__init__ descending
     // `proxy_list_append`), the yield would cut this prefix and restore a
     // heap cache that still names it. The append body reads those boxes.
