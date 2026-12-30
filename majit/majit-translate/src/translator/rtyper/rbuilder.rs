@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::annotator::model::SomeValue;
 use crate::flowspace::model::{ConstValue, Constant, Hlvalue};
+use crate::rlib::rstring::{BuiltString, builder_build};
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{_ptr, LowLevelType};
 use crate::translator::rtyper::rmodel::{RTypeResult, Repr};
@@ -38,9 +39,12 @@ pub trait AbstractStringBuilderRepr: Repr + Sized {
     fn ll_build(&self, rtyper: &RPythonTyper) -> LLFunctionResult;
     fn ll_bool(&self, rtyper: &RPythonTyper) -> LLFunctionResult;
 
-    /// `ll_obj = self.ll_new(len(s)); self.ll_append(ll_obj, self.convert_to_ll(s))`,
-    /// run at translation time.
-    fn ll_new_with_string(&self, s: &ConstValue) -> Result<_ptr, TyperError>;
+    /// `convert_to_ll`.
+    fn convert_to_ll(&self, s: &BuiltString) -> Result<_ptr, TyperError>;
+    /// `ll_new(init_size)`, run at translation time.
+    fn ll_new_prebuilt(&self, init_size: usize) -> Result<_ptr, TyperError>;
+    /// `ll_append(ll_builder, ll_str)`, run at translation time.
+    fn ll_append_prebuilt(&self, ll_builder: &mut _ptr, ll_str: _ptr) -> Result<(), TyperError>;
 
     fn rtyper_new(&self, hop: &HighLevelOp) -> RTypeResult {
         let v_arg = if hop.nb_args() == 0 {
@@ -159,8 +163,10 @@ pub trait AbstractStringBuilderRepr: Repr + Sized {
                 )));
             }
         };
-        let s = crate::rlib::rstring::builder_build(builder)?;
-        let ll_obj = self.ll_new_with_string(&s)?;
+        let s = builder_build(builder)?;
+        let mut ll_obj = self.ll_new_prebuilt(s.length())?;
+        let ll_str = self.convert_to_ll(&s)?;
+        self.ll_append_prebuilt(&mut ll_obj, ll_str)?;
         Ok(Constant::with_concretetype(
             ConstValue::LLPtr(Box::new(ll_obj)),
             self.lowleveltype().clone(),

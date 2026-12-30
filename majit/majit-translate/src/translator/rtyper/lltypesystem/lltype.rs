@@ -4770,9 +4770,10 @@ impl _ptr {
     }
 
     /// `self._obj`, of which the caller reads `attribute`: `None` and the
-    /// integer of a cast pointer have none.
+    /// integer of a cast pointer have none, and a container that was freed or
+    /// collected raises.
     fn _container(&self, attribute: &str) -> Result<_ptr_obj, String> {
-        let type_name = match self._getobj(true) {
+        let type_name = match self._try_getobj(true)? {
             Ok(Some(_ptr_obj::IntCast(_))) => "int",
             Ok(Some(obj)) => return Ok(obj),
             Ok(None) => "NoneType",
@@ -4978,12 +4979,64 @@ impl _interior_ptr {
     }
 }
 
-/// `_interior_ptr._get_obj` and `_get_TYPE` without a parent.
-const NO_PARENT: &str = "RuntimeError: the interior pointer has no parent";
+/// `_interior_ptr._get_obj` and `_get_TYPE` without a parent: `raise
+/// RuntimeError`.
+const NO_PARENT: &str = "RuntimeError: ";
 
 /// The annotator resolves an ADT member before anything reads it as a value.
 const ADT_MEMBER_READ: &str =
     "_abstract_ptr.__getattr__ adtmethod path must be handled by SomePtr.getattr first";
+
+/// The truth value of `T._hints.get(name, False)`.
+pub(crate) fn has_hint(hints: &frozendict<ConstValue>, name: &str) -> bool {
+    hints.get(name).and_then(ConstValue::truthy) == Some(true)
+}
+
+/// `Struct._immutable_field` (`lltype.py`) for the `_hints` of the struct
+/// `name`, with the `AttributeError` of a `FieldListAccessor` that is not
+/// initialized as a result.
+fn struct_immutable_field(
+    hints: &frozendict<ConstValue>,
+    name: &str,
+    field: &str,
+) -> Result<ImmutableField, String> {
+    if has_hint(hints, "immutable") {
+        return Ok(ImmutableField::True);
+    }
+    match hints.get("immutable_fields") {
+        Some(ConstValue::Opaque(opaque)) => {
+            if let Some(accessor) = opaque.downcast_ref::<Mutex<FieldListAccessor>>() {
+                let accessor = accessor.lock();
+                // `Struct._immutable_field` reads `accessor.fields[field]`
+                // and catches `KeyError`. `FieldListAccessor.initialize`
+                // has not run when `TYPE` is None.
+                if accessor.TYPE.is_none() {
+                    return Err(format!(
+                        "AttributeError: FieldListAccessor not initialized: STRUCT {name} field {field}"
+                    ));
+                }
+                if let Some(rank) = accessor.fields.get(field) {
+                    return Ok(ImmutableField::Rank(*rank));
+                }
+            }
+        }
+        Some(ConstValue::Dict(fields)) => {
+            if let Some(value) = fields.get(&ConstValue::byte_str(field)) {
+                let Some(name) = value.as_pystr() else {
+                    panic!(
+                        "_hints['immutable_fields'][{field:?}] is not a rank name, got {value:?}"
+                    );
+                };
+                let Some(rank) = ImmutableRanking::by_name(name) else {
+                    panic!("unknown ImmutableRanking name {name:?}");
+                };
+                return Ok(ImmutableField::Rank(rank));
+            }
+        }
+        _ => {}
+    }
+    Ok(ImmutableField::False)
+}
 
 /// The negation of `T._hints.get('nolength', False)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4994,9 +5047,9 @@ enum HasLength {
 
 impl HasLength {
     fn of(hints: &frozendict<ConstValue>) -> Self {
-        match hints.get("nolength") {
-            Some(ConstValue::Bool(true)) => Self::No,
-            _ => Self::Yes,
+        match has_hint(hints, "nolength") {
+            true => Self::No,
+            false => Self::Yes,
         }
     }
 }
@@ -5695,43 +5748,13 @@ impl Struct {
     /// `True` if `_hints['immutable']`, else the accessor ranking for
     /// `field`, else `False`.
     pub fn _immutable_field(&self, field: &str) -> ImmutableField {
-        if matches!(self._hints.get("immutable"), Some(ConstValue::Bool(true))) {
-            return ImmutableField::True;
-        }
-        match self._hints.get("immutable_fields") {
-            Some(ConstValue::Opaque(opaque)) => {
-                if let Some(accessor) = opaque.downcast_ref::<Mutex<FieldListAccessor>>() {
-                    let accessor = accessor.lock();
-                    // `Struct._immutable_field` reads `accessor.fields[field]`
-                    // and catches `KeyError`. `FieldListAccessor.initialize`
-                    // has not run when `TYPE` is None (`AttributeError`).
-                    if accessor.TYPE.is_none() {
-                        panic!(
-                            "FieldListAccessor not initialized: STRUCT {} field {field}",
-                            self._name
-                        );
-                    }
-                    if let Some(rank) = accessor.fields.get(field) {
-                        return ImmutableField::Rank(*rank);
-                    }
-                }
-            }
-            Some(ConstValue::Dict(fields)) => {
-                if let Some(value) = fields.get(&ConstValue::byte_str(field)) {
-                    let Some(name) = value.as_pystr() else {
-                        panic!(
-                            "_hints['immutable_fields'][{field:?}] is not a rank name, got {value:?}"
-                        );
-                    };
-                    let Some(rank) = ImmutableRanking::by_name(name) else {
-                        panic!("unknown ImmutableRanking name {name:?}");
-                    };
-                    return ImmutableField::Rank(rank);
-                }
-            }
-            _ => {}
-        }
-        ImmutableField::False
+        self._try_immutable_field(field)
+            .unwrap_or_else(|exception| panic!("{exception}"))
+    }
+
+    /// [`Self::_immutable_field`] with what it raises as a result.
+    pub(crate) fn _try_immutable_field(&self, field: &str) -> Result<ImmutableField, String> {
+        struct_immutable_field(&self._hints, &self._name, field)
     }
 
     /// RPython `Struct._container_example` (`lltype.py`).
@@ -5947,7 +5970,7 @@ impl Array {
             parent,
             LowLevelType::Struct(parent_t) if parent_t._gckind == GcKind::Gc
         );
-        let has_nolength = matches!(self._hints.get("nolength"), Some(ConstValue::Bool(true)));
+        let has_nolength = has_hint(&self._hints, "nolength");
         if parent_is_gc_struct && has_nolength {
             return Err("cannot inline a no-length array inside a GcStruct".to_string());
         }
@@ -5957,15 +5980,15 @@ impl Array {
     /// RPython `Array._immutable_field` (`lltype.py`). Returns
     /// the `immutable` hint flag.
     pub fn _immutable_field(&self) -> bool {
-        matches!(self._hints.get("immutable"), Some(ConstValue::Bool(true)))
+        has_hint(&self._hints, "immutable")
     }
 }
 
 impl FixedSizeArray {
-    /// RPython `Struct._immutable_field` (`lltype.py`), inherited: the
-    /// `immutable` hint, which covers every item.
-    pub fn _immutable_field(&self) -> bool {
-        matches!(self._hints.get("immutable"), Some(ConstValue::Bool(true)))
+    /// RPython `Struct._immutable_field` (`lltype.py`), inherited, with what
+    /// it raises as a result.
+    pub(crate) fn _try_immutable_field(&self, field: &str) -> Result<ImmutableField, String> {
+        struct_immutable_field(&self._hints, "array_of_length", field)
     }
 
     pub fn new(of: ConcretetypePlaceholder, length: usize) -> Self {

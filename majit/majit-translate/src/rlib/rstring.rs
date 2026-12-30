@@ -28,8 +28,8 @@ use crate::codewriter::call::{
     effect_malloc_flavor_is_raw, effect_malloc_owner, effect_malloc_raw_flags, effect_malloc_type,
 };
 use crate::flowspace::model::{
-    Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue,
-    HostObject, Link, SpaceOperation, Variable,
+    Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, HOST_ENV,
+    Hlvalue, HostObject, Link, SpaceOperation, Variable, host_getattr,
 };
 use crate::flowspace::pygraph::PyGraph;
 use crate::model::{
@@ -103,32 +103,77 @@ pub const TWOWAY_TABLE_SIZE: i64 = 64;
 pub const TWOWAY_TABLE_MASK: i64 = TWOWAY_TABLE_SIZE - 1;
 
 /// `rpython/rlib/rarithmetic.py` `LONG_BIT`, bound as `BLOOM_WIDTH`.
-/// `AbstractStringBuilder.build` of a prebuilt `StringBuilder` or
-/// `UnicodeBuilder`: joins `_l` and keeps the result as its only item.
-pub fn builder_build(builder: &HostObject) -> Result<ConstValue, TyperError> {
+/// What `AbstractStringBuilder.build` returns: a `str`, or the code points of
+/// a `unicode`, which may hold surrogates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuiltString {
+    Str(Vec<u8>),
+    Unicode(Vec<u32>),
+}
+
+impl BuiltString {
+    pub(crate) fn length(&self) -> usize {
+        match self {
+            Self::Str(s) => s.len(),
+            Self::Unicode(s) => s.len(),
+        }
+    }
+
+    /// The constant; `None` for surrogates among other characters, which
+    /// [`ConstValue`] does not represent.
+    fn to_constvalue(&self) -> Option<ConstValue> {
+        match self {
+            Self::Str(s) => Some(ConstValue::ByteStr(s.clone())),
+            Self::Unicode(s) => s
+                .iter()
+                .map(|c| char::from_u32(*c))
+                .collect::<Option<String>>()
+                .map(ConstValue::UniStr)
+                .or_else(|| match s[..] {
+                    [c] => Some(ConstValue::UniChar(c)),
+                    _ => None,
+                }),
+        }
+    }
+}
+
+/// `value.build()` of a prebuilt string builder:
+/// `AbstractStringBuilder.build` joins `_l` with an empty `self._tp` and keeps
+/// the result as its only item.
+pub(crate) fn builder_build(builder: &HostObject) -> Result<BuiltString, TyperError> {
     let error = |what: String| TyperError::message(format!("{builder:?}.build: {what}"));
+    let class = builder
+        .instance_class()
+        .ok_or_else(|| error("not an instance".to_string()))?;
+    let mro = class
+        .mro()
+        .ok_or_else(|| error("no method resolution order".to_string()))?;
+    // `build` is the method of `AbstractStringBuilder`, unless a class before
+    // it has its own, which this port cannot call.
+    let base = HOST_ENV
+        .import_module("rpython.rlib.rstring")
+        .and_then(|module| module.module_get("AbstractStringBuilder"))
+        .expect("rstring.AbstractStringBuilder");
+    let derived = mro
+        .iter()
+        .position(|class| *class == base)
+        .ok_or_else(|| error("AttributeError: no attribute build".to_string()))?;
+    if mro[..derived].iter().any(|class| class.class_has("build"))
+        || builder.instance_get("build").is_ok()
+    {
+        return Err(error("a build method of a user class".to_string()));
+    }
     let attr = |name: &str| {
-        builder
-            .instance_get(name)
-            .map_err(|err| error(format!("no attribute {name}: {err:?}")))
+        host_getattr(builder, name).map_err(|err| error(format!("no attribute {name}: {err:?}")))
     };
     let (ConstValue::List(pieces), ConstValue::Int(size)) = (attr("_l")?, attr("_size")?) else {
         return Err(error("_l is a list and _size an integer".to_string()));
     };
-    let is_unicode = builder
-        .instance_class()
-        .is_some_and(|class| class.simple_name() == "UnicodeBuilder");
-    let (result, length) = if is_unicode {
-        let mut joined = String::new();
-        for piece in pieces.iter() {
-            let ConstValue::UniStr(piece) = piece else {
-                return Err(error(format!("not a unicode: {piece:?}")));
-            };
-            joined.push_str(piece);
-        }
-        let length = joined.chars().count();
-        (ConstValue::UniStr(joined), length)
-    } else {
+    let ConstValue::HostObject(tp) = attr("_tp")? else {
+        return Err(error("_tp is a class".to_string()));
+    };
+    let builtin = |name: &str| HOST_ENV.lookup_builtin(name).expect("a builtin type");
+    let result = if tp == builtin("str") {
         let mut joined = Vec::new();
         for piece in pieces.iter() {
             let ConstValue::ByteStr(piece) = piece else {
@@ -136,15 +181,32 @@ pub fn builder_build(builder: &HostObject) -> Result<ConstValue, TyperError> {
             };
             joined.extend_from_slice(piece);
         }
-        let length = joined.len();
-        (ConstValue::ByteStr(joined), length)
+        BuiltString::Str(joined)
+    } else if tp == builtin("unicode") {
+        let mut joined = Vec::new();
+        for piece in pieces.iter() {
+            match piece {
+                ConstValue::UniStr(piece) => joined.extend(piece.chars().map(u32::from)),
+                ConstValue::UniChar(piece) => joined.push(*piece),
+                _ => return Err(error(format!("not a unicode: {piece:?}"))),
+            }
+        }
+        BuiltString::Unicode(joined)
+    } else {
+        return Err(error(format!("_tp is str or unicode, not {tp:?}")));
     };
-    if length as i64 != size {
-        return Err(error(format!("{length} characters, but _size is {size}")));
+    if result.length() as i64 != size {
+        return Err(error(format!(
+            "AssertionError: {} characters, but _size is {size}",
+            result.length()
+        )));
     }
-    builder
-        .instance_set("_l", ConstValue::List(Arc::new(vec![result.clone()])))
-        .map_err(|err| error(format!("cannot set _l: {err:?}")))?;
+    // The items stay when the result has no constant: they join to it.
+    if let Some(result) = result.to_constvalue() {
+        builder
+            .instance_set("_l", ConstValue::List(Arc::new(vec![result])))
+            .map_err(|err| error(format!("cannot set _l: {err:?}")))?;
+    }
     Ok(result)
 }
 

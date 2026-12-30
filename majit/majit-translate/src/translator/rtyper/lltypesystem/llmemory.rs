@@ -15,8 +15,8 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     CastWhateverError, FixedSizeArray, GCREF, GcKind, LowLevelType, LowLevelValue, MallocFlavor,
     NONGCREF, ParentIndex, Ptr, PtrTarget, UninitializedOk, WEAKREF_PTR, WeakKeyDictionary,
     cast_int_to_ptr, cast_opaque_ptr, cast_pointer, container_getattr, container_value_as_ptr,
-    direct_arrayitems, direct_fieldptr, direct_ptradd, malloc_with_kwds, normalizeptr, nullptr,
-    parentlink,
+    direct_arrayitems, direct_fieldptr, direct_ptradd, has_hint, malloc_with_kwds, normalizeptr,
+    nullptr, parentlink,
 };
 
 /// RPython `class fakeaddress(object)` (llmemory.py).
@@ -1272,8 +1272,7 @@ fn primitive_array_matches_item(a: &LowLevelType, ty: &LowLevelType) -> bool {
     match a {
         LowLevelType::FixedSizeArray(t) => array_item_type_match(&t.OF, ty),
         LowLevelType::Array(t) => {
-            matches!(t._hints.get("nolength"), Some(ConstValue::Bool(true)))
-                && array_item_type_match(&t.OF, ty)
+            has_hint(&t._hints, "nolength") && array_item_type_match(&t.OF, ty)
         }
         _ => false,
     }
@@ -1315,7 +1314,7 @@ pub fn array_type_match(a1: &LowLevelType, a2: &LowLevelType) -> bool {
         LowLevelType::Array(a1_arr)
             if a1_arr._gckind == GcKind::Gc
                 && matches!(a1_arr.OF, LowLevelType::Ptr(_))
-                && !matches!(a1_arr._hints.get("nolength"), Some(ConstValue::Bool(true)))
+                && !has_hint(&a1_arr._hints, "nolength")
     )
 }
 
@@ -1495,7 +1494,7 @@ fn array_is_nolength(array_ty: &LowLevelType) -> bool {
     matches!(
         array_ty,
         LowLevelType::Array(arr)
-            if matches!(arr._hints.get("nolength"), Some(ConstValue::Bool(true)))
+            if has_hint(&arr._hints, "nolength")
     )
 }
 
