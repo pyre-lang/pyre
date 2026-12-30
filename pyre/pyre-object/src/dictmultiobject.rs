@@ -38,9 +38,10 @@
 
 pub use crate::dictstrategy::DictStrategy;
 
-use crate::gc_hook::GCREF;
+use crate::gc_hook::{GCREF, GCREFOpaque};
 use crate::pyobject::*;
 use crate::unicodeobject::Utf8Str;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// `pypy/objspace/std/dictmultiobject.py ObjectDictStrategy`
 /// — `r_dict(space.eq_w, space.hash_w)` key type.
@@ -2841,13 +2842,89 @@ pub fn w_module_dict_new() -> PyObjectRef {
     }) as PyObjectRef
 }
 
-/// A PyPy-GIL-sized dict operation boundary.
+// PyPy runs each dict operation under the GIL; the stripes only restore that
+// boundary in a process without the GIL; they are reset in a fork child.
+static DICT_LOCKS: crate::objlock::LockFamily = crate::objlock::LockFamily::new();
+
+pub type DictGuard = crate::objlock::ObjectLockGuard;
+
+/// PyPy runs every dict operation under the GIL and has no per-dict lock
+/// (`pypy/objspace/std/dictmultiobject.py`). The quasi-immutable `gil_disabled`
+/// ([`crate::gil_ready`]) stays 0 in a process that has the GIL, and until
+/// `setup_threads` in one that has not, so the guard holds the zero word and
+/// its release does nothing: a traced body records no lock call. Publication
+/// fails the guard on the folded zero; the retrace calls
+/// [`w_dict_lock_acquire`], whose stripe restores the indivisible operation
+/// boundary the GIL supplies. Same shape as `listobject::w_list_lock`.
+pub unsafe fn w_dict_lock(obj: PyObjectRef) -> DictGuard {
+    let disabled = crate::gil_ready::gil_disabled_word();
+    let lock = if disabled != 0 {
+        w_dict_lock_acquire(obj)
+    } else {
+        0
+    };
+    crate::objlock::ObjectLockGuard::from_word(lock)
+}
+
+/// [`w_dict_lock`] for the residual-call ABI: the guard's lock word.
+/// Arguments and the result are descr words (`'r'`/`'i'` → i64;
+/// `descr.py` `CallDescr.create_call_stub`, `callbuilder.py` `emit_raw_call`).
+/// Conversion matches `helper_arg_from_i64` / `helper_return_to_i64` on the
+/// macro trampoline (`emit_helper_fnaddr_registration`). The jitcode's drop
+/// of the guard releases it through [`w_dict_lock_release`].
+pub extern "C" fn w_dict_lock_jit_abi(obj: i64) -> i64 {
+    let obj = obj as usize as PyObjectRef;
+    unsafe { w_dict_lock(obj) }.into_word() as i64
+}
+
+// The traced call names `w_dict_lock`. Publish the word-returning entry under
+// that path; `DictGuard` itself is not a residual result word.
+#[cfg(not(target_arch = "wasm32"))]
+#[majit_ir::linkme::distributed_slice(majit_ir::helper_fnaddr::HELPER_FNADDRS)]
+#[linkme(crate = majit_ir::linkme)]
+#[allow(non_upper_case_globals)]
+static W_DICT_LOCK_JIT_ABI: majit_ir::helper_fnaddr::HelperFnAddr =
+    majit_ir::helper_fnaddr::HelperFnAddr::new(
+        "pyre_object::dictmultiobject::w_dict_lock",
+        w_dict_lock_jit_abi as *const (),
+        1,
+        "w>w",
+    );
+
+#[cfg(target_arch = "wasm32")]
+#[ctor::ctor(unsafe)]
+fn register_w_dict_lock_jit_abi() {
+    majit_ir::helper_fnaddr::register(
+        "pyre_object::dictmultiobject::w_dict_lock",
+        w_dict_lock_jit_abi as *const (),
+        1,
+        "w>w",
+    );
+}
+
+/// Acquire one recursion level and return its opaque owner.
 ///
-/// `rgil` now holds the process GIL for every stretch of pyre code, exactly as
-/// PyPy does. The old address-striped reentrant mutex predated that port and
-/// duplicated the GIL on every dictionary operation. The root scope remains:
-/// hashing or equality may collect, so callers still publish and reload every
-/// live `PyObjectRef` across the operation.
+/// # Safety
+/// `obj` must be a live dict. The caller must release the returned handle
+/// exactly once on the acquiring thread.
+#[majit_macros::dont_look_inside]
+pub unsafe fn w_dict_lock_acquire(obj: PyObjectRef) -> usize {
+    DICT_LOCKS.acquire(obj as usize)
+}
+
+/// Discharge one acquisition of a handle from [`w_dict_lock_acquire`].
+///
+/// # Safety
+/// `lock` must be an unreleased handle from [`w_dict_lock_acquire`] on this thread.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub unsafe fn w_dict_lock_release(lock: usize) {
+    unsafe { crate::objlock::object_lock_release(lock) };
+}
+
+/// The guard opens the root scope only; the lock is [`w_dict_lock`], which
+/// `lock_dict_refs!` takes after the guard. Hashing or equality may collect,
+/// so callers still publish and reload every live `PyObjectRef` across the
+/// operation.
 pub struct DictOperationGuard {
     /// The opened bracket. `RootScope` is the save_point word
     /// (`#[repr(transparent)]`); Drop rewinds the shadow stack.
@@ -2945,47 +3022,62 @@ impl DictOperationGuard {
 
 macro_rules! lock_dict_refs {
     ($guard:ident, $obj:ident) => {
-        let $guard = unsafe { DictOperationGuard::new0($obj) };
+        let $guard = unsafe { $crate::dictmultiobject::DictOperationGuard::new0($obj) };
+        let _dict_lock = unsafe { $crate::dictmultiobject::w_dict_lock($guard.root(0)) };
         let $obj = $guard.root(0);
     };
     ($guard:ident, $obj:ident, $one:ident) => {
-        let $guard = unsafe { DictOperationGuard::new1($obj, $one) };
+        let $guard = unsafe { $crate::dictmultiobject::DictOperationGuard::new1($obj, $one) };
+        let _dict_lock = unsafe { $crate::dictmultiobject::w_dict_lock($guard.root(0)) };
         let $obj = $guard.root(0);
         let $one = $guard.root(1);
     };
-    // Receiver deliberately left unbound: a body whose first touch of the
-    // dictionary follows a step that collects reads it off `root(0)` there,
-    // and a binding here would only offer the pre-collection word.
-    (defer $guard:ident, $obj:ident, $one:ident) => {
-        let $guard = unsafe { DictOperationGuard::new1($obj, $one) };
+    ($guard:ident, mut $obj:ident, mut $one:ident, mut $two:ident) => {
+        let $guard = unsafe { $crate::dictmultiobject::DictOperationGuard::new2($obj, $one, $two) };
+        let _dict_lock = unsafe { $crate::dictmultiobject::w_dict_lock($guard.root(0)) };
+        let mut $obj = $guard.root(0);
+        let mut $one = $guard.root(1);
+        let mut $two = $guard.root(2);
+    };
+    // `$two` is rooted but not rebound: the body first reads it after a step
+    // that collects, off `root(2)`.
+    ($guard:ident, $obj:ident, $one:ident; $two:ident) => {
+        let $guard = unsafe { $crate::dictmultiobject::DictOperationGuard::new2($obj, $one, $two) };
+        let _dict_lock = unsafe { $crate::dictmultiobject::w_dict_lock($guard.root(0)) };
+        let $obj = $guard.root(0);
         let $one = $guard.root(1);
     };
-    // Both words are re-read from the guard after a collecting step, so the
-    // pre-collection bindings would be unused.
-    (reroot $guard:ident, $obj:ident, $one:ident) => {
-        let $guard = unsafe { DictOperationGuard::new($obj, &[$one]) };
-    };
-    (reroot $guard:ident, $obj:ident, $one:ident, $two:ident) => {
-        let $guard = unsafe { DictOperationGuard::new($obj, &[$one, $two]) };
-    };
     ($guard:ident, $obj:ident, $one:ident, $two:ident) => {
-        let $guard = unsafe { DictOperationGuard::new2($obj, $one, $two) };
+        let $guard = unsafe { $crate::dictmultiobject::DictOperationGuard::new2($obj, $one, $two) };
+        let _dict_lock = unsafe { $crate::dictmultiobject::w_dict_lock($guard.root(0)) };
         let $obj = $guard.root(0);
         let $one = $guard.root(1);
         let $two = $guard.root(2);
     };
     ($guard:ident, $obj:ident, $one:ident, $two:ident, $three:ident) => {
-        let $guard = unsafe { DictOperationGuard::new3($obj, $one, $two, $three) };
+        let $guard =
+            unsafe { $crate::dictmultiobject::DictOperationGuard::new3($obj, $one, $two, $three) };
+        let _dict_lock = unsafe { $crate::dictmultiobject::w_dict_lock($guard.root(0)) };
         let $obj = $guard.root(0);
         let $one = $guard.root(1);
         let $two = $guard.root(2);
         let $three = $guard.root(3);
     };
 }
+pub(crate) use lock_dict_refs;
 
-/// Compatibility hook for the after-fork sequence. Dict operations are
-/// serialized by `rgil`, whose own fork hook recreates the process GIL.
-pub fn module_dict_locks_after_fork_child() {}
+/// For an operation that readers run without the lock.
+macro_rules! root_dict_refs {
+    ($guard:ident, $obj:ident) => {
+        let $guard = unsafe { $crate::dictmultiobject::DictOperationGuard::new0($obj) };
+        let $obj = $guard.root(0);
+    };
+}
+
+/// Stripes are recreated in a fork child because a vanished thread may have held one.
+pub fn module_dict_locks_after_fork_child() {
+    DICT_LOCKS.after_fork_child();
+}
 
 /// Predicate: dict is in ObjectDictStrategy mode (post-switch).  When
 /// true, `dstorage` contains ObjectDictStorage. Mirrors
@@ -3177,10 +3269,11 @@ pub unsafe fn w_module_dict_switch_to_object_strategy(obj: PyObjectRef) {
     let strategy = w_module_dict_module_strategy_mut(roots.get(dict_slot));
     strategy.invalidate_caches();
     strategy.mutated();
-    let raw = &mut *(roots.get(dict_slot) as *mut W_ModuleDictObject);
-    raw.set_strategy(object_dict_strategy_ref());
-    raw.dstorage = roots.get(storage_slot) as GCREF;
-    dict_write_barrier(roots.get(dict_slot));
+    install_module_dict_storage(
+        roots.get(dict_slot),
+        roots.get(storage_slot) as GCREF,
+        object_dict_strategy_ref(),
+    );
 }
 
 /// `dictmultiobject.py _never_equal_to_string`:
@@ -3315,6 +3408,7 @@ pub unsafe fn w_dict_lookup_str_keyed(
     if is_module_dict(obj) {
         return None;
     }
+    lock_dict_refs!(_dict_guard, obj, key, default);
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
     if !strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
         return None;
@@ -3725,7 +3819,11 @@ unsafe fn w_module_dict_delitem_str_internal(
 /// # Safety
 /// `obj` must point to a valid `W_ModuleDictObject`.
 pub unsafe fn w_module_dict_length(obj: PyObjectRef) -> usize {
-    lock_dict_refs!(_module_guard, obj);
+    if crate::gil_ready::gil_disabled_word() != 0 {
+        return w_dict_len_without_lock(obj);
+    }
+    // A lock wait can collect, and the callers hold unrooted references across this read.
+    root_dict_refs!(_module_guard, obj);
     if let Some(entries) = w_module_dict_object_storage(obj) {
         entries.len()
     } else {
@@ -4212,7 +4310,7 @@ pub unsafe fn w_dict_lookup_object_strategy_checked(
     obj: PyObjectRef,
     key: PyObjectRef,
 ) -> Result<Option<PyObjectRef>, DictKeyError> {
-    lock_dict_refs!(defer _dict_guard, obj, key);
+    lock_dict_refs!(_dict_guard, obj, key);
     let (object_key, hash) = object_key_for_checked(object_dict_table(obj), key)?;
     // `object_key_for_checked` runs the key's own `__hash__`, so the
     // dictionary read below is the first use after a collection point: a
@@ -4237,7 +4335,7 @@ pub unsafe fn w_dict_lookup_or_null_object_strategy_with_hash(
     key: PyObjectRef,
     hash: i64,
 ) -> Option<PyObjectRef> {
-    lock_dict_refs!(defer _dict_guard, obj, key);
+    lock_dict_refs!(_dict_guard, obj, key);
     if let Some(result) = callback_free_dict_op!({
         let dict = &*(obj as *const W_DictObject);
         let entries = &*(dict.dstorage as *const ObjectDictStorage);
@@ -4248,7 +4346,7 @@ pub unsafe fn w_dict_lookup_or_null_object_strategy_with_hash(
             Err(DictKeyError) => None,
         };
     }
-    let index = scan_dict_key_reentrant(obj, hash, key);
+    let index = scan_dict_key_reentrant(_dict_guard.root(0), hash, _dict_guard.root(1));
     if take_dict_key_error() {
         return None;
     }
@@ -4792,15 +4890,14 @@ unsafe fn w_dict_object_setdefault_checked(
     key: PyObjectRef,
     value: PyObjectRef,
 ) -> Result<PyObjectRef, DictKeyError> {
-    lock_dict_refs!(reroot _dict_guard, obj, key, value);
+    lock_dict_refs!(_dict_guard, obj, key; value);
     // `AbstractTypedStrategy.setdefault` (`dictmultiobject.py`) runs
     // `r_dict.setdefault`, a single bucket probe that returns the occupied
     // value or fills the vacant slot.  Run that probe callback-free; a
     // comparison the builtin ladder cannot settle withholds the insert and
     // re-runs the probe over `scan_dict_key_reentrant`.  The key's `__hash__`
     // can collect, so the dictionary and the default are read back after it.
-    let (object_key, hash) =
-        object_key_for_checked(object_dict_table(_dict_guard.root(0)), _dict_guard.root(1))?;
+    let (object_key, hash) = object_key_for_checked(object_dict_table(obj), key)?;
     let obj = _dict_guard.root(0);
     let value = _dict_guard.root(2);
     let mut inserted = false;
@@ -5041,6 +5138,7 @@ pub unsafe fn w_dict_object_setitem_callback_free(
     let obj_slot = roots.pin_roots(&[obj, key, value]);
     let key_slot = obj_slot + 1;
     let value_slot = obj_slot + 2;
+    let _dict_lock = w_dict_lock(roots.get(obj_slot));
     if let Some(result) = callback_free_dict_op!({
         let table = object_dict_table(roots.get(obj_slot));
         let index = (*table).index_of_with_hash(hash as u64, &RootedObjectKey { slot: key_slot });
@@ -5058,7 +5156,7 @@ pub unsafe fn w_dict_object_setitem_callback_free(
                     dict_entries_insert_hashed(entries, hash, roots.get(key_slot), value);
                     // `pop_roots`: `w_dict` is a livevar across
                     // `_ll_dict_setitem_lookup_done`.
-                    let live_obj = crate::gc_roots::shadow_stack_get(obj_slot);
+                    let live_obj = roots.get(obj_slot);
                     dict_write_barrier(live_obj);
                 }
             }
@@ -5087,17 +5185,14 @@ pub unsafe fn w_dict_object_setitem_reentrant(
     hash: i64,
     value: *mut PyObject,
 ) -> i64 {
-    let _roots = crate::gc_roots::push_roots();
-    let obj_slot = crate::gc_roots::pin_roots(&[obj, key, value]);
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let key = crate::gc_roots::shadow_stack_get(obj_slot + 1);
+    lock_dict_refs!(_dict_guard, obj, key; value);
     let index = scan_dict_key_reentrant(obj, hash, key);
     if take_dict_key_error() {
         return -1;
     }
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let key = crate::gc_roots::shadow_stack_get(obj_slot + 1);
-    let value = crate::gc_roots::shadow_stack_get(obj_slot + 2);
+    let obj = _dict_guard.root(0);
+    let key = _dict_guard.root(1);
+    let value = _dict_guard.root(2);
     if index >= 0 {
         let dict = &mut *(obj as *mut W_DictObject);
         let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
@@ -5111,7 +5206,7 @@ pub unsafe fn w_dict_object_setitem_reentrant(
         let _ = crate::dict_eq_hook::end_callback_free_probe();
         // `pop_roots`: `w_dict` is a livevar across
         // `_ll_dict_setitem_lookup_done`.
-        let live_obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        let live_obj = _dict_guard.root(0);
         dict_write_barrier(live_obj);
     }
     0
@@ -5247,7 +5342,7 @@ pub unsafe fn w_module_dict_store_object_key(
     key: *mut PyObject,
     value: *mut PyObject,
 ) -> i64 {
-    lock_dict_refs!(reroot _leaf_guard, obj, key, value);
+    lock_dict_refs!(_leaf_guard, obj, key; value);
     let hash = match object_key_for_checked(object_dict_table(obj), key) {
         Ok((_, hash)) => hash,
         Err(_) => return -1,
@@ -5325,6 +5420,7 @@ pub unsafe fn w_dict_is_regular_empty(obj: PyObjectRef) -> bool {
 pub unsafe fn w_dict_adopt_regular_copy_for_empty_update(dst: PyObjectRef, w_copy: PyObjectRef) {
     debug_assert!(!is_module_dict(dst));
     debug_assert!(!is_module_dict(w_copy));
+    lock_dict_refs!(_dict_guard, dst, w_copy);
 
     let dst_dict = &mut *(dst as *mut W_DictObject);
     let copy_dict = &*(w_copy as *const W_DictObject);
@@ -5392,13 +5488,154 @@ pub unsafe fn w_type_dict_getitem_bytes(obj: PyObjectRef, key: &[u8]) -> Option<
     if obj.is_null() {
         return None;
     }
-    lock_dict_refs!(_dict_guard, obj);
+    if crate::gil_ready::gil_disabled_word() != 0 {
+        return w_type_dict_getitem_bytes_without_lock(obj, key);
+    }
+    // A lock wait can collect, and the callers hold unrooted references across this read.
+    root_dict_refs!(_dict_guard, obj);
     let dict = &*(obj as *const W_DictObject);
     match dict.dstrategy.strategy_kind() {
         StrategyKind::Unicode => unicode_type_dict_entries_get(w_dict_unicode_storage(obj), key),
         StrategyKind::Object => type_dict_entries_get(w_dict_object_storage(obj), key),
         _ => None,
     }
+}
+
+/// [`w_type_dict_getitem_bytes`] while other threads may write. The table of a
+/// type namespace keeps its structure once it is published
+/// ([`w_type_dict_setitem_wtf8`]), so the probe needs no lock.
+///
+/// # Safety
+/// `obj` must be a type namespace `W_DictObject`.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub unsafe fn w_type_dict_getitem_bytes_without_lock(
+    obj: PyObjectRef,
+    key: &[u8],
+) -> Option<PyObjectRef> {
+    let (strategy, d) = load_dict_storage_pair(obj);
+    match strategy.strategy_kind() {
+        StrategyKind::Unicode => {
+            unicode_type_dict_entries_get(&*(d as *const UnicodeDictStorage), key)
+        }
+        StrategyKind::Object => type_dict_entries_get(&*(d as *const ObjectDictStorage), key),
+        _ => None,
+    }
+}
+
+/// Store into a type namespace, which [`w_type_dict_getitem_bytes`] reads
+/// without a lock while the GIL is disabled.
+///
+/// # Safety
+/// `w_dict` must be a type namespace `W_DictObject`.
+pub unsafe fn w_type_dict_setitem_wtf8(
+    w_dict: PyObjectRef,
+    name: &rustpython_wtf8::Wtf8,
+    w_value: PyObjectRef,
+) {
+    if crate::gil_ready::gil_disabled_word() != 0 {
+        w_type_dict_setitem_beside_readers(w_dict, name, w_value);
+    } else {
+        w_dict_setitem_wtf8_no_proxy(w_dict, name, w_value);
+    }
+}
+
+/// Delete a name from a type namespace. Returns whether it was present.
+///
+/// # Safety
+/// `w_dict` must be a type namespace `W_DictObject`.
+pub unsafe fn w_type_dict_delitem_wtf8(w_dict: PyObjectRef, name: &rustpython_wtf8::Wtf8) -> bool {
+    if crate::gil_ready::gil_disabled_word() != 0 {
+        w_type_dict_delitem_beside_readers(w_dict, name)
+    } else {
+        w_dict_delitem_wtf8_no_proxy(w_dict, name)
+    }
+}
+
+/// Clear a type namespace.
+///
+/// # Safety
+/// `w_dict` must be a type namespace `W_DictObject`.
+pub unsafe fn w_type_dict_clear(w_dict: PyObjectRef) {
+    if crate::gil_ready::gil_disabled_word() != 0 {
+        w_type_dict_clear_beside_readers(w_dict);
+    } else {
+        w_dict_get_strategy(w_dict).clear(w_dict);
+    }
+}
+
+/// A new name goes into a copy, whose table then replaces the one readers
+/// may be probing. The value of a name that is present is one word of that
+/// table and is stored in place.
+#[majit_macros::dont_look_inside_cannot_raise]
+unsafe fn w_type_dict_setitem_beside_readers(
+    w_dict: PyObjectRef,
+    name: &rustpython_wtf8::Wtf8,
+    w_value: PyObjectRef,
+) {
+    lock_dict_refs!(_dict_guard, w_dict, w_value);
+    if w_type_dict_getitem_bytes(w_dict, name.as_bytes()).is_some() {
+        // A reader reaches the value through this word alone, so the stores
+        // that built the value have to be visible before it.
+        std::sync::atomic::fence(Ordering::Release);
+        w_dict_setitem_wtf8_no_proxy(w_dict, name, w_value);
+        return;
+    }
+    let copy = w_dict_copy(w_dict);
+    if crate::gc_hook::gc_alloc_failed_pending() && copy.is_null() {
+        return;
+    }
+    let roots = crate::gc_roots::push_roots();
+    let copy_slot = roots.pin_roots(&[copy]);
+    w_dict_setitem_wtf8_no_proxy(roots.get(copy_slot), name, _dict_guard.root(1));
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return;
+    }
+    install_dict_storage_of(_dict_guard.root(0), roots.get(copy_slot));
+}
+
+#[majit_macros::dont_look_inside_cannot_raise]
+unsafe fn w_type_dict_delitem_beside_readers(
+    w_dict: PyObjectRef,
+    name: &rustpython_wtf8::Wtf8,
+) -> bool {
+    lock_dict_refs!(_dict_guard, w_dict);
+    if w_type_dict_getitem_bytes(w_dict, name.as_bytes()).is_none() {
+        return false;
+    }
+    let copy = w_dict_copy(w_dict);
+    if crate::gc_hook::gc_alloc_failed_pending() && copy.is_null() {
+        return false;
+    }
+    let roots = crate::gc_roots::push_roots();
+    let copy_slot = roots.pin_roots(&[copy]);
+    w_dict_delitem_wtf8_no_proxy(roots.get(copy_slot), name);
+    install_dict_storage_of(_dict_guard.root(0), roots.get(copy_slot));
+    w_dict_bump_keys_version(_dict_guard.root(0));
+    true
+}
+
+#[majit_macros::dont_look_inside_cannot_raise]
+unsafe fn w_type_dict_clear_beside_readers(w_dict: PyObjectRef) {
+    lock_dict_refs!(_dict_guard, w_dict);
+    let copy = w_dict_copy(w_dict);
+    if crate::gc_hook::gc_alloc_failed_pending() && copy.is_null() {
+        return;
+    }
+    let roots = crate::gc_roots::push_roots();
+    let copy_slot = roots.pin_roots(&[copy]);
+    w_dict_get_strategy(roots.get(copy_slot)).clear(roots.get(copy_slot));
+    install_dict_storage_of(_dict_guard.root(0), roots.get(copy_slot));
+    w_dict_bump_keys_version(_dict_guard.root(0));
+}
+
+/// Give `w_dict` the table and the strategy of `w_other`, a dict that no
+/// other thread has seen.
+///
+/// # Safety
+/// Both must be valid `W_DictObject`s; the caller holds the lock of `w_dict`.
+pub unsafe fn install_dict_storage_of(w_dict: PyObjectRef, w_other: PyObjectRef) {
+    let other = &*(w_other as *const W_DictObject);
+    install_dict_storage(w_dict, other.dstorage, other.dstrategy);
 }
 
 /// [`w_dict_getitem_str`] for a caller that already holds `key`'s digest —
@@ -5427,6 +5664,7 @@ pub unsafe fn w_dict_getitem_wtf8_hashed(
 ) -> Option<PyObjectRef> {
     let _dict_guard = unsafe { DictOperationGuard::new(obj, &[]) };
     let key = crate::unicodeobject::prebuilt_wtf8_storage(key);
+    let _dict_lock = unsafe { w_dict_lock(_dict_guard.root(0)) };
     let obj = _dict_guard.root(0);
     nullable_to_option(w_dict_get_strategy(obj).getitem_str_hashed(obj, key, hash))
 }
@@ -5707,24 +5945,21 @@ pub unsafe fn w_dict_setitem_str_unicode_strategy_hashed(
     hash: i64,
     w_value: PyObjectRef,
 ) {
-    let roots = crate::gc_roots::push_roots();
-    let dict_slot = roots.pin_roots(&[w_dict, w_value, key as PyObjectRef]);
-    let value_slot = dict_slot + 1;
-    let key_slot = dict_slot + 2;
+    let key = key as PyObjectRef;
+    lock_dict_refs!(_dict_guard, w_dict, w_value, key);
     let found = dict_entries_index_of_unicode_str(
-        w_dict_unicode_storage(roots.get(dict_slot)),
-        roots.get(key_slot) as *mut Utf8Str,
+        w_dict_unicode_storage(w_dict),
+        key as *mut Utf8Str,
         hash,
     );
     match found {
         Some(idx) => {
-            let w_value = roots.get(value_slot);
-            let entries = w_dict_unicode_storage_mut(roots.get(dict_slot));
-            let key = crate::unicodeobject::utf8_payload_wtf8(roots.get(key_slot) as *mut Utf8Str);
+            let entries = w_dict_unicode_storage_mut(w_dict);
+            let key = crate::unicodeobject::utf8_payload_wtf8(key as *mut Utf8Str);
             dict_entries_unicode_setitem_lookup_done(entries, key, w_value, idx);
         }
         None => {
-            let w_key = wrap_str_storage(roots.get(key_slot) as *mut Utf8Str);
+            let w_key = wrap_str_storage(_dict_guard.root(2) as *mut Utf8Str);
             if crate::gc_hook::gc_alloc_failed_pending() && w_key.is_null() {
                 return;
             }
@@ -5734,7 +5969,7 @@ pub unsafe fn w_dict_setitem_str_unicode_strategy_hashed(
                 // bytes.
                 crate::unicodeobject::w_str_set_hash(w_key, hash);
             }
-            w_dict_store_unicode_strategy(roots.get(dict_slot), w_key, roots.get(value_slot));
+            w_dict_store_unicode_strategy(_dict_guard.root(0), w_key, _dict_guard.root(1));
         }
     };
 }
@@ -6128,10 +6363,11 @@ pub unsafe fn w_dict_delitem_checked(
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_dict_delitem_if_value_is_checked(
-    mut obj: PyObjectRef,
-    mut key: PyObjectRef,
-    mut value: PyObjectRef,
+    obj: PyObjectRef,
+    key: PyObjectRef,
+    value: PyObjectRef,
 ) -> Result<bool, DictKeyError> {
+    lock_dict_refs!(_dict_guard, mut obj, mut key, mut value);
     if is_module_dict(obj) {
         if !w_module_dict_is_object_strategy(obj) {
             crate::with_roots!(obj, key, value => w_module_dict_switch_to_object_strategy(obj));
@@ -6470,7 +6706,7 @@ pub unsafe fn w_dict_delitem_object_strategy_checked(
     obj: PyObjectRef,
     key: PyObjectRef,
 ) -> Result<bool, DictKeyError> {
-    lock_dict_refs!(defer _dict_guard, obj, key);
+    lock_dict_refs!(_dict_guard, obj, key);
     let (object_key, hash) = object_key_for_checked(object_dict_table(obj), key)?;
     let obj = _dict_guard.root(0);
     // Single delitem probe, run callback-free so no user `__eq__` mutates the
@@ -6708,10 +6944,23 @@ pub unsafe fn w_module_dict_clear_inner(obj: PyObjectRef) {
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_dict_len(obj: PyObjectRef) -> usize {
+    if crate::gil_ready::gil_disabled_word() != 0 {
+        return w_dict_len_without_lock(obj);
+    }
     // `W_DictMultiObject.length` → `self.get_strategy().length(self)`.
     // `length` does not hash or compare keys, so there is no
     // `DictOperationGuard` (`lock_dict_refs!`).
     w_dict_get_strategy(obj).length(obj)
+}
+
+/// [`w_dict_len`] while other threads may write.
+///
+/// # Safety
+/// `obj` must be a valid `W_DictObject` or `W_ModuleDictObject`.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub unsafe fn w_dict_len_without_lock(obj: PyObjectRef) -> usize {
+    let (strategy, d) = load_dict_storage_pair(obj);
+    strategy.length_of(d)
 }
 
 /// Internal helper: `ObjectDictStrategy::length` body for pyre's
@@ -7290,6 +7539,7 @@ pub unsafe fn w_dict_clear_int_strategy(obj: PyObjectRef) {
 /// `w_dict` must be a valid `W_DictObject` on `IntDictStrategy`.
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_switch_int_to_object_strategy(w_dict: PyObjectRef) -> bool {
+    lock_dict_refs!(_dict_guard, w_dict);
     // Three separate hazards, one bracket.  The receiver moves, so the field
     // stores at the end must go through a reloaded word.  Each wrapped key is
     // minted inside the loop and is reachable from nothing the collector walks
@@ -7518,6 +7768,7 @@ pub unsafe fn w_dict_clear_bytes_strategy(obj: PyObjectRef) {
 /// `w_dict` must be a valid `W_DictObject` on `BytesDictStrategy`.
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_switch_bytes_to_object_strategy(w_dict: PyObjectRef) -> bool {
+    lock_dict_refs!(_dict_guard, w_dict);
     // Rooted exactly as [`w_dict_switch_int_to_object_strategy`] is, for the
     // same three reasons.
     let roots = crate::gc_roots::push_roots();
@@ -7589,6 +7840,7 @@ pub unsafe fn w_dict_switch_bytes_to_object_strategy(w_dict: PyObjectRef) -> boo
 /// `w_dict` must be a valid `W_DictObject` on [`UnicodeDictStrategy`].
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_switch_unicode_to_object_strategy(w_dict: PyObjectRef) -> bool {
+    lock_dict_refs!(_dict_guard, w_dict);
     let roots = crate::gc_roots::push_roots();
     let dict_slot = roots.base();
     let w_dict = roots.pin_root(w_dict);
@@ -9138,6 +9390,12 @@ pub trait DictStrategyMethods {
     /// `w_dict` must be a valid PyObjectRef.
     unsafe fn length(&self, w_dict: PyObjectRef) -> usize;
 
+    /// Length of the table `dstorage` names. Reads only that argument.
+    ///
+    /// # Safety
+    /// `dstorage` must be the storage word that belongs with this strategy.
+    unsafe fn length_of(&self, dstorage: GCREF) -> usize;
+
     /// `dictmultiobject.py setdefault` — slow default
     /// implementation; concrete strategies override.
     ///
@@ -9569,16 +9827,147 @@ crate::define_prebuilt_dict_strategy!(
 /// `w_dict.dstorage = strategy.erase(storage)` / `w_dict.set_strategy`:
 /// one `setfield_gc` pair, with its barrier in front of it. The box is
 /// filled before it is installed, so it is recorded too when it is old.
-pub(crate) unsafe fn install_dict_storage(
+pub unsafe fn install_dict_storage(
     w_dict: PyObjectRef,
     storage: GCREF,
     strategy: &'static DictStrategy,
 ) {
+    if crate::gil_ready::gil_disabled_word() != 0 {
+        publish_dict_storage(w_dict, storage, strategy as *const DictStrategy);
+        return;
+    }
     crate::gc_hook::gc_store_write_barrier(w_dict as crate::gc_hook::GCREF);
     crate::gc_hook::gc_store_write_barrier(storage);
     let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
     dict.dstorage = storage;
     dict.dstrategy = strategy;
+}
+
+/// Publish `dstorage` and `dstrategy` together when the GIL is disabled.
+///
+/// Store `dstorage = null` (Release), store the strategy (Release), store
+/// `dstorage = the new table` (Release). The last store is skipped when the
+/// new table is null. There is no allocation, no lock and no call that can
+/// collect between the first and the last store.
+///
+/// A trace calls this as a residual, so the barriers of the stores run here:
+/// the backend adds them only to the stores it compiles.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub unsafe fn publish_dict_storage(
+    w_dict: PyObjectRef,
+    storage: GCREF,
+    strategy: *const DictStrategy,
+) {
+    crate::gc_hook::try_gc_write_barrier(w_dict as GCREF);
+    crate::gc_hook::try_gc_write_barrier(storage);
+    let dict = w_dict as *mut crate::dictmultiobject::W_DictObject;
+    let d_atomic = AtomicPtr::<GCREFOpaque>::from_ptr(std::ptr::addr_of_mut!((*dict).dstorage));
+    let s_atomic = AtomicPtr::<DictStrategy>::from_ptr(
+        std::ptr::addr_of_mut!((*dict).dstrategy) as *mut *mut DictStrategy
+    );
+    d_atomic.store(std::ptr::null_mut(), Ordering::Release);
+    s_atomic.store(strategy as *mut DictStrategy, Ordering::Release);
+    if !storage.is_null() {
+        d_atomic.store(storage, Ordering::Release);
+    }
+}
+
+/// Publish a new table pointer while the strategy word stays the same.
+pub(crate) unsafe fn publish_dict_table(w_dict: PyObjectRef, storage: GCREF) {
+    if crate::gil_ready::gil_disabled_word() != 0 {
+        let dict = w_dict as *mut crate::dictmultiobject::W_DictObject;
+        AtomicPtr::<GCREFOpaque>::from_ptr(std::ptr::addr_of_mut!((*dict).dstorage))
+            .store(storage, Ordering::Release);
+    } else {
+        let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
+        dict.dstorage = storage;
+    }
+    dict_write_barrier(w_dict);
+}
+
+/// [`install_dict_storage`] for a module dict, whose strategy word is the
+/// quasi-immutable `mstrategy?`.
+pub(crate) unsafe fn install_module_dict_storage(
+    w_dict: PyObjectRef,
+    storage: GCREF,
+    strategy: &'static DictStrategy,
+) {
+    if crate::gil_ready::gil_disabled_word() != 0 {
+        publish_module_dict_storage(w_dict, storage, strategy as *const DictStrategy);
+    } else {
+        let raw = &mut *(w_dict as *mut W_ModuleDictObject);
+        raw.set_strategy(strategy);
+        raw.dstorage = storage;
+    }
+    dict_write_barrier(w_dict);
+}
+
+/// The field lock of `mstrategy?` is taken, and its loops are invalidated,
+/// before `dstorage` becomes null: a reader spins while it is.
+#[majit_macros::dont_look_inside_cannot_raise]
+unsafe fn publish_module_dict_storage(
+    w_dict: PyObjectRef,
+    storage: GCREF,
+    strategy: *const DictStrategy,
+) {
+    let md = &*(w_dict as *const W_ModuleDictObject);
+    let d_atomic =
+        AtomicPtr::<GCREFOpaque>::from_ptr(std::ptr::addr_of!(md.dstorage) as *mut GCREF);
+    let s_atomic = AtomicPtr::<DictStrategy>::from_ptr(
+        std::ptr::addr_of!(md.mstrategy) as *mut *mut DictStrategy
+    );
+    crate::quasi_immut_store!(md.mutate_mstrategy() =>
+        d_atomic.store(std::ptr::null_mut(), Ordering::Release);
+        s_atomic.store(strategy as *mut DictStrategy, Ordering::Release);
+        d_atomic.store(storage, Ordering::Release);
+    );
+}
+
+/// Load a consistent `(strategy, dstorage)` pair without taking the dict lock.
+///
+/// The reader is never at a safepoint: no collection runs, so no address is
+/// used twice, so an unchanged non-null `d` means that no writer ran between
+/// the two loads.
+unsafe fn load_dict_storage_pair(obj: PyObjectRef) -> (&'static DictStrategy, GCREF) {
+    let (dstorage_ptr, strategy_ptr) = if is_module_dict(obj) {
+        let md = obj as *mut W_ModuleDictObject;
+        (
+            std::ptr::addr_of_mut!((*md).dstorage),
+            std::ptr::addr_of_mut!((*md).mstrategy),
+        )
+    } else {
+        let dict = obj as *mut W_DictObject;
+        (
+            std::ptr::addr_of_mut!((*dict).dstorage),
+            std::ptr::addr_of_mut!((*dict).dstrategy) as *mut *mut DictStrategy,
+        )
+    };
+    let d_atomic = AtomicPtr::<GCREFOpaque>::from_ptr(dstorage_ptr);
+    let s_atomic = AtomicPtr::<DictStrategy>::from_ptr(strategy_ptr);
+    let mut tries = 0u32;
+    loop {
+        let d = d_atomic.load(Ordering::Acquire);
+        let s = s_atomic.load(Ordering::Acquire);
+        let d2 = d_atomic.load(Ordering::Acquire);
+        if d == d2 && !s.is_null() {
+            let strategy = &*s;
+            if !d.is_null() {
+                return (strategy, d);
+            }
+            match strategy.strategy_kind() {
+                StrategyKind::Empty | StrategyKind::EmptyKwargs => {
+                    return (strategy, d);
+                }
+                _ => {}
+            }
+        }
+        std::hint::spin_loop();
+        tries += 1;
+        if tries >= 100 {
+            std::thread::yield_now();
+            tries = 0;
+        }
+    }
 }
 
 /// Install a freshly allocated strategy storage on an empty dict.
@@ -9850,6 +10239,10 @@ impl DictStrategyMethods for EmptyKwargsDictStrategy {
         crate::dictmultiobject::EmptyDictStrategy::cached().length(w_dict)
     }
 
+    unsafe fn length_of(&self, dstorage: GCREF) -> usize {
+        crate::dictmultiobject::EmptyDictStrategy::cached().length_of(dstorage)
+    }
+
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
         crate::dictmultiobject::EmptyDictStrategy::cached().w_keys(w_dict)
     }
@@ -10048,6 +10441,10 @@ impl DictStrategyMethods for EmptyDictStrategy {
         0
     }
 
+    unsafe fn length_of(&self, _dstorage: GCREF) -> usize {
+        0
+    }
+
     unsafe fn w_keys(&self, _w_dict: PyObjectRef) -> Vec<PyObjectRef> {
         Vec::new()
     }
@@ -10236,6 +10633,10 @@ impl DictStrategyMethods for ObjectDictStrategy {
     /// avoid recursing through `w_dict_len`.
     unsafe fn length(&self, w_dict: PyObjectRef) -> usize {
         crate::dictmultiobject::w_dict_length_object_strategy(w_dict)
+    }
+
+    unsafe fn length_of(&self, dstorage: GCREF) -> usize {
+        (*(dstorage as *const crate::dictmultiobject::ObjectDictStorage)).num_live_items
     }
 
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
@@ -10457,6 +10858,10 @@ impl DictStrategyMethods for BytesDictStrategy {
 
     unsafe fn length(&self, w_dict: PyObjectRef) -> usize {
         crate::dictmultiobject::w_dict_length_bytes_strategy(w_dict)
+    }
+
+    unsafe fn length_of(&self, dstorage: GCREF) -> usize {
+        (*(dstorage as *const crate::dictmultiobject::BytesDictStorage)).num_live_items
     }
 
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
@@ -10731,6 +11136,10 @@ impl DictStrategyMethods for UnicodeDictStrategy {
         crate::dictmultiobject::w_dict_length_unicode_strategy(w_dict)
     }
 
+    unsafe fn length_of(&self, dstorage: GCREF) -> usize {
+        (*(dstorage as *const crate::dictmultiobject::UnicodeDictStorage)).num_live_items
+    }
+
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
         crate::dictmultiobject::w_dict_keys_unicode_strategy(w_dict)
     }
@@ -10977,6 +11386,10 @@ impl DictStrategyMethods for IntDictStrategy {
         crate::dictmultiobject::w_dict_length_int_strategy(w_dict)
     }
 
+    unsafe fn length_of(&self, dstorage: GCREF) -> usize {
+        (*(dstorage as *const crate::dictmultiobject::IntDictStorage)).num_live_items
+    }
+
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
         let items = crate::dictmultiobject::w_dict_items_int_strategy(w_dict);
         let mut keys = Vec::with_capacity(items.len());
@@ -11095,6 +11508,110 @@ mod tests {
     use super::*;
     use crate::intobject::{w_int_get_value, w_int_new};
     use crate::w_str_new;
+
+    #[test]
+    fn dict_lock_takes_stripe_after_thread_publication() {
+        crate::gil_ready::publish_gil_disabled_for_test();
+        let obj = w_dict_new();
+        unsafe {
+            let guard = w_dict_lock(obj);
+            assert_ne!(guard.word(), 0);
+            drop(guard);
+        }
+    }
+
+    #[test]
+    fn dict_len_without_lock_reads_typed_object_empty_and_module() {
+        crate::gil_ready::publish_gil_disabled_for_test();
+        let _hooks = install_test_hash_hook();
+        unsafe {
+            let empty = w_dict_new();
+            assert_eq!(w_dict_len(empty), 0);
+
+            let int_d = w_dict_new();
+            w_dict_setitem(int_d, 1, w_int_new(1));
+            w_dict_setitem(int_d, 2, w_int_new(2));
+            w_dict_setitem(int_d, 3, w_int_new(3));
+            assert_eq!(w_dict_len(int_d), 3);
+            w_dict_setitem_str(int_d, "x", w_int_new(4));
+            assert_eq!(w_dict_len(int_d), 4);
+            w_dict_clear(int_d);
+            assert_eq!(w_dict_len(int_d), 0);
+
+            let bytes_d = w_dict_new();
+            w_dict_store(bytes_d, crate::w_bytes_from_bytes(b"a"), w_int_new(1));
+            w_dict_store(bytes_d, crate::w_bytes_from_bytes(b"b"), w_int_new(2));
+            w_dict_store(bytes_d, crate::w_bytes_from_bytes(b"c"), w_int_new(3));
+            assert_eq!(w_dict_len(bytes_d), 3);
+            w_dict_setitem(bytes_d, 0, w_int_new(4));
+            assert_eq!(w_dict_len(bytes_d), 4);
+            w_dict_clear(bytes_d);
+            assert_eq!(w_dict_len(bytes_d), 0);
+
+            let str_d = w_dict_new();
+            w_dict_setitem_str(str_d, "a", w_int_new(1));
+            w_dict_setitem_str(str_d, "b", w_int_new(2));
+            w_dict_setitem_str(str_d, "c", w_int_new(3));
+            assert_eq!(w_dict_len(str_d), 3);
+            w_dict_setitem(str_d, 0, w_int_new(4));
+            assert_eq!(w_dict_len(str_d), 4);
+            w_dict_clear(str_d);
+            assert_eq!(w_dict_len(str_d), 0);
+
+            let obj_d = w_dict_new();
+            w_dict_store(obj_d, crate::w_tuple_new(vec![w_int_new(1)]), w_int_new(1));
+            w_dict_store(obj_d, crate::w_tuple_new(vec![w_int_new(2)]), w_int_new(2));
+            w_dict_store(obj_d, crate::w_tuple_new(vec![w_int_new(3)]), w_int_new(3));
+            assert_eq!(w_dict_len(obj_d), 3);
+            w_dict_store(obj_d, crate::w_tuple_new(vec![w_int_new(4)]), w_int_new(4));
+            assert_eq!(w_dict_len(obj_d), 4);
+            w_dict_clear(obj_d);
+            assert_eq!(w_dict_len(obj_d), 0);
+
+            let module = w_module_dict_new();
+            w_dict_setitem_str(module, "a", w_int_new(1));
+            w_dict_setitem_str(module, "b", w_int_new(2));
+            assert_eq!(w_module_dict_length(module), 2);
+        }
+    }
+
+    #[test]
+    fn type_namespace_copy_on_write_insert_and_delete() {
+        crate::gil_ready::publish_gil_disabled_for_test();
+        let _hooks = install_test_hash_hook();
+        unsafe {
+            let dict = w_dict_new();
+            w_dict_setitem_str(dict, "a", w_int_new(1));
+            w_dict_setitem_str(dict, "b", w_int_new(2));
+            let old = (*(dict as *const W_DictObject)).dstorage;
+            assert_eq!((*(old as *const UnicodeDictStorage)).num_live_items, 2);
+            w_type_dict_setitem_wtf8(dict, rustpython_wtf8::Wtf8::new("c"), w_int_new(3));
+            let after_insert = (*(dict as *const W_DictObject)).dstorage;
+            assert_ne!(after_insert, old);
+            assert_eq!((*(old as *const UnicodeDictStorage)).num_live_items, 2);
+            assert_eq!(w_dict_len(dict), 3);
+
+            w_type_dict_setitem_wtf8(dict, rustpython_wtf8::Wtf8::new("a"), w_int_new(9));
+            assert_eq!((*(dict as *const W_DictObject)).dstorage, after_insert);
+            assert_eq!(
+                w_type_dict_getitem_bytes(dict, b"a").map(|v| w_int_get_value(v)),
+                Some(9)
+            );
+
+            let before_del = (*(dict as *const W_DictObject)).dstorage;
+            assert!(w_type_dict_delitem_wtf8(
+                dict,
+                rustpython_wtf8::Wtf8::new("b")
+            ));
+            assert_ne!((*(dict as *const W_DictObject)).dstorage, before_del);
+            let after_del = (*(dict as *const W_DictObject)).dstorage;
+            assert!(!w_type_dict_delitem_wtf8(
+                dict,
+                rustpython_wtf8::Wtf8::new("missing")
+            ));
+            assert_eq!((*(dict as *const W_DictObject)).dstorage, after_del);
+        }
+    }
 
     #[test]
     fn object_dict_table_takes_the_cached_python_hash_directly() {

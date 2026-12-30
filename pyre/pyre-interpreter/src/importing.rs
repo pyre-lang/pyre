@@ -3955,17 +3955,19 @@ pub(crate) fn sys_modules_finditem_str_exact(
 /// [`sys_modules_finditem_str_exact`], whose `ObjectDictStrategy` arm can reach
 /// a stored key's `__eq__`; any other key keeps the generic
 /// [`sys_modules_finditem_w`] residual.
-fn check_sys_modules_import(w_name: PyObjectRef) -> Result<Option<PyObjectRef>, crate::PyError> {
-    let dict = sys_modules_dict();
+fn check_sys_modules_import(
+    mut w_name: PyObjectRef,
+) -> Result<Option<PyObjectRef>, crate::PyError> {
+    let mut dict = sys_modules_dict();
     if !dict.is_null() {
         let str_keyed = if unsafe { pyre_object::is_exact_type(w_name, &pyre_object::STR_TYPE) } {
-            unsafe {
+            pyre_object::with_roots!(dict, w_name => unsafe {
                 pyre_object::dictmultiobject::w_dict_lookup_str_keyed(
                     dict,
                     w_name,
                     pyre_object::PY_NULL,
                 )
-            }
+            })
         } else {
             None
         };
@@ -4226,7 +4228,7 @@ pub struct ReleasedSysModules {
 /// / `interp->builtins`); every other entry is released because the registry
 /// is a GC root and a managed module must be collectible.
 pub fn release_sys_modules_for_shutdown() -> ReleasedSysModules {
-    let dict = sys_modules_dict();
+    let mut dict = sys_modules_dict();
     if dict.is_null() {
         SYS_MODULES
             .lock()
@@ -4235,7 +4237,7 @@ pub fn release_sys_modules_for_shutdown() -> ReleasedSysModules {
             modules: Vec::new(),
         };
     }
-    let entries = unsafe { pyre_object::w_dict_items(dict) };
+    let entries = pyre_object::with_roots!(dict => unsafe { pyre_object::w_dict_items(dict) });
     let mut names = Vec::new();
     let _roots = pyre_object::gc_roots::push_roots();
     let roots_start = pyre_object::gc_roots::shadow_stack_len();

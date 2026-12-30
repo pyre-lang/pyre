@@ -1772,6 +1772,10 @@ impl crate::dictmultiobject::DictStrategyMethods for ModuleDictStrategy {
         crate::dictmultiobject::w_module_dict_length(w_dict)
     }
 
+    unsafe fn length_of(&self, dstorage: crate::gc_hook::GCREF) -> usize {
+        (*(dstorage as *const ModuleDictStorage)).num_live_items
+    }
+
     /// `celldict.py w_keys` — `space.newlist(self.unerase
     /// (w_dict.dstorage).keys())`; pyre returns the wrapped key
     /// PyObjectRefs directly so callers can build whatever container

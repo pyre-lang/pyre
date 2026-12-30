@@ -596,7 +596,16 @@ pub(crate) fn call_with_raw_kwargs(
     if !unsafe { pyre_object::is_dict(kwargs) } {
         return None;
     }
+    let npos = positional.len();
+    let roots = pyre_object::gc_roots::push_roots();
+    let pos_base = roots.publish(positional);
+    let singles_base = roots.publish(&[callable, kwargs]);
+    roots.normalize(pos_base, npos + 2);
+    callable = roots.get(singles_base);
+    kwargs = roots.get(singles_base + 1);
     let entries = unsafe { pyre_object::w_dict_items(kwargs) };
+    callable = roots.get(singles_base);
+    kwargs = roots.get(singles_base + 1);
     let mut has_non_text_key = false;
     for index in 0..entries.len() {
         if !unsafe { pyre_object::is_str(entries[index].0) } {
@@ -607,10 +616,7 @@ pub(crate) fn call_with_raw_kwargs(
     if !has_non_text_key {
         return None;
     }
-    let npos = positional.len();
-    let roots = pyre_object::gc_roots::push_roots();
-    let pos_base = roots.pin_roots(positional);
-    let mut pos_buf = vec![pyre_object::PY_NULL; npos];
+    let mut pos_buf = positional.to_vec();
     pyre_object::gc_roots::shadow_stack_copy_range(pos_base, &mut pos_buf);
     if let Some(result) = pyre_object::with_roots!(callable, kwargs => call_type_with_raw_kwargs(callable, &pos_buf, kwargs))
     {

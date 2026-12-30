@@ -5656,6 +5656,7 @@ fn exception_suggestion(exc_slot: usize) -> Option<String> {
                 let locals_slot = pyre_object::gc_roots::shadow_stack_len();
                 let locals = pyre_object::gc_roots::pin_root(locals);
                 dict_string_keys(locals, &mut names);
+                let locals = pyre_object::gc_roots::shadow_stack_get(locals_slot);
                 if let Some(self_obj) = unsafe { pyre_object::w_dict_getitem_str(locals, "self") } {
                     let self_slot = pyre_object::gc_roots::shadow_stack_len();
                     let self_obj = pyre_object::gc_roots::pin_root(self_obj);

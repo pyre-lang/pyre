@@ -7612,6 +7612,7 @@ unsafe fn listview_bytes_of(
         return unsafe { crate::listobject::w_list_getitems_bytes(obj) };
     }
     if unsafe { crate::is_exact_type(obj, &crate::DICT_TYPE) } {
+        crate::dictmultiobject::lock_dict_refs!(_dict_guard, obj);
         let dict = unsafe { &*(obj as *const crate::dictmultiobject::W_DictObject) };
         if dict.dstrategy.strategy_kind() != crate::dictmultiobject::StrategyKind::Bytes
             || dict.dstorage.is_null()
@@ -7666,6 +7667,7 @@ unsafe fn listview_int_of(obj: PyObjectRef) -> Option<Vec<i64>> {
         return unsafe { crate::listobject::w_list_getitems_int(obj) };
     }
     if unsafe { crate::is_exact_type(obj, &crate::DICT_TYPE) } {
+        crate::dictmultiobject::lock_dict_refs!(_dict_guard, obj);
         let dict = unsafe { &*(obj as *const crate::dictmultiobject::W_DictObject) };
         if dict.dstrategy.strategy_kind() != crate::dictmultiobject::StrategyKind::Int
             || dict.dstorage.is_null()

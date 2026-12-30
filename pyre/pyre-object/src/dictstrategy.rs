@@ -56,6 +56,7 @@ pub const _alloc_flavor_DictStrategyVTable: &str = "raw";
     "method_setitem_str_hashed",
     "method_delitem",
     "method_length",
+    "method_length_of",
     "method_setdefault",
     "method_w_keys",
     "method_values",
@@ -111,6 +112,7 @@ pub struct DictStrategyVTable {
     ) -> (),
     pub method_delitem: unsafe fn(&DictStrategy, crate::PyObjectRef, crate::PyObjectRef) -> bool,
     pub method_length: unsafe fn(&DictStrategy, crate::PyObjectRef) -> usize,
+    pub method_length_of: unsafe fn(&DictStrategy, crate::gc_hook::GCREF) -> usize,
     pub method_setdefault: unsafe fn(
         &DictStrategy,
         crate::PyObjectRef,
@@ -235,6 +237,11 @@ impl DictStrategy {
     /// The instance and arguments satisfy `DictStrategyMethods::length`.
     pub unsafe fn length(&self, w_dict: crate::PyObjectRef) -> usize {
         unsafe { ((*self.typeptr).method_length)(self, w_dict) }
+    }
+    /// # Safety
+    /// The instance and arguments satisfy `DictStrategyMethods::length_of`.
+    pub unsafe fn length_of(&self, dstorage: crate::gc_hook::GCREF) -> usize {
+        unsafe { ((*self.typeptr).method_length_of)(self, dstorage) }
     }
     /// # Safety
     /// The instance and arguments satisfy `DictStrategyMethods::setdefault`.
@@ -411,6 +418,11 @@ macro_rules! dict_strategy_class {
                 unsafe { <super::$ty as $crate::dictmultiobject::DictStrategyMethods>::length(&*(strategy as *const _ as *const super::$ty), w_dict) }
             }
             #[inline(never)]
+            unsafe fn length_of(strategy: &$crate::dictstrategy::DictStrategy, dstorage: $crate::gc_hook::GCREF) -> usize {
+                majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(length_of)));
+                unsafe { <super::$ty as $crate::dictmultiobject::DictStrategyMethods>::length_of(&*(strategy as *const _ as *const super::$ty), dstorage) }
+            }
+            #[inline(never)]
             unsafe fn setdefault(strategy: &$crate::dictstrategy::DictStrategy, w_dict: $crate::PyObjectRef, w_key: $crate::PyObjectRef, w_value: $crate::PyObjectRef) -> $crate::PyObjectRef {
                 majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(setdefault)));
                 unsafe { <super::$ty as $crate::dictmultiobject::DictStrategyMethods>::setdefault(&*(strategy as *const _ as *const super::$ty), w_dict, w_key, w_value) }
@@ -532,6 +544,7 @@ macro_rules! dict_strategy_class {
                 visit(concat!(module_path!(), "::setitem_str_hashed"), $crate::lltype::FnPtrFieldFunction::of5(setitem_str_hashed));
                 visit(concat!(module_path!(), "::delitem"), $crate::lltype::FnPtrFieldFunction::of3(delitem));
                 visit(concat!(module_path!(), "::length"), $crate::lltype::FnPtrFieldFunction::of2(length));
+                visit(concat!(module_path!(), "::length_of"), $crate::lltype::FnPtrFieldFunction::of2(length_of));
                 visit(concat!(module_path!(), "::setdefault"), $crate::lltype::FnPtrFieldFunction::of4(setdefault));
                 visit(concat!(module_path!(), "::w_keys"), $crate::lltype::FnPtrFieldFunction::of2(w_keys));
                 visit(concat!(module_path!(), "::values"), $crate::lltype::FnPtrFieldFunction::of2(values));
@@ -593,6 +606,7 @@ macro_rules! dict_strategy_class {
                 method_setitem_str_hashed: setitem_str_hashed,
                 method_delitem: delitem,
                 method_length: length,
+                method_length_of: length_of,
                 method_setdefault: setdefault,
                 method_w_keys: w_keys,
                 method_values: values,
@@ -682,6 +696,7 @@ mod tests {
             method_setitem_str_hashed,
             method_delitem,
             method_length,
+            method_length_of,
             method_setdefault,
             method_w_keys,
             method_values,

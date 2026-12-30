@@ -569,6 +569,42 @@ print(len(shared))
     );
 }
 
+#[test]
+fn pyre_gil_zero_dict_stores_from_four_threads_keep_every_item() {
+    let source = r#"
+import threading
+
+for r in range(300):
+    d = {}
+    b = threading.Barrier(4)
+    def work(i):
+        b.wait()
+        if r % 3 == 0:
+            d[i] = i
+        elif r % 3 == 1:
+            d["k%d" % i] = i
+        else:
+            d[(i, "t")] = i
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if len(d) != 4 or sorted(d.values()) != [0, 1, 2, 3]:
+        raise SystemExit("fail %d %r" % (r, d))
+print("ok")
+"#;
+    assert_eq!(
+        stdout_of_source_timeout(
+            "gil_env_switch_dict_stores.py",
+            source,
+            &[("PYRE_GIL", "0")],
+            120,
+        ),
+        "ok"
+    );
+}
+
 /// Adding an attribute takes the lock of the class. A trace that is given up
 /// inside that helper must not leave the lock taken.
 #[test]

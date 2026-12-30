@@ -1741,16 +1741,23 @@ mod local_class {
             w_init: PyObjectRef,
             args: &[PyObjectRef],
         ) -> Result<PyObjectRef, crate::PyError> {
+            let roots = pyre_object::gc_roots::push_roots();
+            let base = roots.publish(args);
+            let init_slot = roots.publish(&[w_init]);
+            roots.normalize(base, args.len() + 1);
             let kwds = crate::builtins::builtin_kwarg_entries(
                 (!self.initkwargs.is_null()).then_some(self.initkwargs),
             );
+            let w_init = roots.get(init_slot);
+            let mut args = args.to_vec();
+            pyre_object::gc_roots::shadow_stack_copy_range(base, &mut args);
             if kwds.is_empty() {
-                return crate::call::call_function_impl_result(w_init, args);
+                return crate::call::call_function_impl_result(w_init, &args);
             }
             crate::call::call_with_kwargs_in_ctx(
                 crate::call::getexecutioncontext(),
                 w_init,
-                args,
+                &args,
                 &kwds,
             )
         }

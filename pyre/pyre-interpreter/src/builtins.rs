@@ -6948,11 +6948,11 @@ fn min_max_args(
         // so a keywords-only call is reported against the missing operand.
         Some(w_kwargs) if !pos.is_empty() => {
             // functional.py — only `key` and `default` are accepted.
-            kwarg_reject_unknown(kwargs, &["key", "default"], fn_name)?;
             let roots = pyre_object::gc_roots::push_roots();
             let pos_base = roots.publish(&pos);
             let kwargs_slot = roots.publish(&[w_kwargs]);
             roots.normalize(pos_base, pos.len() + 1);
+            kwarg_reject_unknown(Some(roots.get(kwargs_slot)), &["key", "default"], fn_name)?;
             let mut w_key =
                 kwarg_get(Some(roots.get(kwargs_slot)), "key").unwrap_or(pyre_object::w_none());
             let default = pyre_object::with_roots!(w_key =>
@@ -14011,13 +14011,15 @@ fn register_exc_class(name: &'static str, cls: PyObjectRef) -> PyObjectRef {
     // registry closes a cycle against the thread that holds the registry and
     // wants a dict.  A plain mutex is invisible to the collector's
     // stop-the-world handshake as well, so nothing breaks that wait.
-    let canonical = {
+    let mut canonical = {
         let mut registry = registry.lock();
         *registry.entry(name).or_insert(cls as usize) as PyObjectRef
     };
     // Both of these are first-writer-wins on their own, so a second thread
     // arriving at the same class repeats them rather than racing them.
-    crate::typedef::stamp_exception_method_owners(canonical, name);
+    pyre_object::with_roots!(canonical => {
+        crate::typedef::stamp_exception_method_owners(canonical, name)
+    });
     crate::baseobjspace::object_space().export_builtin_exception(name, canonical);
     if let Some(kind) = pyre_object::interp_exceptions::exc_kind_from_name(name) {
         let by_kind = pyre_object::interp_exceptions::register_exc_class_for_kind(kind, canonical);
@@ -30482,13 +30484,26 @@ pub(crate) fn builtin_complex_bound(
     pos: &[PyObjectRef],
     kwargs: Option<PyObjectRef>,
 ) -> Result<PyObjectRef, crate::PyError> {
-    kwarg_reject_unknown(kwargs, &["real", "imag"], "complex")?;
+    let has_pos = !pos.is_empty();
     let has_pos_imag = pos.len() > 1;
+    let mut pos_real = pos.first().copied().unwrap_or(pyre_object::PY_NULL);
     let mut pos_imag = pos.get(1).copied().unwrap_or(pyre_object::PY_NULL);
     let has_kwargs = kwargs.is_some();
     let mut w_kwargs = kwargs.unwrap_or(pyre_object::PY_NULL);
-    let w_real = pyre_object::with_roots!(pos_imag, w_kwargs =>
-        resolve_pos_or_kw(pos.first().copied(), kwargs, "real", "complex", 1))?;
+    pyre_object::with_roots!(w_kwargs, pos_real, pos_imag => {
+        kwarg_reject_unknown(
+            has_kwargs.then_some(w_kwargs),
+            &["real", "imag"],
+            "complex",
+        )
+    })?;
+    let w_real = pyre_object::with_roots!(pos_imag, w_kwargs => resolve_pos_or_kw(
+        has_pos.then_some(pos_real),
+        has_kwargs.then_some(w_kwargs),
+        "real",
+        "complex",
+        1,
+    ))?;
     let has_real = w_real.is_some();
     let mut real_obj = w_real.unwrap_or(pyre_object::PY_NULL);
     let w_imag = pyre_object::with_roots!(real_obj, w_kwargs => resolve_pos_or_kw(

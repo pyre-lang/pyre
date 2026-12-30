@@ -2137,7 +2137,7 @@ pub fn type_dict_store(cls: PyObjectRef, name: &str, value: PyObjectRef) -> bool
     if dict.is_null() {
         return false;
     }
-    unsafe { pyre_object::w_dict_setitem_str_no_proxy(dict as PyObjectRef, name, value) };
+    unsafe { pyre_object::w_type_dict_setitem_wtf8(dict as PyObjectRef, Wtf8::new(name), value) };
     true
 }
 
@@ -2146,7 +2146,7 @@ pub fn type_dict_store_wtf8(cls: PyObjectRef, name: &Wtf8, value: PyObjectRef) -
     if dict.is_null() {
         return false;
     }
-    unsafe { pyre_object::w_dict_setitem_wtf8_no_proxy(dict as PyObjectRef, name, value) };
+    unsafe { pyre_object::w_type_dict_setitem_wtf8(dict as PyObjectRef, name, value) };
     true
 }
 
@@ -2155,7 +2155,7 @@ pub fn type_dict_delete(cls: PyObjectRef, name: &str) -> bool {
     if dict.is_null() {
         return false;
     }
-    unsafe { pyre_object::w_dict_delitem_str_no_proxy(dict as PyObjectRef, name) }
+    unsafe { pyre_object::w_type_dict_delitem_wtf8(dict as PyObjectRef, Wtf8::new(name)) }
 }
 
 pub fn type_dict_delete_wtf8(cls: PyObjectRef, name: &Wtf8) -> bool {
@@ -2163,7 +2163,7 @@ pub fn type_dict_delete_wtf8(cls: PyObjectRef, name: &Wtf8) -> bool {
     if dict.is_null() {
         return false;
     }
-    unsafe { pyre_object::w_dict_delitem_wtf8_no_proxy(dict as PyObjectRef, name) }
+    unsafe { pyre_object::w_type_dict_delitem_wtf8(dict as PyObjectRef, name) }
 }
 
 pub fn sequence_len(mut seq: PyObjectRef) -> Result<usize, PyError> {

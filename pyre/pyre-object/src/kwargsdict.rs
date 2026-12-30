@@ -105,6 +105,7 @@ pub fn kwargs_dict_storage_gc_type_id() -> u32 {
 /// `w_dict` must be a valid `W_DictObject` on [`KwargsDictStrategy`].
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_switch_kwargs_to_object_strategy(w_dict: PyObjectRef) {
+    crate::dictmultiobject::lock_dict_refs!(_dict_guard, w_dict);
     // Same three hazards as `w_dict_switch_int_to_object_strategy`: the
     // receiver moves, `object_key_for` hashes (a collection point) while
     // the value is a bare local, and a pair copied into a stack-local map
@@ -342,32 +343,39 @@ pub unsafe fn w_dict_store_kwargs_str(
     w_key: PyObjectRef,
     w_value: PyObjectRef,
 ) -> bool {
-    let _roots = crate::gc_roots::push_roots();
-    let dict_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_roots(&[w_dict, w_key, w_value]);
-    let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
-    let w_key = crate::gc_roots::shadow_stack_get(dict_slot + 1);
-    let dict = &*(w_dict as *const crate::dictmultiobject::W_DictObject);
     debug_assert!(
-        dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::EmptyKwargs
-            || dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::Kwargs,
+        {
+            let dict = &*(w_dict as *const crate::dictmultiobject::W_DictObject);
+            dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::EmptyKwargs
+                || dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::Kwargs
+        },
         "w_dict_store_kwargs_str: dict must be kwargs or empty-kwargs"
     );
     debug_assert!(
         KwargsDictStrategy::is_correct_type(w_key),
         "w_dict_store_kwargs_str: key must be an exact str"
     );
-    if dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::EmptyKwargs {
-        // `EmptyKwargsDictStrategy.switch_to_kwargs_strategy` — str key
-        // only, no object/identity branch.
-        let storage = crate::kwargsdict::KwargsDictStrategy::cached().get_empty_storage();
-        let _ = crate::gc_roots::pin_root(storage as crate::PyObjectRef);
-        let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
-        crate::dictmultiobject::install_dict_storage(w_dict, storage, kwargs_dict_strategy_ref());
-    }
-    let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
-    let w_key = crate::gc_roots::shadow_stack_get(dict_slot + 1);
-    let w_value = crate::gc_roots::shadow_stack_get(dict_slot + 2);
+    crate::dictmultiobject::lock_dict_refs!(_dict_guard, w_dict, w_key, w_value);
+    let dict = &*(w_dict as *const crate::dictmultiobject::W_DictObject);
+    let (w_dict, w_key, w_value) =
+        if dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::EmptyKwargs {
+            // `EmptyKwargsDictStrategy.switch_to_kwargs_strategy` — str key
+            // only, no object/identity branch.
+            let storage = crate::kwargsdict::KwargsDictStrategy::cached().get_empty_storage();
+            let _ = crate::gc_roots::pin_root(storage as crate::PyObjectRef);
+            crate::dictmultiobject::install_dict_storage(
+                _dict_guard.root(0),
+                storage,
+                kwargs_dict_strategy_ref(),
+            );
+            (
+                _dict_guard.root(0),
+                _dict_guard.root(1),
+                _dict_guard.root(2),
+            )
+        } else {
+            (w_dict, w_key, w_value)
+        };
     let (keys_w, values_w) = *kwargs_storage(w_dict);
     let len = ll_length(keys_w);
     for i in 0..len {
@@ -438,6 +446,7 @@ pub unsafe fn w_dict_lookup_or_null_kwargs_strategy(
     w_dict: PyObjectRef,
     w_key: PyObjectRef,
 ) -> Option<PyObjectRef> {
+    crate::dictmultiobject::lock_dict_refs!(_dict_guard, w_dict, w_key);
     kwargs_getitem_correct_indirection(w_dict, w_key)
 }
 
@@ -601,6 +610,10 @@ impl DictStrategyMethods for KwargsDictStrategy {
         ll_length(kwargs_storage(w_dict).0)
     }
 
+    unsafe fn length_of(&self, dstorage: crate::gc_hook::GCREF) -> usize {
+        ll_length((*(dstorage as *const KwargsDictStorage)).0)
+    }
+
     /// `kwargsdict.py w_keys` — returns a copy of `keys_w`.
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
         ll_items_to_vec(kwargs_storage(w_dict).0)
@@ -684,9 +697,10 @@ impl DictStrategyMethods for KwargsDictStrategy {
         let fresh_slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(fresh as crate::PyObjectRef);
         let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
-        let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
-        dict.dstorage = crate::gc_roots::shadow_stack_get(fresh_slot) as crate::gc_hook::GCREF;
-        crate::dictmultiobject::dict_write_barrier(w_dict);
+        crate::dictmultiobject::publish_dict_table(
+            w_dict,
+            crate::gc_roots::shadow_stack_get(fresh_slot) as crate::gc_hook::GCREF,
+        );
     }
 
     /// `kwargsdict.py view_as_kwargs` — `return keys_w[:], values_w[:]`.
