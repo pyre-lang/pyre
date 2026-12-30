@@ -15,8 +15,8 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     CastWhateverError, FixedSizeArray, GCREF, GcKind, LowLevelType, LowLevelValue, MallocFlavor,
     NONGCREF, ParentIndex, Ptr, PtrTarget, UninitializedOk, WEAKREF_PTR, WeakKeyDictionary,
     cast_int_to_ptr, cast_opaque_ptr, cast_pointer, container_getattr, container_value_as_ptr,
-    direct_arrayitems, direct_fieldptr, direct_ptradd, has_hint, malloc_with_kwds, normalizeptr,
-    nullptr, parentlink,
+    direct_arrayitems, direct_fieldptr, direct_ptradd, malloc_with_kwds, normalizeptr, nullptr,
+    parentlink, try_hint,
 };
 
 /// RPython `class fakeaddress(object)` (llmemory.py).
@@ -544,7 +544,7 @@ impl AddressOffset {
             // or at offset 0 for a `nolength` array (symbolic.py:39-42,
             // which sets `ofs_length = -1` and the items at the base).
             AddressOffset::ArrayItemsOffset(offset) => {
-                if array_is_nolength(&offset.0) {
+                if array_is_nolength(&offset.0)? {
                     Ok(0)
                 } else {
                     Ok(WORD)
@@ -649,7 +649,7 @@ fn item_offset_ref(ty: &LowLevelType, repeat: i64, firstitemptr: &_ptr) -> Resul
         // whose item type matches `self.TYPE` → `direct_ptradd(firstitemptr,
         // repeat)` (llmemory.py:104-109). Any other `A` is a `TypeError`
         // (llmemory.py:110-111) and declines to fold.
-        if primitive_array_matches_item(&a, ty) {
+        if primitive_array_matches_item(&a, ty)? {
             return direct_ptradd(firstitemptr, repeat);
         }
         return Err(format!("ItemOffset::ref: got {a:?}, expected {ty:?}"));
@@ -1207,7 +1207,7 @@ fn array_items_offset_ref(ty: &LowLevelType, arrayptr: &_ptr) -> Result<_ptr, St
     // (llmemory.py) — the pointer's array type must match the offset's,
     // otherwise the navigation is invalid and the fold declines.
     let a1: LowLevelType = arrayptr._TYPE.TO.clone().into();
-    if !array_type_match(&a1, ty) {
+    if !array_type_match(&a1, ty)? {
         return Err(format!(
             "ArrayItemsOffset::ref: array type mismatch: {a1:?} vs {ty:?}"
         ));
@@ -1237,7 +1237,7 @@ fn array_length_offset_ref(ty: &LowLevelType, arrayptr: &_ptr) -> Result<_ptr, S
     // `assert array_type_match(lltype.typeOf(arrayptr).TO, self.TYPE)`
     // (llmemory.py).
     let a1: LowLevelType = arrayptr._TYPE.TO.clone().into();
-    if !array_type_match(&a1, ty) {
+    if !array_type_match(&a1, ty)? {
         return Err(format!(
             "ArrayLengthOffset::ref: array type mismatch: {a1:?} vs {ty:?}"
         ));
@@ -1268,14 +1268,14 @@ fn array_of_type(ty: &LowLevelType) -> Result<LowLevelType, String> {
 /// to `direct_ptradd`. A `direct_arrayitems`-derived pointer is always a
 /// `FixedSizeArray(ITEM, 1)`, so that is the live arm; the nolength-`Array`
 /// arm covers bare C-like arrays.
-fn primitive_array_matches_item(a: &LowLevelType, ty: &LowLevelType) -> bool {
-    match a {
+fn primitive_array_matches_item(a: &LowLevelType, ty: &LowLevelType) -> Result<bool, String> {
+    Ok(match a {
         LowLevelType::FixedSizeArray(t) => array_item_type_match(&t.OF, ty),
         LowLevelType::Array(t) => {
-            has_hint(&t._hints, "nolength") && array_item_type_match(&t.OF, ty)
+            try_hint(&t._hints, "nolength")? && array_item_type_match(&t.OF, ty)
         }
         _ => false,
-    }
+    })
 }
 
 /// `array_item_type_match(T1, T2)` (llmemory.py): exact item-type
@@ -1285,37 +1285,23 @@ pub fn array_item_type_match(t1: &LowLevelType, t2: &LowLevelType) -> bool {
     t1 == t2 || (t2 == &*GCREF && matches!(t1, LowLevelType::Ptr(_)))
 }
 
-/// `array_type_match(A1, A2)` (llmemory.py): the offset's stored array
-/// type `A2` must equal the pointer's actual array type `A1`, or `A2` is
-/// exactly the `GCARRAY_OF_PTR` token and `A1` is a length-prefixed `GcArray`
-/// of pointers. `GCARRAY_OF_PTR` (`GcArray(GCREF, hints={'placeholder': True})`)
-/// is minted only by the GC transformer, which pyre does not run, so the
-/// placeholder arm is unreachable here; it is modelled for completeness. `A2`
-/// must match `GCARRAY_OF_PTR` exactly — a gc array of [`GCREF`] carrying the
-/// `placeholder` hint — not merely any placeholder gc array of pointers.
-pub fn array_type_match(a1: &LowLevelType, a2: &LowLevelType) -> bool {
+/// `array_type_match(A1, A2)` (`llmemory.py`): the array type `A2` of the
+/// offset is the array type `A1` of the pointer, or `A2` is `GCARRAY_OF_PTR`
+/// and `A1` a `GcArray` of pointers with a length.
+fn array_type_match(a1: &LowLevelType, a2: &LowLevelType) -> Result<bool, String> {
     if a1 == a2 {
-        return true;
+        return Ok(true);
     }
-    let LowLevelType::Array(a2_arr) = a2 else {
-        return false;
-    };
-    let a2_is_gcarray_of_ptr = a2_arr._gckind == GcKind::Gc
-        && a2_arr.OF == *GCREF
-        && matches!(
-            a2_arr._hints.get("placeholder"),
-            Some(ConstValue::Bool(true))
-        );
-    if !a2_is_gcarray_of_ptr {
-        return false;
+    match a1 {
+        LowLevelType::Array(a1)
+            if *a2 == gcarray_of_ptr_type()
+                && a1._gckind == GcKind::Gc
+                && matches!(a1.OF, LowLevelType::Ptr(_)) =>
+        {
+            try_hint(&a1._hints, "nolength").map(|nolength| !nolength)
+        }
+        _ => Ok(false),
     }
-    matches!(
-        a1,
-        LowLevelType::Array(a1_arr)
-            if a1_arr._gckind == GcKind::Gc
-                && matches!(a1_arr.OF, LowLevelType::Ptr(_))
-                && !has_hint(&a1_arr._hints, "nolength")
-    )
 }
 
 /// Word size (length-field width / pointer width).
@@ -1490,12 +1476,11 @@ fn item_byte_size(ty: &LowLevelType, layout: &dyn OffsetLayout) -> Result<i64, S
 /// True when `array_ty` is an `Array` carrying the `'nolength'` hint —
 /// the items begin at the container base with no length prefix
 /// (symbolic.py:39-42).
-fn array_is_nolength(array_ty: &LowLevelType) -> bool {
-    matches!(
-        array_ty,
-        LowLevelType::Array(arr)
-            if has_hint(&arr._hints, "nolength")
-    )
+fn array_is_nolength(array_ty: &LowLevelType) -> Result<bool, String> {
+    match array_ty {
+        LowLevelType::Array(arr) => try_hint(&arr._hints, "nolength"),
+        _ => Ok(false),
+    }
 }
 
 /// `llmemory.extra_item_after_alloc(ARRAY)` (llmemory.py) — the

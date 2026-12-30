@@ -1548,7 +1548,7 @@ fn immutable_field(container: LowLevelType, offset: &ConstValue) -> Result<bool,
     // The `immutable` hint covers any offset; an index names no field.
     let field = assert_field(offset).unwrap_or_default();
     match container.become_container() {
-        LowLevelType::Array(t) => return Ok(t._immutable_field()),
+        LowLevelType::Array(t) => return t._try_immutable_field().map_err(opimpl_error),
         LowLevelType::FixedSizeArray(t) => t._try_immutable_field(field),
         LowLevelType::Struct(t) => t._try_immutable_field(field),
         _ => return Ok(false),
@@ -3422,7 +3422,7 @@ mod tests {
     /// pointers.
     #[test]
     fn reads_of_immutable_containers_fold() {
-        use crate::flowspace::model::OpaqueConst;
+        use crate::flowspace::model::{HostObject, OpaqueConst};
         use crate::translator::rtyper::lltypesystem::lltype::{
             Array, FixedSizeArray, MallocFlavor, Struct, free, frozendict, malloc, nullptr,
         };
@@ -3482,6 +3482,28 @@ mod tests {
             match has_length {
                 true => assert_eq!(size, Ok(i(2))),
                 false => raises("no length attribute", size),
+            }
+        }
+
+        // The truth value of an instance is what its class returns.
+        let class = HostObject::new_class("Falsy", vec![]);
+        class.class_set("__nonzero__", ConstValue::None);
+        for hint in [
+            ConstValue::HostObject(HostObject::new_instance(class, vec![])),
+            ConstValue::SingleFloat(1.0f32.to_bits()),
+        ] {
+            for (hint_name, opname, args) in [
+                ("immutable", "getarrayitem", vec![i(0)]),
+                ("nolength", "getarraysize", vec![]),
+            ] {
+                let hints = vec![(hint_name.to_string(), hint.clone())];
+                let mut a = alloc(
+                    array(Array::with_hints(LowLevelType::Signed, hints)),
+                    Some(2),
+                );
+                a.setitem(0, LowLevelValue::Signed(5)).unwrap();
+                let args: Vec<_> = std::iter::once(ptr(&a)).chain(args).collect();
+                raises("no truth value", read(opname, &args));
             }
         }
 

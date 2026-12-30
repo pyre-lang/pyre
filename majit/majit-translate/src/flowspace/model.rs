@@ -2253,8 +2253,14 @@ impl HostEnv {
         // the classes are `ExtRegistryEntry`s, so calling one is a builtin
         // call and never a class instantiation.
         let rstring = HostObject::new_module("rpython.rlib.rstring");
-        let abstract_builder =
-            HostObject::new_class("rpython.rlib.rstring.AbstractStringBuilder", vec![]);
+        // `build` runs as `rlib::rstring::builder_build`.
+        let build =
+            HostObject::new_builtin_callable("rpython.rlib.rstring.AbstractStringBuilder.build");
+        let abstract_builder = HostObject::new_class_with_members(
+            "rpython.rlib.rstring.AbstractStringBuilder",
+            vec![],
+            IndexMap::from([("build".to_string(), ConstValue::HostObject(build))]),
+        );
         rstring.module_set("AbstractStringBuilder", abstract_builder.clone());
         for (name, tp, use_unicode) in [
             ("StringBuilder", "str", false),
@@ -5257,7 +5263,18 @@ impl ConstValue {
             // `AddressAsInt.__nonzero__` = `bool(self.adr)`.
             ConstValue::AddressAsInt(addr) => Some(addr.nonzero()),
             ConstValue::Function(_) => Some(true),
-            ConstValue::HostObject(_) => Some(true),
+            // `__nonzero__`, else `__len__`, of the class of an instance is a
+            // user method, which has no result here.
+            ConstValue::HostObject(host) => match host.instance_class() {
+                Some(class)
+                    if ["__nonzero__", "__len__"]
+                        .iter()
+                        .any(|name| host_class_mro_lookup(class, name).is_some()) =>
+                {
+                    None
+                }
+                _ => Some(true),
+            },
             ConstValue::Atom(_) => Some(true),
             ConstValue::SpecTag(_) => Some(true),
             // `Symbolic.__nonzero__` (`objectmodel.py`) raises.

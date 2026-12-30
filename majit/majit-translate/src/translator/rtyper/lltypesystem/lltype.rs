@@ -4763,8 +4763,10 @@ impl _ptr {
     /// `_abstract_ptr.__len__` (`lltype.py`).
     pub fn len(&self) -> Result<usize, String> {
         match self._TYPE.TO.array_of_length() {
-            Some((_, HasLength::Yes)) => self._container("getlength")?.container_getlength(),
-            Some((_, HasLength::No)) => Err(no_length_attribute(&self._TYPE.TO)),
+            Some((_, has_length)) => match has_length? {
+                HasLength::Yes => self._container("getlength")?.container_getlength(),
+                HasLength::No => Err(no_length_attribute(&self._TYPE.TO)),
+            },
             None => Err(format!("{:?} instance is not an array", self._TYPE)),
         }
     }
@@ -4964,10 +4966,12 @@ impl _interior_ptr {
 
     /// `_abstract_ptr.__len__` (`lltype.py`).
     pub fn len(&self) -> Result<usize, String> {
-        match self._T.array_of_length() {
-            Some((_, HasLength::No)) => Err(no_length_attribute(&self._T)),
-            _ => Ok(self._array()?.getlength()),
+        if let Some((_, has_length)) = self._T.array_of_length()
+            && has_length? == HasLength::No
+        {
+            return Err(no_length_attribute(&self._T));
         }
+        Ok(self._array()?.getlength())
     }
 
     pub fn is_empty(&self) -> Result<bool, String> {
@@ -4987,9 +4991,20 @@ const NO_PARENT: &str = "RuntimeError: ";
 const ADT_MEMBER_READ: &str =
     "_abstract_ptr.__getattr__ adtmethod path must be handled by SomePtr.getattr first";
 
-/// The truth value of `T._hints.get(name, False)`.
-pub(crate) fn has_hint(hints: &frozendict<ConstValue>, name: &str) -> bool {
-    hints.get(name).and_then(ConstValue::truthy) == Some(true)
+/// The truth value of `T._hints.get(name, False)`, with what the truth test
+/// raises as a result.
+pub(crate) fn try_hint(hints: &frozendict<ConstValue>, name: &str) -> Result<bool, String> {
+    let Some(value) = hints.get(name) else {
+        return Ok(false);
+    };
+    value
+        .truthy()
+        .ok_or_else(|| format!("the hint {name}={value:?} has no truth value"))
+}
+
+/// [`try_hint`] where nothing catches the exception.
+fn has_hint(hints: &frozendict<ConstValue>, name: &str) -> bool {
+    try_hint(hints, name).unwrap_or_else(|exception| panic!("{exception}"))
 }
 
 /// `Struct._immutable_field` (`lltype.py`) for the `_hints` of the struct
@@ -5000,7 +5015,7 @@ fn struct_immutable_field(
     name: &str,
     field: &str,
 ) -> Result<ImmutableField, String> {
-    if has_hint(hints, "immutable") {
+    if try_hint(hints, "immutable")? {
         return Ok(ImmutableField::True);
     }
     match hints.get("immutable_fields") {
@@ -5046,18 +5061,18 @@ enum HasLength {
 }
 
 impl HasLength {
-    fn of(hints: &frozendict<ConstValue>) -> Self {
-        match has_hint(hints, "nolength") {
+    fn of(hints: &frozendict<ConstValue>) -> Result<Self, String> {
+        try_hint(hints, "nolength").map(|nolength| match nolength {
             true => Self::No,
             false => Self::Yes,
-        }
+        })
     }
 }
 
 impl LowLevelType {
     /// `isinstance(T, (Array, FixedSizeArray))`: the item type `T.OF`, and
     /// whether the array has a length.
-    fn array_of_length(&self) -> Option<(LowLevelType, HasLength)> {
+    fn array_of_length(&self) -> Option<(LowLevelType, Result<HasLength, String>)> {
         match self {
             LowLevelType::Array(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
             LowLevelType::FixedSizeArray(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
@@ -5069,7 +5084,7 @@ impl LowLevelType {
 
 impl PtrTarget {
     /// [`LowLevelType::array_of_length`] of the pointed-to type.
-    fn array_of_length(&self) -> Option<(LowLevelType, HasLength)> {
+    fn array_of_length(&self) -> Option<(LowLevelType, Result<HasLength, String>)> {
         match self {
             PtrTarget::Array(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
             PtrTarget::FixedSizeArray(t) => Some((t.OF.clone(), HasLength::of(&t._hints))),
@@ -5970,7 +5985,7 @@ impl Array {
             parent,
             LowLevelType::Struct(parent_t) if parent_t._gckind == GcKind::Gc
         );
-        let has_nolength = has_hint(&self._hints, "nolength");
+        let has_nolength = try_hint(&self._hints, "nolength")?;
         if parent_is_gc_struct && has_nolength {
             return Err("cannot inline a no-length array inside a GcStruct".to_string());
         }
@@ -5981,6 +5996,11 @@ impl Array {
     /// the `immutable` hint flag.
     pub fn _immutable_field(&self) -> bool {
         has_hint(&self._hints, "immutable")
+    }
+
+    /// [`Self::_immutable_field`] with what it raises as a result.
+    pub(crate) fn _try_immutable_field(&self) -> Result<bool, String> {
+        try_hint(&self._hints, "immutable")
     }
 }
 

@@ -8844,8 +8844,30 @@ mod tests {
             host.instance_set("_size", ConstValue::Int(2)).unwrap();
             let derived = ConstValue::HostObject(host);
             assert!(repr.convert_const(&derived).is_ok());
-            class.class_set("build", ConstValue::None);
+            // `build = AbstractStringBuilder.build`, a `_tp` that is a subclass
+            // and a `_size` that is a long.
+            let base = rstring.module_get("AbstractStringBuilder").unwrap();
+            class.class_set("build", base.class_get("build").unwrap());
+            let tp = HOST_ENV.lookup_builtin(if is_str { "str" } else { "unicode" });
+            let tp = HostObject::new_class("Text", vec![tp.unwrap()]);
+            class.class_set("_tp", ConstValue::HostObject(tp.clone()));
+            let ConstValue::HostObject(host) = &derived else {
+                unreachable!()
+            };
+            host.instance_set("_size", ConstValue::Long(2.into()))
+                .unwrap();
+            assert!(repr.convert_const(&derived).is_ok());
+            tp.class_set("join", ConstValue::None);
             assert!(repr.convert_const(&derived).is_err());
+            class.class_set("_tp", ConstValue::None);
+            assert!(repr.convert_const(&derived).is_err());
+            let class = HostObject::new_class("Derived", vec![rstring.module_get(name).unwrap()]);
+            class.class_set("build", ConstValue::None);
+            let host = HostObject::new_instance(class, vec![]);
+            host.instance_set("_l", ConstValue::List(std::sync::Arc::new(vec![])))
+                .unwrap();
+            host.instance_set("_size", ConstValue::Int(0)).unwrap();
+            assert!(repr.convert_const(&ConstValue::HostObject(host)).is_err());
             // `_size` disagrees with `_l`.
             let host = HostObject::new_instance(rstring.module_get(name).unwrap(), vec![]);
             assert!(
