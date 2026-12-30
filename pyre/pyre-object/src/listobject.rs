@@ -10,14 +10,14 @@
 use crate::object_array::{
     FloatItemsBlock, ItemsBlock, TYPED_ITEMS_BLOCK_ITEMS_OFFSET, TypedItemsBlock,
     alloc_list_items_block_gc, alloc_typed_items_block, dealloc_list_items_block,
-    gc_float_array_gc_type_id, gc_int_array_gc_type_id, items_block_capacity,
+    gc_float_array_gc_type_id, gc_int_array_gc_type_id, items_block_capacity, items_block_get_ref,
     items_block_items_base, items_block_set_ref, ll_arraycopy_items_block, ll_new_int_items,
     ll_new_items_array, try_alloc_typed_items_block_nursery, typed_items_block_capacity,
     typed_items_block_clear, typed_items_block_items_base,
 };
 use crate::pyobject::*;
 use crate::{
-    FloatArray, IntArray,
+    IntArray,
     bytes_array::BytesArray,
     bytesobject::{BYTES_TYPE, w_bytes_block, w_bytes_from_block},
     floatobject::w_float_get_value,
@@ -1456,11 +1456,6 @@ pub unsafe fn plain_int_w(item: PyObjectRef) -> i64 {
     }
 }
 
-/// Check if all items are plain ints for IntegerListStrategy.
-fn all_ints(items: &[PyObjectRef]) -> bool {
-    items.iter().all(|&item| unsafe { is_plain_int1(item) })
-}
-
 /// Whether an item may enter PyPy's unboxed FloatListStrategy.
 ///
 /// PyPy accepts every exact float because `W_FloatObject.is_w` treats equal
@@ -1476,13 +1471,6 @@ fn all_ints(items: &[PyObjectRef]) -> bool {
 #[inline]
 pub unsafe fn is_float_strategy_item(item: PyObjectRef) -> bool {
     !item.is_null() && is_plain_float_strict(item) && !w_float_get_value(item).is_nan()
-}
-
-/// Check if all items can use FloatListStrategy.
-fn all_floats(items: &[PyObjectRef]) -> bool {
-    items
-        .iter()
-        .all(|&item| unsafe { is_float_strategy_item(item) })
 }
 
 // rpython/rlib/longlong2float.py.  Keep these bit operations local to
@@ -1557,12 +1545,6 @@ unsafe fn int_or_float_encode_item(item: PyObjectRef) -> Option<i64> {
     } else {
         None
     }
-}
-
-fn all_int_or_float(items: &[PyObjectRef]) -> bool {
-    items
-        .iter()
-        .all(|&item| unsafe { int_or_float_encode_item(item).is_some() })
 }
 
 /// `IntegerListStrategy.int_2_float_or_int`: a fresh Signed block of exactly
@@ -1724,18 +1706,10 @@ pub fn is_bytes_strategy_item(item: PyObjectRef) -> bool {
     unsafe { py_type_check(item, &BYTES_TYPE) }
 }
 
-fn all_bytes(items: &[PyObjectRef]) -> bool {
-    items.iter().all(|&item| is_bytes_strategy_item(item))
-}
-
 /// `listobject.py`: `type(w_item) is W_UnicodeObject and w_item.is_ascii()`.
 #[inline]
 pub fn is_ascii_strategy_item(item: PyObjectRef) -> bool {
     unsafe { py_type_check(item, &STR_TYPE) && w_str_is_ascii(item) }
-}
-
-fn all_ascii(items: &[PyObjectRef]) -> bool {
-    items.iter().all(|&item| is_ascii_strategy_item(item))
 }
 
 /// `W_ListObject.switch_to_object_strategy`: `getitems`, then
@@ -2013,31 +1987,263 @@ pub unsafe fn switch_to_correct_strategy_word(
 /// `listobject.py UNROLL_CUTOFF`.
 const UNROLL_CUTOFF: usize = 5;
 
-/// `listobject.py _get_strategy_from_list_object_*`:
-/// `@jit.look_inside_iff(lambda space, list_w: jit.loop_unrolling_heuristic(list_w, len(list_w), UNROLL_CUTOFF))`.
-fn list_strategy_for_iff(items: &[PyObjectRef]) -> bool {
-    majit_rlib::jit::loop_unrolling_heuristic(items, items.len(), UNROLL_CUTOFF)
-}
-
-/// listobject.py EmptyListStrategy: a freshly created list with no
-/// items uses Empty until first append picks a typed strategy.
-#[majit_macros::look_inside_iff(list_strategy_for_iff)]
-pub fn list_strategy_for(items: &[PyObjectRef]) -> ListStrategy {
-    if items.is_empty() {
-        ListStrategy::Empty
-    } else if all_ints(items) {
+/// `listobject.py get_strategy_from_list_object`, for `list_w` without a
+/// sizehint. The array holds exactly the items.
+///
+/// # Safety
+/// `list_w` is a live items block whose slots are live objects.
+unsafe fn get_strategy_from_list_object(list_w: *mut ItemsBlock) -> ListStrategy {
+    let length = items_block_capacity(list_w);
+    if length == 0 {
+        return ListStrategy::Empty;
+    }
+    let w_firstobj = items_block_get_ref(list_w, 0);
+    if is_plain_int1(w_firstobj) {
+        if length > 1 {
+            return _get_strategy_from_list_object_int(list_w);
+        }
         ListStrategy::Integer
-    } else if all_floats(items) {
+    } else if is_float_strategy_item(w_firstobj) {
+        if length > 1 {
+            return _get_strategy_from_list_object_float(list_w);
+        }
         ListStrategy::Float
-    } else if all_int_or_float(items) {
-        ListStrategy::IntOrFloat
-    } else if all_bytes(items) {
+    } else if is_bytes_strategy_item(w_firstobj) {
+        if length > 1 {
+            return _get_strategy_from_list_object_bytes(list_w);
+        }
         ListStrategy::Bytes
-    } else if all_ascii(items) {
+    } else if is_ascii_strategy_item(w_firstobj) {
+        if length > 1 {
+            return _get_strategy_from_list_object_unicode(list_w);
+        }
         ListStrategy::Ascii
     } else {
         ListStrategy::Object
     }
+}
+
+/// `jit.loop_unrolling_heuristic(list_w, len(list_w), UNROLL_CUTOFF)`.
+fn list_w_iff(list_w: *mut ItemsBlock) -> bool {
+    unsafe {
+        majit_rlib::jit::loop_unrolling_heuristic(
+            &*list_w,
+            items_block_capacity(list_w),
+            UNROLL_CUTOFF,
+        )
+    }
+}
+
+#[majit_macros::look_inside_iff(list_w_iff)]
+pub unsafe fn _get_strategy_from_list_object_int(list_w: *mut ItemsBlock) -> ListStrategy {
+    let length = items_block_capacity(list_w);
+    let mut i = 1;
+    while i < length {
+        let w_obj = items_block_get_ref(list_w, i);
+        if !is_plain_int1(w_obj) {
+            if is_float_strategy_item(w_obj) {
+                return _get_strategy_from_list_object_int_or_float(list_w);
+            }
+            return ListStrategy::Object;
+        }
+        i += 1;
+    }
+    ListStrategy::Integer
+}
+
+#[majit_macros::look_inside_iff(list_w_iff)]
+pub unsafe fn _get_strategy_from_list_object_float(list_w: *mut ItemsBlock) -> ListStrategy {
+    let length = items_block_capacity(list_w);
+    let mut i = 1;
+    while i < length {
+        let w_obj = items_block_get_ref(list_w, i);
+        if !is_float_strategy_item(w_obj) {
+            if is_plain_int1(w_obj) {
+                return _get_strategy_from_list_object_int_or_float(list_w);
+            }
+            return ListStrategy::Object;
+        }
+        i += 1;
+    }
+    ListStrategy::Float
+}
+
+#[majit_macros::look_inside_iff(list_w_iff)]
+pub unsafe fn _get_strategy_from_list_object_bytes(list_w: *mut ItemsBlock) -> ListStrategy {
+    let length = items_block_capacity(list_w);
+    let mut i = 1;
+    while i < length {
+        if !is_bytes_strategy_item(items_block_get_ref(list_w, i)) {
+            return ListStrategy::Object;
+        }
+        i += 1;
+    }
+    ListStrategy::Bytes
+}
+
+#[majit_macros::look_inside_iff(list_w_iff)]
+pub unsafe fn _get_strategy_from_list_object_unicode(list_w: *mut ItemsBlock) -> ListStrategy {
+    let length = items_block_capacity(list_w);
+    let mut i = 1;
+    while i < length {
+        if !is_ascii_strategy_item(items_block_get_ref(list_w, i)) {
+            return ListStrategy::Object;
+        }
+        i += 1;
+    }
+    ListStrategy::Ascii
+}
+
+#[majit_macros::look_inside_iff(list_w_iff)]
+pub unsafe fn _get_strategy_from_list_object_int_or_float(list_w: *mut ItemsBlock) -> ListStrategy {
+    let length = items_block_capacity(list_w);
+    let mut i = 0;
+    while i < length {
+        let w_obj = items_block_get_ref(list_w, i);
+        let encodes = if is_plain_int1(w_obj) {
+            can_encode_int32(plain_int_w(w_obj))
+        } else {
+            is_float_strategy_item(w_obj) && can_encode_float(w_float_get_value(w_obj))
+        };
+        if !encodes {
+            return ListStrategy::Object;
+        }
+        i += 1;
+    }
+    ListStrategy::IntOrFloat
+}
+
+/// `AbstractUnwrappedStrategy._init_from_list_w_helper`:
+/// `[self.unwrap(w_item) for w_item in list_w]`, one body per ARRAY.
+macro_rules! init_from_list_w_helper {
+    ($name:ident, $strategy:literal, $block:ty, $new:path,
+     |$dest:ident, $i:ident, $w_item:ident| $store:expr) => {
+        #[doc = concat!("`", $strategy, "._init_from_list_w_helper`. Null with a pending MemoryError on failure.")]
+        ///
+        /// # Safety
+        /// Every item of `list_w` is of the strategy's type.
+        #[majit_macros::look_inside_iff(list_w_iff)]
+        pub unsafe fn $name(list_w: *mut ItemsBlock) -> *mut $block {
+            let length = items_block_capacity(list_w);
+            let mut list_w = list_w as PyObjectRef;
+            let $dest = crate::with_roots!(list_w => $new(length as i64));
+            if crate::gc_hook::gc_alloc_failed_pending() && $dest.is_null() {
+                return $dest;
+            }
+            let mut $i = 0;
+            while $i < length {
+                let $w_item = items_block_get_ref(list_w as *mut ItemsBlock, $i);
+                $store;
+                $i += 1;
+            }
+            $dest
+        }
+    };
+}
+
+init_from_list_w_helper!(
+    _init_from_list_w_int,
+    "IntegerListStrategy",
+    TypedItemsBlock,
+    int_ll_newlist,
+    |dest, i, w_item| *(typed_items_block_items_base(dest) as *mut i64).add(i) =
+        plain_int_w(w_item)
+);
+init_from_list_w_helper!(
+    _init_from_list_w_int_or_float,
+    "IntOrFloatListStrategy",
+    TypedItemsBlock,
+    int_ll_newlist,
+    |dest, i, w_item| *(typed_items_block_items_base(dest) as *mut i64).add(i) =
+        if is_plain_int1(w_item) {
+            encode_int32_into_longlong_nan(plain_int_w(w_item))
+        } else {
+            w_float_get_value(w_item).to_bits() as i64
+        }
+);
+init_from_list_w_helper!(
+    _init_from_list_w_float,
+    "FloatListStrategy",
+    FloatItemsBlock,
+    float_ll_newlist,
+    |dest, i, w_item| *(typed_items_block_items_base(dest as *mut TypedItemsBlock) as *mut f64)
+        .add(i) = w_float_get_value(w_item)
+);
+init_from_list_w_helper!(
+    _init_from_list_w_bytes,
+    "BytesListStrategy",
+    ItemsBlock,
+    ll_new_items_array,
+    |dest, i, w_item| items_block_set_ref(dest, i, w_bytes_block(w_item) as PyObjectRef)
+);
+init_from_list_w_helper!(
+    _init_from_list_w_ascii,
+    "AsciiListStrategy",
+    ItemsBlock,
+    ll_new_items_array,
+    |dest, i, w_item| items_block_set_ref(dest, i, w_str_storage(w_item) as PyObjectRef)
+);
+
+/// `strategy.init_from_list_w(w_list, list_w)`: the erased storage.
+/// `ObjectListStrategy` keeps `list_w` itself.
+///
+/// # Safety
+/// `list_w` is a live, unshared items block whose items support `strategy`.
+unsafe fn init_from_list_w(strategy: ListStrategy, list_w: *mut ItemsBlock) -> *mut ItemsBlock {
+    match strategy {
+        ListStrategy::Integer => _init_from_list_w_int(list_w) as *mut ItemsBlock,
+        ListStrategy::IntOrFloat => _init_from_list_w_int_or_float(list_w) as *mut ItemsBlock,
+        ListStrategy::Float => _init_from_list_w_float(list_w) as *mut ItemsBlock,
+        ListStrategy::Bytes => _init_from_list_w_bytes(list_w),
+        ListStrategy::Ascii => _init_from_list_w_ascii(list_w),
+        ListStrategy::Object => list_w,
+        // `EmptyListStrategy.init_from_list_w`: `erase(None)`.
+        ListStrategy::Empty | ListStrategy::Size => {
+            debug_assert_eq!(items_block_capacity(list_w), 0);
+            std::ptr::null_mut()
+        }
+        // The range strategies and `CPyListStrategy` raise NotImplementedError.
+        ListStrategy::SimpleRange | ListStrategy::Range | ListStrategy::CPy => {
+            unreachable!("strategy without init_from_list_w")
+        }
+    }
+}
+
+/// `W_ListObject.__init__(space, list_w)`: `get_strategy_from_list_object`,
+/// then `init_from_list_w`. `list_w` is the array `popvalues` fills, and the
+/// list owns it afterwards.
+///
+/// # Safety
+/// `list_w` is a live items block with one live object per slot that nothing
+/// else refers to.
+#[inline(never)]
+pub unsafe fn w_list_from_list_w(list_w: *mut ItemsBlock) -> PyObjectRef {
+    let length = items_block_capacity(list_w);
+    if length == 0 {
+        return w_list_make_empty();
+    }
+    let strategy = get_strategy_from_list_object(list_w);
+    let mut items = init_from_list_w(strategy, list_w) as PyObjectRef;
+    if crate::gc_hook::gc_alloc_failed_pending() && items.is_null() {
+        return crate::PY_NULL;
+    }
+    let obj = crate::with_roots!(items => {
+        crate::lltype::malloc_typed_managed(W_ListObject {
+            ob_header: PyObject {
+                ob_type: &LIST_TYPE as *const PyType,
+                w_class: get_instantiate(&LIST_TYPE),
+            },
+            length: AtomicUsize::new(length),
+            items: std::ptr::null_mut(),
+            strategy,
+        }) as PyObjectRef
+    });
+    if obj.is_null() {
+        return crate::PY_NULL;
+    }
+    (*(obj as *mut W_ListObject)).items = items as *mut ItemsBlock;
+    list_write_barrier_impl(obj, true);
+    obj
 }
 
 /// Fire the GC write barrier for an Object-strategy list whose `items`
@@ -2138,8 +2344,8 @@ pub fn current_gc_ref(obj: *mut PyObject) -> *mut PyObject {
 /// then `W_ListObject.from_storage_and_strategy`.
 ///
 /// `#[inline(never)]` is load-bearing: rustc otherwise folds this body into
-/// `w_list_new` and the codewriter never mints the graph a BUILD_LIST
-/// descent looks up (`specialize.rs try_walker_orthodox_empty_newlist`).
+/// `w_list_from_list_w` and the codewriter never mints the graph a BUILD_LIST
+/// descent records (`specialize.rs try_walker_orthodox_newlist`).
 /// Same split as `w_range_iter`.
 #[inline(never)]
 pub fn w_list_make_empty() -> PyObjectRef {
@@ -2352,8 +2558,13 @@ pub fn w_list_new(items: Vec<PyObjectRef>) -> PyObjectRef {
     if items.is_empty() {
         return w_list_make_empty();
     }
-    let strategy = list_strategy_for(&items);
-    w_list_new_with_strategy(items, strategy)
+    unsafe {
+        let list_w = alloc_list_items_block_gc(&items);
+        if crate::gc_hook::gc_alloc_failed_pending() && list_w.is_null() {
+            return crate::PY_NULL;
+        }
+        w_list_from_list_w(list_w)
+    }
 }
 
 /// Like `w_list_new` but pins the Object strategy regardless of contents, so
@@ -2523,57 +2734,6 @@ pub fn w_list_new_range(start: i64, step: i64, length: i64) -> PyObjectRef {
     }
 }
 
-/// Build the backing storage a `strategy`-strategy list holding `items` needs,
-/// without installing it anywhere: the typed blocks (empty unless the matching
-/// strategy) first, then the Object-strategy items block.
-///
-/// The caller must have pinned every element of `items` — the unboxing and the
-/// block allocation below can both collect.  The returned block is young; the
-/// caller must pin it across any further allocation before storing it.
-///
-unsafe fn build_list_storage(
-    items: &[PyObjectRef],
-    strategy: ListStrategy,
-) -> (*mut ItemsBlock, usize) {
-    match strategy {
-        ListStrategy::Empty
-        | ListStrategy::Size
-        | ListStrategy::SimpleRange
-        | ListStrategy::Range => (std::ptr::null_mut(), 0),
-        // `CPyListStrategy.init_from_list_w` raises NotImplementedError.
-        ListStrategy::CPy => unreachable!("only `w_list_install_cpy_storage` makes this storage"),
-        ListStrategy::Integer => {
-            IntArray::from_vec(items.iter().map(|&item| plain_int_w(item)).collect()).erase()
-        }
-        ListStrategy::IntOrFloat => IntArray::from_vec(
-            items
-                .iter()
-                .map(|&item| int_or_float_encode_item(item).unwrap())
-                .collect(),
-        )
-        .erase(),
-        ListStrategy::Float => {
-            FloatArray::from_vec(items.iter().map(|&item| w_float_get_value(item)).collect())
-                .erase()
-        }
-        ListStrategy::Bytes => {
-            BytesArray::from_vec(items.iter().map(|&item| w_bytes_block(item)).collect()).erase()
-        }
-        ListStrategy::Ascii => UnicodeArray::from_vec(
-            items
-                .iter()
-                .map(|&item| w_str_storage(item) as *const _)
-                .collect(),
-        )
-        .erase(),
-        // `PyList_New` / `list_new_prealloc`: exact n; empty is cap 0.
-        ListStrategy::Object if items.is_empty() => {
-            (crate::object_array::ll_prebuilt_empty_items_block(), 0)
-        }
-        ListStrategy::Object => (alloc_list_items_block_gc(items), items.len()),
-    }
-}
-
 /// `W_ListObject.from_storage_and_strategy`: a fresh list header over
 /// `items`, whose strategy object is the one that produced it.
 unsafe fn w_list_from_storage_and_strategy(
@@ -2624,59 +2784,39 @@ unsafe fn w_list_from_storage_and_strategy(
 /// Construct a list with an explicitly selected storage strategy.
 ///
 /// An interpreter-internal seam: Python-visible constructors go through
-/// [`w_list_new`], which picks the strategy with [`list_strategy_for`]. The
+/// [`w_list_new`], which picks the strategy with
+/// [`get_strategy_from_list_object`]. The
 /// JIT's strategy tests use this to pin one representation instead of
 /// depending on that inference.
 pub fn w_list_new_with_strategy(items: Vec<PyObjectRef>, strategy: ListStrategy) -> PyObjectRef {
-    // `build_list_storage` unboxes each item the way `strategy` names, so a
-    // strategy narrower than the items support reaches `plain_int_w` /
-    // `w_float_get_value` on the wrong payload. A wider one is always sound —
-    // `Object` keeps the pointers — so this admits every widening the seam
-    // exists to express and only rejects the unboxing that has no payload.
-    debug_assert!(
-        match strategy {
-            ListStrategy::Empty
-            | ListStrategy::Size
-            | ListStrategy::SimpleRange
-            | ListStrategy::Range => items.is_empty(),
-            ListStrategy::Integer => all_ints(&items),
-            ListStrategy::Float => all_floats(&items),
-            ListStrategy::IntOrFloat => all_int_or_float(&items),
-            ListStrategy::Bytes => all_bytes(&items),
-            ListStrategy::Ascii => all_ascii(&items),
-            ListStrategy::Object => true,
-            // Only a list C has a reference to has a storage of this kind.
-            ListStrategy::CPy => false,
-        },
-        "list items do not support the requested storage strategy",
-    );
-    // `gct_fv_gc_malloc` bracket pattern (`framework.py`):
-    // pin every PyObjectRef in `items` before the GC malloc paths
-    // below (`alloc_list_items_block_gc`, the collecting header allocation) so the
-    // shadow stack walker sees them if a collection fires inside the
-    // allocator. The Empty / Integer / Float / Bytes strategies still hold
-    // PyObjectRef pointers in `items` until each element is unboxed
-    // (`plain_int_w`, `w_float_get_value`); pinning all of them at
-    // function entry covers every strategy uniformly.
-    let _roots = crate::gc_roots::push_roots();
-    // Publish every item, then normalize once: sequential `pin_root` would
-    // query after the first write and leave later values invisible to a
-    // collection. Reload the Vec from the slots so `build_list_storage` does
-    // not copy pre-move addresses into the items block.
-    let items_base = crate::gc_roots::pin_roots(&items);
-    let items: Vec<PyObjectRef> = (0..items.len())
-        .map(|i| crate::gc_roots::shadow_stack_get(items_base + i))
-        .collect();
-
-    // rlist.py `LIST = GcStruct(...)`: the list header is an ordinary
-    // movable GC allocation, just like its `GcArray` items block.  Keeping the
-    // header in old-gen would put every short-lived Object-strategy list in
-    // `old_objects_pointing_to_young`; a minor collection must conservatively
-    // trace those old headers and promote their item blocks, so a loop such as
-    // `d = ["0"]` accumulates both allocations until the next major cycle.
+    // Range storage and a sizehint are the caller's to install.
+    if matches!(
+        strategy,
+        ListStrategy::Size | ListStrategy::SimpleRange | ListStrategy::Range
+    ) {
+        debug_assert!(items.is_empty());
+        return unsafe { w_list_from_storage_and_strategy(std::ptr::null_mut(), 0, strategy) };
+    }
     unsafe {
-        let (block, length) = build_list_storage(&items, strategy);
-        w_list_from_storage_and_strategy(block, length, strategy)
+        let list_w = if items.is_empty() {
+            crate::object_array::ll_prebuilt_empty_items_block()
+        } else {
+            alloc_list_items_block_gc(&items)
+        };
+        if crate::gc_hook::gc_alloc_failed_pending() && list_w.is_null() {
+            return crate::PY_NULL;
+        }
+        // `init_from_list_w` unwraps each item the way `strategy` names. A
+        // strategy wider than the items need is sound, a narrower one is not.
+        debug_assert!(
+            items.is_empty()
+                || strategy == ListStrategy::Object
+                || strategy == get_strategy_from_list_object(list_w)
+                || (strategy == ListStrategy::IntOrFloat
+                    && _get_strategy_from_list_object_int_or_float(list_w) == strategy),
+            "list items do not support the requested storage strategy",
+        );
+        w_list_from_storage_and_strategy(init_from_list_w(strategy, list_w), items.len(), strategy)
     }
 }
 
@@ -8806,27 +8946,24 @@ pub unsafe fn w_list_init_items(obj: PyObjectRef, items: Vec<PyObjectRef>) {
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(obj);
-    // `items` is a native Vec: pin it before `list_strategy_for` /
-    // `build_list_storage`, which allocate the replacement block
-    // (`descr_sort`'s `finally` install).
-    let items_base = crate::gc_roots::pin_roots(&items);
-    let n = items.len();
-    let mut live_items = Vec::with_capacity(n);
-    for i in 0..n {
-        live_items.push(crate::gc_roots::shadow_stack_get(items_base + i));
+    let length = items.len();
+    let list_w = if length == 0 {
+        crate::object_array::ll_prebuilt_empty_items_block()
+    } else {
+        alloc_list_items_block_gc(&items)
+    };
+    if crate::gc_hook::gc_alloc_failed_pending() && list_w.is_null() {
+        return;
     }
-    let strategy = list_strategy_for(&live_items);
-    for i in 0..n {
-        live_items[i] = crate::gc_roots::shadow_stack_get(items_base + i);
-    }
-    let (block, length) = build_list_storage(&live_items, strategy);
+    let strategy = get_strategy_from_list_object(list_w);
+    let block = init_from_list_w(strategy, list_w);
     if crate::gc_hook::gc_alloc_failed_pending() {
         return;
     }
     // `w_list_clear` is the twin destructive re-installation and holds the
     // stripe lock across its `install_storage`; a concurrent reader must not
     // see the half-installed state this one writes either.  Take the lock after
-    // the allocating `build_list_storage` so the acquire cannot deadlock behind
+    // the allocating `init_from_list_w` so the acquire cannot deadlock behind
     // a collection, and reload `obj` behind it because a contended acquire
     // blocks through `before_external_block`.
     // The new block needs the same bracket as `obj`: it is young, with no heap
@@ -11543,13 +11680,17 @@ mod tests {
     }
 
     #[test]
-    fn list_strategy_for_iff_uses_loop_unrolling_heuristic() {
+    fn list_w_iff_uses_loop_unrolling_heuristic() {
         // `rlib/jit.py loop_unrolling_heuristic`: empty unrolls; residual
         // `isconstant` is false so a non-empty list does not.
-        assert!(list_strategy_for_iff(&[]));
-        let items = [w_int_new(1), w_int_new(2)];
-        assert!(!list_strategy_for_iff(&items));
-        assert_eq!(list_strategy_for(&items), ListStrategy::Integer);
+        assert!(list_w_iff(
+            crate::object_array::ll_prebuilt_empty_items_block()
+        ));
+        unsafe {
+            let list_w = alloc_list_items_block_gc(&[w_int_new(1), w_int_new(2)]);
+            assert!(!list_w_iff(list_w));
+            assert_eq!(get_strategy_from_list_object(list_w), ListStrategy::Integer);
+        }
     }
 
     #[test]

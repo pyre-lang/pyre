@@ -5022,24 +5022,24 @@ fn expand_look_inside_iff_item(predicate_path: Path, mut func: ItemFn) -> proc_m
     quote! {
         // rlib/jit.py — func = unroll_safe(func)
         #[doc(hidden)]
-        #[allow(non_upper_case_globals)]
+        #[allow(non_snake_case, non_upper_case_globals)]
         #unsafety fn #orig_name(#(#full_params),*) #output {
             #[doc(hidden)]
-            #[allow(non_upper_case_globals)]
+            #[allow(non_snake_case, non_upper_case_globals)]
             const #orig_unroll_marker: bool = true;
             #block
         }
 
         #[doc(hidden)]
-        #[allow(non_upper_case_globals)]
+        #[allow(non_snake_case, non_upper_case_globals)]
         const #orig_unroll_marker: bool = true;
 
         // rlib/jit.py — @dont_look_inside def trampoline(...): return func(...)
         #[doc(hidden)]
-        #[allow(non_upper_case_globals)]
-        #unsafety fn #trampoline_name(#(#full_params),*) #output {
+        #[allow(non_snake_case, non_upper_case_globals)]
+        #vis #unsafety fn #trampoline_name(#(#full_params),*) #output {
             #[doc(hidden)]
-            #[allow(non_upper_case_globals)]
+            #[allow(non_snake_case, non_upper_case_globals)]
             const #trampoline_opaque_marker: bool = false;
             #trampoline_oopspec_markers
             #orig_call
@@ -5048,7 +5048,7 @@ fn expand_look_inside_iff_item(predicate_path: Path, mut func: ItemFn) -> proc_m
         #trampoline_call_target_fn
 
         #[doc(hidden)]
-        #[allow(non_upper_case_globals)]
+        #[allow(non_snake_case, non_upper_case_globals)]
         const #trampoline_opaque_marker: bool = false;
 
         #trampoline_oopspec_sibling
@@ -7158,12 +7158,36 @@ mod tests {
     }
 
     #[test]
+    fn look_inside_iff_orig_of_leading_underscore_name_allows_non_snake_case() {
+        let func = parse_fn("unsafe fn _get_strategy(list_w: i64) -> i64 { list_w }");
+        let predicate: Path = syn::parse_str("list_w_iff").unwrap();
+        let items = parse_expansion_items(expand_look_inside_iff_item(predicate, func));
+        let orig = expansion_fn(&items, "_orig__get_strategy");
+        let trampoline = expansion_fn(&items, "_get_strategy_trampoline");
+        let orig_text = quote!(#orig).to_string();
+        let tramp_text = quote!(#trampoline).to_string();
+        assert!(
+            orig_text.contains("non_snake_case"),
+            "orig of a leading-underscore name must allow non_snake_case, got {orig_text}"
+        );
+        assert!(
+            tramp_text.contains("non_snake_case"),
+            "trampoline of a leading-underscore name must allow non_snake_case, got {tramp_text}"
+        );
+    }
+
+    #[test]
     fn look_inside_iff_trampoline_has_word_abi_for_str_and_nullable_result() {
         let func = parse_fn(
             "pub unsafe fn lookup(entries: *const (), hash: i64, key: &str) -> Option<PyObjectRef> { None }",
         );
         let predicate: Path = syn::parse_str("lookup_iff").unwrap();
         let items = parse_expansion_items(expand_look_inside_iff_item(predicate, func));
+        let trampoline = expansion_fn(&items, "lookup_trampoline");
+        assert!(
+            matches!(trampoline.vis, syn::Visibility::Public(_)),
+            "trampoline visibility must follow the decorated function"
+        );
         let target = expansion_fn(&items, "__majit_call_target_lookup_trampoline");
         assert_eq!(target.sig.inputs.len(), 3);
         for arg in &target.sig.inputs {

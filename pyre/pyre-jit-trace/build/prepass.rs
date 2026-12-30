@@ -869,13 +869,21 @@ fn real_main() {
                     "w_range_iter_step_one_next",
                 ]),
                 // BUILD_LIST residual `newlist_from_array`. The portal never
-                // calls `make_empty_list`, so the descent looks the body up
-                // by this graph key (`specialize.rs
-                // try_walker_orthodox_empty_newlist`).
+                // calls `w_list_from_list_w`, so the descent looks the body
+                // up by this graph key (`specialize.rs
+                // try_walker_orthodox_newlist`). It reaches `w_list_make_empty`.
                 majit_translate::CallPath::from_segments([
                     "pyre_object",
                     "listobject",
-                    "w_list_make_empty",
+                    "w_list_from_list_w",
+                ]),
+                // BUILD_TUPLE residual `newtuple_from_array`. The portal never
+                // calls `wraptuple`, so the descent looks the body up by this
+                // graph key (`specialize.rs try_walker_orthodox_newtuple`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "tupleobject",
+                    "wraptuple",
                 ]),
                 // BUILD_MAP's `inline_call` target (`flatten.rs
                 // inline_call_targets`). `build_map_from_refs` stores through

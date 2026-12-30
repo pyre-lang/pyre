@@ -1629,7 +1629,7 @@ pub fn str_method_split(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     // int-like object (subclass, numpy int, etc.) is accepted.
     let maxsplit = parse_split_maxsplit(maxsplit_arg)?;
     // Every cut allocates over the cuts already made, and a plain `Vec` is not
-    // a root area, so each is pinned as it is produced -- `build_list_storage`
+    // a root area, so each is pinned as it is produced -- `alloc_list_items_block_gc`
     // requires the elements to be pinned before it is handed them.
     let mut parts = pyre_object::gc_roots::RootedItems::new();
     match sep.as_deref() {

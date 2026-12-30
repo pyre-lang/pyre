@@ -3323,7 +3323,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     module_ns_store(roots.get(ns_slot), "argv", argv);
     // sys.warnoptions — each decoded option is freshly allocated and the next
     // decode allocates again, so they are pinned as they arrive
-    // (`build_list_storage`).
+    // (`alloc_list_items_block_gc`).
     {
         let mut warnoptions = pyre_object::gc_roots::RootedItems::new();
         for option in crate::importing::warnoptions() {

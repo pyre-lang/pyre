@@ -737,7 +737,7 @@ pub fn push_roots() -> RootScope {
 /// A plain `Vec<PyObjectRef>` is not a root area, so an element sitting in one
 /// while a later element allocates is unreachable to the collector: old-gen is
 /// mark-sweep, and an element with no heap edge yet is sweepable rather than
-/// merely immobile. `build_list_storage` states the resulting rule for its
+/// merely immobile. `alloc_list_items_block_gc` states the resulting rule for its
 /// callers -- every element must be pinned, and stay pinned across the block
 /// allocation the constructor itself performs.
 ///

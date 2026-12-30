@@ -7521,6 +7521,59 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
                 ) as i64
             }
         }
+        macro_rules! list_block_word {
+            ($name:ident, $target:path) => {
+                extern "C" fn $name(list_w: i64) -> i64 {
+                    majit_ir::icf_identity!(concat!("jit_fnaddr::", stringify!($name)));
+                    unsafe { $target(list_w as *mut pyre_object::object_array::ItemsBlock) as i64 }
+                }
+            };
+        }
+        list_block_word!(
+            w_list_from_list_w_word,
+            pyre_object::listobject::w_list_from_list_w
+        );
+        list_block_word!(
+            get_strategy_from_list_object_int_word,
+            pyre_object::listobject::_get_strategy_from_list_object_int
+        );
+        list_block_word!(
+            get_strategy_from_list_object_float_word,
+            pyre_object::listobject::_get_strategy_from_list_object_float
+        );
+        list_block_word!(
+            get_strategy_from_list_object_bytes_word,
+            pyre_object::listobject::_get_strategy_from_list_object_bytes
+        );
+        list_block_word!(
+            get_strategy_from_list_object_unicode_word,
+            pyre_object::listobject::_get_strategy_from_list_object_unicode
+        );
+        list_block_word!(
+            get_strategy_from_list_object_int_or_float_word,
+            pyre_object::listobject::_get_strategy_from_list_object_int_or_float
+        );
+        list_block_word!(
+            get_strategy_from_list_object_int_trampoline_word,
+            pyre_object::listobject::_get_strategy_from_list_object_int_trampoline
+        );
+        list_block_word!(
+            get_strategy_from_list_object_float_trampoline_word,
+            pyre_object::listobject::_get_strategy_from_list_object_float_trampoline
+        );
+        list_block_word!(
+            get_strategy_from_list_object_bytes_trampoline_word,
+            pyre_object::listobject::_get_strategy_from_list_object_bytes_trampoline
+        );
+        list_block_word!(
+            get_strategy_from_list_object_unicode_trampoline_word,
+            pyre_object::listobject::_get_strategy_from_list_object_unicode_trampoline
+        );
+        list_block_word!(
+            get_strategy_from_list_object_int_or_float_trampoline_word,
+            pyre_object::listobject::_get_strategy_from_list_object_int_or_float_trampoline
+        );
+        list_block_word!(wraptuple_word, pyre_object::tupleobject::wraptuple);
         extern "C" fn ll_extend_float_word(a: i64, b: i64) {
             majit_ir::icf_identity!("jit_fnaddr::ll_extend_float_word");
             unsafe {
@@ -7754,6 +7807,108 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             "pyre_object::listobject::w_list_getitems",
             "pyre_object::w_list_getitems",
             pyre_object::listobject::__majit_call_target_w_list_getitems,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::w_list_from_list_w",
+            "pyre_object::w_list_from_list_w",
+            w_list_from_list_w_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::tupleobject::wraptuple",
+            "pyre_object::wraptuple",
+            wraptuple_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_get_strategy_from_list_object_int",
+            "pyre_object::_get_strategy_from_list_object_int",
+            get_strategy_from_list_object_int_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_get_strategy_from_list_object_int_trampoline",
+            "pyre_object::_get_strategy_from_list_object_int_trampoline",
+            get_strategy_from_list_object_int_trampoline_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_get_strategy_from_list_object_float",
+            "pyre_object::_get_strategy_from_list_object_float",
+            get_strategy_from_list_object_float_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_get_strategy_from_list_object_float_trampoline",
+            "pyre_object::_get_strategy_from_list_object_float_trampoline",
+            get_strategy_from_list_object_float_trampoline_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_get_strategy_from_list_object_bytes",
+            "pyre_object::_get_strategy_from_list_object_bytes",
+            get_strategy_from_list_object_bytes_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_get_strategy_from_list_object_bytes_trampoline",
+            "pyre_object::_get_strategy_from_list_object_bytes_trampoline",
+            get_strategy_from_list_object_bytes_trampoline_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_get_strategy_from_list_object_unicode",
+            "pyre_object::_get_strategy_from_list_object_unicode",
+            get_strategy_from_list_object_unicode_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_get_strategy_from_list_object_unicode_trampoline",
+            "pyre_object::_get_strategy_from_list_object_unicode_trampoline",
+            get_strategy_from_list_object_unicode_trampoline_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_get_strategy_from_list_object_int_or_float",
+            "pyre_object::_get_strategy_from_list_object_int_or_float",
+            get_strategy_from_list_object_int_or_float_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_get_strategy_from_list_object_int_or_float_trampoline",
+            "pyre_object::_get_strategy_from_list_object_int_or_float_trampoline",
+            get_strategy_from_list_object_int_or_float_trampoline_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_init_from_list_w_int",
+            "pyre_object::_init_from_list_w_int",
+            pyre_object::listobject::__majit_call_target__init_from_list_w_int,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_init_from_list_w_int_or_float",
+            "pyre_object::_init_from_list_w_int_or_float",
+            pyre_object::listobject::__majit_call_target__init_from_list_w_int_or_float,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_init_from_list_w_float",
+            "pyre_object::_init_from_list_w_float",
+            pyre_object::listobject::__majit_call_target__init_from_list_w_float,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_init_from_list_w_bytes",
+            "pyre_object::_init_from_list_w_bytes",
+            pyre_object::listobject::__majit_call_target__init_from_list_w_bytes,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::_init_from_list_w_ascii",
+            "pyre_object::_init_from_list_w_ascii",
+            pyre_object::listobject::__majit_call_target__init_from_list_w_ascii,
         );
         cpa1!(
             &mut entries,

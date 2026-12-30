@@ -9393,38 +9393,38 @@ pub extern "C" fn bh_truth_fn(obj: PyObjectRef) -> i64 {
     }
 }
 
-/// BUILD_TUPLE: `space.newtuple(list_w)` (`objspace.py:332` →
-/// `tupleobject.py` wraptuple) consuming a length-prefixed
-/// `GcTypedArray` of refs — the forced `popvalues` list
-/// (`pyframe.py`).  Length travels inside the array (offset-0
-/// prefix), so there is no arity cap.  Allocation-only; the items are
-/// pre-existing heap refs, no user code runs.
+/// BUILD_TUPLE residual: `space.newtuple(list_w)` via `wraptuple`.
+/// The array is the one `popvalues` fills; nothing reads it after this
+/// call. Length 2 copies the two refs out; every other length keeps the
+/// array as `W_TupleObject` storage.
 pub extern "C" fn bh_newtuple_from_array(
     arr: *const pyre_object::object_array::GcTypedArray,
 ) -> PyObjectRef {
-    let len = pyre_object::object_array::gcarray_len(arr);
-    let mut items: Vec<pyre_object::PyObjectRef> = Vec::with_capacity(len);
-    for i in 0..len {
-        items.push(pyre_object::object_array::getarrayitem_ref(arr, i));
+    unsafe {
+        pyre_object::tupleobject::wraptuple(arr as *mut pyre_object::object_array::ItemsBlock)
     }
-    pyre_interpreter::runtime_ops::build_tuple_from_refs(&items)
 }
 
-/// BUILD_LIST arbitrary-arity residual: `space.newlist(items_w)`.  The
-/// arity-`> 3` form of BUILD_LIST that the fixed `build_list_fn` (three
-/// item slots) cannot cover; the items travel inside a length-prefixed
-/// forced array exactly like [`bh_newtuple_from_array`].  Allocation-only
-/// (`build_list_from_refs` = `w_list_new`), so `CallFlavor::Plain` with
-/// no trailing `GuardNoException`.
+// GcTypedArray `{len, items}` and ItemsBlock `{capacity, items}` share a length word at offset 0, then the items.
+const _: () = assert!(
+    pyre_object::object_array::GC_TYPED_ARRAY_LEN_OFFSET
+        == pyre_object::object_array::ITEMS_BLOCK_LEN_OFFSET
+);
+const _: () = assert!(
+    pyre_object::object_array::GC_TYPED_ARRAY_ITEMS_OFFSET
+        == pyre_object::object_array::ITEMS_BLOCK_ITEMS_OFFSET
+);
+/// BUILD_LIST residual: `space.newlist(list_w)` via `w_list_from_list_w`.
+/// The array is the one `popvalues` fills; nothing reads it after this
+/// call, and `ObjectListStrategy` keeps it as the storage.
 pub extern "C" fn bh_newlist_from_array(
     arr: *const pyre_object::object_array::GcTypedArray,
 ) -> PyObjectRef {
-    let len = pyre_object::object_array::gcarray_len(arr);
-    let mut items: Vec<pyre_object::PyObjectRef> = Vec::with_capacity(len);
-    for i in 0..len {
-        items.push(pyre_object::object_array::getarrayitem_ref(arr, i));
+    unsafe {
+        pyre_object::listobject::w_list_from_list_w(
+            arr as *mut pyre_object::object_array::ItemsBlock,
+        )
     }
-    pyre_interpreter::runtime_ops::build_list_from_refs(&items)
 }
 
 /// BUILD_MAP residual — the dict counterpart of [`bh_newtuple_from_array`].

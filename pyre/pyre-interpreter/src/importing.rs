@@ -4408,7 +4408,7 @@ pub(crate) unsafe fn walk_process_import_roots(visitor: &mut dyn FnMut(&mut PyOb
 /// reason: a Rust `String` cannot hold the escape.
 ///
 /// Each decoded argument is freshly allocated and the next decode allocates
-/// again, so they are pinned as they arrive (`build_list_storage`).
+/// again, so they are pinned as they arrive (`alloc_list_items_block_gc`).
 pub fn set_sys_argv(args: &[std::ffi::OsString]) {
     let mut items = pyre_object::gc_roots::RootedItems::new();
     for arg in args {
@@ -5040,7 +5040,7 @@ pub(crate) fn create_sys_path_list() -> PyObjectRef {
     ensure_stdlib_path();
     // Snapshot the paths first so the lock is not held across an allocation,
     // then pin each decoded string as it is produced -- a plain `Vec` is not a
-    // root area (`build_list_storage`).
+    // root area (`alloc_list_items_block_gc`).
     let paths: Vec<std::ffi::OsString> = SYS_PATH
         .lock()
         .iter()

@@ -1101,23 +1101,14 @@ pub enum RuntimeHelperKind {
     /// `bh_newtuple_from_array(array)` — the BUILD_TUPLE array consumer that
     /// `lower_tuple_build_hlop_to_insn` emits after `new_array_clear` +
     /// `setarrayitem_gc`.  The full-body walker recognises this tag to
-    /// virtualize an arity-2 plain-int tuple as a `spec_ii`
-    /// `new_with_vtable` + `value0` / `value1` (mirroring the retired
-    /// trace-side tuple builder), so the backing array build and the field
-    /// reads of a following UNPACK_SEQUENCE DCE to a pure-int loop.
+    /// walk `wraptuple` (`objspace.py newtuple` → `tupleobject.py wraptuple`
+    /// → `makespecialisedtuple2` / `W_TupleObject.__init__`).
     NewtupleFromArray,
     /// `newlist_from_array(array)` — the BUILD_LIST array consumer that
     /// `lower_tuple_build_hlop_to_insn` emits after `new_array_clear` +
     /// `setarrayitem_gc`.  The full-body walker recognises this tag to
-    /// decompose the list into the virtualizable `opimpl_newlist` shape
-    /// (`pyjitpl.py`) — `new_with_vtable` + `new_array` +
-    /// `setarrayitem_gc` + `setfield_gc` — choosing the storage strategy
-    /// from the concrete element shadows the way `w_list_new` /
-    /// `list_strategy_for` does at runtime, so the array build and the
-    /// residual DCE when the list never escapes.  Unlike
-    /// [`RuntimeHelperKind::NewtupleFromArray`], the element boxes are
-    /// recovered from the backing array (const length + per-index element
-    /// shadows) rather than from residual args.
+    /// walk `w_list_from_list_w` (`objspace.py newlist` →
+    /// `listobject.py W_ListObject.__init__`).
     NewlistFromArray,
     /// `bh_build_map_from_array(array)` over the zero-length array BUILD_MAP 0
     /// emits — `space.newdict()` with no `space.setitem` after it

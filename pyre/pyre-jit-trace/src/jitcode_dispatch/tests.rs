@@ -17234,6 +17234,41 @@ fn build_iterators_from_args_jitcode_is_the_descr_new_leaf() {
 }
 
 #[test]
+fn w_list_from_list_w_jitcode_is_the_newlist_leaf() {
+    // `objspace.py newlist` → `listobject.py W_ListObject.__init__`.
+    // BUILD_LIST descends this body (`specialize.rs try_walker_orthodox_newlist`).
+    let list =
+        crate::jitcode_runtime::pathed_jitcode("pyre_object::listobject::w_list_from_list_w")
+            .expect("w_list_from_list_w must be a discovered jitcode");
+    let _body = list
+        .try_body()
+        .expect("w_list_from_list_w body must be assembled");
+    let list_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&list.code)
+        .map(|op| op.opname)
+        .collect();
+    assert_eq!(list.calldescr().arg_classes, "r", "ops={list_ops:?}");
+    assert_eq!(list.calldescr().result_type, 'r', "ops={list_ops:?}");
+    assert!(
+        list_ops.iter().any(|op| *op == "new_with_vtable"),
+        "w_list_from_list_w must record new_with_vtable; ops={list_ops:?}"
+    );
+}
+
+#[test]
+fn wraptuple_jitcode_is_the_newtuple_leaf() {
+    // `objspace.py newtuple` → `tupleobject.py wraptuple`.
+    // BUILD_TUPLE descends this body (`specialize.rs try_walker_orthodox_newtuple`).
+    let tup = crate::jitcode_runtime::pathed_jitcode("pyre_object::tupleobject::wraptuple")
+        .expect("wraptuple must be a discovered jitcode");
+    let _body = tup.try_body().expect("wraptuple body must be assembled");
+    let tup_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&tup.code)
+        .map(|op| op.opname)
+        .collect();
+    assert_eq!(tup.calldescr().arg_classes, "r", "ops={tup_ops:?}");
+    assert_eq!(tup.calldescr().result_type, 'r', "ops={tup_ops:?}");
+}
+
+#[test]
 fn itertools_constructor_jitcodes_are_new_with_vtable() {
     // `interp_itertools.py` `W_TeeChainedListNode.__init__` /
     // `W_TeeIterable.__init__` / `W_GroupByIterator.__init__` have no JIT

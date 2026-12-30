@@ -7451,7 +7451,7 @@ pub fn pyobject_from_constant(constant: &crate::bytecode::ConstantData) -> PyObj
         ConstantData::Tuple { elements } => {
             // The recursion mints an object per element, so the elements
             // already built are pinned across it -- a plain `Vec` is not a
-            // root area (`build_list_storage`).
+            // root area (`alloc_list_items_block_gc`).
             let mut items = pyre_object::gc_roots::RootedItems::new();
             for element in elements {
                 items.push(pyobject_from_constant(element));

@@ -372,10 +372,7 @@ pub fn wraptuple2(w_a: PyObjectRef, w_b: PyObjectRef) -> PyObjectRef {
     //
     // This interception is also the ONLY reason the `_ff` layout has no
     // producer.  `makespecialisedtuple2` below still builds one for a
-    // plain-float pair, and this is its sole non-test caller, so deleting
-    // the branch to restore the upstream shape does not merely change a
-    // tuple's layout — it makes the walker's `ff` specialisation arm live,
-    // which documents itself as unreachable.  Retire them together.
+    // plain-float pair, and this is its sole non-test caller.
     if unsafe { is_plain_float_strict(w_a) && is_plain_float_strict(w_b) } {
         return w_specialised_tuple_oo_new(w_a, w_b);
     }

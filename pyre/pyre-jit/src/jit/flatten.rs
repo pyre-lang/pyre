@@ -5350,12 +5350,11 @@ where
             // `newtuple_from_array` sibling (`Plain`).
             //
             // Tag the residual as the BUILD_LIST helper so the FBW walker can
-            // intercept it and emit the virtualizable decomposed `newlist`
-            // shape (`pyjitpl.py opimpl_newlist`) instead of recording the
-            // opaque CallR.  Inert on the assembler/baseline path (it reads
-            // fn_idx + args, not `runtime_helper`) and on the legacy trait path
-            // (which never emitted this residual); only the FBW intercept keys
-            // on it.
+            // descend `w_list_from_list_w` (`listobject.py W_ListObject.__init__`)
+            // instead of recording the opaque CallR.  Inert on the assembler/
+            // baseline path (it reads fn_idx + args, not `runtime_helper`) and
+            // on the legacy trait path (which never emitted this residual);
+            // only the FBW intercept keys on it.
             Some(build_residual_call_r_r_insn_from_operands(
                 ctx.newlist_from_array_fn_idx,
                 vec![array_operand],
