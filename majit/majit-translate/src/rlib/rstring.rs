@@ -28,8 +28,8 @@ use crate::codewriter::call::{
     effect_malloc_flavor_is_raw, effect_malloc_owner, effect_malloc_raw_flags, effect_malloc_type,
 };
 use crate::flowspace::model::{
-    Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue, Link,
-    SpaceOperation, Variable,
+    Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue,
+    HostObject, Link, SpaceOperation, Variable,
 };
 use crate::flowspace::pygraph::PyGraph;
 use crate::model::{
@@ -103,6 +103,51 @@ pub const TWOWAY_TABLE_SIZE: i64 = 64;
 pub const TWOWAY_TABLE_MASK: i64 = TWOWAY_TABLE_SIZE - 1;
 
 /// `rpython/rlib/rarithmetic.py` `LONG_BIT`, bound as `BLOOM_WIDTH`.
+/// `AbstractStringBuilder.build` of a prebuilt `StringBuilder` or
+/// `UnicodeBuilder`: joins `_l` and keeps the result as its only item.
+pub fn builder_build(builder: &HostObject) -> Result<ConstValue, TyperError> {
+    let error = |what: String| TyperError::message(format!("{builder:?}.build: {what}"));
+    let attr = |name: &str| {
+        builder
+            .instance_get(name)
+            .map_err(|err| error(format!("no attribute {name}: {err:?}")))
+    };
+    let (ConstValue::List(pieces), ConstValue::Int(size)) = (attr("_l")?, attr("_size")?) else {
+        return Err(error("_l is a list and _size an integer".to_string()));
+    };
+    let is_unicode = builder
+        .instance_class()
+        .is_some_and(|class| class.simple_name() == "UnicodeBuilder");
+    let (result, length) = if is_unicode {
+        let mut joined = String::new();
+        for piece in pieces.iter() {
+            let ConstValue::UniStr(piece) = piece else {
+                return Err(error(format!("not a unicode: {piece:?}")));
+            };
+            joined.push_str(piece);
+        }
+        let length = joined.chars().count();
+        (ConstValue::UniStr(joined), length)
+    } else {
+        let mut joined = Vec::new();
+        for piece in pieces.iter() {
+            let ConstValue::ByteStr(piece) = piece else {
+                return Err(error(format!("not a str: {piece:?}")));
+            };
+            joined.extend_from_slice(piece);
+        }
+        let length = joined.len();
+        (ConstValue::ByteStr(joined), length)
+    };
+    if length as i64 != size {
+        return Err(error(format!("{length} characters, but _size is {size}")));
+    }
+    builder
+        .instance_set("_l", ConstValue::List(Arc::new(vec![result.clone()])))
+        .map_err(|err| error(format!("cannot set _l: {err:?}")))?;
+    Ok(result)
+}
+
 fn bloom_width() -> i64 {
     (crate::layout::target_signed_size() * 8) as i64
 }

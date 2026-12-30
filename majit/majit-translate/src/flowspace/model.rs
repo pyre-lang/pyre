@@ -5260,8 +5260,8 @@ impl ConstValue {
             ConstValue::HostObject(_) => Some(true),
             ConstValue::Atom(_) => Some(true),
             ConstValue::SpecTag(_) => Some(true),
-            ConstValue::AddressOffset(_) => Some(true),
-            ConstValue::InheritanceId { .. } => Some(true),
+            // `Symbolic.__nonzero__` (`objectmodel.py`) raises.
+            ConstValue::AddressOffset(_) | ConstValue::InheritanceId { .. } => None,
             ConstValue::Vtable { .. } => Some(true),
             ConstValue::Opaque(_)
             | ConstValue::Repr(_)

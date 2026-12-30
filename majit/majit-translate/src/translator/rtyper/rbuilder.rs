@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::annotator::model::SomeValue;
 use crate::flowspace::model::{ConstValue, Constant, Hlvalue};
 use crate::translator::rtyper::error::TyperError;
-use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+use crate::translator::rtyper::lltypesystem::lltype::{_ptr, LowLevelType};
 use crate::translator::rtyper::rmodel::{RTypeResult, Repr};
 use crate::translator::rtyper::rtyper::{ConvertedTo, HighLevelOp, LowLevelFunction, RPythonTyper};
 
@@ -37,6 +37,10 @@ pub trait AbstractStringBuilderRepr: Repr + Sized {
     fn ll_getlength(&self, rtyper: &RPythonTyper) -> LLFunctionResult;
     fn ll_build(&self, rtyper: &RPythonTyper) -> LLFunctionResult;
     fn ll_bool(&self, rtyper: &RPythonTyper) -> LLFunctionResult;
+
+    /// `ll_obj = self.ll_new(len(s)); self.ll_append(ll_obj, self.convert_to_ll(s))`,
+    /// run at translation time.
+    fn ll_new_with_string(&self, s: &ConstValue) -> Result<_ptr, TyperError>;
 
     fn rtyper_new(&self, hop: &HighLevelOp) -> RTypeResult {
         let v_arg = if hop.nb_args() == 0 {
@@ -143,16 +147,24 @@ pub trait AbstractStringBuilderRepr: Repr + Sized {
         }
     }
 
-    /// `AbstractStringBuilderRepr.convert_const`. A prebuilt builder has no
-    /// host value here, so `None` is the only constant.
+    /// `AbstractStringBuilderRepr.convert_const`.
     fn convert_builder_const(&self, value: &ConstValue) -> Result<Constant, TyperError> {
-        if !matches!(value, ConstValue::None) {
-            return Err(TyperError::message(format!(
-                "{}.convert_const: not a string builder: {value:?}",
-                self.class_name()
-            )));
-        }
-        Ok(self.empty())
+        let builder = match value {
+            ConstValue::None => return Ok(self.empty()),
+            ConstValue::HostObject(builder) => builder,
+            other => {
+                return Err(TyperError::message(format!(
+                    "{}.convert_const: not a string builder: {other:?}",
+                    self.class_name()
+                )));
+            }
+        };
+        let s = crate::rlib::rstring::builder_build(builder)?;
+        let ll_obj = self.ll_new_with_string(&s)?;
+        Ok(Constant::with_concretetype(
+            ConstValue::LLPtr(Box::new(ll_obj)),
+            self.lowleveltype().clone(),
+        ))
     }
 }
 

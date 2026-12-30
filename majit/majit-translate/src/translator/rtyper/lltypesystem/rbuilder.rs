@@ -19,13 +19,14 @@ use crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::llmemory::{itemoffsetof, offsetof, sizeof};
 use crate::translator::rtyper::lltypesystem::lltype::{
-    Array, ForwardReference, LowLevelType, Ptr, PtrTarget, Struct,
+    _ptr, Array, ForwardReference, LowLevelType, LowLevelValue, MallocFlavor, Ptr, PtrTarget,
+    Struct, malloc,
 };
 use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, CWCHARP};
 use crate::translator::rtyper::lltypesystem::rstr::{
     STRPTR, UNICODEPTR, build_ll_mallocstr_helper_graph, copy_contents_helper,
-    copy_raw_to_string_helper, jit_isconstant_intrinsic_funcptr, op_getinteriorarraysize,
-    op_getinteriorfield, op_setinteriorfield, struct_lltype_from_strptr,
+    copy_raw_to_string_helper, jit_isconstant_intrinsic_funcptr, llstr, llunicode,
+    op_getinteriorarraysize, op_getinteriorfield, op_setinteriorfield, struct_lltype_from_strptr,
 };
 use crate::translator::rtyper::rbuilder;
 use crate::translator::rtyper::rlist::emit_debug_assert;
@@ -6409,6 +6410,60 @@ impl BuilderType {
     }
 }
 
+/// The translation-time side of the helpers, for a prebuilt builder.
+impl BuilderType {
+    fn malloc(&self, of: LowLevelType, n: Option<usize>) -> Result<_ptr, TyperError> {
+        malloc(of, n, MallocFlavor::Gc, true).map_err(TyperError::message)
+    }
+
+    /// `convert_to_ll`: `llstr` or `llunicode`, and `len(s)`.
+    fn convert_to_ll(&self, s: &ConstValue) -> Result<(_ptr, usize), TyperError> {
+        let (ll_str, length) = match (&self.char_type, s) {
+            (LowLevelType::Char, ConstValue::ByteStr(s)) => (llstr(s), s.len()),
+            (LowLevelType::UniChar, ConstValue::UniStr(s)) => (llunicode(s), s.chars().count()),
+            _ => {
+                return Err(TyperError::message(format!(
+                    "a {:?} builder holds {s:?}",
+                    self.char_type
+                )));
+            }
+        };
+        Ok((ll_str.map_err(TyperError::message)?, length))
+    }
+
+    /// `ll_new(len(s))` and `ll_append(ll_builder, convert_to_ll(s))`.
+    ///
+    /// `ll_new` clamps the buffer to 1280 characters. A string that fits
+    /// fills the buffer: `convert_to_ll` returns a new string, which is that
+    /// buffer. For a longer one `_ll_append` calls `ll_grow_and_append`,
+    /// whose fast path adds the string as a piece.
+    fn ll_new_with_string(&self, s: &ConstValue) -> Result<_ptr, TyperError> {
+        let (ll_str, size) = self.convert_to_ll(s)?;
+        let ptr = |p: _ptr| LowLevelValue::Ptr(Box::new(p));
+        let signed = |n: usize| LowLevelValue::Signed(n as i64);
+        let set = |p: &mut _ptr, field: &str, value: LowLevelValue| {
+            p.setattr(field, value).map_err(TyperError::message)
+        };
+        let init_size = size.min(1280);
+        let mut ll_builder = self.malloc(self.builder_struct.clone(), None)?;
+        set(&mut ll_builder, "current_end", signed(init_size))?;
+        if size <= init_size {
+            set(&mut ll_builder, "current_buf", ptr(ll_str))?;
+            set(&mut ll_builder, "current_pos", signed(size))?;
+            set(&mut ll_builder, "total_size", signed(init_size))?;
+            return Ok(ll_builder);
+        }
+        let buf = self.malloc(struct_lltype_from_strptr(&self.buf_ptr)?, Some(init_size))?;
+        set(&mut ll_builder, "current_buf", ptr(buf))?;
+        set(&mut ll_builder, "current_pos", signed(0))?;
+        set(&mut ll_builder, "total_size", signed(init_size + size))?;
+        let mut old_piece = self.malloc(struct_lltype_from_strptr(&self.piece_ptr)?, None)?;
+        set(&mut old_piece, "buf", ptr(ll_str))?;
+        set(&mut ll_builder, "extra_pieces", ptr(old_piece))?;
+        Ok(ll_builder)
+    }
+}
+
 /// RPython `class BaseStringBuilderRepr(AbstractStringBuilderRepr)`: the
 /// module-level `ll_*` functions as static methods, and `empty`. The other
 /// attributes are those of the concrete class.
@@ -6512,6 +6567,10 @@ impl<R: BaseStringBuilderRepr> rbuilder::AbstractStringBuilderRepr for R {
 
     fn ll_bool(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
         BaseStringBuilderRepr::ll_bool(self, rtyper)
+    }
+
+    fn ll_new_with_string(&self, s: &ConstValue) -> Result<_ptr, TyperError> {
+        self.builder_type().ll_new_with_string(s)
     }
 }
 
@@ -8598,6 +8657,85 @@ mod tests {
             direct.append_charpsize(&sb, "0123456789abcdefghijklmn");
             assert_eq!(direct.getlength(&sb), 36);
             assert_eq!(direct.built(&sb), "hello world\x000123456789abcdefghijklmn");
+        }
+    }
+
+    /// `test_prebuilt_string_builder` and `test_prebuilt_unicode_builder`,
+    /// and the fields `ll_new` and `ll_append` give a new builder.
+    #[test]
+    fn prebuilt_builder_holds_the_built_string() {
+        use crate::flowspace::model::{ConstValue, HOST_ENV, HostObject};
+        use crate::translator::rtyper::rmodel::Repr;
+
+        let rstring = HOST_ENV.import_module("rpython.rlib.rstring").unwrap();
+        for (name, builder) in [
+            ("StringBuilder", &super::STRINGBUILDER_TYPE),
+            ("UnicodeBuilder", &super::UNICODEBUILDER_TYPE),
+        ] {
+            let direct = Direct::new(builder);
+            let is_str = name == "StringBuilder";
+            let repr: std::sync::Arc<dyn Repr> = if is_str {
+                super::stringbuilder_repr()
+            } else {
+                super::unicodebuilder_repr()
+            };
+            let host_str = |s: &str| match is_str {
+                true => ConstValue::byte_str(s),
+                false => ConstValue::uni_str(s),
+            };
+            for length in [0, 3, 1280, 1281] {
+                let s: String = "abc".chars().cycle().take(length).collect();
+                let host = HostObject::new_instance(rstring.module_get(name).unwrap(), vec![]);
+                let (head, tail) = s.split_at(length / 2);
+                let pieces = vec![host_str(head), host_str(tail)];
+                host.instance_set("_l", ConstValue::List(std::sync::Arc::new(pieces)))
+                    .unwrap();
+                host.instance_set("_size", ConstValue::Int(length as i64))
+                    .unwrap();
+                let value = ConstValue::HostObject(host.clone());
+                let constant = repr.convert_const(&value).expect("a prebuilt builder");
+                assert_eq!(constant.concretetype.as_ref(), Some(repr.lowleveltype()));
+                let ConstValue::LLPtr(prebuilt) = constant.value else {
+                    panic!("expected a pointer, got {:?}", constant.value);
+                };
+                assert_eq!(
+                    host.instance_get("_l"),
+                    Ok(ConstValue::List(std::sync::Arc::new(vec![host_str(&s)])))
+                );
+                let expected = direct.ll_new(length as i64);
+                direct.append(&expected, &s);
+                let LowLevelValue::Ptr(p_expected) = &expected else {
+                    panic!("ll_new returns a pointer");
+                };
+                for field in ["current_pos", "current_end", "total_size"] {
+                    assert_eq!(
+                        prebuilt.getattr(field),
+                        p_expected.getattr(field),
+                        "{name} {length} {field}"
+                    );
+                }
+                let has_piece = |p: &super::_ptr| match p.getattr("extra_pieces") {
+                    Ok(LowLevelValue::Ptr(piece)) => piece.nonzero(),
+                    other => panic!("extra_pieces is a pointer, got {other:?}"),
+                };
+                assert_eq!(has_piece(&prebuilt), has_piece(p_expected));
+                let prebuilt = LowLevelValue::Ptr(prebuilt);
+                assert_eq!(direct.getlength(&prebuilt), length as i64);
+                assert_eq!(direct.built(&prebuilt), s);
+                direct.append_char(&prebuilt, 'z');
+                assert_eq!(direct.built(&prebuilt), format!("{s}z"));
+            }
+            assert!(repr.convert_const(&ConstValue::Int(1)).is_err());
+            // `_size` disagrees with `_l`.
+            let host = HostObject::new_instance(rstring.module_get(name).unwrap(), vec![]);
+            assert!(
+                repr.convert_const(&ConstValue::HostObject(host.clone()))
+                    .is_err()
+            );
+            host.instance_set("_l", ConstValue::List(std::sync::Arc::new(vec![])))
+                .unwrap();
+            host.instance_set("_size", ConstValue::Int(1)).unwrap();
+            assert!(repr.convert_const(&ConstValue::HostObject(host)).is_err());
         }
     }
 

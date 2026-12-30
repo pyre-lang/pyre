@@ -1211,6 +1211,7 @@ impl HLOperation {
             OpKind::Contains => const_contains(&args),
             OpKind::Eq => const_eq(&args),
             OpKind::Ne => const_ne(&args),
+            OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge => const_order(self.kind, &args),
             kind => match constfold_always_raises(kind, &args) {
                 Some(err) => return Err(err),
                 None => Ok(pyfunc(kind, &args)),
@@ -1695,110 +1696,17 @@ pub(crate) fn pyfunc(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
         }),
 
         // comparisons (int / float / str / bool)
-        (OpKind::Lt, [a, b]) => cmp_fold(a, b).map(|o| ConstValue::Bool(o.is_lt())),
-        (OpKind::Le, [a, b]) => cmp_fold(a, b).map(|o| ConstValue::Bool(o.is_le())),
         // `constfold` reports the exception of a comparison that raises.
         (OpKind::Eq, _) => const_eq(args).ok().flatten(),
         (OpKind::Ne, _) => const_ne(args).ok().flatten(),
-        (OpKind::Gt, [a, b]) => cmp_fold(a, b).map(|o| ConstValue::Bool(o.is_gt())),
-        (OpKind::Ge, [a, b]) => cmp_fold(a, b).map(|o| ConstValue::Bool(o.is_ge())),
+        (OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge, _) => {
+            const_order(kind, args).ok().flatten()
+        }
 
         // Unhandled combination — decline the fold, let flowcontext
         // emit a SpaceOperation. This is the strict subset of upstream
         // behaviour that Commit 2 covers.
         _ => None,
-    }
-}
-
-/// Ordering helper for the `Lt / Le / Gt / Ge` fold family. Returns
-/// `None` for cross-type comparisons that RPython would raise on (e.g.
-/// `int < str`) or for NaN float operands.
-///
-/// Mixed numeric (Bool ↔ Int ↔ Float) IS folded — Python 3 admits
-/// `1 < 1.5`, `True < 2`, `1.0 > False` because `bool` is an `int`
-/// subclass and `int`/`float` admit numeric coercion in
-/// `operator.lt` etc. (`PureOperation.constfold` calls `pyfunc`
-/// directly, so the dispatch follows Python's coercion rules).
-pub(crate) fn cmp_fold(a: &ConstValue, b: &ConstValue) -> Option<std::cmp::Ordering> {
-    use ConstValue as C;
-    if let (Some(x), Some(y)) = (integer_numeric(a), integer_numeric(b)) {
-        return Some(x.cmp_numeric(&y));
-    }
-    match (a, b) {
-        (C::Float(x), C::Float(y)) => f64::from_bits(*x).partial_cmp(&f64::from_bits(*y)),
-        (C::ByteStr(x), C::ByteStr(y)) => Some(x.cmp(y)),
-        (C::UniStr(x), C::UniStr(y)) => Some(x.cmp(y)),
-        (C::Float(bits), _) => cmp_rint_float(integer_numeric(b)?, f64::from_bits(*bits))
-            .map(std::cmp::Ordering::reverse),
-        (_, C::Float(bits)) => cmp_rint_float(integer_numeric(a)?, f64::from_bits(*bits)),
-        _ => None,
-    }
-}
-
-/// Exact ordering between an i64 and an f64. Mirrors
-/// `pypy/objspace/std/floatobject.py _compare`'s W_IntObject
-/// branch, which routes through `do_compare_bigint` whenever
-/// `not int_between(-1, i2 >> 48, 1)` — i.e. when the int's magnitude
-/// exceeds the f64 mantissa's exact range.
-///
-/// Algorithm:
-/// 1. NaN: incomparable, return `None`.
-/// 2. `|i| <= 2^53`: i is exactly representable as f64; simple cast
-///    matches Python's coerced compare.
-/// 3. Else: f could be ±inf, an integer-valued f64 outside i64 range,
-///    or a finite non-integer. Compare against `floor(f)` exactly.
-///    Mirrors upstream's `f1 = math.floor(f1); b1 =
-///    rbigint.fromfloat(f1); return b1.lt/le/eq/gt/ge(b2)`.
-fn cmp_int_float_exact(i: i64, f: f64) -> Option<std::cmp::Ordering> {
-    cmp_i128_float_exact(i as i128, f)
-}
-
-fn cmp_i128_float_exact(i: i128, f: f64) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
-    if f.is_nan() {
-        return None;
-    }
-    // Fast path: |i| within f64's exact-int range (mantissa is 53 bits).
-    // `1 << 53` is safe to express as i128 (`< i128::MAX`).
-    const MANTISSA_LIMIT: i128 = 1i128 << 53;
-    if (-MANTISSA_LIMIT..=MANTISSA_LIMIT).contains(&i) {
-        return (i as f64).partial_cmp(&f);
-    }
-    // |i| > 2^53. Casting `i` to f64 would round; instead reason about
-    // f's integer floor and compare against the exact i128.
-    if f.is_infinite() {
-        return Some(if f > 0.0 {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        });
-    }
-    // f is finite. `floor(f)` is integer-valued; if it fits in i128,
-    // compare directly. Else f's magnitude exceeds i128 representation
-    // and the sign decides the outcome.
-    let fl = f.floor();
-    // i128::MIN as f64 is exact (-2^127). i128::MAX as f64 rounds; use
-    // `< (i128::MAX as f64 + 1.0)` as the exclusive upper bound.
-    let lo = i128::MIN as f64;
-    let hi_excl = (i128::MAX as f64) + 1.0;
-    if fl < lo {
-        return Some(Ordering::Greater);
-    }
-    if fl >= hi_excl {
-        return Some(Ordering::Less);
-    }
-    // fl is in i128 range — convert exactly.
-    let fl_int = fl as i128;
-    if fl == f {
-        // f is an integer-valued f64 == fl_int.
-        Some(i.cmp(&fl_int))
-    } else {
-        // f sits strictly between fl_int and fl_int + 1.
-        if i <= fl_int {
-            Some(Ordering::Less)
-        } else {
-            Some(Ordering::Greater)
-        }
     }
 }
 
@@ -1899,50 +1807,30 @@ fn const_integer_type(v: &ConstValue) -> Option<crate::annotator::model::KnownTy
     }
 }
 
+/// `n <=> f`, exactly. `None` for a NaN. As `W_FloatObject._compare`
+/// (`pypy/objspace/std/floatobject.py`): the integer against
+/// `rbigint.fromfloat(math.floor(f))`.
 fn cmp_rint_float(n: crate::rlib::rarithmetic::RIntValue, f: f64) -> Option<std::cmp::Ordering> {
-    match n.as_i128() {
-        Some(i) => match i64::try_from(i) {
-            Ok(v) => cmp_int_float_exact(v, f),
-            Err(_) => cmp_i128_float_exact(i, f),
-        },
-        None => match n {
-            crate::rlib::rarithmetic::RIntValue::Unsigned(u) => cmp_u128_float_exact(u, f),
-            _ => None,
-        },
-    }
-}
-
-fn cmp_u128_float_exact(n: u128, f: f64) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering;
     if f.is_nan() {
         return None;
     }
-    if f < 0.0 {
-        return Some(Ordering::Greater);
-    }
     if f.is_infinite() {
-        return Some(Ordering::Less);
+        return Some(if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
     }
-    const MANTISSA_LIMIT: u128 = 1 << 53;
-    if n <= MANTISSA_LIMIT {
-        return (n as f64).partial_cmp(&f);
-    }
-    let fl = f.floor();
-    if fl < 0.0 {
-        return Some(Ordering::Greater);
-    }
-    let hi = 2.0f64.powi(128);
-    if fl >= hi {
-        return Some(Ordering::Less);
-    }
-    let fl_int = fl as u128;
-    if fl == f {
-        Some(n.cmp(&fl_int))
-    } else if n <= fl_int {
-        Some(Ordering::Less)
+    let floor = f.floor();
+    let floor_int: BigInt = num_traits::FromPrimitive::from_f64(floor)?;
+    // `floor < f` puts `f` above an integer equal to `floor`.
+    let at_floor = if floor < f {
+        Ordering::Less
     } else {
-        Some(Ordering::Greater)
-    }
+        Ordering::Equal
+    };
+    Some(n.to_bigint().cmp(&floor_int).then(at_floor))
 }
 
 fn fold_rint_op(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
@@ -2714,6 +2602,195 @@ fn const_ne(args: &[&ConstValue]) -> PyFuncResult {
     Ok(equal.map(|equal| ConstValue::Bool(!equal)))
 }
 
+/// `operator.lt`, `le`, `gt` or `ge`.
+fn const_order(kind: OpKind, args: &[&ConstValue]) -> PyFuncResult {
+    let [a, b] = args else {
+        return Ok(None);
+    };
+    Ok(known(order_const(kind, a, b))?
+        .flatten()
+        .map(ConstValue::Bool))
+}
+
+/// The answer of the comparison `kind` for `ordering`; `None` is a NaN.
+fn ordered(kind: OpKind, ordering: Option<std::cmp::Ordering>) -> bool {
+    ordering.is_some_and(|ordering| match kind {
+        OpKind::Lt => ordering.is_lt(),
+        OpKind::Le => ordering.is_le(),
+        OpKind::Gt => ordering.is_gt(),
+        OpKind::Ge => ordering.is_ge(),
+        _ => unreachable!("{kind:?} is not an ordering comparison"),
+    })
+}
+
+/// `a < b`, or the comparison `kind`, of the Python 2 host. `Ok(None)` is an
+/// order that depends on the address of an object, or one this port does not
+/// compute.
+fn order_const(kind: OpKind, a: &ConstValue, b: &ConstValue) -> Result<Option<bool>, NoResult> {
+    use ConstValue as C;
+    let known_order = |ordering| Ok(Some(ordered(kind, ordering)));
+    if let (Some(x), Some(y)) = (integer_numeric(a), integer_numeric(b)) {
+        return known_order(Some(x.cmp_numeric(&y)));
+    }
+    let has_method = |v| defines_method(v, &["__lt__", "__le__", "__gt__", "__ge__", "__cmp__"]);
+    if has_method(a) || has_method(b) {
+        return Err(NoResult::UserMethod);
+    }
+    if let Some(result) = lowlevel_order(kind, a, b)? {
+        return Ok(Some(result));
+    }
+    if let (Some(x), Some(y)) = (unicode_code_points(a), unicode_code_points(b)) {
+        return known_order(Some(x.cmp(&y)));
+    }
+    let ascii = |s| decode_ascii(s).map(code_points).map_err(NoResult::Raises);
+    match (a, b) {
+        (C::Float(x), C::Float(y)) => {
+            known_order(f64::from_bits(*x).partial_cmp(&f64::from_bits(*y)))
+        }
+        (C::Float(bits), _) if let Some(n) = integer_numeric(b) => {
+            known_order(cmp_rint_float(n, f64::from_bits(*bits)).map(std::cmp::Ordering::reverse))
+        }
+        (_, C::Float(bits)) if let Some(n) = integer_numeric(a) => {
+            known_order(cmp_rint_float(n, f64::from_bits(*bits)))
+        }
+        (C::ByteStr(x), C::ByteStr(y)) => known_order(Some(x.cmp(y))),
+        (C::ByteStr(s), _) if let Some(u) = unicode_code_points(b) => {
+            known_order(Some(ascii(s)?.cmp(&u)))
+        }
+        (_, C::ByteStr(s)) if let Some(u) = unicode_code_points(a) => {
+            known_order(Some(u.cmp(&ascii(s)?)))
+        }
+        (C::Tuple(xs), C::Tuple(ys)) => sequence_order_const(kind, xs, ys),
+        (C::List(xs), C::List(ys)) => sequence_order_const(kind, xs, ys),
+        // The lengths, then the smallest key with different values, which is
+        // not looked for.
+        (C::Dict(_) | C::ModuleDict(_), C::Dict(_) | C::ModuleDict(_)) => {
+            match dict_len(a).cmp(&dict_len(b)) {
+                std::cmp::Ordering::Equal if a.object_is(b) || dict_eq_const(a, b)? => {
+                    known_order(Some(std::cmp::Ordering::Equal))
+                }
+                std::cmp::Ordering::Equal => Ok(None),
+                ordering => known_order(Some(ordering)),
+            }
+        }
+        _ if a.object_is(b) => known_order(Some(std::cmp::Ordering::Equal)),
+        _ => match (default_order_key(a), default_order_key(b)) {
+            // Two objects of one type are compared by address.
+            (Some(x), Some(y)) if x != y => known_order(Some(x.cmp(&y))),
+            _ => Ok(None),
+        },
+    }
+}
+
+/// The first items that differ decide, else the lengths.
+fn sequence_order_const(
+    kind: OpKind,
+    xs: &[ConstValue],
+    ys: &[ConstValue],
+) -> Result<Option<bool>, NoResult> {
+    check_stack()?;
+    for (x, y) in xs.iter().zip(ys) {
+        if !item_eq_const(x, y)? {
+            return order_const(kind, x, y);
+        }
+    }
+    Ok(Some(ordered(kind, Some(xs.len().cmp(&ys.len())))))
+}
+
+/// What the default comparison of objects of different types reads: `None`
+/// is the smallest object, then the numbers, then the names of the types.
+fn default_order_key(v: &ConstValue) -> Option<(bool, &'static str)> {
+    match v {
+        ConstValue::None => Some((false, "")),
+        v if is_foldable_numeric(v) => Some((true, "")),
+        ConstValue::LLPtr(_) | ConstValue::LLInteriorPtr(_) => Some((true, type_name(v))),
+        v => builtin_type_name(v).map(|name| (true, name)),
+    }
+}
+
+/// `a < b`, or the comparison `kind`, when one of them is a `Symbolic` or a
+/// `fakeaddress`; `None` when neither is. The method of `a`, the reflected
+/// method of `b`, then `__cmp__`.
+fn lowlevel_order(kind: OpKind, a: &ConstValue, b: &ConstValue) -> Result<Option<bool>, NoResult> {
+    use ConstValue as C;
+    let reflected = match kind {
+        OpKind::Lt => OpKind::Gt,
+        OpKind::Le => OpKind::Ge,
+        OpKind::Gt => OpKind::Lt,
+        OpKind::Ge => OpKind::Le,
+        _ => unreachable!("{kind:?} is not an ordering comparison"),
+    };
+    if let Some(result) = lowlevel_order_method(kind, a, b)? {
+        return Ok(Some(result));
+    }
+    if let Some(result) = lowlevel_order_method(reflected, b, a)? {
+        return Ok(Some(result));
+    }
+    let is_symbolic = |v: &ConstValue| matches!(v, C::AddressAsInt(_) | C::AddressOffset(_));
+    let (symbolic, other) = match (is_symbolic(a), is_symbolic(b)) {
+        (true, _) => (a, b),
+        (false, true) => (b, a),
+        (false, false) => return Ok(None),
+    };
+    // `Symbolic.__cmp__` (`rlib/objectmodel.py`).
+    if symbolic.object_is(other) {
+        return Ok(Some(ordered(kind, Some(std::cmp::Ordering::Equal))));
+    }
+    Err(NoResult::Raises(comparing_symbolics(symbolic, other)))
+}
+
+/// `v.__lt__(other)`, or the method of `kind`; `None` when the class of `v`
+/// has no such method.
+fn lowlevel_order_method(
+    kind: OpKind,
+    v: &ConstValue,
+    other: &ConstValue,
+) -> Result<Option<bool>, NoResult> {
+    match (v, kind) {
+        (ConstValue::AddressOffset(_), OpKind::Ge) => offset_ge(v, other).map(Some),
+        (ConstValue::AddressOffset(_), OpKind::Lt) => offset_ge(v, other).map(|ge| Some(!ge)),
+        (ConstValue::LLAddress(_), OpKind::Lt) => address_lt(v, other).map(Some),
+        (ConstValue::LLAddress(_), OpKind::Ge) => address_lt(v, other).map(|lt| Some(!lt)),
+        (ConstValue::LLAddress(_), OpKind::Le | OpKind::Gt) => {
+            let le = eq_const(v, other)? || address_lt(v, other)?;
+            Ok(Some(le == (kind == OpKind::Le)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `AddressOffset.__ge__` (`llmemory.py`): an answer only for the object
+/// itself, and for 0 when the offset is known not to be negative.
+fn offset_ge(v: &ConstValue, other: &ConstValue) -> Result<bool, NoResult> {
+    let ConstValue::AddressOffset(offset) = v else {
+        unreachable!("{v:?} is not an AddressOffset");
+    };
+    if v.object_is(other) || (is_zero_int_like(other) && offset.known_nonneg()) {
+        return Ok(true);
+    }
+    Err(NoResult::Raises(comparing_symbolics(v, other)))
+}
+
+/// `fakeaddress.__lt__` (`llmemory.py`): NULL is the smallest address, and
+/// two others have no order.
+fn address_lt(v: &ConstValue, other: &ConstValue) -> Result<bool, NoResult> {
+    let error = |message: String| Err(NoResult::Raises(format!("TypeError: {message}")));
+    let is_null = |adr: &ConstValue| adr.truthy() == Some(false);
+    if !matches!(other, ConstValue::LLAddress(_)) {
+        return error(format!(
+            "cannot compare fakeaddress and '{}'",
+            type_name(other)
+        ));
+    }
+    if is_null(other) {
+        return Ok(false);
+    }
+    if is_null(v) {
+        return Ok(true);
+    }
+    error("cannot compare non-NULL fakeaddresses with '<'".to_string())
+}
+
 /// What `pyfunc(*args)` does with constants: `Err` is the exception it
 /// raises, `Ok(None)` a result this port does not compute.
 type PyFuncResult = Result<Option<ConstValue>, String>;
@@ -3173,11 +3250,6 @@ fn const_contains(args: &[&ConstValue]) -> PyFuncResult {
 ///   raises `ZeroDivisionError` for both `1 / 0` and `1.0 / 0.0`.
 ///   Mirrors `TrueDiv` registered as `add_operator('truediv', 2,
 ///   pure=True)`.
-/// - **Mixed-type ordering comparison** — upstream Python 3 raises
-///   `TypeError("<' not supported between instances of …")` for
-///   `Lt`/`Le`/`Gt`/`Ge` between mismatched primitive types.
-///   `Eq`/`Ne` are NOT covered: Python 3 returns `False` / `True`
-///   for cross-type identity comparison, never raises.
 ///
 /// Other "always raises" combinations (e.g. `len()` of a non-
 /// iterable, `int()` of a non-numeric str) are intentionally NOT
@@ -3269,15 +3341,6 @@ fn constfold_always_raises(kind: OpKind, args: &[&ConstValue]) -> Option<FlowCon
                     "ZeroDivisionError: division by zero"
                 };
             Some(make_err(reason))
-        }
-        // TypeError on cross-type ordering comparisons. Eq/Ne deliberately
-        // not included — upstream Python 3 returns Bool for those.
-        (OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge, [a, b])
-            if cross_type_ordering(a, b) =>
-        {
-            Some(make_err(
-                "TypeError: ordering comparison not supported between distinct primitive types",
-            ))
         }
         // TypeError / ValueError on shifts. Upstream does not inspect the
         // RHS first; it calls `operator.lshift/rshift(lhs, rhs)` directly
@@ -3377,33 +3440,6 @@ fn shift_type_error(lhs: &ConstValue, rhs: &ConstValue) -> bool {
     }
     (known_non_shift_operand(lhs) || known_non_shift_operand(rhs))
         && !(is_int_like(lhs) && is_int_like(rhs))
-}
-
-/// Helper for [`constfold_always_raises`]: returns `true` when `a`
-/// and `b` are foldable primitives whose Python-3 cross-type
-/// ordering would raise `TypeError` (e.g. `Int <-> UniStr`,
-/// `ByteStr <-> Int`). Same-type, NaN-float, and Eq/Ne paths return
-/// `false` (handled elsewhere or not raise).
-fn cross_type_ordering(a: &ConstValue, b: &ConstValue) -> bool {
-    use ConstValue as C;
-    let kind = |v: &ConstValue| match v {
-        C::Int(_) | C::UInt(_) | C::Int128(_) | C::UInt128(_) | C::Long(_) | C::RInt(_, _, _) => {
-            Some(0)
-        }
-        C::Bool(_) => Some(0), // Python: bool is int — same kind
-        C::Float(_) => Some(1),
-        C::UniStr(_) => Some(2),
-        C::ByteStr(_) => Some(3),
-        _ => None,
-    };
-    match (kind(a), kind(b)) {
-        (Some(ka), Some(kb)) => {
-            // Int<->Float same-numeric kind (Python 3 admits int<->float
-            // ordering); UniStr<->ByteStr distinct (Python 3 raises).
-            (ka, kb) != (0, 1) && (ka, kb) != (1, 0) && ka != kb
-        }
-        _ => false,
-    }
 }
 
 // Dispatcher plumbing (operation.py:66-300 + pairtype.py).  allow-line-citation
@@ -4992,8 +5028,7 @@ mod tests {
         // naive `as f64` cast, which would misclassify `Int(2^53 + 1)
         // == Float(2^53)` as True. Upstream routes through
         // `do_compare_bigint` whenever `not int_between(-1, i2 >> 48,
-        // 1)` (i.e., the int's magnitude is large); we use the same
-        // 53-bit mantissa boundary in `cmp_int_float_exact`.
+        // 1)` (i.e., the int's magnitude is large).
         let big_int = 9007199254740993_i64; // 2^53 + 1
         let exact_2_to_53 = 9007199254740992.0_f64; // 2^53
         let i = ci(big_int);
@@ -5690,17 +5725,11 @@ mod tests {
             fold(OpKind::Le, vec![cs("a"), cs("b")]),
             Some(ConstValue::Bool(true))
         );
-        // cross-type ordering comparison: upstream Python 3 raises
-        // `TypeError("'<' not supported between instances of 'int' and
-        // 'str'")`. `PureOperation.constfold` re-raises as
-        // `FlowingError`. Eq/Ne are deliberately NOT raised — Python
-        // 3 returns Bool for cross-type identity comparison.
-        let op = HLOperation::new(OpKind::Lt, vec![ci(1), cs("a")]);
-        let err = op
-            .constfold()
-            .map_err(flowing)
-            .expect_err("cross-type Lt must raise FlowingError");
-        assert!(err.message.contains("TypeError"), "{}", err.message);
+        // The Python 2 host orders objects of different types.
+        assert_eq!(
+            fold(OpKind::Lt, vec![ci(1), cs("a")]),
+            Some(ConstValue::Bool(true))
+        );
         // Eq/Ne tolerate cross-type — fold returns Bool(false)/Bool(true).
         assert_eq!(
             fold(OpKind::Eq, vec![ci(1), cs("a")]),
@@ -5712,15 +5741,200 @@ mod tests {
         );
     }
 
+    /// The answers of `lt`, `le`, `gt` and `ge` on PyPy 2.7.
+    #[test]
+    fn constfold_ordering_follows_the_python_2_host() {
+        const LESS: [bool; 4] = [true, true, false, false];
+        const EQUAL: [bool; 4] = [false, true, false, true];
+        const GREATER: [bool; 4] = [false, false, true, true];
+        const UNORDERED: [bool; 4] = [false; 4];
+
+        let int = ConstValue::Int;
+        let float = ConstValue::float;
+        let str = |s: &str| ConstValue::byte_str(s);
+        let uni = |s: &str| ConstValue::uni_str(s);
+        let tuple = ConstValue::tuple;
+        let list = |items: Vec<ConstValue>| ConstValue::List(Arc::new(items));
+        let dict = |items: &[(i64, i64)]| {
+            let items = items.iter().map(|&(k, v)| (int(k), int(v)));
+            ConstValue::Dict(Arc::new(items.collect()))
+        };
+        let long = |shift: u32| ConstValue::Long(BigInt::from(1) << shift);
+        let nan = || float(f64::NAN);
+        for (a, b, expected) in [
+            (int(1), str("a"), LESS),
+            (str("a"), int(1), GREATER),
+            (float(1.5), str("a"), LESS),
+            (long(100), str("a"), LESS),
+            (ConstValue::None, int(-1), LESS),
+            (int(0), ConstValue::None, GREATER),
+            (ConstValue::None, ConstValue::None, EQUAL),
+            (ConstValue::None, str(""), LESS),
+            (ConstValue::Bool(true), ConstValue::None, GREATER),
+            (list(vec![int(1)]), tuple(vec![int(1)]), LESS),
+            (tuple(vec![int(1)]), str("a"), GREATER),
+            (dict(&[]), list(vec![]), LESS),
+            (uni("a"), str("b"), LESS),
+            (str("a"), uni("a"), EQUAL),
+            (uni("a"), int(1), GREATER),
+            (uni("a"), tuple(vec![int(1)]), GREATER),
+            (nan(), float(1.0), UNORDERED),
+            (int(1), nan(), UNORDERED),
+            (long(2000), float(f64::INFINITY), LESS),
+            (long(200), float(2f64.powi(200)), EQUAL),
+            (float(2f64.powi(200)), long(199), GREATER),
+            (int(-1), float(-1.5), GREATER),
+            (
+                tuple(vec![int(1), int(2)]),
+                tuple(vec![int(1), int(3)]),
+                LESS,
+            ),
+            (tuple(vec![int(1)]), tuple(vec![int(1), int(0)]), LESS),
+            (
+                tuple(vec![int(1), str("a")]),
+                tuple(vec![int(1), int(2)]),
+                GREATER,
+            ),
+            (tuple(vec![nan()]), tuple(vec![nan()]), EQUAL),
+            (tuple(vec![nan()]), tuple(vec![float(1.0)]), UNORDERED),
+            (list(vec![int(1), int(2)]), list(vec![int(1)]), GREATER),
+            (dict(&[(1, 2)]), dict(&[]), GREATER),
+            (dict(&[(1, 2)]), dict(&[(1, 2)]), EQUAL),
+        ] {
+            assert_order(&a, &b, expected);
+        }
+        let not_ascii = || ConstValue::ByteStr(vec![0xff]);
+        for (a, b) in [
+            (not_ascii(), uni("a")),
+            (uni("a"), not_ascii()),
+            (tuple(vec![not_ascii()]), tuple(vec![uni("a")])),
+        ] {
+            let message = "UnicodeDecodeError: 'ascii' codec can't decode byte 0xff";
+            assert_order_raises(&a, &b, [message; 4]);
+        }
+        let pair = vec![c(not_ascii()), c(uni("a"))];
+        assert_always_raises(OpKind::Lt, pair, "UnicodeDecodeError");
+        let pair = vec![c(tuple(vec![int(2)])), c(tuple(vec![int(1)]))];
+        assert_eq!(fold(OpKind::Ge, pair), Some(ConstValue::Bool(true)));
+        // The smallest key with different values is not looked for.
+        assert_eq!(
+            fold(OpKind::Lt, vec![c(dict(&[(1, 2)])), c(dict(&[(1, 3)]))]),
+            None
+        );
+    }
+
+    const ORDERINGS: [OpKind; 4] = [OpKind::Lt, OpKind::Le, OpKind::Gt, OpKind::Ge];
+
+    fn assert_order(a: &ConstValue, b: &ConstValue, expected: [bool; 4]) {
+        for (kind, expected) in ORDERINGS.into_iter().zip(expected) {
+            let result = const_order(kind, &[a, b]);
+            let expected = Ok(Some(ConstValue::Bool(expected)));
+            assert_eq!(result, expected, "{a:?} {kind:?} {b:?}");
+        }
+    }
+
+    /// An empty message is an operation that does not raise.
+    fn assert_order_raises(a: &ConstValue, b: &ConstValue, expected: [&str; 4]) {
+        for (kind, expected) in ORDERINGS.into_iter().zip(expected) {
+            match const_order(kind, &[a, b]) {
+                Ok(result) => assert_eq!(expected, "", "{a:?} {kind:?} {b:?}: {result:?}"),
+                Err(message) => assert!(
+                    !expected.is_empty() && message.starts_with(expected),
+                    "{a:?} {kind:?} {b:?}: {message}"
+                ),
+            }
+        }
+    }
+
+    /// `AddressOffset`, `AddressAsInt` and `fakeaddress` (`llmemory.py`),
+    /// as on PyPy 2.7. `Constant.foldable` is false for them, so `constfold`
+    /// compares them only as items of a tuple.
+    #[test]
+    fn constfold_ordering_of_symbolics_and_addresses() {
+        use crate::translator::rtyper::lltypesystem::llmemory::{
+            AddressOffset, ItemOffset, cast_ptr_to_adr,
+        };
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelType, MallocFlavor, Struct, malloc,
+        };
+
+        let offset = |repeat| {
+            ConstValue::address_offset(AddressOffset::ItemOffset(ItemOffset {
+                TYPE: LowLevelType::Signed,
+                repeat,
+            }))
+        };
+        let int = ConstValue::Int;
+        let is = |kind, a: &ConstValue, b: &ConstValue| match const_order(kind, &[a, b]) {
+            Ok(Some(ConstValue::Bool(result))) => result,
+            other => panic!("{a:?} {kind:?} {b:?}: {other:?}"),
+        };
+        let symbolic = "TypeError: Symbolics cannot be compared! (";
+        let (positive, negative) = (offset(1), offset(-1));
+        // Only `offset >= 0` and `offset < 0` have an answer.
+        for zero in [int(0), ConstValue::Bool(false)] {
+            assert!(is(OpKind::Ge, &positive, &zero));
+            assert!(!is(OpKind::Lt, &positive, &zero));
+            assert!(is(OpKind::Le, &zero, &positive));
+            assert!(!is(OpKind::Gt, &zero, &positive));
+            assert_order_raises(&positive, &zero, ["", symbolic, symbolic, ""]);
+            assert_order_raises(&zero, &positive, [symbolic, "", "", symbolic]);
+        }
+        assert_order(&positive, &positive, [false, true, false, true]);
+        for other in [int(1), ConstValue::None, ConstValue::byte_str("x")] {
+            assert_order_raises(&positive, &other, [symbolic; 4]);
+            assert_order_raises(&other, &positive, [symbolic; 4]);
+        }
+        assert_order_raises(&negative, &int(0), [symbolic; 4]);
+        assert_order_raises(&positive, &negative, [symbolic; 4]);
+
+        let st = Struct::gc("s", vec![("x".to_string(), LowLevelType::Signed)]);
+        let new = || {
+            let st = LowLevelType::Struct(Box::new(st.clone()));
+            malloc(st, None, MallocFlavor::Gc, true).unwrap()
+        };
+        let (p, q) = (new(), new());
+        let as_int = ConstValue::address_as_int(cast_ptr_to_adr(&p));
+        assert_order(&as_int, &as_int, [false, true, false, true]);
+        assert_order_raises(&as_int, &int(0), [symbolic; 4]);
+        assert_order_raises(&int(0), &as_int, [symbolic; 4]);
+        assert_order_raises(&as_int, &positive, [symbolic; 4]);
+
+        let adr = |p| ConstValue::LLAddress(cast_ptr_to_adr(p));
+        let null = ConstValue::LLAddress(_address::Null);
+        let no_order = "TypeError: cannot compare non-NULL fakeaddresses with '<'";
+        assert_order(&adr(&p), &null, [false, false, true, true]);
+        assert_order(&null, &adr(&p), [true, true, false, false]);
+        assert_order(&null, &null, [false, true, false, true]);
+        assert_order_raises(&adr(&p), &adr(&q), [no_order; 4]);
+        assert_order_raises(&adr(&p), &adr(&p), [no_order, "", "", no_order]);
+        assert!(is(OpKind::Le, &adr(&p), &adr(&p)));
+        assert!(!is(OpKind::Gt, &adr(&p), &adr(&p)));
+        let not_adr = "TypeError: cannot compare fakeaddress and 'int'";
+        assert_order_raises(&adr(&p), &int(0), [not_adr; 4]);
+        assert_order_raises(&int(0), &adr(&p), [not_adr; 4]);
+
+        // A pointer has no ordering methods, so its type name decides.
+        let ptr = |p: &crate::translator::rtyper::lltypesystem::lltype::_ptr| {
+            ConstValue::LLPtr(Box::new(p.clone()))
+        };
+        assert_order(&ptr(&p), &int(0), [false, false, true, true]);
+        assert_order(&ConstValue::None, &ptr(&p), [true, true, false, false]);
+        assert_eq!(const_order(OpKind::Lt, &[&ptr(&p), &ptr(&q)]), Ok(None));
+        let tuple = |v: &ConstValue| ConstValue::tuple(vec![v.clone()]);
+        assert_order(
+            &tuple(&positive),
+            &tuple(&positive),
+            [false, true, false, true],
+        );
+        assert_order_raises(&tuple(&positive), &tuple(&negative), [symbolic; 4]);
+    }
+
     #[test]
     fn constfold_cross_type_numeric_ordering() {
         // upstream `operator.lt` / `operator.gt` / `operator.le` /
         // `operator.ge` over int/float/bool admit numeric coercion:
         // `1 < 1.5`, `True < 2`, `1.0 > False` are all foldable.
-        // Pre-fix `cmp_fold` returned `None` for cross-type pairs,
-        // forcing the runtime to evaluate trivially-foldable ordering
-        // — wasted op + lost FlowingError surface for impossible-
-        // ordering cases.
         // Int < Float.
         assert_eq!(
             fold(OpKind::Lt, vec![ci(1), cf(1.5)]),
@@ -5748,14 +5962,6 @@ mod tests {
             fold(OpKind::Ge, vec![cf(0.0), cb(false)]),
             Some(ConstValue::Bool(true)),
         );
-        // Cross-NON-numeric (Int vs UniStr) still raises FlowingError
-        // via `cross_type_ordering` whitelist (sanity).
-        let op = HLOperation::new(OpKind::Lt, vec![ci(1), cs("a")]);
-        let err = op
-            .constfold()
-            .map_err(flowing)
-            .expect_err("Int < UniStr must raise");
-        assert!(err.message.contains("TypeError"), "{}", err.message);
     }
 
     #[test]

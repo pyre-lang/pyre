@@ -1810,6 +1810,12 @@ impl FlowContext {
 
     fn bool_operand(&mut self, value: Hlvalue) -> Result<Hlvalue, FlowContextError> {
         match value {
+            // `PureOperation.constfold`: a `Symbolic` stays an operand.
+            Hlvalue::Constant(constant)
+                if constant.value.truthy().is_none() && !constant.foldable() =>
+            {
+                self.record_pure_op("bool", vec![Hlvalue::Constant(constant)])
+            }
             Hlvalue::Constant(constant) => Ok(Hlvalue::Constant(Constant::new(ConstValue::Bool(
                 constant.value.truthy().ok_or_else(|| {
                     FlowContextError::Flowing(FlowingError::new(
