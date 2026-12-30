@@ -1468,7 +1468,32 @@ fn identity_cast_operand(
     None
 }
 
-/// Follow `resolve_alias` then identity-cast Calls to the source pointer.
+/// The value an inputarg takes when a single Link enters its block: the
+/// inputarg is then another name of that value. A MIR call ends its block, so
+/// a graph that `join_blocks` has not joined renames a pointer this way
+/// between a barrier and the store after it.
+fn sole_incoming_value(
+    graph: &FunctionGraph,
+    var: &crate::flowspace::model::Variable,
+) -> Option<crate::flowspace::model::Variable> {
+    let (block, slot) = graph.blocks.iter().find_map(|block| {
+        let slot = block.inputargs.iter().position(|arg| arg == var)?;
+        Some((block.id, slot))
+    })?;
+    let mut incoming = graph
+        .blocks
+        .iter()
+        .flat_map(|source| &source.exits)
+        .filter(|link| link.target == block);
+    let link = incoming.next()?;
+    if incoming.next().is_some() {
+        return None;
+    }
+    link.args.get(slot)?.as_variable().cloned()
+}
+
+/// Follow `resolve_alias`, identity-cast Calls and [`sole_incoming_value`] to
+/// the source pointer.
 fn canonical_gc_base(
     graph: &FunctionGraph,
     aliases: &std::collections::HashMap<
@@ -1479,7 +1504,9 @@ fn canonical_gc_base(
 ) -> crate::flowspace::model::Variable {
     let mut cur = resolve_alias(var, aliases);
     for _ in 0..32 {
-        let Some(src) = identity_cast_operand(graph, &cur) else {
+        let Some(src) =
+            identity_cast_operand(graph, &cur).or_else(|| sole_incoming_value(graph, &cur))
+        else {
             break;
         };
         let next = resolve_alias(&src, aliases);
@@ -1746,7 +1773,7 @@ fn gc_write_barrier_guards_store(
 ///
 /// The result becomes `true`: the hook is installed before any compiled
 /// code runs.
-fn drop_guarded_gc_write_barriers(graph: &mut FunctionGraph) {
+pub(crate) fn drop_guarded_gc_write_barriers(graph: &mut FunctionGraph) {
     let aliases = std::collections::HashMap::new();
     let mut drops: Vec<(usize, usize)> = Vec::new();
     for (bi, block) in graph.blocks.iter().enumerate() {
@@ -7262,6 +7289,18 @@ impl<'a> Transformer<'a> {
             OpKind::Call { target, args, .. } if classify_hint_target(target).is_some() => {
                 let kind = classify_hint_target(target).expect("guard checked Some");
                 let label = target.to_string();
+                // A guard takes a Constant operand like a Variable one.
+                if let Some((call, mut const_prefix)) =
+                    self.materialize_const_actuals(op, target, graph)
+                    && let OpKind::Call { args, .. } = &call.kind
+                {
+                    let args = crate::model::call_arg_vars(args);
+                    let rewritten =
+                        self.rewrite_op_hint(&call, kind, &args, &label, graph_name, graph);
+                    if matches!(rewritten, RewriteResult::Replace(_)) {
+                        return prepend_const_prefix(&mut const_prefix, rewritten);
+                    }
+                }
                 let args = crate::model::call_arg_vars(args);
                 self.rewrite_op_hint(op, kind, &args, &label, graph_name, graph)
             }
@@ -9702,15 +9741,7 @@ impl<'a> Transformer<'a> {
             CallTarget::FunctionPath { segments, .. }
                 if segments.last().map(String::as_str) == Some("alloc_zeroed")
         );
-        let owner = match defining_op(graph, &layout).map(|def| &def.kind) {
-            Some(OpKind::New { owner, .. }) => owner.clone(),
-            _ => "alloc::layout::Layout".to_string(),
-        };
-        let (size_var, mut ops) =
-            self.emit_layout_word_getfield(graph, graph_name, &layout, "__pos_0", &owner);
-        let (align_var, align_ops) =
-            self.emit_layout_word_getfield(graph, graph_name, &layout, "__pos_1", &owner);
-        ops.extend(align_ops);
+        let (size_var, align_var, mut ops) = self.emit_layout_words(graph, graph_name, &layout);
         match self
             .rewrite_ll_std_alloc_call(op, graph_name, graph, size_var, align_var, zero, result_ty)
         {
@@ -9720,6 +9751,30 @@ impl<'a> Transformer<'a> {
             }
             other => other,
         }
+    }
+
+    /// The size (`__pos_0`) and align (`__pos_1`) words of a `Layout`, and
+    /// the operations that read them.
+    fn emit_layout_words(
+        &mut self,
+        graph: &mut FunctionGraph,
+        graph_name: &str,
+        layout: &crate::flowspace::model::Variable,
+    ) -> (
+        crate::flowspace::model::Variable,
+        crate::flowspace::model::Variable,
+        Vec<SpaceOperation>,
+    ) {
+        let owner = match defining_op(graph, layout).map(|def| &def.kind) {
+            Some(OpKind::New { owner, .. }) => owner.clone(),
+            _ => "alloc::layout::Layout".to_string(),
+        };
+        let (size_var, mut ops) =
+            self.emit_layout_word_getfield(graph, graph_name, layout, "__pos_0", &owner);
+        let (align_var, align_ops) =
+            self.emit_layout_word_getfield(graph, graph_name, layout, "__pos_1", &owner);
+        ops.extend(align_ops);
+        (size_var, align_var, ops)
     }
 
     fn emit_layout_word_getfield(
@@ -9799,6 +9854,52 @@ impl<'a> Transformer<'a> {
             RewriteResult::Replace(ops) => RewriteResult::Replace(ops),
             RewriteResult::Identity(_) | RewriteResult::Constant(_) | RewriteResult::Keep => {
                 panic!("ll_std_alloc residual of {target} did not rewrite to a direct call")
+            }
+        }
+    }
+
+    /// `std::alloc::dealloc(ptr, layout)`, the free of
+    /// [`Self::rewrite_std_alloc_raw`]'s block: residualize the published
+    /// `ll_std_dealloc` helper with the pointer and both Layout words. Like
+    /// `rewrite_op_free`, the call is `OS_RAW_FREE` and `EF_CANNOT_RAISE`;
+    /// the pointer is the first argument, where the optimizer reads it.
+    fn rewrite_std_dealloc(
+        &mut self,
+        ptr: &crate::flowspace::model::Variable,
+        layout: &crate::flowspace::model::Variable,
+        graph_name: &str,
+        graph: &mut FunctionGraph,
+    ) -> RewriteResult {
+        let ptr = resolve_alias(ptr, &self.aliases);
+        let layout = resolve_alias(layout, &self.aliases);
+        let (size_var, align_var, mut ops) = self.emit_layout_words(graph, graph_name, &layout);
+        let target = CallTarget::function_path(["majit_rlib", "rffi", "ll_std_dealloc"]);
+        let args = [ptr, size_var, align_var];
+        let call = SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(args.to_vec()),
+                result_ty: ValueType::Void,
+            },
+        };
+        match self._handle_oopspec_call(
+            graph,
+            &call,
+            &target,
+            &args,
+            &ValueType::Void,
+            graph_name,
+            OopSpecIndex::RawFree,
+            Some(ExtraEffect::CannotRaise),
+            None,
+        ) {
+            RewriteResult::Replace(residual) => {
+                ops.extend(residual);
+                RewriteResult::Replace(ops)
+            }
+            RewriteResult::Identity(_) | RewriteResult::Constant(_) | RewriteResult::Keep => {
+                panic!("ll_std_dealloc residual did not rewrite to a direct call")
             }
         }
     }
@@ -15999,6 +16100,12 @@ impl<'a> Transformer<'a> {
         if call_target_is_std_alloc_raw(target) && self.callcontrol.is_some() && !args.is_empty() {
             return self.rewrite_std_alloc_raw(op, target, args, result_ty, graph_name, graph);
         }
+        if call_target_is_std_dealloc(target)
+            && self.callcontrol.is_some()
+            && let [ptr, layout] = args
+        {
+            return self.rewrite_std_dealloc(ptr, layout, graph_name, graph);
+        }
         // RPython: guess_call_kind(op) → dispatch to handle_*_call;
         if self.callcontrol.is_some() {
             let kind = self.callcontrol.as_ref().unwrap().guess_call_kind(op);
@@ -16288,10 +16395,8 @@ impl<'a> Transformer<'a> {
                             // materializes a GCREF via
                             // `materialize_const_result`.
                             NormalizedArg::Constant(c) => {
-                                let var = graph.alloc_value_var_with_type(link_arg_concrete_type(
-                                    &LinkArg::from(c.clone()),
-                                ));
-                                prefix.push(materialize_const_result(var.clone(), &c));
+                                let (var, op) = materialize_const_actual(&c, graph);
+                                prefix.extend(op);
                                 eff.push(var);
                             }
                             // `support.py:723 Constant(obj, lltype.Signed)`.
@@ -19010,12 +19115,10 @@ impl<'a> Transformer<'a> {
     /// for each Constant (`optimize_block` renames the result of a folded
     /// `cast_int_to_ptr(PTRTYPE, 0)` to its Constant).
     ///
-    /// `None` when no actual is a Constant. A callee whose graph has one
-    /// formal per actual takes every Constant. So does a function that is
-    /// declared but has no graph (an external one), except for the class root
-    /// `call_args_with_rawrefcount_type_root` appends, a `ByteStr` without a
-    /// concretetype. A Constant of any other callee is the type marker of an
-    /// intrinsic, not an argument.
+    /// `None` when no actual is a Constant, or when the callee's graph has
+    /// another number of formals than the call has actuals. A `ByteStr` without
+    /// a concretetype is the class root an intrinsic call or
+    /// `call_args_with_rawrefcount_type_root` appends, not an argument.
     fn materialize_const_actuals(
         &self,
         op: &SpaceOperation,
@@ -19038,9 +19141,7 @@ impl<'a> Transformer<'a> {
                 || c.concretetype.is_some()
                 || !matches!(c.value, crate::flowspace::model::ConstValue::ByteStr(_))
         };
-        if arity.map_or(target.fun_decl_id().is_none(), |arity| arity != args.len())
-            || !args.iter().any(is_actual)
-        {
+        if arity.is_some_and(|arity| arity != args.len()) || !args.iter().any(is_actual) {
             return None;
         }
         let mut consts = Vec::new();
@@ -19051,20 +19152,8 @@ impl<'a> Transformer<'a> {
             let LinkArg::Const(c) = arg else {
                 continue;
             };
-            let kind = crate::flatten::constant_kind(c);
-            let var = graph.alloc_value_var_with_type(
-                crate::codewriter::type_state::kind_char_to_concrete(kind),
-            );
-            if kind != 'v' {
-                consts.push(materialize_const_result(var.clone(), c));
-            } else if matches!(c.value, crate::flowspace::model::ConstValue::None) {
-                // `rtyper.py` `HighLevelOp.inputarg` converts the Constant
-                // itself: keep it an `s_None` for `convert_void_actual`.
-                *var.annotation.borrow_mut() =
-                    Some(std::rc::Rc::new(crate::annotator::model::SomeValue::None_(
-                        crate::annotator::model::SomeNone::new(),
-                    )));
-            }
+            let (var, op) = materialize_const_actual(c, graph);
+            consts.extend(op);
             *arg = LinkArg::Value(var);
         }
         Some((call, consts))
@@ -19603,21 +19692,24 @@ impl<'a> Transformer<'a> {
                 // jtransform.py:1749 "ignore 'args' and use the original
                 // 'op.args'": the residual call carries the arguments the
                 // call site actually passes, not the oopspec-decoded list.
-                let original_args = match &op.kind {
-                    OpKind::Call { args, .. } => args.clone(),
-                    _ => unreachable!("_handle_jit_call reached on non-Call op"),
+                let (call, mut const_prefix) = self
+                    .materialize_const_actuals(op, target, graph)
+                    .unwrap_or_else(|| (op.clone(), Vec::new()));
+                let OpKind::Call { args, .. } = &call.kind else {
+                    unreachable!("_handle_jit_call reached on non-Call op");
                 };
-                self._handle_oopspec_call(
+                let rewritten = self._handle_oopspec_call(
                     graph,
-                    op,
+                    &call,
                     target,
-                    &crate::model::call_arg_vars(&original_args),
+                    &crate::model::call_arg_vars(args),
                     result_ty,
                     graph_name,
                     OopSpecIndex::NotInTrace,
                     None,
                     None,
-                )
+                );
+                prepend_const_prefix(&mut const_prefix, rewritten)
             }
             // `rlib/jit.py` `_jit_conditional_call` is an llop in upstream
             // (`ConditionalCallEntry.specialize_call` → `jit_conditional_call`),
@@ -22282,6 +22374,29 @@ fn remap_value(
     >,
 ) -> crate::flowspace::model::Variable {
     resolve_alias(value, aliases)
+}
+
+/// The Variable a Constant actual is passed as, and the operation that defines
+/// it. A Void one has none.
+fn materialize_const_actual(
+    c: &crate::flowspace::model::Constant,
+    graph: &mut FunctionGraph,
+) -> (crate::flowspace::model::Variable, Option<SpaceOperation>) {
+    let kind = crate::flatten::constant_kind(c);
+    let var =
+        graph.alloc_value_var_with_type(crate::codewriter::type_state::kind_char_to_concrete(kind));
+    if kind != 'v' {
+        let op = materialize_const_result(var.clone(), c);
+        return (var, Some(op));
+    }
+    if matches!(c.value, crate::flowspace::model::ConstValue::None) {
+        // `rtyper.py` `HighLevelOp.inputarg` converts the Constant itself:
+        // keep it an `s_None` for `convert_void_actual`.
+        *var.annotation.borrow_mut() = Some(std::rc::Rc::new(
+            crate::annotator::model::SomeValue::None_(crate::annotator::model::SomeNone::new()),
+        ));
+    }
+    (var, None)
 }
 
 /// `jtransform_opname::materialize` / `handle_builtin_call`
@@ -25506,6 +25621,21 @@ fn call_target_is_std_alloc_raw(target: &CallTarget) -> bool {
     }
     let n = segments.len();
     n >= 3 && crate::translator::rtyper::cutover::is_std_alloc_raw(&segments[n - 3..])
+}
+
+/// `std::alloc::dealloc` and the `alloc::alloc` re-export, with or without
+/// the crate root (`alloc::dealloc`).
+fn call_target_is_std_dealloc(target: &CallTarget) -> bool {
+    let CallTarget::FunctionPath { segments, .. } = target else {
+        return false;
+    };
+    match segments.as_slice() {
+        [module, leaf] => module == "alloc" && leaf == "dealloc",
+        [.., root, module, leaf] => {
+            (root == "std" || root == "alloc") && module == "alloc" && leaf == "dealloc"
+        }
+        _ => false,
+    }
 }
 
 /// `jtransform.py _rewrite_raw_malloc` + `support.py
@@ -50461,6 +50591,30 @@ mod tests {
         ));
     }
 
+    /// Before `join_blocks` the store's block names the pointer by its own
+    /// inputarg. One incoming Link makes the two names one pointer; with a
+    /// second one the inputarg can be another object and the barrier stays.
+    #[test]
+    fn gc_write_barrier_before_store_through_a_link_renamed_base() {
+        for joined in [false, true] {
+            let mut graph = FunctionGraph::new("wb_link_renamed");
+            let obj = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let other = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let stored = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let entry = graph.startblock;
+            let side = graph.create_block();
+            let (next, inputs) = graph.create_block_with_arg_vars(1);
+            graph.push_op_var(entry, wb_call(&obj, "try_gc_write_barrier_prebuilt"), false);
+            graph.push_op_var(next, wb_store(&inputs[0], &stored), false);
+            graph.set_goto(entry, next, vec![obj]);
+            if joined {
+                graph.set_goto(side, next, vec![other]);
+            }
+            drop_guarded_gc_write_barriers(&mut graph);
+            assert_eq!(graph.blocks[entry.0].operations.len(), usize::from(joined));
+        }
+    }
+
     /// `jtransform.py handle_residual_call` leaves `ConstFnAddr` +
     /// `residual_call` + `-live-` as the last ops of the barrier's block;
     /// the lowered `setfield_gc_r` is the fall-through successor.
@@ -53448,6 +53602,69 @@ mod tests {
                 }),
                 "align is getfield of Layout.__pos_1, ops {ops:?}"
             );
+        }
+    }
+
+    /// `dealloc(ptr, layout)` residualizes the published `ll_std_dealloc`
+    /// helper with the pointer, `Layout.__pos_0` and `Layout.__pos_1`, in
+    /// every spelling of the path. It cannot raise.
+    #[test]
+    fn std_dealloc_residualizes_bound_ll_std_dealloc() {
+        for segments in [
+            &["alloc", "dealloc"][..],
+            &["std", "alloc", "dealloc"][..],
+            &["alloc", "alloc", "dealloc"][..],
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut cc = crate::call::CallControl::new();
+            let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+            let mut graph = FunctionGraph::new("std_dealloc");
+            let ptr = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let layout = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let target = CallTarget::function_path(segments.iter().copied());
+            let args = [ptr.clone(), layout];
+            let op = SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: target.clone(),
+                    args: crate::model::call_args(args.to_vec()),
+                    result_ty: ValueType::Void,
+                },
+            };
+            let RewriteResult::Replace(ops) = transformer.rewrite_op_direct_call(
+                &op,
+                &target,
+                &args,
+                &ValueType::Void,
+                "std_dealloc",
+                &mut graph,
+            ) else {
+                panic!("dealloc must residualize ll_std_dealloc, segments={segments:?}");
+            };
+            let (path, descriptor, args_i) = raw_malloc_residual(&ops);
+            assert!(path.ends_with("ll_std_dealloc"), "got {path}");
+            assert_eq!(
+                descriptor.extra_info.extraeffect,
+                ExtraEffect::CannotRaise,
+                "segments={segments:?}"
+            );
+            assert_eq!(descriptor.extra_info.oopspecindex, OopSpecIndex::RawFree);
+            let [freed, size, align] = args_i else {
+                panic!("dealloc residual takes the pointer and the Layout words, got {args_i:?}");
+            };
+            assert_eq!(freed, &ptr);
+            for (word, name) in [(size, "__pos_0"), (align, "__pos_1")] {
+                assert!(
+                    ops.iter().any(|op| {
+                        op.result.as_ref() == Some(word)
+                            && matches!(
+                                &op.kind,
+                                OpKind::FieldRead { field, .. } if field.name == name
+                            )
+                    }),
+                    "{name} is a getfield of the Layout, ops {ops:?}"
+                );
+            }
         }
     }
 

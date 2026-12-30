@@ -7643,6 +7643,7 @@ pub fn wrap_oserror2(
 ///
 /// The second name is wrapped only inside the first's arm, so a caller that
 /// passes `filename2` alone reports neither — upstream's nesting, kept.
+#[majit_macros::dont_inline]
 pub fn wrap_oserror(
     space: PyObjectRef,
     error: &(dyn std::error::Error + 'static),

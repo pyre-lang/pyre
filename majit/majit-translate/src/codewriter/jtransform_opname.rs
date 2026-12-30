@@ -2595,7 +2595,7 @@ fn emit_getinteriorfield(
         3,
         "jtransform_opname::lower_graph: getinteriorfield needs 3 args"
     );
-    let base = expect_var(&op.args[0]);
+    let base = materialize(out, block, &op.args[0]);
     if var_is_lltype(&base, &STRPTR) {
         let index = materialize(out, block, &op.args[2]);
         let result = expect_var(&op.result);
@@ -2677,7 +2677,7 @@ fn emit_setinteriorfield(
         4,
         "jtransform_opname::lower_graph: setinteriorfield needs 4 args"
     );
-    let base = expect_var(&op.args[0]);
+    let base = materialize(out, block, &op.args[0]);
     if var_is_lltype(&base, &STRPTR) {
         let index = materialize(out, block, &op.args[2]);
         let value = materialize(out, block, &op.args[3]);
@@ -2767,7 +2767,7 @@ fn emit_getinteriorarraysize(
         "chars",
         "jtransform_opname::lower_graph: getinteriorarraysize field is not chars"
     );
-    let base = expect_var(&op.args[0]);
+    let base = materialize(out, block, &op.args[0]);
     let result = expect_var(&op.result);
     if var_is_lltype(&base, &STRPTR) {
         out.push_op_with_result_var(
@@ -8403,6 +8403,59 @@ mod tests {
                 },
             ] => {}
             other => panic!("BYTEARRAY getinteriorarraysize → ArrayLen gc, got {other:?}"),
+        }
+    }
+
+    /// The three interior-field operations take a prebuilt `Ptr(STR)` as their
+    /// base, like any other operand.
+    #[test]
+    fn lower_graph_interior_field_of_a_constant_string() {
+        let ch = || constant_with_lltype(ConstValue::byte_str("x"), LowLevelType::Char);
+        for (name, args, result, expected) in [
+            (
+                "getinteriorfield",
+                vec![strptr_const(), chars_field(), signed_const(1)],
+                LowLevelType::Char,
+                "strgetitem",
+            ),
+            (
+                "setinteriorfield",
+                vec![strptr_const(), chars_field(), signed_const(1), ch()],
+                LowLevelType::Void,
+                "strsetitem",
+            ),
+            (
+                "getinteriorarraysize",
+                vec![strptr_const(), chars_field()],
+                LowLevelType::Signed,
+                "strlen",
+            ),
+        ] {
+            let start = Block::shared(vec![]);
+            let got = variable_with_lltype("got", result);
+            let graph =
+                FlowGraph::with_return_var(name, start.clone(), Hlvalue::Variable(got.clone()));
+            start.borrow_mut().operations.push(SpaceOperation::new(
+                name,
+                args,
+                Hlvalue::Variable(got.clone()),
+            ));
+            close_return(&start, &graph, got);
+            let model = lower_graph(&graph);
+            let ops = &model.block(model.startblock).operations;
+            let text = ops
+                .iter()
+                .find(|op| matches!(&op.kind, OpKind::ConstStr(b) if b == b"hello"))
+                .and_then(|op| op.result.clone());
+            assert!(
+                ops.iter().any(|op| matches!(
+                    &op.kind,
+                    OpKind::LoweredBlackholeOp { opname, args }
+                        if opname == expected
+                            && args.first().and_then(|arg| arg.as_variable()) == text.as_ref()
+                )) && text.is_some(),
+                "{name} of a constant: {ops:?}"
+            );
         }
     }
 

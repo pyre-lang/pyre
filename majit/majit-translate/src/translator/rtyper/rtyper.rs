@@ -20,7 +20,7 @@
 #![allow(private_bounds, private_interfaces)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -978,6 +978,15 @@ impl RPythonTyper {
             .borrow()
             .values()
             .any(|pygraph| GraphKey::of(&pygraph.graph).as_usize() == graph_id)
+    }
+
+    /// The graph ids [`Self::is_lowlevel_helper_graph`] answers true for.
+    pub(crate) fn lowlevel_helper_graph_ids(&self) -> HashSet<usize> {
+        self.lowlevel_helper_graphs
+            .borrow()
+            .values()
+            .map(|pygraph| GraphKey::of(&pygraph.graph).as_usize())
+            .collect()
     }
 
     /// Synthesized helper graphs skip `RPythonTyper.specialize_block`, so

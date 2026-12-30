@@ -13054,6 +13054,10 @@ fn finish_lowered_fun_decl_graph(graph: FunctionGraph, fd: &FunDecl, llbc: &Llbc
         // `bhimpl_inline_call_*` interprets the body.
         graph.func.erased_frame_anchor_abi = true;
     }
+    // The graphs `prejit_optimizations` inlines precede the GC transform,
+    // so they hold no barrier for a store they contain. After inlining, a
+    // constant null argument would hide the store this barrier belongs to.
+    crate::codewriter::jtransform::drop_guarded_gc_write_barriers(&mut graph);
     graph
 }
 

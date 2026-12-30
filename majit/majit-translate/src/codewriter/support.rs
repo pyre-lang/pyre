@@ -1353,8 +1353,16 @@ pub fn decode_builtin_call(
     match &op.kind {
         // `support.py:756-759`: op.opname == 'direct_call' → resolve via fnobj
         OpKind::Call { target, args, .. } => {
-            let args = crate::model::call_arg_vars(args);
-            let args: &[crate::flowspace::model::Variable] = &args;
+            // An untyped `ByteStr` is the class root an intrinsic call appends,
+            // not an argument (`materialize_const_actuals`).
+            let args: Vec<LinkArg> = args
+                .iter()
+                .filter(|arg| {
+                    !matches!(arg, LinkArg::Const(c) if c.concretetype.is_none()
+                        && matches!(c.value, crate::flowspace::model::ConstValue::ByteStr(_)))
+                })
+                .cloned()
+                .collect();
             // `support.py decode_builtin_call fnobj = op.args[0].value._obj` →
             // `:759 get_call_oopspec_opargs(fnobj, opargs)` →
             // `:707 operation_name, args = ll_func.oopspec.split('(', 1)`.
@@ -1389,14 +1397,14 @@ pub fn decode_builtin_call(
                 Some(argnames) if spec.contains('(') => {
                     let argname_refs: Vec<&str> = argnames.iter().map(String::as_str).collect();
                     let (oopspec_name, argtuple) = parse_oopspec(&spec, &argname_refs);
-                    let normalized = normalize_opargs(&argtuple, args);
+                    let normalized = normalize_opargs(&argtuple, &args);
                     (oopspec_name, normalized)
                 }
                 _ => {
                     // `support.py decode_builtin_call opargs = op.args[1:]`: pyre's
                     // `OpKind::Call::args` already excludes the funcptr
                     // so the positional args flow through directly,
-                    // wrapped as `Pass(Variable)` for the uniform return
+                    // wrapped as `NormalizedArg` for the uniform return
                     // shape — matches `normalize_opargs()`'s pass-through
                     // behaviour when no argnames metadata exists.
                     //
@@ -1406,10 +1414,7 @@ pub fn decode_builtin_call(
                     // empty argtuple, so leftover `oopspec_argnames` must not
                     // take this arm.
                     let oopspec_name = spec.split('(').next().unwrap_or(&spec).trim().to_string();
-                    let opargs: Vec<NormalizedArg> = args
-                        .iter()
-                        .map(|var| NormalizedArg::Pass(var.clone()))
-                        .collect();
+                    let opargs = args.iter().map(NormalizedArg::from).collect();
                     (oopspec_name, opargs)
                 }
             }
@@ -1499,13 +1504,7 @@ pub fn gc_identity_helper_graph(
 /// ConstFloat (those arms are `normalize_opargs` literal injections).
 fn spaceop_args_as_normalized(op: &SpaceOperation) -> Vec<NormalizedArg> {
     match &op.kind {
-        OpKind::LoweredBlackholeOp { args, .. } => args
-            .iter()
-            .map(|arg| match arg {
-                LinkArg::Value(var) => NormalizedArg::Pass(var.clone()),
-                LinkArg::Const(c) => NormalizedArg::Constant((**c).clone()),
-            })
-            .collect(),
+        OpKind::LoweredBlackholeOp { args, .. } => args.iter().map(NormalizedArg::from).collect(),
         other => panic!(
             "get_identityhash_oopspec/get_gcid_oopspec: expected LoweredBlackholeOp, got {other:?}"
         ),
@@ -1569,6 +1568,16 @@ pub enum NormalizedArg {
     /// — caller materialises an `OpKind::ConstFloat(bits)` op
     /// carrying this value (`bits` is the f64 bit pattern).
     ConstFloat(u64),
+}
+
+/// An element of `op.args` as it is.
+impl From<&LinkArg> for NormalizedArg {
+    fn from(arg: &LinkArg) -> Self {
+        match arg {
+            LinkArg::Value(var) => Self::Pass(var.clone()),
+            LinkArg::Const(c) => Self::Constant((**c).clone()),
+        }
+    }
 }
 
 /// `support.py parse_oopspec(fnobj)` — pure-function port.
@@ -1736,14 +1745,14 @@ fn parse_literal_slot(
 /// access at the residual-call callsite, not here).
 pub fn normalize_opargs(
     argtuple: &[NormalizeSlot],
-    opargs: &[crate::flowspace::model::Variable],
+    opargs: &[crate::model::LinkArg],
 ) -> Vec<NormalizedArg> {
     argtuple
         .iter()
         .map(|slot| match slot {
             // `support.py if isinstance(obj, Index):
             //                        result.append(opargs[obj.n])`
-            NormalizeSlot::Index(n) => NormalizedArg::Pass(opargs[*n].clone()),
+            NormalizeSlot::Index(n) => NormalizedArg::from(&opargs[*n]),
             // `support.py else: result.append(Constant(obj, lltype.typeOf(obj)))`
             // — one branch per lltype Constant flavour.
             NormalizeSlot::ConstInt(v) => NormalizedArg::ConstInt(*v),
@@ -2888,12 +2897,34 @@ mod tests {
         let v0 = crate::flowspace::model::Variable::new();
         let v1 = crate::flowspace::model::Variable::new();
         let opargs = vec![v0.clone(), v1.clone()];
-        let normalized = super::normalize_opargs(&argtuple, &opargs);
+        let normalized = super::normalize_opargs(&argtuple, &crate::model::call_args(opargs));
         assert_eq!(
             normalized,
             vec![
                 super::NormalizedArg::Pass(v0),
                 super::NormalizedArg::Pass(v1),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_opargs_keeps_a_constant_actual_in_its_slot() {
+        use crate::flowspace::model::{ConstValue, Constant, Variable};
+        let argtuple = [1, 0].map(super::NormalizeSlot::Index);
+        let var = Variable::new();
+        let null = Constant::with_concretetype(
+            ConstValue::Int(0),
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
+        );
+        let opargs = [
+            super::LinkArg::from(null.clone()),
+            super::LinkArg::Value(var.clone()),
+        ];
+        assert_eq!(
+            super::normalize_opargs(&argtuple, &opargs),
+            [
+                super::NormalizedArg::Pass(var),
+                super::NormalizedArg::Constant(null),
             ]
         );
     }
@@ -2910,7 +2941,7 @@ mod tests {
         let v100 = crate::flowspace::model::Variable::new();
         let v200 = crate::flowspace::model::Variable::new();
         let opargs = vec![v100.clone(), v200.clone()];
-        let normalized = super::normalize_opargs(&argtuple, &opargs);
+        let normalized = super::normalize_opargs(&argtuple, &crate::model::call_args(opargs));
         assert_eq!(
             normalized,
             vec![
@@ -3099,7 +3130,7 @@ mod tests {
         ];
         let v7 = crate::flowspace::model::Variable::new();
         let opargs = vec![v7.clone()];
-        let normalized = super::normalize_opargs(&argtuple, &opargs);
+        let normalized = super::normalize_opargs(&argtuple, &crate::model::call_args(opargs));
         assert_eq!(
             normalized,
             vec![

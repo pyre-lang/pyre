@@ -2653,6 +2653,34 @@ mod tests {
         Register::new(kind, index)
     }
 
+    /// A `-live-` intern of a fresh `Assembler` replaces the process-wide
+    /// tables. Other tests decode build-time offsets against them, so such a
+    /// fixture gives the liveness it found and the build-time `insns` back.
+    struct RestorePublishedLiveness {
+        all_liveness: Vec<u8>,
+        num_liveness_ops: usize,
+    }
+
+    impl RestorePublishedLiveness {
+        fn new() -> Self {
+            Self {
+                all_liveness: pyre_jit_trace::assembler::all_liveness_snapshot(),
+                num_liveness_ops: pyre_jit_trace::assembler::num_liveness_ops(),
+            }
+        }
+    }
+
+    impl Drop for RestorePublishedLiveness {
+        fn drop(&mut self) {
+            pyre_jit_trace::assembler::publish_state(
+                pyre_jit_trace::jitcode_runtime::insns_opname_to_byte(),
+                &self.all_liveness,
+                self.all_liveness.len(),
+                self.num_liveness_ops,
+            );
+        }
+    }
+
     #[test]
     fn assemble_empty_ssarepr_produces_valid_jitcode() {
         let _test_gil = crate::TestGilGuard::acquire();
@@ -2750,6 +2778,7 @@ mod tests {
     #[test]
     fn encode_liveness_dedups_same_registers_in_different_operand_order() {
         let _test_gil = crate::TestGilGuard::acquire();
+        let _published = RestorePublishedLiveness::new();
         // `assembler.py` `_encode_liveness` keys on frozenset. Two `-live-`
         // insns that list the same registers in different operand order
         // must share one record; VecSet insertion order must not mint a
@@ -2789,6 +2818,7 @@ mod tests {
     #[test]
     fn assemble_records_insn_positions_and_liveness() {
         let _test_gil = crate::TestGilGuard::acquire();
+        let _published = RestorePublishedLiveness::new();
         let mut ssarepr = SSARepr::new("live");
         ssarepr
             .insns
@@ -2823,6 +2853,7 @@ mod tests {
     #[test]
     fn assemble_accumulates_used_wellknown_insns() {
         let _test_gil = crate::TestGilGuard::acquire();
+        let _published = RestorePublishedLiveness::new();
         let mut assembler = Assembler::new();
 
         let mut first = SSARepr::new("first");

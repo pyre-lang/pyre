@@ -4381,6 +4381,7 @@ pub(crate) fn walk_audit_hooks_gc(visitor: &mut dyn FnMut(&mut pyre_object::PyOb
 }
 
 /// `vm.py AuditHolder.trigger_audit_events`.
+#[majit_macros::dont_inline]
 fn trigger_audit_events(
     holder: &AuditHolder,
     w_event: pyre_object::PyObjectRef,

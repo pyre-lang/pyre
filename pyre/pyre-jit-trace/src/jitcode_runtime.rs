@@ -6822,12 +6822,13 @@ mod tests {
             .filter(|op| op.opname.starts_with("inline_call"))
             .filter_map(|op| call_op_callee_name(&caller.code, &op, None))
             .collect();
-        assert!(callees.iter().any(|name| name.starts_with("get_w_globals")));
-        assert!(
-            callees
-                .iter()
-                .all(|name| !name.starts_with("load_global_value"))
-        );
+        assert!(!callees.is_empty());
+        for inlined in ["load_global_value", "get_w_globals"] {
+            assert!(
+                callees.iter().all(|name| !name.starts_with(inlined)),
+                "{inlined} stayed a call: {callees:?}"
+            );
+        }
     }
 
     #[test]

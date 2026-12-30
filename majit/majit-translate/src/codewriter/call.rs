@@ -16623,7 +16623,7 @@ impl CallControl {
         // those requests cannot call `CallControl.get_jitcode` at runtime.
         // Keep their marked entry bodies, as for the helper seeds above,
         // while still splicing every translated direct caller normally.
-        let mut inline_entries: Vec<_> = self
+        let inline_entries: Vec<_> = self
             .candidate_graphs
             .iter()
             .filter(|path| {
@@ -16635,25 +16635,36 @@ impl CallControl {
                             .any(|hint| hint == "always_inline" || hint == "always_inline_try")
                 })
             })
+            .cloned()
+            .collect();
+        self.grab_bound_entry_jitcodes(&inline_entries);
+    }
+
+    /// Allocate the JitCode of each of `paths` that the bound-address registry
+    /// names. Inlining may leave such a graph without a direct caller, while
+    /// the runtime still asks for its body by address.
+    pub(crate) fn grab_bound_entry_jitcodes(&mut self, paths: &[CallPath]) {
+        let bound: HashSet<String> = self
+            .function_fnaddrs
+            .keys()
+            .map(CallPath::canonical_key)
+            .collect();
+        let mut entries: Vec<_> = paths
+            .iter()
             .filter(|path| {
                 self.function_graphs.alias_paths(path).iter().any(|alias| {
                     let origin = access_directly_origin_path(alias);
                     let origin = origin.as_ref().unwrap_or(alias);
-                    let key = origin.canonical_key();
                     // `getfunctionptr(graph)` names the same funcobj
                     // whether an impl owner is one segment or the host
                     // registry has split its embedded path separators.
-                    self.has_function_fnaddr(origin)
-                        || self
-                            .function_fnaddrs
-                            .keys()
-                            .any(|bound| bound.canonical_key() == key)
+                    self.has_function_fnaddr(origin) || bound.contains(&origin.canonical_key())
                 })
             })
             .cloned()
             .collect();
-        inline_entries.sort_by_key(CallPath::display_name);
-        for path in inline_entries {
+        entries.sort_by_key(CallPath::display_name);
+        for path in entries {
             self.get_jitcode(&path);
         }
     }
@@ -39738,11 +39749,13 @@ mod tests {
     }
 
     /// `context_load_cert_chain(ctx, None)`: an external function has no
-    /// graph, and the null data word of its `None` is still an argument. The
-    /// class root `call_args_with_rawrefcount_type_root` appends is not one,
-    /// and neither is the type marker of an intrinsic.
+    /// graph, and the null data word of its `None` is still an argument, also
+    /// when the target carries no declaration id (`make_three_lists` lists every
+    /// operand that is not Void). The class root
+    /// `call_args_with_rawrefcount_type_root` or an intrinsic call appends is
+    /// not one.
     #[test]
-    fn residual_call_of_a_declared_function_keeps_its_constant_actuals() {
+    fn residual_call_of_a_function_without_a_graph_keeps_its_constant_actuals() {
         use crate::model::{ConcreteType, LinkArg};
         use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, nullptr};
         use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
@@ -39754,7 +39767,9 @@ mod tests {
             ConstValue::LLPtr(Box::new(nullptr(charp.TO.clone().into()).unwrap())),
             (*CCHARP).clone(),
         ));
-        let declared = CallTarget::function_path(["external"]).with_fun_decl_id(7);
+        let undeclared = CallTarget::function_path(["external"]);
+        let declared = undeclared.clone().with_fun_decl_id(7);
+        let root = || LinkArg::from(ConstValue::byte_str("Root"));
         let null = || {
             LinkArg::from(crate::flowspace::model::Constant::with_concretetype(
                 ConstValue::Int(0),
@@ -39764,8 +39779,9 @@ mod tests {
         for (target, constant, words) in [
             (declared.clone(), null(), 2),
             (declared.clone(), nullptr, 2),
-            (declared, LinkArg::from(ConstValue::byte_str("Root")), 1),
-            (CallTarget::function_path(["intrinsic"]), null(), 1),
+            (declared, root(), 1),
+            (undeclared.clone(), null(), 2),
+            (undeclared, root(), 1),
         ] {
             let mut cc = CallControl::new();
             let mut caller = FunctionGraph::new("caller");

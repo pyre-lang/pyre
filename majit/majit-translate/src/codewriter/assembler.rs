@@ -4831,6 +4831,23 @@ impl AssemblerEncode for Assembler {
         state: &mut AssemblyState,
         callcontrol: Option<&CallControl>,
     ) -> u8 {
+        // `assembler.py emit_const` pools a ref by
+        // `cast_opaque_ptr(GCREF, value)._obj.container`, so a constant that
+        // already is a GCREF names the object it hides.
+        let container;
+        let value = match value {
+            ConstValue::LLPtr(ptr)
+                if ptr.nonzero()
+                    && let Ok(Some(normalized)) =
+                        crate::translator::rtyper::lltypesystem::lltype::normalizeptr(
+                            ptr, true,
+                        ) =>
+            {
+                container = ConstValue::LLPtr(Box::new(normalized));
+                &container
+            }
+            _ => value,
+        };
         // A prebuilt `Ptr(STR)` constant cannot be baked as a runtime
         // address: the translator runs in a separate build-script process,
         // so the `_ptr` target is process-local garbage at runtime.  Record
@@ -15594,6 +15611,26 @@ mod tests {
             llptr_same_container(state.str_const_live[1].as_ref().unwrap(), &p2),
             "assembly retains the second container"
         );
+    }
+
+    #[test]
+    fn emit_const_r_pools_a_gcref_with_the_object_it_hides() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            GCREF, LowLevelType, cast_opaque_ptr,
+        };
+        use crate::translator::rtyper::lltypesystem::rstr::llstr;
+        let LowLevelType::Ptr(gcref) = &*GCREF else {
+            unreachable!()
+        };
+        let typed = llstr(b"hello").expect("llstr");
+        let hidden = cast_opaque_ptr(gcref, &typed).expect("cast to GCREF");
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        let slots = [hidden, typed]
+            .map(|p| asm.emit_const_r(&ConstValue::LLPtr(Box::new(p)), &mut state, None));
+        assert_eq!(slots[0], slots[1]);
+        assert_eq!(state.str_consts.len(), 1);
+        assert_eq!(state.str_consts[0].bytes, b"hello".to_vec());
     }
 
     #[test]

@@ -4485,58 +4485,48 @@ fn same_named_gc_store_write_barrier_elsewhere_keeps_its_call() {
     );
 }
 
+/// The leaves of the `gc_hook` barrier calls left in `graph`, and whether it
+/// stores the field `name`.
+fn barrier_leaves_and_field_store(graph: &FunctionGraph, name: &str) -> (Vec<String>, bool) {
+    let barriers = graph_call_leaves(graph)
+        .into_iter()
+        .filter(|leaf| leaf.starts_with("try_gc_write_barrier"))
+        .collect();
+    let stores = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(&op.kind, crate::model::OpKind::FieldWrite { field, .. } if field.name == name)
+        });
+    (barriers, stores)
+}
+
 /// `write_cell`'s in-place `ObjectMutableCell` arm is
-/// `try_gc_write_barrier_prebuilt(cell); cell.w_value = w_value`. It does
-/// not call `try_gc_owns_object` itself. jtransform
-/// `drop_guarded_gc_write_barriers` drops that `gc_hook` barrier
-/// when the store follows, so rewrite can put `COND_CALL_GC_WB` on
-/// the `setfield_gc`.
+/// `try_gc_write_barrier_prebuilt(cell); cell.w_value = w_value`. The barrier
+/// belongs to that store, so the graph holds the setfield alone and rewrite
+/// puts `COND_CALL_GC_WB` on it. It does not call `try_gc_owns_object`.
 #[test]
-fn write_cell_calls_try_gc_write_barrier_prebuilt_before_w_value_setfield() {
-    use crate::model::{CallTarget, OpKind};
+fn write_cell_graph_holds_the_w_value_setfield_without_its_barrier() {
     let graph = lower_object_fn("pyre_object::celldict::write_cell");
     assert!(
         !calls_leaf(&graph, "try_gc_owns_object"),
         "write_cell still calls try_gc_owns_object"
     );
-    let is_barrier = |kind: &OpKind| {
-        matches!(
-            kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|s| s == "try_gc_write_barrier_prebuilt")
-        )
-    };
-    let is_store =
-        |kind: &OpKind| matches!(kind, OpKind::FieldWrite { field, .. } if field.name == "w_value");
-    let mut barrier_before_store = false;
-    for block in &graph.blocks {
-        let mut saw_barrier = false;
-        for op in &block.operations {
-            if is_barrier(&op.kind) {
-                saw_barrier = true;
-            }
-            if saw_barrier && is_store(&op.kind) {
-                barrier_before_store = true;
-            }
-        }
-        if saw_barrier {
-            for succ in graph.successors(block.id) {
-                if graph.blocks[succ.0]
-                    .operations
-                    .iter()
-                    .any(|op| is_store(&op.kind))
-                {
-                    barrier_before_store = true;
-                }
-            }
-        }
-    }
-    assert!(
-        barrier_before_store,
-        "write_cell's try_gc_write_barrier_prebuilt does not precede the w_value setfield"
-    );
+    let (barriers, stores) = barrier_leaves_and_field_store(&graph, "w_value");
+    assert!(stores, "w_value setfield\n{}", graph.dump());
+    assert!(barriers.is_empty(), "{barriers:?}\n{}", graph.dump());
+}
+
+/// `w_list_iter_set_seq` stores, then barriers. A caller that passes a null
+/// `seq` inlines this graph; the barrier is gone before the constant could
+/// hide which store it belongs to.
+#[test]
+fn list_iter_set_seq_graph_holds_the_seq_setfield_without_its_barrier() {
+    let graph = lower_object_fn("pyre_object::iterobject::w_list_iter_set_seq");
+    let (barriers, stores) = barrier_leaves_and_field_store(&graph, "seq");
+    assert!(stores, "seq setfield\n{}", graph.dump());
+    assert!(barriers.is_empty(), "{barriers:?}\n{}", graph.dump());
 }
 
 /// `ll_list_obj_capacity` is `len(l.items)` (`rlist.py`

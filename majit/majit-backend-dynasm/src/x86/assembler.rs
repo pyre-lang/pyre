@@ -7480,14 +7480,13 @@ impl<'a> Assembler386<'a> {
         };
 
         // Two caller-save registers the call's own operands do not occupy, so
-        // the slow path still finds its arglocs where regalloc left them.
-        let fn_loc = arglocs.get(func_index).copied();
-        let source_regs = [fn_loc.and_then(|loc| loc.as_reg()), cell_loc.as_reg()];
+        // the slow path still finds its arglocs where regalloc left them. The
+        // cell can be followed by the size words of its allocation.
+        let source_regs = arglocs[func_index..].iter().filter_map(|loc| loc.as_reg());
         let mut picked = Vec::new();
         for &reg in crate::x86::regalloc::SAVE_AROUND_CALL_CORE_REGS {
             if source_regs
-                .iter()
-                .flatten()
+                .clone()
                 .any(|source| source.is_core_reg() && source.value == reg.value)
             {
                 continue;

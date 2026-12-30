@@ -94,16 +94,23 @@ fn paused_caller_image_mutation_invalidates_its_parent_memo() {
 fn helper_pause_defers_liveness_capture_and_does_not_clear_the_live_call_result() {
     use majit_metainterp::recorder::SnapshotFrameSource;
     let _test_gil = crate::TestGilGuard::acquire();
-    let body = named_jitcode("w_module_dict_is_object_strategy").expect("strategy helper");
-    let pjc = crate::state::pyjitcode_for_jitcode_index(body.index() as i32).unwrap();
-    let call = pjc
-        .decoded_ops()
+    // Any helper that keeps a call with a live marker behind it. Which ones do
+    // is decided by the inliner.
+    let (body, pjc, call_pc) = crate::jitcode_runtime::all_jitcodes()
         .iter()
-        .find(|op| {
-            op.opname.starts_with("inline_call")
-                && super::resume_snapshot::helper_parent_call_live(&pjc, op.pc).is_some()
+        .find_map(|body| {
+            let pjc = crate::state::pyjitcode_for_jitcode_index(body.index() as i32)?;
+            let call_pc = pjc
+                .decoded_ops()
+                .iter()
+                .find(|op| {
+                    op.opname.starts_with("inline_call")
+                        && super::resume_snapshot::helper_parent_call_live(&pjc, op.pc).is_some()
+                })?
+                .pc;
+            Some((body.clone(), pjc, call_pc))
         })
-        .unwrap();
+        .expect("a helper with an inline call");
     let registers_i = RegisterBank::new(vec![OpRef::const_int(7); body.num_regs_and_consts_i()]);
     let registers_r = RegisterBank::new(vec![
         OpRef::const_ptr(majit_ir::GcRef::NULL);
@@ -117,7 +124,7 @@ fn helper_pause_defers_liveness_capture_and_does_not_clear_the_live_call_result(
     let parent = super::resume_snapshot::paused_helper_caller_frame_from_banks(
         &mut tc,
         body.index(),
-        call.pc,
+        call_pc,
         &registers_i,
         &registers_r,
         &registers_f,
@@ -3286,9 +3293,12 @@ fn helper_resume_from_list_pop_end_switch_skips_synthetic_trap() {
         "Float arm inlines w_float_new; assembler has_abort_flag stays clear"
     );
     assert!(
-        ops.iter().any(|op| op.opname == "getarrayitem_gc_f")
-            && ops.iter().any(|op| op.opname == "inline_call_irf_r"),
-        "Float arm lowers getarrayitem_gc_f then inline_call_irf_r (w_float_new)"
+        ops.iter()
+            .position(|op| op.opname == "getarrayitem_gc_f")
+            .is_some_and(|load| ops[load..]
+                .iter()
+                .any(|op| matches!(op.opname, "setfield_gc_f" | "inline_call_irf_r"))),
+        "Float arm lowers getarrayitem_gc_f then w_float_new, inlined or called"
     );
     assert!(
         ops.iter().any(|op| op.opname.starts_with("residual_call")),
@@ -13746,9 +13756,15 @@ fn module_dict_strategy_mutated_assembles_jit_force_quasi_immutable_llop() {
     // call into `-live-` + `jit_force_quasi_immutable`. The force is the
     // hook on the outer `FieldWrite { ModuleDictStrategy.version }`, then
     // (after any `inline_call` of `fresh`) `setfield_gc_r` of that field.
-    let path = "celldict::ModuleDictStrategy::mutated";
-    let jc = crate::jitcode_runtime::pathed_jitcode(path)
-        .expect("ModuleDictStrategy.mutated must be a discovered jitcode");
+    // `auto_inlining` can put the body into every caller, which leaves no
+    // jitcode of `mutated`; `setitem_str` then carries the same sequence.
+    let (path, jc) = [
+        "celldict::ModuleDictStrategy::mutated",
+        "celldict::ModuleDictStrategy::setitem_str_cell_known_inner",
+    ]
+    .into_iter()
+    .find_map(|path| Some((path, crate::jitcode_runtime::pathed_jitcode(path)?)))
+    .expect("ModuleDictStrategy.mutated must be a discovered jitcode or inlined");
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&jc.code).collect();
     let keys: Vec<&str> = ops.iter().map(|op| op.key).collect();
     let force_i = ops
@@ -16443,13 +16459,14 @@ fn walker_test_get_current_qmut_instance(
 fn int_truediv_and_newfloat_jitcodes_are_the_pypy_leaf() {
     let _test_gil = crate::TestGilGuard::acquire();
     // intobject.py `_truediv` + `space.newfloat`: the `/` descent walks
-    // `int_truediv`, which looks inside `newfloat`.  `fuse_boxing_alloc`
-    // must have rewritten that constructor to `new_with_vtable` so the
-    // walk records instantiate + setfield, not residual `malloc_typed`.
+    // `int_truediv`, into which `int_value` and `_truediv` are inlined.
+    // `fuse_boxing_alloc` must have rewritten the constructor to
+    // `new_with_vtable` so the walk records instantiate + setfield, not
+    // residual `malloc_typed`.
     let truediv = crate::jitcode_runtime::pathed_jitcode(
-        "pyre_interpreter::objspace::descroperation::_truediv",
+        "pyre_interpreter::objspace::descroperation::int_truediv",
     )
-    .expect("_truediv must be a discovered jitcode");
+    .expect("int_truediv must be a discovered jitcode");
     let newfloat = crate::jitcode_runtime::pathed_jitcode("pyre_object::floatobject::newfloat")
         .expect("newfloat must be a discovered jitcode");
     let truediv_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&truediv.code)
@@ -16460,27 +16477,19 @@ fn int_truediv_and_newfloat_jitcodes_are_the_pypy_leaf() {
         .collect();
     assert!(
         truediv_ops.iter().any(|op| *op == "cast_int_to_float"),
-        "_truediv must lower `float(x)` to cast_int_to_float; ops={truediv_ops:?}"
+        "int_truediv must lower `float(x)` to cast_int_to_float; ops={truediv_ops:?}"
     );
     assert!(
         !truediv_ops
             .iter()
             .any(|op| op.starts_with("residual_call_irf")),
-        "_truediv must not residualize sitofp; ops={truediv_ops:?}"
+        "int_truediv must not residualize sitofp; ops={truediv_ops:?}"
     );
     assert!(
         truediv_ops.iter().any(|op| *op == "new_with_vtable"),
-        "_truediv must box via in-graph new_with_vtable; ops={truediv_ops:?}"
+        "int_truediv must box via in-graph new_with_vtable; ops={truediv_ops:?}"
     );
-    let truediv_inline_callees: Vec<&str> = crate::jitcode_runtime::decoded_ops(&truediv.code)
-        .filter_map(|op| inline_call_callee_name(&truediv.code, &op))
-        .collect();
-    assert!(
-        truediv_inline_callees
-            .iter()
-            .all(|name| !name.contains("newfloat")),
-        "_truediv must not inline_call newfloat; callees={truediv_inline_callees:?} ops={truediv_ops:?}"
-    );
+    assert_no_boxing_call("int_truediv", &truediv);
     assert!(
         newfloat_ops.iter().any(|op| *op == "new_with_vtable"),
         "newfloat must lower to new_with_vtable; ops={newfloat_ops:?}"
@@ -16600,46 +16609,51 @@ fn int_truediv_and_newfloat_jitcodes_are_the_pypy_leaf() {
         dump_calls(&jc.code, path.rsplit("::").next().unwrap());
     }
     assert!(
-        truediv_ops.len() < 80,
-        "_truediv must stay the unboxed leaf, not the dispatcher; ops={truediv_ops:?}"
+        truediv_ops.len() < 100,
+        "int_truediv must stay the machine-int leaf, not the dispatcher; ops={truediv_ops:?}"
     );
     assert!(
         !truediv_ops
             .iter()
             .any(|op| op.starts_with("inline_call_r_i")),
-        "_truediv takes unboxed ints; no int_value walk; ops={truediv_ops:?}"
+        "int_truediv unboxes in its own body; no int_value call; ops={truediv_ops:?}"
     );
-    {
-        let mut pc = 0;
-        while let Some(op) = crate::jitcode_runtime::decode_op_at(&truediv.code, pc) {
-            if op.opname == "goto" || op.opname.starts_with("goto_if") {
-                let mut cursor = op.pc + 1;
-                for c in op.argcodes.chars() {
-                    match c {
-                        'i' | 'c' | 'r' | 'f' => cursor += 1,
-                        'd' | 'j' => cursor += 2,
-                        'L' => {
-                            let target =
-                                majit_jitcode::jitcode::read_label_at(&truediv.code, cursor);
-                            assert!(
-                                target >= op.next_pc,
-                                "_truediv must not back-edge ({opname} {pc} → {target}); that CFG hung the helper walk",
-                                opname = op.opname,
-                                pc = op.pc,
-                            );
-                            cursor += majit_jitcode::jitcode::LABEL_OPERAND_SIZE;
-                        }
-                        'I' | 'R' | 'F' => {
-                            let n = truediv.code[cursor] as usize;
-                            cursor += 1 + n;
-                        }
-                        '>' => cursor += 1,
-                        _ => {}
-                    }
+    // Several branches jump back to the one block that takes the overflow, as
+    // `flatten.py` lays out a join. What must not appear is a loop.
+    let mut successors = std::collections::BTreeMap::new();
+    for op in crate::jitcode_runtime::decoded_ops(&truediv.code) {
+        let mut cursor = op.pc + 1;
+        let mut next = Vec::new();
+        for c in op.argcodes.chars() {
+            match c {
+                'i' | 'c' | 'r' | 'f' => cursor += 1,
+                'd' | 'j' => cursor += 2,
+                'L' => {
+                    next.push(majit_jitcode::jitcode::read_label_at(&truediv.code, cursor));
+                    cursor += majit_jitcode::jitcode::LABEL_OPERAND_SIZE;
                 }
+                'I' | 'R' | 'F' => cursor += 1 + truediv.code[cursor] as usize,
+                '>' => cursor += 1,
+                _ => {}
             }
-            pc = op.next_pc;
         }
+        let ends = matches!(op.opname, "goto" | "raise" | "reraise" | "unreachable")
+            || op.opname.ends_with("_return");
+        if !ends {
+            next.push(op.next_pc);
+        }
+        successors.insert(op.pc, next);
+    }
+    // Drop the operations that lead only to dropped ones; a loop stays.
+    let mut remaining = successors;
+    while !remaining.is_empty() {
+        let before = remaining.len();
+        let open: std::collections::BTreeSet<usize> = remaining.keys().copied().collect();
+        remaining.retain(|_, next| next.iter().any(|pc| open.contains(pc)));
+        assert!(
+            remaining.len() < before,
+            "int_truediv must not loop; pcs={open:?}"
+        );
     }
 }
 
@@ -16875,30 +16889,26 @@ fn descr_get_tb_lineno_is_the_pypy_leaf() {
         !getter.code.is_empty(),
         "{path} must carry assembled bytecode; ops={ops:?}"
     );
-    // Slot reads lower as `inline_call` of the `#[inline]` accessors
-    // (`w_pytraceback_get_lineno_raw` / `w_pytraceback_frame_pycode` / `get_lasti`).
+    // The slot accessors, `offset2lineno` and `space.newint` are inlined.
     assert!(
-        ops.iter().any(|op| *op == "inline_call_r_i"),
+        ops.iter().any(|op| op.starts_with("getfield_gc_i")),
         "{path} must read the integer slots; ops={ops:?}"
     );
     assert!(
-        ops.iter().any(|op| *op == "inline_call_ir_i"),
-        "{path} must look inside offset2lineno; ops={ops:?}"
+        !ops.iter().any(|op| op.starts_with("inline_call")),
+        "{path} must be one body; ops={ops:?}"
     );
-    let calls = jitcode_named_calls(&getter.code);
+    let targets = jitcode_residual_targets(&getter);
+    let is = |paths: &Vec<&str>, name: &str| paths.iter().any(|path| path.ends_with(name));
     assert!(
-        !calls.iter().any(|(op, _)| op.starts_with("residual_call")),
-        "{path} must residualise nothing itself; calls={calls:?}"
+        targets.iter().any(|paths| is(paths, "::_offset2lineno")),
+        "{path} must residualise _offset2lineno; targets={targets:?}"
     );
-    let addr2line_path = "pyre_interpreter::pycode::w_code_addr2line";
-    let addr2line = crate::jitcode_runtime::pathed_jitcode(addr2line_path)
-        .expect("w_code_addr2line must be a discovered jitcode");
-    let addr2line_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&addr2line.code)
-        .map(|op| op.opname)
-        .collect();
     assert!(
-        addr2line_ops.iter().any(|op| *op == "residual_call_ir_i"),
-        "{addr2line_path} must residualise _offset2lineno; ops={addr2line_ops:?}"
+        targets
+            .iter()
+            .all(|paths| is(paths, "::_offset2lineno") || is(paths, "gc_interp::enabled")),
+        "{path} must residualise nothing else; targets={targets:?}"
     );
 }
 
@@ -16917,17 +16927,15 @@ fn descr_get_f_back_is_the_pypy_leaf() {
         !getter.code.is_empty(),
         "{path} must carry assembled bytecode; ops={ops:?}"
     );
-    let calls = jitcode_named_calls(&getter.code);
+    // `getnextframe_nohidden` is inlined; what stays a call is the
+    // `f_backref()` it reads (`vref.force_virtual`).
+    let targets = jitcode_residual_targets(&getter);
     assert!(
-        !calls.iter().any(|(op, _)| op.starts_with("residual_call")),
-        "{path} must residualise nothing itself; calls={calls:?}"
-    );
-    assert!(
-        calls.iter().any(|(op, callee)| {
-            op.starts_with("inline_call")
-                && (callee.contains("fget_f_back") || callee.contains("getnextframe_nohidden"))
-        }),
-        "{path} must look inside getnextframe_nohidden; calls={calls:?}"
+        !targets.is_empty()
+            && targets
+                .iter()
+                .all(|paths| paths.iter().any(|path| path.ends_with("::force_vref"))),
+        "{path} must residualise only the vref force; targets={targets:?}"
     );
 }
 
@@ -17007,9 +17015,7 @@ fn newutf8_and_int_descr_str_jitcodes_are_the_pypy_leaf() {
         "the STR length must not be a Signed residual; ops={descr_str_ops:?}"
     );
     assert!(
-        descr_str_ops[strlen_at..]
-            .iter()
-            .any(|op| op.starts_with("inline_call_") && op.ends_with("_r")),
+        descr_str_ops[strlen_at..].contains(&"new_with_vtable"),
         "descr_str must wrap through the inlined newutf8 body; ops={descr_str_ops:?}"
     );
     assert!(
@@ -17739,6 +17745,66 @@ fn jitcode_is_space_next(name: &str) -> bool {
     tail == "next" || tail == "shortcut_next"
 }
 
+/// `jc` boxes its result itself: no call of a `W_FloatObject` / `W_IntObject`
+/// constructor stays in it. A `ZeroDivisionError` arm may still be a call.
+fn assert_no_boxing_call(label: &str, jc: &majit_jitcode::jitcode::JitCode) {
+    let is_ctor = |name: &str| {
+        let leaf = name.rsplit("::").next().unwrap_or(name);
+        ["newfloat", "w_float_new", "newint", "w_int_new"]
+            .iter()
+            .any(|ctor| leaf.starts_with(ctor))
+    };
+    let inlined = jitcode_named_calls(&jc.code);
+    let residual = jitcode_residual_targets(jc);
+    assert!(
+        !inlined
+            .iter()
+            .any(|(op, name)| op.starts_with("inline_call") && is_ctor(name))
+            && !residual.iter().flatten().any(|path| is_ctor(path)),
+        "{label} must not call the constructor; inlined={inlined:?} residual={residual:?}"
+    );
+}
+
+/// The registered paths of each `residual_call_*` target in `jc`, one entry
+/// per call. Identical-code folding can give one address several paths. The
+/// address is a constant slot, or a register that `int_copy` loads from one.
+fn jitcode_residual_targets(jc: &majit_jitcode::jitcode::JitCode) -> Vec<Vec<&'static str>> {
+    let constants_i = &jc.try_body().expect("jitcode body").constants_i;
+    let constant = |slot: usize| {
+        slot.checked_sub(jc.num_regs_i())
+            .and_then(|index| constants_i.get(index).copied())
+    };
+    let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&jc.code).collect();
+    ops.iter()
+        .filter(|op| op.opname.starts_with("residual_call"))
+        .map(|op| {
+            let slot = jc.code[op.pc + 1] as usize;
+            let addresses: Vec<i64> = match constant(slot) {
+                Some(address) => vec![address],
+                None => ops
+                    .iter()
+                    .filter(|copy| {
+                        copy.key == "int_copy/i>i" && jc.code[copy.pc + 2] as usize == slot
+                    })
+                    .filter_map(|copy| constant(jc.code[copy.pc + 1] as usize))
+                    .collect(),
+            };
+            assert!(
+                !addresses.is_empty(),
+                "{}: no constant target for {} at {}",
+                jc.name,
+                op.key,
+                op.pc
+            );
+            pyre_interpreter::jit_trace_fnaddr_rows()
+                .iter()
+                .filter(|(_, address)| addresses.contains(address))
+                .map(|(path, _)| *path)
+                .collect()
+        })
+        .collect()
+}
+
 fn jitcode_named_calls(code: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut pc = 0;
@@ -17819,11 +17885,13 @@ fn zip_two_tuple_next_jitcode_is_the_tuple_iter_leaf() {
         }),
         "length-2 arm must not residualise zip_two_tuple_next_other on the recorded path; calls={calls:?}"
     );
-    // The item load is `tuple_exact_item`: `wrappeditems` is `[*]`, so the
-    // read is `getarrayitem_gc_r_pure`, not a residual `w_tuple_getitem`.
-    let item =
-        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::baseobjspace::tuple_exact_item")
-            .expect("tuple_exact_item must be a discovered jitcode");
+    // The item load is `tuple_exact_item`, inlined into the tuple iterator's
+    // `descr_next`: `wrappeditems` is `[*]`, so the read is
+    // `getarrayitem_gc_r_pure`, not a residual `w_tuple_getitem`.
+    let item = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::baseobjspace::tuple_iter_descr_next",
+    )
+    .expect("tuple_iter_descr_next must be a discovered jitcode");
     let item_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&item.code)
         .map(|op| op.opname)
         .collect();
@@ -17831,9 +17899,13 @@ fn zip_two_tuple_next_jitcode_is_the_tuple_iter_leaf() {
         item_ops.iter().any(|op| *op == "getarrayitem_gc_r_pure"),
         "tuple item load must be a pure getarrayitem; ops={item_ops:?}"
     );
+    let item_targets = jitcode_residual_targets(&item);
     assert!(
-        !item_ops.iter().any(|op| op.contains("residual")),
-        "tuple_exact_item must not residualise the load; ops={item_ops:?}"
+        !item_targets
+            .iter()
+            .flatten()
+            .any(|path| path.contains("getitem") || path.contains("exact_item")),
+        "tuple_iter_descr_next must not residualise the load; targets={item_targets:?}"
     );
     let oo = crate::jitcode_runtime::pathed_jitcode(
         "pyre_object::specialisedtupleobject::w_specialised_tuple_oo_new",
@@ -18313,10 +18385,13 @@ fn zip_two_tuple_next_null_guard_stays_inside_the_helper() {
     let tuple_next_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&tuple_next.code)
         .map(|op| op.opname)
         .collect();
-    // `w_tuple_iter_set_index` is `inline_call_ir_v` after `int_add`.
+    // `w_tuple_iter_set_index` is inlined: a store after `int_add`.
     assert!(
-        tuple_next_ops.iter().any(|op| *op == "inline_call_ir_v"),
-        "tuple cursor store is set_index (inline_call_ir_v); ops={tuple_next_ops:?}"
+        tuple_next_ops
+            .iter()
+            .position(|op| *op == "int_add")
+            .is_some_and(|add| tuple_next_ops[add..].contains(&"setfield_gc_i")),
+        "tuple cursor store is the inlined set_index; ops={tuple_next_ops:?}"
     );
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&zip.code).collect();
     let calls = jitcode_named_calls(&zip.code);
@@ -18478,13 +18553,7 @@ fn attach_tb_helpers_have_no_rooting_residuals() {
                     )
                 }),
         ),
-        (
-            "w_pytraceback_for_frame",
-            crate::jitcode_runtime::pathed_jitcode(
-                "pyre_interpreter::pytraceback::w_pytraceback_for_frame",
-            )
-            .or_else(|| named_jitcode("w_pytraceback_for_frame")),
-        ),
+        // `w_pytraceback_for_frame` is inlined into this one.
         (
             "record_application_traceback",
             crate::jitcode_runtime::pathed_jitcode(
@@ -18769,30 +18838,38 @@ fn specialised_tuple_ii_new_jitcode_is_new_with_vtable() {
     let _test_gil = crate::TestGilGuard::acquire();
     // `makespecialisedtuple2` `Cls_ii` (`specialisedtupleobject.py`).
     // `fuse_boxing_alloc` rewrites `malloc_typed_managed` to
-    // `new_with_vtable` plus the `value0` / `value1` stores.
-    let ii = crate::jitcode_runtime::pathed_jitcode(
-        "pyre_object::specialisedtupleobject::w_specialised_tuple_ii_new",
-    )
-    .expect("w_specialised_tuple_ii_new must be a discovered jitcode");
-    let _body = ii
-        .try_body()
-        .expect("w_specialised_tuple_ii_new body must be assembled");
-    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&ii.code)
+    // `new_with_vtable` plus the `value0` / `value1` stores, and the
+    // constructor is inlined into `makespecialisedtuple2`.
+    let make2 =
+        crate::jitcode_runtime::pathed_jitcode("pyre_object::tupleobject::makespecialisedtuple2")
+            .expect("makespecialisedtuple2 must be a discovered jitcode");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&make2.code)
         .map(|op| op.opname)
         .collect();
-    assert_eq!(ii.calldescr().arg_classes, "ii", "ops={ops:?}");
-    assert_eq!(ii.calldescr().result_type, 'r', "ops={ops:?}");
+    let pair_with_int_values = ops
+        .split(|op| *op == "ref_return")
+        .filter_map(|arm| {
+            let new = arm.iter().rposition(|op| *op == "new_with_vtable")?;
+            Some(
+                arm[new..]
+                    .iter()
+                    .filter(|op| **op == "setfield_gc_i")
+                    .count(),
+            )
+        })
+        .any(|int_stores| int_stores >= 2);
     assert!(
-        ops.iter().any(|op| *op == "new_with_vtable"),
-        "the pair must box via new_with_vtable; ops={ops:?}"
+        pair_with_int_values,
+        "the ii pair must box via new_with_vtable with value0 and value1 as int stores; ops={ops:?}"
     );
+    let calls = jitcode_named_calls(&make2.code);
+    let targets = jitcode_residual_targets(&make2);
+    let is_ctor =
+        |name: &str| name.contains("w_specialised_tuple_ii_new") || name.contains("malloc");
     assert!(
-        ops.iter().filter(|op| **op == "setfield_gc_i").count() >= 2,
-        "value0 and value1 are int stores; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| op.contains("residual")),
-        "w_specialised_tuple_ii_new must not residualise malloc; ops={ops:?}"
+        !calls.iter().any(|(_, name)| is_ctor(name))
+            && !targets.iter().flatten().any(|p| is_ctor(p)),
+        "the ii constructor must not stay a call; calls={calls:?} targets={targets:?}"
     );
 }
 
@@ -18832,13 +18909,7 @@ fn float_binop_leaves_are_the_pypy_leaf() {
             ops.iter().any(|op| *op == "new_with_vtable"),
             "{path} must box via in-graph new_with_vtable; ops={ops:?}"
         );
-        let inline_callees: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
-            .filter_map(|op| inline_call_callee_name(&jc.code, &op))
-            .collect();
-        assert!(
-            inline_callees.iter().all(|name| !name.contains("newfloat")),
-            "{path} must not inline_call newfloat; callees={inline_callees:?} ops={ops:?}"
-        );
+        assert_no_boxing_call(path, &jc);
         assert!(
             !ops.iter().any(|op| op.starts_with("residual_call_irf")),
             "{path} must not residualize the payload; ops={ops:?}"
@@ -19048,8 +19119,16 @@ fn unary_neg_leaves_are_the_pypy_leaf() {
             "int_sub",
         ),
     ] {
+        // A leaf every caller inlined has no jitcode; its body is in the
+        // `_float_math1` arm, or in the `math.ceil` / `math.trunc` gateway.
+        let host = match path.rsplit("::").next().unwrap() {
+            "_int_from_ceil" => "__majit_wrap_math_ceil",
+            "_int_from_trunc" => "__majit_wrap_math_trunc",
+            _ => "_float_math1",
+        };
         let jc = crate::jitcode_runtime::pathed_jitcode(path)
-            .unwrap_or_else(|| panic!("{path} must be a discovered jitcode"));
+            .or_else(|| named_jitcode(host))
+            .unwrap_or_else(|| panic!("neither {path} nor {host} is a discovered jitcode"));
         let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
             .map(|op| op.opname)
             .collect();
@@ -19063,11 +19142,7 @@ fn unary_neg_leaves_are_the_pypy_leaf() {
             ops.iter().any(|op| *op == "new_with_vtable"),
             "{path} must box via in-graph new_with_vtable; ops={ops:?}"
         );
-        assert!(
-            !ops.iter()
-                .any(|op| op.starts_with("inline_call") && op.ends_with("_r")),
-            "{path} must not inline_call the constructor; ops={ops:?}"
-        );
+        assert_no_boxing_call(path, &jc);
         eprintln!("{path} {} ops: {ops:?}", ops.len());
     }
     // `space.newbool` is a singleton, not a boxed alloc: the result goes
@@ -22667,6 +22742,35 @@ fn canonical_cond_record_keys_have_walker_arms() {
             "{key} must have a walker arm, got {err:?}"
         );
     }
+}
+
+/// `history.record`: the COND_CALL_VALUE box carries the executed value, which
+/// a later operation of the same frame reads off the box.
+#[test]
+fn conditional_call_value_stamps_the_result_box() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let mut tc = fresh_trace_ctx();
+    let value = dummy_int_add_box(&mut tc);
+    tc.set_opref_concrete(value, majit_ir::Value::Int(7));
+    let func = tc.const_int(0x1000);
+    let descr_pool = vec![make_call_descr(
+        1,
+        vec![],
+        Type::Int,
+        majit_ir::ExtraEffect::ElidableCannotRaise,
+    )];
+    let code = conditional_call_value_ir_i_with_funcbox(0, 1, 2);
+    let regs_i = RegisterBank::new([value, func, func]);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        registers_i: &regs_i,
+        descr_refs: &descr_pool,
+        ..test_walk_context(&mut tc, &session)
+    };
+    step(&code, 0, &mut wc).expect("a nonzero value does not call");
+    let result = regs_i.get(2).expect("dest register");
+    assert_ne!(result, value, "the result is the recorded operation");
+    assert_eq!(tc.box_value(result), Some(majit_ir::Value::Int(7)));
 }
 
 #[test]

@@ -567,6 +567,11 @@ pub struct TwoPhaseTypeCache {
     /// `graphs_from`'s `funcobj.graph`; inverse of [`Self::subjects`],
     /// filled with it.
     pub subject_paths: IndexMap<GraphKey, CallPath>,
+    /// `warmspot.py WarmRunnerDesc.prejit_optimizations` output: the graph
+    /// `CodeWriter::drain_pending_graphs` writes a subject's JitCode from.
+    /// Upstream optimizes `translator.graphs` in place; the legacy projection
+    /// still binds its operations to [`TwoPhaseSubject::graph`] by index.
+    pub prejit_graphs: HashMap<CallPath, crate::flowspace::model::GraphRef>,
     /// Flowspace graph keys whose Phase-B rtype failed → publish Skips them
     /// to the legacy walker (the migration-scaffold fallback).
     pub rtype_skipped: HashSet<crate::flowspace::model::GraphKey>,

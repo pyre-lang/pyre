@@ -7969,6 +7969,13 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "majit_rlib::ll_std_alloc_zeroed",
         majit_rlib::rffi::ll_std_alloc_zeroed,
     );
+    // `std::alloc::dealloc`: the block, then the Layout words.
+    cpa3!(
+        &mut entries,
+        "majit_rlib::rffi::ll_std_dealloc",
+        "majit_rlib::ll_std_dealloc",
+        majit_rlib::rffi::ll_std_dealloc,
+    );
     cpa3!(
         &mut entries,
         "majit_rlib::rffi::ll_raw_malloc_varsize",
@@ -9940,12 +9947,6 @@ where
         entries,
         "pyre_object::rordereddict::ll_dict_remove_deleted_items",
         pyre_object::rordereddict::ll_dict_remove_deleted_items::<K, V, S>,
-        &kvs,
-    );
-    p2_inst!(
-        entries,
-        "pyre_object::rordereddict::_ll_dict_resize_to",
-        pyre_object::rordereddict::_ll_dict_resize_to::<K, V, S>,
         &kvs,
     );
     p2_inst!(
@@ -15774,6 +15775,15 @@ mod tests {
             bindings["majit_rlib::ll_std_alloc_zeroed"],
             std_alloc_zeroed
         );
+        // The macro row is under `rffi::buffer`, so only the short alias takes
+        // its adapter.
+        for path in [
+            "majit_rlib::rffi::ll_std_dealloc",
+            "majit_rlib::ll_std_dealloc",
+        ] {
+            let raw = majit_rlib::rffi::ll_std_dealloc as *const () as usize as i64;
+            assert_eq!(bindings[path], occupied_published_addr(path, raw), "{path}");
+        }
     }
 
     /// `#[pyre_class]` `allocate` / `allocate_stable` emit a word-ABI
@@ -16114,17 +16124,27 @@ mod tests {
         }
 
         /// Concrete generic instances publish one adapter per
-        /// `identity.instance_args` (`FunctionDesc.cachedgraph`).
+        /// `identity.instance_args` (`FunctionDesc.cachedgraph`). Which
+        /// templates still have residual instances depends on what
+        /// `prejit_optimizations` inlines, so every one of them is read.
         #[test]
         fn generic_instances_have_distinct_adapters() {
-            let instances: std::collections::BTreeMap<&str, i64> = rows()
-                .into_iter()
-                .filter(|(path, _, _)| path.contains("_io::from_pinned_slot__spec_W_"))
-                .map(|(path, entry, _)| (path, entry))
-                .collect();
-            let addresses: std::collections::BTreeSet<i64> = instances.values().copied().collect();
-            assert!(instances.len() > 1, "{instances:?}");
-            assert_eq!(addresses.len(), instances.len(), "{instances:?}");
+            use std::collections::{BTreeMap, BTreeSet};
+            let mut templates: BTreeMap<&str, BTreeMap<&str, i64>> = BTreeMap::new();
+            for (path, entry, _) in rows() {
+                if let Some((template, instance)) = path.split_once("__spec_") {
+                    templates
+                        .entry(template)
+                        .or_default()
+                        .insert(instance, entry);
+                }
+            }
+            templates.retain(|_, instances| instances.len() > 1);
+            assert!(!templates.is_empty());
+            for (template, instances) in &templates {
+                let addresses: BTreeSet<i64> = instances.values().copied().collect();
+                assert_eq!(addresses.len(), instances.len(), "{template} {instances:?}");
+            }
         }
 
         /// Fat slice return: the adapter stores the length through

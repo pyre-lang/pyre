@@ -15737,13 +15737,17 @@ fn dispatch_conditional_call_value_ir<Sym: WalkSym>(
             None => result,
         }
     };
+    let concrete = match concrete {
+        ConcreteValue::Ref(obj) => ConcreteValue::Ref(pinned_obj(&concrete_pin, obj)),
+        other => other,
+    };
+    // `history.record`: the result box carries the executed value.
+    if let Some(value) = cond_record_pure_result(concrete) {
+        ctx.trace_ctx.try_set_opref_concrete(result, value);
+    }
     match dst_bank {
         'i' => write_int_reg(ctx, op.pc, dst, result, concrete)?,
         'r' => {
-            let concrete = match concrete {
-                ConcreteValue::Ref(obj) => ConcreteValue::Ref(pinned_obj(&concrete_pin, obj)),
-                other => other,
-            };
             write_ref_reg(ctx, op.pc, dst, result, concrete)?;
         }
         _ => unreachable!("cond_call_value dst bank is i or r"),

@@ -10644,7 +10644,7 @@ pub struct FuncEffects {
     /// leaves `symbolic_fnaddr_for_path` of the funcptr, which
     /// `rewrite_call_release_gil_target` maps through `jit_trace_fnaddrs`.
     pub call_aroundstate_target: Option<(String, i64)>,
-    /// `func._dont_inline_`, set by
+    /// `func._dont_inline_`, set by `objectmodel.dont_inline` and by
     /// `WarmRunnerDesc.split_graph_and_record_jitdriver` on the copied
     /// portal.  The backend inliner reads this off the function object; it is
     /// separate from JIT policy hints such as `_jit_unroll_safe_`.
@@ -10716,7 +10716,7 @@ impl FuncEffects {
     /// Project one policy token onto the attribute `look_inside_graph`
     /// reads, and an `oopspec:` token onto `func.oopspec`.
     /// `guess_call_kind` treats a set `oopspec` as the builtin signal.
-    /// `"elidable"` and `"unroll_safe"` stick. `_jit_look_inside_`
+    /// `"elidable"`, `"unroll_safe"` and `"dont_inline"` stick. `_jit_look_inside_`
     /// is first-wins: a later `dont_look_inside` or `jit_look_inside`
     /// does not replace a value already written, matching the hint scan
     /// that returns the first override. `register_external` overwrites
@@ -10755,6 +10755,7 @@ impl FuncEffects {
         match hint {
             "elidable" => self.elidable = true,
             "unroll_safe" => self.unroll_safe = true,
+            "dont_inline" => self.dont_inline = true,
             "dont_look_inside" => {
                 if self.jit_look_inside.is_none() {
                     self.jit_look_inside = Some(false);

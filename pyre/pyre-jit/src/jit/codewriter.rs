@@ -24674,6 +24674,7 @@ mod tests {
     /// then the AccessDirect `if attach_tb:` block. It does not normalize.
     #[test]
     fn except_operation_error_callee_records_context_before_attach_tb() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let except = pyre_jit_trace::jitcode_runtime::
             handle_bytecode_except_operation_error_access_directly_jitcode_index()
             .unwrap();
