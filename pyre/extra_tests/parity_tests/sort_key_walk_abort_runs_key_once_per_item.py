@@ -13,7 +13,7 @@ sortkey walk. The abort must not re-call `f` for the same item.
 
 import sys
 
-N = 400
+N = 2000
 counter = 0
 
 
