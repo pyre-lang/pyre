@@ -18316,6 +18316,224 @@ fn foreign_function_returning_a_nullable_string_enum_can_be_none() {
     assert!(harvested[0].4, "nullable string enum result can be None");
 }
 
+/// `#[repr(transparent)]` wrapper of `Option<&'static str>`: the word is
+/// the Option (`annotator/model.py` `SomeString.noneify`).
+#[test]
+fn foreign_function_returning_a_transparent_optional_str_can_be_none() {
+    let mut wrapper = type_decl_struct(
+        1,
+        &["othercrate", "ssl", "OptionalStr"],
+        vec![field(None, option_adt_node(0, shared_str_ref()))],
+    );
+    wrapper["layout"] = transparent_layout();
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_wrap"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        named_adt(1, vec![]),
+        vec![option_enum(0), wrapper],
+    );
+    let fd = llbc
+        .fn_by_id(0)
+        .expect("transparent optional str foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "transparent Option<&'static str> must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+    assert!(
+        harvested[0].4,
+        "transparent optional str result can be None"
+    );
+}
+
+/// `#[repr(transparent)]` wrapper of `*mut Utf8Str`: the word is the
+/// raw pointer (`annotator/model.py` `SomeString.noneify`).
+#[test]
+fn foreign_function_returning_a_transparent_raw_str_pointer_can_be_none() {
+    let pointee = type_decl_struct(0, &["pyre_object", "unicodeobject", "Utf8Str"], vec![]);
+    let mut wrapper = type_decl_struct(
+        1,
+        &["othercrate", "ssl", "RawStr"],
+        vec![field(None, raw_mut_adt(0))],
+    );
+    wrapper["layout"] = transparent_layout();
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_ptr_wrap"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        named_adt(1, vec![]),
+        vec![pointee, wrapper],
+    );
+    let fd = llbc
+        .fn_by_id(0)
+        .expect("transparent raw str pointer foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "transparent *mut Utf8Str must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+    assert!(
+        harvested[0].4,
+        "transparent raw str pointer result can be None"
+    );
+}
+
+/// `#[repr(transparent)]` wrapper of `&'static str`: the word is the
+/// STR view and cannot be None.
+#[test]
+fn foreign_function_returning_a_transparent_str_cannot_be_none() {
+    let mut wrapper = type_decl_struct(
+        0,
+        &["othercrate", "ssl", "StaticStr"],
+        vec![field(None, shared_str_ref())],
+    );
+    wrapper["layout"] = transparent_layout();
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_str_wrap"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        named_adt(0, vec![]),
+        vec![wrapper],
+    );
+    let fd = llbc.fn_by_id(0).expect("transparent str foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "transparent &'static str must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    if harvested
+        .first()
+        .is_some_and(|row| row.2 == crate::model::ValueType::Str)
+    {
+        assert!(
+            !harvested[0].4,
+            "transparent str result cannot be None: {harvested:?}"
+        );
+    }
+}
+
+/// `&` of a `#[repr(transparent)]` wrapper of `Option<&'static str>` is
+/// the address of that slot, not a string.
+#[test]
+fn foreign_function_returning_a_borrowed_transparent_optional_str_is_not_harvested() {
+    let mut wrapper = type_decl_struct(
+        1,
+        &["othercrate", "ssl", "OptionalStr"],
+        vec![field(None, option_adt_node(0, shared_str_ref()))],
+    );
+    wrapper["layout"] = transparent_layout();
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_opt_wrap_ref"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        serde_json::json!({
+            "Ref": ["Static", named_adt(1, vec![]), "Shared"]
+        }),
+        vec![option_enum(0), wrapper],
+    );
+    let fd = llbc
+        .fn_by_id(0)
+        .expect("borrowed transparent optional str foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "borrowed transparent Option<&'static str> must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert!(
+        harvested.is_empty(),
+        "borrowed transparent optional str result is declined: {harvested:?}"
+    );
+}
+
+/// `DisplayMessage`-shaped enum is a nullable STR residual. A reference
+/// to it is not, nor is an enum with two `Wtf8Buf` payloads.
+#[test]
+fn dont_look_inside_return_of_a_nullable_string_enum_is_a_nullable_str() {
+    let wtf8buf = type_decl_struct(0, &["rustpython_wtf8", "Wtf8Buf"], vec![]);
+    let display = serde_json::json!({
+        "def_id": 1,
+        "item_meta": foreign_meta(&["pyre_interpreter", "error", "DisplayMessage"]),
+        "kind": {"Enum": [
+            variant("FromExcObject", vec![], 0),
+            variant("Text", vec![field(None, named_adt(0, vec![]))], 1),
+        ]},
+    });
+    let two_payloads = serde_json::json!({
+        "def_id": 2,
+        "item_meta": foreign_meta(&["fixture", "TwoTexts"]),
+        "kind": {"Enum": [
+            variant("A", vec![field(None, named_adt(0, vec![]))], 0),
+            variant("B", vec![field(None, named_adt(0, vec![]))], 1),
+        ]},
+    });
+    let llbc = llbc_with_types("fixture", vec![wtf8buf, display, two_payloads], vec![]);
+    let spec = crate::ErrorCarrierSpec::default();
+    let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+    let empty = std::collections::HashSet::<String>::new();
+    let display_ty = TyRef::Other(named_adt(1, vec![]).into());
+    assert!(
+        super::tyref_is_nullable_str_enum(&display_ty, &llbc),
+        "DisplayMessage fixture is a nullable string enum"
+    );
+    assert_eq!(
+        tyref_to_value_type(&display_ty, &llbc),
+        ValueType::Str,
+        "nullable string enum must reach the Str arm, got {:?}",
+        tyref_to_value_type(&display_ty, &llbc)
+    );
+    assert!(super::dont_look_inside_return_is_str(
+        &display_ty,
+        &llbc,
+        spec
+    ));
+    assert!(super::dont_look_inside_return_can_be_none(
+        &display_ty,
+        &llbc,
+        spec,
+        &gc,
+        &empty
+    ));
+
+    let display_ref = TyRef::Other(
+        serde_json::json!({
+            "Ref": ["Erased", named_adt(1, vec![]), "Shared"]
+        })
+        .into(),
+    );
+    assert!(!super::dont_look_inside_return_is_str(
+        &display_ref,
+        &llbc,
+        spec
+    ));
+    assert!(!super::dont_look_inside_return_can_be_none(
+        &display_ref,
+        &llbc,
+        spec,
+        &gc,
+        &empty
+    ));
+
+    let two_ty = TyRef::Other(named_adt(2, vec![]).into());
+    assert!(
+        !matches!(tyref_to_value_type(&two_ty, &llbc), ValueType::Str),
+        "two Wtf8Buf payloads must not reach the Str arm, got {:?}",
+        tyref_to_value_type(&two_ty, &llbc)
+    );
+    assert!(!super::dont_look_inside_return_is_str(&two_ty, &llbc, spec));
+    assert!(!super::dont_look_inside_return_can_be_none(
+        &two_ty, &llbc, spec, &gc, &empty
+    ));
+}
+
 /// `Wtf8Buf` result is rstr `STR` (`is_rstr_str_layout_declaration`).
 #[test]
 fn foreign_opaque_wtf8buf_result_is_harvested() {

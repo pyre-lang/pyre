@@ -2601,11 +2601,12 @@ pub(in crate::front::mir) fn first_input_is_adt_free(
 /// result (`ValueType::Str`: rstr `STR`, `Wtf8Buf`, `&'static str`) is
 /// kept so intern shells `SomeString` (`annotator/model.py`
 /// `SomeString.__init__`). A string that can be None (`Option`, a raw
-/// pointer, a nullable string enum) stays `ValueType::Str`; the collector
-/// records that as [`foreign_string_result_can_be_none`]
-/// (`FunctionGraph::return_can_be_none`, `annotator/model.py`
-/// `SomeString.noneify`). A reference to an Option, a raw pointer, or a
-/// nullable string enum is the address of that slot and is declined.
+/// pointer, a nullable string enum, or a `#[repr(transparent)]` wrapper
+/// of one) stays `ValueType::Str`; the collector records that as
+/// [`foreign_string_result_can_be_none`] (`FunctionGraph::return_can_be_none`,
+/// `annotator/model.py` `SomeString.noneify`). A reference to an Option,
+/// a raw pointer, a nullable string enum, or a wrapper of one is the
+/// address of that slot and is declined.
 pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
     output: &TyRef,
     llbc: &Llbc,
@@ -2650,10 +2651,11 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
             }
             Some(vt)
         }
-        // A reference to an Option, a raw pointer, or a nullable string
-        // enum is the address of that slot, not a string. A by-value
-        // Option, a raw pointer, and a by-value nullable string enum
-        // stay `ValueType::Str`; [`foreign_string_result_can_be_none`]
+        // A reference to an Option, a raw pointer, a nullable string
+        // enum, or a `#[repr(transparent)]` wrapper of one is the
+        // address of that slot, not a string. A by-value Option, a raw
+        // pointer, a by-value nullable string enum, and a wrapper of
+        // one stay `ValueType::Str`; [`foreign_string_result_can_be_none`]
         // records None (`annotator/model.py` `SomeString.noneify`).
         // A plain `&str` / `&'static str` / `&Utf8Str` stays
         // `ValueType::Str`.
@@ -2663,10 +2665,7 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
                 && let Some(pointee) = one_level_pointer_pointee(node, llbc)
             {
                 let pointee_ty = TyRef::Other(pointee.into_owned().into());
-                if crate::front::result_exc::tyref_is_option(&pointee_ty, llbc)
-                    || tyref_is_raw_pointer(&pointee_ty, llbc)
-                    || tyref_is_nullable_str_enum(&pointee_ty, llbc)
-                {
+                if string_word_can_be_none(&pointee_ty, llbc) {
                     return None;
                 }
             }
@@ -2816,19 +2815,17 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
 /// Whether a harvested `ValueType::Str` result can be None
 /// (`annotator/model.py` `SomeString.noneify`).
 ///
-/// A by-value `Option`, a raw pointer, or a by-value nullable string
-/// enum is the nullable STR word (`FunctionGraph::return_can_be_none`).
-/// A reference to that slot is declined by
-/// [`foreign_opaque_method_result_valuetype`] and never reaches here.
+/// A by-value `Option`, a raw pointer, a by-value nullable string
+/// enum, or a `#[repr(transparent)]` wrapper of one is the nullable
+/// STR word (`FunctionGraph::return_can_be_none`). A reference to that
+/// slot is declined by [`foreign_opaque_method_result_valuetype`] and
+/// never reaches here.
 pub(in crate::front::mir) fn foreign_string_result_can_be_none(
     output: &TyRef,
     result_ty: &ValueType,
     llbc: &Llbc,
 ) -> bool {
-    matches!(result_ty, ValueType::Str)
-        && (crate::front::result_exc::tyref_is_option(output, llbc)
-            || tyref_is_raw_pointer(output, llbc)
-            || tyref_is_nullable_str_enum(output, llbc))
+    matches!(result_ty, ValueType::Str) && string_word_can_be_none(output, llbc)
 }
 
 /// Free-function twin of [`Lowering::tyref_adt_def_id`]: resolve a
@@ -9518,6 +9515,9 @@ pub(in crate::front::mir) fn ty_scan_is_gcarray_item(
 /// `*const` of the string family is a nullable string (`model.py`
 /// `SomeString.noneify`) even when the pointee is not in `gc_struct_ids`:
 /// a Rust raw pointer can be null. Nullability is not gckind.
+/// A by-value nullable string enum (`tyref_is_nullable_str_enum`) is a
+/// nullable string (`annotator/model.py` `SomeString.noneify`); a
+/// reference to one is not.
 /// `binaryop.py` `is__default` folds `is_(s, None)` to False when
 /// `not can_be_none`. A by-value ADT, `&T`, `Box<T>`, or `NonNull<T>`
 /// is not.
@@ -9541,6 +9541,7 @@ pub(in crate::front::mir) fn dont_look_inside_return_can_be_none(
         )
         .is_some()
         || tyref_raw_ptr_pointee_is_string_value(ty, llbc)
+        || (!output_type_is_ref(ty, llbc) && tyref_is_nullable_str_enum(ty, llbc))
         // Remaining-pointer `Option<&mut *mut T>` is a nullable interior
         // (`rptr.py` `InteriorPtrRepr` / `model.py` `SomeInstance.__init__`).
         || tyref_option_remaining_pointer_slot(ty, llbc)
@@ -9649,6 +9650,8 @@ pub(in crate::front::mir) fn slice_or_vec_container_root_spelling(spelling: &str
 /// same `Result<T, PyError>` payload [`dont_look_inside_return_token`]
 /// reads.  A by-value Rust `String` does not qualify: the residual-call ABI
 /// cannot return its three words. A shared `&[u8]` is a window, not STR.
+/// A by-value nullable string enum (`tyref_is_nullable_str_enum`) is STR;
+/// a reference to one is not.
 pub(in crate::front::mir) fn dont_look_inside_return_is_str(
     output: &TyRef,
     llbc: &Llbc,
@@ -9660,6 +9663,7 @@ pub(in crate::front::mir) fn dont_look_inside_return_is_str(
         || tyref_raw_ptr_pointee_is_string_value(ty, llbc)
         || tyref_is_option_of_string_value(ty, llbc)
         || tyref_is_cow_str(ty, llbc)
+        || (!output_type_is_ref(ty, llbc) && tyref_is_nullable_str_enum(ty, llbc))
 }
 
 /// True when `ty` (after stripping `&` / `&mut` wrappers) resolves to the
@@ -14768,6 +14772,35 @@ pub(in crate::front::mir) fn tyref_transparent_inner_value_type(
         }
         _ => None,
     }
+}
+
+/// Whether the word of a string-family type can be None: an `Option`, a raw
+/// pointer, a nullable string enum, or a `#[repr(transparent)]` wrapper of
+/// one, whose word is the field's word (`annotator/model.py`
+/// `SomeString.noneify`).
+fn string_word_can_be_none(ty: &TyRef, llbc: &Llbc) -> bool {
+    if crate::front::result_exc::tyref_is_option(ty, llbc)
+        || tyref_is_raw_pointer(ty, llbc)
+        || tyref_is_nullable_str_enum(ty, llbc)
+    {
+        return true;
+    }
+    if output_type_is_ref(ty, llbc) {
+        return false;
+    }
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return false;
+    };
+    if adt_node_def_id(node)
+        .and_then(|id| llbc.type_by_id(id))
+        .is_some_and(|td| td.item_meta.name_path_str() == "core::ptr::non_null::NonNull")
+    {
+        return false;
+    }
+    let Some(field) = type_node_peel_one_transparent_field(node, llbc) else {
+        return false;
+    };
+    string_word_can_be_none(&TyRef::Other(field.into()), llbc)
 }
 
 /// Bottom integer field of a non-GC tuple-struct newtype chain.
