@@ -74803,6 +74803,41 @@ fn dict_strategy_setter_retains_instance_class() {
     );
 }
 
+/// The lock-free readers of a dict see a null table, the strategy, then the
+/// table. A residual call takes its write effects from this graph, so each of
+/// the three stores must be a `FieldWrite` of the field it stores to.
+#[test]
+fn dict_storage_publication_writes_table_strategy_table() {
+    use crate::model::OpKind;
+    let llbc = crate::test_support::load_ullbc(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-object.ullbc"
+    ));
+    for (function, strategy) in [
+        ("publish_dict_storage", "dstrategy"),
+        ("publish_module_dict_storage", "mstrategy"),
+    ] {
+        let path = format!("pyre_object::dictmultiobject::{function}");
+        let graph = crate::test_support::lower_function(llbc, &path)
+            .unwrap_or_else(|err| panic!("lower {function}: {err:?}"));
+        let written: Vec<&str> = graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            written,
+            ["dstorage", strategy, "dstorage"],
+            "{function}; graph={}",
+            graph.dump()
+        );
+    }
+}
+
 /// `BufferRequest` is a payload-free enum and therefore travels through
 /// the translated graph as its integer discriminant.  Its inherent
 /// methods remain statically selected Rust functions; lowering them as

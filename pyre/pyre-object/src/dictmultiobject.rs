@@ -41,7 +41,7 @@ pub use crate::dictstrategy::DictStrategy;
 use crate::gc_hook::{GCREF, GCREFOpaque};
 use crate::pyobject::*;
 use crate::unicodeobject::Utf8Str;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering, fence};
 
 /// `pypy/objspace/std/dictmultiobject.py ObjectDictStrategy`
 /// — `r_dict(space.eq_w, space.hash_w)` key type.
@@ -5576,7 +5576,7 @@ unsafe fn w_type_dict_setitem_beside_readers(
     if w_type_dict_getitem_bytes(w_dict, name.as_bytes()).is_some() {
         // A reader reaches the value through this word alone, so the stores
         // that built the value have to be visible before it.
-        std::sync::atomic::fence(Ordering::Release);
+        fence(Ordering::Release);
         w_dict_setitem_wtf8_no_proxy(w_dict, name, w_value);
         return;
     }
@@ -9833,7 +9833,7 @@ pub unsafe fn install_dict_storage(
     strategy: &'static DictStrategy,
 ) {
     if crate::gil_ready::gil_disabled_word() != 0 {
-        publish_dict_storage(w_dict, storage, strategy as *const DictStrategy);
+        publish_dict_storage(w_dict, storage, strategy);
         return;
     }
     crate::gc_hook::gc_store_write_barrier(w_dict as crate::gc_hook::GCREF);
@@ -9843,12 +9843,11 @@ pub unsafe fn install_dict_storage(
     dict.dstrategy = strategy;
 }
 
-/// Publish `dstorage` and `dstrategy` together when the GIL is disabled.
-///
-/// Store `dstorage = null` (Release), store the strategy (Release), store
-/// `dstorage = the new table` (Release). The last store is skipped when the
-/// new table is null. There is no allocation, no lock and no call that can
-/// collect between the first and the last store.
+/// Publish `dstorage` and `dstrategy` together when the GIL is disabled: a
+/// null table, the strategy, the table. [`load_dict_storage_pair`] is the
+/// reader. A release fence in front of a relaxed store orders it like a
+/// release store, and the translator reads a relaxed store as the field write
+/// it is. Nothing between the first store and the last can collect.
 ///
 /// A trace calls this as a residual, so the barriers of the stores run here:
 /// the backend adds them only to the stores it compiles.
@@ -9856,28 +9855,30 @@ pub unsafe fn install_dict_storage(
 pub unsafe fn publish_dict_storage(
     w_dict: PyObjectRef,
     storage: GCREF,
-    strategy: *const DictStrategy,
+    strategy: &'static DictStrategy,
 ) {
     crate::gc_hook::try_gc_write_barrier(w_dict as GCREF);
     crate::gc_hook::try_gc_write_barrier(storage);
-    let dict = w_dict as *mut crate::dictmultiobject::W_DictObject;
-    let d_atomic = AtomicPtr::<GCREFOpaque>::from_ptr(std::ptr::addr_of_mut!((*dict).dstorage));
-    let s_atomic = AtomicPtr::<DictStrategy>::from_ptr(
-        std::ptr::addr_of_mut!((*dict).dstrategy) as *mut *mut DictStrategy
-    );
-    d_atomic.store(std::ptr::null_mut(), Ordering::Release);
-    s_atomic.store(strategy as *mut DictStrategy, Ordering::Release);
-    if !storage.is_null() {
-        d_atomic.store(storage, Ordering::Release);
-    }
+    let dict = w_dict as *mut W_DictObject;
+    fence(Ordering::Release);
+    AtomicPtr::<GCREFOpaque>::from_ptr(std::ptr::addr_of_mut!((*dict).dstorage))
+        .store(std::ptr::null_mut(), Ordering::Relaxed);
+    fence(Ordering::Release);
+    // A pointer cast of the field's address hides the field from the
+    // translator, so this word is stored without `AtomicPtr`.
+    (*dict).dstrategy = strategy;
+    fence(Ordering::Release);
+    AtomicPtr::<GCREFOpaque>::from_ptr(std::ptr::addr_of_mut!((*dict).dstorage))
+        .store(storage, Ordering::Relaxed);
 }
 
 /// Publish a new table pointer while the strategy word stays the same.
 pub(crate) unsafe fn publish_dict_table(w_dict: PyObjectRef, storage: GCREF) {
     if crate::gil_ready::gil_disabled_word() != 0 {
-        let dict = w_dict as *mut crate::dictmultiobject::W_DictObject;
+        let dict = w_dict as *mut W_DictObject;
+        fence(Ordering::Release);
         AtomicPtr::<GCREFOpaque>::from_ptr(std::ptr::addr_of_mut!((*dict).dstorage))
-            .store(storage, Ordering::Release);
+            .store(storage, Ordering::Relaxed);
     } else {
         let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
         dict.dstorage = storage;
@@ -9893,7 +9894,7 @@ pub(crate) unsafe fn install_module_dict_storage(
     strategy: &'static DictStrategy,
 ) {
     if crate::gil_ready::gil_disabled_word() != 0 {
-        publish_module_dict_storage(w_dict, storage, strategy as *const DictStrategy);
+        publish_module_dict_storage(w_dict, storage, strategy);
     } else {
         let raw = &mut *(w_dict as *mut W_ModuleDictObject);
         raw.set_strategy(strategy);
@@ -9902,24 +9903,26 @@ pub(crate) unsafe fn install_module_dict_storage(
     dict_write_barrier(w_dict);
 }
 
-/// The field lock of `mstrategy?` is taken, and its loops are invalidated,
-/// before `dstorage` becomes null: a reader spins while it is.
+/// [`publish_dict_storage`] for a module dict. The field lock of `mstrategy?`
+/// is taken, and its loops are invalidated, before `dstorage` becomes null: a
+/// reader spins while it is.
 #[majit_macros::dont_look_inside_cannot_raise]
 unsafe fn publish_module_dict_storage(
     w_dict: PyObjectRef,
     storage: GCREF,
-    strategy: *const DictStrategy,
+    strategy: &'static DictStrategy,
 ) {
-    let md = &*(w_dict as *const W_ModuleDictObject);
-    let d_atomic =
-        AtomicPtr::<GCREFOpaque>::from_ptr(std::ptr::addr_of!(md.dstorage) as *mut GCREF);
-    let s_atomic = AtomicPtr::<DictStrategy>::from_ptr(
-        std::ptr::addr_of!(md.mstrategy) as *mut *mut DictStrategy
-    );
-    crate::quasi_immut_store!(md.mutate_mstrategy() =>
-        d_atomic.store(std::ptr::null_mut(), Ordering::Release);
-        s_atomic.store(strategy as *mut DictStrategy, Ordering::Release);
-        d_atomic.store(storage, Ordering::Release);
+    let md = w_dict as *mut W_ModuleDictObject;
+    crate::quasi_immut_store!((*md).mutate_mstrategy() =>
+        fence(Ordering::Release);
+        AtomicPtr::<GCREFOpaque>::from_ptr(std::ptr::addr_of_mut!((*md).dstorage))
+            .store(std::ptr::null_mut(), Ordering::Relaxed);
+        fence(Ordering::Release);
+        AtomicPtr::<DictStrategy>::from_ptr(std::ptr::addr_of_mut!((*md).mstrategy))
+            .store(strategy as *const DictStrategy as *mut DictStrategy, Ordering::Relaxed);
+        fence(Ordering::Release);
+        AtomicPtr::<GCREFOpaque>::from_ptr(std::ptr::addr_of_mut!((*md).dstorage))
+            .store(storage, Ordering::Relaxed);
     );
 }
 
@@ -9928,6 +9931,10 @@ unsafe fn publish_module_dict_storage(
 /// The reader is never at a safepoint: no collection runs, so no address is
 /// used twice, so an unchanged non-null `d` means that no writer ran between
 /// the two loads.
+///
+/// It only loads, and its callers may be elidable.
+#[majit_macros::dont_look_inside_cannot_raise]
+#[majit_macros::no_random_effects_on_gcobjs]
 unsafe fn load_dict_storage_pair(obj: PyObjectRef) -> (&'static DictStrategy, GCREF) {
     let (dstorage_ptr, strategy_ptr) = if is_module_dict(obj) {
         let md = obj as *mut W_ModuleDictObject;
