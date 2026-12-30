@@ -6,11 +6,14 @@
 //! The MIR front needs the folding on its own graphs before annotation: a
 //! constant arm can hold operations the annotator has no lowering for.
 //!
-//! Four differences follow from the representation:
+//! Five differences follow from the representation:
 //!
 //! - A constant operand is a Variable here that a `Const*` operation of the
 //!   same block defines.  A folded operation becomes such an operation if
 //!   another one reads its result.  A link gets the `Constant` itself.
+//! - A null has its type from the operation or the inputarg that it comes from.
+//!   No constant replaces that one, and only the value is known: a test of it is
+//!   folded, and it is passed on as the Variable that it is.
 //! - The operations are the high-level ones.  [`fold_op`] evaluates the `llop`
 //!   that the rtyper makes of one for operands of these types.  It leaves out
 //!   `ptr_eq(x, x)` and `int_eq(x, x)`: `eq` does not say here that `x` is not
@@ -22,24 +25,26 @@
 //!   expect the block that the front ends at each call.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::codewriter::call::array_of_lltype_identity_for;
 use crate::flowspace::model::{ConstValue, Constant, Variable};
 use crate::inline::op_variable_refs;
 use crate::model::{
     Block, BlockId, ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, SpaceOperation,
-    ValueType, overflowerror_exitcase,
+    ValueType, identity_operand, overflowerror_exitcase,
 };
 use crate::model_ssa::{is_ssi, iterblocks_of_all_entries, iterlinks_of_all_entries, ssa_to_ssi};
 use crate::rlib::rarithmetic::rint_new;
 use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 use crate::translator::rtyper::lltypesystem::opimpl::get_op_impl;
 
-/// The Variables that are a `Constant` to upstream, with their values.
+/// The Variables that are a `Constant` to upstream, with their values.  The
+/// value of a null of any type is `None`.
 type KnownConstants = HashMap<Variable, ConstValue>;
 
-/// The constants a switch or an integer operation can be decided by: those that
-/// [`constant_op`] defines.  It has no operation for one of another integer
+/// The constants an operation or a switch can be decided by: a null, and those
+/// that [`constant_op`] defines.  It has no operation for one of another integer
 /// type, which would become a word in the block it is defined in.
 fn foldable(c: &Constant) -> Option<ConstValue> {
     foldable_for(c, crate::layout::target_signed_size())
@@ -47,11 +52,40 @@ fn foldable(c: &Constant) -> Option<ConstValue> {
 
 /// `lltype.SignedLongLong is lltype.Signed` when `Signed` has 8 bytes.
 fn foldable_for(c: &Constant, signed_size: usize) -> Option<ConstValue> {
+    if is_null(&c.value) {
+        return Some(ConstValue::None);
+    }
     let defined = defined_type(&c.value)?;
     let is_defined = c.concretetype.as_ref().is_none_or(|concretetype| {
         array_of_lltype_identity_for(concretetype, signed_size) == defined
     });
     is_defined.then(|| c.value.clone())
+}
+
+fn is_null(value: &ConstValue) -> bool {
+    match value {
+        ConstValue::None => true,
+        ConstValue::LLPtr(ptr) => !ptr.nonzero(),
+        _ => false,
+    }
+}
+
+/// `lltype.nullptr(T)` or `None`, with no operand.
+fn defines_null(kind: &OpKind) -> bool {
+    match kind {
+        OpKind::ConstRefNull | OpKind::ConstNone => true,
+        OpKind::Call { target, args, .. } => {
+            matches!(
+                target.path_segments().as_deref(),
+                Some([
+                    "core" | "std",
+                    "ptr",
+                    "null" | "null_mut" | "null_raw" | "null_fn"
+                ])
+            ) && args.iter().all(|arg| matches!(arg, LinkArg::Const(_)))
+        }
+        _ => false,
+    }
 }
 
 /// The type that the rtyper's adapter reads from the operation of
@@ -63,6 +97,14 @@ fn defined_type(value: &ConstValue) -> Option<LowLevelType> {
         ConstValue::UInt(_) => Some(LowLevelType::Unsigned),
         _ => None,
     }
+}
+
+/// `v.concretetype`, or None if it is not known.  The front stamps every result
+/// of the int bank as `ConcreteType::Signed`, whatever the operation gives, so
+/// a Signed says nothing: the operation has the type then.
+fn lowleveltype(v: &Variable) -> Option<LowLevelType> {
+    v.concretetype()
+        .filter(|concretetype| *concretetype != LowLevelType::Signed)
 }
 
 /// How the case of a switch on a variable of type `concretetype` is held.
@@ -79,7 +121,7 @@ fn foldable_type(concretetype: &LowLevelType) -> Option<ValueType> {
     }
 }
 
-/// The operation that defines a constant operand.
+/// The operation that defines a constant operand other than a null.
 fn constant_op(value: &ConstValue) -> OpKind {
     match value {
         ConstValue::Bool(flag) => OpKind::ConstBool(*flag),
@@ -89,10 +131,15 @@ fn constant_op(value: &ConstValue) -> OpKind {
     }
 }
 
-/// `Constant(value, v.concretetype)`, or None if that type has no such value.
-/// Before the rtyper sets the type of `v`, it is [`defined_type`].
+/// `Constant(value, v.concretetype)`, or None for a null and if that type has no
+/// such value.
+/// Where [`lowleveltype`] does not know the type of `v`, it is
+/// [`defined_type`].
 fn constant_arg(v: &Variable, value: &ConstValue) -> Option<LinkArg> {
-    let concretetype = v.concretetype().or_else(|| defined_type(value))?;
+    if is_null(value) {
+        return None;
+    }
+    let concretetype = lowleveltype(v).or_else(|| defined_type(value))?;
     let value = match &concretetype {
         LowLevelType::Number(n) => rint_new(n._type, value.python_int_eq_key()?).ok()?,
         _ => value.clone(),
@@ -123,7 +170,9 @@ fn llop(opname: &str, args: &[ConstValue]) -> Option<ConstValue> {
 fn fold_unary(op: &str, operand: ConstValue) -> Option<ConstValue> {
     let unsigned = matches!(operand, ConstValue::UInt(_));
     match op {
-        "same_as" => Some(operand),
+        "bool" | "ptr_nonzero" if is_null(&operand) => Some(ConstValue::Bool(false)),
+        "ptr_iszero" if is_null(&operand) => Some(ConstValue::Bool(true)),
+        _ if is_null(&operand) => None,
         "bool" => match operand {
             ConstValue::Bool(_) => Some(operand),
             _ if unsigned => llop("uint_is_true", &[operand]),
@@ -142,6 +191,10 @@ fn fold_unary(op: &str, operand: ConstValue) -> Option<ConstValue> {
 /// The low-level operation of `BinOp { op, .. }` on these operands, which are
 /// converted as `rint.py` converts them.
 fn fold_binary(op: &str, lhs: ConstValue, rhs: ConstValue) -> Option<ConstValue> {
+    // `rtype_is_None`.  `eq` compares the values of two strings or lists.
+    if is_null(&lhs) || is_null(&rhs) {
+        return (op == "is_" && is_null(&lhs) && is_null(&rhs)).then_some(ConstValue::Bool(true));
+    }
     let name = match op {
         "eq" | "ne" | "lt" | "le" | "gt" | "ge" => op,
         // `canonical_binop_label` spells a MIR operation `bit*`; the front's
@@ -187,28 +240,43 @@ fn fold_binary(op: &str, lhs: ConstValue, rhs: ConstValue) -> Option<ConstValue>
     Some(result)
 }
 
-/// The evaluation step of `fold_op_list`: the result of `kind` when every
+/// The evaluation step of `fold_op_list`: the result of `op` when every
 /// operand is a constant.
 fn fold_op(
-    kind: &OpKind,
+    op: &SpaceOperation,
     value_of: impl Fn(&Variable) -> Option<ConstValue>,
 ) -> Option<ConstValue> {
-    let (result, result_ty) = match kind {
+    if defines_null(&op.kind) {
+        return Some(ConstValue::None);
+    }
+    // `same_as` and the casts of a pointer.
+    if let Some(operand) = identity_operand(&op.kind) {
+        let value = value_of(operand)?;
+        let is_same_as = matches!(op.kind, OpKind::UnaryOp { .. });
+        return match is_null(&value) {
+            true => Some(value),
+            false if is_same_as => enforce(op, value),
+            false => None,
+        };
+    }
+    let (result, result_ty) = match &op.kind {
         OpKind::ConstBool(flag) => return Some(ConstValue::Bool(*flag)),
         OpKind::ConstInt(n) => return Some(ConstValue::Int(*n)),
         OpKind::ConstUInt(n) => return Some(ConstValue::UInt(*n)),
-        OpKind::UnaryOp { op, operand, .. } if op == "same_as" => return value_of(operand),
         OpKind::UnaryOp {
-            op,
+            op: opname,
             operand,
             result_ty,
-        } => (fold_unary(op, value_of(operand)?)?, result_ty),
+        } => (fold_unary(opname, value_of(operand)?)?, result_ty),
         OpKind::BinOp {
-            op,
+            op: opname,
             lhs,
             rhs,
             result_ty,
-        } => (fold_binary(op, value_of(lhs)?, value_of(rhs)?)?, result_ty),
+        } => (
+            fold_binary(opname, value_of(lhs)?, value_of(rhs)?)?,
+            result_ty,
+        ),
         _ => return None,
     };
     let typed = match result_ty {
@@ -219,7 +287,17 @@ fn fold_op(
         ValueType::Unsigned => matches!(result, ConstValue::UInt(_)),
         _ => false,
     };
-    typed.then_some(result)
+    typed.then(|| enforce(op, result))?
+}
+
+/// `op(RESTYPE, *args)` ends with `lltype.enforce(RESTYPE, value)`: no fold for
+/// an operation whose result has another type, as far as [`lowleveltype`] knows
+/// it.
+fn enforce(op: &SpaceOperation, value: ConstValue) -> Option<ConstValue> {
+    match op.result.as_ref().and_then(lowleveltype) {
+        Some(concretetype) => foldable(&Constant::with_concretetype(value, concretetype)),
+        None => Some(value),
+    }
 }
 
 /// What `fold_ovf_op` says about an operation on constants.
@@ -228,15 +306,21 @@ enum FoldedOvf {
     AlwaysOverflows,
 }
 
-/// `fold_ovf_op`, or None if `kind` is not an `_ovf` operation on constants.
+/// `fold_ovf_op`, or None if `op` is not an `_ovf` operation on constants.
 fn fold_ovf_op(
-    kind: &OpKind,
+    op: &SpaceOperation,
     value_of: impl Fn(&Variable) -> Option<ConstValue>,
 ) -> Option<FoldedOvf> {
-    let OpKind::BinOp { op, lhs, rhs, .. } = kind else {
+    let OpKind::BinOp {
+        op: opname,
+        lhs,
+        rhs,
+        ..
+    } = &op.kind
+    else {
         return None;
     };
-    let ovfcheck = match op.as_str() {
+    let ovfcheck = match opname.as_str() {
         "add_ovf" => i64::checked_add,
         "sub_ovf" => i64::checked_sub,
         "mul_ovf" => i64::checked_mul,
@@ -246,7 +330,7 @@ fn fold_ovf_op(
         return None;
     };
     Some(match ovfcheck(a, b) {
-        Some(n) => FoldedOvf::Result(ConstValue::Int(n)),
+        Some(n) => FoldedOvf::Result(enforce(op, ConstValue::Int(n))?),
         None => FoldedOvf::AlwaysOverflows,
     })
 }
@@ -275,9 +359,9 @@ fn exit_for_ovf(block: &Block, folded: &FoldedOvf) -> Option<usize> {
     }
 }
 
-/// `vexit.concretetype`.  Before the rtyper sets it, the type is that of the
-/// operation that defines `vexit`, or of what all links into `block` pass for
-/// it.  None if it is not a type of a foldable constant.
+/// `vexit.concretetype`.  Where [`lowleveltype`] does not know it, the type is
+/// that of the operation that defines `vexit`, or of what all links into
+/// `block` pass for it.  None if it is not a type of a foldable constant.
 fn exitswitch_type(
     graph: &FunctionGraph,
     entries: &[Vec<(BlockId, usize)>],
@@ -296,8 +380,9 @@ fn exitswitch_type(
             .operations
             .iter()
             .find(|op| op.result.as_ref() == Some(&v));
+        let concretetype = lowleveltype(&v);
         let ty = match defined.map(|op| &op.kind) {
-            _ if v.has_concretetype() => foldable_type(&v.concretetype()?)?,
+            _ if concretetype.is_some() => foldable_type(&concretetype?)?,
             Some(OpKind::UnaryOp { op, .. }) if op == "bool" => ValueType::Bool,
             Some(OpKind::BinOp { op, .. })
                 if matches!(op.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "is_") =>
@@ -330,8 +415,9 @@ fn exitswitch_type(
                         LinkArg::Const(c) => {
                             let ty = match foldable(c)? {
                                 ConstValue::Bool(_) => ValueType::Bool,
+                                ConstValue::Int(_) => ValueType::Int,
                                 ConstValue::UInt(_) => ValueType::Unsigned,
-                                _ => ValueType::Int,
+                                _ => return None,
                             };
                             if found.get_or_insert_with(|| ty.clone()) != &ty {
                                 return None;
@@ -396,12 +482,14 @@ fn fold_block(
     for op in &mut graph.block_mut(block).operations {
         if let Some(result) = &op.result
             && !known.contains_key(result)
-            && let Some(value) = fold_op(&op.kind, |v| known.get(v).cloned())
+            && let Some(value) = fold_op(op, |v| known.get(v).cloned())
         {
-            let constant = constant_op(&value);
-            if op.kind != constant {
-                op.kind = constant;
-                constants.push(result.clone());
+            if !is_null(&value) {
+                let constant = constant_op(&value);
+                if op.kind != constant {
+                    op.kind = constant;
+                    constants.push(result.clone());
+                }
             }
             known.insert(result.clone(), value);
         }
@@ -410,9 +498,9 @@ fn fold_block(
 
 /// The end of `constant_fold_block`: `[constants.get(v, v) for v in link.args]`
 /// for the exits of `block`.  A constant that nothing reads then is not an
-/// operand of the block, so its operation goes.  The last operation of a block
-/// with exception exits stays until [`fold_exits`] has taken them off: the one
-/// before it does not raise into them.
+/// operand of the block, so its operation goes, but not the one of a null.  The
+/// last operation of a block with exception exits stays until [`fold_exits`]
+/// has taken them off: the one before it does not raise into them.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -451,7 +539,7 @@ fn pass_constants(
         read.extend(raising.result.clone());
     }
     block.operations.retain(|op| match &op.result {
-        Some(result) => read.contains(result) || !known.contains_key(result),
+        Some(result) => read.contains(result) || known.get(result).is_none_or(is_null),
         None => true,
     });
 }
@@ -547,7 +635,7 @@ fn known_constants(graph: &FunctionGraph) -> KnownConstants {
             for op in &block.operations {
                 if let Some(result) = &op.result
                     && !known.contains_key(result)
-                    && let Some(value) = fold_op(&op.kind, |v| known.get(v).cloned())
+                    && let Some(value) = fold_op(op, |v| known.get(v).cloned())
                 {
                     known.insert(result.clone(), value);
                 }
@@ -559,13 +647,22 @@ fn known_constants(graph: &FunctionGraph) -> KnownConstants {
     }
 }
 
-/// `constant_diffuse`.  Returns whether it diffused a constant.
+/// What one round of [`constant_diffuse`] did.
+struct Diffused {
+    /// It diffused a constant, or an inputarg became known to be null.
+    found: bool,
+    /// The graph is changed.
+    changed: bool,
+}
+
+/// `constant_diffuse`.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn constant_diffuse(graph: &mut FunctionGraph, known: &mut KnownConstants) -> bool {
+fn constant_diffuse(graph: &mut FunctionGraph, known: &mut KnownConstants) -> Diffused {
     let mut found = false;
+    let mut changed = false;
     let blocks = iterblocks_of_all_entries(graph);
     // After `exitswitch vexit`, replace `vexit` with the corresponding
     // constant if it also appears on the outgoing links.
@@ -594,27 +691,36 @@ fn constant_diffuse(graph: &mut FunctionGraph, known: &mut KnownConstants) -> bo
                 if arg.as_variable() == Some(vexit) {
                     *arg = constant.clone();
                     found = true;
+                    changed = true;
                 }
             }
         }
     }
     // If the same constants appear at the same positions in all links into a
     // block remove them from the links, remove the corresponding inputargs and
-    // define them at the beginning of the block.
+    // define them at the beginning of the block.  An inputarg that is null on
+    // all links stays, for its type.
     let mut folded = Vec::new();
     for block in blocks {
         if graph.block(block).exits.is_empty() {
             continue;
         }
         let links = &entries[block.0];
-        let diffuse = constant_inputargs(graph, links, block, |_, link, slot| {
+        let mut diffuse = constant_inputargs(graph, links, block, |_, link, slot| {
             constant_of(&link.args[slot], known)
+        });
+        diffuse.retain(|(slot, value)| {
+            !is_null(value) || !known.contains_key(&graph.block(block).inputargs[*slot])
         });
         if diffuse.is_empty() {
             continue;
         }
         let mut constants = Vec::new();
         for (slot, value) in diffuse.into_iter().rev() {
+            if is_null(&value) {
+                known.insert(graph.block(block).inputargs[slot].clone(), value);
+                continue;
+            }
             for &(source, exit) in links {
                 graph.block_mut(source).exits[exit].args.remove(slot);
             }
@@ -624,14 +730,15 @@ fn constant_diffuse(graph: &mut FunctionGraph, known: &mut KnownConstants) -> bo
         }
         fold_block(graph, known, block, &mut constants);
         pass_constants(graph, known, block, &constants);
+        changed |= !constants.is_empty();
         folded.push((block, constants));
         found = true;
     }
     // The entry map still has the exits that a folded switch drops.
     for (block, mut constants) in folded {
-        fold_exits(graph, known, block, &mut constants);
+        changed |= fold_exits(graph, known, block, &mut constants);
     }
-    found
+    Diffused { found, changed }
 }
 
 /// The exit a switch on `value` takes, if any arm does.
@@ -744,7 +851,7 @@ fn fold_ovf_exit(
     let Some(op) = block.operations.last() else {
         return false;
     };
-    let Some(folded) = fold_ovf_op(&op.kind, |v| known.get(v).cloned()) else {
+    let Some(folded) = fold_ovf_op(op, |v| known.get(v).cloned()) else {
         return false;
     };
     let Some(exit) = exit_for_ovf(block, &folded) else {
@@ -828,7 +935,11 @@ fn complete_constants(
     let inputargs = &graph.block(link.target).inputargs;
     for (v1, v2) in link.args.iter().zip(inputargs) {
         let constant = constants.entry(v2.clone()).or_insert_with(|| v1.clone());
-        assert_eq!(constant, v1);
+        // `assert constants[v2] is v1`
+        assert!(match (&*constant, v1) {
+            (LinkArg::Const(c1), LinkArg::Const(c2)) => Rc::ptr_eq(c1, c2),
+            (v, v1) => v == v1,
+        });
     }
 }
 
@@ -868,15 +979,23 @@ fn prepare_constant_fold_link(
     }
     let mut folded_count = 0;
     let mut position = 0;
+    // The nulls that `block` defines.  They are not in the scope of the link.
+    let mut nulls = Vec::new();
     for op in operations {
         let Some(result) = &op.result else {
             break;
         };
         // The definition of a constant is an operand to upstream; passing over
         // it folds nothing.
+        if defines_null(&op.kind) {
+            values.insert(result.clone(), ConstValue::None);
+            nulls.push(result);
+            position += 1;
+            continue;
+        }
         let value = known.get(result).cloned().or_else(|| {
             let value_of = |v: &Variable| values.get(v).or_else(|| known.get(v)).cloned();
-            fold_op(&op.kind, value_of)
+            fold_op(op, value_of)
         });
         let Some((value, constant)) =
             value.and_then(|value| constant_arg(result, &value).map(|constant| (value, constant)))
@@ -889,8 +1008,15 @@ fn prepare_constant_fold_link(
         position += 1;
     }
 
+    let passes_null = |link: &Link| {
+        let mut passed = link.args.iter().filter_map(LinkArg::as_variable);
+        passed.any(|v| nulls.contains(&v))
+    };
     if folded_count > 0 {
-        return Some(FoldedLink::Split(position, constants));
+        // `rewire_links` does not split the block at its end.
+        let is_split = position < block.operations.len() || block.exitswitch.is_some();
+        return (is_split || !block.exits.iter().any(passes_null))
+            .then_some(FoldedLink::Split(position, constants));
     }
     // Nothing to fold: only the exits are left to try.
     if position < operations.len() {
@@ -902,10 +1028,10 @@ fn prepare_constant_fold_link(
         }
         (_, Some(op)) => {
             let value_of = |v: &Variable| values.get(v).or_else(|| known.get(v)).cloned();
-            let (exit, value) = match fold_op(&op.kind, value_of) {
+            let (exit, value) = match fold_op(op, value_of) {
                 Some(value) => (exit_for_folded(block)?, Some(value)),
                 None => {
-                    let folded = fold_ovf_op(&op.kind, value_of)?;
+                    let folded = fold_ovf_op(op, value_of)?;
                     let exit = exit_for_ovf(block, &folded)?;
                     match folded {
                         FoldedOvf::Result(value) => (exit, Some(value)),
@@ -921,6 +1047,9 @@ fn prepare_constant_fold_link(
         _ => return None,
     };
     let next = &block.exits[exit];
+    if passes_null(next) {
+        return None;
+    }
     complete_constants(graph, link, &mut constants);
     Some(FoldedLink::Rewire(
         next.target,
@@ -987,6 +1116,13 @@ fn constant_fold_links(graph: &mut FunctionGraph, known: &mut KnownConstants) ->
     FoldedLinks { rewired, split }
 }
 
+/// The operation of `block` that defines `v` as a null.
+fn null_definition(graph: &FunctionGraph, block: BlockId, v: &Variable) -> Option<OpKind> {
+    let mut operations = graph.block(block).operations.iter();
+    let definition = operations.find(|op| op.result.as_ref() == Some(v))?;
+    defines_null(&definition.kind).then(|| definition.kind.clone())
+}
+
 /// `rewire_links`: the incoming links of a block may split it at different
 /// positions, so it is split gradually, from the end.  Both parts have the
 /// constants of the block as operands, so none is passed between them.
@@ -1010,13 +1146,30 @@ fn rewire_links(
                 moved.entry(block).or_insert(rest);
                 let mut constants = Vec::new();
                 for slot in (0..graph.block(rest).inputargs.len()).rev() {
-                    let passed = &mut graph.block_mut(block).exits[0].args;
-                    if let Some(value) = constant_of(&passed[slot], known) {
-                        passed.remove(slot);
-                        let v = graph.block_mut(rest).inputargs.remove(slot);
-                        constants.push(v.clone());
-                        define_constant(graph, known, rest, v, value);
+                    let passed = &graph.block(block).exits[0].args[slot];
+                    let Some(value) = constant_of(passed, known) else {
+                        continue;
+                    };
+                    let null = passed
+                        .as_variable()
+                        .and_then(|v| null_definition(graph, block, v));
+                    if is_null(&value) && null.is_none() {
+                        known.insert(graph.block(rest).inputargs[slot].clone(), value);
+                        continue;
                     }
+                    graph.block_mut(block).exits[0].args.remove(slot);
+                    let v = graph.block_mut(rest).inputargs.remove(slot);
+                    if let Some(kind) = null {
+                        known.insert(v.clone(), value);
+                        let op = SpaceOperation {
+                            result: Some(v),
+                            kind,
+                        };
+                        graph.block_mut(rest).operations.insert(0, op);
+                        continue;
+                    }
+                    constants.push(v.clone());
+                    define_constant(graph, known, rest, v, value);
                 }
                 pass_constants(graph, known, rest, &constants);
             }
@@ -1080,11 +1233,11 @@ pub fn constant_fold_graph(graph: &mut FunctionGraph) -> bool {
     loop {
         let diffused = constant_diffuse(graph, &mut known);
         let links = constant_fold_links(graph, &mut known);
-        if diffused || links.rewired || links.split {
+        if diffused.changed || links.rewired || links.split {
             changed = true;
             remove_folded_paths(graph);
         }
-        if !diffused && !links.split {
+        if !diffused.found && !links.split {
             return changed;
         }
     }
@@ -1945,7 +2098,7 @@ mod tests {
 
         let mut known = KnownConstants::new();
         fold_block(&mut graph, &mut known, entry, &mut Vec::new());
-        assert!(constant_diffuse(&mut graph, &mut known));
+        assert!(constant_diffuse(&mut graph, &mut known).changed);
         assert_eq!(known.get(&k), Some(&ConstValue::Int(7)));
         assert!(constant_fold_links(&mut graph, &mut known).split);
         let rest = graph.block(join).exits[0].target;
@@ -1956,7 +2109,7 @@ mod tests {
                 .iter()
                 .any(|op| op.kind == OpKind::ConstInt(7))
         );
-        assert!(!constant_diffuse(&mut graph, &mut known));
+        assert!(!constant_diffuse(&mut graph, &mut known).found);
     }
 
     /// The steps of a counter are not followed to the exit of its loop: the
@@ -2106,7 +2259,6 @@ mod tests {
         assert_eq!(switched_field(ValueType::Unsigned, None), uint);
         for ty in [ValueType::Unknown, ValueType::Int] {
             for (concretetype, constant) in [
-                (LowLevelType::Signed, &int),
                 (LowLevelType::SignedLongLong, &int),
                 (LowLevelType::Unsigned, &uint),
                 (LowLevelType::UnsignedLongLong, &uint),
@@ -2116,6 +2268,14 @@ mod tests {
             ] {
                 assert_eq!(switched_field(ty.clone(), Some(concretetype)), *constant);
             }
+        }
+        // The int bank of the front.
+        for (ty, constant) in [
+            (ValueType::Int, &int),
+            (ValueType::Unsigned, &uint),
+            (ValueType::Unknown, &None),
+        ] {
+            assert_eq!(switched_field(ty, Some(LowLevelType::Signed)), *constant);
         }
         // Without a type there is no `Constant(llexitcase, concretetype)`.
         assert_eq!(switched_field(ValueType::Unknown, None), None);
@@ -2142,6 +2302,27 @@ mod tests {
         let byte = constant((*rffi::UCHAR).clone(), ConstValue::UInt(3));
         assert_eq!(byte, Some(rint_new(uchar._type, 3).unwrap()));
         assert_eq!(constant(LowLevelType::Float, ConstValue::Int(3)), None);
+    }
+
+    /// `lltype.enforce(UCHAR, 400)` raises, so the block and its links do not
+    /// get different values for the sum.
+    #[test]
+    fn a_result_of_another_type_is_not_folded() {
+        let sum_is_known = |concretetype: Option<LowLevelType>| {
+            let mut graph = FunctionGraph::new("sum");
+            let entry = graph.startblock;
+            let operand = push(&mut graph, entry, OpKind::ConstUInt(200));
+            let sum = binop("add", &operand, &operand, ValueType::Unsigned);
+            let sum = push(&mut graph, entry, sum);
+            sum.set_concretetype(concretetype);
+            known_constants(&graph).get(&sum).cloned()
+        };
+        let folded = Some(ConstValue::UInt(400));
+        assert_eq!(sum_is_known(None), folded);
+        assert_eq!(sum_is_known(Some(LowLevelType::Unsigned)), folded);
+        // The int bank of the front.
+        assert_eq!(sum_is_known(Some(LowLevelType::Signed)), folded);
+        assert_eq!(sum_is_known(Some((*rffi::UCHAR).clone())), None);
     }
 
     /// `same_as [Constant(3, UCHAR)]` keeps the type.  No operation here does,
@@ -2179,5 +2360,160 @@ mod tests {
             byte,
             (*rffi::UCHAR).clone()
         )));
+    }
+
+    /// Two arms pass a pointer to a join that tests it for null: the first one
+    /// passes a null, the other one `second`.  The join passes the pointer and
+    /// the null it is compared with to a block for each outcome.  Returns the
+    /// graph, the arms, the join, and its targets for a null and another
+    /// pointer.
+    fn null_test_below(
+        is_none: bool,
+        second: OpKind,
+    ) -> (FunctionGraph, [BlockId; 2], BlockId, [BlockId; 2]) {
+        let mut graph = FunctionGraph::new("null_test_below");
+        let entry = graph.startblock;
+        let flag = graph.alloc_value_var();
+        graph.push_inputarg_var(entry, flag.clone());
+        graph.block_mut(graph.returnblock).inputargs.clear();
+        let arms = [graph.create_block(), graph.create_block()];
+        let (join, join_args) = graph.create_block_with_arg_vars(1);
+        graph.set_branch(entry, flag, arms[0], vec![], arms[1], vec![]);
+        for (arm, kind) in arms.into_iter().zip([OpKind::ConstRefNull, second]) {
+            let pointer = push(&mut graph, arm, kind);
+            graph.set_goto(arm, join, vec![pointer]);
+        }
+        let pointer = &join_args[0];
+        let null = push(&mut graph, join, OpKind::ConstNone);
+        let is_null = if is_none {
+            let test = binop("is_", pointer, &null, ValueType::Int);
+            push(&mut graph, join, test)
+        } else {
+            let nonzero = push(&mut graph, join, truth(pointer));
+            let no = push(&mut graph, join, OpKind::ConstBool(false));
+            let test = binop("eq", &nonzero, &no, ValueType::Int);
+            push(&mut graph, join, test)
+        };
+        let targets = [(); 2].map(|()| {
+            let (target, args) = graph.create_block_with_arg_vars(2);
+            for arg in &args {
+                let read = binop("is_", arg, arg, ValueType::Int);
+                push(&mut graph, target, read);
+                push(&mut graph, target, effect());
+            }
+            graph.set_goto(target, graph.returnblock, vec![]);
+            target
+        });
+        let passed = vec![pointer.clone(), null];
+        graph.set_branch(
+            join,
+            is_null,
+            targets[0],
+            passed.clone(),
+            targets[1],
+            passed,
+        );
+        (graph, arms, join, targets)
+    }
+
+    fn target_of(graph: &FunctionGraph, block: BlockId) -> BlockId {
+        graph.block(block).exits[0].target
+    }
+
+    /// `ptr_iszero(nullptr(T))` is folded, and the null stays the Variable that
+    /// has its type.  The part behind the test defines its own operand `None`.
+    #[test]
+    fn a_link_that_passes_a_null_goes_past_the_test_of_it() {
+        for is_none in [false, true] {
+            let pointer = OpKind::input("p", ValueType::Ref(None));
+            let (mut graph, arms, join, targets) = null_test_below(is_none, pointer);
+            assert!(constant_fold_graph(&mut graph));
+            assert!(is_ssi(&graph));
+            let behind = target_of(&graph, arms[0]);
+            assert_ne!(behind, join);
+            assert_eq!(target_of(&graph, arms[1]), join);
+            let null = graph.block(arms[0]).operations[0].result.clone().unwrap();
+            let args = &graph.block(arms[0]).exits[0].args;
+            assert!(args.contains(&LinkArg::Value(null)));
+            assert_eq!(
+                graph.block(arms[0]).operations[0].kind,
+                OpKind::ConstRefNull
+            );
+            let mut reached = vec![behind];
+            while let [link] = graph.block(*reached.last().unwrap()).exits.as_slice() {
+                reached.push(link.target);
+            }
+            assert!(!reached.contains(&targets[1]), "{reached:?}");
+        }
+    }
+
+    /// Every link passes a null: the test is folded in the block, whose inputarg
+    /// stays for its type.
+    #[test]
+    fn a_null_on_every_link_decides_the_test_and_keeps_the_inputarg() {
+        for is_none in [false, true] {
+            let null = OpKind::Call {
+                target: crate::model::CallTarget::function_path(["core", "ptr", "null_mut"]),
+                args: vec![],
+                result_ty: ValueType::Ref(None),
+            };
+            let (mut graph, _, _, targets) = null_test_below(is_none, null);
+            assert!(constant_fold_graph(&mut graph));
+            assert!(is_ssi(&graph));
+            let reached = iterblocks_of_all_entries(&graph);
+            assert!(!reached.contains(&targets[1]));
+            assert_eq!(graph.block(targets[0]).inputargs.len(), 2);
+        }
+    }
+
+    /// The definition of a null stays when a fold leaves it unread.
+    #[test]
+    fn a_fold_leaves_the_definition_of_a_null() {
+        let mut graph = FunctionGraph::new("unread_null");
+        let entry = graph.startblock;
+        push(&mut graph, entry, OpKind::ConstRefNull);
+        let one = push(&mut graph, entry, OpKind::ConstInt(1));
+        let sum = binop("add", &one, &one, ValueType::Int);
+        let sum = push(&mut graph, entry, sum);
+        graph.set_goto(entry, graph.returnblock, vec![sum]);
+        assert!(constant_fold_graph(&mut graph));
+        let [null] = graph.block(entry).operations.as_slice() else {
+            panic!("{}", graph.dump());
+        };
+        assert_eq!(null.kind, OpKind::ConstRefNull);
+    }
+
+    /// A null that no operation tests changes nothing.
+    #[test]
+    fn a_null_without_a_test_leaves_the_graph() {
+        let mut graph = FunctionGraph::new("no_test");
+        graph.block_mut(graph.returnblock).inputargs.clear();
+        let entry = graph.startblock;
+        let null = push(&mut graph, entry, OpKind::ConstRefNull);
+        push(&mut graph, entry, OpKind::ConstRefNull);
+        let (next, _) = graph.create_block_with_arg_vars(1);
+        push(&mut graph, next, effect());
+        graph.set_goto(entry, next, vec![null]);
+        graph.set_goto(next, graph.returnblock, vec![]);
+        assert!(!constant_fold_graph(&mut graph));
+        assert_eq!(graph.block(entry).operations.len(), 2);
+    }
+
+    /// A pointer that is not null, or not known, is not folded.
+    #[test]
+    fn only_a_null_is_known() {
+        let (null, none) = (ConstValue::None, ConstValue::None);
+        assert_eq!(
+            fold_binary("is_", null.clone(), none.clone()),
+            Some(ConstValue::Bool(true))
+        );
+        assert_eq!(fold_binary("eq", null.clone(), none), None);
+        assert_eq!(fold_binary("is_", null.clone(), ConstValue::Int(0)), None);
+        assert_eq!(fold_unary("neg", null), None);
+        let pointer = OpKind::input("p", ValueType::Ref(None));
+        let (mut graph, ..) = null_test_below(true, pointer.clone());
+        let entry = graph.startblock;
+        let pointer = push(&mut graph, entry, pointer);
+        assert_eq!(known_constants(&graph).get(&pointer), None);
     }
 }

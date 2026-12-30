@@ -6458,13 +6458,16 @@ mod tests {
             nulls: std::collections::BTreeMap<u8, bool>,
             returned: bool,
             return_trace_raised: bool,
-            // The ref register that the last null test read.
-            tested: Option<u8>,
-            // The registers with `err`, and with a box that `err` was stored
-            // into, from `return_trace` on; and whether `err` is `None`.
-            err: std::collections::BTreeSet<u8>,
-            err_boxes: std::collections::BTreeSet<u8>,
+            // Whether `err` is `None`, and the ref registers with it. Before
+            // `return_trace` it is the value that was tested last.
             err_is_none: Option<bool>,
+            err: std::collections::BTreeSet<u8>,
+            // The fields `err` was stored into: a base register and a descr.
+            err_fields: std::collections::BTreeSet<(u8, u16)>,
+            // The int registers with the depth of the shadow stack and with
+            // the slot of the root of `err`.
+            stack_len: Option<u8>,
+            err_slots: std::collections::BTreeSet<u8>,
             // The outcome of `err.is_none()` after `return_trace`.
             completed: Option<bool>,
         }
@@ -6475,10 +6478,11 @@ mod tests {
             nulls: Default::default(),
             returned: false,
             return_trace_raised: false,
-            tested: None,
-            err: Default::default(),
-            err_boxes: Default::default(),
             err_is_none: None,
+            err: Default::default(),
+            err_fields: Default::default(),
+            stack_len: None,
+            err_slots: Default::default(),
             completed: None,
         };
         let mut work = vec![(0usize, start)];
@@ -6512,60 +6516,85 @@ mod tests {
                     raised.return_trace_raised = true;
                     // `err = Some(rt_err)`, once the handler has made it.
                     raised.err_is_none = Some(false);
+                    raised.err.clear();
+                    raised.err_fields.clear();
+                    raised.err_slots.clear();
                 }
                 work.push((handler, raised));
             }
             let mut next = state;
-            if is_return_trace {
-                next.returned = true;
-                next.err.extend(next.tested);
-                next.err_is_none = next.tested.and_then(|reg| next.nulls.get(&reg).copied());
+            next.returned |= is_return_trace;
+            let callee = by_pc_callee(pc).unwrap_or_default();
+            let int_arg = op.operands.iter().find_map(|operand| match operand {
+                ResolvedOperand::IntList(ints) => Some(ints.first()?.0),
+                _ => None,
+            });
+            let ref_arg = op.operands.iter().find_map(|operand| match operand {
+                ResolvedOperand::RefList(refs) => Some(refs.first()?.0),
+                _ => None,
+            });
+            let is_pin_of_err = callee.ends_with("gc_roots::pin_root")
+                && ref_arg.is_some_and(|reg| next.err.contains(&reg));
+            if callee.ends_with("gc_roots::pin_root") {
+                let slot = next.stack_len.take();
+                next.err_slots.extend(slot.filter(|_| is_pin_of_err));
             }
+            if opname.contains("_call_") {
+                next.err_fields.clear();
+            }
+            let field = op.operands.iter().find_map(|operand| match operand {
+                ResolvedOperand::DescrIdx { index, .. } => Some(*index),
+                _ => None,
+            });
             match op.result {
-                Some(ResolvedResult::Int { reg }) if reg == got_exception => {
-                    next.got_exception = (opname == "int_copy")
-                        .then(|| op.operands.first().and_then(int_const))
-                        .flatten();
+                Some(ResolvedResult::Int { reg }) => {
+                    next.err_slots.remove(&reg);
+                    if callee.ends_with("gc_roots::shadow_stack_len") {
+                        next.stack_len = Some(reg);
+                    } else if next.stack_len == Some(reg) {
+                        next.stack_len = None;
+                    }
+                    if reg == got_exception {
+                        next.got_exception = (opname == "int_copy")
+                            .then(|| op.operands.first().and_then(int_const))
+                            .flatten();
+                    }
                 }
                 Some(ResolvedResult::Ref { reg }) => {
                     let source = match op.operands.first() {
                         Some(ResolvedOperand::RefReg { reg, .. }) => Some(*reg),
                         _ => None,
                     };
-                    let is_in = |regs: &std::collections::BTreeSet<u8>| {
-                        source.is_some_and(|reg| regs.contains(&reg))
-                    };
                     // It returns a `PyError`, not an `Option`.
-                    let is_new_error = by_pc_callee(pc)
-                        .is_some_and(|path| path.ends_with("PyError::from_exc_object"));
-                    let is_copy = opname == "ref_copy";
+                    let is_new_error = callee.ends_with("PyError::from_exc_object");
                     let is_err = match opname {
                         "ref_copy" => {
                             // A folded `err` is the constant `None`.
                             let is_constant = source.is_some_and(|reg| reg >= n_r);
-                            is_in(&next.err)
+                            source.is_some_and(|reg| next.err.contains(&reg))
                                 || is_constant
                                     && next.err_is_none == Some(true)
                                     && is_null(&next.nulls, op) == Some(true)
                         }
-                        "getfield_gc_r" | "getfield_gc_r_pure" => is_in(&next.err_boxes),
-                        _ => is_new_error && next.return_trace_raised,
+                        "getfield_gc_r" | "getfield_gc_r_pure" => source
+                            .zip(field)
+                            .is_some_and(|field| next.err_fields.contains(&field)),
+                        _ if callee.ends_with("gc_roots::shadow_stack_get") => {
+                            int_arg.is_some_and(|reg| next.err_slots.contains(&reg))
+                        }
+                        _ => is_pin_of_err || is_new_error && next.return_trace_raised,
                     };
-                    let is_err_box = is_copy && is_in(&next.err_boxes);
                     let null = match opname {
                         _ if is_err => next.err_is_none,
                         "ref_copy" => is_null(&next.nulls, op),
                         "new" => Some(false),
                         _ => is_new_error.then_some(false),
                     };
-                    for (regs, holds) in
-                        [(&mut next.err, is_err), (&mut next.err_boxes, is_err_box)]
-                    {
-                        if holds {
-                            regs.insert(reg);
-                        } else {
-                            regs.remove(&reg);
-                        }
+                    next.err_fields.retain(|(base, _)| *base != reg);
+                    if is_err {
+                        next.err.insert(reg);
+                    } else {
+                        next.err.remove(&reg);
                     }
                     match null {
                         Some(null) => next.nulls.insert(reg, null),
@@ -6582,9 +6611,13 @@ mod tests {
                     ..,
                 ],
             ) = (opname, &op.operands[..])
-                && next.err.contains(value)
             {
-                next.err_boxes.insert(*base);
+                let field = field.expect("the descr of a setfield");
+                // Another register may have the same object.
+                next.err_fields.retain(|(_, other)| *other != field);
+                if next.err.contains(value) {
+                    next.err_fields.insert((*base, field));
+                }
             }
             if let "goto_if_not_ptr_iszero" | "goto_if_not_ptr_nonzero" = opname {
                 let [
@@ -6602,7 +6635,10 @@ mod tests {
                     let mut branch = next.clone();
                     branch.nulls.insert(reg, null);
                     if !branch.returned {
-                        branch.tested = Some(reg);
+                        branch.err_is_none = Some(null);
+                        branch.err = [reg].into();
+                        branch.err_fields.clear();
+                        branch.err_slots.clear();
                     } else if branch.err.contains(&reg) && branch.completed.is_none() {
                         branch.completed = Some(null);
                     }
