@@ -11666,6 +11666,18 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
             pyre_object::dictmultiobject::UNICODE_DICT_STORAGE_SIZE as i64,
         ),
         (
+            "dictmultiobject::IDENTITY_MEMO_STORAGE_SIZE",
+            pyre_object::dictmultiobject::IDENTITY_MEMO_STORAGE_SIZE as i64,
+        ),
+        (
+            "dictmultiobject::UNICODE_MEMO_STORAGE_SIZE",
+            pyre_object::dictmultiobject::UNICODE_MEMO_STORAGE_SIZE as i64,
+        ),
+        (
+            "dictmultiobject::BYTES_MEMO_STORAGE_SIZE",
+            pyre_object::dictmultiobject::BYTES_MEMO_STORAGE_SIZE as i64,
+        ),
+        (
             "identitydict::IDENTITY_DICT_STORAGE_SIZE",
             pyre_object::identitydict::IDENTITY_DICT_STORAGE_SIZE as i64,
         ),
@@ -11688,6 +11700,18 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
         (
             "dictmultiobject::UNICODE_DICT_STORAGE_ALIGN",
             pyre_object::dictmultiobject::UNICODE_DICT_STORAGE_ALIGN as i64,
+        ),
+        (
+            "dictmultiobject::IDENTITY_MEMO_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::IDENTITY_MEMO_STORAGE_ALIGN as i64,
+        ),
+        (
+            "dictmultiobject::UNICODE_MEMO_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::UNICODE_MEMO_STORAGE_ALIGN as i64,
+        ),
+        (
+            "dictmultiobject::BYTES_MEMO_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::BYTES_MEMO_STORAGE_ALIGN as i64,
         ),
         (
             "identitydict::IDENTITY_DICT_STORAGE_ALIGN",

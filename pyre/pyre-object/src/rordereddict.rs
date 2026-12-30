@@ -45,10 +45,11 @@ use crate::rordereddict_entries::ll_malloc_entries;
 pub use crate::rordereddict_entries::{
     Entry, EntryDummy, GcEntries, GcEntriesType, GcRefOffsets, alloc_entries,
     entries_allocated_len, entries_item_ptr, i64_pyobject_entries_gc_type_id, ll_arraycopy,
-    set_bytes_key_pyobject_entries_gc_type_id, set_i64_pyobject_entries_gc_type_id,
+    set_bytes_key_i64_entries_gc_type_id, set_bytes_key_pyobject_entries_gc_type_id,
+    set_i64_pyobject_entries_gc_type_id, set_identity_key_i64_entries_gc_type_id,
     set_identity_key_pyobject_entries_gc_type_id, set_object_key_pyobject_entries_gc_type_id,
     set_object_key_unit_entries_gc_type_id, set_str_key_pyobject_entries_gc_type_id,
-    set_unicode_key_pyobject_entries_gc_type_id,
+    set_unicode_key_i64_entries_gc_type_id, set_unicode_key_pyobject_entries_gc_type_id,
 };
 
 /// An index slot naming no entry, and one whose entry has been deleted.

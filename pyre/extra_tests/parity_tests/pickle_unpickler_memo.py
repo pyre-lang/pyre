@@ -1,6 +1,6 @@
 # pyre-check: pypy-diverges[AssertionError]: pypy3's Unpickler.memo is a snapshot dict from get_memo_w, so memo.clear() does not reset the unpickler; it also has no sparse w_memo_dict.
-# CPython-suite gap: pickletester memo tests never PUT a sparse index, so UnpicklerMemoProxy.copy / clear / set_memo are not checked against memo_dict.
-# parity-tests reason: pin CPython 3.15.2 `_pickle_UnpicklerMemoProxy_clear_impl` (`memo_dict` dropped, `memo_len` reset) plus `_Unpickler_MemoGet` / `_pickle_UnpicklerMemoProxy_copy_impl` / `Unpickler_set_memo` / `_pickle_Unpickler___init___impl` observables.
+# CPython-suite gap: pickletester never PUTs a sparse index or checks MEMOIZE numbering after a hole, so MemoPut / MemoGet / set_memo / __init__ memo_len are untested.
+# parity-tests reason: pin v3.15.2 `_Unpickler_MemoPut` / `load_memoize` numbering, `_Unpickler_MemoGet` migration, `_pickle_UnpicklerMemoProxy_clear_impl`, `Unpickler_set_memo`, and `_pickle_Unpickler___init___impl`.
 
 """Unpickler memo copy/clear/set_memo follow CPython 3.15.2's dense-array surface."""
 
@@ -20,6 +20,49 @@ def expect(exc, msg, fn):
     else:
         raise AssertionError(msg)
 
+
+for data, expected, memo in (
+    (b"K\x07q\x05.", 7, {5: 7}),
+    (b"K\x07q\x28.", 7, {}),
+    (b"K\x07q\x05K\x08\x94h\x01.", 8, {1: 8, 5: 7}),
+    (b"K\x07q\x28K\x08\x94.", 8, {0: 8}),
+    (b"K\x01q\x05K\x02q\x05K\x03\x94.", 3, {1: 3, 5: 2}),
+):
+    u = unpickler(data)
+    assert u.load() == expected
+    assert u.memo.copy() == memo
+
+u = unpickler(b"K\x07q\x05K\x08\x94h\x06.")
+expect(_pickle.UnpicklingError, "Memo value not found at index 6", u.load)
+
+data = b"K\x01q\x21" + b"".join(b"K%c\x94" % i for i in range(40)) + b"h\x21."
+u = unpickler(data)
+assert u.load() == 33
+assert u.memo.copy() == dict(enumerate(range(40)))
+
+# GET 33 with the array slot still unset: 33 MEMOIZEs grow past 32 and leave
+# index 33 empty, so MemoGet pops the sparse PUT into the slot.
+data = b"K\x01q\x21" + b"".join(b"K%c\x94" % i for i in range(33)) + b"h\x21."
+u = unpickler(data)
+assert u.load() == 1
+assert u.memo.copy()[33] == 1
+
+u = unpickler(b"K\x01\x94.K\x02\x94.")
+assert u.load() == 1
+u.memo = {}
+assert u.load() == 2
+assert u.memo.copy() == {1: 2}
+
+u = unpickler(b"K\x01q\x05.")
+assert u.load() == 1
+u.__init__(io.BytesIO(b"K\x02\x94."))
+assert u.load() == 2
+assert u.memo.copy() == {1: 2}
+
+u = _pickle.Unpickler.__new__(_pickle.Unpickler)
+u.memo = {100: 7}
+u.__init__(io.BytesIO(b"g100\n."))
+assert u.load() == 7
 
 # `_pickle_UnpicklerMemoProxy_copy_impl`: copy reads the dense array only.
 u = unpickler(b"I42\np100\n.g100\n.")

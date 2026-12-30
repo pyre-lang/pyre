@@ -991,6 +991,33 @@ unsafe fn unicode_dict_storage_custom_trace(
     storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
 }
 
+unsafe fn identity_memo_storage_custom_trace(
+    obj_addr: usize,
+    f: &mut dyn FnMut(*mut majit_ir::GcRef),
+) {
+    let storage = &mut *(obj_addr as *mut pyre_object::dictmultiobject::IdentityMemoStorage);
+    f(storage.entries_slot() as *mut majit_ir::GcRef);
+    storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
+}
+
+unsafe fn unicode_memo_storage_custom_trace(
+    obj_addr: usize,
+    f: &mut dyn FnMut(*mut majit_ir::GcRef),
+) {
+    let storage = &mut *(obj_addr as *mut pyre_object::dictmultiobject::UnicodeMemoStorage);
+    f(storage.entries_slot() as *mut majit_ir::GcRef);
+    storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
+}
+
+unsafe fn bytes_memo_storage_custom_trace(
+    obj_addr: usize,
+    f: &mut dyn FnMut(*mut majit_ir::GcRef),
+) {
+    let storage = &mut *(obj_addr as *mut pyre_object::dictmultiobject::BytesMemoStorage);
+    f(storage.entries_slot() as *mut majit_ir::GcRef);
+    storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
+}
+
 /// `rordereddict.py` `GcStruct("dicttable")` for a set: every live
 /// `ObjectKey` pointer word. The digest lives in `Entry.f_hash`
 /// (`ll_hash_from_cache`) and is content-derived (`space.hash_w`), so
@@ -6381,6 +6408,50 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     crate::jit::descr::GCREF_TRACER_GC_TYPE_ID_CELL.set(gcref_tracer_tid);
     gc.set_gcref_tracer_type_id(gcref_tracer_tid);
+    // Pickler memo storages. After fail-descr / CLT / GCREFTRACER so those
+    // ids and every earlier registration stay put.
+    register_traced_storage_box::<pyre_object::dictmultiobject::IdentityMemoStorage>(
+        &mut gc,
+        &pyre_object::dictmultiobject::IDENTITY_MEMO_STORAGE_GC_TYPE_ID_CELL,
+        identity_memo_storage_custom_trace,
+        pyre_object::gc_storage::storage_box_destructor::<
+            pyre_object::dictmultiobject::IdentityMemoStorage,
+        >,
+        pyre_object::dictmultiobject::set_identity_memo_storage_gc_type_id,
+    );
+    register_dict_entries::<pyre_object::identitydict::IdentityKey, i64>(
+        &mut gc,
+        &pyre_object::rordereddict_entries::IDENTITY_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
+        pyre_object::rordereddict::set_identity_key_i64_entries_gc_type_id,
+    );
+    register_traced_storage_box::<pyre_object::dictmultiobject::UnicodeMemoStorage>(
+        &mut gc,
+        &pyre_object::dictmultiobject::UNICODE_MEMO_STORAGE_GC_TYPE_ID_CELL,
+        unicode_memo_storage_custom_trace,
+        pyre_object::gc_storage::storage_box_destructor::<
+            pyre_object::dictmultiobject::UnicodeMemoStorage,
+        >,
+        pyre_object::dictmultiobject::set_unicode_memo_storage_gc_type_id,
+    );
+    register_dict_entries::<pyre_object::dictmultiobject::UnicodeKey, i64>(
+        &mut gc,
+        &pyre_object::rordereddict_entries::UNICODE_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
+        pyre_object::rordereddict::set_unicode_key_i64_entries_gc_type_id,
+    );
+    register_traced_storage_box::<pyre_object::dictmultiobject::BytesMemoStorage>(
+        &mut gc,
+        &pyre_object::dictmultiobject::BYTES_MEMO_STORAGE_GC_TYPE_ID_CELL,
+        bytes_memo_storage_custom_trace,
+        pyre_object::gc_storage::storage_box_destructor::<
+            pyre_object::dictmultiobject::BytesMemoStorage,
+        >,
+        pyre_object::dictmultiobject::set_bytes_memo_storage_gc_type_id,
+    );
+    register_dict_entries::<pyre_object::dictmultiobject::BytesKey, i64>(
+        &mut gc,
+        &pyre_object::rordereddict_entries::BYTES_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
+        pyre_object::rordereddict::set_bytes_key_i64_entries_gc_type_id,
+    );
     gc.assign_inheritance_ids_now();
     // `rclass.ClassRepr.fill_vtable_root` publishes each class's bounds.
     // These interpreter-internal classes have no PyType alias publisher.

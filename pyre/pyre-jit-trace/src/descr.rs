@@ -20127,7 +20127,7 @@ fn bind_minted_size_descr(cache_key: u64, owner: &str, vtable: u64) {
 /// STRUCT identity is `BhSizeSpec.type_id` and the field-name prefix.
 /// Row `owner` is that STRUCT spelling. Distinct RDict specializations
 /// keep distinct rows. Interpreter birth is
-/// `try_gc_alloc_young_nonmoving_no_collect_raw` for the seven RDict
+/// `try_gc_alloc_young_nonmoving_no_collect_raw` for the RDict
 /// storages (`malloc_young_nonmoving_storage!`) and
 /// `gc_alloc_nursery_storage_box` for kwargs.
 struct DictStorageSizeBind {
@@ -20160,6 +20160,21 @@ const DICT_STORAGE_SIZE_BINDS: &[DictStorageSizeBind] = &[
     DictStorageSizeBind {
         owner: "rordereddict::RDict<UnicodeKey,*mut PyObject,BuildHasherDefault<ObjectKeyHasher>>",
         cell_tid: pyre_object::dictmultiobject::unicode_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<IdentityKey,i64,BuildHasherDefault<ObjectKeyHasher>>",
+        cell_tid: pyre_object::dictmultiobject::identity_memo_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<UnicodeKey,i64,BuildHasherDefault<ObjectKeyHasher>>",
+        cell_tid: pyre_object::dictmultiobject::unicode_memo_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<BytesKey,i64,BuildHasherDefault<ObjectKeyHasher>>",
+        cell_tid: pyre_object::dictmultiobject::bytes_memo_storage_gc_type_id,
         non_moving: true,
     },
     DictStorageSizeBind {

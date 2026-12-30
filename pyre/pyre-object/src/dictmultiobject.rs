@@ -1889,6 +1889,82 @@ dict_storage_gc_type_id!(
     BytesDictStorage,
     "Runtime-assigned GC type id for the `BytesDictStorage` box."
 );
+
+/// `interp_pickle.py W_Pickler.memo`: `{W_Root: int}`, keyed by identity.
+pub type IdentityMemoStorage = crate::rordereddict::RDict<
+    crate::identitydict::IdentityKey,
+    i64,
+    CachedObjectDigestBuildHasher,
+>;
+pub const IDENTITY_MEMO_STORAGE_SIZE: usize = std::mem::size_of::<IdentityMemoStorage>();
+pub const IDENTITY_MEMO_STORAGE_ALIGN: usize = std::mem::align_of::<IdentityMemoStorage>();
+/// `W_Pickler.str_memo`: `{utf8 str: int}`. The key is the `W_UnicodeObject`, whose digest is memoized.
+pub type UnicodeMemoStorage = crate::rordereddict::RDict<UnicodeKey, i64, UnicodeKeyHash>;
+pub const UNICODE_MEMO_STORAGE_SIZE: usize = std::mem::size_of::<UnicodeMemoStorage>();
+pub const UNICODE_MEMO_STORAGE_ALIGN: usize = std::mem::align_of::<UnicodeMemoStorage>();
+/// `W_Pickler.bytes_memo`: `{bytes str: int}`.
+pub type BytesMemoStorage = crate::rordereddict::RDict<BytesKey, i64, BytesKeyHash>;
+pub const BYTES_MEMO_STORAGE_SIZE: usize = std::mem::size_of::<BytesMemoStorage>();
+pub const BYTES_MEMO_STORAGE_ALIGN: usize = std::mem::align_of::<BytesMemoStorage>();
+
+dict_storage_gc_type_id!(
+    IDENTITY_MEMO_STORAGE_GC_TYPE_ID,
+    IDENTITY_MEMO_STORAGE_GC_TYPE_ID_CELL,
+    set_identity_memo_storage_gc_type_id,
+    identity_memo_storage_gc_type_id,
+    IdentityMemoStorage,
+    "Runtime-assigned GC type id for the `IdentityMemoStorage` box."
+);
+dict_storage_gc_type_id!(
+    UNICODE_MEMO_STORAGE_GC_TYPE_ID,
+    UNICODE_MEMO_STORAGE_GC_TYPE_ID_CELL,
+    set_unicode_memo_storage_gc_type_id,
+    unicode_memo_storage_gc_type_id,
+    UnicodeMemoStorage,
+    "Runtime-assigned GC type id for the `UnicodeMemoStorage` box."
+);
+dict_storage_gc_type_id!(
+    BYTES_MEMO_STORAGE_GC_TYPE_ID,
+    BYTES_MEMO_STORAGE_GC_TYPE_ID_CELL,
+    set_bytes_memo_storage_gc_type_id,
+    bytes_memo_storage_gc_type_id,
+    BytesMemoStorage,
+    "Runtime-assigned GC type id for the `BytesMemoStorage` box."
+);
+
+/// Empty identity-keyed pickler memo (`interp_pickle.py W_Pickler.__init__` `self.memo = {}`).
+pub fn new_identity_memo() -> GCREF {
+    crate::lltype::malloc_young_nonmoving_storage!(
+        identity_memo_storage_gc_type_id(),
+        IDENTITY_MEMO_STORAGE_SIZE,
+        IDENTITY_MEMO_STORAGE_ALIGN,
+        IdentityMemoStorage,
+        d => crate::rordereddict::rdict_ll_newdict_fields!(d),
+    ) as GCREF
+}
+
+/// Empty unicode value-memo (`interp_pickle.py W_Pickler.__init__` `self.str_memo = {}`).
+pub fn new_unicode_memo() -> GCREF {
+    crate::lltype::malloc_young_nonmoving_storage!(
+        unicode_memo_storage_gc_type_id(),
+        UNICODE_MEMO_STORAGE_SIZE,
+        UNICODE_MEMO_STORAGE_ALIGN,
+        UnicodeMemoStorage,
+        d => crate::rordereddict::rdict_ll_newdict_fields!(d),
+    ) as GCREF
+}
+
+/// Empty bytes value-memo (`interp_pickle.py W_Pickler.__init__` `self.bytes_memo = {}`).
+pub fn new_bytes_memo() -> GCREF {
+    crate::lltype::malloc_young_nonmoving_storage!(
+        bytes_memo_storage_gc_type_id(),
+        BYTES_MEMO_STORAGE_SIZE,
+        BYTES_MEMO_STORAGE_ALIGN,
+        BytesMemoStorage,
+        d => crate::rordereddict::rdict_ll_newdict_fields!(d),
+    ) as GCREF
+}
+
 /// `GCTypeLayoutBuilder.consider_constant` preserves the immortal flags.
 pub fn stamp_prebuilt_dict_strategy(strategy: &DictStrategy) {
     unsafe {

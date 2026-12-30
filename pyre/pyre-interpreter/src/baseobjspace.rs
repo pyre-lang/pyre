@@ -20828,6 +20828,40 @@ pub fn py_mapping_check(w_obj: PyObjectRef) -> bool {
     unsafe { lookup(w_obj, "__getitem__").is_some() }
 }
 
+/// `PySequence_GetItem`: an exact builtin mapping has no item slot, and an
+/// object whose type has no `__getitem__` does not support indexing. A
+/// subclass of a mapping defined in Python has the slot.
+pub fn py_sequence_getitem(w_obj: PyObjectRef, index: i64) -> PyResult {
+    unsafe {
+        let w_type = crate::typedef::r#type(w_obj).map_or(std::ptr::null_mut(), |p| p.as_ptr());
+        if !w_type.is_null()
+            && !pyre_object::typeobject::w_type_is_heaptype(w_type)
+            && (is_any_dict(w_obj)
+                || pyre_object::typeobject::w_type_get_flag_map_or_seq(w_type) == b'M')
+        {
+            return Err(PyError::type_error(format!(
+                "{} is not a sequence",
+                object_functionstr_type_name(w_obj)
+            )));
+        }
+        if lookup(w_obj, "__getitem__").is_none() {
+            return Err(PyError::type_error(format!(
+                "'{}' object does not support indexing",
+                object_functionstr_type_name(w_obj)
+            )));
+        }
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_obj);
+    let idx_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_int_new(index));
+    getitem(
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        pyre_object::gc_roots::shadow_stack_get(idx_slot),
+    )
+}
+
 pub fn is_iterable(obj: PyObjectRef) -> bool {
     if obj.is_null() {
         return false;
