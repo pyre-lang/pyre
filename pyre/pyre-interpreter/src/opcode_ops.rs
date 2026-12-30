@@ -1020,13 +1020,20 @@ pub fn map_add_value(
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = _roots.pin_roots(&[dict, key, value]);
         let key = _roots.get(sp + 1);
-        let hash = crate::builtins::try_hash_value(key)
-            .map_err(|err| crate::baseobjspace::wrap_dict_key_hash_error(key, err))?;
+        let hash = match crate::builtins::try_hash_value(key) {
+            Ok(hash) => hash,
+            Err(err) => {
+                let key = pyre_object::gc_roots::shadow_stack_get(sp + 1);
+                return Err(crate::baseobjspace::wrap_dict_key_hash_error(key, err));
+            }
+        };
         let dict = pyre_object::gc_roots::shadow_stack_get(sp);
         let key = pyre_object::gc_roots::shadow_stack_get(sp + 1);
         let value = pyre_object::gc_roots::shadow_stack_get(sp + 2);
-        pyre_object::w_dict_store_hashed_checked(dict, key, value, hash)
-            .map_err(|_| crate::baseobjspace::take_pending_dict_key_error(key))?;
+        if pyre_object::w_dict_store_hashed_checked(dict, key, value, hash).is_err() {
+            let key = pyre_object::gc_roots::shadow_stack_get(sp + 1);
+            return Err(crate::baseobjspace::take_pending_dict_key_error(key));
+        }
     }
     Ok(())
 }
@@ -1071,13 +1078,20 @@ pub fn dict_update(dict: PyObjectRef, source: PyObjectRef) -> Result<(), PyError
             let val_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(val);
             let key = pyre_object::gc_roots::shadow_stack_get(key_base + i);
-            let hash = crate::builtins::try_hash_value(key)
-                .map_err(|err| crate::baseobjspace::wrap_dict_key_hash_error(key, err))?;
+            let hash = match crate::builtins::try_hash_value(key) {
+                Ok(hash) => hash,
+                Err(err) => {
+                    let key = pyre_object::gc_roots::shadow_stack_get(key_base + i);
+                    return Err(crate::baseobjspace::wrap_dict_key_hash_error(key, err));
+                }
+            };
             let dict = pyre_object::gc_roots::shadow_stack_get(sp);
             let key = pyre_object::gc_roots::shadow_stack_get(key_base + i);
             let val = pyre_object::gc_roots::shadow_stack_get(val_slot);
-            pyre_object::w_dict_store_hashed_checked(dict, key, val, hash)
-                .map_err(|_| crate::baseobjspace::take_pending_dict_key_error(key))?;
+            if pyre_object::w_dict_store_hashed_checked(dict, key, val, hash).is_err() {
+                let key = pyre_object::gc_roots::shadow_stack_get(key_base + i);
+                return Err(crate::baseobjspace::take_pending_dict_key_error(key));
+            }
         }
     }
     Ok(())

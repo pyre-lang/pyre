@@ -246,43 +246,120 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
     w_obj = roots.get(obj_slot);
     let ob_type = type_mirror(w_obj);
     w_obj = roots.get(obj_slot);
-    // `allocate`'s `size += itemcount * itemsize`: a tuple's items are part of
-    // its block, which is what lets `PyTuple_GET_ITEM` read one as a field.
-    // So are a `bytes`'s payload and the code points of a `str`.
-    let size = match super::bytesobject::mirror_size(w_obj, ob_type)
-        .or_else(|| super::unicodeobject::mirror_size(w_obj, ob_type))
-        .or_else(|| super::tupleobject::mirror_size(w_obj, ob_type))
-        .or_else(|| super::listobject::mirror_size(w_obj, ob_type))
-    {
-        Some(size) => size,
-        None => mirror_size(ob_type),
-    };
-    w_obj = roots.get(obj_slot);
+    let typedescr = get_typedescr(w_obj);
+    let size = typedescr.block_size(w_obj, ob_type);
     let raw = allocate(REFCNT_FROM_PYPY, ob_type, size);
-    // `allocate`'s `c_ob_size`, `bytes_attach` and `unicode_attach`. Another
-    // thread can find the mirror once it is linked and reads them without
-    // asking further, so they are written first. None of them collects.
-    unsafe { super::typeobject::stamp_ob_size(raw, w_obj, size) };
-    super::bytesobject::attach(raw, w_obj);
-    super::unicodeobject::attach(raw, w_obj);
-    super::tupleobject::attach(raw, w_obj);
+    // Another thread can find the mirror once it is linked, and reads
+    // `c_ob_size` and the items of a `bytes` or a `str` without asking
+    // further, so they are written first. None of this collects.
+    typedescr.stamp_ob_size(raw, w_obj);
+    match typedescr {
+        Typedescr::Bytes => super::bytesobject::attach(raw, w_obj),
+        Typedescr::Unicode => super::unicodeobject::attach(raw, w_obj),
+        Typedescr::Tuple => super::tupleobject::attach(raw, w_obj),
+        _ => {}
+    }
     enter(w_obj, raw, size);
+    // `typedescr.attach` for the types whose fields are objects.
     // Each fill allocates, so the object is read back through the mirror
     // before the next one rather than kept in a local: the block's address
     // does not move and the object's does, and the link is what the collector
     // updates.
     let linked = || unsafe { (*raw).ob_pyre_link as PyObjectRef };
-    // The types whose blocks carry fields past the header; every other block
-    // this runtime hands out is exactly its header.
-    super::frameobject::attach(raw, linked());
-    super::sliceobject::attach(raw, linked());
-    super::pyerrors::attach(raw, linked());
-    super::cdatetime::attach(raw, linked());
-    super::complexobject::attach(raw, linked());
-    super::methodobject::attach(raw, linked());
-    super::structobject::attach(raw, linked());
-    super::typeobject::descriptor_attach(raw, linked());
+    match typedescr {
+        Typedescr::Bytes | Typedescr::Unicode | Typedescr::Tuple | Typedescr::List => {}
+        Typedescr::Frame => super::frameobject::attach(raw, linked()),
+        Typedescr::Slice => super::sliceobject::attach(raw, linked()),
+        Typedescr::Exception => super::pyerrors::attach(raw, linked()),
+        Typedescr::Complex => super::complexobject::attach(raw, linked()),
+        Typedescr::Object => {
+            super::cdatetime::attach(raw, linked());
+            super::methodobject::attach(raw, linked());
+            super::structobject::attach(raw, linked());
+            super::typeobject::descriptor_attach(raw, linked());
+        }
+    }
     raw
+}
+
+/// What the mirror of an object carries past its header -- the
+/// `make_typedescr` rows of `pyobject.py`, one for each layout that has its
+/// own `basestruct` or `attach`.
+#[derive(Clone, Copy)]
+enum Typedescr {
+    Bytes,
+    Unicode,
+    Tuple,
+    List,
+    Frame,
+    Slice,
+    Exception,
+    Complex,
+    /// `typedescr_cache[None]`, and the layouts whose `attach` reads the
+    /// object's class: an instance of a class written in Python shares one
+    /// layout with those of every other.
+    Object,
+}
+
+/// `pyobject.py get_typedescr`: decided by the object's layout, which the
+/// instances of a subclass share, and not by a walk of its class's MRO.
+fn get_typedescr(w_obj: PyObjectRef) -> Typedescr {
+    unsafe {
+        if pyre_object::unicodeobject::is_str(w_obj) {
+            Typedescr::Unicode
+        } else if pyre_object::bytesobject::is_bytes(w_obj) {
+            Typedescr::Bytes
+        } else if pyre_object::is_tuple(w_obj) {
+            Typedescr::Tuple
+        } else if pyre_object::is_list(w_obj) {
+            Typedescr::List
+        } else if pyre_object::sliceobject::is_slice(w_obj) {
+            Typedescr::Slice
+        } else if super::frameobject::is_frame(w_obj) {
+            Typedescr::Frame
+        } else if pyre_object::is_complex(w_obj) {
+            Typedescr::Complex
+        } else if pyre_object::is_exception(w_obj) {
+            Typedescr::Exception
+        } else {
+            Typedescr::Object
+        }
+    }
+}
+
+impl Typedescr {
+    /// `allocate`'s `size += itemcount * itemsize`: a tuple's items are part of
+    /// its block, which is what lets `PyTuple_GET_ITEM` read one as a field.
+    /// So are a `bytes`'s payload and the code points of a `str`.
+    fn block_size(self, w_obj: PyObjectRef, ob_type: *mut CPyTypeObject) -> usize {
+        match self {
+            Typedescr::Bytes => super::bytesobject::mirror_size(w_obj, ob_type),
+            Typedescr::Unicode => super::unicodeobject::mirror_size(w_obj, ob_type),
+            Typedescr::Tuple => super::tupleobject::mirror_size(w_obj, ob_type),
+            Typedescr::List => super::listobject::mirror_size(w_obj, ob_type),
+            _ => None,
+        }
+        .unwrap_or_else(|| mirror_size(ob_type))
+    }
+
+    /// `create_ref`'s item count, in `allocate`'s `c_ob_size`: for a type with
+    /// an item size, and for a list, which has none and is counted all the
+    /// same because `Py_SIZE` reads the length off one.
+    ///
+    /// The count comes off the object's own layout rather than from `len()`:
+    /// this runs before the mirror is linked, and a `__len__` written in Python
+    /// would come back through here for the same object.
+    fn stamp_ob_size(self, raw: *mut CPyObject, w_obj: PyObjectRef) {
+        let count = unsafe {
+            match self {
+                Typedescr::Bytes => pyre_object::bytesobject::w_bytes_len(w_obj),
+                Typedescr::Tuple => pyre_object::tupleobject::w_tuple_len(w_obj),
+                Typedescr::List => pyre_object::listobject::w_list_len(w_obj),
+                _ => return,
+            }
+        };
+        unsafe { (*(raw as *mut CPyVarObject)).ob_size = count as isize };
+    }
 }
 
 /// `pyobject.py:91-93` — a block references its type's mirror only when that
@@ -824,7 +901,8 @@ unsafe fn dealloc(raw: *mut CPyObject) {
     let block = block_at(address);
     // Read first, the call below may take the type with it.
     let releases_type = super::typeobject::dealloc_releases_type(ob_type);
-    let returned = if let Some(tp_dealloc) = unsafe { super::typeobject::tp_dealloc_of(raw) } {
+    let tp_dealloc = unsafe { super::typeobject::tp_dealloc_of(raw) }.unwrap_or(std::ptr::null());
+    let returned = if !tp_dealloc.is_null() {
         let call: unsafe extern "C" fn(*mut CPyObject) = unsafe { std::mem::transmute(tp_dealloc) };
         unsafe { call(raw) };
         // A `tp_dealloc` ends in `tp_free`, which returns the block through
@@ -853,12 +931,18 @@ unsafe fn dealloc(raw: *mut CPyObject) {
         super::gc::track(raw);
         return;
     }
-    if !returned {
-        unsafe { free_block(raw) };
-    } else {
+    match block {
         // What this layer keys by the address goes with the block, and
         // [`free_block`] is only reached for one it handed out itself.
-        super::gc::forget_finalized(address);
+        None => {
+            super::gc::forget_finalized(address);
+        }
+        Some(_) if returned => {}
+        // A `tp_dealloc` that returned without `tp_free` kept the block: a
+        // type with a free list hands it to [`PyObject_Init`] again later, so
+        // it is not this layer's to release.
+        Some(block) if block.size != 0 && !tp_dealloc.is_null() => unsafe { retire_block(raw) },
+        Some(_) => unsafe { free_block(raw) },
     }
     if !releases_type {
         release_heap_type(ob_type);
@@ -980,6 +1064,30 @@ pub(super) unsafe fn free_block(raw: *mut CPyObject) {
     }
     if block.weakref_lifeline != 0 {
         unsafe { decref(block.weakref_lifeline as *mut CPyObject) };
+    }
+}
+
+/// End one life of a block its `tp_dealloc` kept, leaving the memory alone.
+///
+/// The record gets a generation of its own, so that a [`dealloc`] still on the
+/// stack does not take the block's next life for the one it is ending.
+///
+/// # Safety
+/// `raw` must be a block this layer handed out, with no object linked to it.
+pub(super) unsafe fn retire_block(raw: *mut CPyObject) {
+    let address = raw as usize;
+    super::gc::forget(address);
+    super::gc::forget_finalized(address);
+    let generation = BLOCK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let lifeline = match BLOCK_SIZES.lock().get_mut(&address) {
+        Some(block) => {
+            block.generation = generation;
+            std::mem::take(&mut block.weakref_lifeline)
+        }
+        None => 0,
+    };
+    if lifeline != 0 {
+        unsafe { decref(lifeline as *mut CPyObject) };
     }
 }
 

@@ -719,38 +719,6 @@ fn counts_items(w_type: PyObjectRef) -> bool {
         .is_some_and(|class| unsafe { crate::baseobjspace::issubtype_w(w_type, class.as_ptr()) })
 }
 
-/// Fill a fresh mirror's `ob_size` -- `pyobject.py create_ref`'s item count.
-///
-/// The count comes off the object's own layout rather than from `len()`:
-/// this runs before the mirror is linked, and a `__len__` written in Python
-/// would come back through here for the same object.
-///
-/// # Safety
-/// `raw` must be a live mirror of `w_obj` whose block is `size` bytes.
-pub(super) unsafe fn stamp_ob_size(raw: *mut CPyObject, w_obj: PyObjectRef, size: usize) {
-    if size < size_of::<CPyVarObject>() {
-        return;
-    }
-    let Some(w_type) = crate::typedef::r#type(w_obj) else {
-        return;
-    };
-    if !counts_items(w_type.as_ptr()) {
-        return;
-    }
-    let count = unsafe {
-        if pyre_object::is_list(w_obj) {
-            pyre_object::listobject::w_list_len(w_obj)
-        } else if pyre_object::is_tuple(w_obj) {
-            pyre_object::tupleobject::w_tuple_len(w_obj)
-        } else if pyre_object::bytesobject::is_bytes(w_obj) {
-            pyre_object::bytesobject::w_bytes_len(w_obj)
-        } else {
-            0
-        }
-    };
-    unsafe { (*(raw as *mut CPyVarObject)).ob_size = count as isize };
-}
-
 /// What `tp_basicsize` a synthesized mirror of `w_type` carries.
 ///
 /// The modules whose mirrors have fields of their own each answer for their
@@ -8212,7 +8180,14 @@ pub unsafe extern "C" fn PyObject_Init(
     // handed out, and only one this layer handed out arrives with a header
     // that says anything -- so a type to release, and a link to stop at, are
     // read from the block only then.
-    let stamped = pyobject::is_own_block(object as usize);
+    let mut stamped = pyobject::is_own_block(object as usize);
+    if stamped && pyobject::is_deallocating(object) {
+        // A block its `tp_dealloc` kept: the reference it had in its type went
+        // with the object it was, and the word in the header is only what that
+        // object left there.
+        unsafe { pyobject::retire_block(object) };
+        stamped = false;
+    }
     let previous = if stamped {
         unsafe { (*object).ob_type }
     } else {
