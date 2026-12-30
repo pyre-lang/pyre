@@ -8225,7 +8225,7 @@ pub unsafe fn w_dict_str_entries(obj: PyObjectRef) -> Vec<(String, PyObjectRef)>
 /// Iterate over (key_wtf8, value) pairs, preserving lone-surrogate keys.
 ///
 /// The surrogate-preserving counterpart of [`w_dict_str_entries`], used
-/// by the keyword-argument ABI (`call_with_kwargs`, `parse_builtin_signature`).
+/// by the keyword-argument ABI (`call_with_kwargs`, `Arguments::_parse`).
 /// `Arguments` keeps keyword names as byte-ish `str` (`keywords: [str]`,
 /// `argument.py`), so a `**{'\udc80': v}` key survives as a `Wtf8Buf`
 /// rather than being dropped.

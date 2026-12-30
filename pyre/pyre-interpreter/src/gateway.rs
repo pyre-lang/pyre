@@ -1883,7 +1883,7 @@ pub(crate) unsafe fn builtin_code_check_receiver_present(
     if owner.is_null() {
         return Ok(());
     }
-    // `parse_builtin_signature` lays out every declared slot and leaves the
+    // `Arguments::_parse` lays out every declared slot and leaves the
     // ones the call did not fill as `PY_NULL`, so a descriptor invoked with no
     // receiver at all arrives with its `self` slot present but empty.  Reading
     // that slot as an argument reported a missing receiver as a foreign one,
@@ -2100,36 +2100,24 @@ pub unsafe fn builtin_code_funcrun_obj(
     };
     let obj = unsafe { crate::getcode(func) } as PyObjectRef;
     let sig = unsafe { builtin_code_get_signature(obj) }.expect("BuiltinCode.sig");
-    let w_first = if w_obj.is_null() {
-        unsafe { (*args.arguments_w).as_slice() }.first().copied()
-    } else {
-        Some(w_obj)
-    };
-    let fnname = unsafe { builtin_code_call_name(obj, w_first) };
     let defs_w = unsafe { crate::function_get_defaults(func) };
     let ndef = unsafe { crate::function::function_list_len(defs_w) };
-    let defaults_w: Vec<PyObjectRef> = (0..ndef)
-        .map(|i| unsafe { crate::function::function_list_getitem(defs_w, i) })
-        .collect();
     let w_kw_defs = unsafe { crate::function_get_kwdefaults(func) };
-    let bound =
-        crate::call::parse_builtin_signature(sig, &fnname, w_obj, args, &defaults_w, w_kw_defs);
+    let bound = args._parse(w_obj, sig, defs_w, w_kw_defs, 0);
     let obj = unsafe { crate::getcode(roots.get(func_slot)) } as PyObjectRef;
     match bound {
         Ok(scope_w) => unsafe { builtin_code_run_scope(obj, scope_w) },
-        Err(err) => {
-            let mut pos_args = crate::call::fixed_array_items(roots.get(func_slot + 2));
-            let w_obj = roots.get(func_slot + 1);
-            if !w_obj.is_null() {
-                pos_args.insert(0, w_obj);
-            }
-            let kw_names: Vec<rustpython_wtf8::Wtf8Buf> =
-                crate::call::fixed_array_items(roots.get(func_slot + 3))
-                    .into_iter()
-                    .map(crate::call::keyword_name_text)
-                    .collect();
-            Err(unsafe { builtin_code_binding_error(obj, sig, &pos_args, &kw_names, ndef, err) })
-        }
+        Err(err) => Err(unsafe {
+            builtin_code_binding_error(
+                obj,
+                sig,
+                roots.get(func_slot + 1),
+                roots.get(func_slot + 2),
+                roots.get(func_slot + 3),
+                ndef,
+                err,
+            )
+        }),
     }
 }
 
@@ -2403,7 +2391,7 @@ fn arity_mismatch(
 /// expected at most 2 arguments, got 3`.
 ///
 /// Every other shape, a constructor's `cls` included, keeps the wording
-/// `call::parse_builtin_signature` produced.  A method's `pos_args` leads with
+/// `call::rewrite_builtin_binding_error` gives.  A method's arguments lead with
 /// the receiver.
 ///
 /// The bind path tests only presence before `_parse`. A foreign receiver is
@@ -2418,24 +2406,49 @@ fn arity_mismatch(
 pub unsafe fn builtin_code_binding_error(
     obj: PyObjectRef,
     sig: &Signature,
-    pos_args: &[PyObjectRef],
-    kw_names: &[rustpython_wtf8::Wtf8Buf],
+    w_obj: PyObjectRef,
+    arguments_w: PyObjectRef,
+    keyword_names_w: PyObjectRef,
     ndef: usize,
     err: crate::PyError,
 ) -> crate::PyError {
-    let n = pos_args.len();
     let roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = roots.publish(&[obj, err.as_gc_ref()]);
-    let err_slot = obj_slot + 1;
-    let args_base = roots.publish(pos_args);
-    roots.normalize(obj_slot, 2 + n);
-    let mut err = err;
+    let obj_slot = roots.publish(&[obj, w_obj, arguments_w, keyword_names_w, err.as_gc_ref()]);
+    let w_obj_slot = obj_slot + 1;
+    let arguments_slot = obj_slot + 2;
+    let keyword_names_slot = obj_slot + 3;
+    let err_slot = obj_slot + 4;
+    roots.normalize(obj_slot, 5);
     let obj = roots.get(obj_slot);
-    let args_now: Vec<PyObjectRef> = (0..n).map(|i| roots.get(args_base + i)).collect();
-    if let Err(e) = unsafe { builtin_code_check_receiver(obj as *const BuiltinCode, &args_now) } {
+    let w_obj = roots.get(w_obj_slot);
+    let arguments_w = roots.get(arguments_slot);
+    let mut pos_args = crate::call::fixed_array_items(arguments_w);
+    if !w_obj.is_null() {
+        pos_args.insert(0, w_obj);
+    }
+    if let Err(e) = unsafe { builtin_code_check_receiver(obj as *const BuiltinCode, &pos_args) } {
         return e;
     }
+    // `w_obj`, or the first positional argument.
+    let receiver = || {
+        let w_obj = roots.get(w_obj_slot);
+        if w_obj.is_null() {
+            crate::call::fixed_array_items(roots.get(arguments_slot))
+                .first()
+                .copied()
+        } else {
+            Some(w_obj)
+        }
+    };
+    let npos = pos_args.len();
+    let fname = unsafe { builtin_code_call_name(roots.get(obj_slot), receiver()) };
+    let mut err = err;
     err.reload(&roots, err_slot);
+    let names_now = crate::call::fixed_array_items(roots.get(keyword_names_slot));
+    let nkw = names_now.len();
+    let mut err =
+        crate::call::rewrite_builtin_binding_error(sig, &fname, npos, nkw, ndef, &names_now, err);
+    let err_slot = err.pin(&roots);
     let obj = roots.get(obj_slot);
     let code = unsafe { &*(obj as *const BuiltinCode) };
     let total = sig.num_argnames();
@@ -2445,14 +2458,14 @@ pub unsafe fn builtin_code_binding_error(
         && sig.posonlyargcount == total
         && sig.argnames.first().map(|name| name.as_ref()) != Some("cls");
     if positional_only && matches!(err.kind, crate::PyErrorKind::TypeError) {
-        let receiver = (n > 0).then(|| roots.get(args_base));
         let required = total.saturating_sub(ndef);
-        if !kw_names.is_empty() {
-            return no_keyword_arguments(code, receiver);
+        if nkw > 0 {
+            return no_keyword_arguments(code, receiver());
         }
-        if n < required || n > total {
-            return arity_mismatch(code, receiver, required, total, n);
+        if npos < required || npos > total {
+            return arity_mismatch(code, receiver(), required, total, npos);
         }
+        err.reload(&roots, err_slot);
         return err;
     }
     let keyword_only_method = !code.owner.is_null()
@@ -2462,14 +2475,23 @@ pub unsafe fn builtin_code_binding_error(
         && sig.num_argnames() == 1
         && sig.kwonlyargcount > 0;
     if !keyword_only_method {
+        err.reload(&roots, err_slot);
         return err;
     }
+    let kw_names: Vec<rustpython_wtf8::Wtf8Buf> =
+        crate::call::fixed_array_items(roots.get(keyword_names_slot))
+            .into_iter()
+            .map(crate::call::keyword_name_text)
+            .collect();
+    let obj = roots.get(obj_slot);
+    err.reload(&roots, err_slot);
+    let code = unsafe { &*(obj as *const BuiltinCode) };
     let kwonly: Vec<&str> = sig.argnames[1..].iter().map(|name| name.as_ref()).collect();
     crate::builtins::clinic_keyword_only_error(
         code.name,
         &kwonly,
-        pos_args.len().saturating_sub(1),
-        kw_names,
+        npos.saturating_sub(1),
+        &kw_names,
     )
     .unwrap_or(err)
 }
@@ -3119,7 +3141,7 @@ pub fn make_builtin_function_as_builtin_with_fast_arity_and_signature(
 
 /// `make_builtin_function` for a builtin with a declared argument
 /// `Signature`, so the call path binds keyword arguments into positional
-/// order before the function runs (see `call::parse_builtin_signature`).
+/// order before the function runs (see `Arguments::_parse`).
 pub fn make_builtin_function_with_signature(
     name: &'static str,
     func: BuiltinCodeFn,

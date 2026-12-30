@@ -6092,9 +6092,9 @@ pub fn builtin_abs(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
     // form at the call site, so a single positional argument is `val` (even a
     // dict holding the marker key); index it directly and route a wrong
     // positional count through the gateway for the `_match_signature` arity error.
-    // A PY_NULL slot is an omitted required `val`: `parse_builtin_signature`
+    // A PY_NULL slot is an omitted required `val`: `Arguments::_parse`
     // still pads empty `defs_w` so optional constructors keep working
-    // (`parse_builtin_signature`), and that pad must not be read as an object
+    // (`Arguments::_parse`), and that pad must not be read as an object
     // (`argument.py` `ArgErrMissing` for a required name).
     let obj = match args {
         [val] if !val.is_null() => *val,
@@ -6438,7 +6438,7 @@ fn fill_kwargs_dict(
 
 /// Length of the leading non-null run of `args`.
 ///
-/// `parse_builtin_signature` pads the flat argument slice out to the full
+/// `Arguments::_parse` pads the flat argument slice out to the full
 /// parameter count with PY_NULL for keyword-only slots and absent optionals,
 /// so the true positional count is the prefix before the first PY_NULL.
 /// A single named function keeps the count off the annotator's shared
@@ -6782,7 +6782,7 @@ fn parse_single_required(
         pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
         Wtf8::new(fn_name),
         &signature,
-        &[],
+        pyre_object::object_array::prebuilt_empty_object_array(),
         PY_NULL,
     )?;
     Ok(crate::argument::scope_load!(scope_slot, 0))

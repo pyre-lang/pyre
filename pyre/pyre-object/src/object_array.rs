@@ -2293,6 +2293,40 @@ pub fn prebuilt_empty_object_array() -> *mut FixedObjectArray {
         as *mut FixedObjectArray
 }
 
+/// Layout of an immortal `GcArray` with `N` items: [`FixedObjectArray`]
+/// followed by those items.
+#[repr(C)]
+struct PrebuiltGcArray<const N: usize> {
+    len: usize,
+    items: [PyObjectRef; N],
+}
+
+const _: () = assert!(
+    std::mem::offset_of!(PrebuiltGcArray<0>, items) == FIXED_ARRAY_ITEMS_OFFSET
+        && std::mem::offset_of!(PrebuiltGcArray<1>, items) == FIXED_ARRAY_ITEMS_OFFSET,
+    "PrebuiltGcArray items must sit at FixedObjectArray's item offset"
+);
+
+/// Immortal `GcArray` of `N` items (`rlist.py` `prepare_const`). Every item
+/// must be null or itself immortal: the array is born with
+/// `GCFLAG_NO_HEAP_PTRS`.
+pub fn alloc_prebuilt_gcarray<const N: usize>(items: [PyObjectRef; N]) -> *mut FixedObjectArray {
+    debug_assert_eq!(
+        std::mem::offset_of!(PrebuiltGcArray<N>, items),
+        FIXED_ARRAY_ITEMS_OFFSET
+    );
+    for &item in &items {
+        debug_assert!(
+            item.is_null() || majit_gc::header::is_immortal_header_payload(item as usize),
+            "prebuilt GcArray item must be null or immortal"
+        );
+    }
+    majit_gc::header::alloc_with_gc_header_immortal(
+        PrebuiltGcArray { len: N, items },
+        PY_OBJECT_ARRAY_GC_TYPE_ID,
+    ) as *mut FixedObjectArray
+}
+
 // ─── GcTypedArray: typed array helper for resume / blackhole ─────────
 //
 // llmodel.py: bh_new_array / bh_new_array_clear
@@ -2654,6 +2688,19 @@ mod tests {
         let b = prebuilt_empty_object_array();
         assert_eq!(a as usize, b as usize);
         assert_eq!(unsafe { (*a).len() }, 0);
+        unsafe {
+            let hdr = majit_gc::header::header_of(a as usize);
+            assert_eq!((*hdr).type_id(), PY_OBJECT_ARRAY_GC_TYPE_ID);
+            assert!((*hdr).has_flag(majit_gc::GcFlags::GCFLAG_NO_HEAP_PTRS));
+            assert!((*hdr).has_flag(majit_gc::GcFlags::GCFLAG_TRACK_YOUNG_PTRS));
+        }
+    }
+
+    #[test]
+    fn alloc_prebuilt_gcarray_is_one_immortal_gcarray() {
+        let a = alloc_prebuilt_gcarray([PY_NULL]);
+        assert_eq!(unsafe { (*a).len() }, 1);
+        assert_eq!(unsafe { (*a).as_slice() }, &[PY_NULL]);
         unsafe {
             let hdr = majit_gc::header::header_of(a as usize);
             assert_eq!((*hdr).type_id(), PY_OBJECT_ARRAY_GC_TYPE_ID);

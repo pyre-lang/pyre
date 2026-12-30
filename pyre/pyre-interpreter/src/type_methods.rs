@@ -7967,6 +7967,14 @@ fn dict_init_or_update_arity_error(name: &str, nargs: usize) -> crate::PyError {
     ))
 }
 
+/// `dictmultiobject.py` `init_defaults`.
+static DICT_INIT_DEFAULTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub(crate) fn dict_init_defaults() -> *mut FixedObjectArray {
+    *DICT_INIT_DEFAULTS.get_or_init(|| alloc_prebuilt_gcarray([PY_NULL]) as usize)
+        as *mut FixedObjectArray
+}
+
 /// Keyword path: names stay on `Arguments` (`func__args__`).
 ///
 /// `dictmultiobject.py init_or_update`:
@@ -7984,12 +7992,12 @@ pub fn dict_init_or_update_args(
     let _roots = pyre_object::gc_roots::push_roots();
     let (self_slot, args) = crate::root_arguments!(self_, args);
     let signature = dict_init_signature();
-    let defaults_w = [pyre_object::PY_NULL];
+    let defaults_w = dict_init_defaults();
     let scope = args.parse_obj(
         pyre_object::PY_NULL,
         name,
         &signature,
-        &defaults_w,
+        defaults_w,
         pyre_object::PY_NULL,
         0,
     )?;
