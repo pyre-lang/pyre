@@ -1866,18 +1866,6 @@ pub fn call_builtin_code_positional(callable: PyObjectRef, args: &[PyObjectRef])
     }
 }
 
-/// Leaf execution mode for a user-function call reached through
-/// [`call_callable_with_mode`].
-///
-/// A user function runs through [`funcrun`] in both modes, as does the
-/// callable-kind dispatch (method / type / staticmethod / classmethod /
-/// instance-`__call__`) in front of it.
-#[derive(Clone, Copy, PartialEq, Eq, majit_macros::FieldlessEnumArg)]
-enum CallMode {
-    Jit,
-    Plain,
-}
-
 /// `baseobjspace.py call_valuestack(w_func, nargs, frame, …)` — the CALL
 /// opcode's dispatcher, and one of the four the bytecode hands a frame to.
 /// The frame rides down to the Function/builtin leaf, where it settles the
@@ -1893,13 +1881,7 @@ enum CallMode {
 pub fn call_callable(frame: &mut PyFrame, callable: PyObjectRef, args: &[PyObjectRef]) -> PyResult {
     let profile_frame = frame as *mut PyFrame;
     let execution_context = getexecutioncontext();
-    call_callable_with_mode(
-        execution_context,
-        callable,
-        args,
-        CallMode::Jit,
-        profile_frame,
-    )
+    call_callable_with_mode(execution_context, callable, args, profile_frame)
 }
 
 /// `space.call_args(w_func, args)` reached from a frame — a dispatch the
@@ -1926,13 +1908,7 @@ pub fn call_callable_in_ctx(
     callable: PyObjectRef,
     args: &[PyObjectRef],
 ) -> PyResult {
-    call_callable_with_mode(
-        execution_context,
-        callable,
-        args,
-        CallMode::Jit,
-        std::ptr::null_mut(),
-    )
+    call_callable_with_mode(execution_context, callable, args, std::ptr::null_mut())
 }
 
 /// The caller frame the C-level profile arm needs, or null when no profiler is
@@ -1979,7 +1955,6 @@ fn call_function_carrier_with_mode(
     execution_context: *const crate::PyExecutionContext,
     callable: PyObjectRef,
     args: &[PyObjectRef],
-    mode: CallMode,
     profile_frame: *mut PyFrame,
 ) -> PyResult {
     match classify_callable(callable)? {
@@ -2170,7 +2145,6 @@ fn call_function_ex_impl(
         execution_context,
         callable(),
         unsafe { (*args_arr).as_slice() },
-        CallMode::Jit,
         profile_anchor.live(),
     )
 }
@@ -2859,20 +2833,13 @@ fn call_callable_with_mode(
     execution_context: *const crate::PyExecutionContext,
     callable: PyObjectRef,
     args: &[PyObjectRef],
-    mode: CallMode,
     profile_frame: *mut PyFrame,
 ) -> PyResult {
     // baseobjspace.py `call_valuestack`: Function is the primary
     // speedhack and calls `funccall_valuestack` directly.  Do not retain the
     // generic descriptor/type dispatcher across every Python frame.
     if unsafe { crate::is_function_carrier(callable) } {
-        return call_function_carrier_with_mode(
-            execution_context,
-            callable,
-            args,
-            mode,
-            profile_frame,
-        );
+        return call_function_carrier_with_mode(execution_context, callable, args, profile_frame);
     }
     if unsafe { pyre_object::is_method(callable) } {
         let func = unsafe { pyre_object::w_method_get_func(callable) };
@@ -2901,11 +2868,10 @@ fn call_callable_with_mode(
                 execution_context,
                 func,
                 &call_args,
-                mode,
                 profile_frame,
             );
         }
-        return call_callable_with_mode(execution_context, func, &call_args, mode, profile_frame);
+        return call_callable_with_mode(execution_context, func, &call_args, profile_frame);
     }
     // One-arg type call (`ValueError("v")`) is a word residual so the
     // exception-bridge walk can construct the instance instead of
@@ -2926,35 +2892,28 @@ fn call_callable_with_mode(
         }
         return Ok(value);
     }
-    call_non_function_callable_with_mode(execution_context, callable, args, mode, profile_frame)
+    call_non_function_callable_with_mode(execution_context, callable, args, profile_frame)
 }
 
 /// Residual ABI of leftover `call_non_function_callable_with_mode`
 /// (`baseobjspace.py call_function` non-Function/Method arm). Unique
 /// look-inside of CALL residualizes the `dont_look_inside` helper as
-/// `rrrir>r` (`execution_context`, `callable`, `args_w` GcArray, `CallMode`
-/// discriminant, `profile_frame`). `&[PyObjectRef]` is one length-prefixed
+/// `rrrr>r` (`execution_context`, `callable`, `args_w` GcArray,
+/// `profile_frame`). `&[PyObjectRef]` is one length-prefixed
 /// object-array word (`object_gcarray_slice`).
 #[inline(never)]
 pub extern "C" fn call_non_function_callable_with_mode_jit_abi(
     execution_context: i64,
     callable: i64,
     args: i64,
-    mode: i64,
     profile_frame: i64,
 ) -> i64 {
     majit_ir::icf_identity!("call::call_non_function_callable_with_mode_jit_abi");
-    let mode = if mode == 0 {
-        CallMode::Jit
-    } else {
-        CallMode::Plain
-    };
     let args = unsafe { majit_ir::helper_fnaddr::object_gcarray_slice::<PyObjectRef>(args) };
     match call_non_function_callable_with_mode(
         execution_context as usize as *const crate::PyExecutionContext,
         callable as usize as PyObjectRef,
         args,
-        mode,
         profile_frame as usize as *mut PyFrame,
     ) {
         Ok(value) => value as i64,
@@ -3023,7 +2982,7 @@ pub fn call_type_one_arg(
     w_type: PyObjectRef,
     w_arg: PyObjectRef,
 ) -> PyObjectRef {
-    match type_descr_call_with_mode(execution_context, w_type, &[w_arg], CallMode::Plain) {
+    match type_descr_call_with_mode(execution_context, w_type, &[w_arg]) {
         Ok(value) => value,
         Err(err) => {
             set_call_error(err);
@@ -3033,12 +2992,11 @@ pub fn call_type_one_arg(
 }
 
 #[inline(never)]
-#[majit_macros::dont_look_inside(word_enums(CallMode))]
+#[majit_macros::dont_look_inside]
 fn call_non_function_callable_with_mode(
     execution_context: *const crate::PyExecutionContext,
     callable: PyObjectRef,
     args: &[PyObjectRef],
-    mode: CallMode,
     profile_frame: *mut PyFrame,
 ) -> PyResult {
     // `call_args_and_c_profile` keeps `frame` across `c_call_trace` /
@@ -3078,7 +3036,6 @@ fn call_non_function_callable_with_mode(
                 execution_context,
                 bound,
                 &reloaded_args(),
-                mode,
                 std::ptr::null_mut(),
             );
         }
@@ -3086,7 +3043,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             pyre_object::gc_roots::shadow_stack_get(callable_slot),
             &reloaded_args(),
-            mode,
         );
     }
 
@@ -3098,7 +3054,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             func,
             &reloaded_args(),
-            mode,
             std::ptr::null_mut(),
         );
     }
@@ -3107,7 +3062,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             bound,
             &reloaded_args(),
-            mode,
             std::ptr::null_mut(),
         );
     }
@@ -3118,7 +3072,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             bound,
             &reloaded_args(),
-            mode,
             std::ptr::null_mut(),
         );
     }
@@ -3142,7 +3095,6 @@ fn call_non_function_callable_with_mode(
                 execution_context,
                 call_fn,
                 &call_args,
-                mode,
                 std::ptr::null_mut(),
             );
         }
@@ -3156,7 +3108,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             call_fn,
             &current_args,
-            mode,
             std::ptr::null_mut(),
         );
     }
@@ -3171,7 +3122,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             origin,
             &reloaded_args(),
-            mode,
             std::ptr::null_mut(),
         )?;
         let result_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -3187,38 +3137,20 @@ fn call_non_function_callable_with_mode(
         execution_context,
         callable,
         &reloaded_args(),
-        mode,
         profile_anchor.live(),
     )
 }
 
-/// Explicit residual-call protocol used by JIT inline framestack concrete
-/// execution.
-///
-/// Residual calls reached from inline execution are opaque slow paths. They
-/// must not accidentally reuse the generic JIT-aware user-function call
-/// entry, because that can re-enter portal state that belongs to the outer
-/// trace instead of the active inline framestack — hence `CallMode::Plain`,
-/// which keeps every user-function leaf (including `__new__`/`__init__`
-/// reached through type construction) on the interpreter-only eval. The
-/// callable-kind dispatch is otherwise identical to `call_callable`, so both
-/// share `call_callable_with_mode` rather than maintaining a divergent copy.
+/// Call `callable` with positional `args` on `frame`. `pyre-jit-trace`
+/// `state.rs` calls this from inline residual execution.
 pub fn call_callable_inline_residual(
     frame: &mut PyFrame,
     callable: PyObjectRef,
     args: &[PyObjectRef],
 ) -> PyResult {
-    let profile_frame = frame as *mut PyFrame;
-    let execution_context = getexecutioncontext();
     // Inline residual caller: a nursery `PyFrame` already rooted by
     // `FrameAnchor` / `FrameRoot`. Its trace visits the locals array.
-    call_callable_with_mode(
-        execution_context,
-        callable,
-        args,
-        CallMode::Plain,
-        profile_frame,
-    )
+    call_callable(frame, callable, args)
 }
 
 // ── __build_class__ implementation ───────────────────────────────────
@@ -6874,7 +6806,6 @@ fn type_descr_call_with_mode(
     _execution_context: *const crate::PyExecutionContext,
     w_type: PyObjectRef,
     args: &[PyObjectRef],
-    _mode: CallMode,
 ) -> PyResult {
     // `descr_call` is frameless `space.call_args` / `get_and_call_args`.
     let args = crate::argument::Arguments::positional_only(args)?;

@@ -5391,7 +5391,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     // `dont_look_inside` type/descriptor dispatcher. Slice + `PyResult`
     // are the same word shape as `call_builtin_code_positional_jit_abi`.
-    cpa5!(
+    cpa4!(
         &mut entries,
         "pyre_interpreter::call::call_non_function_callable_with_mode",
         "pyre_interpreter::call_non_function_callable_with_mode",
@@ -14598,8 +14598,8 @@ mod tests {
             (
                 "fieldless-call",
                 "pyre_interpreter::call::call_non_function_callable_with_mode",
-                5,
-                "call_non_function_callable_with_mode must be registered at arity 5",
+                4,
+                "call_non_function_callable_with_mode must be registered at arity 4",
             ),
             // getattr_miss takes a name (arity 2); builtin_code_call is words only.
             (
