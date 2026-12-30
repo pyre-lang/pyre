@@ -8,6 +8,8 @@
 # Every expectation was taken from CPython 3.14.6 running this same script
 # against this same fixture.
 
+import codecs
+
 import cpyext_conversions as m
 
 
@@ -96,6 +98,39 @@ eq('as ascii subclass', m.as_ascii(Shouty('abc')), (b'abc', None))
 eq('as utf8 subclass', m.as_utf8_string(Shouty('a一z')), (b'a\xe4\xb8\x80z', None))
 eq('as latin1 subclass', m.as_latin1(Shouty('a\xe9z')), (b'a\xe9z', None))
 eq('as encoded subclass', m.as_encoded(Shouty('a一z'), 'ascii', 'replace'), (b'a?z', None))
+
+# A registered coder that takes only the object is reached when the handler
+# is omitted.  The encoder's own bytes object comes back as it is.
+
+
+class Owned(bytes):
+    pass
+
+
+kept = Owned(b'k')
+
+
+def encode_one(s):
+    return (kept, len(s))
+
+
+def decode_one(p):
+    return ('owned', len(p))
+
+
+def search_one(name):
+    if name == 'zzowned':
+        return codecs.CodecInfo(encode_one, decode_one, name=name)
+    return None
+
+
+codecs.register(search_one)
+try:
+    encoded, err = m.as_encoded_null('abc', 'zzowned')
+    eq('as encoded null identity', (encoded is kept, err), (True, None))
+    eq('decode named null', m.decode_named_null(b'abc', 'zzowned'), ('owned', None))
+finally:
+    codecs.unregister(search_one)
 
 # ── the `wchar_t` forms ────────────────────────────────────────────────
 

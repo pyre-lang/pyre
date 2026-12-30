@@ -887,14 +887,22 @@ pub unsafe extern "C" fn PyUnicode_FromOrdinal(ordinal: c_int) -> *mut CPyObject
     pyobject::make_ref(pyre_object::w_str_from_codepoint(ordinal as u32))
 }
 
+/// The handler a codec entry point was given, `None` for a NULL one.
+fn given_errors(errors: *const c_char) -> Option<String> {
+    if errors.is_null() {
+        None
+    } else {
+        Some(
+            unsafe { CStr::from_ptr(errors) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
 /// The handler a codec entry point was given, `strict` for a NULL one.
 fn error_handler(errors: *const c_char) -> String {
-    if errors.is_null() {
-        return "strict".to_owned();
-    }
-    unsafe { CStr::from_ptr(errors) }
-        .to_string_lossy()
-        .into_owned()
+    given_errors(errors).unwrap_or_else(|| "strict".to_owned())
 }
 
 /// The body every `PyUnicode_Decode*` shares.
@@ -917,9 +925,9 @@ fn decode_through(
         return std::ptr::null_mut();
     }
     let bytes = unsafe { std::slice::from_raw_parts(string as *const u8, length as usize) };
-    let handler = error_handler(errors);
+    let errors = given_errors(errors);
     super::object::result(
-        crate::typedef::decode_bytes_to_wtf8(bytes, encoding, Some(&handler))
+        crate::typedef::decode_bytes_to_wtf8(bytes, encoding, errors.as_deref())
             .map(pyre_object::w_str_from_wtf8_managed),
     )
 }
@@ -938,11 +946,12 @@ fn encode_through(object: *mut CPyObject, encoding: &str, errors: *const c_char)
         unsafe { super::pyerrors::PyErr_BadArgument() };
         return std::ptr::null_mut();
     }
-    let handler = error_handler(errors);
-    super::object::result(
-        crate::type_methods::encode_object(value, encoding, &handler)
-            .map(|bytes| pyre_object::bytesobject::w_bytes_from_bytes(&bytes)),
-    )
+    let errors = given_errors(errors);
+    super::object::result(crate::type_methods::encode_object_with_errors(
+        value,
+        encoding,
+        errors.as_deref(),
+    ))
 }
 
 /// The encoding an entry point was given, `utf-8` for a NULL one.
@@ -994,17 +1003,17 @@ pub unsafe extern "C" fn PyUnicode_Decode(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyUnicode_AsUTF8String(object: *mut CPyObject) -> *mut CPyObject {
-    encode_through(object, "utf-8", std::ptr::null())
+    encode_through(object, "utf-8", c"strict".as_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyUnicode_AsASCIIString(object: *mut CPyObject) -> *mut CPyObject {
-    encode_through(object, "ascii", std::ptr::null())
+    encode_through(object, "ascii", c"strict".as_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyUnicode_AsLatin1String(object: *mut CPyObject) -> *mut CPyObject {
-    encode_through(object, "latin-1", std::ptr::null())
+    encode_through(object, "latin-1", c"strict".as_ptr())
 }
 
 #[unsafe(no_mangle)]
