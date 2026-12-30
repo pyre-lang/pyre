@@ -2227,23 +2227,18 @@ pub unsafe fn w_list_from_list_w(list_w: *mut ItemsBlock) -> PyObjectRef {
     if crate::gc_hook::gc_alloc_failed_pending() && items.is_null() {
         return crate::PY_NULL;
     }
-    let obj = crate::with_roots!(items => {
-        crate::lltype::malloc_typed_managed(W_ListObject {
-            ob_header: PyObject {
-                ob_type: &LIST_TYPE as *const PyType,
-                w_class: get_instantiate(&LIST_TYPE),
-            },
-            length: AtomicUsize::new(length),
-            items: std::ptr::null_mut(),
-            strategy,
-        }) as PyObjectRef
-    });
-    if obj.is_null() {
-        return crate::PY_NULL;
-    }
-    (*(obj as *mut W_ListObject)).items = items as *mut ItemsBlock;
-    list_write_barrier_impl(obj, true);
-    obj
+    // `get_instantiate` can allocate the class. `malloc_typed_managed` does
+    // not collect, and it remembers a list that is born old.
+    let w_class = crate::with_roots!(items => get_instantiate(&LIST_TYPE));
+    crate::lltype::malloc_typed_managed(W_ListObject {
+        ob_header: PyObject {
+            ob_type: &LIST_TYPE as *const PyType,
+            w_class,
+        },
+        length: AtomicUsize::new(length),
+        items: items as *mut ItemsBlock,
+        strategy,
+    }) as PyObjectRef
 }
 
 /// Fire the GC write barrier for an Object-strategy list whose `items`
