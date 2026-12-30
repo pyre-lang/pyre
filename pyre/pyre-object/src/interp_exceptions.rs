@@ -793,9 +793,11 @@ pub fn exception_extended_gc_type_id() -> u32 {
 /// promoted, the minor collector relies on the remembered set to find
 /// the young pointers reachable only through it. The slot writers below
 /// call this for the same reason `function.rs` barriers its setters.
+/// Spelled as [`crate::gc_hook::gc_store_write_barrier`] so a traced
+/// field store in the same function is rewritten rather than residualised.
 #[inline]
 fn exception_write_barrier(obj: PyObjectRef) {
-    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
+    crate::gc_hook::gc_store_write_barrier(obj as crate::gc_hook::GCREF);
 }
 
 /// Fixed payload size (`framework.py` `malloc` / `init_gc_object`) of the slim base layout.
@@ -1236,8 +1238,9 @@ fn alloc_exception_nursery<T: crate::lltype::GcType>(
     let obj = crate::lltype::malloc_typed(value) as PyObjectRef;
     if let Some(map_slot) = map_slot {
         exception_mapdict_init_empty(obj, map_slot);
-        // `gct_setfield`: initializing store into a possibly-old object.
-        exception_write_barrier(obj);
+        // The map/storage stores live in `exception_mapdict_init_empty`, not
+        // this function, so the barrier stays the residual form.
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
     }
     obj
 }
@@ -1348,8 +1351,9 @@ fn alloc_typed<T: crate::lltype::GcType>(
         let obj = crate::lltype::malloc_typed(value) as PyObjectRef;
         if let Some(map_slot) = map_slot {
             exception_mapdict_init_empty(obj, map_slot);
-            // `gct_setfield`: initializing store into a possibly-old object.
-            exception_write_barrier(obj);
+            // The map/storage stores live in `exception_mapdict_init_empty`, not
+            // this function, so the barrier stays the residual form.
+            crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
         }
         obj
     } else {
@@ -1513,7 +1517,7 @@ pub fn w_exception_new_empty_builtin_user(kind: ExcKind, w_class: PyObjectRef) -
     // rooted terminator after malloc, then store the map and null storage.
     // The barrier covers a managed malloc that spilled into old generation.
     let obj = roots.get(obj_slot) as *mut W_BaseExceptionUser;
-    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
+    crate::gc_hook::gc_store_write_barrier(obj as crate::gc_hook::GCREF);
     unsafe {
         (*obj).map = roots.get(map_slot) as crate::mapdict::MapRef;
         (*obj).storage = std::ptr::null_mut();
@@ -2560,22 +2564,45 @@ pub fn exception_dict_locks_after_fork_child() {
 ///     return self.w_dict
 /// ```
 ///
+/// The interpreter `getdict` miss allocates through `make_instance_dict`
+/// and stores with [`w_exception_install_dict`]. This helper keeps the
+/// `space.newdict(instance=True)` path (`w_dict_new_instance`) for
+/// callers that cannot cross into the interpreter.
+///
 /// # Safety
 /// `obj` must point to a valid `W_BaseException`.
 #[inline]
 pub unsafe fn w_exception_getdict(obj: PyObjectRef) -> PyObjectRef {
     unsafe {
-        let exc = obj as *mut W_BaseException;
-        if !(*exc).w_dict.is_null() {
-            return (*exc).w_dict;
+        let existing = w_exception_peek_dict(obj);
+        if !existing.is_null() {
+            return existing;
         }
-        // The exception is nursery-allocated.  The instance dict is a
-        // collecting allocation, so the receiver is pinned and the store
-        // goes through the forwarded address.
         let _roots = crate::gc_roots::push_roots();
         let obj_slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(obj);
         let w_dict = crate::dictmultiobject::w_dict_new_instance();
+        let dict_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(w_dict);
+        w_exception_install_dict(
+            crate::gc_roots::shadow_stack_get(obj_slot),
+            crate::gc_roots::shadow_stack_get(dict_slot),
+        )
+    }
+}
+
+/// Miss tail of `interp_exceptions.py getdict`: pin, lock, recheck, store,
+/// barrier. The caller has already allocated `w_dict`.
+///
+/// # Safety
+/// `obj` must point to a valid `W_BaseException`. `w_dict` must be a live
+/// dict (or null, in which case the store is still a field write).
+#[inline]
+pub unsafe fn w_exception_install_dict(obj: PyObjectRef, w_dict: PyObjectRef) -> PyObjectRef {
+    unsafe {
+        let _roots = crate::gc_roots::push_roots();
+        let obj_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(obj);
         let dict_slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(w_dict);
         let _guard = w_exception_dict_lock(crate::gc_roots::shadow_stack_get(obj_slot));
