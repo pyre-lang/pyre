@@ -14713,7 +14713,6 @@ mod tests {
     fn cold_callees_of_entered_bodies_are_published() {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
         for path in [
-            "pyre_interpreter::baseobjspace::invoke_instance_getattr_hook",
             "pyre_interpreter::baseobjspace::getattr_miss_error",
             "pyre_interpreter::call::user_function_too_many_error",
             "pyre_interpreter::call::user_function_missing_error",
@@ -16475,6 +16474,13 @@ mod tests {
             let pending = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get());
             assert_eq!(pending, 0);
             word
+        }
+
+        /// `getattr_impl` enters this body; a frame that cannot enter it
+        /// calls it by its generated address.
+        #[test]
+        fn instance_getattr_hook_has_a_generated_address() {
+            assert_ne!(published("baseobjspace::invoke_instance_getattr_hook"), 0);
         }
 
         #[test]

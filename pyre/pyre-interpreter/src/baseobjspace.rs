@@ -10265,8 +10265,9 @@ unsafe fn module_getattr_hook(
 
 /// Call a `__getattr__` hook for a caller that may hold the attribute name
 /// only as text ([`call_getattr_hook`]).
-/// Residual: `get` / `property_no_accessor` / `py_repr_wtf8` are unlowered.
-#[majit_macros::dont_look_inside]
+/// Own root scope, like [`get_and_call_attribute`]: the name string is a
+/// collecting allocation.
+#[inline(never)]
 unsafe fn invoke_instance_getattr_hook(
     getattr_fn: PyObjectRef,
     obj: PyObjectRef,
