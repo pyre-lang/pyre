@@ -280,6 +280,7 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
             None,
             None,
             None,
+            None,
             &context.func_hints,
             crate::front::repr_binding::BindingKey::all_one(),
             None,
@@ -3639,6 +3640,7 @@ fn ordinary_raw_adt_pointer_stamps_raw_owner_func_result() {
                 "fixture::{}",
                 fd.item_meta.name_path_str().rsplit("::").next().unwrap()
             ),
+            None,
             None,
         )
     };

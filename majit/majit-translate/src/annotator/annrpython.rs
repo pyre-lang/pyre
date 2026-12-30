@@ -721,12 +721,14 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
             // if absent (`complete_helpers` / `MixLevelHelperAnnotator.finish_annotate`).
             // A scope that left nothing pending puts the parked list back
             // whole; the parked list can hold many empty generations.
-            // (`schedulependingblock` pads the list, so its length carries
-            // no meaning.)
+            // The list never gets shorter: a generation bucket that exists
+            // stays.
             if let Some(parked) = self.parked_pending.take() {
                 if let Ok(mut pending) = self.ann.genpendingblocks.try_borrow_mut() {
                     if pending.iter().all(IndexMap::is_empty) {
+                        let generations = pending.len().max(parked.len());
                         *pending = parked;
+                        pending.resize_with(generations, IndexMap::new);
                     } else {
                         while pending.len() < parked.len() {
                             pending.push(IndexMap::new());
@@ -5516,6 +5518,37 @@ mod tests {
             &pending[3].get(&parked_g3_key).unwrap().1,
             &parked_g3_graph
         ));
+    }
+
+    #[test]
+    fn committed_subject_scope_keeps_empty_generations_it_added() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+
+        let parked_g0_graph = mk_graph("parked_g0", 0);
+        let parked_g0 = parked_g0_graph.borrow().startblock.clone();
+        let parked_g0_key = BlockKey::of(&parked_g0);
+        parked_g0.borrow_mut().generation = Some(0);
+        ann.schedulependingblock(&parked_g0_graph, &parked_g0);
+
+        {
+            let scope = ann.enter_subject_scope();
+            {
+                let mut pending = ann.genpendingblocks.borrow_mut();
+                while pending.len() < 4 {
+                    pending.push(IndexMap::new());
+                }
+            }
+            scope.commit();
+            drop(scope);
+        }
+
+        let pending = ann.genpendingblocks.borrow();
+        assert_eq!(pending.len(), 4);
+        let keys0: Vec<_> = pending[0].keys().cloned().collect();
+        assert_eq!(keys0, vec![parked_g0_key]);
+        assert!(pending[1].is_empty());
+        assert!(pending[2].is_empty());
+        assert!(pending[3].is_empty());
     }
 
     /// Uncommit must restore a raising graph to a never-annotated

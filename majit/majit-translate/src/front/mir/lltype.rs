@@ -24059,11 +24059,20 @@ pub(in crate::front::mir) fn fun_decl_to_string_is_string_str(
 /// `s_ImpossibleValue` (`Uninit`); `setbinding` / `flowin` join sources
 /// until stable. `Uninit ∪ X = X`; any `NotStr` source wins.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StrReturnClass {
+pub(in crate::front::mir) enum StrReturnClass {
     Uninit,
     Str,
     NotStr,
 }
+
+/// [`string_return_class_of`] results of one crate lowering, indexed by `def_id`.
+/// The error carrier and the `dont_look_inside` set are fixed for that lowering.
+/// The class decides a function header before the annotator runs, so there is no
+/// annotated return `Variable` to read it from
+/// (`annrpython.py` `RPythonAnnotator.binding`).
+/// A slot holds the finished result of a query and never changes afterwards.
+pub(in crate::front::mir) type StringReturnClasses =
+    std::cell::RefCell<Vec<Option<StrReturnClass>>>;
 
 fn str_return_class_join(a: StrReturnClass, b: StrReturnClass) -> StrReturnClass {
     use StrReturnClass::*;
@@ -24110,11 +24119,12 @@ pub(in crate::front::mir) fn fun_decl_string_return_is_ll_str_identity(
     fd: &FunDecl,
     spec: crate::ErrorCarrierSpec<'_>,
     dont_look_inside: &std::collections::HashSet<String>,
+    classes: Option<&StringReturnClasses>,
 ) -> bool {
     output_returns_rust_heap_string(&fd.signature.output, llbc, spec)
         && fd.has_unstructured_body()
         && matches!(
-            string_return_class_of(llbc, fd.def_id, spec, dont_look_inside),
+            cached_string_return_class(llbc, fd.def_id, spec, dont_look_inside, classes),
             StrReturnClass::Str
         )
 }
@@ -24129,6 +24139,29 @@ fn output_returns_rust_heap_string(
     tyref_is_rust_heap_string(output, llbc)
         || crate::front::result_exc::result_exc_projected_ok(output, llbc, spec)
             .is_some_and(|ok| tyref_is_rust_heap_string(&ok, llbc))
+}
+
+/// [`string_return_class_of`], read from `classes` when that already holds it.
+fn cached_string_return_class(
+    llbc: &Llbc,
+    def_id: u64,
+    spec: crate::ErrorCarrierSpec<'_>,
+    dont_look_inside: &std::collections::HashSet<String>,
+    classes: Option<&StringReturnClasses>,
+) -> StrReturnClass {
+    let id = def_id as usize;
+    if let Some(class) = classes.and_then(|c| c.borrow().get(id).copied().flatten()) {
+        return class;
+    }
+    let class = string_return_class_of(llbc, def_id, spec, dont_look_inside);
+    if let Some(classes) = classes {
+        let mut cache = classes.borrow_mut();
+        if id >= cache.len() {
+            cache.resize(id + 1, None);
+        }
+        cache[id] = Some(class);
+    }
+    class
 }
 
 /// Return-var binding of `start_id`, computed as the annotator's

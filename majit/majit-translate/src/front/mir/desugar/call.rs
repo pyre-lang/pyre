@@ -658,6 +658,7 @@ impl<'a> Lowering<'a> {
                 fd,
                 self.static_addrs.error_carrier,
                 self.dont_look_inside,
+                self.string_return_classes,
             )
         });
         let string_return_is_ll_str =
@@ -13958,6 +13959,13 @@ impl<'a> Lowering<'a> {
         cache: &'a gc_root_registration::EffectMemo,
     ) {
         self.gc_root_effects = Some(cache);
+    }
+
+    pub(in crate::front::mir) fn set_string_return_classes(
+        &mut self,
+        classes: &'a StringReturnClasses,
+    ) {
+        self.string_return_classes = Some(classes);
     }
 
     pub(in crate::front::mir) fn set_spec_body(&mut self) {

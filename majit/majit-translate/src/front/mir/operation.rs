@@ -23230,9 +23230,6 @@ pub(in crate::front::mir) fn intern_constant_null_field_stores(graph: &mut Funct
             }) {
                 continue;
             }
-            if !graph_var_is_constant_null(graph, var) {
-                continue;
-            }
             let Some(root) = producer
                 .and_then(|o| crate::model::cast_instance_root(&o.kind).map(str::to_string))
                 .or_else(|| str_dest_nullptr_root(ty).map(str::to_string))
@@ -23240,6 +23237,10 @@ pub(in crate::front::mir) fn intern_constant_null_field_stores(graph: &mut Funct
             else {
                 continue;
             };
+            // Last: it scans the graph again for every value it follows.
+            if !graph_var_is_constant_null(graph, var) {
+                continue;
+            }
             rewrites.push((bi, op_i, root));
         }
     }

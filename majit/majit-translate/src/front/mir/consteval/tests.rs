@@ -2780,6 +2780,7 @@ fn lower_fixture_body(
         spec.is_some(),
         None,
         None,
+        None,
         cross,
         None,
         &Default::default(),

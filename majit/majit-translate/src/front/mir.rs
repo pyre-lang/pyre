@@ -5084,6 +5084,8 @@ pub(crate) struct CrateLoweringState {
     raw_alloc_flavor_structs: std::collections::HashSet<String>,
     /// `tyref_to_value_type_with` results for this crate's sets, indexed by hash-cons type id.
     value_type_by_id: std::cell::RefCell<Vec<Option<crate::model::ValueType>>>,
+    /// [`string_return_class_of`] results of this crate lowering, indexed by `def_id`.
+    string_return_classes: lltype::StringReturnClasses,
     /// This artefact's own `_exception_class_<Enum>` markers, cloned from
     /// the seeded program-wide set. Bodies do not read them. `finish`
     /// copies the vec; earlier crates stay out so
@@ -5513,6 +5515,7 @@ impl CrateLoweringState {
             inline_variant_fields,
             raw_alloc_flavor_structs,
             value_type_by_id: std::cell::RefCell::new(Vec::new()),
+            string_return_classes: std::cell::RefCell::new(Vec::new()),
             exception_class_hints,
             immutable_fields,
             dont_look_inside,
@@ -5919,6 +5922,7 @@ impl<'l> CrateLowering<'l> {
             &self.state.tombstoned_leaves,
             &fn_path,
             Some(&self.state.struct_fields),
+            Some(&self.state.string_return_classes),
         )
     }
 
@@ -6125,6 +6129,7 @@ impl<'l> CrateLowering<'l> {
             false,
             None,
             Some(value_type_by_id),
+            Some(&self.state.string_return_classes),
             self.state.cross_crate(),
             Some(&self.state.gc_root_effects),
             &self.state.func_hints,
@@ -6430,6 +6435,7 @@ impl<'l> CrateLowering<'l> {
             &self.state.tombstoned_leaves,
             &policy_fn_path,
             Some(&self.state.struct_fields),
+            Some(&self.state.string_return_classes),
         );
         header.identity = graph_identity_of_fun_decl_with_instance_args(
             llbc,
@@ -6629,6 +6635,7 @@ impl<'l> CrateLowering<'l> {
             true,
             Some(graph_name.clone()),
             Some(value_type_by_id),
+            Some(&self.state.string_return_classes),
             self.state.cross_crate(),
             Some(&self.state.gc_root_effects),
             &self.state.func_hints,
@@ -7162,6 +7169,7 @@ impl SemanticFunctionHeader {
         tombstoned_leaves: &std::collections::HashSet<String>,
         policy_fn_path: &str,
         struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+        string_return_classes: Option<&lltype::StringReturnClasses>,
     ) -> Self {
         let self_ty_root = impl_method_owner_for_fundecl(llbc, fd).map(|(owner, _)| owner);
         let policy_leaf = policy_fn_path.rsplit("::").next().unwrap_or(policy_fn_path);
@@ -7398,7 +7406,13 @@ impl SemanticFunctionHeader {
         // `return_class_root` as the rust-heap header so that conversion
         // can tell native `String` from an already-STR `Utf8Str*` residual.
         if !return_is_str
-            && fun_decl_string_return_is_ll_str_identity(llbc, fd, error_carrier, dont_look_inside)
+            && fun_decl_string_return_is_ll_str_identity(
+                llbc,
+                fd,
+                error_carrier,
+                dont_look_inside,
+                string_return_classes,
+            )
         {
             return_is_str = true;
         }
@@ -13005,6 +13019,7 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
         spec_body,
         graph_name,
         value_type_by_id,
+        None,
         cross_crate,
         Some(effects),
         func_hints,
@@ -13236,6 +13251,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         &RootStackAnalyzer::new(llbc, root_stack_state),
         None,
         false,
+        None,
         None,
         None,
         None,
@@ -13807,6 +13823,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
     spec_body: bool,
     graph_name: Option<String>,
     value_type_by_id: Option<&std::cell::RefCell<Vec<Option<ValueType>>>>,
+    string_return_classes: Option<&lltype::StringReturnClasses>,
     cross_crate: Option<&dyn crate::front::clause_spec::CrossCrateLookup>,
     gc_root_effects: Option<&gc_root_registration::EffectMemo>,
     func_hints: &std::collections::HashMap<String, Vec<String>>,
@@ -13839,6 +13856,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         spec_body,
         graph_name,
         value_type_by_id,
+        string_return_classes,
         cross_crate,
         gc_root_effects,
         func_hints,
@@ -13878,6 +13896,7 @@ fn lower_unstructured_body(
     spec_body: bool,
     graph_name: Option<String>,
     value_type_by_id: Option<&std::cell::RefCell<Vec<Option<ValueType>>>>,
+    string_return_classes: Option<&lltype::StringReturnClasses>,
     cross_crate: Option<&dyn crate::front::clause_spec::CrossCrateLookup>,
     gc_root_effects: Option<&gc_root_registration::EffectMemo>,
     func_hints: &std::collections::HashMap<String, Vec<String>>,
@@ -13991,6 +14010,7 @@ fn lower_unstructured_body(
                 fd,
                 static_addrs.error_carrier,
                 dont_look_inside,
+                string_return_classes,
             )
         {
             lo.graph.return_is_str = true;
@@ -14999,6 +15019,9 @@ fn lower_unstructured_body(
         }
         if let Some(cache) = gc_root_effects {
             lo.set_gc_root_effects(cache);
+        }
+        if let Some(classes) = string_return_classes {
+            lo.set_string_return_classes(classes);
         }
         if let Some((types, consts)) = spec_instantiation {
             lo.set_spec_instantiation(types, consts);
