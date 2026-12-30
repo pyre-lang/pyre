@@ -372,3 +372,78 @@ def filt(n):
         );
     }
 }
+
+/// `list(sys._getframe().f_locals.values())` appends through
+/// `frame_locals_proxy::proxy_list_append`. The wrapper is looked inside
+/// and `w_list_append` records as native stores. If the tracer declines
+/// that look-inside, the dump's assembled loop keeps a residual call:
+/// void `w_list_append` as `CallMayForceN`, or the wrapper returning the
+/// list as `CallMayForceR` with `arg_classes: "rr"`.
+#[test]
+fn frame_locals_values_append_is_traced_through_its_body() {
+    let src = r#"
+import sys
+def collect(n):
+    t = 0
+    a = 1
+    b = 2
+    c = 3
+    d = 4
+    e = 5
+    for i in range(n):
+        t += len(list(sys._getframe().f_locals.values()))
+    return t
+print(collect(4000))
+"#;
+    let (stdout, stderr) = run_source(src);
+    assert_eq!(
+        stdout.trim(),
+        "32000",
+        "collect succeeded but stdout, trimmed, was {stdout:?}; expected 32000",
+    );
+    let shape = classify(&stderr);
+    assert!(
+        matches!(shape, Shape::Peeled | Shape::SimpleLoop),
+        "collect classified as {shape:?}; expected Peeled or SimpleLoop so \
+         the residual-append check is not vacuously true of a run that \
+         compiled nothing",
+    );
+    let assembled: Vec<&str> = {
+        let mut lines = Vec::new();
+        let mut in_assembled = false;
+        for line in stderr.lines() {
+            if line.starts_with("--- peeled trace (assembled)")
+                || line.starts_with("--- simple loop trace (after opt)")
+            {
+                in_assembled = true;
+                continue;
+            }
+            if line.starts_with("--- ") {
+                in_assembled = false;
+                continue;
+            }
+            if in_assembled {
+                lines.push(line);
+            }
+        }
+        lines
+    };
+    let offending: Vec<&str> = assembled
+        .iter()
+        .copied()
+        .filter(|line| {
+            line.contains("CallMayForceN")
+                || (line.contains("CallMayForceR") && line.contains(r#"arg_classes: "rr""#))
+        })
+        .collect();
+    assert!(
+        offending.is_empty(),
+        "the append was recorded as a residual call\n{}",
+        offending
+            .iter()
+            .take(5)
+            .map(|line| line.chars().take(200).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+}

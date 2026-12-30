@@ -1032,65 +1032,6 @@ pub fn emit_object_tuple_inline(ctx: &mut TraceCtx, items: &[OpRef]) -> OpRef {
     tuple
 }
 
-/// Empty->typed in-place promotion of an existing `W_ListObject` wrapper (the
-/// comprehension accumulator). Mirrors `switch_to_correct_strategy`'s concrete
-/// effect as field mutations on `list_op`: set the strategy and stage the
-/// capacity-4 storage produced by the first RPython `_ll_list_resize_ge`.
-/// `w_list_switch_to_strategy_for` applies the same concrete pre-grow before
-/// this emitter runs; the following append sub-walk therefore records only
-/// the length/item stores against identical concrete and symbolic shapes.
-pub fn emit_promote_empty_list_inline(
-    ctx: &mut TraceCtx,
-    list_op: OpRef,
-    strategy: pyre_object::listobject::ListStrategy,
-) {
-    use crate::descr::{list_items_descr, list_length_descr, list_strategy_descr};
-    use crate::state::{float_gcarray_descr, int_gcarray_descr, pyobject_gcarray_descr};
-    use pyre_object::listobject::ListStrategy;
-
-    let cap_ref = ctx.const_int(4);
-    let zero_ref = ctx.const_int(0);
-
-    // Erased `STR` pointers share the object ItemsBlock shape, so an Ascii
-    // block is `NewArrayClear` (null spare slots) like the Object one.
-    let (new_array, array_descr) = match strategy {
-        ListStrategy::Integer => (OpCode::NewArray, int_gcarray_descr()),
-        ListStrategy::Float => (OpCode::NewArray, float_gcarray_descr()),
-        ListStrategy::Object | ListStrategy::Ascii => {
-            (OpCode::NewArrayClear, pyobject_gcarray_descr())
-        }
-        // The specialized first-append path admits Integer, Float, Ascii,
-        // or Object. Exact bytes are declined before this emitter;
-        // IntOrFloat is reached later by a numeric strategy transition.
-        // BaseRangeListStrategy append materialises first, so compact
-        // range storage cannot enter this Empty-to-typed emitter.
-        ListStrategy::Empty
-        | ListStrategy::Size
-        | ListStrategy::SimpleRange
-        | ListStrategy::Range
-        | ListStrategy::IntOrFloat
-        | ListStrategy::Bytes
-        | ListStrategy::CPy => return,
-    };
-    let block = ctx.record_op_with_descr(new_array, &[cap_ref], array_descr);
-    ctx.heap_cache_mut().new_array(block, cap_ref, true);
-
-    let strategy_const = ctx.const_int(strategy as i64);
-    for (descr, value) in [
-        (list_strategy_descr(), strategy_const),
-        (list_length_descr(), zero_ref),
-        (list_items_descr(), block),
-    ] {
-        let index = descr.index();
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[list_op, value], descr);
-        ctx.heapcache_setfield_cached(list_op, index, value);
-    }
-    if matches!(strategy, ListStrategy::Integer | ListStrategy::Float) {
-        let cap_idx = crate::descr::items_block_capacity_descr().index();
-        ctx.heapcache_setfield_cached(block, cap_idx, cap_ref);
-    }
-}
-
 /// Emit inline `space.newslice(w_start, w_end, w_step)` creation
 /// (NewWithVtable + 3 SetfieldGc).
 ///

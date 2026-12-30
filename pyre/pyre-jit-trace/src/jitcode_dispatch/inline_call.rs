@@ -31335,17 +31335,12 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                         if dest_err.is_none()
                             && let Some(helper_pending) = self.pending_helper_consume.take()
                         {
-                            dest_err =
-                                match apply_pending_helper_consume(&mut walk_ctx, helper_pending) {
-                                    Ok(true) => None,
-                                    Ok(false) => {
-                                        Some(DispatchError::OrthodoxSubWalkTraceUnsupported {
-                                            pc: pending.caller_pc,
-                                            symbolic: 0,
-                                        })
-                                    }
-                                    Err(error) => Some(error),
-                                };
+                            dest_err = (!apply_pending_helper_consume(helper_pending)).then_some(
+                                DispatchError::OrthodoxSubWalkTraceUnsupported {
+                                    pc: pending.caller_pc,
+                                    symbolic: 0,
+                                },
+                            );
                         }
                         dest_err
                     }

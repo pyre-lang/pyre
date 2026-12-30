@@ -10448,17 +10448,6 @@ thread_local! {
     static FBW_LIST_EFFECT_JOURNAL: std::cell::RefCell<Vec<FbwListEffect>> =
         const { std::cell::RefCell::new(Vec::new()) };
 
-    /// Undo log for Empty-list first-append promotion during pyre's
-    /// speculative full-body walk.  Entries ride the same commit/rollback
-    /// lifecycle as [`FBW_LIST_EFFECT_JOURNAL`]: a committed walk keeps the typed
-    /// strategy, while a replayed walk restores the list to Empty so replay
-    /// can execute the append from the original shape.  This exists only for
-    /// pyre's speculative-replay walk and can be removed when
-    /// single-executor tracing lands (gh#73/#34).  Entries are GC roots via
-    /// [`fbw_store_journal_root_walker`].
-    static FBW_APPEND_PROMOTE_JOURNAL: std::cell::RefCell<Vec<pyre_object::PyObjectRef>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-
     /// Undo log for the walked region's eagerly executed module-global
     /// `IntMutableCell` stores: `(cell, intvalue_before)` pairs pushed by the
     /// StoreName/StoreGlobal cell fold before it writes `cell.intvalue` in
@@ -10786,7 +10775,6 @@ impl FbwNamespaceStore {
 struct FbwStoreJournalRootArea {
     stores: *const std::cell::RefCell<Vec<[pyre_object::PyObjectRef; 3]>>,
     list_effects: *const std::cell::RefCell<Vec<FbwListEffect>>,
-    append_promote: *const std::cell::RefCell<Vec<pyre_object::PyObjectRef>>,
     cell_stores: *const std::cell::RefCell<Vec<FbwCellStore>>,
     namespace_stores: *const std::cell::RefCell<Vec<FbwNamespaceStore>>,
     sys_exc: *const std::cell::RefCell<Vec<pyre_object::PyObjectRef>>,
@@ -10813,7 +10801,6 @@ thread_local! {
     static FBW_STORE_JOURNAL_ROOT_AREA: FbwStoreJournalRootArea = FbwStoreJournalRootArea {
         stores: FBW_STORE_JOURNAL.with(|value| value as *const _),
         list_effects: FBW_LIST_EFFECT_JOURNAL.with(|value| value as *const _),
-        append_promote: FBW_APPEND_PROMOTE_JOURNAL.with(|value| value as *const _),
         cell_stores: FBW_CELL_STORE_JOURNAL.with(|value| value as *const _),
         namespace_stores: FBW_NAMESPACE_STORE_JOURNAL.with(|value| value as *const _),
         sys_exc: FBW_SYS_EXC_JOURNAL.with(|value| value as *const _),
@@ -11125,13 +11112,6 @@ pub unsafe fn fbw_store_journal_root_walker_area(
                 visitor(unsafe { &mut *(list as *mut pyre_object::PyObjectRef).cast() });
             }
         }
-    }
-    // SAFETY: promoted-list refs can be nursery-resident across the rest of
-    // the walk; a minor collection may move them before rollback restores
-    // Empty, so each journal slot is a root.
-    let append_promote = unsafe { &mut *(*area.append_promote).as_ptr() };
-    for list in append_promote.iter_mut() {
-        visitor(unsafe { &mut *(list as *mut pyre_object::PyObjectRef).cast() });
     }
     // Cell-store journal: the cell is nursery-allocated and a mid-walk
     // rebind can drop the module dict's only reference.  Forwarding the

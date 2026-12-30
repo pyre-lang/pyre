@@ -147,24 +147,6 @@ static CURRENT_GC_REF_FNADDRS: FnaddrClass = FnaddrClass(|name| {
     name.ends_with("::listobject::current_gc_ref") || name == "pyre_object::current_gc_ref"
 });
 
-/// `frame_locals_proxy::proxy_list_append`, identified by leaf. The slot
-/// scan records this wrapper; the append descent substitutes
-/// `w_list_append_inner` when the address matches.
-static PROXY_LIST_APPEND_FNADDRS: FnaddrClass = FnaddrClass(|name| {
-    name.rsplit("::").next().is_some_and(|leaf| {
-        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
-        leaf == "proxy_list_append"
-    })
-});
-
-pub(crate) fn is_proxy_list_append_residual<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    funcptr: OpRef,
-) -> bool {
-    residual_funcptr_addr(ctx, funcptr)
-        .is_some_and(|addr| PROXY_LIST_APPEND_FNADDRS.contains(&(addr as i64)))
-}
-
 fn residual_funcptr_addr<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     funcptr: OpRef,
@@ -6230,7 +6212,6 @@ fn transparent_helper_recordable_leaf(path: &str) -> bool {
             "tuple_from_exact_list"
                 | "extend_from_frame_locals_proxy"
                 | "proxy_list_new"
-                | "proxy_list_append"
                 | "append_extra_locals"
                 | "append_extra_locals_items"
                 | "module_spec_get_initializing"
@@ -7572,8 +7553,8 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     // could commit an irreversible heap mutation the journals do not cover,
     // while an in-flight FOR_ITER item is already captured (a consume ran
     // earlier this iteration).  The journaled list ops (setitem / append) run
-    // OUTSIDE this executor (`try_walker_orthodox_list_append_opcode`,
-    // `try_walker_orthodox_proxy_list_append`) and roll back
+    // OUTSIDE this executor (`try_walker_orthodox_list_append_opcode`)
+    // and roll back
     // on abort, so they are not body-effect candidates here.
     //
     // The OLD allow-list (`StoreSubscr` / `CallFn` / `SetCurrentException`
@@ -13118,18 +13099,6 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         if try_walker_orthodox_list_append_opcode(ctx, code, op, &r_args, dst)?.is_some() {
             return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
         }
-    }
-
-    // `frame_locals_proxy::proxy_list_append(list, item)` returns the list.
-    // The wrapper stays `dont_look_inside` so the slot scan does not follow
-    // `w_list_lock` into `list.__init__`. Descend `w_list_append_inner` for
-    // that one append and write the list back. A decline keeps the wrapper.
-    if ctx.is_authoritative_executor
-        && list_append_inline_ok
-        && dst_bank == 'r'
-        && try_walker_orthodox_proxy_list_append(ctx, code, op, funcptr, &r_args, dst)?.is_some()
-    {
-        return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
     }
 
     // PyPy traces through builtin `getattr` into a property's Python getter.

@@ -191,11 +191,10 @@ pub mod frame_locals_proxy {
 
     /// One `w_list_append` of `item` onto `list`, returning the list.
     ///
-    /// The append wrapper stays look-inside so `list.append` can descend,
-    /// and that body takes `w_list_lock`. Calling it from the slot scan
-    /// would follow the lock into `list.__init__`. The lock stays in this
-    /// residual; the scan records the call.
-    #[majit_macros::dont_look_inside_cannot_raise]
+    /// The slot scan pins both words, then this call. `w_list_append` takes
+    /// `w_list_lock` only when `gil_disabled_word()` is nonzero, so the
+    /// ordinary look-inside path records the append the same way
+    /// `list_method_append` does.
     fn proxy_list_append(list: PyObjectRef, item: PyObjectRef) -> PyObjectRef {
         let roots = pyre_object::gc_roots::push_roots();
         let list_slot = roots.pin_roots(&[list, item]);

@@ -6602,7 +6602,7 @@ pub(crate) fn try_walker_orthodox_write_cell<Sym: WalkSym>(
         Ok(Some(_)) => {
             let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
             match pending {
-                Some(pending) => apply_pending_helper_consume(ctx, pending),
+                Some(pending) => Ok(apply_pending_helper_consume(pending)),
                 None => Ok(true),
             }
         }
@@ -13638,23 +13638,10 @@ fn rollback_list_append_attempt<Sym: WalkSym>(
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     list: pyre_object::PyObjectRef,
     len_before: usize,
-    promote_journal_before: usize,
 ) {
     ctx.trace_ctx.cut_trace(pre_fold_pos);
     ctx.trace_ctx.heap_cache_mut().reset();
-    // `w_list_uses_empty_storage` at entry is not "this attempt pushed a
-    // promotion". `orthodox_list_append_commit` pushes
-    // `fbw_append_promote_journal_push` only after the strategy switch, and
-    // the callable guards above can decline before that. Popping here used
-    // to assert on an empty journal or drop another list's entry.
-    let promoted = fbw_append_promote_journal_len() > promote_journal_before;
-    while fbw_append_promote_journal_len() > promote_journal_before {
-        fbw_append_promote_journal_rollback_newest();
-    }
-    // The promotion clear restored Empty. The caller's pointer can be the
-    // pre-move reference (`w_list_switch_to_strategy_for` may relocate), so
-    // it is not a safe target for a length store.
-    if !promoted && unsafe { pyre_object::w_list_len(list) } > len_before {
+    if unsafe { pyre_object::w_list_len(list) } > len_before {
         fbw_rewind_unjournaled_list_append(list, len_before);
     }
     // A declined inlined callee may have latched a blackhole image and
@@ -14480,21 +14467,16 @@ pub(crate) fn pinned_obj(
         .unwrap_or(copied)
 }
 
-/// Commit core of the #171 orthodox list-append fold, shared by the
-/// LIST_APPEND-opcode (`try_walker_orthodox_list_append_opcode`) and
-/// proxy (`try_walker_orthodox_proxy_list_append`) forms.  Stamps the receiver
+/// Commit core of the #171 orthodox list-append fold for LIST_APPEND
+/// (`try_walker_orthodox_list_append_opcode`). Stamps the receiver
 /// concrete, pins the value's class (Integer/Float storage), publishes the
 /// single append-site resume coordinate, descends the real `w_list_append`
 /// body as a sub-jitcode walk recording its native array store, then
-/// journals the rewind. `ListAppendCallDest::Void` (LIST_APPEND) leaves an
-/// Empty receiver Empty so `w_list_append_inner` runs
-/// `EmptyListStrategy.append`: `switch_to_correct_strategy` then
-/// `w_list.append`. The `List` form installs typed storage first
-/// (`HelperReturn::Converted`; a guard after a helper store is refused).
-/// Dest write of the list / void is the consume
-/// (`MIFrame.make_result_of_lastop`). `self_ref` is the receiver list
-/// OpRef the caller supplies (the opcode's list operand, or the proxy
-/// wrapper's list); `sym` / `sub_body` are the pre-resolved resume
+/// journals the rewind. An Empty receiver stays Empty so
+/// `w_list_append_inner` runs `EmptyListStrategy.append`:
+/// `switch_to_correct_strategy` then `w_list.append`. Dest write of void
+/// is the consume (`MIFrame.make_result_of_lastop`). `self_ref` is the
+/// opcode's list operand; `sym` / `sub_body` are the pre-resolved resume
 /// source + callee body. Records IR unconditionally — a body sub-walk
 /// abort propagates as `DispatchError` (graceful interpreter fallback),
 /// never a wrong trace.
@@ -14509,8 +14491,6 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     mut inner_self: pyre_object::PyObjectRef,
     mut value: pyre_object::PyObjectRef,
     len_before: usize,
-    promote_journal_before: usize,
-    dest: ListAppendCallDest,
 ) -> Result<(), DispatchError> {
     // The local is a copy of the receiver box (`RefFrontendOp` /
     // `getref_base`). Guards in the caller can minor-collect before this
@@ -14531,58 +14511,6 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         majit_ir::Value::Ref(majit_ir::GcRef(inner_self as usize)),
     );
 
-    // Empty-strategy first-append promotion for `ListAppendCallDest::List`:
-    // that form passes
-    // `HelperReturn::Converted`, so a guard inside the helper re-runs the
-    // whole CALL and `resume_snapshot` refuses it once the helper has stored
-    // (`[looked-inside-guard] refuse`). Install typed storage on the
-    // receiver before the value-class pin / storage read below, so those
-    // observe the post-promotion strategy. Classify the target strategy
-    // from the value with recognize's int -> float -> ascii -> object
-    // order (`EmptyListStrategy.switch_to_correct_strategy`), then emit
-    // the transition IR mutating the existing wrapper, promote the
-    // concrete list, and journal the rewind to Empty. Exact bytes never
-    // reach here. `ListAppendCallDest::Void` skips this:
-    // `HelperReturn::CallResult` numbers the helper, and
-    // `w_list_append_inner` runs `EmptyListStrategy.append` itself.
-    use pyre_object::listobject::ListStrategy;
-    let promote_empty = unsafe { pyre_object::w_list_uses_empty_storage(inner_self) };
-    if promote_empty && matches!(dest, ListAppendCallDest::List { .. }) {
-        let target = unsafe {
-            let int_ok = pyre_object::is_plain_int1(value)
-                && !(pyre_object::tagged_int::CAN_BE_TAGGED
-                    && pyre_object::tagged_int::is_tagged_int(value));
-            if int_ok {
-                ListStrategy::Integer
-            } else if pyre_object::is_float_strategy_item(value) {
-                ListStrategy::Float
-            } else if pyre_object::is_ascii_strategy_item(value) {
-                ListStrategy::Ascii
-            } else {
-                ListStrategy::Object
-            }
-        };
-        // Guard the current (Empty) strategy so a deopt re-enters the empty
-        // path (mirror of `guard_list_strategy`: getfield strategy +
-        // GuardValue + replace_box).
-        walker_guard_fold_list_strategy(ctx, op.pc, self_ref, ListStrategy::Empty as i64)?;
-        // Emit the transition IR mutating the existing wrapper (helpers.rs).
-        // It stages the same first 0 -> 4 RPython grow as the concrete helper,
-        // leaving the append body to record the length/item stores.
-        crate::helpers::emit_promote_empty_list_inline(ctx.trace_ctx, self_ref, target);
-        // Concrete promotion of the real list, then journal so a non-commit
-        // walk rolls back to Empty. The transition IR above can minor-collect;
-        // re-read the boxes before touching the objects.
-        inner_self = live_box_ref(ctx, self_ref, inner_self);
-        value = live_box_ref(ctx, value_op, value);
-        inner_self = unsafe { pyre_object::w_list_switch_to_strategy_for(inner_self, value) };
-        ctx.trace_ctx.set_opref_concrete(
-            self_ref,
-            majit_ir::Value::Ref(majit_ir::GcRef(inner_self as usize)),
-        );
-        fbw_append_promote_journal_push(inner_self);
-    }
-
     // Pin the appended value's class so the inlined `is_plain_int1` type
     // predicate folds during the sub-walk: guard_class(value, <TYPE>) +
     // class_now_known, so its `is_int`/`is_long`/`is_bool` typeptr reads fold
@@ -14596,11 +14524,9 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     // skip the class pin (the sub-walk's object-storage store path does
     // not read the value's class). A `SizeListStrategy` list has no storage
     // yet: the body's `switch_to_correct_strategy` tests the item's type, and
-    // the trace takes its guards from those tests. `ListAppendCallDest::Void`
-    // does the same for `EmptyListStrategy`: the body still holds Empty, so
-    // `w_list_append_inner` runs `switch_to_correct_strategy` and those
-    // type tests are the guards. The `List` form has left Empty
-    // in the promotion block above.
+    // the trace takes its guards from those tests. `EmptyListStrategy` is
+    // the same: the body still holds Empty, so `w_list_append_inner` runs
+    // `switch_to_correct_strategy` and those type tests are the guards.
     inner_self = live_box_ref(ctx, self_ref, inner_self);
     value = live_box_ref(ctx, value_op, value);
     let pins_class = unsafe {
@@ -14649,24 +14575,17 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
 
     // Pre-publish the ONE append-site resume coordinate the sub-walk's guards
     // collapse to (mirror the full-body path's last_instr / valuestackdepth
-    // publication, keyed to the append op's py_pc — the LIST_APPEND for the
-    // opcode form, the CALL for the proxy form). The helper returns unit.
-    // `LIST_APPEND` has no result, so the helper is numbered and its caller
-    // resumes past the opcode: a guard after `switch_to_correct_strategy`
-    // stored the new strategy must not run the append again. The proxy form
-    // still owes the CALL its list, which no
-    // frame holds (`HelperReturn::Converted` — collapse, do not number).
-    let (helper_return, result_use) = match dest {
-        ListAppendCallDest::Void => (HelperReturn::CallResult, HelperResultUse::OpcodeResult),
-        ListAppendCallDest::List { .. } => (HelperReturn::Converted, HelperResultUse::TakenBack),
-    };
-    let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, helper_return)
+    // publication, keyed to the LIST_APPEND opcode's py_pc). The helper
+    // returns unit. `LIST_APPEND` has no result, so the helper is numbered
+    // and its caller resumes past the opcode: a guard after
+    // `switch_to_correct_strategy` stored the new strategy must not run
+    // the append again.
+    let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, HelperReturn::CallResult)
         .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op.pc })?;
-    // Nested in an active `SubWalkDriver` (list.__init__ descending
-    // `proxy_list_append`), the yield would cut this prefix and restore a
-    // heap cache that still names it. The append body reads those boxes.
-    // `perform_call` / `finishframe` / `make_result_of_lastop` continue
-    // the caller at the next pc; journal dest-write consume is the
+    // Nested in an active `SubWalkDriver`, the yield would cut this prefix
+    // and restore a heap cache that still names it. The append body reads
+    // those boxes. `perform_call` / `finishframe` / `make_result_of_lastop`
+    // continue the caller at the next pc; journal dest-write consume is the
     // caller's leftover (`pending_foriter_consume`).
     inner_self = live_box_ref(ctx, self_ref, inner_self);
     value = live_box_ref(ctx, value_op, value);
@@ -14676,8 +14595,6 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         value,
         value_pin: residual_call::owner_root_if_gc(value as usize),
         len_before,
-        promote_journal_before,
-        dest,
     });
     if subwalk_driver_is_active()
         && let Some(sample) = pending.take()
@@ -14692,7 +14609,7 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         sym,
         sub_body,
         nested_entry,
-        result_use,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[self_ref, value_op],
@@ -14743,7 +14660,7 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     }
     let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
     if let Some(pending) = pending {
-        apply_pending_helper_consume(ctx, pending)?;
+        apply_pending_helper_consume(pending);
     }
     Ok(())
 }
@@ -14801,22 +14718,11 @@ pub(crate) fn try_walker_orthodox_list_append_opcode<Sym: WalkSym>(
 
     let list_pin = residual_call::owner_root_if_gc(list as usize);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    let promote_journal_before = fbw_append_promote_journal_len();
 
     // ── tentative commit ──
     // The receiver list OpRef + value OpRef are the residual's Ref operands.
     let commit_result = orthodox_list_append_commit(
-        ctx,
-        op,
-        sym,
-        &sub_body,
-        r_args[0],
-        r_args[1],
-        list,
-        value,
-        len_before,
-        promote_journal_before,
-        ListAppendCallDest::Void,
+        ctx, op, sym, &sub_body, r_args[0], r_args[1], list, value, len_before,
     );
     match commit_result {
         Ok(()) => Ok(Some(())),
@@ -14830,97 +14736,6 @@ pub(crate) fn try_walker_orthodox_list_append_opcode<Sym: WalkSym>(
                 pre_fold_pos,
                 pinned_obj(&list_pin, list),
                 len_before,
-                promote_journal_before,
-            );
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// `frame_locals_proxy::proxy_list_append` form of the list-append descent.
-///
-/// The slot scan keeps the lock inside that `dont_look_inside` wrapper and
-/// records the call. The wrapper is `w_list_append` of one item, returning
-/// the same list. When the funcptr is that leaf, descend
-/// `w_list_append_inner` through [`orthodox_list_append_commit`] and write
-/// the list OpRef back as the result. A guard inside the helper resumes in
-/// the helper section; the Python `CALL` that entered it sits at `next_pc`
-/// dest-cleared (`HelperEntry::EnclosingHelper` inherits that caller). A
-/// declined attempt abandons the partial list. Any other funcptr, or a
-/// resume the parent chain cannot name, returns `None` and the wrapper
-/// residual runs.
-pub(crate) fn try_walker_orthodox_proxy_list_append<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    code: &[u8],
-    op: &DecodedOp,
-    funcptr: OpRef,
-    r_args: &[OpRef],
-    dst: usize,
-) -> Result<Option<()>, DispatchError> {
-    if !residual_call::is_proxy_list_append_residual(ctx, funcptr) {
-        return Ok(None);
-    }
-    if r_args.len() != 2 {
-        return Ok(None);
-    }
-    let arg_concretes = read_ref_var_list_concrete(code, op, 1, ctx);
-    let (ConcreteValue::Ref(list), ConcreteValue::Ref(value)) =
-        (arg_concretes[0], arg_concretes[1])
-    else {
-        return Ok(None);
-    };
-    if list.is_null() || value.is_null() {
-        return Ok(None);
-    }
-
-    let Some(len_before) = (unsafe { orthodox_list_append_recognize(list, value) }) else {
-        return Ok(None);
-    };
-    let Some((sub_body, sym_ptr)) = orthodox_list_append_body_and_sym(ctx) else {
-        return Ok(None);
-    };
-    // SAFETY: `sym_ptr` is non-null with a set `jitcode` (checked in the
-    // resolver) and stays live for the enclosing full-body walk.
-    let sym = unsafe { &*sym_ptr };
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
-
-    let list_pin = residual_call::owner_root_if_gc(list as usize);
-    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    let promote_journal_before = fbw_append_promote_journal_len();
-
-    let commit_result = orthodox_list_append_commit(
-        ctx,
-        op,
-        sym,
-        &sub_body,
-        r_args[0],
-        r_args[1],
-        list,
-        value,
-        len_before,
-        promote_journal_before,
-        ListAppendCallDest::List {
-            caller_pc: op.pc,
-            dst,
-            list_op: r_args[0],
-        },
-    );
-    match commit_result {
-        Ok(()) => Ok(Some(())),
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => Err(error),
-        Err(error) if list_append_resume_declines(&error) => {
-            if fbw_debug_abort_enabled() {
-                eprintln!("[decline-why] LIST-APPEND-SUBWALK {}", error.variant_name());
-            }
-            rollback_list_append_attempt(
-                ctx,
-                pre_fold_pos,
-                pinned_obj(&list_pin, list),
-                len_before,
-                promote_journal_before,
             );
             Ok(None)
         }
@@ -16698,7 +16513,7 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
     };
     let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
     if let Some(pending) = pending {
-        apply_pending_helper_consume(ctx, pending)?;
+        apply_pending_helper_consume(pending);
     }
     Ok(Some(()))
 }

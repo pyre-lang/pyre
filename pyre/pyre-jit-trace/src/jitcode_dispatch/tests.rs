@@ -13780,8 +13780,7 @@ fn sub_jitcode_body_by_index_builds_w_list_append() {
     // build-time charon body (`w_list_append`) to a well-formed body —
     // non-empty bytecode and >= 2 ref registers for the (list, value)
     // params (calldescr arg_classes 'rr').  This body is descended by
-    // `try_walker_orthodox_list_append_opcode` and
-    // `try_walker_orthodox_proxy_list_append`.
+    // `try_walker_orthodox_list_append_opcode`.
     let idx = crate::jitcode_runtime::list_append_jitcode()
         .expect("w_list_append must be present in ALL_JITCODES")
         .index();
@@ -28866,8 +28865,6 @@ fn dest_write_void_list_append_consume_applies_once_and_continues_at_next_pc() {
             value,
             value_pin: residual_call::owner_root_if_gc(value as usize),
             len_before,
-            promote_journal_before: 0,
-            dest: ListAppendCallDest::Void,
         },
     );
     let parent_body = SubJitCodeBody {
@@ -29033,8 +29030,6 @@ fn dest_write_list_append_decline_after_effect_ends_walk() {
             value,
             value_pin: residual_call::owner_root_if_gc(value as usize),
             len_before,
-            promote_journal_before: 0,
-            dest: ListAppendCallDest::Void,
         },
     );
     super::inline_call::arm_test_helper_unjournaled_then_abort(child_index, 0);

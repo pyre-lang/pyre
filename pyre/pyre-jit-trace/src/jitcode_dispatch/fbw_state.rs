@@ -392,7 +392,6 @@ pub(crate) fn fbw_built_exc_take(op: OpRef) -> bool {
 pub fn fbw_store_journal_reset() {
     FBW_STORE_JOURNAL.with(|j| j.borrow_mut().clear());
     FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow_mut().clear());
-    FBW_APPEND_PROMOTE_JOURNAL.with(|j| j.borrow_mut().clear());
     FBW_CELL_STORE_JOURNAL.with(|j| j.borrow_mut().clear());
     FBW_NAMESPACE_STORE_JOURNAL.with(|j| j.borrow_mut().clear());
     FBW_NAMESPACE_STORE_ROLLED_BACK.with(|c| c.set(false));
@@ -433,7 +432,6 @@ pub fn fbw_store_journal_reset() {
 pub struct ParkedWalkTls {
     store_journal: Vec<[pyre_object::PyObjectRef; 3]>,
     list_effect_journal: Vec<super::FbwListEffect>,
-    append_promote_journal: Vec<pyre_object::PyObjectRef>,
     cell_store_journal: Vec<super::FbwCellStore>,
     namespace_store_journal: Vec<super::FbwNamespaceStore>,
     namespace_store_rolled_back: bool,
@@ -501,8 +499,6 @@ pub fn park_walk_tls() {
         store_journal: super::FBW_STORE_JOURNAL.with(|j| std::mem::take(&mut *j.borrow_mut())),
         list_effect_journal: super::FBW_LIST_EFFECT_JOURNAL
             .with(|j| std::mem::take(&mut *j.borrow_mut())),
-        append_promote_journal: super::FBW_APPEND_PROMOTE_JOURNAL
-            .with(|j| std::mem::take(&mut *j.borrow_mut())),
         cell_store_journal: super::FBW_CELL_STORE_JOURNAL
             .with(|j| std::mem::take(&mut *j.borrow_mut())),
         namespace_store_journal: super::FBW_NAMESPACE_STORE_JOURNAL
@@ -556,7 +552,6 @@ pub fn restore_walk_tls() {
     };
     super::FBW_STORE_JOURNAL.with(|j| *j.borrow_mut() = parked.store_journal);
     super::FBW_LIST_EFFECT_JOURNAL.with(|j| *j.borrow_mut() = parked.list_effect_journal);
-    super::FBW_APPEND_PROMOTE_JOURNAL.with(|j| *j.borrow_mut() = parked.append_promote_journal);
     super::FBW_CELL_STORE_JOURNAL.with(|j| *j.borrow_mut() = parked.cell_store_journal);
     super::FBW_NAMESPACE_STORE_JOURNAL.with(|j| *j.borrow_mut() = parked.namespace_store_journal);
     super::FBW_NAMESPACE_STORE_ROLLED_BACK.with(|c| c.set(parked.namespace_store_rolled_back));
@@ -657,9 +652,6 @@ pub(crate) fn walk_parked_walk_tls_stack(
                     visit_pyobject_ref(list, visitor);
                 }
             }
-        }
-        for list in &mut parked.append_promote_journal {
-            visit_pyobject_ref(list, visitor);
         }
         for entry in &mut parked.cell_store_journal {
             match entry {
@@ -1455,8 +1447,7 @@ pub(crate) fn fbw_store_journal_pop() {
 /// be an Integer-strategy list whose backing array had spare capacity (the
 /// append's gate), so the rewind is allocation-free.
 // Consumed by the #171 orthodox list-append descent
-// (`try_walker_orthodox_list_append_opcode`,
-// `try_walker_orthodox_proxy_list_append`).
+// (`try_walker_orthodox_list_append_opcode`).
 pub(crate) fn fbw_list_journal_push_append(list: pyre_object::PyObjectRef, length_before: usize) {
     FBW_LIST_EFFECT_JOURNAL.with(|j| {
         j.borrow_mut().push(FbwListEffect::Append {
@@ -1502,29 +1493,6 @@ pub(crate) fn fbw_list_journal_push_append_from_root(
         fbw_list_journal_live_receiver(captured, root),
         length_before,
     );
-}
-
-/// Record an Empty-list first append whose eager execution promoted the list
-/// to a typed strategy, for strategy restore when the walk does not commit.
-pub(crate) fn fbw_append_promote_journal_push(list: pyre_object::PyObjectRef) {
-    FBW_APPEND_PROMOTE_JOURNAL.with(|j| j.borrow_mut().push(list));
-}
-
-pub(crate) fn fbw_append_promote_journal_len() -> usize {
-    FBW_APPEND_PROMOTE_JOURNAL.with(|j| j.borrow().len())
-}
-
-/// Undo the newest Empty-to-typed promotion this attempt pushed.
-///
-/// `orthodox_list_append_commit` pushes that entry only after the strategy
-/// switch. A guard snapshot can fail earlier, and the list can move during
-/// the switch, so the rollback pops the journal's own pointer instead of
-/// asserting it still equals the pre-commit reference.
-pub(crate) fn fbw_append_promote_journal_rollback_newest() {
-    let Some(list) = FBW_APPEND_PROMOTE_JOURNAL.with(|j| j.borrow_mut().pop()) else {
-        return;
-    };
-    unsafe { pyre_object::listobject::w_list_clear(list) };
 }
 
 /// Shrink a list a declined append sub-walk already grew, when that growth
@@ -1956,7 +1924,6 @@ pub(crate) fn fbw_traceback_journal_push_if_attached(
 pub fn fbw_store_journal_commit() {
     FBW_STORE_JOURNAL.with(|j| j.borrow_mut().clear());
     FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow_mut().clear());
-    FBW_APPEND_PROMOTE_JOURNAL.with(|j| j.borrow_mut().clear());
     FBW_CELL_STORE_JOURNAL.with(|j| j.borrow_mut().clear());
     // A committed walk's end state IS the region's result, so the namespace
     // bindings it wrote are the ones the frame goes on with.
@@ -2162,17 +2129,6 @@ impl ForiterPendingHelperConsume {
     }
 }
 
-/// Dest a list-append CALL still owes after the helper `finishframe`.
-/// Opcode form is void; proxy writes the list.
-pub(crate) enum ListAppendCallDest {
-    Void,
-    List {
-        caller_pc: usize,
-        dst: usize,
-        list_op: OpRef,
-    },
-}
-
 /// Caller-opcode bookkeeping after a dest-write helper `finishframe`.
 ///
 /// The helper body's `setarrayitem_gc` / `setfield_gc` already applied the
@@ -2188,8 +2144,6 @@ pub(crate) enum PendingHelperConsume {
         value: pyre_object::PyObjectRef,
         value_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
         len_before: usize,
-        promote_journal_before: usize,
-        dest: ListAppendCallDest,
     },
     /// STORE_SUBSCR list: journal root was pushed before the walk; decline
     /// pops it. The body's `setarrayitem_gc` already bumped the odometer.
@@ -2214,7 +2168,7 @@ impl PendingHelperConsume {
         pinned_obj(pin, copied)
     }
 
-    /// Promote-journal / unjournaled-append rewind after a dest-write decline.
+    /// Unjournaled-append rewind after a dest-write decline.
     /// `cut_trace` of the CALL is the driver's.
     pub(crate) fn needs_heap_reset(&self) -> bool {
         matches!(self, PendingHelperConsume::ListAppend { .. })
@@ -2231,15 +2185,9 @@ pub(crate) fn fbw_helper_consume_apply_unsupported_cut(consume: PendingHelperCon
             value: _,
             value_pin: _,
             len_before,
-            promote_journal_before,
-            dest: _,
         } => {
             let list = PendingHelperConsume::list_now(&list_pin, list);
-            let promoted = fbw_append_promote_journal_len() > promote_journal_before;
-            while fbw_append_promote_journal_len() > promote_journal_before {
-                fbw_append_promote_journal_rollback_newest();
-            }
-            if !promoted && unsafe { pyre_object::w_list_len(list) } > len_before {
+            if unsafe { pyre_object::w_list_len(list) } > len_before {
                 fbw_rewind_unjournaled_list_append(list, len_before);
             }
         }
@@ -2293,12 +2241,9 @@ pub(crate) fn fbw_helper_consume_retire_after_raise(consume: PendingHelperConsum
 
 /// Run parked bookkeeping once the dest-write `finishframe` has written dest.
 ///
-/// `Ok(false)`: `write_cell` replaced the cell, so the recorded in-place
+/// `false`: `write_cell` replaced the cell, so the recorded in-place
 /// store does not describe the namespace any more.
-pub(crate) fn apply_pending_helper_consume<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    consume: PendingHelperConsume,
-) -> Result<bool, DispatchError> {
+pub(crate) fn apply_pending_helper_consume(consume: PendingHelperConsume) -> bool {
     match consume {
         PendingHelperConsume::ListAppend {
             list,
@@ -2306,8 +2251,6 @@ pub(crate) fn apply_pending_helper_consume<Sym: WalkSym>(
             value,
             value_pin,
             len_before,
-            promote_journal_before: _,
-            dest,
         } => {
             let list = PendingHelperConsume::list_now(&list_pin, list);
             let value = PendingHelperConsume::list_now(&value_pin, value);
@@ -2315,23 +2258,13 @@ pub(crate) fn apply_pending_helper_consume<Sym: WalkSym>(
             if unsafe { pyre_object::w_list_len(list) } == len_before {
                 unsafe { pyre_object::w_list_append(list, value) };
             }
-            match dest {
-                ListAppendCallDest::Void => {}
-                ListAppendCallDest::List {
-                    caller_pc,
-                    dst,
-                    list_op,
-                } => {
-                    write_residual_call_result_to_dst(ctx, caller_pc, dst, 'r', list_op)?;
-                }
-            }
-            Ok(true)
+            true
         }
         PendingHelperConsume::ListSetitem => {
             // `fbw_store_journal_root` pushed without bumping; the kept
             // root is one journal entry on the executed-effect odometer.
             fbw_bump_executed_effect("store_journal");
-            Ok(true)
+            true
         }
         PendingHelperConsume::CellWrite {
             stored,
@@ -2365,10 +2298,10 @@ pub(crate) fn apply_pending_helper_consume<Sym: WalkSym>(
                 }
             };
             if already_stored {
-                return Ok(true);
+                return true;
             }
             let replaced = unsafe { pyre_object::celldict::write_cell(Some(stored), new_value) };
-            Ok(replaced.is_none())
+            replaced.is_none()
         }
     }
 }
@@ -3606,7 +3539,6 @@ mod foriter_delivery_tests {
 pub(crate) struct FbwEffectJournalMark {
     pub(crate) stores: usize,
     list_effects: usize,
-    promotes: usize,
     cells: usize,
     sys_exc: usize,
     pub(crate) executed: usize,
@@ -3627,7 +3559,6 @@ pub(crate) fn fbw_effect_journal_mark() -> FbwEffectJournalMark {
     FbwEffectJournalMark {
         stores: fbw_store_journal_len(),
         list_effects: FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len()),
-        promotes: fbw_append_promote_journal_len(),
         cells: FBW_CELL_STORE_JOURNAL.with(|j| j.borrow().len()),
         sys_exc: FBW_SYS_EXC_JOURNAL.with(|j| j.borrow().len()),
         executed: fbw_executed_effect_count(),
@@ -3814,17 +3745,6 @@ pub(crate) fn fbw_effect_journal_rollback_since(mark: FbwEffectJournalMark) {
             undo_list_effect_entry(entry);
         }
     });
-    // The length rewind above already shrank a promoted list back to 0.
-    // `w_list_clear` restores Empty strategy for the promotions this
-    // descent pushed. An earlier promotion stays on the log.
-    FBW_APPEND_PROMOTE_JOURNAL.with(|j| {
-        let mut entries = j.borrow_mut();
-        while entries.len() > mark.promotes {
-            if let Some(list) = entries.pop() {
-                unsafe { pyre_object::listobject::w_list_clear(list) };
-            }
-        }
-    });
     FBW_CELL_STORE_JOURNAL.with(|j| {
         let mut entries = j.borrow_mut();
         while entries.len() > mark.cells {
@@ -3848,8 +3768,7 @@ pub(crate) fn fbw_effect_journal_rollback_since(mark: FbwEffectJournalMark) {
         }
     });
     // Each popped store, list effect, and cell push bumped the odometer
-    // once. A promotion push does not. The residual that re-executes the
-    // dunder bumps for itself.
+    // once. The residual that re-executes the dunder bumps for itself.
     fbw_unbump_executed_effects(bumped);
 }
 
@@ -3879,18 +3798,6 @@ pub fn fbw_store_journal_rollback() {
         let mut entries = j.borrow_mut();
         while let Some(entry) = entries.pop() {
             undo_list_effect_entry(entry);
-        }
-    });
-    // The length rewind above already shrank the list back to length 0.
-    // `w_list_clear` additionally restores the Empty strategy and drops the
-    // typed backing block, completing the undo of the Empty-to-typed switch
-    // that the length journal alone cannot undo.
-    FBW_APPEND_PROMOTE_JOURNAL.with(|j| {
-        let mut entries = j.borrow_mut();
-        while let Some(list) = entries.pop() {
-            unsafe {
-                pyre_object::listobject::w_list_clear(list);
-            }
         }
     });
     // Restore each eagerly stored `IntMutableCell`'s prior `intvalue` in
