@@ -1800,9 +1800,11 @@ fn pure_tp_new_accepts(
     tp_new_accepts_uncached(new_self, cls)
 }
 
+/// Whether the `__new__` of `new_self` may allocate `cls`, a type: `cls` is a
+/// subtype, and an exception class also inherits the same `tp_new`.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
-fn tp_new_accepts_uncached(new_self: PyObjectRef, cls: PyObjectRef) -> bool {
+pub fn tp_new_accepts_uncached(new_self: PyObjectRef, cls: PyObjectRef) -> bool {
     use pyre_object::interp_exceptions as exc;
     if exc::inherits_tp_new_directly(new_self, cls) {
         return true;

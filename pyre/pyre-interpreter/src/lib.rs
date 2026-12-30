@@ -573,7 +573,7 @@ macro_rules! py_module {
                         $exc_key,
                         $crate::builtins::new_exception_class(
                             ::std::concat!($name, ".", $exc_key),
-                            $crate::builtins::exc_exception_new,
+                            $crate::builtins::__majit_wrap_exc_exception_new,
                             $exc_base,
                         )
                     );

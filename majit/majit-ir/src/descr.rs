@@ -726,7 +726,7 @@ pub fn distinct_struct_cache_key(occupied_key: u64, size: usize, vtable: usize) 
 /// Whether `sd` is the SizeDescr for this `(size, vtable-presence)` spec.
 ///
 /// Several classes can share one layout and one STRUCT key with different
-/// typeptrs (`W_ExceptionExtended`); those keep the slot. A plain `new`
+/// typeptrs; those keep the slot. A plain `new`
 /// (vtable 0) and a Python class (nonzero vtable), or two sizes, are
 /// distinct STRUCTs and must not share a tid.
 ///
@@ -8933,8 +8933,8 @@ impl GcCache {
         for fd in own_field_descrs {
             fd.set_parent_descr(&parent);
         }
-        // The cache keeps one SizeDescr per struct key. Several classes share
-        // one layout (`W_ExceptionExtended`) and therefore one key, and each
+        // The cache keeps one SizeDescr per struct key. Several classes can
+        // share one layout and therefore one key, and each
         // class has its own typeptr. Handing back the cached owner would stamp
         // the first class's vtable onto every later `new_with_vtable`; the
         // optimizer then proves `guard_class` against the live typeptr always
@@ -8977,8 +8977,8 @@ impl GcCache {
                 built
             }
             // `size_descr_agrees_with_spec` is true for two different class
-            // typeptrs of the same size (`W_ExceptionExtended` shares one
-            // STRUCT). That is cache[STRUCT] identity, not the SizeDescr
+            // typeptrs of the same size that share one STRUCT. That is
+            // cache[STRUCT] identity, not the SizeDescr
             // `new_with_vtable` must carry: only a matching typeptr, or a
             // fieldless `get_size_descr` shell, may reuse the cached Arc.
             Ok(cached)
@@ -11323,8 +11323,8 @@ mod register_keyed_size_authority_tests {
         assert!(Arc::ptr_eq(&first.size_descr, &again.size_descr));
     }
 
-    /// `W_ExceptionExtended` is one STRUCT (`descr.py get_size_descr
-    /// cache[STRUCT]`) shared by several class typeptrs. The class word is
+    /// One STRUCT (`descr.py get_size_descr cache[STRUCT]`) can be shared
+    /// by several class typeptrs. The class word is
     /// `all_fielddescrs[0]` (`heaptracker.py` numbers it as the first
     /// field); payload `field_specs` start at offset 16. An equal-offset-bag
     /// check against `field_specs` alone misses that leading leaf, so the

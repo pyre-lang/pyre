@@ -8135,7 +8135,7 @@ pub(crate) fn builtin_first_arg_is_admitted(
     !first.is_null()
         && unsafe { pyre_object::is_type(first) }
         && (std::ptr::eq(first, new_self)
-            || unsafe { pyre_object::typeobject::w_type_issubtype(first, new_self) })
+            || pyre_interpreter::gateway::tp_new_accepts_uncached(new_self, first))
 }
 
 /// Pin the class a `__new__` carrier instantiates to the one
@@ -11773,9 +11773,8 @@ pub(crate) fn try_walker_inline_builtin_call<Sym: WalkSym>(
 /// that fold never served it; the descent records `descr_new_base_exception`'s
 /// allocation and the `descr_init` stores.
 ///
-/// Consulted after the construct fold, never before it: a class the fold
-/// serves keeps its `dont_look_inside` leaves (`value_error_one_arg`), and
-/// descending those would trade the fold's virtual for a concrete instance.
+/// Consulted after the construct fold, never before it: the raise fold chains
+/// only an instance the construct fold built.
 pub(crate) fn try_walker_inline_exception_type_call<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: &DecodedOp,
@@ -12771,10 +12770,8 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
         return Ok(None);
     }
     // `try_walker_trace_exception_new` turns `Exc(args)` into a virtual
-    // instance the raise fold can chain.  Descending `type.__call__` instead
-    // records `value_error_one_arg`
-    // (`dont_look_inside`), so the instance stays concrete and a caught
-    // traceback cannot leave the bridge.  A keyword call is not that CallFn
+    // instance the raise fold can chain, which an instance built by a descent
+    // of `type.__call__` is not.  A keyword call is not that CallFn
     // shape and keeps the descent.  `try_walker_inline_exception_type_call`
     // is the entry for an exception class that fold declined.
     let exception_class = !is_call_kw

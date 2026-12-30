@@ -3990,7 +3990,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut base_exc = pyre_object::with_roots!(ns => make_exc_type_with_init(
         "BaseException",
         Some("Common base class for all exceptions"),
-        exc_base_exception_new,
+        __majit_wrap_exc_base_exception_new,
         Some(__majit_wrap_base_exception_descr_init),
         Some(exc_base_exception_init_args),
         crate::typedef::w_object(),
@@ -4000,7 +4000,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exception = pyre_object::with_roots!(ns, base_exc => make_exc_type_with_doc(
         "Exception",
         "Common base class for all non-exit exceptions.",
-        exc_exception_new,
+        __majit_wrap_exc_exception_new,
         base_exc,
     ));
     pyre_object::with_roots!(base_exc => {
@@ -4010,7 +4010,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut arithmetic = pyre_object::with_roots!(ns, base_exc, exception => make_exc_type_with_doc(
         "ArithmeticError",
         "Base class for arithmetic errors.",
-        exc_arithmetic_error_new,
+        __majit_wrap_exc_arithmetic_error_new,
         exception,
     ));
     pyre_object::with_roots!(base_exc, exception => {
@@ -4020,7 +4020,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "ZeroDivisionError",
             "Second argument to a division or modulo operation was zero.",
-            exc_zero_division_new,
+            __majit_wrap_exc_zero_division_new,
             arithmetic,
         )
     );
@@ -4031,7 +4031,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "OverflowError",
             "Result too large to be represented.",
-            exc_overflow_error_new,
+            __majit_wrap_exc_overflow_error_new,
             arithmetic,
         )
     );
@@ -4041,7 +4041,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, arithmetic => make_exc_type_with_doc(
         "FloatingPointError",
         "Floating-point operation failed.",
-        exc_arithmetic_error_new,
+        __majit_wrap_exc_arithmetic_error_new,
         arithmetic,
     ));
     pyre_object::with_roots!(base_exc, exception => {
@@ -4052,7 +4052,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "LookupError",
             "Base class for lookup errors.",
-            exc_lookup_error_new,
+            __majit_wrap_exc_lookup_error_new,
             exception,
         )
     );
@@ -4063,7 +4063,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "IndexError",
             "Sequence index out of range.",
-            exc_index_error_new,
+            __majit_wrap_exc_index_error_new,
             lookup_error,
         )
     );
@@ -4073,7 +4073,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, lookup_error => make_exc_type_with_doc(
         "KeyError",
         "Mapping key not found.",
-        exc_key_error_new,
+        __majit_wrap_exc_key_error_new,
         lookup_error,
     ));
     pyre_object::with_roots!(base_exc, exception => {
@@ -4083,8 +4083,8 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception => make_exc_type_with_init(
         "AttributeError",
         Some("Attribute not found."),
-        exc_attribute_error_new,
-        Some(exc_attribute_error_init),
+        __majit_wrap_exc_attribute_error_new,
+        Some(__majit_wrap_exc_attribute_error_init),
         Some(exc_attribute_error_init_args),
         exception,
     ));
@@ -4094,7 +4094,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception => make_exc_type_with_doc(
         "TypeError",
         "Inappropriate argument type.",
-        exc_type_error_new,
+        __majit_wrap_exc_type_error_new,
         exception,
     ));
     pyre_object::with_roots!(base_exc, exception => {
@@ -4104,7 +4104,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "ValueError",
             "Inappropriate argument value (of correct type).",
-            __majit_wrap_exc_value_error_descr_new,
+            __majit_wrap_exc_value_error_new,
             exception,
         )
     );
@@ -4115,8 +4115,8 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_init(
             "NameError",
             Some("Name not found globally."),
-            exc_name_error_new,
-            Some(exc_name_error_init),
+            __majit_wrap_exc_name_error_new,
+            Some(__majit_wrap_exc_name_error_init),
             Some(exc_name_error_init_args),
             exception,
         )
@@ -4128,7 +4128,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, value_error, name_error => make_exc_type_with_doc(
             "UnboundLocalError",
             "Local name referenced but not bound to a value.",
-            exc_name_error_new,
+            __majit_wrap_exc_name_error_new,
             name_error,
         )
     );
@@ -4140,7 +4140,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "RuntimeError",
             "Unspecified run-time error.",
-            exc_runtime_error_new,
+            __majit_wrap_exc_runtime_error_new,
             exception,
         )
     );
@@ -4151,7 +4151,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "NotImplementedError",
             "Method or function hasn't been implemented yet.",
-            exc_not_implemented_error_new,
+            __majit_wrap_exc_not_implemented_error_new,
             runtime_error,
         )
     );
@@ -4162,7 +4162,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "RecursionError",
             "Recursion limit exceeded.",
-            exc_recursion_error_new,
+            __majit_wrap_exc_recursion_error_new,
             runtime_error,
         )
     );
@@ -4174,8 +4174,8 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_init(
             "StopIteration",
             Some("Signal the end from iterator.__next__()."),
-            exc_stop_iteration_new,
-            Some(exc_stop_iteration_init),
+            __majit_wrap_exc_stop_iteration_new,
+            Some(__majit_wrap_exc_stop_iteration_init),
             Some(exc_stop_iteration_init_args),
             exception,
         )
@@ -4187,7 +4187,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "StopAsyncIteration",
             "Signal the end from iterator.__anext__().",
-            exc_stop_async_iteration_new,
+            __majit_wrap_exc_stop_async_iteration_new,
             exception,
         )
     );
@@ -4198,7 +4198,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "GeneratorExit",
             "Request that a generator exit.",
-            exc_generator_exit_new,
+            __majit_wrap_exc_generator_exit_new,
             base_exc,
         )
     );
@@ -4209,8 +4209,8 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_init(
             "SystemExit",
             Some("Request to exit from the interpreter."),
-            exc_system_exit_new,
-            Some(exc_system_exit_init),
+            __majit_wrap_exc_system_exit_new,
+            Some(__majit_wrap_exc_system_exit_init),
             Some(exc_system_exit_init_args),
             base_exc,
         )
@@ -4222,7 +4222,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "KeyboardInterrupt",
             "Program interrupted by user.",
-            exc_base_exception_new,
+            __majit_wrap_exc_base_exception_new,
             base_exc,
         )
     );
@@ -4234,8 +4234,8 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_init(
             "ImportError",
             Some("Import can't find module, or can't find name in module."),
-            exc_import_error_new,
-            Some(exc_import_error_init),
+            __majit_wrap_exc_import_error_new,
+            Some(__majit_wrap_exc_import_error_init),
             Some(exc_import_error_init_args),
             exception,
         )
@@ -4246,7 +4246,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, runtime_error, value_error, import_error => make_exc_type_with_doc(
             "ModuleNotFoundError",
             "Module not found.",
-            exc_import_error_new,
+            __majit_wrap_exc_import_error_new,
             import_error,
         )
     );
@@ -4256,7 +4256,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, runtime_error, value_error, import_error => make_exc_type_with_doc(
             "ImportCycleError",
             "Import produces a cycle.",
-            exc_import_error_new,
+            __majit_wrap_exc_import_error_new,
             import_error,
         )
     );
@@ -4267,7 +4267,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "AssertionError",
             "Assertion failed.",
-            exc_assertion_error_new,
+            __majit_wrap_exc_assertion_error_new,
             exception,
         )
     );
@@ -4361,7 +4361,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "Warning",
             "Base class for warning categories.",
-            exc_exception_new,
+            __majit_wrap_exc_exception_new,
             exception,
         )
     );
@@ -4415,7 +4415,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         ),
     ] {
         let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, os_error, runtime_error, value_error, warning =>
-            make_exc_type_with_doc(warn_name, doc, exc_exception_new, warning)
+            make_exc_type_with_doc(warn_name, doc, __majit_wrap_exc_exception_new, warning)
         );
         pyre_object::with_roots!(base_exc, exception, os_error, runtime_error, value_error, warning => {
             crate::__pyre_store!(ns, warn_name, exc_type)
@@ -4425,7 +4425,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut unicode_error = pyre_object::with_roots!(ns, base_exc, exception, os_error, runtime_error, value_error => make_exc_type_with_doc(
             "UnicodeError",
             "Unicode related error.",
-            exc_unicode_error_new,
+            __majit_wrap_exc_unicode_error_new,
             value_error,
         )
     );
@@ -4472,7 +4472,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     });
 
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, os_error, runtime_error =>
-        make_exc_type_with_doc("BufferError", "Buffer error.", exc_exception_new, exception)
+        make_exc_type_with_doc("BufferError", "Buffer error.", __majit_wrap_exc_exception_new, exception)
     );
     pyre_object::with_roots!(base_exc, exception, os_error, runtime_error => {
         crate::__pyre_store!(ns, "BufferError", exc_type);
@@ -4481,7 +4481,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "MemoryError",
             "Out of memory.",
-            exc_memory_error_new,
+            __majit_wrap_exc_memory_error_new,
             exception,
         )
     );
@@ -4502,7 +4502,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "ReferenceError",
             "Weak ref proxy used after referent went away.",
-            exc_reference_error_new,
+            __majit_wrap_exc_reference_error_new,
             exception,
         )
     );
@@ -4513,7 +4513,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "SystemError",
             "Internal error in the Python interpreter.\n\nPlease report this to the Python maintainer, along with the traceback,\nthe Python version, and the hardware/OS platform and version.",
-            exc_system_error_new,
+            __majit_wrap_exc_system_error_new,
             exception,
         )
     );
@@ -4524,7 +4524,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "EOFError",
             "Read beyond end of file.",
-            exc_eof_error_new,
+            __majit_wrap_exc_eof_error_new,
             exception,
         )
     );
@@ -4535,8 +4535,8 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_init(
             "SyntaxError",
             Some("Invalid syntax."),
-            exc_syntax_error_new,
-            Some(exc_syntax_error_init),
+            __majit_wrap_exc_syntax_error_new,
+            Some(__majit_wrap_exc_syntax_error_init),
             Some(exc_syntax_error_init_args),
             exception,
         )
@@ -4552,7 +4552,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
         make_exc_type_with_doc(
             "_IncompleteInputError",
             "incomplete input.",
-            exc_syntax_error_new,
+            __majit_wrap_exc_syntax_error_new,
             syntax_error,
         )
     );
@@ -4562,7 +4562,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut indentation_error = pyre_object::with_roots!(ns, base_exc, exception, os_error, runtime_error, syntax_error => make_exc_type_with_doc(
             "IndentationError",
             "Improper indentation.",
-            exc_syntax_error_new,
+            __majit_wrap_exc_syntax_error_new,
             syntax_error,
         )
     );
@@ -4572,7 +4572,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, os_error, runtime_error, indentation_error => make_exc_type_with_doc(
             "TabError",
             "Improper mixture of spaces and tabs.",
-            exc_syntax_error_new,
+            __majit_wrap_exc_syntax_error_new,
             indentation_error,
         )
     );
@@ -4704,7 +4704,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     let mut exc_type = pyre_object::with_roots!(ns, runtime_error => make_exc_type_with_doc(
         "PythonFinalizationError",
         "Operation blocked during Python finalization.",
-        exc_runtime_error_new,
+        __majit_wrap_exc_runtime_error_new,
         runtime_error,
     ));
     crate::__pyre_store!(ns, "PythonFinalizationError", exc_type);
@@ -8284,10 +8284,12 @@ fn builtin_issubclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
 /// `return space.newtuple(self.args_w)`).
 macro_rules! exc_constructor {
     ($fn_name:ident, $kind:expr) => {
+        /// A null `cls` is the canonical class of the kind.
         fn $fn_name(
-            cls: Option<PyObjectRef>,
+            cls: PyObjectRef,
             args_w: *mut pyre_object::FixedObjectArray,
         ) -> Result<PyObjectRef, crate::PyError> {
+            let mut cls = cls;
             let mut w_args = args_w as PyObjectRef;
             // `interp_exceptions.py descr_new_base_exception` (`_new`):
             // `exc = space.allocate_instance(cls, w_subtype)` then
@@ -8296,24 +8298,22 @@ macro_rules! exc_constructor {
             // A `cls` that shares `tp_new` but not the layout, as in
             // `ValueError.__new__(StopIterationSubclass)`, is allocated by its
             // own layout.
-            let exc = match cls {
-                Some(mut cls) => {
-                    if pyre_object::interp_exceptions::exc_shares_layout($kind, cls) {
-                        pyre_object::with_roots!(w_args, cls =>
-                            pyre_object::interp_exceptions::w_exception_setup_empty($kind, cls)
-                        )
-                    } else {
-                        pyre_object::with_roots!(w_args, cls =>
-                            pyre_object::interp_exceptions::w_exception_new_empty_for_class(
-                                $kind, cls,
-                            )
-                        )
-                    }
-                }
-                None => pyre_object::with_roots!(w_args =>
+            let exc = if cls.is_null() {
+                pyre_object::with_roots!(w_args =>
                     pyre_object::interp_exceptions::w_exception_new_empty($kind)
-                ),
+                )
+            } else if pyre_object::interp_exceptions::exc_shares_layout($kind, cls) {
+                pyre_object::with_roots!(w_args, cls =>
+                    pyre_object::interp_exceptions::w_exception_setup_empty($kind, cls)
+                )
+            } else {
+                pyre_object::with_roots!(w_args, cls =>
+                    pyre_object::interp_exceptions::w_exception_new_empty_for_class($kind, cls)
+                )
             };
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             // The array is the `unpack` list itself, shared as
             // `descr_new_base_exception` does (`exc.args_w = args_w`). Safe
             // because neither array is mutated in place: `descr_setargs` /
@@ -8448,9 +8448,12 @@ macro_rules! split_first_and_args_w {
     ($args:expr => $w_first:ident, $args_w:ident) => {
         let roots = pyre_object::gc_roots::push_roots();
         let first_slot = pyre_object::gc_roots::publish_roots(&[$args[0]]);
-        let $args_w = crate::argument::list_from_slice(&$args[1..])?;
+        let $args_w = crate::argument::copy_args_list(&$args[1..]);
         let $w_first = pyre_object::gc_roots::shadow_stack_get(first_slot);
         drop(roots);
+        if $args_w.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
     };
 }
 
@@ -8577,119 +8580,30 @@ crate::builtin_wrapper_descriptor!(
     __majit_wrap_base_exception_descr_init
 );
 
-/// `ValueError(x)` — one positional besides the class.  Wrap is
-/// positional; keywords stay on `Arguments`.  `descr_new_base_exception`
-/// does `args_w, kwds_w = __args__.unpack()` and then `# ignore kwds`.
-///
-/// TODO: the general `exc_value_error_new` graph has no jitcode of its own,
-/// so a call that misses this one-arg guard declines with
-/// `no jitcode for address`.  Binding `__args__` at the gateway closed that
-/// gap and is the wrong fix.  Upstream recovers it by tracing the matcher:
-/// `Arguments._match_signature` carries `@jit.unroll_safe` and
-/// `Arguments.unpack` carries `@jit.look_inside_iff`.
-pub fn __majit_wrap_exc_value_error_descr_new(
-    args: &[PyObjectRef],
-) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() == 2 && !args[0].is_null() {
-        return Ok(value_error_one_arg(args[0], args[1]));
-    }
-    // The four-word residual cannot see a longer tail, and a bare exception
-    // takes any number of positional arguments. Hand the real slice over
-    // rather than shortening it.
-    if args.len() > 4 {
-        return exc_value_error_new_long(args);
-    }
-    // Spelled out for the reason [`__majit_wrap_base_exception_descr_init`]
-    // gives: a closure reading the slice is a graph of its own.
-    exc_value_error_new_slow(
-        args.first().copied().unwrap_or(pyre_object::PY_NULL),
-        args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
-        args.get(2).copied().unwrap_or(pyre_object::PY_NULL),
-        args.get(3).copied().unwrap_or(pyre_object::PY_NULL),
-        args.len() as i64,
-    )
-}
-
+/// The error of an unbound `__init__()` with no receiver.
 #[majit_macros::dont_look_inside]
-fn exc_value_error_new_slow(
-    a0: PyObjectRef,
-    a1: PyObjectRef,
-    a2: PyObjectRef,
-    a3: PyObjectRef,
-    n: i64,
-) -> Result<PyObjectRef, crate::PyError> {
-    let buf = [a0, a1, a2, a3];
-    // The wrapper forwards a longer flat slice to `exc_value_error_new`
-    // before this residual. A count that does not match the words cannot be
-    // reconstructed, so do not pretend the call was shorter.
-    if !(0..=buf.len() as i64).contains(&n) {
-        return Err(crate::PyError::type_error(
-            "exception constructor argument count exceeds the values received",
-        ));
-    }
-    exc_value_error_new(&buf[..n as usize])
+fn exc_init_missing_self() -> crate::PyError {
+    crate::PyError::type_error("__init__() missing 1 required positional argument: 'self'")
 }
 
-/// The constructor takes any number of positional arguments, so an arity the
-/// word ABI cannot carry still has to reach it whole.  Residual for the same
-/// reason as [`exc_value_error_new_slow`]: a traced wrapper that passes the
-/// slice on itself stops annotating, and it drags `exc_value_error_new` into
-/// the prepass with it.
-#[majit_macros::dont_look_inside]
-fn exc_value_error_new_long(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    exc_value_error_new(args)
-}
+/// Registered positional wrap of a `descr_init(self, space, args_w)` body:
+/// `args[0]` is `self` and the rest is the `args_w` list. The tracer enters it
+/// at any arity, since [`crate::argument::copy_args_list`] unrolls over the
+/// call's argument count.
+macro_rules! exc_descr_init_wrapper {
+    ($wrapper:ident, $body:ident) => {
+        pub fn $wrapper(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+            if args.is_empty() {
+                return Err(exc_init_missing_self());
+            }
+            split_first_and_args_w!(args => w_self, args_w);
+            $body(w_self, args_w)
+        }
 
-#[majit_macros::dont_look_inside_cannot_raise]
-fn value_error_one_arg(cls: PyObjectRef, arg: PyObjectRef) -> PyObjectRef {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let arg_slot = pyre_object::gc_roots::pin_roots(&[arg, cls]);
-    let cls_slot = arg_slot + 1;
-    let exc = unsafe {
-        pyre_object::interp_exceptions::w_exception_new_empty_for_class(
-            pyre_object::interp_exceptions::ExcKind::ValueError,
-            pyre_object::gc_roots::shadow_stack_get(cls_slot),
-        )
+        paste::paste! {
+            crate::builtin_wrapper_descriptor!([<$wrapper _target>], $wrapper);
+        }
     };
-    // `w_exception_args_new` allocates the args list, so the fresh exception
-    // has to be rooted and re-read rather than carried in a raw local.
-    // `allocate_instance` already stamped `w_class` and, for a user layout,
-    // enqueued the finalizer.
-    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(exc);
-    let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![
-        pyre_object::gc_roots::shadow_stack_get(arg_slot),
-    ]);
-    unsafe {
-        pyre_object::interp_exceptions::w_exception_set_args(
-            pyre_object::gc_roots::shadow_stack_get(exc_slot),
-            args_list,
-        );
-    }
-    pyre_object::gc_roots::shadow_stack_get(exc_slot)
-}
-
-crate::builtin_wrapper_descriptor!(
-    __majit_wrap_exc_value_error_descr_new_target,
-    __majit_wrap_exc_value_error_descr_new
-);
-
-pub fn __majit_wrap_exc_value_error_descr_new_args(
-    w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
-) -> Result<PyObjectRef, crate::PyError> {
-    // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
-    // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
-    // `unpack` answers `self.arguments_w`. Both constructors root the class
-    // and the arguments before their first safepoint.
-    let positional = args.args_slice();
-    // The positional wrap's one-arg arm uses `w_exception_new_empty_for_class`
-    // so a heap subclass whose best base is wider than ValueError (VS =
-    // ValueError+StopIteration) keeps that layout's tag.
-    if positional.len() == 1 {
-        return Ok(value_error_one_arg(w_type, positional[0]));
-    }
-    exc_value_error(Some(w_type), args.arguments_w)
 }
 
 /// `interp_exceptions.py W_StopIteration.descr_init` — initialize
@@ -8699,10 +8613,10 @@ fn exc_stop_iteration_descr_init(
     w_self: PyObjectRef,
     args_w: *mut pyre_object::FixedObjectArray,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let positional = unsafe { (*args_w).as_slice() };
-    let w_value = match positional.first() {
-        Some(&w_value) => w_value,
-        None => pyre_object::w_none(),
+    let w_value = if unsafe { (*args_w).len() } == 0 {
+        pyre_object::w_none()
+    } else {
+        unsafe { (*args_w).as_slice()[0] }
     };
     // `descr_init` is one store (no allocation). `w_exception_set_value` is a
     // field write; the barrier is not a collection point.
@@ -8710,10 +8624,10 @@ fn exc_stop_iteration_descr_init(
     exc_base_exception_descr_init(w_self, args_w)
 }
 
-/// Registered `StopIteration.__init__` wrap: `args[0]` is `self`.
-fn exc_stop_iteration_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    wrap_exc_descr_init!(args, exc_stop_iteration_descr_init)
-}
+exc_descr_init_wrapper!(
+    __majit_wrap_exc_stop_iteration_init,
+    exc_stop_iteration_descr_init
+);
 
 /// `_PyArg_NoKeywords(type_name, kwds)` message for an exception initializer
 /// that a subclass inherits: the reported name is the receiver's own type, not
@@ -8819,111 +8733,104 @@ fn exc_syntax_error_descr_init(
     w_self: PyObjectRef,
     args_w: *mut pyre_object::FixedObjectArray,
 ) -> Result<PyObjectRef, crate::PyError> {
+    // `SyntaxError_init` calls `BaseException_init` before `PyArg_ParseTuple`.
+    // `W_SyntaxError.descr_init` validates first and only then calls
+    // `W_BaseException.descr_init`, so a rejected details tuple leaves
+    // `args_w` alone there. The rejected call still exposes the new `args`.
+    exc_base_exception_descr_init(w_self, args_w)?;
+    let npos = unsafe { (*args_w).len() };
+    if npos != 0 {
+        unsafe {
+            pyre_object::interp_exceptions::w_exception_set_syntax_msg(
+                w_self,
+                (*args_w).as_slice()[0],
+            );
+        }
+    }
+    if npos == 2 {
+        return exc_syntax_error_init_details(w_self, args_w);
+    }
+    Ok(pyre_object::w_none())
+}
+
+/// The `len(args_w) == 2` arm of `W_SyntaxError.descr_init`: unpack the details
+/// tuple into the location fields.
+#[majit_macros::dont_look_inside]
+fn exc_syntax_error_init_details(
+    w_self: PyObjectRef,
+    args_w: *mut pyre_object::FixedObjectArray,
+) -> Result<PyObjectRef, crate::PyError> {
     // `fixedview` runs the details object's own iteration protocol and can
     // collect. The `args_w` array is a GC object: pin it and `w_self`, then
     // read items back from the reloaded pointer.
     let _roots = pyre_object::gc_roots::push_roots();
     let self_slot = pyre_object::gc_roots::pin_roots(&[w_self, args_w as PyObjectRef]);
     let args_slot = self_slot + 1;
-    // `SyntaxError_init` calls `BaseException_init` before `PyArg_ParseTuple`.
-    // `W_SyntaxError.descr_init` validates first and only then calls
-    // `W_BaseException.descr_init`, so a rejected details tuple leaves
-    // `args_w` alone there. The rejected call still exposes the new `args`.
-    exc_base_exception_descr_init(
-        pyre_object::gc_roots::shadow_stack_get(self_slot),
-        pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut pyre_object::FixedObjectArray,
-    )?;
-    let npos = unsafe {
-        (*(pyre_object::gc_roots::shadow_stack_get(args_slot)
-            as *mut pyre_object::FixedObjectArray))
-            .len()
+    let details = unsafe {
+        (*crate::baseobjspace::fixedview(
+            (*(pyre_object::gc_roots::shadow_stack_get(args_slot)
+                as *mut pyre_object::FixedObjectArray))
+                .as_slice()[1],
+            -1,
+        )?)
+        .as_slice()
     };
-    if npos != 0 {
-        unsafe {
-            pyre_object::interp_exceptions::w_exception_set_syntax_msg(
-                pyre_object::gc_roots::shadow_stack_get(self_slot),
-                (*(pyre_object::gc_roots::shadow_stack_get(args_slot)
-                    as *mut pyre_object::FixedObjectArray))
-                    .as_slice()[0],
-            );
+    let n = details.len();
+    let details_base = pyre_object::gc_roots::pin_roots(details);
+    match n {
+        // `descr_init` stops at six. `"OOOO|OOO"` accepts seven: the last
+        // optional is `_metadata`, which `traceback.py` reads back as
+        // `(line, offset, source)`. Five fields parse as well. The
+        // `end_offset` check runs after the stores.
+        4..=7 => {
+            let w_self = pyre_object::gc_roots::shadow_stack_get(self_slot);
+            let detail =
+                |index: usize| pyre_object::gc_roots::shadow_stack_get(details_base + index);
+            unsafe {
+                pyre_object::interp_exceptions::w_exception_set_syntax_filename(w_self, detail(0));
+                pyre_object::interp_exceptions::w_exception_set_syntax_lineno(w_self, detail(1));
+                pyre_object::interp_exceptions::w_exception_set_syntax_offset(w_self, detail(2));
+                pyre_object::interp_exceptions::w_exception_set_syntax_text(w_self, detail(3));
+                // `Py_XSETREF` of an omitted `|OOO` slot clears it. A
+                // repeated `__init__` with a shorter details form clears
+                // both end positions and `_metadata`. A call that supplies
+                // no details form at all does not reach here and keeps
+                // all three.
+                let optional = |index: usize| {
+                    if index < n {
+                        detail(index)
+                    } else {
+                        pyre_object::w_none()
+                    }
+                };
+                pyre_object::interp_exceptions::w_exception_set_syntax_end_lineno(
+                    w_self,
+                    optional(4),
+                );
+                pyre_object::interp_exceptions::w_exception_set_syntax_end_offset(
+                    w_self,
+                    optional(5),
+                );
+                pyre_object::interp_exceptions::w_exception_set_syntax_metadata(
+                    w_self,
+                    optional(6),
+                );
+            }
+            if n == 5 {
+                return Err(crate::PyError::type_error(
+                    "end_offset must be provided when end_lineno is provided",
+                ));
+            }
         }
-    }
-    if npos == 2 {
-        let details = unsafe {
-            (*crate::baseobjspace::fixedview(
-                (*(pyre_object::gc_roots::shadow_stack_get(args_slot)
-                    as *mut pyre_object::FixedObjectArray))
-                    .as_slice()[1],
-                -1,
-            )?)
-            .as_slice()
-        };
-        let n = details.len();
-        let details_base = pyre_object::gc_roots::pin_roots(details);
-        match n {
-            // `descr_init` stops at six. `"OOOO|OOO"` accepts seven: the last
-            // optional is `_metadata`, which `traceback.py` reads back as
-            // `(line, offset, source)`. Five fields parse as well. The
-            // `end_offset` check runs after the stores.
-            4..=7 => {
-                let w_self = pyre_object::gc_roots::shadow_stack_get(self_slot);
-                let detail =
-                    |index: usize| pyre_object::gc_roots::shadow_stack_get(details_base + index);
-                unsafe {
-                    pyre_object::interp_exceptions::w_exception_set_syntax_filename(
-                        w_self,
-                        detail(0),
-                    );
-                    pyre_object::interp_exceptions::w_exception_set_syntax_lineno(
-                        w_self,
-                        detail(1),
-                    );
-                    pyre_object::interp_exceptions::w_exception_set_syntax_offset(
-                        w_self,
-                        detail(2),
-                    );
-                    pyre_object::interp_exceptions::w_exception_set_syntax_text(w_self, detail(3));
-                    // `Py_XSETREF` of an omitted `|OOO` slot clears it. A
-                    // repeated `__init__` with a shorter details form clears
-                    // both end positions and `_metadata`. A call that supplies
-                    // no details form at all does not reach here and keeps
-                    // all three.
-                    let optional = |index: usize| {
-                        if index < n {
-                            detail(index)
-                        } else {
-                            pyre_object::w_none()
-                        }
-                    };
-                    pyre_object::interp_exceptions::w_exception_set_syntax_end_lineno(
-                        w_self,
-                        optional(4),
-                    );
-                    pyre_object::interp_exceptions::w_exception_set_syntax_end_offset(
-                        w_self,
-                        optional(5),
-                    );
-                    pyre_object::interp_exceptions::w_exception_set_syntax_metadata(
-                        w_self,
-                        optional(6),
-                    );
-                }
-                if n == 5 {
-                    return Err(crate::PyError::type_error(
-                        "end_offset must be provided when end_lineno is provided",
-                    ));
-                }
-            }
-            n if n < 4 => {
-                return Err(crate::PyError::type_error(format!(
-                    "function takes at least 4 arguments ({n} given)"
-                )));
-            }
-            n => {
-                return Err(crate::PyError::type_error(format!(
-                    "function takes at most 7 arguments ({n} given)"
-                )));
-            }
+        n if n < 4 => {
+            return Err(crate::PyError::type_error(format!(
+                "function takes at least 4 arguments ({n} given)"
+            )));
+        }
+        n => {
+            return Err(crate::PyError::type_error(format!(
+                "function takes at most 7 arguments ({n} given)"
+            )));
         }
     }
     // `W_SyntaxError.descr_init` ends by calling `_report_missing_parentheses`,
@@ -8938,10 +8845,10 @@ fn exc_syntax_error_descr_init(
     Ok(pyre_object::w_none())
 }
 
-/// Registered `SyntaxError.__init__` wrap: `args[0]` is `self`.
-fn exc_syntax_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    wrap_exc_descr_init!(args, exc_syntax_error_descr_init)
-}
+exc_descr_init_wrapper!(
+    __majit_wrap_exc_syntax_error_init,
+    exc_syntax_error_descr_init
+);
 
 /// `interp_exceptions.py W_OSError.descr_new` allocation half:
 /// `allocate_instance(W_OSError, w_subtype)` then `W_OSError.__init__`
@@ -10167,31 +10074,32 @@ fn os_error_reduce(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
     }
 }
 
-/// `ImportError.__init__` — `ImportError_init` calls `BaseException_init`
-/// before `PyArg_ParseTupleAndKeywords`. A rejected keyword therefore
-/// replaces `args` and leaves `name` / `path` / `name_from` / `msg`.
-/// `W_ImportError.descr_init` raises from `for key in kwargs_w` before
-/// `W_Exception.descr_init`, so that call leaves `args_w` untouched.
-/// `@jit.unroll_safe` unrolls the leftover-keyword loop; it does not
-/// govern the omitted-slot default.
-///
-/// An omitted keyword stays NULL (`Py_XSETREF` of an unparsed pointer),
-/// so `ImportError_getstate` drops the key. An explicit `None` is stored
-/// and the state keeps it. `descr_init` writes `space.w_None` for both,
-/// and `descr_reduce` skips `is_w(None)`. One positional argument is
-/// `msg`; any other arity stores `None` (a null `msg` and `None` both
-/// read as `None` and both fail `PyUnicode_CheckExact`). The TypeError
-/// names `ImportError` even for `ModuleNotFoundError`, which inherits
-/// this function. `args[0]` is `self`.
-fn exc_import_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.is_empty() {
-        return Err(crate::PyError::type_error(
-            "__init__() missing 1 required positional argument: 'self'",
-        ));
+/// `ImportError.__init__(*args)` without keywords: `name`, `path` and
+/// `name_from` stay NULL, and a single positional is `msg`.
+fn exc_import_error_descr_init(
+    w_self: PyObjectRef,
+    args_w: *mut pyre_object::FixedObjectArray,
+) -> Result<PyObjectRef, crate::PyError> {
+    use pyre_object::interp_exceptions;
+    let w_msg = if unsafe { (*args_w).len() } == 1 {
+        unsafe { (*args_w).as_slice()[0] }
+    } else {
+        pyre_object::w_none()
+    };
+    unsafe {
+        interp_exceptions::w_exception_set_args(w_self, args_w);
+        interp_exceptions::w_exception_set_name(w_self, pyre_object::PY_NULL);
+        interp_exceptions::w_exception_set_import_path(w_self, pyre_object::PY_NULL);
+        interp_exceptions::w_exception_set_import_name_from(w_self, pyre_object::PY_NULL);
+        interp_exceptions::w_exception_set_import_msg(w_self, w_msg);
     }
-    split_first_and_args_w!(args => w_self, args_w);
-    exc_import_error_init_from(w_self, args_w, None)
+    Ok(pyre_object::w_none())
 }
+
+exc_descr_init_wrapper!(
+    __majit_wrap_exc_import_error_init,
+    exc_import_error_descr_init
+);
 
 pub fn exc_import_error_init_args(
     w_self: PyObjectRef,
@@ -10245,6 +10153,22 @@ fn exc_init_unpack_pos_and_kwargs(
     ))
 }
 
+/// `ImportError.__init__` — `ImportError_init` calls `BaseException_init`
+/// before `PyArg_ParseTupleAndKeywords`. A rejected keyword therefore
+/// replaces `args` and leaves `name` / `path` / `name_from` / `msg`.
+/// `W_ImportError.descr_init` raises from `for key in kwargs_w` before
+/// `W_Exception.descr_init`, so that call leaves `args_w` untouched.
+/// `@jit.unroll_safe` unrolls the leftover-keyword loop; it does not
+/// govern the omitted-slot default.
+///
+/// An omitted keyword stays NULL (`Py_XSETREF` of an unparsed pointer),
+/// so `ImportError_getstate` drops the key. An explicit `None` is stored
+/// and the state keeps it. `descr_init` writes `space.w_None` for both,
+/// and `descr_reduce` skips `is_w(None)`. One positional argument is
+/// `msg`; any other arity stores `None` (a null `msg` and `None` both
+/// read as `None` and both fail `PyUnicode_CheckExact`). The TypeError
+/// names `ImportError` even for `ModuleNotFoundError`, which inherits
+/// this function.
 fn exc_import_error_init_from(
     w_self: PyObjectRef,
     args_w: *mut pyre_object::FixedObjectArray,
@@ -10319,25 +10243,19 @@ fn exc_import_error_init_from(
     Ok(pyre_object::w_none())
 }
 
-/// `NameError.__init__` — `NameError_init` calls `BaseException_init`
-/// before `PyArg_ParseTupleAndKeywords`. A rejected keyword replaces
-/// `args` and leaves `name`. `W_NameError.descr_init` is only entered
-/// after the interp2app gateway has accepted the keywords, so a bad
-/// keyword there never reaches `self.args_w = args_w`. No `@jit` hint
-/// on that method. The TypeError names `NameError` (`UnboundLocalError`
-/// inherits this function). An omitted `name` and an explicit `None`
-/// both read as `None` and neither reaches `__reduce__`, so both stay
-/// `space.w_None` the way `WrappedDefault(None)` stores them.
-/// `args[0]` is `self`.
-fn exc_name_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.is_empty() {
-        return Err(crate::PyError::type_error(
-            "__init__() missing 1 required positional argument: 'self'",
-        ));
+/// `NameError.__init__(*args)` without keywords: `name` is `None`.
+fn exc_name_error_descr_init(
+    w_self: PyObjectRef,
+    args_w: *mut pyre_object::FixedObjectArray,
+) -> Result<PyObjectRef, crate::PyError> {
+    unsafe {
+        pyre_object::interp_exceptions::w_exception_set_args(w_self, args_w);
+        pyre_object::interp_exceptions::w_exception_set_name(w_self, pyre_object::w_none());
     }
-    split_first_and_args_w!(args => w_self, args_w);
-    exc_name_error_init_from(w_self, args_w, None)
+    Ok(pyre_object::w_none())
 }
+
+exc_descr_init_wrapper!(__majit_wrap_exc_name_error_init, exc_name_error_descr_init);
 
 pub fn exc_name_error_init_args(
     w_self: PyObjectRef,
@@ -10347,6 +10265,15 @@ pub fn exc_name_error_init_args(
     exc_name_error_init_from(w_self, args_w, kwargs)
 }
 
+/// `NameError.__init__` — `NameError_init` calls `BaseException_init`
+/// before `PyArg_ParseTupleAndKeywords`. A rejected keyword replaces
+/// `args` and leaves `name`. `W_NameError.descr_init` is only entered
+/// after the interp2app gateway has accepted the keywords, so a bad
+/// keyword there never reaches `self.args_w = args_w`. No `@jit` hint
+/// on that method. The TypeError names `NameError` (`UnboundLocalError`
+/// inherits this function). An omitted `name` and an explicit `None`
+/// both read as `None` and neither reaches `__reduce__`, so both stay
+/// `space.w_None` the way `WrappedDefault(None)` stores them.
 fn exc_name_error_init_from(
     w_self: PyObjectRef,
     args_w: *mut pyre_object::FixedObjectArray,
@@ -10385,24 +10312,24 @@ fn exc_name_error_init_from(
     Ok(pyre_object::w_none())
 }
 
-/// `AttributeError.__init__` — `AttributeError_init` calls
-/// `BaseException_init` before `PyArg_ParseTupleAndKeywords`. A rejected
-/// keyword replaces `args` and leaves `name` / `obj`.
-/// `W_AttributeError.descr_init` assigns `args_w` only after the
-/// interp2app gateway has accepted the keywords, and it has no `@jit`
-/// hint. An omitted member stays NULL; an explicit `None` is stored.
-/// `AttributeError_getstate` includes a non-NULL `name` (including
-/// `None`) and never includes `obj`. `descr_reduce` skips
-/// `is_w(w_name, space.w_None)`. `args[0]` is `self`.
-fn exc_attribute_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.is_empty() {
-        return Err(crate::PyError::type_error(
-            "__init__() missing 1 required positional argument: 'self'",
-        ));
+/// `AttributeError.__init__(*args)` without keywords: `name` and `obj` stay
+/// NULL.
+fn exc_attribute_error_descr_init(
+    w_self: PyObjectRef,
+    args_w: *mut pyre_object::FixedObjectArray,
+) -> Result<PyObjectRef, crate::PyError> {
+    unsafe {
+        pyre_object::interp_exceptions::w_exception_set_args(w_self, args_w);
+        pyre_object::interp_exceptions::w_exception_set_name(w_self, pyre_object::PY_NULL);
+        pyre_object::interp_exceptions::w_exception_set_attr_obj(w_self, pyre_object::PY_NULL);
     }
-    split_first_and_args_w!(args => w_self, args_w);
-    exc_attribute_error_init_from(w_self, args_w, None)
+    Ok(pyre_object::w_none())
 }
+
+exc_descr_init_wrapper!(
+    __majit_wrap_exc_attribute_error_init,
+    exc_attribute_error_descr_init
+);
 
 pub fn exc_attribute_error_init_args(
     w_self: PyObjectRef,
@@ -10412,6 +10339,15 @@ pub fn exc_attribute_error_init_args(
     exc_attribute_error_init_from(w_self, args_w, kwargs)
 }
 
+/// `AttributeError.__init__` — `AttributeError_init` calls
+/// `BaseException_init` before `PyArg_ParseTupleAndKeywords`. A rejected
+/// keyword replaces `args` and leaves `name` / `obj`.
+/// `W_AttributeError.descr_init` assigns `args_w` only after the
+/// interp2app gateway has accepted the keywords, and it has no `@jit`
+/// hint. An omitted member stays NULL; an explicit `None` is stored.
+/// `AttributeError_getstate` includes a non-NULL `name` (including
+/// `None`) and never includes `obj`. `descr_reduce` skips
+/// `is_w(w_name, space.w_None)`.
 fn exc_attribute_error_init_from(
     w_self: PyObjectRef,
     args_w: *mut pyre_object::FixedObjectArray,
@@ -11080,10 +11016,10 @@ pub unsafe fn exc_args_w_of_four(
 //
 // Every other shape — another arity, keywords, a subclass and its
 // `_getusercls` layout — runs the `exc_new_wrapper!` constructor through the
-// word ABI, for the reason [`__majit_wrap_exc_value_error_descr_new`] gives.
+// word ABI, for the reason [`__majit_wrap_base_exception_descr_init`] gives.
 // The `$slow` residual cannot see a tail longer than its words, so `$long`
 // hands the real slice over rather than shortening it; it is a residual for
-// the same reason as [`exc_value_error_new_long`].
+// the same reason as [`exc_base_exception_init_long`].
 macro_rules! unicode_error_descr_new_gateway {
     (
         wrapper = $wrapper:ident,
@@ -11486,25 +11422,30 @@ pub unsafe fn unicode_translate_error_descr_init(
     );
 }
 
-/// `cls.__new__` wrapper that strips `cls` and calls an exception constructor.
-/// `descr_new_base_exception` does `args_w, kwds_w = __args__.unpack()`
-/// (`# ignore kwds`) then `allocate_instance`. Wrap is positional, so
-/// `split_first_and_args_w!` builds that array once; `kwds_w` is empty.
+/// `descr_new_base_exception` (`_new`) of one exception class as the gateway
+/// the tracer enters: `args_w, kwds_w = __args__.unpack()` (`# ignore kwds`),
+/// `allocate_instance(cls, w_subtype)`, then `exc.args_w = args_w`. The wrap is
+/// positional, so `args[0]` is `w_subtype` and the rest is the `args_w` list,
+/// which [`crate::argument::copy_args_list`] builds at any arity without a
+/// collection.
+/// `$wrapper` carries the `__majit_wrap_` prefix, which is what gives it a
+/// jitcode.
 /// The `*_args` companion is `BuiltinCodePassThroughArguments1.func__args__`.
-/// Empty is the prebuilt empty array.
 macro_rules! exc_new_wrapper {
     ($wrapper:ident, $ctor:ident) => {
         pub fn $wrapper(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
             if args.is_empty() {
                 return $ctor(
-                    None,
+                    pyre_object::PY_NULL,
                     pyre_object::object_array::prebuilt_empty_object_array(),
                 );
             }
             split_first_and_args_w!(args => w_subtype, args_w);
-            // `allocate_instance` stamps `w_class` from `w_subtype` and
-            // enqueues a user finalizer when the layout is `_getusercls`.
-            $ctor(Some(w_subtype), args_w)
+            $ctor(w_subtype, args_w)
+        }
+
+        paste::paste! {
+            crate::builtin_wrapper_descriptor!([<$wrapper _target>], $wrapper);
         }
 
         paste::paste! {
@@ -11517,7 +11458,7 @@ macro_rules! exc_new_wrapper {
                 // answers `self.arguments_w` itself, so the exception shares
                 // that list. `$ctor` roots the class and the list before its
                 // first safepoint.
-                $ctor(Some(w_type), args.arguments_w)
+                $ctor(w_type, args.arguments_w)
             }
         }
     };
@@ -11552,36 +11493,42 @@ macro_rules! exc_unicode_new_wrapper {
     };
 }
 
-exc_new_wrapper!(exc_base_exception_new, exc_base_exception);
-exc_new_wrapper!(exc_exception_new, exc_exception);
-exc_new_wrapper!(exc_eof_error_new, exc_eof_error);
-exc_new_wrapper!(exc_arithmetic_error_new, exc_arithmetic_error);
-exc_new_wrapper!(exc_zero_division_new, exc_zero_division);
-exc_new_wrapper!(exc_type_error_new, exc_type_error);
-exc_new_wrapper!(exc_value_error_new, exc_value_error);
-exc_new_wrapper!(exc_key_error_new, exc_key_error);
-exc_new_wrapper!(exc_index_error_new, exc_index_error);
-exc_new_wrapper!(exc_attribute_error_new, exc_attribute_error);
-exc_new_wrapper!(exc_name_error_new, exc_name_error);
-exc_new_wrapper!(exc_runtime_error_new, exc_runtime_error);
-exc_new_wrapper!(exc_stop_iteration_new, exc_stop_iteration);
-exc_new_wrapper!(exc_stop_async_iteration_new, exc_stop_async_iteration);
-exc_new_wrapper!(exc_overflow_error_new, exc_overflow_error);
-exc_new_wrapper!(exc_import_error_new, exc_import_error);
-exc_new_wrapper!(exc_not_implemented_error_new, exc_not_implemented_error);
-exc_new_wrapper!(exc_assertion_error_new, exc_assertion_error);
-exc_new_wrapper!(exc_lookup_error_new, exc_lookup_error);
-exc_new_wrapper!(exc_unicode_error_new, exc_unicode_error);
+exc_new_wrapper!(__majit_wrap_exc_base_exception_new, exc_base_exception);
+exc_new_wrapper!(__majit_wrap_exc_exception_new, exc_exception);
+exc_new_wrapper!(__majit_wrap_exc_eof_error_new, exc_eof_error);
+exc_new_wrapper!(__majit_wrap_exc_arithmetic_error_new, exc_arithmetic_error);
+exc_new_wrapper!(__majit_wrap_exc_zero_division_new, exc_zero_division);
+exc_new_wrapper!(__majit_wrap_exc_type_error_new, exc_type_error);
+exc_new_wrapper!(__majit_wrap_exc_value_error_new, exc_value_error);
+exc_new_wrapper!(__majit_wrap_exc_key_error_new, exc_key_error);
+exc_new_wrapper!(__majit_wrap_exc_index_error_new, exc_index_error);
+exc_new_wrapper!(__majit_wrap_exc_attribute_error_new, exc_attribute_error);
+exc_new_wrapper!(__majit_wrap_exc_name_error_new, exc_name_error);
+exc_new_wrapper!(__majit_wrap_exc_runtime_error_new, exc_runtime_error);
+exc_new_wrapper!(__majit_wrap_exc_stop_iteration_new, exc_stop_iteration);
+exc_new_wrapper!(
+    __majit_wrap_exc_stop_async_iteration_new,
+    exc_stop_async_iteration
+);
+exc_new_wrapper!(__majit_wrap_exc_overflow_error_new, exc_overflow_error);
+exc_new_wrapper!(__majit_wrap_exc_import_error_new, exc_import_error);
+exc_new_wrapper!(
+    __majit_wrap_exc_not_implemented_error_new,
+    exc_not_implemented_error
+);
+exc_new_wrapper!(__majit_wrap_exc_assertion_error_new, exc_assertion_error);
+exc_new_wrapper!(__majit_wrap_exc_lookup_error_new, exc_lookup_error);
+exc_new_wrapper!(__majit_wrap_exc_unicode_error_new, exc_unicode_error);
 exc_unicode_new_wrapper!(exc_unicode_decode_error_new, exc_unicode_decode_error);
 exc_unicode_new_wrapper!(exc_unicode_encode_error_new, exc_unicode_encode_error);
 exc_unicode_new_wrapper!(exc_unicode_translate_error_new, exc_unicode_translate_error);
-exc_new_wrapper!(exc_generator_exit_new, exc_generator_exit);
-exc_new_wrapper!(exc_system_exit_new, exc_system_exit);
-exc_new_wrapper!(exc_recursion_error_new, exc_recursion_error);
-exc_new_wrapper!(exc_memory_error_new, exc_memory_error);
-exc_new_wrapper!(exc_reference_error_new, exc_reference_error);
-exc_new_wrapper!(exc_system_error_new, exc_system_error);
-exc_new_wrapper!(exc_syntax_error_new, exc_syntax_error);
+exc_new_wrapper!(__majit_wrap_exc_generator_exit_new, exc_generator_exit);
+exc_new_wrapper!(__majit_wrap_exc_system_exit_new, exc_system_exit);
+exc_new_wrapper!(__majit_wrap_exc_recursion_error_new, exc_recursion_error);
+exc_new_wrapper!(__majit_wrap_exc_memory_error_new, exc_memory_error);
+exc_new_wrapper!(__majit_wrap_exc_reference_error_new, exc_reference_error);
+exc_new_wrapper!(__majit_wrap_exc_system_error_new, exc_system_error);
+exc_new_wrapper!(__majit_wrap_exc_syntax_error_new, exc_syntax_error);
 
 /// `BuiltinCodePassThroughArguments1.func__args__` for an exception
 /// `__new__` registered through [`make_exc_type_with_init`].  `descr_new`
@@ -11599,37 +11546,36 @@ fn exc_new_passthrough_args(
             }
         };
     }
-    one!(exc_base_exception_new);
-    one!(exc_exception_new);
-    one!(exc_eof_error_new);
-    one!(exc_arithmetic_error_new);
-    one!(exc_zero_division_new);
-    one!(exc_type_error_new);
-    one!(exc_value_error_new);
-    one!(exc_key_error_new);
-    one!(exc_index_error_new);
-    one!(exc_attribute_error_new);
-    one!(exc_name_error_new);
-    one!(exc_runtime_error_new);
-    one!(exc_stop_iteration_new);
-    one!(exc_stop_async_iteration_new);
-    one!(exc_overflow_error_new);
-    one!(exc_import_error_new);
-    one!(exc_not_implemented_error_new);
-    one!(exc_assertion_error_new);
-    one!(exc_lookup_error_new);
-    one!(exc_unicode_error_new);
+    one!(__majit_wrap_exc_base_exception_new);
+    one!(__majit_wrap_exc_exception_new);
+    one!(__majit_wrap_exc_eof_error_new);
+    one!(__majit_wrap_exc_arithmetic_error_new);
+    one!(__majit_wrap_exc_zero_division_new);
+    one!(__majit_wrap_exc_type_error_new);
+    one!(__majit_wrap_exc_value_error_new);
+    one!(__majit_wrap_exc_key_error_new);
+    one!(__majit_wrap_exc_index_error_new);
+    one!(__majit_wrap_exc_attribute_error_new);
+    one!(__majit_wrap_exc_name_error_new);
+    one!(__majit_wrap_exc_runtime_error_new);
+    one!(__majit_wrap_exc_stop_iteration_new);
+    one!(__majit_wrap_exc_stop_async_iteration_new);
+    one!(__majit_wrap_exc_overflow_error_new);
+    one!(__majit_wrap_exc_import_error_new);
+    one!(__majit_wrap_exc_not_implemented_error_new);
+    one!(__majit_wrap_exc_assertion_error_new);
+    one!(__majit_wrap_exc_lookup_error_new);
+    one!(__majit_wrap_exc_unicode_error_new);
     one!(exc_unicode_decode_error_new);
     one!(exc_unicode_encode_error_new);
     one!(exc_unicode_translate_error_new);
-    one!(exc_generator_exit_new);
-    one!(exc_system_exit_new);
-    one!(exc_recursion_error_new);
-    one!(exc_memory_error_new);
-    one!(exc_reference_error_new);
-    one!(exc_system_error_new);
-    one!(exc_syntax_error_new);
-    one!(__majit_wrap_exc_value_error_descr_new);
+    one!(__majit_wrap_exc_generator_exit_new);
+    one!(__majit_wrap_exc_system_exit_new);
+    one!(__majit_wrap_exc_recursion_error_new);
+    one!(__majit_wrap_exc_memory_error_new);
+    one!(__majit_wrap_exc_reference_error_new);
+    one!(__majit_wrap_exc_system_error_new);
+    one!(__majit_wrap_exc_syntax_error_new);
     one!(__majit_wrap_exc_unicode_encode_error_descr_new);
     one!(__majit_wrap_exc_unicode_decode_error_descr_new);
     one!(__majit_wrap_exc_unicode_translate_error_descr_new);
@@ -11735,10 +11681,10 @@ fn exc_system_exit_descr_init(
     init
 }
 
-/// Registered `SystemExit.__init__` wrap: `args[0]` is `self`.
-fn exc_system_exit_init(args: &[PyObjectRef]) -> crate::PyResult {
-    wrap_exc_descr_init!(args, exc_system_exit_descr_init)
-}
+exc_descr_init_wrapper!(
+    __majit_wrap_exc_system_exit_init,
+    exc_system_exit_descr_init
+);
 
 /// `interp_exceptions.py W_BaseException.descr_str` — the base rule,
 /// which reports the args alone.  It is what `BaseException.__str__(exc)`
@@ -31047,7 +30993,7 @@ mod tests {
         let b = pyre_object::w_int_new(2);
         let c = pyre_object::w_int_new(3);
         let arg_slot = roots.pin_roots(&[a, b, c]);
-        exc_system_exit_init(&[
+        __majit_wrap_exc_system_exit_init(&[
             roots.get(exc_slot),
             roots.get(arg_slot),
             roots.get(arg_slot + 1),
@@ -31072,7 +31018,7 @@ mod tests {
             pyre_object::interp_exceptions::ExcKind::SystemExit,
         );
         let pair_slot = roots.pin_roots(&[pair]);
-        exc_system_exit_init(&[
+        __majit_wrap_exc_system_exit_init(&[
             roots.get(pair_slot),
             roots.get(arg_slot),
             roots.get(arg_slot + 1),
@@ -31105,7 +31051,8 @@ mod tests {
             pyre_object::interp_exceptions::ExcKind::SystemExit,
         );
         let one_slot = roots.pin_roots(&[one]);
-        exc_system_exit_init(&[roots.get(one_slot), roots.get(arg_slot)]).expect("one arg");
+        __majit_wrap_exc_system_exit_init(&[roots.get(one_slot), roots.get(arg_slot)])
+            .expect("one arg");
         let one_code =
             unsafe { pyre_object::interp_exceptions::w_exception_get_code(roots.get(one_slot)) };
         assert!(std::ptr::eq(one_code, roots.get(arg_slot)));

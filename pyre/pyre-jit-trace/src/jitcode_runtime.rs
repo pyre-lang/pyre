@@ -5438,6 +5438,92 @@ mod tests {
         );
     }
 
+    /// Every exception realbase allocates its own STRUCT, so the size descr
+    /// of its `new_with_vtable` stamps that realbase's type word
+    /// (`descr.py get_size_descr`).
+    #[test]
+    fn each_exception_realbase_allocation_carries_its_own_type_word() {
+        use majit_jitcode::jitcode::BhDescr;
+        use pyre_object::interp_exceptions::{
+            ExcKind, W_EXCEPTION_EXTENDED_SIZE, exc_realbase_pytype,
+        };
+
+        let _test_gil = crate::TestGilGuard::acquire();
+        materialize_gccache_owned_descrs();
+        let allocated: std::collections::HashSet<usize> = (0..descr_count())
+            .filter(|&index| {
+                matches!(
+                    get_descr_by_index(index),
+                    Some(BhDescr::Size { size, .. }) if *size == W_EXCEPTION_EXTENDED_SIZE
+                )
+            })
+            .filter_map(|index| Some(descr_ref_at(index)?.as_size_descr()?.vtable()))
+            .collect();
+        for kind in [
+            ExcKind::OSError,
+            ExcKind::StopIteration,
+            ExcKind::AttributeError,
+            ExcKind::SyntaxError,
+            ExcKind::SystemExit,
+            ExcKind::UnicodeEncodeError,
+            ExcKind::UnicodeDecodeError,
+            ExcKind::UnicodeTranslateError,
+            ExcKind::ImportError,
+            ExcKind::NameError,
+        ] {
+            assert!(
+                allocated.contains(&(exc_realbase_pytype(kind) as *const _ as usize)),
+                "no size descr allocates {kind:?} with its own type word",
+            );
+        }
+    }
+
+    /// The allocators of the extra-field exceptions stamp the class they
+    /// allocate. Asked per body: another body that allocates the right STRUCT
+    /// must not hide one that still allocates `W_OSError`'s.
+    #[test]
+    fn each_exception_allocator_stamps_the_class_it_allocates() {
+        use pyre_object::interp_exceptions::{ExcKind, exc_realbase_pytype};
+
+        let _test_gil = crate::TestGilGuard::acquire();
+        materialize_gccache_owned_descrs();
+        for (name, kind) in [
+            (
+                "w_unicode_encode_error_allocate",
+                ExcKind::UnicodeEncodeError,
+            ),
+            (
+                "w_unicode_decode_error_allocate",
+                ExcKind::UnicodeDecodeError,
+            ),
+            (
+                "w_unicode_translate_error_allocate",
+                ExcKind::UnicodeTranslateError,
+            ),
+            ("w_stop_iteration_setup_empty", ExcKind::StopIteration),
+            ("w_attribute_error_setup_empty", ExcKind::AttributeError),
+            ("w_syntax_error_setup_empty", ExcKind::SyntaxError),
+            ("w_system_exit_setup_empty", ExcKind::SystemExit),
+        ] {
+            let jitcode = named_jitcode(name).unwrap_or_else(|| panic!("{name} has no jitcode"));
+            let vtables: Vec<usize> = decoded_ops(&jitcode.code)
+                .filter(|op| op.key == "new_with_vtable/d>r")
+                .map(|op| {
+                    let index =
+                        u16::from_le_bytes([jitcode.code[op.pc + 1], jitcode.code[op.pc + 2]]);
+                    descr_ref_at(index as usize)
+                        .and_then(|descr| Some(descr.as_size_descr()?.vtable()))
+                        .expect("new_with_vtable takes a size descr")
+                })
+                .collect();
+            assert_eq!(
+                vtables,
+                [exc_realbase_pytype(kind) as *const _ as usize],
+                "{name} must allocate {kind:?} with its own type word",
+            );
+        }
+    }
+
     /// A `new_with_vtable` size descr resolves its runtime type word in
     /// one of two ways:
     /// - Spine B (`jtransform.py` `rewrite_op_malloc` -> `heaptracker.py`

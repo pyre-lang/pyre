@@ -3874,6 +3874,52 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
     );
 }
 
+/// The `__new__` and `__init__` gateways of the exception classes. One without
+/// a jitcode is not an error anywhere: the type call only declines the inline
+/// and stays residual.
+#[test]
+fn every_exception_constructor_gateway_has_a_jitcode() {
+    let missing: Vec<_> = [
+        "__majit_wrap_exc_arithmetic_error_new",
+        "__majit_wrap_exc_assertion_error_new",
+        "__majit_wrap_exc_attribute_error_init",
+        "__majit_wrap_exc_attribute_error_new",
+        "__majit_wrap_exc_base_exception_new",
+        "__majit_wrap_exc_eof_error_new",
+        "__majit_wrap_exc_exception_new",
+        "__majit_wrap_exc_generator_exit_new",
+        "__majit_wrap_exc_import_error_init",
+        "__majit_wrap_exc_import_error_new",
+        "__majit_wrap_exc_index_error_new",
+        "__majit_wrap_exc_key_error_new",
+        "__majit_wrap_exc_lookup_error_new",
+        "__majit_wrap_exc_memory_error_new",
+        "__majit_wrap_exc_name_error_init",
+        "__majit_wrap_exc_name_error_new",
+        "__majit_wrap_exc_not_implemented_error_new",
+        "__majit_wrap_exc_overflow_error_new",
+        "__majit_wrap_exc_recursion_error_new",
+        "__majit_wrap_exc_reference_error_new",
+        "__majit_wrap_exc_runtime_error_new",
+        "__majit_wrap_exc_stop_async_iteration_new",
+        "__majit_wrap_exc_stop_iteration_init",
+        "__majit_wrap_exc_stop_iteration_new",
+        "__majit_wrap_exc_syntax_error_init",
+        "__majit_wrap_exc_syntax_error_new",
+        "__majit_wrap_exc_system_error_new",
+        "__majit_wrap_exc_system_exit_init",
+        "__majit_wrap_exc_system_exit_new",
+        "__majit_wrap_exc_type_error_new",
+        "__majit_wrap_exc_unicode_error_new",
+        "__majit_wrap_exc_value_error_new",
+        "__majit_wrap_exc_zero_division_new",
+    ]
+    .into_iter()
+    .filter(|name| named_jitcode(name).is_none())
+    .collect();
+    assert!(missing.is_empty(), "no jitcode for {missing:?}");
+}
+
 /// `list_concat` and `extend_from_list` enter `ll_extend` after `ll_copy` has
 /// already written storage. `numbered_helper_callee_must_residualize` then
 /// turns the call into a residual when any path of the body, the overflow arm
@@ -14354,6 +14400,35 @@ fn a_builtin_new_carrier_admits_only_a_subtype_of_its_type() {
     assert!(!admitted(Some(pyre_object::w_int_new(5))), "not a type");
     assert!(!admitted(Some(pyre_object::PY_NULL)), "unknown concrete");
     assert!(!admitted(None), "no positional argument");
+}
+
+/// `OSError` is a subtype of `BaseException` and brings its own `tp_new`, so
+/// `BaseException.__new__(OSError)` is refused: the call has to stay residual.
+#[test]
+fn an_exception_new_carrier_admits_only_a_class_with_its_tp_new() {
+    use pyre_object::interp_exceptions::{ExcKind, lookup_exc_class_for_kind};
+    pyre_interpreter::typedef::init_typeobjects();
+    let _ = pyre_interpreter::builtins::new_builtin_module_dict();
+    let class = lookup_exc_class_for_kind;
+    let admitted = |owner, cls| {
+        let carrier =
+            unsafe { pyre_interpreter::baseobjspace::lookup_in_type(class(owner), "__new__") }
+                .expect("exception __new__");
+        let carrier = if unsafe { pyre_object::function::is_staticmethod(carrier) } {
+            unsafe { pyre_object::function::w_staticmethod_get_func(carrier) }
+        } else {
+            carrier
+        };
+        let code =
+            unsafe { pyre_interpreter::function_get_code(carrier) } as pyre_object::PyObjectRef;
+        super::inline_call::builtin_first_arg_is_admitted(code, Some(class(cls)))
+    };
+    assert!(admitted(ExcKind::BaseException, ExcKind::BaseException));
+    assert!(admitted(ExcKind::BaseException, ExcKind::ValueError));
+    assert!(admitted(ExcKind::Exception, ExcKind::StopIteration));
+    assert!(!admitted(ExcKind::BaseException, ExcKind::OSError));
+    assert!(!admitted(ExcKind::Exception, ExcKind::MemoryError));
+    assert!(!admitted(ExcKind::ValueError, ExcKind::KeyError));
 }
 
 #[test]

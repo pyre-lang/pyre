@@ -22,6 +22,10 @@
 //!   - Narrow add/mul (`bits < JIT_BANK_BITS`) never wrap the 64-bit box, so
 //!     overflow is `uint_gt(result, atom_max)`.
 //!
+//! **Signed** operands narrower than the bank take this pass too: `*_ovf`
+//! tests the bank's bound, not theirs. All three operators are exact in the
+//! box, so overflow is `ne(int_signext(result, nbytes), result)`.
+//!
 //! ## The rewrite (`rewire_one_checked_arith_uint_site`)
 //!
 //! Block A's last op is the residual `opt = checked_*(x, y)` call.  The
@@ -34,6 +38,7 @@
 //!   - `checked_sub`: `diff = sub(x, y)`, `ovf = uint_lt(x, y)`,
 //!     `disc = eq(ovf, 0)`, value = `diff`.
 //!   - narrow add/mul: the same `add`/`mul` payload, `ovf = uint_gt(result, max)`.
+//!   - narrow signed: the same payload, `ovf = ne(signext(result, nbytes), result)`.
 //!   - branch on `disc`; Some carries `value`, None carries no payload.
 //!
 //! Unlike [`crate::front::checked_arith`] this
@@ -55,7 +60,7 @@ use crate::front::checked_arith::CheckedArithOption;
 use crate::front::option_variant::emit_option_variant_dynamic;
 use crate::model::{FunctionGraph, OpKind, SpaceOperation, ValueType};
 
-/// A recorded unsigned `checked_{add,sub,mul}` call whose result is an
+/// A recorded unsigned, or narrow signed, `checked_{add,sub,mul}` call whose result is an
 /// `Option<T>`, captured during body lowering with the `Option`/`Some` owners
 /// and payload type resolved from the destination type.
 #[derive(Clone)]
@@ -66,6 +71,8 @@ pub(crate) struct CheckedArithUintSite {
     pub option: CheckedArithOption,
     /// Operand atom width; `< JIT_BANK_BITS` selects the narrow overflow test.
     pub bits: u32,
+    /// The atom is signed. `bits` is then below [`JIT_BANK_BITS`].
+    pub signed: bool,
 }
 
 /// Rewrite every recorded unsigned `checked_{add,sub,mul}` site into the native
@@ -391,6 +398,32 @@ pub(crate) fn checked_uint_atom_for<'a>(
     checked_uint_atom_bits_for(atom, signed_bytes, pointer_bytes)
 }
 
+/// Bit width of a signed `checked_{add,sub,mul}` operand narrower than the
+/// box. A signed atom of the box's own width is `front::checked_arith`'s
+/// `*_ovf`; `I128` stays residual.
+pub(crate) fn checked_narrow_sint_atom<'a>(
+    dest_payload_atom: Option<&'a str>,
+    operand_atoms: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<u32> {
+    checked_narrow_sint_atom_for(
+        dest_payload_atom,
+        operand_atoms,
+        crate::layout::target_word_size(),
+    )
+}
+
+pub(crate) fn checked_narrow_sint_atom_for<'a>(
+    dest_payload_atom: Option<&'a str>,
+    operand_atoms: impl IntoIterator<Item = Option<&'a str>>,
+    pointer_bytes: usize,
+) -> Option<u32> {
+    let atom = dest_payload_atom.or_else(|| operand_atoms.into_iter().flatten().next())?;
+    if !matches!(atom, "I8" | "I16" | "I32" | "Isize") {
+        return None;
+    }
+    literal_int_atom_bits(atom, pointer_bytes).filter(|&bits| bits < JIT_BANK_BITS)
+}
+
 fn rewire_one_checked_arith_uint_site(
     graph: &mut FunctionGraph,
     site: &CheckedArithUintSite,
@@ -493,7 +526,29 @@ fn rewire_one_checked_arith_uint_site(
     // `_int_to_int_cast` when `size2 < sizeof(Signed)`), so overflow is
     // `result > atom max` and the payload needs no mask. Sub keeps the
     // borrow test. Bank (`bits == JIT_BANK_BITS`) keeps the wrap tests.
+    //
+    // Sign-extended narrow operands are exact in the box for all three
+    // operators, so the result fits the atom iff `int_signext` keeps it.
     let (value, ovf) = match arith {
+        _ if site.signed => {
+            let op = match arith {
+                UintArith::Add => "add",
+                UintArith::Sub => "sub",
+                UintArith::Mul => "mul",
+            };
+            let value = push_binop(graph, a_id, op, lhs, rhs, ValueType::Int);
+            let nbytes = push_const_int(graph, a_id, i64::from(site.bits / 8));
+            let extended = push_binop(
+                graph,
+                a_id,
+                "signext",
+                value.clone(),
+                nbytes,
+                ValueType::Int,
+            );
+            let ovf = push_binop(graph, a_id, "ne", extended, value.clone(), ValueType::Int);
+            (value, ovf)
+        }
         UintArith::Sub => {
             let diff = push_binop(
                 graph,
@@ -1034,6 +1089,7 @@ mod tests {
                 none_vsid: None,
             },
             bits: 64,
+            signed: false,
         }
     }
 
@@ -1087,6 +1143,52 @@ mod tests {
         g.set_return(cont, None);
         g.set_goto(a, cont, vec![opt.clone()]);
         (g, opt, a.0)
+    }
+
+    #[test]
+    fn narrow_signed_atoms_reach_the_signext_test() {
+        let bits = |atom, word| checked_narrow_sint_atom_for(Some(atom), [None, None], word);
+        assert_eq!(bits("Isize", 4), Some(32));
+        assert_eq!(bits("Isize", 8), None, "an 8-byte isize is `*_ovf`");
+        assert_eq!(bits("I32", 8), Some(32));
+        assert_eq!(bits("I16", 4), Some(16));
+        assert_eq!(bits("I8", 8), Some(8));
+        for atom in ["I64", "I128", "U32", "Usize"] {
+            assert_eq!(bits(atom, 4), None, "{atom} is not a narrow signed atom");
+        }
+        // The destination payload decides before an operand does.
+        assert_eq!(
+            checked_narrow_sint_atom_for(Some("I64"), [Some("I32"), None], 8),
+            None
+        );
+        assert_eq!(
+            checked_narrow_sint_atom_for(None, [None, Some("I32")], 8),
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn narrow_signed_checked_ops_test_the_sign_extended_result() {
+        for (leaf, op) in [
+            ("checked_add", "add"),
+            ("checked_sub", "sub"),
+            ("checked_mul", "mul"),
+        ] {
+            let (mut g, opt, a) = build_checked_site(leaf);
+            let mut site = site_for(&opt);
+            site.option.payload_ty = ValueType::Int;
+            site.bits = 32;
+            site.signed = true;
+            assert_eq!(rewire_checked_arith_uint_sites(&mut g, &[site]), 1);
+            assert_eq!(tail_binops(&g, a), vec![op, "signext", "ne", "eq"]);
+            assert!(
+                g.blocks[a]
+                    .operations
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::ConstInt(4))),
+                "int_signext takes the width in bytes"
+            );
+        }
     }
 
     #[test]

@@ -439,7 +439,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         .expect("Exception must be installed before _locale init");
     let mut w_error = pyre_object::with_roots!(ns, exception_base => crate::builtins::new_exception_class(
         "locale.Error",
-        crate::builtins::exc_exception_new,
+        crate::builtins::__majit_wrap_exc_exception_new,
         exception_base,
     ));
     crate::__pyre_store!(ns, "Error", w_error);

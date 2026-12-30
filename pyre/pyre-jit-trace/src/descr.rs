@@ -4828,7 +4828,8 @@ use pyre_object::interp_exceptions::{
     EXC_WRITTEN_OFFSET, ExcKind, W_BASE_EXCEPTION_SIZE, W_BASE_EXCEPTION_USER_GC_TYPE_ID,
     W_BASE_EXCEPTION_USER_SIZE, W_EXCEPTION_EXTENDED_GC_TYPE_ID, W_EXCEPTION_EXTENDED_SIZE,
     W_EXCEPTION_EXTENDED_USER_GC_TYPE_ID, W_EXCEPTION_EXTENDED_USER_SIZE,
-    exc_kind_canonical_is_user_layout, exc_kind_uses_extended_layout, exc_realbase_pytype,
+    exc_kind_canonical_is_user_layout, exc_kind_uses_extended_layout, exc_realbase_kind,
+    exc_realbase_pytype,
 };
 use pyre_object::intobject::W_IntObject;
 use pyre_object::pyobject::W_CLASS_OFFSET;
@@ -9859,6 +9860,8 @@ fn finish_exception_descr_group(
         }
         fields.push(class);
     }
+    let realbase = extended_realbase_struct_names(kind);
+    let shares_parent_struct = realbase.0 == "W_ExceptionExtended";
     let (size, tid, vtable, simple_name, def_path) = match (extended, user) {
         (false, false) => (
             W_BASE_EXCEPTION_SIZE,
@@ -9878,8 +9881,8 @@ fn finish_exception_descr_group(
             W_EXCEPTION_EXTENDED_SIZE,
             W_EXCEPTION_EXTENDED_GC_TYPE_ID,
             exc_realbase_pytype(kind) as *const _ as usize,
-            "W_ExceptionExtended",
-            "interp_exceptions::W_ExceptionExtended",
+            realbase.0,
+            realbase.1,
         ),
         (true, true) => (
             W_EXCEPTION_EXTENDED_USER_SIZE,
@@ -9898,11 +9901,14 @@ fn finish_exception_descr_group(
     let inlined_parent: Vec<Arc<majit_ir::descr::SimpleFieldDescr>> = match (extended, user) {
         (false, false) => Vec::new(),
         // `W_BaseExceptionUser.base` / `W_ExceptionExtended.base`.
-        (false, true) | (true, false) => {
+        (false, true) => {
             with_w_exception_group_for(ExcKind::BaseException, false, exception_payload_rows)
         }
-        // `W_ExceptionExtendedUser.base`.
-        (true, true) => with_w_exception_group_for(ExcKind::OSError, false, exception_payload_rows),
+        (true, false) if shares_parent_struct => {
+            with_w_exception_group_for(ExcKind::BaseException, false, exception_payload_rows)
+        }
+        // `W_StopIteration.base` and its siblings / `W_ExceptionExtendedUser.base`.
+        (true, _) => with_w_exception_group_for(ExcKind::OSError, false, exception_payload_rows),
     };
     fields.retain(|&(_, offset, ..)| inlined_parent.iter().all(|fd| fd.offset() != offset));
     let group = build_object_descr_group_inlining_parent(
@@ -9923,6 +9929,29 @@ fn finish_exception_descr_group(
         &inlined_parent,
     );
     group
+}
+
+/// `(name, path)` of the STRUCT the extra-field realbase of `kind` allocates.
+/// `descr.py get_size_descr` caches on the STRUCT, so each realbase has its
+/// own and therefore its own vtable.
+fn extended_realbase_struct_names(kind: ExcKind) -> (&'static str, &'static str) {
+    macro_rules! names {
+        ($name:literal) => {
+            ($name, concat!("interp_exceptions::", $name))
+        };
+    }
+    match exc_realbase_kind(kind) {
+        ExcKind::StopIteration => names!("W_StopIteration"),
+        ExcKind::AttributeError => names!("W_AttributeError"),
+        ExcKind::SyntaxError => names!("W_SyntaxError"),
+        ExcKind::SystemExit => names!("W_SystemExit"),
+        ExcKind::UnicodeEncodeError => names!("W_UnicodeEncodeError"),
+        ExcKind::UnicodeDecodeError => names!("W_UnicodeDecodeError"),
+        ExcKind::UnicodeTranslateError => names!("W_UnicodeTranslateError"),
+        ExcKind::ImportError => names!("W_ImportError"),
+        ExcKind::NameError => names!("W_NameError"),
+        _ => names!("W_ExceptionExtended"),
+    }
 }
 
 /// A group's listed payload without the inherited class-word leaf: what a
@@ -10020,32 +10049,6 @@ pub fn w_exception_descrs_for(
             w_exception_field_at(group, EXC_ARGS_W_OFFSET),
         )
     })
-}
-
-/// The SizeDescr of the realbase whose vtable a `new_with_vtable` carries,
-/// when `published` is the shared extra-field exception struct and names
-/// another realbase.
-///
-/// `W_OSError`, `W_UnicodeEncodeError`, `W_StopIteration`, ... are separate
-/// STRUCTs upstream, so `get_size_descr(STRUCT)` already answers per class.
-/// They share [`pyre_object::interp_exceptions::W_ExceptionExtended`] here,
-/// and its `_cache_size` slot holds the one group [`DECLARED_GROUPS`] forces;
-/// the per-kind groups [`w_exception_descrs_for`] builds carry the vtables.
-/// Without this an allocation lowered from `allocate_instance` of one
-/// realbase would be stamped with the published group's type word.
-fn exception_realbase_size_descr(published: &DescrRef, vtable: usize) -> Option<DescrRef> {
-    let size = published.as_size_descr()?;
-    if vtable == 0 || size.type_id() != W_EXCEPTION_EXTENDED_GC_TYPE_ID || size.vtable() == vtable {
-        return None;
-    }
-    (0..EXC_KIND_COUNT)
-        .map(|raw| unsafe { std::mem::transmute::<u8, ExcKind>(raw as u8) })
-        .find(|&kind| {
-            exc_kind_uses_extended_layout(kind)
-                && !exc_kind_canonical_is_user_layout(kind)
-                && exc_realbase_pytype(kind) as *const _ as usize == vtable
-        })
-        .map(|kind| w_exception_descrs_for(kind, false).0)
 }
 
 pub fn w_exception_descrs(kind: ExcKind) -> (DescrRef, DescrRef, DescrRef, DescrRef) {
@@ -19117,6 +19120,33 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     ("interp_exceptions::W_ExceptionExtended", || {
         let _ = w_exception_descrs_for(ExcKind::OSError, false);
     }),
+    ("interp_exceptions::W_StopIteration", || {
+        let _ = w_exception_descrs_for(ExcKind::StopIteration, false);
+    }),
+    ("interp_exceptions::W_AttributeError", || {
+        let _ = w_exception_descrs_for(ExcKind::AttributeError, false);
+    }),
+    ("interp_exceptions::W_SyntaxError", || {
+        let _ = w_exception_descrs_for(ExcKind::SyntaxError, false);
+    }),
+    ("interp_exceptions::W_SystemExit", || {
+        let _ = w_exception_descrs_for(ExcKind::SystemExit, false);
+    }),
+    ("interp_exceptions::W_UnicodeEncodeError", || {
+        let _ = w_exception_descrs_for(ExcKind::UnicodeEncodeError, false);
+    }),
+    ("interp_exceptions::W_UnicodeDecodeError", || {
+        let _ = w_exception_descrs_for(ExcKind::UnicodeDecodeError, false);
+    }),
+    ("interp_exceptions::W_UnicodeTranslateError", || {
+        let _ = w_exception_descrs_for(ExcKind::UnicodeTranslateError, false);
+    }),
+    ("interp_exceptions::W_ImportError", || {
+        let _ = w_exception_descrs_for(ExcKind::ImportError, false);
+    }),
+    ("interp_exceptions::W_NameError", || {
+        let _ = w_exception_descrs_for(ExcKind::NameError, false);
+    }),
     ("interp_exceptions::W_ExceptionExtendedUser", || {
         let _ = w_exception_descrs_for(ExcKind::FileNotFoundError, true);
     }),
@@ -21818,13 +21848,6 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                         .is_some_and(|sd| sd.all_fielddescrs().is_empty())
                 };
                 if let Some(descr) = lookup(*type_id) {
-                    // The cache holds one SizeDescr per STRUCT, and the
-                    // extra-field exception struct stands for several
-                    // interp-level classes, each with its own vtable.
-                    if let Some(realbase) = exception_realbase_size_descr(&descr, *vtable as usize)
-                    {
-                        return realbase;
-                    }
                     if cached_empty(&descr) && !all_fielddescrs.is_empty() && agrees(&descr) {
                         // descr.py cache[STRUCT] identity. A fieldless shell
                         // is the SizeDescr `get_size_descr` minted before

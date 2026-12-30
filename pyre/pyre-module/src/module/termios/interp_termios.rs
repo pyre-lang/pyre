@@ -1107,7 +1107,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
         .expect("Exception must be installed before termios init");
     let mut w_error = pyre_object::with_roots!(ns, w_exception => pyre_interpreter::builtins::new_exception_class(
         "termios.error",
-        pyre_interpreter::builtins::exc_exception_new,
+        pyre_interpreter::builtins::__majit_wrap_exc_exception_new,
         w_exception,
     ));
     pyre_interpreter::__pyre_store!(ns, "error", w_error);
