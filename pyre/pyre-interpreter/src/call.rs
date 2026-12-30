@@ -2522,15 +2522,6 @@ pub(crate) fn funcrun_obj(
     let globals_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(globals);
 
-    let func_now = pyre_object::gc_roots::shadow_stack_get(func_slot);
-    let defs_obj = unsafe { crate::function_get_defaults(func_now) };
-    let defs_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(defs_obj as PyObjectRef);
-    let func_now = pyre_object::gc_roots::shadow_stack_get(func_slot);
-    let kw_defs_obj = w_kw_defs(func_now);
-    let kw_defs_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(kw_defs_obj);
-
     let execution_context = getexecutioncontext();
     let mut frame = crate::pyframe::createframe_obj(
         pyre_object::gc_roots::shadow_stack_get(code_slot) as *const (),
@@ -2556,14 +2547,16 @@ pub(crate) fn funcrun_obj(
     // `pycode.py PyCode.funcrun` — `fresh_frame = jit.hint(frame,
     // access_directly=True, fresh_virtualizable=True)` then
     // `args.parse_into_scope(..., fresh_frame.locals_cells_stack_w, ...)`.
+    // `func.defs_w` and `func.w_kw_defs` are read after `createframe`.
+    let func_now = pyre_object::gc_roots::shadow_stack_get(func_slot);
     parse_into_fresh_frame(
         &parsed,
-        pyre_object::gc_roots::shadow_stack_get(func_slot),
+        func_now,
         pyre_object::gc_roots::shadow_stack_get(first_slot),
         &mut *frame,
         signature,
-        pyre_object::gc_roots::shadow_stack_get(defs_slot) as *mut pyre_object::FixedObjectArray,
-        pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
+        unsafe { crate::function_get_defaults(func_now) },
+        w_kw_defs(func_now),
     )?;
     frame.fix_array_ptrs();
     // `frame.run(func.name, func.qualname)`.
