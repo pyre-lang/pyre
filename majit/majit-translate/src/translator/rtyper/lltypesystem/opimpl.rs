@@ -1546,7 +1546,7 @@ fn array_index(opname: &str, index: &ConstValue) -> Result<i64, OpimplError> {
 /// The truth value of `T._immutable_field(offset)`.
 fn immutable_field(container: LowLevelType, offset: &ConstValue) -> Result<bool, OpimplError> {
     // The `immutable` hint covers any offset; an index names no field.
-    let field = assert_field(offset).unwrap_or_default();
+    let field = assert_field(offset).ok();
     match container.become_container() {
         LowLevelType::Array(t) => return t._try_immutable_field().map_err(opimpl_error),
         LowLevelType::FixedSizeArray(t) => t._try_immutable_field(field),
@@ -3488,9 +3488,14 @@ mod tests {
         // The truth value of an instance is what its class returns.
         let class = HostObject::new_class("Falsy", vec![]);
         class.class_set("__nonzero__", ConstValue::None);
-        for hint in [
-            ConstValue::HostObject(HostObject::new_instance(class, vec![])),
-            ConstValue::SingleFloat(1.0f32.to_bits()),
+        let instance = ConstValue::HostObject(HostObject::new_instance(class, vec![]));
+        let single = ConstValue::SingleFloat(1.0f32.to_bits());
+        for (hint, exception) in [
+            (instance, "no truth value"),
+            (
+                single,
+                "TypeError: not supported on r_singlefloat instances",
+            ),
         ] {
             for (hint_name, opname, args) in [
                 ("immutable", "getarrayitem", vec![i(0)]),
@@ -3503,9 +3508,35 @@ mod tests {
                 );
                 a.setitem(0, LowLevelValue::Signed(5)).unwrap();
                 let args: Vec<_> = std::iter::once(ptr(&a)).chain(args).collect();
-                raises("no truth value", read(opname, &args));
+                raises(exception, read(opname, &args));
             }
         }
+        let class = HostObject::new_class("NativeFalsy", vec![]);
+        class.class_set(
+            "__nonzero__",
+            ConstValue::HostObject(HostObject::new_native_callable(
+                "NativeFalsy.__nonzero__",
+                std::sync::Arc::new(|_| Ok(ConstValue::Bool(false))),
+            )),
+        );
+        let hint = ConstValue::HostObject(HostObject::new_instance(class, vec![]));
+        let mut a = alloc(
+            array(Array::with_hints(
+                LowLevelType::Signed,
+                vec![("immutable".to_string(), hint.clone())],
+            )),
+            Some(2),
+        );
+        a.setitem(0, LowLevelValue::Signed(5)).unwrap();
+        raises("mutable array", read("getarrayitem", &[ptr(&a), i(0)]));
+        let a = alloc(
+            array(Array::with_hints(
+                LowLevelType::Signed,
+                vec![("nolength".to_string(), hint)],
+            )),
+            Some(2),
+        );
+        assert_eq!(read("getarraysize", &[ptr(&a)]), Ok(i(2)));
 
         let mut fixed = FixedSizeArray::new(LowLevelType::Signed, 3);
         fixed._hints = frozendict::new(immutable());
@@ -3532,6 +3563,17 @@ mod tests {
             );
         }
         raises("mutable array", read("getarrayitem", &[ptr(&fixed), i(0)]));
+        // An index is not the key `""`.
+        let mut blank = FixedSizeArray::new(LowLevelType::Signed, 1);
+        let mut accessor = FieldListAccessor::default();
+        accessor.initialize(
+            LowLevelType::FixedSizeArray(Box::new(blank.clone())),
+            HashMap::from([("".to_string(), IR_IMMUTABLE)]),
+        );
+        blank._hints = frozendict::new(immutable_fields(accessor));
+        let mut blank = alloc(LowLevelType::FixedSizeArray(Box::new(blank)), None);
+        blank.setitem(0, LowLevelValue::Signed(9)).unwrap();
+        raises("mutable array", read("getarrayitem", &[ptr(&blank), i(0)]));
 
         let hints = immutable_fields(FieldListAccessor::default());
         let fields = vec![("x".into(), LowLevelType::Signed)];

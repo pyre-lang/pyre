@@ -1328,6 +1328,33 @@ pub(crate) fn host_class_mro_lookup(
     None
 }
 
+/// Truth of an instance: `__nonzero__`, else `__len__`, when that method
+/// is native. No such method means the instance is true.
+fn host_instance_truth(host: &HostObject) -> Option<bool> {
+    let Some(class) = host.instance_class() else {
+        return Some(true);
+    };
+    let (name, value) = if let Some((value, _)) = host_class_mro_lookup(class, "__nonzero__") {
+        ("__nonzero__", value)
+    } else if let Some((value, _)) = host_class_mro_lookup(class, "__len__") {
+        ("__len__", value)
+    } else {
+        return Some(true);
+    };
+    let ConstValue::HostObject(func) = value else {
+        return None;
+    };
+    let Ok(result) = func.call_host(&[ConstValue::HostObject(host.clone())]) else {
+        return None;
+    };
+    match (name, result) {
+        ("__nonzero__", ConstValue::Bool(value)) => Some(value),
+        ("__nonzero__", ConstValue::Int(value)) => Some(value != 0),
+        ("__len__", ConstValue::Int(value)) if value >= 0 => Some(value != 0),
+        _ => None,
+    }
+}
+
 fn host_descriptor_get(
     value: ConstValue,
     name: &str,
@@ -2253,9 +2280,12 @@ impl HostEnv {
         // the classes are `ExtRegistryEntry`s, so calling one is a builtin
         // call and never a class instantiation.
         let rstring = HostObject::new_module("rpython.rlib.rstring");
-        // `build` runs as `rlib::rstring::builder_build`.
-        let build =
-            HostObject::new_builtin_callable("rpython.rlib.rstring.AbstractStringBuilder.build");
+        // `AbstractStringBuilder.build` (`rstring.py`): the builder, then
+        // what `rlib::rstring::builder_build` returns.
+        let build = HostObject::new_native_callable(
+            "rpython.rlib.rstring.AbstractStringBuilder.build",
+            Arc::new(crate::rlib::rstring::builder_build_host),
+        );
         let abstract_builder = HostObject::new_class_with_members(
             "rpython.rlib.rstring.AbstractStringBuilder",
             vec![],
@@ -5263,18 +5293,10 @@ impl ConstValue {
             // `AddressAsInt.__nonzero__` = `bool(self.adr)`.
             ConstValue::AddressAsInt(addr) => Some(addr.nonzero()),
             ConstValue::Function(_) => Some(true),
-            // `__nonzero__`, else `__len__`, of the class of an instance is a
-            // user method, which has no result here.
-            ConstValue::HostObject(host) => match host.instance_class() {
-                Some(class)
-                    if ["__nonzero__", "__len__"]
-                        .iter()
-                        .any(|name| host_class_mro_lookup(class, name).is_some()) =>
-                {
-                    None
-                }
-                _ => Some(true),
-            },
+            // `__nonzero__`, else `__len__`: call it when it is native.
+            // `__nonzero__` accepts `bool` and `int`; `__len__` a
+            // non-negative `int`. Anything else has no result here.
+            ConstValue::HostObject(host) => host_instance_truth(host),
             ConstValue::Atom(_) => Some(true),
             ConstValue::SpecTag(_) => Some(true),
             // `Symbolic.__nonzero__` (`objectmodel.py`) raises.
@@ -5285,6 +5307,33 @@ impl ConstValue {
             | ConstValue::Desc(_)
             | ConstValue::ErrorCarrierClass => Some(true),
         }
+    }
+
+    /// `bool(self)`, with what that call raises when it has no truth value.
+    pub fn try_truthy(&self) -> Result<bool, String> {
+        self.truthy().ok_or_else(|| match self {
+            // `r_singlefloat.__nonzero__` / `r_longfloat.__nonzero__`
+            // (`rarithmetic.py`).
+            ConstValue::SingleFloat(_) => {
+                "TypeError: not supported on r_singlefloat instances".to_string()
+            }
+            ConstValue::LongFloat(_) => {
+                "TypeError: not supported on r_longfloat instances".to_string()
+            }
+            // `_interior_ptr.__nonzero__` (`lltype.py`).
+            ConstValue::LLInteriorPtr(_) => {
+                "RuntimeError: do not test an interior pointer for nullity".to_string()
+            }
+            // `Symbolic.__nonzero__` (`objectmodel.py`). The value is
+            // printed as in `Symbolics are not hashable!`.
+            ConstValue::AddressOffset(offset) => {
+                format!("TypeError: Symbolics are not comparable! {offset}")
+            }
+            ConstValue::InheritanceId { .. } => {
+                format!("TypeError: Symbolics are not comparable! {self}")
+            }
+            _ => format!("no truth value for {self:?}"),
+        })
     }
 
     /// `func.__globals__.get(name)`; `Err` when `self` is not a dict.

@@ -4997,9 +4997,7 @@ pub(crate) fn try_hint(hints: &frozendict<ConstValue>, name: &str) -> Result<boo
     let Some(value) = hints.get(name) else {
         return Ok(false);
     };
-    value
-        .truthy()
-        .ok_or_else(|| format!("the hint {name}={value:?} has no truth value"))
+    value.try_truthy()
 }
 
 /// [`try_hint`] where nothing catches the exception.
@@ -5013,7 +5011,7 @@ fn has_hint(hints: &frozendict<ConstValue>, name: &str) -> bool {
 fn struct_immutable_field(
     hints: &frozendict<ConstValue>,
     name: &str,
-    field: &str,
+    field: Option<&str>,
 ) -> Result<ImmutableField, String> {
     if try_hint(hints, "immutable")? {
         return Ok(ImmutableField::True);
@@ -5026,17 +5024,23 @@ fn struct_immutable_field(
                 // and catches `KeyError`. `FieldListAccessor.initialize`
                 // has not run when `TYPE` is None.
                 if accessor.TYPE.is_none() {
+                    let field = field.unwrap_or("None");
                     return Err(format!(
                         "AttributeError: FieldListAccessor not initialized: STRUCT {name} field {field}"
                     ));
                 }
-                if let Some(rank) = accessor.fields.get(field) {
+                // No string key equals an index.
+                if let Some(field) = field
+                    && let Some(rank) = accessor.fields.get(field)
+                {
                     return Ok(ImmutableField::Rank(*rank));
                 }
             }
         }
         Some(ConstValue::Dict(fields)) => {
-            if let Some(value) = fields.get(&ConstValue::byte_str(field)) {
+            if let Some(field) = field
+                && let Some(value) = fields.get(&ConstValue::byte_str(field))
+            {
                 let Some(name) = value.as_pystr() else {
                     panic!(
                         "_hints['immutable_fields'][{field:?}] is not a rank name, got {value:?}"
@@ -5763,12 +5767,16 @@ impl Struct {
     /// `True` if `_hints['immutable']`, else the accessor ranking for
     /// `field`, else `False`.
     pub fn _immutable_field(&self, field: &str) -> ImmutableField {
-        self._try_immutable_field(field)
+        self._try_immutable_field(Some(field))
             .unwrap_or_else(|exception| panic!("{exception}"))
     }
 
     /// [`Self::_immutable_field`] with what it raises as a result.
-    pub(crate) fn _try_immutable_field(&self, field: &str) -> Result<ImmutableField, String> {
+    /// `None` is an index: no string key equals it.
+    pub(crate) fn _try_immutable_field(
+        &self,
+        field: Option<&str>,
+    ) -> Result<ImmutableField, String> {
         struct_immutable_field(&self._hints, &self._name, field)
     }
 
@@ -5985,8 +5993,8 @@ impl Array {
             parent,
             LowLevelType::Struct(parent_t) if parent_t._gckind == GcKind::Gc
         );
-        let has_nolength = try_hint(&self._hints, "nolength")?;
-        if parent_is_gc_struct && has_nolength {
+        // `Array._note_inlined_into`: the hint is read only for a GC struct.
+        if parent_is_gc_struct && try_hint(&self._hints, "nolength")? {
             return Err("cannot inline a no-length array inside a GcStruct".to_string());
         }
         Ok(())
@@ -6005,9 +6013,18 @@ impl Array {
 }
 
 impl FixedSizeArray {
-    /// RPython `Struct._immutable_field` (`lltype.py`), inherited, with what
-    /// it raises as a result.
-    pub(crate) fn _try_immutable_field(&self, field: &str) -> Result<ImmutableField, String> {
+    /// RPython `Struct._immutable_field(field)` (`lltype.py`), inherited.
+    pub fn _immutable_field(&self, field: &str) -> ImmutableField {
+        self._try_immutable_field(Some(field))
+            .unwrap_or_else(|exception| panic!("{exception}"))
+    }
+
+    /// [`Self::_immutable_field`] with what it raises as a result.
+    /// `None` is an index: no string key equals it.
+    pub(crate) fn _try_immutable_field(
+        &self,
+        field: Option<&str>,
+    ) -> Result<ImmutableField, String> {
         struct_immutable_field(&self._hints, "array_of_length", field)
     }
 
@@ -11379,6 +11396,20 @@ mod tests {
             ._note_inlined_into(&parent_struct, false)
             .expect_err("array inlined in non-last position must be rejected");
         assert!(err.contains("last field"));
+        // `nolength` is read only when the parent is a GC struct.
+        let nolength = Array::with_hints(
+            LowLevelType::Signed,
+            vec![(
+                "nolength".to_string(),
+                ConstValue::SingleFloat(1.0f32.to_bits()),
+            )],
+        );
+        assert!(nolength._note_inlined_into(&parent_struct, true).is_ok());
+        let gc_struct = LowLevelType::Struct(Box::new(Struct::gc("G", vec![])));
+        let err = nolength
+            ._note_inlined_into(&gc_struct, true)
+            .expect_err("the hint has no truth value");
+        assert!(err.contains("r_singlefloat"), "{err}");
     }
 
     #[test]

@@ -8770,7 +8770,7 @@ mod tests {
     /// and the fields `ll_new` and `ll_append` give a new builder.
     #[test]
     fn prebuilt_builder_holds_the_built_string() {
-        use crate::flowspace::model::{ConstValue, HOST_ENV, HostObject};
+        use crate::flowspace::model::{ConstValue, HOST_ENV, HostObject, host_getattr};
         use crate::translator::rtyper::rmodel::Repr;
 
         let rstring = HOST_ENV.import_module("rpython.rlib.rstring").unwrap();
@@ -8807,6 +8807,15 @@ mod tests {
                 assert_eq!(
                     host.instance_get("_l"),
                     Ok(ConstValue::List(std::sync::Arc::new(vec![host_str(&s)])))
+                );
+                let build = host_getattr(&host, "build").expect("build");
+                let ConstValue::HostObject(method) = &build else {
+                    panic!("build is a method, got {build:?}");
+                };
+                assert!(method.is_bound_method());
+                assert_eq!(
+                    method.call_host(&[]).expect("builder.build()"),
+                    host_str(&s)
                 );
                 let expected = direct.ll_new(length as i64);
                 direct.append(&expected, &s);

@@ -160,12 +160,13 @@ pub(crate) fn builder_build(builder: &HostObject) -> Result<BuiltString, TyperEr
     let attr = |name: &str| {
         host_getattr(builder, name).map_err(|err| error(format!("no attribute {name}: {err:?}")))
     };
-    let ConstValue::List(pieces) = attr("_l")? else {
-        return Err(error("_l is a list".to_string()));
-    };
-    let size = attr("_size")?;
+    // `AbstractStringBuilder.build`: `self._tp`, then `self._l`, the
+    // join, and only then `self._size`.
     let ConstValue::HostObject(tp) = attr("_tp")? else {
         return Err(error("_tp is a class".to_string()));
+    };
+    let ConstValue::List(pieces) = attr("_l")? else {
+        return Err(error("_l is a list".to_string()));
     };
     // `self._tp("").join` is that of the builtin type, also for a subclass
     // that defines none of the methods it calls.
@@ -204,6 +205,7 @@ pub(crate) fn builder_build(builder: &HostObject) -> Result<BuiltString, TyperEr
     } else {
         return Err(error(format!("_tp is str or unicode, not {tp:?}")));
     };
+    let size = attr("_size")?;
     if !size.python_eq(&ConstValue::Int(result.length() as i64)) {
         return Err(error(format!(
             "AssertionError: {} characters, but _size is {size:?}",
@@ -217,6 +219,18 @@ pub(crate) fn builder_build(builder: &HostObject) -> Result<BuiltString, TyperEr
             .map_err(|err| error(format!("cannot set _l: {err:?}")))?;
     }
     Ok(result)
+}
+
+/// `AbstractStringBuilder.build` (`rstring.py`) as a host callable: the
+/// builder, then the constant `builder_build` returns.
+pub(crate) fn builder_build_host(args: &[ConstValue]) -> Result<ConstValue, String> {
+    let [ConstValue::HostObject(builder)] = args else {
+        return Err("TypeError: build() takes the builder".to_string());
+    };
+    let built = builder_build(builder).map_err(|err| err.to_string())?;
+    built
+        .to_constvalue()
+        .ok_or_else(|| "a unicode with surrogates has no constant".to_string())
 }
 
 /// `rpython/rlib/rarithmetic.py` `LONG_BIT`, bound as `BLOOM_WIDTH`.
