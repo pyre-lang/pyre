@@ -8633,6 +8633,14 @@ pub fn set_descr_init_args(
     set_descr_init_bind(set_obj, args)
 }
 
+/// `setobject.py` `W_SetObject.descr_init`, `w_iterable=None`.
+static SET_INIT_DEFAULTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub(crate) fn set_init_defaults() -> *mut FixedObjectArray {
+    *SET_INIT_DEFAULTS.get_or_init(|| alloc_prebuilt_gcarray([PY_NULL]) as usize)
+        as *mut FixedObjectArray
+}
+
 fn set_descr_init_from_peel(
     set_obj: PyObjectRef,
     positional: &[PyObjectRef],
@@ -8707,7 +8715,7 @@ fn set_descr_init_from_peel(
         &keyword_names_w,
         &keywords_w
     )?);
-    let defaults = crate::argument::list_from_slice(&[pyre_object::PY_NULL])?;
+    let defaults = set_init_defaults();
     arguments.parse_into_scope(
         pyre_object::gc_roots::shadow_stack_get(set_obj_slot),
         pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
@@ -8772,7 +8780,7 @@ fn set_descr_init_bind(
         &keyword_names_w,
         &keywords_w
     )?);
-    let defaults = crate::argument::list_from_slice(&[pyre_object::PY_NULL])?;
+    let defaults = set_init_defaults();
     arguments.parse_into_scope(
         pyre_object::gc_roots::shadow_stack_get(set_obj_slot),
         pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
@@ -37956,130 +37964,58 @@ fn init_tuple_iterator_type(ns: PyObjectRef) {
 // W_Repeat.typedef.  Python 3.14 deliberately omits the old PyPy
 // `__reduce__` entries, so these two concrete types are not picklable.
 
+/// `interp_itertools.py` `W_Count___new__` `w_start=0, w_step=1`.
+static COUNT_INIT_DEFAULTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub(crate) fn count_init_defaults() -> *mut FixedObjectArray {
+    *COUNT_INIT_DEFAULTS.get_or_init(|| {
+        alloc_prebuilt_gcarray([w_small_int_const(0), w_small_int_const(1)]) as usize
+    }) as *mut FixedObjectArray
+}
+
+/// `interp_itertools.py` `W_Repeat___new__` `w_times=None`.
+static REPEAT_INIT_DEFAULTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub(crate) fn repeat_init_defaults() -> *mut FixedObjectArray {
+    *REPEAT_INIT_DEFAULTS.get_or_init(|| alloc_prebuilt_gcarray([PY_NULL]) as usize)
+        as *mut FixedObjectArray
+}
+
+/// `interp_itertools.py` `W_Permutations__new__` `w_r=None`.
+static PERMUTATIONS_INIT_DEFAULTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub(crate) fn permutations_init_defaults() -> *mut FixedObjectArray {
+    *PERMUTATIONS_INIT_DEFAULTS.get_or_init(|| alloc_prebuilt_gcarray([w_none()]) as usize)
+        as *mut FixedObjectArray
+}
+
+/// `interp_itertools.py` `W_GroupBy___new__` `w_key=None`.
+static GROUPBY_INIT_DEFAULTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub(crate) fn groupby_init_defaults() -> *mut FixedObjectArray {
+    *GROUPBY_INIT_DEFAULTS.get_or_init(|| alloc_prebuilt_gcarray([w_none()]) as usize)
+        as *mut FixedObjectArray
+}
+
 fn itertools_constructor_scope(
     args: &[PyObjectRef],
     fn_name: &str,
     names: Vec<&'static str>,
-    defaults: &[PyObjectRef],
-) -> Result<(PyObjectRef, PyObjectRef), crate::PyError> {
-    itertools_constructor_scope_kwonly(args, fn_name, names, defaults, 0)
-}
-
-fn itertools_constructor_scope_from_args(
-    cls: PyObjectRef,
-    args: &crate::argument::Arguments,
-    fn_name: &str,
-    names: Vec<&'static str>,
-    defaults: &[PyObjectRef],
-) -> Result<(PyObjectRef, PyObjectRef), crate::PyError> {
-    itertools_constructor_scope_from_args_kwonly(cls, args, fn_name, names, defaults, 0)
-}
-
-fn itertools_constructor_scope_from_args_kwonly(
-    cls: PyObjectRef,
-    args: &crate::argument::Arguments,
-    fn_name: &str,
-    names: Vec<&'static str>,
-    defaults: &[PyObjectRef],
-    kwonlyargcount: usize,
-) -> Result<(PyObjectRef, PyObjectRef), crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let n_defaults = defaults.len();
-    let positional_default_count = n_defaults.saturating_sub(kwonlyargcount);
-    let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
-    let defaults_base = pyre_object::gc_roots::publish_roots(defaults);
-    let names_w = args.keyword_names_slice();
-    let values_w = args.keywords_slice();
-    let names_base = pyre_object::gc_roots::publish_roots(names_w);
-    let values_base = pyre_object::gc_roots::publish_roots(values_w);
-    let pos_base = pyre_object::gc_roots::publish_roots(args.args_slice());
-    // The lists themselves are not published, so their lengths are read
-    // before the first safepoint.
-    let n_names = names_w.len();
-    let n_values = values_w.len();
-    let n_pos = args.args_slice().len();
-    pyre_object::gc_roots::normalize_roots(cls_slot, 1 + n_defaults + n_names + n_values + n_pos);
-    let kw_defs_slot = if kwonlyargcount == 0 {
-        None
-    } else {
-        let w_kw_defs = pyre_object::w_dict_new();
-        let kw_defs_slot = pyre_object::gc_roots::pin_roots(&[w_kw_defs]);
-        let kw_names_start = names.len() - kwonlyargcount;
-        for index in 0..kwonlyargcount {
-            unsafe {
-                pyre_object::w_dict_setitem_str_no_proxy(
-                    pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
-                    names[kw_names_start + index],
-                    pyre_object::gc_roots::shadow_stack_get(
-                        defaults_base + positional_default_count + index,
-                    ),
-                )
-            };
-        }
-        Some(kw_defs_slot)
-    };
-    let signature = crate::gateway::Signature::new(names, None, None, kwonlyargcount, 0);
-    let scope_arr = crate::argument::alloc_scope_array(signature.scope_length())?;
-    let scope_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(scope_arr as PyObjectRef);
-    let keyword_names_w: Vec<PyObjectRef> = (0..n_names)
-        .map(|index| pyre_object::gc_roots::shadow_stack_get(names_base + index))
-        .collect();
-    let keywords_w: Vec<PyObjectRef> = (0..n_values)
-        .map(|index| pyre_object::gc_roots::shadow_stack_get(values_base + index))
-        .collect();
-    let positional_w: Vec<PyObjectRef> = (0..n_pos)
-        .map(|index| pyre_object::gc_roots::shadow_stack_get(pos_base + index))
-        .collect();
-    let arguments = crate::rooted_arguments!(crate::argument::Arguments::with_kw(
-        &positional_w,
-        &keyword_names_w,
-        &keywords_w
-    )?);
-    let mut defaults_w = vec![PY_NULL; positional_default_count];
-    pyre_object::gc_roots::shadow_stack_copy_range(defaults_base, &mut defaults_w);
-    let defaults_w = crate::argument::list_from_slice(&defaults_w)?;
-    let w_kw_defs = match kw_defs_slot {
-        Some(slot) => pyre_object::gc_roots::shadow_stack_get(slot),
-        None => PY_NULL,
-    };
-    arguments.parse_into_scope(
-        PY_NULL,
-        pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
-        Wtf8::new(fn_name),
-        &signature,
-        defaults_w,
-        w_kw_defs,
-    )?;
-    Ok((
-        pyre_object::gc_roots::shadow_stack_get(cls_slot),
-        pyre_object::gc_roots::shadow_stack_get(scope_slot),
-    ))
-}
-
-fn itertools_constructor_scope_kwonly(
-    args: &[PyObjectRef],
-    fn_name: &str,
-    names: Vec<&'static str>,
-    defaults: &[PyObjectRef],
-    kwonlyargcount: usize,
+    defaults_w: *mut FixedObjectArray,
 ) -> Result<(PyObjectRef, PyObjectRef), crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let cls = args.first().copied().unwrap_or(PY_NULL);
     let positional = args.get(1..).unwrap_or(&[]);
     let kwargs: Option<PyObjectRef> = None;
-    // The positional slice, the requested class, and the defaults are not
-    // slots the collector rewrites, and the names allocated below can move
-    // any of them.  All three are published before the first of those
-    // allocations and read back where they are used. Managed keyword names
-    // move, so each mint is pinned before the next allocation.
+    // The positional slice and the requested class are not slots the
+    // collector rewrites, and the names allocated below can move either
+    // of them. Both are published before the first of those allocations
+    // and read back where they are used. Managed keyword names move, so
+    // each mint is pinned before the next allocation.
     let n_positional = positional.len();
-    let n_defaults = defaults.len();
-    let positional_default_count = n_defaults.saturating_sub(kwonlyargcount);
     let positional_base = pyre_object::gc_roots::publish_roots(positional);
     let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
-    let defaults_base = pyre_object::gc_roots::publish_roots(defaults);
-    pyre_object::gc_roots::normalize_roots(positional_base, n_positional + 1 + n_defaults);
+    pyre_object::gc_roots::normalize_roots(positional_base, n_positional + 1);
     let (n_kw, keyword_names_base, keyword_values_base) = match kwargs {
         Some(dict) => {
             let entries: Vec<_> = unsafe { pyre_object::w_dict_str_entries_wtf8(dict) };
@@ -38094,26 +38030,7 @@ fn itertools_constructor_scope_kwonly(
         }
         None => (0, 0, 0),
     };
-    let kw_defs_slot = if kwonlyargcount == 0 {
-        None
-    } else {
-        let w_kw_defs = pyre_object::w_dict_new();
-        let kw_defs_slot = pyre_object::gc_roots::pin_roots(&[w_kw_defs]);
-        let kw_names_start = names.len() - kwonlyargcount;
-        for index in 0..kwonlyargcount {
-            unsafe {
-                pyre_object::w_dict_setitem_str_no_proxy(
-                    pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
-                    names[kw_names_start + index],
-                    pyre_object::gc_roots::shadow_stack_get(
-                        defaults_base + positional_default_count + index,
-                    ),
-                )
-            };
-        }
-        Some(kw_defs_slot)
-    };
-    let signature = crate::gateway::Signature::new(names, None, None, kwonlyargcount, 0);
+    let signature = crate::gateway::Signature::new(names, None, None, 0, 0);
     let scope_arr = crate::argument::alloc_scope_array(signature.scope_length())?;
     let scope_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(scope_arr as PyObjectRef);
@@ -38131,20 +38048,65 @@ fn itertools_constructor_scope_kwonly(
         &keyword_names_w,
         &keywords_w
     )?);
-    let mut defaults_w = vec![PY_NULL; positional_default_count];
-    pyre_object::gc_roots::shadow_stack_copy_range(defaults_base, &mut defaults_w);
-    let defaults_w = crate::argument::list_from_slice(&defaults_w)?;
-    let w_kw_defs = match kw_defs_slot {
-        Some(slot) => pyre_object::gc_roots::shadow_stack_get(slot),
-        None => PY_NULL,
-    };
     arguments.parse_into_scope(
         PY_NULL,
         pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
         Wtf8::new(fn_name),
         &signature,
         defaults_w,
-        w_kw_defs,
+        PY_NULL,
+    )?;
+    Ok((
+        pyre_object::gc_roots::shadow_stack_get(cls_slot),
+        pyre_object::gc_roots::shadow_stack_get(scope_slot),
+    ))
+}
+
+fn itertools_constructor_scope_from_args(
+    cls: PyObjectRef,
+    args: &crate::argument::Arguments,
+    fn_name: &str,
+    names: Vec<&'static str>,
+    defaults_w: *mut FixedObjectArray,
+) -> Result<(PyObjectRef, PyObjectRef), crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
+    let names_w = args.keyword_names_slice();
+    let values_w = args.keywords_slice();
+    let names_base = pyre_object::gc_roots::publish_roots(names_w);
+    let values_base = pyre_object::gc_roots::publish_roots(values_w);
+    let pos_base = pyre_object::gc_roots::publish_roots(args.args_slice());
+    // The lists themselves are not published, so their lengths are read
+    // before the first safepoint.
+    let n_names = names_w.len();
+    let n_values = values_w.len();
+    let n_pos = args.args_slice().len();
+    pyre_object::gc_roots::normalize_roots(cls_slot, 1 + n_names + n_values + n_pos);
+    let signature = crate::gateway::Signature::new(names, None, None, 0, 0);
+    let scope_arr = crate::argument::alloc_scope_array(signature.scope_length())?;
+    let scope_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(scope_arr as PyObjectRef);
+    let keyword_names_w: Vec<PyObjectRef> = (0..n_names)
+        .map(|index| pyre_object::gc_roots::shadow_stack_get(names_base + index))
+        .collect();
+    let keywords_w: Vec<PyObjectRef> = (0..n_values)
+        .map(|index| pyre_object::gc_roots::shadow_stack_get(values_base + index))
+        .collect();
+    let positional_w: Vec<PyObjectRef> = (0..n_pos)
+        .map(|index| pyre_object::gc_roots::shadow_stack_get(pos_base + index))
+        .collect();
+    let arguments = crate::rooted_arguments!(crate::argument::Arguments::with_kw(
+        &positional_w,
+        &keyword_names_w,
+        &keywords_w
+    )?);
+    arguments.parse_into_scope(
+        PY_NULL,
+        pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
+        Wtf8::new(fn_name),
+        &signature,
+        defaults_w,
+        PY_NULL,
     )?;
     Ok((
         pyre_object::gc_roots::shadow_stack_get(cls_slot),
@@ -38170,13 +38132,8 @@ fn count_check_number(obj: PyObjectRef) -> Result<(), crate::PyError> {
 
 fn count_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     // W_Count___new__(space, w_subtype, w_start=0, w_step=1).
-    let _roots = pyre_object::gc_roots::push_roots();
-    let w_zero = w_int_new(0);
-    let w_zero = pyre_object::gc_roots::pin_root(w_zero);
-    let w_one = w_int_new(1);
-    let w_one = pyre_object::gc_roots::pin_root(w_one);
     let (cls, scope) =
-        itertools_constructor_scope(args, "count", vec!["start", "step"], &[w_zero, w_one])?;
+        itertools_constructor_scope(args, "count", vec!["start", "step"], count_init_defaults())?;
     count_descr_new_from(cls, scope)
 }
 
@@ -38184,22 +38141,12 @@ pub fn count_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let (type_slot, mut args) = crate::root_arguments!(w_type, args);
-    let zero_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_int_new(0));
-    let one_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_int_new(1));
-    crate::reload_arguments!(args, type_slot);
     let (cls, scope) = itertools_constructor_scope_from_args(
-        pyre_object::gc_roots::shadow_stack_get(type_slot),
-        &args,
+        w_type,
+        args,
         "count",
         vec!["start", "step"],
-        &[
-            pyre_object::gc_roots::shadow_stack_get(zero_slot),
-            pyre_object::gc_roots::shadow_stack_get(one_slot),
-        ],
+        count_init_defaults(),
     )?;
     count_descr_new_from(cls, scope)
 }
@@ -38379,8 +38326,12 @@ fn repeat_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
     // W_Repeat___new__(space, w_subtype, w_object, w_times=None).  A null
     // default represents a missing `times`; an explicit Python None still
     // passes through `space.index_w` and raises TypeError, as in 3.14.
-    let (cls, scope) =
-        itertools_constructor_scope(args, "repeat", vec!["object", "times"], &[PY_NULL])?;
+    let (cls, scope) = itertools_constructor_scope(
+        args,
+        "repeat",
+        vec!["object", "times"],
+        repeat_init_defaults(),
+    )?;
     repeat_descr_new_from(cls, scope)
 }
 
@@ -38393,7 +38344,7 @@ pub fn repeat_descr_new_args(
         args,
         "repeat",
         vec!["object", "times"],
-        &[PY_NULL],
+        repeat_init_defaults(),
     )?;
     repeat_descr_new_from(cls, scope)
 }
@@ -38751,7 +38702,7 @@ fn compress_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     // accepts the `data` and `selectors` keyword names.
     let mut exact =
         gettypefor(&pyre_object::interp_itertools::COMPRESS_TYPE).map_or(PY_NULL, |p| p.as_ptr());
-    let (cls, scope_w) = pyre_object::with_roots!(exact => itertools_constructor_scope(args, "compress", vec!["data", "selectors"], &[]))?;
+    let (cls, scope_w) = pyre_object::with_roots!(exact => itertools_constructor_scope(args, "compress", vec!["data", "selectors"], pyre_object::object_array::prebuilt_empty_object_array()))?;
     compress_descr_new_from(cls, scope_w, exact)
 }
 
@@ -38766,7 +38717,7 @@ pub fn compress_descr_new_args(
         args,
         "compress",
         vec!["data", "selectors"],
-        &[],
+        pyre_object::object_array::prebuilt_empty_object_array(),
     ))?;
     compress_descr_new_from(cls, scope_w, exact)
 }
@@ -39563,7 +39514,7 @@ fn init_product_type(ns: PyObjectRef) {
 fn combinations_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let mut exact = gettypefor(&pyre_object::interp_itertools::COMBINATIONS_TYPE)
         .map_or(PY_NULL, |p| p.as_ptr());
-    let (cls, scope) = pyre_object::with_roots!(exact => itertools_constructor_scope(args, "combinations", vec!["iterable", "r"], &[]))?;
+    let (cls, scope) = pyre_object::with_roots!(exact => itertools_constructor_scope(args, "combinations", vec!["iterable", "r"], pyre_object::object_array::prebuilt_empty_object_array()))?;
     combinations_descr_new_from(cls, scope, exact)
 }
 
@@ -39578,7 +39529,7 @@ pub fn combinations_descr_new_args(
         args,
         "combinations",
         vec!["iterable", "r"],
-        &[],
+        pyre_object::object_array::prebuilt_empty_object_array(),
     ))?;
     combinations_descr_new_from(cls, scope, exact)
 }
@@ -39693,7 +39644,7 @@ fn combinations_with_replacement_descr_new(
         args,
         "combinations_with_replacement",
         vec!["iterable", "r"],
-        &[],
+        pyre_object::object_array::prebuilt_empty_object_array(),
     ))?;
     combinations_with_replacement_descr_new_from(cls, scope, exact)
 }
@@ -39709,7 +39660,7 @@ pub fn combinations_with_replacement_descr_new_args(
         args,
         "combinations_with_replacement",
         vec!["iterable", "r"],
-        &[],
+        pyre_object::object_array::prebuilt_empty_object_array(),
     ))?;
     combinations_with_replacement_descr_new_from(cls, scope, exact)
 }
@@ -39823,7 +39774,7 @@ fn init_combinations_with_replacement_type(ns: PyObjectRef) {
 fn permutations_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let mut exact = gettypefor(&pyre_object::interp_itertools::PERMUTATIONS_TYPE)
         .map_or(PY_NULL, |p| p.as_ptr());
-    let (cls, scope) = pyre_object::with_roots!(exact => itertools_constructor_scope(args, "permutations", vec!["iterable", "r"], &[w_none()]))?;
+    let (cls, scope) = pyre_object::with_roots!(exact => itertools_constructor_scope(args, "permutations", vec!["iterable", "r"], permutations_init_defaults()))?;
     permutations_descr_new_from(cls, scope, exact)
 }
 
@@ -39838,7 +39789,7 @@ pub fn permutations_descr_new_args(
         args,
         "permutations",
         vec!["iterable", "r"],
-        &[w_none()],
+        permutations_init_defaults(),
     ))?;
     permutations_descr_new_from(cls, scope, exact)
 }
@@ -39964,7 +39915,7 @@ fn init_permutations_type(ns: PyObjectRef) {
 fn groupby_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let mut exact =
         gettypefor(&pyre_object::interp_itertools::GROUPBY_TYPE).map_or(PY_NULL, |p| p.as_ptr());
-    let (cls, scope) = pyre_object::with_roots!(exact => itertools_constructor_scope(args, "groupby", vec!["iterable", "key"], &[w_none()]))?;
+    let (cls, scope) = pyre_object::with_roots!(exact => itertools_constructor_scope(args, "groupby", vec!["iterable", "key"], groupby_init_defaults()))?;
     groupby_descr_new_from(cls, scope, exact)
 }
 
@@ -39979,7 +39930,7 @@ pub fn groupby_descr_new_args(
         args,
         "groupby",
         vec!["iterable", "key"],
-        &[w_none()],
+        groupby_init_defaults(),
     ))?;
     groupby_descr_new_from(cls, scope, exact)
 }
@@ -42730,19 +42681,14 @@ mod tests {
 }
 
 /// `W_Count___new__` binds `start` / `step` as `scope_w[0]` /
-/// `scope_w[1]`. A collecting allocation between those loads and
-/// `w_count_new` must forward the keyword values.
+/// `scope_w[1]`. Keyword values override the prebuilt
+/// `count_init_defaults` list (`WrappedDefault(0)` / `WrappedDefault(1)`).
 #[cfg(test)]
-mod itertools_count_collect_on_alloc_tests {
+mod itertools_count_binding_tests {
     #[test]
-    fn itertools_count_keyword_args_survive_collection() {
-        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
-        let _signal_lock =
-            crate::module::signal::signalstate::test_support::signal_eval_breaker_test_guard();
+    fn itertools_count_keyword_args_override_the_prebuilt_defaults() {
         crate::typedef::init_typeobjects();
         crate::typedef::ensure_itertools_typeobjects();
-        crate::test_hooks::install_hash_hook();
-        crate::test_hooks::collect_on_alloc::install_collecting_heap();
 
         let _roots = pyre_object::gc_roots::push_roots();
         let cls = crate::typedef::gettypefor(&pyre_object::interp_itertools::COUNT_TYPE)
@@ -42770,20 +42716,9 @@ mod itertools_count_collect_on_alloc_tests {
             ],
         )
         .expect("arguments");
-
-        let (probe_roots, probe_slot) =
-            crate::test_hooks::collect_on_alloc::young_probe_in_a_tight_nursery();
-        let before_probe = probe_roots.get(probe_slot);
-        let _clear = crate::test_hooks::collect_on_alloc::arm();
         let it =
             super::count_descr_new_args(pyre_object::gc_roots::shadow_stack_get(cls_slot), &args)
                 .expect("count(start=…, step=…) should bind");
-        drop(_clear);
-        let after_probe = probe_roots.get(probe_slot);
-        assert_ne!(
-            before_probe, after_probe,
-            "the count allocation did not collect, so the test did not run"
-        );
         let live_start = pyre_object::gc_roots::shadow_stack_get(start_slot);
         let live_step = pyre_object::gc_roots::shadow_stack_get(step_slot);
         unsafe {

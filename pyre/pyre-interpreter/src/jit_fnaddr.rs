@@ -11339,6 +11339,30 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             "object_array::PREBUILT_EMPTY_OBJECT_ARRAY",
             pyre_object::object_array::prebuilt_empty_object_array() as usize as i64,
         ),
+        (
+            "type_methods::DICT_INIT_DEFAULTS",
+            crate::type_methods::dict_init_defaults() as usize as i64,
+        ),
+        (
+            "typedef::SET_INIT_DEFAULTS",
+            crate::typedef::set_init_defaults() as usize as i64,
+        ),
+        (
+            "typedef::COUNT_INIT_DEFAULTS",
+            crate::typedef::count_init_defaults() as usize as i64,
+        ),
+        (
+            "typedef::REPEAT_INIT_DEFAULTS",
+            crate::typedef::repeat_init_defaults() as usize as i64,
+        ),
+        (
+            "typedef::PERMUTATIONS_INIT_DEFAULTS",
+            crate::typedef::permutations_init_defaults() as usize as i64,
+        ),
+        (
+            "typedef::GROUPBY_INIT_DEFAULTS",
+            crate::typedef::groupby_init_defaults() as usize as i64,
+        ),
         // `rstr.py emptystrfun`, read through its accessor the same way.
         (
             "lowlevel_string::PREBUILT_EMPTY_STR",
@@ -14946,6 +14970,30 @@ mod tests {
         assert_eq!(
             bindings["object_array::PREBUILT_EMPTY_OBJECT_ARRAY"],
             pyre_object::object_array::prebuilt_empty_object_array() as i64
+        );
+        assert_eq!(
+            bindings["type_methods::DICT_INIT_DEFAULTS"],
+            crate::type_methods::dict_init_defaults() as i64
+        );
+        assert_eq!(
+            bindings["typedef::SET_INIT_DEFAULTS"],
+            crate::typedef::set_init_defaults() as i64
+        );
+        assert_eq!(
+            bindings["typedef::COUNT_INIT_DEFAULTS"],
+            crate::typedef::count_init_defaults() as i64
+        );
+        assert_eq!(
+            bindings["typedef::REPEAT_INIT_DEFAULTS"],
+            crate::typedef::repeat_init_defaults() as i64
+        );
+        assert_eq!(
+            bindings["typedef::PERMUTATIONS_INIT_DEFAULTS"],
+            crate::typedef::permutations_init_defaults() as i64
+        );
+        assert_eq!(
+            bindings["typedef::GROUPBY_INIT_DEFAULTS"],
+            crate::typedef::groupby_init_defaults() as i64
         );
         assert_eq!(
             bindings["lowlevel_string::PREBUILT_EMPTY_STR"],
