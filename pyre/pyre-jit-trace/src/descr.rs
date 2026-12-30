@@ -13528,12 +13528,14 @@ mod tests {
         }
         // `AbstractAttribute` is the inlined prefix of a map node: its rows
         // keep their index under every node, and no node field shares one.
+        // A read through it meets the type id of the node, so the record
+        // names none.
         let prefix = crate::jitcode_runtime::packed_parent_layout_for(majit_ir::descr::path_hash(
             "mapdict::AbstractAttribute",
         ))
-        .expect("AbstractAttribute STRUCT record")
-        .all_fielddescrs
-        .len();
+        .expect("AbstractAttribute STRUCT record");
+        assert!(prefix.is_gc_managed && prefix.headerless);
+        let prefix = prefix.all_fielddescrs.len();
         for descr in [
             terminator_allow_unboxing_descr(),
             plain_attribute_ever_mutated_descr(),

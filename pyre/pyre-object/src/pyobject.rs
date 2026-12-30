@@ -110,10 +110,12 @@ pub struct PyType {
 /// table that extends this struct (`rclass.py ClassRepr._setup_repr`
 /// `Struct('%s_vtable', ('super', ...), ...)`).
 #[repr(C)]
-#[majit_macros::jit_immutable_fields("source_typedef")]
+#[majit_macros::jit_immutable_fields("rpy_cls")]
 pub struct SpecialMethodShortcuts {
-    /// `typedef.py _install_shortcuts` `shortcut_func.source_typedef`.
-    pub source_typedef: *const PyType,
+    /// `typedef.py _install_shortcuts` `rpy_cls`: the class that receives the
+    /// methods. No class inherits a table, so the inherited-shortcut check on
+    /// `shortcut.source_typedef` has nothing to compare.
+    pub rpy_cls: *const PyType,
 }
 
 #[expect(non_upper_case_globals, reason = "rclass getgcflavor marker")]
@@ -499,8 +501,10 @@ pub fn get_shortcut_binop(tp: &PyType) -> *mut () {
 
 /// `typedef.py _install_shortcuts` `setattr(rpy_cls, shortcut_name, ...)`.
 /// The unique writer runs before any bytecode ([`set_shortcut_binop`]).
-pub fn set_shortcuts(tp: &PyType, shortcuts: &'static SpecialMethodShortcuts) {
-    tp.shortcuts
+pub fn install_shortcuts(shortcuts: &'static SpecialMethodShortcuts) {
+    // Safety: `rpy_cls` names a static class.
+    unsafe { &*shortcuts.rpy_cls }
+        .shortcuts
         .store(std::ptr::from_ref(shortcuts).cast_mut(), Ordering::Release);
 }
 

@@ -4874,30 +4874,19 @@ pub fn funccall(func: PyObjectRef, args: &[PyObjectRef]) -> PyObjectRef {
 /// fast-path in `funccall_valuestack` can recognize this specific call and
 /// inline `exc_info_direct` without going through the regular dispatch.
 ///
-/// PyPy stores this on the shared object space. Pyre's process-global slots
-/// preserve the same identity across execution contexts and OS threads. The
-/// paired `direct_fn` returns the same `(type, value, traceback)` tuple as the
-/// regular closure but skips the builtin-call setup.
-type ExcInfoDirectFn = fn(&mut crate::pyframe::PyFrame) -> PyObjectRef;
+/// PyPy stores this on the shared object space. Pyre's process-global slot
+/// preserves the same identity across execution contexts and OS threads.
 #[majit_macros::prebuilt_static]
 static SYS_EXC_INFO_CODE: std::sync::atomic::AtomicPtr<PyObject> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-majit_gc::oncelock_fn_static!(
-    static SYS_EXC_INFO_DIRECT_FN: std::sync::OnceLock<ExcInfoDirectFn>
-);
 
-/// Register the BuiltinCode pointer + direct helper for `sys.exc_info`.
+/// Register the BuiltinCode pointer of `sys.exc_info`.
 ///
-/// Called once during sys module init (after the builtin is created). The
-/// `code` pointer is the BuiltinCode object underlying the `exc_info`
-/// builtin function; `direct_fn` is the JIT-direct equivalent of the
-/// closure body. `funccall_valuestack` consults both to take the fast path.
-pub fn register_sys_exc_info_path(code: PyObjectRef, direct_fn: ExcInfoDirectFn) {
+/// Called during sys module init (after the builtin is created). The `code`
+/// pointer is the BuiltinCode object underlying the `exc_info` builtin
+/// function. `funccall_valuestack` compares it to take the fast path.
+pub fn register_sys_exc_info_code(code: PyObjectRef) {
     SYS_EXC_INFO_CODE.store(code, std::sync::atomic::Ordering::Release);
-    // Reinitializing the sys module may replace its BuiltinCode object, but
-    // every instance is backed by the same `exc_info_direct` symbol. Preserve
-    // the object-space-wide helper installed by the first initialization.
-    let _ = SYS_EXC_INFO_DIRECT_FN.set(direct_fn);
 }
 
 /// The slot is only compared by identity against a function's code and never
@@ -4906,11 +4895,6 @@ pub fn register_sys_exc_info_path(code: PyObjectRef, direct_fn: ExcInfoDirectFn)
 #[inline]
 pub(crate) fn sys_exc_info_code() -> PyObjectRef {
     SYS_EXC_INFO_CODE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[inline]
-fn sys_exc_info_direct_fn() -> Option<ExcInfoDirectFn> {
-    SYS_EXC_INFO_DIRECT_FN.get().copied()
 }
 
 /// function.py `funccall_valuestack` — fast-path call dispatcher.
@@ -4968,11 +4952,10 @@ pub fn funccall_valuestack(
     if nargs == 0
         && majit_metainterp::jit::we_are_jitted()
         && std::ptr::eq(code, sys_exc_info_code())
-        && let Some(direct_fn) = sys_exc_info_direct_fn()
     {
         let frame = unsafe { &mut *caller.live() };
         frame.dropvalues(dropvalues);
-        return direct_fn(frame);
+        return crate::module::sys::vm::exc_info_direct(frame);
     }
 
     let fast_natural_arity =

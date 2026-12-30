@@ -714,11 +714,6 @@ fn lookup_typer_by_qualname(qualname: &str) -> Option<BuiltinTyperFn> {
         "sys_exc_info_code"
         | "pyre_interpreter.function.sys_exc_info_code"
         | "pyre_interpreter::function::sys_exc_info_code" => Some(rtype_sys_exc_info_code),
-        "sys_exc_info_direct_fn"
-        | "pyre_interpreter.function.sys_exc_info_direct_fn"
-        | "pyre_interpreter::function::sys_exc_info_direct_fn" => {
-            Some(rtype_sys_exc_info_direct_fn)
-        }
         "dummy_family"
         | "pyre_object.nestedscope.dummy_family"
         | "pyre_object::nestedscope::dummy_family" => Some(rtype_dummy_family),
@@ -1785,40 +1780,6 @@ pub fn rtype_sys_exc_info_code(hop: &HighLevelOp, _kwds_i: &HashMap<String, usiz
         },
         "sys_exc_info_code",
         Some("sys_exc_info_code".to_string()),
-    );
-    let funcptr_lltype = LowLevelType::Ptr(Box::new(lltype::typeOf(&funcptr)));
-    hop.exception_cannot_occur()?;
-    let v_func = HighLevelOp::inputconst(&funcptr_lltype, &ConstValue::LLPtr(Box::new(funcptr)))?;
-    Ok(hop.genop(
-        "direct_call",
-        vec![Hlvalue::Constant(v_func)],
-        GenopResult::Repr(r_result),
-    ))
-}
-
-/// Residual `sys_exc_info_direct_fn() -> Option<fn(&mut PyFrame) -> PyObjectRef>`
-/// (`function.py` `funccall_valuestack`). Body reads `OnceLock::get`.
-/// `dont_look_inside`.
-pub fn rtype_sys_exc_info_direct_fn(
-    hop: &HighLevelOp,
-    _kwds_i: &HashMap<String, usize>,
-) -> RTypeResult {
-    use crate::translator::rtyper::lltypesystem::lltype::{
-        self, FuncType, functionptr_with_external_name,
-    };
-    use crate::translator::rtyper::rtyper::GenopResult;
-
-    let r_result = hop.r_result.borrow().clone().ok_or_else(|| {
-        TyperError::message("rtype_sys_exc_info_direct_fn: r_result missing".to_string())
-    })?;
-    let funcptr = functionptr_with_external_name(
-        FuncType {
-            args: vec![],
-            result: r_result.lowleveltype().clone(),
-            _id: Default::default(),
-        },
-        "sys_exc_info_direct_fn",
-        Some("sys_exc_info_direct_fn".to_string()),
     );
     let funcptr_lltype = LowLevelType::Ptr(Box::new(lltype::typeOf(&funcptr)));
     hop.exception_cannot_occur()?;
@@ -6655,7 +6616,6 @@ pub(crate) mod tests {
         assert!(lookup_typer_by_qualname("Box.clone").is_some());
         assert!(lookup_typer_by_qualname("is_possibly_shadowing").is_some());
         assert!(lookup_typer_by_qualname("sys_exc_info_code").is_some());
-        assert!(lookup_typer_by_qualname("sys_exc_info_direct_fn").is_some());
         assert!(lookup_typer_by_qualname("dummy_family").is_some());
         assert!(lookup_typer_by_qualname("error.pin").is_some());
     }

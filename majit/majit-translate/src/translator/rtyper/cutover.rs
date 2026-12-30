@@ -3417,14 +3417,6 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     {
         return Some("skip-sys-exc-info-code");
     }
-    // `sys_exc_info_direct_fn` reads `SYS_EXC_INFO_DIRECT_FN`. Looking
-    // inside lifts `OnceLock::get` as a FunctionPath with no CallRegistry
-    // entry. Skip the user graph so Layer-3b reaches the HOST_ENV residual.
-    if canonical_strip == ["function", "sys_exc_info_direct_fn"]
-        || canonical_strip == ["pyre_interpreter", "function", "sys_exc_info_direct_fn"]
-    {
-        return Some("skip-sys-exc-info-direct-fn");
-    }
     // `dummy_family` reads `DUMMY_FAMILY`. Looking inside lifts that
     // static as a FunctionPath with no CallRegistry entry.
     if canonical_strip == ["nestedscope", "dummy_family"]
@@ -7323,13 +7315,6 @@ const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, 
         &[],
         Some(&[]),
         LowLevelType::Bool,
-    ),
-    // `OnceLock<fn(...)>` for the `sys.exc_info` JIT-direct helper.
-    (
-        &["pyre_interpreter", "function", "SYS_EXC_INFO_DIRECT_FN"],
-        &[],
-        Some(&[]),
-        LowLevelType::Address,
     ),
 ];
 
@@ -14754,10 +14739,6 @@ mod tests {
                 "is_possibly_shadowing".into()
             ]),
             Some("skip-is-possibly-shadowing")
-        );
-        assert_eq!(
-            registration_decline(&["function".into(), "sys_exc_info_direct_fn".into()]),
-            Some("skip-sys-exc-info-direct-fn")
         );
         assert_eq!(
             registration_decline(&["nestedscope".into(), "dummy_family".into()]),
