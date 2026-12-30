@@ -1576,7 +1576,8 @@ impl Arguments {
     /// - `scope_w`: output `FixedObjectArray`, must be at least
     ///   `signature.scope_length()` long, pre-filled with `PY_NULL`.
     /// - `signature`: callee signature.
-    /// - `defaults_w`: positional default values; empty when PyPy passes `None`.
+    /// - `defaults_w`: positional default values (`Function.defs_w`); a null
+    ///   pointer and an empty array both mean no defaults.
     /// - `w_kw_defs`: keyword-only defaults dict, `PY_NULL` if absent.
     /// - `blindargs`: number of "blind" positional args from `prepend()`
     ///   (mostly 0; non-zero only for the bound-method dispatcher).
@@ -1587,7 +1588,7 @@ impl Arguments {
         w_firstarg: PyObjectRef,
         scope_w: *mut FixedObjectArray,
         signature: &crate::gateway::Signature,
-        defaults_w: &[PyObjectRef],
+        defaults_w: *mut FixedObjectArray,
         w_kw_defs: PyObjectRef,
         blindargs: usize,
     ) -> Result<(), crate::PyError> {
@@ -1647,7 +1648,7 @@ impl Arguments {
         let scope_slot = args_gc_slot + 3;
 
         let has_kwarg = signature.has_kwarg();
-        let defaults_len = defaults_w.len();
+        let defaults_len = unsafe { crate::function::function_list_len(defaults_w) };
         // Per-word `publish_roots` then one `normalize_roots`: a slice
         // literal of mixed GcArray/PyObject words is not lowerable on this
         // look-inside path (`try_walker_descend_match_signature`). The four
@@ -1655,11 +1656,11 @@ impl Arguments {
         // `push_roots` writes the whole livevar set before any query.
         let kw_defs_slot = pyre_object::gc_roots::publish_roots(&[w_kw_defs]);
         let firstarg_slot = pyre_object::gc_roots::publish_roots(&[w_firstarg]);
-        let defaults_base = pyre_object::gc_roots::publish_roots(defaults_w);
+        let defaults_slot = pyre_object::gc_roots::publish_roots(&[defaults_w as PyObjectRef]);
         // Always a scalar publish: joining a slice base into this local on
         // the no-kwarg arm rebinds the special and refuses erase.
         let kwds_slot = pyre_object::gc_roots::publish_roots(&[pyre_object::PY_NULL]);
-        pyre_object::gc_roots::normalize_roots(args_gc_slot, 7 + defaults_len);
+        pyre_object::gc_roots::normalize_roots(args_gc_slot, 8);
         // Gets stay in this body: `gcarray_from_slot` is ParamSlots and
         // refuses erase (`copy_shadow_range_to_vec`).
         let (arguments_w, mut keyword_names_w, mut keywords_w) =
@@ -1930,9 +1931,10 @@ impl Arguments {
                     }
                     let defnum = (i as isize) - def_first;
                     if defnum >= 0 {
-                        let w_default = pyre_object::gc_roots::shadow_stack_get(
-                            defaults_base + defnum as usize,
-                        );
+                        let w_default = unsafe {
+                            (&*(pyre_object::gc_roots::shadow_stack_get(defaults_slot)
+                                as *mut FixedObjectArray))[defnum as usize]
+                        };
                         scope_store!(scope_slot, i, w_default);
                     } else {
                         missing_pos_n += 1;
@@ -2062,7 +2064,7 @@ impl Arguments {
         &self,
         w_firstarg: PyObjectRef,
         signature: &crate::gateway::Signature,
-        defaults_w: &[PyObjectRef],
+        defaults_w: *mut FixedObjectArray,
         w_kw_defs: PyObjectRef,
         blindargs: usize,
     ) -> Result<PyObjectRef, crate::PyError> {
@@ -2075,23 +2077,19 @@ impl Arguments {
         ]);
         let first_slot = pyre_object::gc_roots::publish_roots(&[w_firstarg]);
         let kw_defs_slot = pyre_object::gc_roots::publish_roots(&[w_kw_defs]);
-        let ndef = defaults_w.len();
-        let defaults_base = pyre_object::gc_roots::publish_roots(defaults_w);
-        pyre_object::gc_roots::normalize_roots(base, 5 + ndef);
+        let defaults_slot = pyre_object::gc_roots::publish_roots(&[defaults_w as PyObjectRef]);
+        pyre_object::gc_roots::normalize_roots(base, 6);
         let scopelen = signature.scope_length();
         // `newlist_clear` can collect. The arrays are already published;
         // pin the array before `_match_signature`.
         let scope_w = alloc_scope_array(scopelen)?;
         let scope_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(scope_w as PyObjectRef);
-        let defaults_now: Vec<PyObjectRef> = (0..ndef)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
-            .collect();
         self.match_signature(
             pyre_object::gc_roots::shadow_stack_get(first_slot),
             pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut FixedObjectArray,
             signature,
-            &defaults_now,
+            pyre_object::gc_roots::shadow_stack_get(defaults_slot) as *mut FixedObjectArray,
             pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
             blindargs,
         )?;
@@ -2120,7 +2118,7 @@ impl Arguments {
         scope_w: *mut FixedObjectArray,
         fnname: &Wtf8,
         signature: &crate::gateway::Signature,
-        defaults_w: &[PyObjectRef],
+        defaults_w: *mut FixedObjectArray,
         w_kw_defs: PyObjectRef,
     ) -> Result<usize, crate::PyError> {
         match self.match_signature(w_firstarg, scope_w, signature, defaults_w, w_kw_defs, 0) {
@@ -2152,7 +2150,7 @@ impl Arguments {
         w_firstarg: PyObjectRef,
         fnname: &str,
         signature: &crate::gateway::Signature,
-        defaults_w: &[PyObjectRef],
+        defaults_w: *mut FixedObjectArray,
         w_kw_defs: PyObjectRef,
         blindargs: usize,
     ) -> Result<PyObjectRef, crate::PyError> {
@@ -3643,7 +3641,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
                 0,
             ),
@@ -3677,7 +3675,7 @@ mod tests {
             pyre_object::PY_NULL,
             scope,
             &sig,
-            &[],
+            pyre_object::object_array::prebuilt_empty_object_array(),
             pyre_object::PY_NULL,
             0,
         ) {
@@ -3702,7 +3700,7 @@ mod tests {
             pyre_object::PY_NULL,
             scope,
             &sig,
-            &[],
+            pyre_object::object_array::prebuilt_empty_object_array(),
             pyre_object::PY_NULL,
             0,
         ) {
@@ -3755,7 +3753,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
                 0usize,
             ) {
@@ -3790,7 +3788,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
                 0,
             ),
@@ -3818,7 +3816,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
                 0,
             ),
@@ -3856,7 +3854,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
                 0,
             ),
@@ -4051,7 +4049,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 scope,
                 &sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
                 0,
             ),
@@ -4307,7 +4305,7 @@ mod tests {
                 scope,
                 Wtf8::new("f"),
                 &sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
             )
             .expect("happy path should succeed");
@@ -4332,7 +4330,7 @@ mod tests {
                 scope,
                 Wtf8::new("myfn"),
                 &sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
             )
             .expect_err("too many args should TypeError");
@@ -4357,7 +4355,7 @@ mod tests {
                 scope,
                 &fnname,
                 &sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
             )
             .expect_err("too many args should TypeError");
@@ -4380,7 +4378,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 "f",
                 &named,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
                 0,
             )
@@ -4397,7 +4395,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 "f",
                 &posonly,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
                 0,
             )
@@ -4429,7 +4427,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 "f",
                 &sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
                 0,
             )
@@ -4504,15 +4502,26 @@ mod tests {
             ),
             (&[v], "c", &[], "f() missing required argument 'b' (pos 2)"),
         ] {
-            let err = crate::call::parse_builtin_signature(
+            let arguments = Arguments::with_kw(pos, &[pyre_object::w_str_new(kw)], &[v]).unwrap();
+            let defaults_w = list_from_slice(defaults).expect("defaults");
+            let err = arguments
+                ._parse(
+                    pyre_object::PY_NULL,
+                    &sig,
+                    defaults_w,
+                    pyre_object::PY_NULL,
+                    0,
+                )
+                .expect_err("the call does not bind");
+            let err = crate::call::rewrite_builtin_binding_error(
                 &sig,
                 "f",
-                pyre_object::PY_NULL,
-                &Arguments::with_kw(pos, &[pyre_object::w_str_new(kw)], &[v]).unwrap(),
-                defaults,
-                pyre_object::PY_NULL,
-            )
-            .expect_err("the call does not bind");
+                arguments.args_slice().len(),
+                arguments.keyword_names_slice().len(),
+                unsafe { crate::function::function_list_len(defaults_w) },
+                arguments.keyword_names_slice(),
+                err,
+            );
             assert_arg_err(&err, ArgErrClass::NotArgErr, msg);
         }
     }
@@ -4739,7 +4748,7 @@ mod tests {
             |arguments| match arguments._parse(
                 pyre_object::PY_NULL,
                 sig,
-                &[],
+                pyre_object::object_array::prebuilt_empty_object_array(),
                 pyre_object::PY_NULL,
                 0,
             ) {

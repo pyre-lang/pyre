@@ -2416,13 +2416,7 @@ fn parse_into_fresh_frame(
         pyre_object::gc_roots::shadow_stack_get(first_slot),
         pyre_object::gc_roots::shadow_stack_get(locals_slot) as *mut pyre_object::FixedObjectArray,
         signature,
-        // `func.defs_w` itself: `match_signature` publishes the items before it
-        // allocates.
-        unsafe {
-            (*(pyre_object::gc_roots::shadow_stack_get(defs_slot)
-                as *mut pyre_object::FixedObjectArray))
-                .as_slice()
-        },
+        pyre_object::gc_roots::shadow_stack_get(defs_slot) as *mut pyre_object::FixedObjectArray,
         pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
         0,
     ) {
@@ -3183,28 +3177,24 @@ pub(crate) fn fixed_array_items(array: PyObjectRef) -> Vec<PyObjectRef> {
     unsafe { (*(array as *const pyre_object::FixedObjectArray)).as_slice() }.to_vec()
 }
 
-/// `Arguments.parse_obj` for a builtin, with the 3.15 texts of the argument
-/// errors. `defaults_w` and `w_kw_defs` are `Function.defs_w` and `w_kw_defs`,
-/// which registration has filled (`interp2app` `_getdefaults`). A required slot
-/// is absent from them, so `_match_signature` raises `ArgErrMissing`.
+/// Rewrite a failed `Arguments::_parse` for a builtin to the 3.15 texts of
+/// the argument errors. `ndef` is `Function.defs_w` length. `npos` counts the
+/// first argument when there is one.
 ///
-/// The inputs are the caller's current words, and nothing before `_parse`
-/// collects; `_parse` roots them.
-pub fn parse_builtin_signature(
+/// The function holds no roots: before it formats a text it only reads
+/// `keyword_names_w`.
+pub(crate) fn rewrite_builtin_binding_error(
     sig: &crate::Signature,
     fname: &str,
-    w_firstarg: PyObjectRef,
-    arguments: &crate::argument::Arguments,
-    defaults_w: &[PyObjectRef],
-    w_kw_defs: PyObjectRef,
-) -> Result<PyObjectRef, crate::PyError> {
-    let npos = unsafe { (*arguments.arguments_w).len() } + usize::from(!w_firstarg.is_null());
-    let nkw = arguments.keyword_names_slice().len();
-    let ndef = defaults_w.len();
-    let roots = pyre_object::gc_roots::push_roots();
-    // Published for the error texts. `normalize` can collect while another
-    // thread runs, and `_parse` has not rooted the other inputs yet.
-    let names_slot = roots.publish(&[arguments.keyword_names_w as PyObjectRef]);
+    npos: usize,
+    nkw: usize,
+    ndef: usize,
+    keyword_names_w: &[PyObjectRef],
+    err: crate::PyError,
+) -> crate::PyError {
+    if err.arg_err == ArgErrClass::NotArgErr {
+        return err;
+    }
     // Clinic `_PyArg_UnpackKeywords` names a method by its function, not
     // `Type.function`.  All-posonly descriptors keep the qualified
     // parse_obj spelling (`dict.get() takes no keyword arguments`).
@@ -3240,53 +3230,42 @@ pub fn parse_builtin_signature(
             && (sig.posonlyargcount > skip || fname == "str")
         {
             let argword = if n == 1 { "argument" } else { "arguments" };
-            return Err(crate::PyError::type_error(format!(
+            return crate::PyError::type_error(format!(
                 "{fname} expected at most {n} {argword}, got {m}"
-            )));
+            ));
         }
         // Receiver excluded, same count `_PyArg_UnpackKeywords` reports:
         // `expandtabs(2, 3)` is "takes at most 1 argument (2 given)";
         // `expandtabs(one=1, two=2)` is "takes at most 1 keyword argument
         // (2 given)" because no positional was supplied after `self`.
         let npos_user = npos.saturating_sub(skip);
-        crate::builtins::clinic_arity(fname, npos_user, nkw, 0, n, 0)?;
-    }
-    let scope_w = match arguments._parse(w_firstarg, sig, defaults_w, w_kw_defs, 0) {
-        Ok(scope) => scope,
-        Err(err) => {
-            let names_now = fixed_array_items(roots.get(names_slot));
-            // Clinic `_PyArg_UnpackKeywords` reports the first empty required
-            // slot even when the call also passed an unknown or duplicate
-            // keyword (`traceback(None, frame, 0, spam=1)`).
-            if matches!(
-                err.arg_err,
-                ArgErrClass::UnknownKwds | ArgErrClass::MultipleValues
-            ) && let Some(msg) =
-                clinic_first_unfilled_required(sig, fname, npos, ndef, &names_now)
-            {
-                return Err(crate::PyError::type_error(msg));
-            }
-            if matches!(
-                err.arg_err,
-                ArgErrClass::TooMany | ArgErrClass::TooManyMethod
-            ) && sig.num_argnames() == sig.posonlyargcount
-                && !sig.has_vararg()
-                && (sig.num_kwonlyargnames() > 0 || sig.has_kwarg())
-            {
-                let skip =
-                    usize::from(signature_cls_constructor(sig) || signature_method_self(sig));
-                if sig.num_argnames() <= skip {
-                    return Err(crate::PyError::type_error(format!(
-                        "{fname}() takes no positional arguments"
-                    )));
-                }
-            }
-            return Err(rewrite_builtin_keyword_error(
-                sig, fname, npos, ndef, &names_now, err,
-            ));
+        if let Err(e) = crate::builtins::clinic_arity(fname, npos_user, nkw, 0, n, 0) {
+            return e;
         }
-    };
-    Ok(scope_w)
+    }
+    // Clinic `_PyArg_UnpackKeywords` reports the first empty required
+    // slot even when the call also passed an unknown or duplicate
+    // keyword (`traceback(None, frame, 0, spam=1)`).
+    if matches!(
+        err.arg_err,
+        ArgErrClass::UnknownKwds | ArgErrClass::MultipleValues
+    ) && let Some(msg) = clinic_first_unfilled_required(sig, fname, npos, ndef, keyword_names_w)
+    {
+        return crate::PyError::type_error(msg);
+    }
+    if matches!(
+        err.arg_err,
+        ArgErrClass::TooMany | ArgErrClass::TooManyMethod
+    ) && sig.num_argnames() == sig.posonlyargcount
+        && !sig.has_vararg()
+        && (sig.num_kwonlyargnames() > 0 || sig.has_kwarg())
+    {
+        let skip = usize::from(signature_cls_constructor(sig) || signature_method_self(sig));
+        if sig.num_argnames() <= skip {
+            return crate::PyError::type_error(format!("{fname}() takes no positional arguments"));
+        }
+    }
+    rewrite_builtin_keyword_error(sig, fname, npos, ndef, keyword_names_w, err)
 }
 
 /// True when a caller may pass a keyword that names a parameter
@@ -5369,7 +5348,7 @@ mod parse_into_scope_tests {
             scope,
             &fnname,
             signature,
-            &[],
+            pyre_object::object_array::prebuilt_empty_object_array(),
             w_kw_defs,
         )
     }

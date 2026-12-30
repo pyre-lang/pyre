@@ -8690,7 +8690,6 @@ fn set_descr_init_from_peel(
         None => (0, 0, 0),
     };
     let signature = crate::gateway::Signature::new(vec!["self", "iterable"], None, None, 0, 2);
-    let defaults = [pyre_object::PY_NULL];
     let scope_w = crate::argument::alloc_scope_array(signature.scope_length())?;
     let scope_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(scope_w as PyObjectRef);
@@ -8708,12 +8707,13 @@ fn set_descr_init_from_peel(
         &keyword_names_w,
         &keywords_w
     )?);
+    let defaults = crate::argument::list_from_slice(&[pyre_object::PY_NULL])?;
     arguments.parse_into_scope(
         pyre_object::gc_roots::shadow_stack_get(set_obj_slot),
         pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
         Wtf8::new("set.__init__"),
         &signature,
-        &defaults,
+        defaults,
         pyre_object::PY_NULL,
     )?;
     let iterable_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -8755,7 +8755,6 @@ fn set_descr_init_bind(
     let n_pos = args.args_slice().len();
     pyre_object::gc_roots::normalize_roots(set_obj_slot, 1 + n_names + n_values + n_pos);
     let signature = crate::gateway::Signature::new(vec!["self", "iterable"], None, None, 0, 2);
-    let defaults = [pyre_object::PY_NULL];
     let scope_w = crate::argument::alloc_scope_array(signature.scope_length())?;
     let scope_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(scope_w as PyObjectRef);
@@ -8773,12 +8772,13 @@ fn set_descr_init_bind(
         &keyword_names_w,
         &keywords_w
     )?);
+    let defaults = crate::argument::list_from_slice(&[pyre_object::PY_NULL])?;
     arguments.parse_into_scope(
         pyre_object::gc_roots::shadow_stack_get(set_obj_slot),
         pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
         Wtf8::new("set.__init__"),
         &signature,
-        &defaults,
+        defaults,
         pyre_object::PY_NULL,
     )?;
     let iterable_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -38038,6 +38038,7 @@ fn itertools_constructor_scope_from_args_kwonly(
     )?);
     let mut defaults_w = vec![PY_NULL; positional_default_count];
     pyre_object::gc_roots::shadow_stack_copy_range(defaults_base, &mut defaults_w);
+    let defaults_w = crate::argument::list_from_slice(&defaults_w)?;
     let w_kw_defs = match kw_defs_slot {
         Some(slot) => pyre_object::gc_roots::shadow_stack_get(slot),
         None => PY_NULL,
@@ -38047,7 +38048,7 @@ fn itertools_constructor_scope_from_args_kwonly(
         pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
         Wtf8::new(fn_name),
         &signature,
-        &defaults_w,
+        defaults_w,
         w_kw_defs,
     )?;
     Ok((
@@ -38132,6 +38133,7 @@ fn itertools_constructor_scope_kwonly(
     )?);
     let mut defaults_w = vec![PY_NULL; positional_default_count];
     pyre_object::gc_roots::shadow_stack_copy_range(defaults_base, &mut defaults_w);
+    let defaults_w = crate::argument::list_from_slice(&defaults_w)?;
     let w_kw_defs = match kw_defs_slot {
         Some(slot) => pyre_object::gc_roots::shadow_stack_get(slot),
         None => PY_NULL,
@@ -38141,7 +38143,7 @@ fn itertools_constructor_scope_kwonly(
         pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
         Wtf8::new(fn_name),
         &signature,
-        &defaults_w,
+        defaults_w,
         w_kw_defs,
     )?;
     Ok((

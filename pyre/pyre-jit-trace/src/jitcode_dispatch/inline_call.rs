@@ -7389,7 +7389,7 @@ fn builtin_call_kw_bind_signature(
         return None;
     }
     let nparams = sig.argnames.len();
-    // `parse_builtin_signature` appends packed `*args` / `**kwargs` slots
+    // `Arguments::_parse` appends packed `*args` / `**kwargs` slots
     // after the named ones; this permutation builds only the named slots.
     if nparams == 0 || sig.varargname.is_some() || sig.kwargname.is_some() {
         return None;
@@ -8525,10 +8525,11 @@ fn call_kw_guard_defaults_len<Sym: WalkSym>(
     walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardTrue, &[same_len])
 }
 
-/// Recorded boxes for every element of `defs_w`, whose field read is
-/// `defaults_op`. `function.py` `defs_w?[*]`: the items are immutable
-/// once the list is the one the quasi-immutable marker pinned. Same
-/// reads the positional inline path uses (`trace_items_block_getitem_value_pure`).
+/// Record the read of every element of `defs_w`, whose field read is
+/// `defaults_op`, and return `defaults_op`, or None for a null list.
+/// `function.py` `defs_w?[*]`: the items are immutable once the list is the
+/// one the quasi-immutable marker pinned. Same reads the positional inline
+/// path uses (`trace_items_block_getitem_value_pure`).
 ///
 /// `defaults_op` is the `GcArray(OBJECTPTR)` itself (`Function.defs_w`);
 /// `_match_signature` indexes `defaults_w` as that array.
@@ -8538,7 +8539,7 @@ fn call_kw_recorded_default_items<Sym: WalkSym>(
     defaults_op: OpRef,
     defs_obj: pyre_object::PyObjectRef,
     defaults_w: &[pyre_object::PyObjectRef],
-) -> Result<Option<(Option<OpRef>, Vec<(OpRef, ConcreteValue)>)>, DispatchError> {
+) -> Result<Option<OpRef>, DispatchError> {
     let ndef = defaults_w.len();
     let _roots = pyre_object::gc_roots::push_roots();
     let mut live = Vec::with_capacity(1 + ndef);
@@ -8553,14 +8554,10 @@ fn call_kw_recorded_default_items<Sym: WalkSym>(
     // recorded (`function.py` `Function._immutable_fields_` `defs_w?[*]`).
     if defs_obj.is_null() {
         walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardIsnull, &[defaults_op])?;
-        return Ok(Some((None, Vec::new())));
+        return Ok(None);
     }
     walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardNonnull, &[defaults_op])?;
     call_kw_guard_defaults_len(ctx, op_pc, defaults_op, ndef)?;
-    if ndef == 0 {
-        return Ok(Some((Some(defaults_op), Vec::new())));
-    }
-    let mut items = Vec::with_capacity(ndef);
     for i in 0..ndef {
         let index = ctx.trace_ctx.const_int(i as i64);
         let item =
@@ -8568,13 +8565,8 @@ fn call_kw_recorded_default_items<Sym: WalkSym>(
         let value = _roots.get(base + 1 + i);
         ctx.trace_ctx
             .try_set_opref_concrete(item, majit_ir::Value::Ref(majit_ir::GcRef(value as usize)));
-        items.push((item, ConcreteValue::Ref(value)));
     }
-    // A later item's read can minor-collect after an earlier one was copied.
-    for (i, (_, concrete)) in items.iter_mut().enumerate() {
-        *concrete = ConcreteValue::Ref(_roots.get(base + 1 + i));
-    }
-    Ok(Some((Some(defaults_op), items)))
+    Ok(Some(defaults_op))
 }
 
 /// Seed heapcache GETFIELD of the `const_ref` `Arguments` box so the
@@ -9778,18 +9770,9 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     for i in 0..ndef {
         defaults_w[i] = pyre_object::gc_roots::shadow_stack_get(pre_base + defaults_off + i);
     }
-    let Some((items_block_op, default_items)) =
-        call_kw_recorded_default_items(ctx, op.pc, defaults_tuple_op, defs_now, &defaults_w)?
-    else {
-        cut_declined_subwalk(ctx, saved_pos);
-        return Ok(None);
-    };
+    let items_block_op =
+        call_kw_recorded_default_items(ctx, op.pc, defaults_tuple_op, defs_now, &defaults_w)?;
     let defs_now = reload_defs_now();
-    let item_ops: Vec<OpRef> = default_items.iter().map(|(item, _)| *item).collect();
-    let item_concretes: Vec<ConcreteValue> = default_items
-        .iter()
-        .map(|(_, concrete)| *concrete)
-        .collect();
     let (defaults_op, defaults_concrete) = if let Some(block_op) = items_block_op {
         ctx.trace_ctx.try_set_opref_concrete(
             block_op,
@@ -9797,11 +9780,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         );
         (block_op, ConcreteValue::Ref(defs_now))
     } else {
-        let (args_op, slot) = emit_wrapper_args_array(ctx, op.pc, &item_ops, &item_concretes)?;
-        let concrete = slot.map_or(ConcreteValue::Null, |s| {
-            ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(s))
-        });
-        (args_op, concrete)
+        (defaults_tuple_op, ConcreteValue::Null)
     };
     if ndef > 0 && matches!(defaults_concrete, ConcreteValue::Null) {
         cut_declined_subwalk(ctx, saved_pos);
@@ -12278,17 +12257,9 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
     for i in 0..ndef {
         defaults_w[i] = pyre_object::gc_roots::shadow_stack_get(defaults_base + i);
     }
-    let Some((items_block_op, default_items)) =
-        call_kw_recorded_default_items(ctx, op.pc, defaults_tuple_op, defs_now, &defaults_w)?
-    else {
-        return cut_decline(ctx, "funcrun_obj default items declined");
-    };
+    let items_block_op =
+        call_kw_recorded_default_items(ctx, op.pc, defaults_tuple_op, defs_now, &defaults_w)?;
     let defs_now = reload_defs_now();
-    let item_ops: Vec<OpRef> = default_items.iter().map(|(item, _)| *item).collect();
-    let item_concretes: Vec<ConcreteValue> = default_items
-        .iter()
-        .map(|(_, concrete)| *concrete)
-        .collect();
     let (defaults_op, defaults_concrete) = if let Some(block_op) = items_block_op {
         ctx.trace_ctx.try_set_opref_concrete(
             block_op,
@@ -12296,11 +12267,7 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
         );
         (block_op, ConcreteValue::Ref(defs_now))
     } else {
-        let (args_op, slot) = emit_wrapper_args_array(ctx, op.pc, &item_ops, &item_concretes)?;
-        let concrete = slot.map_or(ConcreteValue::Null, |s| {
-            ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(s))
-        });
-        (args_op, concrete)
+        (defaults_tuple_op, ConcreteValue::Null)
     };
     if ndef > 0 && matches!(defaults_concrete, ConcreteValue::Null) {
         return cut_decline(ctx, "funcrun_obj empty defaults concrete");

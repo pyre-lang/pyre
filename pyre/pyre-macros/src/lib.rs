@@ -161,7 +161,7 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
     reject_duplicate_param_names(&param_names, user_name.span())?;
 
     // Keyword calls bind through the registered `Signature` before this
-    // wrapper runs (`call::parse_builtin_signature` / `parse_obj`).  PY_NULL
+    // wrapper runs (`Arguments::_parse` / `parse_obj`).  PY_NULL
     // is never a real argument, so the leading non-null run is the true
     // positional count on both the keyword-bound and the raw positional path.
     // Skipped for varargs fns — `&[PyObjectRef]` consumes the whole slice.
@@ -1329,7 +1329,7 @@ fn unwrap_arg(
     // gets no missing-argument guard.
     let is_optional = option_inner(ty).is_some();
     let expr = match default {
-        // `parse_builtin_signature` pads `args` to the parameter count
+        // `Arguments::_parse` pads `args` to the parameter count
         // with PY_NULL, so the default only applies when the slot is both
         // present and non-null.
         Some(default) => quote! {
@@ -4202,7 +4202,7 @@ fn expand_pyre_methods(
                 quote! {
                     // Every `#[pyre_methods]` shim registers with a
                     // `Signature` (see `method_sig` below), so the call path
-                    // (`call::parse_builtin_signature`) has already resolved
+                    // (`Arguments::_parse`) has already resolved
                     // keywords into positional PY_NULL-padded slots before the
                     // wrapper runs.  PY_NULL is never a real argument, so the
                     // leading non-null run is the true positional count on both
@@ -4226,7 +4226,7 @@ fn expand_pyre_methods(
             if has_varargs || is_property || has_keyword_slots {
                 // See `expand_pyre_function`: once a slot can be filled by
                 // keyword, the resolved scope no longer distinguishes it from
-                // a positional one, and `parse_builtin_signature` has already
+                // a positional one, and `Arguments::_parse` has already
                 // applied the bound.
                 quote! {}
             } else {

@@ -7932,12 +7932,12 @@ pub fn dict_init_or_update_args(
     let _roots = pyre_object::gc_roots::push_roots();
     let (self_slot, args) = crate::root_arguments!(self_, args);
     let signature = dict_init_signature();
-    let defaults_w = [pyre_object::PY_NULL];
+    let defaults_w = crate::argument::list_from_slice(&[pyre_object::PY_NULL])?;
     let scope = args.parse_obj(
         pyre_object::PY_NULL,
         name,
         &signature,
-        &defaults_w,
+        defaults_w,
         pyre_object::PY_NULL,
         0,
     )?;
