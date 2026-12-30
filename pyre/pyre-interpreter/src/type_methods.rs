@@ -1177,7 +1177,7 @@ pub fn descr_insert(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
     unsafe {
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         let w_item = pyre_object::gc_roots::shadow_stack_get(base + 2);
-        if pyre_object::gil_ready::gil_ready_word() != 0 {
+        if pyre_object::gil_ready::gil_disabled_word() != 0 {
             pyre_object::listobject::w_list_insert_locked(obj, index, w_item);
         } else {
             pyre_object::listobject::w_list_insert(obj, index, w_item);
@@ -1282,7 +1282,7 @@ pub fn descr_reverse(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     require_list_receiver(args, "reverse", true)?;
     arity_no_args(args, "reverse")?;
     unsafe {
-        if pyre_object::gil_ready::gil_ready_word() != 0 {
+        if pyre_object::gil_ready::gil_disabled_word() != 0 {
             pyre_object::listobject::w_list_reverse_locked(args[0]);
         } else {
             pyre_object::listobject::w_list_reverse(args[0]);
