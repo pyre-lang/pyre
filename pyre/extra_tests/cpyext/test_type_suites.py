@@ -47,4 +47,13 @@ for base, want in (
            (bool(cls.__flags__ & 1 << 5), bool(cls.__flags__ & 1 << 6)), flags)
         eq('tp_flags of %r' % cls, m.pattern_flags(cls), flags)
 
+# `am_send` is the one entry a suite does not take from the base.
+for cls, want in (
+    (m.Awaited, (True, True)),
+    (m.AwaitedOwn, (True, False)),
+    (m.derive((m.Awaited,)), (True, False)),
+    (type('Child', (m.Awaited,), {}), (True, False)),
+):
+    eq('async suite of %r' % cls, m.async_suite(cls), want)
+
 print('cpyext-type-suites-ok')

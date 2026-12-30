@@ -1757,7 +1757,10 @@ pub unsafe fn builtin_code_set_new_self(obj: PyObjectRef, w_type: PyObjectRef) {
 ///
 /// Looked inside like `check_user_subclass`: the answer folds on the trace,
 /// and only the refusal is an opaque call.
-fn tp_new_wrapper_check(new_self: PyObjectRef, cls: PyObjectRef) -> Result<(), crate::PyError> {
+pub(crate) fn tp_new_wrapper_check(
+    new_self: PyObjectRef,
+    cls: PyObjectRef,
+) -> Result<(), crate::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let self_slot = roots.pin_roots(&[new_self, cls]);
     let cls_slot = self_slot + 1;

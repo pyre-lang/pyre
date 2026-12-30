@@ -4758,10 +4758,13 @@ fn tp_new_wrapper_type(w_newdescr: PyObjectRef) -> PyObjectRef {
     if !w_func.is_null() && unsafe { pyre_object::function::is_exact_staticmethod(w_func) } {
         w_func = unsafe { pyre_object::function::w_staticmethod_get_func(w_func) };
     }
-    if w_func.is_null() || !unsafe { crate::is_function(w_func) } {
+    if w_func.is_null() {
         return pyre_object::PY_NULL;
     }
-    function_new_self(w_func)
+    if unsafe { crate::is_function(w_func) } {
+        return function_new_self(w_func);
+    }
+    c_function_new_self(w_func)
 }
 
 /// Elidable: `w_new_self` is stamped once, when the defining type is built.
@@ -4769,6 +4772,26 @@ fn tp_new_wrapper_type(w_newdescr: PyObjectRef) -> PyObjectRef {
 #[majit_macros::elidable]
 fn function_new_self(w_func: PyObjectRef) -> PyObjectRef {
     unsafe { (*(w_func as *const crate::function::Function)).w_new_self }
+}
+
+/// [`function_new_self`] for the `__new__` of a C type.
+#[cfg(all(
+    feature = "cpyext",
+    not(feature = "sandbox"),
+    any(target_os = "macos", target_os = "linux")
+))]
+fn c_function_new_self(w_func: PyObjectRef) -> PyObjectRef {
+    crate::cpyext::typeobject::tp_new_wrapper_self(w_func)
+}
+
+/// A build without the C API has no other builtin `__new__`.
+#[cfg(not(all(
+    feature = "cpyext",
+    not(feature = "sandbox"),
+    any(target_os = "macos", target_os = "linux")
+)))]
+fn c_function_new_self(_w_func: PyObjectRef) -> PyObjectRef {
+    pyre_object::PY_NULL
 }
 
 /// The nearest class on the `__base__` chain of `w_type` whose `tp_new` is not
