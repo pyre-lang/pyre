@@ -1,3 +1,4 @@
+# pyre-check: pypy-diverges[ModuleNotFoundError]: calls _suggestions, an extension module that PyPy does not have
 # CPython-suite gap: `test_traceback` calls `_generate_suggestions` too rarely
 # for a collection to fall inside the call.
 # parity-tests reason: copying the candidates allocates an array, and that
