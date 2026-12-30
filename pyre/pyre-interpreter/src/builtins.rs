@@ -9124,13 +9124,15 @@ fn os_error_init_error(
         w_filename,
         w_filename2,
     ]);
+    // `W_BaseException.descr_init` comes first; the lists built below replace
+    // `args_w`.
+    unsafe {
+        interp_exceptions::w_exception_set_args(
+            roots.get(base),
+            roots.get(base + 1) as *mut pyre_object::FixedObjectArray,
+        );
+    }
     if roots.get(base + 2).is_null() {
-        unsafe {
-            interp_exceptions::w_exception_set_args(
-                roots.get(base),
-                roots.get(base + 1) as *mut pyre_object::FixedObjectArray,
-            );
-        }
         return Ok(());
     }
     unsafe {
@@ -9184,10 +9186,9 @@ fn os_error_init_error(
         let w_errno = roots.get(base + 2);
         let first = unsafe { (*args_w).as_slice()[0] };
         if std::ptr::eq(w_errno, first) {
-            args_w
-        } else {
-            os_error_args_with_errno(w_errno, args_w)
+            return Ok(());
         }
+        os_error_args_with_errno(w_errno, args_w)
     };
     if args_list.is_null() {
         return Err(crate::runtime_ops::fetch_memory_error());
@@ -9708,7 +9709,6 @@ fn os_error_type_use_init(w_type: PyObjectRef) -> bool {
 /// `_PyArg_NoKeywords(type_name, kwds)` message — `OSError` and its family
 /// take only positional arguments.
 #[cold]
-#[majit_macros::dont_look_inside]
 fn os_error_no_keywords_error(w_type: Option<PyObjectRef>) -> crate::PyError {
     let type_name = match w_type {
         Some(t) => unsafe { pyre_object::w_type_get_name(t) }.to_string(),
