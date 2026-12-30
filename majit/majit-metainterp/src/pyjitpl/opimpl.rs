@@ -6036,7 +6036,7 @@ where
                 Some((JitArgKind::Float, _)) => b'f',
                 None => b'v',
             };
-            ctx.push_inline_frame((sub_idx, caller.pc), u32::MAX);
+            ctx.push_inline_frame((sub_idx, caller.pc));
         }
         self.frames.push(sub_frame);
         TraceAction::Continue
