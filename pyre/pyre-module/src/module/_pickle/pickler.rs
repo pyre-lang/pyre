@@ -1,7 +1,5 @@
 //! `_pickle.Pickler` — `interp_pickle.py W_Pickler` (atom + container subset).
 
-use std::collections::HashMap;
-
 use majit_rlib::rbigint::RBigInt as BigInt;
 use pyre_object::PyObjectRef;
 
@@ -22,42 +20,19 @@ struct RunningGuard {
 impl Drop for RunningGuard {
     fn drop(&mut self) {
         let current = pyre_object::gc_roots::shadow_stack_get(self.self_slot);
-        unsafe { (*(current as *mut W_Pickler)).running = false };
+        unsafe {
+            let pickler = &mut *(current as *mut W_Pickler);
+            pickler.running = false;
+            // `_pickle.c dump` clears both on every exit. A null store needs no barrier.
+            pickler.pers_func = pyre_object::PY_NULL;
+            pickler.w_reducer_override = pyre_object::PY_NULL;
+        };
     }
 }
 
 #[inline]
 fn cur_pickler(slot: usize) -> &'static mut W_Pickler {
     unsafe { &mut *(pyre_object::gc_roots::shadow_stack_get(slot) as *mut W_Pickler) }
-}
-
-/// A reference kept for the duration of `pickle_core`. Movable values
-/// live in a shadow-stack slot and are re-read on every access so relocation
-/// is observed; `PY_NULL` and immovable singletons can be held verbatim.
-struct PinnedRef {
-    slot: Option<usize>,
-    immovable: PyObjectRef,
-}
-
-impl PinnedRef {
-    fn new(value: PyObjectRef, movable: bool) -> Self {
-        let slot = if movable {
-            let _ = pyre_object::gc_roots::pin_root(value);
-            Some(pyre_object::gc_roots::shadow_stack_len() - 1)
-        } else {
-            None
-        };
-        Self {
-            slot,
-            immovable: value,
-        }
-    }
-
-    fn get(&self) -> PyObjectRef {
-        self.slot.map_or(self.immovable, |slot| {
-            pyre_object::gc_roots::shadow_stack_get(slot)
-        })
-    }
 }
 
 /// Old-to-young / incremental-mark write barrier for a store into the
@@ -115,38 +90,21 @@ pub struct W_Pickler {
     /// `persistent_id` callable set on the instance, or `PY_NULL` when unset
     /// (a subclass may instead override the `persistent_id` method).
     w_pers_func: PyObjectRef,
+    /// `interp_pickle.py W_Pickler.pers_func`: the `persistent_id` hook of the
+    /// running `dump`; `PY_NULL` when there is none.
+    pers_func: PyObjectRef,
+    /// `interp_pickle.py W_Pickler.w_reducer_override`: the hook of the
+    /// running `dump`; `PY_NULL` when there is none.
+    w_reducer_override: PyObjectRef,
+    /// Depth of nested containers in fast mode (`_pickle.c PicklerObject.fast_nesting`).
+    fast_nesting: i64,
+    /// Containers being saved past `FAST_NESTING_LIMIT` (`_pickle.c
+    /// PicklerObject.fast_memo`), an identity-keyed table like `memo`;
+    /// `PY_NULL` until needed.
+    fast_memo: PyObjectRef,
     /// CPython `_pickle.c:648` `running`: guards `__init__` and `dump`
     /// against re-entering the same pickler from a reducer or stream method.
     running: bool,
-}
-
-/// Per-`dump` pickling context. The pickler's `memo` / `str_memo` /
-/// `bytes_memo` tables are the memo (`interp_pickle.py W_Pickler`); this
-/// context holds the pinned pickler slot, the dump-time hooks, and the
-/// fast-mode cycle guard.
-struct PickleCtx {
-    proto: i64,
-    /// Apply the `_compat_pickle` py3→py2 name remap at protocol < 3.
-    fix_imports: bool,
-    /// Shadow-stack slot of the pickler.
-    pickler_slot: usize,
-    /// `persistent_id` callable resolved off the pickler (subclass override
-    /// or set attribute), or `PY_NULL` when not defined.
-    pers_func: PinnedRef,
-    /// `buffer_callback` for proto-5 out-of-band buffers, or `None`/`PY_NULL`.
-    buffer_callback: PinnedRef,
-    /// Nested-container depth, for the fast-mode cyclic guard.
-    fast_nesting: i64,
-    /// `gc_id` → shadow-stack slots of the containers on the active
-    /// save path sharing that hash, populated only past `FAST_NESTING_LIMIT`.
-    /// A repeat — resolved by pointer identity against the pinned ancestors,
-    /// like `memo_get`, since a shared hash is not move-stable-unique — means a
-    /// cycle, so fast mode raises `ValueError` instead of recursing into a
-    /// stack overflow.
-    fast_memo: HashMap<usize, Vec<usize>>,
-    /// `reducer_override` callable (a subclass hook) consulted for every
-    /// object, or `PY_NULL` when not defined.
-    reducer_override: PinnedRef,
 }
 
 /// `interp_pickle.py W_Pickler.memo`.
@@ -233,6 +191,10 @@ fn allocate_pickler(w_subtype: PyObjectRef) -> Result<PyObjectRef, PyError> {
             fast: 0,
             w_dispatch_table: pyre_object::PY_NULL,
             w_pers_func: pyre_object::PY_NULL,
+            pers_func: pyre_object::PY_NULL,
+            w_reducer_override: pyre_object::PY_NULL,
+            fast_nesting: 0,
+            fast_memo: pyre_object::PY_NULL,
             running: false,
         },
         w_subtype,
@@ -325,69 +287,45 @@ pub(super) fn dump_to(
     pickle_core(
         pyre_object::gc_roots::shadow_stack_get(obj_slot),
         pickler_slot,
-        pyre_object::PY_NULL,
-        pyre_object::PY_NULL,
     )
 }
 
-#[pyre_macros::gc_roots]
-impl PickleCtx {
-    fn bin(&self) -> bool {
-        cur_pickler(self.pickler_slot).bin != 0
-    }
+fn bin(pickler_slot: usize) -> bool {
+    cur_pickler(pickler_slot).bin != 0
+}
 
-    fn fast(&self) -> bool {
-        cur_pickler(self.pickler_slot).fast != 0
-    }
+fn fast(pickler_slot: usize) -> bool {
+    cur_pickler(pickler_slot).fast != 0
+}
 
-    /// The table is read for each object that needs a reducer; an explicit
-    /// None is honoured, subscripting it raises TypeError.
-    fn dispatch_table(&self) -> PyObjectRef {
-        let w_table = cur_pickler(self.pickler_slot).w_dispatch_table;
-        if !w_table.is_null() {
-            return w_table;
-        }
-        copyreg_dispatch_table()
+/// The table is read for each object that needs a reducer; an explicit
+/// None is honoured, subscripting it raises TypeError.
+fn dispatch_table(pickler_slot: usize) -> PyObjectRef {
+    let w_table = cur_pickler(pickler_slot).w_dispatch_table;
+    if !w_table.is_null() {
+        return w_table;
     }
+    copyreg_dispatch_table()
+}
 
-    /// `interp_pickle.py W_Pickler.save`'s value-based memo lookup, which
-    /// precedes the identity memo.
-    fn value_memo_get(&self, w_obj: PyObjectRef) -> Option<i64> {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let _ = pyre_object::gc_roots::pin_root(w_obj);
-        let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-        unsafe {
-            if pyre_object::is_exact_type(w_obj, &pyre_object::STR_TYPE) {
-                str_memo_table(self.pickler_slot).getitem(
-                    &pyre_object::dictmultiobject::UnicodeKey(
-                        pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    ),
-                )
-            } else if pyre_object::is_exact_type(w_obj, &pyre_object::bytesobject::BYTES_TYPE) {
-                bytes_memo_table(self.pickler_slot).getitem(
-                    &pyre_object::dictmultiobject::BytesKey(
-                        pyre_object::bytesobject::w_bytes_block(
-                            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                        ) as *mut _,
-                    ),
-                )
-            } else {
-                None
-            }
-        }
-    }
-
-    fn memo_get(&self, w_obj: PyObjectRef) -> Option<i64> {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let _ = pyre_object::gc_roots::pin_root(w_obj);
-        let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        unsafe {
-            memo_table(self.pickler_slot).getitem(&pyre_object::identitydict::IdentityKey(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+/// `interp_pickle.py W_Pickler.save`'s value-based memo lookup, which
+/// precedes the identity memo.
+fn value_memo_get(pickler_slot: usize, w_obj: PyObjectRef) -> Option<i64> {
+    unsafe {
+        if pyre_object::is_exact_type(w_obj, &pyre_object::STR_TYPE) {
+            str_memo_table(pickler_slot).getitem(&pyre_object::dictmultiobject::UnicodeKey(w_obj))
+        } else if pyre_object::is_exact_type(w_obj, &pyre_object::bytesobject::BYTES_TYPE) {
+            bytes_memo_table(pickler_slot).getitem(&pyre_object::dictmultiobject::BytesKey(
+                pyre_object::bytesobject::w_bytes_block(w_obj) as *mut _,
             ))
+        } else {
+            None
         }
     }
+}
+
+fn memo_get(pickler_slot: usize, w_obj: PyObjectRef) -> Option<i64> {
+    unsafe { memo_table(pickler_slot).getitem(&pyre_object::identitydict::IdentityKey(w_obj)) }
 }
 
 /// `pickle.py:_T` — the display name used by the pickler's PEP 678 notes.
@@ -542,6 +480,12 @@ impl Framer {
         self.current_frame = Some(Vec::new());
     }
 
+    fn frame_is_full(&self) -> bool {
+        self.current_frame
+            .as_ref()
+            .is_some_and(|f| f.len() >= FRAME_SIZE_TARGET)
+    }
+
     /// Write the buffered `pending` bytes to the file in a single `write`. A
     /// no-op when there is no file (`dumps`) or nothing is pending. The file is
     /// re-read from its pin because `write` (arbitrary Python) can relocate it.
@@ -586,10 +530,7 @@ impl Framer {
     /// has reached the target size (or `force`), then flush `pending` to the
     /// file. Only ever called at a `save` boundary or `end_framing`.
     fn commit_frame(&mut self, force: bool) -> Result<(), PyError> {
-        let commit = match &self.current_frame {
-            Some(f) => f.len() >= FRAME_SIZE_TARGET || force,
-            None => false,
-        };
+        let commit = self.frame_is_full() || (force && self.current_frame.is_some());
         if !commit {
             return Ok(());
         }
@@ -798,7 +739,7 @@ impl W_Pickler {
         // `reducer_override = None` is kept as the
         // hook: `dump` then calls `None(obj)` and raises `TypeError`, matching
         // `_pickle` (only deleting/leaving it unset disables the hook).
-        // Each resolved hook is pinned before the next lookup.
+        // Each resolved hook is stored on the pickler before the next lookup.
         // [3.15-spec] the base type has the method, so an AttributeError is the
         // getter's own and propagates; the base method of this pickler is dropped
         // here, so `save` does not call it for every object <->
@@ -823,22 +764,19 @@ impl W_Pickler {
         } else {
             pers_func
         };
-        let _ = pyre_object::gc_roots::pin_root(pers_func);
-        let pers_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let current = cur_pickler(self_slot);
+        current.pers_func = pers_func;
+        pickler_write_barrier(current as *mut W_Pickler as PyObjectRef);
         let reducer_override = pyre_interpreter::baseobjspace::findattr_result(
             pyre_object::gc_roots::shadow_stack_get(self_slot),
             "reducer_override",
         )?
         .unwrap_or(pyre_object::PY_NULL);
-        let _ = pyre_object::gc_roots::pin_root(reducer_override);
-        let reducer_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let current = cur_pickler(self_slot);
+        current.w_reducer_override = reducer_override;
+        pickler_write_barrier(current as *mut W_Pickler as PyObjectRef);
 
-        pickle_core(
-            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            self_slot,
-            pyre_object::gc_roots::shadow_stack_get(pers_slot),
-            pyre_object::gc_roots::shadow_stack_get(reducer_slot),
-        )?;
+        pickle_core(pyre_object::gc_roots::shadow_stack_get(obj_slot), self_slot)?;
         Ok(())
     }
 
@@ -1255,25 +1193,12 @@ pub(crate) fn normalize_protocol(w_protocol: PyObjectRef) -> Result<i64, PyError
 /// otherwise frames are streamed to `file.write` and `None` is returned.
 /// PROTO is written before framing begins; STOP is written while framing is
 /// active.
-fn pickle_core(
-    w_obj: PyObjectRef,
-    pickler_slot: usize,
-    pers_func: PyObjectRef,
-    reducer_override: PyObjectRef,
-) -> Result<PyObjectRef, PyError> {
+fn pickle_core(w_obj: PyObjectRef, pickler_slot: usize) -> Result<PyObjectRef, PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
-    let pers_func = PinnedRef::new(pers_func, !pers_func.is_null());
-    let reducer_override = PinnedRef::new(reducer_override, !reducer_override.is_null());
     let proto = cur_pickler(pickler_slot).proto;
     let framing = cur_pickler(pickler_slot).framing;
-    let fix_imports = cur_pickler(pickler_slot).fix_imports;
-    let buffer_callback = cur_pickler(pickler_slot).buffer_callback;
-    let buffer_callback = PinnedRef::new(
-        buffer_callback,
-        !buffer_callback.is_null() && !unsafe { pyre_object::is_none(buffer_callback) },
-    );
     let w_write = cur_pickler(pickler_slot).w_write;
     let (file_slot, write_slot) = if w_write.is_null() {
         (None, None)
@@ -1285,16 +1210,8 @@ fn pickle_core(
         (Some(file_slot), Some(write_slot))
     };
 
-    let mut ctx = PickleCtx {
-        proto,
-        fix_imports,
-        pickler_slot,
-        pers_func,
-        buffer_callback,
-        fast_nesting: 0,
-        fast_memo: HashMap::new(),
-        reducer_override,
-    };
+    cur_pickler(pickler_slot).fast_nesting = 0;
+    cur_pickler(pickler_slot).fast_memo = pyre_object::PY_NULL;
     let mut fr = Framer::new(file_slot, write_slot);
     if proto >= 2 {
         fr.push(op::PROTO);
@@ -1304,7 +1221,7 @@ fn pickle_core(
         fr.start_framing();
     }
     save(
-        &mut ctx,
+        pickler_slot,
         &mut fr,
         pyre_object::gc_roots::shadow_stack_get(obj_slot),
     )?;
@@ -1330,27 +1247,32 @@ const FAST_NESTING_LIMIT: i64 = 50;
 /// / `save_set`) call this, so a reducer that re-enters the same custom object
 /// keeps the normal recursion behaviour (a `RecursionError`) rather than being
 /// misreported as a fast-mode container cycle. `obj_slot` is the container's
-/// pinned shadow-stack slot; a shared `gc_id` is disambiguated by
-/// pointer identity against the pinned ancestors, like `memo_get`. Returns the
-/// bucket key to hand back to `fast_save_leave`, or `None` when nothing was
-/// tracked.
-fn fast_save_enter(ctx: &mut PickleCtx, obj_slot: usize) -> Result<Option<usize>, PyError> {
-    if !ctx.fast() {
-        return Ok(None);
+/// pinned shadow-stack slot. Returns true when the container was entered in
+/// the identity table, so `fast_save_leave` can drop it.
+fn fast_save_enter(pickler_slot: usize, obj_slot: usize) -> Result<bool, PyError> {
+    if !fast(pickler_slot) {
+        return Ok(false);
     }
-    ctx.fast_nesting += 1;
-    if ctx.fast_nesting < FAST_NESTING_LIMIT {
-        return Ok(None);
+    cur_pickler(pickler_slot).fast_nesting += 1;
+    if cur_pickler(pickler_slot).fast_nesting < FAST_NESTING_LIMIT {
+        return Ok(false);
     }
-    let h = pyre_object::gc_hook::gc_id(pyre_object::gc_roots::shadow_stack_get(obj_slot) as usize);
-    let is_cycle = ctx.fast_memo.get(&h).is_some_and(|slots| {
-        slots.iter().any(|&anc| {
-            pyre_object::gc_roots::shadow_stack_get(anc)
-                == pyre_object::gc_roots::shadow_stack_get(obj_slot)
-        })
-    });
+    if cur_pickler(pickler_slot).fast_memo.is_null() {
+        let memo_slot = pin_or_memory_error(pyre_object::dictmultiobject::new_identity_memo())?;
+        let current = cur_pickler(pickler_slot);
+        current.fast_memo = pyre_object::gc_roots::shadow_stack_get(memo_slot);
+        pickler_write_barrier(current as *mut W_Pickler as PyObjectRef);
+    }
+    let key =
+        pyre_object::identitydict::IdentityKey(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+    let is_cycle = unsafe {
+        (&mut *(cur_pickler(pickler_slot).fast_memo
+            as *mut pyre_object::dictmultiobject::IdentityMemoStorage))
+            .getitem(&key)
+            .is_some()
+    };
     if is_cycle {
-        ctx.fast_nesting -= 1;
+        cur_pickler(pickler_slot).fast_nesting -= 1;
         let type_name = pyre_interpreter::baseobjspace::object_functionstr_type_name(
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
         );
@@ -1361,58 +1283,61 @@ fn fast_save_enter(ctx: &mut PickleCtx, obj_slot: usize) -> Result<Option<usize>
             pyre_interpreter::display::repr_gc_addr(w_cur),
         )));
     }
-    ctx.fast_memo.entry(h).or_default().push(obj_slot);
-    Ok(Some(h))
+    unsafe {
+        (&mut *(cur_pickler(pickler_slot).fast_memo
+            as *mut pyre_object::dictmultiobject::IdentityMemoStorage))
+            .insert(key, 0);
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+    }
+    Ok(true)
 }
 
 /// `_pickle.c fast_save_leave` — drop the active container from the path on the
 /// way out. Must run for both an `Ok` and an `Err` member-save result so
 /// `fast_nesting` and `fast_memo` stay balanced.
-fn fast_save_leave(ctx: &mut PickleCtx, token: Option<usize>, obj_slot: usize) {
-    if let Some(h) = token
-        && let Some(slots) = ctx.fast_memo.get_mut(&h)
-    {
-        slots.retain(|&anc| anc != obj_slot);
-        if slots.is_empty() {
-            ctx.fast_memo.remove(&h);
+fn fast_save_leave(pickler_slot: usize, tracked: bool, obj_slot: usize) {
+    if tracked {
+        unsafe {
+            (&mut *(cur_pickler(pickler_slot).fast_memo
+                as *mut pyre_object::dictmultiobject::IdentityMemoStorage))
+                .remove(&pyre_object::identitydict::IdentityKey(
+                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                ));
         }
     }
-    if ctx.fast() {
-        ctx.fast_nesting -= 1;
+    if fast(pickler_slot) {
+        cur_pickler(pickler_slot).fast_nesting -= 1;
     }
 }
 
 /// `interp_pickle.py W_Pickler.save` with the persistent-id hook: every
 /// object is first offered to `persistent_id`; a non-None result is saved
 /// as a persistent reference instead of by value.
-fn save(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+fn save(pickler_slot: usize, buf: &mut Framer, mut w_obj: PyObjectRef) -> Result<(), PyError> {
     // A frame boundary can only fall at the start of a `save`, never inside an
-    // object; commit the active frame once it has grown past the target.
-    // Committing streams to the file (arbitrary Python), and the `persistent_id`
-    // hook below is too, so pin `w_obj` across both and read it from the pin.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let _ = pyre_object::gc_roots::pin_root(w_obj);
-    let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    buf.commit_frame(false)?;
-    let pers_func = ctx.pers_func.get();
-    if !pers_func.is_null() {
-        let w_pid = call_fn(pers_func, &[pyre_object::gc_roots::shadow_stack_get(slot)])?;
-        if !unsafe { pyre_object::is_none(w_pid) } {
-            save_pers(ctx, buf, w_pid)
-        } else {
-            save_object(ctx, buf, pyre_object::gc_roots::shadow_stack_get(slot))
-        }
-    } else {
-        save_object(ctx, buf, pyre_object::gc_roots::shadow_stack_get(slot))
+    // object. Committing streams to the file (arbitrary Python), and the
+    // `persistent_id` hook below is too, so the object is rooted around those
+    // calls only.
+    if buf.frame_is_full() {
+        pyre_object::with_roots!(w_obj => buf.commit_frame(false))?;
     }
+    if !cur_pickler(pickler_slot).pers_func.is_null() {
+        let w_pid = pyre_object::with_roots!(w_obj => call_fn(cur_pickler(pickler_slot).pers_func, &[w_obj]))?;
+        if !unsafe { pyre_object::is_none(w_pid) } {
+            return save_pers(pickler_slot, buf, w_pid);
+        }
+    }
+    save_object(pickler_slot, buf, w_obj)
 }
 
 /// `interp_pickle.py save_pers` — emit a persistent reference. The
 /// persistent id itself is saved by value (skipping the persistent-id
 /// hook) in binary protocols, or as an ASCII line in protocol 0.
-fn save_pers(ctx: &mut PickleCtx, buf: &mut Framer, mut w_pid: PyObjectRef) -> Result<(), PyError> {
-    if ctx.bin() {
-        save_object(ctx, buf, w_pid)?;
+fn save_pers(pickler_slot: usize, buf: &mut Framer, mut w_pid: PyObjectRef) -> Result<(), PyError> {
+    if bin(pickler_slot) {
+        save_object(pickler_slot, buf, w_pid)?;
         buf.push(op::BINPERSID);
         return Ok(());
     }
@@ -1436,123 +1361,124 @@ fn save_pers(ctx: &mut PickleCtx, buf: &mut Framer, mut w_pid: PyObjectRef) -> R
     Ok(())
 }
 
-/// `interp_pickle.py W_Pickler.save` body after the persistent-id hook: the
-/// identity memo (atoms are never memoized), then the type dispatch in
+/// `interp_pickle.py W_Pickler.save` body after the persistent-id hook: atoms
+/// (never memoized), then the identity memo, then the type dispatch in
 /// [`dispatch_save`].  The memo is consulted before `reducer_override` (a
 /// repeated reference becomes a GET, matching CPython 3.14: a second
 /// occurrence of the same object never re-enters the hook).
 #[pyre_macros::gc_roots]
 fn save_object(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     mut w_obj: PyObjectRef,
 ) -> Result<(), PyError> {
     // Only EXACT atoms skip the memo; an `int`/`float` subclass is a regular
     // object (memoized, saved through the reduce protocol).
-    let is_atom = unsafe {
-        pyre_object::is_none(w_obj)
-            || pyre_object::is_bool(w_obj)
-            || pyre_object::is_exact_type(w_obj, &pyre_object::INT_TYPE)
-            || pyre_object::is_exact_type(w_obj, &pyre_object::FLOAT_TYPE)
-    };
-    // Value memo, then identity memo — a repeated reference becomes a GET
-    // back-reference.
-    if !is_atom {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_obj);
-        let idx = ctx.value_memo_get(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        let idx = idx.or_else(|| ctx.memo_get(pyre_object::gc_roots::shadow_stack_get(obj_slot)));
-        if let Some(idx) = idx {
-            return write_get(ctx, buf, idx);
-        }
-        w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    }
-    dispatch_save(ctx, buf, w_obj)
-}
-
-/// Exact-type dispatch via the `is_*` predicates (bool is checked before int
-/// because a bool is not an int here, and `is_int_or_long` also covers big
-/// integers). The memo has already been consulted by [`save_object`]. Classes
-/// and functions are saved by reference; anything else goes through the
-/// `dispatch_table` then the reduce protocol.
-fn dispatch_save(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
-    // Atoms — never memoized.
     if unsafe { pyre_object::is_none(w_obj) } {
         buf.push(op::NONE);
         return Ok(());
     }
     if unsafe { pyre_object::is_bool(w_obj) } {
-        return save_bool(ctx, buf, w_obj);
+        return save_bool(pickler_slot, buf, w_obj);
     }
+    if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::INT_TYPE) } {
+        save_long(pickler_slot, buf, w_obj)?;
+        return Ok(());
+    }
+    if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::FLOAT_TYPE) } {
+        save_float(pickler_slot, buf, w_obj)?;
+        return Ok(());
+    }
+    // Value memo, then identity memo — a repeated reference becomes a GET
+    // back-reference.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_obj);
+    let idx = value_memo_get(
+        pickler_slot,
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+    );
+    let idx = idx.or_else(|| {
+        memo_get(
+            pickler_slot,
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        )
+    });
+    if let Some(idx) = idx {
+        return write_get(pickler_slot, buf, idx);
+    }
+    w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+    dispatch_save(pickler_slot, buf, w_obj)
+}
+
+/// Exact-type dispatch via the `is_*` predicates, starting with bytes (atoms
+/// are handled in [`save_object`]). The memo has already been consulted by
+/// [`save_object`]. Classes and functions are saved by reference; anything
+/// else goes through the `dispatch_table` then the reduce protocol.
+fn dispatch_save(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
     // Built-in dispatch is by EXACT type (`type(obj) is X`): a subclass of a
     // built-in carries the same `ob_type`/layout but a retagged `w_class`, and
     // must fall through to `save_global_or_reduce` so its subclass identity is
     // preserved.  `is_exact_type` is correct for the specialised arity-2 tuples
     // (distinct `ob_type`, canonical `tuple` `w_class`) where the `ob_type`
     // predicate `is_exact_builtin_instance` is not.
-    if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::INT_TYPE) } {
-        save_long(ctx, buf, w_obj)?;
-        return Ok(());
-    }
-    if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::FLOAT_TYPE) } {
-        save_float(ctx, buf, w_obj)?;
-        return Ok(());
-    }
     if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::bytesobject::BYTES_TYPE) } {
-        return save_bytes(ctx, buf, w_obj);
+        return save_bytes(pickler_slot, buf, w_obj);
     }
     if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::STR_TYPE) } {
-        return save_str(ctx, buf, w_obj);
+        return save_str(pickler_slot, buf, w_obj);
     }
     if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::DICT_TYPE) } {
-        return save_dict(ctx, buf, w_obj);
+        return save_dict(pickler_slot, buf, w_obj);
     }
     if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::setobject::SET_TYPE) } {
-        return save_set(ctx, buf, w_obj);
+        return save_set(pickler_slot, buf, w_obj);
     }
     if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::setobject::FROZENSET_TYPE) } {
-        return save_frozenset(ctx, buf, w_obj);
+        return save_frozenset(pickler_slot, buf, w_obj);
     }
     if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::LIST_TYPE) } {
-        return save_list(ctx, buf, w_obj);
+        return save_list(pickler_slot, buf, w_obj);
     }
     if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::TUPLE_TYPE) } {
-        return save_tuple(ctx, buf, w_obj);
+        return save_tuple(pickler_slot, buf, w_obj);
     }
     if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::bytearrayobject::BYTEARRAY_TYPE) } {
-        return save_bytearray(ctx, buf, w_obj);
+        return save_bytearray(pickler_slot, buf, w_obj);
     }
     if pyre_interpreter::module::__pypy__::W_PickleBuffer::from_obj(w_obj).is_some() {
-        return save_picklebuffer(ctx, buf, w_obj);
+        return save_picklebuffer(pickler_slot, buf, w_obj);
     }
 
     // `reducer_override` (a Pickler subclass hook) is offered every object not
-    // dispatched above as a built-in atom/container, before save_global and
+    // dispatched above as a built-in, before save_global and
     // the reduce protocol. A result other than NotImplemented replaces the
     // default reduction. (interp_pickle.py:619-625 calls it earlier; CPython
     // 3.14 — the behaviour target — dispatches built-in types first, so the
     // hook never sees a list/dict/str and a repeated object hits the memo.)
-    let reducer_override = ctx.reducer_override.get();
-    if !reducer_override.is_null() {
+    if !cur_pickler(pickler_slot).w_reducer_override.is_null() {
         let _roots = pyre_object::gc_roots::push_roots();
         let _ = pyre_object::gc_roots::pin_root(w_obj);
         let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let w_rv = call_fn(
-            reducer_override,
+            cur_pickler(pickler_slot).w_reducer_override,
             &[pyre_object::gc_roots::shadow_stack_get(slot)],
         )?;
         if !unsafe { pyre_object::is_not_implemented(w_rv) } {
             return save_reduce_value(
-                ctx,
+                pickler_slot,
                 buf,
                 pyre_object::gc_roots::shadow_stack_get(slot),
                 w_rv,
             );
         }
-        return save_global_or_reduce(ctx, buf, pyre_object::gc_roots::shadow_stack_get(slot));
+        return save_global_or_reduce(
+            pickler_slot,
+            buf,
+            pyre_object::gc_roots::shadow_stack_get(slot),
+        );
     }
-    save_global_or_reduce(ctx, buf, w_obj)
+    save_global_or_reduce(pickler_slot, buf, w_obj)
 }
 
 /// The tail of [`dispatch_save`] after built-in dispatch and the
@@ -1560,7 +1486,7 @@ fn dispatch_save(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> R
 /// per-pickler `dispatch_table`, then the `__reduce_ex__` / `__reduce__`
 /// protocol.
 fn save_global_or_reduce(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     w_obj: PyObjectRef,
 ) -> Result<(), PyError> {
@@ -1583,18 +1509,18 @@ fn save_global_or_reduce(
             )
         });
     if has_exact_type_metaclass {
-        return save_type(ctx, buf, w_obj);
+        return save_type(pickler_slot, buf, w_obj);
     }
     // Functions are saved by reference.
     if unsafe { pyre_interpreter::function::is_function(w_obj) } {
-        return save_global(ctx, buf, w_obj, None);
+        return save_global(pickler_slot, buf, w_obj, None);
     }
 
     // A `dispatch_table` reduce function registered for this exact type takes
     // precedence over `__reduce_ex__`.
-    if let Some(w_rv) = dispatch_table_reduce(ctx, w_obj)? {
+    if let Some(w_rv) = dispatch_table_reduce(pickler_slot, w_obj)? {
         let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-        return save_reduce_value(ctx, buf, w_obj, w_rv);
+        return save_reduce_value(pickler_slot, buf, w_obj, w_rv);
     }
     // The lookup ran Python; re-read the pinned object.
     let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
@@ -1602,7 +1528,7 @@ fn save_global_or_reduce(
     // pickle.py: a class with a custom metaclass and no registered reducer is
     // still a global, but only after the metaclass dispatch-table lookup.
     if is_class {
-        return save_global(ctx, buf, w_obj, None);
+        return save_global(pickler_slot, buf, w_obj, None);
     }
 
     // Everything else goes through the reduce protocol.
@@ -1612,7 +1538,7 @@ fn save_global_or_reduce(
             // boxing the protocol number allocates before the call reaches it.
             let _ = pyre_object::gc_roots::pin_root(reduce_ex);
             let reduce_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let w_proto = pyre_object::w_int_new(ctx.proto);
+            let w_proto = pyre_object::w_int_new(cur_pickler(pickler_slot).proto);
             call_fn(
                 pyre_object::gc_roots::shadow_stack_get(reduce_slot),
                 &[w_proto],
@@ -1640,7 +1566,7 @@ fn save_global_or_reduce(
         },
     };
     save_reduce_value(
-        ctx,
+        pickler_slot,
         buf,
         pyre_object::gc_roots::shadow_stack_get(obj_slot),
         w_rv,
@@ -1648,7 +1574,7 @@ fn save_global_or_reduce(
 }
 
 /// CPython 3.14 `pickle._Pickler.save_type`, line by line.
-fn save_type(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+fn save_type(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
     let singleton = [
         pyre_object::w_none(),
         pyre_object::special::w_not_implemented(),
@@ -1660,7 +1586,7 @@ fn save_type(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resul
             .is_some_and(|w_type| pyre_interpreter::baseobjspace::is_w(w_obj, w_type.as_ptr()))
     });
     let Some(singleton) = singleton else {
-        return save_global(ctx, buf, w_obj, None);
+        return save_global(pickler_slot, buf, w_obj, None);
     };
 
     let _roots = pyre_object::gc_roots::push_roots();
@@ -1677,7 +1603,7 @@ fn save_type(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resul
     let _ = pyre_object::gc_roots::pin_root(w_args);
     let args_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     save_reduce(
-        ctx,
+        pickler_slot,
         buf,
         &[
             pyre_object::gc_roots::shadow_stack_get(type_slot),
@@ -1691,7 +1617,7 @@ fn save_type(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resul
 /// `__reduce_ex__`): a `str` saves the object by global reference, a 2-to-6
 /// element tuple drives `save_reduce`.
 fn save_reduce_value(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     w_obj: PyObjectRef,
     w_rv: PyObjectRef,
@@ -1705,7 +1631,7 @@ fn save_reduce_value(
     let w_rv = pyre_object::gc_roots::shadow_stack_get(rv_slot);
     if unsafe { pyre_object::is_str(w_rv) } {
         return save_global(
-            ctx,
+            pickler_slot,
             buf,
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
             Some(w_rv),
@@ -1728,7 +1654,7 @@ fn save_reduce_value(
                 })
                 .collect();
             save_reduce(
-                ctx,
+                pickler_slot,
                 buf,
                 &rv,
                 Some(pyre_object::gc_roots::shadow_stack_get(obj_slot)),
@@ -1755,10 +1681,10 @@ fn save_reduce_value(
 /// a user-set `dispatch_table` may be any mapping, so a non-dict is consulted
 /// via `__getitem__` with `KeyError` meaning "no entry".
 fn dispatch_table_reduce(
-    ctx: &PickleCtx,
+    pickler_slot: usize,
     w_obj: PyObjectRef,
 ) -> Result<Option<PyObjectRef>, PyError> {
-    let dt = ctx.dispatch_table();
+    let dt = dispatch_table(pickler_slot);
     if dt.is_null() {
         return Ok(None);
     }
@@ -1779,7 +1705,7 @@ fn dispatch_table_reduce(
     let _roots = pyre_object::gc_roots::push_roots();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let _ = pyre_object::gc_roots::pin_root(dt);
+    let _ = pyre_object::gc_roots::pin_root(dispatch_table(pickler_slot));
     let dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let type_fn = crate::module::_pickle::lookup_builtin("type")
         .ok_or_else(|| pickling_error("type builtin unavailable"))?;
@@ -1809,9 +1735,9 @@ fn dispatch_table_reduce(
     }
 }
 
-fn save_bool(ctx: &PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+fn save_bool(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
     let truthy = pyre_interpreter::baseobjspace::is_true(w_obj)?;
-    if ctx.proto >= 2 {
+    if cur_pickler(pickler_slot).proto >= 2 {
         buf.push(if truthy { op::NEWTRUE } else { op::NEWFALSE });
     } else {
         // I00\n / I01\n
@@ -1820,9 +1746,12 @@ fn save_bool(ctx: &PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<()
     Ok(())
 }
 
-fn save_long(ctx: &PickleCtx, buf: &mut Framer, mut w_obj: PyObjectRef) -> Result<(), PyError> {
-    let small =
-        pyre_object::with_roots!(w_obj => pyre_interpreter::baseobjspace::int_w(w_obj)).ok();
+fn save_long(pickler_slot: usize, buf: &mut Framer, mut w_obj: PyObjectRef) -> Result<(), PyError> {
+    let small = if unsafe { pyre_object::is_long(w_obj) } {
+        pyre_object::with_roots!(w_obj => pyre_interpreter::baseobjspace::int_w(w_obj)).ok()
+    } else {
+        pyre_interpreter::baseobjspace::int_w(w_obj).ok()
+    };
     let to_big = |v: Option<i64>| match v {
         Some(v) => BigInt::from(v),
         None => unsafe { pyre_interpreter::builtins::obj_to_bigint(w_obj) },
@@ -1833,7 +1762,7 @@ fn save_long(ctx: &PickleCtx, buf: &mut Framer, mut w_obj: PyObjectRef) -> Resul
     if let Some(v) = small
         && (-0x8000_0000..=0x7fff_ffff).contains(&v)
     {
-        if !ctx.bin() {
+        if !bin(pickler_slot) {
             buf.push(op::INT);
             buf.extend_from_slice(v.to_string().as_bytes());
             buf.push(b'\n');
@@ -1849,7 +1778,7 @@ fn save_long(ctx: &PickleCtx, buf: &mut Framer, mut w_obj: PyObjectRef) -> Resul
         }
         return Ok(());
     }
-    if ctx.proto >= 2 {
+    if cur_pickler(pickler_slot).proto >= 2 {
         write_long(buf, &encode_long(&to_big(small)));
         return Ok(());
     }
@@ -1874,8 +1803,8 @@ fn write_long(buf: &mut Framer, enc: &[u8]) {
 /// `interp_pickle.py _Framer.write_binfloat` is `@jit.unroll_safe`.
 /// The 8-byte walk is `f.to_be_bytes()` here; the hint matches the decorator.
 #[majit_macros::unroll_safe]
-fn save_float(ctx: &PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
-    if ctx.bin() {
+fn save_float(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+    if bin(pickler_slot) {
         let f = pyre_interpreter::baseobjspace::float_w(w_obj)?;
         // BINFLOAT — 8-byte big-endian IEEE 754.
         buf.push(op::BINFLOAT);
@@ -1890,10 +1819,10 @@ fn save_float(ctx: &PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(
     Ok(())
 }
 
-fn save_bytes(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+fn save_bytes(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
     // proto < 3 emits a `codecs.encode(s, 'latin1')` / `bytes()` reduce
     // instead of a BINBYTES opcode (interp_pickle.py:1349).
-    if ctx.proto < 3 {
+    if cur_pickler(pickler_slot).proto < 3 {
         let _roots = pyre_object::gc_roots::push_roots();
         let obj_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_obj);
@@ -1910,7 +1839,7 @@ fn save_bytes(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resu
             let _ = pyre_object::gc_roots::pin_root(w_bytes);
             let w_args = pyre_object::tupleobject::w_tuple_new(Vec::new());
             return save_reduce(
-                ctx,
+                pickler_slot,
                 buf,
                 &[
                     pyre_object::gc_roots::shadow_stack_get(bytes_type_slot),
@@ -1938,7 +1867,7 @@ fn save_bytes(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resu
             pyre_object::gc_roots::shadow_stack_get(enc_slot),
         ]);
         return save_reduce(
-            ctx,
+            pickler_slot,
             buf,
             &[pyre_object::gc_roots::shadow_stack_get(encode_slot), w_args],
             Some(pyre_object::gc_roots::shadow_stack_get(obj_slot)),
@@ -1959,7 +1888,7 @@ fn save_bytes(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resu
         buf.push(op::SHORT_BINBYTES);
         buf.push(n as u8);
         buf.extend_from_slice(&data);
-    } else if n > 0xffff_ffff && ctx.proto >= 4 {
+    } else if n > 0xffff_ffff && cur_pickler(pickler_slot).proto >= 4 {
         let mut header = vec![op::BINBYTES8];
         header.extend_from_slice(&(n as u64).to_le_bytes());
         buf.write_large_bytes(&header, &data)?;
@@ -1972,27 +1901,31 @@ fn save_bytes(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resu
         buf.extend_from_slice(&(n as u32).to_le_bytes());
         buf.extend_from_slice(&data);
     }
-    memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(slot))?;
+    memoize(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(slot),
+    )?;
     Ok(())
 }
 
-fn save_str(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+fn save_str(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
     // A large payload streams via `file.write` (arbitrary Python); pin `w_obj`
     // so the trailing `memoize` reads it at its post-write address.
     let _roots = pyre_object::gc_roots::push_roots();
     let w_obj = pyre_object::gc_roots::pin_root(w_obj);
     let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    if ctx.bin() {
+    if bin(pickler_slot) {
         // The binary opcodes carry the string's `surrogatepass` UTF-8, which is
         // exactly the backing WTF-8, so the raw buffer is written as-is and a
         // lone surrogate round-trips instead of demanding a `&str` view.
         let data = unsafe { pyre_object::unicodeobject::w_str_get_wtf8(w_obj) }.as_bytes();
         let n = data.len();
-        if n <= 0xff && ctx.proto >= 4 {
+        if n <= 0xff && cur_pickler(pickler_slot).proto >= 4 {
             buf.push(op::SHORT_BINUNICODE);
             buf.push(n as u8);
             buf.extend_from_slice(data);
-        } else if n > 0xffff_ffff && ctx.proto >= 4 {
+        } else if n > 0xffff_ffff && cur_pickler(pickler_slot).proto >= 4 {
             let mut header = vec![op::BINUNICODE8];
             header.extend_from_slice(&(n as u64).to_le_bytes());
             buf.write_large_bytes(&header, data)?;
@@ -2045,17 +1978,21 @@ fn save_str(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result
         buf.extend_from_slice(data);
         buf.push(b'\n');
     }
-    memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(slot))?;
+    memoize(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(slot),
+    )?;
     Ok(())
 }
 
 /// `interp_pickle.py save_tuple`.
-fn save_tuple(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+fn save_tuple(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
     let n = unsafe { pyre_object::tupleobject::w_tuple_len(w_obj) };
     if n == 0 {
         // [3.15-spec] EMPTY_TUPLE when proto >= 1 <-> `interp_pickle.py save_tuple`
         // uses `self.bin`; evidence: v3.15.0 `Modules/_pickle.c save_tuple`.
-        if ctx.proto >= 1 {
+        if cur_pickler(pickler_slot).proto >= 1 {
             buf.push(op::EMPTY_TUPLE);
         } else {
             buf.push(op::MARK);
@@ -2078,9 +2015,9 @@ fn save_tuple(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resu
         .unwrap()
     };
 
-    if n <= 3 && ctx.proto >= 2 {
+    if n <= 3 && cur_pickler(pickler_slot).proto >= 2 {
         for i in 0..n {
-            if let Err(err) = save(ctx, buf, elem(i)) {
+            if let Err(err) = save(pickler_slot, buf, elem(i)) {
                 return Err(add_pickle_object_note(
                     err,
                     pyre_object::gc_roots::shadow_stack_get(slot),
@@ -2090,21 +2027,25 @@ fn save_tuple(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resu
         }
         // Subtle: saving the elements may have memoized this very tuple
         // (a recursive tuple). If so, discard the elements and GET it.
-        if let Some(idx) = ctx.memo_get(pyre_object::gc_roots::shadow_stack_get(slot)) {
+        if let Some(idx) = memo_get(pickler_slot, pyre_object::gc_roots::shadow_stack_get(slot)) {
             for _ in 0..n {
                 buf.push(op::POP);
             }
-            write_get(ctx, buf, idx)?;
+            write_get(pickler_slot, buf, idx)?;
         } else {
             buf.push(op::TUPLESIZE2CODE[n]);
-            memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(slot))?;
+            memoize(
+                pickler_slot,
+                buf,
+                pyre_object::gc_roots::shadow_stack_get(slot),
+            )?;
         }
         return Ok(());
     }
 
     buf.push(op::MARK);
     for i in 0..n {
-        if let Err(err) = save(ctx, buf, elem(i)) {
+        if let Err(err) = save(pickler_slot, buf, elem(i)) {
             return Err(add_pickle_object_note(
                 err,
                 pyre_object::gc_roots::shadow_stack_get(slot),
@@ -2112,61 +2053,73 @@ fn save_tuple(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resu
             ));
         }
     }
-    if let Some(idx) = ctx.memo_get(pyre_object::gc_roots::shadow_stack_get(slot)) {
+    if let Some(idx) = memo_get(pickler_slot, pyre_object::gc_roots::shadow_stack_get(slot)) {
         // Recursive tuple: throw away the stack contents and GET it.
-        if ctx.bin() {
+        if bin(pickler_slot) {
             buf.push(op::POP_MARK);
         } else {
             for _ in 0..(n + 1) {
                 buf.push(op::POP);
             }
         }
-        return write_get(ctx, buf, idx);
+        return write_get(pickler_slot, buf, idx);
     }
     buf.push(op::TUPLE);
-    memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(slot))?;
+    memoize(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(slot),
+    )?;
     Ok(())
 }
 
 /// `interp_pickle.py save_list`. The PyPy ascii/bytes-list fast paths are
 /// gated on `pypy_extensions` (off here) so the generic path is used,
 /// matching CPython's wire format.
-fn save_list(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+fn save_list(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     // The list itself is a GC-walked Python `list`; pin it and append by
     // re-reading each element, so a relocation during a recursive save is
     // observed instead of dereferencing a stale snapshot.
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let fast_token = fast_save_enter(ctx, slot)?;
-    if ctx.bin() {
+    let tracked = fast_save_enter(pickler_slot, slot)?;
+    if bin(pickler_slot) {
         buf.push(op::EMPTY_LIST);
     } else {
         buf.push(op::MARK);
         buf.push(op::LIST);
     }
-    memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(slot))?;
-    let result = batch_appends(ctx, buf, slot, Some(slot));
-    fast_save_leave(ctx, fast_token, slot);
+    memoize(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(slot),
+    )?;
+    let result = batch_appends(pickler_slot, buf, slot, Some(slot));
+    fast_save_leave(pickler_slot, tracked, slot);
     result
 }
 
 /// `interp_pickle.py save_dict`.
-fn save_dict(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+fn save_dict(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     // Pin the dict so `memoize` sees its current address. PyPy passes the live
     // `dict.items()` view to `_batch_setitems`; retaining that iterator shape
     // is what detects mutation from a persistent-id callback.
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let dict_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let fast_token = fast_save_enter(ctx, dict_slot)?;
-    if ctx.bin() {
+    let tracked = fast_save_enter(pickler_slot, dict_slot)?;
+    if bin(pickler_slot) {
         buf.push(op::EMPTY_DICT);
     } else {
         buf.push(op::MARK);
         buf.push(op::DICT);
     }
-    memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(dict_slot))?;
+    memoize(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(dict_slot),
+    )?;
     let w_items = call_meth(
         pyre_object::gc_roots::shadow_stack_get(dict_slot),
         "items",
@@ -2174,16 +2127,16 @@ fn save_dict(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resul
     )?;
     let _ = pyre_object::gc_roots::pin_root(w_items);
     let items_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let result = batch_setitems(ctx, buf, items_slot, Some(dict_slot));
-    fast_save_leave(ctx, fast_token, dict_slot);
+    let result = batch_setitems(pickler_slot, buf, items_slot, Some(dict_slot));
+    fast_save_leave(pickler_slot, tracked, dict_slot);
     result
 }
 
 /// `interp_pickle.py save_set`. Sets are unordered, so the wire bytes are
 /// not byte-identical to CPython, but the encoding round-trips. The
 /// protocol < 4 reduce fallback arrives with `save_reduce`.
-fn save_set(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
-    if ctx.proto < 4 {
+fn save_set(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+    if cur_pickler(pickler_slot).proto < 4 {
         // save_reduce(set, (list(obj),)).
         // `w_list_new` collects, so publish the set and every already-live
         // member first and rebuild the list from the forwarded slots.
@@ -2210,7 +2163,7 @@ fn save_set(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result
         let w_set_type =
             pyre_interpreter::typedef::gettypeobject(&pyre_object::setobject::SET_TYPE);
         return save_reduce(
-            ctx,
+            pickler_slot,
             buf,
             &[w_set_type, w_args],
             Some(pyre_object::gc_roots::shadow_stack_get(base)),
@@ -2223,22 +2176,26 @@ fn save_set(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result
     let _roots = pyre_object::gc_roots::push_roots();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let set_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let fast_token = fast_save_enter(ctx, set_slot)?;
-    memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(set_slot))?;
+    let tracked = fast_save_enter(pickler_slot, set_slot)?;
+    memoize(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(set_slot),
+    )?;
 
     let items = unsafe {
         pyre_object::setobject::w_set_items(pyre_object::gc_roots::shadow_stack_get(set_slot))
     };
     let items_slot = pin_published_items(items);
-    let result = save_set_items(ctx, buf, items_slot, set_slot);
-    fast_save_leave(ctx, fast_token, set_slot);
+    let result = save_set_items(pickler_slot, buf, items_slot, set_slot);
+    fast_save_leave(pickler_slot, tracked, set_slot);
     result
 }
 
 /// Emit the ADDITEMS batches for the members of a proto >= 4 set already opened
 /// with EMPTY_SET. `items_slot` pins the member snapshot, re-read per save.
 fn save_set_items(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     items_slot: usize,
     obj_slot: usize,
@@ -2248,7 +2205,7 @@ fn save_set_items(
         return Ok(());
     }
     buf.push(op::MARK);
-    if let Err(err) = save(ctx, buf, pinned_get(items_slot, 0)) {
+    if let Err(err) = save(pickler_slot, buf, pinned_get(items_slot, 0)) {
         return Err(add_pickle_object_note(
             err,
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
@@ -2261,7 +2218,7 @@ fn save_set_items(
             buf.push(op::ADDITEMS);
             buf.push(op::MARK);
         }
-        if let Err(err) = save(ctx, buf, pinned_get(items_slot, i)) {
+        if let Err(err) = save(pickler_slot, buf, pinned_get(items_slot, i)) {
             return Err(add_pickle_object_note(
                 err,
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
@@ -2271,7 +2228,7 @@ fn save_set_items(
         i += 1;
     }
     if length > 1
-        && let Err(err) = save(ctx, buf, pinned_get(items_slot, length - 1))
+        && let Err(err) = save(pickler_slot, buf, pinned_get(items_slot, length - 1))
     {
         return Err(add_pickle_object_note(
             err,
@@ -2287,11 +2244,11 @@ fn save_set_items(
 /// `frozenset(list(obj))`; protocol >= 4 uses the FROZENSET opcode.
 /// Unordered, so not byte-identical to CPython.
 fn save_frozenset(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     w_obj: PyObjectRef,
 ) -> Result<(), PyError> {
-    if ctx.proto < 4 {
+    if cur_pickler(pickler_slot).proto < 4 {
         // save_reduce(frozenset, (list(obj),)).
         let _roots = pyre_object::gc_roots::push_roots();
         let obj_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -2316,7 +2273,7 @@ fn save_frozenset(
         let w_frozenset_type =
             pyre_interpreter::typedef::gettypeobject(&pyre_object::setobject::FROZENSET_TYPE);
         return save_reduce(
-            ctx,
+            pickler_slot,
             buf,
             &[w_frozenset_type, w_args],
             Some(pyre_object::gc_roots::shadow_stack_get(base)),
@@ -2335,7 +2292,7 @@ fn save_frozenset(
     buf.push(op::MARK);
     let n = pinned_len(slot);
     for i in 0..n {
-        if let Err(err) = save(ctx, buf, pinned_get(slot, i)) {
+        if let Err(err) = save(pickler_slot, buf, pinned_get(slot, i)) {
             return Err(add_pickle_object_note(
                 err,
                 pyre_object::gc_roots::shadow_stack_get(fs_slot),
@@ -2343,12 +2300,19 @@ fn save_frozenset(
             ));
         }
     }
-    if let Some(idx) = ctx.memo_get(pyre_object::gc_roots::shadow_stack_get(fs_slot)) {
+    if let Some(idx) = memo_get(
+        pickler_slot,
+        pyre_object::gc_roots::shadow_stack_get(fs_slot),
+    ) {
         buf.push(op::POP);
-        write_get(ctx, buf, idx)?;
+        write_get(pickler_slot, buf, idx)?;
     } else {
         buf.push(op::FROZENSET);
-        memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(fs_slot))?;
+        memoize(
+            pickler_slot,
+            buf,
+            pyre_object::gc_roots::shadow_stack_get(fs_slot),
+        )?;
     }
     Ok(())
 }
@@ -2374,11 +2338,11 @@ fn copy_pinned_bytearray(slot: usize) -> Vec<u8> {
 /// `interp_pickle.py save_bytearray` (proto >= 5 raw form; lower protocols
 /// reach the generic reduce path).
 fn save_bytearray(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     w_obj: PyObjectRef,
 ) -> Result<(), PyError> {
-    if ctx.proto < 5 {
+    if cur_pickler(pickler_slot).proto < 5 {
         // save_reduce(bytearray, ()) for empty, else save_reduce(bytearray, (bytes,)).
         // The bytearray is nursery-movable and `w_bytes_from_bytes` /
         // `w_tuple_new` collect, so pin it before those allocs and copy
@@ -2401,7 +2365,7 @@ fn save_bytearray(
             )])
         };
         return save_reduce(
-            ctx,
+            pickler_slot,
             buf,
             &[pyre_object::gc_roots::shadow_stack_get(type_slot), w_args],
             Some(pyre_object::gc_roots::shadow_stack_get(obj_slot)),
@@ -2415,7 +2379,11 @@ fn save_bytearray(
     let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let owned = copy_pinned_bytearray(slot);
     save_raw_bytearray(buf, &owned)?;
-    memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(slot))?;
+    memoize(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(slot),
+    )?;
     Ok(())
 }
 
@@ -2425,11 +2393,11 @@ fn save_bytearray(
 /// mutable one). A callback returning a false value writes the data
 /// out-of-band: NEXT_BUFFER, plus READONLY_BUFFER for a read-only buffer.
 fn save_picklebuffer(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     w_obj: PyObjectRef,
 ) -> Result<(), PyError> {
-    if ctx.proto < 5 {
+    if cur_pickler(pickler_slot).proto < 5 {
         return Err(pickling_error(
             "PickleBuffer can only be pickled with protocol >= 5",
         ));
@@ -2461,10 +2429,9 @@ fn save_picklebuffer(
         pyre_object::gc_roots::shadow_stack_get(wrapped_slot),
     )?;
     let mut in_band = true;
-    let buffer_callback = ctx.buffer_callback.get();
-    if !unsafe { pyre_object::is_none(buffer_callback) } {
+    if !unsafe { pyre_object::is_none(cur_pickler(pickler_slot).buffer_callback) } {
         let w_ret = call_fn(
-            buffer_callback,
+            cur_pickler(pickler_slot).buffer_callback,
             &[pyre_object::gc_roots::shadow_stack_get(obj_slot)],
         )?;
         in_band = pyre_interpreter::baseobjspace::is_true(w_ret)?;
@@ -2473,11 +2440,15 @@ fn save_picklebuffer(
         // In-band buffers memoize the wrapper (`_save_bytes_data` /
         // `_save_bytearray_data`), so a repeated reference becomes a GET.
         if readonly {
-            save_raw_bytes(ctx, buf, &data)?;
+            save_raw_bytes(pickler_slot, buf, &data)?;
         } else {
             save_raw_bytearray(buf, &data)?;
         }
-        memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(obj_slot))?;
+        memoize(
+            pickler_slot,
+            buf,
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        )?;
     } else {
         buf.push(op::NEXT_BUFFER);
         if readonly {
@@ -2491,13 +2462,13 @@ fn save_picklebuffer(
 /// BINBYTES opcode (no memoization). `data` is owned storage, so the streaming
 /// `file.write` in `write_large_bytes` cannot dangle it; the caller pins any
 /// object it still needs afterwards.
-fn save_raw_bytes(ctx: &PickleCtx, buf: &mut Framer, data: &[u8]) -> Result<(), PyError> {
+fn save_raw_bytes(pickler_slot: usize, buf: &mut Framer, data: &[u8]) -> Result<(), PyError> {
     let n = data.len();
     if n <= 0xff {
         buf.push(op::SHORT_BINBYTES);
         buf.push(n as u8);
         buf.extend_from_slice(data);
-    } else if n > 0xffff_ffff && ctx.proto >= 4 {
+    } else if n > 0xffff_ffff && cur_pickler(pickler_slot).proto >= 4 {
         let mut header = vec![op::BINBYTES8];
         header.extend_from_slice(&(n as u64).to_le_bytes());
         buf.write_large_bytes(&header, data)?;
@@ -2643,13 +2614,13 @@ fn snapshot_pinned_iterable(source_slot: usize) -> Result<usize, PyError> {
 /// length plus indexed reads: `persistent_id` may mutate the list while an
 /// item is being saved (CPython gh-92930).
 fn batch_appends(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     slot: usize,
     obj_slot: Option<usize>,
 ) -> Result<(), PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    if ctx.proto == 0 {
+    if cur_pickler(pickler_slot).proto == 0 {
         // proto 0 — no APPENDS, one APPEND per item. PyPy snapshots through
         // space.listview before the first recursive save.
         // [3.15-spec] proto == 0, not `!bin` <-> `interp_pickle.py
@@ -2658,7 +2629,7 @@ fn batch_appends(
         let snapshot_slot = snapshot_pinned_iterable(slot)?;
         let n = pinned_len(snapshot_slot);
         for i in 0..n {
-            if let Err(err) = save(ctx, buf, pinned_get(snapshot_slot, i)) {
+            if let Err(err) = save(pickler_slot, buf, pinned_get(snapshot_slot, i)) {
                 return Err(add_reduce_note(
                     err,
                     obj_slot,
@@ -2690,7 +2661,7 @@ fn batch_appends(
         }
         if !pinned_iter_next(iter_slot, item_slot)? {
             if let Err(err) = save(
-                ctx,
+                pickler_slot,
                 buf,
                 pyre_object::gc_roots::shadow_stack_get(first_slot),
             ) {
@@ -2706,7 +2677,7 @@ fn batch_appends(
 
         buf.push(op::MARK);
         if let Err(err) = save(
-            ctx,
+            pickler_slot,
             buf,
             pyre_object::gc_roots::shadow_stack_get(first_slot),
         ) {
@@ -2719,7 +2690,11 @@ fn batch_appends(
         index += 1;
         let mut count = 1;
         loop {
-            if let Err(err) = save(ctx, buf, pyre_object::gc_roots::shadow_stack_get(item_slot)) {
+            if let Err(err) = save(
+                pickler_slot,
+                buf,
+                pyre_object::gc_roots::shadow_stack_get(item_slot),
+            ) {
                 return Err(add_reduce_note(
                     err,
                     obj_slot,
@@ -2761,13 +2736,13 @@ fn pinned_pair_next(iter_slot: usize, item_slot: usize) -> Result<bool, PyError>
 /// deliberately outside the note wrapper: `_batch_setitems` only annotates a
 /// failure while serializing the value, using the already-saved key's repr.
 fn save_pair(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     pair_slot: usize,
     obj_slot: Option<usize>,
 ) -> Result<(), PyError> {
     save(
-        ctx,
+        pickler_slot,
         buf,
         unsafe {
             pyre_object::tupleobject::w_tuple_getitem(
@@ -2778,7 +2753,7 @@ fn save_pair(
         .unwrap(),
     )?;
     match save(
-        ctx,
+        pickler_slot,
         buf,
         unsafe {
             pyre_object::tupleobject::w_tuple_getitem(
@@ -2822,7 +2797,7 @@ fn save_pair(
 /// `dict_items` iterator raises its normal "dictionary changed size during
 /// iteration" error if a persistent-id hook mutates the source dictionary.
 fn batch_setitems(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     slot: usize,
     obj_slot: Option<usize>,
@@ -2841,7 +2816,7 @@ fn batch_setitems(
     let _ = pyre_object::gc_roots::pin_root(pyre_object::PY_NULL);
     let item_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
 
-    if ctx.proto == 0 {
+    if cur_pickler(pickler_slot).proto == 0 {
         // proto 0 — no SETITEMS, one SETITEM per pair.
         // [3.15-spec] proto == 0, not `!bin` <-> `interp_pickle.py
         // W_Pickler._batch_setitems` uses `self.bin`; evidence: v3.15.0
@@ -2850,7 +2825,7 @@ fn batch_setitems(
             if !pinned_pair_next(iter_slot, item_slot)? {
                 return Ok(());
             }
-            save_pair(ctx, buf, item_slot, obj_slot)?;
+            save_pair(pickler_slot, buf, item_slot, obj_slot)?;
             buf.push(op::SETITEM);
         }
     }
@@ -2860,16 +2835,16 @@ fn batch_setitems(
             return Ok(());
         }
         if !pinned_pair_next(iter_slot, item_slot)? {
-            save_pair(ctx, buf, first_slot, obj_slot)?;
+            save_pair(pickler_slot, buf, first_slot, obj_slot)?;
             buf.push(op::SETITEM);
             return Ok(());
         }
 
         buf.push(op::MARK);
-        save_pair(ctx, buf, first_slot, obj_slot)?;
+        save_pair(pickler_slot, buf, first_slot, obj_slot)?;
         let mut count = 1;
         loop {
-            save_pair(ctx, buf, item_slot, obj_slot)?;
+            save_pair(pickler_slot, buf, item_slot, obj_slot)?;
             count += 1;
             if count == BATCHSIZE {
                 break;
@@ -2884,8 +2859,8 @@ fn batch_setitems(
 }
 
 /// `interp_pickle.py W_Pickler.write_get` — emit a GET back-reference.
-fn write_get(ctx: &PickleCtx, buf: &mut Framer, idx: i64) -> Result<(), PyError> {
-    if ctx.bin() {
+fn write_get(pickler_slot: usize, buf: &mut Framer, idx: i64) -> Result<(), PyError> {
+    if bin(pickler_slot) {
         if idx < 256 {
             buf.push(op::BINGET);
             buf.push(idx as u8);
@@ -2908,21 +2883,21 @@ fn write_get(ctx: &PickleCtx, buf: &mut Framer, idx: i64) -> Result<(), PyError>
 /// `interp_pickle.py W_Pickler.memoize` — record the object's identity and
 /// write the put opcode. A no-op in `fast` mode (no PUT/GET, no recursion
 /// guard).
-fn memoize(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
-    if ctx.fast() {
+fn memoize(pickler_slot: usize, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(), PyError> {
+    if fast(pickler_slot) {
         return Ok(());
     }
     let _roots = pyre_object::gc_roots::push_roots();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let idx = {
-        let pickler = cur_pickler(ctx.pickler_slot);
+        let pickler = cur_pickler(pickler_slot);
         let idx = pickler.memo_size;
         pickler.memo_size += 1;
         idx
     };
     unsafe {
-        memo_table(ctx.pickler_slot).insert(
+        memo_table(pickler_slot).insert(
             pyre_object::identitydict::IdentityKey(pyre_object::gc_roots::shadow_stack_get(
                 obj_slot,
             )),
@@ -2932,7 +2907,7 @@ fn memoize(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<
     let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     if unsafe { pyre_object::is_exact_type(w_obj, &pyre_object::STR_TYPE) } {
         unsafe {
-            str_memo_table(ctx.pickler_slot).insert(
+            str_memo_table(pickler_slot).insert(
                 pyre_object::dictmultiobject::UnicodeKey(pyre_object::gc_roots::shadow_stack_get(
                     obj_slot,
                 )),
@@ -2951,16 +2926,16 @@ fn memoize(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<
             ))
         } as *mut _;
         unsafe {
-            bytes_memo_table(ctx.pickler_slot)
+            bytes_memo_table(pickler_slot)
                 .insert(pyre_object::dictmultiobject::BytesKey(block), idx);
         }
     }
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
     }
-    if ctx.proto >= 4 {
+    if cur_pickler(pickler_slot).proto >= 4 {
         buf.push(op::MEMOIZE);
-    } else if ctx.bin() {
+    } else if bin(pickler_slot) {
         if idx < 256 {
             buf.push(op::BINPUT);
             buf.push(idx as u8);
@@ -3228,7 +3203,7 @@ fn whichmodule(w_obj: PyObjectRef, name: &str) -> Result<ModuleName, PyError> {
 /// qualified reference. `w_name_opt` carries the name when a `__reduce__`
 /// returned a string; otherwise it is derived from `__qualname__`.
 fn save_global(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     mut w_obj: PyObjectRef,
     w_name_opt: Option<PyObjectRef>,
@@ -3256,7 +3231,7 @@ fn save_global(
     let Some(name) =
         (unsafe { pyre_object::unicodeobject::w_str_get_value_opt(w_name) }).map(str::to_string)
     else {
-        return save_global_surrogate_name(ctx, buf, obj_slot, name_slot);
+        return save_global_surrogate_name(pickler_slot, buf, obj_slot, name_slot);
     };
     // `save_global` / `mangle_dotted_path`: a private component of
     // `__qualname__` is mangled before `whichmodule` verifies the reference.
@@ -3274,22 +3249,36 @@ fn save_global(
         ModuleName::Surrogate(w_module_name) => {
             let _ = pyre_object::gc_roots::pin_root(w_module_name);
             let module_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            return save_global_surrogate_module(ctx, buf, obj_slot, name_slot, module_slot);
+            return save_global_surrogate_module(
+                pickler_slot,
+                buf,
+                obj_slot,
+                name_slot,
+                module_slot,
+            );
         }
     };
 
     // protocol >= 2: a `copyreg` extension code is emitted as EXT1/EXT2/EXT4
     // (and the object is not memoized — the reference is idempotent).
-    if ctx.proto >= 2
+    if cur_pickler(pickler_slot).proto >= 2
         && let Some(code) = extension_code(&module_name, &name)?
     {
         write_ext(buf, code)?;
         return Ok(());
     }
 
-    if ctx.proto >= 4 {
-        save(ctx, buf, pyre_object::w_str_new_managed(&module_name))?;
-        save(ctx, buf, pyre_object::gc_roots::shadow_stack_get(name_slot))?;
+    if cur_pickler(pickler_slot).proto >= 4 {
+        save(
+            pickler_slot,
+            buf,
+            pyre_object::w_str_new_managed(&module_name),
+        )?;
+        save(
+            pickler_slot,
+            buf,
+            pyre_object::gc_roots::shadow_stack_get(name_slot),
+        )?;
         buf.push(op::STACK_GLOBAL);
     } else if name.contains('.') {
         // protocol < 4 nested: objects with a multi-part `__qualname__` are
@@ -3303,15 +3292,15 @@ fn save_global(
         let rest = &parts[1..];
         for _ in rest {
             let w_getattr = builtin_attr("getattr")?;
-            save(ctx, buf, w_getattr)?;
-            if ctx.proto < 2 {
+            save(pickler_slot, buf, w_getattr)?;
+            if cur_pickler(pickler_slot).proto < 2 {
                 buf.push(op::MARK);
             }
         }
-        save_toplevel_by_name(ctx, buf, &module_name, parts[0])?;
+        save_toplevel_by_name(pickler_slot, buf, &module_name, parts[0])?;
         for attrname in rest {
-            save(ctx, buf, pyre_object::w_str_new_managed(attrname))?;
-            if ctx.proto < 2 {
+            save(pickler_slot, buf, pyre_object::w_str_new_managed(attrname))?;
+            if cur_pickler(pickler_slot).proto < 2 {
                 buf.push(op::TUPLE);
             } else {
                 buf.push(op::TUPLE2);
@@ -3319,21 +3308,29 @@ fn save_global(
             buf.push(op::REDUCE);
         }
     } else {
-        save_toplevel_by_name(ctx, buf, &module_name, &name)?;
+        save_toplevel_by_name(pickler_slot, buf, &module_name, &name)?;
     }
-    memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(obj_slot))?;
+    memoize(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+    )?;
     Ok(())
 }
 
 fn save_global_surrogate_module(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     obj_slot: usize,
     name_slot: usize,
     module_slot: usize,
 ) -> Result<(), PyError> {
-    if ctx.proto < 4 {
-        let encoding = if ctx.proto < 3 { "ascii" } else { "utf-8" };
+    if cur_pickler(pickler_slot).proto < 4 {
+        let encoding = if cur_pickler(pickler_slot).proto < 3 {
+            "ascii"
+        } else {
+            "utf-8"
+        };
         return match pyre_interpreter::type_methods::encode_object(
             pyre_object::gc_roots::shadow_stack_get(module_slot),
             encoding,
@@ -3346,18 +3343,26 @@ fn save_global_surrogate_module(
                 error,
                 pyre_object::gc_roots::shadow_stack_get(module_slot),
                 "module",
-                ctx.proto,
+                cur_pickler(pickler_slot).proto,
             )),
         };
     }
     save(
-        ctx,
+        pickler_slot,
         buf,
         pyre_object::gc_roots::shadow_stack_get(module_slot),
     )?;
-    save(ctx, buf, pyre_object::gc_roots::shadow_stack_get(name_slot))?;
+    save(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(name_slot),
+    )?;
     buf.push(op::STACK_GLOBAL);
-    memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(obj_slot))?;
+    memoize(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+    )?;
     Ok(())
 }
 
@@ -3368,7 +3373,7 @@ fn save_global_surrogate_module(
 /// then fail while strictly encoding the GLOBAL identifier; protocol >= 4
 /// serializes the surrogatepass UTF-8 through `save_str`.
 fn save_global_surrogate_name(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     obj_slot: usize,
     name_slot: usize,
@@ -3416,8 +3421,12 @@ fn save_global_surrogate_name(
         ));
     }
 
-    if ctx.proto < 4 {
-        let encoding = if ctx.proto < 3 { "ascii" } else { "utf-8" };
+    if cur_pickler(pickler_slot).proto < 4 {
+        let encoding = if cur_pickler(pickler_slot).proto < 3 {
+            "ascii"
+        } else {
+            "utf-8"
+        };
         if let Err(error) = pyre_interpreter::type_methods::encode_object(
             pyre_object::gc_roots::shadow_stack_get(module_slot),
             encoding,
@@ -3427,7 +3436,7 @@ fn save_global_surrogate_name(
                 error,
                 pyre_object::gc_roots::shadow_stack_get(module_slot),
                 "module",
-                ctx.proto,
+                cur_pickler(pickler_slot).proto,
             ));
         }
         return match pyre_interpreter::type_methods::encode_object(
@@ -3442,19 +3451,27 @@ fn save_global_surrogate_name(
                 error,
                 pyre_object::gc_roots::shadow_stack_get(name_slot),
                 "global",
-                ctx.proto,
+                cur_pickler(pickler_slot).proto,
             )),
         };
     }
 
     save(
-        ctx,
+        pickler_slot,
         buf,
         pyre_object::gc_roots::shadow_stack_get(module_slot),
     )?;
-    save(ctx, buf, pyre_object::gc_roots::shadow_stack_get(name_slot))?;
+    save(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(name_slot),
+    )?;
     buf.push(op::STACK_GLOBAL);
-    memoize(ctx, buf, pyre_object::gc_roots::shadow_stack_get(obj_slot))?;
+    memoize(
+        pickler_slot,
+        buf,
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+    )?;
     Ok(())
 }
 
@@ -3495,17 +3512,22 @@ fn identifier_encoding_error(
 /// `_save_toplevel_by_name` — emit a GLOBAL opcode for a top-level name,
 /// applying the protocol-< 3 `fix_imports` py3 → py2 reverse map.
 fn save_toplevel_by_name(
-    ctx: &PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     module_name: &str,
     name: &str,
 ) -> Result<(), PyError> {
-    let (module_name, name) = if ctx.proto < 3 && ctx.fix_imports {
-        crate::module::_pickle::compat_map(module_name, name, true)?
+    let (module_name, name) =
+        if cur_pickler(pickler_slot).proto < 3 && cur_pickler(pickler_slot).fix_imports {
+            crate::module::_pickle::compat_map(module_name, name, true)?
+        } else {
+            (module_name.to_string(), name.to_string())
+        };
+    let encoding = if cur_pickler(pickler_slot).proto < 3 {
+        "ascii"
     } else {
-        (module_name.to_string(), name.to_string())
+        "utf-8"
     };
-    let encoding = if ctx.proto < 3 { "ascii" } else { "utf-8" };
     let _roots = pyre_object::gc_roots::push_roots();
     let w_module_name = pyre_object::w_str_new_managed(&module_name);
     let _ = pyre_object::gc_roots::pin_root(w_module_name);
@@ -3523,7 +3545,7 @@ fn save_toplevel_by_name(
             error,
             pyre_object::gc_roots::shadow_stack_get(module_slot),
             "module",
-            ctx.proto,
+            cur_pickler(pickler_slot).proto,
         )
     })?;
     let name_bytes = pyre_interpreter::type_methods::encode_object(
@@ -3536,7 +3558,7 @@ fn save_toplevel_by_name(
             error,
             pyre_object::gc_roots::shadow_stack_get(name_slot),
             "global",
-            ctx.proto,
+            cur_pickler(pickler_slot).proto,
         )
     })?;
     buf.push(op::GLOBAL);
@@ -3632,7 +3654,7 @@ fn builtin_attr(name: &str) -> Result<PyObjectRef, PyError> {
 /// `interp_pickle.py save_reduce`. `rv` is the 2-to-6 element reduce tuple
 /// `(func, args[, state[, listitems[, dictitems[, state_setter]]]])`.
 fn save_reduce(
-    ctx: &mut PickleCtx,
+    pickler_slot: usize,
     buf: &mut Framer,
     rv: &[PyObjectRef],
     w_obj_opt: Option<PyObjectRef>,
@@ -3724,7 +3746,7 @@ fn save_reduce(
         pyre_object::tupleobject::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(args_slot))
     };
 
-    if ctx.proto >= 2 && func_name.as_deref() == Some("__newobj_ex__") {
+    if cur_pickler(pickler_slot).proto >= 2 && func_name.as_deref() == Some("__newobj_ex__") {
         if args_len != 3 {
             return Err(pickling_error(format!(
                 "__newobj_ex__ expected 3 arguments, got {args_len}"
@@ -3784,22 +3806,22 @@ fn save_reduce(
                 pyre_interpreter::baseobjspace::object_functionstr_type_name(args_get(2)),
             )));
         }
-        if ctx.proto >= 4 {
-            if let Err(err) = save(ctx, buf, args_get(0)) {
+        if cur_pickler(pickler_slot).proto >= 4 {
+            if let Err(err) = save(pickler_slot, buf, args_get(0)) {
                 return Err(add_reduce_note(
                     err,
                     w_obj_slot,
                     rustpython_wtf8::Wtf8::new("class"),
                 ));
             }
-            if let Err(err) = save(ctx, buf, args_get(1)) {
+            if let Err(err) = save(pickler_slot, buf, args_get(1)) {
                 return Err(add_reduce_note(
                     err,
                     w_obj_slot,
                     rustpython_wtf8::Wtf8::new("__new__ arguments"),
                 ));
             }
-            if let Err(err) = save(ctx, buf, args_get(2)) {
+            if let Err(err) = save(pickler_slot, buf, args_get(2)) {
                 return Err(add_reduce_note(
                     err,
                     w_obj_slot,
@@ -3852,7 +3874,11 @@ fn save_reduce(
             )?;
             let _ = pyre_object::gc_roots::pin_root(w_func);
             let func_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            if let Err(err) = save(ctx, buf, pyre_object::gc_roots::shadow_stack_get(func_slot)) {
+            if let Err(err) = save(
+                pickler_slot,
+                buf,
+                pyre_object::gc_roots::shadow_stack_get(func_slot),
+            ) {
                 return Err(add_reduce_note(
                     err,
                     w_obj_slot,
@@ -3863,13 +3889,13 @@ fn save_reduce(
             let _ =
                 pyre_object::gc_roots::pin_root(pyre_object::tupleobject::w_tuple_new(Vec::new()));
             save(
-                ctx,
+                pickler_slot,
                 buf,
                 pyre_object::gc_roots::shadow_stack_get(empty_slot),
             )?;
             buf.push(op::REDUCE);
         }
-    } else if ctx.proto >= 2 && func_name.as_deref() == Some("__newobj__") {
+    } else if cur_pickler(pickler_slot).proto >= 2 && func_name.as_deref() == Some("__newobj__") {
         if args_len == 0 {
             return Err(pickling_error(
                 "__newobj__ expected at least 1 argument, got 0",
@@ -3909,7 +3935,7 @@ fn save_reduce(
             pyre_object::tupleobject::w_tuple_new((1..args_len).map(&args_get).collect());
         let _ = pyre_object::gc_roots::pin_root(w_newargs);
         let newargs_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        if let Err(err) = save(ctx, buf, args_get(0)) {
+        if let Err(err) = save(pickler_slot, buf, args_get(0)) {
             return Err(add_reduce_note(
                 err,
                 w_obj_slot,
@@ -3917,7 +3943,7 @@ fn save_reduce(
             ));
         }
         if let Err(err) = save(
-            ctx,
+            pickler_slot,
             buf,
             pyre_object::gc_roots::shadow_stack_get(newargs_slot),
         ) {
@@ -3929,14 +3955,14 @@ fn save_reduce(
         }
         buf.push(op::NEWOBJ);
     } else {
-        if let Err(err) = save(ctx, buf, rv_get(0)) {
+        if let Err(err) = save(pickler_slot, buf, rv_get(0)) {
             return Err(add_reduce_note(
                 err,
                 w_obj_slot,
                 rustpython_wtf8::Wtf8::new("reconstructor"),
             ));
         }
-        if let Err(err) = save(ctx, buf, rv_get(1)) {
+        if let Err(err) = save(pickler_slot, buf, rv_get(1)) {
             return Err(add_reduce_note(
                 err,
                 w_obj_slot,
@@ -3948,27 +3974,27 @@ fn save_reduce(
 
     if let Some(slot) = w_obj_slot {
         let w_obj = pyre_object::gc_roots::shadow_stack_get(slot);
-        if let Some(idx) = ctx.memo_get(w_obj) {
+        if let Some(idx) = memo_get(pickler_slot, w_obj) {
             buf.push(op::POP);
-            write_get(ctx, buf, idx)?;
+            write_get(pickler_slot, buf, idx)?;
         } else {
-            memoize(ctx, buf, w_obj)?;
+            memoize(pickler_slot, buf, w_obj)?;
         }
     }
 
     if has_listitems {
         let _ = pyre_object::gc_roots::pin_root(rv_get(3));
         let items_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        batch_appends(ctx, buf, items_slot, w_obj_slot)?;
+        batch_appends(pickler_slot, buf, items_slot, w_obj_slot)?;
     }
     if has_dictitems {
         let _ = pyre_object::gc_roots::pin_root(rv_get(4));
         let pairs_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        batch_setitems(ctx, buf, pairs_slot, w_obj_slot)?;
+        batch_setitems(pickler_slot, buf, pairs_slot, w_obj_slot)?;
     }
     if has_state {
         if has_state_setter {
-            if let Err(err) = save(ctx, buf, rv_get(5)) {
+            if let Err(err) = save(pickler_slot, buf, rv_get(5)) {
                 return Err(add_reduce_note(
                     err,
                     w_obj_slot,
@@ -3978,8 +4004,8 @@ fn save_reduce(
             let state_obj = w_obj_slot
                 .map(pyre_object::gc_roots::shadow_stack_get)
                 .unwrap_or_else(pyre_object::w_none);
-            save(ctx, buf, state_obj)?;
-            if let Err(err) = save(ctx, buf, rv_get(2)) {
+            save(pickler_slot, buf, state_obj)?;
+            if let Err(err) = save(pickler_slot, buf, rv_get(2)) {
                 return Err(add_reduce_note(
                     err,
                     w_obj_slot,
@@ -3990,7 +4016,7 @@ fn save_reduce(
             buf.push(op::REDUCE);
             buf.push(op::POP);
         } else {
-            if let Err(err) = save(ctx, buf, rv_get(2)) {
+            if let Err(err) = save(pickler_slot, buf, rv_get(2)) {
                 return Err(add_reduce_note(
                     err,
                     w_obj_slot,
