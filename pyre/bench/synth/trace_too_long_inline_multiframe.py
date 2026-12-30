@@ -4,15 +4,12 @@
 # from the caller's CALL applies an iteration twice, while collapsing the
 # callee onto the caller loses its locals/operand stack.
 # The limit is chosen so the cut lands inside leaf after its three mutations,
-# past the zero-effect call_trace prologue walk. The wasm guest has Signed =
-# 8 bytes and isize/usize = 4, so `_int_to_int_cast` records `int_signext` /
-# `int_and` that are the identity on 64-bit native; traces are a few ops
-# longer on wasm and a tiny `trace_limit` can cut one frame earlier or later.
-# At 136 that extra length sat on a knife-edge (native 5 multi-frame blackhole
-# adoptions, wasm 4). Measured on dynasm, cranelift and wasm together, 109-126
-# is an 18-wide plateau of identical counters (multi=3, single=68) including
-# every ±2 neighbour, so 124 is robust to the wasm length difference. 141-147
-# is a narrower 7-wide plateau.
+# past the zero-effect call_trace prologue walk. From 107 to 130 the loops,
+# aborts and guard failures are the same and nearly every cut lands there. A
+# few cuts in the module code move between the single-frame and multi-frame
+# counters when a trace gets one or two operations shorter or longer. At 114
+# those counters are the same for the neighbours 112-115, on dynasm, cranelift
+# and wasm, and also for traces about two operations longer.
 import atexit
 
 # Keep lazy shutdown imports outside this fixture's tiny trace limit. The
@@ -27,7 +24,7 @@ except ImportError:
 
 
 if pypyjit is not None:
-    pypyjit.set_param("trace_limit=124,threshold=1,function_threshold=1")
+    pypyjit.set_param("trace_limit=114,threshold=1,function_threshold=1")
 
 
 def leaf(box, mapping, values, x):
