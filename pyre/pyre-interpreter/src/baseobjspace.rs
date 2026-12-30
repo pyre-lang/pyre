@@ -6286,7 +6286,7 @@ pub(crate) unsafe fn setitem_list(
 ///
 /// Returns nothing, like the method. A guard that fails in
 /// `w_list_setitem_inner` returns to this frame, which raises. The
-/// lock-free arm is `getitem_list`'s `gil_ready` split.
+/// lock-free arm is `getitem_list`'s `gil_disabled` split.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`.
@@ -6296,8 +6296,8 @@ pub unsafe fn setitem_list_index(
     idx: i64,
     value: PyObjectRef,
 ) -> Result<(), PyError> {
-    let ready = pyre_object::gil_ready::gil_ready_word();
-    let stored = if ready != 0 {
+    let disabled = pyre_object::gil_ready::gil_disabled_word();
+    let stored = if disabled != 0 {
         w_list_setitem(obj, idx, value)
     } else {
         pyre_object::listobject::w_list_setitem_inner(obj, idx, value)

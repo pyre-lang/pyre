@@ -13870,17 +13870,17 @@ pub(crate) fn try_walker_orthodox_list_append_opcode<Sym: WalkSym>(
         return Ok(None);
     }
 
+    // Decline before reading a strategy another thread may be switching.
+    let Some((sub_body, sym_ptr)) = orthodox_list_append_body_and_sym(ctx) else {
+        return Ok(None);
+    };
+
     // Recognition: no bound-method callable to pin — the list and value are the
     // residual's two Ref operands directly.
     let Some(len_before) = (unsafe { orthodox_list_append_recognize(list, value) }) else {
         return Ok(None);
     };
 
-    // Resolve the compiled body BEFORE emitting any IR — the opcode form emits
-    // no guard before the commit, so this is the only decline point.
-    let Some((sub_body, sym_ptr)) = orthodox_list_append_body_and_sym(ctx) else {
-        return Ok(None);
-    };
     // SAFETY: `sym_ptr` is non-null with a set `jitcode` (checked in the
     // resolver) and stays live for the enclosing full-body walk.
     let sym = unsafe { &*sym_ptr };
