@@ -4429,8 +4429,9 @@ fn copy_struct_item_of_str_key_payload_field_is_interior_field_write_of_key() {
 }
 
 /// A one-argument Regular call whose callee path ends
-/// `gc_hook::gc_store_write_barrier` or
-/// `gc_hook::gc_store_write_barrier_if_owned` is erased at source translation
+/// `gc_hook::gc_store_write_barrier`,
+/// `gc_hook::gc_store_write_barrier_if_owned`, or
+/// `gc_hook::gc_store_write_barrier_or_prebuilt` is erased at source translation
 /// (`is_source_write_barrier_call`). Jitcode is produced before the GC
 /// transform, so the call does not survive; the backend rewrite inserts
 /// `COND_CALL_GC_WB` in front of the following store.
@@ -4442,7 +4443,11 @@ fn gc_store_write_barrier_call_is_erased_from_the_graph() {
     let unit = serde_json::json!({
         "Adt": {"id": 0, "builtin": "Tuple", "generics": mir_json::no_generics()},
     });
-    for leaf in ["gc_store_write_barrier", "gc_store_write_barrier_if_owned"] {
+    for leaf in [
+        "gc_store_write_barrier",
+        "gc_store_write_barrier_if_owned",
+        "gc_store_write_barrier_or_prebuilt",
+    ] {
         let llbc = std_extern_call_fixture(
             "call_store_barrier",
             &["pyre_object", "gc_hook", leaf],

@@ -1982,7 +1982,7 @@ impl W_Struct {
                     }
                 };
                 if let Some(v) = v {
-                    return Ok(w_tuple_new(vec![w_int_new(v)]));
+                    return Ok(w_tuple_new_from_slice(&[w_int_new(v)]));
                 }
             }
         }

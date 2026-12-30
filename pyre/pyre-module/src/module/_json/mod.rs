@@ -75,7 +75,7 @@ fn scanstring_impl(mut doc: PyObjectRef, end: i64, strict_obj: PyObjectRef) -> P
             let _ = gc_roots::pin_root(pyre_object::w_str_from_wtf8_managed(decoded));
             let next_slot = gc_roots::shadow_stack_len();
             let _ = gc_roots::pin_root(pyre_object::w_int_new(next as i64));
-            Ok(pyre_object::w_tuple_new(vec![
+            Ok(pyre_object::w_tuple_new_from_slice(&[
                 gc_roots::shadow_stack_get(decoded_slot),
                 gc_roots::shadow_stack_get(next_slot),
             ]))

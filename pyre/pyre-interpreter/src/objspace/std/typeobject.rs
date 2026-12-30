@@ -179,13 +179,12 @@ impl TypeCache {
             {
                 parent_layout
             } else {
-                typeobject::leak_layout(typeobject::Layout {
-                    typedef: overridetypedef,
-                    nslots: 0,
-                    newslotnames: vec![],
-                    base_layout: parent_layout,
-                    dict_data_slot: typeobject::DICT_DATA_SLOT_UNRESOLVED,
-                })
+                typeobject::leak_layout(typeobject::Layout::new(
+                    overridetypedef,
+                    0,
+                    vec![],
+                    parent_layout,
+                ))
             };
             w_type_set_layout(gc_roots::shadow_stack_get(w_type_slot), layout);
             // typeobject.py `W_TypeObject.__init__`: layout → typedef facts →

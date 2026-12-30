@@ -1998,6 +1998,60 @@ fn result_branch_break_of_infallible_result_builds_err() {
     );
 }
 
+/// The raise reads `e` back out of the `Err(e)` that the match stores in
+/// `Break`, so the read planned from the `branch` stamp has to name the field
+/// the match writes.
+#[test]
+fn break_shell_read_names_the_field_the_match_writes() {
+    let err_owner = "core::result::Result<Infallible,MyErr>";
+    for err_vsid in [None, Some(majit_ir::descr::StructId::from_canonical("Err"))] {
+        let mut graph = branch_graph(crate::model::ResultBranchPayloads {
+            result_owner: Some("core::result::Result<i64,MyErr>".into()),
+            ok: Some(ValueType::Int),
+            err: Some(ValueType::Ref(Some("MyErr".into()))),
+            continue_ty: Some(ValueType::Int),
+            break_ty: Some(ValueType::Ref(Some(err_owner.into()))),
+            err_vsid,
+            ..Default::default()
+        });
+        let entry = graph.startblock;
+        let flow = graph.block(entry).operations[1].result.clone().unwrap();
+        let read = OpKind::FieldRead {
+            base: flow,
+            field: FieldDescriptor::new(
+                "__pos_0",
+                Some(format!("ControlFlow<{err_owner},i64>::Break")),
+            ),
+            ty: ValueType::Ref(None),
+            pure: true,
+        };
+        let payload = graph.push_op_var(entry, read, true).unwrap();
+        let residual = OpKind::Call {
+            target: CallTarget::method("from_residual", Some("FromResidual".into())),
+            args: vec![LinkArg::Value(payload)],
+            result_ty: ValueType::Ref(None),
+        };
+        let residual = graph.push_op_var(entry, residual, true).unwrap();
+        graph.set_return(entry, Some(residual));
+
+        let spec = crate::ErrorCarrierSpec {
+            carrier_path: "Carrier",
+            carrier_class: "",
+            carrier_wrappers: &[],
+            to_exc_object: None,
+            from_exc_object: None,
+        };
+        let shell = |graph: &FunctionGraph| {
+            let sites = crate::front::result_exc::foreign_from_residual_sites_in(graph, spec, None);
+            sites[0].shell.clone().expect("banks differ")
+        };
+        let planned = shell(&graph);
+        super::lower_result_branch_to_control_flow(&mut graph);
+        assert_eq!(planned, shell(&graph));
+        assert_eq!(planned.err_owner, format!("{err_owner}::Err"));
+    }
+}
+
 /// A `?` on a local `Result` names its receiver by the bare leaf. The stamped
 /// owner identifies the type; without one the leaf could be any enum.
 #[test]

@@ -388,8 +388,7 @@ pub fn simple_namespace_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
-    let flat = crate::builtins::passthrough1_positional_slice(w_type, args);
-    simple_namespace_new(&flat)
+    crate::passthrough1_call!(w_type, args, |flat| simple_namespace_new(flat))
 }
 
 /// CPython 3.14 `namespace_init`: accept at most one positional mapping or

@@ -514,13 +514,13 @@ pub mod deque_iter {
                 .unwrap_or(0);
             let consumed_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(w_int_new(consumed));
-            let state = w_tuple_new(vec![
+            let state = w_tuple_new_from_slice(&[
                 pyre_object::gc_roots::shadow_stack_get(deque_slot),
                 pyre_object::gc_roots::shadow_stack_get(consumed_slot),
             ]);
             let state_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(state);
-            w_tuple_new(vec![
+            w_tuple_new_from_slice(&[
                 pyre_object::gc_roots::shadow_stack_get(ty_slot),
                 pyre_object::gc_roots::shadow_stack_get(state_slot),
             ])
@@ -676,13 +676,13 @@ pub mod deque_rev_iter {
                 .unwrap_or(0);
             let consumed_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(w_int_new(consumed));
-            let state = w_tuple_new(vec![
+            let state = w_tuple_new_from_slice(&[
                 pyre_object::gc_roots::shadow_stack_get(deque_slot),
                 pyre_object::gc_roots::shadow_stack_get(consumed_slot),
             ]);
             let state_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(state);
-            w_tuple_new(vec![
+            w_tuple_new_from_slice(&[
                 pyre_object::gc_roots::shadow_stack_get(ty_slot),
                 pyre_object::gc_roots::shadow_stack_get(state_slot),
             ])
@@ -1564,18 +1564,18 @@ impl W_Deque {
         let args_slot;
         if unsafe { is_none(pyre_object::gc_roots::shadow_stack_get(m_slot)) } {
             args_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_tuple_new(vec![]));
+            let _ = pyre_object::gc_roots::pin_root(w_tuple_new_from_slice(&[]));
         } else {
             let empty_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_tuple_new(vec![]));
-            let args = w_tuple_new(vec![
+            let _ = pyre_object::gc_roots::pin_root(w_tuple_new_from_slice(&[]));
+            let args = w_tuple_new_from_slice(&[
                 pyre_object::gc_roots::shadow_stack_get(empty_slot),
                 pyre_object::gc_roots::shadow_stack_get(m_slot),
             ]);
             args_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(args);
         }
-        Ok(w_tuple_new(vec![
+        Ok(w_tuple_new_from_slice(&[
             pyre_object::gc_roots::shadow_stack_get(ty_slot),
             pyre_object::gc_roots::shadow_stack_get(args_slot),
             pyre_object::gc_roots::shadow_stack_get(state_slot),

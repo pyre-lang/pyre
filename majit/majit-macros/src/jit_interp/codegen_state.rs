@@ -2429,10 +2429,10 @@ fn generate_state_fields_jit_state(
             // the i-th int Box is NOT necessarily int scalar i — routing by a
             // naive kind-counter mis-binds (e.g. pool_ptr → stacksize slot,
             // deref-crashing on the swapped pointer).  Nothing here routes
-            // values: `bridge_from_guard_resume_position` walks the guard
+            // values: `consume_portal_resume_section` walks the guard
             // jitcode's own liveness (`enumerate_vars_by_bank`) and stores each
             // value in the REGISTER that liveness names, and
-            // `trace_from_guard_resume_position` below receives those registers.
+            // `trace_from_guard_resume_position` below walks those frames.
             // Each state field is then read during tracing by
             // `load_state_field(fi)` (lower_vable.rs) from its FIXED identity
             // register `int_identity_base + fi` (refs: `ref_identity_base + fi`).
@@ -2455,7 +2455,7 @@ fn generate_state_fields_jit_state(
             fn trace_from_guard_resume_position<__R: majit_metainterp::JitCodeRuntime>(
                 ctx: &mut majit_metainterp::TraceCtx,
                 sym: &mut #sym_ty,
-                frames: &[majit_metainterp::GuardResumeFrame],
+                frames: &mut majit_metainterp::MIFrameStack,
                 outer_program_pc: usize,
                 runtime: &__R,
             ) -> Option<majit_metainterp::TraceAction> {

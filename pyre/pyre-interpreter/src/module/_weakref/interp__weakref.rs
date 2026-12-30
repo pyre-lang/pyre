@@ -1311,9 +1311,7 @@ pub fn descr__new__weakref_typecall_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
-    descr__new__weakref_typecall(&crate::builtins::passthrough1_positional_slice(
-        w_type, args,
-    ))
+    crate::passthrough1_call!(w_type, args, |flat| descr__new__weakref_typecall(flat))
 }
 
 /// pypy/module/_weakref/interp__weakref.py getweakrefcount

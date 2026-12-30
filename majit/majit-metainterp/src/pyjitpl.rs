@@ -5,11 +5,9 @@ pub use dispatch::build_state_field_snapshot;
 pub use dispatch::implement_guard_value_on_frames;
 pub use dispatch::{
     ClosureRuntime, ClosureRuntimeWithResolver, JitCodeMachine, JitCodeRuntime, JitCodeSym,
-    MergePointBanks, RecycleFramestackOnDrop, StandaloneFrameStack, decode_jit_merge_point_banks,
-    recycle_framestack, recycle_standalone_frame, residual_write_effect_info,
-    setup_frame_from_merge_point, take_standalone_frame, trace_jitcode,
-    trace_jitcode_at_resume_framestack, trace_jitcode_from_merge_point, trace_jitcode_with_args,
-    trace_jitcode_with_args_and_runtime,
+    MergePointBanks, decode_jit_merge_point_banks, residual_write_effect_info,
+    setup_frame_from_merge_point, trace_jitcode, trace_jitcode_at_resume_framestack,
+    trace_jitcode_from_merge_point, trace_jitcode_with_args, trace_jitcode_with_args_and_runtime,
 };
 pub use dispatch::{build_vable_snapshot_boxes, build_vref_snapshot_boxes};
 pub use dispatch::{
@@ -149,7 +147,7 @@ use crate::jitdriver::JitDriverStaticData;
 use crate::optimizeopt::snapshot_get;
 use crate::optimizeopt::{SnapshotBoxes, SnapshotFramePcs, SnapshotFrameSizes, snapshot_insert};
 use crate::resume::{ResumeStorage, SnapshotBox};
-use crate::trace_ctx::{ClearReplaceFrames, TraceCtx};
+use crate::trace_ctx::{ClearReplaceFrames, PortalCall, TraceCtx};
 use crate::virtualizable::VirtualizableInfo;
 
 static GUARDLOG_FLAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -2282,7 +2280,7 @@ impl PartialTrace {
 /// Uses the active backend's GC subclass range table, matching
 /// `rclass.py ll_issubclass`.  The exact-match fallback is only
 /// for standalone fixtures that run without installed GC hooks.
-fn default_issubclass(typeptr: i64, bounding_class: i64) -> bool {
+pub(crate) fn default_issubclass(typeptr: i64, bounding_class: i64) -> bool {
     if let (Some((cls_min, cls_max)), Some((subcls_min, _))) = (
         majit_gc::subclass_range(bounding_class as usize),
         majit_gc::subclass_range(typeptr as usize),
@@ -2368,13 +2366,6 @@ pub struct MetaInterpShared {
     pub(crate) backend: std::sync::Arc<BackendImpl>,
     pub staticdata: std::sync::Arc<MetaInterpStaticData>,
     pub(crate) cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
-    /// `rclass.py` `ll_issubclass` parity: callback
-    /// that decides whether `typeptr` is a subclass of `bounding_class`.
-    /// Default: `Some(default_issubclass)` — active GC subclass-range
-    /// lookup, matching `rclass.py ll_issubclass`. Mirrors the
-    /// blackhole-side resolution in `handler_goto_if_exception_mismatch`
-    /// (`blackhole.rs`).
-    pub(crate) issubclass: Option<fn(i64, i64) -> bool>,
     /// `warmspot.py` `split_graph_and_record_jitdriver`: `jd.result_type`,
     /// the per-driver static result type.
     pub(crate) result_type: Type,
@@ -2652,11 +2643,6 @@ pub struct MetaInterp<M: Clone> {
     /// `popframe` (pyjitpl.py).  Initialized as empty by
     /// `initialize_state_from_start` and `rebuild_state_after_failure`.
     pub framestack: RefCell<crate::pyjitpl::MIFrameStack>,
-    /// pyjitpl.py `MetaInterp.free_frames_list` — popped frames whose
-    /// register storage can be reset by `MIFrame.setup` and reused by the next
-    /// inlined call. The list belongs to one MetaInterp exactly as upstream's
-    /// does; it is neither process-global nor thread-local.
-    pub free_frames_list: RefCell<Vec<crate::pyjitpl::MIFrame>>,
 
     /// pyjitpl.py `MetaInterp.portal_call_depth = 0` (class
     /// attribute, instance-mutated).  Counts the nesting depth of
@@ -3529,9 +3515,9 @@ fn walk_framestack_ref_regs(
 ) {
     for frame in frames.iter_mut() {
         // pyjitpl.py `MIFrame.greenkey` — `newframe` / `setup` stores
-        // the portal green boxes. Recycled `free_frames` /
-        // `free_frames_list` entries are reset by `setup_reused`
-        // before they are read again, so they are not walked.
+        // the portal green boxes. Recycled `free_frames` entries are
+        // reset by `setup_reused` before they are read again, so they
+        // are not walked.
         if let Some((_, gk)) = frame.greenkey.as_mut() {
             gk.walk_refs(&mut |g| visitor(g));
         }
@@ -3618,7 +3604,7 @@ impl<M: Clone> MetaInterp<M> {
     /// distinct meta-interpreter for one root or bridge attempt.
     /// `staticdata` is the one shared `MetaInterpStaticData`
     /// (`pyjitpl.py MetaInterp.__init__` `self.staticdata = staticdata`).
-    /// `cpu`, `result_type`, `issubclass`, and
+    /// `cpu`, `result_type`, and
     /// `guard_failure_diag_enabled` are copied so both objects observe the
     /// same shared values. The backend `Arc` is cloned, matching
     /// `pyjitpl.py MetaInterp.__init__` `self.cpu = staticdata.cpu`.
@@ -3740,7 +3726,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `compile.py _trace_and_compile_from_bridge`) drops them with the
     /// object; the reused one has to empty them at every attempt end.
     fn drop_leftover_active_trace_roots(&mut self) {
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        self.framestack.get_mut().frames.clear();
         self.pending_vable_ptr.set(std::ptr::null());
         self.vable_array_lengths.clear();
     }
@@ -4755,7 +4741,6 @@ impl<M: Clone> MetaInterp<M> {
             cpu,
             staticdata,
             framestack: RefCell::new(crate::pyjitpl::MIFrameStack::empty()),
-            free_frames_list: RefCell::new(Vec::new()),
             portal_call_depth: Cell::new(0),
             call_ids: RefCell::new(Vec::new()),
             current_call_id: Cell::new(0),
@@ -4797,7 +4782,6 @@ impl<M: Clone> MetaInterp<M> {
             backend: Arc::new(BackendImpl::new()),
             staticdata: std::sync::Arc::new(sd),
             cpu: crate::cpu::default_cpu(),
-            issubclass: Some(default_issubclass),
             result_type: Type::Ref,
             guard_failure_diag_enabled: std::sync::atomic::AtomicBool::new(
                 guardlog_enabled()
@@ -5286,8 +5270,7 @@ impl<M: Clone> MetaInterp<M> {
     /// scope `leave_profiler_tracing` kept open for it; the attempt it
     /// belongs to has already ended.
     fn drop_undriven_abort_blackhole(&mut self) {
-        if let Some(pending) = self.pending_abort_blackhole.take() {
-            recycle_framestack(pending.framestack);
+        if self.pending_abort_blackhole.take().is_some() {
             self.leave_profiler_tracing();
         }
     }
@@ -6719,13 +6702,6 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata = staticdata;
     }
 
-    /// model.py:266-273 + RPython `rclass.ll_issubclass` — override the
-    /// default subclass test.  The default reads the active GC subclass
-    /// range table, falling back to exact-match only in standalone fixtures.
-    pub fn set_issubclass(&mut self, f: fn(i64, i64) -> bool) {
-        self.setup_shared().issubclass = Some(f);
-    }
-
     /// Set a callback for loop compilation events.
     pub fn set_on_compile_loop(
         &mut self,
@@ -8029,7 +8005,6 @@ impl<M: Clone> MetaInterp<M> {
     fn begin_attempt(&mut self) {
         // pyjitpl.py MetaInterp.__init__
         *self.portal_trace_positions.get_mut() = Some(Vec::new());
-        self.free_frames_list.get_mut().clear();
         self.last_exc_value.set(0);
         self.forced_virtualizable.set(0);
         self.partial_trace = None;
@@ -8047,7 +8022,8 @@ impl<M: Clone> MetaInterp<M> {
         self.last_exc_box = None;
         self.class_of_last_exc_is_const = false;
         self.ovf_flag = false;
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        // `self.framestack = []` and `self.free_frames_list = []`.
+        *self.framestack.get_mut() = MIFrameStack::empty();
         self.pending_abort_green_key = None;
         self.pending_abort_reason.set(None);
         self.pending_abort_permanent = false;
@@ -8108,7 +8084,7 @@ impl<M: Clone> MetaInterp<M> {
                 has_compiled_targets: Self::hook_has_compiled_targets,
                 compiled_key_for_greens: Self::hook_compiled_key_for_greens,
                 portal_call_depth: Self::hook_portal_call_depth,
-                adjust_portal_call_depth: Self::hook_adjust_portal_call_depth,
+                count_portal_call: Self::hook_count_portal_call,
                 unique_id_for_greenkey: Self::hook_unique_id_for_greenkey,
                 current_call_id: Self::hook_current_call_id,
                 portal_trace_push: Self::hook_portal_trace_push,
@@ -8131,9 +8107,28 @@ impl<M: Clone> MetaInterp<M> {
         unsafe { (*(p as *const Self)).portal_call_depth.get() }
     }
 
-    fn hook_adjust_portal_call_depth(p: *const (), delta: i32) {
-        let meta = unsafe { &*(p as *const Self) };
-        meta.adjust_portal_call_depth(delta);
+    fn hook_count_portal_call(p: *const (), call: PortalCall) {
+        unsafe { (*(p as *const Self)).count_portal_call(call) }
+    }
+
+    /// The `jitcode.jitdriver_sd` half of `pyjitpl.py MetaInterp.newframe`
+    /// and `popframe`: `portal_call_depth`, `call_ids` and
+    /// `current_call_id` move together.
+    fn count_portal_call(&self, call: PortalCall) {
+        self.portal_call_depth
+            .set(self.portal_call_depth.get() + call.depth_delta());
+        let mut call_ids = self.call_ids.borrow_mut();
+        match call {
+            PortalCall::Enter => {
+                let call_id = self.current_call_id.get();
+                call_ids.push(call_id);
+                self.current_call_id.set(call_id + 1);
+            }
+            PortalCall::Restore(call_id) => call_ids.push(call_id),
+            PortalCall::Leave => {
+                call_ids.pop();
+            }
+        }
     }
 
     fn hook_unique_id_for_greenkey(p: *const (), jd_no: usize, greenkey: &PortalGreenKey) -> u64 {
@@ -8317,8 +8312,8 @@ impl<M: Clone> MetaInterp<M> {
     /// Uses `live_portal_greens` captured at the last depth-0 merge point,
     /// replacing a still-live register (a write after that opcode). Reds
     /// re-read only while every listed slot is still live. A
-    /// `#[jit_interp]` Continue walk has already dropped its standalone
-    /// frames; that path refreshed the same banks before the last pop
+    /// `#[jit_interp]` Continue walk has already popped its frames;
+    /// that path refreshed the same banks before the last pop
     /// (`snapshot_live_portal_greens`).
     pub fn close_header_revisit(&mut self, pc: usize) {
         let Some(ctx) = self.tracing.as_mut() else {
@@ -8332,41 +8327,6 @@ impl<M: Clone> MetaInterp<M> {
         ctx.adopt_live_greens_as_close();
         let mut redboxes = ctx.live_portal_reds.clone().unwrap_or_default();
         ctx.reached_loop_header_live_arg_boxes(&mut redboxes, None);
-    }
-
-    /// Split-borrow helper that lets a
-    /// caller (typically the macro-generated `__merge_*` wrapper) hold
-    /// the active `TraceCtx` mutably while closures borrow disjoint
-    /// MetaInterp fields immutably.  Hands the caller, in order:
-    ///
-    /// 1. the active `&mut TraceCtx`;
-    /// 2. `recursive_target` — recursive-call green-key → `(Arc<JitCellToken>,
-    ///    green_key)` resolver for a recursive CALL_ASSEMBLER (mirrors
-    ///    `WarmEnterState.get_assembler_token`, including creation of a
-    ///    temporary callback token for an uncompiled callee);
-    /// 3. `recursive_decision` — the recursive-portal inline decision,
-    ///    sharing `decide_recursive_inline` with `should_inline_core`;
-    /// 4. `recursive_exec` — runs a recursive callee's compiled loop via
-    ///    `backend.execute_token_raw` and decodes the int FINISH output.
-    ///
-    /// Returns `None` when no trace is active.
-    pub fn with_trace_ctx_and_token_resolver<R>(
-        &mut self,
-        f: impl FnOnce(
-            &mut TraceCtx,
-            &dyn Fn(usize, &[i64]) -> Option<(Arc<JitCellToken>, u64)>,
-            &dyn Fn(usize, &[i64], usize, usize) -> InlineDecision,
-            &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<i64>,
-            &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<i64>,
-            &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<i64>,
-            &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<()>,
-        ) -> R,
-    ) -> Option<R> {
-        self.with_trace_ctx_and_framestack(
-            |ctx, _framestack, target, decision, exec_i, exec_r, exec_f, exec_v| {
-                f(ctx, target, decision, exec_i, exec_r, exec_f, exec_v)
-            },
-        )
     }
 
     /// `MetaInterp._interpret` enters a warm loop with its live frame stack
@@ -8427,9 +8387,24 @@ impl<M: Clone> MetaInterp<M> {
     /// recursive-call resolver to borrow warmstate during a frame step.
     ///
     /// Unique look-inside of an extracted portal (`trace_jitcode_from_merge_point`)
-    /// must use this seam so inlined `MIFrame`s sit on `self.framestack`.
-    /// `walk_active_trace_refs` walks those registers (`walk_framestack_ref_regs`);
-    /// a `StandaloneFrameStack` is invisible to that walk.
+    /// and the macro-generated `__merge_*` wrapper use this seam, so their
+    /// `MIFrame`s sit on `self.framestack`, whose registers
+    /// `walk_active_trace_refs` walks (`walk_framestack_ref_regs`).
+    ///
+    /// Hands the caller, in order:
+    ///
+    /// 1. the active `&mut TraceCtx`;
+    /// 2. `MetaInterp.framestack`;
+    /// 3. `recursive_target` — recursive-call green-key → `(Arc<JitCellToken>,
+    ///    green_key)` resolver for a recursive CALL_ASSEMBLER (mirrors
+    ///    `WarmEnterState.get_assembler_token`, including creation of a
+    ///    temporary callback token for an uncompiled callee);
+    /// 4. `recursive_decision` — the recursive-portal inline decision,
+    ///    sharing `decide_recursive_inline` with `should_inline_core`;
+    /// 5. one `recursive_exec` per result kind — runs a recursive callee's
+    ///    compiled loop via `backend.execute_token_raw` and decodes FINISH.
+    ///
+    /// Returns `None` when no trace is active.
     pub fn with_trace_ctx_and_framestack<R>(
         &mut self,
         f: impl FnOnce(
@@ -8665,7 +8640,6 @@ impl<M: Clone> MetaInterp<M> {
         self.last_interpret_abort_reason = None;
         let _jitted = crate::JittedGuard::enter();
         let cpu = self.cpu.clone();
-        let issubclass = self.issubclass;
         let pending_exc_box = self.last_exc_box;
         let pending_exc_value = self.last_exc_value.get();
         let pending_exc_class_is_const = self.class_of_last_exc_is_const;
@@ -8689,7 +8663,6 @@ impl<M: Clone> MetaInterp<M> {
                     let mut machine =
                         crate::pyjitpl::JitCodeMachine::with_framestack(framestack, &[], &[]);
                     machine.set_cpu(cpu);
-                    machine.set_issubclass(issubclass);
                     machine.last_exception_box = pending_exc_box;
                     machine.last_exception_value = pending_exc_value;
                     machine.class_of_last_exc_is_const = pending_exc_class_is_const;
@@ -8717,7 +8690,7 @@ impl<M: Clone> MetaInterp<M> {
         // `run_blackhole_interp_to_cancel_tracing` reads `self.framestack`.
         // Stamp `MIFrame.pc` so `copy_data_from_miframe` resumes where the
         // walk stopped (`blackhole.py`). Leave the stack on the MetaInterp;
-        // `aborted_framestack` is only the standalone walker's handoff.
+        // `aborted_framestack` is the jitcode walk's handoff.
         //
         // A refused residual (`symbolic_residual_abort`) never ran, so the
         // blackhole resumes at that instruction's `orgpc` rather than after
@@ -13616,6 +13589,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn abort_trace(&mut self, permanent: bool) {
         self.stage_interpret_abort_blackhole();
         self.abort_trace_live(permanent);
+        // `MetaInterp.framestack` dies with the attempt. The blackhole took the
+        // frames above or before this call, or they have no continuation.
+        self.framestack.get_mut().frames.clear();
         // A compile step that already decided to give the trace up staged its
         // `Counters.ABORT_*` reason; this is the catch that turns it into the
         // one accounting event, as `aborted_tracing(stb.reason)` does for the
@@ -13688,9 +13664,6 @@ impl<M: Clone> MetaInterp<M> {
         self.force_finish_trace = false;
         self.clear_retrace_state();
         if let Some(mut ctx) = self.tracing.take() {
-            if let Some(stack) = ctx.aborted_framestack.take() {
-                crate::pyjitpl::recycle_framestack(stack);
-            }
             let green_key = ctx.green_key;
             if crate::majit_log_enabled() {
                 eprintln!(
@@ -18495,9 +18468,9 @@ impl<M: Clone> MetaInterp<M> {
                 let meta = unsafe { &*(self_ptr as *const Self) };
                 meta.portal_call_depth.get()
             }));
-            ctx.portal_call_depth_adjust_fn = Some(Box::new(move |delta: i32| {
+            ctx.count_portal_call_fn = Some(Box::new(move |call| {
                 let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.adjust_portal_call_depth(delta);
+                meta.count_portal_call(call);
             }));
             ctx.unique_id_for_greenkey_fn = Some(Box::new(move |jd_no, greenkey| {
                 let meta = unsafe { &*(self_ptr as *const Self) };
@@ -19029,12 +19002,6 @@ impl<M: Clone> MetaInterp<M> {
             header_pc: portal_pc,
             redboxes: Vec::new(),
         };
-        // `make_result_of_lastop` recovers the caller dest from bytecode.
-        // The walker writes that slot through the callee's `return_*`;
-        // copy the leftover `BC_INLINE_CALL` onto the rebuilt chain.
-        // A portal residual-call parent (`NoInlineCallSite`) keeps an
-        // empty dest, matching `bridge_from_guard_resume_position`.
-        let _ = self.wire_rebuilt_inline_framestack();
         self._handle_guard_failure(&mut portal_sym, portal_pc)
     }
 
@@ -19434,7 +19401,7 @@ impl<M: Clone> MetaInterp<M> {
     /// and does not interact with `MetaInterp::framestack` yet, so the
     /// helper just clears the stack to match the upstream invariant.
     pub fn reset_framestack_for_failure(&mut self) {
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        self.framestack.get_mut().frames.clear();
     }
 
     /// pyjitpl.py `MIFrame.execute_varargs(opnum, argboxes, descr, exc, pure)`.
@@ -19543,11 +19510,11 @@ impl<M: Clone> MetaInterp<M> {
             // when they have decoded the call's target register; if
             // `dst` is `None`, the caller is responsible for writing
             // the result itself after we return (legacy dispatch path).
-            if let (Some((opref, concrete)), Some((kind, target_index))) = (op, dst) {
+            if let (Some((opref, _)), Some((kind, _))) = (op, dst) {
                 self.framestack
                     .get_mut()
                     .current_mut()
-                    .make_result_of_lastop(kind, target_index, opref, concrete);
+                    .make_result_of_lastop(kind, opref);
             }
             self.handle_possible_exception()?;
         } else {
@@ -20433,7 +20400,7 @@ impl<M: Clone> MetaInterp<M> {
         // pyjitpl.py `initialize_state_from_start`: self.portal_call_depth = -1 # always one portal around
         self.portal_call_depth.set(-1);
         // pyjitpl.py `initialize_state_from_start`: self.framestack = []
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        self.framestack.get_mut().frames.clear();
         self.call_ids.get_mut().clear();
         self.current_call_id.set(0);
         let pins = crate::trace_ctx::TraceCtx::pin_argbox_ref_roots(original_boxes);
@@ -20471,7 +20438,7 @@ impl<M: Clone> MetaInterp<M> {
         resume_pcs: &[i32],
     ) {
         self.portal_call_depth.set(-1);
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        self.framestack.get_mut().frames.clear();
         self.call_ids.get_mut().clear();
         self.current_call_id.set(0);
         let count = resume_pcs.len().max(1);
@@ -20643,7 +20610,7 @@ impl<M: Clone> MetaInterp<M> {
         // then `newframe(jitcode)` and `setup_resume_at_op(pc)`. Each section
         // carries its own jitcode.
         self.portal_call_depth.set(-1);
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        self.framestack.get_mut().frames.clear();
         self.call_ids.get_mut().clear();
         self.current_call_id.set(0);
         let jitcodes = std::sync::Arc::clone(&self.staticdata);
@@ -20750,92 +20717,13 @@ impl<M: Clone> MetaInterp<M> {
             // resume.py `rebuild_from_resumedata` calls
             // `f.handle_rvmprof_enter_on_resume()` after that section's
             // `consume_boxes`, before the next `read_jitcode_pos_pc`.
-            self.framestack.get_mut().frames[frame_index]
-                .handle_rvmprof_enter_on_resume(staticdata.op_live(), staticdata.op_rvmprof_code());
+            self.framestack.get_mut().frames[frame_index].handle_rvmprof_enter_on_resume(
+                self.tracing.as_deref(),
+                staticdata.op_live(),
+                staticdata.op_rvmprof_code(),
+            );
         }
         true
-    }
-
-    /// `pyjitpl.py MIFrame.make_result_of_lastop` recovers the result
-    /// register from the caller's bytecode at return
-    /// (`ord(self.bytecode[self.pc-1])`). Pyre's walker writes that
-    /// slot through the callee's `return_*` instead, so a matching
-    /// `BC_INLINE_CALL` is copied onto the rebuilt frames before
-    /// `interpret` (`trace_bridge_via_interpret`).
-    ///
-    /// `setup_resume_at_op` stores `pc` and `code_cursor`. This helper
-    /// reseats `code_cursor` from `pc` so a rebuild that skipped
-    /// `setup_resume_at_op` still walks from the encoded section.
-    ///
-    /// Resume sections are the inlined MIFrame chain
-    /// (`resume.py rebuild_from_resumedata`). A matching
-    /// `BC_INLINE_CALL` or `BC_RECURSIVE_CALL_*` is copied onto the
-    /// rebuilt frames before `interpret`. A caller suspended at the
-    /// far side of a void `BC_RESIDUAL_CALL_*` is the same inline
-    /// frame (`pyjitpl.py do_residual_or_indirect_call` `perform_call`):
-    /// there is no `resulttypes` entry, so `result_slot_at_pc` is
-    /// empty and `inline_resume_site_for` declines, and a void residual
-    /// whose callee has no trailing return still sets `inline_frame`.
-    /// `false` is the same abort `trace_bridge_via_interpret` used when
-    /// the innermost frame is not an inlined call.
-    pub fn wire_rebuilt_inline_framestack(&mut self) -> bool {
-        let framestack = self.framestack.get_mut();
-        let n = framestack.frames.len();
-        for i in 0..n {
-            let pc = framestack.frames[i].pc;
-            framestack.frames[i].code_cursor = pc;
-        }
-        for depth in 1..n {
-            let caller_pc = framestack.frames[depth - 1].pc;
-            let caller_jc = std::sync::Arc::clone(&framestack.frames[depth - 1].jitcode);
-            let callee_jc = std::sync::Arc::clone(&framestack.frames[depth].jitcode);
-            let site = match caller_jc.inline_resume_site_for(caller_pc, &callee_jc) {
-                Ok(site) => Some(site),
-                // Portal residual-call / eval-loop parent: dest is in
-                // `resulttypes`, not a leftover `BC_INLINE_CALL`
-                // (`JitCode::result_slot_at_pc`). Keep the section.
-                Err(crate::jitcode::InlineResumeSiteError::NoInlineCallSite) => None,
-                Err(_) => return false,
-            };
-            let (caller, rest) = framestack.frames.split_at_mut(depth);
-            let caller = &mut caller[depth - 1];
-            let callee = &mut rest[0];
-            let slot = site
-                .as_ref()
-                .and_then(|site| site.result_slot())
-                .or_else(|| caller.jitcode.result_slot_at_pc(caller_pc));
-            if site.is_some() || slot.is_some() {
-                callee.inline_frame = true;
-            } else if caller
-                .jitcode
-                .residual_call_ending_at(caller_pc)
-                .is_some_and(|site| site.result_slot().is_none())
-                && crate::jitcode::JitCodeRuntimeExt::trailing_return_info(callee.jitcode.as_ref())
-                    .is_none()
-            {
-                callee.inline_frame = true;
-            }
-            if let Some(site) = site {
-                callee.return_i = site.return_i;
-                callee.return_r = site.return_r;
-                callee.return_f = site.return_f;
-            } else if let Some((kind, dst)) = slot {
-                match kind {
-                    crate::jitcode::JitArgKind::Int => callee.return_i = Some(dst),
-                    crate::jitcode::JitArgKind::Ref => callee.return_r = Some(dst),
-                    crate::jitcode::JitArgKind::Float => callee.return_f = Some(dst),
-                }
-            }
-            let (argcode, dst) = match slot {
-                Some((crate::jitcode::JitArgKind::Int, dst)) => (b'i', Some(dst)),
-                Some((crate::jitcode::JitArgKind::Ref, dst)) => (b'r', Some(dst)),
-                Some((crate::jitcode::JitArgKind::Float, dst)) => (b'f', Some(dst)),
-                None => (b'v', None),
-            };
-            caller._result_argcode = argcode;
-            caller.result_arg_index = dst;
-        }
-        n <= 1 || framestack.frames[n - 1].inline_frame
     }
 
     /// `resume.py` `ResumeDataBoxReader.consume_boxes`: pair each section's
@@ -21042,7 +20930,18 @@ impl<M: Clone> MetaInterp<M> {
                         "jitcode.py enumerate_vars walks the int, ref, and float banks only"
                     ),
                 };
-                let _ = ctx.try_set_opref_concrete(opref, stamped);
+                match value {
+                    // resume.py `decode_box`: `box = self.liveboxes[num]`;
+                    // `if box is None: box = self.load_box_from_cpu(num, kind)`.
+                    majit_ir::resumedata::RebuiltValue::Box(n, kind)
+                        if ctx.box_value(opref).is_none() =>
+                    {
+                        ctx.load_box_from_cpu(*n as u32, *kind, stamped);
+                    }
+                    _ => {
+                        let _ = ctx.try_set_opref_concrete(opref, stamped);
+                    }
+                }
             }
         };
         // SAFETY: `liveness_record_is_complete` proved the three count bytes
@@ -21094,30 +20993,6 @@ impl<M: Clone> MetaInterp<M> {
     ) {
         if let Some(positions) = self.portal_trace_positions.borrow_mut().as_mut() {
             positions.push((jd_no, green_key, pos));
-        }
-    }
-
-    /// pyjitpl.py `MetaInterp.newframe` / `popframe` portal-depth half.
-    ///
-    /// Adds `delta` to `portal_call_depth`. A positive `delta` repeats
-    /// `newframe`'s `call_ids.append(self.current_call_id)` and
-    /// `current_call_id += 1` that many times; a negative `delta` pops
-    /// `-delta` entries from `call_ids` the way `popframe` does (a pop
-    /// of an empty list is ignored).
-    pub fn adjust_portal_call_depth(&self, delta: i32) {
-        self.portal_call_depth
-            .set(self.portal_call_depth.get() + delta);
-        if delta > 0 {
-            let mut call_ids = self.call_ids.borrow_mut();
-            for _ in 0..delta {
-                call_ids.push(self.current_call_id.get());
-                self.current_call_id.set(self.current_call_id.get() + 1);
-            }
-        } else if delta < 0 {
-            let mut call_ids = self.call_ids.borrow_mut();
-            for _ in 0..delta.unsigned_abs() {
-                let _ = call_ids.pop();
-            }
         }
     }
 
@@ -21216,13 +21091,10 @@ impl<M: Clone> MetaInterp<M> {
             && self.is_main_jitcode(&jitcode)
             && self.portal_trace_positions.borrow().is_some();
         // pyjitpl.py: reuse / allocate MIFrame, push onto framestack.
-        let reused = self.free_frames_list.borrow_mut().pop();
-        let mut frame = if let Some(mut frame) = reused {
-            frame.setup_reused(jitcode, 0, greenkey, history);
-            frame
-        } else {
-            crate::pyjitpl::MIFrame::setup(jitcode, 0, greenkey, history)
-        };
+        let mut frame = self
+            .framestack
+            .borrow_mut()
+            .take_frame(jitcode, 0, greenkey, history);
         // `newframe` increments depth for every portal, including resume
         // frames without a greenkey. The dispatcher's `popframe` paths
         // must decrement that same portal even when no ENTER was recorded.
@@ -21298,7 +21170,7 @@ impl<M: Clone> MetaInterp<M> {
     pub fn popframe(&self, mut history: Option<&mut TraceCtx>, leave_portal_frame: bool) {
         // pyjitpl.py:2463: frame = self.framestack.pop()
         let popped = self.framestack.borrow_mut().pop();
-        if let Some(mut frame) = popped {
+        if let Some(frame) = popped {
             // pyjitpl.py: jitdriver_sd → portal_call_depth/leave_portal_frame/call_ids.
             if let Some(jd_no) = frame.jitcode.jitdriver_sd() {
                 self.portal_call_depth.set(self.portal_call_depth.get() - 1);
@@ -21322,9 +21194,6 @@ impl<M: Clone> MetaInterp<M> {
                     }
                 }
             }
-            // pyjitpl.py: frame.cleanup_registers().
-            frame.cleanup_registers();
-            // `MetaInterp.popframe`'s `self.free_frames_list.append(frame)`.
             // Pair `push_inline_frame` only for the greenkey-bearing
             // push; the root has none.
             if frame.greenkey.is_some()
@@ -21332,7 +21201,9 @@ impl<M: Clone> MetaInterp<M> {
             {
                 history.pop_inline_frame();
             }
-            self.free_frames_list.borrow_mut().push(frame);
+            // `frame.cleanup_registers()`, then
+            // `self.free_frames_list.append(frame)`.
+            self.framestack.borrow_mut().recycle_frame(frame);
         }
     }
 
@@ -21356,11 +21227,7 @@ impl<M: Clone> MetaInterp<M> {
     /// ```
     ///
     /// `result` is `None` for void returns; otherwise it is the
-    /// `(kind, target_index, opref, concrete)` tuple
-    /// `MIFrame::make_result_of_lastop` consumes.
-    /// pyre's call BC encodes `target_index` explicitly per call site
-    /// instead of reading `bytecode[pc-1]` after dispatch, so the
-    /// caller threads it through here.
+    /// `(kind, opref, concrete)` of the `resultbox`.
     ///
     /// `compile_done_with_this_frame` is invoked here line-by-line
     /// per pyjitpl.py; its body is the structural port at
@@ -21375,7 +21242,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `aborted_tracing(reason)` per pyjitpl.py.
     pub fn finishframe(
         &mut self,
-        result: Option<(crate::jitcode::JitArgKind, usize, OpRef, i64)>,
+        result: Option<(crate::jitcode::JitArgKind, OpRef, i64)>,
         leave_portal_frame: bool,
     ) -> Result<(), FinishFrameSignal> {
         // Capture the popping frame's jitdriver_sd index BEFORE
@@ -21415,16 +21282,16 @@ impl<M: Clone> MetaInterp<M> {
             // kind so the helper's caller still gets a typed signal.
             .unwrap_or_else(|| match &result {
                 None => majit_ir::Type::Void,
-                Some((crate::jitcode::JitArgKind::Int, _, _, _)) => majit_ir::Type::Int,
-                Some((crate::jitcode::JitArgKind::Ref, _, _, _)) => majit_ir::Type::Ref,
-                Some((crate::jitcode::JitArgKind::Float, _, _, _)) => majit_ir::Type::Float,
+                Some((crate::jitcode::JitArgKind::Int, _, _)) => majit_ir::Type::Int,
+                Some((crate::jitcode::JitArgKind::Ref, _, _)) => majit_ir::Type::Ref,
+                Some((crate::jitcode::JitArgKind::Float, _, _)) => majit_ir::Type::Float,
             });
         // pyjitpl.py:2487-2491:
         //     try:
         //         self.compile_done_with_this_frame(resultbox)
         //     except SwitchToBlackhole as stb:
         //         self.aborted_tracing(stb.reason)
-        let exitbox = result.map(|(_, _, opref, _)| opref);
+        let exitbox = result.map(|(_, opref, _)| opref);
         if let Err(stb) = self.compile_done_with_this_frame(exitbox, result_type) {
             self.aborted_tracing(stb.reason);
         }
@@ -21440,7 +21307,7 @@ impl<M: Clone> MetaInterp<M> {
             }
             // pyjitpl.py:2497-2498: INT → DoneWithThisFrameInt(resultbox.getint())
             majit_ir::Type::Int => {
-                let value = result.map(|(_, _, _, v)| v).unwrap_or(0);
+                let value = result.map(|(_, _, v)| v).unwrap_or(0);
                 DoneWithThisFrame::Int(value)
             }
             // pyjitpl.py:2499-2500: REF → DoneWithThisFrameRef(resultbox.getref_base())
@@ -21448,7 +21315,7 @@ impl<M: Clone> MetaInterp<M> {
             // pointer as `i64` in the make_result_of_lastop tuple, so
             // wrap it back into the typed jitexc payload here.
             majit_ir::Type::Ref => {
-                let value = result.map(|(_, _, _, v)| v).unwrap_or(0);
+                let value = result.map(|(_, _, v)| v).unwrap_or(0);
                 DoneWithThisFrame::Ref(majit_ir::GcRef(value as usize))
             }
             // pyjitpl.py:2501-2502: FLOAT → DoneWithThisFrameFloat(resultbox.getfloatstorage())
@@ -21456,7 +21323,7 @@ impl<M: Clone> MetaInterp<M> {
             // pattern through the i64 result tuple, so decode it back
             // to f64 for the typed payload.
             majit_ir::Type::Float => {
-                let value = result.map(|(_, _, _, v)| v).unwrap_or(0);
+                let value = result.map(|(_, _, v)| v).unwrap_or(0);
                 DoneWithThisFrame::Float(f64::from_bits(value as u64))
             }
         };
@@ -21469,7 +21336,7 @@ impl<M: Clone> MetaInterp<M> {
     pub fn finishframe_to_caller(
         &self,
         history: Option<&mut TraceCtx>,
-        result: Option<(crate::jitcode::JitArgKind, usize, OpRef, i64)>,
+        result: Option<(crate::jitcode::JitArgKind, OpRef, i64)>,
         leave_portal_frame: bool,
     ) -> Result<(), ChangeFrame> {
         // pyjitpl.py:2481: self.last_exc_value = lltype.nullptr(...)
@@ -21481,11 +21348,11 @@ impl<M: Clone> MetaInterp<M> {
             return Ok(());
         }
         // pyjitpl.py: framestack[-1].make_result_of_lastop(resultbox)
-        if let Some((kind, target_index, opref, concrete)) = result {
+        if let Some((kind, opref, _)) = result {
             self.framestack
                 .borrow_mut()
                 .current_mut()
-                .make_result_of_lastop(kind, target_index, opref, concrete);
+                .make_result_of_lastop(kind, opref);
         }
         // pyjitpl.py: raise ChangeFrame
         Err(ChangeFrame)
@@ -23375,7 +23242,12 @@ pub(crate) fn decide_recursive_inline(
     if !can_inline {
         return (non_inline, false);
     }
-    // pyre-only native-stack guard (no upstream analog beyond rstack).
+    // No upstream analog: `_opimpl_recursive_call` bounds the recursion only.
+    // The walker executes every residual it records, and one whose target has
+    // no published address (`reject_unresolved_call`) ends a walk that has
+    // already run its predecessors. Inlining a portal at any depth reaches
+    // such calls from ordinary code; this bound stays until every residual
+    // target has an address.
     if inline_depth >= MAX_INLINE_DEPTH {
         return (non_inline, false);
     }
@@ -24220,8 +24092,7 @@ pub struct MetaInterpStaticData {
     ///
     /// Static `BC_*` bytes stay `None` and use `JitCodeMachine`'s
     /// `OPCODE_IMPLEMENTATIONS`. Assembler keys with no `BC_*`
-    /// (`record_quasiimmut_field/idd`, `getfield_raw_r/id>r`,
-    /// `current_trace_length/>i`, `newstr`, `strsetitem`) store an
+    /// (`newstr`, `strsetitem`) store an
     /// `OPIMPL_TAG_*` filled once by [`Self::setup_insns`].
     pub opcode_implementations: SetupCell<Vec<Option<usize>>>,
     /// pyjitpl.py `setup_descrs(descrs)` — descriptor index table.
@@ -24485,23 +24356,17 @@ fn unique_effect_info_snapshots(
 /// `pyjitpl.py` `_get_opimpl_method` tags for assembler keys with no
 /// `BC_*`. `setup_insns` writes them into
 /// `MetaInterpStaticData.opcode_implementations`.
-pub(crate) const OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD: usize = 1;
-pub(crate) const OPIMPL_TAG_GETFIELD_RAW_R: usize = 2;
-pub(crate) const OPIMPL_TAG_CURRENT_TRACE_LENGTH: usize = 3;
-pub(crate) const OPIMPL_TAG_NEWSTR_I: usize = 4;
-pub(crate) const OPIMPL_TAG_NEWSTR_C: usize = 5;
-pub(crate) const OPIMPL_TAG_STRSETITEM_RII: usize = 6;
-pub(crate) const OPIMPL_TAG_STRSETITEM_RCI: usize = 7;
-pub(crate) const OPIMPL_TAG_STRSETITEM_RIC: usize = 8;
-pub(crate) const OPIMPL_TAG_STRSETITEM_RCC: usize = 9;
+pub(crate) const OPIMPL_TAG_NEWSTR_I: usize = 1;
+pub(crate) const OPIMPL_TAG_NEWSTR_C: usize = 2;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RII: usize = 3;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RCI: usize = 4;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RIC: usize = 5;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RCC: usize = 6;
 
 /// `pyjitpl.py` `_get_opimpl_method(name, argcodes)` for keys the
 /// assembler numbered with `setdefault` rather than a `BC_*`.
 fn dynamic_opimpl_tag(key: &str) -> Option<usize> {
     match key {
-        "record_quasiimmut_field/idd" => Some(OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD),
-        "getfield_raw_r/id>r" => Some(OPIMPL_TAG_GETFIELD_RAW_R),
-        "current_trace_length/>i" => Some(OPIMPL_TAG_CURRENT_TRACE_LENGTH),
         "newstr/i>r" => Some(OPIMPL_TAG_NEWSTR_I),
         "newstr/c>r" => Some(OPIMPL_TAG_NEWSTR_C),
         "strsetitem/rii" => Some(OPIMPL_TAG_STRSETITEM_RII),
@@ -25380,8 +25245,22 @@ impl MetaInterpStaticData {
         // keys store an OPIMPL_TAG_* resolved once from the key.
         let mut implementations = vec![None; table_len];
         for (key, &value) in insns.iter() {
+            // `assert self.opcode_implementations[value] is None`. A static
+            // key leaves its slot `None` here, so its name stands for it.
+            assert!(
+                names[value as usize] == "?",
+                "{key} is numbered {value}, like {}",
+                names[value as usize]
+            );
             names[value as usize] = key.clone();
-            implementations[value as usize] = dynamic_opimpl_tag(key);
+            let tag = dynamic_opimpl_tag(key);
+            // The table the assertion above reads does not hold a `BC_*`
+            // byte whose key was never emitted; its handler is static.
+            assert!(
+                tag.is_none() || !majit_jitcode::insns::is_reserved_opcode_byte(value),
+                "{key} is numbered {value}, which belongs to a static opcode"
+            );
+            implementations[value as usize] = tag;
         }
         unsafe {
             *self.setup_mut(&self.opcode_names) = names;
@@ -26129,6 +26008,18 @@ mod portal_resume_rebuild_tests {
         );
         assert_eq!(RVMPROF_LEAVING.load(Ordering::SeqCst), 0);
         assert_eq!(RVMPROF_UID.load(Ordering::SeqCst), 42);
+
+        // `registers_i[arg].getint()` reads a live box as well as a constant.
+        let mut ctx = crate::TraceCtx::for_test(1);
+        ctx.stamp_live_inputargs(&[majit_ir::Value::Int(77)]);
+        let frame = &mut meta.framestack.get_mut().frames[0];
+        frame.int_regs[1] = Some(majit_ir::OpRef::input_arg_int(0));
+        frame.handle_rvmprof_enter_on_resume(
+            Some(&ctx),
+            i32::from(BC_LIVE),
+            i32::from(BC_RVMPROF_CODE),
+        );
+        assert_eq!(RVMPROF_UID.load(Ordering::SeqCst), 77);
     }
 
     #[test]
@@ -28457,7 +28348,7 @@ mod metainterp_static_data_tests {
         };
         assert!(matches!(action, BackEdgeAction::StartedTracing));
         let resultbox_ref = meta.trace_ctx().expect("active trace").const_int(0xc0ffee);
-        let result = meta.finishframe(Some((JitArgKind::Int, 0, resultbox_ref, 0xc0ffee)), true);
+        let result = meta.finishframe(Some((JitArgKind::Int, resultbox_ref, 0xc0ffee)), true);
         assert!(matches!(
             result,
             Err(FinishFrameSignal::Done(DoneWithThisFrame::Int(0xc0ffee)))
@@ -28471,7 +28362,7 @@ mod metainterp_static_data_tests {
         use crate::jitcode::JitArgKind;
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        let result = meta.finishframe(Some((JitArgKind::Ref, 0, OpRef::ref_op(101), 0xfeed)), true);
+        let result = meta.finishframe(Some((JitArgKind::Ref, OpRef::ref_op(101), 0xfeed)), true);
         assert!(matches!(
             result,
             Err(FinishFrameSignal::Done(DoneWithThisFrame::Ref(r))) if r.0 == 0xfeed
@@ -28486,10 +28377,7 @@ mod metainterp_static_data_tests {
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         let bits = f64::to_bits(2.5) as i64;
-        let result = meta.finishframe(
-            Some((JitArgKind::Float, 0, OpRef::float_op(102), bits)),
-            true,
-        );
+        let result = meta.finishframe(Some((JitArgKind::Float, OpRef::float_op(102), bits)), true);
         assert!(matches!(
             result,
             Err(FinishFrameSignal::Done(DoneWithThisFrame::Float(v))) if v.to_bits() == bits as u64
@@ -28554,7 +28442,7 @@ mod metainterp_static_data_tests {
             std::sync::Arc::new(jitcode),
             0,
         ));
-        let result = meta.finishframe(Some((JitArgKind::Int, 0, OpRef::int_op(1), 0xfeed)), true);
+        let result = meta.finishframe(Some((JitArgKind::Int, OpRef::int_op(1), 0xfeed)), true);
         assert!(matches!(
             result,
             Err(FinishFrameSignal::Done(DoneWithThisFrame::Ref(r))) if r.0 == 0xfeed
@@ -28646,7 +28534,7 @@ mod metainterp_static_data_tests {
         // `caller.jitcode.body.resulttypes[caller.pc]` matches the
         // runtime kind — both are 'i' here, so the debug_assert
         // passes and the result is written.
-        let result = meta.finishframe(Some((JitArgKind::Int, 1, OpRef::int_op(42), 4242)), true);
+        let result = meta.finishframe(Some((JitArgKind::Int, OpRef::int_op(42), 4242)), true);
         assert!(matches!(result, Err(FinishFrameSignal::ChangeFrame)));
         assert_eq!(meta.framestack.get_mut().len(), 1);
         let caller_frame = meta.framestack.get_mut().current_mut();
@@ -28687,12 +28575,19 @@ mod metainterp_static_data_tests {
         use crate::jitcode::{JitArgKind, JitCodeBuilder};
         use crate::jitexc::JitException;
 
-        // The first addition executes while tracing. Cancellation must finish
+        // The first addition executes while tracing, and the length is tested
+        // when the empty call changes the frame. Cancellation must finish
         // the second addition and return through the caller's own register
         // bank: 40 + 1 + 1 + 100 = 142. Restarting the callee repeats an effect;
         // dropping it loses its return and the caller's continuation.
+        let mut empty = JitCodeBuilder::new();
+        empty.void_return();
+        let empty = empty.finish();
+        empty.set_index(2);
         let mut callee = JitCodeBuilder::new();
+        let empty_index = callee.add_sub_jitcode(empty);
         callee.record_binop_i(0, OpCode::IntAdd, 0, 1);
+        callee.inline_call(empty_index);
         callee.record_binop_i(0, OpCode::IntAdd, 0, 1);
         callee.int_return(0);
         let mut portal = JitCodeBuilder::new();
@@ -28743,8 +28638,8 @@ mod metainterp_static_data_tests {
             crate::TraceAction::SwitchToBlackhole(stb)
                 if stb.reason == counters::ABORT_TOO_LONG && !stb.raising_exception
         ));
-        assert_eq!(meta.framestack.get_mut().len(), 2);
-        let i0 = meta.framestack.get_mut().frames.last().unwrap().int_regs[0].unwrap();
+        assert_eq!(meta.framestack.get_mut().len(), 3);
+        let i0 = meta.framestack.get_mut().frames[1].int_regs[0].unwrap();
         assert_eq!(meta.tracing.as_ref().unwrap().box_bits(i0), Some(41));
         let mut builder = crate::blackhole::build_inline_call_only_bh_builder(&[(
             "recursive_call_v/iIRFIRF",
@@ -28829,9 +28724,15 @@ mod metainterp_static_data_tests {
         // blackhole.py convert_and_run_from_pyjitpl distinguishes a caught
         // last exception from one that SwitchToBlackhole is still raising.
         for raising_exception in [false, true] {
+            let mut callee = JitCodeBuilder::new();
+            callee.last_exc_value(0);
+            callee.ref_return(0);
+            let callee = callee.finish();
+            callee.set_index(1);
             let mut portal = JitCodeBuilder::new();
+            let callee_index = portal.add_sub_jitcode(callee);
             portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
-            portal.last_exc_value(0);
+            portal.inline_call_r_r(callee_index, &[], Some(0));
             portal.ref_return(0);
             let portal = portal.finish();
             portal.set_index(0);
@@ -28916,6 +28817,7 @@ mod metainterp_static_data_tests {
         let callee = callee.finish();
         callee.set_index(1);
         let callee_index = portal.add_sub_jitcode(callee);
+        portal.record_binop_i(0, OpCode::IntAdd, 0, 2);
         portal.inline_call_ir_i(callee_index, &[(1, 0), (2, 1)], &[], Some(3));
         portal.record_binop_i(3, OpCode::IntAdd, 3, 0);
         portal.int_return(3);
@@ -29137,6 +29039,7 @@ mod metainterp_static_data_tests {
         assert!(!meta.ovf_flag);
         assert_eq!(meta.trace_length_at_last_tco, -1);
         assert!(meta.framestack.get_mut().is_empty());
+        assert!(meta.framestack.get_mut().free_frames.is_empty());
         assert!(
             meta.portal_trace_positions
                 .borrow()
@@ -29213,9 +29116,14 @@ mod metainterp_static_data_tests {
         use crate::jitcode::{JitArgKind, JitCodeBuilder};
         use crate::warmstate::JcFlags;
 
+        let mut empty = JitCodeBuilder::new();
+        empty.void_return();
+        let empty = empty.finish();
+        empty.set_index(1);
         let mut portal = JitCodeBuilder::new();
+        let empty_index = portal.add_sub_jitcode(empty);
         portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
-        portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
+        portal.inline_call(empty_index);
         portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
         portal.int_return(0);
         let portal = portal.finish();
@@ -30867,7 +30775,8 @@ mod metainterp_static_data_tests {
     /// after every `run_one_step`, for every driver. An overflowing walk from
     /// a secondary driver's merge point raises `ABORT_TOO_LONG` and marks
     /// that driver's cell, so the next trace of the loop is segmented
-    /// (`warmstate.py bound_reached` `force_finish_trace`).
+    /// (`warmstate.py bound_reached` `force_finish_trace`). The empty call
+    /// changes the frame, which is where the length is tested.
     #[test]
     fn overflowing_merge_point_walk_segments_the_next_trace_of_its_driver() {
         let _test_gil = crate::test_gil();
@@ -30915,9 +30824,15 @@ mod metainterp_static_data_tests {
         assert!(!meta.force_finish_trace);
         meta.trace_ctx().unwrap().set_trace_limit(0);
 
+        let mut empty = crate::jitcode::JitCodeBuilder::new();
+        empty.void_return();
+        let empty = empty.finish();
+        empty.set_index(1);
         let mut builder = crate::jitcode::JitCodeBuilder::new();
+        let empty_index = builder.add_sub_jitcode(empty);
         builder.jit_merge_point(1, &[], &[], &[], &[0], &[], &[]);
         builder.record_binop_i(1, OpCode::IntAdd, 0, 0);
+        builder.inline_call(empty_index);
         builder.int_return(1);
         let jitcode = builder.finish();
         let action = meta.trace_from_merge_point(
@@ -30949,7 +30864,12 @@ mod metainterp_static_data_tests {
                 .should_force_finish_tracing(key.get_uhash())
         );
 
-        meta.abort_trace_live(false);
+        assert!(!meta.framestack.get_mut().is_empty());
+        meta.abort_trace(false);
+        assert!(
+            meta.framestack.get_mut().is_empty(),
+            "an aborted attempt leaves no frame behind"
+        );
         start(&mut meta);
         assert!(meta.force_finish_trace, "the retry finishes as a segment");
     }
@@ -33278,58 +33198,24 @@ mod metainterp_static_data_tests {
             "current_call_id is monotonic"
         );
 
+        // A walk that cannot borrow the MetaInterp moves the same fields.
+        let hooked = std::ptr::addr_of!(meta) as *const ();
+        MetaInterp::<()>::hook_count_portal_call(hooked, PortalCall::Enter);
+        let depth = meta.portal_call_depth.get();
+        assert_eq!(*meta.call_ids.borrow(), vec![0, 2]);
+        assert_eq!(meta.current_call_id.get(), 3);
+        // A frame put back keeps its id and takes no new one.
+        MetaInterp::<()>::hook_count_portal_call(hooked, PortalCall::Leave);
+        assert_eq!(*meta.call_ids.borrow(), vec![0]);
+        MetaInterp::<()>::hook_count_portal_call(hooked, PortalCall::Restore(2));
+        assert_eq!(*meta.call_ids.borrow(), vec![0, 2]);
+        assert_eq!(meta.portal_call_depth.get(), depth);
+        assert_eq!(meta.current_call_id.get(), 3);
+        MetaInterp::<()>::hook_count_portal_call(hooked, PortalCall::Leave);
+        assert_eq!(*meta.call_ids.borrow(), vec![0]);
+
         meta.popframe_on_own_history(true);
         assert!(meta.call_ids.borrow().is_empty());
-    }
-
-    #[test]
-    fn adjust_portal_call_depth_matches_portal_newframe_call_ids() {
-        let _test_gil = crate::test_gil();
-        use crate::jitcode::JitCodeBuilder;
-
-        let mut portal = JitCodeBuilder::new().finish();
-        portal.replace_jitdriver_sd(Some(0));
-        let portal = std::sync::Arc::new(portal);
-
-        let mut via_newframe = MetaInterp::<()>::new(0);
-        via_newframe.finish_setup_descrs_for_jitdrivers();
-        via_newframe
-            .perform_call_on_own_history(portal.clone(), &[], None)
-            .unwrap_err();
-        via_newframe
-            .perform_call_on_own_history(portal.clone(), &[], None)
-            .unwrap_err();
-        via_newframe
-            .perform_call_on_own_history(portal.clone(), &[], None)
-            .unwrap_err();
-
-        let mut via_adjust = MetaInterp::<()>::new(0);
-        via_adjust.finish_setup_descrs_for_jitdrivers();
-        via_adjust
-            .perform_call_on_own_history(portal.clone(), &[], None)
-            .unwrap_err();
-        let after_first = via_adjust.call_ids.borrow().clone();
-        via_adjust.adjust_portal_call_depth(1);
-        via_adjust.adjust_portal_call_depth(1);
-        assert_eq!(
-            *via_adjust.call_ids.borrow(),
-            *via_newframe.call_ids.borrow()
-        );
-        via_adjust.adjust_portal_call_depth(-2);
-        assert_eq!(*via_adjust.call_ids.borrow(), after_first);
-
-        // `run_resume_framestack` `adjust_portal_call_depth(-1 - current)`
-        // empties `call_ids` when their length is `current + 1`.
-        via_adjust.portal_call_depth.set(-1);
-        via_adjust.call_ids.borrow_mut().clear();
-        via_adjust.current_call_id.set(0);
-        via_adjust.adjust_portal_call_depth(1);
-        via_adjust.adjust_portal_call_depth(1);
-        let current = via_adjust.portal_call_depth.get();
-        assert_eq!(via_adjust.call_ids.borrow().len() as i32, current + 1);
-        via_adjust.adjust_portal_call_depth(-1 - current);
-        assert!(via_adjust.call_ids.borrow().is_empty());
-        assert_eq!(via_adjust.portal_call_depth.get(), -1);
     }
 
     #[test]
@@ -34334,17 +34220,31 @@ mod metainterp_static_data_tests {
         let _test_gil = crate::test_gil();
         let sd = MetaInterpStaticData::new();
         let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
-        insns.insert("current_trace_length/>i".to_string(), 7);
-        insns.insert("record_quasiimmut_field/idd".to_string(), 8);
-        insns.insert("getfield_raw_r/id>r".to_string(), 9);
+        insns.insert("newstr/i>r".to_string(), 47);
+        insns.insert("strsetitem/rii".to_string(), 48);
         insns.insert("live/".to_string(), 1);
         sd.setup_insns(&insns);
         sd.with_opcode_implementations(|impls| {
-            assert_eq!(impls[7], Some(OPIMPL_TAG_CURRENT_TRACE_LENGTH));
-            assert_eq!(impls[8], Some(OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD));
-            assert_eq!(impls[9], Some(OPIMPL_TAG_GETFIELD_RAW_R));
+            assert_eq!(impls[47], Some(OPIMPL_TAG_NEWSTR_I));
+            assert_eq!(impls[48], Some(OPIMPL_TAG_STRSETITEM_RII));
             assert_eq!(impls[1], None);
         });
+    }
+
+    #[test]
+    #[should_panic(expected = "belongs to a static opcode")]
+    fn setup_insns_refuses_a_dynamic_key_on_a_static_opcode() {
+        let _test_gil = crate::test_gil();
+        let insns = [("newstr/i>r".to_string(), crate::jitcode::insns::BC_LIVE)];
+        MetaInterpStaticData::new().setup_insns(&insns.into_iter().collect());
+    }
+
+    #[test]
+    #[should_panic(expected = "strsetitem/rii is numbered 47, like newstr/i>r")]
+    fn setup_insns_refuses_two_keys_with_one_number() {
+        let _test_gil = crate::test_gil();
+        let insns = ["newstr/i>r", "strsetitem/rii"].map(|key| (key.to_string(), 47));
+        MetaInterpStaticData::new().setup_insns(&insns.into_iter().collect());
     }
 
     #[test]
@@ -38952,10 +38852,15 @@ mod tests {
         };
         assert!(matches!(action, BackEdgeAction::StartedTracing));
         let resolved = meta
-            .with_trace_ctx_and_token_resolver(
-                |_ctx, recursive_target, _decision, _exec, _exec_ref, _exec_float, _exec_void| {
-                    recursive_target(idx1, &[55])
-                },
+            .with_trace_ctx_and_framestack(
+                |_ctx,
+                 _frames,
+                 recursive_target,
+                 _decision,
+                 _exec,
+                 _exec_ref,
+                 _exec_float,
+                 _exec_void| { recursive_target(idx1, &[55]) },
             )
             .expect("trace is active");
         let (token, _) = resolved.expect("target driver compiled key resolves");
@@ -38995,8 +38900,9 @@ mod tests {
         let callee = gk(55);
         let mut decide = |recursive_depth: usize| {
             let decision = meta
-                .with_trace_ctx_and_token_resolver(
+                .with_trace_ctx_and_framestack(
                     |_ctx,
+                     _frames,
                      _target,
                      recursive_decision,
                      _exec,
@@ -39060,10 +38966,15 @@ mod tests {
         assert!(matches!(action, BackEdgeAction::StartedTracing));
 
         let target = meta
-            .with_trace_ctx_and_token_resolver(
-                |_ctx, recursive_target, _decision, _exec, _exec_ref, _exec_float, _exec_void| {
-                    recursive_target(0, &[])
-                },
+            .with_trace_ctx_and_framestack(
+                |_ctx,
+                 _frames,
+                 recursive_target,
+                 _decision,
+                 _exec,
+                 _exec_ref,
+                 _exec_float,
+                 _exec_void| { recursive_target(0, &[]) },
             )
             .expect("trace is active");
         assert!(

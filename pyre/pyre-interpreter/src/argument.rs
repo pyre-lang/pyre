@@ -118,7 +118,7 @@ pub(crate) fn copy_array(l: &[PyObjectRef]) -> Result<*mut FixedObjectArray, cra
 /// `self.keyword_names_w + keyword_names_w`): one allocation, then one
 /// `ll_arraycopy` of each list. No oopspec and no hint, so it is traced. The
 /// native allocation does not collect, so both slices stay valid across it.
-fn concat_arrays(
+pub(crate) fn concat_arrays(
     l1: &[PyObjectRef],
     l2: &[PyObjectRef],
 ) -> Result<*mut FixedObjectArray, crate::PyError> {
@@ -2631,19 +2631,27 @@ fn collect_keyword_args_vec(
     Ok(())
 }
 
+/// `kwargsdict.py KwargsDictStrategy._setitem_correct_indirection`
+/// `@jit.look_inside_iff(lambda self, w_dict, w_key, w_value:
+/// jit.isconstant(self.length(w_dict)) and jit.isconstant(w_key))`.
+fn setitem_kwargs_dict_iff(w_kwds: PyObjectRef, w_key: PyObjectRef, _w_value: PyObjectRef) -> bool {
+    let length = unsafe { pyre_object::kwargsdict::w_dict_kwargs_str_len(w_kwds) };
+    majit_rlib::jit::isconstant(&length) && majit_rlib::jit::isconstant(&w_key)
+}
+
 /// `argument.py _collect_keyword_args` `space.setitem(w_kwds, w_key,
 /// keywords_w[i])` when `w_kwds` is still kwargs / empty-kwargs and
 /// `w_key` is an exact str (`kwargsdict.py KwargsDictStrategy.setitem`
-/// `is_correct_type` arm / `_setitem_correct_indirection`). Looking
-/// inside `W_DictMultiObject.setitem` still aborts (classdef-less
-/// `dstrategy.imp`). An append can raise MemoryError, so the residual
-/// can raise (`call.py getcalldescr` `EF_CAN_RAISE`). One-word `bool` so
-/// the residual ABI can record the call. `false` means the helper stored
-/// nothing: either MemoryError is pending, which the caller raises, or
-/// the dict is at the `_setitem_correct_indirection` size threshold and
-/// the caller stores through [`setitem_kwargs_dict_general`]. Can
-/// collect; the caller roots the three words.
-#[majit_macros::dont_look_inside]
+/// `is_correct_type` arm / `_setitem_correct_indirection`). The body is
+/// recorded under the predicate and is one residual call otherwise. An
+/// append can raise MemoryError, so the residual can raise (`call.py
+/// getcalldescr` `EF_CAN_RAISE`). One-word `bool` so the residual ABI
+/// can record the call. `false` means the helper stored nothing: either
+/// MemoryError is pending, which the caller raises, or the dict is at
+/// the `_setitem_correct_indirection` size threshold and the caller
+/// stores through [`setitem_kwargs_dict_general`]. Can collect; the
+/// caller roots the three words.
+#[majit_macros::look_inside_iff(setitem_kwargs_dict_iff)]
 pub(crate) fn setitem_kwargs_dict(
     w_kwds: PyObjectRef,
     w_key: PyObjectRef,

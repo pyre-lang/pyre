@@ -173,12 +173,16 @@ fn has_ptr_write(graph: &FunctionGraph) -> bool {
     })
 }
 
-fn object_alloc_pytypes() -> [(&'static str, i64); 4] {
+fn object_alloc_pytypes() -> [(&'static str, i64); 8] {
     [
         ("pyobject::INSTANCE_TYPE", 0x1000_0000i64),
         ("pyobject::INSTANCE_USER_TYPE", 0x1000_1000i64),
         ("pyobject::INT_TYPE", 0x1000_2000i64),
         ("pyobject::INT_USER_TYPE", 0x1000_3000i64),
+        ("pyobject::STR_TYPE", 0x1000_4000i64),
+        ("pyobject::STR_USER_TYPE", 0x1000_5000i64),
+        ("pyobject::TUPLE_TYPE", 0x1000_6000i64),
+        ("pyobject::TUPLE_USER_TYPE", 0x1000_7000i64),
     ]
 }
 
@@ -200,6 +204,8 @@ fn object_alloc_callcontrol() -> CallControl {
             "alloc_exact_object_instance",
             "alloc_user_object_instance",
             "w_int_subclass_new",
+            "w_str_subclass_new",
+            "w_tuple_subclass_new",
         ],
     )
     .unwrap_or_else(|e| panic!("object alloc program: {e:?}"));
@@ -258,4 +264,6 @@ fn instance_allocators_are_new_with_vtable() {
     assert_new_with_vtable_and_no_typeptr_store("alloc_exact_object_instance", &mut cc);
     assert_new_with_vtable_and_no_typeptr_store("alloc_user_object_instance", &mut cc);
     assert_new_with_vtable_and_no_typeptr_store("w_int_subclass_new", &mut cc);
+    assert_new_with_vtable_and_no_typeptr_store("w_str_subclass_new", &mut cc);
+    assert_new_with_vtable_and_no_typeptr_store("w_tuple_subclass_new", &mut cc);
 }

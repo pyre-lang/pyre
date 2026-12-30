@@ -29890,6 +29890,55 @@ fn option_of_shared_ref_to_dst_newtype_is_not_pointer_niche() {
     );
 }
 
+fn option_of_raw_ptr_to_generic_table(last_field_ty: serde_json::Value) -> (Llbc, TyRef) {
+    let mut table = type_decl_struct(
+        1,
+        &["fixture", "Table"],
+        vec![serde_json::json!({
+            "name": "items",
+            "ty": last_field_ty,
+            "attr_info": null
+        })],
+    );
+    table["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": {"chosen": {"Deduplicated": 0}},
+            "align": {"chosen": 1},
+            "variant_layouts": [{"field_offsets": [{"chosen": 0, "guarantee": null}]}],
+            "repr": {"transparent": false}
+        }
+    }]);
+    let llbc = llbc_with_types("fixture", vec![option_enum(0), table], vec![]);
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let payload = serde_json::json!({
+        "RawPtr": [named_adt(1, vec![type_var]), "Const"]
+    });
+    (llbc, TyRef::Other(option_adt_node(0, payload).into()))
+}
+
+/// `Option<*const Table<K>>` is one nullable word when `Table` records a
+/// layout whose size is unresolved and the last field is sized. A last
+/// field that is a Slice is a DST.
+#[test]
+fn option_of_raw_pointer_to_generic_struct_is_a_nullable_word() {
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let slice = serde_json::json!({
+        "Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, null]
+    });
+    for (last_field_ty, expected, label) in [
+        (typevar, true, "TypeVar last field is a nullable word"),
+        (slice, false, "Slice last field is a DST"),
+    ] {
+        let (llbc, ty) = option_of_raw_ptr_to_generic_table(last_field_ty);
+        assert_eq!(
+            super::tyref_is_niche_option(&ty, &llbc),
+            expected,
+            "{label}"
+        );
+    }
+}
+
 /// Extra Instantiated args beside Option's payload (a hasher phantom
 /// `fn() -> H`) are not the niche test. Intern still uses the tagged
 /// Option class so `getattr __discriminant` resolves.

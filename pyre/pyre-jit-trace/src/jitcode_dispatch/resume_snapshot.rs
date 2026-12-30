@@ -3467,7 +3467,7 @@ fn caller_non_call_operand_count(
         pyre_interpreter::Instruction::BuildTuple { count }
         | pyre_interpreter::Instruction::BuildList { count }
         | pyre_interpreter::Instruction::BuildSet { count } => count.get(op_arg) as usize,
-        // Contiguous TOS of `2 * n` items (`opcode_build_map` `popvalues(size * 2)`).
+        // Contiguous TOS of `2 * n` items (`build_map` `dropvalues(2 * itemcount)`).
         pyre_interpreter::Instruction::BuildMap { count } => (count.get(op_arg) as usize) * 2,
         // `[collection, value]`. `list_extend` / `list_append` / `set_add` /
         // `set_update` / `dict_update` / `dict_merge` pop TOS then

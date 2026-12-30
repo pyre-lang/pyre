@@ -10,7 +10,7 @@ use crate::{
     ArithmeticOpcodeHandler, BranchOpcodeHandler, ConstantOpcodeHandler, ControlFlowOpcodeHandler,
     IterOpcodeHandler, LocalOpcodeHandler, NamespaceOpcodeHandler, OpcodeStepExecutor, PyError,
     PyErrorKind, PyResult, SharedOpcodeHandler, StackOpcodeHandler, StepResult, TruthOpcodeHandler,
-    build_list_from_refs, build_map_from_refs, build_tuple_from_refs, decode_instruction_forward,
+    build_list_from_refs, build_tuple_from_refs, decode_instruction_forward,
     dispatch_pc_past_caches, ensure_range_iter, execute_opcode_step,
 };
 use crate::{locals_w, locals_w_mut};
@@ -2593,38 +2593,32 @@ pub fn handle_exception(frame: &mut PyFrame, err: &mut PyError) -> i64 {
     handle_operation_error(frame, err, -1, ContextSource::GeneratorChain)
 }
 
-/// [`handle_exception`] with an explicit context source
-/// (`pyframe.py PyFrame.resume_execute_frame` records the context of a thrown-in
-/// `SApplicationException` before the handler search).
+/// `pyopcode.py` `PyFrame.handle_generator_error`: search this frame's
+/// exception table for the error a delegate or `throw` raised into it.
+/// `pyframe.py PyFrame.resume_execute_frame` records the context of a thrown-in
+/// `SApplicationException` before the handler search.
+/// Null means a handler was found and the frame stands on it; otherwise the
+/// result is the error to raise, which a trace hook may have replaced.
+/// The error goes in and comes out as its handle, one word each way.
 #[inline(never)]
-pub fn handle_exception_with_context(
+pub fn handle_generator_error(
     frame: &mut PyFrame,
-    err: &mut PyError,
-    context_source: ContextSource,
-) -> i64 {
+    w_operr: *mut crate::error::PyErrorObject,
+) -> *mut crate::error::PyErrorObject {
+    // `handle_operation_error` roots the frame with `FrameAnchor::new` before
+    // it roots `err`, and that push can collect. Pin both together.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let slot = pyre_object::gc_roots::pin_roots(&[
+        frame as *mut PyFrame as PyObjectRef,
+        w_operr as PyObjectRef,
+    ]);
+    let frame = unsafe { &mut *(pyre_object::gc_roots::shadow_stack_get(slot) as *mut PyFrame) };
+    let mut err = PyError::from_raw(pyre_object::gc_roots::shadow_stack_get(slot + 1));
     // `-1` means "read the live field" after the trace hook.
-    handle_operation_error(frame, err, -1, context_source)
-}
-
-/// Portal entry for [`handle_operation_error`].
-///
-/// `handle_exception` has no extracted jitcode (too large once traceback
-/// hooks are included), so a residual of that whole function becomes
-/// `Finish(ExitFrameWithException)` and never enters `except`. This
-/// wrapper keeps the word-sized `(frame, err, last_instr)` residual the
-/// portal already calls. Its first step is still the traceback record;
-/// the table search runs only after that.
-///
-/// `cannot_raise`: a leftover RAISE exception in the interpret TLS must
-/// not turn this i64-returning lookup into `Finish(ExitFrameWithException)`.
-/// `last_instr` is a virtualizable field. A residual that reads it off
-/// the concrete frame sees 0 after resume (the live value is in the
-/// vable box). The portal passes the box as this word so the record and
-/// the except-table lookup both see the raising instruction.
-#[inline(never)]
-#[majit_macros::dont_look_inside_cannot_raise]
-pub fn dispatch_exception_handler(frame: &mut PyFrame, err: &mut PyError, last_instr: i64) -> i64 {
-    handle_operation_error(frame, err, last_instr, ContextSource::GeneratorChain)
+    if handle_operation_error(frame, &mut err, -1, ContextSource::ResumedFrameOnly) < 0 {
+        return err.as_raw();
+    }
+    std::ptr::null_mut()
 }
 
 enum FrameResume {
@@ -2634,10 +2628,11 @@ enum FrameResume {
 
 /// The resumption payload is an error: hand it to this frame's own
 /// exception table (`pyframe.py` `resume_execute_frame` →
-/// `handle_operation_error`). `Err` means no handler caught it.
-fn dispatch_resume_error(frame: &mut PyFrame, mut err: PyError) -> Result<(), PyError> {
-    if handle_exception_with_context(frame, &mut err, ContextSource::ResumedFrameOnly) < 0 {
-        return Err(err);
+/// `handle_generator_error`). `Err` means no handler caught it.
+fn dispatch_resume_error(frame: &mut PyFrame, err: PyError) -> Result<(), PyError> {
+    let raised = handle_generator_error(frame, err.as_raw());
+    if !raised.is_null() {
+        return Err(PyError::from_raw(raised as PyObjectRef));
     }
     Ok(())
 }
@@ -2702,78 +2697,17 @@ fn prepare_frame_resume(
 /// current pc, so the resumed state has to be in place first.
 pub fn prepare_frame_resume_for_dispatch(
     frame: &mut PyFrame,
-    resume: &mut crate::call::FrameResumeArgs,
+    w_arg_or_err: PyObjectRef,
 ) -> Result<Option<PyObjectRef>, PyError> {
-    match prepare_frame_resume(frame, resume.w_arg_or_err)? {
+    match prepare_frame_resume(frame, w_arg_or_err)? {
         FrameResume::Yielded(value) => Ok(Some(value)),
         FrameResume::Dispatch => Ok(None),
     }
 }
 
-/// Shadow-stack stand-in for `pyframe.py execute_frame`'s live `w_arg_or_err`.
-///
-/// RPython keeps that local rooted from graph entry through `call_trace` and
-/// `resume_execute_frame` (`execute_frame.insert_stack_check_here`;
-/// `shadowstack.py` inserts the root at every collection). One bracket covers
-/// the whole span; each allocating call is followed by a reload from the slot.
-///
-/// Construction and reload are macros (`pin_resume_args!` /
-/// `reload_resume_args!`) so they expand into the already-translated caller
-/// (`execute_frame`) rather than becoming their own graphs. Upstream has no
-/// helper type: the local is a GC pointer and the transformer writes the root.
-pub struct ResumeArgPins {
-    pub roots: pyre_object::gc_roots::RootScope,
-    pub arg_slot: Option<usize>,
-}
-
-/// Open the `w_arg_or_err` bracket on `resume` and reload the local from
-/// the slot. Expands in the caller so `try_pin` is not a FunDecl.
-#[macro_export]
-macro_rules! pin_resume_args {
-    ($resume:expr) => {{
-        let word = $resume.w_arg_or_err;
-        if word.is_null() {
-            None
-        } else {
-            let roots = pyre_object::gc_roots::push_roots();
-            let base = roots.pin_roots(&[word]);
-            let pins = $crate::eval::ResumeArgPins {
-                roots,
-                arg_slot: Some(base),
-            };
-            $crate::reload_resume_args!(Some(&pins), $resume);
-            Some(pins)
-        }
-    }};
-}
-
-/// `shadowstack.py expand_pop_roots`: the local after a collecting call is
-/// the slot, not the word from before the call.
-#[macro_export]
-macro_rules! reload_resume_args {
-    ($pins:expr, $resume:expr) => {{
-        if let Some(pins) = $pins {
-            if let Some(slot) = pins.arg_slot {
-                $resume.w_arg_or_err = pins.roots.get(slot);
-            }
-        }
-    }};
-}
-
-/// [`reload_resume_args!`] when the resume payload itself is `Option`.
-#[macro_export]
-macro_rules! reload_resume_args_opt {
-    ($pins:expr, $resume_opt:expr) => {{
-        if let Some(resume) = ($resume_opt).as_mut() {
-            $crate::reload_resume_args!($pins, resume);
-        }
-    }};
-}
-
 pub(crate) fn eval_frame_plain_with_resume(
     frame: &mut PyFrame,
-    resume: &mut crate::call::FrameResumeArgs,
-    pins: Option<&ResumeArgPins>,
+    mut w_arg_or_err: PyObjectRef,
 ) -> PyResult {
     // Spend one unit of the recursion budget on this frame's activation and
     // give it back when it returns.  Every Python frame costs the same unit —
@@ -2795,7 +2729,11 @@ pub(crate) fn eval_frame_plain_with_resume(
     let saved_depth = crate::call::recursion_saved_depth();
     let accounted = crate::call::recursion_accounted_activation();
     let accounted_anchor = unsafe { FrameAnchor::from_raw(accounted) };
-    crate::call::charge_recursive_frame(frame_anchor.live(), saved_depth, accounted_anchor.live());
+    pyre_object::with_roots!(w_arg_or_err => crate::call::charge_recursive_frame(
+        frame_anchor.live(),
+        saved_depth,
+        accounted_anchor.live(),
+    ));
     let mut w_exitvalue: PyObjectRef;
     let mut err: Option<crate::PyError>;
     // `'body` ensures `restore_recursive_frame` runs after every exit,
@@ -2805,12 +2743,10 @@ pub(crate) fn eval_frame_plain_with_resume(
     'body: {
         let frame = unsafe { &mut *frame_anchor.live() };
         frame.fix_array_ptrs();
-        crate::reload_resume_args!(pins, resume);
         let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
         if ec.is_null() {
-            crate::reload_resume_args!(pins, resume);
             let frame = unsafe { &mut *frame_anchor.live() };
-            match prepare_frame_resume_for_dispatch(frame, resume) {
+            match prepare_frame_resume_for_dispatch(frame, w_arg_or_err) {
                 Ok(Some(value)) => {
                     w_exitvalue = value;
                     err = None;
@@ -2844,8 +2780,7 @@ pub(crate) fn eval_frame_plain_with_resume(
         // replace that thread-owned slot from a frame field; doing so lets a
         // collapsed/stale translated frame identity poison every subsequent
         // `space.getexecutioncontext()` lookup.
-        execution_context.enter(frame_anchor.live());
-        crate::reload_resume_args!(pins, resume);
+        pyre_object::with_roots!(w_arg_or_err => execution_context.enter(frame_anchor.live()));
         let mut got_exception = true;
         // pyframe.py PyFrame.execute_frame:
         //   w_exitvalue = space.w_None
@@ -2880,10 +2815,10 @@ pub(crate) fn eval_frame_plain_with_resume(
         // `return_trace` / `leave` pin the values that then exist
         // (`shadowstack.py` `push_roots` / `expand_pop_roots`).
         // `execute_frame` calls `call_trace` before `resume_execute_frame`.
-        // `w_arg_or_err` is a GC local there. The caller's `ResumeArgPins`
-        // already roots it from `stack_check` through this hook and the resume.
-        let trace = execution_context.call_trace(frame_anchor.live());
-        crate::reload_resume_args!(pins, resume);
+        // `w_arg_or_err` is a GC local there.
+        let trace = pyre_object::with_roots!(w_arg_or_err => {
+            execution_context.call_trace(frame_anchor.live())
+        });
         match trace {
             Err(e) => {
                 w_exitvalue = pyre_object::w_none();
@@ -2892,8 +2827,7 @@ pub(crate) fn eval_frame_plain_with_resume(
             Ok(()) => {
                 {
                     let frame = unsafe { &mut *frame_anchor.live() };
-                    crate::reload_resume_args!(pins, resume);
-                    match prepare_frame_resume_for_dispatch(frame, resume) {
+                    match prepare_frame_resume_for_dispatch(frame, w_arg_or_err) {
                         Err(e) => {
                             w_exitvalue = pyre_object::w_none();
                             err = Some(e);
@@ -2919,31 +2853,33 @@ pub(crate) fn eval_frame_plain_with_resume(
                 }
                 // `return_trace` runs application Python while the exit value
                 // and the pending error are still owed to `leave`. The hook
-                // hands the exit value back at its live address. Lexical
-                // block scope emits `TermKind::Drop` so `gctransform` sees
-                // `roots` close before the `leave` join edge.
-                {
-                    let roots = pyre_object::gc_roots::push_roots();
-                    let exit_slot = roots.base();
-                    let exit = roots.pin_root(w_exitvalue);
-                    match &mut err {
-                        Some(pending) => {
-                            let err_slot = pending.pin(&roots);
-                            let result = execution_context.return_trace(frame_anchor.live(), exit);
-                            w_exitvalue = roots.get(exit_slot);
-                            pending.reload(&roots, err_slot);
-                            match result {
-                                Err(rt_err) => err = Some(rt_err),
-                                Ok(live) => w_exitvalue = live,
+                // hands the exit value back at its live address.
+                let pending = err;
+                match pending {
+                    Some(pending) => {
+                        let mut w_err = pending.as_gc_ref();
+                        let result = pyre_object::with_roots!(w_exitvalue, w_err => {
+                            execution_context.return_trace(frame_anchor.live(), w_exitvalue)
+                        });
+                        match result {
+                            Err(rt_err) => err = Some(rt_err),
+                            Ok(live) => {
+                                w_exitvalue = live;
+                                err = Some(crate::PyError::from_raw(w_err));
                             }
                         }
-                        None => match execution_context.return_trace(frame_anchor.live(), exit) {
-                            Err(rt_err) => {
-                                w_exitvalue = roots.get(exit_slot);
-                                err = Some(rt_err);
+                    }
+                    None => {
+                        let result = pyre_object::with_roots!(w_exitvalue => {
+                            execution_context.return_trace(frame_anchor.live(), w_exitvalue)
+                        });
+                        match result {
+                            Err(rt_err) => err = Some(rt_err),
+                            Ok(live) => {
+                                w_exitvalue = live;
+                                err = None;
                             }
-                            Ok(live) => w_exitvalue = live,
-                        },
+                        }
                     }
                 }
                 if err.is_none() {
@@ -2951,32 +2887,31 @@ pub(crate) fn eval_frame_plain_with_resume(
                 }
             }
         }
-        // `leave` `_trace`s `w_exitvalue` (`executioncontext.py leave`), so
-        // the exit word is pinned on both arms. The pending error is a GC
-        // local re-read by value (`shadowstack.py expand_pop_roots`).
-        // `execute_frame` returns after `leave`. `Ok(live)` writes the
-        // payload only when no error is pending.
-        {
-            let roots = pyre_object::gc_roots::push_roots();
-            let exit_slot = roots.base();
-            let exit = roots.pin_root(w_exitvalue);
-            match &mut err {
-                Some(pending) => {
-                    let err_slot = pending.pin(&roots);
-                    let result = execution_context.leave(frame_anchor.live(), exit, got_exception);
-                    w_exitvalue = roots.get(exit_slot);
-                    pending.reload(&roots, err_slot);
-                    if let Err(leave_err) = result {
-                        err = Some(leave_err);
+        // `leave` `_trace`s `w_exitvalue` (`executioncontext.py leave`).
+        // `Ok(live)` writes the payload only when no error is pending.
+        let pending = err;
+        match pending {
+            Some(pending) => {
+                let mut w_err = pending.as_gc_ref();
+                let result = pyre_object::with_roots!(w_exitvalue, w_err => {
+                    execution_context.leave(frame_anchor.live(), w_exitvalue, got_exception)
+                });
+                match result {
+                    Err(leave_err) => err = Some(leave_err),
+                    Ok(_) => err = Some(crate::PyError::from_raw(w_err)),
+                }
+            }
+            None => {
+                let result = pyre_object::with_roots!(w_exitvalue => {
+                    execution_context.leave(frame_anchor.live(), w_exitvalue, got_exception)
+                });
+                match result {
+                    Err(leave_err) => err = Some(leave_err),
+                    Ok(live) => {
+                        w_exitvalue = live;
+                        err = None;
                     }
                 }
-                None => match execution_context.leave(frame_anchor.live(), exit, got_exception) {
-                    Err(leave_err) => {
-                        w_exitvalue = roots.get(exit_slot);
-                        err = Some(leave_err);
-                    }
-                    Ok(live) => w_exitvalue = live,
-                },
             }
         }
         break 'body;
@@ -3044,7 +2979,13 @@ pub fn eval_loop(
     // `gct_direct_call`, `shadowstack.py` `push_roots` / `pop_roots`).
     // No-op when the flag is off.
     let _eval_activation = pyre_object::gc_interp::EvalActivationGuard::enter();
-    if _eval_activation.armed() {
+    // Process setup, done by the activation that ran before any trace.
+    let arm_gc_poll = if majit_metainterp::jit::we_are_jitted() {
+        false
+    } else {
+        _eval_activation.armed()
+    };
+    if arm_gc_poll {
         // Publish the process-stable configuration in the breaker word once
         // per activation, before the first dispatch. Compiled back-edges mask
         // this bit out.
@@ -3374,14 +3315,31 @@ impl SharedOpcodeHandler for PyFrame {
         Ok(build_tuple_from_refs(items))
     }
 
-    /// `pyopcode.py BUILD_MAP` is `@jit.unroll_safe`.
+    /// `pyopcode.py BUILD_MAP`: `space.newdict()`, `space.setitem` over
+    /// `peekvalue`, `dropvalues`, `pushvalue`.
     #[majit_macros::unroll_safe]
-    fn build_map(
-        &mut self,
-        items: *mut pyre_object::FixedObjectArray,
-    ) -> Result<Self::Value, PyError> {
-        let items = unsafe { (*items).as_slice() };
-        build_map_from_refs(items)
+    fn build_map(&mut self, itemcount: usize) -> Result<(), PyError> {
+        let anchor = FrameAnchor::new(self);
+        let dict = pyre_object::w_dict_new();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(dict);
+        let mut i = itemcount;
+        while i > 0 {
+            i -= 1;
+            let frame = unsafe { &mut *anchor.live() };
+            let w_value = PyFrame::peek_at(frame, 2 * i);
+            let w_key = PyFrame::peek_at(frame, 2 * i + 1);
+            crate::baseobjspace::dict_display_setitem(
+                pyre_object::gc_roots::shadow_stack_get(dict_slot),
+                w_key,
+                w_value,
+            )?;
+        }
+        let frame = unsafe { &mut *anchor.live() };
+        frame.dropvalues(2 * itemcount);
+        frame.push(pyre_object::gc_roots::shadow_stack_get(dict_slot));
+        Ok(())
     }
 
     fn store_subscr(

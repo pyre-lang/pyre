@@ -1,11 +1,13 @@
 # pyre-check: requires-modules=gc
 # pyre-check: max-pypy-ratio=100
-# pyre-check: trace-shape=main:absent=CallMayForceN,max=CallMayForceR:2
-# STORE_ATTR walks `space.setattr` down to the `__class__` getset, whose setter
-# (`call_getset_fset_direct`) stays the one may-force call of an iteration; the
-# peeled loop holds two copies. A CallMayForceN would be the whole STORE_ATTR
-# left as a residual, a third CallMayForceR a residual `obj.kind()` or
-# `obj.__class__` load. pypy3 traces the setter too and has neither.
+# pyre-check: trace-shape=main:absent=CallMayForceR,max=CallMayForceN:2,present=GetSetProperty.reqcls
+# STORE_ATTR walks `space.setattr` through the `__class__` getset and its setter
+# `descr_set___class__` down to `instance_setclass`, which stays the one
+# may-force call of an iteration; the peeled loop holds two copies. A
+# CallMayForceR would be a residual setter, `obj.kind()` or `obj.__class__`
+# load. Without the read of `GetSetProperty.reqcls` the CallMayForceN would be
+# the whole STORE_ATTR left as a residual. pypy3 traces `setclass` too and has
+# neither call.
 # The ceiling is twice the slowest ratio the CI runners observe (49.3x on the
 # linux runner's cranelift), rounded up. It read 218 before a later tightening
 # fitted it to a single run's numbers.

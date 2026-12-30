@@ -2991,9 +2991,10 @@ fn is_pin_helper_query(call: &majit_charon_reader::ullbc::CallPayload, llbc: &Ll
     };
     match leaf {
         "is_null" => module.starts_with("core::ptr::"),
-        "try_gc_owns_object" | "gc_store_write_barrier" | "gc_store_write_barrier_if_owned" => {
-            module.rsplit("::").next() == Some("gc_hook")
-        }
+        "try_gc_owns_object"
+        | "gc_store_write_barrier"
+        | "gc_store_write_barrier_if_owned"
+        | "gc_store_write_barrier_or_prebuilt" => module.rsplit("::").next() == Some("gc_hook"),
         _ => false,
     }
 }

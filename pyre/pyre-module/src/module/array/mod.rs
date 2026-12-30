@@ -566,9 +566,7 @@ fn array_descr_new_args(
             "array.array() takes no keyword arguments",
         ));
     }
-    array_descr_new(&pyre_interpreter::builtins::passthrough1_positional_slice(
-        w_type, args,
-    ))
+    pyre_interpreter::passthrough1_call!(w_type, args, |flat| array_descr_new(flat))
 }
 
 /// `fromunicode` — append code points of a str to a `'u'` array.

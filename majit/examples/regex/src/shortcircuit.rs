@@ -251,10 +251,9 @@
 //! rebuild_from_resumedata` does: push one `MIFrame` per encoded resume
 //! section, outermost first, each `setup_resume_at_op(pc)` at its own position
 //! with its own liveness-decoded registers, and resume in the innermost one.
-//! Two things the resume stream does not carry had to be recovered from the
-//! bytecode the way `pyjitpl.py make_result_of_lastop` recovers them: which
-//! callee each suspended caller is waiting on, and which of its registers
-//! takes the result. `JitCode::inline_call_ending_at` is that read.
+//! The resume stream does not carry which register of a suspended caller
+//! takes the result; the return reads it from the caller's bytecode, as
+//! `pyjitpl.py make_result_of_lastop` does.
 //!
 //! `MAJIT_BRIDGE_DEBUG=1` now names each rebuilt stack instead of the give-up.
 //! One 4096-character run rebuilds 10 of them — one 7-frame, three 6, three 5

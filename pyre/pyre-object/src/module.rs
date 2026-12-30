@@ -228,13 +228,19 @@ pub fn w_module_user_new(w_class: PyObjectRef) -> PyObjectRef {
         crate::gc_roots::shadow_stack_get(base + 1),
         crate::gc_roots::shadow_stack_get(base + 2),
     );
+    let (map, header_class) = unsafe {
+        crate::objectobject::instantiate_user_layout(
+            &MODULE_USER_TYPE,
+            crate::gc_roots::shadow_stack_get(base),
+        )
+    };
     value.ob_header = PyObject {
         ob_type: &MODULE_USER_TYPE as *const PyType,
-        w_class: crate::gc_roots::shadow_stack_get(base),
+        w_class: header_class,
     };
     crate::lltype::malloc_typed_stable(ModuleUser {
         base: value,
-        map: unsafe { crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(base)) },
+        map,
         storage: std::ptr::null_mut(),
     }) as PyObjectRef
 }

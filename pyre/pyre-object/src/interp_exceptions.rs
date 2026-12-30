@@ -1083,7 +1083,7 @@ pub fn w_exception_new(kind: ExcKind, message: &str) -> PyObjectRef {
     let _ = crate::gc_roots::pin_root(crate::unicodeobject::w_str_new_managed(message));
     unsafe {
         let arg = crate::gc_roots::shadow_stack_get(arg_slot);
-        let args_list = w_exception_args_new(vec![arg]);
+        let args_list = w_exception_args_new1(arg);
         w_exception_set_args(crate::gc_roots::shadow_stack_get(exc_slot), args_list);
         // `W_SystemExit.descr_init`: one argument is `w_code`.
         if kind == ExcKind::SystemExit {
@@ -1126,7 +1126,7 @@ pub fn w_exception_new_wtf8_for_class(
     ));
     unsafe {
         let arg = crate::gc_roots::shadow_stack_get(arg_slot);
-        let args_list = w_exception_args_new(vec![arg]);
+        let args_list = w_exception_args_new1(arg);
         w_exception_set_args(crate::gc_roots::shadow_stack_get(exc_slot), args_list);
         // `W_SystemExit.descr_init`: one argument is `w_code`.
         if kind == ExcKind::SystemExit {
@@ -1244,8 +1244,7 @@ fn alloc_exception_nursery<T: crate::lltype::GcType>(
 
 /// `mapdict.py _mapdict_init_empty`: `self._set_mapdict_map(map); self.storage = None`.
 /// Writes the USER mixin's `map` word at `ob_type.mapdict_offset` and the
-/// following `storage` word (`MapdictStorageMixin`; same slots
-/// `MapdictCarrier` uses in the interpreter).
+/// following `storage` word (`MapdictStorageMixin`).
 fn exception_mapdict_init_empty(obj: PyObjectRef, map_slot: usize) {
     let map = crate::gc_roots::shadow_stack_get(map_slot) as crate::mapdict::MapRef;
     unsafe {
@@ -2311,7 +2310,7 @@ pub unsafe fn w_exception_get_args(obj: PyObjectRef) -> PyObjectRef {
 /// Build the `args_w` storage for an exception.
 ///
 /// `FixedSizeListRepr`: one `GcArray` of `W_Root` (`ll_fixed_newlist`).
-pub fn w_exception_args_new(items: Vec<PyObjectRef>) -> *mut crate::object_array::FixedObjectArray {
+pub fn w_exception_args_new(items: &[PyObjectRef]) -> *mut crate::object_array::FixedObjectArray {
     rlist_new(items)
 }
 
@@ -2351,13 +2350,12 @@ pub fn w_exception_args_new1(msg: PyObjectRef) -> *mut crate::object_array::Fixe
 /// stores `space.fixedview`. The resizable LIST header is a different
 /// repr and is not allocated here.
 #[majit_macros::dont_look_inside]
-pub fn rlist_new(items: Vec<PyObjectRef>) -> *mut crate::object_array::FixedObjectArray {
+pub fn rlist_new(items: &[PyObjectRef]) -> *mut crate::object_array::FixedObjectArray {
     let _roots = crate::gc_roots::push_roots();
-    let items_base = crate::gc_roots::shadow_stack_len();
-    for &item in &items {
-        let _ = crate::gc_roots::pin_root(item);
-    }
+    // One call for the whole slice: it may point into a nursery array,
+    // which a safepoint between two pins would move.
     let n = items.len();
+    let items_base = crate::gc_roots::pin_roots(items);
     // Exact-size `malloc(ITEMARRAY, length)`, including 0.
     // `alloc_list_items_block_gc` would clamp empty to `cap.max(1)`.
     // Fill from the pinned slots, not a Vec snapshot — the block malloc
@@ -4345,7 +4343,7 @@ mod tests {
     fn rlist_new_roundtrip() {
         let a = crate::intobject::w_int_new(7);
         let b = crate::intobject::w_int_new(8);
-        let list = rlist_new(vec![a, b]);
+        let list = rlist_new(&[a, b]);
         assert_eq!(unsafe { rlist_len(list) }, 2);
         assert_eq!(
             unsafe { crate::intobject::w_int_get_value(rlist_getitem(list, 0)) },
@@ -4355,7 +4353,7 @@ mod tests {
             unsafe { crate::intobject::w_int_get_value(rlist_getitem(list, 1)) },
             8
         );
-        let empty = rlist_new(Vec::new());
+        let empty = rlist_new(&[]);
         assert!(
             !empty.is_null(),
             "ll_fixed_newlist mallocs a 0-length array"
@@ -4383,7 +4381,7 @@ mod tests {
     #[test]
     fn get_args_adopts_fixed_list_except_pair() {
         let exc = w_exception_new_empty(ExcKind::ValueError);
-        let stored = w_exception_args_new(vec![
+        let stored = w_exception_args_new(&[
             crate::intobject::w_int_new(1),
             crate::intobject::w_int_new(2),
             crate::intobject::w_int_new(3),
@@ -4404,7 +4402,7 @@ mod tests {
         };
         assert!(std::ptr::eq(adopted_again, stored));
 
-        let pair = w_exception_args_new(vec![
+        let pair = w_exception_args_new(&[
             crate::intobject::w_int_new(4),
             crate::intobject::w_int_new(5),
         ]);

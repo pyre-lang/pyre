@@ -5273,6 +5273,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::objspace::std::mapdict::_obj_getdict",
         crate::objspace::std::mapdict::_obj_getdict,
     );
+    p1!(
+        &mut entries,
+        "pyre_interpreter::objspace::std::mapdict::new_instance_dict",
+        crate::objspace::std::mapdict::new_instance_dict,
+    );
     // `compute_mro` deliberately remains unpublished: its multiword
     // `Vec<PyObjectRef>` return has no one-word residual-call ABI.
     // `compute_default_mro` deliberately remains unpublished for the same
@@ -8433,6 +8438,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::operation_error_match_stop_iteration_mro",
         crate::baseobjspace::operation_error_match_stop_iteration_mro_jit_abi,
     );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::operation_error_match_stop_async_iteration_mro",
+        "pyre_interpreter::operation_error_match_stop_async_iteration_mro",
+        crate::baseobjspace::operation_error_match_stop_async_iteration_mro_jit_abi,
+    );
     // `W_Zip.next_w` first/second StopIteration arms. Remaining-body of
     // `zip_two_tuple_next` still `inline_call`s these after the kind
     // `goto_if_not_int_eq`; a symbolic hash interprets the whole body
@@ -9185,6 +9196,15 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "argument::setitem_kwargs_dict",
         crate::argument::setitem_kwargs_dict,
     );
+    // `kwargsdict.py _setitem_correct_indirection` look_inside_iff trampoline.
+    // Orig adapter is auto-published; the trampoline is not
+    // (`emit_helper_call_target_fn` `register_fnaddr=false`).
+    cpa3!(
+        &mut entries,
+        "pyre_interpreter::argument::setitem_kwargs_dict_trampoline",
+        "argument::setitem_kwargs_dict_trampoline",
+        crate::argument::__majit_call_target_setitem_kwargs_dict_trampoline,
+    );
     pa3!(
         &mut entries,
         "pyre_interpreter::argument::setitem_kwargs_dict_general",
@@ -9521,20 +9541,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::w_code_get_ptr",
         crate::pycode::w_code_get_ptr,
     );
-    // Portal residual-calls these (no extracted jitcode). i64 return is
-    // one word so interpret can take the handler pc and enter `except`.
-    pa2!(
-        &mut entries,
-        "pyre_interpreter::eval::handle_exception",
-        "pyre_interpreter::handle_exception",
-        crate::eval::handle_exception,
-    );
-    pa3!(
-        &mut entries,
-        "pyre_interpreter::eval::dispatch_exception_handler",
-        "pyre_interpreter::dispatch_exception_handler",
-        crate::eval::dispatch_exception_handler,
-    );
+    // Residual of the portal's `except` matching; it has no extracted jitcode.
     pa1!(
         &mut entries,
         "pyre_interpreter::eval::is_valid_check_exc_match_class",
@@ -10644,6 +10651,7 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
             "interp_array::ARRAY_USER_TYPE",
             interp_array::ARRAY_USER_TYPE
         ),
+        pytype_addr!("weakref::WEAKREF_LAYOUT_TYPE", weakref::WEAKREF_LAYOUT_TYPE),
         pytype_addr!(
             "weakref::WEAKREF_LAYOUT_USER_TYPE",
             weakref::WEAKREF_LAYOUT_USER_TYPE
@@ -10662,6 +10670,7 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
             celldict::INT_MUTABLE_CELL_TYPE
         ),
         pytype_addr!("celldict::VERSION_TAG_TYPE", celldict::VERSION_TAG_TYPE),
+        pytype_addr!("typeobject::LAYOUT_TYPE", typeobject::LAYOUT_TYPE),
         pytype_addr!(
             "dictmultiobject::MODULE_DICT_TYPE",
             dictmultiobject::MODULE_DICT_TYPE
@@ -13848,6 +13857,11 @@ mod tests {
                 crate::argument::setitem_kwargs_dict as *const () as usize as i64,
             ),
             (
+                "pyre_interpreter::argument::setitem_kwargs_dict_trampoline",
+                crate::argument::__majit_call_target_setitem_kwargs_dict_trampoline as *const ()
+                    as usize as i64,
+            ),
+            (
                 "pyre_interpreter::argument::setitem_kwargs_dict_general",
                 crate::argument::setitem_kwargs_dict_general_jit_abi as *const () as usize as i64,
             ),
@@ -15709,6 +15723,17 @@ mod tests {
         assert_eq!(
             bindings["pyre_interpreter::operation_error_match_stop_iteration_mro"],
             match_mro
+        );
+        let match_async_mro: extern "C" fn(i64) -> i64 =
+            crate::baseobjspace::operation_error_match_stop_async_iteration_mro_jit_abi;
+        let match_async_mro = match_async_mro as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::baseobjspace::operation_error_match_stop_async_iteration_mro"],
+            match_async_mro
+        );
+        assert_eq!(
+            bindings["pyre_interpreter::operation_error_match_stop_async_iteration_mro"],
+            match_async_mro
         );
         let first_stopped: extern "C" fn(i64, i64) -> i64 =
             crate::baseobjspace::zip_two_tuple_first_stopped_jit_abi;

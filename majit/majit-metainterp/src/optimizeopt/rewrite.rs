@@ -1141,14 +1141,23 @@ impl OptRewrite {
             }
             // rewrite.py:628-629: all_fdescrs = arraydescr.get_all_fielddescrs()
             // → all_interiorfielddescrs in descr.py.
-            let Some(all_fdescrs) = arraydescr
+            // The slots are the ones `optimize_SETINTERIORFIELD_GC` stores under.
+            let Some(all_field_slots) = arraydescr
                 .as_array_descr()
                 .and_then(|ad| ad.get_all_interiorfielddescrs())
+                .and_then(|fds| {
+                    fds.iter()
+                        .map(|d| {
+                            d.as_interior_field_descr().map(|ifd| {
+                                crate::optimizeopt::virtualize::parent_list_slot(ifd.field_descr())
+                            })
+                        })
+                        .collect::<Option<Vec<u32>>>()
+                })
             else {
                 // rewrite.py: `if all_fdescrs is None: return False`
                 return false;
             };
-            let all_fdescr_indices: Vec<u32> = all_fdescrs.iter().map(|d| d.index()).collect();
             // rewrite.py: copy interior fields element by element.
             // `source_info.getinteriorfield_virtual` reads the stored box,
             // including `None` for a cleared slot, and
@@ -1159,7 +1168,7 @@ impl OptRewrite {
             // same object for the whole copy (`rewrite.py` `source_info`).
             let source_info = ctx.peek_ptr_info(&source_b);
             for index in 0..length_int {
-                for &fdescr_idx in &all_fdescr_indices {
+                for &fdescr_idx in &all_field_slots {
                     let val = source_info
                         .as_ref()
                         .and_then(|info| match info {
@@ -3873,6 +3882,176 @@ mod tests {
         assert!(
             result.iter().any(|o| o.opcode == OpCode::CallN),
             "COND_CALL_N(1, ...) should become CALL_N"
+        );
+    }
+
+    /// Array-of-structs whose interior-field `index()` values are not 0/1,
+    /// so a lookup by `Descr::index` misses the slots
+    /// `optimize_SETINTERIORFIELD_GC` stores under.
+    fn struct_array_descrs_with_shifted_interior_index()
+    -> (majit_ir::DescrRef, majit_ir::DescrRef, majit_ir::DescrRef) {
+        use majit_ir::descr::{SimpleArrayDescr, SimpleFieldDescr, SimpleInteriorFieldDescr};
+        use std::sync::Arc;
+
+        let arr = Arc::new(SimpleArrayDescr::with_flag(
+            90,
+            0,
+            16,
+            90,
+            majit_ir::Type::Void,
+            majit_ir::ArrayFlag::Struct,
+        ));
+        let int_fd: Arc<dyn majit_ir::descr::FieldDescr> = Arc::new(
+            SimpleFieldDescr::new(20, 0, 8, majit_ir::Type::Int, false).with_index_in_parent(0),
+        );
+        let ref_fd: Arc<dyn majit_ir::descr::FieldDescr> = Arc::new(
+            SimpleFieldDescr::new(21, 8, 8, majit_ir::Type::Ref, false).with_index_in_parent(1),
+        );
+        let int_ifd: majit_ir::DescrRef =
+            Arc::new(SimpleInteriorFieldDescr::new(10, arr.clone(), int_fd));
+        let ref_ifd: majit_ir::DescrRef =
+            Arc::new(SimpleInteriorFieldDescr::new(11, arr.clone(), ref_fd));
+        assert_ne!(int_ifd.index(), 0);
+        assert_ne!(int_ifd.index(), 1);
+        assert_ne!(ref_ifd.index(), 0);
+        assert_ne!(ref_ifd.index(), 1);
+        arr.set_all_interiorfielddescrs(vec![int_ifd.clone(), ref_ifd.clone()]);
+        (arr as majit_ir::DescrRef, int_ifd, ref_ifd)
+    }
+
+    fn arraycopy_call_descr(array: majit_ir::DescrRef) -> majit_ir::DescrRef {
+        std::sync::Arc::new(majit_ir::SimpleCallDescr::new(
+            0,
+            vec![
+                majit_ir::Type::Int,
+                majit_ir::Type::Ref,
+                majit_ir::Type::Ref,
+                majit_ir::Type::Int,
+                majit_ir::Type::Int,
+                majit_ir::Type::Int,
+            ],
+            majit_ir::Type::Void,
+            false,
+            0,
+            majit_ir::EffectInfo::new(
+                majit_ir::ExtraEffect::CannotRaise,
+                majit_ir::OopSpecIndex::Arraycopy,
+            )
+            .with_single_write_descr_array(array),
+        ))
+    }
+
+    #[test]
+    fn arraycopy_of_virtual_struct_arrays_copies_every_field() {
+        let (arr, int_ifd, ref_ifd) = struct_array_descrs_with_shifted_interior_index();
+        let call_d = arraycopy_call_descr(arr.clone());
+        let mut b = crate::history::test_support::TraceBuilder::new();
+        let src = b.op_with_descr(OpCode::NewArrayClear, &[b.const_int(2)], arr.clone());
+        let dest = b.op_with_descr(OpCode::NewArrayClear, &[b.const_int(2)], arr);
+        let int0 = b.const_int(111);
+        let int1 = b.const_int(222);
+        let arena = majit_ir::CompileArena::new();
+        let ref0 = Operand::const_from_value_in(Value::Ref(GcRef(0xA0)), &arena);
+        let ref1 = Operand::const_from_value_in(Value::Ref(GcRef(0xB0)), &arena);
+        b.op_with_descr(
+            OpCode::SetinteriorfieldGc,
+            &[src.clone(), b.const_int(0), int0],
+            int_ifd.clone(),
+        );
+        b.op_with_descr(
+            OpCode::SetinteriorfieldGc,
+            &[src.clone(), b.const_int(0), ref0],
+            ref_ifd.clone(),
+        );
+        b.op_with_descr(
+            OpCode::SetinteriorfieldGc,
+            &[src.clone(), b.const_int(1), int1],
+            int_ifd.clone(),
+        );
+        b.op_with_descr(
+            OpCode::SetinteriorfieldGc,
+            &[src.clone(), b.const_int(1), ref1],
+            ref_ifd.clone(),
+        );
+        b.op_with_descr(
+            OpCode::CallN,
+            &[
+                b.const_int(0),
+                src,
+                dest.clone(),
+                b.const_int(0),
+                b.const_int(0),
+                b.const_int(2),
+            ],
+            call_d,
+        );
+        let got_int = b.op_with_descr(
+            OpCode::GetinteriorfieldGcI,
+            &[dest.clone(), b.const_int(1)],
+            int_ifd,
+        );
+        let got_ref = b.op_with_descr(
+            OpCode::GetinteriorfieldGcR,
+            &[dest, b.const_int(1)],
+            ref_ifd,
+        );
+        b.op(OpCode::Finish, &[got_int, got_ref]);
+        let (ops, inputs, _arena) = b.build();
+
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(OptRewrite::new()));
+        opt.add_pass(Box::new(
+            crate::optimizeopt::virtualize::OptVirtualize::new(),
+        ));
+        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+        let result = opt
+            .optimize_with_constants_and_inputs_oprc(&ops, &mut constants, inputs.len())
+            .expect("test: unexpected InvalidLoop");
+        assert!(
+            !result.iter().any(|o| matches!(
+                o.opcode,
+                OpCode::NewArray
+                    | OpCode::NewArrayClear
+                    | OpCode::CallN
+                    | OpCode::SetinteriorfieldGc
+                    | OpCode::GetinteriorfieldGcI
+                    | OpCode::GetinteriorfieldGcR
+                    | OpCode::GetinteriorfieldGcF
+            )),
+            "allocation, copy, and interior-field ops must fold; got {:?}",
+            result.iter().map(|o| o.opcode).collect::<Vec<_>>()
+        );
+        let finish = result
+            .iter()
+            .find(|o| o.opcode == OpCode::Finish)
+            .expect("FINISH must survive");
+        assert_eq!(finish.arg_ref(0).const_value(), Some(Value::Int(222)));
+        assert_eq!(
+            finish.arg_ref(1).const_value(),
+            Some(Value::Ref(GcRef(0xB0)))
+        );
+    }
+
+    #[test]
+    fn getinteriorfield_of_a_cleared_virtual_slot_is_invalid_loop() {
+        let (arr, int_ifd, _ref_ifd) = struct_array_descrs_with_shifted_interior_index();
+        let mut b = crate::history::test_support::TraceBuilder::new();
+        let src = b.op_with_descr(OpCode::NewArrayClear, &[b.const_int(1)], arr);
+        b.op_with_descr(OpCode::GetinteriorfieldGcI, &[src, b.const_int(0)], int_ifd);
+        b.op(OpCode::Finish, &[]);
+        let (ops, inputs, _arena) = b.build();
+
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(OptRewrite::new()));
+        opt.add_pass(Box::new(
+            crate::optimizeopt::virtualize::OptVirtualize::new(),
+        ));
+        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+        let result =
+            opt.optimize_with_constants_and_inputs_oprc(&ops, &mut constants, inputs.len());
+        assert!(
+            matches!(result, Err(crate::optimize::InvalidLoop(_))),
+            "expected InvalidLoop, got {result:?}"
         );
     }
 }

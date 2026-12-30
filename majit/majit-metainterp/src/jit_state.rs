@@ -165,59 +165,6 @@ pub fn bridge_decode_red(
     (OpRef::input_arg_typed(n as u32, kind), fail_values[n])
 }
 
-/// One live jitcode register as a guard's resume data described it.
-///
-/// `pyjitpl.py rebuild_state_after_failure` rebuilds a `MIFrame` per encoded
-/// section and `resume.py ResumeDataBoxReader.consume_boxes` fills every live
-/// register of each from the guard's numbering.  This is one such register:
-/// `bank` says which of the three banks `index` addresses, `opref` is the
-/// symbolic value the trace continues with — a bridge `InputArg` for a
-/// failarg, a pool constant for one the guard already carried folded — and
-/// `value` is its concrete shadow, which the walk needs because the walk is
-/// what executes.
-#[derive(Debug, Clone, Copy)]
-pub struct GuardResumeReg {
-    pub bank: Type,
-    pub index: u32,
-    pub opref: OpRef,
-    pub value: i64,
-}
-
-/// One rebuilt interpreter frame of a guard's resume stack.
-///
-/// `resume.py rebuild_from_resumedata` reads one `(jitcode_pos, pc)` section at
-/// a time and pushes a real `MIFrame` for each — `metainterp.newframe(jitcode)`,
-/// then `f.setup_resume_at_op(pc)`, then `consume_boxes` into that frame's own
-/// registers.  The sections arrive caller-first, because the writer put them
-/// that way (`opencoder.py SnapshotIterator.__init__`), so appending them in
-/// stream order leaves the framestack outermost-at-the-bottom.  This is one
-/// such section, and a slice of them is in that order: outermost caller first,
-/// the frame the guard failed in last.
-///
-/// `result_slot` is the piece the resume stream does not carry.  A frame that
-/// is not the innermost is suspended in an inline call, and the register its
-/// callee's result lands in was deliberately left out of its liveness
-/// (`opencoder.py _ensure_parent_resumedata` blanks it before reading).
-/// Upstream never restores it: `pyjitpl.py MIFrame.make_result_of_lastop`
-/// reads it off the bytecode at the moment the callee returns, so a rebuilt
-/// frame needs nothing.  majit's return path takes it from the frame instead
-/// (`MIFrame::return_i` / `_r` / `_f`, wired by `BC_INLINE_CALL`), so the same
-/// read has to happen here, at rebuild time — that is
-/// `JitCode::inline_call_ending_at`.  `None` on any frame whose callee returns
-/// nothing, and on the innermost frame, which is suspended in a guard rather
-/// than in a call.
-#[derive(Debug, Clone)]
-pub struct GuardResumeFrame {
-    pub jitcode: std::sync::Arc<crate::jitcode::JitCode>,
-    pub pc: usize,
-    pub regs: Vec<GuardResumeReg>,
-    pub result_slot: Option<(crate::jitcode::JitArgKind, usize)>,
-    /// The caller `descrs` slot naming this frame's jitcode, as the
-    /// `BC_INLINE_CALL` that pushed it named it.  `None` for the root frame,
-    /// which no inline call pushed.
-    pub sub_idx: Option<usize>,
-}
-
 /// Interpreter-specific JIT state contract.
 /// `rebuild_from_resumedata`'s `virtualizable_boxes, virtualref_boxes`:
 /// what `consume_vref_and_vable_boxes` decoded ahead of the frames, each box
@@ -651,10 +598,11 @@ pub trait JitState: Sized {
     /// the tail runs once either way, but only here does it also land in the
     /// trace.
     ///
-    /// `frames` is the rebuilt framestack — outermost first, each carrying its
-    /// own register file, because the walk cannot re-derive either: a guard is
-    /// not a position the interpreter is re-enterable at, and the callers it
-    /// sits under are suspended mid-instruction.
+    /// `frames` is `MetaInterp.framestack` as `rebuild_from_resumedata` left it
+    /// — outermost first, each carrying its own register file, because the walk
+    /// cannot re-derive either: a guard is not a position the interpreter is
+    /// re-enterable at, and the callers it sits under are suspended
+    /// mid-instruction.
     ///
     /// The default declines.  A state with no dispatch jitcode has no position
     /// to enter, and declining is not a loss: `compile.py handle_fail` treats
@@ -663,7 +611,7 @@ pub trait JitState: Sized {
     fn trace_from_guard_resume_position<R: crate::pyjitpl::JitCodeRuntime>(
         _ctx: &mut crate::trace_ctx::TraceCtx,
         _sym: &mut Self::Sym,
-        _frames: &[GuardResumeFrame],
+        _frames: &mut crate::pyjitpl::MIFrameStack,
         _outer_program_pc: usize,
         _runtime: &R,
     ) -> Option<crate::TraceAction> {
@@ -678,26 +626,37 @@ pub trait JitState: Sized {
     /// `initialize_sym` left behind. A frontend whose reds *are* those
     /// identities — Grain's live frame and live Vm, republished on every
     /// merge-point consult — has the same gap on the opposite side: the
-    /// register is present, but `bridge_decode_red` keys it by failarg
+    /// register is present, but the resume stream keys it by failarg
     /// index and the concrete bits can still be a walk-local address the
     /// parent loop walk snapshotted. Residual calls then write through
     /// that address instead of the interpreter object still on the stack.
     ///
-    /// Only the concrete shadow is rewritten. The `OpRef` stays the
-    /// failarg or folded `Const` the resume stream named, so a compiled
+    /// `frames` name the boxes; an implementation rewrites only the concrete
+    /// one carries (`TraceCtx::try_set_opref_concrete`). The `OpRef` stays
+    /// the failarg or folded `Const` the resume stream named, so a compiled
     /// bridge keeps taking a per-eval red rather than baking this eval's
     /// stack pointer in. The default is a no-op: generated frontends
     /// already rebound their identity registers in `setup_bridge_sym`,
     /// and a state whose reds are not heap/stack identities has nothing
     /// to replace.
-    fn rebind_bridge_reds(&self, _frames: &mut [GuardResumeFrame]) {}
+    fn rebind_bridge_reds(
+        &self,
+        _ctx: &mut crate::trace_ctx::TraceCtx,
+        _frames: &[crate::pyjitpl::MIFrame],
+    ) {
+    }
 
     /// Same as [`Self::rebind_bridge_reds`], with the compiled guard's
     /// failarg dump so a red that is a livebox but not a portal-register
     /// occupant can still name an `InputArg`.
-    fn rebind_bridge_reds_from_fail(&self, frames: &mut [GuardResumeFrame], fail_values: &[i64]) {
+    fn rebind_bridge_reds_from_fail(
+        &self,
+        ctx: &mut crate::trace_ctx::TraceCtx,
+        frames: &[crate::pyjitpl::MIFrame],
+        fail_values: &[i64],
+    ) {
         let _ = fail_values;
-        self.rebind_bridge_reds(frames);
+        self.rebind_bridge_reds(ctx, frames);
     }
 
     /// resume.py rebuild_from_resumedata: decode rd_numb to
@@ -717,17 +676,6 @@ pub trait JitState: Sized {
         _fail_arg_types: &[Type],
         _storage: Option<&std::sync::Arc<crate::resume::ResumeStorage>>,
     ) -> Option<ResumeDataResult> {
-        None
-    }
-
-    /// Resolve a resume-section jitcode index the driver's
-    /// `MetaInterp.jitcodes` table does not hold.
-    ///
-    /// Portal traces stamp build-time portal indices onto every resume
-    /// section. Those live in the process-global build-time table, not
-    /// in `staticdata.jitcodes`, until a `#[jit_interp]` frontend
-    /// registers its dispatch JitCode. The default is "no other table".
-    fn jitcode_at_resume_index(_index: i32) -> Option<std::sync::Arc<crate::jitcode::JitCode>> {
         None
     }
 

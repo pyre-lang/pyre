@@ -143,27 +143,6 @@ use crate::pyframe::PyFrame;
 
 // ── Eval function injection ──────────────────────────────────────
 
-/// The payload a suspended frame is resumed with.
-///
-/// `pyframe.py execute_frame(self, w_arg_or_err=None)` holds one nullable GC
-/// word: the sent value, an `SApplicationException` carrying the
-/// `OperationError`, or None. `generator.py _invoke_execute_frame` forwards
-/// that same word; `pyframe.py resume_execute_frame` consumes it.
-/// `throw_args` is the original three-argument form from
-/// `SApplicationException` for a non-generator delegate.
-///
-/// Passed by `&mut` so `execute_frame` can reload it after a collecting
-/// `stack_check`. Putting the word in every ordinary Python call would
-/// widen the hottest path for the one caller that resumes a frame.
-pub struct FrameResumeArgs {
-    /// `pyframe.py execute_frame` `w_arg_or_err`: null is a fresh frame; an
-    /// ordinary object is the sent value (including the non-null `w_None`
-    /// that starts a generator); a `PyErrorObject` is the thrown
-    /// `OperationError` carrier.
-    pub w_arg_or_err: PyObjectRef,
-    pub throw_args: Option<([PyObjectRef; 3], usize)>,
-}
-
 type ThreadEntryFn = fn();
 majit_gc::oncelock_fn_static!(static THREAD_ENTRY_HOOK: OnceLock<ThreadEntryFn>);
 
@@ -935,10 +914,10 @@ pub fn genentry_resume_note_arm() {
 }
 
 /// `generator_invoke_execute_frame` finally: the frame body returned and
-/// `w_generator_set_running(..., false)` has run. `word` is the yielded ref,
-/// or the exception object when `is_err`. A no-op unless a jd2 walk armed
-/// the note.
-pub fn genentry_resume_note_finish(w_gen: PyObjectRef, is_err: bool, word: u64) {
+/// `w_generator_set_running(..., false)` has run. `w_value` is the yielded
+/// ref, or the exception object when `is_err`. A no-op unless a jd2 walk
+/// armed the note.
+pub fn genentry_resume_note_finish(w_gen: PyObjectRef, is_err: bool, w_value: PyObjectRef) {
     let ec = getexecutioncontext() as *mut crate::PyExecutionContext;
     if ec.is_null() {
         return;
@@ -948,7 +927,7 @@ pub fn genentry_resume_note_finish(w_gen: PyObjectRef, is_err: bool, word: u64) 
             return;
         }
         (*ec).set_genentry_note_gen(w_gen);
-        (*ec).set_genentry_note_word(word as PyObjectRef);
+        (*ec).set_genentry_note_word(w_value);
         (*ec).genentry_note_is_err = is_err;
         (*ec).genentry_note_finished = true;
     }
@@ -5202,6 +5181,21 @@ pub fn call_function_impl_result(
                 // builtins fall through to the raw fast path.
                 return call_builtin_code_positional(callable, args);
             }
+            // `function.py Function.funccall`, FLATPYCALL arm: the arguments
+            // fill the parameters exactly, so no `Arguments` is built.
+            let fast_natural_arity =
+                crate::pycode::code_get_fast_natural_arity(code as pyre_object::PyObjectRef)
+                    as usize;
+            if arg_len < 5
+                && (arg_len | crate::BuiltinCodeFlags::FLATPYCALL.bits() as usize)
+                    == fast_natural_arity
+            {
+                return crate::function::funccall_flat_from_args(
+                    callable,
+                    code as pyre_object::PyObjectRef,
+                    args,
+                );
+            }
             // User function: create frame + eval. The bare-PyObjectRef
             // helper stashes any error in `PENDING_CALL_ERROR` and returns
             // PY_NULL; recover it here so it propagates as a real Result.
@@ -8315,13 +8309,12 @@ pub unsafe fn create_all_slots(
         let layout = if nslots == base_nslots {
             base_layout
         } else {
-            leak_layout(Layout {
-                typedef: (*base_layout).typedef,
+            leak_layout(Layout::new(
+                (*base_layout).typedef,
                 nslots,
                 newslotnames,
                 base_layout,
-                dict_data_slot: pyre_object::typeobject::DICT_DATA_SLOT_UNRESOLVED,
-            })
+            ))
         };
         pyre_object::w_type_set_layout(w_type, layout);
         // typeobject.py `W_TypeObject.__init__` after `setup_user_defined_type`

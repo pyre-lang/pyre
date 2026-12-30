@@ -1835,7 +1835,8 @@ macro_rules! dict_storage_gc_type_id {
             $atomic.store(id, std::sync::atomic::Ordering::Relaxed);
         }
         #[doc = concat!("Read the runtime-assigned GC type id for the `", stringify!($ty), "` box.")]
-        #[majit_macros::dont_look_inside]
+        // Assigned once at startup, before any trace is recorded.
+        #[majit_macros::elidable_cannot_raise]
         pub fn $getter() -> u32 {
             $atomic.load(std::sync::atomic::Ordering::Relaxed)
         }
@@ -2477,11 +2478,13 @@ pub unsafe fn w_dict_walk_gc_refs(obj: PyObjectRef, visitor: &mut dyn FnMut(&mut
     // EmptyDictStrategy / EmptyKwargsDictStrategy store `erased(None)`
     // (`get_empty_storage`); skip that null the way `dict_object_custom_trace`
     // does. Visiting it would walk a slot the strategy has no storage for.
+    // A strategy stored ahead of its storage leaves the same null.
     let dstorage_slot =
         std::ptr::addr_of_mut!((*(obj as *mut W_DictObject)).dstorage) as *mut PyObjectRef;
-    if !(*dstorage_slot).is_null() {
-        visitor(unsafe { &mut *dstorage_slot });
+    if (*dstorage_slot).is_null() {
+        return;
     }
+    visitor(unsafe { &mut *dstorage_slot });
     let strategy = unsafe { w_dict_get_strategy(obj) };
     let mut adapter = |slot: *mut PyObjectRef| {
         visitor(unsafe { &mut *slot });
@@ -9444,17 +9447,18 @@ crate::define_prebuilt_dict_strategy!(
 );
 
 /// `w_dict.dstorage = strategy.erase(storage)` / `w_dict.set_strategy`:
-/// one `setfield_gc` pair. The GC transform records the old-to-young
-/// edge; [`dict_write_barrier`] is that record.
+/// one `setfield_gc` pair, with its barrier in front of it. The box is
+/// filled before it is installed, so it is recorded too when it is old.
 pub(crate) unsafe fn install_dict_storage(
     w_dict: PyObjectRef,
     storage: GCREF,
     strategy: &'static DictStrategy,
 ) {
+    crate::gc_hook::gc_store_write_barrier(w_dict as crate::gc_hook::GCREF);
+    crate::gc_hook::gc_store_write_barrier(storage);
     let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
     dict.dstorage = storage;
     dict.dstrategy = strategy;
-    dict_write_barrier(w_dict);
 }
 
 /// Install a freshly allocated strategy storage on an empty dict.

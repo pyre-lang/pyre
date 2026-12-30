@@ -3977,13 +3977,17 @@ fn latched_is_live_root_code(latched_index: usize, root_addr: usize) -> bool {
     live_root_code_key(root_addr) == Some(latched.code_ptr as usize)
 }
 
-/// In-place (bridge) path stamps the CRN resume coordinate on the walk's
-/// live frame and records a restart pc. Portal cash has already
-/// dropped that handle: the net of that round trip is `last_instr` on
-/// the live root, and `WALK_END_RESTART_PC` stays empty.
-fn apply_blackhole_crn_outcome(cf_addr: Option<usize>, live_root: usize, resume_py_pc: usize) {
-    adopt_blackhole_crn(cf_addr.unwrap_or(live_root), resume_py_pc);
-    if cf_addr.is_some() {
+/// Stamp the CRN resume coordinate on the live frame after the drive.
+///
+/// `live_root` is the frame's address after the drive (`ContinueRunningNormally`
+/// calls `portal_ptr(*args)` with the live red frame, `warmspot.py`
+/// `handle_jitexception`). The compile and the drive can both move a nursery
+/// frame, so no address taken before them is used here. The bridge walk
+/// (`in_place`) also records a restart pc; the portal cash leaves
+/// `WALK_END_RESTART_PC` empty.
+fn apply_blackhole_crn_outcome(in_place: bool, live_root: usize, resume_py_pc: usize) {
+    adopt_blackhole_crn(live_root, resume_py_pc);
+    if in_place {
         WALK_END_RESTART_PC.with(|slot| slot.set(Some(resume_py_pc)));
     }
 }
@@ -4067,15 +4071,15 @@ struct MultiFrameBlackholeCash {
 
 /// Drive a staged single-frame blackhole and publish its outcome.
 ///
-/// `cf_addr` is the walk's concrete virtualizable (the live `PyFrame`).
-/// The portal cash path has already torn its handle down
-/// (`run_blackhole_interp_to_cancel_tracing` order: `aborted_tracing`
-/// then `convert_and_run_from_pyjitpl`), so it passes `None` and writes
+/// `in_place` is the bridge walk (the live `PyFrame` is still the walk's
+/// concrete virtualizable). The portal cash path has already torn its handle
+/// down (`run_blackhole_interp_to_cancel_tracing` order: `aborted_tracing`
+/// then `convert_and_run_from_pyjitpl`), so it passes `false` and writes
 /// the resume coordinate onto the live root directly.
 fn cash_single_frame_blackhole(
     mut staged: SingleFrameBlackholeCash,
     live_frame: *mut pyre_interpreter::PyFrame,
-    cf_addr: Option<usize>,
+    in_place: bool,
     flush_committed: Option<&std::cell::Cell<bool>>,
 ) -> bool {
     macro_rules! sfdbg {
@@ -4152,7 +4156,7 @@ fn cash_single_frame_blackhole(
                  replay is forbidden after blackhole effects",
             );
             let resume_py_pc = resume_py_pc as usize;
-            apply_blackhole_crn_outcome(cf_addr, forwarded_root_addr, resume_py_pc);
+            apply_blackhole_crn_outcome(in_place, forwarded_root_addr, resume_py_pc);
             sfdbg!("adopted with green resume_py_pc={resume_py_pc}");
         }
         // pyre-only (`JitException::BailToInterpreter`): the chain stopped
@@ -4209,7 +4213,7 @@ fn cash_single_frame_blackhole(
                 jitcode_name,
             );
             let resume_py_pc = frame_resume_py_pc(forwarded_root_addr);
-            apply_blackhole_crn_outcome(cf_addr, forwarded_root_addr, resume_py_pc);
+            apply_blackhole_crn_outcome(in_place, forwarded_root_addr, resume_py_pc);
             sfdbg!("adopted bail with resume_py_pc={resume_py_pc}");
         }
         majit_metainterp::jitexc::JitException::DoneWithThisFrameVoid => {
@@ -4231,19 +4235,11 @@ fn cash_single_frame_blackhole(
             ));
         }
         majit_metainterp::jitexc::JitException::ExitFrameWithExceptionRef(value) => {
-            if let Some(cf_addr) = cf_addr {
-                publish_terminal_raise_coordinate(
-                    staged.jitcode_index,
-                    terminal.last_opcode_position,
-                    &[cf_addr, forwarded_root_addr],
-                );
-            } else {
-                publish_terminal_raise_coordinate(
-                    staged.jitcode_index,
-                    terminal.last_opcode_position,
-                    &[forwarded_root_addr],
-                );
-            }
+            publish_terminal_raise_coordinate(
+                staged.jitcode_index,
+                terminal.last_opcode_position,
+                forwarded_root_addr,
+            );
             // A raise that reaches this terminal came out of a residual
             // helper that published into the backend `_store_exception`
             // cells as well (`publish_residual_call_exception`); the
@@ -4274,7 +4270,6 @@ fn cash_single_frame_blackhole(
             staged.jitcode_index, terminal.position, terminal.last_opcode_position,
         );
     }
-    majit_metainterp::recycle_standalone_frame(staged.miframe);
     true
 }
 
@@ -4286,7 +4281,7 @@ fn cash_single_frame_blackhole(
 fn cash_multi_frame_blackhole(
     mut staged: MultiFrameBlackholeCash,
     live_frame: *mut pyre_interpreter::PyFrame,
-    cf_addr: Option<usize>,
+    in_place: bool,
     flush_committed: Option<&std::cell::Cell<bool>>,
 ) -> bool {
     let live_root_addr = live_frame as usize;
@@ -4425,7 +4420,7 @@ fn cash_multi_frame_blackhole(
         replaced
     };
     let virtualizable_info = std::sync::Arc::as_ptr(&staged.virtualizable_info);
-    let drive_vable = cf_addr.unwrap_or(live_root_addr) as i64;
+    let drive_vable = live_root_addr as i64;
     WALK_HANDED_TO_BLACKHOLE.with(|c| c.set(true));
     let reopened = ReopenedRootBrackets::reopen(std::mem::take(&mut staged.root_brackets));
     let majit_metainterp::MultiFrameBlackholeResult {
@@ -4492,16 +4487,6 @@ fn cash_multi_frame_blackhole(
             // chain has been driven, returning to a legacy replay that
             // re-executes what the chain already committed.
             //
-            // `cf_addr` needs no check either: the pre-drive
-            // `concrete_nlocals(cf_addr)` above already returns `None` for a
-            // zero frame (`state.rs` `(frame != 0).then_some(..)?`).  The
-            // decline that used to sit here was unreachable AND post-drive,
-            // i.e. it could only ever have been an instance of the hazard the
-            // comment above names.
-            debug_assert!(
-                cf_addr != Some(0),
-                "pre-drive concrete_nlocals admitted a zero frame"
-            );
             // Same handoff as the single-frame arm, for the same reason: the
             // chain's levels wrote their frames through the blackhole's
             // write-through vable ops, and a CRN is raised only at the
@@ -4514,7 +4499,7 @@ fn cash_multi_frame_blackhole(
             // terminal image, the out-of-range terminal jitcode index, and the
             // register-image rebuild's own rejection — each of which handed a
             // chain that had already run back to a replay.
-            apply_blackhole_crn_outcome(cf_addr, root_addr, resume_py_pc);
+            apply_blackhole_crn_outcome(in_place, root_addr, resume_py_pc);
         }
         // pyre-only (`JitException::BailToInterpreter`): the chain stopped
         // on an `abort_permanent` marker or on a callee whose address never
@@ -4611,7 +4596,7 @@ fn cash_multi_frame_blackhole(
                 );
             }
             let resume_py_pc = frame_resume_py_pc(root_addr);
-            apply_blackhole_crn_outcome(cf_addr, root_addr, resume_py_pc);
+            apply_blackhole_crn_outcome(in_place, root_addr, resume_py_pc);
         }
         majit_metainterp::jitexc::JitException::DoneWithThisFrameVoid => {
             crate::jitcode_dispatch::fbw_finish_concrete_set(crate::state::ConcreteValue::Null);
@@ -4634,24 +4619,16 @@ fn cash_multi_frame_blackhole(
         majit_metainterp::jitexc::JitException::ExitFrameWithExceptionRef(value) => {
             // The terminal image is the BOTTOMMOST level, which
             // `convert_and_run_from_pyjitpl` made the portal frame — i.e. the
-            // one `cf_addr` / `root_addr` represent, the frame the raise is
-            // about to leave.  Same publication as the single-frame arm.
+            // one `root_addr` represents, the frame the raise is about to
+            // leave.  Same publication as the single-frame arm.
             if let Some(image) = mf_terminal.as_ref()
                 && let Ok(jitcode_index) = i32::try_from(image.jitcode_index)
             {
-                if let Some(cf_addr) = cf_addr {
-                    publish_terminal_raise_coordinate(
-                        jitcode_index,
-                        image.last_opcode_position,
-                        &[cf_addr, root_addr],
-                    );
-                } else {
-                    publish_terminal_raise_coordinate(
-                        jitcode_index,
-                        image.last_opcode_position,
-                        &[root_addr],
-                    );
-                }
+                publish_terminal_raise_coordinate(
+                    jitcode_index,
+                    image.last_opcode_position,
+                    root_addr,
+                );
             }
             // Same cell drain as the single-frame arm, for the same reason:
             // the raise leaves the blackhole without an in-frame catch, so
@@ -4782,7 +4759,7 @@ pub fn run_staged_walker_blackhole(
                     jitcode_index,
                 },
                 live_frame,
-                None,
+                false,
                 None,
             )
         }
@@ -4806,7 +4783,7 @@ pub fn run_staged_walker_blackhole(
                     metainterp_sd,
                 },
                 live_frame,
-                None,
+                false,
                 None,
             )
         }
@@ -5264,7 +5241,7 @@ fn try_adopt_single_frame_blackhole(
     cash_single_frame_blackhole(
         staged,
         committed_root_addr as *mut pyre_interpreter::PyFrame,
-        Some(cf_addr),
+        true,
         Some(flush_committed),
     )
 }
@@ -5755,7 +5732,7 @@ fn try_adopt_multi_frame_blackhole(
     cash_multi_frame_blackhole(
         staged,
         frame_ptrs[0] as *mut pyre_interpreter::PyFrame,
-        Some(cf_addr),
+        true,
         Some(flush_committed),
     )
 }
@@ -5763,7 +5740,7 @@ fn try_adopt_multi_frame_blackhole(
 fn publish_terminal_raise_coordinate(
     jitcode_index: i32,
     last_opcode_position: usize,
-    frames: &[usize],
+    frame: usize,
 ) {
     let Ok(position) = i32::try_from(last_opcode_position) else {
         return;
@@ -5773,13 +5750,11 @@ fn publish_terminal_raise_coordinate(
     else {
         return;
     };
-    for &addr in frames {
-        if addr != 0 {
-            // SAFETY: every address here is a live `PyFrame` the adoption just
-            // published its register image into.
-            unsafe {
-                (*(addr as *mut pyre_interpreter::PyFrame)).last_instr = py_pc as isize;
-            }
+    if frame != 0 {
+        // SAFETY: the address here is a live `PyFrame` the adoption just
+        // published its register image into.
+        unsafe {
+            (*(frame as *mut pyre_interpreter::PyFrame)).last_instr = py_pc as isize;
         }
     }
 }
@@ -9873,6 +9848,7 @@ mod tests {
     #[test]
     fn adopt_blackhole_crn_keeps_live_vsd_and_stack_word() {
         let _test_gil = crate::TestGilGuard::acquire();
+        super::WALK_END_RESTART_PC.with(|slot| slot.set(None));
         // handle_jitexception (warmspot.py) ContinueRunningNormally calls
         // portal_ptr(*args) and leaves the blackhole's valuestackdepth and
         // stack. A liveness-table rewrite plus clear_stack_above would drop
@@ -9917,6 +9893,21 @@ mod tests {
             "ContinueRunningNormally keeps the live stack word above the table depth"
         );
         assert_eq!(live.last_instr, resume_py_pc as isize - 1);
+
+        super::WALK_END_RESTART_PC.with(|slot| slot.set(None));
+        super::apply_blackhole_crn_outcome(true, live_addr, resume_py_pc);
+        assert_eq!(live.last_instr, resume_py_pc as isize - 1);
+        assert_eq!(
+            super::WALK_END_RESTART_PC.with(|slot| slot.get()),
+            Some(resume_py_pc)
+        );
+
+        live.last_instr = -1;
+        super::WALK_END_RESTART_PC.with(|slot| slot.set(None));
+        super::apply_blackhole_crn_outcome(false, live_addr, resume_py_pc);
+        assert_eq!(live.last_instr, resume_py_pc as isize - 1);
+        assert_eq!(super::WALK_END_RESTART_PC.with(|slot| slot.get()), None);
+        super::WALK_END_RESTART_PC.with(|slot| slot.set(None));
     }
 
     #[test]

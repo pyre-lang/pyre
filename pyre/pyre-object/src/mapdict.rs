@@ -7,7 +7,7 @@
 //! the class where the data lives.
 
 use crate::lltype::{GcType, TypeIdCell};
-use crate::pyobject::PyObjectRef;
+use crate::pyobject::{PyObjectRef, PyType};
 use crate::quasiimmut::{QuasiImmut, QuasiImmutLock};
 use crate::unicodeobject::UnicodeValueStorage;
 use parking_lot::Mutex;
@@ -62,11 +62,12 @@ pub unsafe fn user_setup_map(w_subtype: PyObjectRef) -> MapRef {
 /// Never allocated on its own. [`Terminator`] and [`PlainAttribute`] inline
 /// this as their first field (`GcStruct._first_struct`).
 /// [`UnboxedPlainAttribute`] inlines [`PlainAttribute`].
-/// `AbstractAttribute._immutable_fields_ = ['terminator']`.
+/// `AbstractAttribute._immutable_fields_ = ['terminator']`; `class` is the
+/// typeptr, immutable in `rclass.py OBJECT`.
 /// `AbstractAttribute._attrs_ = ['terminator', 'space', 'cache_attrs']`
 /// (`space` is omitted: pyre's object space is ambient).
 #[repr(C)]
-#[majit_macros::jit_immutable_fields("terminator")]
+#[majit_macros::jit_immutable_fields("class", "terminator")]
 pub struct AbstractAttribute {
     /// rclass `OBJECT.typeptr`. Distinguishes Terminator, PlainAttribute,
     /// and UnboxedPlainAttribute.
@@ -93,9 +94,16 @@ pub enum TerminatorKind {
 /// mapdict.py `Terminator(AbstractAttribute)` — the root of a map chain.
 ///
 /// `base` is the first-field-inlined parent (`GcStruct._first_struct`).
-/// `mapdict.py Terminator._immutable_fields_ = ['w_cls', 'allow_unboxing?']`.
+/// `mapdict.py Terminator._immutable_fields_ = ['w_cls', 'allow_unboxing?']`
+/// and `DictTerminator._immutable_fields_ = ['devolved_dict_terminator']`.
+/// `kind` stands for the subclass, which upstream reads off the typeptr.
 #[repr(C)]
-#[majit_macros::jit_immutable_fields("w_cls", "allow_unboxing?")]
+#[majit_macros::jit_immutable_fields(
+    "w_cls",
+    "allow_unboxing?",
+    "kind",
+    "devolved_dict_terminator"
+)]
 pub struct Terminator {
     /// `AbstractAttribute` prefix. Same address as the Terminator object.
     pub base: AbstractAttribute,
@@ -238,6 +246,7 @@ pub type UnboxType = *const crate::pyobject::PyType;
 /// `mapdict.py PlainAttribute._immutable_fields_ = ['name', 'attrkind',
 /// 'storageindex', '_num_attributes', 'back', 'ever_mutated?', 'order']`;
 /// `_num_attributes` is the field `num_attributes` here.
+/// `_get_new_attr` stores `order` before it publishes the node.
 #[repr(C)]
 #[majit_macros::jit_immutable_fields(
     "name",
@@ -367,8 +376,9 @@ impl PlainAttribute {
 pub struct UnboxedPlainAttribute {
     /// `PlainAttribute` prefix. Same address as the UnboxedPlainAttribute object.
     pub base: PlainAttribute,
-    /// mapdict.py `UnboxedPlainAttribute.typ`.
-    pub typ: UnboxType,
+    /// mapdict.py `UnboxedPlainAttribute.typ`: `space.IntObjectCls`
+    /// (`INT_TYPE`) or `space.FloatObjectCls` (`FLOAT_TYPE`).
+    pub typ: *const PyType,
     /// mapdict.py `UnboxedPlainAttribute.listindex` — position in the shared
     /// longlong list.
     pub listindex: usize,

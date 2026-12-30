@@ -259,23 +259,46 @@ fn build() -> AllJitCodes {
                 )],
                 ..crate::GraphTransformConfig::default()
             },
-            jit_drivers: vec![crate::JitDriverSpec {
-                portal: crate::CallPath::from_segments(["eval", "eval_loop_jit"]),
-                portal_runner: None,
-                greens: vec![
-                    "next_instr".to_string(),
-                    "is_being_profiled".to_string(),
-                    "pycode".to_string(),
-                ],
-                reds: vec!["frame".to_string(), "ec".to_string()],
-                green_kinds: Vec::new(),
-                red_kinds: Vec::new(),
-                autoreds: false,
-                virtualizables: vec!["frame".to_string()],
-                red_types: vec!["PyFrame".to_string(), "ExecutionContext".to_string()],
-                split_portal: false,
-                extends: None,
-            }],
+            jit_drivers: vec![
+                crate::JitDriverSpec {
+                    portal: crate::CallPath::from_segments(["eval", "eval_loop_jit"]),
+                    portal_runner: None,
+                    greens: vec![
+                        "next_instr".to_string(),
+                        "is_being_profiled".to_string(),
+                        "pycode".to_string(),
+                    ],
+                    reds: vec!["frame".to_string(), "ec".to_string()],
+                    green_kinds: Vec::new(),
+                    red_kinds: Vec::new(),
+                    autoreds: false,
+                    virtualizables: vec!["frame".to_string()],
+                    red_types: vec!["PyFrame".to_string(), "ExecutionContext".to_string()],
+                    split_portal: false,
+                    extends: None,
+                },
+                // Generator `__next__` reaches `generatorentry_portal`;
+                // `warmspot.py find_jit_merge_points` collects that driver.
+                crate::JitDriverSpec {
+                    portal: crate::CallPath::from_segments([
+                        "baseobjspace",
+                        "generatorentry_portal",
+                    ]),
+                    portal_runner: Some(crate::CallPath::from_segments([
+                        "eval",
+                        "ll_generatorentry_portal_runner_shim",
+                    ])),
+                    greens: vec!["pycode".to_string()],
+                    reds: vec!["gen".to_string(), "w_arg".to_string()],
+                    green_kinds: vec![majit_ir::Type::Ref],
+                    red_kinds: vec![majit_ir::Type::Ref, majit_ir::Type::Ref],
+                    autoreds: false,
+                    virtualizables: vec![],
+                    red_types: vec![],
+                    split_portal: true,
+                    extends: None,
+                },
+            ],
             register_trait_families: Vec::new(),
             helper_graphs: Vec::new(),
             builtin_graphs: Vec::new(),

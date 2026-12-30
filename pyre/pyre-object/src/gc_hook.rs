@@ -1503,6 +1503,14 @@ pub fn gc_store_write_barrier_if_owned(obj: GCREF) {
     }
 }
 
+/// [`gc_store_write_barrier`] of a store into an object that native code may
+/// also hold in the prebuilt family ([`try_gc_write_barrier_prebuilt`]).
+/// Source translation erases this call too.
+#[inline]
+pub fn gc_store_write_barrier_or_prebuilt(obj: GCREF) {
+    try_gc_write_barrier_prebuilt(obj);
+}
+
 /// Write barrier for a store into an object that may belong to the
 /// prebuilt family.
 ///

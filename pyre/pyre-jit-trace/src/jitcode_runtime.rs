@@ -1178,8 +1178,8 @@ static LIST_POP_END_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static WRITE_CELL_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// Cached `ALL_JITCODES` index of `unwrap_cell` (`typeobject.py unwrap_cell`).
 static UNWRAP_CELL_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
-/// Cached `ALL_JITCODES` index of `w_list_setitem_inner`, resolved by name for
-/// the same reason.
+/// Cached `ALL_JITCODES` index of `baseobjspace::setitem_list_index`, resolved
+/// by graph key.
 static LIST_SETITEM_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// `intobject.py descr_str` / `descr_repr`.
 static INT_DESCR_STR_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
@@ -1387,12 +1387,13 @@ pub fn unwrap_cell_jitcode() -> Option<Arc<JitCode>> {
     get_jitcode_by_index(idx)
 }
 
-/// The lock-guard-free charon `w_list_setitem_inner` body in `ALL_JITCODES`,
-/// resolved by name and cached process-wide. Same lock-vs-trace-guard
-/// split as [`list_pop_end_jitcode`]: the body holds no `w_list_lock` pair.
+/// `baseobjspace::setitem_list_index`: `descr_setitem` after `getindex_w`.
+/// The IndexError lives in this graph; `w_list_setitem_inner` is the
+/// lock-free leaf it calls.
 pub fn list_setitem_jitcode() -> Option<Arc<JitCode>> {
-    let idx = (*LIST_SETITEM_JITCODE_INDEX
-        .get_or_init(|| compute_named_jitcode_index("w_list_setitem_inner")))?;
+    let idx = (*LIST_SETITEM_JITCODE_INDEX.get_or_init(|| {
+        compute_pathed_jitcode_index("pyre_interpreter::baseobjspace::setitem_list_index")
+    }))?;
     get_jitcode_by_index(idx)
 }
 
@@ -6245,8 +6246,10 @@ mod tests {
     /// `0` if `err` is `None` after `return_trace`, and `1` otherwise; it is
     /// never `None` when `return_trace` raised. The test follows the jumps,
     /// because `constfold.py` puts the constants on the links and the order
-    /// of the blocks says nothing. `err` is what a path tests last before
-    /// `return_trace`, and is followed from there to its next test.
+    /// of the blocks says nothing. `err` is the error a path makes before
+    /// `return_trace`, or else what it tests last there unless
+    /// `return_trace` takes that value, and is followed from there to its
+    /// next test.
     ///
     /// `ExecutionContext.leave` has no `@jit.dont_look_inside`;
     /// `policy.look_inside_graph` looks inside it, so the call is an
@@ -6524,6 +6527,19 @@ mod tests {
             }
             let mut next = state;
             next.returned |= is_return_trace;
+            // The value tested last was `w_exitvalue`, which `return_trace`
+            // takes. A path with one has no error.
+            if is_return_trace
+                && op.operands.iter().any(|operand| {
+                    matches!(operand, ResolvedOperand::RefList(refs)
+                        if refs.iter().any(|(reg, _)| next.err.contains(reg)))
+                })
+            {
+                next.err.clear();
+                next.err_fields.clear();
+                next.err_slots.clear();
+                next.err_is_none = Some(true);
+            }
             let callee = by_pc_callee(pc).unwrap_or_default();
             let int_arg = op.operands.iter().find_map(|operand| match operand {
                 ResolvedOperand::IntList(ints) => Some(ints.first()?.0),
@@ -6561,13 +6577,25 @@ mod tests {
                     }
                 }
                 Some(ResolvedResult::Ref { reg }) => {
+                    // `PyError::raw` and `PyError::from_raw` hand the word on.
+                    let is_rewrap =
+                        callee.ends_with("PyError::raw") || callee.ends_with("PyError::from_raw");
                     let source = match op.operands.first() {
                         Some(ResolvedOperand::RefReg { reg, .. }) => Some(*reg),
+                        _ if is_rewrap => ref_arg,
                         _ => None,
                     };
                     // It returns a `PyError`, not an `Option`.
                     let is_new_error = callee.ends_with("PyError::from_exc_object");
+                    // The error of a handler in front of `return_trace`.
+                    if is_new_error && !next.returned {
+                        next.err.clear();
+                        next.err_fields.clear();
+                        next.err_slots.clear();
+                        next.err_is_none = Some(false);
+                    }
                     let is_err = match opname {
+                        _ if is_rewrap => source.is_some_and(|reg| next.err.contains(&reg)),
                         "ref_copy" => {
                             // A folded `err` is the constant `None`.
                             let is_constant = source.is_some_and(|reg| reg >= n_r);
@@ -6582,10 +6610,14 @@ mod tests {
                         _ if callee.ends_with("gc_roots::shadow_stack_get") => {
                             int_arg.is_some_and(|reg| next.err_slots.contains(&reg))
                         }
-                        _ => is_pin_of_err || is_new_error && next.return_trace_raised,
+                        _ => {
+                            is_pin_of_err
+                                || is_new_error && (!next.returned || next.return_trace_raised)
+                        }
                     };
                     let null = match opname {
                         _ if is_err => next.err_is_none,
+                        _ if is_rewrap => source.and_then(|reg| next.nulls.get(&reg).copied()),
                         "ref_copy" => is_null(&next.nulls, op),
                         "new" => Some(false),
                         _ => is_new_error.then_some(false),
@@ -7344,11 +7376,7 @@ mod tests {
         let _test_gil = crate::TestGilGuard::acquire();
         let cases = [
             ("list_append", list_append_jitcode(), "w_list_append_inner"),
-            (
-                "list_setitem",
-                list_setitem_jitcode(),
-                "w_list_setitem_inner",
-            ),
+            ("list_setitem", list_setitem_jitcode(), "setitem_list_index"),
             (
                 "list_pop_end",
                 list_pop_end_jitcode(),

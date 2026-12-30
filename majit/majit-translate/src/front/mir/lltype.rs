@@ -17871,17 +17871,19 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
         && let Some(stripped) = strip_ty_wrappers(raw_pointee, llbc)
         && let Some(def_id) = adt_node_def_id(stripped)
         && llbc.type_by_id(def_id).is_some_and(|td| {
-            // A recorded layout must name a concrete size (a DST is not
-            // one word). A cross-crate nominal pointee often has no
-            // layout in this ullbc at all; `RawPtr` is already the thin
-            // spelling, so a missing layout is still the nullable
-            // pointer, not a two-word shell. Reading `__discriminant`
-            // off that pointer loads the pointee header and the match
-            // falls into `unreachable`.
-            match harvest_layout_for_target(td, llbc, &std::env::var("TARGET").unwrap_or_default())
-            {
-                Some(layout) => layout.size.is_some(),
-                None => td.layout.is_none(),
+            // A recorded layout names a concrete size, or, for a generic
+            // struct whose size expression is unresolved, the last field
+            // is sized (`type_decl_is_sized_pointee`), as in the shared
+            // reference arm above; a DST is not one word. A cross-crate
+            // nominal pointee often has no layout in this ullbc at all;
+            // `RawPtr` is already the thin spelling, so a missing layout
+            // is still the nullable pointer, not a two-word shell.
+            // Reading `__discriminant` off that pointer loads the
+            // pointee header and the match falls into `unreachable`.
+            let target = std::env::var("TARGET").unwrap_or_default();
+            match harvest_layout_for_target(td, llbc, &target).and_then(|layout| layout.size) {
+                Some(_) => true,
+                None => td.layout.is_none() || type_decl_is_sized_pointee(td, llbc, 0),
             }
         })
     {

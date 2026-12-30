@@ -5888,8 +5888,9 @@ impl PyFrame {
         }
     }
 
-    /// pyframe.py resume_execute_frame, after any suspended delegate has
-    /// either yielded or completed in `eval_frame_plain_with_resume`.
+    /// pyframe.py `resume_execute_frame`: `jit.promote(self.last_instr)`.
+    /// After any suspended delegate has either yielded or completed in
+    /// `eval_frame_plain_with_resume`.
     ///
     /// CPython `gen_send_ex2` always `_PyFrame_StackPush`es the sent value
     /// before eval, including the first resume: the frame rests on `POP_TOP`
@@ -5904,7 +5905,12 @@ impl PyFrame {
         w_arg_or_err: PyObjectRef,
     ) -> Result<usize, crate::PyError> {
         self.pushvalue(w_arg_or_err);
-        Ok(self.next_instr())
+        let last = majit_metainterp::jit::promote(self.last_instr);
+        if last < 0 {
+            Ok(crate::pycode::after_return_generator_index(self.code()))
+        } else {
+            Ok(last as usize + 1)
+        }
     }
 
     /// pyframe.py `execute_frame(w_arg_or_err=None)`. Main interpreter
@@ -5921,35 +5927,18 @@ impl PyFrame {
         // builtin/object-space calls remain usable while an existing frame is
         // handling RecursionError and every newly entered Python frame is
         // still guarded.
-        let mut resume = crate::call::FrameResumeArgs {
-            w_arg_or_err: w_arg_or_err.unwrap_or(pyre_object::PY_NULL),
-            throw_args: None,
-        };
-        // `w_arg_or_err` is a GC local from this entry through `call_trace`
-        // and `resume_execute_frame` (`pyframe.py execute_frame`).
-        // `stack_check`'s overflow arm allocates `RecursionError` while the
-        // sent value or `SApplicationException` is still the argument. One
-        // shadow-stack bracket covers the whole span.
-        let pins = crate::pin_resume_args!(&mut resume);
-        // `pyframe.py execute_frame` `if w_arg_or_err is None`. A method
-        // call on the Option residualizes `option::Option::as_ref`.
-        let pins_ref: Option<&crate::eval::ResumeArgPins> = match &pins {
-            Some(pins) => Some(pins),
-            None => None,
-        };
-        // `drain_jit_pending_exception` / `stack_check` overflow allocate
-        // RecursionError (`pyframe.py` `execute_frame.insert_stack_check_here`).
-        // `framework.py` `gct_direct_call` / `shadowstack.py` `pop_roots`
-        // rewrite the frame after those collecting calls.
-        let anchor = crate::eval::FrameAnchor::new(self);
-        crate::stack_check::drain_jit_pending_exception()?;
-        crate::reload_resume_args!(pins_ref, &mut resume);
-        crate::stack_check::stack_check()?;
-        crate::reload_resume_args!(pins_ref, &mut resume);
+        // `w_arg_or_err` is a GC local (`pyframe.py execute_frame`); null is a
+        // fresh frame. `drain_jit_pending_exception` and the overflow arm of
+        // `stack_check` allocate, so both locals are rooted across them.
+        let mut w_arg_or_err = w_arg_or_err.unwrap_or(pyre_object::PY_NULL);
+        let mut w_frame = self as *mut Self as PyObjectRef;
+        pyre_object::with_roots!(w_frame, w_arg_or_err => {
+            crate::stack_check::drain_jit_pending_exception()
+        })?;
+        pyre_object::with_roots!(w_frame, w_arg_or_err => crate::stack_check::stack_check())?;
         crate::eval::eval_frame_plain_with_resume(
-            unsafe { &mut *anchor.live() },
-            &mut resume,
-            pins_ref,
+            unsafe { &mut *(w_frame as *mut Self) },
+            w_arg_or_err,
         )
     }
 

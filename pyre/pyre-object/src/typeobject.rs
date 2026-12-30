@@ -94,6 +94,17 @@ use crate::typedef::TypeDef;
 #[cfg(test)]
 use crate::typedef::leak_typedef;
 
+/// `typeobject.py class Layout(object)`.
+pub static LAYOUT_TYPE: PyType = new_pytype("__Layout");
+
+/// Fixed GC type id for `Layout`. Layouts are built while the builtin types
+/// are set up, before the collector registers its types.
+pub const LAYOUT_GC_TYPE_ID: u32 = 220;
+
+/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `Layout`.
+pub static LAYOUT_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
+    crate::lltype::TypeIdCell::with(LAYOUT_GC_TYPE_ID);
+
 /// typeobject.py Layout object.
 ///
 /// Immutable after creation. Shared between types that have the same
@@ -108,7 +119,9 @@ use crate::typedef::leak_typedef;
     "base_layout",
     "dict_data_slot"
 )]
+#[repr(C)]
 pub struct Layout {
+    pub ob_header: PyObject,
     /// `Layout.__init__` — the TypeDef that this layout is for.
     pub typedef: *const TypeDef,
     /// `Layout.__init__` — total number of extra slots.
@@ -128,9 +141,15 @@ pub struct Layout {
     /// fills this in for every layout it seals, walking `base_layout` once so
     /// an inheriting layout answers with the index its base reserved.
     ///
-    /// Construction sites pass [`DICT_DATA_SLOT_UNRESOLVED`]; the value they
-    /// pass is overwritten.
+    /// `Layout::new` starts it at [`DICT_DATA_SLOT_UNRESOLVED`].
     pub dict_data_slot: i32,
+}
+
+impl crate::lltype::GcType for Layout {
+    fn type_id() -> u32 {
+        LAYOUT_GC_TYPE_ID
+    }
+    const SIZE: usize = std::mem::size_of::<Layout>();
 }
 
 /// Layout-slot name reserved for a dict subclass's mapping payload, pyre's
@@ -148,6 +167,27 @@ pub const DICT_DATA_SLOT: &str = "dict subclass w_dict_data";
 pub const DICT_DATA_SLOT_UNRESOLVED: i32 = -1;
 
 impl Layout {
+    /// `typeobject.py Layout.__init__(typedef, nslots, newslotnames=[],
+    /// base_layout=None)`.  [`leak_layout`] resolves `dict_data_slot`.
+    pub fn new(
+        typedef: *const TypeDef,
+        nslots: u32,
+        newslotnames: Vec<String>,
+        base_layout: *const Layout,
+    ) -> Self {
+        Self {
+            ob_header: PyObject {
+                ob_type: &LAYOUT_TYPE as *const PyType,
+                w_class: get_instantiate(&LAYOUT_TYPE),
+            },
+            typedef,
+            nslots,
+            newslotnames,
+            base_layout,
+            dict_data_slot: DICT_DATA_SLOT_UNRESOLVED,
+        }
+    }
+
     /// typeobject.py issublayout(parent):
     ///   while self is not parent:
     ///       self = self.base_layout
@@ -688,9 +728,12 @@ pub(crate) unsafe fn name_as_str(
 ///
 /// Seals [`Layout::dict_data_slot`] on the way through: the name scan runs
 /// once here rather than on every read of a dict subclass's mapping payload.
+/// The payload names only prebuilt objects (the TypeDef, the base layout)
+/// and native strings, no heap reference, so the immortal leaf header is
+/// right.
 pub fn leak_layout(mut layout: Layout) -> *const Layout {
     layout.dict_data_slot = resolve_dict_data_slot(&layout);
-    crate::lltype::malloc_raw(layout)
+    crate::lltype::malloc_typed_immortal(layout)
 }
 
 /// Absolute index of `layout`'s reserved [`DICT_DATA_SLOT`], own or
@@ -2943,20 +2986,8 @@ mod tests {
     #[test]
     fn test_layout_issublayout() {
         let typedef = leak_typedef(&INSTANCE_TYPE, true, false);
-        let root = leak_layout(Layout {
-            typedef,
-            nslots: 0,
-            newslotnames: vec![],
-            base_layout: std::ptr::null(),
-            dict_data_slot: crate::typeobject::DICT_DATA_SLOT_UNRESOLVED,
-        });
-        let child = leak_layout(Layout {
-            typedef,
-            nslots: 1,
-            newslotnames: vec!["x".to_string()],
-            base_layout: root,
-            dict_data_slot: crate::typeobject::DICT_DATA_SLOT_UNRESOLVED,
-        });
+        let root = leak_layout(Layout::new(typedef, 0, vec![], std::ptr::null()));
+        let child = leak_layout(Layout::new(typedef, 1, vec!["x".to_string()], root));
         unsafe {
             assert!((*child).issublayout(root));
             assert!((*root).issublayout(root));
@@ -2966,13 +2997,12 @@ mod tests {
 
     #[test]
     fn test_layout_expand_equality() {
-        let root = leak_layout(Layout {
-            typedef: leak_typedef(&INSTANCE_TYPE, true, false),
-            nslots: 1,
-            newslotnames: vec!["x".to_string()],
-            base_layout: std::ptr::null(),
-            dict_data_slot: crate::typeobject::DICT_DATA_SLOT_UNRESOLVED,
-        });
+        let root = leak_layout(Layout::new(
+            leak_typedef(&INSTANCE_TYPE, true, false),
+            1,
+            vec!["x".to_string()],
+            std::ptr::null(),
+        ));
         // Same Layout pointer → equal
         assert!(Layout::expands_equal(root, true, true, root, true, true));
         // Different hasdict → not equal
@@ -2980,15 +3010,20 @@ mod tests {
     }
 
     #[test]
+    fn leak_layout_stamps_gc_header_and_layout_type() {
+        let typedef = leak_typedef(&INSTANCE_TYPE, true, false);
+        let layout = leak_layout(Layout::new(typedef, 0, vec![], std::ptr::null()));
+        unsafe {
+            let hdr = majit_gc::header::header_of(layout as usize);
+            assert_eq!((*hdr).type_id(), LAYOUT_GC_TYPE_ID);
+            assert!(std::ptr::eq((*layout).ob_header.ob_type, &LAYOUT_TYPE));
+        }
+    }
+
+    #[test]
     fn acceptable_as_base_class_mutates_typedef_without_replacing_layout() {
         let typedef = leak_typedef(&INSTANCE_TYPE, true, false);
-        let layout = leak_layout(Layout {
-            typedef,
-            nslots: 0,
-            newslotnames: vec![],
-            base_layout: std::ptr::null(),
-            dict_data_slot: crate::typeobject::DICT_DATA_SLOT_UNRESOLVED,
-        });
+        let layout = leak_layout(Layout::new(typedef, 0, vec![], std::ptr::null()));
         let w_base = w_type_new("Base", PY_NULL, std::ptr::null_mut());
         let w_child = w_type_new("Child", PY_NULL, std::ptr::null_mut());
 
@@ -3026,13 +3061,12 @@ mod tests {
             typedef_hasdict: bool,
         ) -> PyObjectRef {
             let w_type = w_type_new("C", PY_NULL, std::ptr::null_mut());
-            let layout = leak_layout(Layout {
-                typedef: leak_typedef(typedef, true, typedef_hasdict),
-                nslots: 0,
-                newslotnames: vec![],
-                base_layout: std::ptr::null(),
-                dict_data_slot: crate::typeobject::DICT_DATA_SLOT_UNRESOLVED,
-            });
+            let layout = leak_layout(Layout::new(
+                leak_typedef(typedef, true, typedef_hasdict),
+                0,
+                vec![],
+                std::ptr::null(),
+            ));
             w_type_set_layout(w_type, layout);
             w_type_set_hasdict(w_type, true);
             w_type
@@ -3078,13 +3112,12 @@ mod tests {
     #[test]
     fn type_flags_project_managed_weakref_through_the_best_base_owner() {
         const MANAGED_WEAKREF: i64 = TpFlags::PY_TPFLAGS_MANAGED_WEAKREF.as_int();
-        let layout = leak_layout(Layout {
-            typedef: leak_typedef(&INSTANCE_TYPE, true, false),
-            nslots: 0,
-            newslotnames: vec![],
-            base_layout: std::ptr::null(),
-            dict_data_slot: crate::typeobject::DICT_DATA_SLOT_UNRESOLVED,
-        });
+        let layout = leak_layout(Layout::new(
+            leak_typedef(&INSTANCE_TYPE, true, false),
+            0,
+            vec![],
+            std::ptr::null(),
+        ));
 
         unsafe fn builtin_with_layout(name: &str, layout: *const Layout) -> PyObjectRef {
             let w_type = w_type_new_builtin(name, PY_NULL, std::ptr::null_mut(), &INSTANCE_TYPE);

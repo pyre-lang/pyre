@@ -4776,7 +4776,7 @@ fn passthrough_args1_funcrun_obj(
 /// pinned across `createframe` with one 6-slot `pin_roots` of
 /// `[func, code, a0, a1, a2, a3]`.
 
-fn funccall_flat_from_args(
+pub(crate) fn funccall_flat_from_args(
     func: PyObjectRef,
     code: PyObjectRef,
     args: &[PyObjectRef],

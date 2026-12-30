@@ -884,8 +884,7 @@ fn simplecdata_init_args(
     self_: PyObjectRef,
     args: &pyre_interpreter::argument::Arguments,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let flat = pyre_interpreter::builtins::passthrough1_positional_slice(self_, args);
-    simplecdata_init(&flat)
+    pyre_interpreter::passthrough1_call!(self_, args, |flat| simplecdata_init(flat))
 }
 
 /// Build a fresh `_SimpleCData` instance of `cls` with type code `tc`,

@@ -3827,6 +3827,7 @@ fn frame_box_new_unused_cast_ptr_to_int_dies_after_rtype() {
 /// `return new_frame.run`). `frame_ptr` returns `self`. `deref_mut`
 /// still calls `frame_ptr`. `FrameBox::new`'s GC return is the malloc
 /// GCREF: the handle has no `ptr` / `owner_root` field stores.
+/// `into_raw` releases the slot without storing into the frame object.
 #[test]
 fn frame_box_owner_root_word_roundtrips() {
     use majit_translate::front::mir::{LowerContext, lower_fun_decl};
@@ -3970,6 +3971,21 @@ fn frame_box_owner_root_word_roundtrips() {
         assert!(
             !calls_cast_int_to_ptr(&frame_ptr),
             "frame_ptr still casts the guard word through the integer bank"
+        );
+
+        let into_raw = lower_pyframe(llbc, context, "pub fn into_raw(mut self)");
+        assert!(
+            !into_raw
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .any(|op| match &op.kind {
+                    OpKind::FieldWrite { field, .. } | OpKind::FieldRead { field, .. } => {
+                        owner_is_frame_box(field.owner_root.as_deref())
+                    }
+                    _ => false,
+                }),
+            "into_raw still reads or writes a FrameBox field"
         );
 
         let deref_mut = lower_pyframe(llbc, context, "fn deref_mut(&mut self)");

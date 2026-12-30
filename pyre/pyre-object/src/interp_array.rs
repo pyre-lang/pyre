@@ -215,11 +215,17 @@ pub fn w_array_user_new(typecode: u8, itemsize: u8, w_class: PyObjectRef) -> PyO
     let data = crate::lltype::malloc_raw(Vec::<u8>::new());
     let raw =
         crate::gc_hook::try_gc_alloc_stable_raw(W_ARRAY_USER_GC_TYPE_ID, W_ARRAY_USER_OBJECT_SIZE);
+    let (map, header_class) = unsafe {
+        crate::objectobject::instantiate_user_layout(
+            &ARRAY_USER_TYPE,
+            crate::gc_roots::shadow_stack_get(class_slot),
+        )
+    };
     let body = W_ArrayUser {
         base: W_Array {
             ob: PyObject {
                 ob_type: &ARRAY_USER_TYPE as *const PyType,
-                w_class: crate::gc_roots::shadow_stack_get(class_slot),
+                w_class: header_class,
             },
             typecode,
             itemsize,
@@ -227,9 +233,7 @@ pub fn w_array_user_new(typecode: u8, itemsize: u8, w_class: PyObjectRef) -> PyO
             exports: 0,
             w_weakreflifeline: PY_NULL,
         },
-        map: unsafe {
-            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
-        },
+        map,
         storage: std::ptr::null_mut(),
     };
     if raw.is_null() {

@@ -2623,19 +2623,23 @@ pub fn w_list_user_new_empty(w_class: PyObjectRef) -> PyObjectRef {
     let raw = crate::gc_hook::GcAllocOutcome::from_hook(raw)
         .allocated_or_raise()
         .unwrap_or(std::ptr::null_mut());
+    let (map, header_class) = unsafe {
+        crate::objectobject::instantiate_user_layout(
+            &LIST_USER_TYPE,
+            crate::gc_roots::shadow_stack_get(class_slot),
+        )
+    };
     let body = W_ListObjectUser {
         base: W_ListObject {
             ob_header: PyObject {
                 ob_type: &LIST_USER_TYPE as *const PyType,
-                w_class: crate::gc_roots::shadow_stack_get(class_slot),
+                w_class: header_class,
             },
             length: list_length_cell(0),
             items: std::ptr::null_mut(),
             strategy: ListStrategy::Empty,
         },
-        map: unsafe {
-            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
-        },
+        map,
         storage: std::ptr::null_mut(),
     };
     if raw.is_null() {
@@ -4927,8 +4931,7 @@ fn list_boxed_getitem(wrapped: PyObjectRef) -> Option<PyObjectRef> {
 /// [`w_list_getitem`]'s body, run with the list's guard already held.
 ///
 /// `#[inline(never)]` keeps a unique Charon leaf so
-/// `array_descr_identity` can name `w_list_getitem_inner` the way
-/// `list_setitem_jitcode()` resolves `w_list_setitem_inner`.
+/// `array_descr_identity` can name `w_list_getitem_inner`.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`, and the caller must hold
@@ -5441,7 +5444,7 @@ unsafe fn float_ll_newlist(length: i64) -> *mut FloatItemsBlock {
 /// `new_array_clear` of the Signed ARRAY recovered from the result type.
 #[inline(never)]
 #[majit_macros::oopspec("newlist_clear(count)")]
-unsafe fn int_ll_newlist_clear(count: i64) -> *mut TypedItemsBlock {
+pub(crate) unsafe fn int_ll_newlist_clear(count: i64) -> *mut TypedItemsBlock {
     let dest = int_ll_newlist(count);
     if count > 0 && crate::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
         return dest;
@@ -6830,13 +6833,13 @@ pub unsafe fn w_list_inplace_mul_inner(obj: PyObjectRef, factor: i64) {
 ///
 /// Supports negative indexing. Returns false if out of bounds.
 ///
+/// Opaque to the tracer for the same reason as [`w_list_getitem`]:
+/// `setitem_list_index` calls the inner while `gil_ready` is still 0.
+///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`.
+#[majit_macros::dont_look_inside]
 pub unsafe fn w_list_setitem(obj: PyObjectRef, index: i64, value: PyObjectRef) -> bool {
-    // Same wrapper/inner split as `w_list_append`: the store fold descends
-    // the lock-free body.  A `w_list_lock` pair inside that body declines
-    // the sub-walk, and a `dont_look_inside` wrapper would hide the inner
-    // graph from `grab_initial_jitcodes`.
     let _roots = crate::gc_roots::push_roots();
     let root_base = crate::gc_roots::shadow_stack_len();
     crate::gc_roots::publish_roots(&[obj, value]);

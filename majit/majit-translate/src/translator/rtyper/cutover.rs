@@ -6057,6 +6057,16 @@ fn declared_return_annotation(
             s
         });
     }
+    // The scalar array identity has no field rows, so the projection below
+    // cannot find its ITEM.
+    let scalar_items = match root {
+        crate::front::mir::LIST_INT_ITEMS_ARRAY => Some("[i64; 0]"),
+        crate::front::mir::LIST_FLOAT_ITEMS_ARRAY => Some("[f64; 0]"),
+        _ => None,
+    };
+    if let Some(items_ty) = scalar_items {
+        return crate::annotator::bookkeeper::flexible_gcarray_block_annotation(items_ty);
+    }
     // A `GcStruct._arrayfld` class root is the array itself
     // (`lltype.py` `GcArray`, `rlist.py` `FixedSizeListRepr`). Interning
     // a ClassDef would rtype the residual as `InstanceRepr` of `object`
@@ -19236,13 +19246,13 @@ mod tests {
         crate::local_crates::with_local_crate_root("pyre_interpreter", || {
             let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
             let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-            let mut graph = empty_return_graph("handle_exception_with_context");
-            graph.source_identity = Some("eval::handle_exception_with_context".into());
+            let mut graph = empty_return_graph("handle_generator_error");
+            graph.source_identity = Some("eval::handle_generator_error".into());
             graph.func.jit_look_inside = Some(false);
             graph.push_hint("dont_look_inside");
             let mut graphs = crate::codewriter::call::GraphStore::default();
             let qualified = crate::parse::CallPath {
-                segments: vec!["eval".into(), "handle_exception_with_context".into()],
+                segments: vec!["eval".into(), "handle_generator_error".into()],
                 specialization: crate::parse::GraphSpecialization::Regular,
             };
             graphs.insert(qualified.clone(), graph);
@@ -19250,7 +19260,7 @@ mod tests {
                 vec![
                     "pyre_interpreter".into(),
                     "eval".into(),
-                    "handle_exception_with_context".into(),
+                    "handle_generator_error".into(),
                 ],
                 Signature::new(vec![], None, None),
                 Some("ref".to_string()),
@@ -19264,14 +19274,14 @@ mod tests {
             let qualified_entry = registry
                 .lookup(&FunctionPathKey::from_segments([
                     "eval",
-                    "handle_exception_with_context",
+                    "handle_generator_error",
                 ]))
                 .expect("GraphStore spelling");
             let stub_entry = registry
                 .lookup(&FunctionPathKey::from_segments([
                     "pyre_interpreter",
                     "eval",
-                    "handle_exception_with_context",
+                    "handle_generator_error",
                 ]))
                 .expect("name_path stub spelling");
             assert!(
@@ -19301,19 +19311,18 @@ mod tests {
 
             let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
             let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-            let mut graph = empty_return_graph("handle_exception_with_context");
-            graph.source_identity =
-                Some("pyre_interpreter::eval::handle_exception_with_context".into());
+            let mut graph = empty_return_graph("handle_generator_error");
+            graph.source_identity = Some("pyre_interpreter::eval::handle_generator_error".into());
             graph.func.jit_look_inside = Some(false);
             graph.push_hint("dont_look_inside");
             let qualified = crate::parse::CallPath {
-                segments: vec!["eval".into(), "handle_exception_with_context".into()],
+                segments: vec!["eval".into(), "handle_generator_error".into()],
                 specialization: crate::parse::GraphSpecialization::Regular,
             };
             let crate_path = crate::parse::CallPath::from_segments([
                 "pyre_interpreter",
                 "eval",
-                "handle_exception_with_context",
+                "handle_generator_error",
             ]);
             let decls = FuncObjDeclarations::default();
             decls.push(DeclaredFuncObj {
@@ -19333,7 +19342,7 @@ mod tests {
                 vec![
                     "pyre_interpreter".into(),
                     "eval".into(),
-                    "handle_exception_with_context".into(),
+                    "handle_generator_error".into(),
                 ],
                 Signature::new(vec![], None, None),
                 Some("ref".to_string()),
@@ -19348,13 +19357,13 @@ mod tests {
                 .lookup(&FunctionPathKey::from_segments([
                     "pyre_interpreter",
                     "eval",
-                    "handle_exception_with_context",
+                    "handle_generator_error",
                 ]))
                 .expect("name_path stub spelling");
             let qualified_entry = registry
                 .lookup(&FunctionPathKey::from_segments([
                     "eval",
-                    "handle_exception_with_context",
+                    "handle_generator_error",
                 ]))
                 .expect("GraphStore spelling");
             assert!(
@@ -30410,6 +30419,75 @@ mod tests {
             "GcArray<i64> result must be Ptr(GcArray), got {:?}",
             ptr.ll_ptrtype.TO
         );
+    }
+
+    #[test]
+    fn a_flexible_scalar_array_result_is_declared_as_its_array() {
+        use std::rc::Rc;
+
+        use crate::annotator::model::SomeValue;
+        use crate::front::StructFieldRegistry;
+        use crate::front::mir::{LIST_FLOAT_ITEMS_ARRAY, LIST_INT_ITEMS_ARRAY};
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+
+        let cases = [
+            (
+                LIST_INT_ITEMS_ARRAY,
+                "lltypesystem::rlist::TypedItemsBlock",
+                "[i64; 0]",
+                LowLevelType::Signed,
+            ),
+            (
+                LIST_FLOAT_ITEMS_ARRAY,
+                "object_array::FloatItemsBlock",
+                "[f64; 0]",
+                LowLevelType::Float,
+            ),
+        ];
+        for (identity, owner, items_ty, want_of) in cases {
+            let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+            let registry = CallRegistry::new(ann.bookkeeper.clone());
+            let mut fields = StructFieldRegistry::default();
+            fields.fields.insert(
+                owner.to_string(),
+                vec![
+                    ("capacity".to_string(), "usize".to_string()),
+                    ("items".to_string(), items_ty.to_string()),
+                ],
+            );
+            fields.note_declared_gc_name(owner);
+            registry.set_struct_fields(Rc::new(fields));
+
+            let mut identity_graph = LegacyGraph::new("scalar_array_identity");
+            identity_graph.return_type = Some("ref".into());
+            identity_graph.return_class_root = Some(identity.into());
+            let mut block_graph = LegacyGraph::new("scalar_array_block");
+            block_graph.return_type = Some("ref".into());
+            block_graph.return_class_root = Some(owner.into());
+
+            let declared_identity = declared_return_annotation(&registry, &identity_graph)
+                .expect("identity residual declares its annotation");
+            let declared_block = declared_return_annotation(&registry, &block_graph)
+                .expect("block residual declares its annotation");
+            let SomeValue::Ptr(identity_ptr) = &declared_identity else {
+                panic!("identity result is SomePtr(GcArray), got {declared_identity:?}");
+            };
+            let SomeValue::Ptr(block_ptr) = &declared_block else {
+                panic!("block result is SomePtr(GcArray), got {declared_block:?}");
+            };
+            assert_eq!(
+                identity_ptr.ll_ptrtype, block_ptr.ll_ptrtype,
+                "{identity} and {owner} must share one Ptr(GcArray)"
+            );
+            match &identity_ptr.ll_ptrtype.TO {
+                PtrTarget::Array(arr) => assert_eq!(
+                    arr.OF, want_of,
+                    "{identity} OF must be {want_of:?}, got {:?}",
+                    arr.OF
+                ),
+                other => panic!("{identity} must be Ptr(GcArray), got {other:?}"),
+            }
+        }
     }
 
     /// `rordereddict.py` `_ll_dict_setitem_lookup_done` binds

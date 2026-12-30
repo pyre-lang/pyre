@@ -5369,22 +5369,6 @@ fn start_novable_bridge_session(
         abort_active_bridge_trace("framestack not rebuilt");
         return None;
     }
-    {
-        let (driver, _) = crate::eval::driver_pair();
-        // resume.py `rebuild_from_resumedata` does not restore the
-        // suspended call; `pyjitpl.py make_result_of_lastop` does at
-        // return. `interpret` writes through `return_*`, so copy a
-        // matching `BC_INLINE_CALL` here — pypyjit's bytecode walk
-        // never reaches this.
-        let wired = driver
-            .tracing_session()
-            .meta_mut()
-            .wire_rebuilt_inline_framestack();
-        if !wired {
-            abort_active_bridge_trace("inline framestack not wired");
-            return None;
-        }
-    }
     Some(NovableBridgeSession {
         _guard_exc_root,
         _plain,
@@ -8637,8 +8621,15 @@ pub extern "C" fn bh_load_attr_fn(
     if idx >= code.names.len() {
         return PY_NULL;
     }
-    let name = code.names.as_slice()[idx].as_ref();
-    match pyre_interpreter::baseobjspace::getattr_str(obj, name) {
+    // `pyopcode.py getname_w`
+    let w_name = unsafe {
+        pyre_interpreter::pycode::w_code_getname_w_or_new(
+            w_code_ptr,
+            idx,
+            code.names.as_slice()[idx].as_ref(),
+        )
+    };
+    match pyre_interpreter::baseobjspace::getattr(obj, w_name) {
         Ok(attr) => attr,
         Err(mut err) => {
             // Publish the raise into BOTH the blackhole `BH_LAST_EXC_VALUE` and
@@ -8677,8 +8668,15 @@ pub extern "C" fn bh_store_attr_fn(
     if idx >= code.names.len() {
         return;
     }
-    let name = code.names.as_slice()[idx].as_ref();
-    if let Err(mut err) = pyre_interpreter::baseobjspace::setattr_str(obj, name, value) {
+    // `pyopcode.py getname_w`
+    let w_name = unsafe {
+        pyre_interpreter::pycode::w_code_getname_w_or_new(
+            w_code_ptr,
+            idx,
+            code.names.as_slice()[idx].as_ref(),
+        )
+    };
+    if let Err(err) = pyre_interpreter::runtime_ops::store_attr_value(obj, w_name, value) {
         publish_residual_call_error(err);
     }
 }

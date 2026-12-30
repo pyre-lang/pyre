@@ -4690,6 +4690,9 @@ fn raw_malloc_undone_by_free_excludes_memory_pressure() {
     use super::residual_call::is_raw_malloc_undone_by_free_path as undone;
     assert!(undone("majit_rlib::rffi::ll_raw_malloc_fixedsize"));
     assert!(undone("majit_rlib::rffi::ll_raw_malloc_varsize_zero"));
+    assert!(undone(
+        "majit_rlib::lltypesystem::rvec::ll_slice_buffer_new_r"
+    ));
     assert!(!undone(
         "majit_rlib::rffi::ll_raw_malloc_fixedsize_add_memory_pressure"
     ));
@@ -40528,6 +40531,7 @@ fn own_frame_array_store_target_skips_foreign_generator_vable() {
         w_pycode,
         frame_box: box_a,
         merge_frame_box: OpRef::NONE,
+        binds_foriter: true,
     });
     let descr_pool: Vec<DescrRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -40602,6 +40606,7 @@ fn own_frame_array_store_target_skips_standard_caller_vable_during_generator_res
         w_pycode,
         frame_box: box_gen,
         merge_frame_box: box_merge,
+        binds_foriter: true,
     });
     let descr_pool: Vec<DescrRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -41861,6 +41866,23 @@ fn helper_reached_funccall_jitcodes_are_the_funccall_leaves() {
         helper_reached_funccall_body(RawDescrPool::Global, flat.index(), &flat_sub),
         Some(HelperReachedFunccallBody::FunccallFlatFromArgs)
     );
+
+    for (path, arg_classes) in [
+        ("pyre_interpreter::function::funccall_flat_1", "rrr"),
+        ("pyre_interpreter::function::funccall_flat_2", "rrrr"),
+    ] {
+        let words = crate::jitcode_runtime::pathed_jitcode(path)
+            .unwrap_or_else(|| panic!("{path} must be a discovered jitcode"));
+        assert!(words.try_body().is_some(), "{path} body must be assembled");
+        assert_eq!(words.calldescr().arg_classes, arg_classes);
+        assert_eq!(words.calldescr().result_type, 'r');
+        let sub = super::sub_jitcode_body_by_index(words.index())
+            .unwrap_or_else(|| panic!("{path} sub-body must assemble"));
+        assert_eq!(
+            helper_reached_funccall_body(RawDescrPool::Global, words.index(), &sub),
+            Some(HelperReachedFunccallBody::FunccallFlatWords)
+        );
+    }
 
     let get = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::baseobjspace::get_and_call_function",

@@ -382,7 +382,7 @@ pub fn generate_trace_fn(
     // `ClosureRuntimeWithResolver`.  The recursive-call seams live at
     // the merge wrapper layer because they borrow
     // `MetaInterp::warm_state` via the
-    // `with_trace_ctx_and_token_resolver` split-borrow helper.
+    // `with_trace_ctx_and_framestack` split-borrow helper.
     // (Legacy identity closure `|pc| pc` retained at the
     // call site there.)
     // A state-as-vable identity (`[.. ; virt]`, or a sub-JitCode arm
@@ -501,6 +501,8 @@ pub fn generate_trace_fn(
         #[allow(non_snake_case, unused_variables, unused_mut)]
         fn #trace_fn_name<__R: majit_metainterp::JitCodeRuntime>(
             __ctx: &mut majit_metainterp::TraceCtx,
+            // `MetaInterp.framestack`.
+            __frames: &mut majit_metainterp::MIFrameStack,
             __sym: &mut #sym_ty,
             state: &mut #state_type,
             program: &#env_type,
@@ -569,6 +571,7 @@ pub fn generate_trace_fn(
             #red_argbox_pushes
             let __result = majit_metainterp::trace_jitcode_with_args_and_runtime(
                 __ctx,
+                __frames,
                 __sym,
                 &__jitcode,
                 pc,

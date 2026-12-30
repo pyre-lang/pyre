@@ -1701,7 +1701,14 @@ impl ExecutionContext {
         // `_trace` runs the profile callback, which is application-level
         // Python; the chain surgery below reads the frame's own fields.
         let anchor = unsafe { crate::eval::FrameAnchor::from_raw(frame) };
-        let mut trace_result = self.leaveframe_trace(frame, w_exitvalue);
+        // `if self.profilefunc:` is read here, not only in the callee: the
+        // field is `profilefunc?`, so a trace folds the test and records no
+        // call for a frame that leaves without a profiler.
+        let mut trace_result = if self.profilefunc.is_none() {
+            Ok(w_exitvalue)
+        } else {
+            self.leaveframe_trace(frame, w_exitvalue)
+        };
         let frame = anchor.live();
         let frame_vref = self.topframeref;
         // At interp level a vref in the chain *is* the frame pointer, so the

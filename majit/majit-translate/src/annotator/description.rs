@@ -1394,6 +1394,10 @@ pub struct FunctionDesc {
     /// VALUE substitutes [`Self::fnptr_type_result`] and does not raise
     /// into the caller. Direct calls still fail (`cachedgraph`).
     fnptr_member_substituted: Cell<bool>,
+    /// A call of this member through the family VALUE failed although
+    /// another subject held its annotated graph. Calling it again gives
+    /// the same failure, so the substitution is final.
+    fnptr_substitution_final: Cell<bool>,
     /// Declared result of the fn-pointer TYPE (`FuncType.RESULT` →
     /// `lltype_to_annotation`). Stamped when the family is harvested: from
     /// the member's source graph (`stamp_fnptr_family_results`), else from
@@ -1470,6 +1474,7 @@ impl FunctionDesc {
             enforceargs: std::cell::OnceCell::new(),
             funcobj_keys: Vec::new(),
             fnptr_member_substituted: Cell::new(false),
+            fnptr_substitution_final: Cell::new(false),
             fnptr_type_result: RefCell::new(None),
             fnptr_declared_type: RefCell::new(None),
         }
@@ -1704,6 +1709,14 @@ impl FunctionDesc {
 
     pub(crate) fn clear_fnptr_member_substituted(&self) {
         self.fnptr_member_substituted.set(false);
+    }
+
+    pub(crate) fn fnptr_substitution_final(&self) -> bool {
+        self.fnptr_substitution_final.get()
+    }
+
+    pub(crate) fn make_fnptr_substitution_final(&self) {
+        self.fnptr_substitution_final.set(true);
     }
 
     /// `lltype_to_annotation(FuncType.RESULT)` of the harvested fn-pointer

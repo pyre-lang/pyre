@@ -3654,17 +3654,11 @@ mod xmlparser_class {
                     let mut kind = if clear {
                         w_none()
                     } else {
-                        w_str_new_managed(name_s)
+                        pyre_object::with_roots!(self_obj, value => w_str_new_managed(name_s))
                     };
-                    pyre_object::with_roots!(self_obj, value, kind => {
-                        pyre_interpreter::baseobjspace::setdictvalue_native(self_obj, name_s, value);
-                        pyre_interpreter::baseobjspace::setdictvalue_native(self_obj, "_pyre_default_kind", kind);
-                        pyre_interpreter::baseobjspace::setdictvalue_native(
-                            self_obj,
-                            "_pyre_default_expand",
-                            w_bool_from(expand),
-                        );
-                    });
+                    pyre_object::with_roots!(self_obj, value, kind => pyre_interpreter::baseobjspace::setdictvalue_native(self_obj, name_s, value));
+                    pyre_object::with_roots!(self_obj, kind => pyre_interpreter::baseobjspace::setdictvalue_native(self_obj, "_pyre_default_kind", kind));
+                    pyre_interpreter::baseobjspace::setdictvalue_native(self_obj, "_pyre_default_expand", w_bool_from(expand));
                     return Ok(w_none());
                 }
                 pyre_interpreter::baseobjspace::setdictvalue_native(self_obj, name_s, value);
@@ -4024,14 +4018,14 @@ fn make_namespace(name: &'static str) -> PyObjectRef {
     let tp = pyre_interpreter::typedef::make_builtin_type(name, |_| {});
     unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };
     // The fresh instance is named only by this local while the name store below
-    // builds its string and installs the instance's attribute storage, so it
-    // takes one liveness pin; an instance does not move, so the local stays
-    // current.  `tp` is pinned by `w_instance_new` for its own allocation and is
-    // held by the instance afterwards.
-    let roots = pyre_object::gc_roots::push_roots();
-    let obj = w_instance_new(tp);
-    let obj = roots.pin_root(obj);
-    pyre_interpreter::baseobjspace::setdictvalue_native(obj, "__name__", w_str_new(name));
+    // builds its string and installs the instance's attribute storage. Both
+    // that allocation and the store are collection points, and the instance is
+    // a nursery object, so it is re-read after each. `tp` is pinned by
+    // `w_instance_new` for its own allocation and is held by the instance
+    // afterwards.
+    let mut obj = w_instance_new(tp);
+    let w_name = pyre_object::with_roots!(obj => w_str_new(name));
+    pyre_object::with_roots!(obj => pyre_interpreter::baseobjspace::setdictvalue_native(obj, "__name__", w_name));
     obj
 }
 
@@ -4082,7 +4076,7 @@ pyre_interpreter::py_module! {
         // Each submodule object is a fresh instance named only by its local
         // while the constants below are built and written into it, and every
         // one of those stores allocates.  Each takes one liveness pin at its
-        // mint; an instance does not move, so the locals stay current.
+        // mint; every later use reads the forwarded word back from that slot.
         let ns_roots = pyre_object::gc_roots::push_roots();
         // The module dict is read after every one of those allocations too.
         let ns_slot = ns_roots.base();

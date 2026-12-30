@@ -37,10 +37,11 @@ use crate::pyobject::PyObjectRef;
 use crate::rint::ll_int_py_div;
 
 use crate::object_array::{
-    TypedItemsBlock, alloc_typed_items_block, dealloc_typed_items_block, gc_int_array_gc_type_id,
-    ll_arraycopy_int_items_block, typed_items_block_capacity, typed_items_block_items_base,
+    TypedItemsBlock, dealloc_typed_items_block, ll_arraycopy_int_items_block,
+    typed_items_block_capacity, typed_items_block_items_base,
 };
 
+use crate::rordereddict_entries::ll_malloc_entries;
 pub use crate::rordereddict_entries::{
     Entry, EntryDummy, GcEntries, GcEntriesType, GcRefOffsets, alloc_entries,
     entries_allocated_len, entries_item_ptr, i64_pyobject_entries_gc_type_id, ll_arraycopy,
@@ -869,18 +870,22 @@ impl<K, V, S> RDict<K, V, S> {
     {
         let _roots = crate::gc_roots::push_roots();
         let entries_slot = self.pin_table_and_entries();
-        let newitems = alloc_entries::<K, V>(new_allocated);
-        if crate::gc_hook::gc_alloc_failed_pending() && newitems.is_null() {
+        let newitems = ll_malloc_entries::<K, V>(new_allocated as i64);
+        if newitems.is_null() && crate::gc_hook::gc_alloc_failed_pending() {
             self.reload_table_and_entries(entries_slot);
             return false;
         }
-        self.reload_table_and_entries(entries_slot);
+        // `pop_roots` is native code; jitcode has no root stack to reload from.
+        if !majit_rlib::jit::we_are_jitted() {
+            self.reload_table_and_entries(entries_slot);
+        }
         unsafe {
             ll_arraycopy(self.entries, newitems, 0, 0, self.allocated_len());
         }
-        self.barrier_self();
+        crate::gc_hook::gc_store_write_barrier_or_prebuilt(
+            self as *mut Self as crate::gc_hook::GCREF,
+        );
         self.entries = newitems;
-        self.barrier_dicttable();
         true
     }
 
@@ -970,8 +975,10 @@ impl<K, V, S> RDict<K, V, S> {
         }
     }
 
+    /// `lltype.malloc(DICTINDEX.TO, n, zero=True)` of
+    /// `ll_malloc_indexes_and_choose_lookup`: `new_array_clear` in a trace.
     fn alloc_index_block(n: usize) -> *mut TypedItemsBlock {
-        unsafe { alloc_typed_items_block(n, gc_int_array_gc_type_id()) }
+        unsafe { crate::listobject::int_ll_newlist_clear(n as i64) }
     }
 
     /// Install a zeroed probe table, then release the previous one.
@@ -1011,26 +1018,26 @@ impl<K, V, S> RDict<K, V, S> {
         let had_old_indexes = !self.indexes.is_null();
         let entries_slot = self.pin_table_and_entries();
         let fresh = Self::alloc_index_block(new_size);
-        if crate::gc_hook::gc_alloc_failed_pending() && fresh.is_null() {
+        if fresh.is_null() && crate::gc_hook::gc_alloc_failed_pending() {
             self.reload_table_and_entries(entries_slot);
             return false;
         }
         let slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(fresh as PyObjectRef);
-        self.entries = crate::gc_roots::shadow_stack_get(entries_slot) as *mut GcEntries<K, V>;
-        self.indexes = crate::gc_roots::shadow_stack_get(slot) as *mut TypedItemsBlock;
         // `ll_malloc_indexes_and_choose_lookup`: `d.indexes = newindexes`
         // is a GC-pointer store even though the array's items are scalars.
         // The allocation may have consumed the earlier remembered-set entry.
-        self.barrier_dicttable();
-        let old = if had_old_indexes {
-            crate::gc_roots::shadow_stack_get(entries_slot + 1) as *mut TypedItemsBlock
-        } else {
-            std::ptr::null_mut()
-        };
-        unsafe { dealloc_typed_items_block(old) };
-        self.indexes = crate::gc_roots::shadow_stack_get(slot) as *mut TypedItemsBlock;
+        crate::gc_hook::gc_store_write_barrier_or_prebuilt(
+            self as *mut Self as crate::gc_hook::GCREF,
+        );
         self.entries = crate::gc_roots::shadow_stack_get(entries_slot) as *mut GcEntries<K, V>;
+        self.indexes = crate::gc_roots::shadow_stack_get(slot) as *mut TypedItemsBlock;
+        if had_old_indexes {
+            let old = crate::gc_roots::shadow_stack_get(entries_slot + 1) as *mut TypedItemsBlock;
+            unsafe { dealloc_typed_items_block(old) };
+            self.indexes = crate::gc_roots::shadow_stack_get(slot) as *mut TypedItemsBlock;
+            self.entries = crate::gc_roots::shadow_stack_get(entries_slot) as *mut GcEntries<K, V>;
+        }
         true
     }
 
@@ -1568,7 +1575,31 @@ where
     V: Copy + EntryDummy + GcRefOffsets,
     (K, V): GcEntriesType,
 {
-    d.reindex(DICT_INITSIZE)
+    if d.num_live_items != 0 {
+        return ll_dict_rehash_after_translation(d);
+    }
+    if !d.install_index_block(DICT_INITSIZE) {
+        return false;
+    }
+    d.resize_counter = (DICT_INITSIZE * 2) as isize;
+    d.generation = d.generation.wrapping_add(1);
+    true
+}
+
+/// `ll_dict_rehash_after_translation`: index a table that already holds items.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn ll_dict_rehash_after_translation<K, V, S>(d: &mut RDict<K, V, S>) -> bool
+where
+    K: Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
+    (K, V): GcEntriesType,
+{
+    let mut new_size = DICT_INITSIZE;
+    while new_size * 2 <= d.num_live_items * 3 {
+        new_size *= 2;
+    }
+    d.reindex(new_size)
 }
 
 #[inline(never)]
@@ -2075,7 +2106,10 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
         let entries_slot = d.pin_table_and_entries();
         if d.num_ever_used_items == d.allocated_len() {
             reindexed = ll_dict_grow(d);
-            if crate::gc_hook::gc_alloc_failed_pending() {
+            // A successful grow or compaction leaves room for the entry.
+            if d.num_ever_used_items == d.allocated_len()
+                && crate::gc_hook::gc_alloc_failed_pending()
+            {
                 d.reload_table_and_entries(entries_slot);
                 ll_dict_rescue(d);
                 return;

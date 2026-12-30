@@ -2905,7 +2905,7 @@ fn gcarray_identity_annotation(root: &str) -> Option<SomeValue> {
 
 /// `SomePtr(GcArray(ITEM))` for a scalar `_arrayfld` block
 /// (`lltype.py` `GcArray`, `llannotation.py` `lltype_to_annotation`).
-fn flexible_gcarray_block_annotation(items_ty: &str) -> Option<SomeValue> {
+pub(crate) fn flexible_gcarray_block_annotation(items_ty: &str) -> Option<SomeValue> {
     use crate::translator::rtyper::lltypesystem::lltype::{Array, Ptr, PtrTarget};
     let item = flexible_gcarray_primitive_item(items_ty)?;
     Some(
@@ -9643,7 +9643,9 @@ impl Bookkeeper {
     /// (`FunctionDesc.pycall` / `cachedgraph`).
     ///
     /// A member another subject annotated after its substitution is called
-    /// again; its mark goes away when that call succeeds.
+    /// again; its mark goes away when that call succeeds. When it fails, the
+    /// member stays substituted: the rollback of a failed call makes blocks
+    /// reflow, so a call repeated at every visit would not reach a fixpoint.
     fn fnptr_family_member_pycall(
         self: &Rc<Self>,
         fe: &super::description::FuncDescEntry,
@@ -9659,7 +9661,8 @@ impl Bookkeeper {
         let fd = fe.func();
         {
             let fd_borrow = fd.borrow();
-            let failed = fd_borrow.fnptr_member_substituted() && !fd_borrow.has_annotated_graph();
+            let failed = fd_borrow.fnptr_member_substituted()
+                && (fd_borrow.fnptr_substitution_final() || !fd_borrow.has_annotated_graph());
             if failed || fd_borrow.lift_error_message().is_some() {
                 return Ok(self.substitute_failed_fnptr_member(&fd_borrow, s_previous_result)?);
             }
@@ -9708,7 +9711,14 @@ impl Bookkeeper {
                 Ok(result)
             }
             Ok(Err(_)) | Err(_) => {
-                self.substitute_failed_fnptr_member(&fd.borrow(), s_previous_result)
+                let s_result = self.substitute_failed_fnptr_member(&fd.borrow(), s_previous_result);
+                // The rollback takes out the blocks this call annotated. A
+                // graph that is still annotated belongs to another subject.
+                drop(guard);
+                if fd.borrow().has_annotated_graph() {
+                    fd.borrow().make_fnptr_substitution_final();
+                }
+                s_result
             }
         }
     }
@@ -17892,7 +17902,7 @@ pub(crate) mod tests {
         let leaf = "TypedItemsBlock";
         let wrapper_rows = vec![
             ("capacity".to_string(), "usize".to_string()),
-            ("items".to_string(), "[u64;0]".to_string()),
+            ("items".to_string(), "[i64;0]".to_string()),
         ];
         reg.fields
             .insert(identity.to_string(), wrapper_rows.clone());
@@ -26412,14 +26422,15 @@ pub(crate) mod tests {
             .expect_err("direct call to a failed callee still raises");
     }
 
-    /// A member annotated since its substitution is called again through the
-    /// pointer value, and the call-table row then names it.
-    #[test]
-    fn fnptr_family_member_annotated_since_its_substitution_is_called_again() {
-        use crate::annotator::argument::ArgumentsForTranslation;
+    fn fnptr_family_member_annotated_setup() -> (
+        Rc<RPythonAnnotator>,
+        Rc<Bookkeeper>,
+        Rc<RefCell<FunctionDesc>>,
+        Rc<RefCell<FunctionDesc>>,
+        SomePBC,
+    ) {
         use crate::annotator::description::GraphCacheKey;
-        use crate::annotator::model::{SomeInteger, SomePBC};
-        use crate::flowspace::model::{BlockKey, ConstValue, Constant};
+        use crate::flowspace::model::BlockKey;
 
         let ann = RPythonAnnotator::new(None, None, None, false);
         let bk = ann.bookkeeper.clone();
@@ -26459,8 +26470,6 @@ pub(crate) mod tests {
             .clone();
         let start = BlockKey::of(&graph.borrow().startblock);
         ann.annotated.borrow_mut().insert(start, Some(graph));
-
-        let args = ArgumentsForTranslation::new(vec![Some(s_int)], None, None);
         let family = SomePBC::new(
             vec![
                 DescEntry::function(first.clone()),
@@ -26468,6 +26477,19 @@ pub(crate) mod tests {
             ],
             false,
         );
+        (ann, bk, first, second, family)
+    }
+
+    /// A member annotated since its substitution is called again through the
+    /// pointer value, and the call-table row then names it.
+    #[test]
+    fn fnptr_family_member_annotated_since_its_substitution_is_called_again() {
+        use crate::annotator::argument::ArgumentsForTranslation;
+        use crate::annotator::model::SomeInteger;
+
+        let (ann, bk, first, second, family) = fnptr_family_member_annotated_setup();
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        let args = ArgumentsForTranslation::new(vec![Some(s_int)], None, None);
         let call = || {
             bk.pbc_call(&family, &args, PbcCallEmulated::True)
                 .expect("family call")
@@ -26493,6 +26515,33 @@ pub(crate) mod tests {
         assert!(
             second.borrow().fnptr_member_substituted(),
             "no subject annotated it"
+        );
+    }
+
+    #[test]
+    fn fnptr_family_member_that_fails_with_an_annotated_graph_stays_substituted() {
+        use crate::annotator::argument::ArgumentsForTranslation;
+        use crate::annotator::model::SomeInteger;
+
+        let (_ann, bk, first, _second, family) = fnptr_family_member_annotated_setup();
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        let two_args = ArgumentsForTranslation::new(
+            vec![Some(s_int.clone()), Some(s_int.clone())],
+            None,
+            None,
+        );
+        bk.pbc_call(&family, &two_args, PbcCallEmulated::True)
+            .expect("family call");
+        assert!(
+            first.borrow().fnptr_member_substituted(),
+            "failed member is substituted"
+        );
+        let one_arg = ArgumentsForTranslation::new(vec![Some(s_int)], None, None);
+        bk.pbc_call(&family, &one_arg, PbcCallEmulated::True)
+            .expect("family call");
+        assert!(
+            first.borrow().fnptr_member_substituted(),
+            "first stays substituted after a later matching call"
         );
     }
 

@@ -656,8 +656,14 @@ fn real_main() {
                 // key (`specialize.rs try_walker_orthodox_setattr`).
                 majit_translate::CallPath::from_segments([
                     "pyre_interpreter",
-                    "baseobjspace",
-                    "setattr",
+                    "runtime_ops",
+                    "store_attr_value",
+                ]),
+                // STORE_SUBSCR the same way (`try_walker_orthodox_setitem`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "runtime_ops",
+                    "store_subscr_value",
                 ]),
                 // LOAD_ATTR residual `bh_load_attr_fn`, looked up the same way
                 // (`specialize.rs try_walker_orthodox_getattr`).
@@ -928,6 +934,13 @@ fn real_main() {
                     "pyre_interpreter",
                     "baseobjspace",
                     "generator_frame_is_finished",
+                ]),
+                // generator.py GeneratorOrCoroutine._invoke_execute_frame;
+                // upstream looks inside it.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "generator_invoke_execute_frame",
                 ]),
                 // The dispatch jitcode's exception-edge `inline_call` target:
                 // `pyopcode.py PyFrame.handle_bytecode`'s `except

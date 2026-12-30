@@ -3,7 +3,9 @@
 # function pointer on the descriptor (`GetSetProperty.fset` in
 # `pypy/interpreter/typedef.py`); each store must be traced into, not
 # left as a residual call.
-N = 20000000
+# Upstream runs 20000000 iterations in 0.03-0.05 s on CI, which is close to
+# the startup noise of the gate; three times as many give about 0.12 s.
+N = 60000000
 
 
 def set_name(func, name, n):

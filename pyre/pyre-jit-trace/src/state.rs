@@ -6293,12 +6293,27 @@ pub(crate) fn trace_items_block_getitem_value(
 /// codewriter, which reaches `getarrayitem_gc_*_pure` through the
 /// oopspec lowering of an immutable/foldable read (`jtransform.py:1891`);
 /// the opcode-level effect is identical.
+///
+/// `pyjitpl.py` `opimpl_getarrayitem_gc_r_pure` returns the constant when
+/// array and index are constants, and otherwise `_do_getarrayitem_gc_any`,
+/// which reads and fills the heapcache like the plain read.
 pub(crate) fn trace_items_block_getitem_value_pure(
     ctx: &mut TraceCtx,
     block: OpRef,
     index: OpRef,
 ) -> OpRef {
     let descr = pyobject_gcarray_descr();
+    let descr_idx = descr.index();
+    if block.is_constant()
+        && index.is_constant()
+        && let Some(majit_ir::Value::Ref(item)) =
+            array_load_for_cache(ctx, block, index, &descr, majit_ir::Type::Ref)
+    {
+        return ctx.const_ref(item.0 as i64);
+    }
+    if let Some(cached) = ctx.heapcache_getarrayitem(block, index, descr_idx) {
+        return cached;
+    }
     // Pure jitcode spellings alias the plain opimpl for profiling.
     ctx.profiler()
         .count_ops(OpCode::GetarrayitemGcR, majit_metainterp::counters::OPS);
@@ -6311,6 +6326,7 @@ pub(crate) fn trace_items_block_getitem_value_pure(
     if let Some(live_value) = array_load_for_cache(ctx, block, index, &descr, majit_ir::Type::Ref) {
         ctx.set_opref_concrete(result, live_value);
     }
+    ctx.heapcache_getarrayitem_now_known(block, index, descr_idx, result);
     result
 }
 
@@ -14360,30 +14376,6 @@ impl JitState for PyreJitState {
         })
     }
 
-    fn jitcode_at_resume_index(
-        index: i32,
-    ) -> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
-        if index < 0 {
-            return None;
-        }
-        let index = index as usize;
-        if let Some(portal) = crate::jitcode_runtime::portal_metainterp_jitcode()
-            && portal.try_index() == Some(index)
-        {
-            return Some(portal);
-        }
-        if let Some(canonical) = crate::jitcode_runtime::get_jitcode_by_index(index) {
-            return Some(std::sync::Arc::new(
-                majit_metainterp::jitcode::JitCode::from_canonical((*canonical).clone()),
-            ));
-        }
-        // `resume.py jitcodes[jitcode_pos]`: function-entry traces number
-        // the per-CodeObject body (`run_perfn_walk`). Those live in
-        // `METAINTERP_SD.jitcodes` above the build-time table, which is
-        // also how `blackhole_from_resumedata` resolves the same index.
-        pyjitcode_for_jitcode_index(index as i32).map(|pjc| std::sync::Arc::clone(&pjc.jitcode))
-    }
-
     /// pyjitpl.py `handle_guard_failure` → `_prepare_resume_from_failure` →
     /// `interpret()` from the rebuilt resume framestack (`resume.py`
     /// `rebuild_from_resumedata`, one MIFrame per jitcode header). Generated
@@ -14393,7 +14385,7 @@ impl JitState for PyreJitState {
     fn trace_from_guard_resume_position<R: majit_metainterp::JitCodeRuntime>(
         ctx: &mut TraceCtx,
         _sym: &mut Self::Sym,
-        frames: &[majit_metainterp::GuardResumeFrame],
+        frames: &mut majit_metainterp::MIFrameStack,
         outer_program_pc: usize,
         runtime: &R,
     ) -> Option<TraceAction> {
@@ -14944,6 +14936,23 @@ mod tests {
                 pointer != 0
             );
         }
+    }
+
+    /// `opimpl_getarrayitem_gc_r_pure` fills the heapcache via
+    /// `_do_getarrayitem_gc_any`, so a later plain read of the same item
+    /// is the same box.
+    #[test]
+    fn getitem_value_pure_fills_heapcache_for_later_plain_read() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
+        let block = OpRef::input_arg_ref(0);
+        let index = ctx.const_int(0);
+        let first = trace_items_block_getitem_value_pure(&mut ctx, block, index);
+        let second = trace_items_block_getitem_value_pure(&mut ctx, block, index);
+        let plain = trace_items_block_getitem_value(&mut ctx, block, index);
+        assert_eq!(first, second);
+        assert_eq!(first, plain);
+        assert_eq!(ctx.num_recorded_ops(), 1);
     }
 
     struct QmutHookGuard {
@@ -19526,7 +19535,7 @@ mod tests {
     #[test]
     fn portal_guard_resume_hands_framestack_to_trace_walk() {
         let _test_gil = crate::TestGilGuard::acquire();
-        use majit_metainterp::{GuardResumeFrame, JitCodeBuilder, JitCodeRuntime};
+        use majit_metainterp::{JitCodeBuilder, JitCodeRuntime, MIFrame, MIFrameStack};
 
         struct LabelOnlyRuntime;
         impl JitCodeRuntime for LabelOnlyRuntime {
@@ -19538,19 +19547,13 @@ mod tests {
         let mut builder = JitCodeBuilder::new();
         builder.void_return();
         let jitcode = std::sync::Arc::new(builder.finish());
-        let frames = [GuardResumeFrame {
-            jitcode,
-            pc: 0,
-            regs: Vec::new(),
-            result_slot: None,
-            sub_idx: None,
-        }];
+        let mut frames = MIFrameStack::new(MIFrame::new(jitcode, 0));
         let mut ctx = crate::trace_ctx_for_test(0);
         let mut sym = PyreSym::new_uninit(OpRef::NONE);
         let action = PyreJitState::trace_from_guard_resume_position(
             &mut ctx,
             &mut sym,
-            &frames,
+            &mut frames,
             0,
             &LabelOnlyRuntime,
         );

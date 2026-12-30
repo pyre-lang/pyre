@@ -54,9 +54,14 @@ pub struct LibcJitFrameDeadFrame {
     /// is reachable. This frame is off the GC heap and its cell belongs to
     /// the loop (`free_loop_and_bridges` frees it), so the deadframe keeps
     /// the descr itself and readers use it while `jf_descr` still holds
-    /// that word. The third element is the descr's `rd_loop_token`, a
-    /// strong attribute upstream.
-    minted_descr: Option<(usize, DescrRef, Option<Arc<crate::CompiledLoopToken>>)>,
+    /// that word.
+    minted_descr: Option<(usize, DescrRef)>,
+    /// The `rd_loop_token` of `jf_descr` and of `jf_force_descr` at
+    /// construction. It is a strong attribute upstream, and
+    /// `jitframe_trace` keeps both descrs: a FINISH after
+    /// GUARD_NOT_FORCED_2 leaves a `jf_gcmap` of the armed guard's loop
+    /// behind.
+    _loops: [Option<Arc<crate::CompiledLoopToken>>; 2],
 }
 
 impl std::fmt::Debug for LibcJitFrameDeadFrame {
@@ -78,33 +83,21 @@ impl LibcJitFrameDeadFrame {
     /// links are `register_libc_jitframe`-tracked and no one else frees
     /// them; GC links stay for the collector. `tip` is a node of that
     /// chain, and the compiled epilogue has already popped every host
-    /// node off the JF shadow stack. A non-zero `jf_descr` must name a
-    /// live `majit_ir::FailDescrCell` at this point.
+    /// node off the JF shadow stack. A non-zero `jf_descr` or
+    /// `jf_force_descr` must name a live `majit_ir::FailDescrCell` at this
+    /// point.
     pub unsafe fn owning(head: *mut JitFrame, tip: *mut JitFrame, num_slots: usize) -> Self {
-        let mut frame = unsafe { Self::owning_frame_only(head, tip, num_slots) };
+        let owning_clt = |word: usize| {
+            (word != 0)
+                .then(|| crate::deadframe::fail_descr_from_jf_descr_word(word))
+                .and_then(crate::descr_owning_clt)
+        };
         let word = unsafe { crate::llmodel::get_latest_descr(tip) };
-        frame.minted_descr = (word != 0).then(|| {
+        let minted_descr = (word != 0).then(|| {
             let descr = crate::deadframe::fail_descr_arc_from_jf_descr_word(word);
-            let clt = descr.as_fail_descr().and_then(crate::descr_owning_clt);
-            (word, descr, clt)
+            (word, descr)
         });
-        frame
-    }
-
-    /// Take ownership of the jitframe chain without recovering `jf_descr`.
-    ///
-    /// For a backend whose `jf_descr` cells are not `majit_ir::FailDescrCell`
-    /// (the wasm `failguard::FailDescrCell`); that backend keeps the descr
-    /// alive and reads it itself.
-    ///
-    /// # Safety
-    /// Same as [`Self::owning`], except `jf_descr` need not name a
-    /// `majit_ir::FailDescrCell`.
-    pub unsafe fn owning_frame_only(
-        head: *mut JitFrame,
-        tip: *mut JitFrame,
-        num_slots: usize,
-    ) -> Self {
+        let loops = [word, unsafe { (*tip).jf_force_descr }].map(owning_clt);
         // Interior refs are only roots while a collector can run. With none
         // installed, publishing the address is a set nothing walks.
         if majit_gc::collector_installed() {
@@ -114,7 +107,8 @@ impl LibcJitFrameDeadFrame {
             tip,
             owned_head: Some(head),
             num_slots,
-            minted_descr: None,
+            minted_descr,
+            _loops: loops,
         }
     }
 
@@ -130,6 +124,7 @@ impl LibcJitFrameDeadFrame {
             owned_head: None,
             num_slots,
             minted_descr: None,
+            _loops: [None, None],
         }
     }
 
@@ -145,7 +140,7 @@ impl LibcJitFrameDeadFrame {
     #[inline]
     pub fn latest_fail_descr(&self) -> &dyn crate::FailDescr {
         let word = self.latest_descr_word();
-        if let Some((w, d, _)) = &self.minted_descr
+        if let Some((w, d)) = &self.minted_descr
             && *w == word
         {
             return d
@@ -162,7 +157,7 @@ impl LibcJitFrameDeadFrame {
     #[inline]
     pub fn latest_fail_descr_arc(&self) -> DescrRef {
         let word = self.latest_descr_word();
-        if let Some((w, d, _)) = &self.minted_descr
+        if let Some((w, d)) = &self.minted_descr
             && *w == word
         {
             return d.clone();
@@ -463,5 +458,79 @@ mod tests {
         assert_eq!(deadframe.latest_fail_descr().fail_arg_types().len(), 1);
         drop(deadframe);
         assert_eq!(Arc::strong_count(&descr), 1);
+    }
+
+    /// Whether an owning deadframe over a frame with these two descrs keeps
+    /// the loop of `guard` once its `JitCellToken` is gone.
+    fn deadframe_keeps_the_loop(finished: bool) -> bool {
+        let n = 1;
+        let frame = crate::jitframe::malloc_host_jitframe(JitFrame::alloc_size(n));
+        assert!(!frame.is_null());
+        let token = crate::JitCellToken::new(1_500_501);
+        let clt = token.compiled_loop_token_expect();
+        let guard = crate::make_resume_guard_descr_typed(vec![Type::Ref; 1]);
+        guard
+            .as_fail_descr()
+            .unwrap()
+            .set_rd_loop_token_clt(clt.clone());
+        let mut store = majit_ir::FailDescrStore::with_capacity(2);
+        let guard_word = store.push(guard);
+        let done_word = store.push(Arc::new(crate::DoneWithThisFrameDescrRef::new()));
+        unsafe {
+            JitFrame::init(frame, std::ptr::null(), n);
+            if finished {
+                (*frame).jf_force_descr = guard_word;
+            }
+            let word = if finished { done_word } else { guard_word };
+            crate::llmodel::set_latest_descr(frame, word);
+        }
+        let deadframe = unsafe { LibcJitFrameDeadFrame::owning(frame, frame, n) };
+        let weak = Arc::downgrade(&clt);
+        drop((clt, token, store));
+        let kept = weak.upgrade().is_some();
+        drop(deadframe);
+        assert!(
+            weak.upgrade().is_none(),
+            "the loop goes with its last frame"
+        );
+        kept
+    }
+
+    /// `jitframe_trace` visits `jf_descr` and `jf_force_descr` alike, so a
+    /// frame whose two descrs belong to different loops keeps both.
+    #[test]
+    fn owning_deadframe_keeps_the_loops_of_both_descrs() {
+        let n = 1;
+        let frame = crate::jitframe::malloc_host_jitframe(JitFrame::alloc_size(n));
+        assert!(!frame.is_null());
+        let mut store = majit_ir::FailDescrStore::with_capacity(2);
+        let [(word, exited), (force_word, armed)] = [1_500_502, 1_500_503].map(|number| {
+            let clt = crate::JitCellToken::new(number).compiled_loop_token_expect();
+            let guard = crate::make_resume_guard_descr_typed(vec![Type::Ref; 1]);
+            guard
+                .as_fail_descr()
+                .unwrap()
+                .set_rd_loop_token_clt(clt.clone());
+            (store.push(guard), clt)
+        });
+        unsafe {
+            JitFrame::init(frame, std::ptr::null(), n);
+            (*frame).jf_force_descr = force_word;
+            crate::llmodel::set_latest_descr(frame, word);
+        }
+        let deadframe = unsafe { LibcJitFrameDeadFrame::owning(frame, frame, n) };
+        let loops = [exited, armed].map(|clt| Arc::downgrade(&clt));
+        drop(store);
+        assert!(loops.iter().all(|clt| clt.upgrade().is_some()));
+        drop(deadframe);
+        assert!(loops.iter().all(|clt| clt.upgrade().is_none()));
+    }
+
+    /// `jitframe_trace` keeps `jf_descr` and `jf_force_descr`, and either
+    /// one's `rd_loop_token` keeps the loop whose GC map the frame names.
+    #[test]
+    fn owning_deadframe_keeps_the_loop_after_its_token_is_gone() {
+        assert!(deadframe_keeps_the_loop(false), "guard exit");
+        assert!(deadframe_keeps_the_loop(true), "FINISH of an armed frame");
     }
 }

@@ -366,10 +366,10 @@ fn call_assembler_home_range_fill_is_not_a_frame_refill() {
     // Historical CA home-range `memory.fill` shape, still classified as
     // allowed if a dump emits it. The CA arm no longer clears reserved
     // homes (see `call_assembler_does_not_clear_reserved_homes`).
-    assert_no_call_assembler_frame_fill(
+    let dump = format!(
         "\
 local.get 267
-i32.load offset=28
+i32.load offset={}
 i32.const 3
 i32.shl
 local.tee 130
@@ -380,13 +380,16 @@ local.get 265
 i32.const 32
 i32.add
 local.get 267
-i32.load offset=24
+i32.load offset={}
 i32.add
 i32.const 0
 local.get 130
 memory.fill
 ",
+        majit_backend_wasm::failguard::WASM_CA_TARGET_HOME_SLOTS_OFS,
+        majit_backend_wasm::failguard::WASM_CA_TARGET_HOME_SLOT_BASE_OFS,
     );
+    assert_no_call_assembler_frame_fill(&dump);
 }
 
 #[test]
@@ -406,10 +409,10 @@ memory.fill
 #[test]
 #[should_panic(expected = "recursive CA filled a nursery frame")]
 fn call_assembler_mismatched_target_local_fill_is_rejected() {
-    assert_no_call_assembler_frame_fill(
+    let dump = format!(
         "\
 local.get 267
-i32.load offset=28
+i32.load offset={}
 i32.const 3
 i32.shl
 local.tee 130
@@ -420,22 +423,25 @@ local.get 265
 i32.const 32
 i32.add
 local.get 268
-i32.load offset=24
+i32.load offset={}
 i32.add
 i32.const 0
 local.get 130
 memory.fill
 ",
+        majit_backend_wasm::failguard::WASM_CA_TARGET_HOME_SLOTS_OFS,
+        majit_backend_wasm::failguard::WASM_CA_TARGET_HOME_SLOT_BASE_OFS,
     );
+    assert_no_call_assembler_frame_fill(&dump);
 }
 
 #[test]
 #[should_panic(expected = "recursive CA filled a nursery frame")]
 fn call_assembler_wrong_home_offset_fill_is_rejected() {
-    assert_no_call_assembler_frame_fill(
+    let dump = format!(
         "\
 local.get 267
-i32.load offset=28
+i32.load offset={}
 i32.const 3
 i32.shl
 local.tee 130
@@ -452,7 +458,9 @@ i32.const 0
 local.get 130
 memory.fill
 ",
+        majit_backend_wasm::failguard::WASM_CA_TARGET_HOME_SLOTS_OFS,
     );
+    assert_no_call_assembler_frame_fill(&dump);
 }
 
 #[test]
@@ -3694,7 +3702,7 @@ fn callee_first_site_map_does_not_trace_unstored_homes() {
     assert_eq!(*store.data(), 2, "both malloc helpers ran");
 }
 
-/// Key-0 nulls only the homes `build_home_gcmap` marks. Frozen
+/// Key-0 nulls only the Ref homes marked for the collector. Frozen
 /// chain-padding is unmarked, so a 128-slot fill on every
 /// CALL_ASSEMBLER is wasted work (`fib_recursive`).
 #[test]
@@ -3707,10 +3715,7 @@ fn entry_prologue_does_not_null_unmarked_home_padding() {
     let home_fill_bytes = (frame.home_slots as i32) * 8;
     let inputs = codegen::ModuleBuildInputs {
         frame,
-        ca: codegen::CaParams {
-            home_gcmap_ptr: 0x1000,
-            ..codegen::CaParams::default()
-        },
+        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
         ..test_module_inputs(inputargs, ops)
     };
@@ -17261,16 +17266,8 @@ fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
         codegen::build_wasm_module(&inputs).expect("extended bridge compiles");
     assert!(homes > source.ordinary_home_slots());
     validate_wasm(&bytes);
-    let map = codegen::build_home_gcmap(frame, homes, 0);
     let sign = std::mem::size_of::<isize>();
-    let bits = std::mem::size_of::<usize>() * 8;
     let tail_home = frame.home_ofs(source.ordinary_home_slots() as u64) as usize;
-    let index = tail_home / sign;
-    assert_ne!(
-        map[1 + index / bits] & (1usize << (index % bits)),
-        0,
-        "gcmap marks the tail Ref home"
-    );
 
     let engine = Engine::default();
     let module = Module::new(&engine, &bytes).expect("module");

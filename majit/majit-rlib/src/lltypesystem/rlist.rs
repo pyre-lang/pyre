@@ -163,8 +163,8 @@ pub fn gc_object_items_array_gc_type_id() -> u32 {
 /// Layout: offset 0 = `capacity` (GcArray length header), offset 8 =
 /// items[0..capacity]. The item type is the ARRAY's `OF`: `cpu.arraydescrof`
 /// keys on it, so an access through this type and one through
-/// `LIST_INT_ITEMS_ARRAY` share a descr only while it is `i64`. A
-/// `GcArray(Float)` block has the same layout.
+/// `LIST_INT_ITEMS_ARRAY` share a descr only while it is `i64`. The Float
+/// strategy reads the same layout through `FloatItemsBlock`.
 #[repr(C)]
 #[majit_macros::jit_immutable_fields("capacity")]
 pub struct TypedItemsBlock {
@@ -235,7 +235,7 @@ pub fn typed_items_block_layout(cap: usize) -> Layout {
 }
 
 pub fn try_typed_items_block_layout(cap: usize) -> Option<Layout> {
-    let items_size = cap.checked_mul(std::mem::size_of::<u64>())?;
+    let items_size = cap.checked_mul(std::mem::size_of::<i64>())?;
     let total = TYPED_ITEMS_BLOCK_ITEMS_OFFSET.checked_add(items_size)?;
     Layout::from_size_align(total, std::mem::align_of::<TypedItemsBlock>()).ok()
 }
@@ -393,7 +393,7 @@ pub unsafe fn typed_items_block_clear(block: *mut TypedItemsBlock) {
         std::ptr::write_bytes(
             typed_items_block_items_base(block),
             0,
-            (*block).capacity * std::mem::size_of::<u64>(),
+            (*block).capacity * std::mem::size_of::<i64>(),
         );
     }
 }

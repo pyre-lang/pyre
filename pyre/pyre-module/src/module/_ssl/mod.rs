@@ -218,7 +218,7 @@ fn ssl_error(message: impl Into<String>) -> pyre_interpreter::PyError {
     let _ = pyre_object::gc_roots::pin_root(w_int_new(0));
     let msg_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(&message));
-    let w_value = w_tuple_new(vec![
+    let w_value = w_tuple_new_from_slice(&[
         pyre_object::gc_roots::shadow_stack_get(errno_slot),
         pyre_object::gc_roots::shadow_stack_get(msg_slot),
     ]);

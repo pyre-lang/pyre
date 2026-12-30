@@ -2627,13 +2627,13 @@ fn count_call_leaves(graph: &majit_translate::model::FunctionGraph, want: &str) 
         .count()
 }
 
-/// Inlined `reload` / `pin` in `handle_exception_with_context` used to
+/// Inlined `reload` / `pin` in `handle_generator_error` used to
 /// `SetfieldGc` `error::PyError.__pos_0` onto the carrier after
 /// `new_with_vtable` stamped `PYERROR_TYPE`.
 #[test]
-fn handle_exception_with_context_does_not_setattr_pyerror_pos0() {
+fn handle_generator_error_does_not_setattr_pyerror_pos0() {
     for name in [
-        "pyre_interpreter::eval::handle_exception_with_context",
+        "pyre_interpreter::eval::handle_generator_error",
         "pyre_interpreter::eval::handle_bytecode_record_context",
         "pyre_interpreter::eval::handle_operation_error_unwind",
     ] {

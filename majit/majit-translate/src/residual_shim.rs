@@ -4381,10 +4381,10 @@ mod tests {
                 .any(|row| { residual_error_impl_self_adt(row, llbc).is_some() }),
             "pyre-interpreter LLBC must carry ResidualError for the carrier"
         );
-        let pop_n = entries
+        let opcode_build_tuple = entries
             .iter()
-            .find(|entry| entry.path.ends_with("::pop_n") && !entry.is_method);
-        if let Some(entry) = pop_n {
+            .find(|entry| entry.path.ends_with("::opcode_build_tuple") && !entry.is_method);
+        if let Some(entry) = opcode_build_tuple {
             assert!(entry.is_generic);
             assert!(
                 entry.arg_rust_types.is_some(),

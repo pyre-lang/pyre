@@ -3379,6 +3379,16 @@ impl<'a> Lowering<'a> {
         if tyref_is_void_zst(dest_ty, self.llbc) {
             return Ok(());
         }
+        // `ptr` / `owner_root` / `borrowed` are not words of the `PyFrame` the
+        // handle lowers to (`frame_box.rs`). A store there would land on the
+        // frame object.
+        if frame_box::erased_tyref_lowering(&inner.ty, self.llbc).is_some()
+            && !matches!(&elem, ProjectionElem::Atom(s) if s == "Deref")
+        {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: store into a field of the erased FrameBox"
+            )));
+        }
         // Storing the interior word into a field whose type is `&K`.
         // `unionof` of `SomePtr` and `SomeInteriorPtr` raises `UnionError`
         // (`llannotation.py` `SomeInteriorPtr`, `annotator/model.py`
