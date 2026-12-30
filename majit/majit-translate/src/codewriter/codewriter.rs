@@ -295,8 +295,6 @@ fn prejit_backend_optimizations(
                 "replace_we_are_jitted".to_string(),
                 OptionValue::Bool(false),
             ),
-            // `remove_mallocs` (`backendopt/malloc.rs`) is not ported and returns an error.
-            ("mallocs".to_string(), OptionValue::Bool(false)),
         ],
         None,
     )?;

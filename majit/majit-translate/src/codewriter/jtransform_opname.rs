@@ -973,6 +973,25 @@ fn transduce_op(
                 result,
             );
         }
+        // `malloc.py LLTypeMallocRemover.handle_unreachable` gives the op the
+        // result of the field read it replaces. Nothing reads it afterwards,
+        // but each register needs a definition.
+        "debug_fatalerror" => {
+            let msg = materialize(out, block, &op.args[0]);
+            out.push_op_var(
+                block,
+                OpKind::LoweredBlackholeOp {
+                    opname: "debug_fatalerror".to_string(),
+                    args: vec![msg.into()],
+                },
+                false,
+            );
+            if !hlvalue_is_void(&op.result) {
+                let result = expect_var(&op.result);
+                let zero = crate::model_malloc::zero_opkind(&value_type_of(&result));
+                out.push_op_with_result_var(block, zero, result);
+            }
+        }
         // `setfield(s, "field", v)` → `FieldWrite`.  Field name and owner are
         // resolved exactly like `getfield`; the stored value is an
         // `AbstractValue` — a `Variable` (register operand) or an inline
@@ -5424,6 +5443,43 @@ mod tests {
         }
         assert_eq!(unops, vec!["ptr_nonzero"]);
         assert!(residual.is_empty(), "unexpected residual ops: {residual:?}");
+    }
+
+    #[test]
+    fn lower_graph_debug_fatalerror_defines_its_result() {
+        use crate::translator::rtyper::rmodel::Repr;
+
+        let result = variable_with_lltype("x", LowLevelType::Signed);
+        let start = Block::shared(vec![]);
+        let graph = FlowGraph::with_return_var(
+            "ll_unreachable",
+            start.clone(),
+            Hlvalue::Variable(variable_with_lltype("result", LowLevelType::Signed)),
+        );
+        let msg = crate::translator::rtyper::rstr::string_repr()
+            .convert_const(&ConstValue::byte_str("unreachable"))
+            .expect("a string constant");
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "debug_fatalerror",
+            vec![Hlvalue::Constant(msg)],
+            Hlvalue::Variable(result.clone()),
+        ));
+        start.closeblock(vec![
+            Link::new(
+                vec![Hlvalue::Variable(result.clone())],
+                Some(graph.returnblock.clone()),
+                None,
+            )
+            .into_ref(),
+        ]);
+        let model = lower_graph(&graph);
+        let ops = &model.block(model.startblock).operations;
+        assert!(ops.iter().any(|op| op.result.is_none()
+            && matches!(&op.kind, OpKind::LoweredBlackholeOp { opname, args }
+                if opname == "debug_fatalerror" && args.len() == 1)));
+        let last = ops.last().expect("the zero of the result");
+        assert_eq!(last.result.as_ref(), Some(&result));
+        assert!(matches!(last.kind, OpKind::ConstInt(0)));
     }
 
     fn build_ptr_null_test_graph(opname: &str, ptr_lltype: LowLevelType) -> FlowGraph {

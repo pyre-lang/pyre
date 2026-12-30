@@ -1138,7 +1138,7 @@ fn value_type_to_concrete(ty: &ValueType) -> ConcreteType {
     }
 }
 
-fn zero_opkind(ty: &ValueType) -> OpKind {
+pub(crate) fn zero_opkind(ty: &ValueType) -> OpKind {
     match ty {
         ValueType::Int | ValueType::Unknown | ValueType::State => OpKind::ConstInt(0),
         ValueType::Unsigned => OpKind::ConstUInt(0),
