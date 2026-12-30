@@ -42,13 +42,9 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     ),
     // `pyframe.py` `fast2locals`.
     ("fast2locals", "pyframe.py fast2locals"),
-    // `pyframe.py` `popvalues` is `@jit.unroll_safe`; the CALL arm pops its
-    // `nargs` explicit arguments through it before `call_valuestack`, and the
-    // count is fixed by the call site's bytecode.
-    ("call_explicit_args", "pyframe.py popvalues"),
-    // The shared-opcode twin of the same `popvalues`: BUILD_* arms pop an
-    // operand count fixed by the opcode's oparg.
-    ("pop_n", "pyframe.py popvalues"),
+    // `argument.py` `prepend` adds the bound receiver in front of the explicit
+    // arguments; the count is fixed by the call site's bytecode.
+    ("call_explicit_args", "argument.py prepend"),
     // `descroperation.py get_and_call_function(space, w_descr, w_obj, *args_w)`:
     // `*args_w` has a length fixed per call site, so the copies into the
     // `funccall` / `Arguments` argument list unroll.

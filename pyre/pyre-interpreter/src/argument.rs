@@ -57,7 +57,7 @@ pub fn alloc_args_array(n: usize) -> Result<*mut FixedObjectArray, crate::PyErro
 /// a list of length 0 too; an argument list has no identity a program can
 /// see and an empty one is never written, so all empty lists share one
 /// prebuilt array.
-fn new_args_list(n: usize) -> Result<*mut FixedObjectArray, crate::PyError> {
+pub(crate) fn new_args_list(n: usize) -> Result<*mut FixedObjectArray, crate::PyError> {
     if n == 0 {
         Ok(pyre_object::object_array::prebuilt_empty_object_array())
     } else {

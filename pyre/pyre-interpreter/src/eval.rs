@@ -3259,6 +3259,10 @@ impl SharedOpcodeHandler for PyFrame {
         Ok(self.pop())
     }
 
+    fn popvalues(&mut self, n: usize) -> Result<*mut pyre_object::FixedObjectArray, PyError> {
+        PyFrame::popvalues(self, n)
+    }
+
     fn peek_at(&mut self, depth: usize) -> Result<Self::Value, PyError> {
         Ok(PyFrame::peek_at(self, depth))
     }
@@ -3333,7 +3337,19 @@ impl SharedOpcodeHandler for PyFrame {
         Ok(value)
     }
 
-    fn build_list(&mut self, items: &[Self::Value]) -> Result<Self::Value, PyError> {
+    fn call_callable_array(
+        &mut self,
+        callable: Self::Value,
+        args_w: *mut pyre_object::FixedObjectArray,
+    ) -> Result<Self::Value, PyError> {
+        SharedOpcodeHandler::call_callable(self, callable, unsafe { (*args_w).as_slice() })
+    }
+
+    fn build_list(
+        &mut self,
+        items: *mut pyre_object::FixedObjectArray,
+    ) -> Result<Self::Value, PyError> {
+        let items = unsafe { (*items).as_slice() };
         // `listobject.py` `get_strategy_from_list_object` / `make_empty_list`:
         // an empty list allocates `W_ListObject` with `EmptyListStrategy`
         // directly (loop-free), so `[]` virtualizes instead of calling into
@@ -3350,13 +3366,21 @@ impl SharedOpcodeHandler for PyFrame {
         Ok(build_list_from_refs(items))
     }
 
-    fn build_tuple(&mut self, items: &[Self::Value]) -> Result<Self::Value, PyError> {
+    fn build_tuple(
+        &mut self,
+        items: *mut pyre_object::FixedObjectArray,
+    ) -> Result<Self::Value, PyError> {
+        let items = unsafe { (*items).as_slice() };
         Ok(build_tuple_from_refs(items))
     }
 
     /// `pyopcode.py BUILD_MAP` is `@jit.unroll_safe`.
     #[majit_macros::unroll_safe]
-    fn build_map(&mut self, items: &[Self::Value]) -> Result<Self::Value, PyError> {
+    fn build_map(
+        &mut self,
+        items: *mut pyre_object::FixedObjectArray,
+    ) -> Result<Self::Value, PyError> {
+        let items = unsafe { (*items).as_slice() };
         build_map_from_refs(items)
     }
 
@@ -5329,22 +5353,22 @@ impl PyFrame {
     /// pointer register.
     #[majit_macros::unroll_safe]
     fn call_explicit_args(&mut self, nargs: usize) -> Result<(), PyError> {
-        let mut args = Vec::with_capacity(nargs);
-        for _ in 0..nargs {
-            args.push(self.pop());
-        }
-        args.reverse();
-        let null_or_self = self.pop();
-        let callable = self.pop();
         let anchor = FrameAnchor::new(self);
-        let result = if null_or_self.is_null() {
-            self.call_callable(callable, &args)?
-        } else {
-            let mut full_args = Vec::with_capacity(1 + args.len());
-            full_args.push(null_or_self);
-            full_args.extend_from_slice(&args);
-            self.call_callable(callable, &full_args)?
-        };
+        let frame = unsafe { &mut *anchor.live() };
+        let mut args_w = frame.popvalues(nargs)?;
+        let null_or_self = frame.pop();
+        let callable = frame.pop();
+        if !null_or_self.is_null() {
+            // `argument.py` `prepend`: `[w_firstarg] + self.arguments_w`.
+            let full_w = crate::argument::new_args_list(1 + nargs)?;
+            let explicit = unsafe { (*args_w).as_slice() };
+            unsafe { (*full_w).set_ref(0, null_or_self) };
+            for i in 0..nargs {
+                unsafe { (*full_w).set_ref(1 + i, explicit[i]) };
+            }
+            args_w = full_w;
+        }
+        let result = frame.call_callable(callable, unsafe { (*args_w).as_slice() })?;
         unsafe { &mut *anchor.live() }.push_on_self(result);
         Ok(())
     }
@@ -7035,17 +7059,15 @@ impl OpcodeStepExecutor for PyFrame {
     /// `pyopcode.py CALL_FUNCTION_KW` is `@jit.unroll_safe`.
     #[majit_macros::unroll_safe]
     fn call_kw(&mut self, nargs: usize) -> Result<(), PyError> {
-        let kwarg_names = self.pop();
-        let mut args = Vec::with_capacity(nargs);
-        for _ in 0..nargs {
-            args.push(self.pop());
-        }
-        args.reverse();
-        let self_or_null = self.pop();
-        let callable = self.pop();
-
         let anchor = FrameAnchor::new(self);
-        let result = crate::call::call_kw(self, callable, self_or_null, &args, kwarg_names)?;
+        let frame = unsafe { &mut *anchor.live() };
+        // The array malloc of `popvalues` does not collect.
+        let kwarg_names = frame.pop();
+        let args_w = frame.popvalues(nargs)?;
+        let self_or_null = frame.pop();
+        let callable = frame.pop();
+        let args = unsafe { (*args_w).as_slice() };
+        let result = crate::call::call_kw(frame, callable, self_or_null, args, kwarg_names)?;
         // The callee may have relocated this frame via a minor collection;
         // push onto the forwarded live frame, not the pre-call pointer.
         unsafe { &mut *anchor.live() }.push_on_self(result);
@@ -7165,16 +7187,11 @@ impl OpcodeStepExecutor for PyFrame {
     /// `pyopcode.py BUILD_STRING` is `@jit.unroll_safe`.
     #[majit_macros::unroll_safe]
     fn build_string(&mut self, count: usize) -> Result<(), PyError> {
-        // pyopcode.py BUILD_STRING: peekvalue, dropvalues, space.newutf8,
-        // pushvalue. `peekvalue` is index-from-top; reversing walks source
-        // order (first pushed = index 0), the order `build_string_from_refs`
-        // reports. newutf8 collects; shadowstack.py pop_roots rewrites `self`.
-        let mut parts = Vec::with_capacity(count);
-        for i in (0..count).rev() {
-            parts.push(self.peekvalue(i));
-        }
+        // `peekvalues` answers source order. newutf8 collects, so the frame is
+        // reread through its anchor.
         let anchor = FrameAnchor::new(self);
-        let result = crate::runtime_ops::build_string_from_refs(&parts)?;
+        let parts = unsafe { &mut *anchor.live() }.peekvalues(count)?;
+        let result = crate::runtime_ops::build_string_from_refs(unsafe { (*parts).as_slice() })?;
         {
             let frame = unsafe { &mut *anchor.live() };
             for _ in 0..count {

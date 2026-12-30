@@ -8850,7 +8850,7 @@ fn object_pointer_slice_names_its_element_list() {
     }
 }
 
-/// Shared `&items` of a pop_n-like helper whose item is `H::Value`
+/// Shared `&items` of a popvalues-like helper whose item is `H::Value`
 /// (`TraitType` of the unique `SharedOpcodeHandler` impl). The dest
 /// AST prints `*mut Class` through `resolve_trait_assoc_type`; list_root
 /// follows the same unique-impl binding so the dest is `[Class]`.

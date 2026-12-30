@@ -49,7 +49,7 @@ pub struct ResidualShimTarget {
     pub unsupported_type: bool,
     /// Call-site generic type arguments spelled as Rust paths. Empty when
     /// the residual names a monomorphic item. The shim instantiates
-    /// `rust_path` with these args (`pop_n::<H>`).
+    /// `rust_path` with these args (`popvalues::<H>`).
     pub generic_rust_args: Vec<String>,
     /// The FunDecl lives in an impl block and `rust_path` is a nameable
     /// UFCS / inherent path. False rejects an Impl item the catalog could
@@ -847,8 +847,8 @@ fn ufcs_callable_path(fd: &FunDecl, llbc: &Llbc) -> Option<String> {
 }
 
 /// Split a residual path into the FunDecl template and call-site type args.
-/// `shared_opcode::pop_n::<pyre_interpreter::pyframe::PyFrame>` →
-/// (`shared_opcode::pop_n`, [`pyre_interpreter::pyframe::PyFrame`]).
+/// `shared_opcode::popvalues::<pyre_interpreter::pyframe::PyFrame>` →
+/// (`shared_opcode::popvalues`, [`pyre_interpreter::pyframe::PyFrame`]).
 ///
 /// `::<` at depth 0 is the callee's instantiation. Nested `::<` inside a
 /// type argument is depth > 0 because it sits in `<...>`. Harvest

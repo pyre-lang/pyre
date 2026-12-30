@@ -4981,7 +4981,7 @@ pub(crate) fn instruction_needs_pre_opcode_snapshot(instruction: Instruction) ->
             | Instruction::UnaryNot
             | Instruction::UnaryInvert
             | Instruction::RaiseVarargs { .. }
-            // Both pop the operand stack (BUILD_TUPLE pop_n, UNPACK_SEQUENCE
+            // Both pop the operand stack (BUILD_TUPLE popvalues, UNPACK_SEQUENCE
             // pop_value) before emitting a guard: the specialised tuple path
             // emits w_class guards on the popped items, and the unpack path
             // emits sequence class / length guards on the popped sequence.

@@ -32,6 +32,8 @@ pub trait SharedOpcodeHandler {
 
     fn push_value(&mut self, value: Self::Value) -> OpcodeResult<()>;
     fn pop_value(&mut self) -> OpcodeResult<Self::Value>;
+    /// `pyframe.py popvalues`.
+    fn popvalues(&mut self, n: usize) -> OpcodeResult<*mut pyre_object::FixedObjectArray>;
     fn peek_at(&mut self, depth: usize) -> OpcodeResult<Self::Value>;
     fn guard_nonnull_value(&mut self, value: Self::Value) -> OpcodeResult<()> {
         let _ = value;
@@ -65,9 +67,22 @@ pub trait SharedOpcodeHandler {
         callable: Self::Value,
         arg: Self::Value,
     ) -> OpcodeResult<Self::Value>;
-    fn build_list(&mut self, items: &[Self::Value]) -> OpcodeResult<Self::Value>;
-    fn build_tuple(&mut self, items: &[Self::Value]) -> OpcodeResult<Self::Value>;
-    fn build_map(&mut self, items: &[Self::Value]) -> OpcodeResult<Self::Value>;
+    /// [`Self::call_callable`] with the operands [`Self::popvalues`] took.
+    fn call_callable_array(
+        &mut self,
+        callable: Self::Value,
+        args_w: *mut pyre_object::FixedObjectArray,
+    ) -> OpcodeResult<Self::Value>;
+    fn build_list(
+        &mut self,
+        items: *mut pyre_object::FixedObjectArray,
+    ) -> OpcodeResult<Self::Value>;
+    fn build_tuple(
+        &mut self,
+        items: *mut pyre_object::FixedObjectArray,
+    ) -> OpcodeResult<Self::Value>;
+    fn build_map(&mut self, items: *mut pyre_object::FixedObjectArray)
+    -> OpcodeResult<Self::Value>;
     fn store_subscr(
         &mut self,
         obj: Self::Value,
@@ -84,20 +99,6 @@ pub trait SharedOpcodeHandler {
     fn load_attr(&mut self, obj: Self::Value, name: &str) -> OpcodeResult<Self::Value>;
     fn load_special_attr(&mut self, obj: Self::Value, name: &str) -> OpcodeResult<Self::Value>;
     fn store_attr(&mut self, obj: Self::Value, name: &str, value: Self::Value) -> OpcodeResult<()>;
-}
-
-/// `pyframe.py popvalues` is `@jit.unroll_safe`; the count is an opcode argument.
-#[majit_macros::unroll_safe]
-pub fn pop_n<H: SharedOpcodeHandler + ?Sized>(
-    handler: &mut H,
-    count: usize,
-) -> OpcodeResult<Vec<H::Value>> {
-    let mut values = Vec::with_capacity(count);
-    for _ in 0..count {
-        values.push(handler.pop_value()?);
-    }
-    values.reverse();
-    Ok(values)
 }
 
 pub fn opcode_make_function<H: SharedOpcodeHandler + ?Sized>(handler: &mut H) -> OpcodeResult<()> {
@@ -151,11 +152,12 @@ pub fn opcode_call<H: SharedOpcodeHandler + ?Sized>(
             H::push_anchored(&anchor, result)
         }
         _ => {
-            let args = pop_n(handler, nargs)?;
+            let anchor = handler.anchor();
+            let handler = unsafe { &mut *H::live_handler(&anchor) };
+            let args_w = handler.popvalues(nargs)?;
             let _null_or_self = handler.pop_value()?;
             let callable = handler.pop_value()?;
-            let anchor = handler.anchor();
-            let result = handler.call_callable(callable, &args)?;
+            let result = handler.call_callable_array(callable, args_w)?;
             H::push_anchored(&anchor, result)
         }
     }
@@ -165,9 +167,9 @@ pub fn opcode_build_list<H: SharedOpcodeHandler + ?Sized>(
     handler: &mut H,
     size: usize,
 ) -> OpcodeResult<()> {
-    let items = pop_n(handler, size)?;
     let anchor = handler.anchor();
-    let list = handler.build_list(&items)?;
+    let items = unsafe { &mut *H::live_handler(&anchor) }.popvalues(size)?;
+    let list = unsafe { &mut *H::live_handler(&anchor) }.build_list(items)?;
     H::push_anchored(&anchor, list)
 }
 
@@ -175,9 +177,9 @@ pub fn opcode_build_tuple<H: SharedOpcodeHandler + ?Sized>(
     handler: &mut H,
     size: usize,
 ) -> OpcodeResult<()> {
-    let items = pop_n(handler, size)?;
     let anchor = handler.anchor();
-    let tuple = handler.build_tuple(&items)?;
+    let items = unsafe { &mut *H::live_handler(&anchor) }.popvalues(size)?;
+    let tuple = unsafe { &mut *H::live_handler(&anchor) }.build_tuple(items)?;
     H::push_anchored(&anchor, tuple)
 }
 
@@ -185,9 +187,9 @@ pub fn opcode_build_map<H: SharedOpcodeHandler + ?Sized>(
     handler: &mut H,
     size: usize,
 ) -> OpcodeResult<()> {
-    let items = pop_n(handler, size * 2)?;
     let anchor = handler.anchor();
-    let dict = handler.build_map(&items)?;
+    let items = unsafe { &mut *H::live_handler(&anchor) }.popvalues(size * 2)?;
+    let dict = unsafe { &mut *H::live_handler(&anchor) }.build_map(items)?;
     H::push_anchored(&anchor, dict)
 }
 

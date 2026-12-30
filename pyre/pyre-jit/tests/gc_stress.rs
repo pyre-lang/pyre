@@ -3663,3 +3663,35 @@ for i in range(60):
         "KwargsDictStrategy getitem/setitem/delitem/threshold promotion must keep receiver, key, and value rooted across strategy switches",
     );
 }
+
+/// `pyframe.py popvalues` fills a GC array for BUILD_TUPLE / BUILD_LIST /
+/// BUILD_MAP / CALL with more than 3 arguments. A poisoned nursery must keep
+/// those operands live across collections.
+#[test]
+fn popvalues_build_and_call_survive_poisoned_nursery() {
+    const PROGRAM: &str = r#"
+def mk(n):
+    return [("N%d" % (i * 7919 % 997), i % 7) for i in range(n)]
+for r in range(40):
+    xs = mk(80 + r)
+    ys = sorted(xs)
+    xs.sort(key=lambda x: (x[0] + "!", x[1]))
+    assert sorted(xs) == ys
+print("ok")
+"#;
+    for nursery in ["64k", "40k"] {
+        run_with_env(
+            &[
+                ("MAJIT_GC_NURSERY_POISON", "1"),
+                ("PYPY_GC_NURSERY", nursery),
+            ],
+            PROGRAM,
+            "popvalues_build_and_call.py",
+            "popvalues BUILD/CALL operands",
+            "BUILD_TUPLE/LIST/MAP and CALL must keep popped operands across a poisoned nursery collection",
+        );
+        if std::env::var_os("PYRE_GC_STRESS_CHILD").is_some() {
+            return;
+        }
+    }
+}

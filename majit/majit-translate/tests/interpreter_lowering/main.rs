@@ -33,7 +33,6 @@ mod rdict_len_field;
 mod residual_dunder_arg_slots;
 mod result_exc_lowering;
 mod root_bracket_foreign_effects;
-mod shared_opcode_pop_n;
 mod test_annotator_model;
 mod test_argument;
 mod test_build_flow_integration;

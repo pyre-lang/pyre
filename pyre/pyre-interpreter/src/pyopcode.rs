@@ -773,11 +773,11 @@ pub trait ConstantOpcodeHandler: SharedOpcodeHandler<Value = PyObjectRef> {
         step: Self::Value,
     ) -> Result<Self::Value, PyError> {
         // Default: build as tuple. PyFrame overrides to create W_SliceObject.
-        self.build_tuple(&[start, stop, step])
+        Ok(crate::build_tuple_from_refs(&[start, stop, step]))
     }
     fn frozenset_constant(&mut self, items: &[Self::Value]) -> Result<Self::Value, PyError> {
         // Default: build as tuple. PyFrame overrides to create W_FrozenSetObject.
-        self.build_tuple(items)
+        Ok(crate::build_tuple_from_refs(items))
     }
 }
 
@@ -820,7 +820,7 @@ fn load_const_value<H: ConstantOpcodeHandler + ?Sized>(
         ConstantData::Str { value } => handler.str_constant(value),
         ConstantData::Tuple { elements } => {
             let items = load_const_rooted_items(handler, elements)?;
-            handler.build_tuple(&items.take())
+            Ok(crate::build_tuple_from_refs(&items.take()))
         }
         ConstantData::Code { code } => handler.code_constant(crate::nested_code(code)),
         ConstantData::None => handler.none_constant(),
@@ -838,7 +838,7 @@ fn load_const_value<H: ConstantOpcodeHandler + ?Sized>(
             if taken.len() == 3 {
                 handler.slice_constant(taken[0], taken[1], taken[2])
             } else {
-                handler.build_tuple(&taken)
+                Ok(crate::build_tuple_from_refs(&taken))
             }
         }
     }

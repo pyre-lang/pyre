@@ -1,11 +1,11 @@
 # CPython-suite gap: `test_unittest` only warms `TestLoader.getTestCaseNames`
 # after hundreds of classes across the suite; running a single test file cold
 # never compiles the `filter` portal (`filter_jitdriver_portal`) or exercises
-# blackhole resume through `MAKE_CELL`, reversed-range `BUILD_STRING`, `pop_n`
+# blackhole resume through `MAKE_CELL`, reversed-range `BUILD_STRING`, `popvalues`
 # `Vec::reverse`, and `LOAD_COMMON_CONSTANT(any)` inside a single predicate.
 #
 # parity-tests reason: pins the warm JIT + blackhole resume path for closure
-# cells (`w_cell_new` `NewWithVtable`), reversed-range `BUILD_STRING`, `pop_n`
+# cells (`w_cell_new` `NewWithVtable`), reversed-range `BUILD_STRING`, `popvalues`
 # reborrowed `Vec::reverse`, and `LOAD_COMMON_CONSTANT(any)` in a fast
 # standalone regression test.
 """Regression test for unittest.TestLoader.getTestCaseNames pattern:

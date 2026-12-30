@@ -5675,7 +5675,8 @@ impl PyFrame {
 
     /// PyPy `PyFrame._new_popvalues` factory.
     #[inline]
-    pub fn _new_popvalues() -> fn(&mut Self, usize) -> Vec<PyObjectRef> {
+    pub fn _new_popvalues()
+    -> fn(&mut Self, usize) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
         Self::popvalues
     }
 
@@ -5683,19 +5684,26 @@ impl PyFrame {
     /// `pyframe.py popvalues` is `@jit.unroll_safe`.
     #[inline]
     #[majit_macros::unroll_safe]
-    pub fn popvalues(&mut self, n: usize) -> Vec<PyObjectRef> {
-        let mut out = vec![PY_NULL; n];
+    pub fn popvalues(
+        &mut self,
+        n: usize,
+    ) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
+        let values_w = crate::argument::new_args_list(n)?;
         let mut idx = n;
         while idx > 0 {
             idx -= 1;
-            out[idx] = self.popvalue();
+            let w_value = self.popvalue();
+            unsafe { (*values_w).set_ref(idx, w_value) };
         }
-        out
+        Ok(values_w)
     }
 
     /// PyPy-compatible `popvalues_mutable`.
     #[inline]
-    pub fn popvalues_mutable(&mut self, n: usize) -> Vec<PyObjectRef> {
+    pub fn popvalues_mutable(
+        &mut self,
+        n: usize,
+    ) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
         self.popvalues(n)
     }
 

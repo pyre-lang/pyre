@@ -14608,7 +14608,7 @@ impl<'a> Lowering<'a> {
     /// Depth-0 `TypeVar`s in a nested call's `generics` are this
     /// `cachedgraph` copy's type arguments. Substitute them before
     /// `concrete_type_args` / `call_site_generic_rust_args` so a call
-    /// `pop_n::<H>` inside `opcode_build_list::<PyFrame>` carries `PyFrame`.
+    /// `popvalues::<H>` inside `opcode_build_list::<PyFrame>` carries `PyFrame`.
     pub(in crate::front::mir) fn instantiate_call_generics(
         &self,
         generics: &serde_json::Value,
@@ -14645,7 +14645,7 @@ impl<'a> Lowering<'a> {
 
     /// When the call's `generics.types` are still TypeVars, the first
     /// argument's (peeled) type is the instantiation of a single type
-    /// parameter (`pop_n::<H>(&mut H, ...)`).
+    /// parameter (`popvalues::<H>(&mut H, ...)`).
     pub(in crate::front::mir) fn generic_args_from_arg_ty(
         &self,
         fd: &FunDecl,

@@ -3462,12 +3462,12 @@ fn caller_non_call_operand_count(
         | pyre_interpreter::Instruction::SetFunctionAttribute { .. }
         | pyre_interpreter::Instruction::ImportName { .. } => 2,
         // Contiguous TOS of `n` items. `opcode_build_tuple` /
-        // `opcode_build_list` / `build_set` each `pop_n`/`dropvalues`
+        // `opcode_build_list` / `build_set` each `popvalues`/`dropvalues`
         // that many.
         pyre_interpreter::Instruction::BuildTuple { count }
         | pyre_interpreter::Instruction::BuildList { count }
         | pyre_interpreter::Instruction::BuildSet { count } => count.get(op_arg) as usize,
-        // Contiguous TOS of `2 * n` items (`opcode_build_map` `pop_n(size * 2)`).
+        // Contiguous TOS of `2 * n` items (`opcode_build_map` `popvalues(size * 2)`).
         pyre_interpreter::Instruction::BuildMap { count } => (count.get(op_arg) as usize) * 2,
         // `[collection, value]`. `list_extend` / `list_append` / `set_add` /
         // `set_update` / `dict_update` / `dict_merge` pop TOS then
@@ -3574,7 +3574,7 @@ mod caller_operand_slots_tests {
     }
 
     /// `BUILD_TUPLE n` consumes `n` contiguous TOS slots
-    /// (`opcode_build_tuple` `pop_n(size)`).
+    /// (`opcode_build_tuple` `popvalues(size)`).
     #[test]
     fn caller_operand_slots_build_tuple_consumes_oparg_items() {
         let instruction = pyre_interpreter::Instruction::BuildTuple {
