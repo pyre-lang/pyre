@@ -810,8 +810,8 @@ mod tests {
             let returned = ann.annotation(&lifted.graph.borrow().getreturnvar());
             match (name, returned) {
                 ("__pos_0", Some(SomeValue::List(_))) => {}
-                ("__discriminant", Some(SomeValue::Bool(b))) => {
-                    assert!(b.base.const_box.is_none(), "None is a live state")
+                ("__discriminant", Some(SomeValue::Integer(i))) => {
+                    assert!(i.base.const_box.is_none(), "None is a live state")
                 }
                 (name, other) => panic!("{name}: {other:?}"),
             }

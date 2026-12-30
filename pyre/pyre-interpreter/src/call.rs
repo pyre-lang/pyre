@@ -58,7 +58,7 @@ pub extern "C" fn frame_into_generator_for_function_jit_abi(
 
 thread_local! {
     /// Most recent error swallowed by `call_function_impl` /
-    /// `call_user_function_with_args`. These functions return a bare
+    /// `call_function_impl_raw`. These functions return a bare
     /// `PyObjectRef` for legacy reasons; when the underlying call raises,
     /// they stash the error here and return PY_NULL / w_none() so that
     /// callers that need the real error can pull it back out via
@@ -85,9 +85,8 @@ pub fn set_call_error(e: PyError) {
 
 /// Take and clear the most recent stashed call error. Returns None if no
 /// error is pending. Callers must pair this with the bare-return call
-/// helpers (`call_function_impl`, `call_function_impl_raw`,
-/// `call_user_function_with_args`) immediately after the call so the
-/// error refers to the most recent failed dispatch.
+/// helpers (`call_function_impl`, `call_function_impl_raw`) immediately
+/// after the call so the error refers to the most recent failed dispatch.
 #[majit_macros::dont_look_inside]
 pub fn take_call_error() -> Option<PyError> {
     PENDING_CALL_ERROR.with(|slot| slot.borrow_mut().take())
@@ -143,27 +142,6 @@ use crate::pyframe::PyFrame;
 
 // ── Eval function injection ──────────────────────────────────────
 
-/// The payload a suspended frame is resumed with.
-///
-/// `pyframe.py execute_frame(self, w_arg_or_err=None)` holds one nullable GC
-/// word: the sent value, an `SApplicationException` carrying the
-/// `OperationError`, or None. `generator.py _invoke_execute_frame` forwards
-/// that same word; `pyframe.py resume_execute_frame` consumes it.
-/// `throw_args` is the original three-argument form from
-/// `SApplicationException` for a non-generator delegate.
-///
-/// Passed by `&mut` so `execute_frame` can reload it after a collecting
-/// `stack_check`. Putting the word in every ordinary Python call would
-/// widen the hottest path for the one caller that resumes a frame.
-pub struct FrameResumeArgs {
-    /// `pyframe.py execute_frame` `w_arg_or_err`: null is a fresh frame; an
-    /// ordinary object is the sent value (including the non-null `w_None`
-    /// that starts a generator); a `PyErrorObject` is the thrown
-    /// `OperationError` carrier.
-    pub w_arg_or_err: PyObjectRef,
-    pub throw_args: Option<([PyObjectRef; 3], usize)>,
-}
-
 type ThreadEntryFn = fn();
 majit_gc::oncelock_fn_static!(static THREAD_ENTRY_HOOK: OnceLock<ThreadEntryFn>);
 
@@ -214,13 +192,20 @@ thread_local! {
     static FRAME_ENTRY_COUNT: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Read the bootstrap recursion state used before an execution context is
+/// Read the bootstrap recursion depth used before an execution context is
 /// installed.  PyPy's translated hot path owns this state on its live
 /// execution context; this Rust TLS is only the pre-context fallback and has
 /// no source-translatable object graph.
 #[majit_macros::dont_look_inside]
-pub fn detached_recursion_state_get() -> (usize, *mut PyFrame) {
-    DETACHED_RECURSION.with(|c| c.get())
+pub fn detached_recursion_depth() -> usize {
+    DETACHED_RECURSION.with(|c| c.get().0)
+}
+
+/// Read the bootstrap accounted activation used before an execution context
+/// is installed. Twin of [`detached_recursion_depth`].
+#[majit_macros::dont_look_inside]
+pub fn detached_accounted_activation() -> *mut PyFrame {
+    DETACHED_RECURSION.with(|c| c.get().1)
 }
 
 /// Write the bootstrap recursion state used before an execution context is
@@ -228,7 +213,7 @@ pub fn detached_recursion_state_get() -> (usize, *mut PyFrame) {
 /// execution-context write in [`recursion_state_set`] remains visible to the
 /// translator.
 #[majit_macros::dont_look_inside]
-fn detached_recursion_state_set(depth: usize, accounted: *mut PyFrame) {
+pub fn detached_recursion_state_set(depth: usize, accounted: *mut PyFrame) {
     DETACHED_RECURSION.with(|c| c.set((depth, accounted)));
 }
 
@@ -241,7 +226,7 @@ fn detached_recursion_state_set(depth: usize, accounted: *mut PyFrame) {
 #[inline]
 fn recursion_state_get(home: RecursionHome) -> (usize, *mut PyFrame) {
     if home.is_null() {
-        detached_recursion_state_get()
+        (detached_recursion_depth(), detached_accounted_activation())
     } else {
         unsafe { ((*home).py_recursion_depth, (*home).accounted_activation()) }
     }
@@ -251,8 +236,7 @@ fn recursion_state_get(home: RecursionHome) -> (usize, *mut PyFrame) {
 #[inline]
 fn recursion_depth_set(home: RecursionHome, depth: usize) {
     if home.is_null() {
-        let (_, accounted) = detached_recursion_state_get();
-        detached_recursion_state_set(depth, accounted);
+        detached_recursion_state_set(depth, detached_accounted_activation());
     } else {
         unsafe { (*home).py_recursion_depth = depth };
     }
@@ -349,26 +333,31 @@ pub fn enter_recursive_frame(frame: *const PyFrame) -> RecursionDepthGuard {
 
 /// Read `py_recursion_depth` for the traced `execute_frame` arm.
 ///
-/// One residual word so unique look-inside leftover is `>i`.
-/// `dont_look_inside`: `rstack.py stack_check` stays residual
-/// (`driver.py task_stackcheckinsertion_lltype` / `insert_ll_stackcheck`
-/// after `make_jitcodes`). This is that seam split into word-returning
-/// pieces. `#[inline(never)]` keeps rustc from splicing a CAST into
-/// callers.
+/// Field read of the `ExecutionContext`, seen by the tracer.
+/// `#[inline(never)]` keeps this a graph edge so rustc does not splice
+/// a CAST into callers.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn recursion_saved_depth() -> usize {
-    recursion_state_get(recursion_home()).0
+    let home = recursion_home();
+    if home.is_null() {
+        detached_recursion_depth()
+    } else {
+        unsafe { (*home).py_recursion_depth }
+    }
 }
 
 /// Read `accounted_activation` as a frame pointer.
 ///
-/// Unique look-inside leftover is `>r`; the dest is an r register the
-/// JIT and blackhole root and forward. Twin of [`recursion_saved_depth`].
+/// Field read of the `ExecutionContext`, seen by the tracer. Twin of
+/// [`recursion_saved_depth`].
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn recursion_accounted_activation() -> *mut PyFrame {
-    recursion_state_get(recursion_home()).1
+    let home = recursion_home();
+    if home.is_null() {
+        detached_accounted_activation()
+    } else {
+        unsafe { (*home).accounted_activation() }
+    }
 }
 
 /// Charge this frame if it is not already the accounted claim.
@@ -377,8 +366,9 @@ pub fn recursion_accounted_activation() -> *mut PyFrame {
 /// set(saved_depth + 1, frame) }`) without a shadow-stack pin or a
 /// restore record. `executioncontext.py ExecutionContext.enter` keeps
 /// the previous value in a frame-local.
+///
+/// Field writes of the `ExecutionContext`, seen by the tracer.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn charge_recursive_frame(frame: *const PyFrame, saved_depth: usize, accounted: *mut PyFrame) {
     let home = recursion_home();
     let key = frame as *mut PyFrame;
@@ -390,11 +380,10 @@ pub fn charge_recursive_frame(frame: *const PyFrame, saved_depth: usize, account
 /// Write both activation slots back from the locals saved at the
 /// activation boundary (`executioncontext.py ExecutionContext.leave`).
 ///
-/// Unique look-inside leftover of the traced `execute_frame` finally.
+/// Field writes of the `ExecutionContext`, seen by the tracer.
 /// `finally_cleanups_to_returnblock` / `is_exception_tail_cleanup`
 /// replay this call on the raise edge.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn restore_recursive_frame(saved_depth: usize, accounted: *mut PyFrame) {
     recursion_state_set(recursion_home(), saved_depth, accounted);
 }
@@ -535,25 +524,6 @@ pub fn before_first_thread() {
 pub fn enter_runtime_thread() {
     if let Some(f) = THREAD_ENTRY_HOOK.get() {
         f();
-    }
-}
-
-/// Execute a newly-created frame through `PyFrame::execute_frame` using the
-/// one-word residual ABI.
-///
-/// `Function.call_args` calls the frame runner directly. This helper is that
-/// call: `execute_frame` is the looked-inside `pyframe.py execute_frame`
-/// door, so `find_all_graphs` sees rewritten `dispatch` and emits
-/// `recursive_call`. The result/exception split stays on the pending-error
-/// channel used by the other bare-`PyObjectRef` call boundaries.
-pub fn eval_current_frame_raw(frame: &mut PyFrame) -> PyObjectRef {
-    clear_call_error();
-    match frame.execute_frame(None) {
-        Ok(value) => value,
-        Err(error) => {
-            set_call_error(error);
-            PY_NULL
-        }
     }
 }
 
@@ -747,20 +717,30 @@ pub fn get_stats_snapshot() -> JitStatsSnapshotData {
     }
 }
 
-/// jd1 (`unpackiterable_driver`) merge-point hook. pyre-interpreter cannot
-/// import pyre-jit (its upper crate), so the JIT registers this at boot and the
-/// `unpackiterable_driver.jit_merge_point` marker calls through it. Mirrors the
-/// `SET_JIT_PARAM_HOOK` / `DISPATCH_OVERRIDE` inversion pattern.
-/// `greenkey` is the merge-point green; `w_iterator` and `items` are the two
-/// `reds='auto'` values the JIT walk backs its InputArgs with.
-///
-/// `warmspot.py rewrite_can_enter_jits` inserts `can_enter_jit` at the start
-/// of a portal that has none; this hook is that `maybe_enter_jit` body.
+/// What `unpackiterable_driver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum UnpackIterableJitExit {
+    /// `jitexc.py DoneWithThisFrameRef`: the portal returns the list.
+    DoneWithThisFrameRef(PyObjectRef),
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds.
+    ContinueRunningNormally {
+        greenkey: PyObjectRef,
+        w_iterator: PyObjectRef,
+        items: PyObjectRef,
+    },
+}
+
+/// jd1 (`baseobjspace.py` `unpackiterable_driver`) merge-point hook.
+/// `greenkey` is `iterator_greenkey`; `w_iterator` / `items` are the
+/// `reds='auto'` values live at the marker.
 type UnpackMergeFn = fn(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     items: PyObjectRef,
-) -> Option<Result<PyObjectRef, crate::PyError>>;
+) -> Option<Box<UnpackIterableJitExit>>;
 // `FnPtrCell` (`global_hook!`), not `OnceLock<fn>`: RPython keeps a function
 // pointer in a prebuilt global that a traced graph reads with one getfield.
 // `FnPtrCell` is that one word at offset 0 (`is_fnptrcell_get`); `OnceLock`'s
@@ -771,16 +751,18 @@ pub fn register_unpack_merge_hook(f: UnpackMergeFn) {
     UNPACK_MERGE_HOOK.set_first(f);
 }
 
-/// Called from `UnpackIterableJitDriver::jit_merge_point`. `None` until the
-/// JIT installs the hook, or when the warm state stays in the interpreter.
-/// `Some` is the portal result: the trace, compiled drain, or abort
-/// blackhole already finished the unpack (`tuple_hash_merge_point`).
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameRef` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `UnpackIterableJitDriver::jit_merge_point`.
 #[inline]
 pub fn unpack_merge_point(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     items: PyObjectRef,
-) -> Option<Result<PyObjectRef, crate::PyError>> {
+) -> Option<Box<UnpackIterableJitExit>> {
     UNPACK_MERGE_HOOK
         .get()
         .and_then(|f| f(greenkey, w_iterator, items))
@@ -935,10 +917,10 @@ pub fn genentry_resume_note_arm() {
 }
 
 /// `generator_invoke_execute_frame` finally: the frame body returned and
-/// `w_generator_set_running(..., false)` has run. `word` is the yielded ref,
-/// or the exception object when `is_err`. A no-op unless a jd2 walk armed
-/// the note.
-pub fn genentry_resume_note_finish(w_gen: PyObjectRef, is_err: bool, word: u64) {
+/// `w_generator_set_running(..., false)` has run. `w_value` is the yielded
+/// ref, or the exception object when `is_err`. A no-op unless a jd2 walk
+/// armed the note.
+pub fn genentry_resume_note_finish(w_gen: PyObjectRef, is_err: bool, w_value: PyObjectRef) {
     let ec = getexecutioncontext() as *mut crate::PyExecutionContext;
     if ec.is_null() {
         return;
@@ -948,7 +930,7 @@ pub fn genentry_resume_note_finish(w_gen: PyObjectRef, is_err: bool, word: u64) 
             return;
         }
         (*ec).set_genentry_note_gen(w_gen);
-        (*ec).set_genentry_note_word(word as PyObjectRef);
+        (*ec).set_genentry_note_word(w_value);
         (*ec).genentry_note_is_err = is_err;
         (*ec).genentry_note_finished = true;
     }
@@ -983,19 +965,35 @@ pub fn genentry_body_result_for(w_gen: PyObjectRef) -> Option<Result<PyObjectRef
     }
 }
 
-/// jd3 (`listobject.py` `_do_extend_jitdriver`) merge-point hook.
+/// What `_do_extend_jitdriver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum ListExtendJitExit {
+    /// `jitexc.py DoneWithThisFrameInt`: the portal returns `i`.
+    DoneWithThisFrameInt(i64),
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds. `strategy_type`
+    /// is not carried: the merge point reads it from `w_list` again.
+    ContinueRunningNormally {
+        greenkey: PyObjectRef,
+        w_iterator: PyObjectRef,
+        w_list: PyObjectRef,
+        i: i64,
+    },
+}
+
+/// jd4 (`listobject.py` `_do_extend_jitdriver`) merge-point hook.
 /// `strategy_type` is the `ListStrategy` discriminant (upstream
 /// `type(w_list.strategy)`); `greenkey` is `iterator_greenkey`; `w_iterator`
-/// and `w_list` are the pinned reds; `i` is the loop-carried append count;
-/// `root_base` is the pinned iterator-slot Int red.
+/// / `w_list` / `i` are the `reds='auto'` values live at the marker.
 type ListExtendMergeFn = fn(
     strategy_type: i64,
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     w_list: PyObjectRef,
     i: i64,
-    root_base: i64,
-) -> Option<Result<i64, crate::PyError>>;
+) -> Option<Box<ListExtendJitExit>>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static LIST_EXTEND_MERGE_HOOK: ListExtendMergeFn);
 
@@ -1003,8 +1001,12 @@ pub fn register_list_extend_merge_hook(f: ListExtendMergeFn) {
     LIST_EXTEND_MERGE_HOOK.set_first(f);
 }
 
-/// Called from `ListExtendJitDriver::jit_merge_point`. No-op until the JIT
-/// installs the hook.
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameInt` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `ListExtendJitDriver::jit_merge_point`.
 #[inline]
 pub fn list_extend_merge_point(
     strategy_type: i64,
@@ -1012,16 +1014,18 @@ pub fn list_extend_merge_point(
     w_iterator: PyObjectRef,
     w_list: PyObjectRef,
     i: i64,
-    root_base: i64,
-) -> Option<Result<i64, crate::PyError>> {
+) -> Option<Box<ListExtendJitExit>> {
     LIST_EXTEND_MERGE_HOOK
         .get()
-        .and_then(|f| f(strategy_type, greenkey, w_iterator, w_list, i, root_base))
+        .and_then(|f| f(strategy_type, greenkey, w_iterator, w_list, i))
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `_do_extend_jitdriver`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type ListExtendPortalRunnerFn =
-    fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<i64, crate::PyError>;
+    fn(PyObjectRef, PyObjectRef, PyObjectRef, i64) -> Result<i64, crate::PyError>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static LIST_EXTEND_PORTAL_RUNNER_HOOK: ListExtendPortalRunnerFn);
 
@@ -1037,27 +1041,45 @@ pub fn list_extend_portal_runner(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     w_list: PyObjectRef,
+    i: i64,
 ) -> Result<i64, crate::PyError> {
     match LIST_EXTEND_PORTAL_RUNNER_HOOK.get() {
-        Some(f) => f(greenkey, w_iterator, w_list),
-        None => crate::type_methods::list_extend_portal(greenkey, w_iterator, w_list),
+        Some(f) => f(greenkey, w_iterator, w_list, i),
+        None => crate::type_methods::list_extend_portal(greenkey, w_iterator, w_list, i),
     }
 }
 
-/// jd4 (`functional.py` `filter_jitdriver`) merge-point hook.
+/// What `filter_jitdriver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum FilterJitExit {
+    /// `jitexc.py DoneWithThisFrameRef`: the portal returns the matching object.
+    DoneWithThisFrameRef(PyObjectRef),
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds. All three
+    /// greens are carried: nothing recomputes them.
+    ContinueRunningNormally {
+        reverse: i64,
+        callable_greenkey: PyObjectRef,
+        greenkey: PyObjectRef,
+        w_iterable: PyObjectRef,
+        w_predicate: PyObjectRef,
+    },
+}
+
+/// jd5 (`functional.py` `filter_jitdriver`) merge-point hook.
 /// `reverse` is the Int green (0 for `filter`, 1 for `filterfalse`);
 /// `callable_greenkey` is `_try_fetch_pycode` or `type(predicate)`;
-/// `greenkey` is `iterator_greenkey`; `w_iterable` and `w_predicate` are
-/// the pinned reds; `root_base` is the pinned iterator-slot Int red.
-///
+/// `greenkey` is `iterator_greenkey`; `w_iterable` / `w_predicate` are the
+/// `reds='auto'` values live at the marker.
 type FilterMergeFn = fn(
     reverse: i64,
     callable_greenkey: PyObjectRef,
     greenkey: PyObjectRef,
     w_iterable: PyObjectRef,
     w_predicate: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<PyObjectRef, crate::PyError>>;
+) -> Option<Box<FilterJitExit>>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static FILTER_MERGE_HOOK: FilterMergeFn);
 
@@ -1065,7 +1087,12 @@ pub fn register_filter_merge_hook(f: FilterMergeFn) {
     FILTER_MERGE_HOOK.set_first(f);
 }
 
-/// Return a completed portal result, or continue the interpreted portal.
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameRef` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `FilterJitDriver::jit_merge_point`.
 #[inline]
 pub fn filter_merge_point(
     reverse: i64,
@@ -1073,8 +1100,7 @@ pub fn filter_merge_point(
     greenkey: PyObjectRef,
     w_iterable: PyObjectRef,
     w_predicate: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<PyObjectRef, crate::PyError>> {
+) -> Option<Box<FilterJitExit>> {
     FILTER_MERGE_HOOK.get().and_then(|f| {
         f(
             reverse,
@@ -1082,12 +1108,14 @@ pub fn filter_merge_point(
             greenkey,
             w_iterable,
             w_predicate,
-            root_base,
         )
     })
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `filter_jitdriver`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type FilterPortalRunnerFn = fn(
     i64,
     PyObjectRef,
@@ -1130,15 +1158,30 @@ pub fn filter_portal_runner(
     }
 }
 
+/// What `unpack_into`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum UnpackIntoJitExit {
+    /// `jitexc.py DoneWithThisFrameVoid`: the portal returns.
+    DoneWithThisFrameVoid,
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds.
+    ContinueRunningNormally {
+        pycode: PyObjectRef,
+        w_gen: PyObjectRef,
+        w_list: PyObjectRef,
+    },
+}
+
 /// jd6 (`generator.py` `unpack_into`) merge-point hook.
-/// `pycode` is the green; `w_gen` and `w_list` are the pinned reds;
-/// `root_base` is the pinned generator-slot Int red.
+/// `pycode` is the green; `w_gen` / `w_list` are the
+/// `reds='auto'` values live at the marker.
 type UnpackIntoMergeFn = fn(
     pycode: PyObjectRef,
     w_gen: PyObjectRef,
     w_list: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<(), crate::PyError>>;
+) -> Option<Box<UnpackIntoJitExit>>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static UNPACK_INTO_MERGE_HOOK: UnpackIntoMergeFn);
 
@@ -1146,20 +1189,27 @@ pub fn register_unpack_into_merge_hook(f: UnpackIntoMergeFn) {
     UNPACK_INTO_MERGE_HOOK.set_first(f);
 }
 
-/// Return a completed portal result, or continue the interpreted portal.
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameVoid` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `UnpackIntoJitDriver::jit_merge_point`.
 #[inline]
 pub fn unpack_into_merge_point(
     pycode: PyObjectRef,
     w_gen: PyObjectRef,
     w_list: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<(), crate::PyError>> {
+) -> Option<Box<UnpackIntoJitExit>> {
     UNPACK_INTO_MERGE_HOOK
         .get()
-        .and_then(|f| f(pycode, w_gen, w_list, root_base))
+        .and_then(|f| f(pycode, w_gen, w_list))
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `unpack_into`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type UnpackIntoPortalRunnerFn =
     fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<(), crate::PyError>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
@@ -1183,10 +1233,10 @@ pub fn unpack_into_w_portal_runner(
     }
 }
 
-/// `warmspot.py rewrite_jit_merge_point`: the original portal graph ends in
-/// `return portal_runner(*args)`. pyre-interpreter cannot import pyre-jit, so
-/// the JIT registers the runner at boot. Without a hook the split portal
-/// body runs directly — the no-JIT path.
+/// `warmspot.py rewrite_jit_merge_point` for `unpackiterable_driver`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type UnpackPortalRunnerFn =
     fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
@@ -1444,7 +1494,7 @@ pub fn pypyjit_portal_runner(
 
 thread_local! {
     static FORCE_PLAIN_EVAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// Last known valid execution context — for call_user_function_with_args.
+    /// Last known valid execution context — for `getexecutioncontext`.
     static LAST_EXEC_CTX: std::cell::Cell<*const crate::PyExecutionContext> =
         const { std::cell::Cell::new(std::ptr::null()) };
     /// On-demand EC from [`ensure_executioncontext`]. The guard lives until
@@ -1481,11 +1531,12 @@ pub fn set_last_exec_ctx(ctx: *const crate::PyExecutionContext) {
 /// `bh_call_fn_impl` cold path, for example) pair this with
 /// `set_last_exec_ctx` to restore the prior value on return.
 ///
-/// `dont_look_inside`: the `LAST_EXEC_CTX` thread-local `.with` read has no
-/// extractable graph (front::mir const-folds the `ThreadLocal` global to
-/// None), so the call stays a residual read via the registered fnaddr
-/// (`@dont_look_inside`, `rlib/jit.py`), the `take_call_error` twin.
-#[majit_macros::dont_look_inside]
+/// `pypy/module/thread/threadlocals.py` `raw_thread_local =
+/// rthread.ThreadLocalReference(ExecutionContext, loop_invariant=True)`;
+/// `jtransform.py rewrite_op_threadlocalref_get` gives the read
+/// `EF_LOOPINVARIANT`. The TLS read has no extractable graph
+/// (front::mir const-folds the `ThreadLocal` global to None).
+#[majit_macros::loop_invariant]
 pub fn take_last_exec_ctx() -> *const crate::PyExecutionContext {
     LAST_EXEC_CTX.with(|c| c.get())
 }
@@ -1572,7 +1623,8 @@ impl Drop for ForcePlainEvalGuard {
 /// Check if force-plain-eval mode is active.
 ///
 /// `dont_look_inside`: the `FORCE_PLAIN_EVAL` thread-local `.with` read has
-/// no extractable graph, same as `take_last_exec_ctx`.
+/// no extractable graph (front::mir const-folds the `ThreadLocal` global to
+/// None).
 #[majit_macros::dont_look_inside]
 pub fn is_force_plain_eval() -> bool {
     FORCE_PLAIN_EVAL.with(|c| c.get() > 0)
@@ -1588,415 +1640,6 @@ pub fn force_plain_eval() -> ForcePlainEvalGuard {
 /// Register the JIT call-depth bump function. Called by pyre-jit at startup.
 pub fn register_depth_bump(f: DepthBumpFn) {
     let _ = DEPTH_BUMP_OVERRIDE.set(f);
-}
-
-/// `argument.py ArgErrTooMany.getmsg` / `ArgErrTooManyMethod.getmsg`
-/// for a user-function positional overflow. Message body is
-/// `argument.rs` `format_too_many` / `format_too_many_method`.
-///
-/// `fill_user_function_args` is `_match_signature`'s positional analog;
-/// `methodcall` is the `Arguments.methodcall` field that site reads.
-#[cold]
-#[majit_macros::dont_look_inside]
-pub(crate) fn user_function_too_many_error(
-    callable: PyObjectRef,
-    code_ref: &crate::CodeObject,
-    args: &[PyObjectRef],
-    methodcall: bool,
-) -> crate::PyError {
-    let defaults = unsafe { crate::function_get_defaults(callable) };
-    let nparams = code_ref.arg_count as usize;
-    let nargs = args.len();
-    let fname = unsafe { crate::function_get_qualname(callable) };
-    let ndefaults = unsafe { crate::function::function_list_len(defaults) };
-    // Positional path: no keywords, so no keyword-only slots are filled.
-    let kwonly_given = 0;
-    // argument.py Arguments._match_signature — `self.methodcall` selects `ArgErrTooManyMethod`.
-    let body = if methodcall {
-        crate::argument::format_too_many_method(
-            nparams,
-            code_ref.varnames.first().map(|n| n.as_str()),
-            ndefaults,
-            nargs,
-            kwonly_given,
-        )
-    } else {
-        crate::argument::format_too_many(nparams, ndefaults, nargs, kwonly_given)
-    };
-    // `fname` is WTF-8: `format!` would render it through `Display`, which
-    // substitutes U+FFFD for a lone surrogate.
-    let mut msg = Wtf8Buf::new();
-    msg.push_wtf8(&fname);
-    msg.push_str("() ");
-    msg.push_str(&body);
-    crate::builtins::applevel_binding_error(callable, args, &[], crate::PyError::type_error(msg))
-}
-
-/// `argument.py ArgErrMissing.getmsg` for a user function: `params` holds the
-/// value of each parameter after the default fills, null where a required one
-/// is missing. A missing positional is reported before a missing keyword-only
-/// argument.
-///
-/// # Safety
-/// `params` and `args` must be live argument lists (`alloc_args_array`).
-#[cold]
-#[majit_macros::dont_look_inside]
-pub(crate) unsafe fn user_function_missing_error(
-    callable: PyObjectRef,
-    code_ref: &crate::CodeObject,
-    params: *mut pyre_object::FixedObjectArray,
-    args: *mut pyre_object::FixedObjectArray,
-) -> crate::PyError {
-    let nparams = code_ref.arg_count as usize;
-    let missing_in = |slots: std::ops::Range<usize>| -> Vec<&str> {
-        slots
-            .filter(|&slot| unsafe { (*params).as_slice() }[slot].is_null())
-            .map(|slot| code_ref.varnames[slot].as_str())
-            .collect()
-    };
-    let missing_positional = missing_in(0..nparams);
-    let positional = !missing_positional.is_empty();
-    let missing = if positional {
-        missing_positional
-    } else {
-        missing_in(nparams..nparams + code_ref.kwonlyarg_count as usize)
-    };
-    let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[callable, args as PyObjectRef]);
-    let fname = unsafe { crate::function_get_qualname(roots.get(base)) };
-    let err = crate::PyError::type_error(format_missing_err(&fname, &missing, positional));
-    crate::builtins::applevel_binding_error(
-        roots.get(base),
-        unsafe { (*(roots.get(base + 1) as *mut pyre_object::FixedObjectArray)).as_slice() },
-        &[],
-        err,
-    )
-}
-
-/// Fill positional defaults, kw-only defaults, and pack varargs for a
-/// user-function call.  Shared by `call_user_function`,
-/// `call_user_function_plain_with_ctx`, `call_user_function_with_args`
-/// and `function_call_args` so every positional-only entry applies the same
-/// `function.py` `_flat_pycall_defaults` + `argument.py` `_match_signature`
-/// subset (positional-only — no kwargs path). The JIT callee-frame helpers
-/// go through the same function: `createframe` stores this slice straight
-/// into locals, and a `*args` parameter is one of those locals.
-///
-/// `methodcall` is `Arguments.methodcall`: `_match_signature` reads that
-/// field at the too-many site and raises `ArgErrTooManyMethod` instead of
-/// `ArgErrTooMany`. Positional callers pass `false`; `function_call_args`
-/// passes `args.methodcall`.
-///
-/// Raises TypeError on too-many positional args (no `*args` to absorb
-/// overflow) and on missing required positional / keyword-only args after
-/// defaults application, mirroring `argument.py` `ArgErrTooMany` /
-/// `ArgErrTooManyMethod` and `argument.py` `ArgErrMissing`.
-/// `argument.py _match_signature` is `@jit.unroll_safe`.
-#[majit_macros::unroll_safe]
-pub fn fill_user_function_args(
-    callable: PyObjectRef,
-    code_ref: &crate::CodeObject,
-    args: &[PyObjectRef],
-    methodcall: bool,
-) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
-    let defaults = unsafe { crate::function_get_defaults(callable) };
-    let nparams = code_ref.arg_count as usize;
-    let nkwonly = code_ref.kwonlyarg_count as usize;
-    let nargs = args.len();
-    let has_varargs = code_ref.flags.contains(crate::CodeFlags::VARARGS);
-
-    // argument.py:235-236 — too_many_args when no *vararg to absorb.
-    // argument.py Arguments._match_signature — `self.methodcall` selects `ArgErrTooManyMethod`.
-    if nargs > nparams && !has_varargs {
-        return Err(user_function_too_many_error(
-            callable, code_ref, args, methodcall,
-        ));
-    }
-
-    // Lay out parameters as `[positional[0..nparams], kwonly[0..nkwonly]]`
-    // so the layout matches `pack_varargs`'s expectation that
-    // `args[total_params..]` is positional overflow destined for `*args`.
-    // Without this split, positional overflow would sit in kwonly slots when
-    // `has_varargs && nargs > nparams && nkwonly > 0`
-    // (`def f(a, *args, b=K): f(1, 2, 3)` would put `2` in `b`'s slot).
-    let total_params = nparams + nkwonly;
-    let n_pos_copied = nargs.min(nparams);
-    // Both fills below allocate while copied arguments and later default
-    // values hold GC references: `w_tuple_getitem` re-boxes an inline payload
-    // on a specialised defaults tuple, and the kwonly fill's colliding-key
-    // `__eq__` can run Python.  A plain `Vec<PyObjectRef>` is not a root
-    // area, so each parameter's current word lives in a shadow-stack slot
-    // named by a `Vec<usize>` of indices — `alloc_list_items_block_gc`'s contract,
-    // applied to the argument vector.  A fill publishes a new slot
-    // (`pin_root`) rather than overwriting one (`RootScope::set`).
-    let roots = pyre_object::gc_roots::push_roots();
-    // Publish the whole live set before the first forwarding query, exactly as
-    // framework.py `push_roots` writes all livevars before the allocation slow
-    // path.  `callable` supplies kwdefaults/error metadata later, `defaults`
-    // is reread for every boxed tuple item, and positional overflow is copied
-    // from `args` only after both allocating fills.
-    let header_base = roots.publish(&[callable, defaults as PyObjectRef]);
-    let args_base = roots.publish(args);
-    let extra_len = usize::from(nkwonly > 0);
-    let extra = if nkwonly > 0 {
-        // `__kwdefaults__` is published with the rest of the live set so
-        // one `normalize` forwards the whole run, including this slot.
-        let kwdefaults = unsafe { crate::function_get_kwdefaults(roots.get(header_base)) };
-        roots.publish(&[kwdefaults])
-    } else {
-        0
-    };
-    let empty_count = total_params - n_pos_copied;
-    let null_len = usize::from(empty_count > 0);
-    let null_slot = if empty_count > 0 {
-        roots.publish(&[pyre_object::PY_NULL])
-    } else {
-        0
-    };
-    let mut param_slots: Vec<usize> = Vec::with_capacity(total_params);
-    // argument.py:218-219 `for i in range(take): scope_w[...] = args_w[i]` —
-    // copied positionals keep the published `args` slot; empty parameters
-    // share one null slot until a default fill publishes a new one.
-    for i in 0..n_pos_copied {
-        param_slots.push(args_base + i);
-    }
-    for _ in n_pos_copied..total_params {
-        param_slots.push(null_slot);
-    }
-    roots.normalize(header_base, 2 + nargs + extra_len + null_len);
-
-    // Fill positional defaults for slots [n_pos_copied..nparams).
-    if n_pos_copied < nparams && !roots.get(header_base + 1).is_null() {
-        let ndefaults = unsafe {
-            crate::function::function_list_len(
-                roots.get(header_base + 1) as *mut pyre_object::FixedObjectArray
-            )
-        };
-        // `argument.py:302-315` computes `def_first = co_argcount -
-        // len(defaults_w)` in signed arithmetic and keeps `defaults_w[defnum]`
-        // for every `defnum = i - def_first` that is not negative.  A
-        // `__defaults__` longer than the parameter list makes `def_first`
-        // negative, which selects the tail of the tuple; in `usize` the
-        // subtraction wrapped instead, no slot ever matched, and the call
-        // raised a missing-argument `TypeError`.
-        let first_default = nparams as isize - ndefaults as isize;
-        for i in n_pos_copied..nparams {
-            let default_idx = i as isize - first_default;
-            if default_idx >= 0 {
-                let val = unsafe {
-                    crate::function::function_list_getitem(
-                        roots.get(header_base + 1) as *mut pyre_object::FixedObjectArray,
-                        default_idx as usize,
-                    )
-                };
-                if !val.is_null() {
-                    param_slots[i] = roots.pin_roots(&[val]);
-                }
-            }
-        }
-    }
-
-    // [3.15-spec] `Python/ceval.c initialize_locals` raises
-    // `missing_arguments` for positionals before it reads
-    // `func_kwdefaults`. Same order as `_match_signature`: skip the
-    // kwonly fill when a positional is already missing so a colliding
-    // key's `__eq__` cannot preempt that TypeError.
-    let mut missing_pos = false;
-    for i in 0..nparams {
-        if roots.get(param_slots[i]).is_null() {
-            missing_pos = true;
-            break;
-        }
-    }
-
-    // [3.15-spec] `PyDict_GetItemRef(func->func_kwdefaults, varname, &def)`
-    // (Python/ceval.c `initialize_locals`, read at v3.15.0 and v3.15.2) ↔ pypy3
-    // `space.finditem_str`.  Storage-level
-    // `getitem_str` on `resolve_dict_backing(w_kw_defs)`: a dict subclass
-    // `__getitem__` / `__missing__` is never dispatched, while an error
-    // from a colliding key's `__eq__` propagates.
-    // argument.py `_match_signature`:
-    // `w_def = self.space.finditem_str(w_kw_defs, name)`
-    if !missing_pos && nkwonly > 0 && !roots.get(extra).is_null() {
-        let backing = crate::type_methods::resolve_dict_backing(roots.get(extra));
-        let backing_slot = roots.pin_roots(&[backing]);
-        if !roots.get(backing_slot).is_null() {
-            for ki in 0..nkwonly {
-                let slot = nparams + ki;
-                if !roots.get(param_slots[slot]).is_null() {
-                    continue;
-                }
-                match unsafe {
-                    pyre_object::dictmultiobject::w_dict_getitem_str_checked(
-                        roots.get(backing_slot),
-                        code_ref.varnames[slot].as_str(),
-                    )
-                } {
-                    Ok(Some(val)) => {
-                        param_slots[slot] = roots.pin_roots(&[val]);
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        return Err(crate::baseobjspace::take_pending_hash_error());
-                    }
-                }
-            }
-        }
-    }
-
-    // argument.py:302-338 — missing-required after defaults fill.
-    let mut missing = false;
-    for i in 0..total_params {
-        if roots.get(param_slots[i]).is_null() {
-            missing = true;
-            break;
-        }
-    }
-    if missing {
-        let live = crate::argument::alloc_args_array(nargs)?;
-        let live = roots.pin_root(live as PyObjectRef) as *mut pyre_object::FixedObjectArray;
-        for i in 0..nargs {
-            unsafe { (*live).set_ref(i, roots.get(args_base + i)) }
-        }
-        let params = crate::argument::alloc_args_array(total_params)?;
-        let params = roots.pin_root(params as PyObjectRef) as *mut pyre_object::FixedObjectArray;
-        for i in 0..total_params {
-            unsafe { (*params).set_ref(i, roots.get(param_slots[i])) }
-        }
-        return Err(unsafe {
-            user_function_missing_error(roots.get(header_base), code_ref, params, live)
-        });
-    }
-
-    // Append positional overflow AFTER kwonly slots so `pack_varargs` sees
-    // `args[total_params..]` as the `*args` source.  argument.py:230
-    // `starargs_w = args_w[args_left:]` — the one place RPython slices; here
-    // spelled as the element-by-element store (`args[i]`, an ArrayRead) the
-    // rtyper lowers, rather than the `&args[nparams..]` range-slice
-    // (`core::slice::index`, no graph lowering).
-    // The slots are what the fills above wrote and what a collection during
-    // them rewrote.
-    let overflow = if has_varargs && nargs > nparams {
-        nargs - nparams
-    } else {
-        0
-    };
-    let arr = crate::argument::alloc_args_array(total_params + overflow)?;
-    let arr = roots.pin_root(arr as PyObjectRef) as *mut pyre_object::FixedObjectArray;
-    for i in 0..total_params {
-        unsafe { (*arr).set_ref(i, roots.get(param_slots[i])) }
-    }
-    if overflow > 0 {
-        for i in 0..overflow {
-            unsafe { (*arr).set_ref(total_params + i, roots.get(args_base + nparams + i)) }
-        }
-    }
-
-    let packed = pack_varargs(code_ref, arr)?;
-    Ok(roots.pin_root(packed as PyObjectRef) as *mut pyre_object::FixedObjectArray)
-}
-
-/// `argument.py:534-552` ArgErrMissing.getmsg parity.
-///
-/// `fname` is the function's `__qualname__`, which may carry a lone surrogate,
-/// and the message becomes the TypeError's `args[0]` -- so the whole line is
-/// assembled as WTF-8 rather than through a `String`.
-/// Residual: `String::push_str` is not a registered graph (`call_args`
-/// looks inside `fill_user_function_args`).
-#[majit_macros::dont_look_inside]
-fn format_missing_err(fname: &Wtf8, missing: &[&str], positional: bool) -> Wtf8Buf {
-    let mut arguments_str = String::new();
-    // `range(len)` not `enumerate`: `slice::iter::Iter::enumerate` is
-    // not a registered graph (`fill_user_function_args` → `call_args`).
-    for i in 0..missing.len() {
-        let arg = missing[i];
-        if i == 0 {
-            // no separator
-        } else if i == missing.len() - 1 {
-            if missing.len() == 2 {
-                arguments_str.push_str(" and ");
-            } else {
-                arguments_str.push_str(", and ");
-            }
-        } else {
-            arguments_str.push_str(", ");
-        }
-        arguments_str.push('\'');
-        arguments_str.push_str(arg);
-        arguments_str.push('\'');
-    }
-    let mut msg = Wtf8Buf::new();
-    msg.push_wtf8(fname);
-    msg.push_str(&format!(
-        "() missing {} required {} argument{}: {arguments_str}",
-        missing.len(),
-        if positional {
-            "positional"
-        } else {
-            "keyword-only"
-        },
-        if missing.len() != 1 { "s" } else { "" },
-    ));
-    msg
-}
-
-/// `argument.py:620-626` ArgErrUnknownKwds.getmsg parity.
-fn format_unknown_kwds_err(fname: &Wtf8, unmatched: &[Wtf8Buf]) -> Wtf8Buf {
-    let mut msg = Wtf8Buf::new();
-    msg.push_wtf8(fname);
-    if unmatched.len() == 1 {
-        // `argument.py:616` keys this off the keyword's own storage, so a name
-        // with a lone surrogate reaches `e.args[0]` as itself.
-        msg.push_str("() got an unexpected keyword argument '");
-        msg.push_wtf8(&unmatched[0]);
-        msg.push_str("'");
-    } else {
-        msg.push_str(&format!(
-            "() got {} unexpected keyword arguments",
-            unmatched.len()
-        ));
-    }
-    msg
-}
-
-#[cold]
-#[majit_macros::dont_look_inside]
-fn raise_if_posonly_kwds(posonly_kwds: &[String], fname: &Wtf8) -> Result<(), PyError> {
-    if posonly_kwds.is_empty() {
-        return Ok(());
-    }
-    let mut msg = Wtf8Buf::new();
-    msg.push_wtf8(fname);
-    msg.push_str(&format!(
-        "() got some positional-only arguments passed as keyword arguments: '{}'",
-        posonly_kwds.join(", ")
-    ));
-    Err(crate::PyError::type_error(msg))
-}
-
-/// Cold `Arguments.parse_obj` keyword-error formatter.
-///
-/// PyPy keeps `oefmt` lazy: the accepted-call trace retains the keyword
-/// matching guards but does not trace construction of an error string.  Keep
-/// pyre's eager `PyError` representation behind the same residual boundary,
-/// as the generated gateway arity helpers above do.  The helper returns the
-/// caller's exact result carrier so the rejected branch can tail-return it.
-#[cold]
-#[majit_macros::dont_look_inside]
-fn builtin_keyword_failure(
-    fname: &str,
-    unmatched: &[Wtf8Buf],
-    takes_no_keywords: bool,
-) -> Result<Vec<PyObjectRef>, PyError> {
-    let msg = if takes_no_keywords {
-        let mut msg = Wtf8Buf::new();
-        msg.push_str(fname);
-        msg.push_str("() takes no keyword arguments");
-        msg
-    } else {
-        format_unknown_kwds_err(Wtf8::new(fname), unmatched)
-    };
-    Err(PyError::type_error(msg))
 }
 
 /// `pycode.py PyCode.funcrun`: `space.createframe(self, func.w_func_globals,
@@ -2033,107 +1676,42 @@ fn make_user_call_frame(
     Ok(frame)
 }
 
-/// PyPy `Function.funccall` prepares arguments and allocates the callee frame
-/// before entering `PyFrame.execute_frame`.  Keep that preparation in its own
-/// native graph as well: none of its argument-matching or frame-construction
-/// temporaries are live while the recursive evaluator runs.
-#[inline(never)]
+/// `pycode.py PyCode.funcrun` up to `frame.run`: `space.createframe`, then
+/// `args.parse_into_scope` into the new frame.
+///
+/// For the blackhole's recursive portal call, which runs the frame through
+/// the portal runner itself. Every other call uses [`funcrun`].
 pub fn prepare_user_call(
     execution_context: *const crate::PyExecutionContext,
-    mut callable: PyObjectRef,
+    callable: PyObjectRef,
     args: &[PyObjectRef],
-    methodcall: bool,
 ) -> Result<crate::pyframe::FrameBox, crate::PyError> {
-    let mut w_code = unsafe { crate::getcode(callable) };
-    let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
-    let code_ref = unsafe { &*func_code };
-    let mut final_args = pyre_object::with_roots!(callable, w_code => fill_user_function_args(callable, code_ref, args, methodcall))?
-        as PyObjectRef;
-    let func_frame = pyre_object::with_roots!(callable, final_args => make_user_call_frame(w_code, callable, unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() }, execution_context))?;
-    Ok(func_frame)
-}
-
-fn run_prepared_user_frame(
-    frame: &PyFrame,
-    mut callable: PyObjectRef,
-    args: &[PyObjectRef],
-) -> PyResult {
-    let _ = frame;
-    let mut func_frame = pyre_object::with_roots!(callable => prepare_user_call(getexecutioncontext(), callable, args, false))?;
-    // `pyframe.py PyFrame.run`.
-    if func_frame._is_generator_or_coroutine() {
-        return frame_into_generator_for_function(func_frame, callable);
-    }
-    func_frame.fix_array_ptrs();
-    // The caller is the executing frame: `FrameAnchor` and the
-    // execution-context chain already root it, and
-    // `pyframe_object_custom_trace` visits `locals_cells_stack_w`.
-    // The callee is a `FrameBox` (`owner_root`) until `run` links it;
-    // pin the frame object (`shadowstack.py` `push_roots`).
-    let _callee_locals_root = crate::pyframe::FrameLocalsRoot::new(func_frame.as_mut_ptr());
-    func_frame.run()
-}
-
-/// [`call_user_function`] with the execution context in place of the caller
-/// frame — the `function.py Function.call_args(self, args)` shape, which
-/// upstream reaches with no frame at all.
-///
-/// Also the residual-call sibling of [`call_user_function_plain`].
-///
-/// `blackhole.py bhimpl_residual_call_r_i` is `cpu.bh_call_i(func, ...)`
-/// — it invokes the *translated function*, and when that function's graph
-/// reaches a `jit_merge_point` (`execute_frame` does) the JIT is entered
-/// normally. "Opaque to the trace" does not mean "the JIT is off inside":
-/// upstream has no flag that disables it for the extent of a residual call.
-/// `bhimpl_recursive_call_*` (`blackhole.py`) is not the only way
-/// to reach the portal — it is the path the codewriter emits when the callee
-/// is *statically* the portal graph.
-///
-/// Re-entrant tracing is prevented where upstream prevents it, on the green
-/// key: `warmstate.py` skips a hot back-edge while `JC_TRACING` is
-/// set, which pyre mirrors with the `driver.is_tracing()` guard in
-/// `maybe_compile_and_run`.
-///
-/// The execution context is passed in rather than read off a caller frame:
-/// `bhimpl_residual_call_r_r` (`blackhole.py`) is
-/// `cpu.bh_call_r(func, None, args_r, ...)`, carrying no frame operand, and
-/// the callee frame takes its context from the space
-/// (`space.getexecutioncontext()`).  A residual helper that resolved the
-/// caller frame instead would have to read `topframeref`, and
-/// `gettopframe_raw` is `force_vref`: forcing a vref that carries
-/// `TOKEN_TRACING_RESCALL` across a residual clears the token, which
-/// `tracing_after_residual_call` reads back as "the callee escaped this
-/// frame" (`virtualref.py`).  The recorded escape then materializes
-/// the caller frame on every execution of the compiled trace.
-///
-/// The caller-side `FrameLocalsRoot` is skipped for the same reason it is in
-/// [`call_user_function_plain_with_ctx`] — no caller `PyFrame` is available.
-/// The callee frame object is still pinned so `pyframe_object_custom_trace`
-/// can visit `locals_cells_stack_w`.
-pub fn call_user_function_with_ctx(
-    execution_context: *const crate::PyExecutionContext,
-    mut callable: PyObjectRef,
-    args: &[PyObjectRef],
-    methodcall: bool,
-) -> PyResult {
-    let mut func_frame = pyre_object::with_roots!(callable => prepare_user_call(execution_context, callable, args, methodcall))?;
-    // `pyframe.py PyFrame.run`.
-    if func_frame._is_generator_or_coroutine() {
-        return frame_into_generator_for_function(func_frame, callable);
-    }
-    func_frame.fix_array_ptrs();
-    let _callee_locals_root = crate::pyframe::FrameLocalsRoot::new(func_frame.as_mut_ptr());
-    let result = eval_current_frame_raw(&mut func_frame);
-    if result.is_null() {
-        Err(take_call_error().unwrap_or_else(|| crate::PyError::value_error("call failed")))
-    } else {
-        Ok(result)
-    }
+    let args = crate::argument::Arguments::positional_only(args)?;
+    let roots = pyre_object::gc_roots::push_roots();
+    let w_code = unsafe { crate::getcode(callable) };
+    let base = roots.publish(&[callable, w_code, args.arguments_w as PyObjectRef]);
+    roots.normalize(base, 3);
+    let mut frame =
+        make_user_call_frame(roots.get(base + 1), roots.get(base), &[], execution_context)?;
+    let func = roots.get(base);
+    let signature = unsafe { &*crate::w_code_signature(roots.get(base + 1)) };
+    let args = crate::argument::Arguments {
+        arguments_w: roots.get(base + 2) as *mut pyre_object::FixedObjectArray,
+        ..args
+    };
+    parse_into_fresh_frame(
+        &args,
+        func,
+        PY_NULL,
+        &mut frame,
+        signature,
+        unsafe { crate::function_get_defaults(func) },
+        w_kw_defs(func),
+    )?;
+    Ok(frame)
 }
 
 /// `function.py Function.call_args` — `self.getcode().funcrun(self, args)`.
-/// Keywords bind through the shared keyword path (`_match_signature` with
-/// keywords); positional-only calls keep `fill_user_function_args`.
 pub fn function_call_args(func: PyObjectRef, args: &crate::argument::Arguments) -> PyResult {
     let jit_few_keywords = args.jit_few_keywords;
     let methodcall = args.methodcall;
@@ -2155,21 +1733,21 @@ pub fn function_call_args(func: PyObjectRef, args: &crate::argument::Arguments) 
         jit_few_keywords,
         methodcall,
     };
-    if crate::argument::arguments_keyword_count(&args) > 0 {
-        return args.call_function_with_kwargs(pyre_object::gc_roots::shadow_stack_get(func_slot));
-    }
     let func = pyre_object::gc_roots::shadow_stack_get(func_slot);
     let code = unsafe { crate::getcode(func) };
-    if unsafe { crate::gateway::is_builtin_code(code as PyObjectRef) } {
-        return call_function_impl_result(func, args.args_slice());
+    if !unsafe { crate::gateway::is_builtin_code(code as PyObjectRef) } {
+        return funcrun(func, &args);
     }
-    call_user_function_with_ctx(getexecutioncontext(), func, args.args_slice(), methodcall)
+    if crate::argument::arguments_keyword_count(&args) > 0 {
+        return args.call_function_with_kwargs(func);
+    }
+    call_function_impl_result(func, args.args_slice())
 }
 
 /// Call a user function whose scope is already bound.
 ///
 /// `pycode.py PyCode.funcrun` binds with `argument.py Arguments.parse_into_scope`
-/// and then runs the frame. Skips defaults-fill and pack_varargs. `w_code` is
+/// and then runs the frame. The binding is not repeated. `w_code` is
 /// the code the frame was created with: binding can run Python code that
 /// assigns `callable.__code__`.
 pub fn call_user_function_resolved(
@@ -2381,21 +1959,6 @@ pub fn call_builtin_code_positional(callable: PyObjectRef, args: &[PyObjectRef])
     }
 }
 
-/// Leaf execution mode for a user-function call reached through
-/// [`call_callable_with_mode`].
-///
-/// `Jit` routes through the injected JIT-aware eval override
-/// (`call_user_function`); `Plain` routes through the interpreter-only
-/// eval (`call_user_function_plain`).  The callable-kind dispatch
-/// (method / type / staticmethod / classmethod / instance-`__call__`) is
-/// identical for both — only the leaf executor differs — so the two entry
-/// points share one body instead of a stripped-down copy.
-#[derive(Clone, Copy, PartialEq, Eq, majit_macros::FieldlessEnumArg)]
-enum CallMode {
-    Jit,
-    Plain,
-}
-
 /// `baseobjspace.py call_valuestack(w_func, nargs, frame, …)` — the CALL
 /// opcode's dispatcher, and one of the four the bytecode hands a frame to.
 /// The frame rides down to the Function/builtin leaf, where it settles the
@@ -2411,13 +1974,7 @@ enum CallMode {
 pub fn call_callable(frame: &mut PyFrame, callable: PyObjectRef, args: &[PyObjectRef]) -> PyResult {
     let profile_frame = frame as *mut PyFrame;
     let execution_context = getexecutioncontext();
-    call_callable_with_mode(
-        execution_context,
-        callable,
-        args,
-        CallMode::Jit,
-        profile_frame,
-    )
+    call_callable_with_mode(execution_context, callable, args, profile_frame)
 }
 
 /// `space.call_args(w_func, args)` reached from a frame — a dispatch the
@@ -2444,13 +2001,7 @@ pub fn call_callable_in_ctx(
     callable: PyObjectRef,
     args: &[PyObjectRef],
 ) -> PyResult {
-    call_callable_with_mode(
-        execution_context,
-        callable,
-        args,
-        CallMode::Jit,
-        std::ptr::null_mut(),
-    )
+    call_callable_with_mode(execution_context, callable, args, std::ptr::null_mut())
 }
 
 /// The caller frame the C-level profile arm needs, or null when no profiler is
@@ -2497,7 +2048,6 @@ fn call_function_carrier_with_mode(
     execution_context: *const crate::PyExecutionContext,
     callable: PyObjectRef,
     args: &[PyObjectRef],
-    mode: CallMode,
     profile_frame: *mut PyFrame,
 ) -> PyResult {
     match classify_callable(callable)? {
@@ -2531,10 +2081,7 @@ fn call_function_carrier_with_mode(
             }
             call_builtin_code_positional(callable, args)
         }
-        CallableKind::User => match mode {
-            CallMode::Jit => call_user_function_with_ctx(execution_context, callable, args, false),
-            CallMode::Plain => call_user_function_plain_with_ctx(execution_context, callable, args),
-        },
+        CallableKind::User => crate::function::funccall_result(callable, args),
     }
 }
 
@@ -2691,7 +2238,6 @@ fn call_function_ex_impl(
         execution_context,
         callable(),
         unsafe { (*args_arr).as_slice() },
-        CallMode::Jit,
         profile_anchor.live(),
     )
 }
@@ -2860,6 +2406,50 @@ pub fn funcrun_except_arg_err(func: PyObjectRef, mut err: crate::PyError) -> cra
     crate::argument::parse_into_scope_except_arg_err(&fnname, err)
 }
 
+/// [`funcrun_except_arg_err`], then the wording of the app-level functions
+/// that stand for a builtin ([`crate::builtins::applevel_binding_error`]).
+/// An error of user code that ran during the match passes unchanged.
+#[cold]
+#[majit_macros::dont_look_inside]
+fn funcrun_binding_error(
+    func: PyObjectRef,
+    arguments_w: *mut pyre_object::FixedObjectArray,
+    keyword_names_w: *mut pyre_object::FixedObjectArray,
+    err: &crate::PyError,
+) -> crate::PyError {
+    let is_arg_err = err.arg_err != crate::error::ArgErrClass::NotArgErr;
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.publish(&[
+        func,
+        arguments_w as PyObjectRef,
+        keyword_names_w as PyObjectRef,
+    ]);
+    let mut err = err.clone();
+    let err_slot = err.pin(&roots);
+    roots.normalize(base, 3);
+    err.reload(&roots, err_slot);
+    let err = funcrun_except_arg_err(roots.get(base), err);
+    if !is_arg_err {
+        return err;
+    }
+    let keyword_names_w = roots.get(base + 2) as *mut pyre_object::FixedObjectArray;
+    let kw_names: Vec<Wtf8Buf> = if keyword_names_w.is_null() {
+        Vec::new()
+    } else {
+        unsafe { (*keyword_names_w).as_slice() }
+            .iter()
+            .map(|&w_name| keyword_name_text(w_name))
+            .collect()
+    };
+    let arguments_w = roots.get(base + 1) as *mut pyre_object::FixedObjectArray;
+    crate::builtins::applevel_binding_error(
+        roots.get(base),
+        unsafe { (*arguments_w).as_slice() },
+        &kw_names,
+        err,
+    )
+}
+
 /// `pycode.py PyCode.funcrun` writes `parse_into_scope` into
 /// `fresh_frame.locals_cells_stack_w`:
 ///
@@ -2929,9 +2519,13 @@ fn parse_into_fresh_frame(
         pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
         0,
     ) {
-        return Err(funcrun_except_arg_err(
+        return Err(funcrun_binding_error(
             pyre_object::gc_roots::shadow_stack_get(func_slot),
-            err,
+            pyre_object::gc_roots::shadow_stack_get(args_gc_slot)
+                as *mut pyre_object::FixedObjectArray,
+            pyre_object::gc_roots::shadow_stack_get(args_gc_slot + 1)
+                as *mut pyre_object::FixedObjectArray,
+            &err,
         ));
     }
     let frame =
@@ -2941,6 +2535,17 @@ fn parse_into_fresh_frame(
     );
     fresh_frame.init_cells();
     Ok(())
+}
+
+/// `func.w_kw_defs` as `Arguments.match_signature` takes it: null for none.
+#[inline]
+fn w_kw_defs(func: PyObjectRef) -> PyObjectRef {
+    let w_kw_defs = unsafe { crate::function_get_kwdefaults(func) };
+    if w_kw_defs.is_null() || unsafe { pyre_object::is_none(w_kw_defs) } {
+        PY_NULL
+    } else {
+        w_kw_defs
+    }
 }
 
 /// `pycode.py PyCode.funcrun` — `createframe` then
@@ -2984,20 +2589,6 @@ pub(crate) fn funcrun_obj(
     let globals_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(globals);
 
-    let func_now = pyre_object::gc_roots::shadow_stack_get(func_slot);
-    let defs_obj = unsafe { crate::function_get_defaults(func_now) };
-    let defs_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(defs_obj as PyObjectRef);
-    let func_now = pyre_object::gc_roots::shadow_stack_get(func_slot);
-    let kw_defs_obj = unsafe { crate::function_get_kwdefaults(func_now) };
-    let kw_defs_obj = if kw_defs_obj.is_null() || unsafe { pyre_object::is_none(kw_defs_obj) } {
-        PY_NULL
-    } else {
-        kw_defs_obj
-    };
-    let kw_defs_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(kw_defs_obj);
-
     let execution_context = getexecutioncontext();
     let mut frame = crate::pyframe::createframe_obj(
         pyre_object::gc_roots::shadow_stack_get(code_slot) as *const (),
@@ -3023,41 +2614,24 @@ pub(crate) fn funcrun_obj(
     // `pycode.py PyCode.funcrun` — `fresh_frame = jit.hint(frame,
     // access_directly=True, fresh_virtualizable=True)` then
     // `args.parse_into_scope(..., fresh_frame.locals_cells_stack_w, ...)`.
+    // `func.defs_w` and `func.w_kw_defs` are read after `createframe`.
+    let func_now = pyre_object::gc_roots::shadow_stack_get(func_slot);
     parse_into_fresh_frame(
         &parsed,
-        pyre_object::gc_roots::shadow_stack_get(func_slot),
+        func_now,
         pyre_object::gc_roots::shadow_stack_get(first_slot),
         &mut *frame,
         signature,
-        pyre_object::gc_roots::shadow_stack_get(defs_slot) as *mut pyre_object::FixedObjectArray,
-        pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
+        unsafe { crate::function_get_defaults(func_now) },
+        w_kw_defs(func_now),
     )?;
-    let code_ptr = unsafe {
-        crate::w_code_get_ptr(pyre_object::gc_roots::shadow_stack_get(code_slot))
-            as *const crate::CodeObject
-    };
-    if !code_ptr.is_null()
-        && crate::pyframe::code_flags_make_generator(unsafe { (*code_ptr).flags })
-    {
-        return frame_into_generator_for_function(
-            frame,
-            pyre_object::gc_roots::shadow_stack_get(func_slot),
-        );
-    }
     frame.fix_array_ptrs();
-    let _callee_locals_root = crate::pyframe::FrameLocalsRoot::new(frame.as_mut_ptr());
-    // `pycode.py PyCode.funcrun` ends in `frame.run()`. The registered eval
-    // hook is a stored function pointer (`get_eval_fn`); the adapter lowers
-    // that IndirectCall to `simple_call` of the pointer, matching
-    // `PtrRepr.rtype_simple_call`.
-    let result = eval_current_frame_raw(&mut frame);
-    if result.is_null() {
-        match take_call_error() {
-            Some(err) => Err(err),
-            None => Err(crate::PyError::value_error("call failed")),
-        }
+    // `frame.run(func.name, func.qualname)`.
+    let mut func = pyre_object::gc_roots::shadow_stack_get(func_slot);
+    if frame._is_generator_or_coroutine() {
+        frame_into_generator_for_function(frame, func)
     } else {
-        Ok(result)
+        pyre_object::with_roots!(func => frame.run())
     }
 }
 
@@ -3352,20 +2926,13 @@ fn call_callable_with_mode(
     execution_context: *const crate::PyExecutionContext,
     callable: PyObjectRef,
     args: &[PyObjectRef],
-    mode: CallMode,
     profile_frame: *mut PyFrame,
 ) -> PyResult {
     // baseobjspace.py `call_valuestack`: Function is the primary
     // speedhack and calls `funccall_valuestack` directly.  Do not retain the
     // generic descriptor/type dispatcher across every Python frame.
     if unsafe { crate::is_function_carrier(callable) } {
-        return call_function_carrier_with_mode(
-            execution_context,
-            callable,
-            args,
-            mode,
-            profile_frame,
-        );
+        return call_function_carrier_with_mode(execution_context, callable, args, profile_frame);
     }
     if unsafe { pyre_object::is_method(callable) } {
         let func = unsafe { pyre_object::w_method_get_func(callable) };
@@ -3394,11 +2961,10 @@ fn call_callable_with_mode(
                 execution_context,
                 func,
                 &call_args,
-                mode,
                 profile_frame,
             );
         }
-        return call_callable_with_mode(execution_context, func, &call_args, mode, profile_frame);
+        return call_callable_with_mode(execution_context, func, &call_args, profile_frame);
     }
     // One-arg type call (`ValueError("v")`) is a word residual so the
     // exception-bridge walk can construct the instance instead of
@@ -3419,35 +2985,28 @@ fn call_callable_with_mode(
         }
         return Ok(value);
     }
-    call_non_function_callable_with_mode(execution_context, callable, args, mode, profile_frame)
+    call_non_function_callable_with_mode(execution_context, callable, args, profile_frame)
 }
 
 /// Residual ABI of leftover `call_non_function_callable_with_mode`
 /// (`baseobjspace.py call_function` non-Function/Method arm). Unique
 /// look-inside of CALL residualizes the `dont_look_inside` helper as
-/// `rrrir>r` (`execution_context`, `callable`, `args_w` GcArray, `CallMode`
-/// discriminant, `profile_frame`). `&[PyObjectRef]` is one length-prefixed
+/// `rrrr>r` (`execution_context`, `callable`, `args_w` GcArray,
+/// `profile_frame`). `&[PyObjectRef]` is one length-prefixed
 /// object-array word (`object_gcarray_slice`).
 #[inline(never)]
 pub extern "C" fn call_non_function_callable_with_mode_jit_abi(
     execution_context: i64,
     callable: i64,
     args: i64,
-    mode: i64,
     profile_frame: i64,
 ) -> i64 {
     majit_ir::icf_identity!("call::call_non_function_callable_with_mode_jit_abi");
-    let mode = if mode == 0 {
-        CallMode::Jit
-    } else {
-        CallMode::Plain
-    };
     let args = unsafe { majit_ir::helper_fnaddr::object_gcarray_slice::<PyObjectRef>(args) };
     match call_non_function_callable_with_mode(
         execution_context as usize as *const crate::PyExecutionContext,
         callable as usize as PyObjectRef,
         args,
-        mode,
         profile_frame as usize as *mut PyFrame,
     ) {
         Ok(value) => value as i64,
@@ -3516,7 +3075,7 @@ pub fn call_type_one_arg(
     w_type: PyObjectRef,
     w_arg: PyObjectRef,
 ) -> PyObjectRef {
-    match type_descr_call_with_mode(execution_context, w_type, &[w_arg], CallMode::Plain) {
+    match type_descr_call_with_mode(execution_context, w_type, &[w_arg]) {
         Ok(value) => value,
         Err(err) => {
             set_call_error(err);
@@ -3526,12 +3085,11 @@ pub fn call_type_one_arg(
 }
 
 #[inline(never)]
-#[majit_macros::dont_look_inside(word_enums(CallMode))]
+#[majit_macros::dont_look_inside]
 fn call_non_function_callable_with_mode(
     execution_context: *const crate::PyExecutionContext,
     callable: PyObjectRef,
     args: &[PyObjectRef],
-    mode: CallMode,
     profile_frame: *mut PyFrame,
 ) -> PyResult {
     // `call_args_and_c_profile` keeps `frame` across `c_call_trace` /
@@ -3571,7 +3129,6 @@ fn call_non_function_callable_with_mode(
                 execution_context,
                 bound,
                 &reloaded_args(),
-                mode,
                 std::ptr::null_mut(),
             );
         }
@@ -3579,7 +3136,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             pyre_object::gc_roots::shadow_stack_get(callable_slot),
             &reloaded_args(),
-            mode,
         );
     }
 
@@ -3591,7 +3147,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             func,
             &reloaded_args(),
-            mode,
             std::ptr::null_mut(),
         );
     }
@@ -3600,7 +3155,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             bound,
             &reloaded_args(),
-            mode,
             std::ptr::null_mut(),
         );
     }
@@ -3611,7 +3165,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             bound,
             &reloaded_args(),
-            mode,
             std::ptr::null_mut(),
         );
     }
@@ -3635,7 +3188,6 @@ fn call_non_function_callable_with_mode(
                 execution_context,
                 call_fn,
                 &call_args,
-                mode,
                 std::ptr::null_mut(),
             );
         }
@@ -3649,7 +3201,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             call_fn,
             &current_args,
-            mode,
             std::ptr::null_mut(),
         );
     }
@@ -3664,7 +3215,6 @@ fn call_non_function_callable_with_mode(
             execution_context,
             origin,
             &reloaded_args(),
-            mode,
             std::ptr::null_mut(),
         )?;
         let result_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -3680,100 +3230,20 @@ fn call_non_function_callable_with_mode(
         execution_context,
         callable,
         &reloaded_args(),
-        mode,
         profile_anchor.live(),
     )
 }
 
-pub fn call_user_function(
-    frame: &PyFrame,
-    callable: PyObjectRef,
-    args: &[PyObjectRef],
-) -> PyResult {
-    run_prepared_user_frame(frame, callable, args)
-}
-
-/// Residual sibling of [`call_user_function`]. Both go through
-/// `PyFrame.run` (`pycode.py funcrun`); `force_plain_eval` is what keeps a
-/// blackhole residual off compiled entry (`warmspot.py ll_portal_runner`
-/// still sees `dispatch`).
-pub fn call_user_function_plain(
-    frame: &PyFrame,
-    callable: PyObjectRef,
-    args: &[PyObjectRef],
-) -> PyResult {
-    run_prepared_user_frame(frame, callable, args)
-}
-
-/// Call a user function with an explicit execution context pointer.
-/// Used by MIFrame Box tracking when concrete_frame is unavailable.
-///
-/// Mirrors `call_user_function`'s arg-fill + generator dispatch
-/// so MIFrame Box tracking sees the same result as a concrete-frame call
-/// for callees with positional defaults, kw-only defaults, varargs, or
-/// the GENERATOR/COROUTINE flags.  The caller-side `FrameLocalsRoot` is
-/// skipped because no caller `PyFrame` is available; the callee frame
-/// object is still pinned so `pyframe_object_custom_trace` can visit
-/// `locals_cells_stack_w` during eval.
-pub fn call_user_function_plain_with_ctx(
-    execution_context: *const crate::PyExecutionContext,
-    mut callable: PyObjectRef,
-    args: &[PyObjectRef],
-) -> PyResult {
-    let mut w_code = unsafe { crate::getcode(callable) };
-    let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
-    let code_ref = unsafe { &*func_code };
-    let mut final_args = pyre_object::with_roots!(callable, w_code => fill_user_function_args(callable, code_ref, args, false))?
-        as PyObjectRef;
-
-    if crate::pyframe::code_flags_make_generator(code_ref.flags) {
-        let gen_frame = pyre_object::with_roots!(callable, final_args => make_user_call_frame(
-            w_code,
-            callable,
-            unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
-            execution_context,
-        ))?;
-        return frame_into_generator_for_function(gen_frame, callable);
-    }
-
-    let mut func_frame = pyre_object::with_roots!(final_args => make_user_call_frame(
-        w_code,
-        callable,
-        unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
-        execution_context,
-    ))?;
-    func_frame.fix_array_ptrs();
-    let _callee_locals_root = crate::pyframe::FrameLocalsRoot::new(func_frame.as_mut_ptr());
-    func_frame.run()
-}
-
-/// Explicit residual-call protocol used by JIT inline framestack concrete
-/// execution.
-///
-/// Residual calls reached from inline execution are opaque slow paths. They
-/// must not accidentally reuse the generic JIT-aware `call_user_function()`
-/// entry, because that can re-enter portal state that belongs to the outer
-/// trace instead of the active inline framestack — hence `CallMode::Plain`,
-/// which keeps every user-function leaf (including `__new__`/`__init__`
-/// reached through type construction) on the interpreter-only eval. The
-/// callable-kind dispatch is otherwise identical to `call_callable`, so both
-/// share `call_callable_with_mode` rather than maintaining a divergent copy.
+/// Call `callable` with positional `args` on `frame`. `pyre-jit-trace`
+/// `state.rs` calls this from inline residual execution.
 pub fn call_callable_inline_residual(
     frame: &mut PyFrame,
     callable: PyObjectRef,
     args: &[PyObjectRef],
 ) -> PyResult {
-    let profile_frame = frame as *mut PyFrame;
-    let execution_context = getexecutioncontext();
     // Inline residual caller: a nursery `PyFrame` already rooted by
     // `FrameAnchor` / `FrameRoot`. Its trace visits the locals array.
-    call_callable_with_mode(
-        execution_context,
-        callable,
-        args,
-        CallMode::Plain,
-        profile_frame,
-    )
+    call_callable(frame, callable, args)
 }
 
 // ── __build_class__ implementation ───────────────────────────────────
@@ -3796,29 +3266,6 @@ fn keyword_name_utf8(text: &Wtf8) -> Option<&str> {
     } else {
         None
     }
-}
-
-/// `space.setitem` for one pair `_collect_keyword_args` writes into `**kwargs`.
-///
-/// `w_dict_store_checked` returns a raising `__hash__` or `__eq__`. The key is
-/// the wrapped keyword name, so the failure is `take_pending_dict_key_error`.
-unsafe fn store_collected_keyword(
-    dict: PyObjectRef,
-    key: PyObjectRef,
-    value: PyObjectRef,
-) -> Result<(), crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[dict, key, value]);
-    pyre_object::w_dict_store_checked(
-        pyre_object::gc_roots::shadow_stack_get(base),
-        pyre_object::gc_roots::shadow_stack_get(base + 1),
-        pyre_object::gc_roots::shadow_stack_get(base + 2),
-    )
-    .map_err(|_| {
-        crate::baseobjspace::take_pending_dict_key_error(pyre_object::gc_roots::shadow_stack_get(
-            base + 1,
-        ))
-    })
 }
 
 /// The items of a rooted `FixedObjectArray`; none for a null one.
@@ -4609,337 +4056,12 @@ pub fn call_with_kwargs_in_ctx_impl(
             return call_callable_in_ctx(execution_context, current_callable(), &pos);
         }
 
-        // For user functions: resolve kwargs to parameter slots
-        {
-            // Live to the frame construction below: the defaults lookup can run
-            // a key's `__eq__`, and `w_tuple_new` / `store_collected_keyword`
-            // allocate.
-            let w_code_slot = pyre_object::gc_roots::shadow_stack_len();
-            let w_code = pyre_object::gc_roots::pin_root(unsafe {
-                crate::getcode(current_callable()) as PyObjectRef
-            });
-            let code = unsafe { &*(crate::w_code_get_ptr(w_code)) };
-            let total_params = (code.arg_count + code.kwonlyarg_count) as usize;
-            let n_pos_params = code.arg_count as usize;
-            let has_varkw = code.flags.contains(crate::CodeFlags::VARKEYWORDS);
-            let has_varargs = code.flags.contains(crate::CodeFlags::VARARGS);
-            let fname = unsafe { crate::function_get_qualname(current_callable()) };
-
-            // `argument.py:235-236` — flag too-many positional args with no
-            // *vararg; the error is raised after keyword matching
-            // (`argument.py:289`) so a duplicate/positional-only/unknown-keyword
-            // error on the same call wins first.
-            let too_many_args = npos > n_pos_params && !has_varargs;
-            // Every binding error below goes through
-            // `builtins::applevel_binding_error` with the rooted words.
-            // The text is `text_w` of `keyword_names_w[i]`, read from the slot.
-            let binding_error = |err: PyError| {
-                let positional = rooted_pos();
-                let kw_names: Vec<Wtf8Buf> = (0..nkw)
-                    .map(|index| keyword_name_text(current_kw_name(index)))
-                    .collect();
-                crate::builtins::applevel_binding_error(
-                    current_callable(),
-                    &positional,
-                    &kw_names,
-                    err,
-                )
-            };
-
-            // Build parameter array
-            let mut result = vec![pyre_object::PY_NULL; total_params];
-            // Fill positional args — bound at `n_pos_params` so excess
-            // positionals don't spill into kwonly slots.
-            for i in 0..npos.min(n_pos_params) {
-                result[i] = current_pos_arg(i);
-            }
-            // Match keywords to parameter names. `_match_keywords` compares
-            // `text_w(keyword_names_w[i])` and remembers unmatched indexes
-            // for `_collect_keyword_args`.
-            let posonly = code.posonlyarg_count as usize;
-            let mut extra_kw_indices: Vec<usize> = Vec::new();
-            let mut unmatched_kw_names: Vec<Wtf8Buf> = Vec::new();
-            // `ArgErrPosonlyAsKwds` is collected across the whole loop and
-            // reported together, after the scan.
-            let mut posonly_kwds: Vec<String> = Vec::new();
-            for kw_index in 0..nkw {
-                let w_name = current_kw_name(kw_index);
-                let text = keyword_name_text(w_name);
-                // A lone surrogate equals no source-level parameter name.
-                let key_str = keyword_name_utf8(&text);
-                let mut matched = false;
-                for pi in 0..total_params {
-                    if key_str == Some(code.varnames[pi].as_str()) {
-                        // Positional-only param passed by keyword: absorb into
-                        // **kwargs when that slot exists, otherwise record
-                        // `ArgErrPosonlyAsKwds` and keep scanning.
-                        if pi < posonly {
-                            if has_varkw {
-                                break;
-                            }
-                            posonly_kwds.push(text.to_string());
-                            matched = true;
-                            break;
-                        }
-                        // `ArgErrMultipleValues`: the keyword duplicates an
-                        // already-bound positional argument.
-                        if !result[pi].is_null() {
-                            let mut msg = Wtf8Buf::new();
-                            msg.push_wtf8(&fname);
-                            msg.push_str(&format!("() got multiple values for argument '{text}'"));
-                            return Err(binding_error(crate::PyError::type_error(msg)));
-                        }
-                        result[pi] = current_kwarg(kw_index);
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    if has_varkw {
-                        extra_kw_indices.push(kw_index);
-                    } else {
-                        unmatched_kw_names.push(text);
-                    }
-                }
-            }
-
-            // argument.py — ArgErrPosonlyAsKwds, raised after the
-            // full keyword scan and before ArgErrUnknownKwds.
-            if let Err(err) = raise_if_posonly_kwds(&posonly_kwds, &fname) {
-                return Err(binding_error(err));
-            }
-
-            // `argument.py:270-271` ArgErrUnknownKwds.
-            if !unmatched_kw_names.is_empty() {
-                let msg = format_unknown_kwds_err(&fname, &unmatched_kw_names);
-                return Err(binding_error(crate::PyError::type_error(msg)));
-            }
-
-            // `argument.py:289` — too-many-positionals raised here, after the
-            // keyword-matching errors above.
-            if too_many_args {
-                let ndefaults = unsafe {
-                    crate::function::function_list_len(crate::function_get_defaults(
-                        current_callable(),
-                    ))
-                };
-                // argument.py Arguments._match_signature — `self.methodcall` selects `ArgErrTooManyMethod`.
-                // Keyword-only slots are `result[n_pos_params .. n_pos_params + kwonlyarg_count]`;
-                // the keyword loop above stored matches with `result[pi] = current_kwarg(kw_index)`.
-                let mut kwonly_given: usize = 0;
-                for i in n_pos_params..(n_pos_params + code.kwonlyarg_count as usize) {
-                    if !result[i].is_null() {
-                        kwonly_given += 1;
-                    }
-                }
-                let body = if methodcall {
-                    crate::argument::format_too_many_method(
-                        n_pos_params,
-                        code.varnames.first().map(|n| n.as_str()),
-                        ndefaults,
-                        npos,
-                        kwonly_given,
-                    )
-                } else {
-                    crate::argument::format_too_many(n_pos_params, ndefaults, npos, kwonly_given)
-                };
-                let mut msg = Wtf8Buf::new();
-                msg.push_wtf8(&fname);
-                msg.push_str("() ");
-                msg.push_str(&body);
-                return Err(binding_error(crate::PyError::type_error(msg)));
-            }
-
-            // `w_tuple_getitem` re-boxes a specialised default and the kwonly
-            // fill allocates `w_str_new_managed` per empty slot. Publish
-            // `result` before either allocation; a later pin of the Vec would
-            // name the pre-collection addresses, and nursery poison does not
-            // heal those.
-            let _bound_roots = pyre_object::gc_roots::push_roots();
-            let bound_root_base = pyre_object::gc_roots::publish_roots(&result);
-            pyre_object::gc_roots::normalize_roots(bound_root_base, result.len());
-            let set_bound = |index: usize, value: PyObjectRef| {
-                pyre_object::gc_roots::shadow_stack_set(bound_root_base + index, value);
-            };
-
-            // Fill positional defaults from __defaults__ tuple, on the signed
-            // `def_first = co_argcount - len(defaults_w)` of `argument.py:278`
-            // so that a `__defaults__` longer than the positional parameters
-            // binds the tuple's tail (`defnum = i - def_first`,
-            // `argument.py:309`) rather than its head.
-            let defaults = unsafe { crate::function_get_defaults(current_callable()) };
-            let defaults_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(defaults as PyObjectRef);
-            let ndefaults = unsafe {
-                crate::function::function_list_len(pyre_object::gc_roots::shadow_stack_get(
-                    defaults_slot,
-                )
-                    as *mut pyre_object::FixedObjectArray)
-            };
-            if ndefaults > 0 {
-                let def_first = n_pos_params as isize - ndefaults as isize;
-                for pi in 0..n_pos_params {
-                    if pyre_object::gc_roots::shadow_stack_get(bound_root_base + pi).is_null() {
-                        let di = pi as isize - def_first;
-                        if di < 0 {
-                            continue;
-                        }
-                        let v = unsafe {
-                            crate::function::function_list_getitem(
-                                pyre_object::gc_roots::shadow_stack_get(defaults_slot)
-                                    as *mut pyre_object::FixedObjectArray,
-                                di as usize,
-                            )
-                        };
-                        if !v.is_null() {
-                            set_bound(pi, v);
-                        }
-                    }
-                }
-            }
-            // `argument.py:302-338` — missing-required after defaults fill.
-            let mut missing_positional: Vec<&str> = Vec::new();
-            for pi in 0..n_pos_params {
-                if pyre_object::gc_roots::shadow_stack_get(bound_root_base + pi).is_null() {
-                    missing_positional.push(code.varnames[pi].as_str());
-                }
-            }
-            if !missing_positional.is_empty() {
-                return Err(binding_error(crate::PyError::type_error(
-                    format_missing_err(&fname, &missing_positional, true),
-                )));
-            }
-            // [3.15-spec] `Python/ceval.c initialize_locals` raises
-            // `missing_arguments` for positionals before it reads
-            // `func_kwdefaults`, so the fill below follows that raise, as in
-            // `_match_signature`.
-            //
-            // `w_def = self.space.finditem_str(w_kw_defs, name)`
-            // (argument.py `_match_signature`), read from the dict's storage as
-            // `fill_user_function_args` does: a dict subclass `__getitem__` /
-            // `__missing__` is never dispatched, while an error from a colliding
-            // key's `__eq__` propagates.
-            let nkwonly = code.kwonlyarg_count as usize;
-            let kwdefaults = unsafe { crate::function_get_kwdefaults(current_callable()) };
-            if nkwonly > 0 && !kwdefaults.is_null() {
-                let backing_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(crate::type_methods::resolve_dict_backing(
-                    kwdefaults,
-                ));
-                if !pyre_object::gc_roots::shadow_stack_get(backing_slot).is_null() {
-                    for ki in 0..nkwonly {
-                        let slot = n_pos_params + ki;
-                        if !pyre_object::gc_roots::shadow_stack_get(bound_root_base + slot)
-                            .is_null()
-                        {
-                            continue;
-                        }
-                        match unsafe {
-                            pyre_object::dictmultiobject::w_dict_getitem_str_checked(
-                                pyre_object::gc_roots::shadow_stack_get(backing_slot),
-                                code.varnames[slot].as_str(),
-                            )
-                        } {
-                            Ok(Some(v)) => set_bound(slot, v),
-                            Ok(None) => {}
-                            Err(_) => return Err(crate::baseobjspace::take_pending_hash_error()),
-                        }
-                    }
-                }
-            }
-            let mut missing_kwonly: Vec<&str> = Vec::new();
-            for ki in 0..nkwonly {
-                let slot = n_pos_params + ki;
-                if pyre_object::gc_roots::shadow_stack_get(bound_root_base + slot).is_null() {
-                    missing_kwonly.push(code.varnames[slot].as_str());
-                }
-            }
-            if !missing_kwonly.is_empty() {
-                // [3.15-spec] The lookup above can run an `__eq__` that assigns
-                // `__qualname__`; see `funcrun_except_arg_err`.
-                let fname = unsafe { crate::function_get_qualname(current_callable()) };
-                return Err(binding_error(crate::PyError::type_error(
-                    format_missing_err(&fname, &missing_kwonly, false),
-                )));
-            }
-
-            // `result` was published before the defaults fill. The tail
-            // objects below are the allocations still ahead of the frame.
-            let mut packed_tail_slots = Vec::new();
-            if has_varargs {
-                let extra_pos: Vec<PyObjectRef> = if npos > n_pos_params {
-                    (n_pos_params..npos).map(current_pos_arg).collect()
-                } else {
-                    vec![]
-                };
-                let packed = pyre_object::w_tuple_new(extra_pos);
-                let slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(packed);
-                packed_tail_slots.push(slot);
-            }
-            if has_varkw {
-                // `_match_signature` — `space.newdict(kwargs=True)`.
-                let kw_dict = pyre_object::w_dict_new_kwargs();
-                let kw_dict_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(kw_dict);
-                for &kw_index in &extra_kw_indices {
-                    unsafe {
-                        // `_collect_keyword_args` setitems the object from
-                        // `keyword_names_w`. A raising `__hash__` or `__eq__`
-                        // is `take_pending_dict_key_error`.
-                        store_collected_keyword(
-                            pyre_object::gc_roots::shadow_stack_get(kw_dict_slot),
-                            current_kw_name(kw_index),
-                            current_kwarg(kw_index),
-                        )?;
-                    }
-                }
-                packed_tail_slots.push(kw_dict_slot);
-            }
-            // Create frame and execute.
-            // Reload after `function_get_globals_obj`, which can collect.
-            // Copy `CodeFlags` before `createframe_obj` and pass that same
-            // word in; it is not read again afterwards.
-            let w_globals = unsafe { function_get_globals_obj(current_callable()) };
-            let w_code_now = pyre_object::gc_roots::shadow_stack_get(w_code_slot);
-            let code_flags = unsafe { (*(crate::w_code_get_ptr(w_code_now))).flags };
-            let mut func_frame = crate::pyframe::createframe_obj(
-                w_code_now as *const (),
-                w_globals,
-                execution_context,
-                Some(current_callable()),
-            )?;
-            // `function.py` writes locals after `createframe`; the bound
-            // slots and packed tails already sit on the shadow stack.
-            for i in 0..result.len() {
-                func_frame.set_locals_w(
-                    i,
-                    pyre_object::gc_roots::shadow_stack_get(bound_root_base + i),
-                );
-            }
-            for (j, &slot) in packed_tail_slots.iter().enumerate() {
-                func_frame.set_locals_w(
-                    result.len() + j,
-                    pyre_object::gc_roots::shadow_stack_get(slot),
-                );
-            }
-            func_frame.fix_array_ptrs();
-            // Generator/coroutine function: return a generator object
-            // instead of running the body, matching the positional call
-            // path's `code_flags_make_generator` branch.  Without this a
-            // generator function invoked with keyword arguments (e.g.
-            // `func(*args, **kwds)` from `contextlib.contextmanager`) would
-            // execute eagerly and surface the first yielded value.
-            if crate::pyframe::code_flags_make_generator(code_flags) {
-                return frame_into_generator_for_function(func_frame, current_callable());
-            }
-            // Same callee `FrameLocalsRoot` the positional portal sites
-            // install.  `Function.call_args` keeps the new frame as a GC
-            // local (`shadowstack.py` `push_roots`); this ABI boundary is
-            // outside that transform.
-            let _callee_locals_root = crate::pyframe::FrameLocalsRoot::new(func_frame.as_mut_ptr());
-            return func_frame.run();
-        } // end user function branch
+        // `function.py Function.call_args` — `self.getcode().funcrun(self, args)`.
+        let pos = rooted_pos();
+        let names = rooted_names();
+        let values = rooted_values();
+        let args = crate::argument::Arguments::full(&pos, Some(&names), Some(&values), methodcall)?;
+        return funcrun(current_callable(), &args);
     } // end is_function
 
     // typeobject.py `W_TypeObject.descr_call(self, __args__)`.
@@ -5116,15 +4238,13 @@ pub fn call_function_impl_result(
     let args_base = _roots.publish(args);
     let roots_moved = _roots.normalize_moved(root_base, 1 + arg_len);
 
-    // A JIT prologue may have published an overflow before entering this
-    // residual dispatcher, so preserve that pending exception.  Do not run a
-    // fresh stack check here: RPython's insert_ll_stackcheck places checks on
-    // recursive graph entries (PyPy marks PyFrame.execute_frame), not in front
-    // of every ObjSpace call.  In particular, CheckSignalAction must still be
-    // able to invoke the non-recursive default_int_handler while the current
-    // Python frame is handling a RecursionError.  Python frame call paths carry
-    // their stack check in funccall_valuestack / the JIT callee prologue.
-    crate::stack_check::drain_jit_pending_exception()?;
+    // Do not run a fresh stack check here: RPython's insert_ll_stackcheck
+    // places checks on recursive graph entries (PyPy marks
+    // PyFrame.execute_frame), not in front of every ObjSpace call.  In
+    // particular, CheckSignalAction must still be able to invoke the
+    // non-recursive default_int_handler while the current Python frame is
+    // handling a RecursionError.  Python frame call paths carry their stack
+    // check in funccall_valuestack / the JIT callee prologue.
 
     let callable = _roots.get(root_base);
     // `baseobjspace.py call_function` carries `args_w` as one
@@ -5135,9 +4255,7 @@ pub fn call_function_impl_result(
     // this orthodox list on the common fixed-arity paths.
     //
     // Only owed when the publish above actually followed a forwarding stub.
-    // The entry stack check cannot collect on its `Ok` leg -- it reads and
-    // clears a thread-local and builds an error on the other one -- so an
-    // unmoved run means the incoming slice already holds the live words, and
+    // An unmoved run means the incoming slice already holds the live words, and
     // rebuilding it would allocate a list per call to copy them.
     // `pop_roots` is a no-op when nothing moved: the incoming slice is still
     // the root. Rebuild only after a forwarding stub.
@@ -5202,17 +4320,7 @@ pub fn call_function_impl_result(
                 // builtins fall through to the raw fast path.
                 return call_builtin_code_positional(callable, args);
             }
-            // User function: create frame + eval. The bare-PyObjectRef
-            // helper stashes any error in `PENDING_CALL_ERROR` and returns
-            // PY_NULL; recover it here so it propagates as a real Result.
-            clear_call_error();
-            let result = call_user_function_with_args(callable, args);
-            if result.is_null()
-                && let Some(err) = take_call_error()
-            {
-                return Err(err);
-            }
-            return Ok(result);
+            return crate::function::funccall_result(callable, args);
         }
         // Type object → descr_call: __new__ + __init__
         // PyPy: typeobject.py descr_call → lookup __new__, call, then __init__
@@ -5308,7 +4416,6 @@ pub fn call_function_impl_result(
 pub fn call_function_1(w_func: PyObjectRef, w_arg: PyObjectRef) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = _roots.pin_roots(&[w_func, w_arg]);
-    crate::stack_check::drain_jit_pending_exception()?;
     let mut w_func = _roots.get(root_base);
     let mut w_arg = _roots.get(root_base + 1);
     unsafe {
@@ -5739,10 +4846,13 @@ fn tp_new_wrapper_type(w_newdescr: PyObjectRef) -> PyObjectRef {
     if !w_func.is_null() && unsafe { pyre_object::function::is_exact_staticmethod(w_func) } {
         w_func = unsafe { pyre_object::function::w_staticmethod_get_func(w_func) };
     }
-    if w_func.is_null() || !unsafe { crate::is_function(w_func) } {
+    if w_func.is_null() {
         return pyre_object::PY_NULL;
     }
-    function_new_self(w_func)
+    if unsafe { crate::is_function(w_func) } {
+        return function_new_self(w_func);
+    }
+    c_function_new_self(w_func)
 }
 
 /// Elidable: `w_new_self` is stamped once, when the defining type is built.
@@ -5750,6 +4860,26 @@ fn tp_new_wrapper_type(w_newdescr: PyObjectRef) -> PyObjectRef {
 #[majit_macros::elidable]
 fn function_new_self(w_func: PyObjectRef) -> PyObjectRef {
     unsafe { (*(w_func as *const crate::function::Function)).w_new_self }
+}
+
+/// [`function_new_self`] for the `__new__` of a C type.
+#[cfg(all(
+    feature = "cpyext",
+    not(feature = "sandbox"),
+    any(target_os = "macos", target_os = "linux")
+))]
+fn c_function_new_self(w_func: PyObjectRef) -> PyObjectRef {
+    crate::cpyext::typeobject::tp_new_wrapper_self(w_func)
+}
+
+/// A build without the C API has no other builtin `__new__`.
+#[cfg(not(all(
+    feature = "cpyext",
+    not(feature = "sandbox"),
+    any(target_os = "macos", target_os = "linux")
+)))]
+fn c_function_new_self(_w_func: PyObjectRef) -> PyObjectRef {
+    pyre_object::PY_NULL
 }
 
 /// The nearest class on the `__base__` chain of `w_type` whose `tp_new` is not
@@ -6127,89 +5257,6 @@ fn issubtype_ptr(w_type: PyObjectRef, cls: PyObjectRef) -> bool {
     unsafe { pyre_object::w_type_issubtype(w_type, cls) }
 }
 
-/// Helper: call a user function with arbitrary args from descriptor context.
-fn call_user_function_with_args(mut func: PyObjectRef, args: &[PyObjectRef]) -> PyObjectRef {
-    let mut w_code = unsafe { crate::getcode(func) };
-    let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
-    let exec_ctx = take_last_exec_ctx();
-
-    let code_ref = unsafe { &*func_code };
-    let mut final_args = match pyre_object::with_roots!(func, w_code => fill_user_function_args(func, code_ref, args, false))
-    {
-        Ok(v) => v as PyObjectRef,
-        Err(e) => {
-            set_call_error(e);
-            return PY_NULL;
-        }
-    };
-
-    // Generator function: wrap frame in generator object
-    if crate::pyframe::code_flags_make_generator(code_ref.flags) {
-        let gen_frame = match pyre_object::with_roots!(func, final_args => make_user_call_frame(
-            w_code,
-            func,
-            unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
-            exec_ctx,
-        )) {
-            Ok(f) => f,
-            Err(e) => {
-                set_call_error(e);
-                return PY_NULL;
-            }
-        };
-        return match frame_into_generator_for_function(gen_frame, func) {
-            Ok(v) => v,
-            Err(e) => {
-                set_call_error(e);
-                PY_NULL
-            }
-        };
-    }
-
-    let mut frame = match pyre_object::with_roots!(func, final_args => make_user_call_frame(
-        w_code,
-        func,
-        unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
-        exec_ctx,
-    )) {
-        Ok(f) => f,
-        Err(e) => {
-            set_call_error(e);
-            return PY_NULL;
-        }
-    };
-    frame.fix_array_ptrs();
-    // `function.py Function.call_args` delegates every application-level
-    // function to `PyCode.funcrun` (`pycode.py`), which builds the
-    // frame and calls `PyFrame.run` (`pyframe.py`); that reaches
-    // `execute_frame`, whose dispatch loop carries `jit_merge_point`
-    // (`interp_jit.py`, `pypyjitdriver`, `is_recursive=True`).  Nothing
-    // on that chain is conditional.
-    //
-    // `_compute_flatcall` (`pycode.py`) decides only which of two
-    // arms fills the arguments: `fast_natural_arity` selects `_flat_pycall`,
-    // which writes the slots directly and returns `new_frame.run`
-    // (`function.py:206-214`), and the function it rejects — a positional
-    // argument that is also a cellvar among them — falls back to
-    // `self.call_args(args)` (`function.py`) and its
-    // `Arguments.parse_into_scope`.  Both arms end at the same
-    // `PyFrame.run`, so the shortcut buys argument matching and nothing else.
-    //
-    // Both arms end at `PyFrame.run`, so this is `pycode.py funcrun`.
-    //
-    // The callee frame is pinned and the caller is not, for the reason
-    // `call_user_function_with_ctx` records: no caller `PyFrame` exists here.
-    let _callee_locals_root = crate::pyframe::FrameLocalsRoot::new(frame.as_mut_ptr());
-    let result = frame.run();
-    match result {
-        Ok(v) => v,
-        Err(e) => {
-            set_call_error(e);
-            PY_NULL
-        }
-    }
-}
-
 /// compiling.py `build_class`: `w_class = space.call_args(w_meta, args)`
 /// with `args_w=[w_name, w_bases, w_namespace]` and the class-definition
 /// keywords. The metaclass is called the same way whether or not it is a
@@ -6259,116 +5306,10 @@ fn call_metaclass_with_kwargs(
     crate::call_function(w_metaclass(), &[name(), bases(), w_namespace_dict()])
 }
 
-/// Pack excess positional args into *args tuple, add empty **kwargs dict.
-/// PyPy: `argument.py` `_match_signature` varargs/varkeywords packing.
-/// `argument.py _match_signature` is `@jit.unroll_safe`.
-#[majit_macros::unroll_safe]
-pub fn pack_varargs(
-    code: &crate::CodeObject,
-    args: *mut pyre_object::FixedObjectArray,
-) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
-    let nparams = (code.arg_count + code.kwonlyarg_count) as usize;
-    let has_varargs = code.flags.contains(crate::CodeFlags::VARARGS);
-    let has_varkw = code.flags.contains(crate::CodeFlags::VARKEYWORDS);
-
-    if !has_varargs && !has_varkw {
-        return Ok(args);
-    }
-
-    // `argument.py` `_match_signature` stores the `*vararg` tuple into the
-    // rooted scope before `space.newdict` for `**kwargs`. Pin the input
-    // array, which traces its items, and read each item back through the
-    // slot after the collecting tuple/dict allocations.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let args_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = _roots.pin_root(args as PyObjectRef);
-    let src =
-        pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut pyre_object::FixedObjectArray;
-    let args_len = unsafe { (*src).len() };
-    let star_slot = if has_varargs {
-        let extra_len = if args_len > nparams {
-            args_len - nparams
-        } else {
-            0
-        };
-        // `args_w[args_left:]`: the `*args` items are the tuple's own
-        // `newlist_clear` block, then `wraptuple`.
-        let block = unsafe { crate::baseobjspace::tuple_ll_newlist(extra_len as i64) };
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let block_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(block as PyObjectRef);
-        let mut i = 0usize;
-        while i < extra_len {
-            unsafe {
-                pyre_object::object_array::items_block_set_ref(
-                    pyre_object::gc_roots::shadow_stack_get(block_slot)
-                        as *mut pyre_object::object_array::ItemsBlock,
-                    i,
-                    (*(pyre_object::gc_roots::shadow_stack_get(args_slot)
-                        as *mut pyre_object::FixedObjectArray))
-                        .as_slice()[nparams + i],
-                );
-            }
-            i += 1;
-        }
-        let w_star = crate::runtime_ops::fresh_alloc_or_memory_error!(unsafe {
-            pyre_object::wraptuple(pyre_object::gc_roots::shadow_stack_get(block_slot)
-                as *mut pyre_object::object_array::ItemsBlock)
-        })?;
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = _roots.pin_root(w_star);
-        Some(slot)
-    } else {
-        None
-    };
-    let kw_slot = if has_varkw {
-        let w_kw = pyre_object::w_dict_new();
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = _roots.pin_root(w_kw);
-        Some(slot)
-    } else {
-        None
-    };
-
-    let packed_len = nparams + usize::from(has_varargs) + usize::from(has_varkw);
-    let packed = crate::argument::alloc_args_array(packed_len)?;
-    let packed_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = _roots.pin_root(packed as PyObjectRef);
-    let n_keep = nparams.min(args_len);
-    for i in 0..n_keep {
-        let packed = pyre_object::gc_roots::shadow_stack_get(packed_slot)
-            as *mut pyre_object::FixedObjectArray;
-        unsafe {
-            (*packed).set_ref(
-                i,
-                (*(pyre_object::gc_roots::shadow_stack_get(args_slot)
-                    as *mut pyre_object::FixedObjectArray))
-                    .as_slice()[i],
-            )
-        };
-    }
-    let mut dst = nparams;
-    if let Some(slot) = star_slot {
-        let packed = pyre_object::gc_roots::shadow_stack_get(packed_slot)
-            as *mut pyre_object::FixedObjectArray;
-        unsafe { (*packed).set_ref(dst, _roots.get(slot)) };
-        dst += 1;
-    }
-    if let Some(slot) = kw_slot {
-        let packed = pyre_object::gc_roots::shadow_stack_get(packed_slot)
-            as *mut pyre_object::FixedObjectArray;
-        unsafe { (*packed).set_ref(dst, _roots.get(slot)) };
-    }
-    Ok(pyre_object::gc_roots::shadow_stack_get(packed_slot) as *mut pyre_object::FixedObjectArray)
-}
-
 #[cfg(test)]
-mod pack_varargs_tests {
+mod parse_into_scope_tests {
     use std::sync::OnceLock;
 
-    use super::pack_varargs;
     use crate::test_hooks::collect_on_alloc;
     use crate::test_hooks::collect_on_alloc::PROBE_PAYLOAD;
     use majit_gc::GcAllocator;
@@ -6420,26 +5361,13 @@ mod pack_varargs_tests {
         })
     }
 
-    fn star_code() -> crate::CodeObject {
-        let module = crate::compile_exec("def f(head, *args):\n    pass\n")
-            .expect("star function should compile");
-        module
-            .constants
-            .iter()
-            .find_map(|constant| match constant {
-                ConstantData::Code { code } => Some(crate::nested_code(code).clone()),
-                _ => None,
-            })
-            .expect("nested function code")
-    }
-
     /// A still-young probe with less free nursery than a tuple header, so the
     /// next collecting allocation runs a minor collection.
     fn young_probe_in_a_tight_nursery() -> (pyre_object::gc_roots::RootScope, usize) {
         let (roots, slot) = collect_on_alloc::young_probe_in_a_tight_nursery();
         assert!(
             majit_gc::gc_is_nursery_object(roots.get(slot) as usize),
-            "probe left the nursery before pack_varargs"
+            "probe left the nursery before the binding"
         );
         assert!(
             nursery_gap() < pyre_object::W_TUPLE_OBJECT_SIZE,
@@ -6456,44 +5384,53 @@ mod pack_varargs_tests {
         }
     }
 
+    /// `argument.py` `_match_signature` copies positionals into rooted
+    /// `scope_w`, then `space.newtuple(starargs_w)` for `*args`.
     #[test]
-    fn pack_varargs_rereads_a_young_positional_after_the_tuple_alloc() {
+    fn parse_into_scope_rereads_a_positional_across_the_varargs_tuple_alloc() {
         // Hides the nursery hook and the collector singleton's alloc path
         // from every other test thread for the whole body.
         let _hook_lock = pyre_object::gc_hook::hook_test_guard();
         let _signal_lock =
             crate::module::signal::signalstate::test_support::signal_eval_breaker_test_guard();
-        let code = star_code();
-        assert!(code.flags.contains(crate::CodeFlags::VARARGS));
-        assert!(!code.flags.contains(crate::CodeFlags::VARKEYWORDS));
-        assert_eq!(code.arg_count, 1);
+        let (func, w_code) = boxed_nested_function("def f(head, *args):\n    pass\n");
+        let signature = unsafe { &*crate::w_code_signature(w_code) };
+        assert!(signature.has_vararg());
+        assert!(!signature.has_kwarg());
+        assert_eq!(signature.num_argnames(), 1);
+        let surplus = pyre_object::w_str_new("v");
         collect_on_alloc::install_collecting_heap();
+        let scope = alloc_traced_scope_array(signature.scope_length());
+        let scope_roots = pyre_object::gc_roots::push_roots();
+        let scope_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = scope_roots.pin_root(scope as pyre_object::PyObjectRef);
         let (roots, slot) = young_probe_in_a_tight_nursery();
         let before = roots.get(slot);
-        // One overflow word, not a second real positional: the `*args` tuple
-        // block pins the overflow itself. The kept positional is only in this
-        // array.
-        let args = alloc_traced_scope_array(2);
-        unsafe {
-            (*args).set_ref(0, before);
-            (*args).set_ref(1, pyre_object::PY_NULL);
-        }
+        let args =
+            crate::argument::Arguments::positional_only(&[before, surplus]).expect("arguments");
         // Install only across the call. A hook that stays up makes every
         // other test's `try_gc_alloc` take this process's collector.
         let _clear = collect_on_alloc::arm();
-        let packed = pack_varargs(&code, args).expect("pack_varargs");
+        parse_into_scope_call_kw(
+            func,
+            w_code,
+            &args,
+            scope_roots.get(scope_slot) as *mut pyre_object::FixedObjectArray,
+        )
+        .expect("binding should succeed");
         drop(_clear);
         let after = roots.get(slot);
         assert_ne!(
             before, after,
             "the tuple allocation did not collect, so the test did not run"
         );
+        let bound0 = unsafe {
+            (*(scope_roots.get(scope_slot) as *const pyre_object::FixedObjectArray)).as_slice()[0]
+        };
         assert_eq!(
-            unsafe { (*packed).as_slice()[0] },
-            after,
+            bound0, after,
             "positional kept the pre-collection address {:p}, live address is {:p}",
-            before,
-            after
+            before, after
         );
     }
 
@@ -6860,7 +5797,7 @@ mod function_call_args_tests {
     }
 
     #[test]
-    fn fill_user_function_args_reads_dict_subclass_kwdefaults() {
+    fn funcrun_reads_dict_subclass_kwdefaults() {
         crate::test_hooks::install_hash_hook();
         let source = "\
 class Sub(dict):
@@ -6903,7 +5840,7 @@ mod prepare_user_call_tests {
         w_f: PyObjectRef,
         args: &[PyObjectRef],
     ) -> Result<crate::pyframe::FrameBox, crate::PyError> {
-        super::prepare_user_call(super::getexecutioncontext(), w_f, args, false)
+        super::prepare_user_call(super::getexecutioncontext(), w_f, args)
     }
 
     /// A mismatch between the arguments and the signature is the call's
@@ -7980,7 +6917,6 @@ fn type_descr_call_with_mode(
     _execution_context: *const crate::PyExecutionContext,
     w_type: PyObjectRef,
     args: &[PyObjectRef],
-    _mode: CallMode,
 ) -> PyResult {
     // `descr_call` is frameless `space.call_args` / `get_and_call_args`.
     let args = crate::argument::Arguments::positional_only(args)?;
@@ -8315,13 +7251,12 @@ pub unsafe fn create_all_slots(
         let layout = if nslots == base_nslots {
             base_layout
         } else {
-            leak_layout(Layout {
-                typedef: (*base_layout).typedef,
+            leak_layout(Layout::new(
+                (*base_layout).typedef,
                 nslots,
                 newslotnames,
                 base_layout,
-                dict_data_slot: pyre_object::typeobject::DICT_DATA_SLOT_UNRESOLVED,
-            })
+            ))
         };
         pyre_object::w_type_set_layout(w_type, layout);
         // typeobject.py `W_TypeObject.__init__` after `setup_user_defined_type`

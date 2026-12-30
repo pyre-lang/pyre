@@ -3172,6 +3172,82 @@ else:
     );
 }
 
+/// `dict.__new__` and `frozendict.__new__` of a subclass allocate the instance
+/// and then the mapping it holds. The second allocation can move the first.
+#[test]
+fn dict_subclass_new_reloads_after_the_mapping_is_allocated() {
+    run_with_env(
+        &POISONED_NURSERY,
+        r#"
+class D(dict):
+    pass
+
+class F(frozendict):
+    pass
+
+i = 0
+while i < 3000:
+    # Moves the end of the nursery past every allocation in turn.
+    pad = [i] * (i % 61)
+    d = D()
+    assert type(d) is D and len(d) == 0
+    d["k"] = i
+    assert d == {"k": i}
+    f = F({"k": i})
+    assert type(f) is F and f["k"] == i
+    i += 1
+"#,
+        "dict_subclass_new.py",
+        "dict subclass new",
+        "a dict subclass's __new__ must re-read the instance after it allocates the mapping",
+    );
+}
+
+/// The message for an unhashable dict key names the key's type, and is built
+/// after the key's `__hash__` has run and may have moved the key.
+#[test]
+fn dict_key_hash_error_reloads_the_key() {
+    run_with_env(
+        &POISONED_NURSERY,
+        r#"
+import gc
+
+class Key:
+    def __hash__(self):
+        gc.collect()
+        junk = [object() for _ in range(40)]
+        raise TypeError("no hash")
+
+class Mapping:
+    def keys(self):
+        return [Key()]
+    def __getitem__(self, key):
+        return 1
+
+def comprehension():
+    return {key: 1 for key in [Key()]}
+
+def merged():
+    return {**Mapping()}
+
+def updated():
+    {}.update(Mapping())
+
+for build in (comprehension, merged, updated):
+    try:
+        build()
+    except TypeError as e:
+        msg = str(e)
+        assert msg == "cannot use 'Key' as a dict key (no hash)", (build, msg)
+    else:
+        raise AssertionError("expected TypeError")
+"#,
+        "dict_key_hash_error.py",
+        "dict key hash error",
+        "a dict key's hash error must re-read the key after __hash__",
+    );
+}
+
 /// `bufferwrapper_releasebuf`, native-subclass arm: the Python
 /// `__release_buffer__` override runs with the returned memoryview as a
 /// livevar, then the native backing is released through that view. An

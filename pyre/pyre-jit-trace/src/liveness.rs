@@ -302,8 +302,8 @@ impl LiveVars {
 
         // Entry-defined locals: positional + keyword-only + *args + **kwargs.
         // varnames layout matches CPython's localsplus: positional /
-        // kwonly / vararg / varkwarg in order, matching `pack_varargs` in
-        // `call.rs`.
+        // kwonly / vararg / varkwarg in order, as `argument.py
+        // _match_signature` fills the scope.
         let entry_defined_count = {
             let mut c = code.arg_count as usize + code.kwonlyarg_count as usize;
             use pyre_interpreter::bytecode::CodeFlags;

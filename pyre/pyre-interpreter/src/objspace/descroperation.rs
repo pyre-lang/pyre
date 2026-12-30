@@ -3724,8 +3724,31 @@ unsafe fn lookup_compare_function(obj: PyObjectRef, name: &str) -> Option<PyObje
         };
         lookup_in_type_where(w_type.as_ptr(), name)
     } else {
-        crate::baseobjspace::subclass_special_override(obj, name).map(|(method, _)| method)
+        subclass_compare_function(obj, name).map(|(method, _)| method)
     }
+}
+
+/// [`lookup_compare_function`] for a builtin layout: the subclass's override,
+/// or `object`'s own slot when the builtin defines none. `object.__ne__` calls
+/// the receiver's live `__eq__`, so a subclass overriding only `__eq__` reaches
+/// it through that slot; it does not delegate back into [`compare`].
+unsafe fn subclass_compare_function(
+    obj: PyObjectRef,
+    name: &str,
+) -> Option<(PyObjectRef, PyObjectRef)> {
+    if pyre_object::is_exact_builtin_instance(obj) {
+        return None;
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = roots.pin_roots(&[obj]);
+    if let Some(found) = crate::baseobjspace::subclass_special_override(roots.get(obj_slot), name) {
+        return Some(found);
+    }
+    let w_type = crate::typedef::r#type(roots.get(obj_slot))?.as_ptr();
+    let type_slot = roots.pin_roots(&[w_type]);
+    let (owner, method) =
+        crate::baseobjspace::lookup_where_with_method_cache(roots.get(type_slot), name)?;
+    std::ptr::eq(owner, crate::typedef::w_object()).then(|| (method, roots.get(type_slot)))
 }
 
 #[majit_macros::dont_look_inside]
@@ -3808,7 +3831,7 @@ unsafe fn try_compare_override_inner(
             let method = lookup_in_type_where(w_type.as_ptr(), name)?;
             Some((method, w_type.as_ptr()))
         } else {
-            crate::baseobjspace::subclass_special_override(obj, name)
+            subclass_compare_function(obj, name)
         }
     };
     let a_ov = comparison_method(operand(0), dunder);
@@ -6688,7 +6711,7 @@ pub(crate) fn and_impl(mut a: PyObjectRef, mut b: PyObjectRef, symbol: &str) -> 
             && pyre_object::is_set_or_frozenset(a)
             && pyre_object::is_set_or_frozenset(b)
         {
-            return crate::typedef::set_method_intersection(&[a, b]);
+            return crate::typedef::set_intersect(a, b);
         }
         if !numeric_override
             && let Some(result) = pyre_object::with_roots!(a, b => try_dispatch_binary_special(a, b, BinopDunder::And))?
@@ -9331,7 +9354,7 @@ mod tests {
                 (w_bool_from(true), w_bool_from(false)),
                 (w_int_new(1), w_int_new(2)),
                 (long_a, long_b),
-                (w_list_new_empty(), w_list_new_empty()),
+                (w_list_make_empty(), w_list_make_empty()),
                 (w_dict_new(), w_dict_new()),
             ];
             for (i, (a, b)) in pairs.into_iter().enumerate() {

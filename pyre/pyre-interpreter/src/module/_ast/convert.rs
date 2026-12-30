@@ -473,7 +473,7 @@ struct ObjectConverter {
     depth: usize,
     /// The `TypeIgnore`s the incoming `Module` carried. The compiler AST has
     /// no field for them, so they ride here and are republished unchanged.
-    carried_ignores: Vec<super::type_comments::TypeComment>,
+    carried_ignores: Vec<super::type_comments::TypeIgnore>,
     /// Characters per synthetic line, `columns.len() + 1`.
     /// Zero until `synthetic_source` has measured the tree.
     line_len: usize,
@@ -810,6 +810,25 @@ impl ObjectConverter {
         Ok(utf8_only(value)?.to_string())
     }
 
+    fn ignore_tag(&self, object: PyObjectRef) -> AstResult<super::type_comments::IgnoreTag> {
+        let value = self.field(object, "tag", "TypeIgnore")?;
+        // [3.15-spec] ast.py `check_string` accepts subclasses; `obj2ast_string`
+        // (Python/Python-ast.c at v3.15.0) takes an exact `str` or `bytes`.
+        if unsafe { pyre_object::is_str(value) && pyre_object::is_exact_builtin_instance(value) } {
+            Ok(super::type_comments::IgnoreTag::Str(
+                unsafe { pyre_object::w_str_get_wtf8(value) }.to_owned(),
+            ))
+        } else if unsafe {
+            pyre_object::is_bytes(value) && pyre_object::is_exact_builtin_instance(value)
+        } {
+            Ok(super::type_comments::IgnoreTag::Bytes(
+                unsafe { pyre_object::w_bytes_data(value) }.to_owned(),
+            ))
+        } else {
+            Err(crate::PyError::type_error("AST string must be of type str"))
+        }
+    }
+
     /// How `%R` names the value an error rejected.
     fn repr(&self, object: PyObjectRef) -> AstResult<rustpython_wtf8::Wtf8Buf> {
         unsafe { crate::display::py_repr_wtf8(object) }
@@ -902,7 +921,7 @@ impl ObjectConverter {
     fn type_ignores(
         &self,
         object: PyObjectRef,
-    ) -> AstResult<Vec<super::type_comments::TypeComment>> {
+    ) -> AstResult<Vec<super::type_comments::TypeIgnore>> {
         let value = match crate::baseobjspace::getattr_str(object, "type_ignores") {
             Ok(value) => value,
             // An unset field stands for the empty list a parse without type
@@ -923,16 +942,20 @@ impl ObjectConverter {
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        for mut item in items {
+        // Converting an item can run Python code and collect.
+        let _roots = pyre_object::gc_roots::push_roots();
+        let base = pyre_object::gc_roots::pin_roots(&items);
+        for index in 0..items.len() {
+            let mut item = pyre_object::gc_roots::shadow_stack_get(base + index);
             if unsafe { pyre_object::is_none(item) } {
                 continue;
             }
             if pyre_object::with_roots!(item => self.is_node(item, "TypeIgnore"))? {
-                out.push(super::type_comments::TypeComment::new(
-                    pyre_object::with_roots!(item => self.int_field(item, "lineno", "TypeIgnore"))?
-                        as u32,
-                    self.string(item, "tag", "TypeIgnore")?,
-                ));
+                out.push(super::type_comments::TypeIgnore {
+                    lineno: pyre_object::with_roots!(item => self.int_field(item, "lineno", "TypeIgnore"))?
+                        as i32,
+                    tag: self.ignore_tag(item)?,
+                });
                 continue;
             }
             return Err(crate::PyError::type_error(crate::display::wtf8_format!(
@@ -945,7 +968,6 @@ impl ObjectConverter {
 
     fn module(&mut self, mut object: PyObjectRef) -> AstResult<ast::Mod> {
         let node = if pyre_object::with_roots!(object => self.is_node(object, "Module"))? {
-            self.carried_ignores = pyre_object::with_roots!(object => self.type_ignores(object))?;
             "Module"
         } else if pyre_object::with_roots!(object => self.is_node(object, "Interactive"))? {
             "Interactive"
@@ -962,10 +984,17 @@ impl ObjectConverter {
                 self.repr(object)?
             )));
         };
+        // [3.15-spec] ast.py `Module.from_object` fetches both fields before it
+        // converts them; `obj2ast_mod` (Python/Python-ast.c at v3.15.0) converts
+        // `body` before it looks up `type_ignores`.
+        let body = pyre_object::with_roots!(object => self.body(object, "body", node))?;
+        if node == "Module" {
+            self.carried_ignores = self.type_ignores(object)?;
+        }
         Ok(ast::Mod::Module(ast::ModModule {
             node_index: Default::default(),
             range: Default::default(),
-            body: self.body(object, "body", node)?,
+            body,
             runtime_body: None,
         }))
     }
@@ -1180,14 +1209,22 @@ impl ObjectConverter {
             let mut elif_else_clauses = Vec::new();
             let mut orelse = self.list(object, "orelse", "If")?;
             while !orelse.is_empty() {
-                if orelse.len() == 1 && self.is_node(orelse[0], "If")? {
-                    let mut nested = orelse[0];
+                // Converting an item can run Python code and collect.
+                let _roots = pyre_object::gc_roots::push_roots();
+                let base = pyre_object::gc_roots::pin_roots(&orelse);
+                if orelse.len() == 1
+                    && self.is_node(pyre_object::gc_roots::shadow_stack_get(base), "If")?
+                {
+                    let mut nested = pyre_object::gc_roots::shadow_stack_get(base);
+                    // [3.15-spec] ast.py `If.from_object` converts the position last;
+                    // `obj2ast_stmt` (Python/Python-ast.c at v3.15.0) reads it before
+                    // anything else.
+                    let (clause_range, clause_index) =
+                        pyre_object::with_roots!(nested => self.location(nested, "stmt"))?.parts();
                     let clause_test =
                         pyre_object::with_roots!(nested => self.req_expr(nested, "test", "If"))?;
                     let clause_body =
                         pyre_object::with_roots!(nested => self.body(nested, "body", "If"))?;
-                    let (clause_range, clause_index) =
-                        pyre_object::with_roots!(nested => self.location(nested, "If"))?.parts();
                     elif_else_clauses.push(ast::ElifElseClause {
                         range: clause_range,
                         node_index: clause_index,
@@ -1199,9 +1236,9 @@ impl ObjectConverter {
                     orelse = self.list(nested, "orelse", "If")?;
                 } else {
                     let values = std::mem::take(&mut orelse);
-                    let clause_body = values
-                        .into_iter()
-                        .map(|value| {
+                    let clause_body = (0..values.len())
+                        .map(|index| {
+                            let value = pyre_object::gc_roots::shadow_stack_get(base + index);
                             self.require_node(value, "statement")?;
                             self.recurse(|this| this.stmt(value))
                         })
@@ -3075,7 +3112,7 @@ fn module_to_object(
     source: &str,
     mode: crate::compile::Mode,
     module_object: PyObjectRef,
-    ignores: &[super::type_comments::TypeComment],
+    ignores: &[super::type_comments::TypeIgnore],
     parser_locations: bool,
     locations: Option<&AstLocations>,
 ) -> crate::PyResult {
@@ -3112,9 +3149,19 @@ fn module_to_object(
                             &[
                                 (
                                     "lineno",
-                                    converter.pin(pyre_object::w_int_new(ignore.lineno as i64)),
+                                    converter.pin(pyre_object::w_int_new(i64::from(ignore.lineno))),
                                 ),
-                                ("tag", converter.string(&ignore.text)),
+                                (
+                                    "tag",
+                                    match &ignore.tag {
+                                        super::type_comments::IgnoreTag::Str(tag) => {
+                                            converter.wtf8(tag.clone())
+                                        }
+                                        super::type_comments::IgnoreTag::Bytes(tag) => {
+                                            converter.pin(pyre_object::w_bytes_from_bytes(tag))
+                                        }
+                                    },
+                                ),
                             ],
                         )
                     })

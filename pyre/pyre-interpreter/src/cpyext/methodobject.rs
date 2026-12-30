@@ -553,6 +553,41 @@ fn fill_pycfunction_ns(ns: PyObjectRef) {
             "__reduce__",
             crate::make_builtin_function_with_arity("__reduce__", descr_reduce, 1)
         );
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__eq__",
+            crate::make_builtin_function_with_arity("__eq__", descr_eq, 2)
+        );
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__ne__",
+            crate::make_builtin_function_with_arity("__ne__", descr_ne, 2)
+        );
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__lt__",
+            crate::make_builtin_function_with_arity("__lt__", descr_order, 2)
+        );
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__le__",
+            crate::make_builtin_function_with_arity("__le__", descr_order, 2)
+        );
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__gt__",
+            crate::make_builtin_function_with_arity("__gt__", descr_order, 2)
+        );
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__ge__",
+            crate::make_builtin_function_with_arity("__ge__", descr_order, 2)
+        );
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__hash__",
+            crate::make_builtin_function_with_arity("__hash__", descr_hash, 1)
+        );
     }
     install_named_getset(ns_slot, "__name__", fget_name);
     install_named_getset(ns_slot, "__qualname__", fget_qualname);
@@ -572,16 +607,25 @@ fn fill_pycfunction_ns(ns: PyObjectRef) {
 /// the two as one expression does not look for.
 pub fn pycfunction_type() -> PyObjectRef {
     PYCFUNCTION_TYPE_OBJ.get_or_init(|| {
+        // [3.15-spec] The typedefs of `W_PyCFunctionObject` and
+        // `BuiltinFunction` are unrelated, and `inspect.py` asks
+        // `is_cpyext_builtin_function` beside `types.BuiltinFunctionType`.
+        // `PyCFunction_Type` is the type of both kinds, so `isinstance` with
+        // `types.BuiltinFunctionType` has to hold. The `isbuiltin` cases of
+        // `cpyext/test_type_dict.py`, measured on 3.15t, require that. No JIT
+        // hint reads the base.
         let tp = crate::typedef::builtin_type_or_alloc_failed(
             crate::typedef::make_builtin_type_with_layout(
                 "builtin_function_or_method",
                 fill_pycfunction_ns,
-                crate::typedef::w_object(),
+                crate::typedef::gettypeobject(&crate::function::BUILTIN_FUNCTION_TYPE),
                 <W_PyCFunctionObject as PyreClassPyTypeOf>::PYTYPE,
             ),
         );
         pyre_object::pyobject::set_instantiate(&PYCFUNCTIONOBJECT_TYPE, tp);
         unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
+        // The payload has no lifeline.
+        unsafe { pyre_object::typeobject::w_type_set_weakrefable(tp, false) };
         tp
     })
 }
@@ -603,6 +647,7 @@ pub fn pycmethod_type() -> PyObjectRef {
         );
         pyre_object::pyobject::set_instantiate(&PYCBUILTINMETHODOBJECT_TYPE, tp);
         unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
+        unsafe { pyre_object::typeobject::w_type_set_weakrefable(tp, false) };
         tp
     })
 }
@@ -1209,12 +1254,13 @@ fn method_name(carrier: PyObjectRef) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
+/// `meth_repr`.
 fn descr_repr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let carrier = args[0];
-    Ok(pyre_object::w_str_new_managed(&format!(
-        "<built-in function {}>",
-        method_name(carrier)
-    )))
+    let name = method_name(args[0]);
+    let w_self = cfunction_view(args[0]).map_or(pyre_object::PY_NULL, |view| view.w_self);
+    Ok(pyre_object::w_str_new_managed(&unsafe {
+        crate::function::builtin_function_repr_text(&name, w_self)
+    }))
 }
 
 /// `methodobject.py W_PyCFunctionObject.descr_reduce`.
@@ -1223,6 +1269,17 @@ fn descr_reduce(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         return Err(crate::PyError::type_error("__reduce__ requires self"));
     };
     let name = method_name_from_obj(view.name);
+    // [3.15-spec] `W_PyCFunctionObject.descr_reduce` needs a `__module__`.
+    // `meth_reduce` names a function bound to an object other than a module
+    // through that object. The `__reduce__` case of
+    // `cpyext/test_type_dict.py`, measured on 3.15t, requires that.
+    let w_self = view.w_self;
+    if !w_self.is_null()
+        && !unsafe { pyre_object::is_none(w_self) }
+        && !unsafe { pyre_object::is_module(w_self) }
+    {
+        return reduce_through(w_self, &name);
+    }
     let w_mod = view.w_module;
     if w_mod.is_null() || unsafe { pyre_object::is_none(w_mod) } {
         return Err(crate::PyError::type_error(format!(
@@ -1246,14 +1303,19 @@ fn descr_reduce(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     } else {
         w_mod
     };
+    reduce_through(w_mod, &name)
+}
+
+fn reduce_through(w_owner: PyObjectRef, name: &str) -> Result<PyObjectRef, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
     let resolved_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_mod);
+    let _ = pyre_object::gc_roots::pin_root(w_owner);
     let w_builtins =
         crate::importing::get_builtin_module("builtins").unwrap_or_else(pyre_object::w_none);
     let w_getattr = crate::baseobjspace::getattr_str(w_builtins, "getattr")?;
     let getattr_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_getattr);
-    let w_name = pyre_object::w_str_new_managed(&name);
+    let w_name = pyre_object::w_str_new_managed(name);
     let name_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_name);
     let inner = pyre_object::wraptuple2(
@@ -1266,6 +1328,66 @@ fn descr_reduce(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         pyre_object::gc_roots::shadow_stack_get(getattr_slot),
         pyre_object::gc_roots::shadow_stack_get(inner_slot),
     ))
+}
+
+/// `meth_richcompare`: the same C function bound to the same object. `None` for
+/// an operand of another type.
+fn same_function(args: &[PyObjectRef]) -> Option<bool> {
+    let (a, b) = (cfunction_view(args[0])?, cfunction_view(args[1])?);
+    let function = |view: &CFunctionView| match view.ml.is_null() {
+        true => std::ptr::null(),
+        false => unsafe { (*view.ml).ml_meth },
+    };
+    Some(std::ptr::eq(a.w_self, b.w_self) && std::ptr::eq(function(&a), function(&b)))
+}
+
+fn descr_eq(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(same_function(args).map_or_else(pyre_object::w_not_implemented, pyre_object::w_bool_from))
+}
+
+fn descr_ne(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(
+        same_function(args).map_or_else(pyre_object::w_not_implemented, |same| {
+            pyre_object::w_bool_from(!same)
+        }),
+    )
+}
+
+fn descr_order(_args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(pyre_object::w_not_implemented())
+}
+
+/// `meth_hash`.
+fn descr_hash(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let Some(view) = cfunction_view(args[0]) else {
+        return Err(crate::PyError::type_error("__hash__ requires self"));
+    };
+    let function = match view.ml.is_null() {
+        true => 0,
+        false => (unsafe { (*view.ml).ml_meth }) as usize,
+    };
+    let receiver = match view.w_self.is_null() {
+        true => 0,
+        false => pyre_object::gc_hook::gc_id(view.w_self as usize),
+    };
+    let value = (receiver ^ function) as i64;
+    Ok(pyre_object::w_int_new(if value == -1 { -2 } else { value }))
+}
+
+/// `W_PyCFunctionObject.fget_module` for the member descriptor of
+/// `types.BuiltinFunctionType`, which reaches a carrier through the base type.
+#[majit_macros::dont_look_inside]
+pub(crate) fn carrier_module(obj: PyObjectRef) -> Option<PyObjectRef> {
+    cfunction_view(obj).map(|view| module_or_none(view.w_module))
+}
+
+#[majit_macros::dont_look_inside]
+pub(crate) fn set_carrier_module(obj: PyObjectRef, w_module: PyObjectRef) -> bool {
+    if cfunction_view(obj).is_none() {
+        return false;
+    }
+    set_w_module(obj, w_module);
+    true
 }
 
 /// `methodobject.py:W_PyCFunctionObject.descr_call`.

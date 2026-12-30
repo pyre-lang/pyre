@@ -1835,7 +1835,8 @@ macro_rules! dict_storage_gc_type_id {
             $atomic.store(id, std::sync::atomic::Ordering::Relaxed);
         }
         #[doc = concat!("Read the runtime-assigned GC type id for the `", stringify!($ty), "` box.")]
-        #[majit_macros::dont_look_inside]
+        // Assigned once at startup, before any trace is recorded.
+        #[majit_macros::elidable_cannot_raise]
         pub fn $getter() -> u32 {
             $atomic.load(std::sync::atomic::Ordering::Relaxed)
         }
@@ -1888,6 +1889,82 @@ dict_storage_gc_type_id!(
     BytesDictStorage,
     "Runtime-assigned GC type id for the `BytesDictStorage` box."
 );
+
+/// `interp_pickle.py W_Pickler.memo`: `{W_Root: int}`, keyed by identity.
+pub type IdentityMemoStorage = crate::rordereddict::RDict<
+    crate::identitydict::IdentityKey,
+    i64,
+    CachedObjectDigestBuildHasher,
+>;
+pub const IDENTITY_MEMO_STORAGE_SIZE: usize = std::mem::size_of::<IdentityMemoStorage>();
+pub const IDENTITY_MEMO_STORAGE_ALIGN: usize = std::mem::align_of::<IdentityMemoStorage>();
+/// `W_Pickler.str_memo`: `{utf8 str: int}`. The key is the `W_UnicodeObject`, whose digest is memoized.
+pub type UnicodeMemoStorage = crate::rordereddict::RDict<UnicodeKey, i64, UnicodeKeyHash>;
+pub const UNICODE_MEMO_STORAGE_SIZE: usize = std::mem::size_of::<UnicodeMemoStorage>();
+pub const UNICODE_MEMO_STORAGE_ALIGN: usize = std::mem::align_of::<UnicodeMemoStorage>();
+/// `W_Pickler.bytes_memo`: `{bytes str: int}`.
+pub type BytesMemoStorage = crate::rordereddict::RDict<BytesKey, i64, BytesKeyHash>;
+pub const BYTES_MEMO_STORAGE_SIZE: usize = std::mem::size_of::<BytesMemoStorage>();
+pub const BYTES_MEMO_STORAGE_ALIGN: usize = std::mem::align_of::<BytesMemoStorage>();
+
+dict_storage_gc_type_id!(
+    IDENTITY_MEMO_STORAGE_GC_TYPE_ID,
+    IDENTITY_MEMO_STORAGE_GC_TYPE_ID_CELL,
+    set_identity_memo_storage_gc_type_id,
+    identity_memo_storage_gc_type_id,
+    IdentityMemoStorage,
+    "Runtime-assigned GC type id for the `IdentityMemoStorage` box."
+);
+dict_storage_gc_type_id!(
+    UNICODE_MEMO_STORAGE_GC_TYPE_ID,
+    UNICODE_MEMO_STORAGE_GC_TYPE_ID_CELL,
+    set_unicode_memo_storage_gc_type_id,
+    unicode_memo_storage_gc_type_id,
+    UnicodeMemoStorage,
+    "Runtime-assigned GC type id for the `UnicodeMemoStorage` box."
+);
+dict_storage_gc_type_id!(
+    BYTES_MEMO_STORAGE_GC_TYPE_ID,
+    BYTES_MEMO_STORAGE_GC_TYPE_ID_CELL,
+    set_bytes_memo_storage_gc_type_id,
+    bytes_memo_storage_gc_type_id,
+    BytesMemoStorage,
+    "Runtime-assigned GC type id for the `BytesMemoStorage` box."
+);
+
+/// Empty identity-keyed pickler memo (`interp_pickle.py W_Pickler.__init__` `self.memo = {}`).
+pub fn new_identity_memo() -> GCREF {
+    crate::lltype::malloc_young_nonmoving_storage!(
+        identity_memo_storage_gc_type_id(),
+        IDENTITY_MEMO_STORAGE_SIZE,
+        IDENTITY_MEMO_STORAGE_ALIGN,
+        IdentityMemoStorage,
+        d => crate::rordereddict::rdict_ll_newdict_fields!(d),
+    ) as GCREF
+}
+
+/// Empty unicode value-memo (`interp_pickle.py W_Pickler.__init__` `self.str_memo = {}`).
+pub fn new_unicode_memo() -> GCREF {
+    crate::lltype::malloc_young_nonmoving_storage!(
+        unicode_memo_storage_gc_type_id(),
+        UNICODE_MEMO_STORAGE_SIZE,
+        UNICODE_MEMO_STORAGE_ALIGN,
+        UnicodeMemoStorage,
+        d => crate::rordereddict::rdict_ll_newdict_fields!(d),
+    ) as GCREF
+}
+
+/// Empty bytes value-memo (`interp_pickle.py W_Pickler.__init__` `self.bytes_memo = {}`).
+pub fn new_bytes_memo() -> GCREF {
+    crate::lltype::malloc_young_nonmoving_storage!(
+        bytes_memo_storage_gc_type_id(),
+        BYTES_MEMO_STORAGE_SIZE,
+        BYTES_MEMO_STORAGE_ALIGN,
+        BytesMemoStorage,
+        d => crate::rordereddict::rdict_ll_newdict_fields!(d),
+    ) as GCREF
+}
+
 /// `GCTypeLayoutBuilder.consider_constant` preserves the immortal flags.
 pub fn stamp_prebuilt_dict_strategy(strategy: &DictStrategy) {
     unsafe {
@@ -2477,11 +2554,13 @@ pub unsafe fn w_dict_walk_gc_refs(obj: PyObjectRef, visitor: &mut dyn FnMut(&mut
     // EmptyDictStrategy / EmptyKwargsDictStrategy store `erased(None)`
     // (`get_empty_storage`); skip that null the way `dict_object_custom_trace`
     // does. Visiting it would walk a slot the strategy has no storage for.
+    // A strategy stored ahead of its storage leaves the same null.
     let dstorage_slot =
         std::ptr::addr_of_mut!((*(obj as *mut W_DictObject)).dstorage) as *mut PyObjectRef;
-    if !(*dstorage_slot).is_null() {
-        visitor(unsafe { &mut *dstorage_slot });
+    if (*dstorage_slot).is_null() {
+        return;
     }
+    visitor(unsafe { &mut *dstorage_slot });
     let strategy = unsafe { w_dict_get_strategy(obj) };
     let mut adapter = |slot: *mut PyObjectRef| {
         visitor(unsafe { &mut *slot });
@@ -9444,17 +9523,18 @@ crate::define_prebuilt_dict_strategy!(
 );
 
 /// `w_dict.dstorage = strategy.erase(storage)` / `w_dict.set_strategy`:
-/// one `setfield_gc` pair. The GC transform records the old-to-young
-/// edge; [`dict_write_barrier`] is that record.
+/// one `setfield_gc` pair, with its barrier in front of it. The box is
+/// filled before it is installed, so it is recorded too when it is old.
 pub(crate) unsafe fn install_dict_storage(
     w_dict: PyObjectRef,
     storage: GCREF,
     strategy: &'static DictStrategy,
 ) {
+    crate::gc_hook::gc_store_write_barrier(w_dict as crate::gc_hook::GCREF);
+    crate::gc_hook::gc_store_write_barrier(storage);
     let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
     dict.dstorage = storage;
     dict.dstrategy = strategy;
-    dict_write_barrier(w_dict);
 }
 
 /// Install a freshly allocated strategy storage on an empty dict.

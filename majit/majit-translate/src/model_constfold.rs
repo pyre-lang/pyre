@@ -26,22 +26,46 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::codewriter::call::array_of_lltype_identity_for;
 use crate::flowspace::model::{ConstValue, Constant, Variable};
 use crate::inline::op_variable_refs;
 use crate::model::{
-    Block, BlockId, ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, SpaceOperation,
-    ValueType, identity_operand, overflowerror_exitcase,
+    Block, BlockId, ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, PrebuiltConst,
+    PrebuiltGlobalKey, SpaceOperation, ValueType, cast_instance_root, identity_operand,
+    overflowerror_exitcase,
 };
 use crate::model_ssa::{is_ssi, iterblocks_of_all_entries, iterlinks_of_all_entries, ssa_to_ssi};
 use crate::rlib::rarithmetic::rint_new;
 use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 use crate::translator::rtyper::lltypesystem::opimpl::get_op_impl;
 
-/// The Variables that are a `Constant` to upstream, with their values.  The
-/// value of a null of any type is `None`.
-type KnownConstants = HashMap<Variable, ConstValue>;
+/// The Variables that are a `Constant` to upstream, with their values.
+type KnownConstants = HashMap<Variable, Known>;
+
+/// What such a `Constant` holds.
+#[derive(Clone, Debug, PartialEq)]
+enum Known {
+    /// A number, which a link can pass and a switch can be decided by, or
+    /// `None`, the value of a null of any type.
+    Value(ConstValue),
+    /// The value of a module constant (`FlowContext.find_global`).
+    Prebuilt(PrebuiltGlobalKey, Arc<PrebuiltConst>),
+}
+
+impl Known {
+    fn value(self) -> Option<ConstValue> {
+        match self {
+            Known::Value(value) => Some(value),
+            Known::Prebuilt(..) => None,
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self, Known::Value(value) if is_null(value))
+    }
+}
 
 /// The constants an operation or a switch can be decided by: a null, and those
 /// that [`constant_op`] defines.  It has no operation for one of another integer
@@ -122,7 +146,16 @@ fn foldable_type(concretetype: &LowLevelType) -> Option<ValueType> {
 }
 
 /// The operation that defines a constant operand other than a null.
-fn constant_op(value: &ConstValue) -> OpKind {
+fn constant_op(constant: &Known) -> OpKind {
+    let value = match constant {
+        Known::Value(value) => value,
+        Known::Prebuilt(key, value) => {
+            return OpKind::ConstPrebuilt {
+                key: key.clone(),
+                value: value.clone(),
+            };
+        }
+    };
     match value {
         ConstValue::Bool(flag) => OpKind::ConstBool(*flag),
         ConstValue::Int(n) => OpKind::ConstInt(*n),
@@ -134,8 +167,11 @@ fn constant_op(value: &ConstValue) -> OpKind {
 /// `Constant(value, v.concretetype)`, or None for a null and if that type has no
 /// such value.
 /// Where [`lowleveltype`] does not know the type of `v`, it is
-/// [`defined_type`].
-fn constant_arg(v: &Variable, value: &ConstValue) -> Option<LinkArg> {
+/// [`defined_type`].  A link passes the Variable of a prebuilt constant.
+fn constant_arg(v: &Variable, constant: &Known) -> Option<LinkArg> {
+    let Known::Value(value) = constant else {
+        return None;
+    };
     if is_null(value) {
         return None;
     }
@@ -154,9 +190,9 @@ fn constant_arg(v: &Variable, value: &ConstValue) -> Option<LinkArg> {
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn constant_of(arg: &LinkArg, known: &KnownConstants) -> Option<ConstValue> {
+fn constant_of(arg: &LinkArg, known: &KnownConstants) -> Option<Known> {
     match arg {
-        LinkArg::Const(c) => foldable(c),
+        LinkArg::Const(c) => foldable(c).map(Known::Value),
         LinkArg::Value(v) => known.get(v).cloned(),
     }
 }
@@ -240,29 +276,73 @@ fn fold_binary(op: &str, lhs: ConstValue, rhs: ConstValue) -> Option<ConstValue>
     Some(result)
 }
 
+/// `GetAttr.constfold` on a value of builtin type, which `Constant.foldable`
+/// accepts without a `_freeze_`: an enum value stands for the number or the
+/// `None` that a module constant is there.
+fn fold_getattr(value: &PrebuiltConst, name: &str) -> Option<ConstValue> {
+    let PrebuiltConst::Variant { tag, fields, .. } = value else {
+        return None;
+    };
+    if name == "__discriminant" {
+        return Some(ConstValue::Int(*tag));
+    }
+    match &fields.iter().find(|(field, _)| field == name)?.1 {
+        PrebuiltConst::Bool(flag) => Some(ConstValue::Bool(*flag)),
+        PrebuiltConst::Int(n) => Some(ConstValue::Int(*n)),
+        PrebuiltConst::UInt(n) => Some(ConstValue::UInt(*n)),
+        _ => None,
+    }
+}
+
+/// `cast_pointer` of a constant to `root`, the class of its enum or its variant.
+fn is_instance_of(value: &PrebuiltConst, root: &str) -> bool {
+    let PrebuiltConst::Variant {
+        enum_root, variant, ..
+    } = value
+    else {
+        return false;
+    };
+    root.strip_prefix(enum_root.as_str())
+        .is_some_and(|class| class.is_empty() || class.strip_prefix("::") == Some(variant))
+}
+
 /// The evaluation step of `fold_op_list`: the result of `op` when every
 /// operand is a constant.
-fn fold_op(
-    op: &SpaceOperation,
-    value_of: impl Fn(&Variable) -> Option<ConstValue>,
-) -> Option<ConstValue> {
+fn fold_op(op: &SpaceOperation, constant_of: impl Fn(&Variable) -> Option<Known>) -> Option<Known> {
     if defines_null(&op.kind) {
-        return Some(ConstValue::None);
+        return Some(Known::Value(ConstValue::None));
     }
     // `same_as` and the casts of a pointer.
     if let Some(operand) = identity_operand(&op.kind) {
-        let value = value_of(operand)?;
+        let constant = constant_of(operand)?;
         let is_same_as = matches!(op.kind, OpKind::UnaryOp { .. });
-        return match is_null(&value) {
-            true => Some(value),
-            false if is_same_as => enforce(op, value),
-            false => None,
+        return match constant {
+            _ if constant.is_null() => Some(constant),
+            Known::Value(value) if is_same_as => enforce(op, value).map(Known::Value),
+            Known::Value(_) => None,
+            Known::Prebuilt(_, ref value) => {
+                let casts = cast_instance_root(&op.kind)
+                    .map_or(is_same_as, |root| is_instance_of(value, root));
+                casts.then_some(constant)
+            }
         };
     }
+    let value_of = |v: &Variable| constant_of(v)?.value();
     let (result, result_ty) = match &op.kind {
-        OpKind::ConstBool(flag) => return Some(ConstValue::Bool(*flag)),
-        OpKind::ConstInt(n) => return Some(ConstValue::Int(*n)),
-        OpKind::ConstUInt(n) => return Some(ConstValue::UInt(*n)),
+        OpKind::ConstBool(flag) => return Some(Known::Value(ConstValue::Bool(*flag))),
+        OpKind::ConstInt(n) => return Some(Known::Value(ConstValue::Int(*n))),
+        OpKind::ConstUInt(n) => return Some(Known::Value(ConstValue::UInt(*n))),
+        OpKind::ConstPrebuilt { key, value } => {
+            return Some(Known::Prebuilt(key.clone(), value.clone()));
+        }
+        OpKind::FieldRead {
+            base, field, ty, ..
+        } if !field.taken_by_address => {
+            let Known::Prebuilt(_, value) = constant_of(base)? else {
+                return None;
+            };
+            (fold_getattr(&value, &field.name)?, ty)
+        }
         OpKind::UnaryOp {
             op: opname,
             operand,
@@ -287,7 +367,7 @@ fn fold_op(
         ValueType::Unsigned => matches!(result, ConstValue::UInt(_)),
         _ => false,
     };
-    typed.then(|| enforce(op, result))?
+    typed.then(|| enforce(op, result))?.map(Known::Value)
 }
 
 /// `op(RESTYPE, *args)` ends with `lltype.enforce(RESTYPE, value)`: no fold for
@@ -309,8 +389,9 @@ enum FoldedOvf {
 /// `fold_ovf_op`, or None if `op` is not an `_ovf` operation on constants.
 fn fold_ovf_op(
     op: &SpaceOperation,
-    value_of: impl Fn(&Variable) -> Option<ConstValue>,
+    constant_of: impl Fn(&Variable) -> Option<Known>,
 ) -> Option<FoldedOvf> {
+    let value_of = |v: &Variable| constant_of(v)?.value();
     let OpKind::BinOp {
         op: opname,
         lhs,
@@ -441,20 +522,21 @@ fn exitswitch_type(
 /// variable of type `ty`.  A `SwitchInt` case has the signedness of the MIR
 /// scalar, which is not that of `vexit` where a fieldless enum is a Signed.
 /// Only a Bool is switched on with `ExitCase::Bool` (`set_branch`).
-fn exitcase_constant(link: &Link, ty: Option<&ValueType>) -> Option<ConstValue> {
+fn exitcase_constant(link: &Link, ty: Option<&ValueType>) -> Option<Known> {
     let case = match link.exitcase.as_ref()? {
-        ExitCase::Bool(flag) => return Some(ConstValue::Bool(*flag)),
+        ExitCase::Bool(flag) => return Some(Known::Value(ConstValue::Bool(*flag))),
         ExitCase::Const(ConstValue::Bool(flag)) => i64::from(*flag),
         ExitCase::Const(ConstValue::Int(n)) => *n,
         ExitCase::Const(ConstValue::UInt(n)) => *n as i64,
         _ => return None,
     };
-    match ty? {
-        ValueType::Bool => Some(ConstValue::Bool(case != 0)),
-        ValueType::Int => Some(ConstValue::Int(case)),
-        ValueType::Unsigned => Some(ConstValue::UInt(case as u64)),
-        _ => None,
-    }
+    let value = match ty? {
+        ValueType::Bool => ConstValue::Bool(case != 0),
+        ValueType::Int => ConstValue::Int(case),
+        ValueType::Unsigned => ConstValue::UInt(case as u64),
+        _ => return None,
+    };
+    Some(Known::Value(value))
 }
 
 /// `mkentrymap`: the reachable links into every block.
@@ -484,7 +566,7 @@ fn fold_block(
             && !known.contains_key(result)
             && let Some(value) = fold_op(op, |v| known.get(v).cloned())
         {
-            if !is_null(&value) {
+            if !value.is_null() {
                 let constant = constant_op(&value);
                 if op.kind != constant {
                     op.kind = constant;
@@ -539,7 +621,7 @@ fn pass_constants(
         read.extend(raising.result.clone());
     }
     block.operations.retain(|op| match &op.result {
-        Some(result) => read.contains(result) || known.get(result).is_none_or(is_null),
+        Some(result) => read.contains(result) || known.get(result).is_none_or(Known::is_null),
         None => true,
     });
 }
@@ -555,7 +637,7 @@ fn define_constant(
     known: &mut KnownConstants,
     block: BlockId,
     v: Variable,
-    value: ConstValue,
+    value: Known,
 ) {
     let kind = constant_op(&value);
     known.insert(v.clone(), value);
@@ -586,8 +668,8 @@ fn constant_inputargs(
     graph: &FunctionGraph,
     links: &[(BlockId, usize)],
     block: BlockId,
-    constant: impl Fn(BlockId, &Link, usize) -> Option<ConstValue>,
-) -> Vec<(usize, ConstValue)> {
+    constant: impl Fn(BlockId, &Link, usize) -> Option<Known>,
+) -> Vec<(usize, Known)> {
     if block == graph.startblock || links.is_empty() {
         return Vec::new();
     }
@@ -710,14 +792,14 @@ fn constant_diffuse(graph: &mut FunctionGraph, known: &mut KnownConstants) -> Di
             constant_of(&link.args[slot], known)
         });
         diffuse.retain(|(slot, value)| {
-            !is_null(value) || !known.contains_key(&graph.block(block).inputargs[*slot])
+            !value.is_null() || !known.contains_key(&graph.block(block).inputargs[*slot])
         });
         if diffuse.is_empty() {
             continue;
         }
         let mut constants = Vec::new();
         for (slot, value) in diffuse.into_iter().rev() {
-            if is_null(&value) {
+            if value.is_null() {
                 known.insert(graph.block(block).inputargs[slot].clone(), value);
                 continue;
             }
@@ -745,16 +827,16 @@ fn constant_diffuse(graph: &mut FunctionGraph, known: &mut KnownConstants) -> Di
 fn exit_for_switch_constant(
     graph: &FunctionGraph,
     block: BlockId,
-    value: &ConstValue,
+    constant: &Known,
 ) -> Option<usize> {
     // The matched exitcase spellings: an `If` branch carries
     // `ExitCase::Bool` (`set_branch`), a MIR `SwitchInt` carries
     // `ExitCase::Const(Int)` plus the `"default"` catch-all arm
     // (`front::mir` terminator lowering).
-    let int_case = match value {
-        ConstValue::Bool(flag) => i64::from(*flag),
-        ConstValue::Int(n) => *n,
-        ConstValue::UInt(n) => *n as i64,
+    let int_case = match constant {
+        Known::Value(ConstValue::Bool(flag)) => i64::from(*flag),
+        Known::Value(ConstValue::Int(n)) => *n,
+        Known::Value(ConstValue::UInt(n)) => *n as i64,
         _ => return None,
     };
     let matches_case = |link: &Link| match &link.exitcase {
@@ -859,7 +941,7 @@ fn fold_ovf_exit(
     };
     if let (FoldedOvf::Result(value), Some(result)) = (folded, op.result.clone()) {
         constants.push(result.clone());
-        known.insert(result, value);
+        known.insert(result, Known::Value(value));
     }
     block.operations.pop();
     close_with_exit(block, exit);
@@ -979,8 +1061,9 @@ fn prepare_constant_fold_link(
     }
     let mut folded_count = 0;
     let mut position = 0;
-    // The nulls that `block` defines.  They are not in the scope of the link.
-    let mut nulls = Vec::new();
+    // The nulls and the prebuilt constants that `block` defines.  A link passes
+    // their Variables, and those are not in the scope of a link into `block`.
+    let mut definitions = Vec::new();
     for op in operations {
         let Some(result) = &op.result else {
             break;
@@ -988,8 +1071,14 @@ fn prepare_constant_fold_link(
         // The definition of a constant is an operand to upstream; passing over
         // it folds nothing.
         if defines_null(&op.kind) {
-            values.insert(result.clone(), ConstValue::None);
-            nulls.push(result);
+            values.insert(result.clone(), Known::Value(ConstValue::None));
+            definitions.push(result);
+            position += 1;
+            continue;
+        }
+        if let Some(prebuilt @ Known::Prebuilt(..)) = known.get(result) {
+            values.insert(result.clone(), prebuilt.clone());
+            definitions.push(result);
             position += 1;
             continue;
         }
@@ -1008,14 +1097,14 @@ fn prepare_constant_fold_link(
         position += 1;
     }
 
-    let passes_null = |link: &Link| {
+    let passes_definition = |link: &Link| {
         let mut passed = link.args.iter().filter_map(LinkArg::as_variable);
-        passed.any(|v| nulls.contains(&v))
+        passed.any(|v| definitions.contains(&v))
     };
     if folded_count > 0 {
         // `rewire_links` does not split the block at its end.
         let is_split = position < block.operations.len() || block.exitswitch.is_some();
-        return (is_split || !block.exits.iter().any(passes_null))
+        return (is_split || !block.exits.iter().any(passes_definition))
             .then_some(FoldedLink::Split(position, constants));
     }
     // Nothing to fold: only the exits are left to try.
@@ -1034,7 +1123,7 @@ fn prepare_constant_fold_link(
                     let folded = fold_ovf_op(op, value_of)?;
                     let exit = exit_for_ovf(block, &folded)?;
                     match folded {
-                        FoldedOvf::Result(value) => (exit, Some(value)),
+                        FoldedOvf::Result(value) => (exit, Some(Known::Value(value))),
                         FoldedOvf::AlwaysOverflows => (exit, None),
                     }
                 }
@@ -1047,7 +1136,7 @@ fn prepare_constant_fold_link(
         _ => return None,
     };
     let next = &block.exits[exit];
-    if passes_null(next) {
+    if passes_definition(next) {
         return None;
     }
     complete_constants(graph, link, &mut constants);
@@ -1153,7 +1242,7 @@ fn rewire_links(
                     let null = passed
                         .as_variable()
                         .and_then(|v| null_definition(graph, block, v));
-                    if is_null(&value) && null.is_none() {
+                    if value.is_null() && null.is_none() {
                         known.insert(graph.block(rest).inputargs[slot].clone(), value);
                         continue;
                     }
@@ -1295,7 +1384,7 @@ mod tests {
 
     /// A constant on a link before the rtyper has run.
     fn untyped(value: ConstValue) -> LinkArg {
-        constant_arg(&Variable::new(), &value).unwrap()
+        constant_arg(&Variable::new(), &Known::Value(value)).unwrap()
     }
 
     /// An operation no fold removes.
@@ -1444,7 +1533,7 @@ mod tests {
             graph.set_goto(out, graph.returnblock, vec![]);
             assert_eq!(
                 known_constants(&graph).get(&flag),
-                own_exit.then_some(&ConstValue::Bool(false))
+                own_exit.then_some(&Known::Value(ConstValue::Bool(false)))
             );
         }
     }
@@ -2099,7 +2188,7 @@ mod tests {
         let mut known = KnownConstants::new();
         fold_block(&mut graph, &mut known, entry, &mut Vec::new());
         assert!(constant_diffuse(&mut graph, &mut known).changed);
-        assert_eq!(known.get(&k), Some(&ConstValue::Int(7)));
+        assert_eq!(known.get(&k), Some(&Known::Value(ConstValue::Int(7))));
         assert!(constant_fold_links(&mut graph, &mut known).split);
         let rest = graph.block(join).exits[0].target;
         assert!(
@@ -2212,6 +2301,137 @@ mod tests {
         assert_eq!(graph.block(empty).inputargs, args);
     }
 
+    /// A link that skips the block that defines a prebuilt constant does not
+    /// pass the Variable of that constant.
+    #[test]
+    fn a_skipped_block_keeps_its_prebuilt_constant() {
+        let mut graph = FunctionGraph::new("select");
+        let entry = graph.startblock;
+        let (join, args) = graph.create_block_with_arg_vars(1);
+        let flag = push(&mut graph, entry, OpKind::ConstBool(true));
+        graph.set_goto(entry, join, vec![flag]);
+        let constant = push(
+            &mut graph,
+            join,
+            OpKind::ConstPrebuilt {
+                key: PrebuiltGlobalKey {
+                    crate_name: "clock".into(),
+                    def_id: 1,
+                },
+                value: Arc::new(PrebuiltConst::Int(6)),
+            },
+        );
+        let (used, _) = graph.create_block_with_arg_vars(1);
+        let (unused, _) = graph.create_block_with_arg_vars(0);
+        graph.set_branch(
+            join,
+            args[0].clone(),
+            used,
+            vec![constant.clone()],
+            unused,
+            vec![],
+        );
+        // Switch on the inputarg itself: nothing in the block folds.
+        graph.block_mut(join).operations.pop();
+        graph.block_mut(join).exitswitch = Some(ExitSwitch::Value(args[0].clone()));
+        let mut known = KnownConstants::new();
+        known.insert(
+            graph.block(entry).operations[0].result.clone().unwrap(),
+            Known::Value(ConstValue::Bool(true)),
+        );
+        let definition = fold_op(&graph.block(join).operations[0], |_| None).unwrap();
+        known.insert(constant, definition);
+        assert!(prepare_constant_fold_link(&graph, &known, entry, 0).is_none());
+    }
+
+    /// Which of two module constants a branch passes on decides what the
+    /// target reads from it (`GetAttr.constfold`).
+    #[test]
+    fn a_link_passes_a_prebuilt_constant() {
+        let prebuilt = |def_id, n| OpKind::ConstPrebuilt {
+            key: PrebuiltGlobalKey {
+                crate_name: "clock".into(),
+                def_id,
+            },
+            value: Arc::new(PrebuiltConst::Variant {
+                enum_root: "option::Option<i32>".into(),
+                variant: "Some".into(),
+                tag: 1,
+                fields: vec![("__pos_0".into(), PrebuiltConst::Int(n))],
+            }),
+        };
+        let read = |base: &Variable, name: &str, ty| OpKind::FieldRead {
+            base: base.clone(),
+            field: crate::model::FieldDescriptor::new(
+                name,
+                Some("option::Option<i32>::Some".into()),
+            ),
+            ty,
+            pure: true,
+        };
+        let mut graph = FunctionGraph::new("get_clock_info");
+        let entry = graph.startblock;
+        let flag = graph.alloc_value_var();
+        graph.push_inputarg_var(entry, flag.clone());
+        let first = push(&mut graph, entry, prebuilt(1, 6));
+        let second = push(&mut graph, entry, prebuilt(2, 16));
+        let (join, args) = graph.create_block_with_arg_vars(1);
+        graph.set_branch(entry, flag, join, vec![first], join, vec![second]);
+        let tag = push(
+            &mut graph,
+            join,
+            read(&args[0], "__discriminant", ValueType::Int),
+        );
+        let payload = push(&mut graph, join, read(&args[0], "__pos_0", ValueType::Int));
+        let sum = push(
+            &mut graph,
+            join,
+            binop("add", &tag, &payload, ValueType::Int),
+        );
+        graph.set_goto(join, graph.returnblock, vec![sum]);
+        assert!(constant_fold_graph(&mut graph));
+        clear_unreachable_blocks(&mut graph);
+        let mut returned: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.exits)
+            .filter(|link| link.target == graph.returnblock)
+            .map(|link| link.args[0].clone())
+            .collect();
+        returned.sort_by_key(|arg| format!("{arg:?}"));
+        assert_eq!(returned, [17, 7].map(|n| untyped(ConstValue::Int(n))));
+        // A cast keeps the constant only where it is an instance of the class.
+        let cast = |root: &str| {
+            let root = Constant::new(ConstValue::ByteStr(root.as_bytes().to_vec()));
+            let kind = OpKind::Call {
+                target: crate::model::CallTarget::function_path(["__cast_instance_intrinsic"]),
+                args: vec![LinkArg::Value(args[0].clone()), LinkArg::Const(root.into())],
+                result_ty: ValueType::Ref(None),
+            };
+            let OpKind::ConstPrebuilt { key, value } = prebuilt(1, 6) else {
+                unreachable!()
+            };
+            let known = Known::Prebuilt(key, value);
+            let op = SpaceOperation { result: None, kind };
+            fold_op(&op, |_| Some(known.clone())) == Some(known.clone())
+        };
+        assert!(cast("option::Option<i32>") && cast("option::Option<i32>::Some"));
+        assert!(!cast("option::Option<i32>::None") && !cast("option::Option<i64>"));
+        // A word that is not of the type of the read is not its value.
+        let known = Known::Prebuilt(
+            PrebuiltGlobalKey {
+                crate_name: "clock".into(),
+                def_id: 1,
+            },
+            Arc::new(PrebuiltConst::Int(6)),
+        );
+        let op = SpaceOperation {
+            result: None,
+            kind: read(&args[0], "__pos_0", ValueType::Int),
+        };
+        assert_eq!(fold_op(&op, |_| Some(known.clone())), None);
+    }
+
     /// The constant that `user` gets for a variable of type `ty` which is
     /// switched on with an unsigned case and passed on.
     fn switched_field(ty: ValueType, concretetype: Option<LowLevelType>) -> Option<ConstValue> {
@@ -2242,6 +2462,7 @@ mod tests {
         assert_eq!(read, written);
         // A constant that no operation defines stays on the link.
         let passed = graph.block(entry).exits.iter().find(|e| e.target == user);
+        let written = written.and_then(Known::value);
         written.or_else(|| match passed?.args.first()? {
             LinkArg::Const(c) => Some(c.value.clone()),
             LinkArg::Value(_) => None,
@@ -2288,7 +2509,7 @@ mod tests {
         let constant = |concretetype: LowLevelType, value| {
             let v = Variable::new();
             v.set_concretetype(Some(concretetype.clone()));
-            let LinkArg::Const(c) = constant_arg(&v, &value)? else {
+            let LinkArg::Const(c) = constant_arg(&v, &Known::Value(value))? else {
                 panic!("a constant");
             };
             assert_eq!(c.concretetype, Some(concretetype));
@@ -2317,7 +2538,7 @@ mod tests {
             sum.set_concretetype(concretetype);
             known_constants(&graph).get(&sum).cloned()
         };
-        let folded = Some(ConstValue::UInt(400));
+        let folded = Some(Known::Value(ConstValue::UInt(400)));
         assert_eq!(sum_is_known(None), folded);
         assert_eq!(sum_is_known(Some(LowLevelType::Unsigned)), folded);
         // The int bank of the front.

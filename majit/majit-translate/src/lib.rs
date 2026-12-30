@@ -417,6 +417,11 @@ fn build_semantic_program_via_active_frontend(
                 ));
                 declared_gc.absorb(front::mir::harvest_declared_gc_facts(&llbc));
                 repr_transparent.extend(front::mir::harvest_repr_transparent_struct_ids(&llbc));
+                // An initializer may read a constant of an earlier artefact.
+                front::mir::attach_foldable_const_lits(
+                    &llbc,
+                    &front::mir::register_foldable_const_lits(foldable_cross.clone()),
+                );
                 let mut impl_folds = Vec::new();
                 for (path, op) in front::mir::discover_foldable_const_lits(&llbc) {
                     if path.contains('<') {
@@ -7721,19 +7726,6 @@ fn analyze_pipeline_from_module_paths(
                 None,
                 None,
             ),
-            Some("()".into()),
-            None,
-            None,
-            None,
-            None,
-        ),
-        // The overflow and refused-allocation arms of the list bodies
-        // (`ll_extend_int`, `ll_mul_items`, `typed_items_block_or_raise`)
-        // store the pending MemoryError through this hook. `majit_gc` is
-        // not extracted, so the call has no graph. It returns `()`.
-        (
-            vec!["majit_gc".into(), "raise_memory_error".into()],
-            Signature::new(vec![], None, None),
             Some("()".into()),
             None,
             None,

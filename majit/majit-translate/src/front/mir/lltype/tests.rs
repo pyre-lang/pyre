@@ -3387,8 +3387,8 @@ fn opaque_refcell_residual_class_root_is_layout_present_cell_class() {
     );
     let row = harvested
         .iter()
-        .find(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("new"));
-    let Some((_, _, result_ty, _, _)) = row else {
+        .find(|(segments, ..)| segments.last().map(String::as_str) == Some("new"));
+    let Some((_, _, result_ty, ..)) = row else {
         panic!("RefCell::new must be harvested, got {harvested:?}");
     };
     assert_eq!(
@@ -3396,6 +3396,52 @@ fn opaque_refcell_residual_class_root_is_layout_present_cell_class() {
         &ValueType::Ref(Some(cell_root.clone())),
         "registered SomeInstance of layout-present RefCell is the cell class"
     );
+}
+
+/// A `&T` result of a struct is the instance a `&T` parameter is. Lltype
+/// raw storage and a string are not instances, and `&mut T` is a cell.
+#[test]
+fn shared_struct_borrow_result_is_the_instance_of_the_struct() {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "codecs", "State"],
+                vec![named_copy_field("ready", i64_ty())],
+            ),
+            type_decl_struct(
+                1,
+                &["alloc", "string", "String"],
+                vec![named_copy_field("vec", i64_ty())],
+            ),
+        ],
+        vec![],
+    );
+    let class_root = |id: u64,
+                      mutability: &str,
+                      fields: &crate::front::semantic::StructFieldRegistry| {
+        super::dont_look_inside_return_class_root(
+            &TyRef::Other(
+                serde_json::json!({"Ref": ["Static", named_adt(id, vec![]), mutability]}).into(),
+            ),
+            &llbc,
+            crate::ErrorCarrierSpec::default(),
+            no_tombstoned_leaves(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            Some(fields),
+        )
+    };
+    let mut fields = crate::front::semantic::StructFieldRegistry::default();
+    assert_eq!(
+        class_root(0, "Shared", &fields).as_deref(),
+        Some("codecs::State")
+    );
+    assert_eq!(class_root(0, "Mut", &fields), None);
+    assert_eq!(class_root(1, "Shared", &fields), None);
+    fields.raw_word_owners.insert("codecs::State".to_string());
+    assert_eq!(class_root(0, "Shared", &fields), None);
 }
 
 /// `Ref<'_, RefCell<Payload>>` as the only occurrence of that cell
@@ -5393,20 +5439,20 @@ fn copaque_foreign_raw_ptr_projects_to_int_and_harvests() {
     );
     let context_row = harvested_rows
         .iter()
-        .find(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("context_new"));
+        .find(|(segments, ..)| segments.last().map(String::as_str) == Some("context_new"));
     assert!(
         context_row.is_some(),
         "external returning *mut Context is harvested: {harvested_rows:?}"
     );
     assert_eq!(
-        context_row.map(|(_, _, result_ty, _, _)| result_ty),
+        context_row.map(|(_, _, result_ty, ..)| result_ty),
         Some(&ValueType::Ref(Some(identity.clone()))),
         "harvest shell of *mut Context is Ref(Some(intern key))"
     );
     assert!(
         harvested_rows
             .iter()
-            .all(|(segments, _, _, _, _)| segments.last().map(String::as_str) != Some("other_new")),
+            .all(|(segments, ..)| segments.last().map(String::as_str) != Some("other_new")),
         "undeclared Opaque *mut OtherHandle is declined: {harvested_rows:?}"
     );
 
@@ -13316,6 +13362,7 @@ fn field_row_struct_identity_qualifies_raw_ptr_pointee() {
                 &["host", "mod_b", "Code"],
                 vec![named_copy_field("n", u64_ty)],
             ),
+            type_decl_struct(3, &["core", "sync", "atomic", "Atomic"], vec![]),
         ],
         vec![],
     );
@@ -13344,6 +13391,28 @@ fn field_row_struct_identity_qualifies_raw_ptr_pointee() {
     assert_eq!(mut_layout, "*mut Layout");
     assert_eq!(
         super::field_row_struct_identity(&mut_ty, &llbc, &mut_layout).as_deref(),
+        Some("*mut mod_a::Layout")
+    );
+
+    // `AtomicPtr<Layout>` stores the same word as `*mut Layout`.
+    let atomic_ty = TyRef::Other(
+        serde_json::json!({
+            "Adt": {
+                "id": 3,
+                "generics": {
+                    "regions": [],
+                    "types": [{"RawPtr": [adt_node(0), "Mut"]}],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        })
+        .into(),
+    );
+    let atomic_layout = super::tyref_to_field_layout_string(&atomic_ty, &llbc, &gc, &raw, None);
+    assert_eq!(atomic_layout, "*mut Layout");
+    assert_eq!(
+        super::field_row_struct_identity(&atomic_ty, &llbc, &atomic_layout).as_deref(),
         Some("*mut mod_a::Layout")
     );
 
@@ -17696,14 +17765,14 @@ fn foreign_payload_enum_associated_fn_is_harvested_as_function_path() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _, _)| {
+    let row = harvested.iter().find(|(segments, ..)| {
         segments == &["GcAllocOutcome".to_string(), "from_hook".to_string()]
     });
     assert!(
         row.is_some(),
         "from_hook must be harvested under [GcAllocOutcome, from_hook]: {harvested:?}"
     );
-    let (_, _, result_ty, _, _) = row.unwrap();
+    let (_, _, result_ty, ..) = row.unwrap();
     assert_eq!(
         result_ty,
         &crate::model::ValueType::Ref(Some("GcAllocOutcome".into()))
@@ -17711,7 +17780,7 @@ fn foreign_payload_enum_associated_fn_is_harvested_as_function_path() {
     assert!(
         !harvested
             .iter()
-            .any(|(segments, _, _, _, _)| segments.last().map(String::as_str)
+            .any(|(segments, ..)| segments.last().map(String::as_str)
                 == Some("allocated_or_abort")),
         "RawPtr self-method on a payload enum is declined by result type: {harvested:?}"
     );
@@ -17765,7 +17834,7 @@ fn foreign_opaque_string_new_keeps_str_family_root() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _, _)| {
+    let row = harvested.iter().find(|(segments, ..)| {
         segments.last().map(String::as_str) == Some("new")
             && segments.iter().any(|s| s == "String" || s == "string")
     });
@@ -17773,7 +17842,7 @@ fn foreign_opaque_string_new_keeps_str_family_root() {
         row.is_some(),
         "String::new must be harvested: {harvested:?}"
     );
-    let (_, _, result_ty, _, _) = row.unwrap();
+    let (_, _, result_ty, ..) = row.unwrap();
     let crate::model::ValueType::Ref(Some(root)) = result_ty else {
         panic!("String::new residual must keep a named Ref, got {result_ty:?}");
     };
@@ -17833,14 +17902,14 @@ fn foreign_opaque_associated_constructor_is_harvested() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _, _)| {
+    let row = harvested.iter().find(|(segments, ..)| {
         segments.last().map(String::as_str) == Some("new") && segments.iter().any(|s| s == "Mutex")
     });
     assert!(
         row.is_some(),
         "one-arg opaque associated constructor must be harvested: {harvested:?}"
     );
-    let (segments, signature, result_ty, _, _) = row.unwrap();
+    let (segments, signature, result_ty, ..) = row.unwrap();
     assert_eq!(
         signature.argnames.len(),
         1,
@@ -17910,7 +17979,7 @@ fn foreign_opaque_free_function_is_harvested() {
         1,
         "one row for othercrate::m::f: {harvested:?}"
     );
-    let (segments, _, result_ty, _, _) = &harvested[0];
+    let (segments, _, result_ty, ..) = &harvested[0];
     assert_eq!(
         segments,
         &["othercrate".to_string(), "m".to_string(), "f".to_string()]
@@ -17919,7 +17988,7 @@ fn foreign_opaque_free_function_is_harvested() {
 }
 
 #[test]
-fn foreign_opaque_generic_free_function_is_not_harvested() {
+fn foreign_opaque_generic_free_function_result_is_the_one_of_each_call() {
     let generics = serde_json::json!({
         "regions": [],
         "types": [{"index": 0, "name": "T", "variance": "Covariant"}],
@@ -17936,10 +18005,11 @@ fn foreign_opaque_generic_free_function_is_not_harvested() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    assert!(
-        harvested.is_empty(),
-        "a generic template has no single symbol: {harvested:?}"
-    );
+    let [(segments, _, result_ty, ..)] = harvested.as_slice() else {
+        panic!("one row: {harvested:?}");
+    };
+    assert_eq!(segments.join("::"), "othercrate::m::f");
+    assert_eq!(*result_ty, crate::model::ValueType::Unknown);
 }
 
 #[test]
@@ -18112,7 +18182,7 @@ fn foreign_opaque_method_self_and_u8_window_is_three_argnames() {
     let harvested = harvest_foreign(&llbc);
     let row = harvested
         .iter()
-        .find(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("compress"));
+        .find(|(segments, ..)| segments.last().map(String::as_str) == Some("compress"));
     assert!(row.is_some(), "compress must be harvested: {harvested:?}");
     let names = &row.unwrap().1.argnames;
     assert_eq!(
@@ -18244,6 +18314,224 @@ fn foreign_function_returning_a_nullable_string_enum_can_be_none() {
     assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
     assert_eq!(harvested[0].2, crate::model::ValueType::Str);
     assert!(harvested[0].4, "nullable string enum result can be None");
+}
+
+/// `#[repr(transparent)]` wrapper of `Option<&'static str>`: the word is
+/// the Option (`annotator/model.py` `SomeString.noneify`).
+#[test]
+fn foreign_function_returning_a_transparent_optional_str_can_be_none() {
+    let mut wrapper = type_decl_struct(
+        1,
+        &["othercrate", "ssl", "OptionalStr"],
+        vec![field(None, option_adt_node(0, shared_str_ref()))],
+    );
+    wrapper["layout"] = transparent_layout();
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_wrap"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        named_adt(1, vec![]),
+        vec![option_enum(0), wrapper],
+    );
+    let fd = llbc
+        .fn_by_id(0)
+        .expect("transparent optional str foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "transparent Option<&'static str> must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+    assert!(
+        harvested[0].4,
+        "transparent optional str result can be None"
+    );
+}
+
+/// `#[repr(transparent)]` wrapper of `*mut Utf8Str`: the word is the
+/// raw pointer (`annotator/model.py` `SomeString.noneify`).
+#[test]
+fn foreign_function_returning_a_transparent_raw_str_pointer_can_be_none() {
+    let pointee = type_decl_struct(0, &["pyre_object", "unicodeobject", "Utf8Str"], vec![]);
+    let mut wrapper = type_decl_struct(
+        1,
+        &["othercrate", "ssl", "RawStr"],
+        vec![field(None, raw_mut_adt(0))],
+    );
+    wrapper["layout"] = transparent_layout();
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_ptr_wrap"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        named_adt(1, vec![]),
+        vec![pointee, wrapper],
+    );
+    let fd = llbc
+        .fn_by_id(0)
+        .expect("transparent raw str pointer foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "transparent *mut Utf8Str must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+    assert!(
+        harvested[0].4,
+        "transparent raw str pointer result can be None"
+    );
+}
+
+/// `#[repr(transparent)]` wrapper of `&'static str`: the word is the
+/// STR view and cannot be None.
+#[test]
+fn foreign_function_returning_a_transparent_str_cannot_be_none() {
+    let mut wrapper = type_decl_struct(
+        0,
+        &["othercrate", "ssl", "StaticStr"],
+        vec![field(None, shared_str_ref())],
+    );
+    wrapper["layout"] = transparent_layout();
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_str_wrap"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        named_adt(0, vec![]),
+        vec![wrapper],
+    );
+    let fd = llbc.fn_by_id(0).expect("transparent str foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "transparent &'static str must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    if harvested
+        .first()
+        .is_some_and(|row| row.2 == crate::model::ValueType::Str)
+    {
+        assert!(
+            !harvested[0].4,
+            "transparent str result cannot be None: {harvested:?}"
+        );
+    }
+}
+
+/// `&` of a `#[repr(transparent)]` wrapper of `Option<&'static str>` is
+/// the address of that slot, not a string.
+#[test]
+fn foreign_function_returning_a_borrowed_transparent_optional_str_is_not_harvested() {
+    let mut wrapper = type_decl_struct(
+        1,
+        &["othercrate", "ssl", "OptionalStr"],
+        vec![field(None, option_adt_node(0, shared_str_ref()))],
+    );
+    wrapper["layout"] = transparent_layout();
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_opt_wrap_ref"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        serde_json::json!({
+            "Ref": ["Static", named_adt(1, vec![]), "Shared"]
+        }),
+        vec![option_enum(0), wrapper],
+    );
+    let fd = llbc
+        .fn_by_id(0)
+        .expect("borrowed transparent optional str foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "borrowed transparent Option<&'static str> must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert!(
+        harvested.is_empty(),
+        "borrowed transparent optional str result is declined: {harvested:?}"
+    );
+}
+
+/// `DisplayMessage`-shaped enum is a nullable STR residual. A reference
+/// to it is not, nor is an enum with two `Wtf8Buf` payloads.
+#[test]
+fn dont_look_inside_return_of_a_nullable_string_enum_is_a_nullable_str() {
+    let wtf8buf = type_decl_struct(0, &["rustpython_wtf8", "Wtf8Buf"], vec![]);
+    let display = serde_json::json!({
+        "def_id": 1,
+        "item_meta": foreign_meta(&["pyre_interpreter", "error", "DisplayMessage"]),
+        "kind": {"Enum": [
+            variant("FromExcObject", vec![], 0),
+            variant("Text", vec![field(None, named_adt(0, vec![]))], 1),
+        ]},
+    });
+    let two_payloads = serde_json::json!({
+        "def_id": 2,
+        "item_meta": foreign_meta(&["fixture", "TwoTexts"]),
+        "kind": {"Enum": [
+            variant("A", vec![field(None, named_adt(0, vec![]))], 0),
+            variant("B", vec![field(None, named_adt(0, vec![]))], 1),
+        ]},
+    });
+    let llbc = llbc_with_types("fixture", vec![wtf8buf, display, two_payloads], vec![]);
+    let spec = crate::ErrorCarrierSpec::default();
+    let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+    let empty = std::collections::HashSet::<String>::new();
+    let display_ty = TyRef::Other(named_adt(1, vec![]).into());
+    assert!(
+        super::tyref_is_nullable_str_enum(&display_ty, &llbc),
+        "DisplayMessage fixture is a nullable string enum"
+    );
+    assert_eq!(
+        tyref_to_value_type(&display_ty, &llbc),
+        ValueType::Str,
+        "nullable string enum must reach the Str arm, got {:?}",
+        tyref_to_value_type(&display_ty, &llbc)
+    );
+    assert!(super::dont_look_inside_return_is_str(
+        &display_ty,
+        &llbc,
+        spec
+    ));
+    assert!(super::dont_look_inside_return_can_be_none(
+        &display_ty,
+        &llbc,
+        spec,
+        &gc,
+        &empty
+    ));
+
+    let display_ref = TyRef::Other(
+        serde_json::json!({
+            "Ref": ["Erased", named_adt(1, vec![]), "Shared"]
+        })
+        .into(),
+    );
+    assert!(!super::dont_look_inside_return_is_str(
+        &display_ref,
+        &llbc,
+        spec
+    ));
+    assert!(!super::dont_look_inside_return_can_be_none(
+        &display_ref,
+        &llbc,
+        spec,
+        &gc,
+        &empty
+    ));
+
+    let two_ty = TyRef::Other(named_adt(2, vec![]).into());
+    assert!(
+        !matches!(tyref_to_value_type(&two_ty, &llbc), ValueType::Str),
+        "two Wtf8Buf payloads must not reach the Str arm, got {:?}",
+        tyref_to_value_type(&two_ty, &llbc)
+    );
+    assert!(!super::dont_look_inside_return_is_str(&two_ty, &llbc, spec));
+    assert!(!super::dont_look_inside_return_can_be_none(
+        &two_ty, &llbc, spec, &gc, &empty
+    ));
 }
 
 /// `Wtf8Buf` result is rstr `STR` (`is_rstr_str_layout_declaration`).
@@ -18403,7 +18691,7 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _, _)| {
+    let row = harvested.iter().find(|(segments, ..)| {
         segments.last().map(String::as_str) == Some("get")
             && segments.iter().any(|s| s == "HashMap" || s == "hashmap")
     });
@@ -18411,7 +18699,7 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
         row.is_some(),
         "HashMap::get must be harvested: {harvested:?}"
     );
-    let (_, _, result_ty, _, _) = row.unwrap();
+    let (_, _, result_ty, ..) = row.unwrap();
     let crate::model::ValueType::Ref(Some(root)) = result_ty else {
         panic!("HashMap::get residual must keep a named Ref, got {result_ty:?}");
     };
@@ -18434,6 +18722,170 @@ fn foreign_opaque_hashmap_get_mut_scalar_is_not_harvested() {
     assert!(leaves.all(|leaf| leaf.is_none_or(|leaf| leaf != "get_mut")));
 }
 
+/// A bodyless function of a crate that is not extracted is declared by its
+/// signature (`rffi.py` `llexternal`): one argument per word it is passed,
+/// so a `&[u8]` is two. The result of a generic one is each call's own. The
+/// standard library's functions are hand-written rows.
+#[test]
+fn opaque_function_of_an_unextracted_crate_is_declared_by_its_signature() {
+    use crate::translator::rtyper::cutover::StubSpecialization;
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let bytes = serde_json::json!({"Ref": ["Erased", {"Slice": [u8_ty, null]}, "Shared"]});
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let raw = serde_json::json!({"RawPtr": [u8_ty, "Mut"]});
+    let name = serde_json::json!({"Ref": [
+        "Erased",
+        {"Adt": {"builtin": "Str", "generics": window_empty_generics()}},
+        "Shared",
+    ]});
+    let list = serde_json::json!({"Ref": [
+        "Erased",
+        {"Adt": {"id": 0, "generics": {
+            "regions": [], "types": [type_var], "const_generics": [], "trait_refs": [],
+        }}},
+        "Shared",
+    ]});
+    let opaque = |def_id: u64, path: &[&str], inputs: serde_json::Value| {
+        let name: Vec<_> = path.iter().map(|segment| ident(segment)).collect();
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": mir_json::item_meta(span(), &name, false),
+            "signature": mir_json::signature(inputs, &usize_ty),
+            "body": "Opaque",
+        })
+    };
+    let mut generic = opaque(
+        2,
+        &["helper", "visit"],
+        serde_json::json!([usize_ty, type_var]),
+    );
+    let type_params = serde_json::json!({"types": [{"index": 0, "name": "F"}]});
+    generic["generics"] = type_params.clone();
+    let mut open = opaque(3, &["helper", "open"], serde_json::json!([]));
+    open["signature"] = mir_json::signature(serde_json::json!([]), &raw);
+    let mut name_of = opaque(4, &["helper", "name"], serde_json::json!([]));
+    name_of["signature"] = mir_json::signature(serde_json::json!([usize_ty]), &name);
+    let mut same = opaque(5, &["helper", "same"], serde_json::json!([list, list]));
+    same["generics"] = type_params;
+    same["signature"] = mir_json::signature(serde_json::json!([list, list]), &name);
+    // `impl Measure for usize`: its path names no owner.
+    let mut method = opaque(6, &["helper"], serde_json::json!([usize_ty]));
+    method["item_meta"] = mir_json::item_meta(
+        span(),
+        &[
+            ident("helper"),
+            serde_json::json!({"Impl": {"Ty": {"skip_binder": usize_ty}}}),
+            ident("measure"),
+        ],
+        false,
+    );
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
+            "type_decls": [type_decl_struct(0, &["alloc", "vec", "Vec"], vec![])],
+            "fun_decls": [
+                opaque(0, &["helper", "codec", "measure"], serde_json::json!([bytes, usize_ty])),
+                opaque(1, &["core", "hint", "measure"], serde_json::json!([usize_ty])),
+                generic,
+                open,
+                name_of,
+                same,
+                method,
+            ],
+        }),
+    );
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
+    let [
+        (segments, signature, result_ty, _, _, specialization),
+        (visit, visit_signature, visit_result, _, visit_can_be_none, visit_specialization),
+        (_, _, open_result, ..),
+        (_, _, name_result, ..),
+        (_, _, same_result, _, same_can_be_none, same_specialization),
+    ] = harvested.as_slice()
+    else {
+        panic!("only the free helpers are harvested: {harvested:?}");
+    };
+    assert_eq!(segments.join("::"), "helper::codec::measure");
+    assert_eq!(signature.argnames, ["arg0", "arg0_len", "arg1"]);
+    assert_eq!(*result_ty, crate::model::ValueType::Unsigned);
+    assert_eq!(*specialization, StubSpecialization::Default);
+
+    assert_eq!(visit.join("::"), "helper::visit");
+    assert_eq!(visit_signature.argnames, ["arg0", "arg1"]);
+    assert_eq!(*visit_result, crate::model::ValueType::Unknown);
+    assert!(*visit_can_be_none);
+    assert_eq!(*visit_specialization, StubSpecialization::Argtype(vec![1]));
+
+    // A raw pointer keeps the spelling of a field that holds it, and a
+    // `&str` is a string.
+    assert_eq!(
+        *open_result,
+        crate::model::ValueType::Ref(Some("*mut u8".into()))
+    );
+    assert_eq!(*name_result, crate::model::ValueType::Str);
+    assert_eq!(*same_specialization, StubSpecialization::ArgListItemType(0));
+    // A generic function declared to return `&str` never returns None.
+    assert_eq!(*same_result, crate::model::ValueType::Unknown);
+    assert!(!*same_can_be_none);
+}
+
+/// `Default::default` of a struct from a crate that is not extracted
+/// returns the class an aggregate of that struct has.
+#[test]
+fn foreign_struct_default_returns_the_class_of_the_struct() {
+    let mut spec = type_decl_struct(
+        0,
+        &["helper", "lzma", "FilterSpec"],
+        vec![
+            named_copy_field("id", i64_ty()),
+            named_copy_field("mode", i64_ty()),
+        ],
+    );
+    spec["item_meta"]["is_local"] = serde_json::json!(false);
+    spec["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 16,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": [0, 8]}],
+            "repr": {"transparent": false}
+        }
+    }]);
+    let default = serde_json::json!({
+        "def_id": 0,
+        "item_meta": mir_json::item_meta(
+            window_span(),
+            serde_json::json!([
+                ident("helper"),
+                ident("lzma"),
+                {"Impl": {"Ty": {"skip_binder": named_adt(0, vec![])}}},
+                ident("default"),
+            ]),
+            false,
+        ),
+        "signature": mir_json::signature(serde_json::json!([]), named_adt(0, vec![])),
+        "body": "Opaque",
+    });
+    let llbc = llbc_with_types("fixture", vec![spec], vec![default]);
+    let harvested = super::collect_foreign_opaque_method_externals(
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        None,
+    );
+    let results: Vec<_> = harvested.iter().map(|(_, _, result, ..)| result).collect();
+    assert_eq!(
+        results,
+        [&ValueType::Ref(Some("lzma::FilterSpec".into()))],
+        "{harvested:?}"
+    );
+}
+
 #[test]
 fn range_contains_is_not_harvested_as_function_path() {
     // A bodyless `Range::contains` is not harvested as an opaque
@@ -18447,7 +18899,7 @@ fn range_contains_is_not_harvested_as_function_path() {
     assert!(
         !harvested
             .iter()
-            .any(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("contains")),
+            .any(|(segments, ..)| segments.last().map(String::as_str) == Some("contains")),
         "Range::contains must not be harvested: {harvested:?}"
     );
 }
@@ -29890,6 +30342,55 @@ fn option_of_shared_ref_to_dst_newtype_is_not_pointer_niche() {
     );
 }
 
+fn option_of_raw_ptr_to_generic_table(last_field_ty: serde_json::Value) -> (Llbc, TyRef) {
+    let mut table = type_decl_struct(
+        1,
+        &["fixture", "Table"],
+        vec![serde_json::json!({
+            "name": "items",
+            "ty": last_field_ty,
+            "attr_info": null
+        })],
+    );
+    table["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": {"chosen": {"Deduplicated": 0}},
+            "align": {"chosen": 1},
+            "variant_layouts": [{"field_offsets": [{"chosen": 0, "guarantee": null}]}],
+            "repr": {"transparent": false}
+        }
+    }]);
+    let llbc = llbc_with_types("fixture", vec![option_enum(0), table], vec![]);
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let payload = serde_json::json!({
+        "RawPtr": [named_adt(1, vec![type_var]), "Const"]
+    });
+    (llbc, TyRef::Other(option_adt_node(0, payload).into()))
+}
+
+/// `Option<*const Table<K>>` is one nullable word when `Table` records a
+/// layout whose size is unresolved and the last field is sized. A last
+/// field that is a Slice is a DST.
+#[test]
+fn option_of_raw_pointer_to_generic_struct_is_a_nullable_word() {
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let slice = serde_json::json!({
+        "Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, null]
+    });
+    for (last_field_ty, expected, label) in [
+        (typevar, true, "TypeVar last field is a nullable word"),
+        (slice, false, "Slice last field is a DST"),
+    ] {
+        let (llbc, ty) = option_of_raw_ptr_to_generic_table(last_field_ty);
+        assert_eq!(
+            super::tyref_is_niche_option(&ty, &llbc),
+            expected,
+            "{label}"
+        );
+    }
+}
+
 /// Extra Instantiated args beside Option's payload (a hasher phantom
 /// `fn() -> H`) are not the niche test. Intern still uses the tagged
 /// Option class so `getattr __discriminant` resolves.
@@ -35966,6 +36467,69 @@ fn elidable_declaration_keeps_a_functiondesc_without_a_lowered_body() {
     );
 }
 
+/// `W_ModuleDictObject.mutate_mstrategy` on the real declarations: the
+/// `QuasiImmut` it points to is defined in a crate that is not an LLBC
+/// input, so its TypeDecl is `Opaque`. Its `_alloc_flavor_` marker still
+/// makes the field a pointer to that raw class (`rclass.py` `getgcflavor`),
+/// the type its null constant has.
+#[test]
+fn mutate_word_of_an_opaque_raw_flavor_class_is_that_class() {
+    use crate::annotator::model::SomeValue;
+    use majit_charon_reader::ullbc::TypeDeclKind;
+
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-object.ullbc"
+    );
+    let llbc = crate::test_support::load_ullbc(path);
+    let gc = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let raw =
+        crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc));
+    let tomb = std::collections::HashSet::new();
+    let owner = llbc
+        .iter_type_decls()
+        .find(|td| {
+            td.item_meta
+                .name_path()
+                .ends_with("::dictmultiobject::W_ModuleDictObject")
+        })
+        .expect("W_ModuleDictObject is declared");
+    let TypeDeclKind::Struct(fields) = &owner.kind else {
+        panic!("W_ModuleDictObject is a struct");
+    };
+    let row = |name: &str, raw: &std::collections::HashSet<String>| {
+        let field = fields
+            .iter()
+            .find(|field| field.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("field {name}"));
+        super::super::annotation_struct_field_type(&field.ty, llbc, &gc, raw, &tomb, None)
+    };
+    let word = row("mutate_mstrategy", &raw);
+    assert_eq!(word, "*mut quasiimmut::QuasiImmut");
+    assert_eq!(
+        row("mutate_mstrategy_lock", &raw),
+        "*mut quasiimmut::QuasiImmutLock"
+    );
+    // Without the marker the opaque pointee keeps the layout spelling.
+    assert_eq!(
+        row("mutate_mstrategy", &Default::default()),
+        "*mut QuasiImmut"
+    );
+
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_raw_alloc_flavor_structs(raw);
+    let SomeValue::Instance(inst) = bk.project_struct_field_type(&word) else {
+        panic!("the mutate word is an instance");
+    };
+    assert!(inst.can_be_none);
+    let classdef = inst.classdef.expect("the raw class");
+    assert_eq!(classdef.borrow().name, "quasiimmut::QuasiImmut");
+    assert_eq!(
+        crate::translator::rtyper::rclass::getgcflavor(&classdef).expect("flavor"),
+        crate::translator::rtyper::rclass::Flavor::Raw
+    );
+}
+
 #[test]
 fn getset_direct_residual_keeps_a_functiondesc_without_a_jitcode_body() {
     let path = concat!(
@@ -41777,6 +42341,21 @@ fn declared_gc_scalar_gcarray_header_is_not_an_instance() {
         tyref_to_value_type_with(&ptr_ty(0), &llbc, tomb, &gc, flavors, None),
         ValueType::Ref(Some(LIST_INT_ITEMS_ARRAY.to_string())),
         "pointer dest is GcArray<i64>"
+    );
+    let spec = crate::ErrorCarrierSpec::default();
+    assert_eq!(
+        super::dont_look_inside_return_class_root(
+            &ptr_ty(0),
+            &llbc,
+            spec,
+            tomb,
+            &gc,
+            flavors,
+            None
+        )
+        .as_deref(),
+        Some("rlist::ItemsHeader"),
+        "a declared result names the struct, as a cast in a lowered body does"
     );
     assert!(
         tyref_interned_as_gc_instance(&named, &llbc, &gc, flavors),

@@ -182,20 +182,19 @@ pub mod frame_locals_proxy {
 
     /// Empty list the proxy collectors append into.
     ///
-    /// `w_list_new_empty` stays inside this residual: `descr_init` records
-    /// the call, and `Vec::new` does not appear in that graph.
+    /// The list is made inside this residual, so `descr_init` records one
+    /// call for it.
     #[majit_macros::dont_look_inside_cannot_raise]
     fn proxy_list_new() -> PyObjectRef {
-        pyre_object::w_list_new_empty()
+        pyre_object::w_list_make_empty()
     }
 
     /// One `w_list_append` of `item` onto `list`, returning the list.
     ///
-    /// The append wrapper stays look-inside so `list.append` can descend,
-    /// and that body takes `w_list_lock`. Calling it from the slot scan
-    /// would follow the lock into `list.__init__`. The lock stays in this
-    /// residual; the scan records the call.
-    #[majit_macros::dont_look_inside_cannot_raise]
+    /// The slot scan pins both words, then this call. `w_list_append` takes
+    /// `w_list_lock` only when `gil_disabled_word()` is nonzero, so the
+    /// ordinary look-inside path records the append the same way
+    /// `list_method_append` does.
     fn proxy_list_append(list: PyObjectRef, item: PyObjectRef) -> PyObjectRef {
         let roots = pyre_object::gc_roots::push_roots();
         let list_slot = roots.pin_roots(&[list, item]);
@@ -4793,54 +4792,42 @@ impl PyFrame {
         PY_NULL
     }
 
-    /// pyframe.py:213-218 — bind the locals namespace of code that is not
-    /// `OPTIMIZED`.  A class body gets a fresh namespace mapping; anything
-    /// else (module-level code, and the same code reached through
-    /// `FunctionType(co, globals)`) aliases its globals, so `STORE_NAME` /
-    /// `LOAD_NAME` / `DELETE_NAME` and `locals()` land there.  Optimized code
-    /// keeps its fast-locals array and binds nothing.
+    /// `pyframe.py initialize_frame_scopes`: bind the locals namespace of code
+    /// without `CO_OPTIMIZED` (module-level code and class bodies) to its
+    /// globals, so `STORE_NAME` / `LOAD_NAME` / `DELETE_NAME` and `locals()`
+    /// land there.  `build_class` and a two-mapping `exec` replace the binding
+    /// through `setdictscope`.  Optimized code keeps its fast-locals array and
+    /// binds nothing.
     ///
     /// The binding is the canonical `W_DictObject`, not the raw `DictStorage`
     /// proxy, so those opcodes route through the object.
     ///
     /// `pyframe.py initialize_frame_scopes` reads `flags = code.co_flags`
     /// off the `PyCode` argument (`pycode.py` `_immutable_fields_ co_flags`).
+    ///
+    /// [3.15-spec] `CO_NEWLOCALS` is not read ↔ `initialize_frame_scopes`
+    /// binds `space.newdict(module=True)` for it — `locals() is globals()` in
+    /// `FunctionType(code.replace(co_flags=CO_NEWLOCALS), g)()`; evidence:
+    /// `Objects/call.c _PyFunction_Vectorcall` @ v3.15.2, which passes
+    /// `func_globals` for all code without `CO_OPTIMIZED`.
     fn bind_unoptimized_locals_scope(&mut self, code: PyObjectRef) -> Result<(), crate::PyError> {
         let flags = unsafe { (*(code as *const crate::pycode::PyCode)).co_flags };
         if flags & crate::astcompiler::consts::CO_OPTIMIZED != 0 {
             return Ok(());
         }
-        // `space.newdict` / `getorcreatedebug` collect. Pin the frame
+        // `getorcreatedebug` collects. Pin the frame
         // (`shadowstack.py` `push_roots` / `pop_roots`) and store through
         // the reloaded address (`pyframe.py` `initialize_frame_scopes`).
         let roots = pyre_object::gc_roots::push_roots();
         let frame_slot = roots.base();
         let _ = roots.pin_root(self as *mut PyFrame as PyObjectRef);
-        if flags & crate::astcompiler::consts::CO_NEWLOCALS != 0 {
-            // `build_class` replaces this with the `__prepare__` namespace via
-            // `setdictscope`; an orphan NEWLOCALS frame still has a usable
-            // mapping.  `newdict(module=True)` — the mapping a class body binds
-            // names in carries `ModuleDictStrategy.version?`.
-            let w_locals = pyre_object::w_module_dict_new();
-            if pyre_object::gc_hook::gc_alloc_failed_pending() && w_locals.is_null() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            let locals_slot = frame_slot + 1;
-            let _ = roots.pin_root(w_locals);
-            unsafe {
-                (*(roots.get(frame_slot) as *mut PyFrame))
-                    .getorcreate_debug_data(-1)?
-                    .w_locals = roots.get(locals_slot);
-            }
-        } else {
-            let w_globals = unsafe { (*(roots.get(frame_slot) as *mut PyFrame)).get_w_globals() };
-            let globals_slot = frame_slot + 1;
-            let _ = roots.pin_root(w_globals);
-            unsafe {
-                (*(roots.get(frame_slot) as *mut PyFrame))
-                    .getorcreate_debug_data(-1)?
-                    .w_locals = roots.get(globals_slot);
-            }
+        let w_globals = unsafe { (*(roots.get(frame_slot) as *mut PyFrame)).get_w_globals() };
+        let globals_slot = frame_slot + 1;
+        let _ = roots.pin_root(w_globals);
+        unsafe {
+            (*(roots.get(frame_slot) as *mut PyFrame))
+                .getorcreate_debug_data(-1)?
+                .w_locals = roots.get(globals_slot);
         }
         Ok(())
     }
@@ -5888,8 +5875,9 @@ impl PyFrame {
         }
     }
 
-    /// pyframe.py resume_execute_frame, after any suspended delegate has
-    /// either yielded or completed in `eval_frame_plain_with_resume`.
+    /// pyframe.py `resume_execute_frame`: `jit.promote(self.last_instr)`.
+    /// After any suspended delegate has either yielded or completed in
+    /// `eval_frame_plain_with_resume`.
     ///
     /// CPython `gen_send_ex2` always `_PyFrame_StackPush`es the sent value
     /// before eval, including the first resume: the frame rests on `POP_TOP`
@@ -5904,7 +5892,12 @@ impl PyFrame {
         w_arg_or_err: PyObjectRef,
     ) -> Result<usize, crate::PyError> {
         self.pushvalue(w_arg_or_err);
-        Ok(self.next_instr())
+        let last = majit_metainterp::jit::promote(self.last_instr);
+        if last < 0 {
+            Ok(crate::pycode::after_return_generator_index(self.code()))
+        } else {
+            Ok(last as usize + 1)
+        }
     }
 
     /// pyframe.py `execute_frame(w_arg_or_err=None)`. Main interpreter
@@ -5921,35 +5914,15 @@ impl PyFrame {
         // builtin/object-space calls remain usable while an existing frame is
         // handling RecursionError and every newly entered Python frame is
         // still guarded.
-        let mut resume = crate::call::FrameResumeArgs {
-            w_arg_or_err: w_arg_or_err.unwrap_or(pyre_object::PY_NULL),
-            throw_args: None,
-        };
-        // `w_arg_or_err` is a GC local from this entry through `call_trace`
-        // and `resume_execute_frame` (`pyframe.py execute_frame`).
-        // `stack_check`'s overflow arm allocates `RecursionError` while the
-        // sent value or `SApplicationException` is still the argument. One
-        // shadow-stack bracket covers the whole span.
-        let pins = crate::pin_resume_args!(&mut resume);
-        // `pyframe.py execute_frame` `if w_arg_or_err is None`. A method
-        // call on the Option residualizes `option::Option::as_ref`.
-        let pins_ref: Option<&crate::eval::ResumeArgPins> = match &pins {
-            Some(pins) => Some(pins),
-            None => None,
-        };
-        // `drain_jit_pending_exception` / `stack_check` overflow allocate
-        // RecursionError (`pyframe.py` `execute_frame.insert_stack_check_here`).
-        // `framework.py` `gct_direct_call` / `shadowstack.py` `pop_roots`
-        // rewrite the frame after those collecting calls.
-        let anchor = crate::eval::FrameAnchor::new(self);
-        crate::stack_check::drain_jit_pending_exception()?;
-        crate::reload_resume_args!(pins_ref, &mut resume);
-        crate::stack_check::stack_check()?;
-        crate::reload_resume_args!(pins_ref, &mut resume);
+        // `w_arg_or_err` is a GC local (`pyframe.py execute_frame`); null is a
+        // fresh frame. The overflow arm of `stack_check` allocates, so both
+        // locals are rooted across it.
+        let mut w_arg_or_err = w_arg_or_err.unwrap_or(pyre_object::PY_NULL);
+        let mut w_frame = self as *mut Self as PyObjectRef;
+        pyre_object::with_roots!(w_frame, w_arg_or_err => crate::stack_check::stack_check())?;
         crate::eval::eval_frame_plain_with_resume(
-            unsafe { &mut *anchor.live() },
-            &mut resume,
-            pins_ref,
+            unsafe { &mut *(w_frame as *mut Self) },
+            w_arg_or_err,
         )
     }
 

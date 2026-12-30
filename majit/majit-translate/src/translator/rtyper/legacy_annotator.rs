@@ -7157,6 +7157,7 @@ mod tests {
                     ValueType::Int,
                     identity.clone(),
                     false,
+                    Default::default(),
                 ),
                 (
                     owner_leaf,
@@ -7164,6 +7165,7 @@ mod tests {
                     ValueType::Int,
                     identity.clone(),
                     false,
+                    Default::default(),
                 ),
             ],
         );

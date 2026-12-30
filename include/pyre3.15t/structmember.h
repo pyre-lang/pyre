@@ -98,7 +98,8 @@ struct _typeobject {
 /* The block every type is mirrored into.  The five method suites sit inside
    it so that a type's own `tp_as_*` can name them without a second
    allocation, and the four references past them are what a heap type answers
-   `__name__`, `__slots__`, `__qualname__` and `__module__` with. */
+   `__name__`, `__slots__`, `__qualname__` and `__module__` with. `ht_token`
+   is what the `Py_tp_token` slot declared. */
 typedef struct _heaptypeobject {
     PyTypeObject ht_type;
     PyAsyncMethods as_async;
@@ -108,6 +109,7 @@ typedef struct _heaptypeobject {
     PyBufferProcs as_buffer;
     PyObject *ht_name, *ht_slots, *ht_qualname;
     PyObject *ht_module;
+    void *ht_token;
 } PyHeapTypeObject;
 
 /* The members a heap type declared, which follow its block rather than

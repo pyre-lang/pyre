@@ -178,6 +178,39 @@ fn is_root_scope_close(op: &OpKind) -> bool {
                     && segments.iter().any(|s| s == "RootScope")))
 }
 
+fn leftover_root_ops(graph: &FunctionGraph) -> Vec<&str> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .filter_map(|op| {
+            let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } = &op.kind
+            else {
+                return None;
+            };
+            let leaf = segments.last()?.as_str();
+            if is_root_scope_close(&op.kind)
+                || matches!(
+                    leaf,
+                    "push_roots"
+                        | "pin_roots"
+                        | "pin_root"
+                        | "shadow_stack_get"
+                        | "shadow_stack_set"
+                        | "shadow_stack_len"
+                )
+            {
+                Some(leaf)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// `PinnedResult::reload` reads `roots` / `base` off a raw stack struct and
 /// matches `&mut PyResult`. `fielddescrof` now panics on a fabricated slot
 /// (`descr.py get_field_descr`), so this graph must assemble with real
@@ -1258,11 +1291,9 @@ fn unpackiterable_drain_match_fuses_to_kind_test() {
         })
         .expect("fused predicate has a reraise edge");
     assert!(
-        graph.blocks[reraise.target.0]
-            .operations
-            .iter()
-            .any(|op| is_root_scope_close(&op.kind)),
-        "drain reraise closes its RootScope"
+        reraise.target.0 < graph.blocks.len()
+            && handlers.iter().all(|(h, _)| *h != reraise.target.0),
+        "reraise target must exist and must not be the handler block itself"
     );
 
     let exc_kind_calls = graph
@@ -1293,8 +1324,7 @@ fn unpackiterable_drain_match_fuses_to_kind_test() {
         "the drain next() site must become a LastException exception-edge"
     );
 
-    // Reload livevars through the named `shadow_stack_get` residual, not a
-    // `||` closure. A closure residual is `Method { name: "call",
+    // A closure residual is `Method { name: "call",
     // receiver_root: Some("closure" | "closure#N") }`, which the codewriter
     // mints as `target:closure.call` — a hash `jit_trace_fnaddrs` cannot bind,
     // so `refuse_reachable_symbolic_residuals` aborts the jd1 walk.
@@ -1321,27 +1351,16 @@ fn unpackiterable_drain_match_fuses_to_kind_test() {
         closure_calls.is_empty(),
         "unpackiterable_portal must not residualize `||` closures: {closure_calls:?}"
     );
-    let shadow_stack_gets = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.last().map(String::as_str) == Some("shadow_stack_get")
-            )
-        })
-        .count();
+    let leftover = leftover_root_ops(&graph);
     assert!(
-        shadow_stack_gets >= 1,
-        "drain livevars must reload through named shadow_stack_get"
+        leftover.is_empty(),
+        "unpackiterable_portal's root brackets must be erased, so its reds are the objects: {leftover:?}"
     );
 
     eprintln!(
         "drain fusion: fused_predicate={fused_predicates} \
          stray_predicate={stray_predicates} exc_kind_discriminant={exc_kind_calls} \
-         lastexc_blocks={lastexc_blocks} shadow_stack_get={shadow_stack_gets}"
+         lastexc_blocks={lastexc_blocks} leftover_root_ops={leftover:?}"
     );
 }
 
@@ -1448,6 +1467,11 @@ fn list_extend_drain_match_fuses_to_kind_test() {
     assert!(
         closure_calls.is_empty(),
         "list_extend_portal must not residualize `||` closures: {closure_calls:?}"
+    );
+    let leftover = leftover_root_ops(&graph);
+    assert!(
+        leftover.is_empty(),
+        "list_extend_portal's root brackets must be erased, so its reds are the objects: {leftover:?}"
     );
 }
 
@@ -1637,6 +1661,71 @@ fn update_set_portal_has_no_leftover_result_exc_shell() {
     assert!(
         leftover.is_empty(),
         "update_set_portal leftover Result shell ops: {leftover:?}"
+    );
+}
+
+/// `filter_jitdriver_portal`'s merge-point reds are the Python objects
+/// `w_iterable` and `w_predicate`. The root bracket is erased, and the
+/// `if let Some(exit) = jit_merge_point(...)` must not leave a Result
+/// `__discriminant` FieldRead.
+#[test]
+fn filter_portal_reds_are_objects() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::baseobjspace::filter_jitdriver_portal",
+    )
+    .expect("lower filter_jitdriver_portal");
+    let leftover_roots = leftover_root_ops(&graph);
+    assert!(
+        leftover_roots.is_empty(),
+        "filter_jitdriver_portal's root brackets must be erased, so its reds are the objects: {leftover_roots:?}"
+    );
+    let leftover_shell = leftover_result_shell_ops(&graph);
+    assert!(
+        leftover_shell.is_empty(),
+        "filter_jitdriver_portal leftover Result shell ops: {leftover_shell:?}"
+    );
+}
+
+/// `unpack_into_w_portal`'s merge-point reds are the Python objects
+/// `w_gen` and `w_list`. The root bracket is erased, and the
+/// `if let Some(exit) = jit_merge_point(...)` must not leave a Result
+/// `__discriminant` FieldRead.
+#[test]
+fn unpack_into_portal_reds_are_objects() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::baseobjspace::unpack_into_w_portal",
+    )
+    .expect("lower unpack_into_w_portal");
+    let leftover_roots = leftover_root_ops(&graph);
+    assert!(
+        leftover_roots.is_empty(),
+        "unpack_into_w_portal's root brackets must be erased, so its reds are the objects: {leftover_roots:?}"
+    );
+    let leftover_shell = leftover_result_shell_ops(&graph);
+    assert!(
+        leftover_shell.is_empty(),
+        "unpack_into_w_portal leftover Result shell ops: {leftover_shell:?}"
+    );
+}
+
+/// `unpackiterable_portal`'s `if let Some(exit) = jit_merge_point(...)`
+/// must not leave a Result `__discriminant` FieldRead. That getfield
+/// is of a host niche tag (`read_int_at_mem(0x1)`). The marker is
+/// Void (`ExtEnterLeaveMarker.jit_merge_point`); Ok/Err of a Result
+/// the graph built are raise links (`result_exc`).
+#[test]
+fn unpackiterable_portal_has_no_leftover_result_exc_shell() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::baseobjspace::unpackiterable_portal",
+    )
+    .expect("lower unpackiterable_portal");
+    let leftover = leftover_result_shell_ops(&graph);
+    assert!(
+        leftover.is_empty(),
+        "unpackiterable_portal leftover Result shell ops: {leftover:?}"
     );
 }
 
@@ -2627,13 +2716,13 @@ fn count_call_leaves(graph: &majit_translate::model::FunctionGraph, want: &str) 
         .count()
 }
 
-/// Inlined `reload` / `pin` in `handle_exception_with_context` used to
+/// Inlined `reload` / `pin` in `handle_generator_error` used to
 /// `SetfieldGc` `error::PyError.__pos_0` onto the carrier after
 /// `new_with_vtable` stamped `PYERROR_TYPE`.
 #[test]
-fn handle_exception_with_context_does_not_setattr_pyerror_pos0() {
+fn handle_generator_error_does_not_setattr_pyerror_pos0() {
     for name in [
-        "pyre_interpreter::eval::handle_exception_with_context",
+        "pyre_interpreter::eval::handle_generator_error",
         "pyre_interpreter::eval::handle_bytecode_record_context",
         "pyre_interpreter::eval::handle_operation_error_unwind",
     ] {
@@ -3624,6 +3713,31 @@ fn unpack_portal_runner_dyn_call_return_carries_payload() {
         !graph.blocks[rb].inputargs.is_empty(),
         "unpack_portal_runner returnblock is void"
     );
+}
+
+/// `ExecutionContext::enter` stores `f_backref` / `topframeref` as field
+/// operations. Source translation erases `gc_store_write_barrier`; a
+/// residual `try_gc_write_barrier`, `bh_probe_note_gc_store`, or
+/// `pin_frame_across_topframeref_barrier` would allocate the callee frame.
+#[test]
+fn executioncontext_enter_has_no_frame_forcing_barrier_calls() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::executioncontext::<Impl>::enter",
+    )
+    .expect("lower ExecutionContext::enter");
+    for leaf in [
+        "try_gc_write_barrier",
+        "gc_store_write_barrier",
+        "bh_probe_note_gc_store",
+        "pin_frame_across_topframeref_barrier",
+    ] {
+        assert_eq!(
+            count_call_leaves(&graph, leaf),
+            0,
+            "enter must not call {leaf}"
+        );
+    }
 }
 
 /// Tail-return `opt.ok_or_else(err_fn)` as FunctionPath

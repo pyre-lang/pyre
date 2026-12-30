@@ -4702,10 +4702,7 @@ fn expand_pyre_methods(
                             ::pyre_object::PyObjectRef,
                             ::pyre_interpreter::PyError,
                         > {
-                            let flat = ::pyre_interpreter::builtins::passthrough1_positional_slice(
-                                w_type, args,
-                            );
-                            #wrapper_name(&flat)
+                            ::pyre_interpreter::passthrough1_call!(w_type, args, |flat| #wrapper_name(flat))
                         }
                     });
                     quote! {

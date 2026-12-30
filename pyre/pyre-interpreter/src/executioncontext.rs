@@ -340,35 +340,6 @@ pub extern "C" fn vref_referent_jit_abi(ptr: *mut PyFrame) -> i64 {
     vref_referent(ptr) as i64
 }
 
-/// Pin `frame` across the `topframeref` write barrier and hand back the
-/// forwarded pointer.
-///
-/// `FrameAnchor` must stay out of look-inside-able `enter` /
-/// `set_topframeref`. Unique look-inside residualizes `from_raw` as
-/// `frame_anchor_push` (a live depth) then BH of the compiled loop
-/// `get`s that tracing-time index (`shadow_stack.rs` `get`). Native
-/// `FrameAnchor` Drop is LIFO; the jitcode copy is not.
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-pub fn pin_frame_across_topframeref_barrier(
-    ec: *mut ExecutionContext,
-    frame: *mut PyFrame,
-) -> *mut PyFrame {
-    let anchor = unsafe { crate::eval::FrameAnchor::from_raw(frame) };
-    pyre_object::gc_hook::try_gc_write_barrier(ec as pyre_object::gc_hook::GCREF);
-    anchor.live()
-}
-
-/// One-word residual-call ABI for [`pin_frame_across_topframeref_barrier`].
-#[inline(never)]
-pub extern "C" fn pin_frame_across_topframeref_barrier_jit_abi(
-    ec: *mut ExecutionContext,
-    frame: *mut PyFrame,
-) -> i64 {
-    majit_ir::icf_identity!("executioncontext::pin_frame_across_topframeref_barrier_jit_abi");
-    pin_frame_across_topframeref_barrier(ec, frame) as i64
-}
-
 /// An activation's pending result held in root slots across a call that can
 /// collect: the exit value, or the `PyError` handle. The name and object
 /// context live on the GC object the handle points at.
@@ -1192,12 +1163,11 @@ impl ExecutionContext {
 
     #[inline]
     pub fn set_topframeref(&mut self, frame: *mut PyFrame) {
-        // The write barrier goes through the hook cell so the native scan
-        // judges this store able to collect. Hand the frame back out of the
-        // anchor, as [`Self::gettopframe`] does around `force_frame`. The
-        // pin lives in [`pin_frame_across_topframeref_barrier`] so
-        // `FrameAnchor` is not in this look-inside-able graph.
-        self.topframeref = pin_frame_across_topframeref_barrier(self as *mut Self, frame);
+        let anchor = unsafe { crate::eval::FrameAnchor::from_raw(frame) };
+        pyre_object::gc_hook::gc_store_write_barrier(
+            self as *const Self as pyre_object::gc_hook::GCREF,
+        );
+        self.topframeref = anchor.live();
     }
 
     #[inline]
@@ -1210,7 +1180,7 @@ impl ExecutionContext {
         // Same shape as [`Self::set_topframeref`]: the frame crosses the
         // write barrier in an anchor and is stored from it.
         let anchor = unsafe { crate::eval::FrameAnchor::from_raw(frame) };
-        pyre_object::gc_hook::try_gc_write_barrier(
+        pyre_object::gc_hook::gc_store_write_barrier(
             self as *const Self as pyre_object::gc_hook::GCREF,
         );
         self.accounted_activation = anchor.live();
@@ -1634,12 +1604,7 @@ impl ExecutionContext {
         if std::ptr::eq(vref_referent(self.topframeref), frame) {
             return;
         }
-        pyre_object::gc_hook::try_gc_write_barrier(frame as pyre_object::gc_hook::GCREF);
-        majit_gc::bh_probe_note_gc_store(
-            frame as pyre_object::gc_hook::GCREF,
-            crate::pyframe::PYFRAME_F_BACKREF_OFFSET,
-            1,
-        );
+        pyre_object::gc_hook::gc_store_write_barrier(frame as pyre_object::gc_hook::GCREF);
         unsafe {
             (*frame).f_backref = self.topframeref;
         }
@@ -1701,7 +1666,14 @@ impl ExecutionContext {
         // `_trace` runs the profile callback, which is application-level
         // Python; the chain surgery below reads the frame's own fields.
         let anchor = unsafe { crate::eval::FrameAnchor::from_raw(frame) };
-        let mut trace_result = self.leaveframe_trace(frame, w_exitvalue);
+        // `if self.profilefunc:` is read here, not only in the callee: the
+        // field is `profilefunc?`, so a trace folds the test and records no
+        // call for a frame that leaves without a profiler.
+        let mut trace_result = if self.profilefunc.is_none() {
+            Ok(w_exitvalue)
+        } else {
+            self.leaveframe_trace(frame, w_exitvalue)
+        };
         let frame = anchor.live();
         let frame_vref = self.topframeref;
         // At interp level a vref in the chain *is* the frame pointer, so the

@@ -608,6 +608,22 @@ pub(crate) fn tyref_is_result(ty: &TyRef, llbc: &Llbc) -> bool {
     adt_path_of(body, llbc) == Some("core::result::Result")
 }
 
+/// Classed `Result` / `Result::Err` owner of a Break payload type, or
+/// `None` when the type is not a Result intern. `Try::branch` on
+/// `Result<T, E>` returns `ControlFlow<Result<Infallible, E>, T>`;
+/// Break holds that Result, and the wrap must intern
+/// `Result<Infallible, E>::Err` rather than the unsuffixed
+/// `.branch()` receiver (`bookkeeper.py` `getuniqueclassdef`).
+pub(crate) fn classed_result_enum_owner(ty: &ValueType) -> Option<&str> {
+    match ty {
+        ValueType::Ref(Some(owner)) => {
+            let enum_owner = owner.strip_suffix("::Err").unwrap_or(owner.as_str());
+            owner_is_core_result(enum_owner).then_some(enum_owner)
+        }
+        _ => None,
+    }
+}
+
 /// True when `owner` names `core::result::Result` after stripping a
 /// trailing `::Ok` / `::Err` and the instantiation suffix. The
 /// crate-stripped `result::Result` spelling `class_identity_spelling`
@@ -8095,12 +8111,28 @@ pub(crate) struct ForeignFromSite {
 
 /// `e` inside a `Break` payload of type `Result<Infallible, E>`.
 ///
-/// `err_owner` is the `Err` variant written for that shell. `payload_ty` is
+/// `err_owner` and `err_id` name the `Err` variant written for that shell, so
+/// the read resolves to the field the write did. `payload_ty` is
 /// `ResultBranchPayloads.err`, the bank of `e`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PeeledBreakShell {
     pub err_owner: String,
+    pub err_id: Option<majit_ir::descr::StructId>,
     pub payload_ty: ValueType,
+}
+
+impl PeeledBreakShell {
+    /// `e`, read out of the `Err(e)` in `shell`.
+    fn payload_read(self, shell: Variable) -> OpKind {
+        let mut field = FieldDescriptor::new("__pos_0", Some(self.err_owner));
+        field.owner_id = self.err_id;
+        OpKind::FieldRead {
+            base: shell,
+            field,
+            ty: self.payload_ty,
+            pure: true,
+        }
+    }
 }
 
 enum ResidualPayload {
@@ -8588,14 +8620,18 @@ fn peeled_break_shell(
     if peel_infallible_result(break_arg) == *break_arg {
         return None;
     }
-    if let Some((err_ty, break_ty, receiver_root)) = branch_shell_banks(graph, base) {
-        if err_ty == break_ty {
+    if let Some((payload_ty, break_ty, err_id, result_owner)) = branch_shell_banks(graph, base) {
+        if payload_ty == break_ty {
             return None;
         }
-        let root = receiver_root.unwrap_or_else(|| "core::result::Result".to_string());
+        let owner = classed_result_enum_owner(&break_ty).unwrap_or(&result_owner);
+        let err_owner = format!("{owner}::Err");
         return Some(PeeledBreakShell {
-            err_owner: format!("{root}::Err"),
-            payload_ty: err_ty,
+            err_id: err_id.or_else(|| {
+                crate::front::option_variant::struct_id_from_enum_owner_spelling(&err_owner)
+            }),
+            err_owner,
+            payload_ty,
         });
     }
     instantiated_break_err_shell(graph, base)
@@ -8605,7 +8641,7 @@ fn peeled_break_shell(
 fn field_write_pos0(
     graph: &FunctionGraph,
     instance: &Variable,
-) -> Option<(Variable, ValueType, Option<String>)> {
+) -> Option<(Variable, ValueType, FieldDescriptor)> {
     for block in &graph.blocks {
         for op in &block.operations {
             if let OpKind::FieldWrite {
@@ -8618,7 +8654,7 @@ fn field_write_pos0(
                 && field.name == "__pos_0"
             {
                 let var = value.as_variable()?.clone();
-                return Some((var, ty.clone(), field.owner_root.clone()));
+                return Some((var, ty.clone(), field.clone()));
             }
         }
     }
@@ -8754,8 +8790,8 @@ fn err_shell_written_into_break(
     if !is_result_err_ctor(kind) {
         return None;
     }
-    let (_inner, payload_ty, err_owner) = field_write_pos0(graph, &payload)?;
-    let err_owner = err_owner.unwrap_or_else(|| {
+    let (_inner, payload_ty, field) = field_write_pos0(graph, &payload)?;
+    let err_owner = field.owner_root.unwrap_or_else(|| {
         if let OpKind::Call {
             target:
                 CallTarget::SyntheticTransparentCtor {
@@ -8771,21 +8807,28 @@ fn err_shell_written_into_break(
     });
     Some(PeeledBreakShell {
         err_owner,
+        err_id: field.owner_id,
         payload_ty,
     })
 }
+
+/// `ResultBranchPayloads`' `err`, `break_ty`, `err_vsid` and the `Result`
+/// owner, the inputs `lower_result_branch_as_match` names the `Err` shell by.
+type BranchShellBanks = (
+    ValueType,
+    ValueType,
+    Option<majit_ir::descr::StructId>,
+    String,
+);
 
 /// Banks stamped on the `Result::branch` that produced `var`.
 ///
 /// Follows `same_as`, a recast, and block-argument hops. Every path has
 /// to name the same banks. The visited list lives only for this walk.
-fn branch_shell_banks(
-    graph: &FunctionGraph,
-    root: &Variable,
-) -> Option<(ValueType, ValueType, Option<String>)> {
+fn branch_shell_banks(graph: &FunctionGraph, root: &Variable) -> Option<BranchShellBanks> {
     let mut seen = Vec::new();
     let mut stack = vec![root.clone()];
-    let mut found: Option<(ValueType, ValueType, Option<String>)> = None;
+    let mut found: Option<BranchShellBanks> = None;
     while let Some(var) = stack.pop() {
         if seen.iter().any(|seen_var| seen_var == &var) {
             continue;
@@ -8811,7 +8854,11 @@ fn branch_shell_banks(
                     else {
                         return None;
                     };
-                    let banks = (err, brk, receiver_root.clone());
+                    let owner = payloads
+                        .result_owner
+                        .clone()
+                        .or_else(|| receiver_root.clone())?;
+                    let banks = (err, brk, payloads.err_vsid, owner);
                     if let Some(prev) = &found
                         && prev != &banks
                     {
@@ -9066,12 +9113,7 @@ pub(crate) fn apply_foreign_from_residuals(
                 site.op_idx,
                 SpaceOperation {
                     result: Some(inner.clone()),
-                    kind: OpKind::FieldRead {
-                        base: site.argument.clone(),
-                        field: FieldDescriptor::new("__pos_0", Some(shell.err_owner)),
-                        ty: shell.payload_ty,
-                        pure: true,
-                    },
+                    kind: shell.payload_read(site.argument.clone()),
                 },
             );
             crate::model::call_args(vec![inner])
@@ -9216,12 +9258,7 @@ fn raise_returned_from_residual(
                 op_idx,
                 SpaceOperation {
                     result: Some(inner.clone()),
-                    kind: OpKind::FieldRead {
-                        base: read_base,
-                        field: FieldDescriptor::new("__pos_0", Some(shell.err_owner)),
-                        ty: shell.payload_ty,
-                        pure: true,
-                    },
+                    kind: shell.payload_read(read_base),
                 },
             );
             graph.blocks[block].operations.remove(op_idx + 1);
@@ -9258,12 +9295,7 @@ fn raise_returned_from_residual(
                 op_idx,
                 SpaceOperation {
                     result: Some(inner.clone()),
-                    kind: OpKind::FieldRead {
-                        base: result_shell,
-                        field: FieldDescriptor::new("__pos_0", Some(shell.err_owner)),
-                        ty: shell.payload_ty,
-                        pure: true,
-                    },
+                    kind: shell.payload_read(result_shell),
                 },
             );
             graph.blocks[block].operations.remove(op_idx + 1);

@@ -3237,47 +3237,59 @@ pub(in crate::front::mir) fn compute_mutably_borrowed_locals(
     llbc: &Llbc,
     body: &Unstructured,
 ) -> Vec<usize> {
-    let forward_blocks = forward_reachable_mask(llbc, body);
     let mut out = Vec::new();
+    for place in mutably_borrowed_places(llbc, body) {
+        let mut current = place;
+        let local = loop {
+            match &current.kind {
+                PlaceKind::Projection(inner, elem) => {
+                    if matches!(elem, ProjectionElem::Atom(name) if name == "Deref") {
+                        break None;
+                    }
+                    current = inner;
+                }
+                PlaceKind::Local(i) => break Some(*i as usize),
+                PlaceKind::Global { .. } | PlaceKind::Unknown => break None,
+            }
+        };
+        if let Some(i) = local
+            && !out.contains(&i)
+        {
+            out.push(i);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// The places of `&mut place` and `&raw mut place` in `body`.
+pub(in crate::front::mir) fn mutably_borrowed_places<'a>(
+    llbc: &'a Llbc,
+    body: &'a Unstructured,
+) -> Vec<&'a Place> {
+    let forward_blocks = forward_reachable_mask(llbc, body);
+    let mut places = Vec::new();
     for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
             continue;
         }
         for stmt in &bb.statements {
-            let Ok(StmtKind::Assign(_, rvalue)) = stmt.stmt_kind_ref() else {
-                continue;
-            };
-            let place = match rvalue {
-                Rvalue::Ref { place, kind, .. }
-                    if kind.as_str() == Some("Mut") || kind.as_str() == Some("TwoPhaseMut") =>
+            match stmt.stmt_kind_ref() {
+                Ok(StmtKind::Assign(_, Rvalue::Ref { place, kind, .. }))
+                    if matches!(kind.as_str(), Some("Mut" | "TwoPhaseMut")) =>
                 {
-                    place
+                    places.push(place);
                 }
-                Rvalue::RawPtr { place, kind, .. } if kind.as_str() == Some("Mut") => place,
-                _ => continue,
-            };
-            let mut current = place;
-            let local = loop {
-                match &current.kind {
-                    PlaceKind::Projection(inner, elem) => {
-                        if matches!(elem, ProjectionElem::Atom(name) if name == "Deref") {
-                            break None;
-                        }
-                        current = inner;
-                    }
-                    PlaceKind::Local(i) => break Some(*i as usize),
-                    PlaceKind::Global { .. } | PlaceKind::Unknown => break None,
+                Ok(StmtKind::Assign(_, Rvalue::RawPtr { place, kind, .. }))
+                    if kind.as_str() == Some("Mut") =>
+                {
+                    places.push(place);
                 }
-            };
-            if let Some(i) = local
-                && !out.contains(&i)
-            {
-                out.push(i);
+                _ => {}
             }
         }
     }
-    out.sort_unstable();
-    out
+    places
 }
 
 fn tyref_is_gc_mut_ref_handle(

@@ -368,6 +368,28 @@ pub struct AbortedWalkImage {
     pub root_brackets: crate::blackhole::OpenRootBrackets,
 }
 
+/// How a portal frame's push or pop moves `portal_call_depth`, `call_ids` and
+/// `current_call_id`, which `pyjitpl.py` `newframe` / `popframe` keep together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortalCall {
+    /// `newframe`: the frame takes the next call id.
+    Enter,
+    /// `popframe`.
+    Leave,
+    /// A popped frame goes back on the stack with the call id it had.
+    Restore(u64),
+}
+
+impl PortalCall {
+    /// What the push or pop adds to `portal_call_depth`.
+    pub fn depth_delta(self) -> i32 {
+        match self {
+            PortalCall::Enter | PortalCall::Restore(_) => 1,
+            PortalCall::Leave => -1,
+        }
+    }
+}
+
 /// Fn-pointer view of `pyjitpl.py` `self.metainterp` for a walker that
 /// holds `&TraceCtx` only. Each hook is a `fn` item from
 /// `impl<M> MetaInterp<M>`, so binding does not heap-allocate.
@@ -377,7 +399,7 @@ pub(crate) struct TraceMetaHooks {
     pub has_compiled_targets: fn(*const (), u64) -> bool,
     pub compiled_key_for_greens: fn(*const (), &(Vec<i64>, Vec<i64>, Vec<i64>)) -> Option<u64>,
     pub portal_call_depth: fn(*const ()) -> i32,
-    pub adjust_portal_call_depth: fn(*const (), i32),
+    pub count_portal_call: fn(*const (), PortalCall),
     pub unique_id_for_greenkey: fn(*const (), usize, &crate::pyjitpl::PortalGreenKey) -> u64,
     pub current_call_id: fn(*const ()) -> u64,
     pub portal_trace_push: fn(
@@ -645,7 +667,7 @@ pub struct TraceCtx {
     pub portal_call_depth_fn: Option<Box<dyn Fn() -> i32>>,
     /// pyjitpl.py `MetaInterp.newframe` / `popframe` `portal_call_depth` ± 1
     /// for a `JitCodeMachine` that cannot borrow `MetaInterp`.
-    pub portal_call_depth_adjust_fn: Option<Box<dyn Fn(i32)>>,
+    pub count_portal_call_fn: Option<Box<dyn Fn(PortalCall)>>,
     /// pyjitpl.py `MetaInterp.unique_id_for_greenkey` for
     /// `ENTER_PORTAL_FRAME` recorded by the dispatch machine.
     pub unique_id_for_greenkey_fn:
@@ -796,12 +818,9 @@ pub struct TraceCtx {
     pub deterministic_bridge_abort: bool,
     /// `pyjitpl.py run_blackhole_interp_to_cancel_tracing` needs
     /// `metainterp.framestack` to still exist when it calls
-    /// `blackhole.py convert_and_run_from_pyjitpl(self, ...)`.  RPython
-    /// keeps the stack on the MetaInterp for the whole trace; pyre's walk owns
-    /// it locally (`trace_jitcode_with_args_and_runtime` allocates a
-    /// `StandaloneFrameStack` and drops it on return), so an aborting walk
-    /// moves it here — onto the tracing session the MetaInterp owns — for the
-    /// jitdriver's Abort arm to convert.  `None` on every non-aborting walk and
+    /// `blackhole.py convert_and_run_from_pyjitpl(self, ...)`.  An
+    /// aborting walk moves its frames here for the jitdriver's Abort arm to
+    /// convert.  `None` on every non-aborting walk and
     /// once the arm has taken it.
     pub aborted_framestack: Option<crate::pyjitpl::MIFrameStack>,
     /// `metainterp.last_exc_value` of the walk that published
@@ -1344,14 +1363,15 @@ impl TraceCtx {
             .unwrap_or(0)
     }
 
-    /// pyjitpl.py `MetaInterp.newframe` / `popframe` `portal_call_depth` ± 1.
-    pub fn adjust_portal_call_depth(&self, delta: i32) {
-        if let Some(f) = &self.portal_call_depth_adjust_fn {
-            f(delta);
+    /// pyjitpl.py `MetaInterp.newframe` / `popframe` `portal_call_depth` ± 1,
+    /// with the `call_ids` push or pop beside it.
+    pub fn count_portal_call(&self, call: PortalCall) {
+        if let Some(f) = &self.count_portal_call_fn {
+            f(call);
             return;
         }
         if let Some(h) = self.meta_hooks {
-            (h.adjust_portal_call_depth)(h.meta, delta);
+            (h.count_portal_call)(h.meta, call);
         }
     }
 
@@ -2804,7 +2824,7 @@ impl TraceCtx {
             reads_module_global: false,
             bridge_target_header_pc: None,
             portal_call_depth_fn: None,
-            portal_call_depth_adjust_fn: None,
+            count_portal_call_fn: None,
             unique_id_for_greenkey_fn: None,
             current_call_id_fn: None,
             portal_trace_push_fn: None,
@@ -5956,7 +5976,7 @@ impl TraceCtx {
         false
     }
 
-    /// After `dispatch_exception_handler` (`dont_look_inside_cannot_raise`)
+    /// After `handle_operation_error_unwind` (`dont_look_inside_cannot_raise`)
     /// `frame.push`es the caught exception, the heap vsd/stack have moved
     /// and the vable shadow has not. Copy only `valuestackdepth` and the
     /// newly pushed slots (`old_vsd..new_vsd`). Locals stay as the resume

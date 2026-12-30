@@ -1740,12 +1740,6 @@ impl _func {
         self.graph_owned.as_ref().map(OwnedGraph::graph_ref)
     }
 
-    /// `fobj.graph = graph`.
-    pub(crate) fn set_graph(&mut self, graph: &GraphRef) {
-        self.graph = Some(GraphKey::of(graph).as_usize());
-        self.graph_owned = Some(OwnedGraph::new(graph.clone()));
-    }
-
     /// `_func._getid` (`lltype.py`): `id(self.graph)` when a graph is
     /// present, else `id(self._callable)`, else `id(self)`. These ids are
     /// stable across clones of one `_ptr`.
@@ -8298,7 +8292,7 @@ where
     functionptr_with_attrs(TYPE, name, None, None, _callable, attrs)
 }
 
-fn functionptr_with_attrs<C>(
+pub(crate) fn functionptr_with_attrs<C>(
     TYPE: FuncType,
     name: &str,
     graph: Option<usize>,

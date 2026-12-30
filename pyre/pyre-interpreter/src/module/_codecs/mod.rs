@@ -1033,8 +1033,12 @@ pub(crate) fn lookup_text_codec(
     encoding: &str,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let w_codec_info = lookup_codec_name(encoding)?;
-    match crate::baseobjspace::getattr_str(w_codec_info, "_is_text_encoding") {
+    let info_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(lookup_codec_name(encoding)?);
+    match crate::baseobjspace::getattr_str(
+        pyre_object::gc_roots::shadow_stack_get(info_slot),
+        "_is_text_encoding",
+    ) {
         Ok(w_flag) if !crate::baseobjspace::is_true(w_flag)? => {
             return Err(crate::PyError::new(
                 crate::PyErrorKind::LookupError,
@@ -1047,7 +1051,7 @@ pub(crate) fn lookup_text_codec(
         Err(e) if e.kind == crate::PyErrorKind::AttributeError => {}
         Err(e) => return Err(e),
     }
-    Ok(w_codec_info)
+    Ok(pyre_object::gc_roots::shadow_stack_get(info_slot))
 }
 
 fn call_codec(

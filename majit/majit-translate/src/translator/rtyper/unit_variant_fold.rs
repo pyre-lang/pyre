@@ -46,7 +46,7 @@ const UNIT_VARIANT_DISCRIMINANT_ATTR: &str = "__discriminant";
 
 /// Stamp `tag` onto `class` as a class-level constant.  First stamp wins;
 /// a later call with the same tag is a no-op.
-fn stamp_unit_variant_discriminant(class: &HostObject, tag: i64) {
+pub(crate) fn stamp_unit_variant_discriminant(class: &HostObject, tag: i64) {
     match class.class_get(UNIT_VARIANT_DISCRIMINANT_ATTR) {
         None => class.class_set(UNIT_VARIANT_DISCRIMINANT_ATTR, ConstValue::Int(tag)),
         Some(ConstValue::Int(t)) => {
@@ -71,8 +71,14 @@ fn stamp_unit_variant_discriminant(class: &HostObject, tag: i64) {
 /// carries [`UNIT_VARIANT_DISCRIMINANT_ATTR`].  The class host is the
 /// interned variant host (`value.__class__`); the tag is the variant's
 /// declared discriminant, stamped when the ctor was interned.
+///
+/// A variant with a payload has the tag on its class too; its instance is
+/// not the tag alone.
 pub(crate) fn unit_variant_const_from_host(obj: &HostObject) -> Option<(String, i64)> {
     let class = obj.instance_class()?;
+    if !obj.instance_dict_keys().ok()?.is_empty() {
+        return None;
+    }
     match class.class_get(UNIT_VARIANT_DISCRIMINANT_ATTR) {
         Some(ConstValue::Int(tag)) => Some((class.qualname().to_string(), tag)),
         _ => None,

@@ -7775,171 +7775,52 @@ mod tests {
         );
     }
 
-    /// `inline_call_ending_at` has to answer with exactly the operands the
-    /// emitter wrote, for every argument count and every return bank.
-    ///
-    /// It is the only reader of a `BC_INLINE_CALL`'s operands that does not
-    /// start at the instruction — a frame rebuilt from resume data knows only
-    /// where the instruction ENDED — so nothing else would catch it drifting
-    /// from the encoder. Both directions are graded: the slots it recovers,
-    /// and that it declines a position that is not the far side of one.
+    /// `pyjitpl.py MIFrame.make_result_of_lastop` reads the destination of a
+    /// suspended call from `ord(self.bytecode[self.pc-1])` and checks
+    /// `_resulttypes[self.pc]`. Every call form must end in that byte.
     #[test]
-    fn inline_call_ending_at_recovers_what_the_emitter_wrote() {
+    fn result_slot_at_pc_reads_the_destination_of_the_call_before_it() {
         let _test_gil = crate::test_gil();
         use crate::jitcode::JitArgKind;
 
-        let args: [&[(u16, u16)]; 3] = [&[], &[(1, 0)], &[(1, 0), (2, 1), (3, 2)]];
-        for args_r in args {
-            for (bank, emit) in [
-                (Some(JitArgKind::Int), 0usize),
-                (Some(JitArgKind::Ref), 1),
-                (None, 2),
-            ] {
-                let mut builder = JitCodeBuilder::new();
-                // A leading instruction, so the call never starts at 0 and a
-                // decoder that ignored the opcode byte could not accidentally
-                // be right.
-                builder.int_guard_value(4);
-                let start = builder.current_pos();
-                match emit {
-                    0 => builder.inline_call_r_i(7, args_r, Some(9)),
-                    1 => builder.inline_call_r_r(7, args_r, Some(9)),
-                    _ => builder.inline_call_r_v(7, args_r, None),
-                }
-                let end = builder.current_pos();
-                let jitcode = builder.finish();
-
-                let site = jitcode
-                    .inline_call_ending_at(end)
-                    .expect("the call ends here, so it must decode");
-                assert_eq!(site.sub_idx, 7, "sub-JitCode index");
-                assert_eq!(
-                    site.result_slot(),
-                    bank.map(|kind| (kind, 9usize)),
-                    "return slot for {args_r:?} args, bank {bank:?}",
-                );
-                // pyjitpl.py make_result_of_lastop: dest is bytecode[pc-1],
-                // kind is _resulttypes[pc]. Residual CALL helpers have no
-                // BC_INLINE_CALL encoding; resume still needs this pair.
-                assert_eq!(
-                    jitcode.result_slot_at_pc(end),
-                    bank.map(|kind| (kind, 9usize)),
-                    "result_slot_at_pc for {args_r:?} args, bank {bank:?}",
-                );
-                // Canonical `inline_call_r_*`: opcode + descr u16 + R-list
-                // + dest byte for a typed result.
-                let dest_bytes = usize::from(bank.is_some());
-                assert_eq!(
-                    end - start,
-                    1 + 2 + (1 + args_r.len()) + dest_bytes,
-                    "encoded width"
-                );
-                // A position one byte off is not the far side of this call,
-                // and answering there would be a wrong frame rebuild rather
-                // than a decline.
-                assert_eq!(jitcode.inline_call_ending_at(end - 1), None);
-                assert_eq!(jitcode.inline_call_ending_at(start), None);
-            }
+        type Emit = fn(&mut JitCodeBuilder);
+        let forms: [(Emit, Option<(JitArgKind, usize)>); 6] = [
+            (
+                |b| b.inline_call_r_i(7, &[(1, 0)], Some(9)),
+                Some((JitArgKind::Int, 9)),
+            ),
+            (
+                |b| b.inline_call_r_r(7, &[(1, 0), (2, 1)], Some(9)),
+                Some((JitArgKind::Ref, 9)),
+            ),
+            (
+                |b| b.inline_call_irf_f(7, &[], &[], &[], Some(9)),
+                Some((JitArgKind::Float, 9)),
+            ),
+            (|b| b.inline_call_r_v(7, &[(1, 0)], None), None),
+            (|b| b.inline_call(7), None),
+            (
+                |b| {
+                    b.recursive_call_ref(
+                        3,
+                        9,
+                        &[(JitArgKind::Int, 1), (JitArgKind::Ref, 0)],
+                        &[(JitArgKind::Ref, 2)],
+                    )
+                },
+                Some((JitArgKind::Ref, 9)),
+            ),
+        ];
+        for (emit, slot) in forms {
+            let mut builder = JitCodeBuilder::new();
+            builder.int_guard_value(4);
+            let start = builder.current_pos();
+            emit(&mut builder);
+            let end = builder.current_pos();
+            let jitcode = builder.finish();
+            assert_eq!(jitcode.result_slot_at_pc(end), slot);
+            assert_eq!(jitcode.result_slot_at_pc(start), None);
         }
-    }
-
-    /// `residual_call_ending_at` recovers a void and a ref-returning
-    /// `BC_RESIDUAL_CALL_*` the builder emitted, and declines a position
-    /// one byte earlier.
-    #[test]
-    fn residual_call_ending_at_recovers_what_the_emitter_wrote() {
-        let _test_gil = crate::test_gil();
-        use crate::jitcode::JitArgKind;
-
-        let mut builder = JitCodeBuilder::new();
-        let idx = builder.add_fn_ptr(std::ptr::null());
-        builder.int_guard_value(4);
-        let start = builder.current_pos();
-        builder.residual_call_void_canonical_via_target(idx, &[]);
-        let end = builder.current_pos();
-        let caller = builder.finish();
-        let site = caller
-            .residual_call_ending_at(end)
-            .expect("the residual_call ends here, so it must decode");
-        assert_eq!(site.result_slot(), None);
-        assert_eq!(caller.residual_call_ending_at(end - 1), None);
-        assert_eq!(caller.residual_call_ending_at(start), None);
-
-        let mut builder = JitCodeBuilder::new();
-        let idx = builder.add_fn_ptr(std::ptr::null());
-        builder.int_guard_value(4);
-        builder.touch_ref_reg(9);
-        let start = builder.current_pos();
-        builder.residual_call_ref_canonical_via_target(idx, &[], 9);
-        let end = builder.current_pos();
-        let caller = builder.finish();
-        let site = caller
-            .residual_call_ending_at(end)
-            .expect("the residual_call ends here, so it must decode");
-        assert_eq!(site.result_slot(), Some((JitArgKind::Ref, 9)));
-        assert_eq!(caller.residual_call_ending_at(end - 1), None);
-        assert_eq!(caller.residual_call_ending_at(start), None);
-    }
-
-    /// `recursive_call_ending_at` / `inline_resume_site_for` recover the
-    /// dest byte of `BC_RECURSIVE_CALL_*` the way
-    /// `pyjitpl.py make_result_of_lastop` reads
-    /// `ord(self.bytecode[self.pc-1])` after
-    /// `_opimpl_recursive_call` `perform_call(portal_code)`.
-    #[test]
-    fn recursive_call_ending_at_recovers_portal_return_slot() {
-        use crate::jitcode::{InlineResumeSiteError, JitArgKind};
-
-        let mut builder = JitCodeBuilder::new();
-        builder.int_guard_value(4);
-        let start = builder.current_pos();
-        builder.recursive_call_ref(
-            3,
-            9,
-            &[(JitArgKind::Int, 1), (JitArgKind::Ref, 0)],
-            &[(JitArgKind::Ref, 2)],
-        );
-        let end = builder.current_pos();
-        let caller = builder.finish();
-
-        assert_eq!(
-            caller.inline_call_ending_at(end),
-            None,
-            "a recursive_call is not an inline_call"
-        );
-        let site = caller
-            .recursive_call_ending_at(end)
-            .expect("the recursive_call ends here, so it must decode");
-        assert_eq!(site.sub_idx, 3, "jitdriver index from the const-pool i");
-        assert_eq!(site.result_slot(), Some((JitArgKind::Ref, 9)));
-        assert_eq!(caller.recursive_call_ending_at(end - 1), None);
-        assert_eq!(caller.recursive_call_ending_at(start), None);
-
-        let mut portal_builder = JitCodeBuilder::new();
-        portal_builder.ref_return(0);
-        let portal = portal_builder.finish();
-        portal.set_jitdriver_sd(3);
-        let wired = caller
-            .inline_resume_site_for(end, &portal)
-            .expect("portal jitdriver_sd matches the encoded jdindex");
-        assert_eq!(wired.result_slot(), Some((JitArgKind::Ref, 9)));
-
-        let mut helper_builder = JitCodeBuilder::new();
-        helper_builder.ref_return(0);
-        let helper = helper_builder.finish();
-        assert_eq!(
-            caller.inline_resume_site_for(end, &helper),
-            Err(InlineResumeSiteError::CallSiteCalleeMismatch)
-        );
-
-        let mut other_builder = JitCodeBuilder::new();
-        other_builder.ref_return(0);
-        let other = other_builder.finish();
-        other.set_jitdriver_sd(4);
-        assert_eq!(
-            caller.inline_resume_site_for(end, &other),
-            Err(InlineResumeSiteError::CallSiteCalleeMismatch)
-        );
     }
 
     fn assert_no_resulttype_after(emit: impl FnOnce(&mut JitCodeBuilder)) {

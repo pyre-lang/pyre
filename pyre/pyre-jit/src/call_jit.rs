@@ -594,16 +594,24 @@ pub fn jitframe_layout_info_dynasm() -> majit_backend_dynasm::JitFrameLayoutInfo
 
 // ── JIT call callbacks ───────────────────────────────────────────
 
+/// Residual call of a user function: `Function.funccall`, which enters the JIT
+/// when `PyFrame.run` reaches the portal.
+///
+/// The caller frame is not read. `bhimpl_residual_call_r_r` (`blackhole.py`)
+/// is `cpu.bh_call_r(func, None, args_r, ...)`, and the callee frame takes its
+/// context from `space.getexecutioncontext()`. Reading `topframeref` here would
+/// force the caller's vref, and `tracing_after_residual_call`
+/// (`virtualref.py`) would take that for an escape of the frame.
 extern "C" fn jit_call_user_function_from_frame(
     frame_ptr: *const PyFrame,
     callable: PyObjectRef,
     args_ptr: *const PyObjectRef,
     nargs: i64,
 ) -> i64 {
-    let frame = unsafe { &*frame_ptr };
+    let _ = frame_ptr;
     let args = unsafe { std::slice::from_raw_parts(args_ptr, nargs as usize) };
     // Depth tracked by ExecutionContext::py_recursion_depth (eval-loop entry).
-    match pyre_interpreter::call::call_user_function(frame, callable, args) {
+    match pyre_interpreter::function::funccall_result(callable, args) {
         Ok(result) => result as i64,
         Err(err) => {
             // llmodel.py _store_exception: write the exception
@@ -2060,25 +2068,6 @@ fn jit_blackhole_resume_from_guard(
 ) -> Option<i64> {
     let ca_adopted_frame = CA_WALK_ADOPTED_FRAME.with(|c| c.replace(0));
     let ca_resume_frame = CA_WALK_RESUME_FRAME.with(|c| c.replace(0));
-
-    // Drain the exception `park_jit_pending_error` parked
-    // (`unpackiterable_driver`). The prologue stack check is not a
-    // producer of that slot: `stack_check_slowpath` publishes through
-    // `jit_publish_exception` into `pos_exception`, and
-    // `_build_stack_check_slowpath` copies `pos_exc_value` into
-    // `jf_guard_exc` before `propagate_exception_path`. Do this before
-    // resume setup so a parked driver error is not overwritten by the
-    // blackhole walk.
-    if let Err(exc) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
-        // This callback returns as the result of CALL_ASSEMBLER, whose caller
-        // immediately executes GUARD_NO_EXCEPTION.  Publish into the same two
-        // exception cells as every raising residual call; merely stashing the
-        // PyError for the outer eval loop would let the null call result reach
-        // bytecode consumers before that boundary.
-        publish_residual_call_error(exc);
-        pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
-        return None;
-    }
 
     if deadframe.is_null() {
         pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
@@ -5369,22 +5358,6 @@ fn start_novable_bridge_session(
         abort_active_bridge_trace("framestack not rebuilt");
         return None;
     }
-    {
-        let (driver, _) = crate::eval::driver_pair();
-        // resume.py `rebuild_from_resumedata` does not restore the
-        // suspended call; `pyjitpl.py make_result_of_lastop` does at
-        // return. `interpret` writes through `return_*`, so copy a
-        // matching `BC_INLINE_CALL` here — pypyjit's bytecode walk
-        // never reaches this.
-        let wired = driver
-            .tracing_session()
-            .meta_mut()
-            .wire_rebuilt_inline_framestack();
-        if !wired {
-            abort_active_bridge_trace("inline framestack not wired");
-            return None;
-        }
-    }
     Some(NovableBridgeSession {
         _guard_exc_root,
         _plain,
@@ -7522,7 +7495,7 @@ fn bh_call_self_recursive_portal(
     // jitdriver's portal runner.  This branch narrows pyre's generic
     // Python CALL helper back to that shape for self-recursive portal
     // calls; non-recursive residual calls below remain opaque plain calls.
-    let mut frame = match pyre_interpreter::call::prepare_user_call(ec, callable, args, false) {
+    let mut frame = match pyre_interpreter::call::prepare_user_call(ec, callable, args) {
         Ok(frame) => frame,
         Err(err) => {
             publish_residual_call_error(err);
@@ -8163,8 +8136,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
         let parked = park_residual_call_exception();
         let callable = _roots.get(root_base);
         let call_args = reload_args();
-        let result =
-            pyre_interpreter::call::call_user_function_with_ctx(ec, callable, &call_args, false);
+        let result = pyre_interpreter::function::funccall_result(callable, &call_args);
         unpark_residual_call_exception(&parked);
         pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
         return match result {
@@ -8181,7 +8153,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
     // parked across it.
     // Ensure LAST_EXEC_CTX reflects the calling context before delegating to
     // `call_function_impl_result`. `type_descr_call_impl` →
-    // `call_user_function_with_args` reads LAST_EXEC_CTX as the fallback
+    // `getexecutioncontext` reads LAST_EXEC_CTX as the fallback
     // execution context for `__new__`/`__init__` (call.rs);
     // without this pin it would use whatever frame last entered
     // `eval_frame_*`, which is not guaranteed to be the blackhole caller.
@@ -8637,8 +8609,15 @@ pub extern "C" fn bh_load_attr_fn(
     if idx >= code.names.len() {
         return PY_NULL;
     }
-    let name = code.names.as_slice()[idx].as_ref();
-    match pyre_interpreter::baseobjspace::getattr_str(obj, name) {
+    // `pyopcode.py getname_w`
+    let w_name = unsafe {
+        pyre_interpreter::pycode::w_code_getname_w_or_new(
+            w_code_ptr,
+            idx,
+            code.names.as_slice()[idx].as_ref(),
+        )
+    };
+    match pyre_interpreter::baseobjspace::getattr(obj, w_name) {
         Ok(attr) => attr,
         Err(mut err) => {
             // Publish the raise into BOTH the blackhole `BH_LAST_EXC_VALUE` and
@@ -8677,8 +8656,15 @@ pub extern "C" fn bh_store_attr_fn(
     if idx >= code.names.len() {
         return;
     }
-    let name = code.names.as_slice()[idx].as_ref();
-    if let Err(mut err) = pyre_interpreter::baseobjspace::setattr_str(obj, name, value) {
+    // `pyopcode.py getname_w`
+    let w_name = unsafe {
+        pyre_interpreter::pycode::w_code_getname_w_or_new(
+            w_code_ptr,
+            idx,
+            code.names.as_slice()[idx].as_ref(),
+        )
+    };
+    if let Err(err) = pyre_interpreter::runtime_ops::store_attr_value(obj, w_name, value) {
         publish_residual_call_error(err);
     }
 }

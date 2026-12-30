@@ -587,7 +587,7 @@ impl W_StringIO {
         let _ = pyre_object::gc_roots::pin_root(readnl);
         let pos = Self::from_slot(sp).pos;
         let _ = pyre_object::gc_roots::pin_root(w_int_new(pos));
-        Ok(w_tuple_new(vec![
+        Ok(w_tuple_new_from_slice(&[
             pyre_object::gc_roots::shadow_stack_get(sp + 1),
             pyre_object::gc_roots::shadow_stack_get(sp + 4),
             pyre_object::gc_roots::shadow_stack_get(sp + 5),
@@ -641,7 +641,11 @@ impl W_StringIO {
                 )));
             }
             let own_dict = crate::baseobjspace::getdict_native(this.self_obj());
-            super::call_method_result(own_dict, "update", &[w_dict])?;
+            super::call_method_result(
+                own_dict,
+                "update",
+                &[pyre_object::gc_roots::shadow_stack_get(slot + 4)],
+            )?;
         }
         Ok(())
     }

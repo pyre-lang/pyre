@@ -182,6 +182,13 @@ pub unsafe fn ll_list_resize_le(l: *mut RList, newsize: i64) {
 /// `l` is a live list and `newitem` a live object.
 pub unsafe fn ll_append(l: *mut RList, newitem: PyObjectRef) -> bool {
     let length = ll_length(l);
+    // `framework.py` `push_roots` brackets the call that collects: an append
+    // that fits in the array allocates nothing.
+    if !majit_rlib::jit::we_are_jitted() && items_block_capacity((*l).items) > length {
+        (*l).length = (length + 1) as i64;
+        ll_setitem_fast(l, length, newitem);
+        return true;
+    }
     let mut w_l = l as PyObjectRef;
     let mut newitem = newitem;
     crate::with_roots!(w_l, newitem => ll_list_resize_ge(w_l as *mut RList, length as i64 + 1));
@@ -204,6 +211,15 @@ pub unsafe fn ll_pop_default(l: *mut RList) -> PyObjectRef {
     let mut w_l = l as PyObjectRef;
     let mut res = ll_getitem_fast(l, index);
     ll_setitem_fast(l, index, PY_NULL);
+    // `framework.py` `push_roots` brackets the call that collects: a pop
+    // that keeps the array allocates nothing. Negation of
+    // `_ll_list_resize_le` `cond`.
+    if !majit_rlib::jit::we_are_jitted()
+        && (index as i64) >= (items_block_capacity((*l).items) as i64 >> 1) - 5
+    {
+        (*l).length = index as i64;
+        return res;
+    }
     crate::with_roots!(w_l, res => ll_list_resize_le(w_l as *mut RList, index as i64));
     res
 }
@@ -323,10 +339,17 @@ mod tests {
             let l = ll_newemptylist();
             for i in 0..17 {
                 ll_append(l, word(i));
+                assert_eq!(ll_length(l), i + 1);
+                for j in 0..=i {
+                    assert_eq!(ll_getitem_fast(l, j), word(j));
+                }
             }
             for i in (0..17).rev() {
                 assert_eq!(ll_pop_default(l), word(i));
                 assert_eq!(ll_length(l), i);
+                for j in 0..i {
+                    assert_eq!(ll_getitem_fast(l, j), word(j));
+                }
             }
             // `newsize < (25 >> 1) - 5` first holds at 6.
             assert_eq!(items_block_capacity((*l).items), 6);

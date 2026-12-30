@@ -2132,7 +2132,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
 /// what re-proves it on every execution.  One variant per layout whose
 /// non-allocating dictionary peek that predicate covers.
 enum ShadowGuard {
-    /// A `W_ObjectObject` receiver: pin the mapdict map, so adding
+    /// A receiver whose map holds its dictionary: pin the map, so adding
     /// `obj.<name>` grows the map chain and side-exits.
     InstanceMap(pyre_object::mapdict::MapRef),
     /// A `W_BaseException` receiver: pin `w_dict` at null, so the lazy
@@ -2152,8 +2152,10 @@ unsafe fn walker_classify_shadow_guard(
     concrete_obj: pyre_object::PyObjectRef,
 ) -> Option<ShadowGuard> {
     unsafe {
-        if pyre_object::is_instance(concrete_obj) {
-            let map = (*(concrete_obj as *const pyre_object::W_ObjectObject)).map;
+        if pyre_object::is_instance(concrete_obj)
+            || pyre_interpreter::objspace::std::mapdict::has_mapdict_dict_support(concrete_obj)
+        {
+            let map = pyre_interpreter::objspace::std::mapdict::instance_map_word(concrete_obj);
             if map.is_null() {
                 return None;
             }
@@ -2880,11 +2882,10 @@ pub(crate) fn try_walker_specialize_load_type_attr<Sym: WalkSym>(
 /// Inside an inlined callee sub-walk the fold is restricted to a depth whose
 /// guards resume at their own callee coordinate
 /// ([`walker_inline_guard_resumes_in_callee`]).  Under the single-frame
-/// collapse the reason [`try_walker_orthodox_list_append`] documents applies: a
-/// guard resumes at the caller's CALL boundary, so a failure re-runs the callee
-/// from its entry and doubles any side effect it sequenced before this
-/// `LOAD_ATTR`. The residual resumes past the call instead, so declining there
-/// re-runs nothing extra.
+/// collapse a guard resumes at the caller's CALL boundary, so a failure
+/// re-runs the callee from its entry and doubles any side effect it sequenced
+/// before this `LOAD_ATTR`. The residual resumes past the call instead, so
+/// declining there re-runs nothing extra.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_walker_specialize_load_bound_method_attr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -4592,13 +4593,13 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
             // Build the concrete copy before the list emit below records,
             // and pin it across that emit.
             let concrete_value = pinned_obj(&value_pin, concrete_value);
-            let concrete_items = (0..len)
+            let concrete_items: Vec<_> = (0..len)
                 .map(|index| {
                     unsafe { pyre_object::w_tuple_getitem(concrete_value, index as i64) }
                         .unwrap_or(pyre_object::PY_NULL)
                 })
                 .collect();
-            let concrete_list = pyre_object::interp_exceptions::rlist_new(concrete_items);
+            let concrete_list = pyre_object::interp_exceptions::rlist_new(&concrete_items);
             let list_pin = residual_call::owner_root_if_gc(concrete_list as usize);
             let list = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &items);
             ctx.trace_ctx.set_opref_concrete(
@@ -5838,15 +5839,16 @@ const BINARY_SLICE_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "BINARY-SLICE-SUBWALK",
 };
 
-/// STORE_ATTR residual: walk `baseobjspace::setattr`.
+/// STORE_ATTR residual: walk `runtime_ops::store_attr_value`, the opcode's
+/// own frame above `space.setattr`.
 ///
 /// Flatten lowers the opcode to `bh_store_attr_fn`, a MayForce pointer
-/// with no jitcode of its own. The portal never calls `space.setattr`;
-/// the descent looks the body up by this graph key. `w_name` is the
+/// with no jitcode of its own. The portal never calls that body;
+/// the descent looks it up by this graph key. `w_name` is the
 /// interned `co_names_w[namei]` (`pyopcode.py getname_w`), a trace
 /// constant. Not a spec-fold row.
 const SETATTR_DESCENT: HelperDescent = HelperDescent {
-    path: "pyre_interpreter::baseobjspace::setattr",
+    path: "pyre_interpreter::runtime_ops::store_attr_value",
     decline_tag: "SETATTR-SUBWALK",
 };
 
@@ -6010,7 +6012,8 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
     if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
-    // STORE_ATTR has nothing left to do once `space.setattr` returns, so the
+    let name_const_op = ctx.trace_ctx.const_ref(w_name as i64);
+    // `STORE_ATTR` has nothing left to do once `space.setattr` returns, so the
     // helper is its own `MIFrame` (`pyjitpl.py` `perform_call` / `newframe`)
     // and `capture_resumedata` numbers it. `UnboxedPlainAttribute.
     // _switch_map_and_write_increase_storage1` (`mapdict.py`) sets the map
@@ -6025,7 +6028,6 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
     ) else {
         return Ok(None);
     };
-    let name_const_op = ctx.trace_ctx.const_ref(w_name as i64);
     run_prepared_orthodox_descent(
         ctx,
         op_pc,
@@ -6036,6 +6038,71 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
         dst,
         dst_bank,
         &SETATTR_DESCENT,
+        None,
+    )
+}
+
+/// STORE_SUBSCR residual: walk `runtime_ops::store_subscr_value`, the opcode's
+/// own frame above `space.setitem`. The graph key follows [`SETATTR_DESCENT`].
+/// Not a spec-fold row.
+const SETITEM_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::runtime_ops::store_subscr_value",
+    decline_tag: "SETITEM-SUBWALK",
+};
+
+/// Walk `space.setitem` for a STORE_SUBSCR into an instance `__dict__` that
+/// still reads and writes the map (`mapdict.py MapDictStrategy.setitem`) with
+/// an exact `str` key. Declines when the body is missing or the walk does not
+/// finish; the residual stays.
+pub(crate) fn try_walker_orthodox_setitem<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    r_args: &[OpRef],
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    if !ctx.is_authoritative_executor || dst_bank != 'v' {
+        return Ok(None);
+    }
+    let &[obj_op, key_op, value_op] = r_args else {
+        return Ok(None);
+    };
+    let (Some(obj), Some(key), Some(value)) = (
+        walker_concrete_ref_object(ctx, obj_op),
+        walker_concrete_ref_object(ctx, key_op),
+        walker_concrete_ref_object(ctx, value_op),
+    ) else {
+        return Ok(None);
+    };
+    let writes_map = unsafe {
+        pyre_object::is_exact_type(obj, &pyre_object::DICT_TYPE)
+            && pyre_object::is_exact_type(key, &pyre_object::STR_TYPE)
+            && pyre_object::w_dict_get_strategy(obj).strategy_kind()
+                == pyre_object::dictmultiobject::StrategyKind::Map
+    };
+    if !writes_map || take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
+    // The store lands in the instance behind the dict, not in an operand.
+    fbw_binop_rewind_refuse_commit(ctx, op_pc, None)?;
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &SETITEM_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
+        &[],
+        &[(obj_op, obj), (key_op, key), (value_op, value)],
+        &[],
+        dst,
+        dst_bank,
+        &SETITEM_DESCENT,
         None,
     )
 }
@@ -6084,18 +6151,25 @@ fn try_walker_orthodox_array_from_block<Sym: WalkSym>(
     let Some(concrete) = walker_concrete_ref_object(ctx, arr) else {
         return Ok(None);
     };
-    if take_operator_residual_decline::<Sym>(op_pc) {
+    // `perform_call` makes the constructor an `MIFrame`. Its return is the
+    // residual's result, so a guard inside it resumes in that frame and the
+    // caller continues past the call.
+    let Some(prep) =
+        prepare_orthodox_descent_with_return(ctx, op_pc, descent, HelperReturn::CallResult)
+    else {
         return Ok(None);
-    }
-    try_walker_orthodox_descent(
+    };
+    run_prepared_orthodox_descent(
         ctx,
         op_pc,
+        prep,
         &[],
         &[(arr, concrete)],
         &[],
         dst,
         dst_bank,
         descent,
+        None,
     )
 }
 
@@ -6528,7 +6602,7 @@ pub(crate) fn try_walker_orthodox_write_cell<Sym: WalkSym>(
         Ok(Some(_)) => {
             let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
             match pending {
-                Some(pending) => apply_pending_helper_consume(ctx, pending),
+                Some(pending) => Ok(apply_pending_helper_consume(pending)),
                 None => Ok(true),
             }
         }
@@ -6681,6 +6755,17 @@ const FUNCCALL_FLAT_FROM_ARGS_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "HELPER-REACHED-FUNCCALL-FLAT",
 };
 
+/// `function.py Function.funccall` FLATPYCALL arm of the graphs whose
+/// `*args_w` is one or two words.
+const FUNCCALL_FLAT_1_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::function::funccall_flat_1",
+    decline_tag: "HELPER-REACHED-FUNCCALL-FLAT-1",
+};
+const FUNCCALL_FLAT_2_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::function::funccall_flat_2",
+    decline_tag: "HELPER-REACHED-FUNCCALL-FLAT-2",
+};
+
 /// `descroperation.py get_and_call_function`.
 const GET_AND_CALL_FUNCTION_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::baseobjspace::get_and_call_function",
@@ -6693,6 +6778,8 @@ const GET_AND_CALL_FUNCTION_DESCENT: HelperDescent = HelperDescent {
 pub(crate) enum HelperReachedFunccallBody {
     FunccallResult,
     FunccallFlatFromArgs,
+    /// The arguments are separate words, not a `GcArray`.
+    FunccallFlatWords,
     GetAndCallFunction,
 }
 
@@ -6753,6 +6840,24 @@ pub(crate) fn jitcode_is_funccall_flat_from_args(
     )
 }
 
+/// True when `sub_body` is `funccall_flat_1` or `funccall_flat_2`.
+pub(crate) fn jitcode_is_funccall_flat_words(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> bool {
+    static CACHE_1: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    static CACHE_2: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    [
+        (&CACHE_1, FUNCCALL_FLAT_1_DESCENT.path),
+        (&CACHE_2, FUNCCALL_FLAT_2_DESCENT.path),
+    ]
+    .into_iter()
+    .any(|(cache, path)| {
+        jitcode_matches_pathed_descent_cached(pool, sub_index, sub_body, cache, path)
+    })
+}
+
 /// True when `sub_body` is `descroperation.py get_and_call_function`.
 pub(crate) fn jitcode_is_get_and_call_function(
     pool: super::RawDescrPool<'_>,
@@ -6783,6 +6888,8 @@ pub(crate) fn helper_reached_funccall_body(
         Some(HelperReachedFunccallBody::FunccallResult)
     } else if jitcode_is_funccall_flat_from_args(pool, sub_index, sub_body) {
         Some(HelperReachedFunccallBody::FunccallFlatFromArgs)
+    } else if jitcode_is_funccall_flat_words(pool, sub_index, sub_body) {
+        Some(HelperReachedFunccallBody::FunccallFlatWords)
     } else if jitcode_is_get_and_call_function(pool, sub_index, sub_body) {
         Some(HelperReachedFunccallBody::GetAndCallFunction)
     } else {
@@ -8391,8 +8498,10 @@ fn decline_frame_locals_setitem<Sym: WalkSym>(
 /// Admission for [`try_walker_orthodox_dict_setitem`]: exact builtin dict
 /// whose strategy and key class match `AbstractTypedStrategy.setitem`'s
 /// `is_correct_type` arm (`IntDictStrategy` + plain int, or
-/// `UnicodeDictStrategy` + exact str). Returns `(strategy_ref, key type
-/// addr, key w_class)` for the pins the walk records first.
+/// `UnicodeDictStrategy` + exact str). An `EmptyDictStrategy` dict is
+/// admitted with either key class, `EmptyDictStrategy.setitem` switching
+/// to the strategy of the key before it stores. Returns `(strategy_ref,
+/// key type addr, key w_class)` for the pins the walk records first.
 fn exact_typed_dict_setitem_pins(
     dict: pyre_object::PyObjectRef,
     key: pyre_object::PyObjectRef,
@@ -8405,27 +8514,30 @@ fn exact_typed_dict_setitem_pins(
             return None;
         }
         let kind = pyre_object::dictmultiobject::w_dict_get_strategy(dict).strategy_kind();
-        match kind {
-            pyre_object::dictmultiobject::StrategyKind::Int
-                if pyre_object::listobject::is_plain_int1(key) && pyre_object::is_int(key) =>
-            {
-                Some((
-                    pyre_object::dictmultiobject::int_dict_strategy_ref() as *const _ as i64,
-                    &pyre_object::pyobject::INT_TYPE as *const _ as i64,
-                    pyre_object::get_instantiate(&pyre_object::pyobject::INT_TYPE),
-                ))
+        let int_key = pyre_object::listobject::is_plain_int1(key) && pyre_object::is_int(key);
+        let str_key = pyre_object::is_exact_type(key, &pyre_object::pyobject::STR_TYPE);
+        let strategy = match kind {
+            pyre_object::dictmultiobject::StrategyKind::Int if int_key => {
+                pyre_object::dictmultiobject::int_dict_strategy_ref()
             }
-            pyre_object::dictmultiobject::StrategyKind::Unicode
-                if pyre_object::is_exact_type(key, &pyre_object::pyobject::STR_TYPE) =>
-            {
-                Some((
-                    pyre_object::dictmultiobject::unicode_dict_strategy_ref() as *const _ as i64,
-                    &pyre_object::pyobject::STR_TYPE as *const _ as i64,
-                    pyre_object::get_instantiate(&pyre_object::pyobject::STR_TYPE),
-                ))
+            pyre_object::dictmultiobject::StrategyKind::Unicode if str_key => {
+                pyre_object::dictmultiobject::unicode_dict_strategy_ref()
             }
-            _ => None,
-        }
+            pyre_object::dictmultiobject::StrategyKind::Empty if int_key || str_key => {
+                pyre_object::dictmultiobject::empty_dict_strategy_ref()
+            }
+            _ => return None,
+        };
+        let key_type = if int_key {
+            &pyre_object::pyobject::INT_TYPE
+        } else {
+            &pyre_object::pyobject::STR_TYPE
+        };
+        Some((
+            strategy as *const _ as i64,
+            key_type as *const _ as i64,
+            pyre_object::get_instantiate(key_type),
+        ))
     }
 }
 
@@ -9208,12 +9320,12 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
     walker_guard_fold_callable(ctx, op.pc, r_args[1], pyre_object::PY_NULL)?;
 
     // The two guards can minor-collect, so the addresses come from the pins.
-    let item_objs = item_pins
+    let item_objs: Vec<_> = item_pins
         .iter()
         .zip(&bound_refs)
         .map(|(pin, &(_, arg_obj))| pinned_obj(pin, arg_obj))
         .collect();
-    let concrete_args = pyre_object::interp_exceptions::rlist_new(item_objs);
+    let concrete_args = pyre_object::interp_exceptions::rlist_new(&item_objs);
     let args_pin = residual_call::owner_root_if_gc(concrete_args as usize);
     let args_op = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &item_ops);
     let concrete_args = pinned_obj(&args_pin, concrete_args as pyre_object::PyObjectRef);
@@ -13526,23 +13638,10 @@ fn rollback_list_append_attempt<Sym: WalkSym>(
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     list: pyre_object::PyObjectRef,
     len_before: usize,
-    promote_journal_before: usize,
 ) {
     ctx.trace_ctx.cut_trace(pre_fold_pos);
     ctx.trace_ctx.heap_cache_mut().reset();
-    // `w_list_uses_empty_storage` at entry is not "this attempt pushed a
-    // promotion". `orthodox_list_append_commit` pushes
-    // `fbw_append_promote_journal_push` only after the strategy switch, and
-    // the callable guards above can decline before that. Popping here used
-    // to assert on an empty journal or drop another list's entry.
-    let promoted = fbw_append_promote_journal_len() > promote_journal_before;
-    while fbw_append_promote_journal_len() > promote_journal_before {
-        fbw_append_promote_journal_rollback_newest();
-    }
-    // The promotion clear restored Empty. The caller's pointer can be the
-    // pre-move reference (`w_list_switch_to_strategy_for` may relocate), so
-    // it is not a safe target for a length store.
-    if !promoted && unsafe { pyre_object::w_list_len(list) } > len_before {
+    if unsafe { pyre_object::w_list_len(list) } > len_before {
         fbw_rewind_unjournaled_list_append(list, len_before);
     }
     // A declined inlined callee may have latched a blackhole image and
@@ -13550,186 +13649,6 @@ fn rollback_list_append_attempt<Sym: WalkSym>(
     // neither the image nor the claim may answer for a later abort
     // (`abort_blackhole_latched`, `claim_abort_coordinate`).
     discard_staged_abort(ctx.session);
-}
-
-/// `Ok(false)` rolls the attempt back to the residual.  A resume coordinate
-/// the inlined callee cannot name is that decline; anything else still aborts
-/// the walk.
-fn list_append_capture_guard<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    pre_fold_pos: majit_metainterp::recorder::TracePosition,
-    list: pyre_object::PyObjectRef,
-    len_before: usize,
-    promote_journal_before: usize,
-) -> Result<bool, DispatchError> {
-    let list_pin = residual_call::owner_root_if_gc(list as usize);
-    match walker_capture_snapshot_for_last_guard(ctx, op_pc) {
-        Ok(()) => Ok(true),
-        Err(error) if list_append_resume_declines(&error) => {
-            rollback_list_append_attempt(
-                ctx,
-                pre_fold_pos,
-                pinned_obj(&list_pin, list),
-                len_before,
-                promote_journal_before,
-            );
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    code: &[u8],
-    op: &DecodedOp,
-    r_args: &[OpRef],
-    dst: usize,
-) -> Result<Option<()>, DispatchError> {
-    if live_frame_is_being_profiled(ctx) {
-        return Ok(None);
-    }
-    let Some((callable, [value, _])) = plain_builtin_call_concretes(ctx, code, op, r_args, 1)
-    else {
-        return Ok(None);
-    };
-
-    // Recognition: the callable must be the bound builtin `list.append`; the
-    // receiver + value then pass the shared storage/spare-capacity gate.
-    let (inner_func, inner_self, len_before) = unsafe {
-        if !pyre_object::function::is_method(callable) {
-            return Ok(None);
-        }
-        let inner_func = pyre_object::function::w_method_get_func(callable);
-        let inner_self = pyre_object::function::w_method_get_self(callable);
-        if inner_func.is_null() || inner_self.is_null() {
-            return Ok(None);
-        }
-        let list_type = pyre_interpreter::typedef::gettypeobject(&pyre_object::pyobject::LIST_TYPE);
-        if pyre_interpreter::lookup_in_type(list_type, "append") != Some(inner_func) {
-            return Ok(None);
-        }
-        let Some(len_before) = orthodox_list_append_recognize(inner_self, value) else {
-            return Ok(None);
-        };
-        (inner_func, inner_self, len_before)
-    };
-
-    // Resolve the compiled `w_list_append` body + the full-body sym (the
-    // resume-coordinate source) BEFORE emitting any guard — a decline must
-    // leave the trace untouched.
-    let Some((sub_body, sym_ptr)) = orthodox_list_append_body_and_sym(ctx) else {
-        return Ok(None);
-    };
-    // SAFETY: `sym_ptr` is non-null with a set `jitcode` (checked in the
-    // resolver) and stays live for the enclosing full-body walk.
-    let sym = unsafe { &*sym_ptr };
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
-
-    // The guards and the append descent below append to `opencoder.py
-    // Trace._ops` and can minor-collect; every later use of the operands
-    // re-reads them from these pins.
-    let func_pin = residual_call::owner_root_if_gc(inner_func as usize);
-    let self_pin = residual_call::owner_root_if_gc(inner_self as usize);
-    let value_pin = residual_call::owner_root_if_gc(value as usize);
-    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    // Sampled before any guard. The commit promotes and may store before a
-    // later resume decline; these are the rewind inputs for that decline.
-    let promote_journal_before = fbw_append_promote_journal_len();
-
-    // ── tentative commit ──
-    let callable_op = r_args[0];
-    let value_op = r_args[2];
-
-    // Pin the callable to `list.append`: guard_class METHOD + guard_value on
-    // the stable function slot.  `list_append_capture_guard` uses
-    // `walker_capture_snapshot_for_last_guard`, so an inlined callee resumes
-    // at its Python CALL and a top frame resumes at this op.
-    let method_type_addr = &pyre_object::function::METHOD_TYPE as *const _ as i64;
-    if !callable_op.is_constant() && !ctx.trace_ctx.heap_cache().is_class_known(callable_op) {
-        let type_const = ctx.trace_ctx.const_int(method_type_addr);
-        ctx.trace_ctx
-            .record_guard(OpCode::GuardClass, &[callable_op, type_const]);
-        if !list_append_capture_guard(
-            ctx,
-            op.pc,
-            pre_fold_pos,
-            pinned_obj(&self_pin, inner_self),
-            len_before,
-            promote_journal_before,
-        )? {
-            return Ok(None);
-        }
-    }
-    ctx.trace_ctx.heap_cache_mut().class_now_known(callable_op);
-    let func_ref = crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        callable_op,
-        crate::descr::method_w_function_descr(),
-    );
-    let func_const = ctx
-        .trace_ctx
-        .const_ref(pinned_obj(&func_pin, inner_func) as i64);
-    ctx.trace_ctx
-        .record_guard(OpCode::GuardValue, &[func_ref, func_const]);
-    if !list_append_capture_guard(
-        ctx,
-        op.pc,
-        pre_fold_pos,
-        pinned_obj(&self_pin, inner_self),
-        len_before,
-        promote_journal_before,
-    )? {
-        return Ok(None);
-    }
-    ctx.trace_ctx
-        .heap_cache_mut()
-        .replace_box(func_ref, func_const);
-
-    // Recover the receiver list OpRef; the sub-walk reads it as ref-arg 0.
-    let self_ref = crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        callable_op,
-        crate::descr::method_w_self_descr(),
-    );
-
-    let commit_result = orthodox_list_append_commit(
-        ctx,
-        op,
-        sym,
-        &sub_body,
-        self_ref,
-        value_op,
-        pinned_obj(&self_pin, inner_self),
-        pinned_obj(&value_pin, value),
-        len_before,
-        promote_journal_before,
-        ListAppendCallDest::None {
-            caller_pc: op.pc,
-            dst,
-        },
-    );
-    match commit_result {
-        Ok(()) => Ok(Some(())),
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => Err(error),
-        Err(error) if list_append_resume_declines(&error) => {
-            if fbw_debug_abort_enabled() {
-                eprintln!("[decline-why] LIST-APPEND-SUBWALK {}", error.variant_name());
-            }
-            rollback_list_append_attempt(
-                ctx,
-                pre_fold_pos,
-                pinned_obj(&self_pin, inner_self),
-                len_before,
-                promote_journal_before,
-            );
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// The substituted residual a re-routing arm hands back: the funcbox, a minted
@@ -14360,7 +14279,7 @@ fn run_orthodox_helper_subwalk_pinned<Sym: WalkSym>(
     // as a symbolic residual (`try_execute_residual_call_via_executor_inner` →
     // `OrthodoxSubWalkTraceUnsupported`). Propagating `AbortMarkerReached`
     // kills the enclosing portal/bridge walk; the fold contract
-    // (`try_walker_orthodox_list_append` / `_opcode`) is to residualize
+    // (`try_walker_orthodox_list_append_opcode` / proxy) is to residualize
     // the helper instead, matching `inline_call.rs` rolling a declined
     // descent back to the ordinary residual.
     //
@@ -14553,19 +14472,19 @@ pub(crate) fn pinned_obj(
         .unwrap_or(copied)
 }
 
-/// Commit core of the #171 orthodox list-append fold, shared by the
-/// method-call (`try_walker_orthodox_list_append`) and LIST_APPEND-opcode
-/// (`try_walker_orthodox_list_append_opcode`) forms.  Stamps the receiver
+/// Commit core of the #171 orthodox list-append fold for LIST_APPEND
+/// (`try_walker_orthodox_list_append_opcode`). Stamps the receiver
 /// concrete, pins the value's class (Integer/Float storage), publishes the
 /// single append-site resume coordinate, descends the real `w_list_append`
 /// body as a sub-jitcode walk recording its native array store, then
-/// journals the rewind. Dest write of `None` / the list / void is the
-/// consume (`MIFrame.make_result_of_lastop`). `self_ref` is the receiver
-/// list OpRef the caller supplies (the bound method's `w_self` field, or
-/// the opcode's list operand); `sym` / `sub_body` are the pre-resolved
-/// resume source + callee body. Records IR unconditionally — a body
-/// sub-walk abort propagates as `DispatchError` (graceful interpreter
-/// fallback), never a wrong trace.
+/// journals the rewind. An Empty receiver stays Empty so
+/// `w_list_append_inner` runs `EmptyListStrategy.append`:
+/// `switch_to_correct_strategy` then `w_list.append`. Dest write of void
+/// is the consume (`MIFrame.make_result_of_lastop`). `self_ref` is the
+/// opcode's list operand; `sym` / `sub_body` are the pre-resolved resume
+/// source + callee body. Records IR unconditionally — a body sub-walk
+/// abort propagates as `DispatchError` (graceful interpreter fallback),
+/// never a wrong trace.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -14577,8 +14496,6 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     mut inner_self: pyre_object::PyObjectRef,
     mut value: pyre_object::PyObjectRef,
     len_before: usize,
-    promote_journal_before: usize,
-    dest: ListAppendCallDest,
 ) -> Result<(), DispatchError> {
     walker_pin_gil_disabled(ctx, op.pc)?;
     // The local is a copy of the receiver box (`RefFrontendOp` /
@@ -14600,51 +14517,6 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         majit_ir::Value::Ref(majit_ir::GcRef(inner_self as usize)),
     );
 
-    // Empty-strategy first-append promotion (gated): install typed storage on
-    // the receiver BEFORE the value-class pin / storage read below, so those
-    // observe the post-promotion strategy. Classify the target strategy from
-    // the value with recognize's int -> float -> ascii -> object guards
-    // (switch_to_correct_strategy, listobject.py), then emit the
-    // transition IR mutating the existing wrapper, promote the concrete list,
-    // and journal the rewind to Empty. Exact bytes never reach here.
-    use pyre_object::listobject::ListStrategy;
-    let promote_empty = unsafe { pyre_object::w_list_uses_empty_storage(inner_self) };
-    if promote_empty {
-        let target = unsafe {
-            let int_ok = pyre_object::is_plain_int1(value)
-                && !(pyre_object::tagged_int::CAN_BE_TAGGED
-                    && pyre_object::tagged_int::is_tagged_int(value));
-            if int_ok {
-                ListStrategy::Integer
-            } else if pyre_object::is_float_strategy_item(value) {
-                ListStrategy::Float
-            } else if pyre_object::is_ascii_strategy_item(value) {
-                ListStrategy::Ascii
-            } else {
-                ListStrategy::Object
-            }
-        };
-        // Guard the current (Empty) strategy so a deopt re-enters the empty
-        // path (mirror of `guard_list_strategy`: getfield strategy +
-        // GuardValue + replace_box).
-        walker_guard_fold_list_strategy(ctx, op.pc, self_ref, ListStrategy::Empty as i64)?;
-        // Emit the transition IR mutating the existing wrapper (helpers.rs).
-        // It stages the same first 0 -> 4 RPython grow as the concrete helper,
-        // leaving the append body to record the length/item stores.
-        crate::helpers::emit_promote_empty_list_inline(ctx.trace_ctx, self_ref, target);
-        // Concrete promotion of the real list, then journal so a non-commit
-        // walk rolls back to Empty. The transition IR above can minor-collect;
-        // re-read the boxes before touching the objects.
-        inner_self = live_box_ref(ctx, self_ref, inner_self);
-        value = live_box_ref(ctx, value_op, value);
-        inner_self = unsafe { pyre_object::w_list_switch_to_strategy_for(inner_self, value) };
-        ctx.trace_ctx.set_opref_concrete(
-            self_ref,
-            majit_ir::Value::Ref(majit_ir::GcRef(inner_self as usize)),
-        );
-        fbw_append_promote_journal_push(inner_self);
-    }
-
     // Pin the appended value's class so the inlined `is_plain_int1` type
     // predicate folds during the sub-walk: guard_class(value, <TYPE>) +
     // class_now_known, so its `is_int`/`is_long`/`is_bool` typeptr reads fold
@@ -14658,12 +14530,15 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     // skip the class pin (the sub-walk's object-storage store path does
     // not read the value's class). A `SizeListStrategy` list has no storage
     // yet: the body's `switch_to_correct_strategy` tests the item's type, and
-    // the trace takes its guards from those tests.
+    // the trace takes its guards from those tests. `EmptyListStrategy` is
+    // the same: the body still holds Empty, so `w_list_append_inner` runs
+    // `switch_to_correct_strategy` and those type tests are the guards.
     inner_self = live_box_ref(ctx, self_ref, inner_self);
     value = live_box_ref(ctx, value_op, value);
     let pins_class = unsafe {
         !pyre_object::w_list_uses_object_storage(inner_self)
             && !pyre_object::w_list_uses_size_storage(inner_self)
+            && !pyre_object::w_list_uses_empty_storage(inner_self)
     };
     if pins_class {
         // Integer, Float, and Ascii storage pin the value's class so the
@@ -14706,26 +14581,17 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
 
     // Pre-publish the ONE append-site resume coordinate the sub-walk's guards
     // collapse to (mirror the full-body path's last_instr / valuestackdepth
-    // publication, keyed to the append op's py_pc — the CALL for the method
-    // form, the LIST_APPEND for the opcode form). The helper returns unit.
-    // `LIST_APPEND` has no result, so the helper is numbered and its caller
-    // resumes past the opcode: a guard after `switch_to_correct_strategy`
-    // stored the new strategy must not run the append again. The method form
-    // still owes the CALL its `None` and the proxy form its list, which no
-    // frame holds (`HelperReturn::Converted` — collapse, do not number).
-    let (helper_return, result_use) = match dest {
-        ListAppendCallDest::Void => (HelperReturn::CallResult, HelperResultUse::OpcodeResult),
-        ListAppendCallDest::None { .. } | ListAppendCallDest::List { .. } => {
-            (HelperReturn::Converted, HelperResultUse::TakenBack)
-        }
-    };
-    let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, helper_return)
+    // publication, keyed to the LIST_APPEND opcode's py_pc). The helper
+    // returns unit. `LIST_APPEND` has no result, so the helper is numbered
+    // and its caller resumes past the opcode: a guard after
+    // `switch_to_correct_strategy` stored the new strategy must not run
+    // the append again.
+    let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, HelperReturn::CallResult)
         .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op.pc })?;
-    // Nested in an active `SubWalkDriver` (list.__init__ descending
-    // `proxy_list_append`), the yield would cut this prefix and restore a
-    // heap cache that still names it. The append body reads those boxes.
-    // `perform_call` / `finishframe` / `make_result_of_lastop` continue
-    // the caller at the next pc; journal dest-write consume is the
+    // Nested in an active `SubWalkDriver`, the yield would cut this prefix
+    // and restore a heap cache that still names it. The append body reads
+    // those boxes. `perform_call` / `finishframe` / `make_result_of_lastop`
+    // continue the caller at the next pc; journal dest-write consume is the
     // caller's leftover (`pending_foriter_consume`).
     inner_self = live_box_ref(ctx, self_ref, inner_self);
     value = live_box_ref(ctx, value_op, value);
@@ -14735,8 +14601,6 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         value,
         value_pin: residual_call::owner_root_if_gc(value as usize),
         len_before,
-        promote_journal_before,
-        dest,
     });
     if subwalk_driver_is_active()
         && let Some(sample) = pending.take()
@@ -14751,7 +14615,7 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         sym,
         sub_body,
         nested_entry,
-        result_use,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[self_ref, value_op],
@@ -14802,7 +14666,7 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     }
     let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
     if let Some(pending) = pending {
-        apply_pending_helper_consume(ctx, pending)?;
+        apply_pending_helper_consume(pending);
     }
     Ok(())
 }
@@ -14813,8 +14677,8 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
 /// `jit_list_append(list, value)` residual tagged `ListAppendValue`; here
 /// `r_args = [list, value]` (the peeked receiver + the popped value — no
 /// bound-method callable).  Recognises the receiver/value against the shared
-/// gate and descends the same `w_list_append` body as the method-call form
-/// ([`try_walker_orthodox_list_append`]).  Returns `None` (fall through to the
+/// gate and descends `w_list_append` through [`orthodox_list_append_commit`].
+/// Returns `None` (fall through to the
 /// generic residual, SAFE — identical to the retired MIFrame tracer's `jit_list_append`)
 /// for any non-matching shape, and likewise after rolling the tentative IR back
 /// when the body sub-walk hits an un-lowered helper; the residual is void so no
@@ -14860,22 +14724,11 @@ pub(crate) fn try_walker_orthodox_list_append_opcode<Sym: WalkSym>(
 
     let list_pin = residual_call::owner_root_if_gc(list as usize);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    let promote_journal_before = fbw_append_promote_journal_len();
 
     // ── tentative commit ──
     // The receiver list OpRef + value OpRef are the residual's Ref operands.
     let commit_result = orthodox_list_append_commit(
-        ctx,
-        op,
-        sym,
-        &sub_body,
-        r_args[0],
-        r_args[1],
-        list,
-        value,
-        len_before,
-        promote_journal_before,
-        ListAppendCallDest::Void,
+        ctx, op, sym, &sub_body, r_args[0], r_args[1], list, value, len_before,
     );
     match commit_result {
         Ok(()) => Ok(Some(())),
@@ -14889,97 +14742,6 @@ pub(crate) fn try_walker_orthodox_list_append_opcode<Sym: WalkSym>(
                 pre_fold_pos,
                 pinned_obj(&list_pin, list),
                 len_before,
-                promote_journal_before,
-            );
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// `frame_locals_proxy::proxy_list_append` form of the list-append descent.
-///
-/// The slot scan keeps the lock inside that `dont_look_inside` wrapper and
-/// records the call. The wrapper is `w_list_append` of one item, returning
-/// the same list. When the funcptr is that leaf, descend
-/// `w_list_append_inner` through [`orthodox_list_append_commit`] and write
-/// the list OpRef back as the result. A guard inside the helper resumes in
-/// the helper section; the Python `CALL` that entered it sits at `next_pc`
-/// dest-cleared (`HelperEntry::EnclosingHelper` inherits that caller). A
-/// declined attempt abandons the partial list. Any other funcptr, or a
-/// resume the parent chain cannot name, returns `None` and the wrapper
-/// residual runs.
-pub(crate) fn try_walker_orthodox_proxy_list_append<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    code: &[u8],
-    op: &DecodedOp,
-    funcptr: OpRef,
-    r_args: &[OpRef],
-    dst: usize,
-) -> Result<Option<()>, DispatchError> {
-    if !residual_call::is_proxy_list_append_residual(ctx, funcptr) {
-        return Ok(None);
-    }
-    if r_args.len() != 2 {
-        return Ok(None);
-    }
-    let arg_concretes = read_ref_var_list_concrete(code, op, 1, ctx);
-    let (ConcreteValue::Ref(list), ConcreteValue::Ref(value)) =
-        (arg_concretes[0], arg_concretes[1])
-    else {
-        return Ok(None);
-    };
-    if list.is_null() || value.is_null() {
-        return Ok(None);
-    }
-
-    let Some(len_before) = (unsafe { orthodox_list_append_recognize(list, value) }) else {
-        return Ok(None);
-    };
-    let Some((sub_body, sym_ptr)) = orthodox_list_append_body_and_sym(ctx) else {
-        return Ok(None);
-    };
-    // SAFETY: `sym_ptr` is non-null with a set `jitcode` (checked in the
-    // resolver) and stays live for the enclosing full-body walk.
-    let sym = unsafe { &*sym_ptr };
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
-
-    let list_pin = residual_call::owner_root_if_gc(list as usize);
-    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    let promote_journal_before = fbw_append_promote_journal_len();
-
-    let commit_result = orthodox_list_append_commit(
-        ctx,
-        op,
-        sym,
-        &sub_body,
-        r_args[0],
-        r_args[1],
-        list,
-        value,
-        len_before,
-        promote_journal_before,
-        ListAppendCallDest::List {
-            caller_pc: op.pc,
-            dst,
-            list_op: r_args[0],
-        },
-    );
-    match commit_result {
-        Ok(()) => Ok(Some(())),
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => Err(error),
-        Err(error) if list_append_resume_declines(&error) => {
-            if fbw_debug_abort_enabled() {
-                eprintln!("[decline-why] LIST-APPEND-SUBWALK {}", error.variant_name());
-            }
-            rollback_list_append_attempt(
-                ctx,
-                pre_fold_pos,
-                pinned_obj(&list_pin, list),
-                len_before,
-                promote_journal_before,
             );
             Ok(None)
         }
@@ -16553,7 +16315,7 @@ fn walker_restore_exc_info_operand<Sym: WalkSym>(
 
 /// #62: walker-native speculative specialization for the `STORE_SUBSCR`
 /// helper residual_call (oopspec `StoreSubscr`, void result).  Records the
-/// Resolve the compiled `w_list_setitem_inner` body + the full-body snapshot
+/// Resolve the compiled `setitem_list_index` body + the full-body snapshot
 /// sym.  `None` when the helper is absent from this build (hand fold stays).
 fn orthodox_list_setitem_body_and_sym<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
@@ -16575,7 +16337,7 @@ fn orthodox_list_setitem_body_and_sym<Sym: WalkSym>(
     Some((sub_body, sym_ptr))
 }
 
-/// Descend `w_list_setitem_inner` the way `orthodox_list_append_commit`
+/// Descend `setitem_list_index` the way `orthodox_list_append_commit`
 /// descends `w_list_append_inner`: pin class/strategy, unbox the index,
 /// walk the lock-free body, journal the displaced element.
 ///
@@ -16678,7 +16440,7 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
         majit_ir::Value::Ref(majit_ir::GcRef(value_obj as usize)),
     );
 
-    // Helper returns bool; STORE_SUBSCR dest is that return (opcode discards it).
+    // `descr_setitem` returns nothing, as does STORE_SUBSCR.
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
     else {
         fbw_store_journal_pop();
@@ -16746,10 +16508,7 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
         }
     };
     match walk_outcome {
-        DispatchOutcome::SubReturn { result, .. } => {
-            // `w_list_setitem_inner` returns bool; the opcode discards it.
-            let _ = result;
-        }
+        DispatchOutcome::SubReturn { result: None, .. } => {}
         _ => {
             pop_journal(&mut pending);
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
@@ -16766,7 +16525,7 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
     };
     let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
     if let Some(pending) = pending {
-        apply_pending_helper_consume(ctx, pending)?;
+        apply_pending_helper_consume(pending);
     }
     Ok(Some(()))
 }
@@ -16775,8 +16534,8 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
 /// Object storage accepts any value; int storage requires an exact non-bool
 /// int; float storage requires a float-strategy item.
 ///
-/// Walks `w_list_setitem_inner` (the lock-free body, same split as
-/// `w_list_append_inner`). A missing body or an unfinished walk returns
+/// Walks `setitem_list_index`, whose lock-free arm is
+/// `w_list_setitem_inner`. A missing body or an unfinished walk returns
 /// `Ok(None)` so the generic `CALL_MAY_FORCE` residual serves the site.
 /// Negative indices, list subclasses, and strategy mismatches stay on that
 /// residual.

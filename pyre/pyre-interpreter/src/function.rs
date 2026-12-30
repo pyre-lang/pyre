@@ -4546,7 +4546,7 @@ pub fn funccall_result(
     // A user dunder (`__add__` and the rest) has `fast_natural_arity =
     // FLATPYCALL | co_argcount`, so the builtin arm above does not match
     // and this arm is what looks inside to `PyFrame.run` instead of
-    // residualising `call_args` / `fill_user_function_args`.
+    // residualising `call_args`.
     if (nargs | crate::BuiltinCodeFlags::FLATPYCALL.bits() as usize) == fast_natural_arity
         && nargs < 5
     {
@@ -4564,7 +4564,9 @@ pub fn funccall_result(
     {
         return passthrough_args1_funcrun_obj(code as PyObjectRef, args);
     }
-    crate::call::call_function_impl_result(func, args)
+    // `return self.call_args(Arguments(self.space, list(args_w)))`.
+    let args = crate::argument::Arguments::positional_only(args)?;
+    crate::call::function_call_args(func, &args)
 }
 
 /// `Function.funccall(w_obj)` — the arity-1 graph `hash_w` reaches through
@@ -4584,12 +4586,8 @@ pub fn funccall_1(func: PyObjectRef, arg0: PyObjectRef) -> Result<PyObjectRef, c
     if fast_natural_arity == crate::BuiltinCodeFlags::PASSTHROUGHARGS1.bits() as usize {
         return funccall_passthrough_1(code as PyObjectRef, arg0);
     }
-    funccall_1_slow(func, arg0)
-}
-
-#[majit_macros::dont_look_inside]
-fn funccall_1_slow(func: PyObjectRef, arg0: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
-    crate::call::call_function_impl_result(func, &[arg0])
+    let args = crate::argument::Arguments::positional_only(&[arg0])?;
+    crate::call::function_call_args(func, &args)
 }
 
 /// `Function.funccall(w1, w2)` — the arity-2 graph `call_method_add`
@@ -4615,16 +4613,8 @@ pub fn funccall_2(
     if fast_natural_arity == crate::BuiltinCodeFlags::PASSTHROUGHARGS1.bits() as usize {
         return funccall_passthrough_2(code as PyObjectRef, a0, a1);
     }
-    funccall_2_slow(func, a0, a1)
-}
-
-#[majit_macros::dont_look_inside]
-fn funccall_2_slow(
-    func: PyObjectRef,
-    a0: PyObjectRef,
-    a1: PyObjectRef,
-) -> Result<PyObjectRef, crate::PyError> {
-    crate::call::call_function_impl_result(func, &[a0, a1])
+    let args = crate::argument::Arguments::positional_only(&[a0, a1])?;
+    crate::call::function_call_args(func, &args)
 }
 
 /// `Function.funccall` FLATPYCALL arm at `nargs == 1`.
@@ -4776,7 +4766,7 @@ fn passthrough_args1_funcrun_obj(
 /// pinned across `createframe` with one 6-slot `pin_roots` of
 /// `[func, code, a0, a1, a2, a3]`.
 
-fn funccall_flat_from_args(
+pub(crate) fn funccall_flat_from_args(
     func: PyObjectRef,
     code: PyObjectRef,
     args: &[PyObjectRef],
@@ -4934,14 +4924,9 @@ pub fn funccall_valuestack(
     // `locals_cells_stack_w`. Value-stack stores can still leave a young
     // pointer in an old array, so the write barrier runs before anything allocates.
     crate::pyframe::remember_frame_locals(frame);
-    // A compiled callee prologue can publish an overflow before control
-    // returns to this dispatcher.  The fresh stack check belongs to the
-    // Python frame entry (`PyFrame.execute_frame.insert_stack_check_here`),
-    // not to every CALL: builtin calls do not create a recursive frame.
-    if let Err(e) = crate::stack_check::drain_jit_pending_exception() {
-        crate::call::set_call_error(e);
-        return pyre_object::PY_NULL;
-    }
+    // The fresh stack check belongs to the Python frame entry
+    // (`PyFrame.execute_frame.insert_stack_check_here`), not to every CALL:
+    // builtin calls do not create a recursive frame.
 
     let code = unsafe { crate::getcode(func) };
 

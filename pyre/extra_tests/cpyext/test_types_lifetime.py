@@ -86,6 +86,27 @@ for tp in (m.Owner, m.HeapOwner, Derived, HeapDerived, Again):
     assert m.references(tp) == references, (tp, references, m.references(tp))
     assert ref() is None, tp
 
+# ── a class whose name refers back to it is collected ──────────────────
+# `ht_name` and `ht_qualname` are references the class's block owns, so the
+# cycle through them is not one that C holds.
+class Name(str):
+    pass
+
+for attr in ('__name__', '__qualname__'):
+    def named():
+        class Named:
+            pass
+        name = Name('named')
+        name.owner = Named
+        setattr(Named, attr, name)
+        assert getattr(Named, attr) is name, attr
+        assert m.references(Named) > 0, attr
+        return weakref.ref(Named)
+    ref = named()
+    for _ in range(3):
+        gc.collect()
+    assert ref() is None, f'a class was kept by its own {attr}'
+
 # ── a member declaring Py_AUDIT_READ reports every read ────────────────
 # Last, because a hook can never be removed once it is installed.
 import sys

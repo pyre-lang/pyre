@@ -53,6 +53,43 @@ static PyTypeObject MappingType = {
     .tp_as_mapping = &mapping,
 };
 
+static PySendResult send(PyObject *self, PyObject *arg, PyObject **result)
+{
+    *result = Py_NewRef(arg);
+    return PYGEN_RETURN;
+}
+
+static PyAsyncMethods awaited = {.am_await = PyObject_SelfIter, .am_send = send};
+static PyAsyncMethods awaited_own;
+
+static PyTypeObject AwaitedType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "cpyext_type_suites.Awaited",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_new = PyType_GenericNew,
+    .tp_as_async = &awaited,
+};
+
+/* Has a suite of its own, with nothing in it. */
+static PyTypeObject AwaitedOwnType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "cpyext_type_suites.AwaitedOwn",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_base = &AwaitedType,
+    .tp_as_async = &awaited_own,
+};
+
+/* Whether the suite of a type has `am_await` and `am_send`. */
+static PyObject *async_suite(PyObject *module, PyObject *arg)
+{
+    PyAsyncMethods *suite = ((PyTypeObject *)arg)->tp_as_async;
+    return Py_BuildValue("(NN)",
+                         PyBool_FromLong(suite != NULL && suite->am_await != NULL),
+                         PyBool_FromLong(suite != NULL && suite->am_send != NULL));
+}
+
 static PyType_Slot no_slots[] = {{0, NULL}};
 
 static PyType_Spec derived_spec = {
@@ -88,6 +125,7 @@ static PyMethodDef functions[] = {
     {"derive", derive, METH_O, NULL},
     {"sequence_suite", sequence_suite, METH_O, NULL},
     {"pattern_flags", pattern_flags, METH_O, NULL},
+    {"async_suite", async_suite, METH_O, NULL},
     {NULL, NULL, 0, NULL},
 };
 
@@ -96,9 +134,13 @@ static int exec_module(PyObject *module)
     if (PyType_Ready(&IndexedType) < 0) return -1;
     if (PyType_Ready(&SequenceType) < 0) return -1;
     if (PyType_Ready(&MappingType) < 0) return -1;
+    if (PyType_Ready(&AwaitedType) < 0) return -1;
+    if (PyType_Ready(&AwaitedOwnType) < 0) return -1;
     if (PyModule_AddObjectRef(module, "Indexed", (PyObject *)&IndexedType) < 0) return -1;
     if (PyModule_AddObjectRef(module, "Sequence", (PyObject *)&SequenceType) < 0) return -1;
     if (PyModule_AddObjectRef(module, "Mapping", (PyObject *)&MappingType) < 0) return -1;
+    if (PyModule_AddObjectRef(module, "Awaited", (PyObject *)&AwaitedType) < 0) return -1;
+    if (PyModule_AddObjectRef(module, "AwaitedOwn", (PyObject *)&AwaitedOwnType) < 0) return -1;
     return 0;
 }
 

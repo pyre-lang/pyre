@@ -43,7 +43,7 @@ callback registries (`MAX_EXTRA_ROOT_WALKERS = 8` each): `EXTRA_ROOT_WALKERS`
 [2 sub-walkers: `walk_jit_exc_value`, `walk_immortal_exception_singleton_roots`],
 `walk_immortal_store_roots`, `gcreftracer::gc_table_extra_root_walker`) and
 `RESCAN_ROOT_WALKERS` (1 registered: `walk_rescan_tls_exception_roots` for
-`BH_LAST_EXC_VALUE`, `GUARD_EXC_VALUE`, `TL_JIT_PENDING_EXCEPTION` during
+`BH_LAST_EXC_VALUE`, `GUARD_EXC_VALUE` during
 `rescan_major_nonstack_roots_and_drain`), plus 13 per-mutator
 `MutatorExtraArea`s.
 

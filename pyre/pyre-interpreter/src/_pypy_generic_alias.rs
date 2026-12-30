@@ -1099,7 +1099,7 @@ pub fn create_union(x: PyObjectRef, y: PyObjectRef) -> crate::PyResult {
     // CPython 3.14 `_Py_union_type_or`: initialize a unionbuilder, then add
     // the operands in order.  The builder, rather than an eager `x == y`,
     // decides duplicates inside the construction-time hash partition.
-    let raw_args = w_tuple_new(vec![
+    let raw_args = w_tuple_new_from_slice(&[
         pyre_object::gc_roots::shadow_stack_get(input_base),
         pyre_object::gc_roots::shadow_stack_get(input_base + 1),
     ]);
@@ -1127,13 +1127,11 @@ pub(crate) fn union_from_items(items: &[PyObjectRef]) -> crate::PyResult {
     if items.len() == 1 {
         return Ok(normalize_none(items[0]));
     }
+    let n = items.len();
     let _roots = pyre_object::gc_roots::push_roots();
-    let item_base = pyre_object::gc_roots::shadow_stack_len();
-    for &item in items {
-        let _ = pyre_object::gc_roots::pin_root(item);
-    }
+    let item_base = pyre_object::gc_roots::pin_roots(items);
     let current_items = || {
-        (0..items.len())
+        (0..n)
             .map(|i| pyre_object::gc_roots::shadow_stack_get(item_base + i))
             .collect::<Vec<_>>()
     };
@@ -1309,15 +1307,13 @@ impl UnionBuilder {
 }
 
 pub fn build_union(items: &[PyObjectRef], parameters: PyObjectRef) -> crate::PyResult {
+    let n = items.len();
     let _roots = pyre_object::gc_roots::push_roots();
     let _ = pyre_object::gc_roots::pin_root(parameters);
     let parameters_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let item_base = pyre_object::gc_roots::shadow_stack_len();
-    for &item in items {
-        let _ = pyre_object::gc_roots::pin_root(item);
-    }
+    let item_base = pyre_object::gc_roots::pin_roots(items);
     let mut builder = UnionBuilder::new();
-    for i in 0..items.len() {
+    for i in 0..n {
         builder.add(pyre_object::gc_roots::shadow_stack_get(item_base + i))?;
     }
     builder.finish(parameters_slot)

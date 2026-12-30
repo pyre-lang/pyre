@@ -10,8 +10,14 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#define PyObject_INIT(op, tp) PyObject_Init((PyObject *)(op), (tp))
+#define PyObject_INIT_VAR(op, tp, size) \
+    PyObject_InitVar((PyVarObject *)(op), (tp), (size))
+
 #define PyObject_New(type, tp) ((type *)PyType_GenericAlloc((tp), 0))
 #define PyObject_NewVar(type, tp, n) ((type *)PyType_GenericAlloc((tp), (n)))
+#define PyObject_NEW(type, tp) PyObject_New(type, tp)
+#define PyObject_NEW_VAR(type, tp, n) PyObject_NewVar(type, tp, n)
 #define PyObject_GC_New(type, tp) PyObject_New(type, tp)
 #define PyObject_GC_NewVar(type, tp, n) PyObject_NewVar(type, tp, n)
 

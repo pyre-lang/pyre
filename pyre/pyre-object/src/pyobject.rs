@@ -176,6 +176,16 @@ impl Default for PyObject {
     }
 }
 
+/// `rclass.py OBJECT`: the one-word header of an instance that has no
+/// app-level class word. A class whose base is `object` inlines it as its
+/// first field (`rclass.py InstanceRepr._setup_repr`, `('super', ...)`).
+#[repr(C)]
+#[majit_macros::jit_immutable_fields("typeptr")]
+pub struct InstanceHeader {
+    /// `rclass.py OBJECT.typeptr`: the class table of the instance.
+    pub typeptr: *const PyType,
+}
+
 /// The universal Python object reference — a raw pointer to `PyObject`.
 ///
 /// `pyre` currently passes this through the JIT as an integer-sized raw pointer.
@@ -418,8 +428,8 @@ pub unsafe fn layout_base(tp: *const PyType) -> *const PyType {
 /// (`user_setup` / `_mapdict_init_empty`). A null `map` is an incomplete
 /// type (`w_type_new` before terminator install, or a non-type sentinel);
 /// keep `python_class` so `getclass` still answers until the map exists.
-/// A `_getusercls` allocator that is not given the subclass (int, float,
-/// complex) leaves the map null, then the interpreter's `user_setup` copies
+/// The `int`, `float`, `complex` and `long` allocators take no class and
+/// stamp a null map; `tag_subclass_instance` then installs
 /// `w_subtype.terminator`.
 ///
 /// # Safety
@@ -1309,23 +1319,25 @@ pub const SUBCLASS_RANGE_HIERARCHY: &[(u32, Option<u32>)] = &[
     // `W_OBJECT_OBJECT_GC_TYPE_ID`.
     (217, Some(53)),
     (218, Some(0)), // W_AbstractProxy
-    // `_sre.SRE_Template` — registered immediately before the cfg-gated
-    // posix / console tail, after the `_getusercls` layouts (158-217)
-    // and `W_AbstractProxy`.
+    // `_sre.SRE_Template` — after the `_getusercls` layouts (158-217) and
+    // `W_AbstractProxy`.
     (219, Some(0)),
-    // Native-only type IDs 220 and 221 represent `posix.DirEntry` and
+    // `typeobject.py class Layout(object)` — the last unconditional id before
+    // the cfg-gated posix / console tail.
+    (220, Some(0)),
+    // Native-only type IDs 221 and 222 represent `posix.DirEntry` and
     // `posix.ScandirIterator`, matching `build_gc`'s registration order.
     #[cfg(not(target_arch = "wasm32"))]
-    (220, Some(0)),
-    #[cfg(not(target_arch = "wasm32"))]
     (221, Some(0)),
+    #[cfg(not(target_arch = "wasm32"))]
+    (222, Some(0)),
     // PEP 528 `_io._WindowsConsoleIO` is a subclassable `_RawIOBase` payload
     // and closes the interpreter's classes. `pyre-interpreter` drops it where
     // it compiles the class out.
     #[cfg(windows)]
-    (222, Some(0)),
+    (223, Some(0)),
     #[cfg(windows)]
-    (223, Some(222)), // W_WinConsoleIOUser
+    (224, Some(223)), // W_WinConsoleIOUser
                       // The classes `pyre-module` registers follow, numbered by `build_gc` in
                       // the order the module hooks list them; `pyre-interpreter` appends them.
 ];
@@ -1971,6 +1983,7 @@ pub fn all_subclass_range_aliases() -> Vec<SubclassRangeAlias> {
         subclass_range_alias(218, &crate::weakref::CALLABLE_PROXY_LAYOUT_TYPE),
         subclass_range_alias(54, &COMPLEX_TYPE),
         subclass_range_alias(55, &crate::celldict::VERSION_TAG_TYPE),
+        subclass_range_alias(220, &crate::typeobject::LAYOUT_TYPE),
         subclass_range_alias(56, &crate::interp_exceptions::EXC_EXCEPTION_TYPE),
         subclass_range_alias(57, &crate::interp_exceptions::EXC_SYSTEM_EXIT_TYPE),
         subclass_range_alias(58, &crate::interp_exceptions::EXC_GENERATOR_EXIT_TYPE),

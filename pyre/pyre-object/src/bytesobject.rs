@@ -484,19 +484,23 @@ pub fn w_bytes_subclass_from_bytes(bytes: &[u8], w_class: PyObjectRef) -> PyObje
     let _ = crate::gc_roots::pin_root(data as PyObjectRef);
     let raw =
         crate::gc_hook::try_gc_alloc_nursery_raw(W_BYTES_USER_GC_TYPE_ID, W_BYTES_USER_OBJECT_SIZE);
+    let (map, header_class) = unsafe {
+        crate::objectobject::instantiate_user_layout(
+            &BYTES_USER_TYPE,
+            crate::gc_roots::shadow_stack_get(root_base),
+        )
+    };
     let payload = W_BytesObjectUser {
         base: W_BytesObject {
             ob_header: PyObject {
                 ob_type: &BYTES_USER_TYPE as *const PyType,
-                w_class: crate::gc_roots::shadow_stack_get(root_base),
+                w_class: header_class,
             },
             data: crate::gc_roots::shadow_stack_get(data_slot) as *const BytesBlock,
             len: bytes.len(),
             ctypes_keepalive_refs: 0,
         },
-        map: unsafe {
-            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(root_base))
-        },
+        map,
         storage: std::ptr::null_mut(),
     };
     let obj = if raw.is_null() {

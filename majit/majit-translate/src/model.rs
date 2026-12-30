@@ -1545,7 +1545,7 @@ impl Eq for VableArrayDescr {}
 ///
 /// `def_id` is artefact-local, so the LLBC crate name is part of the key
 /// (`find_global` → `const(value)`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PrebuiltGlobalKey {
     pub crate_name: String,
     pub def_id: u64,
@@ -1555,7 +1555,7 @@ pub struct PrebuiltGlobalKey {
 ///
 /// A GC-reference define; later materialization maps this onto a
 /// `Constant` (`find_global` / `const`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PrebuiltConst {
     Int(i64),
     UInt(u64),
@@ -1565,6 +1565,14 @@ pub enum PrebuiltConst {
     ByteStr(Vec<u8>),
     Struct {
         class_root: String,
+        fields: Vec<(String, PrebuiltConst)>,
+    },
+    /// A variant of an enum whose values are instances of one class per
+    /// variant. `tag` is what a read of `__discriminant` gives.
+    Variant {
+        enum_root: String,
+        variant: String,
+        tag: i64,
         fields: Vec<(String, PrebuiltConst)>,
     },
     List(Vec<PrebuiltConst>),
@@ -10579,9 +10587,9 @@ pub struct FuncEffects {
     /// `func._gctransformer_hint_cannot_collect_` (collectanalyze.py:15)
     /// — `analyze_can_collect` returns False immediately.
     pub cannot_collect: bool,
-    /// `funcobj.random_effects_on_gcobjs` (collectanalyze.py). Only
-    /// meaningful for an external (graph-less) funcobj; a graph-bearing
-    /// function derives can-collect by walking the graph instead.
+    /// `funcobj.random_effects_on_gcobjs` (effectinfo.py, collectanalyze.py):
+    /// a C function, or a function that calls one through a host-registered
+    /// pointer (`#[random_effects_on_gcobjs]`), which has a graph too.
     pub random_effects_on_gcobjs: bool,
     /// `funcobj.random_effects_on_gcobjs = False` declared on a function
     /// with a body (`#[no_random_effects_on_gcobjs]`). `rffi.py llexternal`

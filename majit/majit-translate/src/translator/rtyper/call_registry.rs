@@ -74,9 +74,11 @@ use crate::codewriter::call::LookInsideFunction;
 use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{ConstValue, Constant, GraphFunc, GraphKey, HostCall, HostObject};
 use crate::flowspace::pygraph::PyGraph;
-use crate::model::{FunctionGraph, PrebuiltConst, PrebuiltGlobalKey};
+use crate::model::{FunctionGraph, OpKind, PrebuiltConst, PrebuiltGlobalKey};
 use crate::parse::{CallPath, GraphSpecialization};
+use crate::translator::rtyper::cutover::StubSpecialization;
 use crate::translator::rtyper::error::TyperError;
+use crate::translator::rtyper::unit_variant_fold::stamp_unit_variant_discriminant;
 
 /// Stable hashable key for a function path.
 ///
@@ -678,6 +680,10 @@ pub struct CallRegistry {
     /// (`find_global` → `const(value)`). Keyed by artefact identity so
     /// the bookkeeper and reprs share that object.
     prebuilt_globals: RefCell<IndexMap<PrebuiltGlobalKey, ConstValue>>,
+    /// Generic functions with no body in any artefact, with how their calls
+    /// are specialized (`extregistry.py` `EXT_REGISTRY_BY_VALUE`).
+    /// `cutover::generic_external_entry` makes the entry of a call.
+    generic_externals: RefCell<IndexMap<FunctionPathKey, (Signature, bool, StubSpecialization)>>,
     /// `JitPolicy.look_inside_function`. A function `look_inside_graph` does
     /// not see gets no jitcode, so its body is not annotated either
     /// (`cutover::install_source_graph`). `None` until `find_all_graphs` has
@@ -828,6 +834,7 @@ impl CallRegistry {
             memo_host_call: RefCell::new(None),
             graphs: RefCell::new(None),
             prebuilt_globals: RefCell::new(IndexMap::new()),
+            generic_externals: RefCell::new(IndexMap::new()),
             look_inside_function: RefCell::new(None),
         }
     }
@@ -866,12 +873,31 @@ impl CallRegistry {
         Ok(materialized)
     }
 
+    /// Give every definition of an enum constant in `graph` the instance
+    /// that annotation made of it, so the codewriter emits that constant.
+    pub(crate) fn bind_prebuilt_variants(
+        &self,
+        graph: &mut FunctionGraph,
+    ) -> Result<(), TyperError> {
+        for op in graph.blocks.iter_mut().flat_map(|b| &mut b.operations) {
+            if let OpKind::ConstPrebuilt { key, value } = &op.kind
+                && matches!(value.as_ref(), PrebuiltConst::Variant { .. })
+                && let ConstValue::HostObject(instance) =
+                    self.materialize_prebuilt_global(key, value)?
+            {
+                op.kind = OpKind::ConstRef(instance);
+            }
+        }
+        Ok(())
+    }
+
     /// Map a prebuilt carrier onto a flowspace `ConstValue`.
     ///
     /// A `Struct` uses `intern_class_by_qualname` — the same class
     /// `objectmodel.instantiate` uses for a `SyntheticTransparentCtor`
     /// of that root — then `HostObject::new_instance` / `instance_set`
-    /// so `ClassDef.see_instance` observes every field.
+    /// so `ClassDef.see_instance` observes every field. A `Variant` is the
+    /// same over the class its constructor interns.
     fn materialize_prebuilt_value(&self, value: &PrebuiltConst) -> Result<ConstValue, TyperError> {
         match value {
             PrebuiltConst::Int(n) => Ok(ConstValue::Int(*n)),
@@ -888,23 +914,41 @@ impl CallRegistry {
             }
             PrebuiltConst::Struct { class_root, fields } => {
                 let class = self.bookkeeper.intern_class_by_qualname(class_root);
-                if self.bookkeeper.is_known_struct_root(class.qualname()) {
-                    let _ = self
-                        .bookkeeper
-                        .getuniqueclassdef_for_struct_root(class.qualname());
-                }
-                let instance = HostObject::new_instance(class, Vec::new());
-                for (name, field_value) in fields {
-                    let field = self.materialize_prebuilt_value(field_value)?;
-                    instance.instance_set(name.clone(), field).map_err(|err| {
-                        TyperError::message(format!(
-                            "materialize_prebuilt_value: instance_set({name:?}) failed: {err:?}"
-                        ))
-                    })?;
-                }
-                Ok(ConstValue::HostObject(instance))
+                self.materialize_prebuilt_instance(class, fields)
+            }
+            PrebuiltConst::Variant {
+                enum_root,
+                variant,
+                tag,
+                fields,
+            } => {
+                let class = self.bookkeeper.intern_enum_variant_host(enum_root, variant);
+                stamp_unit_variant_discriminant(&class, *tag);
+                self.materialize_prebuilt_instance(class, fields)
             }
         }
+    }
+
+    fn materialize_prebuilt_instance(
+        &self,
+        class: HostObject,
+        fields: &[(String, PrebuiltConst)],
+    ) -> Result<ConstValue, TyperError> {
+        if self.bookkeeper.is_known_struct_root(class.qualname()) {
+            let _ = self
+                .bookkeeper
+                .getuniqueclassdef_for_struct_root(class.qualname());
+        }
+        let instance = HostObject::new_instance(class, Vec::new());
+        for (name, field_value) in fields {
+            let field = self.materialize_prebuilt_value(field_value)?;
+            instance.instance_set(name.clone(), field).map_err(|err| {
+                TyperError::message(format!(
+                    "materialize_prebuilt_value: instance_set({name:?}) failed: {err:?}"
+                ))
+            })?;
+        }
+        Ok(ConstValue::HostObject(instance))
     }
 
     /// Driver `specialize:memo` evaluator (`GraphFunc.host_call`).
@@ -1570,6 +1614,27 @@ impl CallRegistry {
             }
         }
         self.describe_or_materialize_residual_inst(key)
+    }
+
+    pub(crate) fn declare_generic_external(
+        &self,
+        key: FunctionPathKey,
+        signature: Signature,
+        can_be_none: bool,
+        specialization: StubSpecialization,
+    ) {
+        self.generic_externals.borrow_mut().entry(key).or_insert((
+            signature,
+            can_be_none,
+            specialization,
+        ));
+    }
+
+    pub(crate) fn generic_external(
+        &self,
+        key: &FunctionPathKey,
+    ) -> Option<(Signature, bool, StubSpecialization)> {
+        self.generic_externals.borrow().get(key).cloned()
     }
 
     /// One identity rule for [`Self::lookup`] and [`Self::lookup_existing`].

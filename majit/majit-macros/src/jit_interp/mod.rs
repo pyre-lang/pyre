@@ -2397,7 +2397,7 @@ fn generate_merge_wrapper(config: &JitInterpConfig, func: &ItemFn) -> TokenStrea
                     __meta.close_header_revisit(__pc);
                     return majit_metainterp::TraceAction::CloseLoop;
                 }
-                // Split-borrow the active TraceCtx. CALL_ASSEMBLER descrs
+                // Split-borrow the active TraceCtx and framestack. CALL_ASSEMBLER descrs
                 // carry a `Weak<JitCellToken>` (`history.py JitCellToken`,
                 // `pyjitpl.py direct_assembler_call`); the token number is
                 // log-only. The helper also hands over the recursive-call
@@ -2405,8 +2405,9 @@ fn generate_merge_wrapper(config: &JitInterpConfig, func: &ItemFn) -> TokenStrea
                 // `execute_token_raw` concrete executor) wired to the
                 // production warmstate / backend.
                 let __result = __meta
-                    .with_trace_ctx_and_token_resolver(
+                    .with_trace_ctx_and_framestack(
                         |__ctx,
+                         __frames,
                          __rec_target,
                          __rec_decision,
                          __rec_exec,
@@ -2425,6 +2426,7 @@ fn generate_merge_wrapper(config: &JitInterpConfig, func: &ItemFn) -> TokenStrea
                                 );
                             #trace_fn_name(
                                 __ctx,
+                                __frames,
                                 __sym,
                                 state,
                                 __env,
@@ -2438,16 +2440,9 @@ fn generate_merge_wrapper(config: &JitInterpConfig, func: &ItemFn) -> TokenStrea
                     )
                     .expect("merge_point invariant: tracing must be Some");
                 __sym.trace_started = true;
-                // pyjitpl.py blackhole_if_trace_too_long — check
-                // AFTER executing the step (RPython _interpret loop order).
-                let __too_long = __meta
-                    .trace_ctx()
-                    .map(|__ctx| __ctx.is_too_long())
-                    .unwrap_or(false);
-                if __too_long {
-                    majit_metainterp::debug::log_one("jit-abort", "trace too long, aborting");
-                    return majit_metainterp::TraceAction::Abort;
-                }
+                // `_interpret` runs `blackhole_if_trace_too_long` after each
+                // step inside the walk. A step that ended the trace raised
+                // past that check, so the result is not checked again here.
                 __result
             });
             // Single-pass tracing: surface the walk-final (pc, reds, green

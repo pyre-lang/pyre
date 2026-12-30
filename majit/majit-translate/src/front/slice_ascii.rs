@@ -80,7 +80,8 @@ enum FirstNonAsciiKind {
 pub(crate) struct SliceIsAsciiSite {
     /// The `is_ascii` call result (the `bool`) — locates the producer op.
     pub result_var: Variable,
-    /// True when the receiver is a `String|str|Wtf8::as_bytes` view.  That
+    /// True when the receiver is a `String|str|Wtf8::as_bytes` view, or the
+    /// `str` of `str::is_ascii`.  That
     /// base is a `StringRepr`, so the call is to [`LL_FIRST_NON_ASCII_CHAR`]
     /// rather than [`LL_FIRST_NON_ASCII_CHAR_ARRAY`].
     pub string_byte_view: bool,
@@ -108,6 +109,17 @@ pub(crate) fn is_slice_is_ascii_segments(segments: &[String]) -> bool {
         return true;
     }
     segments[n - 3] == "slice" && (n < 4 || segments[n - 4] != "index")
+}
+
+/// `true` iff `segments` name `str::is_ascii`
+/// (`core::str::<Impl>::is_ascii`), whose receiver is the string itself.
+pub(crate) fn is_str_is_ascii_segments(segments: &[String]) -> bool {
+    let [.., module, owner, leaf] = segments else {
+        return false;
+    };
+    module == "str"
+        && owner == "<Impl>"
+        && crate::front::clause_spec::template_callable_leaf(leaf) == "is_ascii"
 }
 
 /// Mint and register the `first_non_ascii_char` helper graphs.
@@ -761,6 +773,10 @@ mod tests {
             "core", "slice", "<Impl>", "is_empty"
         ])));
         assert!(!is_slice_is_ascii_segments(&segs(&["is_ascii"])));
+        let str_method = segs(&["core", "str", "<Impl>", "is_ascii"]);
+        assert!(is_str_is_ascii_segments(&str_method));
+        assert!(!is_slice_is_ascii_segments(&str_method));
+        assert!(!is_str_is_ascii_segments(&is_ascii_segments()));
     }
 
     fn residual_is_ascii_window(g: &mut FunctionGraph, ptr: Variable, len: Variable) -> Variable {

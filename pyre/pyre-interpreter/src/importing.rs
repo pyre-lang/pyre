@@ -9396,7 +9396,7 @@ fn import_all_from_each<F>(mut module: PyObjectRef, mut write: F) -> Result<(), 
 where
     F: FnMut(&str, PyObjectRef) -> Result<(), crate::PyError>,
 {
-    let (mut w_iterable, skip_leading_underscores) = match pyre_object::with_roots!(module => crate::baseobjspace::getattr_str(module, "__all__"))
+    let (mut w_all, skip_leading_underscores) = match pyre_object::with_roots!(module => crate::baseobjspace::getattr_str(module, "__all__"))
     {
         Ok(w_all) => (w_all, false),
         Err(e) if e.kind == crate::PyErrorKind::AttributeError => {
@@ -9411,11 +9411,21 @@ where
                     // pyopcode.py `all = dict.keys()` — pyre's
                     // `call_function` stashes errors as PY_NULL; use
                     // `call_and_check` so a misbehaving `keys()` (or
-                    // `__getattr__`-installed override) raises here
-                    // rather than handing a bogus iterable to
-                    // `space.iter` below.
-                    let w_keys = pyre_object::with_roots!(module, w_keys_method => crate::builtins::call_and_check(w_keys_method, &[]))?;
-                    (w_keys, true)
+                    // `__getattr__`-installed override) raises here.
+                    // `PyMapping_Keys`: exact dict and any other object
+                    // both call `keys()`, then `method_output_as_list`.
+                    let mut w_keys = pyre_object::with_roots!(module, w_dict, w_keys_method => crate::builtins::call_and_check(w_keys_method, &[]))?;
+                    // [3.15-spec] a `keys()` result that is not an exact list is collected
+                    // before the loop <-> `pyopcode.py import_all_from` iterates it lazily;
+                    // evidence: v3.15.0 `Objects/abstract.c method_output_as_list`. An exact
+                    // list is read live, so a name appended during the import is seen.
+                    let w_all = if unsafe { is_exact_list(w_keys) } {
+                        w_keys
+                    } else {
+                        let items = pyre_object::with_roots!(module, w_dict, w_keys => crate::type_methods::mapping_keys_listview(w_dict, w_keys))?;
+                        pyre_object::with_roots!(module => pyre_object::w_list_new(items))
+                    };
+                    (w_all, true)
                 }
                 Err(e2) if e2.kind == crate::PyErrorKind::AttributeError => {
                     return Err(crate::PyError::new(
@@ -9429,28 +9439,25 @@ where
         Err(e) => return Err(e),
     };
 
-    // pyopcode.py — `for name in all:` lazy iteration.
-    let mut w_iter =
-        pyre_object::with_roots!(module, w_iterable => crate::baseobjspace::iter(w_iterable))?;
-    loop {
-        let next_name =
-            pyre_object::with_roots!(module, w_iter => crate::baseobjspace::next(w_iter));
-        let mut stop_err = None;
-        let w_name = match next_name {
-            Ok(v) => Some(v),
-            Err(e) => {
-                stop_err = Some(e);
-                None
+    // [3.15-spec] `__all__` is read by index until IndexError <->
+    // `pyopcode.py import_all_from` iterates it; evidence: v3.15.0
+    // `Python/intrinsics.c import_all_from` (`PySequence_GetItem`).
+    for pos in 0i64.. {
+        let next_name = pyre_object::with_roots!(module, w_all => crate::baseobjspace::py_sequence_getitem(w_all, pos));
+        let mut w_name = match next_name {
+            Ok(v) => v,
+            Err(mut e) => {
+                if e.kind == crate::PyErrorKind::IndexError
+                    || e.match_(
+                        pyre_object::PY_NULL,
+                        lookup_exc_class_for_kind(ExcKind::IndexError),
+                    )
+                {
+                    break;
+                }
+                return Err(e);
             }
         };
-        if let Some(mut e) = stop_err {
-            let (stop, e) = e.matches_stop_iteration_keep();
-            if stop {
-                break;
-            }
-            return Err(e);
-        }
-        let mut w_name = w_name.unwrap();
         // pyopcode.py — per-name str check.
         if !unsafe { is_str(w_name) } {
             // [3.15-spec] `__name__` is read only for this message <->
@@ -9480,7 +9487,7 @@ where
             return Err(crate::PyError::type_error(msg));
         }
         let name =
-            pyre_object::with_roots!(module, w_iter, w_name => crate::baseobjspace::str_utf8_w(w_name))?
+            pyre_object::with_roots!(module, w_all, w_name => crate::baseobjspace::str_utf8_w(w_name))?
                 .to_string();
         // pyopcode.py:2256-2257 — leading-underscore filter (only for
         // the `__dict__.keys()` fallback).
@@ -9488,11 +9495,11 @@ where
             continue;
         }
         // pyopcode.py — `into_locals[name] = getattr(module, name)`.
-        let mut value = pyre_object::with_roots!(module, w_iter, w_name => crate::baseobjspace::getattr_str(module, &name))?;
-        // `module` and `w_iter` are livevars of the loop across the store,
+        let mut value = pyre_object::with_roots!(module, w_all, w_name => crate::baseobjspace::getattr_str(module, &name))?;
+        // `module` and `w_all` are livevars of the loop across the store,
         // which interns the name and runs `setitem`; `value` is the store's
         // operand.
-        pyre_object::with_roots!(module, w_iter, value => write(&name, value))?;
+        pyre_object::with_roots!(module, w_all, value => write(&name, value))?;
     }
     Ok(())
 }
@@ -9837,7 +9844,7 @@ mod tests {
         let module = pyre_object::module::w_module_new("import_cache_pkg_mod");
         let dict = unsafe { pyre_object::w_module_get_w_dict(module) };
         unsafe {
-            pyre_object::w_dict_setitem_str(dict, "__path__", pyre_object::w_list_new_empty())
+            pyre_object::w_dict_setitem_str(dict, "__path__", pyre_object::w_list_make_empty())
         };
         assert_eq!(module_is_package_no_callback(module), Some(true));
         unsafe { pyre_object::w_dict_setitem_str(dict, "__path__", pyre_object::w_none()) };

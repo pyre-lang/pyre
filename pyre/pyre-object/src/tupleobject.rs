@@ -412,6 +412,34 @@ pub fn w_tuple_new_array_backed(items: Vec<PyObjectRef>) -> PyObjectRef {
     w_tuple_new_array_backed_impl(&items, get_instantiate(&TUPLE_TYPE), false)
 }
 
+/// `tupleobject.py W_AbstractTupleObject.descr_new`'s
+/// `space.allocate_instance(W_TupleObject, w_tupletype)` followed by
+/// `W_TupleObject.__init__(w_obj, tuple_w)`: the instance takes the array.
+/// `map` is born null; `tag_subclass_instance` is `user_setup`.
+///
+/// `#[inline(never)]` for the reason given at
+/// [`crate::intobject::w_int_subclass_new`]. The allocation does not collect,
+/// so `wrappeditems` stays valid across it.
+///
+/// # Safety
+/// `wrappeditems` must be a live block whose capacity is the tuple's length
+/// and which nothing writes to any more.
+#[inline(never)]
+pub unsafe fn w_tuple_subclass_new(wrappeditems: *mut ItemsBlock) -> PyObjectRef {
+    crate::lltype::malloc_typed_managed(W_TupleObjectUser {
+        base: W_TupleObject {
+            ob_header: PyObject {
+                ob_type: &crate::pyobject::TUPLE_USER_TYPE as *const PyType,
+                w_class: get_instantiate(&TUPLE_TYPE),
+            },
+            hash: AtomicI64::new(TUPLE_HASH_UNSET),
+            wrappeditems,
+        },
+        map: std::ptr::null(),
+        storage: std::ptr::null_mut(),
+    }) as PyObjectRef
+}
+
 /// Build the array-backed layout used by a tuple user subclass. This is the
 /// allocation half of `typedef.py _getusercls`: the base tuple fields keep their
 /// offsets and the generated user class alone receives mapdict storage.
@@ -468,9 +496,16 @@ fn w_tuple_new_array_backed_impl(
     } else {
         &TUPLE_TYPE
     };
-    let header = || PyObject {
-        ob_type,
-        w_class: crate::gc_roots::shadow_stack_get(class_slot),
+    // The terminator is a GC object too, so both words are read off the class
+    // slot at each store.
+    let header = || {
+        let w_class = crate::gc_roots::shadow_stack_get(class_slot);
+        let (map, w_class) = if user_layout {
+            unsafe { crate::objectobject::instantiate_user_layout(ob_type, w_class) }
+        } else {
+            (std::ptr::null(), w_class)
+        };
+        (PyObject { ob_type, w_class }, map)
     };
     let (type_id, object_size) = if user_layout {
         (W_TUPLE_USER_GC_TYPE_ID, W_TUPLE_USER_OBJECT_SIZE)
@@ -493,16 +528,8 @@ fn w_tuple_new_array_backed_impl(
     let raw_slot = if raw.is_null() {
         None
     } else {
-        let header = header();
-        unsafe {
-            write_tuple_layout(
-                raw,
-                header.ob_type,
-                header.w_class,
-                std::ptr::null_mut(),
-                user_layout,
-            );
-        }
+        let (header, map) = header();
+        unsafe { write_tuple_layout(raw, header, std::ptr::null_mut(), user_layout, map) };
         let _ = crate::gc_roots::pin_root(raw as PyObjectRef);
         Some(crate::gc_roots::shadow_stack_len() - 1)
     };
@@ -546,33 +573,24 @@ fn w_tuple_new_array_backed_impl(
         // block is still outstanding. The store below is the old-to-young
         // edge (`setfield_gc`: barrier, then the field). The barrier is not a
         // collection point, so `raw` and `items_block` are still current.
-        let header = header();
-        unsafe {
-            write_tuple_layout(
-                raw,
-                header.ob_type,
-                header.w_class,
-                items_block,
-                user_layout,
-            );
-        }
+        let (header, map) = header();
+        unsafe { write_tuple_layout(raw, header, items_block, user_layout, map) };
         return raw as PyObjectRef;
     }
     // No collector hook: `malloc_typed` is `alloc_with_gc_header`, so
     // `grey_child` can read `header_of` (`IncrementalMiniMarkGC.visit`).
+    let (ob_header, map) = header();
     if user_layout {
         if crate::gc_hook::gc_alloc_failed_pending() {
             crate::PY_NULL
         } else {
             crate::lltype::malloc_typed(W_TupleObjectUser {
                 base: W_TupleObject {
-                    ob_header: header(),
+                    ob_header,
                     hash: AtomicI64::new(TUPLE_HASH_UNSET),
                     wrappeditems: items_block,
                 },
-                map: unsafe {
-                    crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
-                },
+                map,
                 storage: std::ptr::null_mut(),
             }) as PyObjectRef
         }
@@ -581,7 +599,7 @@ fn w_tuple_new_array_backed_impl(
             crate::PY_NULL
         } else {
             crate::lltype::malloc_typed(W_TupleObject {
-                ob_header: header(),
+                ob_header,
                 hash: AtomicI64::new(TUPLE_HASH_UNSET),
                 wrappeditems: items_block,
             }) as PyObjectRef
@@ -591,12 +609,11 @@ fn w_tuple_new_array_backed_impl(
 
 unsafe fn write_tuple_layout(
     raw: crate::gc_hook::GCREF,
-    ob_type: *const PyType,
-    w_class: PyObjectRef,
+    header: PyObject,
     wrappeditems: *mut ItemsBlock,
     user_layout: bool,
+    map: crate::mapdict::MapRef,
 ) {
-    let header = PyObject { ob_type, w_class };
     if user_layout {
         unsafe {
             std::ptr::write(
@@ -607,7 +624,7 @@ unsafe fn write_tuple_layout(
                         hash: AtomicI64::new(TUPLE_HASH_UNSET),
                         wrappeditems,
                     },
-                    map: crate::mapdict::user_setup_map(w_class),
+                    map,
                     storage: std::ptr::null_mut(),
                 },
             )

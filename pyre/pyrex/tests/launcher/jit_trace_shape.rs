@@ -1,4 +1,5 @@
 //! Pins the trace SHAPE a hot loop compiles to, read from the `MAJIT_LOG` dump.
+//! One test also checks which calls such a loop records.
 //!
 //! `loops_compiled` counts *compiles*, and a straight-line FINISH trace is one
 //! of them — so it reads `1` for a peeled loop and `1` for a program that
@@ -117,6 +118,33 @@ fn loops_compiled(stderr: &str) -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
+/// Spawn `pyre-dynasm -c src` with the trace dump and stats env vars and
+/// return `(stdout, stderr)`. The process must succeed; the source is in the
+/// failure message so a probe still names the program that failed.
+fn run_source(src: &str) -> (String, String) {
+    let out = Command::new(PYRE)
+        .args(["-c", src])
+        .env("MAJIT_LOG", "1")
+        .env("MAJIT_STATS", "1")
+        .output()
+        .expect("spawn pyre-dynasm");
+    assert!(
+        out.status.success(),
+        "probe exited {:?}\nsource:\n{src}\nstderr tail:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
 /// Run a bare `while` loop of `n` trips and return the run's stderr. A bare
 /// loop is the smallest thing that can peel, with no calls to complicate the
 /// trace; `-c` keeps the probe out of the filesystem, so parallel tests cannot
@@ -138,24 +166,7 @@ def f(n):
 print(f({n}))
 "#
     );
-    let out = Command::new(PYRE)
-        .args(["-c", &src])
-        .env("MAJIT_LOG", "1")
-        .env("MAJIT_STATS", "1")
-        .output()
-        .expect("spawn pyre-dynasm");
-    assert!(
-        out.status.success(),
-        "probe at n={n} exited {:?}\nstderr tail:\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .rev()
-            .take(20)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    String::from_utf8_lossy(&out.stderr).into_owned()
+    run_source(&src).1
 }
 
 /// Scan the window and return the first trip count that compiles anything,
@@ -304,5 +315,135 @@ fn loops_compiled_cannot_tell_the_two_shapes_apart() {
          JITSTATS_SNAPSHOT_FIELDS saying it cannot should be revisited.",
         b.n,
         b.n + 1,
+    );
+}
+
+/// LIST_APPEND in a short list comprehension over ASCII strings is traced
+/// by descending `w_list_append_inner`. If the tracer declines that descent
+/// it records the whole append as one residual call with no result, which
+/// the `MAJIT_LOG` dump prints as `CallMayForceN`. The program still prints
+/// the right answer and the counters `check.py` compares do not change.
+/// `strs` starts from `SizeListStrategy`; `filt` from `EmptyListStrategy`.
+#[test]
+fn list_comprehension_append_is_traced_through_its_body() {
+    let defs = r#"
+def strs(n):
+    t = 0
+    s = ("a", "b", "c")
+    for i in range(n):
+        t += len([x for x in s])
+    return t
+
+def filt(n):
+    t = 0
+    s = ("a", "b", "c")
+    for i in range(n):
+        t += len([x for x in s if x is not None])
+    return t
+"#;
+    for name in ["strs", "filt"] {
+        let src = format!("{defs}\nprint({name}(4000))\n");
+        let (stdout, stderr) = run_source(&src);
+        assert_eq!(
+            stdout.trim(),
+            "12000",
+            "{name} succeeded but stdout, trimmed, was {stdout:?}; expected 12000",
+        );
+        let shape = classify(&stderr);
+        assert!(
+            matches!(shape, Shape::Peeled | Shape::SimpleLoop),
+            "{name} classified as {shape:?}; expected Peeled or SimpleLoop so \
+             the CallMayForceN check is not vacuously true of a run that \
+             compiled nothing",
+        );
+        let offending: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("CallMayForceN"))
+            .collect();
+        assert!(
+            offending.is_empty(),
+            "{name}: the append was recorded as a residual call\n{}",
+            offending
+                .iter()
+                .take(5)
+                .map(|line| line.chars().take(200).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+}
+
+/// `list(sys._getframe().f_locals.values())` appends through
+/// `frame_locals_proxy::proxy_list_append`. The wrapper is looked inside
+/// and `w_list_append` records as native stores. If the tracer declines
+/// that look-inside, the dump's assembled loop keeps a residual call:
+/// void `w_list_append` as `CallMayForceN`, or the wrapper returning the
+/// list as `CallMayForceR` with `arg_classes: "rr"`.
+#[test]
+fn frame_locals_values_append_is_traced_through_its_body() {
+    let src = r#"
+import sys
+def collect(n):
+    t = 0
+    a = 1
+    b = 2
+    c = 3
+    d = 4
+    e = 5
+    for i in range(n):
+        t += len(list(sys._getframe().f_locals.values()))
+    return t
+print(collect(4000))
+"#;
+    let (stdout, stderr) = run_source(src);
+    assert_eq!(
+        stdout.trim(),
+        "32000",
+        "collect succeeded but stdout, trimmed, was {stdout:?}; expected 32000",
+    );
+    let shape = classify(&stderr);
+    assert!(
+        matches!(shape, Shape::Peeled | Shape::SimpleLoop),
+        "collect classified as {shape:?}; expected Peeled or SimpleLoop so \
+         the residual-append check is not vacuously true of a run that \
+         compiled nothing",
+    );
+    let assembled: Vec<&str> = {
+        let mut lines = Vec::new();
+        let mut in_assembled = false;
+        for line in stderr.lines() {
+            if line.starts_with("--- peeled trace (assembled)")
+                || line.starts_with("--- simple loop trace (after opt)")
+            {
+                in_assembled = true;
+                continue;
+            }
+            if line.starts_with("--- ") {
+                in_assembled = false;
+                continue;
+            }
+            if in_assembled {
+                lines.push(line);
+            }
+        }
+        lines
+    };
+    let offending: Vec<&str> = assembled
+        .iter()
+        .copied()
+        .filter(|line| {
+            line.contains("CallMayForceN")
+                || (line.contains("CallMayForceR") && line.contains(r#"arg_classes: "rr""#))
+        })
+        .collect();
+    assert!(
+        offending.is_empty(),
+        "the append was recorded as a residual call\n{}",
+        offending
+            .iter()
+            .take(5)
+            .map(|line| line.chars().take(200).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n"),
     );
 }

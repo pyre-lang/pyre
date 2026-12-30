@@ -79,6 +79,18 @@ static PyObject *decode_named(PyObject *self, PyObject *args)
     return outcome(PyUnicode_Decode(data, length, encoding, handler(errors)));
 }
 
+/* `PyUnicode_Decode` with a NULL handler over a bytes argument. */
+static PyObject *decode_named_null(PyObject *self, PyObject *args)
+{
+    (void)self;
+    const char *data, *encoding;
+    Py_ssize_t length;
+    if (!PyArg_ParseTuple(args, "y#s", &data, &length, &encoding)) {
+        return NULL;
+    }
+    return outcome(PyUnicode_Decode(data, length, encoding, NULL));
+}
+
 static PyObject *as_ascii(PyObject *self, PyObject *object)
 {
     (void)self;
@@ -106,6 +118,19 @@ static PyObject *as_encoded(PyObject *self, PyObject *args)
         return NULL;
     }
     return outcome(PyUnicode_AsEncodedString(object, encoding, handler(errors)));
+}
+
+/* `PyUnicode_AsEncodedString` with a NULL handler, so a registered coder
+   that takes only the object is reached. */
+static PyObject *as_encoded_null(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *object;
+    const char *encoding;
+    if (!PyArg_ParseTuple(args, "Os", &object, &encoding)) {
+        return NULL;
+    }
+    return outcome(PyUnicode_AsEncodedString(object, encoding, NULL));
 }
 
 /* ── the `wchar_t` forms ──────────────────────────────────────────────── */
@@ -395,10 +420,12 @@ static PyMethodDef methods[] = {
     {"decode_ascii", decode_ascii, METH_VARARGS, NULL},
     {"decode_latin1", decode_latin1, METH_VARARGS, NULL},
     {"decode_named", decode_named, METH_VARARGS, NULL},
+    {"decode_named_null", decode_named_null, METH_VARARGS, NULL},
     {"as_ascii", as_ascii, METH_O, NULL},
     {"as_latin1", as_latin1, METH_O, NULL},
     {"as_utf8_string", as_utf8_string, METH_O, NULL},
     {"as_encoded", as_encoded, METH_VARARGS, NULL},
+    {"as_encoded_null", as_encoded_null, METH_VARARGS, NULL},
     {"from_wide", from_wide, METH_VARARGS, NULL},
     {"as_wide", as_wide, METH_VARARGS, NULL},
     {"as_wide_string", as_wide_string, METH_VARARGS, NULL},

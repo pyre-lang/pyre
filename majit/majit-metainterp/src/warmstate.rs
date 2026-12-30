@@ -835,9 +835,6 @@ const DEFAULT_TRACE_EAGERNESS: u32 = 200;
 /// rlib/jit.py:601 max_unroll_recursion = 7
 const DEFAULT_MAX_UNROLL_RECURSION: u32 = 7;
 
-/// rlib/jit.py:593 inlining = 1 (max_inline_depth derived)
-const DEFAULT_MAX_INLINE_DEPTH: u32 = 7;
-
 /// rlib/jit.py:592 trace_limit = 6000
 const DEFAULT_TRACE_LIMIT: u32 = crate::trace_ctx::DEFAULT_TRACE_LIMIT as u32;
 
@@ -981,8 +978,6 @@ pub struct WarmEnterState {
     function_threshold: AtomicU32,
     /// warmstate.py:257: increment_function_threshold = compute_threshold(function_threshold).
     increment_function_threshold: AtomicF64,
-    /// Maximum depth of inlined function calls during tracing.
-    max_inline_depth: AtomicU32,
     /// Maximum number of operations per trace before aborting.
     trace_limit: AtomicU32,
     /// Global tracing generation counter.
@@ -1669,7 +1664,6 @@ impl WarmEnterState {
             increment_trace_eagerness: AtomicF64::new(increment_trace_eagerness),
             function_threshold: AtomicU32::new(DEFAULT_FUNCTION_THRESHOLD),
             increment_function_threshold: AtomicF64::new(increment_function_threshold),
-            max_inline_depth: AtomicU32::new(DEFAULT_MAX_INLINE_DEPTH),
             trace_limit: AtomicU32::new(DEFAULT_TRACE_LIMIT),
             tracing_generation: AtomicU64::new(0),
             vectorize: AtomicBool::new(false),
@@ -2273,11 +2267,6 @@ impl WarmEnterState {
         self.memory_manager.set_max_unroll_recursion(value);
     }
 
-    /// RPython-compatible wrapper: set_param_max_inline_depth.
-    pub fn set_param_max_inline_depth(&self, value: u32) {
-        self.set_max_inline_depth(value);
-    }
-
     /// warmstate.py set_param_retrace_limit — delegates to
     /// memory_manager.retrace_limit.
     pub fn set_param_retrace_limit(&self, value: u32) {
@@ -2311,16 +2300,6 @@ impl WarmEnterState {
     /// warmstate.py set_param_decay — delegates to the jit counter.
     pub fn set_param_decay(&self, value: u32) {
         self.counter.set_decay(value as i32);
-    }
-
-    /// Set the maximum inline depth.
-    pub fn set_max_inline_depth(&self, depth: u32) {
-        self.max_inline_depth.store(depth, Ordering::Relaxed);
-    }
-
-    /// Get the maximum inline depth.
-    pub fn max_inline_depth(&self) -> u32 {
-        self.max_inline_depth.load(Ordering::Relaxed)
     }
 
     /// Whether this callee is eligible for inlining at all.
@@ -2386,7 +2365,6 @@ impl WarmEnterState {
         self.set_param_trace_eagerness(DEFAULT_TRACE_EAGERNESS); // 200
         self.set_trace_limit(DEFAULT_TRACE_LIMIT); // 6000
         self.set_function_threshold(DEFAULT_FUNCTION_THRESHOLD); // 1619
-        self.set_max_inline_depth(DEFAULT_MAX_INLINE_DEPTH); // 7
         self.inlining.store(true, Ordering::Relaxed); // inlining = 1
         self.disable_unrolling_threshold
             .store(DEFAULT_DISABLE_UNROLLING, Ordering::Relaxed);
@@ -2749,7 +2727,6 @@ impl WarmEnterState {
     ///   - "trace_limit": max ops per trace
     ///   - "trace_eagerness": guard fail count before bridge compilation
     ///   - "function_threshold": calls before inlining
-    ///   - "max_inline_depth": maximum inlining depth
     ///
     /// `JitDriver.set_param` defines negative thresholds as disabled, and
     /// `JitCounter.compute_threshold` maps a disabled threshold to `0.0`.
@@ -2762,7 +2739,6 @@ impl WarmEnterState {
             "trace_limit" => self.trace_limit.store(as_u32, Ordering::Relaxed),
             "trace_eagerness" => self.set_param_trace_eagerness(as_u32),
             "function_threshold" => self.set_function_threshold(as_u32),
-            "max_inline_depth" => self.max_inline_depth.store(as_u32, Ordering::Relaxed),
             "retrace_limit" => self.memory_manager.set_retrace_limit(as_u32),
             "max_retrace_guards" => self.memory_manager.set_max_retrace_guards(as_u32),
             "max_unroll_loops" => self.memory_manager.set_max_unroll_loops(as_u32),
@@ -2961,7 +2937,6 @@ impl WarmEnterState {
             "trace_limit" => Some(self.trace_limit.load(Ordering::Relaxed) as i64),
             "trace_eagerness" => Some(self.trace_eagerness.load(Ordering::Relaxed) as i64),
             "function_threshold" => Some(self.function_threshold.load(Ordering::Relaxed) as i64),
-            "max_inline_depth" => Some(self.max_inline_depth.load(Ordering::Relaxed) as i64),
             "retrace_limit" => Some(self.memory_manager.retrace_limit() as i64),
             "max_retrace_guards" => Some(self.memory_manager.max_retrace_guards() as i64),
             "max_unroll_loops" => Some(self.memory_manager.max_unroll_loops() as i64),
@@ -3000,7 +2975,6 @@ impl WarmEnterState {
             "trace_limit",
             "trace_eagerness",
             "function_threshold",
-            "max_inline_depth",
             "retrace_limit",
             "max_retrace_guards",
             "max_unroll_loops",
@@ -5278,9 +5252,6 @@ mod tests {
 
         ws.set_param("function_threshold", 8);
         assert_eq!(ws.function_threshold(), 8);
-
-        ws.set_param("max_inline_depth", 15);
-        assert_eq!(ws.max_inline_depth(), 15);
 
         // Unknown param is ignored
         ws.set_param("nonexistent", 999);

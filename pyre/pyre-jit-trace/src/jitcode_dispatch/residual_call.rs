@@ -147,24 +147,6 @@ static CURRENT_GC_REF_FNADDRS: FnaddrClass = FnaddrClass(|name| {
     name.ends_with("::listobject::current_gc_ref") || name == "pyre_object::current_gc_ref"
 });
 
-/// `frame_locals_proxy::proxy_list_append`, identified by leaf. The slot
-/// scan records this wrapper; the append descent substitutes
-/// `w_list_append_inner` when the address matches.
-static PROXY_LIST_APPEND_FNADDRS: FnaddrClass = FnaddrClass(|name| {
-    name.rsplit("::").next().is_some_and(|leaf| {
-        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
-        leaf == "proxy_list_append"
-    })
-});
-
-pub(crate) fn is_proxy_list_append_residual<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    funcptr: OpRef,
-) -> bool {
-    residual_funcptr_addr(ctx, funcptr)
-        .is_some_and(|addr| PROXY_LIST_APPEND_FNADDRS.contains(&(addr as i64)))
-}
-
 fn residual_funcptr_addr<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     funcptr: OpRef,
@@ -773,13 +755,6 @@ impl MirrorStackImage {
 pub(crate) struct AbortHandoffFrame {
     pub(crate) miframe: majit_metainterp::MIFrame,
     pub(crate) banks: majit_metainterp::BlackholeAbortBanks,
-}
-
-fn mint_abort_handoff_miframe(
-    jitcode: std::sync::Arc<majit_metainterp::jitcode::JitCode>,
-    pc: usize,
-) -> majit_metainterp::MIFrame {
-    majit_metainterp::take_standalone_frame(jitcode, pc)
 }
 
 fn abort_handoff_from_minted(miframe: majit_metainterp::MIFrame) -> AbortHandoffFrame {
@@ -1836,7 +1811,7 @@ fn build_paused_portal_miframe<Sym: WalkSym>(
         crate::state::pyjitcode_for_jitcode_index(index)
             .and_then(|pjc| parent_call_result_color(&pjc, pc))
     });
-    let miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(jitcode, resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     fill_abort_miframe_register_banks(
         ctx.trace_ctx,
@@ -1902,7 +1877,7 @@ pub(crate) fn build_helper_parent_miframe(
     if !instruction_starts_at(&jitcode, resume_pc) {
         return None;
     }
-    let miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(jitcode, resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     fill_abort_miframe_register_banks(
         trace_ctx,
@@ -2990,7 +2965,7 @@ fn build_single_frame_miframe<Sym: WalkSym>(
         i32::try_from(jitcode.index()).ok()?,
         i32::try_from(resume_pc).ok()?,
     )?;
-    let mut miframe = mint_abort_handoff_miframe(jitcode.clone(), resume_pc);
+    let mut miframe = majit_metainterp::MIFrame::new(jitcode.clone(), resume_pc);
 
     // pyjitpl.py make_result_of_lastop: the residual returned before its
     // ordinary dispatcher writeback, while `resume_pc` already points past
@@ -3241,7 +3216,7 @@ pub(crate) fn build_trace_too_long_single_frame_miframe<Sym: WalkSym>(
         }
         return None;
     }
-    let miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(jitcode, resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     fill_trace_too_long_register_banks(ctx, &mut banks)
         .then_some(AbortHandoffFrame { miframe, banks })
@@ -3606,7 +3581,7 @@ fn build_codeless_continuation_parent<Sym: WalkSym>(
         }
         return None;
     }
-    let miframe = mint_abort_handoff_miframe(pjc.jitcode.clone(), resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(pjc.jitcode.clone(), resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     // `blackhole.py _copy_data_from_miframe` copies the three typed banks
     // independently. A transparent helper's `parent.boxes` is the compact
@@ -4231,7 +4206,7 @@ fn copy_captured_parent_blackhole<Sym: WalkSym>(
     origin: &'static str,
     index: usize,
 ) -> Option<AbortHandoffFrame> {
-    let miframe = mint_abort_handoff_miframe(pjc.jitcode.clone(), concrete.resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(pjc.jitcode.clone(), concrete.resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     for &(color, value) in &concrete.int_values {
         let bank_len = banks.registers_i.len();
@@ -4330,7 +4305,7 @@ fn build_parent_miframe_from_live_banks<Sym: WalkSym>(
     let result = parent
         .call_jitcode_pc
         .and_then(|pc| parent_call_result_color(pjc, pc));
-    let miframe = mint_abort_handoff_miframe(pjc.jitcode.clone(), resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(pjc.jitcode.clone(), resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     if !fill_abort_miframe_register_banks(
         ctx.trace_ctx,
@@ -6237,7 +6212,6 @@ fn transparent_helper_recordable_leaf(path: &str) -> bool {
             "tuple_from_exact_list"
                 | "extend_from_frame_locals_proxy"
                 | "proxy_list_new"
-                | "proxy_list_append"
                 | "append_extra_locals"
                 | "append_extra_locals_items"
                 | "module_spec_get_initializing"
@@ -6378,14 +6352,19 @@ pub(crate) fn is_raw_malloc_undone_by_free_path(path: &str) -> bool {
     let leaf = residual_fnaddr_leaf(path);
     (leaf.starts_with("raw_malloc_varsize")
         || leaf.starts_with("ll_raw_malloc_varsize")
-        || leaf.starts_with("ll_raw_malloc_fixedsize"))
+        || leaf.starts_with("ll_raw_malloc_fixedsize")
+        || leaf.starts_with("ll_slice_buffer_new_"))
         && !leaf.contains("add_memory_pressure")
 }
 
 static RAW_MALLOC_FNADDRS: FnaddrClass = FnaddrClass(is_raw_malloc_undone_by_free_path);
 
-static RAW_FREE_FNADDRS: FnaddrClass =
-    FnaddrClass(|path| matches!(residual_fnaddr_leaf(path), "raw_free" | "ll_raw_free"));
+static RAW_FREE_FNADDRS: FnaddrClass = FnaddrClass(|path| {
+    matches!(
+        residual_fnaddr_leaf(path),
+        "raw_free" | "ll_raw_free" | "ll_slice_buffer_free"
+    )
+});
 
 /// Whether this residual frees a raw buffer that a call recorded at or after
 /// `entry_index` allocated. Running the region again allocates and frees
@@ -7580,7 +7559,8 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     // could commit an irreversible heap mutation the journals do not cover,
     // while an in-flight FOR_ITER item is already captured (a consume ran
     // earlier this iteration).  The journaled list ops (setitem / append) run
-    // OUTSIDE this executor (`try_walker_orthodox_list_append`) and roll back
+    // OUTSIDE this executor (`try_walker_orthodox_list_append_opcode`)
+    // and roll back
     // on abort, so they are not body-effect candidates here.
     //
     // The OLD allow-list (`StoreSubscr` / `CallFn` / `SetCurrentException`
@@ -12913,7 +12893,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         }
     }
 
-    // STORE_SUBSCR `list[int] = value` walks `w_list_setitem_inner`,
+    // STORE_SUBSCR `list[int] = value` walks `setitem_list_index`,
     // eliding the `CALL_MAY_FORCE` that would force the virtualizable every
     // iteration.  Falls through to the generic residual otherwise (SAFE).
     // Full-body walks only: the eager store rides `FBW_STORE_JOURNAL`,
@@ -12924,6 +12904,11 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     {
         if try_walker_orthodox_store_subscr(ctx, op.pc, &r_args)?.is_some() {
             return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
+        }
+        if let Some(outcome) = try_walker_orthodox_setitem(ctx, op.pc, &r_args, dst, dst_bank)? {
+            fbw_mark_foriter_body_effect_since_consume();
+            fbw_bump_executed_effect("store_subscr_descent");
+            return Ok((outcome, op.next_pc));
         }
         if let Some(outcome) = try_walker_orthodox_setslice(ctx, op.pc, &r_args, dst, dst_bank)? {
             fbw_mark_foriter_body_effect_since_consume();
@@ -13086,64 +13071,24 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         }
     }
 
-    // #171: specialize `lst.append(x)` so its array ops reach the trace,
-    // replacing the opaque `bh_call_fn` residual (orthodox descent of the
-    // real `w_list_append` body; see `try_walker_orthodox_list_append`).  The
-    // call arrives as `CallFn` with `dst_bank == 'r'` (the None result is a
-    // Ref, not void) and `r_args = [bound-method, PY_NULL, value]`.  Falls
-    // through to the residual for any non-matching shape (SAFE).  The eager append rides
-    // `FBW_LIST_EFFECT_JOURNAL`, whose commit/rollback epilogues run on FBW walk
-    // ends (same lifecycle as the STORE_SUBSCR store journal).
-    //
-    // Both loop and function-entry (no-loop) traces are eligible.  A
-    // no-loop helper compiled from entry (e.g. `def push(a, v): a.append(v)`
-    // called in a hot loop) traces with `header_pc == 0`; its spare-capacity
-    // guard's resume reconstructs the receiver from the call-site coordinate
-    // published below (`collect_outer_active_boxes` at the CALL py_pc), which
-    // preserves the receiver local across the fold's mid-statement guards in
-    // both trace kinds.  The earlier loop-only restriction was a carryover
-    // from the retired hand-rolled fold (#227), whose function-entry exit
-    // layout dropped the receiver; the orthodox descent's resume coordinate
-    // does not, verified by a two-list alternating-receiver append stress
-    // (any wrong receiver box corrupts the cross-checked lists) and the
-    // parity suite folding function-entry helper appends on both backends.
-    // Inside an inlined callee the same descent runs only when
-    // `walker_inline_guard_resumes_in_callee` holds.  `w_list_append_inner`
-    // is a transparent helper: `walker_capture_transparent_helper_snapshot`
-    // appends a helper section and the paused Python CALL sits at `next_pc`
-    // dest-cleared (`compute_inline_caller_frame`). A shorter parent chain
-    // still collapses onto `entry_py_pc` / `outer_active_boxes` and stays on
-    // the residual, whose resume is past the call.
-    // #171 ORTHODOX descent: descend the real `w_list_append` body,
-    // recording its array ops native.
-    // A recognition or body-sub-walk decline falls through to the generic
-    // residual below.
+    // Inside an inlined callee the LIST_APPEND / proxy-list-append descent
+    // runs only when `walker_inline_guard_resumes_in_callee` holds.
+    // `w_list_append_inner` is a transparent helper:
+    // `walker_capture_transparent_helper_snapshot` appends a helper section
+    // and the paused Python CALL sits at `next_pc` dest-cleared
+    // (`compute_inline_caller_frame`). A shorter parent chain still collapses
+    // onto `entry_py_pc` / `outer_active_boxes` and stays on the residual,
+    // whose resume is past the call.
     let list_append_inline_ok =
         !ctx.fbw_mode.inline_subwalk || walker_inline_guard_resumes_in_callee(ctx);
-    if ctx.is_authoritative_executor
-        && list_append_inline_ok
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
-        && try_walker_orthodox_list_append(ctx, code, op, &r_args, dst)?.is_some()
-    {
-        apply_inlined_call_stack_effect_after_success(
-            ctx,
-            &r_args,
-            dst_bank,
-            dst,
-            &DispatchOutcome::Continue,
-            op.pc,
-        );
-        return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
-    }
 
     // #171 ORTHODOX descent for the LIST_APPEND opcode (comprehension append,
     // e.g. `[f(x) for x in xs]`).  The codewriter lowers LIST_APPEND to a void
     // `jit_list_append(list, value)` residual tagged `ListAppendValue` (the
     // list is the peeked receiver, the value the popped operand — no
     // bound-method callable), so it arrives with `dst_bank == 'v'`.  Fold it
-    // through the same `w_list_append` descent as the CallFn method-call form.
-    // Same inline resume gate as the CallFn form (`list_append_inline_ok`).
+    // through the `w_list_append` descent.
+    // Same inline resume gate (`list_append_inline_ok`).
     if ctx.is_authoritative_executor
         && list_append_inline_ok
         && dst_bank == 'v'
@@ -13160,18 +13105,6 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         if try_walker_orthodox_list_append_opcode(ctx, code, op, &r_args, dst)?.is_some() {
             return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
         }
-    }
-
-    // `frame_locals_proxy::proxy_list_append(list, item)` returns the list.
-    // The wrapper stays `dont_look_inside` so the slot scan does not follow
-    // `w_list_lock` into `list.__init__`. Descend `w_list_append_inner` for
-    // that one append and write the list back. A decline keeps the wrapper.
-    if ctx.is_authoritative_executor
-        && list_append_inline_ok
-        && dst_bank == 'r'
-        && try_walker_orthodox_proxy_list_append(ctx, code, op, funcptr, &r_args, dst)?.is_some()
-    {
-        return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
     }
 
     // PyPy traces through builtin `getattr` into a property's Python getter.
@@ -14610,6 +14543,14 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 .is_some()
                 {
                     return Ok((DispatchOutcome::Continue, op.next_pc));
+                }
+                // `callmethod.py LOAD_METHOD`'s fallback is
+                // `space.getattr(w_obj, w_name)` with an empty self slot,
+                // which the paired `load_method_self` computes.
+                if let Some(outcome) =
+                    try_walker_orthodox_getattr(ctx, op.pc, &r_args, &i_args, dst, dst_bank)?
+                {
+                    return Ok((outcome, op.next_pc));
                 }
             }
         }

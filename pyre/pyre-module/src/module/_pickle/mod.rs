@@ -194,6 +194,11 @@ pub(crate) fn unpickling_error(msg: &str) -> PyError {
     pickle_exc("_pickle.UnpicklingError", msg.into())
 }
 
+pub(crate) fn unpickling_error_class() -> PyObjectRef {
+    pyre_interpreter::builtins::lookup_exc_class("_pickle.UnpicklingError")
+        .unwrap_or(pyre_object::PY_NULL)
+}
+
 pub(crate) fn pickling_error(msg: impl Into<rustpython_wtf8::Wtf8Buf>) -> PyError {
     pickle_exc("_pickle.PicklingError", msg.into())
 }
@@ -647,9 +652,7 @@ pub(crate) fn str_from_utf8(data: &[u8]) -> Result<PyObjectRef, PyError> {
     let s = pyre_object::rutf8::wtf8_from_bytes(data, true).map_err(|error| {
         pyre_interpreter::typedef::utf8_decode_error_from(data, error.pos as usize)
     })?;
-    Ok(pyre_object::unicodeobject::w_str_from_wtf8_managed(
-        s.to_owned(),
-    ))
+    Ok(pyre_object::unicodeobject::w_str_from_wtf8_managed_borrowed(s))
 }
 
 pyre_interpreter::py_module! {
@@ -683,48 +686,7 @@ pyre_interpreter::py_module! {
             #[default(pyre_object::w_none())]
             buffer_callback: PyObjectRef,
         ) -> Result<PyObjectRef, PyError> {
-            // Pin every input before any Python-visible work: `normalize_protocol`
-            // (`__index__`) and `is_true` (`__bool__`) run user code and can
-            // relocate objects under the moving GC.
-            let _roots = pyre_object::gc_roots::push_roots();
-            let _ = pyre_object::gc_roots::pin_root(obj);
-            let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(buffer_callback);
-            let bc_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(file);
-            let file_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(protocol);
-            let proto_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(fix_imports);
-            let fix_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let proto = pickler::normalize_protocol(pyre_object::gc_roots::shadow_stack_get(
-                proto_slot,
-            ))?;
-            pickler::check_buffer_callback(pyre_object::gc_roots::shadow_stack_get(bc_slot), proto)?;
-            let fix =
-                pyre_interpreter::baseobjspace::is_true(pyre_object::gc_roots::shadow_stack_get(fix_slot))?;
-            // The dump-time `dispatch_table` (no per-pickler one here) — its
-            // `copyreg` import can collect; pin it before the memo allocation.
-            let dispatch_table = pickler::copyreg_dispatch_table();
-            let _ = pyre_object::gc_roots::pin_root(dispatch_table);
-            let dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let w_memo = pyre_object::listobject::w_list_new_empty();
-            // Pass `file` so `pickle_core` streams the frames to it directly.
-            pickler::pickle_core(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                pyre_object::gc_roots::shadow_stack_get(file_slot),
-                proto,
-                proto >= 1,
-                proto >= 4,
-                fix,
-                pyre_object::PY_NULL,
-                pyre_object::gc_roots::shadow_stack_get(bc_slot),
-                w_memo,
-                false,
-                pyre_object::gc_roots::shadow_stack_get(dt_slot),
-                pyre_object::PY_NULL,
-            )?;
-            Ok(pyre_object::w_none())
+            pickler::dump_to(obj, file, protocol, fix_imports, buffer_callback)
         }
 
         // `pickle.dumps` — return a pickle of `obj` as `bytes`.
@@ -738,41 +700,12 @@ pyre_interpreter::py_module! {
             #[default(pyre_object::w_none())]
             buffer_callback: PyObjectRef,
         ) -> Result<PyObjectRef, PyError> {
-            // Pin every input before any Python-visible work (`__index__` /
-            // `__bool__` / `copyreg` import / memo alloc can relocate objects).
-            let _roots = pyre_object::gc_roots::push_roots();
-            let _ = pyre_object::gc_roots::pin_root(obj);
-            let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(buffer_callback);
-            let bc_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(protocol);
-            let proto_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let _ = pyre_object::gc_roots::pin_root(fix_imports);
-            let fix_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let proto = pickler::normalize_protocol(pyre_object::gc_roots::shadow_stack_get(
-                proto_slot,
-            ))?;
-            pickler::check_buffer_callback(pyre_object::gc_roots::shadow_stack_get(bc_slot), proto)?;
-            let fix =
-                pyre_interpreter::baseobjspace::is_true(pyre_object::gc_roots::shadow_stack_get(fix_slot))?;
-            let dispatch_table = pickler::copyreg_dispatch_table();
-            let _ = pyre_object::gc_roots::pin_root(dispatch_table);
-            let dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            let w_memo = pyre_object::listobject::w_list_new_empty();
-            // No file: `pickle_core` accumulates and returns the pickle bytes.
-            pickler::pickle_core(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pickler::dump_to(
+                obj,
                 pyre_object::PY_NULL,
-                proto,
-                proto >= 1,
-                proto >= 4,
-                fix,
-                pyre_object::PY_NULL,
-                pyre_object::gc_roots::shadow_stack_get(bc_slot),
-                w_memo,
-                false,
-                pyre_object::gc_roots::shadow_stack_get(dt_slot),
-                pyre_object::PY_NULL,
+                protocol,
+                fix_imports,
+                buffer_callback,
             )
         }
 
@@ -809,44 +742,7 @@ pyre_interpreter::py_module! {
             #[kwonly] #[default(pyre_object::w_none())] errors: PyObjectRef,
             #[kwonly] #[default(pyre_object::w_none())] buffers: PyObjectRef,
         ) -> Result<PyObjectRef, PyError> {
-            // Pin every argument that outlives the `BytesIO` construction;
-            // a minor collection there can relocate them.
-            let _roots = pyre_object::gc_roots::push_roots();
-            let base = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(data);
-            let _ = pyre_object::gc_roots::pin_root(fix_imports);
-            let _ = pyre_object::gc_roots::pin_root(encoding);
-            let _ = pyre_object::gc_roots::pin_root(errors);
-            let _ = pyre_object::gc_roots::pin_root(buffers);
-            let io = import_module("io")?;
-            let bytesio_cls = pyre_interpreter::baseobjspace::getattr_str(io, "BytesIO")?;
-            let file = call_fn(
-                bytesio_cls,
-                &[pyre_object::gc_roots::shadow_stack_get(base)],
-            )?;
-            let unpickler = call_fn_with_kwargs(
-                unpickler::type_object(),
-                &[file],
-                &[
-                    (
-                        "fix_imports",
-                        pyre_object::gc_roots::shadow_stack_get(base + 1),
-                    ),
-                    (
-                        "encoding",
-                        pyre_object::gc_roots::shadow_stack_get(base + 2),
-                    ),
-                    (
-                        "errors",
-                        pyre_object::gc_roots::shadow_stack_get(base + 3),
-                    ),
-                    (
-                        "buffers",
-                        pyre_object::gc_roots::shadow_stack_get(base + 4),
-                    ),
-                ],
-            )?;
-            call_meth(unpickler, "load", &[])
+            unpickler::loads(data, fix_imports, encoding, errors, buffers)
         }
     },
     extra_init: |ns| {

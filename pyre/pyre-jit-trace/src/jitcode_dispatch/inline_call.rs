@@ -71,6 +71,17 @@ enum DefaultsRepr {
     PairObject,
 }
 
+/// Whether the guard operand is a live function other than the resolved
+/// callee. Its class and code are what the trace pins, so its defaults are not
+/// the callee's.
+fn guard_operand_is_another_function(
+    guards_the_callee_function: bool,
+    guard_value: pyre_object::PyObjectRef,
+    callable: pyre_object::PyObjectRef,
+) -> bool {
+    guards_the_callee_function && !std::ptr::eq(guard_value, callable)
+}
+
 struct PositionalDefaultsInline {
     tuple: pyre_object::PyObjectRef,
     /// Shadow slot of the `defs_w?[*]` list on the caller's long-lived
@@ -5671,13 +5682,13 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
     };
 
     // `pyframe.py execute_frame`: stack check / `ec.enter(self)` then
-    // `executioncontext.call_trace(self)`. Charge and the frame-chain enter
-    // run first so `f_backref` is the caller's vref (or `vref_None` at the
-    // chain end) before the prologue walk; a body that reads `f_back` then
-    // `force_vref`s that slot, not the constructor-default NULL. Callee-
-    // prologue resume stays at this CALL (`HelperReturn::CalleePrologue`);
-    // the frame box is the generated body's second red
-    // (`call_trace_jit_abi(ec, frame)`). `enter` records no guards.
+    // `executioncontext.call_trace(self)`. Charge still runs first (the
+    // stack check in front of `enter`). Walk `call_trace` next: a guard
+    // of it resumes at this CALL (`HelperReturn::CalleePrologue`) and
+    // repeats the call, so the snapshot describes the caller as
+    // `topframeref` with no callee `virtual_ref` pair open. Hooks are
+    // unset here, so nothing reads `f_backref` in between. The frame box
+    // is the generated body's second red (`call_trace_jit_abi(ec, frame)`).
     let concrete_frame = match ctx.trace_ctx.concrete_of_opref(callee_frame) {
         Some(majit_ir::Value::Ref(gcref)) if gcref.0 != 0 => {
             gcref.0 as *mut pyre_interpreter::PyFrame
@@ -5709,11 +5720,9 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
     // `vrefs_after_residual_call` before `GUARD_NOT_FORCED`.
     let concrete_ec =
         pyre_interpreter::call::getexecutioncontext() as *mut pyre_interpreter::PyExecutionContext;
-    let callee_vref =
-        record_ec_enter_frame_chain(ctx.trace_ctx, callee_frame, ec, concrete_frame, concrete_ec);
-    // `pyframe.py execute_frame`: `enter` then `call_trace`. Walk the
-    // generated `call_trace` JitCode with this door's `ec` box (the same
-    // box enter just stored into), not a freshly interned context box.
+    // `pyframe.py execute_frame` runs `enter` then `call_trace`. Walk the
+    // generated `call_trace` JitCode with this door's `ec` box, not a
+    // freshly interned context box, before `record_ec_enter_frame_chain`.
     // Converted / CalleePrologue guards still resume at this CALL
     // (`HelperReturn::CalleePrologue`); `enter` records no guards.
     walker_inline_execute_frame_call_trace(
@@ -5724,6 +5733,14 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
         concrete_ec,
         concrete_frame,
     )?;
+    let concrete_frame = match ctx.trace_ctx.concrete_of_opref(callee_frame) {
+        Some(majit_ir::Value::Ref(gcref)) if gcref.0 != 0 => {
+            gcref.0 as *mut pyre_interpreter::PyFrame
+        }
+        _ => std::ptr::null_mut(),
+    };
+    let callee_vref =
+        record_ec_enter_frame_chain(ctx.trace_ctx, callee_frame, ec, concrete_frame, concrete_ec);
 
     // do_residual_call step 1 (`pyjitpl.py`): FORCE_TOKEN +
     // SETFIELD_GC(vable_token) before the assembler call.
@@ -7027,6 +7044,15 @@ fn jitcode_is_generatorentry_portal(sub_index: usize) -> bool {
         .is_some_and(|jc| jc.jitdriver_sd() == Some(crate::genentry_state::GENERATORENTRY_JD_INDEX))
 }
 
+/// Codewriter `inline_call` of a portal jitcode: rebuild greens/reds and
+/// enter `_opimpl_recursive_call` (`pyjitpl.py`).
+///
+/// A fresh frame (`next_instr == 0`) was filled by its caller in this
+/// trace, so its greens need no guard. A resumed frame (`next_instr != 0`,
+/// `PyFrame.resume_execute_frame`) still has live `last_instr` / `pycode`
+/// on the box: `promote_greens` (`jtransform.py`) records `int_guard_value`
+/// / `ref_guard_value` on those before the portal walk, matching
+/// `walk_generator_resume`.
 fn try_dispatch_portal_inline_call<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     code: &[u8],
@@ -7088,6 +7114,52 @@ fn try_dispatch_portal_inline_call<Sym: WalkSym>(
             let pin = majit_metainterp::GreenRefPin::pin_one(w_code as usize);
             let is_being_profiled = unsafe { (*frame).get_is_being_profiled() };
             let next_instr = unsafe { (*frame).next_instr() };
+            let mut frame = frame;
+            // `promote_greens` (`jtransform.py`) on a resumed frame
+            // (`PyFrame.resume_execute_frame`): `int_guard_value` of
+            // `last_instr`, `ref_guard_value` of `pycode`. Skip on replay
+            // (`nested_subwalk_waiting_for`); `is_being_profiled` is the
+            // dispatch-head diamond, not a guard here. A constant frame
+            // box still has a `last_instr` that changes on every resume.
+            if next_instr != 0 && !nested_subwalk_waiting_for::<Sym>(op.pc) {
+                let _roots = pyre_object::gc_roots::push_roots();
+                let frame_root = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(frame as pyre_object::PyObjectRef);
+                let code_root = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(pin.get() as pyre_object::PyObjectRef);
+                let last_instr = unsafe { (*live_generator_frame(frame_root)).last_instr };
+                let last_instr_box = crate::state::opimpl_getfield_gc_i(
+                    ctx.trace_ctx,
+                    frame_box,
+                    crate::descr::pyframe_next_instr_descr(),
+                );
+                ctx.trace_ctx
+                    .set_opref_concrete(last_instr_box, majit_ir::Value::Int(last_instr as i64));
+                if !last_instr_box.is_constant() {
+                    let expected = ctx.trace_ctx.const_int(last_instr as i64);
+                    ctx.trace_ctx
+                        .record_guard(OpCode::GuardValue, &[last_instr_box, expected]);
+                    walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
+                }
+                let pycode_op = crate::state::opimpl_getfield_gc_r(
+                    ctx.trace_ctx,
+                    frame_box,
+                    crate::descr::pyframe_code_descr(),
+                );
+                let pycode = pyre_object::gc_roots::shadow_stack_get(code_root);
+                ctx.trace_ctx.set_opref_concrete(
+                    pycode_op,
+                    majit_ir::Value::Ref(majit_ir::GcRef(pycode as usize)),
+                );
+                if !pycode_op.is_constant() {
+                    let pycode = pyre_object::gc_roots::shadow_stack_get(code_root);
+                    let pycode_const = ctx.trace_ctx.const_ref(pycode as i64);
+                    ctx.trace_ctx
+                        .record_guard(OpCode::GuardValue, &[pycode_op, pycode_const]);
+                    walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
+                }
+                frame = live_generator_frame(frame_root);
+            }
             let next_instr_box = ctx.trace_ctx.const_int(next_instr as i64);
             let profiled_box = ctx.trace_ctx.const_int(i64::from(is_being_profiled));
             let pycode_box = OpRef::const_ptr(majit_ir::GcRef(pin.get()));
@@ -11143,12 +11215,14 @@ fn walker_ec_enter(
 /// the `profilefunc is not None` test land in this walk.
 ///
 /// `pyframe.py execute_frame` runs `enter` then `call_trace`. Doors that
-/// enter a callee record `walker_ec_enter` before this walk, so a body that
-/// reads `f_back` sees the caller's vref (or `vref_None` at the chain end),
-/// not the constructor-default NULL. Converted / CalleePrologue guards
-/// still resume at the CALL entry (`HelperReturn::CalleePrologue` /
-/// `HelperResume::CallEntry`): pyre has no `execute_frame` frame to pause
-/// past `call_trace`. Compact tests that omit `snapshot_sym` skip.
+/// enter a callee walk this before `walker_ec_enter` /
+/// `record_ec_enter_frame_chain`: a guard of `call_trace` resumes at the
+/// CALL and repeats it, so the snapshot describes the caller as
+/// `topframeref` with no callee `virtual_ref` pair open. Converted /
+/// CalleePrologue guards still resume at the CALL entry
+/// (`HelperReturn::CalleePrologue` / `HelperResume::CallEntry`): pyre has
+/// no `execute_frame` frame to pause past `call_trace`. Compact tests that
+/// omit `snapshot_sym` skip.
 pub(crate) fn walker_inline_execute_frame_call_trace<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -11226,7 +11300,7 @@ fn caller_frame_box_for(ctx: &TraceCtx, frame_ptr: usize) -> Option<OpRef> {
 /// `call_trace` / `return_trace` / `leave`.  A hook installed AFTER the trace
 /// was recorded fails `gettrace()`'s `jit.promote` at that inlined entry;
 /// `CALL_ASSEMBLER` pins the same reads through
-/// `walker_inline_execute_frame_call_trace` after `record_ec_enter_frame_chain`;
+/// `walker_inline_execute_frame_call_trace` before `record_ec_enter_frame_chain`;
 /// `walk_generator_resume` pins them through `walker_call_trace_hook_reads`
 /// (that door does not enter again). A profiler uses the `is_being_profiled`
 /// green / back-edge read.
@@ -12791,6 +12865,18 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     };
     if callable_operand.is_null()
         || (callable_operand as usize) % std::mem::align_of::<usize>() != 0
+    {
+        return Ok(None);
+    }
+    // `getattr_surrogate`, the arm a name with a lone surrogate takes, is
+    // `dont_look_inside`. The attribute reads consulted after this descent
+    // key on the WTF-8 name and record the lookup.
+    if !is_call_kw
+        && pyre_interpreter::builtins::is_builtin_getattr_function(callable_operand)
+        && let Some(&ConcreteValue::Ref(w_name)) = arg_concretes.get(3)
+        && !w_name.is_null()
+        && unsafe { pyre_object::is_exact_type(w_name, &pyre_object::pyobject::STR_TYPE) }
+        && !unsafe { pyre_object::unicodeobject::w_str_is_utf8(w_name) }
     {
         return Ok(None);
     }
@@ -17752,19 +17838,15 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     let positional_defaults = if scope_already_bound || missing.is_empty() {
         None
     } else {
-        // The defaults are read live off `callable_guard_op` below, while the
-        // tuple they are checked against comes from `callable`.  Those are the
-        // same object for an ordinary call, but not for a specializer that
-        // resolves an app-level method behind a builtin: `str(e)` reaching an
-        // exception subclass's `__str__` passes the CALL's own operand — the
-        // `str` builtin — as the guard operand while `callable` is the resolved
-        // `Function`.  Reading `Function.defs_w` off that operand loads
-        // whatever sits at the same offset in another type, so decline the
-        // inline rather than emit the load.  Measured on a `__str__(self,
-        // value=7)` of an `Exception` subclass: 122 bridges and 24480 guard
-        // failures over 50000 iterations, against 0 and 1 for the same loop
-        // with no defaulted parameter.
-        if pinned_obj(&guard_value_pin, callable_guard_value) != live_callable() {
+        // The defaults are read live off `function_box_op` below, while the
+        // tuple they are checked against comes from `callable`. A guard
+        // operand that is another function carrying this code (two closures
+        // minted from one `def`) holds its own `defs_w`, so decline it.
+        if guard_operand_is_another_function(
+            guards_the_callee_function,
+            pinned_obj(&guard_value_pin, callable_guard_value),
+            live_callable(),
+        ) {
             return Ok(None);
         }
         let Some(defaults) = (unsafe {
@@ -17795,15 +17877,13 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     let kwonly_defaults = if scope_already_bound || kwonly_count == 0 {
         None
     } else {
-        // The dict is read off `callable_guard_op` while the resolve below
-        // reads it off `callable`, so unless the two name the same object the
-        // walk would stamp one function's defaults onto the other's live
-        // reads.  `guards_the_callee_function` is not that test: it proves the
-        // pinned object is *a* function carrying this code, which two closures
-        // minted from one `def` both are.  It is also not the test to gate on
-        // — a module-level callee reaches here with its function baked, which
-        // clears the flag and is the ordinary shape, not a corner.
-        if pinned_obj(&guard_value_pin, callable_guard_value) != live_callable() {
+        // The dict is read off `function_box_op` while the resolve below
+        // reads it off `callable`; the positional arm above states the rule.
+        if guard_operand_is_another_function(
+            guards_the_callee_function,
+            pinned_obj(&guard_value_pin, callable_guard_value),
+            live_callable(),
+        ) {
             return resolved_inline_decline(op.pc, line!());
         }
         // Seeding from baked cells stands on a `GuardValue` that `w_kw_defs`
@@ -17901,7 +17981,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             }
             surplus_concretes.push(obj);
         }
-        // The constructor the interpreter's own `pack_varargs` reaches, so the
+        // The constructor `argument.py _match_signature` reaches, so the
         // walk binds the object the residual would have: a new allocation with
         // no heap mutation for a surplus — the one `emit_object_tuple_inline`
         // reproduces below — and the shared `()` for none.
@@ -18429,7 +18509,17 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
         }
     }
-    let function_box_op = cell_callee_op.unwrap_or(callable_guard_op);
+    // The box naming the callee `Function`. A specializer that resolves an
+    // app-level method behind another operand (`C(...)` reaching `__init__`,
+    // `str(e)` reaching an exception subclass's `__str__`) guards that operand,
+    // and its own type-version pin makes the resolved function a constant.
+    let function_box_op = match cell_callee_op {
+        Some(cell_callee_op) => cell_callee_op,
+        None if pinned_obj(callable_guard_value_pin, callable_guard_value) == live_callable() => {
+            callable_guard_op
+        }
+        None => ctx.trace_ctx.const_ref(live_callable() as i64),
+    };
     let pin_function_typ =
         |ctx: &mut WalkContext<'_, '_, Sym>, fn_op: OpRef| -> Result<(), DispatchError> {
             if !pin_function_class {
@@ -19599,18 +19689,30 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         if concrete_ec.is_null() {
             None
         } else {
-            // `pyframe.py execute_frame`: `enter` then `call_trace`. Record
-            // enter first so `f_backref` is the caller's vref (or `vref_None`
-            // at the chain end) before the prologue walk; a later
-            // `sys._getframe(...).f_back` then `force_vref`s that slot, not
-            // the constructor-default NULL. Converted / CalleePrologue
-            // guards still resume at this CALL (`HelperReturn::CalleePrologue`);
-            // `enter` records no guards. A declined prologue walk undoes the
-            // concrete chain this enter installed (`entered_ec` is still
-            // None, so the later leave would not run).
+            // `pyframe.py execute_frame` runs `enter` then `call_trace`.
+            // A guard of `call_trace` resumes at this CALL and repeats
+            // the call (`HelperReturn::CalleePrologue`), so it is recorded
+            // while the caller is still `topframeref` and no `virtual_ref`
+            // pair of the callee is open. The hooks are unset here, so
+            // nothing reads the callee's `f_backref` in between.
             // Frames move: re-read the callee frame before each use
             // (`shadowstack.py` `pop_roots`). The pin spans `enter` and
             // `call_trace`; both can minor-collect.
+            let call_trace_frame = concrete_frame_pin
+                .as_ref()
+                .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
+                .unwrap_or_else(|| {
+                    live_callee_frame(ctx.trace_ctx, ca_callee_frame, ca_concrete_frame)
+                });
+            let _keep_concrete_frame_pin = &concrete_frame_pin;
+            walker_inline_execute_frame_call_trace(
+                ctx,
+                op.pc,
+                ca_callee_ec,
+                ca_callee_frame,
+                concrete_ec,
+                call_trace_frame,
+            )?;
             let live_enter_frame = concrete_frame_pin
                 .as_ref()
                 .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
@@ -19624,30 +19726,6 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 live_enter_frame,
                 concrete_ec,
             );
-            let call_trace_frame = concrete_frame_pin
-                .as_ref()
-                .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
-                .unwrap_or_else(|| {
-                    live_callee_frame(ctx.trace_ctx, ca_callee_frame, ca_concrete_frame)
-                });
-            let _keep_concrete_frame_pin = &concrete_frame_pin;
-            if let Err(e) = walker_inline_execute_frame_call_trace(
-                ctx,
-                op.pc,
-                ca_callee_ec,
-                ca_callee_frame,
-                concrete_ec,
-                call_trace_frame,
-            ) {
-                let abandon_frame = concrete_frame_pin
-                    .as_ref()
-                    .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
-                    .unwrap_or_else(|| {
-                        live_callee_frame(ctx.trace_ctx, ca_callee_frame, ca_concrete_frame)
-                    });
-                abandon_entered_frame(ctx.trace_ctx, abandon_frame, concrete_ec);
-                return Err(e);
-            }
             // This inlined level is an activation `execute_frame` would have
             // charged the recursion counter for.  Counting it at RUN time is
             // what a recorded call would do, and that is exactly wrong here: a
@@ -21797,7 +21875,7 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(concrete_super) = walker_concrete_ref_object(ctx, global_super) else {
@@ -21851,9 +21929,6 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
         return Ok(None);
     };
     if nparams != 1 {
-        return Ok(None);
-    }
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -21984,7 +22059,7 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(concrete_proxy) = walker_concrete_ref_object(ctx, proxy) else {
@@ -22020,9 +22095,6 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         return Ok(None);
     };
     if nparams != 1 {
-        return Ok(None);
-    }
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -22227,7 +22299,7 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         pyre_object::PyObjectRef,
     )>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
@@ -22255,15 +22327,22 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     else {
         return Ok(None);
     };
-    let Some((w_code, nparams, has_closure)) = (unsafe { resolve_inlinable_callee(fget) }) else {
-        return Ok(None);
-    };
-    if nparams != 1 {
-        return Ok(None);
-    }
-    // Decided once per callee on its jitcode payload; `None` means no body or
-    // descr pool, which this route declines on either way.
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
+    // `W_Property.get` runs `space.call_function(self.w_fget, w_obj)`. An `fget`
+    // that is an instance answers it with its class's `__call__`
+    // (`descroperation.py call_args`), so it is that function's first argument.
+    let mut instance_call = None;
+    let (callee, w_code, nparams, has_closure) =
+        if let Some((w_code, nparams, has_closure)) = unsafe { resolve_inlinable_callee(fget) } {
+            (fget, w_code, nparams, has_closure)
+        } else if let Some((method, w_class, _, w_code, nparams, has_closure)) =
+            unsafe { resolve_instance_dunder_call(fget) }
+        {
+            instance_call = Some(w_class);
+            (method, w_code, nparams, has_closure)
+        } else {
+            return Ok(None);
+        };
+    if nparams != 1 + usize::from(instance_call.is_some()) {
         return Ok(None);
     }
     // Every guard and the slot pin below can minor-collect.
@@ -22272,6 +22351,9 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     let descr_pin = residual_call::owner_root_if_gc(w_descr as usize);
     let fget_pin = residual_call::owner_root_if_gc(fget as usize);
     let code_pin = residual_call::owner_root_if_gc(w_code as usize);
+    let callee_pin = residual_call::owner_root_if_gc(callee as usize);
+    let call_class_pin =
+        instance_call.and_then(|w_class| residual_call::owner_root_if_gc(w_class as usize));
     let name_pin = builtin_guards
         .and_then(|(.., concrete_name)| residual_call::owner_root_if_gc(concrete_name as usize));
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
@@ -22318,6 +22400,24 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         pinned_obj(&descr_pin, w_descr),
         crate::descr::property_fget_descr(),
     )?;
+    if let Some(w_class) = instance_call {
+        // `space.lookup(w_fget, '__call__')` promotes the callable's type; an
+        // `ObjectMutableCell` entry changes without a new version tag, so its
+        // payload is read and promoted.
+        walker_guard_exception_attr_slot(
+            ctx,
+            op.pc,
+            fget_const,
+            pinned_obj(&fget_pin, fget),
+            pinned_obj(&call_class_pin, w_class),
+        )?;
+        let w_class = pinned_obj(&call_class_pin, w_class);
+        if let Some((cell, expected)) =
+            unsafe { inline_attr_cell_guard(w_class, "__call__", pinned_obj(&callee_pin, callee)) }
+        {
+            walker_promote_object_mutable_cell(ctx, op.pc, cell, expected)?;
+        }
+    }
     // Reading the hook can collect, so it comes before the re-reads.
     let hook = if instance_receiver {
         walker_read_getattr_hook(ctx, pinned_obj(&type_pin, w_type))
@@ -22328,15 +22428,20 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
     let w_type = pinned_obj(&type_pin, w_type);
     let fget = pinned_obj(&fget_pin, fget);
+    let callee = pinned_obj(&callee_pin, callee);
     let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
     let hook = hook.map(|(hook_op, w_hook)| (hook_op, pinned_obj(&hook_pin, w_hook)));
-    // `[fget, <self-placeholder>, obj]`: the method-form call header the inline
-    // plumbing expects (`callable`, unused self slot, then the receiver).
-    let arg_concretes = vec![
-        ConcreteValue::Ref(fget),
-        ConcreteValue::Null,
-        ConcreteValue::Ref(concrete_obj),
-    ];
+    let mut callee_args = vec![obj];
+    let mut callee_arg_concretes = vec![ConcreteValue::Ref(concrete_obj)];
+    if instance_call.is_some() {
+        callee_args.insert(0, fget_const);
+        callee_arg_concretes.insert(0, ConcreteValue::Ref(fget));
+    }
+    // `[callee, <self-placeholder>, args...]`: the method-form call header the
+    // inline plumbing expects (`callable`, unused self slot, the arguments).
+    let mut arg_concretes = vec![ConcreteValue::Ref(callee), ConcreteValue::Null];
+    arg_concretes.extend_from_slice(&callee_arg_concretes);
+    let callee_const = ctx.trace_ctx.const_ref(callee as i64);
     let attr_name = super::specialize::live_box_ref(ctx, attr_name_op, attr_name);
     let inlined = try_walker_inline_accessor_call(
         ctx,
@@ -22344,12 +22449,12 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
         code,
         'r',
         dst,
-        fget,
-        fget_const,
-        fget,
+        callee,
+        callee_const,
+        callee,
         arg_concretes,
-        vec![obj],
-        vec![ConcreteValue::Ref(concrete_obj)],
+        callee_args,
+        callee_arg_concretes,
         None,
         w_code,
         nparams,
@@ -22395,7 +22500,7 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
@@ -22416,9 +22521,6 @@ pub(crate) fn try_walker_inline_data_descriptor_get<Sym: WalkSym>(
     // `get_and_call_function`'s exact-Function arm supplies precisely the
     // descriptor, receiver and receiver type.
     if nparams != 3 {
-        return Ok(None);
-    }
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -22571,7 +22673,7 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
@@ -22599,9 +22701,6 @@ pub(crate) fn try_walker_inline_nondatadescr_get<Sym: WalkSym>(
     };
     // `DescrOperation.get` calls `__get__(descr, obj, type)`.
     if nparams != 3 {
-        return Ok(None);
-    }
-    if sub_jitcode_body_facts_for_code(w_code).is_none() {
         return Ok(None);
     }
 
@@ -22999,7 +23098,7 @@ pub(crate) fn try_walker_inline_getattribute_hook<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(mut concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
@@ -23230,7 +23329,7 @@ pub(crate) fn try_walker_inline_getattr_hook<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
     let Some(mut concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
@@ -23757,7 +23856,7 @@ pub(crate) fn try_walker_inline_property_set<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || ctx.fbw_mode.inline_subwalk {
+    if !ctx.is_authoritative_executor {
         return Ok(None);
     }
     let Some(concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
@@ -23778,20 +23877,6 @@ pub(crate) fn try_walker_inline_property_set<Sym: WalkSym>(
         return Ok(None);
     };
     if nparams != 2 {
-        return Ok(None);
-    }
-    let Some(_) = crate::state::sub_jitcode_body_for_code(w_code) else {
-        return Ok(None);
-    };
-    // Decided once per callee on its jitcode payload; `None` means no body or
-    // descr pool, which this route declines on either way.
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    let Some(_) = crate::state::sub_jitcode_descr_pool_for_code(w_code) else {
-        return Ok(None);
-    };
-    if body_facts.exc_override_has_nested_call {
         return Ok(None);
     }
 
@@ -23925,10 +24010,7 @@ pub(crate) fn prepare_walker_inline_index<Sym: WalkSym>(
     // `[obj, start, stop]`, so a guard in the inlined body resumes in the
     // helper section rather than re-entering a CALL that would run
     // `__index__` twice. `index_inline_sample_safe` is the remaining re-run
-    // predicate. Other specializers (`try_walker_inline_type_call`,
-    // `..._property_get`, `..._property_set`) still
-    // decline `inline_subwalk`; this one is the nested `_index` those
-    // CallStack arms exist for.
+    // predicate.
     if !ctx.is_authoritative_executor {
         index_prepare_diag("not-authoritative");
         return None;
@@ -24437,7 +24519,9 @@ pub(crate) fn try_walker_inline_truth_bool<Sym: WalkSym>(
     else {
         decline!("no __bool__");
     };
-    let base = unsafe { pyre_object::get_instantiate(&*(*concrete_receiver).ob_type) };
+    let base = unsafe {
+        pyre_object::get_instantiate(&*pyre_object::layout_base((*concrete_receiver).ob_type))
+    };
     if !base.is_null()
         && let Some(inherited) =
             (unsafe { pyre_interpreter::baseobjspace::lookup_in_type(base, "__bool__") })
@@ -25209,7 +25293,7 @@ fn generator_resume_op_scan(body_code: &[u8]) -> (usize, usize, usize) {
 ///
 /// A body without a shared dispatch merge keeps the instruction-start first
 /// op (or `derive_resume_marker` at-or-before `-live-`) as the walk entry.
-fn generator_resume_marker_offset(
+pub(crate) fn generator_resume_marker_offset(
     pjc: &crate::pyjitcode::PyJitCode,
     resume_py_pc: usize,
 ) -> Option<usize> {
@@ -27123,7 +27207,7 @@ pub(crate) fn seed_portal_entry_ref_slots<Sym: WalkSym>(
 /// frame. Direct (`run_sub_jitcode_walk_from`) and nested
 /// (`SubWalkDriver::push_frame`) resumes share this so the child bank is
 /// filled once, before either walk.
-fn generator_resume_entry_seeds<Sym: WalkSym>(
+pub(crate) fn generator_resume_entry_seeds<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     pjc: &crate::pyjitcode::PyJitCode,
     body: &SubJitCodeBody,
@@ -27566,6 +27650,7 @@ fn walk_generator_resume<Sym: WalkSym>(
         w_pycode: pyre_object::gc_roots::shadow_stack_get(code_root) as usize,
         frame_box,
         merge_frame_box: OpRef::NONE,
+        binds_foriter: true,
     };
     // This walk frame's own pycode (`MIFrame.setup(jitcode)`). Nested
     // helper / Python-callee frames do not inherit it: they pass 0 or
@@ -31264,17 +31349,12 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                         if dest_err.is_none()
                             && let Some(helper_pending) = self.pending_helper_consume.take()
                         {
-                            dest_err =
-                                match apply_pending_helper_consume(&mut walk_ctx, helper_pending) {
-                                    Ok(true) => None,
-                                    Ok(false) => {
-                                        Some(DispatchError::OrthodoxSubWalkTraceUnsupported {
-                                            pc: pending.caller_pc,
-                                            symbolic: 0,
-                                        })
-                                    }
-                                    Err(error) => Some(error),
-                                };
+                            dest_err = (!apply_pending_helper_consume(helper_pending)).then_some(
+                                DispatchError::OrthodoxSubWalkTraceUnsupported {
+                                    pc: pending.caller_pc,
+                                    symbolic: 0,
+                                },
+                            );
                         }
                         dest_err
                     }
@@ -32682,7 +32762,8 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     let mut generator_resume = self
                         .frames
                         .last()
-                        .and_then(|frame| frame.fbw_mode.generator_resume);
+                        .and_then(|frame| frame.fbw_mode.generator_resume)
+                        .filter(|resume| resume.binds_foriter);
                     let pin_generator = generator_resume.is_some()
                         && matches!(
                             &result,
@@ -35220,7 +35301,7 @@ pub(crate) fn take_completed_nested_subwalk<Sym: WalkSym>(
 
 /// Peek whether this CALL already has a completed nested helper waiting
 /// (`take_completed_nested_subwalk` protocol, without consuming).
-fn nested_subwalk_waiting_for<Sym: WalkSym>(pc: usize) -> bool {
+pub(crate) fn nested_subwalk_waiting_for<Sym: WalkSym>(pc: usize) -> bool {
     SUBWALK_DRIVER.with(|slot| {
         let pointer = slot.get();
         if pointer.is_null() {
@@ -36389,7 +36470,19 @@ pub(crate) fn run_recursive_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
     // `sub_jitcode_descr_pool_for_code` compiles (`jitcode_for`). Re-read
     // the nursery `W_Code` before storing it on the walked `InlineFrame`
     // (`gctransform/shadowstack.py` `push_roots`).
+    let incoming_w_code = inline_w_code;
     let inline_w_code = code_pin.get();
+    // Forward this body's `w_pycode` after a collection. A parent resume
+    // latch names a different `W_Code` and must stay put (`run_sub_jitcode_walk_from`
+    // filters on `w_pycode`).
+    if let Some(resume) = ctx.fbw_mode.generator_resume.as_mut()
+        && resume.w_pycode == incoming_w_code
+    {
+        resume.w_pycode = inline_w_code;
+        if !frame_ptr.is_null() {
+            resume.frame = frame_ptr as usize;
+        }
+    }
     let inline_frame = InlineFrameGuard::enter(
         ctx.session,
         inline_w_code,
@@ -37619,6 +37712,24 @@ pub(crate) fn extract_helper_reached_funccall_args<Sym: WalkSym>(
                 return None;
             }
             unpack_helper_funccall_gcarray(ctx, array_op, nparams)
+        }
+        super::specialize::HelperReachedFunccallBody::FunccallFlatWords => {
+            // `funccall_flat_1(func, code, w0)` / `funccall_flat_2(func,
+            // code, w0, w1)`: the positionals follow the matching `PyCode`.
+            let (skipped_code, rest) = skip_matching_funccall_pycode(ctx, w_code, rest);
+            if !skipped_code || rest.len() != nparams {
+                return None;
+            }
+            let concretes = rest
+                .iter()
+                .map(|&arg| {
+                    let obj = walker_concrete_ref_object(ctx, arg)?;
+                    Some(ConcreteValue::Ref(super::specialize::live_box_ref(
+                        ctx, arg, obj,
+                    )))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((rest.to_vec(), concretes))
         }
         super::specialize::HelperReachedFunccallBody::GetAndCallFunction => {
             // `descroperation.py get_and_call_function(w_descr, w_obj, w_type,

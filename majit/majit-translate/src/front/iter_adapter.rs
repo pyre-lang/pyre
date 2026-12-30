@@ -3378,7 +3378,7 @@ mod tests {
     }
 
     /// Production `for (i, x) in slice.iter().enumerate()` as
-    /// `format_missing_err` lowers it: `<[T]>::iter` in its own block,
+    /// an interpreter body lowers it: `<[T]>::iter` in its own block,
     /// TraitDefault `["slice", "iter", "Iter", "enumerate"]` in the next,
     /// `Enumerate::next` plus an Option recast in the header, and a Some
     /// arm that recasts to `Option::Some` twice (once per field) before

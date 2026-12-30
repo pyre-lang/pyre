@@ -496,6 +496,7 @@ def positional_only_signatures_word_the_count():
 
 
 def time_argument_conversions():
+    import errno
     import os
     import time
 
@@ -593,6 +594,13 @@ def time_argument_conversions():
         reject(lambda: read(None), "clk_id should be integer, not NoneType")
         reject(lambda: read(2**70), "clk_id should be integer, not int")
         reject(lambda: read(BadIndex()), "clk_id should be integer, not BadIndex")
+    for read in (time.clock_gettime, time.clock_gettime_ns, time.clock_getres):
+        try:
+            read(9999)
+        except OSError as e:
+            assert (e.errno, e.args[1]) == (errno.EINVAL, os.strerror(errno.EINVAL)), e
+        else:
+            raise AssertionError("an unknown clock was read")
     if hasattr(time, "clock_settime_ns"):
         # The error of the value's `__index__` is raised before the clock is set.
         class Overflows:

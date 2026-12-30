@@ -21,7 +21,7 @@ struct _object {
 };
 
 #define PyObject_HEAD PyObject ob_base;
-#define PyObject_HEAD_INIT(type) { 0, 0, 0, type },
+#define PyObject_HEAD_INIT(type) { 1, 0, 0, type },
 #define Py_REFCNT(ob) (((PyObject *)(ob))->ob_refcnt)
 
 /* `Py_TYPE` is exported as well as spelled here, because an extension that

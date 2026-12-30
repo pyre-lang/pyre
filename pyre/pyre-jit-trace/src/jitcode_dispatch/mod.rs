@@ -1938,6 +1938,11 @@ pub struct GeneratorResumeSubwalk {
     /// after this body's `jit_merge_point` (`reached_loop_header`). `NONE`
     /// until that rewrite; never the caller's `virtualizable_boxes[-1]`.
     pub merge_frame_box: OpRef,
+    /// The popped frame's item goes to a FOR_ITER destination
+    /// (`walk_generator_resume`). A frame entered by `_opimpl_recursive_call`
+    /// has this false: `finishframe` writes the caller's `recursive_call_r`
+    /// destination (`make_result_of_lastop`).
+    pub binds_foriter: bool,
 }
 
 impl<Sym: WalkSym> Clone for FbwWalkMode<Sym> {
@@ -4907,6 +4912,11 @@ pub(crate) fn close_nested_recursive_portal(
 /// portal equivalent is the per-fn jitcode (`walk_generator_resume`),
 /// not `eval_loop_jit_portal`. Missing per-fn body falls through to
 /// `do_recursive_call(assembler_call=True)`.
+///
+/// `next_instr == 0` enters at the portal `jit_merge_point`. A resumed
+/// frame (`PyFrame.resume_execute_frame`) has `next_instr != 0`: enter at
+/// `generator_resume_marker_offset` with the body's live locals
+/// (`generator_resume_entry_seeds`), after `promote_greens` on the caller.
 fn try_walk_recursive_user_portal<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: &DecodedOp,
@@ -4982,23 +4992,35 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
     // (`inline_merge_pc`) already starts there; `setup_call` + pc=0 is
     // the eval_loop sequential-arg shape, not a per-fn portal that seeds
     // reds at their final colors (`interp_jit.py` reds=`['frame','ec']`).
-    let merge_pc = crate::trace::static_entry_merge_point(body.code, pjc.loop_scan(), next_instr)
-        .map(|op| op.pc)
-        .or_else(|| pjc.merge_entry_for(next_instr));
+    // `next_instr != 0` is a resumed frame (`PyFrame.resume_execute_frame`):
+    // the Python pc is not a jitcode pc, so `static_entry_merge_point`
+    // would restart at 0. Enter at `generator_resume_marker_offset`.
+    let merge_pc = if next_instr == 0 {
+        crate::trace::static_entry_merge_point(body.code, pjc.loop_scan(), next_instr)
+            .map(|op| op.pc)
+            .or_else(|| pjc.merge_entry_for(next_instr))
+    } else {
+        let Some(marker) = inline_call::generator_resume_marker_offset(&pjc, next_instr) else {
+            return Ok(None);
+        };
+        Some(marker)
+    };
     let start_pc = merge_pc.unwrap_or(0);
     let frame_box = reds_r[0];
     let ec_box = reds_r[1];
     // The callee frame red may still be virtual (`pyjitpl.py`
     // `perform_call` / `setup_call`); `InlineConcreteFrameGuard` is
     // only installed when the box already names a live `PyFrame`.
-    let frame_ptr =
+    let mut frame_ptr =
         inline_call::opref_as_live_pyframe(ctx, frame_box).unwrap_or(std::ptr::null_mut());
+    if next_instr != 0 && frame_ptr.is_null() {
+        return Ok(None);
+    }
     let _roots = pyre_object::gc_roots::push_roots();
-    let frame_root = (!frame_ptr.is_null()).then(|| {
-        let slot = pyre_object::gc_roots::shadow_stack_len();
+    let frame_root = pyre_object::gc_roots::shadow_stack_len();
+    if !frame_ptr.is_null() {
         let _ = pyre_object::gc_roots::pin_root(frame_ptr as pyre_object::PyObjectRef);
-        slot
-    });
+    }
     pin.reload(&mut live);
     let w_code = pin.get() as *const ();
     let _ = pyre_object::gc_roots::pin_root(w_code as pyre_object::PyObjectRef);
@@ -5075,22 +5097,46 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
             ctx, op, dst, dst_bank, walked, greens_i, greens_r, reds_r, jd_index,
         )?);
     }
-    // The merge-pc entry also skips the startblock copies of the locals and
-    // operand-stack slots live there; a guard before the first case resumes
-    // with them (`get_list_of_active_boxes`).
-    if let (Some(merge_pc), Some(frame_root)) = (merge_pc, frame_root) {
-        inline_call::seed_portal_entry_ref_slots(
-            ctx,
-            &pjc,
-            merge_pc,
-            frame_box,
-            frame_root,
-            &mut extra_ref_seeds,
+    // Resume-frame GETFIELD/GETARRAYITEM seeds record; do not rebuild them
+    // on the `take_completed_nested_subwalk` replay above.
+    let extra_int_seeds_resume;
+    let extra_ref_seeds_resume;
+    let (walk_int_seeds, walk_ref_seeds): (
+        &[(usize, OpRef, crate::state::ConcreteValue)],
+        &[(usize, OpRef, crate::state::ConcreteValue)],
+    ) = if next_instr != 0 {
+        pin.reload(&mut live);
+        let (int_seeds, ref_seeds) = inline_call::generator_resume_entry_seeds(
+            ctx, &pjc, &body, start_pc, next_instr, frame_box, frame_root, ec_box,
         );
+        extra_int_seeds_resume = int_seeds;
+        extra_ref_seeds_resume = ref_seeds;
+        (
+            extra_int_seeds_resume.as_slice(),
+            extra_ref_seeds_resume.as_slice(),
+        )
+    } else {
+        // The merge-pc entry also skips the startblock copies of the locals
+        // and operand-stack slots live there; a guard before the first case
+        // resumes with them (`get_list_of_active_boxes`).
+        if let Some(merge_pc) = merge_pc
+            && !frame_ptr.is_null()
+        {
+            inline_call::seed_portal_entry_ref_slots(
+                ctx,
+                &pjc,
+                merge_pc,
+                frame_box,
+                frame_root,
+                &mut extra_ref_seeds,
+            );
+        }
+        (extra_int_seeds.as_slice(), extra_ref_seeds.as_slice())
+    };
+    if !frame_ptr.is_null() {
+        frame_ptr =
+            pyre_object::gc_roots::shadow_stack_get(frame_root) as *mut pyre_interpreter::PyFrame;
     }
-    let frame_ptr = frame_root.map_or(std::ptr::null_mut(), |slot| {
-        pyre_object::gc_roots::shadow_stack_get(slot) as *mut pyre_interpreter::PyFrame
-    });
     // `note_inline_subwalk_start` still names mainjitcode: the metainterp
     // portal `MIFrame` is `eval_loop`; the walker executes the per-fn body.
     // Hash the reloaded key (`get_uhash` → `id_or_identityhash` can collect).
@@ -5120,21 +5166,39 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
     } else {
         inline_call::resume_perform_call_caller_by_dest_write::<Sym>();
     }
+    let saved_generator_resume = ctx.fbw_mode.generator_resume;
+    if next_instr != 0 {
+        ctx.fbw_mode.generator_resume = Some(GeneratorResumeSubwalk {
+            frame: pyre_object::gc_roots::shadow_stack_get(frame_root) as usize,
+            frame_root,
+            w_pycode: pin.get(),
+            frame_box,
+            merge_frame_box: OpRef::NONE,
+            binds_foriter: false,
+        });
+    }
     let walked = match inline_call::run_recursive_portal_subwalk(
         ctx,
         op.pc,
         start_pc,
         &body,
-        &extra_int_seeds,
-        &extra_ref_seeds,
+        walk_int_seeds,
+        walk_ref_seeds,
         pin.get(),
         is_being_profiled,
         frame_ptr,
     ) {
-        Err(error @ DispatchError::TraceTooLong { .. }) => return Err(error),
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+        Err(error @ DispatchError::TraceTooLong { .. }) => {
+            ctx.fbw_mode.generator_resume = saved_generator_resume;
+            return Err(error);
+        }
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => {
+            ctx.fbw_mode.generator_resume = saved_generator_resume;
+            return Err(error);
+        }
         other => other,
     };
+    ctx.fbw_mode.generator_resume = saved_generator_resume;
     let walked = match walked {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -6749,7 +6813,7 @@ pub fn helper_section_catch_target(jitcode_index: i32, jitcode_pc: i32) -> Optio
 }
 
 /// `rclass.ll_issubclass` for `goto_if_exception_mismatch`. Same fallback
-/// as `Backend::bh_issubclass` / `MetaInterp::issubclass_of`: subclass
+/// as `Backend::bh_issubclass` / `default_issubclass`: subclass
 /// ranges when the GC descriptor published them, else exact typeptr.
 fn walker_ll_issubclass(typeptr: i64, bounding_class: i64) -> bool {
     if let (Some((cls_min, cls_max)), Some((subcls_min, _))) = (
@@ -10383,17 +10447,6 @@ thread_local! {
     static FBW_LIST_EFFECT_JOURNAL: std::cell::RefCell<Vec<FbwListEffect>> =
         const { std::cell::RefCell::new(Vec::new()) };
 
-    /// Undo log for Empty-list first-append promotion during pyre's
-    /// speculative full-body walk.  Entries ride the same commit/rollback
-    /// lifecycle as [`FBW_LIST_EFFECT_JOURNAL`]: a committed walk keeps the typed
-    /// strategy, while a replayed walk restores the list to Empty so replay
-    /// can execute the append from the original shape.  This exists only for
-    /// pyre's speculative-replay walk and can be removed when
-    /// single-executor tracing lands (gh#73/#34).  Entries are GC roots via
-    /// [`fbw_store_journal_root_walker`].
-    static FBW_APPEND_PROMOTE_JOURNAL: std::cell::RefCell<Vec<pyre_object::PyObjectRef>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-
     /// Undo log for the walked region's eagerly executed module-global
     /// `IntMutableCell` stores: `(cell, intvalue_before)` pairs pushed by the
     /// StoreName/StoreGlobal cell fold before it writes `cell.intvalue` in
@@ -10721,7 +10774,6 @@ impl FbwNamespaceStore {
 struct FbwStoreJournalRootArea {
     stores: *const std::cell::RefCell<Vec<[pyre_object::PyObjectRef; 3]>>,
     list_effects: *const std::cell::RefCell<Vec<FbwListEffect>>,
-    append_promote: *const std::cell::RefCell<Vec<pyre_object::PyObjectRef>>,
     cell_stores: *const std::cell::RefCell<Vec<FbwCellStore>>,
     namespace_stores: *const std::cell::RefCell<Vec<FbwNamespaceStore>>,
     sys_exc: *const std::cell::RefCell<Vec<pyre_object::PyObjectRef>>,
@@ -10748,7 +10800,6 @@ thread_local! {
     static FBW_STORE_JOURNAL_ROOT_AREA: FbwStoreJournalRootArea = FbwStoreJournalRootArea {
         stores: FBW_STORE_JOURNAL.with(|value| value as *const _),
         list_effects: FBW_LIST_EFFECT_JOURNAL.with(|value| value as *const _),
-        append_promote: FBW_APPEND_PROMOTE_JOURNAL.with(|value| value as *const _),
         cell_stores: FBW_CELL_STORE_JOURNAL.with(|value| value as *const _),
         namespace_stores: FBW_NAMESPACE_STORE_JOURNAL.with(|value| value as *const _),
         sys_exc: FBW_SYS_EXC_JOURNAL.with(|value| value as *const _),
@@ -11060,13 +11111,6 @@ pub unsafe fn fbw_store_journal_root_walker_area(
                 visitor(unsafe { &mut *(list as *mut pyre_object::PyObjectRef).cast() });
             }
         }
-    }
-    // SAFETY: promoted-list refs can be nursery-resident across the rest of
-    // the walk; a minor collection may move them before rollback restores
-    // Empty, so each journal slot is a root.
-    let append_promote = unsafe { &mut *(*area.append_promote).as_ptr() };
-    for list in append_promote.iter_mut() {
-        visitor(unsafe { &mut *(list as *mut pyre_object::PyObjectRef).cast() });
     }
     // Cell-store journal: the cell is nursery-allocated and a mid-walk
     // rebind can drop the module dict's only reference.  Forwarding the
@@ -14925,7 +14969,7 @@ fn fused_goto_if_not_int<Sym: WalkSym>(
 /// before recording any IR; the other half — a hook installed after the trace
 /// was recorded — is `gettrace()`'s `jit.promote` walked at an inlined
 /// callee entry (`walker_inline_execute_frame_call_trace`, also the
-/// `CALL_ASSEMBLER` door after `record_ec_enter_frame_chain`), the
+/// `CALL_ASSEMBLER` door before `record_ec_enter_frame_chain`), the
 /// [`walker_call_trace_hook_reads`] pin on generator resume, and the
 /// `is_being_profiled` green / back-edge read for a profiler.
 pub(crate) fn ec_hook_installed() -> bool {
@@ -15455,8 +15499,9 @@ pub(crate) fn inlined_loop_header_call_assembler(
 /// CALL (`HelperReturn::CalleePrologue` / `HelperResume::CallEntry`).
 ///
 /// `pyframe.py execute_frame` runs `enter` then `call_trace`. Doors that
-/// enter a callee record enter first, matching that order, so a body that
-/// reads `f_back` sees the caller's vref (or `vref_None` at the chain end).
+/// enter a callee walk this first: a guard of `call_trace` resumes at the
+/// CALL and repeats it, so the snapshot describes the caller as
+/// `topframeref` with no callee `virtual_ref` pair open.
 /// Callee-prologue resume stays at the CALL entry (no `execute_frame` frame
 /// to pause past `call_trace`).
 pub(super) fn walker_walk_call_trace<Sym: WalkSym>(
@@ -15580,7 +15625,7 @@ pub(super) fn walker_walk_call_trace<Sym: WalkSym>(
 /// resumed frame the door holds, then [`walker_walk_call_trace`].
 /// `CALL_ASSEMBLER` walks `call_trace` through
 /// `walker_inline_execute_frame_call_trace` with the assembler `ec` box
-/// after `record_ec_enter_frame_chain`.
+/// before `record_ec_enter_frame_chain`.
 pub(super) fn walker_call_trace_hook_reads<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,

@@ -318,11 +318,17 @@ pub fn w_bytearray_subclass_from_bytes(bytes: &[u8], w_class: PyObjectRef) -> Py
         W_BYTEARRAY_USER_OBJECT_SIZE,
     );
     let data = crate::gc_roots::shadow_stack_get(data_slot) as *mut Vec<u8>;
+    let (map, header_class) = unsafe {
+        crate::objectobject::instantiate_user_layout(
+            &BYTEARRAY_USER_TYPE,
+            crate::gc_roots::shadow_stack_get(class_slot),
+        )
+    };
     let payload = W_BytearrayObjectUser {
         base: W_BytearrayObject {
             ob_header: PyObject {
                 ob_type: &BYTEARRAY_USER_TYPE as *const PyType,
-                w_class: crate::gc_roots::shadow_stack_get(class_slot),
+                w_class: header_class,
             },
             data,
             length: crate::object_array::length_cell(length),
@@ -330,9 +336,7 @@ pub fn w_bytearray_subclass_from_bytes(bytes: &[u8], w_class: PyObjectRef) -> Py
             logical_offset: 0,
             exports: 0,
         },
-        map: unsafe {
-            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
-        },
+        map,
         storage: std::ptr::null_mut(),
     };
     let obj = if raw.is_null() {

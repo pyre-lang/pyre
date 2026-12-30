@@ -2125,10 +2125,6 @@ pub struct TraceAttempt<S: JitState> {
     /// guard has had no such resume — the walk is the only thing that ran —
     /// so it needs the handoff like a fresh trace does.
     pub bridge_entered_at_guard_resume: bool,
-    /// resume.py: result of rebuild_from_resumedata for bridge tracing.
-    /// RPython stores this in MIFrame registers; pyre stores it here
-    /// for the caller to initialize PyreSym slot-to-OpRef mapping.
-    pub resume_data_result: Option<crate::jit_state::ResumeDataResult>,
     /// RPython pyjitpl.py:3101 parity: true when the current bridge
     /// traces from an exception guard (GUARD_EXCEPTION / GUARD_NO_EXCEPTION).
     /// The caller should emit SAVE_EXC_CLASS + SAVE_EXCEPTION at trace start.
@@ -2497,7 +2493,6 @@ impl<S: JitState> TraceAttempt<S> {
             compile_trace_success: std::cell::Cell::new(false),
             continue_running_normally_payload: std::cell::Cell::new(None),
             bridge_entered_at_guard_resume: false,
-            resume_data_result: None,
             last_bridge_is_exception_guard: false,
             bridge_attempt_declined: false,
             nested: false,
@@ -3255,35 +3250,14 @@ enum GuardResumeDecline {
     /// No rebuilt resume data, no frame in it, no position to convert, or no
     /// live trace session to seed — there is nothing to enter at.
     NoResumeState,
-    /// The frame names a jitcode other than the dispatch one. A position is an
-    /// offset into the jitcode the frame NAMES, so entering a different one
-    /// there lands mid-instruction in unrelated code.
-    ForeignJitcode,
     /// The register-index count and the rebuilt-value count disagree, so the
     /// two sides read different liveness and no per-register pairing off them
     /// is trustworthy.
     RegCountMismatch,
-    /// A live register is Unassigned, or an applying-reader virtual whose
-    /// `bh_new` produced no object. Recording-only `getvirtual` still yields
-    /// the NEW box (`resume.py ResumeDataBoxReader.write_a_ref`).
-    UnreadableRegister,
     /// A section names a `jitcode_index` the flat registry does not hand out.
     /// `resume.py:1051` indexes that registry directly, so an index outside it
     /// names no code to enter.
     UnregisteredJitcode,
-    /// A section below the top is suspended somewhere that is not the far side
-    /// of a `BC_INLINE_CALL`, so nothing there says which callee it is waiting
-    /// on or which register takes the result.
-    NoInlineCallSite,
-    /// The call site's `j` operand does not resolve to a JitCode, so the frame
-    /// stacked on top of it is not the one the bytecode names.
-    CallSiteNotAJitcode,
-    /// The call site names a different callee than the section actually stacked
-    /// on it, so the two descriptions of the same call stack disagree.
-    CallSiteCalleeMismatch,
-    /// The callee ends in a typed return but the call that pushed it has no
-    /// slot of that kind, so the pop would have nowhere to put the result.
-    CalleeReturnSlotMismatch,
 }
 
 impl GuardResumeDecline {
@@ -3291,39 +3265,14 @@ impl GuardResumeDecline {
     const fn diag_slot(self) -> usize {
         match self {
             GuardResumeDecline::NoResumeState => 83,
-            GuardResumeDecline::ForeignJitcode => 84,
             GuardResumeDecline::RegCountMismatch => 86,
-            GuardResumeDecline::UnreadableRegister => 87,
             GuardResumeDecline::UnregisteredJitcode => 88,
-            GuardResumeDecline::NoInlineCallSite => 89,
-            GuardResumeDecline::CallSiteNotAJitcode => 90,
-            GuardResumeDecline::CallSiteCalleeMismatch => 91,
-            GuardResumeDecline::CalleeReturnSlotMismatch => 92,
         }
     }
 
     /// The same rung, for the log line that names it without a slot legend.
     const fn label(self) -> &'static str {
         crate::MC_DIAG_LABELS[self.diag_slot()]
-    }
-}
-
-impl From<crate::jitcode::InlineResumeSiteError> for GuardResumeDecline {
-    fn from(err: crate::jitcode::InlineResumeSiteError) -> Self {
-        match err {
-            crate::jitcode::InlineResumeSiteError::NoInlineCallSite => {
-                GuardResumeDecline::NoInlineCallSite
-            }
-            crate::jitcode::InlineResumeSiteError::CallSiteNotAJitcode => {
-                GuardResumeDecline::CallSiteNotAJitcode
-            }
-            crate::jitcode::InlineResumeSiteError::CallSiteCalleeMismatch => {
-                GuardResumeDecline::CallSiteCalleeMismatch
-            }
-            crate::jitcode::InlineResumeSiteError::CalleeReturnSlotMismatch => {
-                GuardResumeDecline::CalleeReturnSlotMismatch
-            }
-        }
     }
 }
 
@@ -4604,9 +4553,7 @@ impl<S: JitState> JitDriver<S> {
     /// the framestack for a later `convert_and_run_from_pyjitpl`.
     pub fn discard_pending_abort_blackhole(&self) {
         let mut session = self.tracing_session();
-        if let Some(pending) = session.attempt_mut().meta.pending_abort_blackhole.take() {
-            crate::pyjitpl::recycle_framestack(pending.framestack);
-        }
+        session.attempt_mut().meta.pending_abort_blackhole = None;
         // `handle_guard_failure`'s `finally` for the dropped stash.
         session.attempt_mut().meta.finish_cancel_tracing();
     }
@@ -4690,7 +4637,7 @@ impl<S: JitState> TracingSession<'_, S> {
         on_leave_level: Option<&dyn Fn(i64, crate::blackhole::LevelExit) -> Option<i64>>,
     ) -> Option<PortalResume> {
         let PendingAbortBlackhole {
-            framestack,
+            mut framestack,
             scalar_values,
             ref_scalar_values,
             virt_array_values,
@@ -4704,10 +4651,7 @@ impl<S: JitState> TracingSession<'_, S> {
             root_brackets.is_empty(),
             "the caller of the drive reopens the walk's root brackets"
         );
-        // pyjitpl.py popframe appends to free_frames_list; the standalone
-        // walk's pool is that list. Recycle on every exit.
-        let mut recycle = crate::pyjitpl::RecycleFramestackOnDrop(framestack);
-        let framestack = &mut recycle.0;
+        let framestack = &mut framestack;
         let layout = state.state_field_layout();
         // `writeback_virt_array_state_fields_from_values`, run here rather than
         // by the `jit_merge_point!` hook's own virt-array writeback: the chain
@@ -4738,7 +4682,7 @@ impl<S: JitState> TracingSession<'_, S> {
         let root = framestack.frames.first_mut()?;
         // Skip portal-layout substitutions only for a rebuilt foreign
         // root whose jitcode index is known and differs from the
-        // dispatch index (`GuardResumeDecline::ForeignJitcode`). Matching
+        // dispatch index. Matching
         // indices are not matching fields; `blackhole.py
         // _copy_data_from_miframe` copies each frame's registers
         // unchanged. Any other root — walk-abort
@@ -5548,26 +5492,32 @@ impl<S: JitState> TracingSession<'_, S> {
         // A failed instruction has no executable blackhole continuation
         // (`run_blackhole_interp_to_cancel_tracing` /
         // `publish_walk_abort_handoff`).
-        let staged =
-            aborted
-                .or_else(|| {
-                    (self.attempt().meta.interpret_framestack_for_abort
-                        && !self.attempt().meta.framestack.borrow().is_empty()
-                        && !self.attempt().meta.tracing.as_ref().is_some_and(|ctx| {
-                            ctx.abort_after_panic || ctx.symbolic_residual_abort
-                        }))
-                    .then(|| {
-                        std::mem::replace(
-                            self.attempt_mut().meta.framestack.get_mut(),
-                            crate::pyjitpl::MIFrameStack::empty(),
-                        )
-                    })
+        let refused = self
+            .attempt()
+            .meta
+            .tracing
+            .as_ref()
+            .is_some_and(|ctx| ctx.abort_after_panic || ctx.symbolic_residual_abort);
+        if refused {
+            // `_compile_and_run_once` drops the MetaInterp with its frames.
+            *self.attempt_mut().meta.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        }
+        let staged = aborted
+            .or_else(|| {
+                (self.attempt().meta.interpret_framestack_for_abort
+                    && !self.attempt().meta.framestack.borrow().is_empty())
+                .then(|| {
+                    std::mem::replace(
+                        self.attempt_mut().meta.framestack.get_mut(),
+                        crate::pyjitpl::MIFrameStack::empty(),
+                    )
                 })
-                .filter(|framestack| !framestack.is_empty())
-                .map(|framestack| {
-                    let (virt_array_values, virtualizable_ptr) = virt_and_ptr.unwrap_or((None, 0));
-                    (framestack, virt_array_values, virtualizable_ptr)
-                });
+            })
+            .filter(|framestack| !framestack.is_empty())
+            .map(|framestack| {
+                let (virt_array_values, virtualizable_ptr) = virt_and_ptr.unwrap_or((None, 0));
+                (framestack, virt_array_values, virtualizable_ptr)
+            });
         if let Some((framestack, virt_array_values, virtualizable_ptr)) = staged {
             let (scalar_values, ref_scalar_values) = match self.attempt_mut().meta.trace_ctx() {
                 Some(ctx) => (
@@ -5857,9 +5807,7 @@ impl<S: JitState> TracingSession<'_, S> {
         // ran (a `jit_merge_point!` expansion without a `state` argument, or a
         // non-macro driver).  It names frames from a finished walk, so drop it
         // rather than let this merge point's handoff read it.
-        if let Some(pending) = self.attempt_mut().meta.pending_abort_blackhole.take() {
-            crate::pyjitpl::recycle_framestack(pending.framestack);
-        }
+        self.attempt_mut().meta.pending_abort_blackhole = None;
         if self.attempt().sym.is_none() || self.attempt().meta.trace_meta().is_none() {
             crate::debug::log_one("jit-abort", "mp: abort:sym_none");
             self.attempt_mut().meta.abort_trace(false);
@@ -7941,7 +7889,6 @@ impl<S: JitState> TracingSession<'_, S> {
         // is the no-pc answer (`drive_pending_abort_blackhole` when a merge
         // point reports no green pc).
         self.clear_tracing_session_state();
-        self.attempt_mut().resume_data_result = None;
         self.attempt_mut().last_bridge_is_exception_guard = false;
         self.attempt().meta.single_pass_finish.set(true);
         state.recover_after_compiled_run();
@@ -8065,53 +8012,6 @@ impl<S: JitState> TracingSession<'_, S> {
         // entry is the applying reader.
         all_virtuals: &[Option<majit_ir::GcRef>],
     ) -> Option<PortalResume> {
-        use majit_ir::resumedata::RebuiltValue;
-        // `resume.py virtuals_cache` lives on the DirectReader through
-        // BoxReader. The argument slice is a copy of those GC pointers;
-        // root it for this whole entry so `start_bridge_tracing` and the
-        // seeder below re-read forwarded addresses (`getvirtual_ptr`
-        // returns the cache slot).
-        let mut seed_roots: Vec<i64> = all_virtuals
-            .iter()
-            .map(|slot| slot.map(|r| r.as_usize() as i64).unwrap_or(0))
-            .collect();
-        let seed_present: Vec<bool> = all_virtuals.iter().map(Option::is_some).collect();
-        let seed_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-        if !seed_roots.is_empty() {
-            unsafe {
-                majit_gc::shadow_stack::push_resume_ref_roots(&mut seed_roots);
-            }
-        }
-        struct SeedRootsGuard {
-            depth: usize,
-        }
-        impl Drop for SeedRootsGuard {
-            fn drop(&mut self) {
-                majit_gc::shadow_stack::pop_resume_ref_roots_to(self.depth);
-            }
-        }
-        let _seed_roots_guard = SeedRootsGuard { depth: seed_depth };
-        let live_virtuals =
-            |seed_roots: &[i64], present: &[bool]| -> Vec<Option<majit_ir::GcRef>> {
-                seed_roots
-                    .iter()
-                    .zip(present.iter())
-                    .map(|(&addr, &present)| {
-                        (present && addr != 0).then_some(majit_ir::GcRef(addr as usize))
-                    })
-                    .collect()
-            };
-        // A `#[jit_interp]` machine names its dispatch jitcode and refuses a
-        // root frame that does not. The portal frontend installs
-        // `eval_loop_jit` as `mainjitcode`, so `dispatch_jitcode()` is Some;
-        // resume sections of a function-entry trace name that function's
-        // per-CodeObject jitcode (`run_perfn_walk`). The walk below enters
-        // each section's own jitcode (`resume.py jitcodes[jitcode_pos]`),
-        // so the dispatch-identity check is only for the interp machine.
-        // `SYNCHRONIZES_VIRTUALIZABLE_AFTER_GUARD_FAILURE` is the portal
-        // frontend (`PyreJitState`); the interp default is false.
-        let dispatch = self.driver.dispatch_jitcode();
-        let portal_frontend = S::SYNCHRONIZES_VIRTUALIZABLE_AFTER_GUARD_FAILURE;
         // The cut below is OFF by default and upstream has no equivalent:
         // `compile.py ResumeGuardDescr.handle_fail` bridges whenever
         // `must_compile` fires, whatever the guard's deferred writes look
@@ -8196,7 +8096,6 @@ impl<S: JitState> TracingSession<'_, S> {
         // reader repeats is not a double apply of an observable write.
         // The deadframe blackhole is then the only applier of the
         // guard's deferred stores.
-        let live = live_virtuals(&seed_roots, &seed_present);
         if !self.start_bridge_tracing(
             descr_arc,
             state,
@@ -8204,474 +8103,38 @@ impl<S: JitState> TracingSession<'_, S> {
             raw_values,
             target_pc,
             execute_replay,
-            &live,
+            all_virtuals,
         ) {
             return None;
         }
-        let live = live_virtuals(&seed_roots, &seed_present);
-        // From here the trace session is LIVE, so a decline has to tear it
-        // down rather than return through it.
-        type Seeded = Vec<crate::jit_state::GuardResumeFrame>;
-        let seeded = (|| -> Result<Seeded, GuardResumeDecline> {
-            use GuardResumeDecline as Decline;
-            let (attempt, allocator) = self.attempt_and_blackhole_allocator();
-            let resume = attempt
-                .resume_data_result
-                .as_ref()
-                .ok_or(Decline::NoResumeState)?;
-            // The slot the decline arm bumps names the rung; a rung this walk
-            // can refuse at any depth needs the frame it refused at too, so
-            // every decline below also logs. Same policy, and the same reason,
-            // as `read_frame_liveness_reg_indices`: a bridge that is never
-            // built looks exactly like a bridge that was never attempted, and
-            // the difference is the whole diagnosis.
-            if crate::bridge_debug_enabled() {
-                eprintln!(
-                    "[bridgeB] rebuild {} frame(s): {:?}",
-                    resume.frames.len(),
-                    resume
-                        .frames
-                        .iter()
-                        .map(|f| (f.jitcode_index, f.pc, f.values.len()))
-                        .collect::<Vec<_>>(),
-                );
-            }
-            // `resume.py` `jitcode = jitcodes[jitcode_pos]`: the position
-            // is an offset into the jitcode the frame NAMES. Entering a
-            // different one at that offset lands mid-instruction in unrelated
-            // code, and the walk decodes whatever byte is there. The
-            // `#[jit_interp]` root is the dispatch jitcode this driver
-            // re-enters at. Portal function-entry traces number the
-            // function's own jitcode; `pyjitpl.py handle_guard_failure`
-            // rebuilds those sections and interprets them, it does not
-            // require the portal `mainjitcode` identity.
-            if !portal_frontend && let Some(dispatch) = dispatch.as_ref() {
-                let dispatch_index = dispatch.try_index().ok_or(Decline::NoResumeState)?;
-                let root_index = usize::try_from(
-                    resume
-                        .frames
-                        .first()
-                        .ok_or(Decline::NoResumeState)?
-                        .jitcode_index,
-                )
-                .map_err(|_| Decline::ForeignJitcode)?;
-                if root_index != dispatch_index {
-                    // The root names a jitcode other than this driver's portal
-                    // (`resume.py jitcodes[jitcode_pos]`). `start_bridge_tracing`
-                    // has already allocated virtuals and stored pending fields.
-                    // The Err arm cancels through
-                    // `pyjitpl.py run_blackhole_interp_to_cancel_tracing` on that
-                    // rebuilt framestack; a second `allocate()` is not idempotent.
-                    if crate::bridge_debug_enabled() {
-                        eprintln!(
-                            "[bridgeB] DECLINE root frame does not name the dispatch jitcode"
-                        );
-                    }
-                    return Err(Decline::ForeignJitcode);
-                }
-            }
-            let fail_types = resume.fail_arg_types.clone();
-            let rd_consts = resume
-                .storage
-                .as_ref()
-                .and_then(|s| s.rd_consts())
-                .unwrap_or(&[]);
-            // `resume.py:1051` `jitcodes[jitcode_pos]` — the same flat registry
-            // the blackhole rebuild resolves through, so a frame names its
-            // jitcode absolutely and no walk of a parent's `descrs` is needed
-            // to find it. Taken owned because the seeding below borrows
-            // `self.attempt().meta.tracing` mutably to intern this bridge's constants.
-            let jitcodes = attempt.meta.jitcodes_snapshot();
-            let op_live = attempt.meta.staticdata.op_live() as u8;
-            let all_liveness = attempt.meta.staticdata.liveness_info().snapshot_arc();
-            // One entry per encoded resume section, in the stream's own order.
-            // `opencoder.py SnapshotIterator.__init__` reverses on the WRITER
-            // side, so the sections are already caller-first and
-            // `rebuild_from_resumedata` just appends them as it reads.
-            //
-            // Portal traces stamp the residual-call helper chain as extra
-            // sections. Those are not `BC_INLINE_CALL` frames, so the
-            // seeder cannot recover their result slots from that opcode;
-            // `result_slot_at_pc` recovers them the way
-            // `make_result_of_lastop` does (`_resulttypes[pc]` + last
-            // bytecode byte). Dropping the helpers would restart the
-            // innermost body at pc=0 and miss the registers the guard
-            // actually held.
-            let resume_frames: &[majit_ir::resumedata::RebuiltFrame] = &resume.frames;
-            let mut sections: Vec<(std::sync::Arc<crate::jitcode::JitCode>, usize)> =
-                Vec::with_capacity(resume_frames.len());
-            for frame in resume_frames {
-                let Some(index) = usize::try_from(frame.jitcode_index).ok() else {
-                    if crate::bridge_debug_enabled() {
-                        eprintln!(
-                            "[bridgeB] DECLINE negative jitcode_index={}",
-                            frame.jitcode_index
-                        );
-                    }
-                    return Err(Decline::UnregisteredJitcode);
-                };
-                let Some(jitcode) = jitcodes
-                    .get(index)
-                    .cloned()
-                    .or_else(|| S::jitcode_at_resume_index(frame.jitcode_index))
-                else {
-                    if crate::bridge_debug_enabled() {
-                        eprintln!(
-                            "[bridgeB] DECLINE unregistered jitcode_index={}",
-                            frame.jitcode_index
-                        );
-                    }
-                    return Err(Decline::UnregisteredJitcode);
-                };
-                let pc = usize::try_from(frame.pc).map_err(|_| Decline::NoResumeState)?;
-                sections.push((jitcode, pc));
-            }
-            // A frame below the top is suspended inside a `BC_INLINE_CALL`
-            // whose operands say which callee it is waiting on and which of its
-            // own registers takes the result. Neither is in the resume stream —
-            // `opencoder.py _ensure_parent_resumedata` blanks the result
-            // register before reading a parent's liveness — so recover them the
-            // way `pyjitpl.py make_result_of_lastop` does, off the bytecode,
-            // and check that the call found there names the frame that is
-            // actually stacked on top of it.
-            let mut call_sites = Vec::with_capacity(sections.len());
-            for (depth, (jitcode, pc)) in sections.iter().enumerate() {
-                let Some((callee, _)) = sections.get(depth + 1) else {
-                    call_sites.push(None);
-                    continue;
-                };
-                match jitcode.inline_resume_site_for(*pc, callee) {
-                    Ok(site) => call_sites.push(Some(site)),
-                    Err(crate::jitcode::InlineResumeSiteError::NoInlineCallSite)
-                        if dispatch.is_none() || portal_frontend =>
-                    {
-                        // A `#[jit_interp]` machine suspends outer frames on
-                        // `BC_INLINE_CALL`. Portal traces also stamp helper
-                        // jitcodes (traceback, exception normalize) and
-                        // Python CALL inlines whose caller pc is a residual
-                        // CALL or eval-loop header, not that opcode.
-                        // Declining here would drop every in-frame raise
-                        // bridge and every recursive Python CALL resume.
-                        // Keep the section and leave the result slot
-                        // empty — those helpers are void or write through
-                        // the exception carrier.
-                        if crate::bridge_debug_enabled() {
-                            eprintln!(
-                                "[bridgeB] portal residual-call chain depth={depth} pc={pc} jc={:?}",
-                                jitcode.name()
-                            );
-                        }
-                        call_sites.push(None);
-                    }
-                    Err(why) => {
-                        if why == crate::jitcode::InlineResumeSiteError::NoInlineCallSite {
-                            use crate::jitcode::JitCodeRuntimeExt;
-                            if let Some(mut site) = jitcode.residual_call_ending_at(*pc) {
-                                let returns = callee.trailing_return_info().map(|(kind, _)| kind);
-                                if returns.is_none()
-                                    || site.result_slot().map(|(kind, _)| kind) == returns
-                                {
-                                    // The ledger names the entered jitcode, `resume.py rebuild_from_resumedata` reads it from the section.
-                                    site.sub_idx = callee.index();
-                                    call_sites.push(Some(site));
-                                    continue;
-                                }
-                            }
-                        }
-                        if crate::bridge_debug_enabled() {
-                            eprintln!(
-                                "[bridgeB] DECLINE inline resume site at depth={depth} pc={pc} jc={:?}: {why:?}",
-                                jitcode.name()
-                            );
-                        }
-                        return Err(why.into());
-                    }
-                }
-            }
-            // `start_bridge_tracing` picks the reader half from
-            // `execute_replay`: applying when no DirectReader preceded,
-            // recording-only when it already wrote the virtuals
-            // (`resume.py` BoxReader after DirectReader). A second
-            // executing cache here would `bh_new` a second set and
-            // return NONE on a 0 address.
-            let replay_allocator: Option<&dyn crate::resume::BlackholeAllocator> =
-                if execute_replay { allocator } else { None };
-            let ctx = attempt
-                .meta
-                .tracing
-                .as_mut()
-                .ok_or(Decline::NoResumeState)?;
-            let virtual_count = resume
-                .storage
-                .as_ref()
-                .map_or(0, |storage| storage.rd_virtuals().map_or(0, <[_]>::len));
-            let mut virt_cache = match replay_allocator {
-                Some(allocator) => crate::BridgeVirtualCache::executing(
-                    virtual_count,
-                    allocator,
-                    raw_values,
-                    &fail_types,
-                ),
-                None => crate::BridgeVirtualCache::recording(
-                    virtual_count,
-                    &live,
-                    raw_values,
-                    &fail_types,
-                ),
-            };
-            let mut frames = Vec::with_capacity(sections.len());
-            for (depth, (jitcode, pc)) in sections.into_iter().enumerate() {
-                let values = &resume_frames[depth].values;
-                // Every frame visits its own liveness at its own position,
-                // which is what `ResumeDataBoxReader::consume_boxes` does per
-                // `f.get_current_position_info()`: `enumerate_vars` calls one
-                // bank callback per live index and stores nothing. Rebuilt
-                // values follow that bank order (int, then ref, then float;
-                // see `FrameLivenessRegIndices`), so one cursor pairs each
-                // index with the next value.
-                //
-                // `start_bridge_tracing` has already read this record: an
-                // applying entry in `resolve_resume_sections`, a recording-only
-                // one in `rebuild_portal_framestack_from_resumedata`.
-                let info = jitcode.get_live_vars_info(pc, op_live);
-                assert!(
-                    majit_jitcode::liveness::liveness_record_is_complete(&all_liveness, info),
-                    "resume.py enumerate_vars: liveness record {info} is past all_liveness (len {})",
-                    all_liveness.len()
-                );
-                // `consume_boxes` fills every live register of the frame, so a
-                // count that disagrees means the two sides read different
-                // liveness and no per-register pairing off them is trustworthy.
-                // `enumerate_vars` walks exactly `length_i + length_r + length_f`
-                // indices, which is that count; the bytes alone decide it.
-                let live_count = all_liveness[info] as usize
-                    + all_liveness[info + 1] as usize
-                    + all_liveness[info + 2] as usize;
-                if live_count != values.len() {
-                    if crate::bridge_debug_enabled() {
-                        eprintln!(
-                            "[bridgeB] DECLINE depth={depth} pc={pc} liveness {live_count} != values {}",
-                            values.len()
-                        );
-                    }
-                    return Err(Decline::RegCountMismatch);
-                }
-                if crate::bridge_debug_enabled() {
-                    let shown = crate::resume::read_frame_liveness_reg_indices(
-                        &jitcode,
-                        pc,
-                        op_live,
-                        &all_liveness,
-                    );
-                    eprintln!(
-                        "[bridgeB] liveness pc={pc} i={:?} r={:?} f={:?}",
-                        shown.int, shown.ref_, shown.float
-                    );
-                    let code = &jitcode.code;
-                    let n = code.len().saturating_sub(pc).min(16);
-                    eprint!("[bridgeB] code[{pc}..]=");
-                    for b in &code[pc..pc + n] {
-                        eprint!(" {b:02x}");
-                    }
-                    eprintln!();
-                }
-                let mut regs = Vec::with_capacity(values.len());
-                let mut decline: Option<Decline> = None;
-                let mut cursor = 0usize;
-                let consume = |bank: majit_ir::Type, index: u32| {
-                    if decline.is_some() {
-                        return;
-                    }
-                    let (opref, value) = match &values[cursor] {
-                        RebuiltValue::Box(n, kind) => {
-                            let (_opref, value) = crate::jit_state::bridge_decode_red(
-                                *n,
-                                *kind,
-                                raw_values,
-                                &fail_types,
-                            );
-                            // resume.py ResumeDataBoxReader.load_box_from_cpu:
-                            // IntFrontendOp(num, cpu.get_int_value(deadframe, num)).
-                            // with_input_layout reserved the failarg coordinate
-                            // (`opencoder.py Trace.__init__(max_num_inputargs)`);
-                            // the box is born here with the deadframe value.
-                            let typed = match *kind {
-                                majit_ir::Type::Ref => {
-                                    majit_ir::Value::Ref(majit_ir::GcRef(value as usize))
-                                }
-                                majit_ir::Type::Float => {
-                                    majit_ir::Value::Float(f64::from_bits(value as u64))
-                                }
-                                _ => majit_ir::Value::Int(value),
-                            };
-                            let opref = ctx.load_box_from_cpu(*n as u32, *kind, typed);
-                            (opref, value)
-                        }
-                        RebuiltValue::Const(_) | RebuiltValue::ConstRef(_) => {
-                            let c = values[cursor].const_at_use(rd_consts);
-                            let bits = c.as_raw_i64();
-                            let opref = match bank {
-                                majit_ir::Type::Ref => ctx.const_ref(bits),
-                                majit_ir::Type::Float => ctx.const_float(bits),
-                                _ => ctx.const_int(bits),
-                            };
-                            (opref, bits)
-                        }
-                        // resume.py consume_boxes → getvirtual_ptr /
-                        // ResumeDataBoxReader.write_a_ref: the register
-                        // holds the box. Recording-only rebuild (allocator
-                        // None — DirectReader already ran) records NEW
-                        // without a heap address; interpret continues from
-                        // that FrontendOp. Unassigned still has nothing to
-                        // execute.
-                        RebuiltValue::Virtual(vidx) => {
-                            let rd_virtuals = resume
-                                .storage
-                                .as_ref()
-                                .map(|storage| storage.rd_virtuals().unwrap_or(&[]));
-                            let opref = crate::materialize_bridge_virtual(
-                                ctx,
-                                *vidx,
-                                rd_virtuals,
-                                resume,
-                                &mut virt_cache,
-                            );
-                            let bits = if opref.is_none() {
-                                None
-                            } else {
-                                virt_cache.concrete_root_of(opref).or_else(|| {
-                                    ctx.box_value(opref).and_then(|value| match value {
-                                        majit_ir::Value::Ref(r) => Some(r.as_usize() as i64),
-                                        majit_ir::Value::Int(i) => Some(i),
-                                        majit_ir::Value::Float(f) => Some(f.to_bits() as i64),
-                                        majit_ir::Value::Void => None,
-                                    })
-                                })
-                            };
-                            let bits = match bits {
-                                Some(bits) => bits,
-                                // `write_a_ref` stores the box; a recording
-                                // NEW has no address.
-                                None if !opref.is_none() => 0,
-                                None => {
-                                    if crate::bridge_debug_enabled() {
-                                        eprintln!(
-                                            "[bridgeB] DECLINE depth={depth} virtual {vidx} \
-                                             has no concrete opref_none={} allocator={}",
-                                            opref.is_none(),
-                                            virt_cache.allocator().is_some()
-                                        );
-                                    }
-                                    decline = Some(Decline::UnreadableRegister);
-                                    return;
-                                }
-                            };
-                            (opref, bits)
-                        }
-                        RebuiltValue::Unassigned => {
-                            if crate::bridge_debug_enabled() {
-                                eprintln!(
-                                    "[bridgeB] DECLINE depth={depth} unreadable slot {:?}",
-                                    values[cursor]
-                                );
-                            }
-                            decline = Some(Decline::UnreadableRegister);
-                            return;
-                        }
-                    };
-                    regs.push(crate::jit_state::GuardResumeReg {
-                        bank,
-                        index,
-                        opref,
-                        value,
-                    });
-                    cursor += 1;
-                };
-                // SAFETY: `liveness_record_is_complete` proved the
-                // three count bytes and the three banks of those
-                // lengths (`jitcode.py` `enumerate_vars`).
-                unsafe {
-                    majit_jitcode::codewriter::jitcode::enumerate_vars_by_bank(
-                        info,
-                        &all_liveness,
-                        consume,
-                    );
-                }
-                if let Some(why) = decline {
-                    return Err(why);
-                }
-                if crate::bridge_debug_enabled() {
-                    eprint!("[bridgeB] seeded");
-                    for reg in &regs {
-                        eprint!(
-                            " {:?}[{}]={:#x}/{:?}",
-                            reg.bank, reg.index, reg.value, reg.opref
-                        );
-                    }
-                    eprintln!();
-                }
-                // Innermost is suspended in a guard, not a call. Every
-                // caller is sitting at the far side of its call, so
-                // `_resulttypes[pc]` names the dest even when the
-                // encoding is a residual CALL rather than BC_INLINE_CALL.
-                let result_slot = if depth + 1 < resume_frames.len() {
-                    call_sites[depth]
-                        .and_then(|site| site.result_slot())
-                        .or_else(|| jitcode.result_slot_at_pc(pc))
-                } else {
-                    None
-                };
-                frames.push(crate::jit_state::GuardResumeFrame {
-                    jitcode,
-                    pc,
-                    regs,
-                    result_slot,
-                    // The `descrs` slot the call that pushed THIS frame named —
-                    // it lives on the caller's site, one level out.
-                    sub_idx: depth
-                        .checked_sub(1)
-                        .and_then(|caller| call_sites[caller])
-                        .map(|site| site.sub_idx),
-                });
-            }
-            Ok(frames)
-        })();
-        let mut frames = match seeded {
-            Ok(frames) => frames,
-            Err(why) => {
-                crate::mc_diag_bump(why.diag_slot());
-                if crate::majit_log_enabled() {
-                    eprintln!("[bridge] guard-resume entry declined: {}", why.label());
-                }
-                // The ladder above already decided; it is the abort that cannot
-                // see which rung chose. Name the reason here so the
-                // `abort_trace` below tallies a bridge given up rather than
-                // falling into the unclassified default, which shares its id.
-                self.attempt_mut()
-                    .meta
-                    .stage_abort_reason(crate::counters::ABORT_BRIDGE);
-                // `pyjitpl.py MetaInterp.handle_guard_failure`: after
-                // `initialize_state_from_guard_failure` rebuilt the frames, a
-                // `SwitchToBlackhole` is `run_blackhole_interp_to_cancel_tracing`
-                // → `blackhole.py convert_and_run_from_pyjitpl` on the live
-                // framestack. Same consumer as the walk-abort path below.
-                return Some(self.cancel_applied_guard_resume_bridge(state, env));
-            }
-        };
+        // From here the trace session is live and the guard's pending fields
+        // are on the heap. `resume.py rebuild_from_resumedata` takes each
+        // frame's jitcode from `jitcodes[jitcode_pos]`, and
+        // `pyjitpl.py _handle_guard_failure` interprets whatever stack that
+        // gives.
 
         // Generated `setup_bridge_sym` rebinds a missing identity register
-        // from the live state. Grain's two reds are those identities and
-        // the resume stream can still name a walk-local address; rewrite
-        // the concrete shadows before the walk residual-calls through them.
-        state.rebind_bridge_reds_from_fail(&mut frames, raw_values);
+        // from the live state. A frontend whose reds are those identities
+        // rewrites the box concretes the resume stream still names as a
+        // walk-local address, before the walk residual-calls through them.
+        {
+            let meta = &mut self.attempt_mut().meta;
+            if let Some(ctx) = meta.tracing.as_deref_mut() {
+                state.rebind_bridge_reds_from_fail(
+                    ctx,
+                    &meta.framestack.get_mut().frames,
+                    raw_values,
+                );
+            }
+        }
 
         self.attempt_mut().bridge_entered_at_guard_resume = true;
         let mut entered = false;
         // pyjitpl.py `_handle_guard_failure` is `prepare_resume_from_failure`
-        // then `interpret()`. A non-exception unique walk still uses the
-        // StandaloneFrameStack seeder (`trace_from_guard_resume_position`):
-        // `interpret()` of a rebuilt portal framestack disagrees with
-        // `BC_INLINE_CALL` / `reskind` on recursive_call (NO_RETURN_REG).
+        // then `interpret()`, on the framestack
+        // `initialize_state_from_guard_failure` rebuilt. An exception guard
+        // runs both in `handle_guard_failure_interpret`; any other guard walks
+        // the same frames through `trace_from_guard_resume_position`.
         let interpret_exception_resume = self.attempt().last_bridge_is_exception_guard;
         self.merge_point(|meta, sym| {
             // `merge_point` re-enters its closure for the `saved_pc`
@@ -8684,13 +8147,12 @@ impl<S: JitState> TracingSession<'_, S> {
             }
             // Exception-guard unique walk: `start_bridge_tracing` already ran
             // `_prepare_exception_resumption` and rebuilt MetaInterp.framestack.
-            // Walking a second StandaloneFrameStack from the original resume pc
-            // re-executes the raising opcode and Finish-exits the portal.
-            if interpret_exception_resume && !meta.framestack.get_mut().frames.is_empty() {
+            if interpret_exception_resume && !meta.framestack.get_mut().is_empty() {
                 return meta.handle_guard_failure_interpret(target_pc);
             }
-            meta.with_trace_ctx_and_token_resolver(
+            meta.with_trace_ctx_and_framestack(
                 |ctx,
+                 frames,
                  rec_target,
                  rec_decision,
                  rec_exec,
@@ -8706,7 +8168,7 @@ impl<S: JitState> TracingSession<'_, S> {
                         rec_exec_float,
                         rec_exec_void,
                     );
-                    S::trace_from_guard_resume_position(ctx, sym, &frames, target_pc, &runtime)
+                    S::trace_from_guard_resume_position(ctx, sym, frames, target_pc, &runtime)
                         .unwrap_or(TraceAction::Abort)
                 },
             )
@@ -8801,13 +8263,13 @@ impl<S: JitState> TracingSession<'_, S> {
         // `last_instr` onto a POP_JUMP whose compiled pop already ran.
         // `_trace_and_compile_from_bridge` has already applied resume data.
         // `ResumeGuardDescr.handle_fail` `resume_in_blackhole` would apply it
-        // again. Cancel from the rebuilt framestack, the same way the seeded
-        // ladder's Err arm does (`pyjitpl.py
+        // again. Cancel from the live framestack, the same way the declined
+        // entry above does (`pyjitpl.py
         // run_blackhole_interp_to_cancel_tracing`).
         if crate::majit_log_enabled() {
             eprintln!(
                 "[bridge] no-handoff: compile_trace_success={} single_pass_finish={} \
-                 interpret_abort={:?} entered={} → cancel from rebuilt framestack",
+                 interpret_abort={:?} entered={} → cancel from the live framestack",
                 self.attempt().compile_trace_success.get(),
                 self.attempt().meta.single_pass_finish.get(),
                 self.attempt().meta.last_interpret_abort_reason,
@@ -14657,7 +14119,6 @@ impl<S: JitState> TracingSession<'_, S> {
             &retrace.fail_types,
             retrace.storage.as_ref(),
         );
-        let dispatch_jc = self.driver.dispatch_jitcode();
         // `rebuild_portal_framestack_from_resumedata` runs after
         // `apply_state_independent_bridge_resume` has stored the pending
         // fields. An applying entry declines here on a section that rebuild
@@ -14680,18 +14141,16 @@ impl<S: JitState> TracingSession<'_, S> {
                 }
                 None
             }
-            Some(bfm) if execute_replay && dispatch_jc.is_some() => {
-                match self.resolve_resume_sections(&bfm.frames) {
-                    Ok(jitcodes) => Some(Some(jitcodes)),
-                    Err(why) => {
-                        crate::mc_diag_bump(why.diag_slot());
-                        if crate::majit_log_enabled() {
-                            eprintln!("[bridge] guard-resume entry declined: {}", why.label());
-                        }
-                        None
+            Some(bfm) if execute_replay => match self.resolve_resume_sections(&bfm.frames) {
+                Ok(jitcodes) => Some(Some(jitcodes)),
+                Err(why) => {
+                    crate::mc_diag_bump(why.diag_slot());
+                    if crate::majit_log_enabled() {
+                        eprintln!("[bridge] guard-resume entry declined: {}", why.label());
                     }
+                    None
                 }
-            }
+            },
             Some(_) => Some(None),
         };
         let Some(resolved_jitcodes) = checked_sections else {
@@ -14700,7 +14159,6 @@ impl<S: JitState> TracingSession<'_, S> {
                 .stage_abort_reason(AbortReason::Bridge.as_int());
             self.attempt_mut().meta.abort_trace(false);
             self.clear_tracing_session_state();
-            self.attempt_mut().resume_data_result = None;
             self.attempt_mut().last_bridge_is_exception_guard = false;
             return false;
         };
@@ -15038,49 +14496,44 @@ impl<S: JitState> TracingSession<'_, S> {
                     // fill and runs after those frames exist, matching
                     // `synchronize_virtualizable` after the newframe loop.
                     'setup: {
-                        if dispatch_jc.is_some() {
-                            let materialized = resolved_jitcodes.unwrap_or_else(|| {
-                                bfm.frames
-                                    .iter()
-                                    .map(|section| {
-                                        usize::try_from(section.jitcode_index).ok().and_then(
-                                            |pos| {
-                                                S::resolve_resume_jitcode(pos).or_else(|| {
-                                                    attempt.meta.staticdata.jitcode(pos)
-                                                })
-                                            },
-                                        )
+                        let materialized = resolved_jitcodes.unwrap_or_else(|| {
+                            bfm.frames
+                                .iter()
+                                .map(|section| {
+                                    usize::try_from(section.jitcode_index).ok().and_then(|pos| {
+                                        S::resolve_resume_jitcode(pos)
+                                            .or_else(|| attempt.meta.staticdata.jitcode(pos))
                                     })
-                                    .collect()
-                            });
-                            let liveness = attempt.meta.staticdata.liveness_info().snapshot_arc();
-                            let op_live = attempt.meta.staticdata.op_live() as u8;
-                            // `attempt.meta` directly: `reader` borrows this driver's
-                            // allocator for the whole rebuild.
-                            let rebuilt = attempt.meta.rebuild_portal_framestack_from_resumedata(
-                                &bfm.frames,
-                                frontend_fail_values,
-                                &retrace.fail_types,
-                                &materialized,
-                                liveness.as_ref(),
-                                op_live,
-                                &mut reader,
+                                })
+                                .collect()
+                        });
+                        let liveness = attempt.meta.staticdata.liveness_info().snapshot_arc();
+                        let op_live = attempt.meta.staticdata.op_live() as u8;
+                        // `attempt.meta` directly: `reader` borrows this driver's
+                        // allocator for the whole rebuild.
+                        let rebuilt = attempt.meta.rebuild_portal_framestack_from_resumedata(
+                            &bfm.frames,
+                            frontend_fail_values,
+                            &retrace.fail_types,
+                            &materialized,
+                            liveness.as_ref(),
+                            op_live,
+                            &mut reader,
+                        );
+                        if !rebuilt {
+                            debug_assert!(
+                                false,
+                                "rebuild_portal_framestack_from_resumedata failed after apply; \
+                                 resolve_resume_sections should have declined the section \
+                                 before the apply"
                             );
-                            if !rebuilt {
-                                debug_assert!(
-                                    false,
-                                    "rebuild_portal_framestack_from_resumedata failed after apply; \
-                                     resolve_resume_sections should have declined the section \
-                                     before the apply"
-                                );
-                                drop(reader);
-                                attempt
-                                    .meta
-                                    .stage_abort_reason(AbortReason::Bridge.as_int());
-                                attempt.meta.abort_trace(false);
-                                abort_bridge = true;
-                                break 'setup;
-                            }
+                            drop(reader);
+                            attempt
+                                .meta
+                                .stage_abort_reason(AbortReason::Bridge.as_int());
+                            attempt.meta.abort_trace(false);
+                            abort_bridge = true;
+                            break 'setup;
                         }
                         let sym = attempt
                             .sym
@@ -15147,7 +14600,6 @@ impl<S: JitState> TracingSession<'_, S> {
             }
             if abort_bridge {
                 self.clear_tracing_session_state();
-                self.attempt_mut().resume_data_result = None;
                 self.attempt_mut().last_bridge_is_exception_guard = false;
                 return false;
             }
@@ -15176,7 +14628,6 @@ impl<S: JitState> TracingSession<'_, S> {
         // constant via `ctx.const_int/const_ref/const_float` inside
         // `setup_bridge_sym`'s resolve closure and inside
         // `materialize_bridge_virtual`'s `decode_fieldnum`.
-        self.attempt_mut().resume_data_result = resume_data_result;
         let code_ptr = state.code_ptr();
         self.attempt_mut()
             .meta
@@ -16542,6 +15993,7 @@ mod tests {
                 .is_none_or(|meta| meta.pending_abort_blackhole().is_none()),
             "panic abort must not stage interpret framestack as a blackhole"
         );
+        assert!(driver.attempt().meta.framestack.borrow().is_empty());
     }
 
     /// Extra-area `FrontendResrefOwner` captures the distinct MetaInterp.
@@ -22991,16 +22443,16 @@ mod tests {
     }
 
     #[test]
-    fn seeded_ladder_decline_after_start_cancels_from_rebuilt_framestack() {
+    fn guard_resume_without_a_walk_cancels_from_the_rebuilt_framestack() {
         let _test_gil = crate::test_gil();
-        // `start_bridge_tracing(..., true)` applies resume data, then the
-        // seeded ladder declines `ForeignJitcode`. The Err arm must convert
-        // the rebuilt framestack (`run_pending_abort_blackhole`) rather than
+        // `start_bridge_tracing(..., true)` applies resume data, and this
+        // frontend has no guard-resume walk. The entry must convert the
+        // rebuilt framestack (`run_pending_abort_blackhole`) rather than
         // return None for `resume_in_blackhole` over the original deadframe.
         use majit_ir::resumedata::RebuiltFrame;
 
-        struct SeededDeclineState;
-        impl JitState for SeededDeclineState {
+        struct NoWalkState;
+        impl JitState for NoWalkState {
             type Meta = ();
             type Sym = ();
             type Env = ();
@@ -23041,7 +22493,7 @@ mod tests {
             }
         }
 
-        let mut driver = JitDriver::<SeededDeclineState>::new(1);
+        let mut driver = JitDriver::<NoWalkState>::new(1);
         driver
             .attempt_mut()
             .meta
@@ -23058,7 +22510,7 @@ mod tests {
         // A merge point with a green pc is `bhimpl_jit_merge_point` →
         // `ContinueRunningNormally`. `void_return` alone is
         // `blackhole.py _done_with_this_frame` with no terminal image;
-        // `seeded_ladder_decline_void_return_finishes_done_with_this_frame`
+        // `guard_resume_cancel_at_void_return_finishes_done_with_this_frame`
         // covers that Halt.
         let mut asm = crate::Assembler::new();
         let foreign = {
@@ -23126,9 +22578,8 @@ mod tests {
         let descr = failure.descr_arc.clone().unwrap();
         drop(failure);
 
-        let decline_before = crate::mc_diag(84);
         let no_handoff_before = crate::mc_diag(79);
-        let mut state = SeededDeclineState;
+        let mut state = NoWalkState;
         let resume = driver.bridge_from_guard_resume_position(
             &descr,
             &mut state,
@@ -23139,17 +22590,12 @@ mod tests {
             &[],
         );
         assert!(
-            crate::mc_diag(84) > decline_before,
-            "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"
-        );
-        assert_eq!(
-            crate::mc_diag(79),
-            no_handoff_before,
-            "cancel-tracing must not fall through to guard_resume_bridge_no_handoff"
+            crate::mc_diag(79) > no_handoff_before,
+            "no walk answered, so the live framestack does"
         );
         assert!(
             matches!(resume, Some(PortalResume::ContinueRunningNormally(_))),
-            "a post-start seeded decline must convert the rebuilt framestack \
+            "a cancel after the start must convert the rebuilt framestack \
              (`run_pending_abort_blackhole`) rather than return None for a \
              deadframe re-read; got {resume:?}"
         );
@@ -23163,10 +22609,10 @@ mod tests {
     }
 
     #[test]
-    fn seeded_ladder_decline_foreign_root_keeps_rebuilt_registers() {
+    fn guard_resume_cancel_keeps_a_foreign_root_s_rebuilt_registers() {
         let _test_gil = crate::test_gil();
-        // Same ForeignJitcode decline as
-        // `seeded_ladder_decline_after_start_cancels_from_rebuilt_framestack`.
+        // Same cancel as
+        // `guard_resume_without_a_walk_cancels_from_the_rebuilt_framestack`.
         // The rebuilt foreign root has int r0 live; that index is also the
         // portal layout's plain-[int] identity ptr slot. `drive_pending_abort_blackhole`
         // must not substitute `extract_live` into a foreign root
@@ -23176,8 +22622,8 @@ mod tests {
         const REBUILT: i64 = 42;
         const PORTAL_LIVE: i64 = 999;
 
-        struct SeededDeclineState;
-        impl JitState for SeededDeclineState {
+        struct NoWalkState;
+        impl JitState for NoWalkState {
             type Meta = ();
             type Sym = ();
             type Env = ();
@@ -23223,7 +22669,7 @@ mod tests {
             }
         }
 
-        let mut driver = JitDriver::<SeededDeclineState>::new(1);
+        let mut driver = JitDriver::<NoWalkState>::new(1);
         driver
             .attempt_mut()
             .meta
@@ -23303,8 +22749,7 @@ mod tests {
         let descr = failure.descr_arc.clone().unwrap();
         drop(failure);
 
-        let decline_before = crate::mc_diag(84);
-        let mut state = SeededDeclineState;
+        let mut state = NoWalkState;
         let resume = driver.bridge_from_guard_resume_position(
             &descr,
             &mut state,
@@ -23313,10 +22758,6 @@ mod tests {
             0,
             true,
             &[],
-        );
-        assert!(
-            crate::mc_diag(84) > decline_before,
-            "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"
         );
         assert!(
             matches!(resume, Some(PortalResume::DoneWithThisFrame(_))),
@@ -23337,18 +22778,224 @@ mod tests {
     }
 
     #[test]
-    fn seeded_ladder_decline_void_return_finishes_done_with_this_frame() {
+    fn guard_resume_walk_returns_into_the_rebuilt_caller() {
         let _test_gil = crate::test_gil();
-        // Same ForeignJitcode decline as
-        // `seeded_ladder_decline_after_start_cancels_from_rebuilt_framestack`,
+        // The guard failed in a helper the root jitcode inlined. The walk
+        // runs both rebuilt frames, so the helper's `int_return` writes the
+        // register the caller's own `int_return` reads. `resume.py
+        // rebuild_from_resumedata` takes the root from
+        // `jitcodes[jitcode_pos]`, so it need not be the dispatch jitcode.
+        for root_is_dispatch in [true, false] {
+            walk_returns_into_the_rebuilt_caller(root_is_dispatch);
+        }
+    }
+
+    fn walk_returns_into_the_rebuilt_caller(root_is_dispatch: bool) {
+        use majit_ir::resumedata::{RebuiltFrame, RebuiltValue};
+
+        const REBUILT: i64 = 42;
+        static CALL_END: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+        struct InlinedCalleeSym;
+        impl crate::JitCodeSym for InlinedCalleeSym {
+            fn total_slots(&self) -> usize {
+                0
+            }
+            fn loop_header_pc(&self) -> usize {
+                0
+            }
+        }
+
+        struct InlinedCalleeState;
+        impl JitState for InlinedCalleeState {
+            type Meta = ();
+            type Sym = ();
+            type Env = ();
+            fn build_meta(&self, _: usize, _: &()) {}
+            fn extract_live(&mut self, _: &()) -> Vec<i64> {
+                vec![0]
+            }
+            fn create_sym(_: &(), _: usize) {}
+            fn is_compatible(&self, _: &()) -> bool {
+                true
+            }
+            fn restore(&mut self, _: &(), _: &[i64]) {}
+            fn collect_jump_args(_: &()) -> Vec<OpRef> {
+                vec![]
+            }
+            fn validate_close(_: &(), _: &()) -> bool {
+                true
+            }
+            fn trace_from_guard_resume_position<R: crate::JitCodeRuntime>(
+                ctx: &mut crate::TraceCtx,
+                _: &mut (),
+                frames: &mut crate::MIFrameStack,
+                outer_program_pc: usize,
+                runtime: &R,
+            ) -> Option<TraceAction> {
+                assert_eq!(frames.len(), 2);
+                Some(crate::pyjitpl::trace_jitcode_at_resume_framestack(
+                    ctx,
+                    &mut InlinedCalleeSym,
+                    frames,
+                    outer_program_pc,
+                    runtime,
+                ))
+            }
+            fn rebuild_from_resumedata(
+                _: &mut (),
+                fail_arg_types: &[Type],
+                storage: Option<&Arc<crate::resume::ResumeStorage>>,
+            ) -> Option<crate::ResumeDataResult> {
+                assert!(fail_arg_types.is_empty());
+                Some(crate::ResumeDataResult {
+                    frames: vec![
+                        RebuiltFrame {
+                            jitcode_index: 0,
+                            pc: CALL_END.load(std::sync::atomic::Ordering::Relaxed),
+                            values: vec![],
+                        },
+                        RebuiltFrame {
+                            jitcode_index: 1,
+                            pc: 0,
+                            values: vec![RebuiltValue::Const(majit_ir::Const::Int(REBUILT))],
+                        },
+                    ]
+                    .into(),
+                    virtualizable_boxes: vec![].into(),
+                    virtualref_values: vec![].into(),
+                    storage: storage.cloned(),
+                    num_failargs: 0,
+                    fail_arg_types: vec![].into(),
+                })
+            }
+        }
+
+        let mut driver = JitDriver::<InlinedCalleeState>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
+
+        let mut asm = crate::Assembler::new();
+        let helper = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.live(&mut asm, &[0], &[], &[]);
+            b.int_return(0);
+            let jc = b.finish();
+            jc.set_index(1);
+            Arc::new(jc)
+        };
+        let root = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            let helper_idx = b.add_sub_jitcode_arc(helper.clone());
+            b.inline_call_r_i(helper_idx, &[], Some(1));
+            CALL_END.store(b.current_pos() as i32, std::sync::atomic::Ordering::Relaxed);
+            b.live(&mut asm, &[], &[], &[]);
+            b.int_return(1);
+            let jc = b.finish();
+            jc.set_index(0);
+            Arc::new(jc)
+        };
+        {
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .liveness_info()
+                .set(asm.all_liveness().to_vec());
+            driver.attempt().meta.staticdata.push_jitcode(root.clone());
+            driver.attempt().meta.staticdata.push_jitcode(helper);
+        }
+        let dispatch = if root_is_dispatch {
+            root
+        } else {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(2);
+            let jc = Arc::new(jc);
+            driver.attempt().meta.staticdata.push_jitcode(jc.clone());
+            jc
+        };
+        driver.install_extracted_portal_jitcode(dispatch);
+
+        let green_key = gk(419);
+        let key = green_key.clone();
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    green_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&key.values, &key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        {
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
+            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
+            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
+            ctx.set_fail_args(guard, &[]);
+        }
+        let jump_boxes =
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let failure = driver
+            .attempt_mut()
+            .meta
+            .run_compiled_detailed(green_key.get_uhash(), &[0])
+            .expect("guard should fail");
+        let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
+        let descr = failure.descr_arc.clone().unwrap();
+        drop(failure);
+
+        let mut state = InlinedCalleeState;
+        let resume = driver.bridge_from_guard_resume_position(
+            &descr,
+            &mut state,
+            &(),
+            &fail_values,
+            0,
+            true,
+            &[],
+        );
+        assert!(
+            matches!(resume, Some(PortalResume::DoneWithThisFrame(_))),
+            "got {resume:?}"
+        );
+        assert_eq!(driver.take_single_pass_finish_int(), Some(REBUILT));
+        assert!(
+            driver
+                .read_attempt()
+                .is_none_or(|meta| meta.pending_abort_blackhole().is_none())
+        );
+        assert!(!driver.is_tracing());
+    }
+
+    #[test]
+    fn guard_resume_cancel_at_void_return_finishes_done_with_this_frame() {
+        let _test_gil = crate::test_gil();
+        // Same cancel as
+        // `guard_resume_without_a_walk_cancels_from_the_rebuilt_framestack`,
         // but the rebuilt root is only `void_return`. That Halt is
         // `blackhole.py _done_with_this_frame` → `DoneWithThisFrameVoid`
         // with no terminal register image; `warmspot.py handle_jitexception`
         // reads no merge-point greens.
         use majit_ir::resumedata::RebuiltFrame;
 
-        struct SeededDeclineVoidState;
-        impl JitState for SeededDeclineVoidState {
+        struct NoWalkVoidState;
+        impl JitState for NoWalkVoidState {
             type Meta = ();
             type Sym = ();
             type Env = ();
@@ -23389,7 +23036,7 @@ mod tests {
             }
         }
 
-        let mut driver = JitDriver::<SeededDeclineVoidState>::new(1);
+        let mut driver = JitDriver::<NoWalkVoidState>::new(1);
         driver
             .attempt_mut()
             .meta
@@ -23467,9 +23114,8 @@ mod tests {
         let descr = failure.descr_arc.clone().unwrap();
         drop(failure);
 
-        let decline_before = crate::mc_diag(84);
         let no_handoff_before = crate::mc_diag(79);
-        let mut state = SeededDeclineVoidState;
+        let mut state = NoWalkVoidState;
         let resume = driver.bridge_from_guard_resume_position(
             &descr,
             &mut state,
@@ -23480,13 +23126,8 @@ mod tests {
             &[],
         );
         assert!(
-            crate::mc_diag(84) > decline_before,
-            "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"
-        );
-        assert_eq!(
-            crate::mc_diag(79),
-            no_handoff_before,
-            "cancel-tracing must not fall through to guard_resume_bridge_no_handoff"
+            crate::mc_diag(79) > no_handoff_before,
+            "no walk answered, so the live framestack does"
         );
         assert_eq!(
             resume,
@@ -24164,7 +23805,7 @@ mod tests {
     #[test]
     fn completable_pending_no_handoff_is_applied_once() {
         let _test_gil = crate::test_gil();
-        // Dispatch root, empty live banks: the seeded ladder admits the
+        // Dispatch root, empty live banks: the guard-resume entry admits the
         // guard, `trace_from_guard_resume_position` defaults to Abort, and
         // the no-handoff tail is reached after apply.
         let (during, total, last, resume) =
@@ -24321,7 +23962,6 @@ mod tests {
         assert!(!driver.has_live_metainterp_attempt());
         assert!(driver.attempt().meta.framestack.borrow().frames.is_empty());
         assert!(driver.attempt().sym.is_none());
-        assert!(driver.attempt().resume_data_result.is_none());
 
         let mut asm = crate::Assembler::new();
         let mut b = crate::jitcode::JitCodeBuilder::new();

@@ -201,7 +201,7 @@ pub(crate) fn wrap_oplist_pinned(
     dmp_code_slots: &[Option<usize>],
 ) -> PyObjectRef {
     if ops.is_empty() {
-        return w_list_new_empty();
+        return w_list_make_empty();
     }
     let _ = wrapped_op::public_type();
     let _ = guard_op::public_type();

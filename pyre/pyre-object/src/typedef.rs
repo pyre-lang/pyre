@@ -527,20 +527,13 @@ mod tests {
         assert!(!definition.method_descriptor);
         definition.method_descriptor = true;
         let definition = crate::lltype::malloc_raw(definition);
-        let layout = leak_layout(Layout {
-            typedef: definition,
-            nslots: 0,
-            newslotnames: vec![],
-            base_layout: std::ptr::null(),
-            dict_data_slot: DICT_DATA_SLOT_UNRESOLVED,
-        });
-        let plain = leak_layout(Layout {
-            typedef: leak_typedef(&INSTANCE_TYPE, true, false),
-            nslots: 0,
-            newslotnames: vec![],
-            base_layout: std::ptr::null(),
-            dict_data_slot: DICT_DATA_SLOT_UNRESOLVED,
-        });
+        let layout = leak_layout(Layout::new(definition, 0, vec![], std::ptr::null()));
+        let plain = leak_layout(Layout::new(
+            leak_typedef(&INSTANCE_TYPE, true, false),
+            0,
+            vec![],
+            std::ptr::null(),
+        ));
         unsafe {
             // Neither spelling nor the initial flag selects the behavior.
             let w_type = w_type_new("not_a_descriptor_name", PY_NULL, std::ptr::null_mut());
@@ -555,24 +548,12 @@ mod tests {
     #[test]
     fn typedef_identity_is_preserved_by_layout_and_freeze() {
         use super::{TypeDef, leak_typedef};
-        use crate::typeobject::{DICT_DATA_SLOT_UNRESOLVED, Layout, leak_layout};
+        use crate::typeobject::{Layout, leak_layout};
 
         let _restore = RestoreTypedefCensus::enter();
         let definition: *const TypeDef = leak_typedef(&crate::pyobject::INSTANCE_TYPE, true, true);
-        let root = leak_layout(Layout {
-            typedef: definition,
-            nslots: 0,
-            newslotnames: vec![],
-            base_layout: std::ptr::null(),
-            dict_data_slot: DICT_DATA_SLOT_UNRESOLVED,
-        });
-        let child = leak_layout(Layout {
-            typedef: definition,
-            nslots: 1,
-            newslotnames: vec!["x".into()],
-            base_layout: root,
-            dict_data_slot: DICT_DATA_SLOT_UNRESOLVED,
-        });
+        let root = leak_layout(Layout::new(definition, 0, vec![], std::ptr::null()));
+        let child = leak_layout(Layout::new(definition, 1, vec!["x".into()], root));
         unsafe {
             assert!(std::ptr::eq((*root).typedef, (*child).typedef));
             assert!((*definition)._freeze_());

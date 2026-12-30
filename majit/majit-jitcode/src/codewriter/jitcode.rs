@@ -255,7 +255,7 @@ pub struct EmptyArrayConstDescriptor {
     pub type_name: String,
 }
 
-/// A prebuilt empty-class instance whose runtime object is materialized
+/// A prebuilt instance whose runtime object is materialized
 /// at jitcode-load time. `InstanceRepr.convert_const` / `convert_const_exact`
 /// mallocs immortal (`create_instance`) and
 /// `initialize_prebuilt_instance` writes `ClassRepr.getvtable` into
@@ -292,6 +292,10 @@ pub struct PrebuiltInstanceConstDescriptor {
     pub is_gc_managed: bool,
     /// Headerless Size marker (`HEADERLESS_SIZE_OWNER_MARKER` in `owner`).
     pub headerless: bool,
+    /// `InstanceRepr.initialize_prebuilt_data`: every field of the STRUCT
+    /// but the typeptr, with the bits of its number.
+    #[serde(default)]
+    pub fields: Vec<(BhFieldSpec, i64)>,
 }
 
 /// Body of a `JitCode` — populated once by the assembler after
@@ -447,7 +451,7 @@ pub struct JitCodeBody {
     /// Default empty.
     #[serde(default)]
     pub empty_array_consts: Vec<EmptyArrayConstDescriptor>,
-    /// Prebuilt empty-class instances deferred to runtime materialization —
+    /// Prebuilt instances deferred to runtime materialization —
     /// [`Self::str_consts`]' shape for `InstanceRepr.convert_const` /
     /// `convert_const_exact`. Default empty.
     #[serde(default)]

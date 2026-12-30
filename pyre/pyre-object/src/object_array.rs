@@ -925,15 +925,12 @@ pub unsafe fn dealloc_list_items_block(block: *mut ItemsBlock) {
     unsafe { dealloc_items_block(block) }
 }
 
-// ─── mapdict instance-storage block: nursery GcArray(OBJECTPTR) ───────────
+// ─── mapdict instance-storage block: GcArray(OBJECTPTR) ───────────────────
 //
-// `W_ObjectObject.storage` (`mapdict.py _mapdict_init_empty` `self.storage`) is a
-// `Ptr(GcArray(OBJECTPTR))`. `rlist.py externalvsinternal(..., gcref=True)`
-// and `rerased.py` give those slots `GCREF`, the same `GcArray(GCREF)` as
-// list/tuple items, so `gctypelayout.py TypeLayoutBuilder.get_type_id` and
-// `descr.py get_array_descr` share `PY_OBJECT_ARRAY_GC_TYPE_ID`. Allocated
-// on the nursery bump (`malloc_varsize`). The instance is already a nursery
-// object; `instance_walk_boxed_storage` rewrites its `storage` slot.
+// `W_ObjectObject.storage` (`mapdict.py _mapdict_init_empty` `self.storage`) is
+// the same `Ptr(GcArray(OBJECTPTR))` a list holds, allocated by the same
+// `malloc_varsize`. `instance_walk_boxed_storage` rewrites the instance's
+// `storage` slot when the block moves.
 
 /// Deallocate an instance storage block. A GC-managed (stable) block is
 /// reclaimed by the collector and must never be freed here; the `std::alloc`

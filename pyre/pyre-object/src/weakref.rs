@@ -190,17 +190,23 @@ pub fn w_weakref_user_new(
         W_WEAKREF_USER_GC_TYPE_ID,
         W_WEAKREF_USER_OBJECT_SIZE,
     );
+    let (map, header_class) = unsafe {
+        crate::objectobject::instantiate_user_layout(
+            &WEAKREF_LAYOUT_USER_TYPE,
+            crate::gc_roots::shadow_stack_get(base + 3),
+        )
+    };
     let body = W_WeakrefUser {
         base: W_Weakref {
             ob: PyObject {
                 ob_type: &WEAKREF_LAYOUT_USER_TYPE as *const PyType,
-                w_class: crate::gc_roots::shadow_stack_get(base + 3),
+                w_class: header_class,
             },
             w_obj_weak: crate::gc_roots::shadow_stack_get(base),
             w_callable: crate::gc_roots::shadow_stack_get(base + 1),
             w_hash: crate::gc_roots::shadow_stack_get(base + 2),
         },
-        map: unsafe { crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(base + 3)) },
+        map,
         storage: std::ptr::null_mut(),
     };
     if raw.is_null() {

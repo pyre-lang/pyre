@@ -3379,6 +3379,16 @@ impl<'a> Lowering<'a> {
         if tyref_is_void_zst(dest_ty, self.llbc) {
             return Ok(());
         }
+        // `ptr` / `owner_root` / `borrowed` are not words of the `PyFrame` the
+        // handle lowers to (`frame_box.rs`). A store there would land on the
+        // frame object.
+        if frame_box::erased_tyref_lowering(&inner.ty, self.llbc).is_some()
+            && !matches!(&elem, ProjectionElem::Atom(s) if s == "Deref")
+        {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: store into a field of the erased FrameBox"
+            )));
+        }
         // Storing the interior word into a field whose type is `&K`.
         // `unionof` of `SomePtr` and `SomeInteriorPtr` raises `UnionError`
         // (`llannotation.py` `SomeInteriorPtr`, `annotator/model.py`
@@ -18271,17 +18281,7 @@ impl<'a> Lowering<'a> {
                     .or_else(|| encoding_name_const(&segments))
                     .or_else(|| gc_ref_null_const(&segments))
                     .or_else(|| bitflags_trait_empty_const(&segments))
-                    .or_else(|| {
-                        self.eval_named_const_prebuilt_global(id).map(|value| {
-                            OpKind::ConstPrebuilt {
-                                key: PrebuiltGlobalKey {
-                                    crate_name: self.llbc.crate_name().to_string(),
-                                    def_id: id,
-                                },
-                                value,
-                            }
-                        })
-                    })
+                    .or_else(|| self.eval_named_const_prebuilt_global(id, &place_ty))
                     .or_else(|| self.immutable_static_prebuilt_op(id))
                     .or_else(|| self.immutable_static_addr_op(id));
                 // No lane produced a value for this static.  The synthetic

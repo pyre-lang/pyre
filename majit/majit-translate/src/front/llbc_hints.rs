@@ -54,6 +54,10 @@ const CONST_PREFIX_HINTS: &[(&str, &[&str])] = &[
     // `rffi.py llexternal(random_effects_on_gcobjs=False)` for a function
     // whose body the front end may refuse.
     ("_no_random_effects_on_gcobjs_", &["no_gc_effects"]),
+    // `random_effects_on_gcobjs=True` for a function that calls C code
+    // through a host-registered pointer. `_random_effects_on_gcobjs_` names
+    // the C function itself.
+    ("_fn_random_effects_on_gcobjs_", &["gc_effects"]),
     // `#[jit_may_force]` — harvested like `_jit_cannot_raise_`. RPython
     // has no may-force attribute; `graphanalyze.py` `analyze` returns
     // `top_result()` for an `indirect_call` whose graph set is None, and
@@ -355,6 +359,25 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
             {
                 for key in fun_decl_hint_keys(llbc, fd) {
                     push_hint(&mut out, key, "dont_look_inside");
+                }
+            }
+            if crate::front::clause_spec::decl_is_generic(fd)
+                // The carrier only decides whether a `Result<&[T], E>` argument
+                // is two words.
+                && let Some(annspecialcase) = crate::front::mir::fundecl_stub_signature(
+                    fd,
+                    llbc,
+                    crate::ErrorCarrierSpec::default(),
+                )
+                .1
+                .annspecialcase()
+            {
+                let hint = format!(
+                    "{}{annspecialcase}",
+                    crate::translator::rtyper::cutover::RESIDUAL_HINT_PREFIX
+                );
+                for key in fun_decl_hint_keys(llbc, fd) {
+                    push_hint(&mut out, key, &hint);
                 }
             }
             // Impl-method instantiations are keyed `{owner}::{leaf}` /
@@ -2141,7 +2164,7 @@ fn collect_aroundstate_operand(
 
 /// `{"Signed": [ty, "n"]}` / `{"Unsigned": [ty, "n"]}`, the `save_err`
 /// half of `_call_aroundstate_target_`.
-fn scalar_pair_i64(scalar: &serde_json::Value) -> Option<i64> {
+pub(crate) fn scalar_pair_i64(scalar: &serde_json::Value) -> Option<i64> {
     let obj = scalar.as_object()?;
     ["Signed", "Unsigned"].iter().find_map(|key| {
         obj.get(*key)?

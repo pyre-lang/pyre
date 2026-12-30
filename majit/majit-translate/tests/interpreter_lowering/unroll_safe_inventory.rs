@@ -83,11 +83,8 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "funccall_flat_from_args",
         "function.py Function.funccall FLATPYCALL arm",
     ),
-    // `argument.py _match_signature` is `@jit.unroll_safe`: the positional
-    // fill of a user function, and the argument roots of the builtin
-    // `BuiltinCode.funcrun` path that reaches it.
-    ("fill_user_function_args", "argument.py _match_signature"),
-    ("pack_varargs", "argument.py _match_signature"),
+    // `argument.py _match_signature` is `@jit.unroll_safe`: the argument
+    // roots of the builtin `BuiltinCode.funcrun` path that reaches it.
     (
         "call_builtin_code_positional",
         "argument.py _match_signature",
@@ -645,6 +642,19 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "unpack_units",
         "formatiterator.py UnpackFormatIterator.operate",
     ),
+    // `kwargsdict.py KwargsDictStrategy._setitem_correct_indirection` is
+    // `@jit.look_inside_iff(lambda self, w_dict, w_key, w_value:
+    // jit.isconstant(self.length(w_dict)) and jit.isconstant(w_key))`, and
+    // `rlib/jit.py` `look_inside_iff` applies `unroll_safe` to the wrapped
+    // function. Its key scan is bounded by the constant length the predicate
+    // tests.
+    //
+    // Evidence: the synth corpus on dynasm/cranelift/wasm keeps
+    // `fbw_rolled_back_with_effects=0`.
+    (
+        "_orig_setitem_kwargs_dict",
+        "kwargsdict.py KwargsDictStrategy._setitem_correct_indirection",
+    ),
     // `mapdict.py` `_set_mapdict_increase_storage1` is
     // `@jit.look_inside_iff(lambda self, map, value: jit.isconstant(map))`,
     // and `rlib/jit.py` `look_inside_iff` applies `unroll_safe` to the
@@ -654,6 +664,10 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // Evidence: the synth corpus on dynasm/cranelift/wasm keeps
     // `fbw_rolled_back_with_effects=0` (a `JITSTATS_BADNESS_FIELDS`
     // member, gated corpus-wide).
+    (
+        "_orig_reorder_and_add",
+        "mapdict.py AbstractAttribute._reorder_and_add",
+    ),
     (
         "_orig__set_mapdict_increase_storage1",
         "mapdict.py _set_mapdict_increase_storage1",

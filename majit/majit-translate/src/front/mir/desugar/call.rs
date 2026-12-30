@@ -1269,10 +1269,10 @@ impl<'a> Lowering<'a> {
         // `ClassRepr.getvtable`). A generic translation subject is
         // substituted with the call's `generics.types` (`hash_of<Q>` with
         // `Q = [u8]` → `&[u8]`). Generic `core::slice::<Impl>::get` is
-        // opaque (no unstructured body) and still spells `&[T]`: a u8
-        // window keeps the data word as the receiver there, and a leftover
-        // F1 slice passes both words (`pair_callee_decl` reads the formal at
-        // the call's type arguments). A trait-method receiver is the data word
+        // opaque (no unstructured body) and still spells `&[T]`: a leftover
+        // F1 slice passes both words there (`pair_callee_decl` reads the
+        // formal at the call's type arguments), and so does a u8 window
+        // read by item; any other u8 window receiver is the data word. A trait-method receiver is the data word
         // even when the call-site operand is fat dyn: the vtable word
         // selects the function (`MethodsPBCRepr` / `indirect_call`).
         //
@@ -1350,9 +1350,14 @@ impl<'a> Lowering<'a> {
             _ => false,
         };
         // Opaque `core::slice::<Impl>::len` / `is_empty` consume the
-        // in-frame length word (`rffi.get_nonmovingbuffer`).
-        let slice_len_or_is_empty = match &call.func {
-            CallFunc::Regular(reg) => self.is_slice_len(reg) || self.is_slice_is_empty(reg),
+        // in-frame length word (`rffi.get_nonmovingbuffer`), and so does the
+        // bound of an item read (`first` / `last` / a scalar `get`).
+        let consumes_length_word = match &call.func {
+            CallFunc::Regular(reg) => {
+                self.is_slice_len(reg)
+                    || self.is_slice_is_empty(reg)
+                    || self.is_slice_item_option_call(reg, second_arg_ty.as_ref())
+            }
             _ => false,
         };
         let host_dict = match &call.func {
@@ -1439,7 +1444,7 @@ impl<'a> Lowering<'a> {
                 let body_takes_data_word = !decl_wants_pair
                     && !lowered_from_data_word
                     && !src_is_window
-                    && !slice_len_or_is_empty
+                    && !consumes_length_word
                     && callee_decl.is_some_and(|(fd, _)| {
                         crate::front::clause_spec::decl_has_unstructured_body(fd)
                             || self.takes_the_generic_body(fd)
@@ -1447,15 +1452,8 @@ impl<'a> Lowering<'a> {
                 if body_takes_data_word {
                     self.note_address_pair_without_repr();
                 }
-                let window_item_read = src_is_window
-                    && !self.operand_is_string_byte_view(&op)
-                    && matches!(
-                        &call.func,
-                        CallFunc::Regular(reg) if self.is_window_first_or_last_call(reg)
-                    );
                 if decl_wants_pair
-                    || slice_len_or_is_empty
-                    || window_item_read
+                    || consumes_length_word
                     || !(src_is_window || lowered_from_data_word || body_takes_data_word)
                 {
                     pair_lens.push((index, len));
@@ -1720,18 +1718,15 @@ impl<'a> Lowering<'a> {
             .iter()
             .find(|(index, _)| *index == 0)
             .map(|(_, len)| len.clone());
-        // `first` / `last` / `get` of a leftover F1 receiver is
-        // `(data, len, ..)`, and so is `first` / `last` of a byte window.
-        // Their recorded diamonds bound by that length.
+        // `first` / `last` / `get` of a leftover F1 receiver or of a byte
+        // window is `(data, len, ..)`. Their recorded diamonds bound by that
+        // length.
         let f1_recv_words = usize::from(
             window_recv_len.is_some()
-                && (first_arg_ty
-                    .as_ref()
-                    .is_some_and(|ty| tyref_is_leftover_f1_slice_value(ty, self.llbc))
-                    || matches!(
-                        &call.func,
-                        CallFunc::Regular(reg) if self.is_window_first_or_last_call(reg)
-                    )),
+                && first_arg_ty.as_ref().is_some_and(|ty| {
+                    tyref_is_leftover_f1_slice_value(ty, self.llbc)
+                        || tyref_is_u8_window(ty, self.llbc)
+                }),
         );
         // Their item is read at the descr of `T` (`rffi.py` `CArrayPtr`).
         // Only a scalar is read: the referent of a cell or an atomic stays a
@@ -2405,6 +2400,17 @@ impl<'a> Lowering<'a> {
                 if self.try_lower_option_take(
                     mir_bb,
                     &reg,
+                    &arg_locals,
+                    &arg_operands,
+                    dest_local,
+                    target,
+                )? {
+                    return Ok(());
+                }
+                if self.try_lower_option_insert(
+                    mir_bb,
+                    &reg,
+                    &args,
                     &arg_locals,
                     &arg_operands,
                     dest_local,
@@ -7250,10 +7256,12 @@ impl<'a> Lowering<'a> {
                 // `core::str::<Impl>::strip_prefix(s, pat)` is
                 // `Some(s[len(pat):])` when `s.startswith(pat)`, else
                 // `None` (`rstr.py` `ll_startswith` +
-                // `ll_stringslice_startonly`). A `char` Pattern is
-                // `unichr_as_utf8` then the String+String startswith
-                // pair; `&str` / `&String` stay the string.
-                if self.try_lower_str_strip_prefix(
+                // `ll_stringslice_startonly`). `strip_suffix(s, pat)` is
+                // `Some(s[:len(s)-len(pat)])` when `s.endswith(pat)`,
+                // else `None` (`ll_endswith` + `ll_stringslice_startstop`).
+                // A `char` Pattern is `unichr_as_utf8` then the
+                // String+String pair; `&str` / `&String` stay the string.
+                if self.try_lower_str_strip_affix(
                     mir_bb,
                     &reg,
                     &args,
@@ -13077,7 +13085,7 @@ impl<'a> Lowering<'a> {
                 self.slice_get_sites.push(site);
             }
         }
-        // Capture `<[u8]>::is_ascii(slice)` sites for the
+        // Capture `<[u8]>::is_ascii(slice)` and `str::is_ascii(s)` sites for the
         // `rutf8.check_ascii` rewrite (`first_non_ascii_char(s) < 0`).
         // `is_ascii` is a foreign leaf on the primitive `[u8]` (FunDecl
         // `core::slice::ascii::<Impl>::is_ascii`), residualized as an
@@ -13090,11 +13098,13 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && (args.len() == 1 || args.len() == 2)
-            && crate::front::slice_ascii::is_slice_is_ascii_segments(segments)
+            && let on_str = crate::front::slice_ascii::is_str_is_ascii_segments(segments)
+            && (on_str || crate::front::slice_ascii::is_slice_is_ascii_segments(segments))
         {
             let window = args.len() == 2;
             let string_byte_view = !window
-                && self.slice_receiver_is_string_byte_view(&arg_locals, first_arg_ty.as_ref());
+                && (on_str
+                    || self.slice_receiver_is_string_byte_view(&arg_locals, first_arg_ty.as_ref()));
             self.slice_is_ascii_sites
                 .push(crate::front::slice_ascii::SliceIsAsciiSite {
                     result_var: result_var.clone(),

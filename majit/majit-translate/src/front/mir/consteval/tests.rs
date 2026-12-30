@@ -6,7 +6,7 @@ use crate::test_support::mir_json;
 
 use crate::flowspace::model::ConstValue;
 
-use crate::model::{CallTarget, OpKind, PrebuiltConst, PrebuiltGlobalKey};
+use crate::model::{CallTarget, LinkArg, OpKind, PrebuiltConst, PrebuiltGlobalKey};
 
 use majit_charon_reader::{
     Llbc,
@@ -14,11 +14,11 @@ use majit_charon_reader::{
 };
 
 use crate::front::mir::tests::{
-    const_artifact, empty_generics, empty_llbc, fixture_llbc, gctype_impl_row, gctype_trait_decl,
-    init_fun, interior_adt, interior_meta, item_meta_json, llbc_with_types,
-    llbc_with_types_funs_globals, llbc_with_types_funs_globals_traits, llbc_with_types_impls,
-    named_const_global, nullary_calls_ending, option_enum, reader_fun, scalar_ty, span_json,
-    u32_ty, unit_fn_ptr, usize_ty,
+    bool_ty, const_artifact, empty_generics, empty_llbc, fixture_llbc, gctype_impl_row,
+    gctype_trait_decl, i32_ty, init_fun, interior_adt, interior_meta, item_meta_json,
+    llbc_with_types, llbc_with_types_funs_globals, llbc_with_types_funs_globals_traits,
+    llbc_with_types_impls, named_const_global, nullary_calls_ending, option_enum, reader_fun,
+    scalar_ty, span_json, u32_ty, unit_fn_ptr, usize_ty,
 };
 
 /// `Isize`/`Usize` truncate to the target word (`lltype.py` `cast_primitive`).
@@ -1126,6 +1126,24 @@ fn discover_foldable_const_lits_harvests_named_const_literal() {
             OpKind::ConstUInt(185)
         )]
     );
+}
+
+#[test]
+fn encode_decode_foldable_prebuilt_const_round_trip() {
+    let op = OpKind::ConstPrebuilt {
+        key: PrebuiltGlobalKey {
+            crate_name: "clock".into(),
+            def_id: 7,
+        },
+        value: std::sync::Arc::new(PrebuiltConst::Variant {
+            enum_root: "option::Option<i32>".into(),
+            variant: "Some".into(),
+            tag: 1,
+            fields: vec![("__pos_0".into(), PrebuiltConst::Int(6))],
+        }),
+    };
+    let encoded = super::encode_foldable_op(&op).expect("encodes");
+    assert_eq!(super::decode_foldable_op(&encoded), Some(op));
 }
 
 #[test]
@@ -3387,6 +3405,311 @@ fn linked_foldable_const_lit_folds_foreign_composed_size_of() {
         0,
         "the linked composed size_of read must not remain a nullary call: {graph:?}"
     );
+}
+
+/// `Option<payload>` of type declaration 0.
+fn option_of(payload: serde_json::Value) -> serde_json::Value {
+    let mut generics = empty_generics();
+    generics["types"] = serde_json::json!([payload]);
+    serde_json::json!({"Adt": {"id": 0, "generics": generics}})
+}
+
+/// A body of `blocks`, each its assignments and its terminator, whose local
+/// `i` has the type `locals[i]`.
+fn assigning_body(
+    locals: &[serde_json::Value],
+    blocks: Vec<(Vec<serde_json::Value>, serde_json::Value)>,
+) -> serde_json::Value {
+    let locals: Vec<_> = locals
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| serde_json::json!({"index": i, "name": null, "span": span_json(), "ty": ty}))
+        .collect();
+    let blocks: Vec<_> = blocks
+        .into_iter()
+        .map(|(assigns, terminator)| {
+            let statements: Vec<_> = assigns
+                .into_iter()
+                .map(|assign| serde_json::json!({"span": span_json(), "kind": {"Assign": assign}}))
+                .collect();
+            serde_json::json!({
+                "statements": statements,
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": terminator}
+            })
+        })
+        .collect();
+    serde_json::json!({"Unstructured": {
+        "span": span_json(),
+        "locals": {"arg_count": 0, "locals": locals},
+        "body": blocks
+    }})
+}
+
+fn global_read(id: u64, ty: &serde_json::Value) -> serde_json::Value {
+    let kind = serde_json::json!({"Global": {"generics": empty_generics(), "id": id}});
+    serde_json::json!({"Use": [{"Read": {"kind": kind, "ty": ty}}, "No"]})
+}
+
+/// `Some(payload)` or `None` of an `Option<ty>`.
+fn option_body(ty: &serde_json::Value, payload: Option<serde_json::Value>) -> serde_json::Value {
+    let option = option_of(ty.clone());
+    let head = option["Adt"].clone();
+    let variant = u64::from(payload.is_some());
+    let operands: Vec<_> = payload
+        .into_iter()
+        .map(|value| serde_json::json!({"Const": value}))
+        .collect();
+    let assign = serde_json::json!([
+        {"kind": {"Local": 0}, "ty": option},
+        {"Aggregate": [{"Adt": [head, variant, null]}, operands]}
+    ]);
+    assigning_body(&[option], vec![(vec![assign], serde_json::json!("Return"))])
+}
+
+/// `match GLOBAL { Some(v) => v, None => 0 }`.
+fn option_match_body(global: u64) -> serde_json::Value {
+    let option = option_of(i32_ty());
+    let isize_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let local =
+        |i: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": i}, "ty": ty});
+    let payload = serde_json::json!({
+        "kind": {"Projection": [local(1, &option), {"Field": [1, 0]}]},
+        "ty": i32_ty()
+    });
+    let scalar = |tag: &str| serde_json::json!({"Scalar": {"Signed": ["Isize", tag]}});
+    let switch = serde_json::json!({"Switch": {
+        "discr": {"Read": local(2, &isize_ty)},
+        "targets": {"SwitchInt": [null, [[scalar("0"), 1], [scalar("1"), 2]], 1]}
+    }});
+    let entry = vec![
+        serde_json::json!([local(1, &option), global_read(global, &option)]),
+        serde_json::json!([local(2, &isize_ty), {"Discriminant": local(1, &option)}]),
+    ];
+    let zero = const_expr_integer(true, "I32", "0");
+    let none = vec![serde_json::json!([local(0, &i32_ty()), {"Use": [{"Const": zero}, "No"]}])];
+    let some = vec![serde_json::json!([local(0, &i32_ty()), {"Use": [{"Read": payload}, "No"]}])];
+    let ret = serde_json::json!("Return");
+    assigning_body(
+        &[i32_ty(), option.clone(), isize_ty.clone()],
+        vec![(entry, switch), (none, ret.clone()), (some, ret)],
+    )
+}
+
+fn const_fun(
+    def_id: u64,
+    path: &[&str],
+    ty: &serde_json::Value,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let mut fun = init_usize_fun(def_id, path, body);
+    fun["signature"]["output"] = ty.clone();
+    fun
+}
+
+fn const_global(
+    def_id: u64,
+    path: &[&str],
+    ty: &serde_json::Value,
+    init: u64,
+) -> serde_json::Value {
+    let mut global = named_usize_const_global(def_id, path, "", true, init);
+    global["ty"] = ty.clone();
+    global["value"]["Value"][1][1] = ty.clone();
+    global
+}
+
+/// `clock`: `MONOTONIC = Some(6)`, `COARSE = None`, `ALIAS = MONOTONIC`,
+/// `NUMBER = match ALIAS { .. }` and `LETTER = Some('a')`.
+fn optional_constants() -> Llbc {
+    let int = option_of(i32_ty());
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let six = const_expr_integer(true, "I32", "6");
+    let letter = serde_json::json!([{"Char": "a"}, char_ty]);
+    let copy = assigning_body(
+        &[int.clone()],
+        vec![(
+            vec![serde_json::json!([{"kind": {"Local": 0}, "ty": int}, global_read(0, &int)])],
+            serde_json::json!("Return"),
+        )],
+    );
+    let consts = [
+        ("MONOTONIC", int.clone(), option_body(&i32_ty(), Some(six))),
+        ("COARSE", int.clone(), option_body(&i32_ty(), None)),
+        ("ALIAS", int, copy),
+        ("NUMBER", i32_ty(), option_match_body(2)),
+        (
+            "LETTER",
+            option_of(char_ty.clone()),
+            option_body(&char_ty, Some(letter)),
+        ),
+    ];
+    let mut funs = Vec::new();
+    let mut globals = Vec::new();
+    for (id, (name, ty, body)) in (0..).zip(consts) {
+        funs.push(const_fun(id, &["clock", name], &ty, body));
+        globals.push(const_global(id, &["clock", name], &ty, id));
+    }
+    llbc_with_types_funs_globals("clock", vec![option_enum(0)], funs, globals)
+}
+
+#[test]
+fn an_optional_number_is_an_instance_of_its_variant() {
+    let llbc = optional_constants();
+    let value = |id| super::eval_named_const_prebuilt_on_llbc(&llbc, id);
+    let variant = |name: &str, tag, fields| PrebuiltConst::Variant {
+        enum_root: "option::Option<i32>".into(),
+        variant: name.into(),
+        tag,
+        fields,
+    };
+    let some = variant("Some", 1, vec![("__pos_0".into(), PrebuiltConst::Int(6))]);
+    assert_eq!(value(0).as_deref(), Some(&some));
+    assert_eq!(value(1).as_deref(), Some(&variant("None", 0, vec![])));
+    assert_eq!(value(2).as_deref(), Some(&some));
+    // The number of a `char` does not tell its type.
+    assert_eq!(value(4), None);
+}
+
+/// A crate that has no initializer for the constants reads the values, and a
+/// `match` on one keeps the arm it takes.
+#[test]
+fn a_foreign_optional_constant_folds_its_match() {
+    let int = option_of(i32_ty());
+    let mut globals = Vec::new();
+    let mut funs = Vec::new();
+    for (id, (name, ty)) in
+        (0..).zip([("MONOTONIC", &int), ("COARSE", &int), ("NUMBER", &i32_ty())])
+    {
+        let mut init = const_fun(id, &["clock", name], ty, serde_json::json!("Opaque"));
+        init["item_meta"]["is_local"] = serde_json::json!(false);
+        funs.push(init);
+        globals.push(const_global(id, &["clock", name], ty, id));
+    }
+    let number = assigning_body(
+        &[i32_ty()],
+        vec![(
+            vec![serde_json::json!([
+                {"kind": {"Local": 0}, "ty": i32_ty()},
+                global_read(2, &i32_ty())
+            ])],
+            serde_json::json!("Return"),
+        )],
+    );
+    for (id, name, body) in [
+        (3, "monotonic", option_match_body(0)),
+        (4, "coarse", option_match_body(1)),
+        (5, "number", number),
+    ] {
+        let mut reader = const_fun(id, &["dependent", name], &i32_ty(), body);
+        reader["src"] = serde_json::json!("TopLevel");
+        funs.push(reader);
+    }
+    let dependent = llbc_with_types_funs_globals("dependent", vec![option_enum(0)], funs, globals);
+    let llbcs = [optional_constants(), dependent];
+    super::register_foldable_const_lits(Vec::new());
+    super::link_transparent_scalar_types(&llbcs);
+    for (name, expected) in [("monotonic", 6), ("coarse", 0), ("number", 6)] {
+        let graph = crate::test_support::lower_function(&llbcs[1], name).expect("lowers");
+        let ops = op_kinds(&graph);
+        let on_link = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.exits)
+            .filter(|link| link.target == graph.returnblock)
+            .any(|link| {
+                matches!(&link.args[..], [LinkArg::Const(c)] if c.value == ConstValue::Int(expected))
+            });
+        let on_op = ops
+            .iter()
+            .any(|op| matches!(op, OpKind::ConstInt(n) if *n == expected));
+        assert!(on_link || on_op, "{name}: {graph:?}");
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op, OpKind::Call { .. } | OpKind::FieldRead { .. })),
+            "{name}: {graph:?}"
+        );
+        assert!(
+            graph.blocks.iter().all(|block| block.exitswitch.is_none()),
+            "{name}: {graph:?}"
+        );
+    }
+}
+
+/// A body that changes its copy of a constant does not read the one object.
+#[test]
+fn a_changed_copy_of_a_constant_is_not_the_constant() {
+    let int = option_of(i32_ty());
+    let place =
+        |i: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": i}, "ty": ty});
+    let payload = serde_json::json!({
+        "kind": {"Projection": [place(1, &int), {"Field": [1, 0]}]},
+        "ty": i32_ty()
+    });
+    let mut_ref = serde_json::json!({"Ref": ["Erased", i32_ty(), "Mut"]});
+    let two = const_expr_integer(true, "I32", "2");
+    let copy = serde_json::json!([place(1, &int), global_read(0, &int)]);
+    let assign = serde_json::json!([payload, {"Use": [{"Const": two}, "No"]}]);
+    let borrow = serde_json::json!([
+        place(2, &mut_ref),
+        {"Ref": {"place": payload, "kind": "Mut", "ptr_metadata": null}}
+    ]);
+    for (statements, is_shared) in [
+        (vec![copy.clone()], true),
+        (vec![copy.clone(), assign], false),
+        (vec![copy, borrow], false),
+    ] {
+        let body = assigning_body(
+            &[i32_ty(), int.clone(), mut_ref.clone()],
+            vec![(statements, serde_json::json!("Return"))],
+        );
+        let llbc = llbc_with_types_funs_globals(
+            "clock",
+            vec![option_enum(0)],
+            vec![
+                const_fun(
+                    0,
+                    &["clock", "MONOTONIC"],
+                    &int,
+                    option_body(&i32_ty(), Some(const_expr_integer(true, "I32", "6"))),
+                ),
+                const_fun(1, &["clock", "read"], &i32_ty(), body),
+            ],
+            vec![const_global(0, &["clock", "MONOTONIC"], &int, 0)],
+        );
+        let body = llbc.fn_by_id(1).unwrap().unstructured().unwrap();
+        let ty = &body.locals.locals[1].ty;
+        assert_eq!(!super::writes_into_type(&llbc, &body, ty), is_shared);
+    }
+}
+
+/// The literal of another artefact has the type its constant declares.
+#[test]
+fn an_attached_literal_has_the_declared_type() {
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let mut funs = Vec::new();
+    let mut globals = Vec::new();
+    for (id, (name, ty)) in (0..).zip([("A", char_ty), ("B", i32_ty()), ("C", bool_ty())]) {
+        funs.push(const_fun(
+            id,
+            &["lib", name],
+            &ty,
+            serde_json::json!("Opaque"),
+        ));
+        globals.push(const_global(id, &["lib", name], &ty, id));
+    }
+    let llbc = llbc_with_types_funs_globals("dependent", vec![], funs, globals);
+    let lits = [
+        ("lib::A", OpKind::ConstInt(97)),
+        ("lib::B", OpKind::ConstInt(97)),
+        ("lib::C", OpKind::ConstBool(true)),
+    ];
+    let lits = lits.map(|(path, op)| (path.to_string(), op)).to_vec();
+    super::attach_foldable_const_lits(&llbc, &super::register_foldable_const_lits(lits));
+    let lit = |id| super::eval_global_const_lit(&llbc, id, 0);
+    assert!(matches!(lit(0), Some(ConstLit::Char(97))));
+    assert!(matches!(lit(1), Some(ConstLit::Int(97))));
+    assert!(matches!(lit(2), Some(ConstLit::Bool(true))));
 }
 
 #[test]

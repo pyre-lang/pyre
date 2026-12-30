@@ -870,9 +870,31 @@ impl<'a> Lowering<'a> {
                 }
                 let option_ty = clone_tyref(&place.ty);
                 let old = self.read_mem_slot(mir_bb, &MemSlot::Place(clone_place(&place)))?;
-                let null =
-                    self.push_niche_null_ptr(mir_bb, &option_ty, place_root_local(&place))?;
-                self.write_mem_slot(mir_bb, MemSlot::Place(place), null)?;
+                // The handle is the frame itself (`frame_box.rs`), so its slot is not a
+                // word of the object: releasing it (`shadowstack.py` `pop_roots`) stores
+                // nothing. Walk Deref / variant projections so the `owner_root` field
+                // is still visible after `guard_sink_place` peels the `Some` payload.
+                let slot_of_erased_handle = {
+                    let mut current = &place;
+                    loop {
+                        match &current.kind {
+                            PlaceKind::Projection(inner, elem)
+                                if frame_box::erased_tyref_lowering(&inner.ty, self.llbc)
+                                    .is_some()
+                                    && !matches!(elem, ProjectionElem::Atom(s) if s == "Deref") =>
+                            {
+                                break true;
+                            }
+                            PlaceKind::Projection(inner, _) => current = inner,
+                            _ => break false,
+                        }
+                    }
+                };
+                if !slot_of_erased_handle {
+                    let null =
+                        self.push_niche_null_ptr(mir_bb, &option_ty, place_root_local(&place))?;
+                    self.write_mem_slot(mir_bb, MemSlot::Place(place), null)?;
+                }
                 self.local_var[dest_local] = Some(LocalValue::One(old));
             }
         }

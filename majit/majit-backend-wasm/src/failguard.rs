@@ -100,6 +100,14 @@ impl FailDescr for WasmFailDescr {
         self.is_finish
     }
 
+    /// `record_loop_or_bridge` sets the token on the metainterp descr.
+    fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
+        self.meta_descr
+            .as_ref()?
+            .as_fail_descr()?
+            .rd_loop_token_clt()
+    }
+
     /// The fail-descr cell traces its payload through this and
     /// [`Self::rd_consts_pool`]. The resume data belongs to the metainterp
     /// descr this one wraps.
@@ -625,7 +633,6 @@ pub struct CallAssemblerTarget {
     /// real loop, so this travels with the target's other runtime metadata.
     pub dispatch_key_ofs: u64,
     pub callee_frame_bytes: u32,
-    pub callee_gcmap_ptr: i64,
     pub compiled_ptr: u64,
     /// Callee Ref-home origin, in item-base bytes. Redirects may replace a
     /// temporary callback with a differently laid-out loop, so this is
@@ -636,8 +643,8 @@ pub struct CallAssemblerTarget {
     /// pop footer keeps that map while the callee's force token is armed
     /// when this is set, even if the caller module itself has no GNF2.
     pub has_guard_not_forced_2: u32,
-    /// Homes `build_home_gcmap` marks: the used ordinary prefix, then the
-    /// LABEL-capture tail. Reserved padding between them is unmarked.
+    /// The Ref homes marked for the collector: the used ordinary prefix, then
+    /// the LABEL-capture tail. Reserved padding between them is unmarked.
     pub marked_ordinary: u32,
     pub marked_labels: u32,
     pub label_ref_slots: u32,
@@ -664,9 +671,6 @@ pub struct WasmCaRuntimeTarget {
     /// Redirects may replace a temporary callback with a differently sized
     /// real loop, so callers load this together with the frame allocation.
     pub dispatch_key_ofs: u32,
-    /// Current callee GC map.  It must change together with frame depth when
-    /// `redirect_call_assembler` installs the real loop.
-    pub callee_gcmap_ptr: i64,
     pub home_slot_base: u32,
     pub home_slots: u32,
     pub has_guard_not_forced_2: u32,
@@ -712,8 +716,6 @@ pub const WASM_CA_TARGET_FRAME_BYTES_OFS: u64 =
     std::mem::offset_of!(WasmCaRuntimeTarget, callee_frame_bytes) as u64;
 pub const WASM_CA_TARGET_DISPATCH_KEY_OFS_OFS: u64 =
     std::mem::offset_of!(WasmCaRuntimeTarget, dispatch_key_ofs) as u64;
-pub const WASM_CA_TARGET_GCMAP_PTR_OFS: u64 =
-    std::mem::offset_of!(WasmCaRuntimeTarget, callee_gcmap_ptr) as u64;
 pub const WASM_CA_TARGET_HOME_SLOT_BASE_OFS: u64 =
     std::mem::offset_of!(WasmCaRuntimeTarget, home_slot_base) as u64;
 pub const WASM_CA_TARGET_HOME_SLOTS_OFS: u64 =
@@ -1016,7 +1018,6 @@ pub fn ca_publish(
     compiled_ptr: u64,
     callee_frame_bytes: u32,
     dispatch_key_ofs: u32,
-    callee_gcmap_ptr: i64,
     home_slot_base: u32,
     home_slots: u32,
     has_guard_not_forced_2: u32,
@@ -1040,7 +1041,6 @@ pub fn ca_publish(
             && current.compiled_ptr == compiled_ptr as u32
             && current.callee_frame_bytes == callee_frame_bytes
             && current.dispatch_key_ofs == dispatch_key_ofs
-            && current.callee_gcmap_ptr == callee_gcmap_ptr
             && current.home_slot_base == home_slot_base
             && current.home_slots == home_slots
             && current.has_guard_not_forced_2 == has_guard_not_forced_2
@@ -1055,7 +1055,6 @@ pub fn ca_publish(
         compiled_ptr: compiled_ptr as u32,
         callee_frame_bytes,
         dispatch_key_ofs,
-        callee_gcmap_ptr,
         home_slot_base,
         home_slots,
         has_guard_not_forced_2,
@@ -1177,7 +1176,6 @@ pub(crate) fn target_from_entry(entry: &WasmCaDispatchEntry) -> Option<CallAssem
         input_types,
         dispatch_key_ofs: snap.dispatch_key_ofs as u64,
         callee_frame_bytes: snap.callee_frame_bytes,
-        callee_gcmap_ptr: snap.callee_gcmap_ptr,
         compiled_ptr: host_ptr as u64,
         home_slot_base: snap.home_slot_base,
         home_slots: snap.home_slots,
@@ -1202,7 +1200,6 @@ pub(crate) fn publish_entry_target(entry: &WasmCaDispatchEntry, target: &CallAss
         target.compiled_ptr,
         target.callee_frame_bytes,
         target.dispatch_key_ofs as u32,
-        target.callee_gcmap_ptr,
         target.home_slot_base,
         target.home_slots,
         target.has_guard_not_forced_2,
@@ -1401,12 +1398,6 @@ pub struct CompiledWasmLoop {
     /// Geometry frozen when this token was first compiled. Every bridge
     /// chained onto it is emitted against this exact layout.
     pub frame: crate::codegen::FrameGeometry,
-    /// Map of the whole Ref-home region, published as
-    /// `CallAssemblerTarget.callee_gcmap_ptr`. No emitted or host code stores
-    /// it in `jf_gcmap`: a frame's map is the one its last safepoint or exit
-    /// wrote. `Cell` so `reemit_loop` can replace it when a merge widens
-    /// RefHomes.
-    pub home_gcmap_ptr: Cell<usize>,
     /// Base address (shared linear memory) of this loop's per-guard bridge-slot
     /// cell array — one i32 per `fail_index`, `0` = no bridge. The trace's
     /// epilogue reads `cells[fail_index]` and `compile_bridge` writes a bridge's

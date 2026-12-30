@@ -3642,9 +3642,9 @@ pub(crate) enum DecoratorAttr {
     LoopInvariant,
     CloseStack,
     CannotCollect,
-    /// `random_effects_on_gcobjs`, read off the funcobj by
-    /// `analyze_external_call` alone, so it only speaks for a funcobj that
-    /// ends up with no graph.
+    /// `random_effects_on_gcobjs` of a C function
+    /// (`_random_effects_on_gcobjs_`) or of a function that calls one
+    /// through a host-registered pointer (`#[random_effects_on_gcobjs]`).
     GcEffects,
     /// `random_effects_on_gcobjs=False` declared on a function with a body
     /// (`#[no_random_effects_on_gcobjs]`).
@@ -18915,9 +18915,7 @@ impl CallControl {
     }
 
     /// RPython: collectanalyze.py — `funcobj.random_effects_on_gcobjs`.
-    /// Mark a target as having random GC effects. The analyzers read it in
-    /// their `analyze_external_call` arm only, so it speaks for a target
-    /// with no graph.
+    /// Mark a target as having random GC effects, with or without a graph.
     pub fn mark_external_gc_effects(&mut self, path: CallPath) {
         self.func_effects_mut(&path).random_effects_on_gcobjs = true;
     }
@@ -19395,6 +19393,17 @@ impl CallControl {
         })
     }
 
+    /// `funcobj.random_effects_on_gcobjs` of the function `path` names.
+    fn declares_random_effects(&self, path: &CallPath) -> bool {
+        self.path_user_or_crate_strip_pred(path, |cc, path| {
+            cc.func_effects(path)
+                .is_some_and(|f| f.random_effects_on_gcobjs)
+                || cc
+                    .external_funcobj(path)
+                    .is_some_and(|f| f.random_effects_on_gcobjs)
+        })
+    }
+
     /// Whether the function `path` names, or the template it is a
     /// specialized copy of, declares away random effects.
     fn declares_no_random_effects(&self, path: &CallPath) -> bool {
@@ -19557,6 +19566,13 @@ impl CallControl {
         // that graph.
         let resolved = self.callable_graph_path(path);
         let path = resolved.as_ref().unwrap_or(path);
+        // `graphanalyze.py` `GraphAnalyzer.analyze` returns
+        // `analyze_external_call` for an external funcobj and reads no graph.
+        // A declaring function stands for one: its graph is the call of a
+        // hook that the C API side installs.
+        if self.declares_random_effects(path) {
+            return true;
+        }
         let graph = match self.function_graphs.get(path) {
             Some(g) => g,
             None => {
@@ -19664,6 +19680,10 @@ impl CallControl {
             return false; // cycle → bottom_result
         }
         let name = path.segments.join("::");
+        if witness == EffectWitness::RandomEffects && self.declares_random_effects(&path) {
+            chain.push(format!("{name} declares random_effects_on_gcobjs"));
+            return true;
+        }
         let graph = match self.function_graphs.get(&path) {
             Some(graph) => graph,
             None => {
@@ -50963,6 +50983,50 @@ mod tests {
                 ll_struct_by_args: std::cell::RefCell::new(HashMap::new()),
             };
             cc.set_struct_layout(id.unwrap_or_else(|| panic!("{owner} has an id")), layout);
+        }
+    }
+
+    /// A declaring function stands for an external funcobj, whose graph
+    /// `GraphAnalyzer.analyze` (`graphanalyze.py`) does not read: a
+    /// function that declares `random_effects_on_gcobjs` has them, and so do
+    /// its callers, although its graph only shows an effect-free call.
+    #[test]
+    fn a_declared_random_effect_is_asked_before_the_graph() {
+        let mut cc = CallControl::new();
+        for (caller, callee) in [
+            ("decref", crate::model::UNKNOWN_INDIRECT_CALL),
+            ("setitem", "decref"),
+            ("other", crate::model::UNKNOWN_INDIRECT_CALL),
+        ] {
+            let mut graph = FunctionGraph::new(caller);
+            let entry = graph.startblock;
+            graph.push_op_var(
+                entry,
+                direct_call_op(CallTarget::function_path([callee])).kind,
+                false,
+            );
+            graph.set_return(entry, None);
+            cc.register_function_graph(CallPath::from_segments([caller]), graph);
+        }
+        cc.mark_decorator_hints(
+            &CallPath::from_segments(["decref"]),
+            &["gc_effects".to_string()],
+        );
+        for (callee, random) in [("decref", true), ("setitem", true), ("other", false)] {
+            let effects = cc
+                .getcalldescr(
+                    &direct_call_op(CallTarget::function_path([callee])),
+                    Vec::new(),
+                    Type::Void,
+                    OopSpecIndex::None,
+                    None,
+                    &mut AnalysisCache::default(),
+                    None,
+                    None,
+                )
+                .extra_info;
+            assert_eq!(effects.has_random_effects(), random, "{callee}");
+            assert_eq!(effects.can_invalidate, random, "{callee}");
         }
     }
 

@@ -192,14 +192,6 @@ thread_local! {
     /// critical-code suppression. The global struct field remains the
     /// stable backend-visible cache; the slow path reads this source of truth.
     static TL_REPORT_ERROR: std::cell::Cell<u8> = const { std::cell::Cell::new(1) };
-
-    /// Exception parked by [`park_jit_pending_error`] for the current OS
-    /// thread. `unpackiterable_driver` is the producer: its merge-point hook
-    /// returns `()` and the error is re-raised at the next
-    /// [`drain_jit_pending_exception`]. The prologue stack check does not
-    /// write this cell; `stack_check_slowpath` publishes through
-    /// `jit_publish_exception` (`llmodel.py` `_store_exception`).
-    static TL_JIT_PENDING_EXCEPTION: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -226,21 +218,6 @@ pub(crate) mod test_support {
 // (`space.sys.recursionlimit` parity, `pypy/module/sys/vm.py:96`);
 // `stack_check` forwards reads/writes through
 // `crate::module::sys::state::{recursion_limit, set_recursion_limit}`.
-
-/// Store the exception [`park_jit_pending_error`] parks for the current
-/// thread. A value of 0 means the slot is empty.
-#[inline]
-fn set_jit_pending_exception(obj: pyre_object::PyObjectRef) {
-    TL_JIT_PENDING_EXCEPTION.with(|slot| slot.set(obj as i64));
-}
-
-/// Test/runtime helper that clears only the current thread's pending
-/// JIT exception slot.
-#[inline]
-#[cfg(test)]
-fn clear_jit_pending_exception() {
-    TL_JIT_PENDING_EXCEPTION.with(|slot| slot.set(0));
-}
 
 /// Read an approximation of the current stack pointer by taking the
 /// address of a stack-allocated local. The exact value depends on the
@@ -558,8 +535,7 @@ pub extern "C" fn pyre_stack_too_big_slowpath(current: usize) -> u8 {
 /// [`crate::runtime_ops::jit_publish_exception`] (`llmodel.py`
 /// `_store_exception`), the same channel residual helpers use. That calls
 /// the raiser `pyre-jit` registers with `register_jit_exc_raiser`, which
-/// writes the backend `pos_exception` / `pos_exc_value` cells. It does not
-/// park the object in [`TL_JIT_PENDING_EXCEPTION`].
+/// writes the backend `pos_exception` / `pos_exc_value` cells.
 ///
 /// Returns the same 0/1 that [`pyre_stack_too_big_slowpath`] returns,
 /// so the backend can still branch on the result directly.
@@ -599,87 +575,6 @@ pub extern "C" fn pyre_stack_check_for_jit_prologue() -> i64 {
         return 0;
     }
     pyre_stack_check_slowpath_for_backend(current) as i64
-}
-
-/// Drain the exception [`park_jit_pending_error`] parked, if any, and
-/// convert it to `PyError`. The slot is thread-local, so another Rust
-/// test thread cannot claim it. The prologue stack check does not write
-/// this cell; its overflow is already in the backend `pos_exc_value`
-/// (`llmodel.py` `_store_exception`) when `propagate_exception_path` runs.
-#[inline]
-#[majit_macros::dont_look_inside]
-pub fn drain_jit_pending_exception() -> Result<(), PyError> {
-    let obj = TL_JIT_PENDING_EXCEPTION.with(|slot| {
-        let obj = slot.get();
-        slot.set(0);
-        obj
-    });
-    if obj != 0 {
-        Err(unsafe { PyError::from_exc_cell(obj as pyre_object::PyObjectRef) })
-    } else {
-        Ok(())
-    }
-}
-
-/// One-word residual-call ABI for [`drain_jit_pending_exception`].
-pub extern "C" fn drain_jit_pending_exception_jit_abi() -> i64 {
-    match drain_jit_pending_exception() {
-        Ok(()) => 0,
-        Err(error) => crate::runtime_ops::jit_publish_residual_error(error),
-    }
-}
-
-/// Peek whether an overflow exception is pending without draining it.
-/// Used by tests and by codegen helpers that want to know whether to
-/// skip work without claiming responsibility for surfacing it.
-#[inline]
-pub fn is_jit_overflow_pending() -> bool {
-    TL_JIT_PENDING_EXCEPTION.with(|slot| slot.get() != 0)
-}
-
-/// Park `err` in this thread's pending slot so the next interpreter call
-/// boundary re-raises it through [`drain_jit_pending_exception`].
-///
-/// `warmspot.py` re-raises an `ExitFrameWithExceptionRef` out of
-/// `ll_portal_runner` straight into the portal's caller. `unpackiterable_driver`
-/// is entered from a merge-point hook returning `()`, so the error travels
-/// through this slot instead of a return value. Delivery is at the caller
-/// loop's next dispatch, which for the drain is the `next(w_iterator)` that
-/// immediately follows the hook — before `__next__` re-runs, so no side
-/// effect repeats.
-///
-/// Overwrites any slot content. The prologue stack check is not a producer:
-/// it publishes through `jit_publish_exception` into `pos_exception`.
-pub fn park_jit_pending_error(mut err: PyError) {
-    let obj = err.to_exc_object();
-    if !obj.is_null() {
-        set_jit_pending_exception(obj);
-    }
-}
-
-/// Shadow-stack root walker for the pending-exception slot: a parked
-/// `W_BaseException` is reachable from nothing else until the next call
-/// boundary drains it, and the drain crosses collecting code
-/// (`next()`/`__next__`). Registered once at JIT init next to the other
-/// `register_extra_root_walker` slots, which reach only the *collecting*
-/// thread's cell — every other mutator's cell is reached through the
-/// per-mutator root area built from
-/// [`capture_jit_pending_exception_area`].
-pub fn walk_jit_pending_exception(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    TL_JIT_PENDING_EXCEPTION.with(|slot| unsafe {
-        crate::eval::walk_raw_exception_cell_area(slot as *const _, visitor)
-    });
-}
-
-/// Address of this thread's pending-exception cell, for registration in the
-/// per-mutator `PyFrameRootArea` alongside the other thread-local exception
-/// carriers. `rthread.py _trace_tlref` traces a GC-pointer thread
-/// local by enumerating *every* thread's block
-/// (`threadlocal.c:86-93 _RPython_ThreadLocals_Enum`); resolving the TLS on
-/// whichever thread happened to start the collection would miss a stopped
-/// mutator's parked exception.
-pub(crate) fn capture_jit_pending_exception_area() -> *const std::cell::Cell<i64> {
-    TL_JIT_PENDING_EXCEPTION.with(|slot| slot as *const _)
 }
 
 /// rpython/translator/c/src/stack.h:42 `LL_stack_criticalcode_start`.
@@ -902,7 +797,6 @@ mod tests {
         TL_REPORT_ERROR.with(|c| c.set(1));
         crate::module::sys::state::reset_recursion_limit_for_tests();
         NATIVE_STACK_RESERVE.store(DEFAULT_RECURSION_LIMIT, Ordering::Relaxed);
-        clear_jit_pending_exception();
     }
 
     /// Plant a synthetic `stack_end` into both the TLS mirror
@@ -1048,52 +942,16 @@ mod tests {
     }
 
     #[test]
-    fn backend_slowpath_reports_overflow_without_pending_slot() {
+    fn backend_slowpath_reports_overflow() {
         let _g = lock_tests();
         reset_all();
         // No `register_jit_exc_raiser` in this crate's unit tests, so the
         // slowpath cannot be observed through backend exception cells.
-        // The contract here is the return value, and that the pending
-        // slot — owned by `park_jit_pending_error` — stays empty.
+        // The contract here is the return value.
         let above = current_sp().saturating_add(2 * MAX_STACK_SIZE);
         plant_stack_end(above);
         let result = pyre_stack_check_slowpath_for_backend(current_sp());
         assert_eq!(result, 1, "slowpath must signal overflow");
-        assert!(
-            !is_jit_overflow_pending(),
-            "slowpath must not park the overflow in the pending slot"
-        );
-        assert!(
-            drain_jit_pending_exception().is_ok(),
-            "pending slot stays empty"
-        );
-        reset_all();
-    }
-
-    #[test]
-    fn backend_slowpath_leaves_pending_slot_empty_on_every_thread() {
-        let _g = lock_tests();
-        reset_all();
-
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let child = std::thread::spawn(move || {
-            reset_stack_base();
-            clear_jit_pending_exception();
-            let above = current_sp().saturating_add(2 * MAX_STACK_SIZE);
-            plant_stack_end(above);
-            assert_eq!(pyre_stack_check_slowpath_for_backend(current_sp()), 1);
-            assert!(!is_jit_overflow_pending());
-            assert!(drain_jit_pending_exception().is_ok());
-            ready_tx.send(()).expect("notify main thread");
-        });
-
-        ready_rx.recv().expect("wait for child slowpath");
-        assert!(
-            !is_jit_overflow_pending(),
-            "slowpath must not park an overflow visible to the main thread"
-        );
-        assert!(drain_jit_pending_exception().is_ok());
-        child.join().expect("child thread must finish");
         reset_all();
     }
 
@@ -1105,7 +963,6 @@ mod tests {
         // the fast path sees a small positive offset and returns 0
         // without dispatching to the slowpath.
         assert_eq!(pyre_stack_check_for_jit_prologue(), 0i64);
-        assert!(!is_jit_overflow_pending());
         reset_all();
     }
 

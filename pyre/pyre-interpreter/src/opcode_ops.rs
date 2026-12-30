@@ -716,13 +716,10 @@ fn match_class_attr(
             ));
         }
     }
-    match crate::baseobjspace::lookup_attr(
+    crate::baseobjspace::lookup_attr_or_null(
         pyre_object::gc_roots::shadow_stack_get(subject_slot),
         w_name,
-    ) {
-        Err(e) if e.kind == crate::PyErrorKind::AttributeError => Ok(pyre_object::PY_NULL),
-        result => result,
-    }
+    )
 }
 
 /// `MATCH_CLASS count` — return the extracted-attribute tuple when the
@@ -1023,13 +1020,20 @@ pub fn map_add_value(
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = _roots.pin_roots(&[dict, key, value]);
         let key = _roots.get(sp + 1);
-        let hash = crate::builtins::try_hash_value(key)
-            .map_err(|err| crate::baseobjspace::wrap_dict_key_hash_error(key, err))?;
+        let hash = match crate::builtins::try_hash_value(key) {
+            Ok(hash) => hash,
+            Err(err) => {
+                let key = pyre_object::gc_roots::shadow_stack_get(sp + 1);
+                return Err(crate::baseobjspace::wrap_dict_key_hash_error(key, err));
+            }
+        };
         let dict = pyre_object::gc_roots::shadow_stack_get(sp);
         let key = pyre_object::gc_roots::shadow_stack_get(sp + 1);
         let value = pyre_object::gc_roots::shadow_stack_get(sp + 2);
-        pyre_object::w_dict_store_hashed_checked(dict, key, value, hash)
-            .map_err(|_| crate::baseobjspace::take_pending_dict_key_error(key))?;
+        if pyre_object::w_dict_store_hashed_checked(dict, key, value, hash).is_err() {
+            let key = pyre_object::gc_roots::shadow_stack_get(sp + 1);
+            return Err(crate::baseobjspace::take_pending_dict_key_error(key));
+        }
     }
     Ok(())
 }
@@ -1074,13 +1078,20 @@ pub fn dict_update(dict: PyObjectRef, source: PyObjectRef) -> Result<(), PyError
             let val_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(val);
             let key = pyre_object::gc_roots::shadow_stack_get(key_base + i);
-            let hash = crate::builtins::try_hash_value(key)
-                .map_err(|err| crate::baseobjspace::wrap_dict_key_hash_error(key, err))?;
+            let hash = match crate::builtins::try_hash_value(key) {
+                Ok(hash) => hash,
+                Err(err) => {
+                    let key = pyre_object::gc_roots::shadow_stack_get(key_base + i);
+                    return Err(crate::baseobjspace::wrap_dict_key_hash_error(key, err));
+                }
+            };
             let dict = pyre_object::gc_roots::shadow_stack_get(sp);
             let key = pyre_object::gc_roots::shadow_stack_get(key_base + i);
             let val = pyre_object::gc_roots::shadow_stack_get(val_slot);
-            pyre_object::w_dict_store_hashed_checked(dict, key, val, hash)
-                .map_err(|_| crate::baseobjspace::take_pending_dict_key_error(key))?;
+            if pyre_object::w_dict_store_hashed_checked(dict, key, val, hash).is_err() {
+                let key = pyre_object::gc_roots::shadow_stack_get(key_base + i);
+                return Err(crate::baseobjspace::take_pending_dict_key_error(key));
+            }
         }
     }
     Ok(())
@@ -2097,7 +2108,7 @@ pub extern "C" fn bh_execute_store_subscr(executor_ptr: i64) -> i64 {
 /// arm), so the extra publish does not leak into tracing.
 #[allow(improper_ctypes_definitions)]
 pub extern "C" fn bh_store_subscr_fn(obj: PyObjectRef, key: PyObjectRef, value: PyObjectRef) {
-    if let Err(err) = crate::baseobjspace::setitem(obj, key, value) {
+    if let Err(err) = crate::runtime_ops::store_subscr_value(obj, key, value) {
         crate::runtime_ops::jit_publish_residual_error(err);
     }
 }
@@ -2153,14 +2164,12 @@ pub extern "C" fn bh_exception_new_empty(kind_disc: i64) -> PyObjectRef {
     w_exception_new_empty(kind)
 }
 
-/// `W_BaseException.descr_init` fixes `args_w` as an item array. The
-/// translated Vec argument owns a raw header (`rlist.py ll_newlist`); transfer its
-/// buffer into the native builder and release that header after the call.
+/// `W_BaseException.descr_init` fixes `args_w` as an item array. The argument
+/// is the address of the caller's fixed-size list (`rlist.py
+/// FixedSizeListRepr`), one length-prefixed GcArray.
 pub extern "C" fn bh_exception_args_new(items: i64) -> PyObjectRef {
-    let items_vec = unsafe { (items as *const Vec<PyObjectRef>).read() };
-    let result = pyre_object::interp_exceptions::w_exception_args_new(items_vec);
-    majit_rlib::rffi::ll_raw_free(items);
-    result as PyObjectRef
+    let items = unsafe { majit_ir::helper_fnaddr::object_gcarray_slice::<PyObjectRef>(items) };
+    pyre_object::interp_exceptions::w_exception_args_new(items) as PyObjectRef
 }
 
 /// C-ABI residual bridge for `exc_kind_discriminant`: the caught exception

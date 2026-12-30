@@ -210,7 +210,7 @@ pub unsafe extern "C" fn PyList_New(size: isize) -> *mut CPyObject {
         unsafe { super::pyerrors::PyErr_BadInternalCall() };
         return std::ptr::null_mut();
     }
-    let raw = pyobject::make_ref(listobject::w_list_new_empty());
+    let raw = pyobject::make_ref(listobject::w_list_make_empty());
     if size == 0 || raw.is_null() {
         return raw;
     }

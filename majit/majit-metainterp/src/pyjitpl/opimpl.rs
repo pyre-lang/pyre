@@ -281,8 +281,7 @@ where
         table[jitcode::insns::BC_NEW_ARRAY_CLEAR as usize] = Self::opimpl_new_array;
         table[jitcode::insns::BC_NEW_ARRAY_CLEAR_C as usize] = Self::opimpl_new_array;
         table[jitcode::insns::BC_NEWLIST_CLEAR as usize] = Self::opimpl_newlist_clear;
-        table[jitcode::insns::BC_CURRENT_TRACE_LENGTH as usize] =
-            Self::opimpl_current_trace_length;
+        table[jitcode::insns::BC_CURRENT_TRACE_LENGTH as usize] = Self::opimpl_current_trace_length;
         table[jitcode::insns::BC_INT_ISCONSTANT as usize] = Self::opimpl_int_isconstant;
         table[jitcode::insns::BC_REF_ISCONSTANT as usize] = Self::opimpl_ref_isconstant;
         table[jitcode::insns::BC_INT_ISVIRTUAL as usize] = Self::opimpl_int_isvirtual;
@@ -1157,14 +1156,7 @@ where
             let baseofs_reg = frame.next_reg() as usize;
             let bytes_reg = frame.next_reg() as usize;
             let dst = frame.next_reg() as usize;
-            (
-                addr_reg,
-                index_reg,
-                scale_reg,
-                baseofs_reg,
-                bytes_reg,
-                dst,
-            )
+            (addr_reg, index_reg, scale_reg, baseofs_reg, bytes_reg, dst)
         };
         let (addr_opref, addr) = self.read_ref_reg(ctx, addr_reg);
         let (index_opref, index) = self.read_int_reg(ctx, index_reg);
@@ -1228,14 +1220,7 @@ where
             let baseofs_reg = frame.next_reg() as usize;
             let bytes_reg = frame.next_reg() as usize;
             let dst = frame.next_reg() as usize;
-            (
-                addr_reg,
-                index_reg,
-                scale_reg,
-                baseofs_reg,
-                bytes_reg,
-                dst,
-            )
+            (addr_reg, index_reg, scale_reg, baseofs_reg, bytes_reg, dst)
         };
         let (addr_opref, addr) = self.read_ref_reg(ctx, addr_reg);
         let (index_opref, index) = self.read_int_reg(ctx, index_reg);
@@ -1414,9 +1399,7 @@ where
                 self.cpu
                     .bh_getfield_gc_r(
                         struct_ptr as usize,
-                        descr_ref
-                            .as_field_descr()
-                            .expect("GC ref field descriptor"),
+                        descr_ref.as_field_descr().expect("GC ref field descriptor"),
                     )
                     .0 as i64
             } else {
@@ -1826,9 +1809,9 @@ where
         // loaded GCREF is live across recording. Pin the Rust-local
         // copy; `record_op_with_descr` can collect.
         let loaded_pin = if loaded != 0 && majit_gc::gc_owns_object(loaded as usize) {
-            Some(majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(
-                loaded as usize,
-            )))
+            Some(majit_gc::shadow_stack::OwnerRootGuard::new(
+                majit_ir::GcRef(loaded as usize),
+            ))
         } else {
             None
         };
@@ -4642,12 +4625,12 @@ where
         //         self.pc = next_exc_target
         //
         // `cls_of_box` (model.py) reads the runtime
-        // typeptr; `issubclass_of` mirrors the blackhole-side
+        // typeptr; `default_issubclass` mirrors the blackhole-side
         // resolution (`handler_goto_if_exception_mismatch` in
         // `blackhole.rs` calls `cpu.bh_issubclass`) over RPython
         // subclass ranges.
         let exc_typeptr = self.read_typeptr_from_exception(ctx, exc_value);
-        if !self.issubclass_of(exc_typeptr, bounding_vtable) {
+        if !crate::pyjitpl::default_issubclass(exc_typeptr, bounding_vtable) {
             self.frames.current_mut().code_cursor = target;
         }
         TraceAction::Continue
@@ -5230,8 +5213,7 @@ where
                     .metainterp_sd()
                     .with_jitdriver_sd(jdindex, |jd| jd.warmstate.clone())
                     .flatten();
-                if unroll_warmstate
-                    .is_some_and(|ws| ws.should_unroll_one_iteration(&green_values))
+                if unroll_warmstate.is_some_and(|ws| ws.should_unroll_one_iteration(&green_values))
                 {
                     let current = self.frames.current_mut();
                     if current.unroll_iterations > 0 {
@@ -5272,21 +5254,11 @@ where
                     Some((pre_args, pre_red_values, pre_arg_types))
                 };
                 //
-                // (1) capture old_frame (the inlined portal callee, top
-                //     of stack) before the pop (pyjitpl.py) so its
-                //     return-destination slot and jitdriver index are
-                //     read from the callee, not the caller.
+                // (1) `jd_no = old_frame.jitcode.jitdriver_sd.index`, read
+                //     before the pop.
                 let old_frame = self.frames.current_mut();
                 let jd_no = old_frame.jitcode.jitdriver_sd().unwrap_or(jdindex);
-                let (result_kind, result_dst) = if let Some(d) = old_frame.return_i {
-                    (Some(JitArgKind::Int), Some(d))
-                } else if let Some(d) = old_frame.return_r {
-                    (Some(JitArgKind::Ref), Some(d))
-                } else if let Some(d) = old_frame.return_f {
-                    (Some(JitArgKind::Float), Some(d))
-                } else {
-                    (None, None)
-                };
+                let (result_kind, result_dst) = self.caller_result_slot().unzip();
                 // (2) finishframe(leave_portal_frame=False) analog
                 //     (pyjitpl.py): pop the inline callee
                 //     frame, mirror the ctx inline depth, and restore the
@@ -5296,12 +5268,17 @@ where
                 //     (leave_portal_frame=False).
                 let callee_scalar_state = sym.snapshot_inline_scalar_state();
                 let mut popped = self.frames.pop().expect("recursive-cut: framestack < 2");
-                let inline_entry = popped.inline_frame.then(|| ctx.inline_frames.pop()).flatten();
+                let inline_entry = popped
+                    .inline_frame
+                    .then(|| ctx.inline_frames.pop())
+                    .flatten();
                 // pyjitpl.py `popframe(leave_portal_frame=False)` still
                 // decrements `portal_call_depth` when `jitcode.jitdriver_sd`.
-                if popped.jitcode.jitdriver_sd().is_some() {
-                    ctx.adjust_portal_call_depth(-1);
-                }
+                let call_id = popped.jitcode.jitdriver_sd().is_some().then(|| {
+                    let call_id = ctx.current_call_id();
+                    ctx.count_portal_call(PortalCall::Leave);
+                    call_id
+                });
                 // popframe still appends the log close when greenkey
                 // is set, even with leave_portal_frame=False.
                 let pop_position = ctx.get_trace_position();
@@ -5344,8 +5321,8 @@ where
                     (caller.pc, caller.code_cursor) = caller_position;
                     popped.pc = popped.last_opcode_position;
                     popped.code_cursor = popped.last_opcode_position;
-                    if popped.portal_entered {
-                        ctx.adjust_portal_call_depth(1);
+                    if let Some(call_id) = call_id {
+                        ctx.count_portal_call(PortalCall::Restore(call_id));
                     }
                     if let Some(entry) = inline_entry {
                         ctx.inline_frames.push(entry);
@@ -6027,7 +6004,7 @@ where
         );
         let mut sub_frame = self.frames.take_frame(sub_jitcode, 0, None, Some(ctx));
         sub_frame.inline_frame = true;
-        let (return_i, return_r, return_f) = {
+        {
             let caller = self.frames.current_mut();
             for _ in 0..num_args {
                 let kind = JitArgKind::decode(caller.next_u8());
@@ -6051,36 +6028,16 @@ where
                     }
                 }
             }
-            let dest = {
-                let dst = caller.next_reg() as usize;
-                if dst == crate::jitcode::NO_RETURN_REG as usize {
-                    None
-                } else {
-                    Some(dst)
-                }
-            };
+            let _ = caller.next_reg();
             caller.pc = caller.code_cursor;
-            let resulttype = caller
-                .jitcode
-                .core()
-                .body()
-                .resulttypes
-                .as_ref()
-                .and_then(|types| types.get(&caller.pc).copied());
-            let (return_i, return_r, return_f, result_argcode) = match resulttype {
-                Some('i') => (dest, None, None, b'i'),
-                Some('r') => (None, dest, None, b'r'),
-                Some('f') => (None, None, dest, b'f'),
-                _ => (None, None, None, b'v'),
+            caller._result_argcode = match caller.jitcode.result_slot_at_pc(caller.pc) {
+                Some((JitArgKind::Int, _)) => b'i',
+                Some((JitArgKind::Ref, _)) => b'r',
+                Some((JitArgKind::Float, _)) => b'f',
+                None => b'v',
             };
-            caller._result_argcode = result_argcode;
-            caller.result_arg_index = dest;
-            ctx.push_inline_frame((sub_idx, caller.pc), u32::MAX);
-            (return_i, return_r, return_f)
-        };
-        sub_frame.return_i = return_i;
-        sub_frame.return_r = return_r;
-        sub_frame.return_f = return_f;
+            ctx.push_inline_frame((sub_idx, caller.pc));
+        }
         self.frames.push(sub_frame);
         TraceAction::Continue
     }
@@ -6143,8 +6100,7 @@ where
     //     `return state.regs[r]` lowered by `lower_dispatch_chain`'s
     //     Lowerable arm path; the sub-frame was pushed by the
     //     preceding BC_INLINE_CALL — `inline_frame=true`, no
-    //     jitdriver_sd, return_i/r/f filled by the caller's
-    //     destination slot).  On return: pop sub-frame, write
+    //     jitdriver_sd).  On return: pop sub-frame, write
     //     result into caller's slot via make_result_of_lastop
     //     (pyjitpl.py).
     //   * dispatch body trailing terminator (lower_dispatch_body
@@ -6169,8 +6125,11 @@ where
         self.clear_exception();
         let src = self.frames.current_mut().next_reg() as usize;
         let (opref, concrete) = self.read_int_reg(ctx, src);
-        let target = self.frames.current_mut().return_i;
-        if target.is_none() {
+        let in_a_call = self.frames.len() > 1;
+        if in_a_call && !self.caller_takes_result(JitArgKind::Int) {
+            return typed_return_without_caller_destination("BC_INT_RETURN", 'i', self.frames);
+        }
+        if !in_a_call {
             self.capture_single_pass_finish(ctx, Some(Value::Int(concrete)));
         }
         if self.frames.frames.len() == 1 {
@@ -6179,27 +6138,17 @@ where
         if let Some(snapshot) = self.pop_exception_frame(ctx) {
             sym.restore_inline_scalar_state(snapshot);
         }
-        if let Some(target_idx) = target {
-            debug_assert!(
-                !self.frames.is_empty(),
-                "BC_INT_RETURN with return_i=Some but framestack drained",
-            );
-            self.frames.current_mut().make_result_of_lastop(
-                JitArgKind::Int,
-                target_idx,
-                opref,
-                concrete,
-            );
-        } else if self.frames.is_empty() {
+        if self.frames.is_empty() {
             return TraceAction::Finish {
                 finish_args: vec![opref],
                 finish_arg_types: vec![majit_ir::Type::Int],
                 exit_with_exception: false,
                 exc_value: 0,
             };
-        } else {
-            return typed_return_without_caller_destination("BC_INT_RETURN", 'i', self.frames);
         }
+        self.frames
+            .current_mut()
+            .make_result_of_lastop(JitArgKind::Int, opref);
         TraceAction::Continue
     }
 
@@ -6219,8 +6168,11 @@ where
         self.clear_exception();
         let value = self.frames.current_mut().next_u8() as i8 as i64;
         let opref = OpRef::ConstInt(value);
-        let target = self.frames.current_mut().return_i;
-        if target.is_none() {
+        let in_a_call = self.frames.len() > 1;
+        if in_a_call && !self.caller_takes_result(JitArgKind::Int) {
+            return typed_return_without_caller_destination("BC_INT_RETURN_C", 'i', self.frames);
+        }
+        if !in_a_call {
             self.capture_single_pass_finish(ctx, Some(Value::Int(value)));
         }
         if self.frames.frames.len() == 1 {
@@ -6229,27 +6181,17 @@ where
         if let Some(snapshot) = self.pop_exception_frame(ctx) {
             sym.restore_inline_scalar_state(snapshot);
         }
-        if let Some(target_idx) = target {
-            debug_assert!(
-                !self.frames.is_empty(),
-                "BC_INT_RETURN_C with return_i=Some but framestack drained",
-            );
-            self.frames.current_mut().make_result_of_lastop(
-                JitArgKind::Int,
-                target_idx,
-                opref,
-                value,
-            );
-        } else if self.frames.is_empty() {
+        if self.frames.is_empty() {
             return TraceAction::Finish {
                 finish_args: vec![opref],
                 finish_arg_types: vec![majit_ir::Type::Int],
                 exit_with_exception: false,
                 exc_value: 0,
             };
-        } else {
-            return typed_return_without_caller_destination("BC_INT_RETURN_C", 'i', self.frames);
         }
+        self.frames
+            .current_mut()
+            .make_result_of_lastop(JitArgKind::Int, opref);
         TraceAction::Continue
     }
 
@@ -6265,8 +6207,11 @@ where
         self.clear_exception();
         let src = self.frames.current_mut().next_reg() as usize;
         let (opref, concrete) = self.read_ref_reg(ctx, src);
-        let target = self.frames.current_mut().return_r;
-        if target.is_none() {
+        let in_a_call = self.frames.len() > 1;
+        if in_a_call && !self.caller_takes_result(JitArgKind::Ref) {
+            return typed_return_without_caller_destination("BC_REF_RETURN", 'r', self.frames);
+        }
+        if !in_a_call {
             self.capture_single_pass_finish(
                 ctx,
                 Some(Value::Ref(majit_ir::GcRef(concrete as usize))),
@@ -6278,27 +6223,17 @@ where
         if let Some(snapshot) = self.pop_exception_frame(ctx) {
             sym.restore_inline_scalar_state(snapshot);
         }
-        if let Some(target_idx) = target {
-            debug_assert!(
-                !self.frames.is_empty(),
-                "BC_REF_RETURN with return_r=Some but framestack drained",
-            );
-            self.frames.current_mut().make_result_of_lastop(
-                JitArgKind::Ref,
-                target_idx,
-                opref,
-                concrete,
-            );
-        } else if self.frames.is_empty() {
+        if self.frames.is_empty() {
             return TraceAction::Finish {
                 finish_args: vec![opref],
                 finish_arg_types: vec![majit_ir::Type::Ref],
                 exit_with_exception: false,
                 exc_value: 0,
             };
-        } else {
-            return typed_return_without_caller_destination("BC_REF_RETURN", 'r', self.frames);
         }
+        self.frames
+            .current_mut()
+            .make_result_of_lastop(JitArgKind::Ref, opref);
         TraceAction::Continue
     }
 
@@ -6314,8 +6249,11 @@ where
         self.clear_exception();
         let src = self.frames.current_mut().next_reg() as usize;
         let (opref, concrete) = self.read_float_reg(ctx, src);
-        let target = self.frames.current_mut().return_f;
-        if target.is_none() {
+        let in_a_call = self.frames.len() > 1;
+        if in_a_call && !self.caller_takes_result(JitArgKind::Float) {
+            return typed_return_without_caller_destination("BC_FLOAT_RETURN", 'f', self.frames);
+        }
+        if !in_a_call {
             self.capture_single_pass_finish(
                 ctx,
                 Some(Value::Float(f64::from_bits(concrete as u64))),
@@ -6327,27 +6265,17 @@ where
         if let Some(snapshot) = self.pop_exception_frame(ctx) {
             sym.restore_inline_scalar_state(snapshot);
         }
-        if let Some(target_idx) = target {
-            debug_assert!(
-                !self.frames.is_empty(),
-                "BC_FLOAT_RETURN with return_f=Some but framestack drained",
-            );
-            self.frames.current_mut().make_result_of_lastop(
-                JitArgKind::Float,
-                target_idx,
-                opref,
-                concrete,
-            );
-        } else if self.frames.is_empty() {
+        if self.frames.is_empty() {
             return TraceAction::Finish {
                 finish_args: vec![opref],
                 finish_arg_types: vec![majit_ir::Type::Float],
                 exit_with_exception: false,
                 exc_value: 0,
             };
-        } else {
-            return typed_return_without_caller_destination("BC_FLOAT_RETURN", 'f', self.frames);
         }
+        self.frames
+            .current_mut()
+            .make_result_of_lastop(JitArgKind::Float, opref);
         TraceAction::Continue
     }
 
@@ -6474,7 +6402,6 @@ where
             funcptr_reg,
             func,
             [&args_i, &args_r, &args_f],
-            &trace_descr,
             None,
         ) {
             return TraceAction::Continue;
@@ -6565,7 +6492,7 @@ where
                         &raw_f,
                     );
                 }
-                note_executed_walk_residual(effectinfo);
+                self.note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -6689,7 +6616,7 @@ where
                     &raw_f,
                 );
             }
-            note_executed_walk_residual(effectinfo);
+            self.note_executed_walk_residual(effectinfo);
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
             {
@@ -6886,8 +6813,7 @@ where
             funcptr_reg,
             func,
             [&args_i, &args_r, &args_f],
-            &trace_descr,
-            Some((JitArgKind::Int, dst)),
+            Some(JitArgKind::Int),
         ) {
             return TraceAction::Continue;
         }
@@ -6975,7 +6901,7 @@ where
                         &raw_f,
                     );
                 }
-                note_executed_walk_residual(effectinfo);
+                self.note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -7070,14 +6996,14 @@ where
                     calldescr,
                 )
             };
-            note_executed_walk_residual(effectinfo);
+            self.note_executed_walk_residual(effectinfo);
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
             {
                 return action;
             }
             // `dont_look_inside_cannot_raise` residuals skip the
-            // may_force finalize. `dispatch_exception_handler`
+            // may_force finalize. `handle_operation_error_unwind`
             // still `frame.push`es the caught exception, so the
             // heap vsd moves while the vable shadow does not.
             // Reload vsd/stack only — a full static reload
@@ -7297,8 +7223,7 @@ where
             funcptr_reg,
             func,
             [&args_i, &args_r, &args_f],
-            &trace_descr,
-            Some((JitArgKind::Ref, dst)),
+            Some(JitArgKind::Ref),
         ) {
             return TraceAction::Continue;
         }
@@ -7377,7 +7302,7 @@ where
                         &raw_f,
                     );
                 }
-                note_executed_walk_residual(effectinfo);
+                self.note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -7493,7 +7418,7 @@ where
                     &raw_f,
                 )
             };
-            note_executed_walk_residual(effectinfo);
+            self.note_executed_walk_residual(effectinfo);
             // `history.py` `ConstPtr` keeps this word alive across
             // `record_nospec`. Drop pops it on every return below.
             let residual_ref = ResidualRefRoot::pin(concrete);
@@ -7503,7 +7428,7 @@ where
                 return action;
             }
             // `dont_look_inside_cannot_raise` residuals skip the
-            // may_force finalize. `dispatch_exception_handler`
+            // may_force finalize. `handle_operation_error_unwind`
             // still `frame.push`es the caught exception, so the
             // heap vsd moves while the vable shadow does not.
             // Reload vsd/stack only — a full static reload
@@ -7674,8 +7599,7 @@ where
             funcptr_reg,
             func,
             [&args_i, &args_r, &args_f],
-            &trace_descr,
-            Some((JitArgKind::Float, dst)),
+            Some(JitArgKind::Float),
         ) {
             return TraceAction::Continue;
         }
@@ -7754,7 +7678,7 @@ where
                         &raw_f,
                     );
                 }
-                note_executed_walk_residual(effectinfo);
+                self.note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -7834,7 +7758,7 @@ where
                     &raw_f,
                 )
             };
-            note_executed_walk_residual(effectinfo);
+            self.note_executed_walk_residual(effectinfo);
             // pyjitpl.py — vrefs_after_residual_call
             // (see void arm for the explanation; gated on
             // `is_forces` because the before-hook only stamps
@@ -8043,6 +7967,7 @@ where
                 &raw_f,
             );
         }
+        self.note_committed_call();
         if let Some(action) = host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes) {
             ctx.vrefs_after_residual_call();
             let _ = Self::escaped_standard_virtualizable(ctx, active_vable);
@@ -8221,7 +8146,7 @@ where
                                     &raw_f,
                                 );
                             }
-                            note_executed_walk_residual(&calldescr.extra_info);
+                            self.note_executed_walk_residual(&calldescr.extra_info);
                         }
                         if let Some(action) = host_requested_walk_abort(
                             ctx,
@@ -8281,7 +8206,7 @@ where
                                     calldescr,
                                 )
                             };
-                            note_executed_walk_residual(&calldescr.extra_info);
+                            self.note_executed_walk_residual(&calldescr.extra_info);
                             n
                         };
                         if let Some(action) = host_requested_walk_abort(
@@ -8398,7 +8323,7 @@ where
                                     &raw_f,
                                 )
                             };
-                            note_executed_walk_residual(&calldescr.extra_info);
+                            self.note_executed_walk_residual(&calldescr.extra_info);
                             p
                         };
                         if let Some(action) = host_requested_walk_abort(
@@ -8681,6 +8606,7 @@ where
                 &raw_f,
             )
         };
+        self.note_committed_call();
         if let Some(action) = host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes) {
             ctx.vrefs_after_residual_call();
             let _ = Self::escaped_standard_virtualizable(ctx, active_vable);
@@ -8823,6 +8749,7 @@ where
                 &raw_f,
             )
         };
+        self.note_committed_call();
         if let Some(action) = host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes) {
             ctx.vrefs_after_residual_call();
             let _ = Self::escaped_standard_virtualizable(ctx, active_vable);
@@ -9088,6 +9015,7 @@ where
                 &raw_f,
             )
         };
+        self.note_committed_call();
         if let Some(action) = host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes) {
             ctx.vrefs_after_residual_call();
             let _ = Self::escaped_standard_virtualizable(ctx, active_vable);

@@ -1169,7 +1169,8 @@ impl OptVirtualize {
                     "virtual interior field index out of range",
                 );
             }
-            let fld = get_field(&vinfo.element_fields[index as usize], field_idx);
+            let fld = get_field(&vinfo.element_fields[index as usize], field_idx)
+                .filter(|fld| !fld.is_none());
             if fld.is_none() {
                 return OptimizationResult::InvalidLoop(
                     "virtual interior field from uninitialized slot",

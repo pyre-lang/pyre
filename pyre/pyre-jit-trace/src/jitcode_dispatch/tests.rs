@@ -629,9 +629,10 @@ fn unpackiterable_portal_reachable_symbolic_residual_scan_is_empty() {
     let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::state::ensure_finish_setup();
-    let canonical =
-        crate::jitcode_runtime::portal_jitcode_for_key("baseobjspace::unpackiterable_portal")
-            .expect("the build-time table registers the unpackiterable portal");
+    let canonical = crate::jitcode_runtime::portal_jitcode_for_key(
+        crate::unpack_state::UNPACKITERABLE_PORTAL_KEY,
+    )
+    .expect("the build-time table registers the unpackiterable portal");
     let portal = crate::jitcode_runtime::get_runtime_jitcode_by_index(canonical.index())
         .expect("the unpackiterable portal index resolves to a runtime jitcode");
 
@@ -745,7 +746,7 @@ fn list_extend_portal_reachable_symbolic_residual_scan_is_empty() {
         scan.targets,
         Vec::<i64>::new(),
         "named shadow_stack_get / next / drain residuals must resolve; \
-         a leftover target:closure.call hash aborts the jd3 walk",
+         a leftover target:closure.call hash aborts the jd4 walk",
     );
 }
 
@@ -4092,13 +4093,15 @@ fn list_storage_bodies_do_not_reach_a_blocker() {
 
 /// `rewrite.py _optimize_call_arrayop` unrolls a constant-length copy only
 /// when `extrainfo.single_write_descr_array` names the array it writes.
+/// `effectinfo.py EffectInfo.__new__` names it when the write set has exactly
+/// one array. A copy whose write set is empty lost the type of its target.
 #[test]
 fn arraycopy_calls_name_the_array_they_write() {
     let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::jitcode_runtime::install_global_build_descr_pool();
     crate::jitcode_runtime::rehydrate_build_descr_raw_sets();
-    let mut unnamed = Vec::new();
+    let mut untyped = Vec::new();
     let mut named = 0;
     for (index, bh) in crate::jitcode_runtime::all_descrs().iter().enumerate() {
         let majit_jitcode::jitcode::BhDescr::Call { calldescr } = bh else {
@@ -4112,13 +4115,37 @@ fn arraycopy_calls_name_the_array_they_write() {
         if ei.oopspecindex != majit_ir::OopSpecIndex::Arraycopy {
             continue;
         }
-        match &ei.single_write_descr_array {
-            Some(_) => named += 1,
-            None => unnamed.push((index, calldescr.arg_classes.clone(), ei.clone())),
+        // Only the bitstring of the write set is kept at run time.
+        let writes_nothing = ei
+            .write_descrs_arrays
+            .as_ref()
+            .is_some_and(|bits| bits.iter().all(|&byte| byte == 0));
+        if ei.single_write_descr_array.is_some() {
+            named += 1;
+        } else if writes_nothing {
+            untyped.push((index, calldescr.arg_classes.clone(), ei.clone()));
         }
     }
     assert!(named > 0);
-    assert!(unnamed.is_empty(), "{named} named, unnamed: {unnamed:#?}");
+    assert!(untyped.is_empty(), "{named} named, untyped: {untyped:#?}");
+}
+
+/// `PyCode.funcrun` binds and runs after `createframe` has written the frame.
+/// `numbered_helper_callee_must_residualize` then turns the call into a
+/// residual when a path of the binding, its error arm included, reaches a
+/// call without an address.
+#[test]
+fn funcrun_bodies_do_not_reach_a_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _ = crate::jitcode_runtime::all_jitcodes();
+    crate::jitcode_runtime::install_global_build_descr_pool();
+    for name in ["match_signature", "parse_into_fresh_frame", "funcrun_obj"] {
+        let jitcode = named_jitcode(name).unwrap_or_else(|| panic!("jitcode {name}"));
+        assert!(
+            !super::inline_call::helper_resume_reaches_blocker(jitcode.index(), 0, None),
+            "{name} must not reach a blocker",
+        );
+    }
 }
 
 /// `os_lock.py acquire_timed` is a nameable graph (`call.py getfunctionptr`).
@@ -4716,6 +4743,9 @@ fn raw_malloc_undone_by_free_excludes_memory_pressure() {
     use super::residual_call::is_raw_malloc_undone_by_free_path as undone;
     assert!(undone("majit_rlib::rffi::ll_raw_malloc_fixedsize"));
     assert!(undone("majit_rlib::rffi::ll_raw_malloc_varsize_zero"));
+    assert!(undone(
+        "majit_rlib::lltypesystem::rvec::ll_slice_buffer_new_r"
+    ));
     assert!(!undone(
         "majit_rlib::rffi::ll_raw_malloc_fixedsize_add_memory_pressure"
     ));
@@ -13783,8 +13813,8 @@ fn sub_jitcode_body_by_index_builds_w_list_append() {
     // The shared by-index `SubJitCodeBody` builder must resolve a
     // build-time charon body (`w_list_append`) to a well-formed body —
     // non-empty bytecode and >= 2 ref registers for the (list, value)
-    // params (calldescr arg_classes 'rr').  This body is descended by the
-    // shipping `lst.append` arm (`try_walker_orthodox_list_append`).
+    // params (calldescr arg_classes 'rr').  This body is descended by
+    // `try_walker_orthodox_list_append_opcode`.
     let idx = crate::jitcode_runtime::list_append_jitcode()
         .expect("w_list_append must be present in ALL_JITCODES")
         .index();
@@ -15012,10 +15042,8 @@ fn walker_pin_terminator_allow_unboxing_records_quasiimmut_from_mutate_descr() {
     // `walker_pin_terminator_allow_unboxing` must pass `mutate_allow_unboxing`
     // so `quasiimmut.py QuasiImmutDescr` is built by
     // `quasi_immut_descr_from_mutate`.
-    let map = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        pyre_object::PY_NULL,
-        pyre_object::mapdict::TerminatorKind::NoDict,
-    );
+    let map =
+        pyre_interpreter::objspace::std::mapdict::new_no_dict_terminator(pyre_object::PY_NULL);
     let term = unsafe { (*map).as_terminator() as *const _ };
     walker_pin_mapdict_records_quasiimmut_from_mutate(
         |wc| walker_pin_terminator_allow_unboxing(wc, 0, term).expect("pin"),
@@ -15114,13 +15142,25 @@ impl Drop for ClearPtrForward {
 unsafe fn copy_terminator(
     old: pyre_interpreter::objspace::std::mapdict::MapRef,
 ) -> pyre_interpreter::objspace::std::mapdict::MapRef {
-    let copy = std::ptr::read(old as *const pyre_object::mapdict::Terminator);
-    let raw = pyre_object::lltype::malloc_typed_managed(copy);
-    assert!(!raw.is_null(), "forwarded terminator must allocate");
-    unsafe {
-        (*raw).base.terminator = raw as pyre_interpreter::objspace::std::mapdict::MapRef;
+    unsafe fn copy_as<T: pyre_object::lltype::GcType>(
+        old: pyre_interpreter::objspace::std::mapdict::MapRef,
+    ) -> pyre_interpreter::objspace::std::mapdict::MapRef {
+        let copy = std::ptr::read(old as *const T);
+        let raw = pyre_object::lltype::malloc_typed_managed(copy);
+        assert!(!raw.is_null(), "forwarded terminator must allocate");
+        unsafe {
+            (*(raw as *mut pyre_object::mapdict::AbstractAttribute)).terminator =
+                raw as pyre_interpreter::objspace::std::mapdict::MapRef;
+        }
+        raw as pyre_interpreter::objspace::std::mapdict::MapRef
     }
-    raw as pyre_interpreter::objspace::std::mapdict::MapRef
+    if unsafe { (*old).is_dict_terminator() } {
+        unsafe { copy_as::<pyre_object::mapdict::DictTerminator>(old) }
+    } else if unsafe { (*old).is_no_dict_terminator() } {
+        unsafe { copy_as::<pyre_object::mapdict::NoDictTerminator>(old) }
+    } else {
+        unsafe { copy_as::<pyre_object::mapdict::DevolvedDictTerminator>(old) }
+    }
 }
 
 unsafe fn copy_unboxed_attr(
@@ -15154,10 +15194,7 @@ fn load_attr_unboxed_pins_forwarded_terminator_after_shape_guard_collects() {
     unsafe {
         pyre_object::typeobject::w_type_set_uses_object_getattribute(w_type, true);
     }
-    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        w_type,
-        pyre_object::mapdict::TerminatorKind::Dict,
-    );
+    let term = pyre_interpreter::objspace::std::mapdict::new_dict_terminator(w_type);
     unsafe {
         pyre_object::typeobject::w_type_set_terminator(w_type, term);
     }
@@ -15713,10 +15750,7 @@ fn bare_super_virtual_pins_forwarded_family_after_guard_value_collects() {
         pyre_object::PY_NULL,
         std::ptr::null_mut(),
     );
-    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        w_type,
-        pyre_object::mapdict::TerminatorKind::Dict,
-    );
+    let term = pyre_interpreter::objspace::std::mapdict::new_dict_terminator(w_type);
     unsafe {
         pyre_object::typeobject::w_type_set_terminator(w_type, term);
     }
@@ -15817,10 +15851,7 @@ fn load_attr_unboxed_rereads_attr_after_terminator_pin_collects() {
     unsafe {
         pyre_object::typeobject::w_type_set_uses_object_getattribute(w_type, true);
     }
-    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        w_type,
-        pyre_object::mapdict::TerminatorKind::Dict,
-    );
+    let term = pyre_interpreter::objspace::std::mapdict::new_dict_terminator(w_type);
     unsafe {
         pyre_object::typeobject::w_type_set_terminator(w_type, term);
     }
@@ -15907,10 +15938,7 @@ fn unboxed_float_attr_store_and_read_share_the_longlong_array_descr() {
     unsafe {
         pyre_object::typeobject::w_type_set_uses_object_getattribute(w_type, true);
     }
-    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        w_type,
-        pyre_object::mapdict::TerminatorKind::Dict,
-    );
+    let term = pyre_interpreter::objspace::std::mapdict::new_dict_terminator(w_type);
     unsafe {
         pyre_object::typeobject::w_type_set_terminator(w_type, term);
     }
@@ -16045,10 +16073,8 @@ fn unboxed_float_attr_store_and_read_share_the_longlong_array_descr() {
 fn walker_pin_plain_ever_mutated_records_quasiimmut_from_mutate_descr() {
     let _test_gil = crate::TestGilGuard::acquire();
     // `mapdict.py PlainAttribute._immutable_fields_` `ever_mutated?`.
-    let back = pyre_interpreter::objspace::std::mapdict::new_terminator(
-        pyre_object::PY_NULL,
-        pyre_object::mapdict::TerminatorKind::NoDict,
-    );
+    let back =
+        pyre_interpreter::objspace::std::mapdict::new_no_dict_terminator(pyre_object::PY_NULL);
     let map = unsafe {
         pyre_interpreter::objspace::std::mapdict::new_plain_attribute(
             pyre_object::unicodeobject::prebuilt_str_storage("x"),
@@ -19322,7 +19348,7 @@ fn append_journal_rollback_rewinds_length() {
     );
 
     // Rollback path: journal push + eager append (production order, see
-    // try_walker_orthodox_list_append), then a non-commit exit rewinds
+    // orthodox_list_append_commit), then a non-commit exit rewinds
     // the length. Spare-capacity in-place append leaves physical capacity
     // unchanged (`rlist.py`: a rolled-back append leaves `len(l.items)` grown
     // only when the append itself grew the backing).
@@ -28873,8 +28899,6 @@ fn dest_write_void_list_append_consume_applies_once_and_continues_at_next_pc() {
             value,
             value_pin: residual_call::owner_root_if_gc(value as usize),
             len_before,
-            promote_journal_before: 0,
-            dest: ListAppendCallDest::Void,
         },
     );
     let parent_body = SubJitCodeBody {
@@ -29040,8 +29064,6 @@ fn dest_write_list_append_decline_after_effect_ends_walk() {
             value,
             value_pin: residual_call::owner_root_if_gc(value as usize),
             len_before,
-            promote_journal_before: 0,
-            dest: ListAppendCallDest::Void,
         },
     );
     super::inline_call::arm_test_helper_unjournaled_then_abort(child_index, 0);
@@ -37401,7 +37423,7 @@ fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
         let slot_ok = meta
             .staticdata
             .with_jitdriver_sd(jd_index, |jd| {
-                jd.green_kind_counts() == (1, 2, 0) && jd.red_kind_counts() == (3, 0, 0)
+                jd.green_kind_counts() == (1, 2, 0) && jd.red_kind_counts() == (0, 2, 0)
             })
             .unwrap_or(false);
         if !slot_ok {
@@ -37427,24 +37449,22 @@ fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
         0x00,
         0x01, // green Refs: callable_greenkey=r0, greenkey=r1
         0x00, // green Floats
-        0x03,
-        0x01,
+        0x00, // red Ints
         0x02,
-        0x03, // red Ints: root_base=i1, pred_slot=i2, saved=i3
-        0x00, // red Refs
+        0x02,
+        0x03, // red Refs: w_iterable=r2, w_predicate=r3
         0x00, // red Floats
     ];
     let mut tc = fresh_trace_ctx();
     let _ = dummy_int_add_box(&mut tc);
     assert!(tc.num_ops() > 0);
     let reverse = tc.const_int(0);
-    let root_base = tc.const_int(4);
-    let pred_slot = tc.const_int(5);
-    let saved = tc.const_int(4);
     let callable_gk = tc.const_ref(0x1_0000);
     let iter_gk = tc.const_ref(0x2_0000);
-    let regs_i = RegisterBank::new([reverse, root_base, pred_slot, saved]);
-    let regs_r = RegisterBank::new([callable_gk, iter_gk]);
+    let w_iterable = tc.const_ref(0x3_0000);
+    let w_predicate = tc.const_ref(0x4_0000);
+    let regs_i = RegisterBank::new([reverse]);
+    let regs_r = RegisterBank::new([callable_gk, iter_gk, w_iterable, w_predicate]);
     let session = std::cell::RefCell::new(WalkSession::default());
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
@@ -40554,6 +40574,7 @@ fn own_frame_array_store_target_skips_foreign_generator_vable() {
         w_pycode,
         frame_box: box_a,
         merge_frame_box: OpRef::NONE,
+        binds_foriter: true,
     });
     let descr_pool: Vec<DescrRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -40628,6 +40649,7 @@ fn own_frame_array_store_target_skips_standard_caller_vable_during_generator_res
         w_pycode,
         frame_box: box_gen,
         merge_frame_box: box_merge,
+        binds_foriter: true,
     });
     let descr_pool: Vec<DescrRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -41887,6 +41909,23 @@ fn helper_reached_funccall_jitcodes_are_the_funccall_leaves() {
         helper_reached_funccall_body(RawDescrPool::Global, flat.index(), &flat_sub),
         Some(HelperReachedFunccallBody::FunccallFlatFromArgs)
     );
+
+    for (path, arg_classes) in [
+        ("pyre_interpreter::function::funccall_flat_1", "rrr"),
+        ("pyre_interpreter::function::funccall_flat_2", "rrrr"),
+    ] {
+        let words = crate::jitcode_runtime::pathed_jitcode(path)
+            .unwrap_or_else(|| panic!("{path} must be a discovered jitcode"));
+        assert!(words.try_body().is_some(), "{path} body must be assembled");
+        assert_eq!(words.calldescr().arg_classes, arg_classes);
+        assert_eq!(words.calldescr().result_type, 'r');
+        let sub = super::sub_jitcode_body_by_index(words.index())
+            .unwrap_or_else(|| panic!("{path} sub-body must assemble"));
+        assert_eq!(
+            helper_reached_funccall_body(RawDescrPool::Global, words.index(), &sub),
+            Some(HelperReachedFunccallBody::FunccallFlatWords)
+        );
+    }
 
     let get = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::baseobjspace::get_and_call_function",

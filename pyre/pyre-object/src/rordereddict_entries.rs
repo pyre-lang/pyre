@@ -212,7 +212,8 @@ macro_rules! entries_gc_type_id {
             $atomic.store(id, Ordering::Relaxed);
         }
 
-        #[majit_macros::dont_look_inside]
+        // Assigned once at startup, before any trace is recorded.
+        #[majit_macros::elidable_cannot_raise]
         pub fn $getter() -> u32 {
             $atomic.load(Ordering::Relaxed)
         }
@@ -280,6 +281,30 @@ entries_gc_type_id!(
     str_key_pyobject_entries_gc_type_id,
     crate::celldict::StrKey,
     crate::pyobject::PyObjectRef
+);
+entries_gc_type_id!(
+    IDENTITY_KEY_I64_ENTRIES_GC_TYPE_ID,
+    IDENTITY_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
+    set_identity_key_i64_entries_gc_type_id,
+    identity_key_i64_entries_gc_type_id,
+    crate::identitydict::IdentityKey,
+    i64
+);
+entries_gc_type_id!(
+    UNICODE_KEY_I64_ENTRIES_GC_TYPE_ID,
+    UNICODE_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
+    set_unicode_key_i64_entries_gc_type_id,
+    unicode_key_i64_entries_gc_type_id,
+    crate::dictmultiobject::UnicodeKey,
+    i64
+);
+entries_gc_type_id!(
+    BYTES_KEY_I64_ENTRIES_GC_TYPE_ID,
+    BYTES_KEY_I64_ENTRIES_GC_TYPE_ID_CELL,
+    set_bytes_key_i64_entries_gc_type_id,
+    bytes_key_i64_entries_gc_type_id,
+    crate::dictmultiobject::BytesKey,
+    i64
 );
 
 /// GC-reference offsets inside one [`Entry`], relative to the item start.
@@ -396,6 +421,19 @@ where
         (*entries).length = n;
     }
     entries
+}
+
+/// [`alloc_entries`] where the trace allocates: `_ll_malloc_entries` is
+/// `malloc(ENTRIES, n, zero=True)`, which `rewrite_op_malloc_varsize` turns
+/// into `new_array_clear`. `count` is positive; the empty array is null here.
+#[inline(never)]
+#[majit_macros::oopspec("newlist_clear(count)")]
+pub(crate) fn ll_malloc_entries<K, V>(count: i64) -> *mut GcEntries<K, V>
+where
+    (K, V): GcEntriesType,
+{
+    debug_assert!(count > 0);
+    alloc_entries::<K, V>(count as usize)
 }
 
 /// rgc.py `copy_struct_item` / `CopyStructEntry.specialize_call`:

@@ -20,14 +20,14 @@ use rustpython_compiler::ast::{
     self,
     token::{Token, TokenKind},
 };
+use rustpython_wtf8::Wtf8Buf;
 
 /// The literal `lexer.c` matches a comment against. A space stands for a run
 /// of spaces and tabs, so `#type:int` matches as well as `# type: int`.
 const PREFIX: &[u8] = b"# type: ";
 
 /// One classified comment: where it starts, the line it is on, and the text
-/// the tree publishes — the type for a `TYPE_COMMENT`, the tag for a
-/// `TYPE_IGNORE`.
+/// the tree publishes — the type for a `TYPE_COMMENT`.
 pub struct TypeComment {
     start: u32,
     /// Where `text` begins.  `lexer.c` starts the token past the prefix, so
@@ -41,18 +41,16 @@ pub struct TypeComment {
     pub text: String,
 }
 
-impl TypeComment {
-    /// One read back off an `_ast` object rather than out of a source, which
-    /// has no offset to carry.
-    pub fn new(lineno: u32, text: String) -> Self {
-        Self {
-            start: 0,
-            text_start: 0,
-            code_end: 0,
-            lineno,
-            text,
-        }
-    }
+/// The `tag` of a `TypeIgnore`: text, or the bytes a hand-built node holds.
+pub enum IgnoreTag {
+    Str(Wtf8Buf),
+    Bytes(Vec<u8>),
+}
+
+/// One `TypeIgnore` node: the fields the tree publishes.
+pub struct TypeIgnore {
+    pub lineno: i32,
+    pub tag: IgnoreTag,
 }
 
 /// Every `# type:` comment a parse found, split by what the lexer would call
@@ -64,7 +62,7 @@ impl TypeComment {
 pub struct TypeComments {
     comments: Vec<TypeComment>,
     attached: Vec<bool>,
-    pub ignores: Vec<TypeComment>,
+    pub ignores: Vec<TypeIgnore>,
     line_starts: Vec<u32>,
     /// The `def` whose header comment is followed by a second one before the
     /// body, as (that second comment's offset, the first body statement's).
@@ -154,12 +152,9 @@ pub fn collect(tokens: &[Token], source: &str) -> TypeComments {
             if alone {
                 tag.push('\n');
             }
-            out.ignores.push(TypeComment {
-                start: start as u32,
-                text_start: (start + at) as u32,
-                code_end,
-                lineno,
-                text: tag,
+            out.ignores.push(TypeIgnore {
+                lineno: lineno as i32,
+                tag: IgnoreTag::Str(Wtf8Buf::from_string(tag)),
             });
         } else {
             out.comments.push(TypeComment {

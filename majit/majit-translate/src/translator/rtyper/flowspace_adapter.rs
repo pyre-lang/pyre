@@ -3385,11 +3385,14 @@ fn enum_discriminant_getattr_ops(
     if !is_enum {
         return Ok(None);
     }
-    // `Some` is variant 1: the tag of a nullable list is `v is not None`
-    // (`rnone.py` `rtype_is_None`).
+    // `Some` is variant 1: the tag of a nullable list is
+    // `int(v is not None)` (`rnone.py` `rtype_is_None`, `rbool.py`
+    // `BoolRepr.rtype_int`). The read is an integer, and the switch on it
+    // has integer cases.
     if option_is_nullable_list(owner, call_registry) {
         let list = Hlvalue::Variable(Variable::new());
         let is_none = Hlvalue::Variable(Variable::new());
+        let is_some = Hlvalue::Variable(Variable::new());
         return Ok(Some(vec![
             cast_instance_op(base_hl, owner, list.clone())?,
             FlowspaceOp::new(
@@ -3403,8 +3406,9 @@ fn enum_discriminant_getattr_ops(
                     is_none,
                     Hlvalue::Constant(Constant::new(ConstValue::Bool(false))),
                 ],
-                result,
+                is_some.clone(),
             ),
+            FlowspaceOp::new("int", vec![is_some], result),
         ]));
     }
     // A generic core enum receiver (`option::Option`) intern's through
@@ -5968,6 +5972,14 @@ pub fn translate_op(
                             // path. The PRE-EXISTING-ADAPTATION is item `3b.` of
                             // this arm's Layer 3 resolution-order list.
                             host
+                        } else if let Some(entry) =
+                            crate::translator::rtyper::cutover::generic_external_entry(
+                                call_registry,
+                                &key,
+                                result_ty,
+                            )
+                        {
+                            entry.host_object.clone()
                         } else if let Some(entry) = call_registry.lookup_with_leaf_match(&key) {
                             // Fuzzy leaf-match is the last registry fallback.
                             // Exact registry entries and HOST_ENV
@@ -8523,11 +8535,8 @@ fn projected_owner_field_spelling(
     field: &crate::model::FieldDescriptor,
 ) -> Option<String> {
     let owner = field.owner_root.as_deref()?;
-    if let Some(index) = shaped_tuple_item_index(field) {
-        let inner = owner.strip_prefix("Tuple<")?.strip_suffix('>')?;
-        return crate::front::mir::split_top_level_type_args(inner)
-            .get(usize::try_from(index).ok()?)
-            .map(|item| item.to_string());
+    if shaped_tuple_item_index(field).is_some() {
+        return shaped_tuple_item_spelling(field);
     }
     let borrowed = call_registry.bookkeeper().struct_fields.borrow();
     crate::annotator::bookkeeper::projected_field_layout_spelling(
@@ -8561,6 +8570,11 @@ fn field_is_address_pair(
     call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
     field: &crate::model::FieldDescriptor,
 ) -> bool {
+    if shaped_tuple_item_spelling(field)
+        .is_some_and(|ty| crate::front::mir::spelling_pair_field_kind(&ty).is_some())
+    {
+        return true;
+    }
     projected_owner_field_spelling(call_registry, field)
         .is_some_and(|ty| crate::annotator::bookkeeper::address_pair_annotation(&ty).is_some())
 }
@@ -8621,6 +8635,19 @@ fn shaped_tuple_pair_len_item(
     item.name = field.name.strip_suffix(".len")?.to_string();
     shaped_tuple_item_index(&item)?;
     Some(item.with_vec_part(crate::model::VecFieldPart::FatLen))
+}
+
+/// Type spelling of the item a shaped-tuple `__pos_N` field names.
+fn shaped_tuple_item_spelling(field: &crate::model::FieldDescriptor) -> Option<String> {
+    let index = usize::try_from(shaped_tuple_item_index(field)?).ok()?;
+    let inner = field
+        .owner_root
+        .as_deref()?
+        .strip_prefix("Tuple<")?
+        .strip_suffix('>')?;
+    crate::front::mir::split_top_level_type_args(inner)
+        .get(index)
+        .map(|item| item.to_string())
 }
 
 /// `rlist.py` `ll_items`: the buffer and capacity parts of a Vec header are
@@ -8924,11 +8951,69 @@ pub fn function_graph_to_flowspace(
     call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
 ) -> Result<FlowspaceAdapterOutput, TyperError> {
     let _guard = frontier::enter();
-    let result = function_graph_to_flowspace_inner(legacy, call_registry);
+    let legacy = tuple_slice_items_as_fat_words(legacy);
+    let result = function_graph_to_flowspace_inner(&legacy, call_registry);
     match frontier::pending_error() {
         Some(first) => Err(first),
         None => result,
     }
+}
+
+/// `legacy` with every word of a tuple's slice item named as a part of that
+/// item. The front end names the two words of item `N` `__pos_N` and
+/// `__pos_N.len` (`front::mir::positional_shape_metadata`); item `N` of the
+/// `SomeTuple` is the `(data, length)` pair, so a word is a `FatData` /
+/// `FatLen` part of `__pos_N`, as for a `&[u8]` item.
+fn tuple_slice_items_as_fat_words(legacy: &FunctionGraph) -> std::borrow::Cow<'_, FunctionGraph> {
+    fn field_of(kind: &OpKind) -> Option<&crate::model::FieldDescriptor> {
+        match kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } => Some(field),
+            _ => None,
+        }
+    }
+    let needs_part = |op: &SpaceOperation| {
+        field_of(&op.kind).is_some_and(|field| tuple_slice_item_word(field).is_some())
+    };
+    if !legacy
+        .blocks
+        .iter()
+        .any(|block| block.operations.iter().any(needs_part))
+    {
+        return std::borrow::Cow::Borrowed(legacy);
+    }
+    let mut graph = legacy.clone();
+    for op in graph
+        .blocks
+        .iter_mut()
+        .flat_map(|block| block.operations.iter_mut())
+    {
+        if let OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } = &mut op.kind
+            && let Some((name, part)) = tuple_slice_item_word(field)
+        {
+            field.name = name;
+            field.vec_part = Some(part);
+        }
+    }
+    std::borrow::Cow::Owned(graph)
+}
+
+/// The item name and the part a word of a shaped tuple's slice item is, or
+/// `None` when `field` is not such a word or already names its part.
+fn tuple_slice_item_word(
+    field: &crate::model::FieldDescriptor,
+) -> Option<(String, crate::model::VecFieldPart)> {
+    use crate::model::VecFieldPart::{FatData, FatLen};
+
+    if field.vec_part.is_some() {
+        return None;
+    }
+    let (item, part) = match field.name.strip_suffix(".len") {
+        Some(item) => (item, FatLen),
+        None => (field.name.as_str(), FatData),
+    };
+    let item_field = crate::model::FieldDescriptor::new(item, field.owner_root.clone());
+    crate::front::mir::spelling_pair_field_kind(&shaped_tuple_item_spelling(&item_field)?)?;
+    Some((item.to_string(), part))
 }
 
 /// Translate one legacy graph, reporting the first wall it hits.
@@ -12282,7 +12367,7 @@ mod tests {
         let mut fields = crate::front::StructFieldRegistry::default();
         let wrapper_rows = vec![
             ("capacity".to_string(), "usize".to_string()),
-            ("items".to_string(), "[u64;0]".to_string()),
+            ("items".to_string(), "[i64;0]".to_string()),
         ];
         fields
             .fields
@@ -19826,6 +19911,7 @@ mod tests {
         for (registry, owner, name, first) in [
             (&fields, "CodeUnits", "units", "getattr"),
             (&tuples, "Tuple<u64,&[u32]>", "__pos_1", "getitem"),
+            (&tuples, "Tuple<u64,&[i64]>", "__pos_1", "getitem"),
         ] {
             for (part, ty, metadata) in [
                 (
@@ -19847,11 +19933,9 @@ mod tests {
 
     #[test]
     fn translate_op_tuple_item_slice_fat_data_is_getitem() {
-        // FatData of a shaped-tuple `&[i64]` item is the list itself
-        // (`rtuple.py` `rtype_getitem`), not word 0 of that list.
-        // `&[i64]` is not `field_spelling_is_dyn_fat` (`is_shared_u8_slice_spelling`
-        // is only `&[u8]`).
-        let owner = "Tuple<u64,&[i64]>";
+        // FatData of a shaped-tuple slice of object pointers is the list
+        // itself (`rtuple.py` `rtype_getitem`), not word 0 of that list.
+        let owner = "Tuple<u64,&[PyObjectRef]>";
         let field = crate::model::FieldDescriptor::new("__pos_1", Some(owner.into()))
             .with_vec_part(crate::model::VecFieldPart::FatData);
         let registry = call_registry_with_live_struct_fields();
@@ -19872,9 +19956,9 @@ mod tests {
 
     #[test]
     fn translate_op_tuple_item_slice_fat_len_is_getitem_then_len() {
-        // FatLen of a non-dyn tuple item is `len` of the selected list
+        // FatLen of that item is `len` of the selected list
         // (`ListRepr.rtype_len`), after `getitem(t, N)`.
-        let owner = "Tuple<u64,&[i64]>";
+        let owner = "Tuple<u64,&[PyObjectRef]>";
         let field = crate::model::FieldDescriptor::new("__pos_1", Some(owner.into()))
             .with_vec_part(crate::model::VecFieldPart::FatLen);
         let registry = call_registry_with_live_struct_fields();
@@ -19900,7 +19984,8 @@ mod tests {
     fn translate_op_tuple_item_pair_len_row_reads_the_item() {
         let registry = call_registry_with_live_struct_fields();
         for (owner, second) in [
-            ("Tuple<usize,&[usize]>", "len"),
+            ("Tuple<usize,&[PyObjectRef]>", "len"),
+            ("Tuple<usize,&[usize]>", "getitem"),
             ("Tuple<u64,&[u32]>", "getitem"),
         ] {
             let field = crate::model::FieldDescriptor::new("__pos_1.len", Some(owner.into()));
@@ -21668,11 +21753,22 @@ mod tests {
     fn function_graph_to_flowspace_nests_a_window_item_in_its_tuple() {
         use crate::model::VecFieldPart::{FatData, FatLen};
 
-        for owner in ["Tuple<&[u8],i64>", "Tuple<Option<&[u8]>,i64>"] {
+        // A `&[u8]` item arrives as parts of the field, a slice of words as
+        // two fields.
+        for (owner, item_is_parts) in [
+            ("Tuple<&[u8],i64>", true),
+            ("Tuple<Option<&[u8]>,i64>", true),
+            ("Tuple<[usize],i64>", false),
+        ] {
             let mut graph = LegacyGraph::new("window_item_tuple");
             let vars = mint_vars(&mut graph, 7);
             let pos = |index: usize| {
                 crate::model::FieldDescriptor::new(format!("__pos_{index}"), Some(owner.into()))
+            };
+            let item_word = |part| match part {
+                _ if item_is_parts => pos(0).with_vec_part(part),
+                FatLen => crate::model::FieldDescriptor::new("__pos_0.len", Some(owner.into())),
+                _ => pos(0),
             };
             let write = |field, value: usize| SpaceOperation {
                 result: None,
@@ -21695,14 +21791,14 @@ mod tests {
                             result_ty: ValueType::Ref(Some(owner.into())),
                         },
                     },
-                    write(pos(0).with_vec_part(FatData), 1),
-                    write(pos(0).with_vec_part(FatLen), 2),
+                    write(item_word(FatData), 1),
+                    write(item_word(FatLen), 2),
                     write(pos(1), 3),
                     SpaceOperation {
                         result: Some(vars[5].clone()),
                         kind: OpKind::FieldRead {
                             base: vars[4].clone(),
-                            field: pos(0).with_vec_part(FatLen),
+                            field: item_word(FatLen),
                             ty: ValueType::Int,
                             pure: false,
                         },
@@ -24298,6 +24394,48 @@ mod tests {
             ConstValue::HostObject(host) => host,
             other => panic!("expected HostObject, got {other:?}"),
         }
+    }
+
+    /// `InstanceRepr.convert_const` gets the instance of the class that the
+    /// constructor makes, and the codewriter the same instance.
+    #[test]
+    fn a_prebuilt_variant_is_an_instance_of_its_class() {
+        let registry = empty_call_registry();
+        let key = PrebuiltGlobalKey {
+            crate_name: "clock".to_string(),
+            def_id: 3,
+        };
+        let value = PrebuiltConst::Variant {
+            enum_root: "option::Option<i32>".into(),
+            variant: "Some".into(),
+            tag: 1,
+            fields: vec![("__pos_0".into(), PrebuiltConst::Int(6))],
+        };
+        let op = const_prebuilt_op(key, value);
+        let constant =
+            hlvalue_const(legacy_const_define_hlvalue(&op, Some(&registry)).expect("materializes"));
+        let ConstValue::HostObject(instance) = &constant.value else {
+            panic!("an instance, got {constant:?}");
+        };
+        let class = registry
+            .bookkeeper()
+            .intern_enum_variant_host("option::Option<i32>", "Some");
+        assert_eq!(instance.instance_class(), Some(&class));
+        assert_eq!(class.class_get("__discriminant"), Some(ConstValue::Int(1)));
+        assert_eq!(instance.instance_get("__pos_0"), Ok(ConstValue::Int(6)));
+        assert!(
+            crate::translator::rtyper::unit_variant_fold::unit_variant_const_from_host(instance)
+                .is_none(),
+            "the payload is part of the constant"
+        );
+        let mut graph = crate::model::FunctionGraph::new("reads_clock");
+        let entry = graph.startblock;
+        graph.block_mut(entry).operations.push(op);
+        registry.bind_prebuilt_variants(&mut graph).unwrap();
+        assert!(matches!(
+            &graph.block(entry).operations[0].kind,
+            OpKind::ConstRef(bound) if bound == instance
+        ));
     }
 
     #[test]

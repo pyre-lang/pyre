@@ -280,7 +280,7 @@ pub mod test_hooks {
         false
     }
 
-    /// MiniMark collect-on-alloc harness shared by pack_varargs, dict
+    /// MiniMark collect-on-alloc harness shared by `parse_into_scope`, dict
     /// `init_or_update`, and itertools `count` tests. One process-wide
     /// `Once` registers the extra root walker; the `thread_local!` flag
     /// stays test-only.
@@ -1534,39 +1534,28 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
         subclass_range_alias(211, &crate::module::_io::TEXTIOWRAPPER_USER_TYPE),
         subclass_range_alias(212, typed::<crate::module::_io::W_FileIO>()),
         subclass_range_alias(213, &crate::module::_io::FILEIO_USER_TYPE),
-        // `_sre.SRE_Template` is the last unconditional interpreter class
-        // after the `_getusercls` layouts (158-217) and `W_AbstractProxy`
-        // (tid 218, aliased in the object crate). Posix and the Windows
-        // console follow it.
+        // `_sre.SRE_Template` follows the `_getusercls` layouts (158-217) and
+        // `W_AbstractProxy` (tid 218, aliased in the object crate). The object
+        // crate's Layout (220), posix and the Windows console follow it.
         subclass_range_alias(219, typed::<pyre_object::interp_sre::W_SRE_Template>()),
-        // Native-only posix aliases 220 and 221 preserve `build_gc`'s rclass
+        // Native-only posix aliases 221 and 222 preserve `build_gc`'s rclass
         // registration order after `_sre.SRE_Template`.
         // `scandir` has no seam on wasm32, so neither type exists there.
         #[cfg(not(target_arch = "wasm32"))]
-        subclass_range_alias(220, typed::<crate::module::posix::W_DirEntry>()),
+        subclass_range_alias(221, typed::<crate::module::posix::W_DirEntry>()),
         #[cfg(not(target_arch = "wasm32"))]
-        subclass_range_alias(221, typed::<crate::module::posix::W_ScandirIterator>()),
+        subclass_range_alias(222, typed::<crate::module::posix::W_ScandirIterator>()),
         // PEP 528's raw console stream closes the interpreter's classes on
         // Windows.  It is subclassable and therefore participates in the same
         // rclass hierarchy as every typed IO base.
         #[cfg(all(windows, feature = "host_env", not(feature = "sandbox")))]
-        subclass_range_alias(222, typed::<crate::module::_io::W_WinConsoleIO>()),
+        subclass_range_alias(223, typed::<crate::module::_io::W_WinConsoleIO>()),
         #[cfg(all(windows, feature = "host_env", not(feature = "sandbox")))]
-        subclass_range_alias(223, &crate::module::_io::WINCONSOLEIO_USER_TYPE),
+        subclass_range_alias(224, &crate::module::_io::WINCONSOLEIO_USER_TYPE),
         // Registered after every platform-gated interpreter class.
-        // `build_gc`: W_AbstractProxy is tid 218, SRE_Template is tid 219,
-        // then posix 220/221, then WinConsoleIO 222 and its user layout 223,
+        // `build_gc`: W_AbstractProxy is tid 218, SRE_Template 219, Layout 220,
+        // then posix 221/222, then WinConsoleIO 223 and its user layout 224,
         // then InstanceMethod.
-        subclass_range_alias(
-            if cfg!(target_arch = "wasm32") {
-                220
-            } else if WINDOWS_CONSOLE_IO {
-                224
-            } else {
-                222
-            },
-            typed::<pyre_object::instancemethod::InstanceMethod>(),
-        ),
         subclass_range_alias(
             if cfg!(target_arch = "wasm32") {
                 221
@@ -1575,7 +1564,7 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
             } else {
                 223
             },
-            typed::<pyre_object::W_SentinelObject>(),
+            typed::<pyre_object::instancemethod::InstanceMethod>(),
         ),
         subclass_range_alias(
             if cfg!(target_arch = "wasm32") {
@@ -1585,6 +1574,16 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
             } else {
                 224
             },
+            typed::<pyre_object::W_SentinelObject>(),
+        ),
+        subclass_range_alias(
+            if cfg!(target_arch = "wasm32") {
+                223
+            } else if WINDOWS_CONSOLE_IO {
+                227
+            } else {
+                225
+            },
             typed::<pyre_object::W_LazyImportObject>(),
         ),
         // `iterobject.py W_FastUnicodeIterObject` — appended after
@@ -1592,21 +1591,21 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
         // shares the payload the way the six dict view iterators share tid 109.
         subclass_range_alias(
             if cfg!(target_arch = "wasm32") {
-                223
+                224
             } else if WINDOWS_CONSOLE_IO {
-                227
+                228
             } else {
-                225
+                226
             },
             typed::<pyre_object::W_FastUnicodeIterObject>(),
         ),
         subclass_range_alias(
             if cfg!(target_arch = "wasm32") {
-                223
+                224
             } else if WINDOWS_CONSOLE_IO {
-                227
+                228
             } else {
-                225
+                226
             },
             &pyre_object::iterobject::STR_ASCII_ITER_TYPE,
         ),
@@ -1614,23 +1613,13 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
         // `bytearray_iterator` shares the payload.
         subclass_range_alias(
             if cfg!(target_arch = "wasm32") {
-                224
+                225
             } else if WINDOWS_CONSOLE_IO {
-                228
+                229
             } else {
-                226
+                227
             },
             typed::<crate::objspace::std::iterobject::W_StringIterObject>(),
-        ),
-        subclass_range_alias(
-            if cfg!(target_arch = "wasm32") {
-                224
-            } else if WINDOWS_CONSOLE_IO {
-                228
-            } else {
-                226
-            },
-            &crate::objspace::std::iterobject::BYTEARRAY_ITER_TYPE,
         ),
         subclass_range_alias(
             if cfg!(target_arch = "wasm32") {
@@ -1640,7 +1629,7 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
             } else {
                 227
             },
-            &pyre_object::dictmultiobject::DICT_KEYS_TYPE,
+            &crate::objspace::std::iterobject::BYTEARRAY_ITER_TYPE,
         ),
         subclass_range_alias(
             if cfg!(target_arch = "wasm32") {
@@ -1650,7 +1639,7 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
             } else {
                 228
             },
-            &pyre_object::dictmultiobject::DICT_VALUES_TYPE,
+            &pyre_object::dictmultiobject::DICT_KEYS_TYPE,
         ),
         subclass_range_alias(
             if cfg!(target_arch = "wasm32") {
@@ -1660,7 +1649,7 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
             } else {
                 229
             },
-            &pyre_object::dictmultiobject::DICT_ITEMS_TYPE,
+            &pyre_object::dictmultiobject::DICT_VALUES_TYPE,
         ),
         subclass_range_alias(
             if cfg!(target_arch = "wasm32") {
@@ -1670,7 +1659,7 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
             } else {
                 230
             },
-            typed::<crate::module::__pypy__::interp_identitydict::W_IdentityDict>(),
+            &pyre_object::dictmultiobject::DICT_ITEMS_TYPE,
         ),
         subclass_range_alias(
             if cfg!(target_arch = "wasm32") {
@@ -1679,6 +1668,16 @@ pub fn all_subclass_range_aliases() -> Vec<pyre_object::pyobject::SubclassRangeA
                 233
             } else {
                 231
+            },
+            typed::<crate::module::__pypy__::interp_identitydict::W_IdentityDict>(),
+        ),
+        subclass_range_alias(
+            if cfg!(target_arch = "wasm32") {
+                230
+            } else if WINDOWS_CONSOLE_IO {
+                234
+            } else {
+                232
             },
             &crate::module::__pypy__::interp_identitydict::IDENTITYDICT_USER_TYPE,
         ),
@@ -1724,11 +1723,11 @@ const WINDOWS_CONSOLE_IO: bool = cfg!(all(windows, feature = "host_env", not(fea
 /// not depend on which modules are linked; the module classes follow in the
 /// order [`module_gc_types`] lists them.
 pub const MODULE_FIRST_TYPE_ID: u32 = if cfg!(target_arch = "wasm32") {
-    231
+    232
 } else if WINDOWS_CONSOLE_IO {
-    235
+    236
 } else {
-    233
+    234
 };
 
 /// The GC classes of builtin modules, in `build_gc` order: those of this
@@ -1791,11 +1790,11 @@ pub fn active_subclass_range_hierarchy() -> Vec<(u32, Option<u32>)> {
     let mut active = core.to_vec();
     // Registered after the platform tail, before the module classes.
     let instancemethod_id = if cfg!(target_arch = "wasm32") {
-        220
+        221
     } else if WINDOWS_CONSOLE_IO {
-        224
+        225
     } else {
-        222
+        223
     };
     active.push((instancemethod_id, Some(0)));
     // PEP 661 `sentinel` / PEP 810 `lazy_import` — after `instancemethod`

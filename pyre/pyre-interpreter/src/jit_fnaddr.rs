@@ -914,45 +914,6 @@ pub(crate) extern "C" fn getdictvalue_native_word(obj: i64, name: i64) -> i64 {
         .unwrap_or(pyre_object::PY_NULL) as usize as i64
 }
 
-/// Word-ABI residual for `user_function_too_many_error`: `args` is one
-/// length-prefixed object array word.
-#[inline(never)]
-extern "C" fn user_function_too_many_error_word(
-    callable: i64,
-    code: i64,
-    args: i64,
-    methodcall: i64,
-) -> i64 {
-    majit_ir::icf_identity!("jit_fnaddr::user_function_too_many_error_word");
-    crate::call::user_function_too_many_error(
-        callable as usize as pyre_object::PyObjectRef,
-        unsafe { &*(code as usize as *const crate::CodeObject) },
-        unsafe { majit_ir::helper_fnaddr::object_gcarray_slice(args) },
-        methodcall != 0,
-    )
-    .as_raw() as usize as i64
-}
-
-/// Word-ABI residual for `user_function_missing_error`.
-#[inline(never)]
-extern "C" fn user_function_missing_error_word(
-    callable: i64,
-    code: i64,
-    params: i64,
-    args: i64,
-) -> i64 {
-    majit_ir::icf_identity!("jit_fnaddr::user_function_missing_error_word");
-    unsafe {
-        crate::call::user_function_missing_error(
-            callable as usize as pyre_object::PyObjectRef,
-            &*(code as usize as *const crate::CodeObject),
-            params as usize as *mut pyre_object::FixedObjectArray,
-            args as usize as *mut pyre_object::FixedObjectArray,
-        )
-    }
-    .as_raw() as usize as i64
-}
-
 /// Word-ABI residual for `finditem_str_named`;
 /// `llmodel.py bh_call_r` passes the `&str` as one rstr STR word.
 #[inline(never)]
@@ -5316,6 +5277,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::objspace::std::mapdict::_obj_getdict",
         crate::objspace::std::mapdict::_obj_getdict,
     );
+    p1!(
+        &mut entries,
+        "pyre_interpreter::objspace::std::mapdict::new_instance_dict",
+        crate::objspace::std::mapdict::new_instance_dict,
+    );
     // `compute_mro` deliberately remains unpublished: its multiword
     // `Vec<PyObjectRef>` return has no one-word residual-call ABI.
     // `compute_default_mro` deliberately remains unpublished for the same
@@ -5468,7 +5434,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     // `dont_look_inside` type/descriptor dispatcher. Slice + `PyResult`
     // are the same word shape as `call_builtin_code_positional_jit_abi`.
-    cpa5!(
+    cpa4!(
         &mut entries,
         "pyre_interpreter::call::call_non_function_callable_with_mode",
         "pyre_interpreter::call_non_function_callable_with_mode",
@@ -5942,17 +5908,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "executioncontext::vref_referent",
         crate::executioncontext::vref_referent_jit_abi,
     );
-    cpa2!(
-        &mut entries,
-        "pyre_interpreter::executioncontext::pin_frame_across_topframeref_barrier",
-        "pyre_interpreter::pin_frame_across_topframeref_barrier",
-        crate::executioncontext::pin_frame_across_topframeref_barrier_jit_abi,
-    );
-    cp2!(
-        &mut entries,
-        "executioncontext::pin_frame_across_topframeref_barrier",
-        crate::executioncontext::pin_frame_across_topframeref_barrier_jit_abi,
-    );
     // `rgc.FinalizerQueue.register_finalizer` is `@jit.dont_look_inside`
     // too; the same publication makes its residual call real.
     pa1!(
@@ -5965,11 +5920,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         &mut entries,
         "pyre_interpreter::call::bump_frame_entry_count",
         crate::call::bump_frame_entry_count,
-    );
-    p1!(
-        &mut entries,
-        "pyre_interpreter::call::eval_current_frame_raw",
-        crate::call::eval_current_frame_raw,
     );
     // Generator completion residualizes `PyFrame::clear_references`. The
     // symbolic path the codewriter records is the impl-method key; the
@@ -8476,6 +8426,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::operation_error_match_stop_iteration_mro",
         crate::baseobjspace::operation_error_match_stop_iteration_mro_jit_abi,
     );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::operation_error_match_stop_async_iteration_mro",
+        "pyre_interpreter::operation_error_match_stop_async_iteration_mro",
+        crate::baseobjspace::operation_error_match_stop_async_iteration_mro_jit_abi,
+    );
     // `W_Zip.next_w` first/second StopIteration arms. Remaining-body of
     // `zip_two_tuple_next` still `inline_call`s these after the kind
     // `goto_if_not_int_eq`; a symbolic hash interprets the whole body
@@ -9228,6 +9184,15 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "argument::setitem_kwargs_dict",
         crate::argument::setitem_kwargs_dict,
     );
+    // `kwargsdict.py _setitem_correct_indirection` look_inside_iff trampoline.
+    // Orig adapter is auto-published; the trampoline is not
+    // (`emit_helper_call_target_fn` `register_fnaddr=false`).
+    cpa3!(
+        &mut entries,
+        "pyre_interpreter::argument::setitem_kwargs_dict_trampoline",
+        "argument::setitem_kwargs_dict_trampoline",
+        crate::argument::__majit_call_target_setitem_kwargs_dict_trampoline,
+    );
     pa3!(
         &mut entries,
         "pyre_interpreter::argument::setitem_kwargs_dict_general",
@@ -9295,20 +9260,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::module::sys::vm::exc_info_direct",
         "module::sys::vm::exc_info_direct",
         crate::module::sys::vm::exc_info_direct,
-    );
-    // The error arms of `fill_user_function_args`. The blackhole finishes a
-    // frame of that body only when every call in it has an address.
-    cpa4!(
-        &mut entries,
-        "pyre_interpreter::call::user_function_too_many_error",
-        "call::user_function_too_many_error",
-        user_function_too_many_error_word,
-    );
-    cpa4!(
-        &mut entries,
-        "pyre_interpreter::call::user_function_missing_error",
-        "call::user_function_missing_error",
-        user_function_missing_error_word,
     );
     // `ExecutionContext._get_topmost_exception` is the loop-bearing cold arm
     // of `ExecutionContext.sys_exc_info` (`pypy/interpreter/executioncontext.py`).
@@ -9381,24 +9332,26 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::call::clear_call_error",
         crate::call::clear_call_error,
     );
-    // `#[dont_look_inside]` execution-context thread-local read, a twin of
-    // the call-error slot accessors above. front::mir const-folds the
-    // `ThreadLocal` global to None, so its body has no extractable graph and
-    // the call stays a residual read via the registered fnaddr.
+    // `#[loop_invariant]` execution-context thread-local read
+    // (`threadlocals.py` `ThreadLocalReference(..., loop_invariant=True)`;
+    // `jtransform.py rewrite_op_threadlocalref_get` → `EF_LOOPINVARIANT`).
+    // front::mir const-folds the `ThreadLocal` global to None, so its body
+    // has no extractable graph and the call stays a residual read via the
+    // registered fnaddr.
     p0!(
         &mut entries,
         "pyre_interpreter::call::take_last_exec_ctx",
         crate::call::take_last_exec_ctx,
     );
-    // `dont_look_inside` Python-frame half of `rstack.py stack_check`.
-    // Unique look-inside leftover of `enter_recursive_frame` is `r>i`
-    // (`RecursionDepthGuard` is one usize); `release_recursive_frame`
-    // is Drop of the native RAII guard. The traced `execute_frame` arm
-    // leftover-calls the word-returning seam (`recursion_saved_depth`
-    // `>i`, `recursion_accounted_activation` `>r`, `charge_recursive_frame`,
-    // `restore_recursive_frame`) so the displaced claim lives in an r
-    // register. Native `frame as usize` stays out of jitcode so
-    // `blackhole.py bhimpl_cast_ptr_to_int` never sees a heap GCREF.
+    // `enter_recursive_frame` / `enter_native_dispatch` /
+    // `release_recursive_frame` stay residual (`rstack.py stack_check` /
+    // RAII guard). The four field helpers of the `ExecutionContext` are
+    // seen by the tracer; their addresses stay published for a caller that
+    // declines to look inside. Native `frame as usize` stays out of
+    // `enter_recursive_frame` so `blackhole.py bhimpl_cast_ptr_to_int`
+    // never sees a heap GCREF. `detached_recursion_depth` /
+    // `detached_accounted_activation` / `detached_recursion_state_set`
+    // are the pre-context fallback and stay residual.
     pa1!(
         &mut entries,
         "call::enter_recursive_frame",
@@ -9441,6 +9394,24 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::call::restore_recursive_frame",
         crate::call::restore_recursive_frame,
     );
+    pa0!(
+        &mut entries,
+        "call::detached_recursion_depth",
+        "pyre_interpreter::call::detached_recursion_depth",
+        crate::call::detached_recursion_depth,
+    );
+    pa0!(
+        &mut entries,
+        "call::detached_accounted_activation",
+        "pyre_interpreter::call::detached_accounted_activation",
+        crate::call::detached_accounted_activation,
+    );
+    pa2!(
+        &mut entries,
+        "call::detached_recursion_state_set",
+        "pyre_interpreter::call::detached_recursion_state_set",
+        crate::call::detached_recursion_state_set,
+    );
     // `take_pending_hash_error` deliberately remains unpublished: it returns
     // an error as a value, so routing it through `BH_LAST_EXC_VALUE` would
     // convert the returned value into a raise.
@@ -9455,11 +9426,10 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::module::_weakref::interp__weakref::callable_proxy_type,
     );
 
-    // Stack-overflow / JIT-pending-exception bookkeeping accessors, all
-    // `#[dont_look_inside]` (PYRE_STACKTOOBIG static / TL_JIT_PENDING_EXCEPTION
-    // thread-local reads with no extractable graph).  The slowpath is
-    // already a C-ABI residual the backend calls directly; the wrappers
-    // become residual Calls.
+    // Stack-overflow bookkeeping accessors, all `#[dont_look_inside]`
+    // (PYRE_STACKTOOBIG static reads with no extractable graph).  The
+    // slowpath is already a C-ABI residual the backend calls directly;
+    // the wrappers become residual Calls.
     cp1!(
         &mut entries,
         "pyre_interpreter::stack_check::pyre_stack_too_big_slowpath",
@@ -9469,11 +9439,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         &mut entries,
         "pyre_interpreter::stack_check::stack_check",
         crate::stack_check::stack_check_jit_abi,
-    );
-    cp0!(
-        &mut entries,
-        "pyre_interpreter::stack_check::drain_jit_pending_exception",
-        crate::stack_check::drain_jit_pending_exception_jit_abi,
     );
     // `ncells` / `npure_cellvars` take a `CodeObject` and carry
     // `#[elidable_cannot_raise]`.  `call.rs:has_cannot_raise_assertion`
@@ -9564,20 +9529,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::w_code_get_ptr",
         crate::pycode::w_code_get_ptr,
     );
-    // Portal residual-calls these (no extracted jitcode). i64 return is
-    // one word so interpret can take the handler pc and enter `except`.
-    pa2!(
-        &mut entries,
-        "pyre_interpreter::eval::handle_exception",
-        "pyre_interpreter::handle_exception",
-        crate::eval::handle_exception,
-    );
-    pa3!(
-        &mut entries,
-        "pyre_interpreter::eval::dispatch_exception_handler",
-        "pyre_interpreter::dispatch_exception_handler",
-        crate::eval::dispatch_exception_handler,
-    );
+    // Residual of the portal's `except` matching; it has no extracted jitcode.
     pa1!(
         &mut entries,
         "pyre_interpreter::eval::is_valid_check_exc_match_class",
@@ -10687,11 +10639,37 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
             "interp_array::ARRAY_USER_TYPE",
             interp_array::ARRAY_USER_TYPE
         ),
+        pytype_addr!("weakref::WEAKREF_LAYOUT_TYPE", weakref::WEAKREF_LAYOUT_TYPE),
         pytype_addr!(
             "weakref::WEAKREF_LAYOUT_USER_TYPE",
             weakref::WEAKREF_LAYOUT_USER_TYPE
         ),
         pytype_addr!("mapdict::MAPDICT_OBJECT_TYPE", mapdict::MAPDICT_OBJECT_TYPE),
+        pytype_addr!(
+            "mapdict::ABSTRACT_ATTRIBUTE_CLASS",
+            mapdict::ABSTRACT_ATTRIBUTE_CLASS
+        ),
+        pytype_addr!("mapdict::TERMINATOR_CLASS", mapdict::TERMINATOR_CLASS),
+        pytype_addr!(
+            "mapdict::DICT_TERMINATOR_CLASS",
+            mapdict::DICT_TERMINATOR_CLASS
+        ),
+        pytype_addr!(
+            "mapdict::NO_DICT_TERMINATOR_CLASS",
+            mapdict::NO_DICT_TERMINATOR_CLASS
+        ),
+        pytype_addr!(
+            "mapdict::DEVOLVED_DICT_TERMINATOR_CLASS",
+            mapdict::DEVOLVED_DICT_TERMINATOR_CLASS
+        ),
+        pytype_addr!(
+            "mapdict::PLAIN_ATTRIBUTE_CLASS",
+            mapdict::PLAIN_ATTRIBUTE_CLASS
+        ),
+        pytype_addr!(
+            "mapdict::UNBOXED_PLAIN_ATTRIBUTE_CLASS",
+            mapdict::UNBOXED_PLAIN_ATTRIBUTE_CLASS
+        ),
         pytype_addr!(
             "celldict::OBJECT_MUTABLE_CELL_TYPE",
             celldict::OBJECT_MUTABLE_CELL_TYPE
@@ -10705,6 +10683,7 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
             celldict::INT_MUTABLE_CELL_TYPE
         ),
         pytype_addr!("celldict::VERSION_TAG_TYPE", celldict::VERSION_TAG_TYPE),
+        pytype_addr!("typeobject::LAYOUT_TYPE", typeobject::LAYOUT_TYPE),
         pytype_addr!(
             "dictmultiobject::MODULE_DICT_TYPE",
             dictmultiobject::MODULE_DICT_TYPE
@@ -11700,6 +11679,18 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
             pyre_object::dictmultiobject::UNICODE_DICT_STORAGE_SIZE as i64,
         ),
         (
+            "dictmultiobject::IDENTITY_MEMO_STORAGE_SIZE",
+            pyre_object::dictmultiobject::IDENTITY_MEMO_STORAGE_SIZE as i64,
+        ),
+        (
+            "dictmultiobject::UNICODE_MEMO_STORAGE_SIZE",
+            pyre_object::dictmultiobject::UNICODE_MEMO_STORAGE_SIZE as i64,
+        ),
+        (
+            "dictmultiobject::BYTES_MEMO_STORAGE_SIZE",
+            pyre_object::dictmultiobject::BYTES_MEMO_STORAGE_SIZE as i64,
+        ),
+        (
             "identitydict::IDENTITY_DICT_STORAGE_SIZE",
             pyre_object::identitydict::IDENTITY_DICT_STORAGE_SIZE as i64,
         ),
@@ -11722,6 +11713,18 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
         (
             "dictmultiobject::UNICODE_DICT_STORAGE_ALIGN",
             pyre_object::dictmultiobject::UNICODE_DICT_STORAGE_ALIGN as i64,
+        ),
+        (
+            "dictmultiobject::IDENTITY_MEMO_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::IDENTITY_MEMO_STORAGE_ALIGN as i64,
+        ),
+        (
+            "dictmultiobject::UNICODE_MEMO_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::UNICODE_MEMO_STORAGE_ALIGN as i64,
+        ),
+        (
+            "dictmultiobject::BYTES_MEMO_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::BYTES_MEMO_STORAGE_ALIGN as i64,
         ),
         (
             "identitydict::IDENTITY_DICT_STORAGE_ALIGN",
@@ -13922,6 +13925,11 @@ mod tests {
                 crate::argument::setitem_kwargs_dict as *const () as usize as i64,
             ),
             (
+                "pyre_interpreter::argument::setitem_kwargs_dict_trampoline",
+                crate::argument::__majit_call_target_setitem_kwargs_dict_trampoline as *const ()
+                    as usize as i64,
+            ),
+            (
                 "pyre_interpreter::argument::setitem_kwargs_dict_general",
                 crate::argument::setitem_kwargs_dict_general_jit_abi as *const () as usize as i64,
             ),
@@ -13967,6 +13975,8 @@ mod tests {
             let path = format!("pyre_interpreter::argument::{leaf}");
             assert!(bindings.contains_key(path.as_str()), "missing {path}");
         }
+        let path = "pyre_interpreter::call::funcrun_binding_error";
+        assert!(bindings.contains_key(path), "missing {path}");
     }
 
     #[test]
@@ -14385,12 +14395,15 @@ mod tests {
         }
     }
 
-    /// Each residual callee binds the native function under its
-    /// crate-relative and its full path.
+    /// Each published callee binds the native function under its
+    /// crate-relative and its full path. The four field helpers stay
+    /// published for a caller that declines to look inside. The three
+    /// detached helpers are the pre-context fallback and stay residual.
     #[test]
     fn frame_residuals_bind_the_native_function() {
         use crate::call::{
-            charge_recursive_frame, enter_native_dispatch, enter_recursive_frame,
+            charge_recursive_frame, detached_accounted_activation, detached_recursion_depth,
+            detached_recursion_state_set, enter_native_dispatch, enter_recursive_frame,
             recursion_accounted_activation, recursion_saved_depth, release_recursive_frame,
             restore_recursive_frame,
         };
@@ -14425,6 +14438,18 @@ mod tests {
             (
                 "call::restore_recursive_frame",
                 restore_recursive_frame as *const (),
+            ),
+            (
+                "call::detached_recursion_depth",
+                detached_recursion_depth as *const (),
+            ),
+            (
+                "call::detached_accounted_activation",
+                detached_accounted_activation as *const (),
+            ),
+            (
+                "call::detached_recursion_state_set",
+                detached_recursion_state_set as *const (),
             ),
         ] {
             let target = target as usize as i64;
@@ -14690,8 +14715,8 @@ mod tests {
             (
                 "fieldless-call",
                 "pyre_interpreter::call::call_non_function_callable_with_mode",
-                5,
-                "call_non_function_callable_with_mode must be registered at arity 5",
+                4,
+                "call_non_function_callable_with_mode must be registered at arity 4",
             ),
             // getattr_miss takes a name (arity 2); builtin_code_call is words only.
             (
@@ -14766,17 +14791,13 @@ mod tests {
         );
     }
 
-    /// The driver tracer enters `getattr_impl`, `fill_user_function_args`,
-    /// `funccall_valuestack` and the code name getters only while each cold
-    /// call in them has an address.
+    /// The driver tracer enters `getattr_impl`, `funccall_valuestack` and the
+    /// code name getters only while each cold call in them has an address.
     #[test]
     fn cold_callees_of_entered_bodies_are_published() {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
         for path in [
-            "pyre_interpreter::baseobjspace::invoke_instance_getattr_hook",
             "pyre_interpreter::baseobjspace::getattr_miss_error",
-            "pyre_interpreter::call::user_function_too_many_error",
-            "pyre_interpreter::call::user_function_missing_error",
             "pyre_interpreter::module::sys::vm::exc_info_direct",
             "pyre_interpreter::pycode::newtext_code_name",
             "pyre_interpreter::pycode::newtext_code_qualname",
@@ -15784,6 +15805,17 @@ mod tests {
             bindings["pyre_interpreter::operation_error_match_stop_iteration_mro"],
             match_mro
         );
+        let match_async_mro: extern "C" fn(i64) -> i64 =
+            crate::baseobjspace::operation_error_match_stop_async_iteration_mro_jit_abi;
+        let match_async_mro = match_async_mro as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::baseobjspace::operation_error_match_stop_async_iteration_mro"],
+            match_async_mro
+        );
+        assert_eq!(
+            bindings["pyre_interpreter::operation_error_match_stop_async_iteration_mro"],
+            match_async_mro
+        );
         let first_stopped: extern "C" fn(i64, i64) -> i64 =
             crate::baseobjspace::zip_two_tuple_first_stopped_jit_abi;
         let first_stopped = first_stopped as *const () as usize as i64;
@@ -16524,6 +16556,13 @@ mod tests {
             let pending = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get());
             assert_eq!(pending, 0);
             word
+        }
+
+        /// `getattr_impl` enters this body; a frame that cannot enter it
+        /// calls it by its generated address.
+        #[test]
+        fn instance_getattr_hook_has_a_generated_address() {
+            assert_ne!(published("baseobjspace::invoke_instance_getattr_hook"), 0);
         }
 
         #[test]

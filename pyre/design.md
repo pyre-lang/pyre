@@ -387,7 +387,7 @@ Call-free profiled hot loops pay zero overhead. What remains open is
 per-event cost on profiled **call-bearing** loops (~1.1 µs/event vs PyPy's
 0.4 ns, measured 2026-08-26): `inline_call.rs` declines inlining when
 `ec_hook_installed()`, sending Python callees through a slow residual
-(`call_user_function_with_ctx`) instead of tracing `call_valuestack` /
+(`funccall_result`) instead of tracing `call_valuestack` /
 `funccall_valuestack` — a direct symptom of the opaque objspace (§3.8). That
 attribution is a hypothesis, not a measurement: the 2026-08-26 control
 measurement only established that compiling with the recorder beats aborting

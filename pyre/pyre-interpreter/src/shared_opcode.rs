@@ -81,8 +81,9 @@ pub trait SharedOpcodeHandler {
         &mut self,
         items: *mut pyre_object::FixedObjectArray,
     ) -> OpcodeResult<Self::Value>;
-    fn build_map(&mut self, items: *mut pyre_object::FixedObjectArray)
-    -> OpcodeResult<Self::Value>;
+    /// `pyopcode.py BUILD_MAP`: the pairs stay on the stack until the dict
+    /// has them.
+    fn build_map(&mut self, itemcount: usize) -> OpcodeResult<()>;
     fn store_subscr(
         &mut self,
         obj: Self::Value,
@@ -187,10 +188,7 @@ pub fn opcode_build_map<H: SharedOpcodeHandler + ?Sized>(
     handler: &mut H,
     size: usize,
 ) -> OpcodeResult<()> {
-    let anchor = handler.anchor();
-    let items = unsafe { &mut *H::live_handler(&anchor) }.popvalues(size * 2)?;
-    let dict = unsafe { &mut *H::live_handler(&anchor) }.build_map(items)?;
-    H::push_anchored(&anchor, dict)
+    SharedOpcodeHandler::build_map(handler, size)
 }
 
 pub fn opcode_store_subscr<H: SharedOpcodeHandler + ?Sized>(handler: &mut H) -> OpcodeResult<()> {

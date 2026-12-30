@@ -131,17 +131,18 @@ fn timespec_to_nanos_i128(ts: &majit_rlib::rtime::TIMESPEC) -> i128 {
     ts.c_tv_sec as i128 * 1_000_000_000 + ts.c_tv_nsec as i128
 }
 
-/// `rtime.c_clock_gettime` into a `TIMESPEC`.
+/// `rtime.c_clock_gettime` into the `TIMESPEC` its caller allocated
+/// (`lltype.scoped_alloc`).
 #[cfg(all(unix, feature = "host_env"))]
 fn clock_gettime_timespec(
     clk: majit_rlib::rffi::SIGNED,
-) -> Result<majit_rlib::rtime::TIMESPEC, i32> {
-    let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
-    let ret = unsafe { majit_rlib::rtime::c_clock_gettime(clk, &mut ts) };
+    ts: &mut majit_rlib::rtime::TIMESPEC,
+) -> Result<(), i32> {
+    let ret = unsafe { majit_rlib::rtime::c_clock_gettime(clk, ts) };
     if ret != 0 {
         return Err(majit_rlib::rposix::get_saved_errno());
     }
-    Ok(ts)
+    Ok(())
 }
 
 /// `_monotonic_impl` as a `Duration`, for sleep deadlines. A failed read
@@ -149,29 +150,45 @@ fn clock_gettime_timespec(
 /// other clock can stand in.
 #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
 fn clock_monotonic_duration() -> Result<std::time::Duration, crate::PyError> {
-    majit_rlib::rtime::CLOCK_MONOTONIC
-        .ok_or(libc::EINVAL)
-        .and_then(|clk| clock_gettime_timespec(clk as _))
-        .map(|ts| std::time::Duration::new(ts.c_tv_sec as u64, ts.c_tv_nsec as u32))
-        .map_err(|errno| crate::PyError::os_error_syscall(errno, pyre_object::PY_NULL))
+    let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
+    let read = match majit_rlib::rtime::CLOCK_MONOTONIC {
+        Some(clk) => clock_gettime_timespec(clk as _, &mut ts),
+        None => Err(libc::EINVAL),
+    };
+    if let Err(errno) = read {
+        return Err(crate::PyError::os_error_syscall(
+            errno,
+            pyre_object::PY_NULL,
+        ));
+    }
+    Ok(std::time::Duration::new(
+        ts.c_tv_sec as u64,
+        ts.c_tv_nsec as u32,
+    ))
 }
 
-fn monotonic_seconds() -> f64 {
+/// `_monotonic`: a failed read raises, so that two reads always have the same
+/// origin. The process baseline is the clock of a host that has no
+/// `CLOCK_MONOTONIC`.
+pub(crate) fn monotonic_seconds() -> Result<f64, crate::PyError> {
     #[cfg(target_arch = "wasm32")]
     {
-        with_clock(|clock| clock.monotonic_nanos(), 0) as f64 / 1e9
+        Ok(with_clock(|clock| clock.monotonic_nanos(), 0) as f64 / 1e9)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
-        {
-            if let Some(clk) = majit_rlib::rtime::CLOCK_MONOTONIC
-                && let Ok(ts) = clock_gettime_timespec(clk as _)
-            {
-                return timespec_to_seconds(&ts);
-            }
+        if let Some(clk) = majit_rlib::rtime::CLOCK_MONOTONIC {
+            let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
+            return match clock_gettime_timespec(clk as _, &mut ts) {
+                Ok(_) => Ok(timespec_to_seconds(&ts)),
+                Err(errno) => Err(crate::PyError::os_error_syscall(
+                    errno,
+                    pyre_object::PY_NULL,
+                )),
+            };
         }
-        monotonic_baseline().elapsed().as_secs_f64()
+        Ok(monotonic_baseline().elapsed().as_secs_f64())
     }
 }
 
@@ -237,7 +254,8 @@ fn system_clock(info: Option<&mut ClockInfo>) -> Option<std::time::Duration> {
     #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
     {
         let clk = majit_rlib::rtime::CLOCK_REALTIME? as _;
-        let ts = clock_gettime_timespec(clk).ok()?;
+        let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
+        clock_gettime_timespec(clk, &mut ts).ok()?;
         if let Some(info) = info {
             *info = ClockInfo::new(
                 "clock_gettime(CLOCK_REALTIME)",
@@ -322,7 +340,7 @@ pub fn time_ns() -> Result<PyObjectRef, crate::PyError> {
 /// syscall is unavailable.
 #[crate::pyre_function]
 pub fn monotonic() -> Result<PyObjectRef, crate::PyError> {
-    Ok(floatobject::w_float_new(monotonic_seconds()))
+    Ok(floatobject::w_float_new(monotonic_seconds()?))
 }
 
 /// time.sleep(seconds)
@@ -424,9 +442,9 @@ pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::P
                     remaining = deadline - now;
                 }
             } else {
-                return Err(crate::PyError::os_error_with_errno(
+                return Err(crate::PyError::os_error_syscall(
                     errno,
-                    format!("sleep: {}", std::io::Error::from_raw_os_error(errno)),
+                    pyre_object::PY_NULL,
                 ));
             }
         }
@@ -461,7 +479,7 @@ pub fn sleep(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::P
 /// that `perf_counter` is also non-decreasing across calls.
 #[crate::pyre_function]
 pub fn perf_counter() -> Result<PyObjectRef, crate::PyError> {
-    Ok(floatobject::w_float_new(monotonic_seconds()))
+    Ok(floatobject::w_float_new(monotonic_seconds()?))
 }
 
 /// Monotonic clock as integer nanoseconds.
@@ -474,8 +492,9 @@ pub(crate) fn monotonic_nanos() -> i128 {
     {
         #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
         {
+            let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
             if let Some(clk) = majit_rlib::rtime::CLOCK_MONOTONIC
-                && let Ok(ts) = clock_gettime_timespec(clk as _)
+                && clock_gettime_timespec(clk as _, &mut ts).is_ok()
             {
                 return timespec_to_nanos_i128(&ts);
             }
@@ -713,8 +732,9 @@ fn process_time_impl(w_info: PyObjectRef, return_ns: bool) -> Result<PyObjectRef
         } else {
             None
         };
+        let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
         if let Some((clk_id, implementation)) = clock
-            && let Ok(ts) = clock_gettime_timespec(clk_id as _)
+            && clock_gettime_timespec(clk_id as _, &mut ts).is_ok()
         {
             if !w_info.is_null() {
                 setinfo(
@@ -879,17 +899,10 @@ pub fn process_time_ns() -> Result<PyObjectRef, crate::PyError> {
 fn thread_time_nanos() -> Result<i128, crate::PyError> {
     let clk = majit_rlib::rtime::CLOCK_THREAD_CPUTIME_ID
         .ok_or_else(|| crate::PyError::os_error("the thread time used is not available"))?;
-    clock_gettime_timespec(clk as _)
-        .map(|ts| timespec_to_nanos_i128(&ts))
-        .map_err(|errno| {
-            crate::PyError::os_error_with_errno(
-                errno,
-                format!(
-                    "clock_gettime: {}",
-                    std::io::Error::from_raw_os_error(errno)
-                ),
-            )
-        })
+    let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
+    clock_gettime_timespec(clk as _, &mut ts)
+        .map_err(|errno| crate::PyError::os_error_syscall(errno, pyre_object::PY_NULL))?;
+    Ok(timespec_to_nanos_i128(&ts))
 }
 
 /// time.thread_time() → float
@@ -930,15 +943,9 @@ fn clockid_w(mut w_clk_id: PyObjectRef) -> Result<majit_rlib::rffi::SIGNED, crat
 #[crate::pyre_function]
 pub fn clock_gettime(clk_id: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
     let id = clockid_w(clk_id)?;
-    let ts = clock_gettime_timespec(id).map_err(|errno| {
-        crate::PyError::os_error_with_errno(
-            errno,
-            format!(
-                "clock_gettime: {}",
-                std::io::Error::from_raw_os_error(errno)
-            ),
-        )
-    })?;
+    let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
+    clock_gettime_timespec(id, &mut ts)
+        .map_err(|errno| crate::PyError::os_error_syscall(errno, pyre_object::PY_NULL))?;
     Ok(floatobject::w_float_new(timespec_to_seconds(&ts)))
 }
 
@@ -947,15 +954,9 @@ pub fn clock_gettime(clk_id: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, 
 #[crate::pyre_function]
 pub fn clock_gettime_ns(clk_id: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
     let id = clockid_w(clk_id)?;
-    let ts = clock_gettime_timespec(id).map_err(|errno| {
-        crate::PyError::os_error_with_errno(
-            errno,
-            format!(
-                "clock_gettime_ns: {}",
-                std::io::Error::from_raw_os_error(errno)
-            ),
-        )
-    })?;
+    let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
+    clock_gettime_timespec(id, &mut ts)
+        .map_err(|errno| crate::PyError::os_error_syscall(errno, pyre_object::PY_NULL))?;
     Ok(w_int_new(timespec_to_nanos_i128(&ts) as i64))
 }
 
@@ -997,12 +998,9 @@ pub fn clock_settime(
     });
     if ret != 0 {
         let errno = majit_rlib::rposix::get_saved_errno();
-        return Err(crate::PyError::os_error_with_errno(
+        return Err(crate::PyError::os_error_syscall(
             errno,
-            format!(
-                "clock_settime: {}",
-                std::io::Error::from_raw_os_error(errno)
-            ),
+            pyre_object::PY_NULL,
         ));
     }
     Ok(w_none())
@@ -1040,12 +1038,9 @@ pub fn clock_settime_ns(
     let ret = unsafe { majit_rlib::rtime::c_clock_settime(id as _, &mut ts) };
     if ret != 0 {
         let errno = majit_rlib::rposix::get_saved_errno();
-        return Err(crate::PyError::os_error_with_errno(
+        return Err(crate::PyError::os_error_syscall(
             errno,
-            format!(
-                "clock_settime_ns: {}",
-                std::io::Error::from_raw_os_error(errno)
-            ),
+            pyre_object::PY_NULL,
         ));
     }
     Ok(w_none())
@@ -1060,9 +1055,9 @@ pub fn clock_getres(clk_id: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, c
     let ret = unsafe { majit_rlib::rtime::c_clock_getres(id as _, &mut ts) };
     if ret != 0 {
         let errno = majit_rlib::rposix::get_saved_errno();
-        return Err(crate::PyError::os_error_with_errno(
+        return Err(crate::PyError::os_error_syscall(
             errno,
-            format!("clock_getres: {}", std::io::Error::from_raw_os_error(errno)),
+            pyre_object::PY_NULL,
         ));
     }
     Ok(floatobject::w_float_new(timespec_to_seconds(&ts)))
@@ -1548,20 +1543,16 @@ fn libc_tm_to_c_tm(tm: &libc::tm) -> c_tm {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn c_tm_to_libc_tm(tm: &c_tm) -> libc::tm {
-    unsafe {
-        let mut out: libc::tm = std::mem::zeroed();
-        out.tm_sec = tm.tm_sec;
-        out.tm_min = tm.tm_min;
-        out.tm_hour = tm.tm_hour;
-        out.tm_mday = tm.tm_mday;
-        out.tm_mon = tm.tm_mon;
-        out.tm_year = tm.tm_year;
-        out.tm_wday = tm.tm_wday;
-        out.tm_yday = tm.tm_yday;
-        out.tm_isdst = tm.tm_isdst;
-        out
-    }
+fn c_tm_to_libc_tm(tm: &c_tm, out: &mut libc::tm) {
+    out.tm_sec = tm.tm_sec;
+    out.tm_min = tm.tm_min;
+    out.tm_hour = tm.tm_hour;
+    out.tm_mday = tm.tm_mday;
+    out.tm_mon = tm.tm_mon;
+    out.tm_year = tm.tm_year;
+    out.tm_wday = tm.tm_wday;
+    out.tm_yday = tm.tm_yday;
+    out.tm_isdst = tm.tm_isdst;
 }
 
 /// `interp_time.py _init_timezone` reads `c_time()` for the January/July
@@ -2205,7 +2196,8 @@ pub fn strftime(
     // strftime is available on both Unix and Windows CRT.
     #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
     {
-        let mut libc_tm = c_tm_to_libc_tm(&tm);
+        let mut libc_tm: libc::tm = unsafe { std::mem::zeroed() };
+        c_tm_to_libc_tm(&tm, &mut libc_tm);
         // `%Z` and `%z` name the zone the argument carries. An empty zone stays
         // a null pointer, for which libc reads `tzname`.
         let zone_end = tm.tm_zone.find('\0').unwrap_or(tm.tm_zone.len());
@@ -2379,21 +2371,24 @@ pub fn mktime(object: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::
 
         #[cfg(all(unix, feature = "host_env"))]
         let tt = {
-            let mut libc_tm = c_tm_to_libc_tm(&tm);
+            let mut libc_tm: libc::tm = unsafe { std::mem::zeroed() };
+            c_tm_to_libc_tm(&tm, &mut libc_tm);
             let result = unsafe { majit_rlib::rtime::c_mktime(&mut libc_tm) };
             tm.tm_wday = libc_tm.tm_wday;
             result as i64
         };
         #[cfg(all(windows, feature = "host_env"))]
         let tt = {
-            let mut libc_tm = c_tm_to_libc_tm(&tm);
+            let mut libc_tm: libc::tm = unsafe { std::mem::zeroed() };
+            c_tm_to_libc_tm(&tm, &mut libc_tm);
             let result = host_time::mktime(&mut libc_tm);
             tm.tm_wday = libc_tm.tm_wday;
             result as i64
         };
         #[cfg(all(unix, not(feature = "host_env")))]
         let tt: i64 = {
-            let mut libc_tm = c_tm_to_libc_tm(&tm);
+            let mut libc_tm: libc::tm = unsafe { std::mem::zeroed() };
+            c_tm_to_libc_tm(&tm, &mut libc_tm);
             let r = unsafe { libc::mktime(&mut libc_tm) };
             tm.tm_wday = libc_tm.tm_wday;
             r as i64

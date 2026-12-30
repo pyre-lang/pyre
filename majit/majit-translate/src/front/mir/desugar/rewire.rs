@@ -5,6 +5,7 @@
 //! (`rtuple.py` `TupleRepr.newtuple` / `getitem_internal`).
 
 use super::*;
+use crate::front::result_exc::classed_result_enum_owner;
 
 /// `FunctionDesc.cachedgraph` copy: `{leaf}__spec_{readable}_{hash}`.
 /// The template path is what the core-callee predicates match.
@@ -4441,22 +4442,6 @@ pub(in crate::front::mir) fn substitute_typevar_field(
         return serde_json::from_value(arg.clone()).ok();
     }
     Some(clone_tyref(field_ty))
-}
-
-/// Classed `Result` / `Result::Err` owner of a Break payload type, or
-/// `None` when the type is not a Result intern. `Try::branch` on
-/// `Result<T, E>` returns `ControlFlow<Result<Infallible, E>, T>`;
-/// Break holds that Result, and the wrap must intern
-/// `Result<Infallible, E>::Err` rather than the unsuffixed
-/// `.branch()` receiver (`bookkeeper.py` `getuniqueclassdef`).
-pub(super) fn classed_result_enum_owner(ty: &ValueType) -> Option<&str> {
-    match ty {
-        ValueType::Ref(Some(owner)) => {
-            let enum_owner = owner.strip_suffix("::Err").unwrap_or(owner.as_str());
-            crate::front::result_exc::owner_is_core_result(enum_owner).then_some(enum_owner)
-        }
-        _ => None,
-    }
 }
 
 pub(in crate::front::mir) fn lower_result_branch_as_match(

@@ -353,9 +353,7 @@ pub const PYTHON_DISPATCH_SEEDS: &[&str] = &[
     "call::call_callable",
     "call::call_callable_in_ctx",
     "call::call_callable_with_mode",
-    "call::call_user_function",
-    "call::call_user_function_plain",
-    "call::call_user_function_with_args",
+    "function::funccall_result",
     "call::call_user_function_resolved_frameless",
     "call::builtin_code_call_positional",
     "call::call_builtin_code_positional",
@@ -1008,7 +1006,7 @@ impl CallGraph {
 /// spelled `pyframe::<Impl>::new`.  Joining on that spelling merges them into one node
 /// and invents an edge from every caller of one to every callee of the other —
 /// which is how a `getorcreatedebug` that only allocates came out reaching
-/// `call_user_function_with_args`.  Widening is not automatically safe here:
+/// `funccall_result`.  Widening is not automatically safe here:
 /// `framework.py` over-brackets rather than under-brackets, but a fabricated
 /// path is not conservatism, it is a wrong answer with a citation.
 ///

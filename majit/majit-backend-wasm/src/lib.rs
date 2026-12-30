@@ -3026,28 +3026,6 @@ fn frame_info_ptr(token: &JitCellToken) -> *const majit_backend::jitframe::JitFr
         .unwrap_or(std::ptr::null())
 }
 
-/// Build a `jf_gcmap` bitmap marking the surviving Ref-home region as the
-/// frame's traced GC roots, in the `JitFrame`'s Signed-granular item indexing.
-///
-/// On wasm32 `isize` is 4 bytes, so `jf_frame` items are 4-byte Signed slots and
-/// each 8-byte data slot spans two items — the orthodox PyPy 32-bit layout where
-/// a one-word value (a `GcRef`) occupies a single item and a two-word value
-/// (i64) occupies a pair. A Ref home written as an i64 keeps the guest pointer in
-/// its LOW word (little-endian), at Signed item index `(HOME_SLOT_BASE + h *
-/// 8) / sign`. `jitframe_trace` strides items by `sign` and forwards one word per
-/// marked bit, so marking those indices exposes each home's `GcRef` (the high
-/// word stays unmarked). Returns `[data_word_count, word0, ...]` in `usize`
-/// words (GCMAP array layout: `gcmap[0]` = number of data words).
-fn park_home_gcmap(
-    own: &mut release::LoopAsmResources,
-    frame: codegen::FrameGeometry,
-    used_ordinary: usize,
-    used_labels: usize,
-) -> usize {
-    let map = codegen::build_home_gcmap(frame, used_ordinary, used_labels);
-    release::park_gcmap(own as *mut _ as usize, map)
-}
-
 /// `__indirect_function_table` slot of `call_jit::wasm_ca_resume_deopt`,
 /// published by pyre-jit at boot (`init_jit_hooks`). When an in-guest
 /// self-recursive CALL_ASSEMBLER callee leaves its trace through a guard with no
@@ -4687,12 +4665,6 @@ impl WasmBackend {
         compiled.num_guard_cells.set(guard_exits.len());
         compiled.num_ref_homes.set(widened);
         compiled.used_label_homes.set(widened_labels);
-        compiled.home_gcmap_ptr.set(park_home_gcmap(
-            &mut asm_resources,
-            inputs.frame,
-            widened,
-            widened_labels,
-        ));
         if let Some(clt) = token.compiled_loop_token() {
             let baseofs = (majit_gc::header::GcHeader::SIZE
                 + majit_backend::jitframe::FIRST_ITEM_OFFSET) as i64;
@@ -5706,8 +5678,6 @@ impl majit_backend::Backend for WasmBackend {
                     return Err(err);
                 }
             };
-        let home_gcmap_ptr =
-            park_home_gcmap(&mut asm_resources, frame, num_ref_homes, used_label_homes);
 
         // Build fail descriptors
         let fail_descrs: Vec<Arc<WasmFailDescr>> = guard_exits
@@ -5874,7 +5844,6 @@ impl majit_backend::Backend for WasmBackend {
             num_ref_homes: std::cell::Cell::new(num_ref_homes),
             used_label_homes: std::cell::Cell::new(used_label_homes),
             frame,
-            home_gcmap_ptr: std::cell::Cell::new(home_gcmap_ptr),
             bridge_cells_base: std::cell::Cell::new(bridge_cells_base),
             retained_owner_cells_base: std::cell::Cell::new(0),
             module_bytes: std::cell::Cell::new(code_size as u32),
@@ -5916,19 +5885,6 @@ impl majit_backend::Backend for WasmBackend {
             .resume_entry
             .slot
             .store(func_handle, std::sync::atomic::Ordering::Relaxed);
-        // For a pending self target this is the exact map already embedded in
-        // the module's CA arm. Reuse it for the published metadata so the
-        // loop and its self-callee have demonstrably identical geometry. A
-        // non-self loop still owns a freshly built map for future callers.
-        let callee_gcmap_ptr = ca_targets
-            .as_ref()
-            .and_then(|targets| {
-                targets
-                    .iter()
-                    .find(|(target_token, _)| *target_token == token.identity_key())
-                    .map(|(_, target)| target.callee_gcmap_ptr)
-            })
-            .unwrap_or(home_gcmap_ptr as i64);
         // The module has now acquired its host-appended shared-table slot and
         // its finish index. Publish those mutable pieces before exposing the
         // immutable geometry metadata: previously compiled CALL_ASSEMBLER
@@ -5943,7 +5899,6 @@ impl majit_backend::Backend for WasmBackend {
                 input_types: compiled.input_types.clone(),
                 dispatch_key_ofs: compiled.frame.dispatch_key_ofs,
                 callee_frame_bytes: compiled.frame.frame_bytes,
-                callee_gcmap_ptr,
                 compiled_ptr: compiled as *const CompiledWasmLoop as usize as u64,
                 home_slot_base: compiled.frame.home_slot_base as u32,
                 home_slots: compiled.frame.home_slots as u32,
@@ -7096,8 +7051,7 @@ impl majit_backend::Backend for WasmBackend {
             // FRAME_SLOT_BASE, dispatch key, Ref homes, force slots) lives
             // in the `jf_frame` items area; passing `jf + FIRST_ITEM_OFFSET`
             // as the wasm frame pointer keeps every local-0-relative codegen
-            // access unchanged. (See `build_home_gcmap` for the wasm32
-            // Signed-item layout.) After `glue::execute`, resolve the shadow
+            // access unchanged. After `glue::execute`, resolve the shadow
             // slot before the write barrier: the nursery frame may have moved.
             if wasm_jitframe_tid() != 0 {
                 use majit_backend::jitframe::{FIRST_ITEM_OFFSET, JitFrame};
@@ -7248,11 +7202,10 @@ impl majit_backend::Backend for WasmBackend {
                 descr_at(unsafe { (*tip).jf_descr }).expect("invalid jf_descr from compiled wasm");
             // FINISH(force_token) parks this JitFrame pointer in the frame.
             // Own the off-GC block so a later `force` does not dereference
-            // a freed frame. Fail args stay in the frame.
+            // a freed frame, and the loop whose GC map the frame names. Fail
+            // args stay in the frame.
             let owner = unsafe {
-                majit_backend::libc_deadframe::LibcJitFrameDeadFrame::owning_frame_only(
-                    jf, tip, tip_depth,
-                )
+                majit_backend::libc_deadframe::LibcJitFrameDeadFrame::owning(jf, tip, tip_depth)
             };
             DeadFrame::Boxed(WasmFrameData::from_live_frame(
                 tip,
@@ -7688,12 +7641,6 @@ mod tests {
             .expect("the installed box answers");
         assert_eq!(MUT_CALLS.with(|calls| calls.get()), 1);
         assert_eq!(RE_CALLS.with(|calls| calls.get()), 1);
-    }
-
-    fn gcmap_marks(buf: &[usize], index: usize) -> bool {
-        let bits = usize::BITS as usize;
-        let word = 1 + index / bits;
-        word < buf.len() && (buf[word] & (1usize << (index % bits))) != 0
     }
 
     /// Peeled loop: preamble value `kept` is used after the LABEL and is not
@@ -8191,29 +8138,6 @@ mod tests {
     }
 
     #[test]
-    fn home_gcmap_marks_used_homes_and_label_captures_only() {
-        let _compile_guard = failguard::lock_cpu();
-        let sign = std::mem::size_of::<isize>();
-        let frame = codegen::FrameGeometry::compact(16, 128 + 2, 2, 0);
-        let map = codegen::build_home_gcmap(frame, 5, 2);
-        let idx = |h: usize| (frame.home_slot_base as usize + h * 8) / sign;
-        for h in 0..5 {
-            assert!(gcmap_marks(&map, idx(h)), "used ordinary home {h}");
-        }
-        for h in 5..128 {
-            assert!(!gcmap_marks(&map, idx(h)), "reserved ordinary home {h}");
-        }
-        assert!(gcmap_marks(&map, idx(128)), "label capture 0");
-        assert!(gcmap_marks(&map, idx(129)), "label capture 1");
-        let narrow = codegen::build_home_gcmap(frame, 5, 1);
-        assert!(gcmap_marks(&narrow, idx(128)), "actual label capture");
-        assert!(
-            !gcmap_marks(&narrow, idx(129)),
-            "reserved unused label slot"
-        );
-    }
-
-    #[test]
     fn parameter_bridge_dispatch_is_bounded_by_guard_population() {
         let _compile_guard = failguard::lock_cpu();
         assert!(bridge_param_dispatch_profitable(MAX_BRIDGE_PARAM_GUARDS));
@@ -8278,32 +8202,6 @@ mod tests {
             );
             assert_eq!((*(old.0 as *const JitFrame)).jf_gcmap, map.as_ptr().cast());
         }
-    }
-
-    fn gcmap_has_index(buf: &[usize], index: usize) -> bool {
-        let bits = usize::BITS as usize;
-        let word = 1 + index / bits;
-        word < buf.len() && buf[word] & (1usize << (index % bits)) != 0
-    }
-
-    #[test]
-    fn home_gcmap_marks_homes_not_overwritable_input_slots() {
-        let _compile_guard = failguard::lock_cpu();
-        // FRAME_SLOT_BASE is the value/fail-arg area. A static gcmap bit there
-        // stays set after a guard spill overwrites the slot with an integer,
-        // and `is_nursery_object_start` is only a nursery range check.
-        let frame = codegen::FrameGeometry::compact(4, 2, 0, 0);
-        let buf = codegen::build_home_gcmap(frame, 2, 0);
-        let sign = std::mem::size_of::<isize>();
-        let input0 = codegen::FRAME_SLOT_BASE as usize / sign;
-        let home0 = frame.home_slot_base as usize / sign;
-        let home1 = (frame.home_slot_base as usize + 8) / sign;
-        assert!(
-            !gcmap_has_index(&buf, input0),
-            "Ref input slot {input0} must not stay marked; fail-arg spills reuse it"
-        );
-        assert!(gcmap_has_index(&buf, home0), "home 0 (item {home0})");
-        assert!(gcmap_has_index(&buf, home1), "home 1 (item {home1})");
     }
 
     #[test]
@@ -8583,7 +8481,6 @@ mod tests {
             compiled_ptr as u64,
             33,
             44,
-            55,
             0,
             0,
             gnf2,
@@ -8781,14 +8678,12 @@ mod tests {
         let installed = target_from_token(&real).expect("real target metadata");
         assert_eq!(redirected.callee_frame_bytes, installed.callee_frame_bytes);
         assert_eq!(redirected.dispatch_key_ofs, installed.dispatch_key_ofs);
-        assert_eq!(redirected.callee_gcmap_ptr, installed.callee_gcmap_ptr);
 
         let entry = ca_entry(tmp.ll_function_addr()).expect("redirected dispatch entry");
         let targets = entry.targets.lock().unwrap();
         let target = targets.last().expect("published runtime target");
         assert_eq!(target.callee_frame_bytes, installed.callee_frame_bytes);
         assert_eq!(target.dispatch_key_ofs as u64, installed.dispatch_key_ofs);
-        assert_eq!(target.callee_gcmap_ptr, installed.callee_gcmap_ptr);
     }
 
     #[test]
@@ -8876,30 +8771,6 @@ mod tests {
             depth * std::mem::size_of::<isize>(),
             compiled.frame.frame_bytes as usize
         );
-        let map = codegen::build_home_gcmap(
-            compiled.frame,
-            compiled.frame.ordinary_home_slots(),
-            compiled.frame.label_ref_slots,
-        );
-        let bits = usize::BITS as usize;
-        let mut max_bit = 0usize;
-        for (i, &w) in map[1..].iter().enumerate() {
-            if w != 0 {
-                max_bit = max_bit.max(i * bits + (bits - 1 - w.leading_zeros() as usize));
-            }
-        }
-        assert!(
-            max_bit < depth,
-            "home gcmap bit {max_bit} past published jfi_frame_depth {depth}"
-        );
-        let alloc = majit_backend::jitframe::JitFrame::alloc_size(depth);
-        let mut storage = vec![0u8; alloc];
-        let jf = storage.as_mut_ptr() as *mut majit_backend::jitframe::JitFrame;
-        unsafe {
-            majit_backend::jitframe::JitFrame::init(jf, std::ptr::null(), depth);
-            (*jf).jf_gcmap = map.as_ptr().cast();
-            majit_backend::jitframe::jitframe_trace_gcmap(jf, |_| {});
-        }
     }
 
     /// llsupport/gc.py GcLLDescr_framework
@@ -9679,6 +9550,21 @@ mod tests {
             clt.upgrade().is_none(),
             "the loop is freed with its last frame"
         );
+    }
+
+    /// An off-GC deadframe takes the loop to keep off the descr its cell holds.
+    #[test]
+    fn exit_descr_names_the_loop_of_its_metainterp_descr() {
+        let _compile_guard = failguard::lock_cpu();
+        let (_backend, token, _dead, descr, cell) = guard_exit_deadframe();
+        let clt = token.compiled_loop_token_expect();
+        descr
+            .as_fail_descr()
+            .expect("resume guard")
+            .set_rd_loop_token_clt(clt.clone());
+        let exit = failguard::descr_at(cell).expect("guard exit");
+        let owner = majit_backend::descr_owning_clt(exit.as_ref()).expect("owning loop");
+        assert!(Arc::ptr_eq(&owner, &clt));
     }
 
     /// The `jf_descr` of a finished frame keeps no loop, so its map is not one

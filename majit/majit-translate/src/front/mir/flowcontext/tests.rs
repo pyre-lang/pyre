@@ -1998,6 +1998,60 @@ fn result_branch_break_of_infallible_result_builds_err() {
     );
 }
 
+/// The raise reads `e` back out of the `Err(e)` that the match stores in
+/// `Break`, so the read planned from the `branch` stamp has to name the field
+/// the match writes.
+#[test]
+fn break_shell_read_names_the_field_the_match_writes() {
+    let err_owner = "core::result::Result<Infallible,MyErr>";
+    for err_vsid in [None, Some(majit_ir::descr::StructId::from_canonical("Err"))] {
+        let mut graph = branch_graph(crate::model::ResultBranchPayloads {
+            result_owner: Some("core::result::Result<i64,MyErr>".into()),
+            ok: Some(ValueType::Int),
+            err: Some(ValueType::Ref(Some("MyErr".into()))),
+            continue_ty: Some(ValueType::Int),
+            break_ty: Some(ValueType::Ref(Some(err_owner.into()))),
+            err_vsid,
+            ..Default::default()
+        });
+        let entry = graph.startblock;
+        let flow = graph.block(entry).operations[1].result.clone().unwrap();
+        let read = OpKind::FieldRead {
+            base: flow,
+            field: FieldDescriptor::new(
+                "__pos_0",
+                Some(format!("ControlFlow<{err_owner},i64>::Break")),
+            ),
+            ty: ValueType::Ref(None),
+            pure: true,
+        };
+        let payload = graph.push_op_var(entry, read, true).unwrap();
+        let residual = OpKind::Call {
+            target: CallTarget::method("from_residual", Some("FromResidual".into())),
+            args: vec![LinkArg::Value(payload)],
+            result_ty: ValueType::Ref(None),
+        };
+        let residual = graph.push_op_var(entry, residual, true).unwrap();
+        graph.set_return(entry, Some(residual));
+
+        let spec = crate::ErrorCarrierSpec {
+            carrier_path: "Carrier",
+            carrier_class: "",
+            carrier_wrappers: &[],
+            to_exc_object: None,
+            from_exc_object: None,
+        };
+        let shell = |graph: &FunctionGraph| {
+            let sites = crate::front::result_exc::foreign_from_residual_sites_in(graph, spec, None);
+            sites[0].shell.clone().expect("banks differ")
+        };
+        let planned = shell(&graph);
+        super::lower_result_branch_to_control_flow(&mut graph);
+        assert_eq!(planned, shell(&graph));
+        assert_eq!(planned.err_owner, format!("{err_owner}::Err"));
+    }
+}
+
 /// A `?` on a local `Result` names its receiver by the bare leaf. The stamped
 /// owner identifies the type; without one the leaf could be any enum.
 #[test]
@@ -14272,9 +14326,10 @@ fn load_attr_cached_frame_anchor_leftovers(graph: &crate::model::FunctionGraph) 
         .collect()
 }
 
-/// `FrameAnchor` pins for the native barrier. Its shadow-stack index is
-/// read while tracing, so a residual pin in a jitted body reads a stale
-/// slot (`shadowstack.py` `pop_roots` uses the live top).
+/// `FrameAnchor::from_raw` / `live` are the frame itself in a lowered
+/// graph (`front/frame_anchor.rs`). A leftover residual pin in a jitted
+/// body would still read a tracing-time shadow-stack index
+/// (`shadowstack.py` `pop_roots` uses the live top).
 #[test]
 fn jitted_bodies_have_no_frame_anchor() {
     let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
@@ -14488,7 +14543,7 @@ fn harvested_helper_graphs() {
     );
     check_harvested_frame_helpers_have_no_cast_ptr_to_int(&program);
     check_harvested_raw_static_without_a_host_address_is_int_kinded(&program);
-    check_harvested_recursion_helpers_are_dont_look_inside(&program);
+    check_harvested_recursion_helpers(&program);
     check_harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame(&program);
     check_harvested_w_dict_delitem_index_of_keeps_object_key_pointer(&program);
     check_harvested_execute_load_attr_aliases_arg_get(&program);
@@ -14604,49 +14659,60 @@ fn check_harvested_raw_static_without_a_host_address_is_int_kinded(
 }
 
 /// `rstack.py stack_check` stays out of jitcodes (`driver.py`
-/// `stackcheckinsertion_lltype` runs after `make_jitcodes`). These are
-/// its Python-frame half: looking inside would emit `cast_ptr_to_int` of
-/// a heap frame. The residual result banks are `>i` for the depth word
-/// and `>r` for the claimed frame; a depth stamped `ref` would be walked
-/// as an object.
-fn check_harvested_recursion_helpers_are_dont_look_inside(
-    program: &crate::front::semantic::SemanticProgram,
-) {
+/// `stackcheckinsertion_lltype` runs after `make_jitcodes`).
+/// `enter_recursive_frame` is that seam's native RAII half.
+/// The four field helpers of the `ExecutionContext` are seen by the tracer.
+/// Result banks stay `>i` for the depth word and `>r` for the claimed
+/// frame; a depth stamped `ref` would be walked as an object.
+/// A `ref` result of a looked-into function is declared on the graph's
+/// `residual_return_type`, not on `return_type`.
+fn check_harvested_recursion_helpers(program: &crate::front::semantic::SemanticProgram) {
     let int = ["u64", "i64", "usize", "uSize"].as_slice();
     let frame = ["PyFrame", "ref", "Ref"].as_slice();
-    let rows = [
-        ("enter_recursive_frame", int),
+    let residual = [("enter_recursive_frame", int)];
+    let seen = [
         ("recursion_saved_depth", int),
         ("recursion_accounted_activation", frame),
         ("charge_recursive_frame", &[]),
         ("restore_recursive_frame", &[]),
     ];
     let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
-    for (leaf, results) in rows {
-        let funcs: Vec<_> = program
-            .functions
-            .iter()
-            .filter(|func| harvested_leaf(&func.name) == leaf)
-            .collect();
-        assert!(!funcs.is_empty(), "harvested {leaf} header");
-        for func in funcs {
-            if let Some(graph) = func.lazy_graph().get() {
+    for (look_inside, rows) in [(false, residual.as_slice()), (true, seen.as_slice())] {
+        for (leaf, results) in rows {
+            let funcs: Vec<_> = program
+                .functions
+                .iter()
+                .filter(|func| harvested_leaf(&func.name) == *leaf)
+                .collect();
+            assert!(!funcs.is_empty(), "harvested {leaf} header");
+            for func in funcs {
+                let graph = func.lazy_graph().get();
+                if look_inside {
+                    assert!(graph.is_some(), "harvested {leaf} graph");
+                }
+                if let Some(graph) = graph {
+                    assert_eq!(
+                        crate::codewriter::policy::JitPolicy::look_inside_graph(&mut policy, graph),
+                        look_inside,
+                        "{leaf} look_inside={look_inside}"
+                    );
+                }
+                let result = func
+                    .return_type
+                    .as_deref()
+                    .or_else(|| graph.and_then(|graph| graph.residual_return_type.as_deref()))
+                    .unwrap_or_default();
                 assert!(
-                    !crate::codewriter::policy::JitPolicy::look_inside_graph(&mut policy, graph),
-                    "{leaf} must residualize native"
+                    results.is_empty() || results.iter().any(|ty| result.contains(ty)),
+                    "{leaf} FUNC.RESULT is {result:?}, expected one of {results:?}"
                 );
             }
-            let result = func.return_type.as_deref().unwrap_or_default();
-            assert!(
-                results.is_empty() || results.iter().any(|ty| result.contains(ty)),
-                "{leaf} FUNC.RESULT is {result:?}, expected one of {results:?}"
-            );
         }
     }
 }
 
-/// `eval_frame_plain_with_resume` calls `dispatch_frame` after
-/// `enter_recursive_frame`. That body is `pyframe.py execute_frame` after
+/// `eval_frame_plain_with_resume` calls `dispatch_frame` after the
+/// recursion charge. That body is `pyframe.py execute_frame` after
 /// `ec.enter` and is not `dont_look_inside`: a residual of the call has
 /// no bound address and aborts the walk.
 fn check_harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame(

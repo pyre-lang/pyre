@@ -85,7 +85,8 @@ pub fn set_kwargs_dict_storage_gc_type_id(id: u32) {
 }
 
 /// Read the runtime-assigned GC type id for the [`KwargsDictStorage`] box.
-#[majit_macros::dont_look_inside]
+// Assigned once at startup, before any trace is recorded.
+#[majit_macros::elidable_cannot_raise]
 pub fn kwargs_dict_storage_gc_type_id() -> u32 {
     KWARGS_DICT_STORAGE_GC_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -165,6 +166,21 @@ unsafe fn kwargs_storage<'a>(obj: PyObjectRef) -> &'a KwargsDictStorage {
 /// Same as [`kwargs_storage`].
 pub unsafe fn w_dict_kwargs_len(obj: PyObjectRef) -> usize {
     ll_length(kwargs_storage(obj).0)
+}
+
+/// The length `_setitem_correct_indirection` sees, a dict on
+/// `EmptyKwargsDictStrategy` switching to an empty `KwargsDictStrategy`
+/// first.
+///
+/// # Safety
+/// `w_dict` is a live dict on kwargs or empty-kwargs strategy.
+pub unsafe fn w_dict_kwargs_str_len(w_dict: PyObjectRef) -> usize {
+    let dict = &*(w_dict as *const crate::dictmultiobject::W_DictObject);
+    if dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::EmptyKwargs {
+        0
+    } else {
+        w_dict_kwargs_len(w_dict)
+    }
 }
 
 /// `keys_w[i]` (`kwargsdict.py`). One word.
@@ -701,7 +717,13 @@ impl DictStrategyMethods for KwargsDictStrategy {
         ] {
             visitor(list_slot as *mut PyObjectRef);
             let list = *list_slot;
+            if list.is_null() {
+                continue;
+            }
             visitor(std::ptr::addr_of_mut!((*list).items) as *mut PyObjectRef);
+            if (*list).items.is_null() {
+                continue;
+            }
             let base = items_block_items_base((*list).items);
             for i in 0..ll_length(list) {
                 visitor(base.add(i));

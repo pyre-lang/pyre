@@ -837,6 +837,38 @@ pub fn w_str_empty() -> PyObjectRef {
         as PyObjectRef
 }
 
+/// `unicodeobject.py W_UnicodeObject.descr_new`'s
+/// `space.allocate_instance(W_UnicodeObject, w_unicodetype)` followed by
+/// `W_UnicodeObject.__init__(w_newobj, w_value._utf8, w_value._length)` and
+/// the copy of `_index_storage`: the instance shares `w_value`'s immutable
+/// string. `map` is born null; `tag_subclass_instance` is `user_setup`.
+///
+/// `#[inline(never)]` for the reason given at
+/// [`crate::intobject::w_int_subclass_new`]. The allocation does not collect,
+/// so the words read from `w_value` stay valid.
+///
+/// # Safety
+/// `w_value` must be a live `W_UnicodeObject`.
+#[inline(never)]
+pub unsafe fn w_str_subclass_new(w_value: PyObjectRef) -> PyObjectRef {
+    let w_value = unsafe { &*(w_value as *const W_UnicodeObject) };
+    crate::lltype::malloc_typed_managed(W_UnicodeObjectUser {
+        base: W_UnicodeObject {
+            ob_header: PyObject {
+                ob_type: &crate::pyobject::STR_USER_TYPE as *const PyType,
+                w_class: get_instantiate(&STR_TYPE),
+            },
+            value: w_value.value,
+            byte_len: w_value.byte_len,
+            len: w_value.len,
+            index_storage: w_value.index_storage,
+            hash: w_value.hash,
+        },
+        map: std::ptr::null(),
+        storage: std::ptr::null_mut(),
+    }) as PyObjectRef
+}
+
 /// Allocate a `str` subclass instance through the stable GC allocator.
 /// PyPy's `W_UnicodeObject` subclass is an ordinary GC object; exact strings
 /// remain on pyre's existing immortal/interned path, while subclass identity
@@ -862,11 +894,17 @@ pub fn w_str_subclass_from_wtf8(value: Wtf8Buf, w_class: PyObjectRef) -> PyObjec
         W_UNICODE_USER_GC_TYPE_ID,
         W_UNICODE_USER_OBJECT_SIZE,
     );
+    let (map, header_class) = unsafe {
+        crate::objectobject::instantiate_user_layout(
+            &crate::pyobject::STR_USER_TYPE,
+            crate::gc_roots::shadow_stack_get(class_slot),
+        )
+    };
     let mut unicode = W_UnicodeObjectUser {
         base: W_UnicodeObject {
             ob_header: PyObject {
                 ob_type: &crate::pyobject::STR_USER_TYPE as *const PyType,
-                w_class: crate::gc_roots::shadow_stack_get(class_slot),
+                w_class: header_class,
             },
             value: crate::gc_roots::shadow_stack_get(value_slot) as *mut UnicodeValueStorage,
             byte_len,
@@ -874,9 +912,7 @@ pub fn w_str_subclass_from_wtf8(value: Wtf8Buf, w_class: PyObjectRef) -> PyObjec
             index_storage: std::ptr::null_mut(),
             hash: 0,
         },
-        map: unsafe {
-            crate::mapdict::user_setup_map(crate::gc_roots::shadow_stack_get(class_slot))
-        },
+        map,
         storage: std::ptr::null_mut(),
     };
     let obj = if raw.is_null() {

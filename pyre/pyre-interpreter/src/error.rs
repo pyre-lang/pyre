@@ -24,27 +24,6 @@ pub struct ExceptionNormalization {
     pub note_failure: bool,
 }
 
-/// Test whether a live exception object is an instance of StopAsyncIteration.
-/// The class cache is populated only after registry lookup succeeds, so a
-/// call before exception-class initialisation returns false without caching
-/// absence forever.
-#[majit_macros::dont_look_inside]
-pub fn exception_object_matches_stop_async_iteration(exc_object: PyObjectRef) -> bool {
-    static STOP_ASYNC_ITERATION_CLASS: pyre_object::gc_roots::RootedOnceRef =
-        pyre_object::gc_roots::RootedOnceRef::new();
-    let stop_async_iteration = match STOP_ASYNC_ITERATION_CLASS.get() {
-        Some(class) => class,
-        None => {
-            let Some(class) = crate::builtins::lookup_exc_class("StopAsyncIteration") else {
-                return false;
-            };
-            STOP_ASYNC_ITERATION_CLASS.set(class);
-            class
-        }
-    };
-    crate::eval::check_exc_match_against(exc_object, stop_async_iteration)
-}
-
 impl ExceptionNormalization {
     pub fn new(w_type: PyObjectRef, w_value: PyObjectRef) -> Self {
         Self {
@@ -1392,10 +1371,12 @@ impl PyError {
     /// GC word this handle names. [`Self::pin`] appends; a slot reserved
     /// before a nested bracket is filled with `RootScope::set` and this
     /// word so that bracket's `pop_roots` cannot discard it.
+    /// The cast gives the word the `PyObject` type for the annotator, which
+    /// types the handle itself as a `PyErrorObject`.
     #[inline(always)]
     #[majit_macros::always_inline]
     pub fn as_gc_ref(&self) -> pyre_object::PyObjectRef {
-        self.0.as_ptr()
+        self.raw() as pyre_object::PyObjectRef
     }
 
     /// Slot-only pin for residual portal graphs. The caller holds the
@@ -2228,35 +2209,11 @@ impl PyError {
         PyError(self.0).matches_stop_kind()
     }
 
-    /// The StopAsyncIteration twin of [`matches_stop_iteration`], with the same
-    /// tag fast path and object slow path.
-    ///
-    /// [`matches_stop_iteration`]: Self::matches_stop_iteration
-    pub fn matches_stop_async_iteration(&self) -> bool {
-        PyError(self.0).matches_stop_async_kind()
-    }
-
     /// Tag fast path, then the class match. The match can collect; it reads
     /// `w_type` first and the handle is not live again afterwards.
     fn matches_stop_kind(self) -> bool {
         self.kind == PyErrorKind::StopIteration
             || crate::baseobjspace::operation_error_match_stop_iteration_mro(self.as_raw())
-    }
-
-    /// Tag fast path, then a pinned slow path. The class match can collect,
-    /// so the handle is on the shadow stack for that call and is not live
-    /// again afterwards.
-    fn matches_stop_async_kind(self) -> bool {
-        if self.kind == PyErrorKind::StopAsyncIteration {
-            return true;
-        }
-        let _roots = pyre_object::gc_roots::push_roots();
-        let handle = pyre_object::gc_roots::pin_root(self.0.as_ptr());
-        let exc = unsafe { (*(handle as *mut PyErrorObject)).exc_object };
-        if exc.is_null() || unsafe { !pyre_object::is_exception(exc) } {
-            return false;
-        }
-        exception_object_matches_stop_async_iteration(exc)
     }
 
     /// Same answer as [`matches_stop_iteration`], plus the handle reloaded
@@ -2267,32 +2224,6 @@ impl PyError {
         let handle = pyre_object::gc_roots::pin_root(self.0.as_ptr()) as *mut PyErrorObject;
         let stop = unsafe { (*handle).kind } == PyErrorKind::StopIteration
             || crate::baseobjspace::operation_error_match_stop_iteration_mro(handle);
-        (
-            stop,
-            PyError(unsafe {
-                std::ptr::NonNull::new_unchecked(pyre_object::gc_roots::shadow_stack_get(slot))
-            }),
-        )
-    }
-
-    /// Same answer as [`matches_stop_async_iteration`], plus the handle
-    /// reloaded from the shadow stack.
-    ///
-    /// [`matches_stop_async_iteration`]: Self::matches_stop_async_iteration
-    pub fn matches_stop_async_iteration_keep(self) -> (bool, Self) {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let handle = pyre_object::gc_roots::pin_root(self.0.as_ptr());
-        let tagged =
-            unsafe { (*(handle as *mut PyErrorObject)).kind } == PyErrorKind::StopAsyncIteration;
-        let exc = unsafe { (*(handle as *mut PyErrorObject)).exc_object };
-        let stop = if tagged {
-            true
-        } else if exc.is_null() || unsafe { !pyre_object::is_exception(exc) } {
-            false
-        } else {
-            exception_object_matches_stop_async_iteration(exc)
-        };
         (
             stop,
             PyError(unsafe {
@@ -2550,7 +2481,7 @@ impl PyError {
                 pyre_object::gc_roots::shadow_stack_get(msg_slot),
             );
         }
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new(&[
             pyre_object::gc_roots::shadow_stack_get(msg_slot),
             pyre_object::gc_roots::shadow_stack_get(details_slot),
         ]);
@@ -2628,7 +2559,7 @@ impl PyError {
             pyre_object::gc_roots::shadow_stack_get(base + 7),
         ]);
         let _ = pyre_object::gc_roots::pin_root(rebuilt_details);
-        let rebuilt_args = pyre_object::interp_exceptions::w_exception_args_new(vec![
+        let rebuilt_args = pyre_object::interp_exceptions::w_exception_args_new(&[
             pyre_object::gc_roots::shadow_stack_get(base + 2),
             pyre_object::gc_roots::shadow_stack_get(base + 8),
         ]);
@@ -2739,7 +2670,7 @@ impl PyError {
         fields.push(pyre_object::interp_exceptions::w_exception_new_empty(
             pyre_object::interp_exceptions::ExcKind::KeyError,
         ));
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![fields.get(0)]);
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new1(fields.get(0));
         fields.push(args_list as PyObjectRef);
         unsafe {
             pyre_object::interp_exceptions::w_exception_set_args(
@@ -2986,7 +2917,7 @@ impl PyError {
             }
         }
         let args_list = pyre_object::interp_exceptions::w_exception_args_new(
-            pyre_object::gc_roots::shadow_stack_get_slots(&arg_slots),
+            &pyre_object::gc_roots::shadow_stack_get_slots(&arg_slots),
         );
         unsafe {
             pyre_object::interp_exceptions::w_exception_set_args(exc(), args_list);
@@ -3063,7 +2994,7 @@ impl PyError {
         let _ = pyre_object::gc_roots::pin_root(pyre_object::w_int_new(errno as i64));
         let strerror_slot = errno_slot + 1;
         let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new_managed(&strerror));
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new(&[
             pyre_object::gc_roots::shadow_stack_get(errno_slot),
             pyre_object::gc_roots::shadow_stack_get(strerror_slot),
         ]);
@@ -3131,7 +3062,7 @@ impl PyError {
         let strerror_slot = errno_slot + 1;
         let _ =
             pyre_object::gc_roots::pin_root(pyre_object::w_str_from_wtf8_managed(strerror.clone()));
-        let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![
+        let args_list = pyre_object::interp_exceptions::w_exception_args_new(&[
             pyre_object::gc_roots::shadow_stack_get(errno_slot),
             pyre_object::gc_roots::shadow_stack_get(strerror_slot),
         ]);
@@ -3447,7 +3378,7 @@ impl PyError {
             let msg = self.wrap_display_message_str();
             let _ = pyre_object::gc_roots::pin_root(msg);
             let msg = pyre_object::gc_roots::shadow_stack_get(msg_slot);
-            let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![msg]);
+            let args_list = pyre_object::interp_exceptions::w_exception_args_new1(msg);
             unsafe { pyre_object::interp_exceptions::w_exception_set_args(exc(), args_list) };
             self.reload(&_roots, handle_slot);
             // `ImportError` / `ModuleNotFoundError` expose the message through a
@@ -4125,7 +4056,7 @@ impl PyError {
         let hook_args_result = pyre_object::with_roots!(
             space, w_object, w_tb, w_type, w_value, w_first_line, w_extra_line_obj,
             w_hook_class => {
-                let seq = pyre_object::w_tuple_new(vec![
+                let seq = pyre_object::w_tuple_new_from_slice(&[
                     w_type, w_value, w_tb, w_first_line, w_object, w_extra_line_obj,
                 ]);
                 crate::call::call_function_impl_result(w_hook_class, &[seq])

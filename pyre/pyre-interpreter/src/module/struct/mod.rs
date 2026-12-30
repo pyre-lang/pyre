@@ -64,9 +64,9 @@ fn format_to_string(obj: PyObjectRef) -> Result<String, crate::PyError> {
                     "non-ASCII character in struct format",
                 ));
             }
-            Ok(std::str::from_utf8(data)
-                .expect("ASCII bytes are valid UTF-8")
-                .to_owned())
+            // `text_or_bytes_w`: the bytes are the format as they are.
+            // SAFETY: ASCII is valid UTF-8.
+            Ok(std::str::from_utf8_unchecked(data).to_owned())
         } else {
             Err(crate::PyError::type_error(format!(
                 "Struct() argument 1 must be a str or bytes object, not {}",
@@ -1982,7 +1982,7 @@ impl W_Struct {
                     }
                 };
                 if let Some(v) = v {
-                    return Ok(w_tuple_new(vec![w_int_new(v)]));
+                    return Ok(w_tuple_new_from_slice(&[w_int_new(v)]));
                 }
             }
         }

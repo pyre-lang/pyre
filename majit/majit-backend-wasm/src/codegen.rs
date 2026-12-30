@@ -2598,47 +2598,6 @@ pub fn label_ref_capture_slots(inputargs: &[InputArgRc], ops: &[Op]) -> usize {
     LabelResumeData::collect(inputargs, ops).ref_slots
 }
 
-/// Mark the homes this module initializes: the used ordinary prefix and the
-/// LABEL-capture tail. Unused reserved words stay unmarked so recycled
-/// nursery bytes are not traced. assembler.py writes `jf_gcmap` for live
-/// slots only.
-pub fn build_home_gcmap(
-    frame: FrameGeometry,
-    used_ordinary: usize,
-    used_labels: usize,
-) -> Box<[usize]> {
-    let sign = std::mem::size_of::<isize>();
-    let bits_per_word = std::mem::size_of::<usize>() * 8;
-    let prefix = frame.prefix_ordinary_homes.min(frame.ordinary_home_slots());
-    let ordinary = used_ordinary.min(frame.addressable_ordinary_homes());
-    let in_prefix = ordinary.min(prefix);
-    let label_base = frame.ordinary_home_slots();
-    let label_n = used_labels.min(frame.label_ref_slots);
-    if ordinary == 0 && label_n == 0 {
-        // One empty data word: a non-null jf_gcmap that traces nothing.
-        return vec![1usize, 0usize].into_boxed_slice();
-    }
-    let mut offsets = Vec::new();
-    for h in 0..in_prefix {
-        offsets.push(frame.home_slot_base as usize + h * 8);
-    }
-    for h in prefix..ordinary {
-        offsets.push(frame.home_ofs(h as u64) as usize);
-    }
-    for h in label_base..label_base + label_n {
-        offsets.push(frame.home_slot_base as usize + h * 8);
-    }
-    let last_index = offsets.iter().copied().max().unwrap_or(0) / sign;
-    let num_words = last_index / bits_per_word + 1;
-    let mut buf = vec![0usize; 1 + num_words];
-    buf[0] = num_words;
-    for offset in offsets {
-        let index = offset / sign;
-        buf[1 + index / bits_per_word] |= 1usize << (index % bits_per_word);
-    }
-    buf.into_boxed_slice()
-}
-
 /// Item index of ordinary Ref home `home`. Tail homes go through
 /// [`FrameGeometry::home_ofs`]; prefix homes stay at `home_slot_base`.
 fn home_item_index(frame: FrameGeometry, home: u32) -> u32 {
@@ -5232,19 +5191,10 @@ pub struct CaParams {
     /// Active-GC state for the direct CA-only inline allocation/frame path.
     /// `None` retains the helpers (including under gc_stress).
     pub inline: Option<CaInlineParams>,
-    /// `build_home_gcmap` pointer published after the fresh-entry home/input
-    /// stores, and again on each keyed LABEL resume after those slots are
-    /// already valid or newly marked ones have been nulled. A resume whose
-    /// live map already covers this pointer leaves `jf_gcmap` unchanged.
-    /// Used only when [`Self::compute_home_gcmap`] is false. Zero leaves
-    /// `jf_gcmap` unset in the generated module (tests). assembler.py
-    /// writes `jf_gcmap` at safepoints once those slots are live.
-    pub home_gcmap_ptr: i64,
     /// When set, leak a map from this module's `RefHomes` and LABEL captures
-    /// (raised to the `home_gcmap_min_*` floors) instead of
-    /// [`Self::home_gcmap_ptr`]. Re-emission and out-of-line bridges need
-    /// the floors so a later keyed tail-call cannot drop the source loop's
-    /// already-initialized homes.
+    /// (raised to the `home_gcmap_min_*` floors). Re-emission and out-of-line
+    /// bridges need the floors so a later keyed tail-call cannot drop the
+    /// source loop's already-initialized homes.
     pub compute_home_gcmap: bool,
     pub home_gcmap_min_ordinary: usize,
     pub home_gcmap_min_labels: usize,
@@ -11991,8 +11941,8 @@ fn build_function(
                     //
                     // Answer the `JitFrame` BASE, not the items base local 0
                     // holds: the result of this op is Ref-typed, so it takes a
-                    // Ref home slot, and both `build_home_gcmap` and
-                    // `build_callee_gcmap` mark those slots for the collector.
+                    // Ref home slot, and the Ref homes marked for the collector
+                    // include that slot.
                     // An items base is an interior pointer; traced as an object
                     // it reads its type id out of the frame's `jf_forward` word.
                     // The object base is a real GCREF, so a CA callee frame that
@@ -16168,16 +16118,6 @@ mod tests {
         assert_eq!(ext.home_ofs(prefix_homes + 1), tail_base + 5 * SLOT_SIZE);
         let tail_home = ext.home_ofs(prefix_homes);
         assert!(tail_home >= source.frame_bytes as u64);
-        let map = build_home_gcmap(ext, source.ordinary_home_slots() + 2, 1);
-        let sign = std::mem::size_of::<isize>();
-        let bits = std::mem::size_of::<usize>() * 8;
-        let marked = |offset: usize| {
-            let index = offset / sign;
-            map[1 + index / bits] & (1usize << (index % bits)) != 0
-        };
-        assert!(marked(tail_home as usize), "gcmap marks the tail Ref home");
-        assert!(marked(ext.home_ofs(prefix_homes + 1) as usize));
-        assert!(marked(source.home_slot_base as usize));
     }
 
     /// A second extend keeps every offset the first tail published. Tail
@@ -16196,19 +16136,6 @@ mod tests {
                 "initial loc {k} past the CALL_ASSEMBLER frame"
             );
         }
-        let map = build_home_gcmap(tailed, tailed.addressable_ordinary_homes(), 1);
-        let bits = usize::BITS as usize;
-        let mut max_bit = 0usize;
-        for (i, &w) in map[1..].iter().enumerate() {
-            if w != 0 {
-                max_bit = max_bit.max(i * bits + (bits - 1 - w.leading_zeros() as usize));
-            }
-        }
-        assert!(
-            max_bit < tailed.ca_frame_depth(),
-            "home gcmap bit {max_bit} past ca_frame_depth {}",
-            tailed.ca_frame_depth()
-        );
     }
 
     #[test]
@@ -16218,19 +16145,6 @@ mod tests {
         assert_eq!(
             frame.ca_frame_depth(),
             frame.ca_frame_bytes as usize / std::mem::size_of::<isize>()
-        );
-        let map = build_home_gcmap(frame, frame.ordinary_home_slots(), 2);
-        let bits = usize::BITS as usize;
-        let mut max_bit = 0usize;
-        for (i, &w) in map[1..].iter().enumerate() {
-            if w != 0 {
-                max_bit = max_bit.max(i * bits + (bits - 1 - w.leading_zeros() as usize));
-            }
-        }
-        assert!(
-            max_bit < frame.ca_frame_depth(),
-            "home gcmap bit {max_bit} past ca_frame_depth {}",
-            frame.ca_frame_depth()
         );
     }
 

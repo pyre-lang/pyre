@@ -537,16 +537,6 @@ fn real_main() {
                 struct_storage: vec![
                     majit_translate::StructStorageDescriptor::raw("pyobject::PyType"),
                     majit_translate::StructStorageDescriptor::raw("bytecode::UnverifiedCodeObject"),
-                    // The prefix every map node inlines, never allocated
-                    // itself: a node carries the type id of its own struct,
-                    // so the equality test on a non-object STRUCT's id
-                    // (`llmodel.py protect_speculative_field`, `info.py
-                    // StructPtrInfo.make_guards`) has no id to compare. The
-                    // node structs are declared the same way
-                    // (`descr.rs make_mapdict_quasi_descr_group`).
-                    majit_translate::StructStorageDescriptor::headerless(
-                        "mapdict::AbstractAttribute",
-                    ),
                 ],
                 ..Default::default()
             },
@@ -656,8 +646,14 @@ fn real_main() {
                 // key (`specialize.rs try_walker_orthodox_setattr`).
                 majit_translate::CallPath::from_segments([
                     "pyre_interpreter",
-                    "baseobjspace",
-                    "setattr",
+                    "runtime_ops",
+                    "store_attr_value",
+                ]),
+                // STORE_SUBSCR the same way (`try_walker_orthodox_setitem`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "runtime_ops",
+                    "store_subscr_value",
                 ]),
                 // LOAD_ATTR residual `bh_load_attr_fn`, looked up the same way
                 // (`specialize.rs try_walker_orthodox_getattr`).
@@ -928,6 +924,13 @@ fn real_main() {
                     "pyre_interpreter",
                     "baseobjspace",
                     "generator_frame_is_finished",
+                ]),
+                // generator.py GeneratorOrCoroutine._invoke_execute_frame;
+                // upstream looks inside it.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "generator_invoke_execute_frame",
                 ]),
                 // The dispatch jitcode's exception-edge `inline_call` target:
                 // `pyopcode.py PyFrame.handle_bytecode`'s `except
@@ -1306,10 +1309,20 @@ fn real_main() {
                     autoreds: true,
                     virtualizables: vec![],
                     red_types: vec![],
-                    // Already the split body; `rewrite_jit_merge_point` lives
-                    // in `_unpackiterable_unknown_length` at source level.
-                    split_portal: false,
-                    extends: None,
+                    // `warmspot.py split_graph_and_record_jitdriver` copies
+                    // `_unpackiterable_unknown_length` and cuts at `jit_merge_point`.
+                    // The registered jitcode is `unpackiterable_portal_portal`.
+                    split_portal: true,
+                    // `_unpackiterable_unknown_length` calls `unpack_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "unpack_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // `generator.py` `generatorentry_driver`. Greens `pycode`,
@@ -1399,7 +1412,16 @@ fn real_main() {
                     // `_do_extend_from_iterable` and cuts at `jit_merge_point`.
                     // The registered jitcode is `list_extend_portal_portal`.
                     split_portal: true,
-                    extends: None,
+                    // `do_extend_from_iterable` calls `list_extend_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "list_extend_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // `functional.py` `filter_jitdriver`.
@@ -1433,7 +1455,16 @@ fn real_main() {
                     // `_filter_jitdriver` and cuts at `jit_merge_point`.
                     // The registered jitcode is `filter_jitdriver_portal_portal`.
                     split_portal: true,
-                    extends: None,
+                    // `filter_jitdriver` calls `filter_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "filter_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // `generator.py` `_create_unpack_into` for `unpack_into_w`.
@@ -1459,7 +1490,16 @@ fn real_main() {
                     // `unpack_into_w` and cuts at `jit_merge_point`.
                     // The registered jitcode is `unpack_into_w_portal_portal`.
                     split_portal: true,
-                    extends: None,
+                    // `generator_unpack_into_w` calls `unpack_into_w_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "unpack_into_w_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // listobject.py `sortkey_jmp`. greens strategy_type+tp,

@@ -302,7 +302,7 @@ pub(crate) fn inline_malloc_removal_phase(
             inline_graph_from_anywhere,
         )
         .map_err(|e| TaskError {
-            message: format!("all.py:148 auto_inline_graphs: {}", e.0),
+            message: format!("CannotInline: {}", e.0),
         })?;
 
         // Upstream `:153-155 if config.print_statistics: print_statistics(...)`.
