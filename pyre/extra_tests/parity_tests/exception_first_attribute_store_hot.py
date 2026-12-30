@@ -75,6 +75,13 @@ def one_attr(cls):
     drive(lambda i: cls(i), check)
 
 
+def construct_and_read(cls):
+    total = 0
+    for i in range(N):
+        total += cls(i).x
+    assert total == sum(range(N)), total
+
+
 def two_attrs():
     def check(e, i):
         assert e.x == i and e.y == i + 1
@@ -183,6 +190,9 @@ one_attr(ValueAttr)
 one_attr(KeyAttr)
 one_attr(StopAttr)
 one_attr(ImportAttr)
+construct_and_read(ValueAttr)
+construct_and_read(KeyAttr)
+construct_and_read(ImportAttr)
 two_attrs()
 after_construction()
 dict_identity()

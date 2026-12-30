@@ -6857,6 +6857,22 @@ static W_OBJECT_OBJECT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::n
     group
 });
 
+/// `mapdict.py Object(W_Root)`: the fake carrier `make_instance_dict`
+/// allocates. `import_from_mixin(MapdictStorageMixin)` gives this STRUCT
+/// its own `map` and `storage` (`get_field_descr(gccache, STRUCT, fieldname)`).
+static MAPDICT_OBJECT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
+    build_native_user_mapdict_group(
+        std::mem::size_of::<pyre_object::mapdict::Object>(),
+        pyre_object::mapdict::MAPDICT_OBJECT_GC_TYPE_ID_CELL.get(),
+        &pyre_object::mapdict::MAPDICT_OBJECT_TYPE as *const _ as usize,
+        std::mem::offset_of!(pyre_object::mapdict::Object, map),
+        std::mem::offset_of!(pyre_object::mapdict::Object, storage),
+        "Object",
+        "mapdict::Object",
+        NATIVE_MAPDICT_DESCR_TAG | 0x1020,
+    )
+});
+
 /// Size index for `W_ObjectObjectUserDictWeakrefable`. Bit 27 sits inside
 /// the size mask and no struct is 128MB, so it cannot collide with a
 /// size-derived `SIZE_DESCR_TAG | size` index. Field indices stay the
@@ -8434,6 +8450,9 @@ pub unsafe fn mapdict_map_descr(obj: pyre_object::PyObjectRef) -> DescrRef {
         )
     } {
         exception_user_mapdict_descr(true, EXC_EXTENDED_USER_MAP_OFFSET)
+    } else if unsafe { pyre_object::py_type_check(obj, &pyre_object::mapdict::MAPDICT_OBJECT_TYPE) }
+    {
+        field_descr_from_group(&MAPDICT_OBJECT_DESCR_GROUP, 0)
     } else {
         object_map_descr()
     }
@@ -8631,6 +8650,9 @@ pub unsafe fn mapdict_storage_descr(obj: pyre_object::PyObjectRef) -> DescrRef {
         )
     } {
         exception_user_mapdict_descr(true, EXC_EXTENDED_USER_STORAGE_OFFSET)
+    } else if unsafe { pyre_object::py_type_check(obj, &pyre_object::mapdict::MAPDICT_OBJECT_TYPE) }
+    {
+        field_descr_from_group(&MAPDICT_OBJECT_DESCR_GROUP, 1)
     } else {
         object_storage_descr()
     }
@@ -12606,6 +12628,117 @@ mod tests {
             pyre_object::pyobject::W_CLASS_OFFSET
         );
         assert!(user_sd.all_fielddescrs()[0].is_w_class());
+    }
+
+    /// `mapdict.py Object(W_Root)` is its own mixin carrier. A GETFIELD of
+    /// `map` / `storage` on that receiver must use this STRUCT's fields;
+    /// `W_ObjectObject`'s descrs have another parent cache_key, and
+    /// `slot_holds_field` then folds the read to null (`getfield-slot-unlisted`).
+    #[test]
+    fn mapdict_object_map_descr_is_not_w_object_object_map() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let carrier = pyre_object::mapdict::Object {
+            ob_header: pyre_object::pyobject::PyObject {
+                ob_type: &pyre_object::mapdict::MAPDICT_OBJECT_TYPE,
+                w_class: pyre_object::PY_NULL,
+            },
+            map: std::ptr::null(),
+            storage: std::ptr::null_mut(),
+        };
+        let obj = &carrier as *const _ as pyre_object::PyObjectRef;
+        let map = unsafe { mapdict_map_descr(obj) };
+        let storage = unsafe { mapdict_storage_descr(obj) };
+        let map_fd = map.as_field_descr().expect("Object map FieldDescr");
+        let storage_fd = storage.as_field_descr().expect("Object storage FieldDescr");
+        assert_eq!(map_fd.field_key(), "map");
+        assert_eq!(storage_fd.field_key(), "storage");
+        assert_eq!(
+            map_fd.offset(),
+            std::mem::offset_of!(pyre_object::mapdict::Object, map)
+        );
+        assert_eq!(
+            storage_fd.offset(),
+            std::mem::offset_of!(pyre_object::mapdict::Object, storage)
+        );
+        assert!(
+            map_fd.field_name() == "Object.map"
+                || map_fd.field_name().ends_with("mapdict::Object.map"),
+            "{}",
+            map_fd.field_name()
+        );
+        let object_map = object_map_descr();
+        let object_storage = object_storage_descr();
+        assert!(!std::sync::Arc::ptr_eq(&map, &object_map));
+        assert!(!std::sync::Arc::ptr_eq(&storage, &object_storage));
+        let map_parent = map_fd.get_parent_descr().expect("Object map parent");
+        let map_sd = map_parent.as_size_descr().expect("Object SizeDescr");
+        let object_parent = object_map
+            .as_field_descr()
+            .expect("W_ObjectObject map FieldDescr")
+            .get_parent_descr()
+            .expect("W_ObjectObject map parent");
+        let object_sd = object_parent
+            .as_size_descr()
+            .expect("W_ObjectObject SizeDescr");
+        assert_ne!(map_sd.cache_key(), object_sd.cache_key());
+        assert_eq!(
+            map_sd.cache_key(),
+            majit_ir::descr::path_hash("mapdict::Object")
+        );
+        assert_eq!(
+            map_sd.vtable(),
+            &pyre_object::mapdict::MAPDICT_OBJECT_TYPE as *const _ as usize
+        );
+
+        let inst = pyre_object::W_ObjectObject {
+            ob_header: pyre_object::pyobject::PyObject {
+                ob_type: &pyre_object::pyobject::INSTANCE_TYPE,
+                w_class: pyre_object::PY_NULL,
+            },
+            map: std::ptr::null(),
+            storage: std::ptr::null_mut(),
+        };
+        let inst_obj = &inst as *const _ as pyre_object::PyObjectRef;
+        let inst_map = unsafe { mapdict_map_descr(inst_obj) };
+        let inst_storage = unsafe { mapdict_storage_descr(inst_obj) };
+        assert!(std::sync::Arc::ptr_eq(&inst_map, &object_map));
+        assert!(std::sync::Arc::ptr_eq(&inst_storage, &object_storage));
+
+        let exc_header = pyre_object::pyobject::PyObject {
+            ob_type: &pyre_object::interp_exceptions::BASE_EXCEPTION_USER_TYPE,
+            w_class: pyre_object::PY_NULL,
+        };
+        let exc = &exc_header as *const _ as pyre_object::PyObjectRef;
+        let exc_map = unsafe { mapdict_map_descr(exc) };
+        let exc_storage = unsafe { mapdict_storage_descr(exc) };
+        assert_eq!(
+            exc_map.as_field_descr().expect("exc map").offset(),
+            EXC_USER_MAP_OFFSET
+        );
+        assert_eq!(
+            exc_storage.as_field_descr().expect("exc storage").offset(),
+            EXC_USER_STORAGE_OFFSET
+        );
+        assert!(!std::sync::Arc::ptr_eq(&exc_map, &map));
+        assert!(!std::sync::Arc::ptr_eq(&exc_map, &object_map));
+
+        let ext_header = pyre_object::pyobject::PyObject {
+            ob_type: &pyre_object::interp_exceptions::EXCEPTION_EXTENDED_USER_TYPE,
+            w_class: pyre_object::PY_NULL,
+        };
+        let ext = &ext_header as *const _ as pyre_object::PyObjectRef;
+        let ext_map = unsafe { mapdict_map_descr(ext) };
+        let ext_storage = unsafe { mapdict_storage_descr(ext) };
+        assert_eq!(
+            ext_map.as_field_descr().expect("ext map").offset(),
+            EXC_EXTENDED_USER_MAP_OFFSET
+        );
+        assert_eq!(
+            ext_storage.as_field_descr().expect("ext storage").offset(),
+            EXC_EXTENDED_USER_STORAGE_OFFSET
+        );
+        assert!(!std::sync::Arc::ptr_eq(&ext_map, &map));
+        assert!(!std::sync::Arc::ptr_eq(&ext_map, &object_map));
     }
 
     /// The named `pyframe_*_descr` accessors locate their descr by
@@ -19542,6 +19675,15 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     }),
     ("pyre_object::typeobject::W_TypeObject", || {
         LazyLock::force(&W_TYPE_OBJECT_DESCR_GROUP);
+    }),
+    ("mapdict::Object", || {
+        LazyLock::force(&MAPDICT_OBJECT_DESCR_GROUP);
+    }),
+    ("pyre_object::mapdict::Object", || {
+        LazyLock::force(&MAPDICT_OBJECT_DESCR_GROUP);
+    }),
+    ("objspace::std::mapdict::Object", || {
+        LazyLock::force(&MAPDICT_OBJECT_DESCR_GROUP);
     }),
     ("mapdict::AbstractAttribute", || {
         LazyLock::force(&ABSTRACT_ATTRIBUTE_DESCR_GROUP);
