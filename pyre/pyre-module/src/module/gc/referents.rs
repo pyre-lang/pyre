@@ -509,8 +509,9 @@ pub(super) fn get_objects(
 
 /// `referents.py get_referrers`: list every app-level object, then keep the
 /// ones whose direct referents include an argument.
+#[pyre_interpreter::pyre_function]
 pub(super) fn get_referrers(
-    args: &[PyObjectRef],
+    objs: &[PyObjectRef],
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     // The argument scan at `referents.py` has no `break`, and
     // the multiplicity that follows from that is the contract: an
@@ -519,8 +520,8 @@ pub(super) fn get_referrers(
     // of the arguments — or one argument passed twice — is reported
     // once per match.
     let _roots = pyre_object::gc_roots::push_roots();
-    let args_base = pyre_object::gc_roots::pin_roots(args);
-    let mut rooted_args = vec![std::ptr::null_mut(); args.len()];
+    let args_base = pyre_object::gc_roots::pin_roots(objs);
+    let mut rooted_args = vec![std::ptr::null_mut(); objs.len()];
     pyre_object::gc_roots::shadow_stack_copy_range(args_base, &mut rooted_args);
     pyre_interpreter::module::sys::vm::audit("gc.get_referrers", &rooted_args)?;
     let all_first = pyre_object::gc_roots::shadow_stack_len();
@@ -538,7 +539,7 @@ pub(super) fn get_referrers(
         // An item without an object is none of the objects looked for.
         pin_referents(w_obj, |_| Ok(()))?;
         let refs_last = pyre_object::gc_roots::shadow_stack_len();
-        for index in 0..args.len() {
+        for index in 0..objs.len() {
             let w_arg = pyre_object::gc_roots::shadow_stack_get(args_base + index);
             if (refs_first..refs_last).any(|s| pyre_object::gc_roots::shadow_stack_get(s) == w_arg)
             {
@@ -550,16 +551,17 @@ pub(super) fn get_referrers(
 }
 
 /// `referents.py get_referents`.
+#[pyre_interpreter::pyre_function]
 pub(super) fn get_referents(
-    args: &[PyObjectRef],
+    objs: &[PyObjectRef],
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let args_base = pyre_object::gc_roots::pin_roots(args);
-    let mut rooted_args = vec![std::ptr::null_mut(); args.len()];
+    let args_base = pyre_object::gc_roots::pin_roots(objs);
+    let mut rooted_args = vec![std::ptr::null_mut(); objs.len()];
     pyre_object::gc_roots::shadow_stack_copy_range(args_base, &mut rooted_args);
     pyre_interpreter::module::sys::vm::audit("gc.get_referents", &rooted_args)?;
     let first = pyre_object::gc_roots::shadow_stack_len();
-    for index in 0..args.len() {
+    for index in 0..objs.len() {
         let w_obj = pyre_object::gc_roots::shadow_stack_get(args_base + index);
         pin_referents(w_obj, Err)?;
     }
@@ -567,9 +569,8 @@ pub(super) fn get_referents(
 }
 
 /// `referents.py get_rpy_roots`.
-pub(super) fn get_rpy_roots(
-    _args: &[PyObjectRef],
-) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn get_rpy_roots() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let first = pyre_object::gc_roots::shadow_stack_len();
     if !majit_gc::get_rpy_roots(pin_object) {
@@ -582,12 +583,13 @@ pub(super) fn get_rpy_roots(
 }
 
 /// `referents.py get_rpy_referents`.
+#[pyre_interpreter::pyre_function]
 pub(super) fn get_rpy_referents(
-    args: &[PyObjectRef],
+    obj: PyObjectRef,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(args[0]);
+    let _ = pyre_object::gc_roots::pin_root(obj);
     let raw = gcref::unwrap(pyre_object::gc_roots::shadow_stack_get(obj_slot));
     let first = pyre_object::gc_roots::shadow_stack_len();
     if !majit_gc::get_rpy_referents(raw, pin_object) {
@@ -602,12 +604,13 @@ pub(super) fn get_rpy_referents(
 /// `referents.py get_rpy_memory_usage` / `inspector.py get_rpy_memory_usage`.
 /// The size is just the translated object itself: no GC header and no
 /// reachable internal storage.
+#[pyre_interpreter::pyre_function]
 pub(super) fn get_rpy_memory_usage(
-    args: &[PyObjectRef],
+    obj: PyObjectRef,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(args[0]);
+    let _ = pyre_object::gc_roots::pin_root(obj);
     let raw = gcref::unwrap(pyre_object::gc_roots::shadow_stack_get(obj_slot));
     let size = majit_gc::get_rpy_memory_usage(raw).ok_or_else(|| {
         pyre_interpreter::PyError::not_implemented("operation not implemented by this GC")
@@ -617,12 +620,13 @@ pub(super) fn get_rpy_memory_usage(
 
 /// `referents.py get_rpy_type_index`: a positive index into the translated
 /// type-info group (index zero is the upstream dummy member).
+#[pyre_interpreter::pyre_function]
 pub(super) fn get_rpy_type_index(
-    args: &[PyObjectRef],
+    obj: PyObjectRef,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(args[0]);
+    let _ = pyre_object::gc_roots::pin_root(obj);
     let raw = gcref::unwrap(pyre_object::gc_roots::shadow_stack_get(obj_slot));
     let index = majit_gc::get_rpy_type_index(raw).ok_or_else(|| {
         pyre_interpreter::PyError::not_implemented("operation not implemented by this GC")
@@ -631,27 +635,24 @@ pub(super) fn get_rpy_type_index(
 }
 
 /// `referents.py _dump_rpy_heap`.
-pub(super) fn _dump_rpy_heap(
-    args: &[PyObjectRef],
-) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let fd = pyre_interpreter::baseobjspace::int_w(args[0])? as i32;
+#[pyre_interpreter::pyre_function]
+pub(super) fn _dump_rpy_heap(fd: PyObjectRef) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+    let fd = pyre_interpreter::baseobjspace::int_w(fd)? as i32;
     dump_rpy_heap_fd(fd)?;
     Ok(w_none())
 }
 
 /// `referents.py get_typeids_z`.
-pub(super) fn get_typeids_z(
-    _args: &[PyObjectRef],
-) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn get_typeids_z() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     Ok(pyre_object::bytesobject::w_bytes_from_bytes(
         &typeids_z_bytes()?,
     ))
 }
 
 /// `referents.py get_typeids_list`.
-pub(super) fn get_typeids_list(
-    _args: &[PyObjectRef],
-) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+#[pyre_interpreter::pyre_function]
+pub(super) fn get_typeids_list() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let list = majit_gc::get_typeids_list().ok_or_else(|| {
         pyre_interpreter::PyError::not_implemented("operation not implemented by this GC")
     })?;

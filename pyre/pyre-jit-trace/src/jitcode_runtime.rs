@@ -9080,8 +9080,8 @@ mod tests {
     /// through the same seeded helpers the positional bind path uses.
     #[test]
     fn call_kw_miss_funcrun_obj_helpers_are_seeded() {
-        let run = pathed_jitcode_cached("gateway::builtin_code_funcrun_obj")
-            .expect("seeded gateway::builtin_code_funcrun_obj");
+        let run = pathed_jitcode_cached("gateway::builtin_code_run_scope")
+            .expect("seeded gateway::builtin_code_run_scope");
         assert_eq!(
             run.calldescr().arg_classes.as_str(),
             "rr",

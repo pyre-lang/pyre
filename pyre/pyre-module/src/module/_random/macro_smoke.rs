@@ -155,6 +155,7 @@ pyre_interpreter::py_module! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyre_interpreter::argument::Arguments;
 
     /// The `#[pyre_function]` unwrap-alias wrappers convert their typed
     /// arguments and return a wrapped int.  Exercises `PyUnicode` /
@@ -191,10 +192,14 @@ mod tests {
         let bound = pyre_interpreter::call::parse_builtin_signature(
             &signature,
             "_kwonly_bound_probe",
-            &[w_int_new(40)],
-            &[w_str_new("adjustment")],
-            &[w_int_new(2)],
-            None,
+            pyre_object::PY_NULL,
+            &Arguments::with_kw(
+                &[w_int_new(40)],
+                &[w_str_new("adjustment")],
+                &[w_int_new(2)],
+            )
+            .unwrap(),
+            &[],
             pyre_object::PY_NULL,
         )
         .expect("signature binding");
@@ -217,10 +222,14 @@ mod tests {
         let bound = pyre_interpreter::call::parse_builtin_signature(
             &signature,
             "probe",
-            &[w_int_new(1)],
-            &[w_str_new("alpha"), w_str_new("beta")],
-            &[w_int_new(2), w_int_new(3)],
-            None,
+            pyre_object::PY_NULL,
+            &Arguments::with_kw(
+                &[w_int_new(1)],
+                &[w_str_new("alpha"), w_str_new("beta")],
+                &[w_int_new(2), w_int_new(3)],
+            )
+            .unwrap(),
+            &[],
             pyre_object::PY_NULL,
         )
         .expect("unmatched keywords should pack into **kwargs");
@@ -251,10 +260,9 @@ mod tests {
         let bound = pyre_interpreter::call::parse_builtin_signature(
             &signature,
             "_posonly_bound_probe",
-            &[w_int_new(40)],
-            &[w_str_new("offset")],
-            &[w_int_new(2)],
-            None,
+            pyre_object::PY_NULL,
+            &Arguments::with_kw(&[w_int_new(40)], &[w_str_new("offset")], &[w_int_new(2)]).unwrap(),
+            &[],
             pyre_object::PY_NULL,
         )
         .expect("signature binding");
@@ -267,10 +275,9 @@ mod tests {
         let err = pyre_interpreter::call::parse_builtin_signature(
             &signature,
             "_posonly_bound_probe",
+            pyre_object::PY_NULL,
+            &Arguments::with_kw(&[], &[w_str_new("base")], &[w_int_new(40)]).unwrap(),
             &[],
-            &[w_str_new("base")],
-            &[w_int_new(40)],
-            None,
             pyre_object::PY_NULL,
         )
         .expect_err("positional-only name as keyword must error");
@@ -397,10 +404,10 @@ mod tests {
         let bound = pyre_interpreter::call::parse_builtin_signature(
             &signature,
             "combine",
-            &[obj, w_int_new(3)],
-            &[w_str_new("bias")],
-            &[w_int_new(5)],
-            None,
+            pyre_object::PY_NULL,
+            &Arguments::with_kw(&[obj, w_int_new(3)], &[w_str_new("bias")], &[w_int_new(5)])
+                .unwrap(),
+            &[],
             pyre_object::PY_NULL,
         )
         .expect("signature binding");

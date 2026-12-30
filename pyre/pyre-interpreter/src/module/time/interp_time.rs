@@ -912,7 +912,7 @@ pub fn thread_time_ns() -> Result<PyObjectRef, crate::PyError> {
 ///
 /// [3.15-spec] `time_clockid_converter` ↔ PyPy `c_int_w` — every failed
 /// conversion, an overflow and an error of `__index__` included, is the same
-/// TypeError; evidence: v3.15.2 `Modules/timemodule.c`
+/// TypeError; evidence: v3.15.0 `Modules/timemodule.c`
 /// `time_clockid_converter`, which replaces any pending error.
 #[cfg(all(unix, feature = "host_env"))]
 fn clockid_w(mut w_clk_id: PyObjectRef) -> Result<majit_rlib::rffi::SIGNED, crate::PyError> {
@@ -1931,7 +1931,7 @@ fn _tm_to_tuple(tm: &c_tm) -> PyObjectRef {
 ///
 /// [3.15-spec] `_PyTime_ObjectToTime_t` ↔ PyPy `_get_inttime` — a non-float
 /// with `__index__` is read through it, and a float is rounded down, where
-/// PyPy takes `float_w` and truncates; evidence: v3.15.2
+/// PyPy takes `float_w` and truncates; evidence: v3.15.0
 /// `Modules/timemodule.c` `parse_time_t_args` passes `_PyTime_ROUND_FLOOR`,
 /// and `Python/pytime.c` `_PyTime_ObjectToTime_t` replaces every
 /// OverflowError of the integer conversion, one raised by `__index__`
@@ -1975,7 +1975,7 @@ fn _get_seconds(w_seconds: Option<PyObjectRef>) -> Result<time_t, crate::PyError
 /// `__index__`, and the zone comes from a `struct_time`; PyPy takes any
 /// sequence of nine or more items and reads the zone from items 9 and 10.
 /// A zero month, day or yday and the weekday are left to `_checktm`, which
-/// `mktime` does not call. Evidence: v3.15.2 `Modules/timemodule.c`
+/// `mktime` does not call. Evidence: v3.15.0 `Modules/timemodule.c`
 /// `gettmarg` parses the tuple with `"iiiiiiiii"` and reads the zone behind
 /// `Py_IS_TYPE(args, state->struct_time_type)`; `checktm` has the rest.
 fn _gettmarg(w_tup: Option<PyObjectRef>, func: &str) -> Result<c_tm, crate::PyError> {

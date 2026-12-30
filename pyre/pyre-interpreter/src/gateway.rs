@@ -2060,7 +2060,77 @@ unsafe fn builtin_code_activation_can_run(code: *const BuiltinCode) -> bool {
         && unsafe { (*code).func_args1 }.is_none()
 }
 
-/// `gateway.py BuiltinCode.funcrun_obj` after `args.parse_obj`:
+/// `gateway.py BuiltinCode.funcrun_obj`:
+/// `scope_w = args.parse_obj(w_obj, func.qualname, self.sig, func.defs_w,
+/// func.w_kw_defs, self.minargs)`, then `activation._run(space, scope_w)`.
+/// `w_obj` is null for upstream's None.
+///
+/// A bind that fails is reported by [`builtin_code_binding_error`]. The
+/// presence of a receiver ([`builtin_code_check_receiver_present`]) is the
+/// caller's check, before this call.
+///
+/// # Safety
+/// `func` must point to a valid `Function` whose code is a `BuiltinCode` with
+/// a `sig`.
+pub unsafe fn builtin_code_funcrun_obj(
+    func: PyObjectRef,
+    w_obj: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> Result<PyObjectRef, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let func_slot = roots.publish(&[
+        func,
+        w_obj,
+        args.arguments_w as PyObjectRef,
+        args.keyword_names_w as PyObjectRef,
+        args.keywords_w as PyObjectRef,
+    ]);
+    roots.normalize(func_slot, 5);
+    let func = roots.get(func_slot);
+    let w_obj = roots.get(func_slot + 1);
+    let args = &crate::argument::Arguments {
+        arguments_w: roots.get(func_slot + 2) as *mut pyre_object::FixedObjectArray,
+        keyword_names_w: roots.get(func_slot + 3) as *mut pyre_object::FixedObjectArray,
+        keywords_w: roots.get(func_slot + 4) as *mut pyre_object::FixedObjectArray,
+        jit_few_keywords: args.jit_few_keywords,
+        methodcall: args.methodcall,
+    };
+    let obj = unsafe { crate::getcode(func) } as PyObjectRef;
+    let sig = unsafe { builtin_code_get_signature(obj) }.expect("BuiltinCode.sig");
+    let w_first = if w_obj.is_null() {
+        unsafe { (*args.arguments_w).as_slice() }.first().copied()
+    } else {
+        Some(w_obj)
+    };
+    let fnname = unsafe { builtin_code_call_name(obj, w_first) };
+    let defs_w = unsafe { crate::function_get_defaults(func) };
+    let ndef = unsafe { crate::function::function_list_len(defs_w) };
+    let defaults_w: Vec<PyObjectRef> = (0..ndef)
+        .map(|i| unsafe { crate::function::function_list_getitem(defs_w, i) })
+        .collect();
+    let w_kw_defs = unsafe { crate::function_get_kwdefaults(func) };
+    let bound =
+        crate::call::parse_builtin_signature(sig, &fnname, w_obj, args, &defaults_w, w_kw_defs);
+    let obj = unsafe { crate::getcode(roots.get(func_slot)) } as PyObjectRef;
+    match bound {
+        Ok(scope_w) => unsafe { builtin_code_run_scope(obj, scope_w) },
+        Err(err) => {
+            let mut pos_args = crate::call::fixed_array_items(roots.get(func_slot + 2));
+            let w_obj = roots.get(func_slot + 1);
+            if !w_obj.is_null() {
+                pos_args.insert(0, w_obj);
+            }
+            let kw_names: Vec<rustpython_wtf8::Wtf8Buf> =
+                crate::call::fixed_array_items(roots.get(func_slot + 3))
+                    .into_iter()
+                    .map(crate::call::keyword_name_text)
+                    .collect();
+            Err(unsafe { builtin_code_binding_error(obj, sig, &pos_args, &kw_names, ndef, err) })
+        }
+    }
+}
+
+/// `gateway.py BuiltinCode.funcrun_obj` after its `args.parse_obj`:
 /// `activation._run(space, scope_w)`. Look-inside (no `dont_look_inside`,
 /// no `not_rpython`). `scope_w` is the bound `_parse` array as one GCREF.
 ///
@@ -2079,7 +2149,7 @@ unsafe fn builtin_code_activation_can_run(code: *const BuiltinCode) -> bool {
 /// # Safety
 /// `obj` must point to a valid `BuiltinCode`. `scope_w` is null or a
 /// `FixedObjectArray`.
-pub unsafe fn builtin_code_funcrun_obj(
+pub unsafe fn builtin_code_run_scope(
     obj: PyObjectRef,
     scope_w: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -2352,11 +2422,11 @@ pub unsafe fn builtin_code_binding_error(
 ) -> crate::PyError {
     let n = pos_args.len();
     let roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = roots.publish(&[obj]);
+    let obj_slot = roots.publish(&[obj, err.as_gc_ref()]);
+    let err_slot = obj_slot + 1;
     let args_base = roots.publish(pos_args);
-    roots.normalize(obj_slot, 1 + n);
+    roots.normalize(obj_slot, 2 + n);
     let mut err = err;
-    let err_slot = err.pin(&roots);
     let obj = roots.get(obj_slot);
     let args_now: Vec<PyObjectRef> = (0..n).map(|i| roots.get(args_base + i)).collect();
     if let Err(e) = unsafe { builtin_code_check_receiver(obj as *const BuiltinCode, &args_now) } {
@@ -4371,6 +4441,31 @@ mod tests {
         )
         .expect("exact arity still works");
         assert_eq!(unsafe { pyre_object::w_int_get_value(both) }, 43);
+    }
+
+    /// `funcrun_obj` puts `w_obj` before the arguments, in the bind and in the
+    /// count an argument error reports.
+    #[test]
+    fn funcrun_obj_binds_w_obj_before_the_arguments() {
+        crate::typedef::init_typeobjects();
+        let func = register_g234_pair();
+        let run = |w_obj, args: &[PyObjectRef]| {
+            let args = crate::argument::Arguments::positional_only(args).unwrap();
+            unsafe { builtin_code_funcrun_obj(func, w_obj, &args) }
+        };
+        let (w_40, w_3) = (pyre_object::w_int_new(40), pyre_object::w_int_new(3));
+        for (w_obj, args, expected) in [
+            (w_40, &[][..], 42),
+            (w_40, &[w_3][..], 43),
+            (pyre_object::PY_NULL, &[w_40, w_3][..], 43),
+        ] {
+            let result = run(w_obj, args).expect("the call binds");
+            assert_eq!(unsafe { pyre_object::w_int_get_value(result) }, expected);
+        }
+        let with_obj = run(w_40, &[w_3, w_3]).expect_err("one argument too many");
+        let without = run(pyre_object::PY_NULL, &[w_40, w_3, w_3]).expect_err("the same call");
+        assert_eq!(with_obj.kind, crate::PyErrorKind::TypeError);
+        assert_eq!(with_obj.to_string(), without.to_string());
     }
 
     /// An unstamped builtin still goes through `builtin_code_call_scope`

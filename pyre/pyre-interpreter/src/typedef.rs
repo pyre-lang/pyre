@@ -20166,6 +20166,20 @@ unsafe fn builtin_function_carrier(obj: PyObjectRef) -> PyObjectRef {
     }
 }
 
+/// The `__text_signature__` of a builtin callable, None where it has none.
+///
+/// [3.15-spec] `meth_get__text_signature__` ↔ PyPy `fget_func_text_signature` —
+/// a builtin without a text signature answers None, where PyPy raises
+/// AttributeError; evidence: `lib-python/3/test/test_inspect/test_inspect.py`
+/// `_test_module_has_signatures` and `_test_builtin_methods_have_signatures`
+/// assert None for the names without one.
+fn text_signature_or_none(function: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    match unsafe { crate::function::fget_func_text_signature(function) } {
+        Err(err) if err.kind == crate::PyErrorKind::AttributeError => Ok(pyre_object::w_none()),
+        text_signature => text_signature,
+    }
+}
+
 fn bound_builtin_functions_equal(a: PyObjectRef, b: PyObjectRef) -> bool {
     let a_descr = unsafe { pyre_object::w_method_get_func(a) };
     let b_descr = unsafe { pyre_object::w_method_get_func(b) };
@@ -20304,9 +20318,9 @@ fn init_builtin_function_type(ns: PyObjectRef) {
                 Ok(unsafe { crate::function::function_get_self_or_none(obj) })
             }
         }),
-        ("__text_signature__", |args: &[PyObjectRef]| unsafe {
+        ("__text_signature__", |args: &[PyObjectRef]| {
             let obj = builtin_function_receiver(args[1], "__text_signature__")?;
-            crate::function::fget_func_text_signature(builtin_function_carrier(obj))
+            text_signature_or_none(unsafe { builtin_function_carrier(obj) })
         }),
     ] {
         // The getter pin lives across this iteration's descriptor store.
@@ -20885,13 +20899,7 @@ fn init_slot_wrapper_type(ns: PyObjectRef) {
         }),
         ("__text_signature__", |args: &[PyObjectRef]| {
             let descr = slot_wrapper_receiver(args[1], "__text_signature__")?;
-            match unsafe { crate::function::fget_func_text_signature(descr) } {
-                Ok(value) => Ok(value),
-                Err(err) if err.kind == crate::PyErrorKind::AttributeError => {
-                    Ok(pyre_object::w_none())
-                }
-                Err(err) => Err(err),
-            }
+            text_signature_or_none(descr)
         }),
     ] {
         let getter_fn = make_builtin_function_with_arity(name, getter, 2);
@@ -21148,13 +21156,7 @@ fn init_method_wrapper_type(ns: PyObjectRef) {
         }),
         ("__text_signature__", |args: &[PyObjectRef]| {
             let obj = method_wrapper_receiver(args[1], "__text_signature__")?;
-            match unsafe { crate::function::fget_func_text_signature(descr_of(obj)) } {
-                Ok(value) => Ok(value),
-                Err(err) if err.kind == crate::PyErrorKind::AttributeError => {
-                    Ok(pyre_object::w_none())
-                }
-                Err(err) => Err(err),
-            }
+            text_signature_or_none(descr_of(obj))
         }),
     ] {
         let getter_fn = make_builtin_function_with_arity(name, getter, 2);
@@ -21320,13 +21322,7 @@ fn init_method_descriptor_type(ns: PyObjectRef) {
         }),
         ("__text_signature__", |args: &[PyObjectRef]| {
             let descr = method_descriptor_receiver(args[1], "__text_signature__")?;
-            match unsafe { crate::function::fget_func_text_signature(descr) } {
-                Ok(value) => Ok(value),
-                Err(err) if err.kind == crate::PyErrorKind::AttributeError => {
-                    Ok(pyre_object::w_none())
-                }
-                Err(err) => Err(err),
-            }
+            text_signature_or_none(descr)
         }),
     ] {
         let getter_fn = make_builtin_function_with_arity(name, getter, 2);
@@ -21484,13 +21480,7 @@ fn init_classmethod_descriptor_type(ns: PyObjectRef) {
         }),
         ("__text_signature__", |args: &[PyObjectRef]| {
             let function = classmethod_descriptor_function(args[1], "__text_signature__")?;
-            match unsafe { crate::function::fget_func_text_signature(function) } {
-                Ok(value) => Ok(value),
-                Err(err) if err.kind == crate::PyErrorKind::AttributeError => {
-                    Ok(pyre_object::w_none())
-                }
-                Err(err) => Err(err),
-            }
+            text_signature_or_none(function)
         }),
     ] {
         let getter_fn = make_builtin_function_with_arity(name, getter, 2);

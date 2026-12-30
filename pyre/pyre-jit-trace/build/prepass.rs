@@ -995,9 +995,9 @@ fn real_main() {
                 // portal never names this graph (`call.py`
                 // `CallControl.register_helper_graph` /
                 // `grab_initial_jitcodes`). Path is the crate-stripped
-                // owner (`gateway::builtin_code_funcrun_obj`), the same
+                // owner (`gateway::builtin_code_run_scope`), the same
                 // spelling style as `argument::Arguments::match_signature`.
-                majit_translate::CallPath::from_segments(["gateway", "builtin_code_funcrun_obj"]),
+                majit_translate::CallPath::from_segments(["gateway", "builtin_code_run_scope"]),
                 // Handwritten JUMP_BACKWARD jitcode inline_calls these
                 // (`emit_jump_absolute_tick`); the portal never names them.
                 majit_translate::CallPath::from_segments([

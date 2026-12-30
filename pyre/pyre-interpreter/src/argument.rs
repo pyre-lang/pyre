@@ -4499,10 +4499,9 @@ mod tests {
             let err = crate::call::parse_builtin_signature(
                 &sig,
                 "f",
-                pos,
-                &[pyre_object::w_str_new(kw)],
-                &[v],
-                Some(defaults),
+                pyre_object::PY_NULL,
+                &Arguments::with_kw(pos, &[pyre_object::w_str_new(kw)], &[v]).unwrap(),
+                defaults,
                 pyre_object::PY_NULL,
             )
             .expect_err("the call does not bind");

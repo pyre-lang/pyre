@@ -39,6 +39,30 @@ def observe(call):
     return None, None
 
 
+def keyword_calls():
+    yield "sort", lambda: [3, 1, 2].sort(reverse=True), "c_return"
+    yield "sort", lambda: [3, 1].sort(nokw=1), "c_exception"
+    yield "split", lambda: "ab-c".split(sep="-"), "c_return"
+    yield "split", lambda: "ab-c".split(nokw="-"), "c_exception"
+    yield "max", lambda: max([0, 5], key=lambda x: -x), "c_return"
+    yield "max", lambda: max([0], nokw=1), "c_exception"
+
+
+def keyword_call_events(call):
+    seen = []
+
+    def hook(frame, event, arg):
+        if event.startswith("c_") and arg.__name__ != "setprofile":
+            seen.append((event, arg.__name__))
+
+    sys.setprofile(hook)
+    try:
+        observe(call)
+    finally:
+        sys.setprofile(None)
+    return seen
+
+
 def main():
     baseline = {}
     for name, call, expected in raising_calls():
@@ -71,6 +95,12 @@ def main():
     finally:
         sys.setprofile(None)
     assert kind in ("ZeroDivisionError", "KeyError"), kind
+
+    # A keyword call has one `c_call` and one closing event, and an argument
+    # that does not bind closes it with `c_exception`.
+    for name, call, closing in keyword_calls():
+        seen = keyword_call_events(call)
+        assert seen == [("c_call", name), (closing, name)], (name, seen)
 
     print("OK")
 
