@@ -914,45 +914,6 @@ pub(crate) extern "C" fn getdictvalue_native_word(obj: i64, name: i64) -> i64 {
         .unwrap_or(pyre_object::PY_NULL) as usize as i64
 }
 
-/// Word-ABI residual for `user_function_too_many_error`: `args` is one
-/// length-prefixed object array word.
-#[inline(never)]
-extern "C" fn user_function_too_many_error_word(
-    callable: i64,
-    code: i64,
-    args: i64,
-    methodcall: i64,
-) -> i64 {
-    majit_ir::icf_identity!("jit_fnaddr::user_function_too_many_error_word");
-    crate::call::user_function_too_many_error(
-        callable as usize as pyre_object::PyObjectRef,
-        unsafe { &*(code as usize as *const crate::CodeObject) },
-        unsafe { majit_ir::helper_fnaddr::object_gcarray_slice(args) },
-        methodcall != 0,
-    )
-    .as_raw() as usize as i64
-}
-
-/// Word-ABI residual for `user_function_missing_error`.
-#[inline(never)]
-extern "C" fn user_function_missing_error_word(
-    callable: i64,
-    code: i64,
-    params: i64,
-    args: i64,
-) -> i64 {
-    majit_ir::icf_identity!("jit_fnaddr::user_function_missing_error_word");
-    unsafe {
-        crate::call::user_function_missing_error(
-            callable as usize as pyre_object::PyObjectRef,
-            &*(code as usize as *const crate::CodeObject),
-            params as usize as *mut pyre_object::FixedObjectArray,
-            args as usize as *mut pyre_object::FixedObjectArray,
-        )
-    }
-    .as_raw() as usize as i64
-}
-
 /// Word-ABI residual for `finditem_str_named`;
 /// `llmodel.py bh_call_r` passes the `&str` as one rstr STR word.
 #[inline(never)]
@@ -5430,7 +5391,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     // `dont_look_inside` type/descriptor dispatcher. Slice + `PyResult`
     // are the same word shape as `call_builtin_code_positional_jit_abi`.
-    cpa5!(
+    cpa4!(
         &mut entries,
         "pyre_interpreter::call::call_non_function_callable_with_mode",
         "pyre_interpreter::call_non_function_callable_with_mode",
@@ -5927,11 +5888,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         &mut entries,
         "pyre_interpreter::call::bump_frame_entry_count",
         crate::call::bump_frame_entry_count,
-    );
-    p1!(
-        &mut entries,
-        "pyre_interpreter::call::eval_current_frame_raw",
-        crate::call::eval_current_frame_raw,
     );
     // Generator completion residualizes `PyFrame::clear_references`. The
     // symbolic path the codewriter records is the impl-method key; the
@@ -9272,20 +9228,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::module::sys::vm::exc_info_direct",
         "module::sys::vm::exc_info_direct",
         crate::module::sys::vm::exc_info_direct,
-    );
-    // The error arms of `fill_user_function_args`. The blackhole finishes a
-    // frame of that body only when every call in it has an address.
-    cpa4!(
-        &mut entries,
-        "pyre_interpreter::call::user_function_too_many_error",
-        "call::user_function_too_many_error",
-        user_function_too_many_error_word,
-    );
-    cpa4!(
-        &mut entries,
-        "pyre_interpreter::call::user_function_missing_error",
-        "call::user_function_missing_error",
-        user_function_missing_error_word,
     );
     // `ExecutionContext._get_topmost_exception` is the loop-bearing cold arm
     // of `ExecutionContext.sys_exc_info` (`pypy/interpreter/executioncontext.py`).
@@ -13931,6 +13873,8 @@ mod tests {
             let path = format!("pyre_interpreter::argument::{leaf}");
             assert!(bindings.contains_key(path.as_str()), "missing {path}");
         }
+        let path = "pyre_interpreter::call::funcrun_binding_error";
+        assert!(bindings.contains_key(path), "missing {path}");
     }
 
     #[test]
@@ -14654,8 +14598,8 @@ mod tests {
             (
                 "fieldless-call",
                 "pyre_interpreter::call::call_non_function_callable_with_mode",
-                5,
-                "call_non_function_callable_with_mode must be registered at arity 5",
+                4,
+                "call_non_function_callable_with_mode must be registered at arity 4",
             ),
             // getattr_miss takes a name (arity 2); builtin_code_call is words only.
             (
@@ -14730,16 +14674,13 @@ mod tests {
         );
     }
 
-    /// The driver tracer enters `getattr_impl`, `fill_user_function_args`,
-    /// `funccall_valuestack` and the code name getters only while each cold
-    /// call in them has an address.
+    /// The driver tracer enters `getattr_impl`, `funccall_valuestack` and the
+    /// code name getters only while each cold call in them has an address.
     #[test]
     fn cold_callees_of_entered_bodies_are_published() {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
         for path in [
             "pyre_interpreter::baseobjspace::getattr_miss_error",
-            "pyre_interpreter::call::user_function_too_many_error",
-            "pyre_interpreter::call::user_function_missing_error",
             "pyre_interpreter::module::sys::vm::exc_info_direct",
             "pyre_interpreter::pycode::newtext_code_name",
             "pyre_interpreter::pycode::newtext_code_qualname",

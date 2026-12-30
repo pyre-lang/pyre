@@ -1070,8 +1070,8 @@ pub fn try_load_lazy_submodule(
 }
 
 /// `globals is locals`: module exec, and `FunctionType` of the same code.
-/// `CO_NEWLOCALS` frames (functions, class bodies) bind a distinct mapping
-/// (`pyframe.py initialize_frame_scopes`), so the test is not a PyCode flag.
+/// A class body and a two-mapping `exec` run the same kind of code with
+/// another mapping (`setdictscope`), so the test is not a PyCode flag.
 fn is_module_level_frame_of(frame: &PyFrame) -> bool {
     let globals = frame.get_w_globals();
     let locals = frame.get_w_locals();
@@ -1599,7 +1599,7 @@ pub fn eval_lazy_import_name(
 
 /// One-word residual-call ABI for [`eval_lazy_import_name`].
 ///
-/// IMPORT_NAME with the eager bit clear on a `!CO_NEWLOCALS` code object
+/// IMPORT_NAME with the eager bit clear on a `!CO_OPTIMIZED` code object
 /// can still take the lazy route (`sys.set_lazy_imports("all")`,
 /// `__lazy_modules__`, the explicit-lazy bit). The bytecode codewriter
 /// residualises that decision here (`MayForce` / can-raise, the same

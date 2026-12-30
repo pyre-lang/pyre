@@ -17966,7 +17966,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             }
             surplus_concretes.push(obj);
         }
-        // The constructor the interpreter's own `pack_varargs` reaches, so the
+        // The constructor `argument.py _match_signature` reaches, so the
         // walk binds the object the residual would have: a new allocation with
         // no heap mutation for a surplus — the one `emit_object_tuple_inline`
         // reproduces below — and the shared `()` for none.

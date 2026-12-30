@@ -822,6 +822,9 @@ pub fn emit_new_cell_inline(ctx: &mut TraceCtx, family: OpRef, header_w_class: O
 /// the function never escapes, which is what upstream gets by tracing straight
 /// through `Function.__init__`.
 ///
+/// `defs_w` is the empty list, as `Function.__init__` leaves it for a `def`
+/// without defaults; `Arguments._match_signature` reads its length.
+///
 /// Only the non-null slots are written.  Every other pointer slot of the
 /// struct is `PY_NULL` after construction and a virtual reads an unwritten
 /// field as null, so the emit does not spell them out; the size descr's census
@@ -840,6 +843,7 @@ pub fn emit_make_function_inline(
     w_builtins: OpRef,
     w_qualname: OpRef,
 ) -> OpRef {
+    let defs_w = ctx.const_ref(pyre_interpreter::function::empty_defs_w() as i64);
     let new_op = ctx.execute_new_with_vtable(crate::descr::w_function_size_descr(), None);
     for (descr, value) in [
         (
@@ -853,6 +857,7 @@ pub fn emit_make_function_inline(
         ),
         (crate::descr::function_name_descr(), name),
         (crate::descr::function_w_name_descr(), w_name),
+        (crate::descr::function_defs_w_descr(), defs_w),
         (crate::descr::function_w_globals_descr(), w_func_globals),
         (crate::descr::function_w_builtins_descr(), w_builtins),
         (crate::descr::function_w_qualname_descr(), w_qualname),
@@ -1516,15 +1521,13 @@ enum InlineFrameDebugdata {
     Null,
     /// The globals override alone.
     Globals,
-    /// `initialize_frame_scopes` of code without `CO_OPTIMIZED` and
-    /// `CO_NEWLOCALS`: the locals mapping is the globals.
+    /// `initialize_frame_scopes` of code without `CO_OPTIMIZED`: the locals
+    /// mapping is the globals.
     GlobalsAndLocals,
 }
 
 /// `None` when either operand is not a constant Ref, so the namespace check
-/// cannot be decided, and for `CO_NEWLOCALS` without `CO_OPTIMIZED`, whose
-/// `space.newdict(module=True)` is not recorded here. The compiler gives no
-/// code object that combination: a module and a class body have neither flag.
+/// cannot be decided.
 fn inline_frame_debugdata_kind(
     ctx: &TraceCtx,
     pycode: OpRef,
@@ -1540,8 +1543,7 @@ fn inline_frame_debugdata_kind(
     }
     let flags = unsafe { (*(code.as_usize() as *const pyre_interpreter::pycode::PyCode)).co_flags };
     if flags & pyre_interpreter::astcompiler::consts::CO_OPTIMIZED == 0 {
-        return (flags & pyre_interpreter::astcompiler::consts::CO_NEWLOCALS == 0)
-            .then_some(InlineFrameDebugdata::GlobalsAndLocals);
+        return Some(InlineFrameDebugdata::GlobalsAndLocals);
     }
     let published = unsafe {
         pyre_interpreter::w_code_get_w_globals(code.as_usize() as pyre_object::PyObjectRef)

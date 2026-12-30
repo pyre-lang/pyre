@@ -280,7 +280,7 @@ pub mod test_hooks {
         false
     }
 
-    /// MiniMark collect-on-alloc harness shared by pack_varargs, dict
+    /// MiniMark collect-on-alloc harness shared by `parse_into_scope`, dict
     /// `init_or_update`, and itertools `count` tests. One process-wide
     /// `Once` registers the extra root walker; the `thread_local!` flag
     /// stays test-only.

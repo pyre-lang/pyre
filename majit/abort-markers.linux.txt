@@ -16,7 +16,6 @@ raw-address	builtins::w_memoryview_cast_1d
 raw-address	builtins::w_memoryview_new_raw_window
 raw-address	bytearrayobject::w_bytearray_buffer_w
 raw-address	bytesobject::w_bytes_buffer_w
-raw-address	call::user_function_too_many_error
 raw-address	clibffi::ffi_type_longdouble
 raw-address	cpyext::typeobject::classmethod_owner
 raw-address	engine::Marks::<impl core::default::Default<rustpython_sre_engine::engine::Marks>>::default

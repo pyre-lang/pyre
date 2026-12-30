@@ -1491,16 +1491,15 @@ pub trait JitCodeRuntime {
     /// the self-recursive portal call.  The production runtime mirrors
     /// `should_inline_core` through the shared `decide_recursive_inline`,
     /// which needs the callee green key (hashed from `green_values` against
-    /// the driver's green spec) plus the trace's `inline_depth` and
-    /// `recursive_depth`.  The default is `ResidualCall` so standalone test
-    /// runtimes — and any consumer that has not opted in — never enter the
-    /// inline path: the dispatcher aborts the trace, exactly as it did
-    /// before this opcode family existed.
+    /// the driver's green spec) plus the trace's `recursive_depth`.  The
+    /// default is `ResidualCall` so standalone test runtimes — and any
+    /// consumer that has not opted in — never enter the inline path: the
+    /// dispatcher aborts the trace, exactly as it did before this opcode
+    /// family existed.
     fn recursive_inline_decision(
         &self,
         _jd_index: usize,
         _green_values: &[i64],
-        _inline_depth: usize,
         _recursive_depth: usize,
     ) -> crate::pyjitpl::InlineDecision {
         crate::pyjitpl::InlineDecision::ResidualCall
@@ -1994,7 +1993,7 @@ impl<FLabel, FTarget, FDecision, FExec, FExecR, FExecF, FExecV> JitCodeRuntime
 where
     FLabel: Fn(usize) -> usize,
     FTarget: Fn(usize, &[i64]) -> Option<(std::sync::Arc<majit_backend::JitCellToken>, u64)>,
-    FDecision: Fn(usize, &[i64], usize, usize) -> crate::pyjitpl::InlineDecision,
+    FDecision: Fn(usize, &[i64], usize) -> crate::pyjitpl::InlineDecision,
     FExec: Fn(&Arc<majit_backend::JitCellToken>, &[Value]) -> Option<i64>,
     FExecR: Fn(&Arc<majit_backend::JitCellToken>, &[Value]) -> Option<i64>,
     FExecF: Fn(&Arc<majit_backend::JitCellToken>, &[Value]) -> Option<i64>,
@@ -2008,10 +2007,9 @@ where
         &self,
         jd_index: usize,
         green_values: &[i64],
-        inline_depth: usize,
         recursive_depth: usize,
     ) -> crate::pyjitpl::InlineDecision {
-        (self.recursive_decision)(jd_index, green_values, inline_depth, recursive_depth)
+        (self.recursive_decision)(jd_index, green_values, recursive_depth)
     }
 
     fn recursive_call_assembler_target(
@@ -4280,12 +4278,7 @@ where
                 self.count_portal_frames(&portal_code, &greenkey)
             });
         let inline_depth = ctx.inline_depth();
-        let decision = runtime.recursive_inline_decision(
-            jd_index,
-            &green_values,
-            inline_depth,
-            recursive_depth,
-        );
+        let decision = runtime.recursive_inline_decision(jd_index, &green_values, recursive_depth);
         if crate::majit_log_enabled() {
             eprintln!(
                 "[interpret] recursive_call jd={jd_index} decision={decision:?} \
@@ -4313,7 +4306,7 @@ where
             // `get_assembler_token` → `compile_tmp_callback`
             // (warmstate.py).  The two variants differ only in whether a token
             // was already PROVEN when the decision was taken, and
-            // `decide_recursive_inline` cannot prove one: it is pure in five
+            // `decide_recursive_inline` cannot prove one: it is pure in four
             // scalars with no synthesiser in reach.  The synthesiser sits
             // behind the seam this arm consults —
             // `Runtime::recursive_call_assembler_target`, which the production
@@ -4379,7 +4372,7 @@ where
             let mut portal_frame =
                 self.frames
                     .take_frame(portal, 0, Some(greenkey.clone()), Some(ctx));
-            ctx.push_inline_frame((jd_index, green_pc), u32::MAX);
+            ctx.push_inline_frame((jd_index, green_pc));
             // pyjitpl.py `MetaInterp.newframe`: `portal_call_depth += 1`, then
             // `unique_id = jitcode.jitdriver_sd.warmstate.get_unique_id(greenkey)`
             // and `enter_portal_frame(jd_no, unique_id)`.
@@ -5344,7 +5337,7 @@ where
             None => b'v',
         };
         caller.pc = caller.code_cursor;
-        ctx.push_inline_frame((key, caller.pc), u32::MAX);
+        ctx.push_inline_frame((key, caller.pc));
         self.frames.push(sub_frame);
     }
 
@@ -9297,7 +9290,7 @@ mod tests {
         assert!(machine.last_mp_red_r.is_empty());
         assert!(machine.last_mp_red_f.is_empty());
 
-        assert!(ctx.push_inline_frame((0, 0), u32::MAX));
+        ctx.push_inline_frame((0, 0));
         portal_depth.set(1);
         assert!(ctx.portal_call_depth() > 0);
         machine.frames.frames.push(MIFrame::new(callee, 0));
@@ -9691,7 +9684,6 @@ mod tests {
             &self,
             _jd_index: usize,
             _green_values: &[i64],
-            _inline_depth: usize,
             _recursive_depth: usize,
         ) -> crate::pyjitpl::InlineDecision {
             crate::pyjitpl::InlineDecision::Inline
@@ -9838,11 +9830,11 @@ mod tests {
                 &self,
                 _jd_index: usize,
                 _green_values: &[i64],
-                inline_depth: usize,
                 recursive_depth: usize,
             ) -> crate::pyjitpl::InlineDecision {
-                self.counts.borrow_mut().push(recursive_depth);
-                if inline_depth < 2 {
+                let mut counts = self.counts.borrow_mut();
+                counts.push(recursive_depth);
+                if counts.len() < 3 {
                     crate::pyjitpl::InlineDecision::Inline
                 } else {
                     crate::pyjitpl::InlineDecision::ResidualCall
@@ -9927,7 +9919,6 @@ mod tests {
             &self,
             _jd_index: usize,
             _green_values: &[i64],
-            _inline_depth: usize,
             _recursive_depth: usize,
         ) -> crate::pyjitpl::InlineDecision {
             crate::pyjitpl::InlineDecision::Inline
@@ -10165,7 +10156,6 @@ mod tests {
             &self,
             _jd_index: usize,
             _green_values: &[i64],
-            _inline_depth: usize,
             _recursive_depth: usize,
         ) -> crate::pyjitpl::InlineDecision {
             crate::pyjitpl::InlineDecision::CallAssembler
@@ -10401,7 +10391,7 @@ mod tests {
     /// A runtime that reports `ResidualCall` — no callee token PROVEN when the
     /// decision was taken — while its `recursive_call_assembler_target` seam
     /// still resolves one.  This is the production shape on the first recursive
-    /// edge: `decide_recursive_inline` is pure in five scalars and cannot reach
+    /// edge: `decide_recursive_inline` is pure in four scalars and cannot reach
     /// a synthesiser, but the seam is backed by `get_assembler_token` /
     /// `compile_tmp_callback`.  `token: None` models the seam that cannot build
     /// one either.
@@ -10418,7 +10408,6 @@ mod tests {
             &self,
             _jd_index: usize,
             _green_values: &[i64],
-            _inline_depth: usize,
             _recursive_depth: usize,
         ) -> crate::pyjitpl::InlineDecision {
             crate::pyjitpl::InlineDecision::ResidualCall
@@ -11061,7 +11050,6 @@ mod tests {
             &self,
             _jd_index: usize,
             _green_values: &[i64],
-            _inline_depth: usize,
             _recursive_depth: usize,
         ) -> crate::pyjitpl::InlineDecision {
             // Inline the portal so `exec_recursive_call` takes the

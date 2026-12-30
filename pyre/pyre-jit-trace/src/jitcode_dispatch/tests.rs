@@ -4095,6 +4095,24 @@ fn arraycopy_calls_name_the_array_they_write() {
     assert!(unnamed.is_empty(), "{named} named, unnamed: {unnamed:#?}");
 }
 
+/// `PyCode.funcrun` binds and runs after `createframe` has written the frame.
+/// `numbered_helper_callee_must_residualize` then turns the call into a
+/// residual when a path of the binding, its error arm included, reaches a
+/// call without an address.
+#[test]
+fn funcrun_bodies_do_not_reach_a_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _ = crate::jitcode_runtime::all_jitcodes();
+    crate::jitcode_runtime::install_global_build_descr_pool();
+    for name in ["match_signature", "parse_into_fresh_frame", "funcrun_obj"] {
+        let jitcode = named_jitcode(name).unwrap_or_else(|| panic!("jitcode {name}"));
+        assert!(
+            !super::inline_call::helper_resume_reaches_blocker(jitcode.index(), 0, None),
+            "{name} must not reach a blocker",
+        );
+    }
+}
+
 /// `os_lock.py acquire_timed` is a nameable graph (`call.py getfunctionptr`).
 /// `W_RLock::acquire` residuals that wait as `bhimpl_residual_call_*` on a
 /// real funcptr, so a numbered after-poll resume (`acquire@` trailing live)

@@ -21050,8 +21050,7 @@ pub(crate) fn setup_reconstructed_callee_frame(
             let _ = pyre_object::gc_roots::pin_root(value);
         }
         // `debugdata.w_locals`, as `emit_reconstructed_callee_pyframe` stored it
-        // into `frame_vable`: the globals for unoptimized code. Code
-        // with `CO_NEWLOCALS` alone has no recorded frame to rebuild
+        // into `frame_vable`: the globals for unoptimized code
         // (`inline_frame_debugdata_kind`).
         let w_globals = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
         let w_locals = if code_ref

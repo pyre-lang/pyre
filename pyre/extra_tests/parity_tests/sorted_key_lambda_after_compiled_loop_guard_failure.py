@@ -2,7 +2,7 @@
 # After a compiled sortkey loop, leftover execute_frame of the key must
 # restore the recursion slots from frame-locals; a shadow-stack pin left
 # above the blackhole arg-list span panics ListRootGuard depth=end+1.
-# parity-tests reason: two keyed sorts of 200 tuples; the second hits
+# parity-tests reason: two keyed sorts of 2000 tuples; the second hits
 # compiled sortkey blackhole resume of the key lambda.
 #
 # The compiled sortkey loop also folds the module globals the key reads.
@@ -13,7 +13,7 @@
 
 """A keyed sort after a compiled sortkey loop returns the sorted list."""
 
-data = [(i % 17, i) for i in range(200)]
+data = [(i % 17, i) for i in range(2000)]
 xs = sorted(data, key=lambda x: x[0])
 assert xs == sorted(data, key=lambda x: x[0])
 

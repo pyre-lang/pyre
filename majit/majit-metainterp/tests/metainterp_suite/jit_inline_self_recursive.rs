@@ -36,8 +36,8 @@ use majit_metainterp::JitDriver;
 static COMPILES: AtomicUsize = AtomicUsize::new(0);
 static COMPILED: Mutex<Vec<OpCode>> = Mutex::new(Vec::new());
 
-/// The chain the helper walks. Kept under `MAX_INLINE_DEPTH` so this fixture
-/// measures the build-time defect and nothing else.
+/// The chain the helper walks. Kept under `max_unroll_recursion` (7) so this
+/// fixture measures the build-time defect and nothing else.
 const LINKS: i64 = 4;
 const TICKS: i64 = 400;
 

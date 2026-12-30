@@ -8411,7 +8411,7 @@ impl<M: Clone> MetaInterp<M> {
             &mut TraceCtx,
             &mut crate::pyjitpl::MIFrameStack,
             &dyn Fn(usize, &[i64]) -> Option<(Arc<JitCellToken>, u64)>,
-            &dyn Fn(usize, &[i64], usize, usize) -> InlineDecision,
+            &dyn Fn(usize, &[i64], usize) -> InlineDecision,
             &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<i64>,
             &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<i64>,
             &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<i64>,
@@ -8513,51 +8513,47 @@ impl<M: Clone> MetaInterp<M> {
         // recursive-call recursive-portal inline decision, sharing
         // `decide_recursive_inline` with `should_inline_core` so the
         // dispatch-side and metainterp-side decisions cannot drift.
-        let recursive_decision = |jd_index: usize,
-                                  green_values: &[i64],
-                                  inline_depth: usize,
-                                  recursive_depth: usize|
-         -> InlineDecision {
-            let Some(jd) = staticdata.jitdriver_sd(jd_index) else {
-                return InlineDecision::ResidualCall;
-            };
-            let spec = jd.green_args_spec();
-            // Same resolve as `recursive_target` above, and it must be the same
-            // one: `decide_recursive_inline` exists to keep this decision and
-            // that resolver from drifting, which they would if one asked the
-            // celltable about a cell the other never looked at.
-            let warm_state = MetaInterpShared::jd_warmstate(staticdata, jd_index);
-            let pin = crate::warmstate::GreenRefPin::pin_slices(green_values, &spec);
-            let mut live = majit_ir::GreenKey::with_types(green_values.to_vec(), spec.clone());
-            pin.reload(&mut live);
-            let hash = live.get_uhash();
-            pin.reload(&mut live);
-            let green_key = warm_state.cell_key_for(&pin, &live).unwrap_or(hash);
-            // `callee_compiled` must recognise every token the sibling
-            // `recursive_target` resolver can produce — `warm_state.get_compiled`
-            // returns the cell's procedure token, including the tmp-callback
-            // tokens `get_assembler_token` installs (warmstate.py).
-            // Without the `get_compiled` disjunct the decision reports "no
-            // token" and aborts while `recursive_target` would have resolved
-            // one, the exact drift `decide_recursive_inline` is meant to prevent.
-            let callee_compiled = pending_green_key == Some(green_key)
-                || warm_state.get_compiled(green_key).is_some();
-            let can_inline = warm_state.can_inline_callable(green_key);
-            let (decision, should_disable) = decide_recursive_inline(
-                callee_compiled,
-                can_inline,
-                inline_depth,
-                recursive_depth,
-                warm_state.max_unroll_recursion() as usize,
-            );
-            if should_disable {
-                // `_opimpl_recursive_call`:
-                // `warmrunnerstate.dont_trace_here(greenboxes)`.
+        let recursive_decision =
+            |jd_index: usize, green_values: &[i64], recursive_depth: usize| -> InlineDecision {
+                let Some(jd) = staticdata.jitdriver_sd(jd_index) else {
+                    return InlineDecision::ResidualCall;
+                };
+                let spec = jd.green_args_spec();
+                // Same resolve as `recursive_target` above, and it must be the same
+                // one: `decide_recursive_inline` exists to keep this decision and
+                // that resolver from drifting, which they would if one asked the
+                // celltable about a cell the other never looked at.
+                let warm_state = MetaInterpShared::jd_warmstate(staticdata, jd_index);
+                let pin = crate::warmstate::GreenRefPin::pin_slices(green_values, &spec);
+                let mut live = majit_ir::GreenKey::with_types(green_values.to_vec(), spec.clone());
                 pin.reload(&mut live);
-                warm_state.disable_noninlinable_function_for_key(&pin, &mut live);
-            }
-            decision
-        };
+                let hash = live.get_uhash();
+                pin.reload(&mut live);
+                let green_key = warm_state.cell_key_for(&pin, &live).unwrap_or(hash);
+                // `callee_compiled` must recognise every token the sibling
+                // `recursive_target` resolver can produce — `warm_state.get_compiled`
+                // returns the cell's procedure token, including the tmp-callback
+                // tokens `get_assembler_token` installs (warmstate.py).
+                // Without the `get_compiled` disjunct the decision reports "no
+                // token" and aborts while `recursive_target` would have resolved
+                // one, the exact drift `decide_recursive_inline` is meant to prevent.
+                let callee_compiled = pending_green_key == Some(green_key)
+                    || warm_state.get_compiled(green_key).is_some();
+                let can_inline = warm_state.can_inline_callable(green_key);
+                let (decision, should_disable) = decide_recursive_inline(
+                    callee_compiled,
+                    can_inline,
+                    recursive_depth,
+                    warm_state.max_unroll_recursion() as usize,
+                );
+                if should_disable {
+                    // `_opimpl_recursive_call`:
+                    // `warmrunnerstate.dont_trace_here(greenboxes)`.
+                    pin.reload(&mut live);
+                    warm_state.disable_noninlinable_function_for_key(&pin, &mut live);
+                }
+                decision
+            };
         // recursive-call concrete recursive-callee execution: run the compiled loop
         // through the JITFRAME-ABI `execute_token_raw` and decode the int
         // FINISH output.
@@ -19073,7 +19069,7 @@ impl<M: Clone> MetaInterp<M> {
         let ctx_info = self
             .tracing
             .as_ref()
-            .map(|ctx| (ctx.inline_depth(), ctx.recursive_depth(callee_raw)));
+            .map(|ctx| ctx.recursive_depth(callee_raw));
         self.should_inline_core(callee_key, callee_raw, ctx_info)
     }
 
@@ -19083,7 +19079,7 @@ impl<M: Clone> MetaInterp<M> {
         callee_raw: (usize, usize),
         ctx: &crate::trace_ctx::TraceCtx,
     ) -> InlineDecision {
-        let ctx_info = Some((ctx.inline_depth(), ctx.recursive_depth(callee_raw)));
+        let ctx_info = Some(ctx.recursive_depth(callee_raw));
         self.should_inline_core(callee_key, callee_raw, ctx_info)
     }
 
@@ -19092,7 +19088,7 @@ impl<M: Clone> MetaInterp<M> {
     /// (pyjitpl.py) + `do_residual_call`
     /// (pyjitpl.py) decision tree.
     ///
-    /// `ctx_info = Some((inline_depth, recursive_depth))` when tracing,
+    /// `ctx_info = Some(recursive_depth)` when tracing,
     /// `None` outside a trace.
     ///
     /// pyre note: `recursive_depth` here is the direct analog of
@@ -19109,7 +19105,7 @@ impl<M: Clone> MetaInterp<M> {
         &mut self,
         callee_key: u64,
         callee_raw: (usize, usize),
-        ctx_info: Option<(usize, usize)>,
+        ctx_info: Option<usize>,
     ) -> InlineDecision {
         // pyre adaptation: `pending_green_key` covers the window between
         // beginning a recursive trace and installing the compiled trace.
@@ -19132,7 +19128,7 @@ impl<M: Clone> MetaInterp<M> {
         // Not tracing: pyjitpl.py `warmrunnerstate.inlining`
         // is only meaningful inside a trace. Route compiled
         // callees to CALL_ASSEMBLER and the rest residually.
-        let Some((inline_depth, recursive_depth)) = ctx_info else {
+        let Some(recursive_depth) = ctx_info else {
             if callee_compiled {
                 return InlineDecision::CallAssembler;
             }
@@ -19150,7 +19146,7 @@ impl<M: Clone> MetaInterp<M> {
             .warm_state_for_driver(jd_no)
             .can_inline_callable(callee_key);
 
-        // Gates 1382/native-depth/1404/1415 are the pure decision shared
+        // Gates 1382/1404/1415 are the pure decision shared
         // with the production runtime closure
         // (`ClosureRuntimeWithResolver::recursive_inline_decision`) via
         // `decide_recursive_inline`, so the tracer-side and metainterp-side
@@ -19158,7 +19154,6 @@ impl<M: Clone> MetaInterp<M> {
         let (decision, should_disable) = decide_recursive_inline(
             callee_compiled,
             can_inline,
-            inline_depth,
             recursive_depth,
             self.warm_state_for_driver(jd_no).max_unroll_recursion() as usize,
         );
@@ -19204,14 +19199,10 @@ impl<M: Clone> MetaInterp<M> {
     /// calls: unlike a real portal transition, they do not carry runtime
     /// semantics and only bloat the trace.
     fn push_inline_frame(history: &mut TraceCtx, callee_raw: (usize, usize), as_ref: bool) {
-        if history.inline_depth() >= MAX_INLINE_DEPTH {
-            return;
-        }
-        let max_depth = MAX_INLINE_DEPTH as u32;
         if as_ref {
-            history.push_inline_frame_ref(callee_raw, max_depth);
+            history.push_inline_frame_ref(callee_raw);
         } else {
-            history.push_inline_frame(callee_raw, max_depth);
+            history.push_inline_frame(callee_raw);
         }
     }
 
@@ -23103,10 +23094,6 @@ impl<M: Clone> MetaInterp<M> {
     }
 }
 
-/// Default maximum inlining depth during tracing.
-/// Configurable via WarmEnterState::set_max_inline_depth().
-const MAX_INLINE_DEPTH: usize = 10;
-
 pub enum DetailedDriverRunOutcome {
     Finished {
         /// The exit slots as decoded, inline for a short exit: a portal
@@ -23185,7 +23172,7 @@ pub enum InlineDecision {
     /// `_opimpl_recursive_call` still takes `assembler_call = True` here and
     /// builds the token on demand via `compile_tmp_callback` (warmstate.py).
     /// This variant exists because `decide_recursive_inline` is pure in its
-    /// five scalars and so cannot reach a synthesiser; the emitter it feeds
+    /// four scalars and so cannot reach a synthesiser; the emitter it feeds
     /// asks the seam that can (`Runtime::recursive_call_assembler_target`) and
     /// treats this exactly as [`Self::CallAssembler`], aborting only if that
     /// seam also comes back empty.
@@ -23196,7 +23183,7 @@ pub enum InlineDecision {
 /// out of [`MetaInterp::should_inline_core`] so the tracer-side path and
 /// the production `JitCodeRuntime` closure
 /// (`ClosureRuntimeWithResolver::recursive_inline_decision`) share ONE
-/// source of truth and cannot drift.  Pure given the five scalars; the
+/// source of truth and cannot drift.  Pure given the four scalars; the
 /// caller owns the `disable_noninlinable_function` side-effect that
 /// pyjitpl.py `dont_trace_here` performs — this returns
 /// `should_disable = true` exactly in that gate.
@@ -23208,7 +23195,6 @@ pub enum InlineDecision {
 pub(crate) fn decide_recursive_inline(
     callee_compiled: bool,
     can_inline: bool,
-    inline_depth: usize,
     recursive_depth: usize,
     max_unroll: usize,
 ) -> (InlineDecision, bool) {
@@ -23223,7 +23209,7 @@ pub(crate) fn decide_recursive_inline(
     // `compile_tmp_callback` is ported (`compile.rs`) and two seams synthesise
     // through it — `direct_assembler_call` and
     // `get_or_make_portal_assembler_token_arc` — but neither is reachable from
-    // this predicate: it is pure in the five scalars, and token synthesis
+    // this predicate: it is pure in the four scalars, and token synthesis
     // belongs to the emitter.  So the not-compiled case is labelled
     // `ResidualCall` — a stand-in meaning "no token proven yet, do not commit
     // to CALL_ASSEMBLER from here".  The emitter reads it as the same
@@ -23242,16 +23228,7 @@ pub(crate) fn decide_recursive_inline(
     if !can_inline {
         return (non_inline, false);
     }
-    // No upstream analog: `_opimpl_recursive_call` bounds the recursion only.
-    // The walker executes every residual it records, and one whose target has
-    // no published address (`reject_unresolved_call`) ends a walk that has
-    // already run its predecessors. Inlining a portal at any depth reaches
-    // such calls from ordinary code; this bound stays until every residual
-    // target has an address.
-    if inline_depth >= MAX_INLINE_DEPTH {
-        return (non_inline, false);
-    }
-    // pyjitpl.py:1404 `count >= max_unroll_recursion` → `dont_trace_here`
+    // pyjitpl.py `_opimpl_recursive_call`: `count >= max_unroll_recursion` → `dont_trace_here`
     // (the `should_disable` side-effect the caller applies) + fall through
     // to `do_recursive_call(assembler_call=True)`.
     if recursive_depth >= max_unroll {
@@ -30907,7 +30884,7 @@ mod metainterp_static_data_tests {
         });
         let code_ptr = 0x1e11usize;
         let pc = 0usize;
-        let decision = meta.should_inline_core(key.get_uhash(), (code_ptr, pc), Some((0, 0)));
+        let decision = meta.should_inline_core(key.get_uhash(), (code_ptr, pc), Some(0));
         assert!(
             matches!(decision, InlineDecision::ResidualCall),
             "JC_DONT_TRACE_HERE on jitdriver_sd.warmstate refuses inlining"
@@ -30945,7 +30922,7 @@ mod metainterp_static_data_tests {
         let code_ptr = 0x2000usize;
         let pc = 17usize;
         let key = majit_ir::pypyjit_greenkey_uhash(pc, false, code_ptr as u64);
-        let decision = meta.should_inline_core(key, (code_ptr, pc), Some((0, 0)));
+        let decision = meta.should_inline_core(key, (code_ptr, pc), Some(0));
         assert!(
             matches!(decision, InlineDecision::ResidualCall),
             "compiling-driver max_unroll_recursion=0 refuses recursive inlining"
@@ -30958,6 +30935,30 @@ mod metainterp_static_data_tests {
             meta.warm_state_for_driver(0).can_inline_callable(key),
             "driver 0 is not the cell dont_trace_here wrote"
         );
+    }
+
+    /// `_opimpl_recursive_call` inlines when `can_inline_callable` holds and
+    /// the same greenkey is still under `max_unroll_recursion`.
+    #[test]
+    fn inline_decision_has_no_depth_limit() {
+        let _test_gil = crate::test_gil();
+        let mut ctx = TraceCtx::for_test(0);
+        for key in 1..=32 {
+            ctx.push_inline_frame((key, 0));
+        }
+        assert_eq!(ctx.inline_depth(), 32);
+        assert_eq!(
+            decide_recursive_inline(false, true, ctx.recursive_depth((0, 0)), 7),
+            (InlineDecision::Inline, false)
+        );
+        let repeated = (33usize, 0usize);
+        for _ in 0..7 {
+            ctx.push_inline_frame(repeated);
+        }
+        let (decision, should_disable) =
+            decide_recursive_inline(false, true, ctx.recursive_depth(repeated), 7);
+        assert_ne!(decision, InlineDecision::Inline);
+        assert!(should_disable);
     }
 
     #[test]
@@ -38909,7 +38910,7 @@ mod tests {
                      _exec_ref,
                      _exec_float,
                      _exec_void| {
-                        recursive_decision(0, &[55], recursive_depth, recursive_depth)
+                        recursive_decision(0, &[55], recursive_depth)
                     },
                 )
                 .expect("trace is active");

@@ -430,13 +430,8 @@ two-phase-annotate-skipped	pyre_interpreter::call::call_function_impl_raw
 two-phase-annotate-skipped	pyre_interpreter::call::call_function_impl_result
 two-phase-annotate-skipped	pyre_interpreter::call::call_kw__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::call::call_obj_args_arguments
-two-phase-annotate-skipped	pyre_interpreter::call::call_user_function_plain_with_ctx
-two-phase-annotate-skipped	pyre_interpreter::call::call_user_function_with_args
-two-phase-annotate-skipped	pyre_interpreter::call::call_user_function_with_ctx
 two-phase-annotate-skipped	pyre_interpreter::call::descr_call_get
 two-phase-annotate-skipped	pyre_interpreter::call::descr_call_get_and_call_args
-two-phase-annotate-skipped	pyre_interpreter::call::eval_current_frame_raw
-two-phase-annotate-skipped	pyre_interpreter::call::fill_user_function_args
 two-phase-annotate-skipped	pyre_interpreter::call::funcrun
 two-phase-annotate-skipped	pyre_interpreter::call::funcrun_obj
 two-phase-annotate-skipped	pyre_interpreter::call::function_call_args

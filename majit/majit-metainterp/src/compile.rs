@@ -4359,30 +4359,21 @@ impl TraceCtx {
             .count()
     }
 
-    fn push_inline_frame_entry(&mut self, entry: InlineFrameEntry, max_depth: u32) -> bool {
-        if (self.inline_frames.len() as u32) >= max_depth {
-            return false;
-        }
+    fn push_inline_frame_entry(&mut self, entry: InlineFrameEntry) {
         self.inline_frames.push(entry);
-        true
     }
 
     /// Push an integer-index inline frame (`(jitcode index, pc)`).
-    /// Returns false if the max inline depth has been exceeded.
-    pub(crate) fn push_inline_frame(&mut self, callee_raw: (usize, usize), max_depth: u32) -> bool {
-        self.push_inline_frame_entry(InlineFrameEntry::from_index(callee_raw), max_depth)
+    pub(crate) fn push_inline_frame(&mut self, callee_raw: (usize, usize)) {
+        self.push_inline_frame_entry(InlineFrameEntry::from_index(callee_raw))
     }
 
     /// Push a Ref code-key inline frame. `callee_raw.0` is a live
     /// wrapper (pin / owner-root), retained on the entry so
     /// `recursive_depth` / `is_tracing_key` compare the forwarded
     /// address after a minor collection.
-    pub(crate) fn push_inline_frame_ref(
-        &mut self,
-        callee_raw: (usize, usize),
-        max_depth: u32,
-    ) -> bool {
-        self.push_inline_frame_entry(InlineFrameEntry::from_ref(callee_raw), max_depth)
+    pub(crate) fn push_inline_frame_ref(&mut self, callee_raw: (usize, usize)) {
+        self.push_inline_frame_entry(InlineFrameEntry::from_ref(callee_raw))
     }
 
     /// Pop an inline frame (returning from a callee).
