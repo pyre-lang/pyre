@@ -1150,6 +1150,138 @@ pub fn init_subclass_ranges() {
     });
 }
 
+/// The `shortcut_*` attributes of one builtin class
+/// (`typedef.py use_special_method_shortcut`): the class table that extends
+/// [`pyre_object::pyobject::SpecialMethodShortcuts`] with the methods.
+#[repr(C)]
+#[majit_macros::jit_immutable_fields("super_", "shortcut_next")]
+pub struct RootShortcuts {
+    pub super_: pyre_object::pyobject::SpecialMethodShortcuts,
+    pub shortcut_next: unsafe fn(PyObjectRef) -> crate::PyResult,
+}
+
+#[expect(non_upper_case_globals, reason = "rclass getgcflavor marker")]
+pub const _alloc_flavor_RootShortcuts: &str = "raw";
+
+// Safety: a class table is written once, by its static initialiser, and every
+// word of it names a static or a function.
+unsafe impl Sync for RootShortcuts {}
+
+/// The shortcut table of `w_obj`'s class, null for a class that has none.
+///
+/// # Safety
+/// `w_obj` must be a valid non-null `PyObjectRef`.
+#[majit_macros::always_inline]
+pub(crate) unsafe fn shortcuts_of(w_obj: PyObjectRef) -> *const RootShortcuts {
+    unsafe {
+        pyre_object::pyobject::get_shortcuts(&*crate::objspace::descroperation::rpy_type_of(w_obj))
+            as *const RootShortcuts
+    }
+}
+
+/// One module per builtin class with a `__next__`: the method
+/// `gateway.py interp2app._make_descroperation_shortcut` generates and the
+/// class table that holds it.
+macro_rules! special_method_shortcuts {
+    ($($module:ident: $ty:path => |$w_obj:ident| $next:expr;)*) => {
+        pub mod shortcuts {
+            $(pub mod $module {
+                use pyre_object::PyObjectRef;
+
+                #[inline(never)]
+                unsafe fn shortcut_next($w_obj: PyObjectRef) -> crate::PyResult {
+                    majit_ir::icf_identity!(concat!(module_path!(), "::shortcut_next"));
+                    #[allow(unused_unsafe)]
+                    unsafe { $next }
+                }
+
+                pub static VTABLE: crate::typedef::RootShortcuts = crate::typedef::RootShortcuts {
+                    super_: pyre_object::pyobject::SpecialMethodShortcuts {
+                        source_typedef: &$ty,
+                    },
+                    shortcut_next,
+                };
+                pub(in crate::typedef) const SHORTCUT_NEXT_PATH: &str =
+                    concat!(module_path!(), "::shortcut_next");
+            })*
+        }
+
+        /// `TypeDef._install_shortcuts` of every class above.
+        pub fn install_shortcuts() {
+            $(pyre_object::pyobject::set_shortcuts(&$ty, &shortcuts::$module::VTABLE.super_);)*
+        }
+
+        /// Every method of every class table, with the path of its source
+        /// function (`FunctionReprBase.call` `getfunctionptr`).
+        pub fn for_each_shortcut_function(
+            mut visit: impl FnMut(&'static str, pyre_object::lltype::FnPtrFieldFunction),
+        ) {
+            $(visit(
+                shortcuts::$module::SHORTCUT_NEXT_PATH,
+                pyre_object::lltype::FnPtrFieldFunction::of1(
+                    shortcuts::$module::VTABLE.shortcut_next,
+                ),
+            );)*
+        }
+    };
+}
+
+special_method_shortcuts! {
+    list_iter: pyre_object::LIST_ITER_TYPE => |w_obj| crate::baseobjspace::list_iter_shortcut_next(w_obj);
+    list_reverse_iter: pyre_object::LIST_REVERSE_ITER_TYPE => |w_obj| crate::baseobjspace::reverse_seq_iter_descr_next(w_obj);
+    tuple_iter: pyre_object::TUPLE_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(crate::baseobjspace::tuple_iter_descr_next(w_obj));
+    str_iter: pyre_object::iterobject::STR_ITER_TYPE => |w_obj| crate::baseobjspace::fast_unicode_iter_descr_next(w_obj);
+    str_ascii_iter: pyre_object::iterobject::STR_ASCII_ITER_TYPE => |w_obj| crate::baseobjspace::fast_unicode_iter_descr_next(w_obj);
+    bytes_iter: crate::objspace::std::iterobject::BYTES_ITER_TYPE => |w_obj| crate::baseobjspace::string_iter_descr_next(w_obj);
+    bytearray_iter: crate::objspace::std::iterobject::BYTEARRAY_ITER_TYPE => |w_obj| crate::baseobjspace::string_iter_descr_next(w_obj);
+    seq_iter: pyre_object::iterobject::SEQ_ITER_TYPE => |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj);
+    memory_iter: pyre_object::iterobject::MEMORY_ITER_TYPE => |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj);
+    array_iter: pyre_object::iterobject::ARRAY_ITER_TYPE => |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj);
+    set_iterator: pyre_object::setobject::SET_ITERATOR_TYPE => |w_obj| crate::baseobjspace::set_iter_descr_next(w_obj);
+    range_iter: pyre_object::functional::RANGE_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_general_next(w_obj));
+    range_iter_step_one: pyre_object::functional::RANGE_ITER_STEP_ONE_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_step_one_next(w_obj));
+    range_iter_one_arg: pyre_object::functional::RANGE_ITER_ONE_ARG_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_one_arg_next(w_obj));
+    long_range_iter: pyre_object::functional::LONG_RANGE_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::w_long_range_iter_next(w_obj).unwrap_or(pyre_object::PY_NULL));
+    generator: pyre_object::generator::GENERATOR_TYPE => |w_obj| crate::baseobjspace::generator_next(w_obj);
+    count: pyre_object::interp_itertools::COUNT_TYPE => |w_obj| crate::baseobjspace::count_next_w(w_obj);
+    repeat: pyre_object::interp_itertools::REPEAT_TYPE => |w_obj| crate::baseobjspace::repeat_next_w(w_obj);
+    takewhile: pyre_object::interp_itertools::TAKEWHILE_TYPE => |w_obj| crate::baseobjspace::takewhile_next_w(w_obj);
+    dropwhile: pyre_object::interp_itertools::DROPWHILE_TYPE => |w_obj| crate::baseobjspace::dropwhile_next_w(w_obj);
+    filterfalse: pyre_object::interp_itertools::FILTERFALSE_TYPE => |w_obj| crate::baseobjspace::filterfalse_next_w(w_obj);
+    islice: pyre_object::interp_itertools::ISLICE_TYPE => |w_obj| crate::baseobjspace::islice_next_w(w_obj);
+    batched: pyre_object::interp_itertools::BATCHED_TYPE => |w_obj| crate::baseobjspace::batched_next_w(w_obj);
+    product: pyre_object::interp_itertools::PRODUCT_TYPE => |w_obj| crate::baseobjspace::product_next_w(w_obj);
+    groupby: pyre_object::interp_itertools::GROUPBY_TYPE => |w_obj| crate::baseobjspace::groupby_next_w(w_obj);
+    groupby_iterator: pyre_object::interp_itertools::GROUPBY_ITERATOR_TYPE => |w_obj| crate::baseobjspace::groupby_iterator_next_w(w_obj);
+    tee_iterable: pyre_object::interp_itertools::TEE_ITERABLE_TYPE => |w_obj| crate::baseobjspace::tee_iterable_next_w(w_obj);
+    compress: pyre_object::interp_itertools::COMPRESS_TYPE => |w_obj| crate::baseobjspace::compress_next_w(w_obj);
+    starmap: pyre_object::interp_itertools::STARMAP_TYPE => |w_obj| crate::baseobjspace::starmap_next_w(w_obj);
+    accumulate: pyre_object::interp_itertools::ACCUMULATE_TYPE => |w_obj| crate::baseobjspace::accumulate_next_w(w_obj);
+    zip_longest: pyre_object::interp_itertools::ZIP_LONGEST_TYPE => |w_obj| crate::baseobjspace::zip_longest_next_w(w_obj);
+    pairwise: pyre_object::interp_itertools::PAIRWISE_TYPE => |w_obj| crate::baseobjspace::pairwise_next_w(w_obj);
+    cycle: pyre_object::interp_itertools::CYCLE_TYPE => |w_obj| crate::baseobjspace::cycle_next_w(w_obj);
+    chain: pyre_object::interp_itertools::CHAIN_TYPE => |w_obj| crate::baseobjspace::chain_next_w(w_obj);
+    combinations: pyre_object::interp_itertools::COMBINATIONS_TYPE => |w_obj| crate::baseobjspace::combinations_descr_next(w_obj);
+    combinations_with_replacement: pyre_object::interp_itertools::COMBINATIONS_WITH_REPLACEMENT_TYPE => |w_obj| crate::baseobjspace::combinations_with_replacement_descr_next(w_obj);
+    permutations: pyre_object::interp_itertools::PERMUTATIONS_TYPE => |w_obj| crate::baseobjspace::permutations_descr_next(w_obj);
+    filter: pyre_object::functional::FILTER_TYPE => |w_obj| crate::baseobjspace::filter_next_w(w_obj);
+    map: pyre_object::functional::MAP_TYPE => |w_obj| crate::baseobjspace::map_next_w(w_obj);
+    zip: pyre_object::functional::ZIP_TYPE => |w_obj| crate::baseobjspace::zip_next_w(w_obj);
+    dict_keyiterator: pyre_object::dictmultiobject::DICT_KEYITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    dict_valueiterator: pyre_object::dictmultiobject::DICT_VALUEITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    dict_itemiterator: pyre_object::dictmultiobject::DICT_ITEMITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    dict_reversekeyiterator: pyre_object::dictmultiobject::DICT_REVERSEKEYITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    dict_reversevalueiterator: pyre_object::dictmultiobject::DICT_REVERSEVALUEITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    dict_reverseitemiterator: pyre_object::dictmultiobject::DICT_REVERSEITEMITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
+    callable_iterator: pyre_object::operation::CALLABLE_ITERATOR_TYPE => |w_obj| crate::baseobjspace::callable_iter_descr_next(w_obj);
+    enumerate: pyre_object::functional::ENUMERATE_TYPE => |w_obj| crate::baseobjspace::enumerate_descr_next(w_obj);
+    reversed: pyre_object::functional::REVERSED_TYPE => |w_obj| crate::baseobjspace::reversed_descr_next(w_obj);
+    sre_scanner: pyre_object::interp_sre::SRE_SCANNER_TYPE => |w_obj| crate::module::_sre::interp_sre::sre_scanner_next(w_obj);
+    unpack_iter: crate::module::r#struct::unpack_iter::UNPACKITER_TYPE => |w_obj| crate::baseobjspace::unpack_iter_descr_next(w_obj);
+    deque_iter: crate::module::_collections::deque_iter::DEQUEITER_TYPE => |w_obj| crate::module::_collections::deque_iter_descr_next(w_obj);
+    deque_rev_iter: crate::module::_collections::deque_rev_iter::DEQUEREVITER_TYPE => |w_obj| crate::module::_collections::deque_rev_iter_descr_next(w_obj);
+}
+
 /// Initialize the type registry with all builtin types.
 ///
 /// PyPy: each W_XxxObject.typedef = TypeDef("xxx", ...) is set at
@@ -1159,6 +1291,7 @@ pub fn init_subclass_ranges() {
 pub fn init_typeobjects() {
     crate::runtime_ops::register_sandbox_stub_publisher();
     crate::objspace::descroperation::init_interned_binop_names();
+    install_shortcuts();
     // The object-space store site can see that a `locals_cells_stack_w` array
     // has already moved, but not who still points at it; this crate owns the
     // frame chain, so it supplies the holder scan.

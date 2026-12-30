@@ -3513,19 +3513,22 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     // the body is descended. One whose signature is not one word per argument
     // and result must not be called as a residual, like the interp2app
     // wrappers above.
-    pyre_object::lltype::for_each_fnptr_field_function(|path, function| {
-        let addr = function.addr;
-        if !function.word_arguments {
-            abi_unsound_arguments.push(addr as i64);
-        }
-        if !function.word_result {
-            abi_unsound_results.push(addr as i64);
-        }
-        push_fnptr_field_fnaddr(&mut entries, path, addr);
-        if let Some((_crate_seg, rest)) = path.split_once("::") {
-            push_fnptr_field_fnaddr(&mut entries, rest, addr);
-        }
-    });
+    let mut publish_method =
+        |path: &'static str, function: pyre_object::lltype::FnPtrFieldFunction| {
+            let addr = function.addr;
+            if !function.word_arguments {
+                abi_unsound_arguments.push(addr as i64);
+            }
+            if !function.word_result {
+                abi_unsound_results.push(addr as i64);
+            }
+            push_fnptr_field_fnaddr(&mut entries, path, addr);
+            if let Some((_crate_seg, rest)) = path.split_once("::") {
+                push_fnptr_field_fnaddr(&mut entries, rest, addr);
+            }
+        };
+    pyre_object::lltype::for_each_fnptr_field_function(&mut publish_method);
+    crate::typedef::for_each_shortcut_function(&mut publish_method);
 
     // Direct object-key callback items (`dict_callbacks` deferred/unicode
     // pair plus interpreter trampolines from `object_callback_fnaddr!`).
@@ -3593,8 +3596,8 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::runtime_ops::bh_next,
     );
     cp1!(&mut entries, "next", crate::runtime_ops::bh_next);
-    // The `next_w` bodies `shortcut_next` dispatches to are residual calls in
-    // its JitCode; each binds to its `bh_*_next_w` bridge.
+    // The `next_w` bodies the `shortcut___next__` methods call are residual calls
+    // in their JitCodes; each binds to its `bh_*_next_w` bridge.
     cp1!(
         &mut entries,
         "pyre_interpreter::baseobjspace::count_next_w",
@@ -3700,7 +3703,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::baseobjspace::chain_next_w",
         crate::runtime_ops::bh_chain_next_w,
     );
-    // `shortcut_next` residualizes the combinations family as `*_descr_next`
+    // The `shortcut___next__` methods residualize the combinations family as `*_descr_next`
     // (`interp_itertools.py` `W_Combinations.descr_next`), not `*_next_w`.
     // Same word ABI as the `bh_*_next_w` row: `PyResult` is sret.
     cpa1!(
