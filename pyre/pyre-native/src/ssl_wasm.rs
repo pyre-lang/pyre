@@ -129,6 +129,7 @@ pub struct Context {
     identity: usize,
     protocol: i32,
     check_hostname: bool,
+    host_flags: u32,
     verify_mode: i32,
     verify_flags: i32,
     options: u64,
@@ -144,6 +145,7 @@ pub fn context_new(protocol: i32) -> Result<*mut Context, &'static str> {
         identity: NEXT_CONTEXT_IDENTITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         protocol,
         check_hostname: protocol == PROTOCOL_TLS_CLIENT,
+        host_flags: 4,
         verify_mode: if protocol == PROTOCOL_TLS_CLIENT {
             CERT_REQUIRED
         } else {
@@ -180,6 +182,7 @@ context_scalar!(
     check_hostname,
     bool
 );
+context_scalar!(context_host_flags, context_set_host_flags, host_flags, u32);
 context_scalar!(
     context_verify_mode,
     context_set_verify_mode,
@@ -264,8 +267,8 @@ pub unsafe fn context_cert_store_stats(_context: *const Context) -> (usize, usiz
 pub unsafe fn context_ca_certs(_context: *const Context) -> Vec<Vec<u8>> {
     Vec::new()
 }
-pub unsafe fn context_cipher_enabled(_context: *const Context, _index: usize) -> bool {
-    false
+pub unsafe fn context_ciphers(_context: *const Context) -> Vec<usize> {
+    Vec::new()
 }
 pub unsafe fn context_set_cipher_list(
     _context: *mut Context,
@@ -440,9 +443,6 @@ pub fn oid_by_name(name: &str) -> Option<OidInfo> {
     host_ssl::oid::find_by_name(name).map(oid_info)
 }
 
-pub fn cipher_count() -> usize {
-    0
-}
 pub fn cipher_name(_index: usize) -> &'static str {
     ""
 }
@@ -464,9 +464,6 @@ pub fn cipher_aead(_index: usize) -> bool {
 pub fn cipher_symmetric(_index: usize) -> &'static str {
     ""
 }
-pub fn cipher_digest(_index: usize) -> &'static str {
-    ""
-}
 pub fn cipher_kea(_index: usize) -> &'static str {
     ""
 }
@@ -476,8 +473,8 @@ pub fn cipher_auth(_index: usize) -> &'static str {
 pub fn validate_cipher_string(_pattern: &str) -> Result<(), &'static str> {
     Err(UNAVAILABLE)
 }
-pub fn default_cipher_string() -> String {
-    String::new()
+pub fn default_cipher_string() -> &'static str {
+    ""
 }
 
 pub struct NativeSession {
@@ -528,8 +525,8 @@ pub struct TlsMessageEvent {
     pub data: Vec<u8>,
 }
 
-pub fn certificate_verify_message(_code: i32) -> &'static str {
-    UNAVAILABLE
+pub fn certificate_error_verify_message(message: &str) -> &str {
+    message
 }
 
 pub struct TlsConnection;
@@ -592,6 +589,12 @@ pub unsafe fn connection_consume_tls(_connection: *mut TlsConnection, _count: us
 pub unsafe fn connection_is_handshaking(_connection: *const TlsConnection) -> bool {
     false
 }
+pub unsafe fn connection_has_failed(_connection: *const TlsConnection) -> bool {
+    false
+}
+pub unsafe fn connection_reject_if_failed(_connection: *const TlsConnection) -> TlsResult<()> {
+    Err((TLS_ERROR_SSL, UNAVAILABLE.to_string()))
+}
 pub unsafe fn connection_wants_read(_connection: *const TlsConnection) -> bool {
     false
 }
@@ -608,18 +611,22 @@ pub unsafe fn connection_record_is_pending(_connection: *const TlsConnection) ->
 pub unsafe fn connection_record_written(_connection: *mut TlsConnection, _length: usize) -> bool {
     true
 }
+pub fn read_buffer(_size: usize) -> TlsResult<Vec<u8>> {
+    Err((TLS_ERROR_SSL, UNAVAILABLE.to_string()))
+}
 pub unsafe fn connection_read_plain(
     _connection: *mut TlsConnection,
     _size: usize,
-) -> TlsResult<Vec<u8>> {
+    _output: &mut Vec<u8>,
+) -> TlsResult<()> {
     Err((TLS_ERROR_SSL, UNAVAILABLE.to_string()))
 }
 pub unsafe fn connection_send_close_notify(_connection: *mut TlsConnection) {}
 pub unsafe fn connection_pending_plaintext(_connection: *mut TlsConnection) -> usize {
     0
 }
-pub unsafe fn connection_peer_closed(_connection: *mut TlsConnection) -> bool {
-    false
+pub unsafe fn connection_shutdown_answered(_connection: *mut TlsConnection) -> TlsResult<bool> {
+    Err((TLS_ERROR_SSL, UNAVAILABLE.to_string()))
 }
 pub unsafe fn connection_alpn(_connection: *const TlsConnection) -> Option<Vec<u8>> {
     None
@@ -642,6 +649,14 @@ pub unsafe fn connection_session_reused(_connection: *const TlsConnection) -> Op
 pub unsafe fn connection_session(_connection: *const TlsConnection) -> *mut NativeSession {
     std::ptr::null_mut()
 }
-pub unsafe fn connection_cipher(_connection: *const TlsConnection) -> Option<(String, i32)> {
+pub unsafe fn connection_shared_ciphers(
+    _connection: *const TlsConnection,
+    _context: *const Context,
+) -> Option<Vec<usize>> {
+    None
+}
+pub unsafe fn connection_cipher(
+    _connection: *const TlsConnection,
+) -> Option<(String, &'static str, i32)> {
     None
 }
