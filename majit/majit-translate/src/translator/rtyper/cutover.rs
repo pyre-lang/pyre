@@ -129,13 +129,16 @@ pub(crate) type FunDeclIdentityAlias = (
 );
 
 /// Harvested foreign-opaque residual: display spelling, signature,
-/// result shell, and the FunDecl identity the collector already held
-/// (`registered_path_for_fun_decl` / `_about_ = function`).
+/// result shell, the FunDecl identity the collector already held
+/// (`registered_path_for_fun_decl` / `_about_ = function`), and
+/// whether a string result can be None (`annotator/model.py`
+/// `SomeString.noneify`).
 pub(crate) type ForeignOpaqueMethodExternal = (
     Vec<String>,
     Signature,
     crate::model::ValueType,
     crate::parse::CallPath,
+    bool,
 );
 
 /// Residual FUNC.RESULT token for an rstr `STR` result (`ValueType::Str`):
@@ -8183,43 +8186,53 @@ pub(crate) fn register_atomic_load_llexternals(
 /// classdef-less `SomeInstance` for a `BigInt`-returning method (matching
 /// `bigint_from`), `SomeString` with `no_nul=False` (`annotator/model.py`
 /// `SomeString.__init__` default) for a str-family result
-/// (`is_str_family_class_root`: rust-heap `String`, …), a
-/// `SomeInstance(classdef)` of the interned enum-base for a payload-enum
-/// return (`GcAllocOutcome::from_hook`), or a scalar shell for an
-/// integer/float/bool return.  Same non-overwriting, annotator-only-carrier
-/// contract as [`register_foreign_stdlib_externals`].
+/// (`is_str_family_class_root`: rust-heap `String`, …), `SomeString.noneify`
+/// (`FunctionGraph::return_can_be_none`) when the harvested string can
+/// be None, a `SomeInstance(classdef)` of the interned enum-base for a
+/// payload-enum return (`GcAllocOutcome::from_hook`), or a scalar shell
+/// for an integer/float/bool return.  Same non-overwriting,
+/// annotator-only-carrier contract as [`register_foreign_stdlib_externals`].
 pub(crate) fn register_foreign_opaque_method_externals(
     registry: &CallRegistry,
     externals: &[ForeignOpaqueMethodExternal],
 ) {
     let mut harvest_count: HashMap<&[String], usize> = HashMap::new();
-    for (segments, _, _, _) in externals {
+    for (segments, _, _, _, _) in externals {
         *harvest_count.entry(segments.as_slice()).or_default() += 1;
     }
     let mut by_ident: IndexMap<
         FunctionPathKey,
-        Vec<(
-            FunctionPathKey,
-            Signature,
-            crate::model::ValueType,
-            crate::parse::CallPath,
-        )>,
+        (
+            bool,
+            Vec<(
+                FunctionPathKey,
+                Signature,
+                crate::model::ValueType,
+                crate::parse::CallPath,
+            )>,
+        ),
     > = IndexMap::new();
-    for (segments, signature, result_ty, identity) in externals {
+    for (segments, signature, result_ty, identity, can_be_none) in externals {
         let ident_key = FunctionPathKey::from(identity);
         let spelling = FunctionPathKey::from_segments(segments.iter().cloned());
-        by_ident.entry(ident_key).or_default().push((
-            spelling,
-            signature.clone(),
-            result_ty.clone(),
-            identity.clone(),
-        ));
+        by_ident
+            .entry(ident_key)
+            .or_insert_with(|| (*can_be_none, Vec::new()))
+            .1
+            .push((
+                spelling,
+                signature.clone(),
+                result_ty.clone(),
+                identity.clone(),
+            ));
     }
-    for (ident_key, rows) in &by_ident {
+    for (ident_key, (can_be_none, rows)) in &by_ident {
         let Some((_, _, result_ty, identity)) = rows.first() else {
             continue;
         };
-        let Some(return_someval) = foreign_opaque_method_return_shell(registry, result_ty) else {
+        let Some(return_someval) =
+            foreign_opaque_method_return_shell(registry, result_ty, *can_be_none)
+        else {
             continue;
         };
         let colliding = rows.iter().any(|(spelling, signature, _, _)| {
@@ -8353,11 +8366,13 @@ fn resolve_or_create_foreign_method_entry(
 /// `BigInt` return.  A str-family result (`is_str_family_class_root`:
 /// rust-heap `String`, `Wtf8Buf`, …) is `SomeString` with `no_nul=False`
 /// (`annotator/model.py` `SomeString.__init__` default); `no_nul` needs
-/// `rlib/rstring.py` `assert_str0`. Intern'ing a ClassDef would mint
-/// `SomeInstance(String)` and `pairtype(SomeObject, SomeObject).union`
-/// cannot join that with `String::new()` (`binaryop.py`).  A
-/// payload-carrying enum (`GcAllocOutcome`) needs the interned enum-base
-/// ClassDef so a caller `match` can getattr `__discriminant` (`rclass.py`
+/// `rlib/rstring.py` `assert_str0`. A harvested string that can be None
+/// (`FunctionGraph::return_can_be_none`) is `SomeString.noneify`. Intern'ing
+/// a ClassDef would mint `SomeInstance(String)` and
+/// `pairtype(SomeObject, SomeObject).union` cannot join that with
+/// `String::new()` (`binaryop.py`).  A payload-carrying enum
+/// (`GcAllocOutcome`) needs the interned enum-base ClassDef so a caller
+/// `match` can getattr `__discriminant` (`rclass.py`
 /// `InstanceRepr.rtype_getattr`). [`declared_return_annotation`] is the
 /// wrong intern here: a raw-word payload enum is a `raw_word_owner`, so
 /// that helper prefers `raw_struct_ptr_annotation` (`SomePtr`) over
@@ -8365,6 +8380,7 @@ fn resolve_or_create_foreign_method_entry(
 fn foreign_opaque_method_return_shell(
     registry: &CallRegistry,
     result_ty: &crate::model::ValueType,
+    can_be_none: bool,
 ) -> Option<crate::annotator::model::SomeValue> {
     // `extfunc.py` `register_external(..., result=None)` /
     // `signature.py` `_compute_annotation` (`NoneType` → `s_None`) /
@@ -8373,8 +8389,15 @@ fn foreign_opaque_method_return_shell(
         return default_someshell_for_lltype(&LowLevelType::Void);
     }
     // `annotator/model.py` `SomeString.__init__` default `no_nul=False`.
+    // `FunctionGraph::return_can_be_none` / `SomeString.noneify` when the
+    // harvested string result can be None.
     if matches!(result_ty, crate::model::ValueType::Str) {
-        return Some(crate::annotator::model::s_str());
+        let shell = crate::annotator::model::s_str();
+        return Some(if can_be_none {
+            crate::annotator::bookkeeper::Bookkeeper::nullable_raw_ptr_annotation(shell)
+        } else {
+            shell
+        });
     }
     if let crate::model::ValueType::Ref(Some(root)) = result_ty {
         if crate::front::mir::is_str_family_class_root(root) {
@@ -18754,18 +18777,21 @@ mod tests {
                     signature.clone(),
                     result.clone(),
                     mutex_identity.clone(),
+                    false,
                 ),
                 (
                     mutex_new.clone(),
                     signature.clone(),
                     result.clone(),
                     mutex_identity,
+                    false,
                 ),
                 (
                     vec!["HashMap".into(), "new".into()],
                     Signature::new(Vec::new(), None, None),
                     result.clone(),
                     crate::parse::CallPath::from_segments(["foreign", "HashMap", "new"]),
+                    false,
                 ),
             ],
         );
@@ -29599,8 +29625,9 @@ mod tests {
         use crate::annotator::model::SomeValue;
         let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
         let registry = CallRegistry::new(ann.bookkeeper.clone());
-        let shell = foreign_opaque_method_return_shell(&registry, &crate::model::ValueType::Void)
-            .expect("a Void residual has a shell");
+        let shell =
+            foreign_opaque_method_return_shell(&registry, &crate::model::ValueType::Void, false)
+                .expect("a Void residual has a shell");
         assert!(
             matches!(shell, SomeValue::None_(_)),
             "Void residual is s_None, got {shell:?}"
@@ -29618,8 +29645,9 @@ mod tests {
         use crate::annotator::model::SomeValue;
         let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
         let registry = CallRegistry::new(ann.bookkeeper.clone());
-        let shell = foreign_opaque_method_return_shell(&registry, &crate::model::ValueType::Str)
-            .expect("a Str residual has a shell");
+        let shell =
+            foreign_opaque_method_return_shell(&registry, &crate::model::ValueType::Str, false)
+                .expect("a Str residual has a shell");
         let SomeValue::String(s) = &shell else {
             panic!("Str residual is SomeString, got {shell:?}");
         };
@@ -29627,6 +29655,32 @@ mod tests {
             !s.inner.no_nul,
             "Str residual is SomeString(no_nul=False) (SomeString.__init__ default)"
         );
+    }
+
+    #[test]
+    fn foreign_result_shell_of_a_nullable_string_can_be_none() {
+        use crate::annotator::model::SomeValue;
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let shell =
+            foreign_opaque_method_return_shell(&registry, &crate::model::ValueType::Str, true)
+                .expect("nullable string residual has a shell");
+        let SomeValue::String(s) = &shell else {
+            panic!("nullable Str residual is SomeString, got {shell:?}");
+        };
+        assert!(shell.can_be_none(), "nullable Str residual can be None");
+        assert!(
+            !s.inner.no_nul,
+            "nullable Str residual is SomeString(no_nul=False)"
+        );
+        let shell =
+            foreign_opaque_method_return_shell(&registry, &crate::model::ValueType::Str, false)
+                .expect("a Str residual has a shell");
+        let SomeValue::String(s) = &shell else {
+            panic!("Str residual is SomeString, got {shell:?}");
+        };
+        assert!(!shell.can_be_none(), "Str residual cannot be None");
+        assert!(!s.inner.no_nul, "Str residual is SomeString(no_nul=False)");
     }
 
     #[test]
@@ -29647,7 +29701,7 @@ mod tests {
         ann.bookkeeper
             .set_raw_alloc_flavor_structs(HashSet::from([root.to_string()]));
         let result_ty = crate::model::ValueType::Ref(Some(root.to_string()));
-        let shell = foreign_opaque_method_return_shell(&registry, &result_ty)
+        let shell = foreign_opaque_method_return_shell(&registry, &result_ty, false)
             .expect("raw opaque Ref has a field-shaped shell");
         let field = registry
             .bookkeeper()
@@ -29683,7 +29737,7 @@ mod tests {
         let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
         let registry = CallRegistry::new(ann.bookkeeper.clone());
         let result_ty = crate::model::ValueType::Ref(Some("string::String".into()));
-        let shell = foreign_opaque_method_return_shell(&registry, &result_ty)
+        let shell = foreign_opaque_method_return_shell(&registry, &result_ty, false)
             .expect("a str-family residual has a shell");
         let SomeValue::String(s) = &shell else {
             panic!("str-family residual is SomeString, got {shell:?}");
@@ -29715,7 +29769,7 @@ mod tests {
         let registry = CallRegistry::new(ann.bookkeeper.clone());
         registry.set_struct_layouts(layouts);
         let result_ty = crate::model::ValueType::Ref(Some("Option<&pyobject::PyObject>".into()));
-        let shell = foreign_opaque_method_return_shell(&registry, &result_ty)
+        let shell = foreign_opaque_method_return_shell(&registry, &result_ty, false)
             .expect("a pointer-niche Option residual has a shell");
         let SomeValue::Instance(inst) = &shell else {
             panic!("niche Option<&GC> residual is SomeInstance, got {shell:?}");
@@ -29744,7 +29798,7 @@ mod tests {
                 .is_niche_option_gc_payload_spelling("Option<&mut i64>"),
             "scalar Option<&mut i64> is not a GC-niche payload"
         );
-        let shell = foreign_opaque_method_return_shell(&registry, &result_ty)
+        let shell = foreign_opaque_method_return_shell(&registry, &result_ty, false)
             .expect("a named Ref residual has a shell");
         match &shell {
             SomeValue::Instance(inst) => {
@@ -34328,6 +34382,7 @@ mod tests {
                 signature,
                 crate::model::ValueType::Int,
                 identity.clone(),
+                false,
             )],
         );
         let ident_entry = registry
@@ -34366,6 +34421,7 @@ mod tests {
                 signature,
                 crate::model::ValueType::Int,
                 identity_b.clone(),
+                false,
             )],
         );
         let display_entry = registry
@@ -34407,12 +34463,14 @@ mod tests {
                     signature.clone(),
                     crate::model::ValueType::Int,
                     identity.clone(),
+                    false,
                 ),
                 (
                     owner_leaf.clone(),
                     signature,
                     crate::model::ValueType::Int,
                     identity.clone(),
+                    false,
                 ),
             ],
         );
@@ -34458,18 +34516,21 @@ mod tests {
                     signature.clone(),
                     crate::model::ValueType::Int,
                     identity_a.clone(),
+                    false,
                 ),
                 (
                     shared.clone(),
                     signature.clone(),
                     crate::model::ValueType::Int,
                     identity_b.clone(),
+                    false,
                 ),
                 (
                     harvest_b.clone(),
                     signature,
                     crate::model::ValueType::Int,
                     identity_b.clone(),
+                    false,
                 ),
             ],
         );

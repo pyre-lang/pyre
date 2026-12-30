@@ -3387,8 +3387,8 @@ fn opaque_refcell_residual_class_root_is_layout_present_cell_class() {
     );
     let row = harvested
         .iter()
-        .find(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("new"));
-    let Some((_, _, result_ty, _)) = row else {
+        .find(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("new"));
+    let Some((_, _, result_ty, _, _)) = row else {
         panic!("RefCell::new must be harvested, got {harvested:?}");
     };
     assert_eq!(
@@ -5393,20 +5393,20 @@ fn copaque_foreign_raw_ptr_projects_to_int_and_harvests() {
     );
     let context_row = harvested_rows
         .iter()
-        .find(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("context_new"));
+        .find(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("context_new"));
     assert!(
         context_row.is_some(),
         "external returning *mut Context is harvested: {harvested_rows:?}"
     );
     assert_eq!(
-        context_row.map(|(_, _, result_ty, _)| result_ty),
+        context_row.map(|(_, _, result_ty, _, _)| result_ty),
         Some(&ValueType::Ref(Some(identity.clone()))),
         "harvest shell of *mut Context is Ref(Some(intern key))"
     );
     assert!(
         harvested_rows
             .iter()
-            .all(|(segments, _, _, _)| segments.last().map(String::as_str) != Some("other_new")),
+            .all(|(segments, _, _, _, _)| segments.last().map(String::as_str) != Some("other_new")),
         "undeclared Opaque *mut OtherHandle is declined: {harvested_rows:?}"
     );
 
@@ -17696,14 +17696,14 @@ fn foreign_payload_enum_associated_fn_is_harvested_as_function_path() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _)| {
+    let row = harvested.iter().find(|(segments, _, _, _, _)| {
         segments == &["GcAllocOutcome".to_string(), "from_hook".to_string()]
     });
     assert!(
         row.is_some(),
         "from_hook must be harvested under [GcAllocOutcome, from_hook]: {harvested:?}"
     );
-    let (_, _, result_ty, _) = row.unwrap();
+    let (_, _, result_ty, _, _) = row.unwrap();
     assert_eq!(
         result_ty,
         &crate::model::ValueType::Ref(Some("GcAllocOutcome".into()))
@@ -17711,7 +17711,7 @@ fn foreign_payload_enum_associated_fn_is_harvested_as_function_path() {
     assert!(
         !harvested
             .iter()
-            .any(|(segments, _, _, _)| segments.last().map(String::as_str)
+            .any(|(segments, _, _, _, _)| segments.last().map(String::as_str)
                 == Some("allocated_or_abort")),
         "RawPtr self-method on a payload enum is declined by result type: {harvested:?}"
     );
@@ -17765,7 +17765,7 @@ fn foreign_opaque_string_new_keeps_str_family_root() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _)| {
+    let row = harvested.iter().find(|(segments, _, _, _, _)| {
         segments.last().map(String::as_str) == Some("new")
             && segments.iter().any(|s| s == "String" || s == "string")
     });
@@ -17773,7 +17773,7 @@ fn foreign_opaque_string_new_keeps_str_family_root() {
         row.is_some(),
         "String::new must be harvested: {harvested:?}"
     );
-    let (_, _, result_ty, _) = row.unwrap();
+    let (_, _, result_ty, _, _) = row.unwrap();
     let crate::model::ValueType::Ref(Some(root)) = result_ty else {
         panic!("String::new residual must keep a named Ref, got {result_ty:?}");
     };
@@ -17833,14 +17833,14 @@ fn foreign_opaque_associated_constructor_is_harvested() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _)| {
+    let row = harvested.iter().find(|(segments, _, _, _, _)| {
         segments.last().map(String::as_str) == Some("new") && segments.iter().any(|s| s == "Mutex")
     });
     assert!(
         row.is_some(),
         "one-arg opaque associated constructor must be harvested: {harvested:?}"
     );
-    let (segments, signature, result_ty, _) = row.unwrap();
+    let (segments, signature, result_ty, _, _) = row.unwrap();
     assert_eq!(
         signature.argnames.len(),
         1,
@@ -17910,7 +17910,7 @@ fn foreign_opaque_free_function_is_harvested() {
         1,
         "one row for othercrate::m::f: {harvested:?}"
     );
-    let (segments, _, result_ty, _) = &harvested[0];
+    let (segments, _, result_ty, _, _) = &harvested[0];
     assert_eq!(
         segments,
         &["othercrate".to_string(), "m".to_string(), "f".to_string()]
@@ -18112,7 +18112,7 @@ fn foreign_opaque_method_self_and_u8_window_is_three_argnames() {
     let harvested = harvest_foreign(&llbc);
     let row = harvested
         .iter()
-        .find(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("compress"));
+        .find(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("compress"));
     assert!(row.is_some(), "compress must be harvested: {harvested:?}");
     let names = &row.unwrap().1.argnames;
     assert_eq!(
@@ -18134,6 +18134,116 @@ fn foreign_opaque_static_str_result_is_harvested() {
     let harvested = harvest_foreign(&llbc);
     assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
     assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+    assert!(!harvested[0].4, "static str result cannot be None");
+}
+
+/// `Option<&'static str>` projects `ValueType::Str`; harvest records that
+/// the string can be None (`annotator/model.py` `SomeString.noneify`).
+#[test]
+fn foreign_function_returning_an_optional_str_can_be_none() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_opt"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        option_adt_node(0, shared_str_ref()),
+        vec![option_enum(0)],
+    );
+    let fd = llbc.fn_by_id(0).expect("optional str foreign fn");
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "Option<&'static str> must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+    assert!(harvested[0].4, "optional str result can be None");
+}
+
+/// `*mut Utf8Str` / `*mut LowlevelStringHeader` project `ValueType::Str`;
+/// harvest records that the string can be None (`annotator/model.py`
+/// `SomeString.noneify`).
+#[test]
+fn foreign_function_returning_a_raw_str_pointer_can_be_none() {
+    for path in [
+        &["pyre_object", "unicodeobject", "Utf8Str"][..],
+        &["pyre_object", "lowlevel_string", "LowlevelStringHeader"][..],
+    ] {
+        let pointee = type_decl_struct(0, path, vec![]);
+        let llbc = foreign_opaque_free_fn(
+            &["othercrate", "ssl", "cipher_name_ptr"],
+            serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+            raw_mut_adt(0),
+            vec![pointee],
+        );
+        let fd = llbc.fn_by_id(0).expect("raw str pointer foreign fn");
+        assert_eq!(
+            tyref_to_value_type(&fd.signature.output, &llbc),
+            ValueType::Str,
+            "*mut {} must reach the Str arm, got {:?}",
+            path.join("::"),
+            tyref_to_value_type(&fd.signature.output, &llbc)
+        );
+        let harvested = harvest_foreign(&llbc);
+        assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+        assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+        assert!(harvested[0].4, "raw str pointer result can be None");
+    }
+}
+
+/// `&Option<&'static str>` is the address of a slot, not a string.
+#[test]
+fn foreign_function_returning_a_borrowed_optional_str_is_not_harvested() {
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "cipher_name_opt_ref"],
+        serde_json::json!([{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]),
+        serde_json::json!({
+            "Ref": ["Static", option_adt_node(0, shared_str_ref()), "Shared"]
+        }),
+        vec![option_enum(0)],
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert!(
+        harvested.is_empty(),
+        "borrowed optional str result is declined: {harvested:?}"
+    );
+}
+
+/// `DisplayMessage`-shaped enum: fieldless variant plus one `Wtf8Buf`
+/// payload (`tyref_is_nullable_str_enum`). Harvest records that the
+/// string can be None (`annotator/model.py` `SomeString.noneify`).
+#[test]
+fn foreign_function_returning_a_nullable_string_enum_can_be_none() {
+    let wtf8buf = type_decl_struct(0, &["rustpython_wtf8", "Wtf8Buf"], vec![]);
+    let display = serde_json::json!({
+        "def_id": 1,
+        "item_meta": foreign_meta(&["pyre_interpreter", "error", "DisplayMessage"]),
+        "kind": {"Enum": [
+            variant("FromExcObject", vec![], 0),
+            variant("Text", vec![field(None, named_adt(0, vec![]))], 1),
+        ]},
+    });
+    let llbc = foreign_opaque_free_fn(
+        &["othercrate", "ssl", "display"],
+        serde_json::json!([]),
+        named_adt(1, vec![]),
+        vec![wtf8buf, display],
+    );
+    let fd = llbc.fn_by_id(0).expect("nullable string enum foreign fn");
+    assert!(
+        super::tyref_is_nullable_str_enum(&fd.signature.output, &llbc),
+        "DisplayMessage fixture is a nullable string enum"
+    );
+    assert_eq!(
+        tyref_to_value_type(&fd.signature.output, &llbc),
+        ValueType::Str,
+        "nullable string enum must reach the Str arm, got {:?}",
+        tyref_to_value_type(&fd.signature.output, &llbc)
+    );
+    let harvested = harvest_foreign(&llbc);
+    assert_eq!(harvested.len(), 1, "one row: {harvested:?}");
+    assert_eq!(harvested[0].2, crate::model::ValueType::Str);
+    assert!(harvested[0].4, "nullable string enum result can be None");
 }
 
 /// `Wtf8Buf` result is rstr `STR` (`is_rstr_str_layout_declaration`).
@@ -18293,7 +18403,7 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
         crate::ErrorCarrierSpec::default(),
         None,
     );
-    let row = harvested.iter().find(|(segments, _, _, _)| {
+    let row = harvested.iter().find(|(segments, _, _, _, _)| {
         segments.last().map(String::as_str) == Some("get")
             && segments.iter().any(|s| s == "HashMap" || s == "hashmap")
     });
@@ -18301,7 +18411,7 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
         row.is_some(),
         "HashMap::get must be harvested: {harvested:?}"
     );
-    let (_, _, result_ty, _) = row.unwrap();
+    let (_, _, result_ty, _, _) = row.unwrap();
     let crate::model::ValueType::Ref(Some(root)) = result_ty else {
         panic!("HashMap::get residual must keep a named Ref, got {result_ty:?}");
     };
@@ -18337,7 +18447,7 @@ fn range_contains_is_not_harvested_as_function_path() {
     assert!(
         !harvested
             .iter()
-            .any(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("contains")),
+            .any(|(segments, _, _, _, _)| segments.last().map(String::as_str) == Some("contains")),
         "Range::contains must not be harvested: {harvested:?}"
     );
 }

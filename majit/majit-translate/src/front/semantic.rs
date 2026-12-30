@@ -2297,7 +2297,8 @@ pub struct SemanticProgram {
     /// FunDecl (`Bookkeeper.getdesc`).
     pub fun_decl_identity_aliases: Vec<crate::translator::rtyper::cutover::FunDeclIdentityAlias>,
     /// Harvested foreign-opaque residual (`ForeignOpaqueMethodExternal`:
-    /// display spelling, signature, result shell, FunDecl identity) from
+    /// display spelling, signature, result shell, FunDecl identity,
+    /// whether a string result can be None) from
     /// `front::mir::collect_foreign_opaque_method_externals`.  Feeds
     /// `CallControl.foreign_opaque_method_externals` →
     /// `cutover::register_foreign_opaque_method_externals` so the

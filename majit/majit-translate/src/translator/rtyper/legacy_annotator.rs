@@ -7151,8 +7151,20 @@ mod tests {
         register_foreign_opaque_method_externals(
             &registry,
             &[
-                (harvest, signature.clone(), ValueType::Int, identity.clone()),
-                (owner_leaf, signature, ValueType::Int, identity.clone()),
+                (
+                    harvest,
+                    signature.clone(),
+                    ValueType::Int,
+                    identity.clone(),
+                    false,
+                ),
+                (
+                    owner_leaf,
+                    signature,
+                    ValueType::Int,
+                    identity.clone(),
+                    false,
+                ),
             ],
         );
         let host = fn_const_registered_host(&bk, &identity)

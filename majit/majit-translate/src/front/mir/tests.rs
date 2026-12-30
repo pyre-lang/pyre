@@ -22515,7 +22515,7 @@ fn primitive_self_trait_associated_function_names_impl_identity() {
         None,
     );
     assert!(
-        harvested.iter().any(|(segments, _, result_ty, _)| {
+        harvested.iter().any(|(segments, _, result_ty, _, _)| {
             segments == &expected && *result_ty == crate::model::ValueType::Unsigned
         }),
         "bodyless primitive-Self associated function must be harvested under spec_segments={expected:?}; got {harvested:?}"

@@ -2286,6 +2286,8 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             else {
                 continue;
             };
+            let can_be_none =
+                foreign_string_result_can_be_none(&fd.signature.output, &result_ty, llbc);
             let signature =
                 Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None);
             // `registered_leaf` is `spec_leaf` when Charon instantiated
@@ -2310,9 +2312,16 @@ pub(crate) fn collect_foreign_opaque_method_externals(
                     signature.clone(),
                     result_ty.clone(),
                     fun_decl_identity.clone(),
+                    can_be_none,
                 ));
             }
-            out.push((segments, signature, result_ty, fun_decl_identity));
+            out.push((
+                segments,
+                signature,
+                result_ty,
+                fun_decl_identity,
+                can_be_none,
+            ));
             continue;
         }
         if let Some(harvest) = opaque_nullary_impl_segments(llbc, fd, struct_fields) {
@@ -2321,6 +2330,8 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             else {
                 continue;
             };
+            let can_be_none =
+                foreign_string_result_can_be_none(&fd.signature.output, &result_ty, llbc);
             let signature =
                 Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None);
             let fun_decl_identity = registered_path_for_fun_decl(llbc, fd);
@@ -2330,9 +2341,16 @@ pub(crate) fn collect_foreign_opaque_method_externals(
                     signature.clone(),
                     result_ty.clone(),
                     fun_decl_identity.clone(),
+                    can_be_none,
                 ));
             }
-            out.push((harvest, signature, result_ty, fun_decl_identity));
+            out.push((
+                harvest,
+                signature,
+                result_ty,
+                fun_decl_identity,
+                can_be_none,
+            ));
             continue;
         }
         if let Some(row) = opaque_free_function_external(llbc, fd, error_carrier, struct_fields) {
@@ -2411,6 +2429,7 @@ pub(in crate::front::mir) fn opaque_free_function_external(
     }
     let result_ty =
         foreign_opaque_method_result_valuetype(&fd.signature.output, llbc, struct_fields)?;
+    let can_be_none = foreign_string_result_can_be_none(&fd.signature.output, &result_ty, llbc);
     let segments: Vec<String> = fd
         .item_meta
         .name_path_str()
@@ -2422,6 +2441,7 @@ pub(in crate::front::mir) fn opaque_free_function_external(
         Signature::new(fundecl_stub_argnames(fd, llbc, error_carrier), None, None),
         result_ty,
         registered_path_for_fun_decl(llbc, fd),
+        can_be_none,
     ))
 }
 
@@ -2508,14 +2528,19 @@ pub(in crate::front::mir) fn first_input_is_adt_free(
 /// payload-carrying enum keeps `Ref(Some(root))` when
 /// `tyref_to_value_type` painted a class root (`unaryop.py`
 /// `SomeInstance.getattr` needs `self.classdef`). A pointer-niche
-/// `Option<&T>` of a GC / str-family pointee keeps the Option spelling
+/// `Option<&T>` of a GC pointee keeps the Option spelling
 /// ([`tyref_niche_option_gc_payload_spelling`]) so intern noneifies
 /// (`Bookkeeper::niche_option_gc_payload_annotation`). A payload enum
 /// with no class root is declined. A fieldless enum, tuple, reference
 /// that is not a string, or non-opaque struct is declined. A string
 /// result (`ValueType::Str`: rstr `STR`, `Wtf8Buf`, `&'static str`) is
 /// kept so intern shells `SomeString` (`annotator/model.py`
-/// `SomeString.__init__`).
+/// `SomeString.__init__`). A string that can be None (`Option`, a raw
+/// pointer, a nullable string enum) stays `ValueType::Str`; the collector
+/// records that as [`foreign_string_result_can_be_none`]
+/// (`FunctionGraph::return_can_be_none`, `annotator/model.py`
+/// `SomeString.noneify`). A reference to an Option, a raw pointer, or a
+/// nullable string enum is the address of that slot and is declined.
 pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
     output: &TyRef,
     llbc: &Llbc,
@@ -2560,7 +2585,28 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
             }
             Some(vt)
         }
-        ValueType::Str => Some(ValueType::Str),
+        // A reference to an Option, a raw pointer, or a nullable string
+        // enum is the address of that slot, not a string. A by-value
+        // Option, a raw pointer, and a by-value nullable string enum
+        // stay `ValueType::Str`; [`foreign_string_result_can_be_none`]
+        // records None (`annotator/model.py` `SomeString.noneify`).
+        // A plain `&str` / `&'static str` / `&Utf8Str` stays
+        // `ValueType::Str`.
+        ValueType::Str => {
+            if output_type_is_ref(output, llbc)
+                && let Some(node) = tyref_node(output, llbc)
+                && let Some(pointee) = one_level_pointer_pointee(node, llbc)
+            {
+                let pointee_ty = TyRef::Other(pointee.into_owned().into());
+                if crate::front::result_exc::tyref_is_option(&pointee_ty, llbc)
+                    || tyref_is_raw_pointer(&pointee_ty, llbc)
+                    || tyref_is_nullable_str_enum(&pointee_ty, llbc)
+                {
+                    return None;
+                }
+            }
+            Some(ValueType::Str)
+        }
         // `()` is `lltype.Void`. FOREIGN_STDLIB already residualizes
         // `Vec::set_len` this way; an Opaque-owner `Vec::resize` is the
         // same `extfunc.py` `register_external(..., None)` shell.
@@ -2681,6 +2727,24 @@ pub(in crate::front::mir) fn foreign_opaque_method_result_valuetype(
         }
         _ => None,
     }
+}
+
+/// Whether a harvested `ValueType::Str` result can be None
+/// (`annotator/model.py` `SomeString.noneify`).
+///
+/// A by-value `Option`, a raw pointer, or a by-value nullable string
+/// enum is the nullable STR word (`FunctionGraph::return_can_be_none`).
+/// A reference to that slot is declined by
+/// [`foreign_opaque_method_result_valuetype`] and never reaches here.
+pub(in crate::front::mir) fn foreign_string_result_can_be_none(
+    output: &TyRef,
+    result_ty: &ValueType,
+    llbc: &Llbc,
+) -> bool {
+    matches!(result_ty, ValueType::Str)
+        && (crate::front::result_exc::tyref_is_option(output, llbc)
+            || tyref_is_raw_pointer(output, llbc)
+            || tyref_is_nullable_str_enum(output, llbc))
 }
 
 /// Free-function twin of [`Lowering::tyref_adt_def_id`]: resolve a

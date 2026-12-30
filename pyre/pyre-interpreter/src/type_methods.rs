@@ -3173,9 +3173,11 @@ fn parse_spec(spec: &Wtf8) -> Result<ParsedSpec, crate::PyError> {
     let n = chars.len();
     let mut fill = CodePoint::from_char(' ');
     let mut align: char = '\0';
+    let mut got_fill_char = false;
     if n >= 2 && matches!(chars[1], '<' | '>' | '=' | '^') {
         fill = cps[0];
         align = chars[1];
+        got_fill_char = true;
         i = 2;
     } else if n >= 1 && matches!(chars[0], '<' | '>' | '=' | '^') {
         align = chars[0];
@@ -3200,13 +3202,11 @@ fn parse_spec(spec: &Wtf8) -> Result<ParsedSpec, crate::PyError> {
         alt_form = true;
         i += 1;
     }
-    if i < n && chars[i] == '0' {
-        // The `0` flag implies `fill='0', align='='` when neither was given.
+    // With an explicit fill, a leading `0` is a digit of the width.
+    if !got_fill_char && i < n && chars[i] == '0' {
+        fill = CodePoint::from_char('0');
         if align == '\0' {
             align = '=';
-        }
-        if fill == ' ' {
-            fill = CodePoint::from_char('0');
         }
         i += 1;
     }
@@ -4519,6 +4519,15 @@ fn format_with_spec(mut val: PyObjectRef, spec: &Wtf8) -> Result<Wtf8Buf, crate:
             validate_python314_spec_shape(&p, spec, "complex", '\0')?;
             FormatSpec::parse(&p.engine_spec)
                 .map_err(|e| format_spec_err(e, spec, "complex", false))?;
+            // Only the float presentation types e/E/f/F/g/G/n are valid for
+            // complex; reject any other code with a `complex`-typed message
+            // rather than letting the per-part float formatter report `float`.
+            if p.ty != '\0' && !matches!(p.ty, 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'n') {
+                return Err(crate::PyError::value_error(format!(
+                    "Unknown format code '{}' for object of type 'complex'",
+                    unknown_code_display(p.ty)
+                )));
+            }
             if p.fill == '0' {
                 return Err(crate::PyError::value_error(
                     "Zero padding is not allowed in complex format specifier",
@@ -4528,15 +4537,6 @@ fn format_with_spec(mut val: PyObjectRef, spec: &Wtf8) -> Result<Wtf8Buf, crate:
                 return Err(crate::PyError::value_error(
                     "'=' alignment flag is not allowed in complex format specifier",
                 ));
-            }
-            // Only the float presentation types e/E/f/F/g/G/n are valid for
-            // complex; reject any other code with a `complex`-typed message
-            // rather than letting the per-part float formatter report `float`.
-            if p.ty != '\0' && !matches!(p.ty, 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'n') {
-                return Err(crate::PyError::value_error(format!(
-                    "Unknown format code '{}' for object of type 'complex'",
-                    unknown_code_display(p.ty)
-                )));
             }
             let align = p.align_or('>');
             // With no component-affecting flags, the default presentation is
@@ -4696,15 +4696,18 @@ fn format_surrogate_str(body: &Wtf8, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyEr
     let mut i = 0;
     let mut fill = CodePoint::from_char(' ');
     let mut align = '<';
+    let mut got_fill_char = false;
     if n >= 2 && matches!(chars[1], '<' | '>' | '=' | '^') {
         fill = cps[0];
         align = chars[1];
+        got_fill_char = true;
         i = 2;
     } else if n >= 1 && matches!(chars[0], '<' | '>' | '=' | '^') {
         align = chars[0];
         i = 1;
     }
-    if i < n && chars[i] == '0' {
+    // With an explicit fill, a leading `0` is a digit of the width.
+    if !got_fill_char && i < n && chars[i] == '0' {
         fill = CodePoint::from_char('0');
         i += 1;
     }
