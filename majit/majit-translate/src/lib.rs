@@ -9535,6 +9535,9 @@ fn make_jitcodes(
     // above still needed `family_key`; this consumes it.
     call_control.lower_registered_indirect_calls(codewriter.open_fnptr_field_families());
     prof.mark("  lower_registered_indirect_calls");
+    // `warmspot.py WarmRunnerDesc.prejit_optimizations`.
+    codewriter.prejit_optimizations(call_control, &pipeline_config.transform);
+    prof.mark("  prejit_optimizations");
     codewriter.drain_pending_graphs(call_control, &pipeline_config.transform);
     codewriter.release_real_rtyper_registry();
     trim_host_allocator();

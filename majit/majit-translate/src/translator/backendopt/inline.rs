@@ -46,6 +46,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use indexmap::IndexMap;
+
 use crate::annotator::classdesc::ClassDef;
 use crate::flowspace::model::{ConstValue, GraphKey, GraphRef, Hlvalue, SpaceOperation};
 use crate::translator::backendopt::canraise::RaiseAnalyzer;
@@ -709,14 +711,11 @@ pub fn inlinable_static_callers(
 ) -> Vec<InlinableCallerEntry> {
     // Upstream `:547-548 if ok_to_call is None: ok_to_call =
     // set(graphs)`. Reuse the input list when absent.
-    let ok_to_call_owned: Vec<GraphRef>;
-    let ok_set: &[GraphRef] = match ok_to_call {
-        Some(s) => s,
-        None => {
-            ok_to_call_owned = graphs.to_vec();
-            &ok_to_call_owned
-        }
-    };
+    let ok_set: std::collections::HashSet<GraphKey> = ok_to_call
+        .unwrap_or(graphs)
+        .iter()
+        .map(GraphKey::of)
+        .collect();
     let mut out: Vec<InlinableCallerEntry> = Vec::new();
     for parent in graphs {
         let blocks = parent.borrow().iterblocks();
@@ -736,7 +735,7 @@ pub fn inlinable_static_callers(
                 };
                 // Upstream `:562 if graph is not None and graph in
                 // ok_to_call`.
-                if !ok_set.iter().any(|g| Rc::ptr_eq(g, &callee)) {
+                if !ok_set.contains(&GraphKey::of(&callee)) {
                     continue;
                 }
                 // Upstream `:563-564`:
@@ -1032,7 +1031,7 @@ pub enum PassonCacheKey {
 /// The struct surface and the read-only helpers are defined here;
 /// `inline_once` / `do_inline` and the rewire mutators follow;
 /// the public entry points are at the bottom.
-pub struct BaseInliner<'t> {
+pub struct BaseInliner<'a, 't> {
     // upstream `__init__` parameters
     /// Upstream `self.translator`.
     pub translator: &'t TranslationContext,
@@ -1046,7 +1045,7 @@ pub struct BaseInliner<'t> {
     /// Upstream `self.inline_guarded_calls_no_matter_what`.
     pub inline_guarded_calls_no_matter_what: bool,
     /// Upstream `self.raise_analyzer`.
-    pub raise_analyzer: crate::translator::backendopt::canraise::RaiseAnalyzer<'t>,
+    pub raise_analyzer: &'a mut RaiseAnalyzer<'t>,
     /// Upstream `self.lltype_to_classdef`, read by
     /// `rewire_exceptblock_with_guard`.
     pub lltype_to_classdef: Rc<LltypeToClassdef>,
@@ -1077,12 +1076,9 @@ pub struct BaseInliner<'t> {
     /// without an external channel. Storing the handle here
     /// mirrors upstream's "key is the block itself" semantic with
     /// the smallest possible carrier change.
-    pub block_to_index: std::collections::HashMap<
+    pub block_to_index: IndexMap<
         crate::flowspace::model::BlockKey,
-        (
-            crate::flowspace::model::BlockRef,
-            std::collections::HashMap<usize, GraphRef>,
-        ),
+        (crate::flowspace::model::BlockRef, IndexMap<usize, GraphRef>),
     >,
 
     // upstream "per-inline-call" state
@@ -1114,7 +1110,7 @@ pub struct BaseInliner<'t> {
     pub original_passon_vars: Vec<crate::flowspace::model::Variable>,
 }
 
-impl<'t> BaseInliner<'t> {
+impl<'a, 't> BaseInliner<'a, 't> {
     /// `BaseInliner.__init__` at `inline.py`.
     ///
     /// Upstream's signature defaults: `inline_guarded_calls=False`,
@@ -1130,7 +1126,7 @@ impl<'t> BaseInliner<'t> {
         graph: GraphRef,
         kind: InlinerKind,
         lltype_to_classdef: Rc<LltypeToClassdef>,
-        raise_analyzer: crate::translator::backendopt::canraise::RaiseAnalyzer<'t>,
+        raise_analyzer: &'a mut RaiseAnalyzer<'t>,
         inline_guarded_calls: bool,
         inline_guarded_calls_no_matter_what: bool,
         call_count_pred: Option<CallCountPred>,
@@ -1146,7 +1142,7 @@ impl<'t> BaseInliner<'t> {
             lltype_to_classdef,
             call_count_pred,
             kind,
-            block_to_index: std::collections::HashMap::new(),
+            block_to_index: IndexMap::new(),
             varmap: std::collections::HashMap::new(),
             copied_blocks: std::collections::HashMap::new(),
             op: None,
@@ -1407,7 +1403,7 @@ impl<'t> BaseInliner<'t> {
             InlinerKind::Inliner(t) => t.clone(),
         };
         // Upstream `:213 d = {}`.
-        let mut d: std::collections::HashMap<usize, GraphRef> = std::collections::HashMap::new();
+        let mut d: IndexMap<usize, GraphRef> = IndexMap::new();
         let ops: Vec<SpaceOperation> = block.borrow().operations.clone();
         for (i, op) in ops.iter().enumerate() {
             // Upstream `:215-218 if op.opname == "direct_call":
@@ -1448,7 +1444,7 @@ impl<'t> BaseInliner<'t> {
             self.block_to_index
                 .insert(BlockKey::of(block), (block.clone(), d));
         } else {
-            self.block_to_index.remove(&BlockKey::of(block));
+            self.block_to_index.shift_remove(&BlockKey::of(block));
         }
     }
 
@@ -1541,23 +1537,12 @@ impl<'t> BaseInliner<'t> {
         let mut non_recursive: std::collections::HashMap<usize, ()> =
             std::collections::HashMap::new();
         // Upstream `:167 while self.block_to_index:`.
-        while let Some(block_key) = self.block_to_index.keys().next().cloned() {
+        while let Some((block_key, (block, mut d))) = self.block_to_index.pop() {
             // Upstream `:168 block, d = self.block_to_index.popitem()`.
-            // Pyre's HashMap iteration order is unspecified; pop any
-            // entry — order does not affect correctness because each
-            // call site is processed exactly once.
-            let (block, mut d) = self
-                .block_to_index
-                .remove(&block_key)
-                .expect("block_to_index.popitem(): key just observed");
             // Upstream `:169 index_operation, subgraph = d.popitem()`.
-            let index_operation = match d.keys().next().copied() {
-                Some(i) => i,
-                None => continue,
+            let Some((index_operation, subgraph)) = d.pop() else {
+                continue;
             };
-            let subgraph = d
-                .remove(&index_operation)
-                .expect("d.popitem(): key just observed");
             // Upstream `:170-171 if d: self.block_to_index[block] = d`.
             if !d.is_empty() {
                 self.block_to_index
@@ -1654,6 +1639,8 @@ impl<'t> BaseInliner<'t> {
         self.op = Some(op.clone());
         self.graph_to_inline = Some(graph_to_inline.clone());
         self.exception_guarded = false;
+        let host_exceptblock = self.graph.borrow().exceptblock.clone();
+        drop_propagating_guard(block, index_operation, &host_exceptblock);
         // `inline.py` `inline_once` checks `if self.op is block.raising_op:` —
         // identity-compares the call op against the block's raising
         // op. Pyre's `Block::raising_op()` returns the trailing op
@@ -1678,7 +1665,7 @@ impl<'t> BaseInliner<'t> {
             //         raise CannotInline("can't handle exceptions")
             if self.inline_guarded_calls {
                 if !self.inline_guarded_calls_no_matter_what
-                    && does_raise_directly(&graph_to_inline, &mut self.raise_analyzer)
+                    && does_raise_directly(&graph_to_inline, self.raise_analyzer)
                 {
                     return Err(CannotInline::new(
                         "can't inline because the call is exception guarded",
@@ -1687,7 +1674,7 @@ impl<'t> BaseInliner<'t> {
             } else if any_call_to_raising_graphs(
                 &graph_to_inline,
                 self.translator,
-                &mut self.raise_analyzer,
+                self.raise_analyzer,
             ) {
                 return Err(CannotInline::new("can't handle exceptions"));
             }
@@ -2250,7 +2237,7 @@ impl<'t> BaseInliner<'t> {
         graph: GraphRef,
         inline_func: InlineFuncTarget,
         lltype_to_classdef: Rc<LltypeToClassdef>,
-        raise_analyzer: crate::translator::backendopt::canraise::RaiseAnalyzer<'t>,
+        raise_analyzer: &'a mut RaiseAnalyzer<'t>,
         inline_guarded_calls: bool,
         inline_guarded_calls_no_matter_what: bool,
         call_count_pred: Option<CallCountPred>,
@@ -2291,7 +2278,7 @@ impl<'t> BaseInliner<'t> {
             inliner
                 .block_to_index
                 .entry(key)
-                .or_insert_with(|| (cs.block.clone(), std::collections::HashMap::new()))
+                .or_insert_with(|| (cs.block.clone(), IndexMap::new()))
                 .1
                 .insert(cs.op_index, callee);
         }
@@ -2321,7 +2308,7 @@ pub fn inline_function<'t>(
     inline_func: InlineFuncTarget,
     graph: GraphRef,
     lltype_to_classdef: Rc<LltypeToClassdef>,
-    raise_analyzer: RaiseAnalyzer<'t>,
+    raise_analyzer: &mut RaiseAnalyzer<'t>,
     call_count_pred: Option<CallCountPred>,
     cleanup: bool,
 ) -> Result<usize, CannotInline> {
@@ -2354,16 +2341,48 @@ pub fn simple_inline_function(
     inline_func: InlineFuncTarget,
     graph: GraphRef,
 ) -> Result<usize, CannotInline> {
-    let raise_analyzer = RaiseAnalyzer::new(translator);
+    let mut raise_analyzer = RaiseAnalyzer::new(translator);
     inline_function(
         translator,
         inline_func,
         graph,
         lltype_to_classdef_of(translator),
-        raise_analyzer,
+        &mut raise_analyzer,
         None,
         true,
     )
+}
+
+/// A `Result` tail lowers an unhandled exception to a catch that raises the
+/// caught pair again. Such a call has no handler: upstream's flow space gives
+/// it no exception link at all, and `rewire_exceptblock_no_guard` sends the
+/// callee's own raises to the host's exceptblock.
+fn drop_propagating_guard(
+    block: &crate::flowspace::model::BlockRef,
+    index_operation: usize,
+    exceptblock: &crate::flowspace::model::BlockRef,
+) {
+    let mut block = block.borrow_mut();
+    if !block.canraise()
+        || index_operation + 1 != block.operations.len()
+        || block.exits.len() != 2
+        || block.exits[0].borrow().exitcase.is_some()
+    {
+        return;
+    }
+    let propagates = {
+        let link = block.exits[1].borrow();
+        link.target
+            .as_ref()
+            .is_some_and(|target| Rc::ptr_eq(target, exceptblock))
+            && link.args.len() == 2
+            && link.last_exception.as_ref() == link.args[0].as_ref()
+            && link.last_exc_value.as_ref() == link.args[1].as_ref()
+    };
+    if propagates {
+        block.exitswitch = None;
+        block.exits.truncate(1);
+    }
 }
 
 // Automatic inlining driver.
@@ -2528,12 +2547,14 @@ pub fn instrument_inline_candidates(
 /// `(weight, -len(callers), graph)` tuple at `inline.py` /
 /// `:647` / `:700`. Upstream's `heapq` is a min-heap; pyre uses
 /// `BinaryHeap` (max-heap) wrapped in `Reverse` to recover min-first
-/// ordering. The third tie-breaker is graph identity — pyre orders
-/// by `Rc::as_ptr` for total ordering.
+/// ordering. Upstream's third element compares graph objects, an
+/// arbitrary order; `order` is the graph's position in the call graph,
+/// so the result does not depend on addresses.
 #[derive(Clone, Debug)]
 struct AutoInliningHeapEntry {
     weight: f64,
     neg_callers: i64,
+    order: usize,
     graph: GraphRef,
 }
 
@@ -2541,7 +2562,7 @@ impl PartialEq for AutoInliningHeapEntry {
     fn eq(&self, other: &Self) -> bool {
         self.weight.total_cmp(&other.weight) == std::cmp::Ordering::Equal
             && self.neg_callers == other.neg_callers
-            && Rc::ptr_eq(&self.graph, &other.graph)
+            && self.order == other.order
     }
 }
 
@@ -2558,7 +2579,7 @@ impl Ord for AutoInliningHeapEntry {
         self.weight
             .total_cmp(&other.weight)
             .then(self.neg_callers.cmp(&other.neg_callers))
-            .then((Rc::as_ptr(&self.graph) as usize).cmp(&(Rc::as_ptr(&other.graph) as usize)))
+            .then(self.order.cmp(&other.order))
     }
 }
 
@@ -2578,17 +2599,6 @@ impl Ord for AutoInliningHeapEntry {
 /// the `Rc` carrier is the minimum Rust adaptation that preserves
 /// that identity (a `Box<dyn FnMut>` would force every clone to
 /// degrade to `None`).
-///
-/// Upstream's `RaiseAnalyzer` is constructed once and reused across
-/// every `inline_function` invocation; pyre's
-/// `BaseInliner::new_inliner` consumes it, so this slice creates a
-/// fresh `RaiseAnalyzer::new(translator)` per inline call. The
-/// observable cache miss is bounded — `RaiseAnalyzer.analyzed_calls`
-/// memoizes within a single `inline_all`, where most lookups are
-/// concentrated; cross-graph sharing is a perf-only deviation.
-/// Convergence path: change `BaseInliner.raise_analyzer` to a
-/// borrowed `&'a mut RaiseAnalyzer<'t>`, threading a second lifetime
-/// through the struct.
 pub fn auto_inlining(
     translator: &TranslationContext,
     threshold: f64,
@@ -2599,6 +2609,8 @@ pub fn auto_inlining(
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
 
+    type Graphs = IndexMap<GraphKey, GraphRef>;
+
     // Upstream `:613 assert threshold is not None and threshold != 1`.
     assert!(
         threshold != 1.0,
@@ -2606,14 +2618,13 @@ pub fn auto_inlining(
     );
 
     // Upstream `:614 to_cleanup = {}`.
-    let mut to_cleanup: HashMap<usize, GraphRef> = HashMap::new();
+    let mut to_cleanup = Graphs::new();
     // Upstream `:616-617 callers = {}; callees = {}`.
-    let mut callers: HashMap<usize, HashMap<usize, GraphRef>> = HashMap::new();
-    let mut callees: HashMap<usize, HashMap<usize, GraphRef>> = HashMap::new();
-    // Pyre needs a key→graph reverse lookup since `HashMap<usize, _>`
-    // can't recover `GraphRef` from the key alone (upstream Python
-    // stores the graph object directly as a dict key).
-    let mut key_to_graph: HashMap<usize, GraphRef> = HashMap::new();
+    let mut callers: IndexMap<GraphKey, Graphs> = IndexMap::new();
+    let mut callees: HashMap<GraphKey, Graphs> = HashMap::new();
+    // Upstream stores the graph object as the dict key; a `GraphKey`
+    // does not lead back to its graph. The position orders heap ties.
+    let mut key_to_graph = Graphs::new();
 
     // Upstream `:618-619 if callgraph is None: callgraph =
     // inlinable_static_callers(translator.graphs)`.
@@ -2635,11 +2646,14 @@ pub fn auto_inlining(
     // Upstream `:620-622 for graph1, graph2 in callgraph: callers...;
     // callees...`.
     for (g1, g2) in &callgraph_pairs {
-        let k1 = GraphKey::of(g1).as_usize();
-        let k2 = GraphKey::of(g2).as_usize();
-        key_to_graph.insert(k1, g1.clone());
-        key_to_graph.insert(k2, g2.clone());
-        callers.entry(k2).or_default().insert(k1, g1.clone());
+        let k1 = GraphKey::of(g1);
+        let k2 = GraphKey::of(g2);
+        key_to_graph.insert(k1.clone(), g1.clone());
+        key_to_graph.insert(k2.clone(), g2.clone());
+        callers
+            .entry(k2.clone())
+            .or_default()
+            .insert(k1.clone(), g1.clone());
         callees.entry(k1).or_default().insert(k2, g2.clone());
     }
 
@@ -2650,14 +2664,17 @@ pub fn auto_inlining(
             Reverse(AutoInliningHeapEntry {
                 weight: 0.0,
                 neg_callers: -(parents.len() as i64),
+                order: key_to_graph.get_index_of(k).expect("callgraph member"),
                 graph: key_to_graph[k].clone(),
             })
         })
         .collect();
 
     // Upstream `:625-626 valid_weight = {}; try_again = {}`.
-    let mut valid_weight: HashMap<usize, bool> = HashMap::new();
-    let mut try_again: HashMap<usize, String> = HashMap::new();
+    let mut valid_weight: HashMap<GraphKey, bool> = HashMap::new();
+    let mut try_again: IndexMap<GraphKey, String> = IndexMap::new();
+    // `raise_analyzer = RaiseAnalyzer(translator)`.
+    let mut raise_analyzer = RaiseAnalyzer::new(translator);
     // Upstream `lltype_to_classdef =
     // translator.rtyper.lltype_to_classdef_mapping()`.
     let lltype_to_classdef = lltype_to_classdef_of(translator);
@@ -2666,7 +2683,7 @@ pub fn auto_inlining(
 
     // Upstream `:630 while heap:`.
     'main_loop: while let Some(Reverse(top)) = heap.peek().cloned() {
-        let graph_key = GraphKey::of(&top.graph).as_usize();
+        let graph_key = GraphKey::of(&top.graph);
         let weight = top.weight;
 
         // Upstream `:632-651 if not valid_weight.get(graph): ...`.
@@ -2693,10 +2710,11 @@ pub fn auto_inlining(
             heap.push(Reverse(AutoInliningHeapEntry {
                 weight: new_weight,
                 neg_callers: -parents_len,
+                order: top.order,
                 graph: top.graph.clone(),
             }));
             // Upstream `:648 valid_weight[graph] = True`.
-            valid_weight.insert(graph_key, true);
+            valid_weight.insert(graph_key.clone(), true);
             // Upstream `:649-650 if not fixed: try_again[graph] =
             // 'initial'`.
             if !fixed {
@@ -2716,7 +2734,7 @@ pub fn auto_inlining(
                 heap.drain().map(|Reverse(e)| e).collect();
             let mut finished = true;
             for e in entries.iter_mut() {
-                let k = GraphKey::of(&e.graph).as_usize();
+                let k = GraphKey::of(&e.graph);
                 if !valid_weight.get(&k).copied().unwrap_or(false) {
                     e.weight = 0.0;
                     finished = false;
@@ -2740,10 +2758,7 @@ pub fn auto_inlining(
         // Upstream `:675 for parentgraph in callers[graph]:`. Snapshot
         // the iteration set; the inner body mutates `callers[graph2]`
         // for graph2 ≠ graph but never `callers[graph]` itself.
-        let parents_of_graph: Vec<(usize, GraphRef)> = callers
-            .get(&graph_key)
-            .map(|m| m.iter().map(|(k, v)| (*k, v.clone())).collect())
-            .unwrap_or_default();
+        let parents_of_graph = callers.get(&graph_key).cloned().unwrap_or_default();
 
         for (parent_key, parent_graph) in parents_of_graph {
             // Upstream `:676-677 if parentgraph == graph: continue`.
@@ -2763,25 +2778,22 @@ pub fn auto_inlining(
             //     except CannotInline as e:
             //         try_again[graph] = str(e)
             //         res = CannotInline
-            // Pyre creates a fresh RaiseAnalyzer per call; see the
-            // function-level TODO note.
-            let raise = RaiseAnalyzer::new(translator);
             let result = inline_function(
                 translator,
                 InlineFuncTarget::Graph(top.graph.clone()),
                 parent_graph.clone(),
                 lltype_to_classdef.clone(),
-                raise,
+                &mut raise_analyzer,
                 call_count_pred.clone(),
                 false, // upstream `:682 cleanup=False`
             );
             let (subcount, res_is_true) = match result {
                 Ok(c) => {
-                    to_cleanup.insert(parent_key, parent_graph.clone());
+                    to_cleanup.insert(parent_key.clone(), parent_graph.clone());
                     (c, c > 0)
                 }
                 Err(e) => {
-                    try_again.insert(graph_key, e.0);
+                    try_again.insert(graph_key.clone(), e.0);
                     (0, false)
                 }
             };
@@ -2791,26 +2803,21 @@ pub fn auto_inlining(
                 // Upstream `:692-694 for graph2 in callees.get(graph,
                 // {}): callees[parentgraph][graph2] = True;
                 // callers[graph2][parentgraph] = True`.
-                let g2_keys: Vec<(usize, GraphRef)> = callees
-                    .get(&graph_key)
-                    .map(|m| m.iter().map(|(k, v)| (*k, v.clone())).collect())
-                    .unwrap_or_default();
+                let g2_keys = callees.get(&graph_key).cloned().unwrap_or_default();
                 for (g2_key, g2_graph) in g2_keys {
                     callees
-                        .entry(parent_key)
+                        .entry(parent_key.clone())
                         .or_default()
-                        .insert(g2_key, g2_graph.clone());
+                        .insert(g2_key.clone(), g2_graph);
                     callers
                         .entry(g2_key)
                         .or_default()
-                        .insert(parent_key, parent_graph.clone());
-                    key_to_graph.entry(g2_key).or_insert(g2_graph);
+                        .insert(parent_key.clone(), parent_graph.clone());
                 }
                 // Upstream `:695-700 if parentgraph in try_again: ...
                 // heappush(heap, (0.0, -len(callers[parentgraph]),
                 // parentgraph))`.
-                if try_again.contains_key(&parent_key) {
-                    try_again.remove(&parent_key);
+                if try_again.shift_remove(&parent_key).is_some() {
                     let parents_of_parent_len = callers
                         .get(&parent_key)
                         .map(|c| c.len() as i64)
@@ -2818,6 +2825,9 @@ pub fn auto_inlining(
                     heap.push(Reverse(AutoInliningHeapEntry {
                         weight: 0.0,
                         neg_callers: -parents_of_parent_len,
+                        order: key_to_graph
+                            .get_index_of(&parent_key)
+                            .expect("callgraph member"),
                         graph: parent_graph.clone(),
                     }));
                 }
@@ -2835,11 +2845,11 @@ pub fn auto_inlining(
     //             "%s has _always_inline_=True but inlining failed:\n\t%s" %
     //             (graph, msg) for (graph, msg) in invalid])
     //         raise CannotInline(message)
-    let invalid: Vec<(usize, String)> = try_again
+    let invalid: Vec<(GraphKey, String)> = try_again
         .iter()
         .filter(|(k, _)| {
             key_to_graph
-                .get(k)
+                .get(*k)
                 .map(|g| {
                     g.borrow()
                         .func
@@ -2848,7 +2858,7 @@ pub fn auto_inlining(
                 })
                 .unwrap_or(false)
         })
-        .map(|(k, v)| (*k, v.clone()))
+        .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     if !invalid.is_empty() {
         let lines: Vec<String> = invalid
@@ -2857,7 +2867,7 @@ pub fn auto_inlining(
                 let name = key_to_graph
                     .get(k)
                     .map(|g| g.borrow().name.clone())
-                    .unwrap_or_else(|| format!("<graph#{k}>"));
+                    .unwrap_or_else(|| format!("<graph#{}>", k.as_usize()));
                 format!("{name} has _always_inline_=True but inlining failed:\n\t{msg}")
             })
             .collect();
@@ -3356,8 +3366,8 @@ mod tests {
         translator: &'t TranslationContext,
         graph: GraphRef,
         kind: InlinerKind,
-    ) -> BaseInliner<'t> {
-        let raise_analyzer = RaiseAnalyzer::new(translator);
+    ) -> BaseInliner<'t, 't> {
+        let raise_analyzer = Box::leak(Box::new(RaiseAnalyzer::new(translator)));
         BaseInliner::new(
             translator,
             graph,
@@ -3947,13 +3957,13 @@ mod tests {
         let g: GraphRef = Rc::new(RefCell::new(g_graph));
 
         // Construct the inliner targeting f for inlining into g.
-        let raise = RaiseAnalyzer::new(&translator);
+        let mut raise = RaiseAnalyzer::new(&translator);
         let mut inliner = BaseInliner::new(
             &translator,
             g.clone(),
             InlinerKind::Inliner(InlineFuncTarget::Graph(f.clone())),
             lltype_to_classdef_of(&translator),
-            raise,
+            &mut raise,
             false,
             false,
             None,
@@ -4019,13 +4029,13 @@ mod tests {
         translator.graphs.borrow_mut().push(f.clone());
         let (_g, _g_start) = host_calling(&f, "f", None);
         let host = host_calling(&f, "f", None).0;
-        let raise = RaiseAnalyzer::new(&translator);
+        let mut raise = RaiseAnalyzer::new(&translator);
         let inliner = BaseInliner::new_inliner(
             &translator,
             host,
             InlineFuncTarget::Graph(f.clone()),
             lltype_to_classdef_of(&translator),
-            raise,
+            &mut raise,
             false,
             false,
             None,
@@ -4049,13 +4059,13 @@ mod tests {
         translator.graphs.borrow_mut().push(h.clone());
         // Host calls f, but matcher targets the unrelated `h`.
         let (host, _) = host_calling(&f, "f", None);
-        let raise = RaiseAnalyzer::new(&translator);
+        let mut raise = RaiseAnalyzer::new(&translator);
         let inliner = BaseInliner::new_inliner(
             &translator,
             host,
             InlineFuncTarget::Graph(h.clone()),
             lltype_to_classdef_of(&translator),
-            raise,
+            &mut raise,
             false,
             false,
             None,
@@ -4090,13 +4100,13 @@ mod tests {
 
         let seven = Hlvalue::Constant(Constant::new(ConstValue::Int(7)));
         let (g, _) = host_calling(&f, "f", Some(seven));
-        let raise = RaiseAnalyzer::new(&translator);
+        let mut raise = RaiseAnalyzer::new(&translator);
         let count = inline_function(
             &translator,
             InlineFuncTarget::Graph(f.clone()),
             g.clone(),
             lltype_to_classdef_of(&translator),
-            raise,
+            &mut raise,
             None,
             true,
         )

@@ -1111,6 +1111,89 @@ fn real_main() {
                     "PyFrame",
                     "_load_fast_failed",
                 ]),
+                // Leaves the descent enters by graph key (`specialize.rs`
+                // `HelperDescent` rows). Each is small enough for
+                // `prejit_optimizations` to inline into every translated caller,
+                // so no call site allocates its JitCode.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "descroperation",
+                    "_int_add",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "descroperation",
+                    "_int_sub",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "descroperation",
+                    "_int_mul",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "descroperation",
+                    "_float_lt",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "descroperation",
+                    "_float_le",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "descroperation",
+                    "_float_gt",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "descroperation",
+                    "_float_ge",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "descroperation",
+                    "_float_eq",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "descroperation",
+                    "_float_ne",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "floatobject",
+                    "newfloat",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "complexobject",
+                    "newcomplex",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "complexobject",
+                    "complex_descr_get_real",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "complexobject",
+                    "complex_descr_get_imag",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "pyframe",
+                    "descr_get_f_back",
+                ]),
             ],
             // `support.py` `builtin_func_for_spec` / `inline_calls_to`
             // look the helper up under the single-segment impl name.

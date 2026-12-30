@@ -8,6 +8,7 @@
 /// - #[loop_invariant]: rlib/jit.py — Loop-invariant function
 /// - #[not_in_trace]: rlib/jit.py — Disappears from final assembler
 /// - #[always_inline]: objectmodel.py — Backend optimizer must inline
+/// - #[dont_inline]: objectmodel.py — Backend optimizer must not inline
 /// - #[not_rpython]: objectmodel.py — Reject from RPython flow graphs
 /// - #[specialize_ll]: objectmodel.py specialize.ll — one graph per lltype
 ///
@@ -4082,6 +4083,14 @@ pub fn always_inline_try(_attr: TokenStream, item: TokenStream) -> TokenStream {
     )
     .to_compile_error()
     .into()
+}
+
+/// Keep the backend optimizer from inlining the function, matching
+/// `rpython.rlib.objectmodel.dont_inline` / a function's
+/// `_dont_inline_ = True` attribute. The JIT may still trace into it.
+#[proc_macro_attribute]
+pub fn dont_inline(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    host_function_marker(item, "_dont_inline_", "dont_inline")
 }
 
 /// Mark a host-only function as ineligible for RPython flow-graph building.

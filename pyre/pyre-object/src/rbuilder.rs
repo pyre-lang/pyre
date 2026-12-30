@@ -350,6 +350,7 @@ pub mod rbuilder_runtime {
     /// empty `current_buf`. Each `ovfcheck` is a `checked_add` matched on
     /// the spot, which the front lifts to `int_add_ovf` with an
     /// OverflowError edge (`rarithmetic.py ovfcheck`).
+    #[majit_macros::dont_inline]
     fn ll_grow_by(builder: i64, needed: i64, item_size: usize) {
         // SAFETY: `builder` is a live StringBuilderBox body pointer.
         let (old_buf, old_extra, total_size) = {
@@ -406,6 +407,7 @@ pub mod rbuilder_runtime {
     }
 
     /// `rbuilder.py ll_grow_and_append`.
+    #[majit_macros::dont_inline]
     fn ll_grow_and_append(builder: i64, ll_str: i64, start: i64, size: i64, item_size: usize) {
         // Both arms allocate (`alloc_piece` or `ll_grow_by`). Pin the builder
         // and the source string across those births; `ll_append_char` /
@@ -681,6 +683,7 @@ pub mod rbuilder_runtime {
 
     /// `rbuilder.py ll_jit_append` — `@dont_inline`.
     #[inline(never)]
+    #[majit_macros::dont_inline]
     fn ll_jit_append(builder: i64, ll_str: i64) {
         let size = bh_lowlevel_string_len(ll_str) as i64;
         if ll_jit_try_append_slice(builder, ll_str, 0, size) {

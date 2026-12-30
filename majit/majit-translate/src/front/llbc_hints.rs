@@ -46,6 +46,7 @@ const CONST_PREFIX_HINTS: &[(&str, &[&str])] = &[
     // common prefix and would otherwise be attributed to `try_<function>`.
     ("_always_inline_try_", &["always_inline_try"]),
     ("_always_inline_", &["always_inline"]),
+    ("_dont_inline_", &["dont_inline"]),
     ("_jit_elidable_cannot_raise_", &["elidable_cannot_raise"]),
     ("_jit_elidable_or_memerror_", &["elidable_or_memerror"]),
     ("_jit_cannot_raise_", &["cannot_raise"]),

@@ -25535,6 +25535,7 @@ pub fn next(mut w_obj: PyObjectRef) -> PyResult {
 /// `descroperation.py next`: lookup `__next__` on the type; missing is
 /// TypeError "'%T' object is not an iterator"; else `get_and_call_function`.
 /// `@dont_inline` (`typedef.py shortcut_fallback`).
+#[majit_macros::dont_inline]
 fn shortcut_fallback_next(mut obj: PyObjectRef) -> PyResult {
     // `DescrOperation.next`: `w_obj` is a livevar across `space.lookup`
     // (`__next__`) and `get_and_call_function`. `lookup_in_type_where`

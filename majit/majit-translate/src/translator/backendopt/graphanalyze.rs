@@ -318,13 +318,14 @@ pub trait GraphAnalyzer<R: AnalyzerResult, I: GraphInfo>: Sized {
                 let Some(graph_key) = funcobj.graph else {
                     return R::top_result();
                 };
-                let graph = {
+                // A `_func` built from a graph id alone does not own its graph.
+                let graph = funcobj.graph_ref().or_else(|| {
                     let trans_graphs = self.translator().graphs.borrow();
                     trans_graphs
                         .iter()
                         .find(|graph| GraphKey::of(graph).as_usize() == graph_key)
                         .cloned()
-                };
+                });
                 let Some(graph) = graph else {
                     return R::top_result();
                 };

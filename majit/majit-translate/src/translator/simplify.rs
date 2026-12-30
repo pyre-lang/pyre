@@ -398,6 +398,10 @@ pub fn get_graph(arg: &Hlvalue, translator: &TranslationContext) -> Option<Graph
         Err(lltype::DelayedPointer) => return None,
     };
     // upstream: `try: return funcobj.graph except AttributeError: return None`.
+    if let Some(graph) = funcobj.graph_ref() {
+        return Some(graph);
+    }
+    // A `_func` built from a graph id alone does not own its graph.
     let graph_key = funcobj.graph?;
     translator
         .graphs

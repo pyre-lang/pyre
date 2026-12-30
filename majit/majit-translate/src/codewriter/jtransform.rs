@@ -7262,6 +7262,18 @@ impl<'a> Transformer<'a> {
             OpKind::Call { target, args, .. } if classify_hint_target(target).is_some() => {
                 let kind = classify_hint_target(target).expect("guard checked Some");
                 let label = target.to_string();
+                // A guard takes a Constant operand like a Variable one.
+                if let Some((call, mut const_prefix)) =
+                    self.materialize_const_actuals(op, target, graph)
+                    && let OpKind::Call { args, .. } = &call.kind
+                {
+                    let args = crate::model::call_arg_vars(args);
+                    let rewritten =
+                        self.rewrite_op_hint(&call, kind, &args, &label, graph_name, graph);
+                    if matches!(rewritten, RewriteResult::Replace(_)) {
+                        return prepend_const_prefix(&mut const_prefix, rewritten);
+                    }
+                }
                 let args = crate::model::call_arg_vars(args);
                 self.rewrite_op_hint(op, kind, &args, &label, graph_name, graph)
             }
@@ -16288,10 +16300,8 @@ impl<'a> Transformer<'a> {
                             // materializes a GCREF via
                             // `materialize_const_result`.
                             NormalizedArg::Constant(c) => {
-                                let var = graph.alloc_value_var_with_type(link_arg_concrete_type(
-                                    &LinkArg::from(c.clone()),
-                                ));
-                                prefix.push(materialize_const_result(var.clone(), &c));
+                                let (var, op) = materialize_const_actual(&c, graph);
+                                prefix.extend(op);
                                 eff.push(var);
                             }
                             // `support.py:723 Constant(obj, lltype.Signed)`.
@@ -19010,12 +19020,10 @@ impl<'a> Transformer<'a> {
     /// for each Constant (`optimize_block` renames the result of a folded
     /// `cast_int_to_ptr(PTRTYPE, 0)` to its Constant).
     ///
-    /// `None` when no actual is a Constant. A callee whose graph has one
-    /// formal per actual takes every Constant. So does a function that is
-    /// declared but has no graph (an external one), except for the class root
-    /// `call_args_with_rawrefcount_type_root` appends, a `ByteStr` without a
-    /// concretetype. A Constant of any other callee is the type marker of an
-    /// intrinsic, not an argument.
+    /// `None` when no actual is a Constant, or when the callee's graph has
+    /// another number of formals than the call has actuals. A `ByteStr` without
+    /// a concretetype is the class root an intrinsic call or
+    /// `call_args_with_rawrefcount_type_root` appends, not an argument.
     fn materialize_const_actuals(
         &self,
         op: &SpaceOperation,
@@ -19038,9 +19046,7 @@ impl<'a> Transformer<'a> {
                 || c.concretetype.is_some()
                 || !matches!(c.value, crate::flowspace::model::ConstValue::ByteStr(_))
         };
-        if arity.map_or(target.fun_decl_id().is_none(), |arity| arity != args.len())
-            || !args.iter().any(is_actual)
-        {
+        if arity.is_some_and(|arity| arity != args.len()) || !args.iter().any(is_actual) {
             return None;
         }
         let mut consts = Vec::new();
@@ -19051,20 +19057,8 @@ impl<'a> Transformer<'a> {
             let LinkArg::Const(c) = arg else {
                 continue;
             };
-            let kind = crate::flatten::constant_kind(c);
-            let var = graph.alloc_value_var_with_type(
-                crate::codewriter::type_state::kind_char_to_concrete(kind),
-            );
-            if kind != 'v' {
-                consts.push(materialize_const_result(var.clone(), c));
-            } else if matches!(c.value, crate::flowspace::model::ConstValue::None) {
-                // `rtyper.py` `HighLevelOp.inputarg` converts the Constant
-                // itself: keep it an `s_None` for `convert_void_actual`.
-                *var.annotation.borrow_mut() =
-                    Some(std::rc::Rc::new(crate::annotator::model::SomeValue::None_(
-                        crate::annotator::model::SomeNone::new(),
-                    )));
-            }
+            let (var, op) = materialize_const_actual(c, graph);
+            consts.extend(op);
             *arg = LinkArg::Value(var);
         }
         Some((call, consts))
@@ -19603,21 +19597,24 @@ impl<'a> Transformer<'a> {
                 // jtransform.py:1749 "ignore 'args' and use the original
                 // 'op.args'": the residual call carries the arguments the
                 // call site actually passes, not the oopspec-decoded list.
-                let original_args = match &op.kind {
-                    OpKind::Call { args, .. } => args.clone(),
-                    _ => unreachable!("_handle_jit_call reached on non-Call op"),
+                let (call, mut const_prefix) = self
+                    .materialize_const_actuals(op, target, graph)
+                    .unwrap_or_else(|| (op.clone(), Vec::new()));
+                let OpKind::Call { args, .. } = &call.kind else {
+                    unreachable!("_handle_jit_call reached on non-Call op");
                 };
-                self._handle_oopspec_call(
+                let rewritten = self._handle_oopspec_call(
                     graph,
-                    op,
+                    &call,
                     target,
-                    &crate::model::call_arg_vars(&original_args),
+                    &crate::model::call_arg_vars(args),
                     result_ty,
                     graph_name,
                     OopSpecIndex::NotInTrace,
                     None,
                     None,
-                )
+                );
+                prepend_const_prefix(&mut const_prefix, rewritten)
             }
             // `rlib/jit.py` `_jit_conditional_call` is an llop in upstream
             // (`ConditionalCallEntry.specialize_call` → `jit_conditional_call`),
@@ -22282,6 +22279,29 @@ fn remap_value(
     >,
 ) -> crate::flowspace::model::Variable {
     resolve_alias(value, aliases)
+}
+
+/// The Variable a Constant actual is passed as, and the operation that defines
+/// it. A Void one has none.
+fn materialize_const_actual(
+    c: &crate::flowspace::model::Constant,
+    graph: &mut FunctionGraph,
+) -> (crate::flowspace::model::Variable, Option<SpaceOperation>) {
+    let kind = crate::flatten::constant_kind(c);
+    let var =
+        graph.alloc_value_var_with_type(crate::codewriter::type_state::kind_char_to_concrete(kind));
+    if kind != 'v' {
+        let op = materialize_const_result(var.clone(), c);
+        return (var, Some(op));
+    }
+    if matches!(c.value, crate::flowspace::model::ConstValue::None) {
+        // `rtyper.py` `HighLevelOp.inputarg` converts the Constant itself:
+        // keep it an `s_None` for `convert_void_actual`.
+        *var.annotation.borrow_mut() = Some(std::rc::Rc::new(
+            crate::annotator::model::SomeValue::None_(crate::annotator::model::SomeNone::new()),
+        ));
+    }
+    (var, None)
 }
 
 /// `jtransform_opname::materialize` / `handle_builtin_call`

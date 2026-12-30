@@ -4540,11 +4540,11 @@ impl PyFrame {
         unsafe { crate::pycode::w_code_getlocalvarname(self.getcode_w(), index) }
     }
 
-    /// `pyopcode.py PyFrame._load_fast_failed` — `@dont_inline`, which is
-    /// `#[inline(never)]`; the JIT looks inside it and records `oefmt` as
-    /// malloc + setfield. The caller raises the returned error. `%s` takes
+    /// `pyopcode.py PyFrame._load_fast_failed` — `@dont_inline`;
+    /// the JIT looks inside it and records `oefmt` as malloc + setfield. The caller raises the returned error. `%s` takes
     /// the string `getlocalvarname` returns (`error.py`).
     #[inline(never)]
+    #[majit_macros::dont_inline]
     pub fn _load_fast_failed(&self, varindex: usize) -> crate::PyError {
         let varname = self.getlocalvarname(varindex);
         let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(

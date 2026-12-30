@@ -36,6 +36,9 @@ fn helper_roots_compile_their_callees_without_a_portal_or_unrelated_graphs() {
         .push_op_var(callee_graph.startblock, OpKind::ConstInt(1), true)
         .expect("the constant has a result");
     callee_graph.set_return(callee_graph.startblock, Some(one));
+    // `prejit_optimizations` inlines a body this small; the callee keeps its
+    // own jitcode when it is `_dont_inline_`.
+    callee_graph.func.dont_inline = true;
     call_control.register_function_graph(helper.clone(), graph);
     call_control.register_function_graph(callee.clone(), callee_graph);
     call_control.register_function_graph(unrelated.clone(), return_graph("engine_setup"));

@@ -16108,17 +16108,27 @@ mod tests {
         }
 
         /// Concrete generic instances publish one adapter per
-        /// `identity.instance_args` (`FunctionDesc.cachedgraph`).
+        /// `identity.instance_args` (`FunctionDesc.cachedgraph`). Which
+        /// templates still have residual instances depends on what
+        /// `prejit_optimizations` inlines, so every one of them is read.
         #[test]
         fn generic_instances_have_distinct_adapters() {
-            let instances: std::collections::BTreeMap<&str, i64> = rows()
-                .into_iter()
-                .filter(|(path, _, _)| path.contains("_io::from_pinned_slot__spec_W_"))
-                .map(|(path, entry, _)| (path, entry))
-                .collect();
-            let addresses: std::collections::BTreeSet<i64> = instances.values().copied().collect();
-            assert!(instances.len() > 1, "{instances:?}");
-            assert_eq!(addresses.len(), instances.len(), "{instances:?}");
+            use std::collections::{BTreeMap, BTreeSet};
+            let mut templates: BTreeMap<&str, BTreeMap<&str, i64>> = BTreeMap::new();
+            for (path, entry, _) in rows() {
+                if let Some((template, instance)) = path.split_once("__spec_") {
+                    templates
+                        .entry(template)
+                        .or_default()
+                        .insert(instance, entry);
+                }
+            }
+            templates.retain(|_, instances| instances.len() > 1);
+            assert!(!templates.is_empty());
+            for (template, instances) in &templates {
+                let addresses: BTreeSet<i64> = instances.values().copied().collect();
+                assert_eq!(addresses.len(), instances.len(), "{template} {instances:?}");
+            }
         }
 
         /// Fat slice return: the adapter stores the length through
