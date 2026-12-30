@@ -5357,15 +5357,11 @@ where
         funcptr_reg: u16,
         func: i64,
         args: [&[JitCallArg]; 3],
-        trace_descr: &majit_ir::DescrRef,
         result_kind: Option<JitArgKind>,
     ) -> bool {
         let caller = self.frames.current_mut();
         let is_const = caller.int_regs[funcptr_reg as usize].is_some_and(|op| op.is_constant());
-        let elidable = trace_descr
-            .as_call_descr()
-            .is_some_and(|descr| descr.get_extra_info().check_is_elidable());
-        if !is_const || elidable || func == 0 {
+        if !is_const || func == 0 {
             return false;
         }
         let Some(jitcode) = crate::jitcode::global_build_descr_pool()
@@ -6669,10 +6665,9 @@ where
 /// green {I,R,F} register slots then the red {I,R,F} slots, each as
 /// `[len:u8][reg:u8 * len]`. The green ref is seeded as a `Const`
 /// (verify_green_args); each red as its InputArg, paired positionally with
-/// the op's red lists in i/r/f bank order (`collect_jump_args`).  The
-/// extracted `unpackiterable_portal` merge point carries a red Int
-/// (`root_base`) plus three red Refs, so the caller must pass that shape
-/// rather than assuming every red is a Ref.
+/// the op's red lists in i/r/f bank order (`collect_jump_args`).  The reds
+/// may be of any kind; the caller passes them in the order of the op's red
+/// lists.
 ///
 /// `frames` is `MetaInterp.framestack` (`pyjitpl.py` `_interpret`). Unique
 /// look-inside of an inlined portal pushes `MIFrame`s here so

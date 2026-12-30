@@ -5916,13 +5916,10 @@ impl PyFrame {
         // handling RecursionError and every newly entered Python frame is
         // still guarded.
         // `w_arg_or_err` is a GC local (`pyframe.py execute_frame`); null is a
-        // fresh frame. `drain_jit_pending_exception` and the overflow arm of
-        // `stack_check` allocate, so both locals are rooted across them.
+        // fresh frame. The overflow arm of `stack_check` allocates, so both
+        // locals are rooted across it.
         let mut w_arg_or_err = w_arg_or_err.unwrap_or(pyre_object::PY_NULL);
         let mut w_frame = self as *mut Self as PyObjectRef;
-        pyre_object::with_roots!(w_frame, w_arg_or_err => {
-            crate::stack_check::drain_jit_pending_exception()
-        })?;
         pyre_object::with_roots!(w_frame, w_arg_or_err => crate::stack_check::stack_check())?;
         crate::eval::eval_frame_plain_with_resume(
             unsafe { &mut *(w_frame as *mut Self) },

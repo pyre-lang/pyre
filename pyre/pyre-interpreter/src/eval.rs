@@ -55,7 +55,6 @@ thread_local! {
             .with(|cell| cell as *const _),
         guard_exception: majit_metainterp::blackhole::GUARD_EXC_VALUE
             .with(|cell| cell as *const _),
-        jit_pending_exception: crate::stack_check::capture_jit_pending_exception_area(),
         pending_call_error: crate::call::capture_pending_call_error_area(),
     };
 }
@@ -71,7 +70,6 @@ struct PyFrameRootArea {
     jit_exception: *const Cell<i64>,
     bh_last_exception: *const Cell<i64>,
     guard_exception: *const Cell<i64>,
-    jit_pending_exception: *const Cell<i64>,
     pending_call_error: *const (),
 }
 use crate::pyframe::PyFrame;
@@ -1212,7 +1210,6 @@ pub unsafe fn walk_pyframe_roots_area(
             walk_raw_exception_cell_area(area.jit_exception, visitor);
             walk_raw_exception_cell_area(area.bh_last_exception, visitor);
             walk_raw_exception_cell_area(area.guard_exception, visitor);
-            walk_raw_exception_cell_area(area.jit_pending_exception, visitor);
         }
         crate::call::walk_pending_call_error_area(area.pending_call_error, visitor);
     }
@@ -1570,8 +1567,7 @@ unsafe fn walk_in_flight_exception_area(
 
 /// Forward one raw `i64` exception carrier cell and trace the exception's
 /// GC-managed children. Shared by every such carrier
-/// (`BH_LAST_EXC_VALUE`, `GUARD_EXC_VALUE`, `TL_JIT_PENDING_EXCEPTION`) so they
-/// cannot drift.
+/// (`BH_LAST_EXC_VALUE`, `GUARD_EXC_VALUE`) so they cannot drift.
 pub(crate) unsafe fn walk_raw_exception_cell_area(
     c: *const Cell<i64>,
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),

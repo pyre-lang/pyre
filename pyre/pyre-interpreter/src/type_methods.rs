@@ -1041,30 +1041,13 @@ fn do_extend_from_iterable(
     let greenkey = crate::baseobjspace::iterator_greenkey(pyre_object::gc_roots::shadow_stack_get(
         root_base + 1,
     ));
-    let n = list_extend_portal(
+    let n = crate::call::list_extend_portal_runner(
         greenkey,
         pyre_object::gc_roots::shadow_stack_get(root_base + 1),
         pyre_object::gc_roots::shadow_stack_get(root_base),
+        0,
     )?;
     Ok(n as usize)
-}
-
-/// Append `w_item` to the list published at shadow-stack slot `slot`.
-///
-/// The read has to happen here rather than in the drain's `Ok` arm.
-/// `try_fuse_drain_match` (`majit-translate front/result_exc.rs`) recognises
-/// that arm only when the `Result` payload read is the carrier's sole use and
-/// feeds the arm's single call directly.
-///
-/// # Safety
-/// `slot` must be a live shadow-stack index holding a `W_List`.
-unsafe fn extend_drain_append_at(slot: usize, w_item: PyObjectRef) {
-    unsafe {
-        pyre_object::listobject::drain_list_append(
-            pyre_object::gc_roots::shadow_stack_get(slot),
-            w_item,
-        )
-    }
 }
 
 /// `listobject.py` `_do_extend_jitdriver`.
@@ -1077,9 +1060,7 @@ struct ListExtendJitDriver;
 impl ListExtendJitDriver {
     /// `listobject.py` `_do_extend_from_iterable`
     /// `_do_extend_jitdriver.jit_merge_point(greenkey=..., strategy_type=...)`.
-    /// `i` is the loop-carried append count (`reds='auto'`). `root_base` is
-    /// the pinned iterator slot (`pin_roots`); the runtime hook must receive
-    /// that usize local rather than reconstruct it from stack depth.
+    /// Marker reds are `w_iterator`, `w_list`, `i` (`reds='auto'`).
     #[inline]
     fn jit_merge_point(
         &self,
@@ -1088,16 +1069,8 @@ impl ListExtendJitDriver {
         w_iterator: PyObjectRef,
         w_list: PyObjectRef,
         i: i64,
-        root_base: i64,
-    ) -> Option<Result<i64, crate::PyError>> {
-        crate::call::list_extend_merge_point(
-            strategy_type,
-            greenkey,
-            w_iterator,
-            w_list,
-            i,
-            root_base,
-        )
+    ) -> Option<Box<crate::call::ListExtendJitExit>> {
+        crate::call::list_extend_merge_point(strategy_type, greenkey, w_iterator, w_list, i)
     }
 }
 
@@ -1105,11 +1078,15 @@ impl ListExtendJitDriver {
 #[allow(non_upper_case_globals)]
 const list_extend_driver: ListExtendJitDriver = ListExtendJitDriver;
 
-/// Split-portal body of `_do_extend_from_iterable`: the loop that starts
-/// at `jit_merge_point`. Pin order `[w_iterator, w_list, greenkey]` matches
-/// `unpackiterable_portal` so `next(shadow_stack_get(root_base))` is the
-/// last op of its block and the Ok arm is only `extend_drain_append_at`.
-/// `i += 1` sits after the match, as in `listobject.py`.
+/// Split-portal body of `_do_extend_from_iterable`: the loop that
+/// starts at `jit_merge_point`. Pin order `[w_iterator, w_list, greenkey]`;
+/// marker reds are `w_iterator`, `w_list`, and `i`.
+///
+/// `warmspot.py split_graph_and_record_jitdriver` copies the original graph
+/// and cuts it immediately before the marker; `rewrite_jit_merge_point` then
+/// makes the original return `portal_runner(*args)`. `handle_jitexception`
+/// calls `portal_ptr(*args)` with the merge-point greens and reds, not the
+/// `iterator_greenkey` prologue.
 ///
 /// `strategy_type` is re-read each iteration (`type(w_list.strategy)`):
 /// Empty switches to Integer on the first append and the next merge-point
@@ -1119,30 +1096,67 @@ pub fn list_extend_portal(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     w_list: PyObjectRef,
+    i: i64,
 ) -> Result<i64, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = pyre_object::gc_roots::pin_roots(&[w_iterator, w_list, greenkey]) as i64;
-    let list_slot = root_base + 1;
-    let mut i = 0i64;
+    let base = pyre_object::gc_roots::pin_roots(&[w_iterator, w_list, greenkey]);
+    let mut i = i;
     loop {
         let strategy_type = unsafe {
             pyre_object::listobject::w_list_strategy(pyre_object::gc_roots::shadow_stack_get(
-                list_slot as usize,
+                base + 1,
             )) as i64
         };
-        if let Some(result) = list_extend_driver.jit_merge_point(
+        if let Some(exit) = list_extend_driver.jit_merge_point(
             strategy_type,
-            pyre_object::gc_roots::shadow_stack_get((root_base + 2) as usize),
-            pyre_object::gc_roots::shadow_stack_get(root_base as usize),
-            pyre_object::gc_roots::shadow_stack_get(list_slot as usize),
+            pyre_object::gc_roots::shadow_stack_get(base + 2),
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
             i,
-            root_base,
         ) {
-            return result;
+            match *exit {
+                crate::call::ListExtendJitExit::DoneWithThisFrameInt(i) => {
+                    return Ok(i);
+                }
+                crate::call::ListExtendJitExit::ExitFrameWithExceptionRef(err) => {
+                    return Err(err);
+                }
+                crate::call::ListExtendJitExit::ContinueRunningNormally {
+                    greenkey,
+                    w_iterator,
+                    w_list,
+                    i: next_i,
+                } => {
+                    // The portal starts at the merge point (`split_before_jit_merge_point`):
+                    // continuing the loop with the new values is `portal_ptr(*args)`
+                    // after `warmspot.py handle_jitexception` unwound this activation.
+                    // Each store can collect, so the three values are rooted together first
+                    // (`framework.py gct_direct_call` push_roots / pop_roots).
+                    {
+                        let _fresh = pyre_object::gc_roots::push_roots();
+                        let fresh =
+                            pyre_object::gc_roots::pin_roots(&[w_iterator, w_list, greenkey]);
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base,
+                            pyre_object::gc_roots::shadow_stack_get(fresh),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 1,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 1),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 2,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 2),
+                        );
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
         }
-        match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(root_base as usize))
+        let w_item = match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(base))
         {
-            Ok(w_item) => unsafe { extend_drain_append_at(list_slot as usize, w_item) },
+            Ok(w_item) => w_item,
             Err(e) => {
                 let (stop, e) = e.matches_stop_iteration_keep();
                 if stop {
@@ -1150,6 +1164,12 @@ pub fn list_extend_portal(
                 }
                 return Err(e);
             }
+        };
+        unsafe {
+            pyre_object::listobject::drain_list_append(
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                w_item,
+            );
         }
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());

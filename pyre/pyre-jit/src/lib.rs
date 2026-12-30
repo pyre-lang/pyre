@@ -200,8 +200,7 @@ mod tests {
     /// into `pos_exception` / `pos_exc_value` (`llmodel.py` `_store_exception`).
     /// `pyre_stack_check_slowpath_for_backend` publishes through the raiser
     /// `install_jit_call_bridge` registers (`register_jit_exc_raiser` →
-    /// `jit_exc_raise`). The pending slot stays empty: `park_jit_pending_error`
-    /// is its only producer.
+    /// `jit_exc_raise`).
     #[test]
     #[cfg(any(target_arch = "wasm32", feature = "dynasm", feature = "cranelift"))]
     fn stack_overflow_probe_raises_into_backend_exception_cells() {
@@ -221,10 +220,6 @@ mod tests {
         majit_backend::llmodel::jit_exc_clear();
 
         stack_check::reset_stack_base();
-        assert!(
-            stack_check::drain_jit_pending_exception().is_ok(),
-            "pending slot starts empty"
-        );
 
         let sp = {
             let probe: usize = 0;
@@ -239,14 +234,6 @@ mod tests {
             stack_check::pyre_stack_check_slowpath_for_backend(sp),
             1,
             "backend slowpath must signal overflow"
-        );
-        assert!(
-            !stack_check::is_jit_overflow_pending(),
-            "slowpath must not park the overflow in the pending slot",
-        );
-        assert!(
-            stack_check::drain_jit_pending_exception().is_ok(),
-            "pending slot stays empty"
         );
         let value = majit_backend::llmodel::jit_exc_value_peek();
         assert_ne!(value, 0, "raiser must write pos_exc_value");

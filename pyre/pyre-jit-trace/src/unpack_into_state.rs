@@ -7,9 +7,8 @@
 //! implementation.
 //!
 //! * [`UnpackIntoSym`] — the extracted `reds='auto'` of the split portal:
-//!   `root_base`, `list_slot`, and `RootScope.save_point`. The source pins
-//!   `[w_gen, w_list, pycode]`. `split_portal` copies the loop to
-//!   `unpack_into_w_portal_portal`.
+//!   `w_gen` and `w_list`.
+//!   `split_portal` copies the loop to `unpack_into_w_portal_portal`.
 //! * [`UnpackIntoJitState`] — `Meta = PyreMeta`, `Sym = UnpackIntoSym`,
 //!   `Env = PyreEnv`.
 //!
@@ -17,9 +16,12 @@
 //! no-op merge point; this slot is `unpack_into_w` only
 //! (`listobject.py ListStrategy.extend` / `space.is_generator`).
 
-use majit_ir::{GreenKey, GreenType, OpRef, Type, Value};
-use majit_metainterp::{JitCodeSym, JitDriverStaticData, JitState};
+use std::sync::LazyLock;
 
+use majit_ir::{GcRef, GreenKey, GreenType, OpRef, Type, Value};
+use majit_metainterp::{JitArgKind, JitCodeSym, JitDriverStaticData, JitState};
+
+use crate::jitcode_runtime::CompiledJitDriver;
 use crate::state::{PyreEnv, PyreMeta};
 use pyre_object::{PY_NULL, PyObjectRef};
 
@@ -30,22 +32,43 @@ pub const UNPACK_INTO_PORTAL_KEY: &str = "baseobjspace::unpack_into_w_portal_por
 /// `filter_jitdriver` (`jitdriver_sd.index`).
 pub const UNPACK_INTO_JD_INDEX: usize = 6;
 
-/// jd6 symbolic state carried across the `unpack_into` back-edge.
+/// The driver's static data record, resolved once
+/// (`split_graph_and_record_jitdriver` / `jitdriver_sd`).
+pub fn unpack_into_driver() -> &'static CompiledJitDriver {
+    static DRIVER: LazyLock<&'static CompiledJitDriver> = LazyLock::new(|| {
+        let driver = crate::jitcode_runtime::compiled_jit_driver_for_key(UNPACK_INTO_PORTAL_KEY)
+            .unwrap_or_else(|| panic!("missing compiled JIT driver `{UNPACK_INTO_PORTAL_KEY}`"));
+        assert_eq!(
+            driver.red_marker_positions.as_ref().map(Vec::len),
+            Some(2),
+            "unpack_into red_marker_positions length"
+        );
+        driver
+    });
+    *DRIVER
+}
+
+/// Marker extras after the greens:
+/// `unpack_into.jit_merge_point(pycode, w_gen, w_list)`.
 ///
-/// `generator.py` `reds='auto'` names `self` and `results`. The extracted
-/// Rust portal cannot keep those objects as traced locals, so they live
-/// on the shadow stack and `reds='auto'` names `root_base`, `list_slot`,
-/// and `RootScope.save_point`.
+/// The marker's explicit red operands are this port's declaration of which
+/// live variable is which. `jtransform.py` `autodetect_jit_markers_redvars`
+/// rewrites them; `warmspot.py` `make_args_specification` consumes that
+/// list. Seeders permute this declaration through `red_marker_positions`.
+pub const UNPACK_INTO_MARKER_REDS: [(&'static str, Type); 2] =
+    [("w_gen", Type::Ref), ("w_list", Type::Ref)];
+
+/// jd6 symbolic state at the `unpack_into` merge point.
+///
+/// `generator.py` `reds='auto'` names the Python objects `self` and
+/// `results` (`w_gen`, `w_list`).
 pub struct UnpackIntoSym {
     /// `generator.py` `jit_merge_point(pycode=pycode)` green.
     pub pycode: PyObjectRef,
-    /// Shadow-stack slot of the pinned generator.
-    pub root_base: OpRef,
-    /// Shadow-stack slot of the pinned list (`root_base + 1`).
-    pub list_slot: OpRef,
-    /// `RootScope.save_point`. Equal to `root_base` in this portal
-    /// (`push_roots` then `pin_roots` with nothing in between).
-    pub save_point: OpRef,
+    /// Generator drained by the portal (`w_gen`).
+    pub w_gen: OpRef,
+    /// List being filled (`w_list`).
+    pub w_list: OpRef,
 }
 
 impl JitCodeSym for UnpackIntoSym {
@@ -63,15 +86,22 @@ impl JitCodeSym for UnpackIntoSym {
     }
 
     fn set_redboxes(&mut self, redboxes: &[(OpRef, Type)]) {
-        // pyjitpl.py opimpl_jit_merge_point → reached_loop_header redboxes
-        if let Some(&(op, _)) = redboxes.first() {
-            self.save_point = op;
-        }
-        if let Some(&(op, _)) = redboxes.get(1) {
-            self.root_base = op;
-        }
-        if let Some(&(op, _)) = redboxes.get(2) {
-            self.list_slot = op;
+        // pyjitpl.py `opimpl_jit_merge_point` → `reached_loop_header(greenboxes, redboxes)`:
+        // the boxes held by the merge point's red registers, in rewritten
+        // list order (`handle_jit_marker__jit_merge_point` / `make_three_lists`).
+        let recorded = unpack_into_recorded_reds();
+        assert_eq!(
+            redboxes.len(),
+            recorded.len(),
+            "unpack_into merge-point red count, got {redboxes:?}"
+        );
+        for ((name, ty), (op, got_ty)) in recorded.iter().zip(redboxes) {
+            assert_eq!(*got_ty, *ty, "unpack_into red `{name}`");
+            match *name {
+                "w_gen" => self.w_gen = *op,
+                "w_list" => self.w_list = *op,
+                other => panic!("unknown unpack_into marker red `{other}`"),
+            }
         }
     }
 }
@@ -81,27 +111,6 @@ impl JitCodeSym for UnpackIntoSym {
 pub struct UnpackIntoJitState {
     /// The merge-point Ref green pinned for this driver activation.
     pub pycode: PyObjectRef,
-}
-
-/// Shadow-stack slot of the generator pinned by `unpack_into_w_portal`.
-///
-/// The portal pins `[w_gen, w_list, pycode]`. Call this only while those
-/// three pins are still the top of the stack.
-pub fn jd5_root_base() -> i64 {
-    pyre_object::gc_roots::shadow_stack_len().saturating_sub(3) as i64
-}
-
-/// Loop-carried reds in merge-point bank order (three Ints).
-///
-/// `jtransform.py` `sort_vars` keeps declaration order when every red is
-/// the int bank. The portal declares `_roots` / `root_base` / `list_slot`,
-/// so the extracted registers are save_point, root_base, list_slot.
-pub fn unpack_into_live_values_at(root_base: i64) -> Vec<Value> {
-    vec![
-        Value::Int(root_base),
-        Value::Int(root_base),
-        Value::Int(root_base + 1),
-    ]
 }
 
 /// `generator.py` `greens=['pycode']` — one Ref green.
@@ -118,36 +127,109 @@ pub fn unpack_into_green_hash(pycode: PyObjectRef) -> u64 {
     majit_metainterp::green_key_hash_typed(&[pycode as i64], &UNPACK_INTO_GREEN_TYPES)
 }
 
-/// `warmstate.py JitCell.get_jitcell`: resolve the cell once for the door.
+fn unpack_into_recorded_reds() -> Vec<(&'static str, Type)> {
+    crate::jitcode_runtime::compiled_reds(UNPACK_INTO_PORTAL_KEY, &UNPACK_INTO_MARKER_REDS)
+}
+
+fn unpack_into_marker_boxes(sym: &UnpackIntoSym) -> [(OpRef, Type); 2] {
+    [
+        (sym.w_gen, UNPACK_INTO_MARKER_REDS[0].1),
+        (sym.w_list, UNPACK_INTO_MARKER_REDS[1].1),
+    ]
+}
+
+fn unpack_into_sym_from_recorded() -> UnpackIntoSym {
+    let mut w_gen = None;
+    let mut w_list = None;
+    for (slot, (name, ty)) in unpack_into_recorded_reds().into_iter().enumerate() {
+        let op = OpRef::input_arg_typed(slot as u32, ty);
+        match name {
+            "w_gen" => w_gen = Some(op),
+            "w_list" => w_list = Some(op),
+            other => panic!("unknown unpack_into marker red `{other}`"),
+        }
+    }
+    UnpackIntoSym {
+        pycode: PY_NULL,
+        w_gen: w_gen.expect("unpack_into marker red `w_gen`"),
+        w_list: w_list.expect("unpack_into marker red `w_list`"),
+    }
+}
+
+/// Reds in rewritten merge-point order, from marker extras.
+pub fn unpack_into_live_values(w_gen: PyObjectRef, w_list: PyObjectRef) -> Vec<Value> {
+    crate::jitcode_runtime::permute_marker_reds_on(
+        unpack_into_driver(),
+        &[
+            Value::Ref(GcRef(w_gen as usize)),
+            Value::Ref(GcRef(w_list as usize)),
+        ],
+    )
+}
+
+/// Trace `red_args` in rewritten slot order.
+pub fn unpack_into_trace_red_args(
+    w_gen: PyObjectRef,
+    w_list: PyObjectRef,
+) -> Vec<(JitArgKind, OpRef, i64)> {
+    let live = unpack_into_live_values(w_gen, w_list);
+    unpack_into_recorded_reds()
+        .into_iter()
+        .enumerate()
+        .map(|(slot, (_, ty))| {
+            (
+                JitArgKind::from_type(ty).expect("unpack_into red is I/R/F"),
+                OpRef::input_arg_typed(slot as u32, ty),
+                crate::jitcode_runtime::red_value_word(&live[slot]),
+            )
+        })
+        .collect()
+}
+
+/// Retry `red_args` after `set_redboxes`: loop-carried OpRefs in recorded
+/// order, concrete words from `live`.
+pub fn unpack_into_trace_red_args_from_sym(
+    sym: &UnpackIntoSym,
+    live: &[Value],
+) -> Vec<(JitArgKind, OpRef, i64)> {
+    crate::jitcode_runtime::permute_marker_reds_on(
+        unpack_into_driver(),
+        &unpack_into_marker_boxes(sym),
+    )
+    .into_iter()
+    .zip(live)
+    .map(|((op, ty), value)| {
+        (
+            JitArgKind::from_type(ty).expect("unpack_into red is I/R/F"),
+            op,
+            crate::jitcode_runtime::red_value_word(value),
+        )
+    })
+    .collect()
+}
+
+/// CRN I/R banks → marker extras `(w_gen, w_list)`.
 ///
-/// `JitCell.get_jitcell(*greenargs)` compares the live greens in place, so
-/// this builds no [`GreenKey`]. The caller hashes first and passes the greens
-/// re-read from their pin, because hashing a ref can collect
-/// (`incminimark.py _find_shadow`).
-#[inline]
-pub fn unpack_into_resolve_jit_cell(
-    warm: &majit_metainterp::warmstate::WarmEnterState,
-    hash: u64,
-    pycode: PyObjectRef,
-) -> majit_metainterp::warmstate::ResolvedJitCell {
-    let greenargs = [pycode as i64];
-    warm.resolve_jit_cell(hash, &greenargs, &UNPACK_INTO_GREEN_TYPES)
+/// `jitexc.py` `ContinueRunningNormally` carries kind banks;
+/// `warmspot.py` `handle_jitexception` walks the rewritten marker list.
+pub fn unpack_into_portal_args(ints: &[i64], refs: &[i64]) -> (PyObjectRef, PyObjectRef) {
+    let driver = unpack_into_driver();
+    let live = crate::jitcode_runtime::compiled_red_values_from_kind_banks_on(driver, ints, refs);
+    let marker = crate::jitcode_runtime::marker_reds_from_recorded_on(driver, &live);
+    let ref_at = |idx: usize| match marker.get(idx) {
+        Some(Some(Value::Ref(GcRef(ptr)))) => *ptr as PyObjectRef,
+        other => panic!("unpack_into marker red {idx}, got {other:?}"),
+    };
+    (ref_at(0), ref_at(1))
 }
 
 impl UnpackIntoJitState {
     /// jd6 (`unpack_into`) portal descriptor.
     /// `generator.py` `greens=['pycode'], reds='auto', name='unpack_into'`.
-    /// The extracted body names `root_base`, `list_slot`, and
-    /// `RootScope.save_point`.
+    /// The extracted body names `w_gen` and `w_list`.
     pub fn unpack_into_driver_descriptor() -> JitDriverStaticData {
-        let mut sd = JitDriverStaticData::new(
-            vec![("pycode", Type::Ref)],
-            vec![
-                ("save_point", Type::Int),
-                ("root_base", Type::Int),
-                ("list_slot", Type::Int),
-            ],
-        );
+        let mut sd =
+            JitDriverStaticData::new(vec![("pycode", Type::Ref)], unpack_into_recorded_reds());
         // generator.py jitdriver = jit.JitDriver(name='unpack_into', ...)
         sd.name = "unpack_into".into();
         // generator.py `unpack_into` = reds='auto', only a `jit_merge_point`
@@ -187,12 +269,7 @@ impl JitState for UnpackIntoJitState {
 
     fn create_sym(meta: &Self::Meta, header_pc: usize) -> Self::Sym {
         let _ = (meta, header_pc);
-        UnpackIntoSym {
-            pycode: PY_NULL,
-            save_point: OpRef::input_arg_typed(0, Type::Int),
-            root_base: OpRef::input_arg_typed(1, Type::Int),
-            list_slot: OpRef::input_arg_typed(2, Type::Int),
-        }
+        unpack_into_sym_from_recorded()
     }
 
     fn is_compatible(&self, meta: &Self::Meta) -> bool {
@@ -205,7 +282,13 @@ impl JitState for UnpackIntoJitState {
     }
 
     fn collect_jump_args(sym: &Self::Sym) -> Vec<OpRef> {
-        vec![sym.save_point, sym.root_base, sym.list_slot]
+        crate::jitcode_runtime::permute_marker_reds_on(
+            unpack_into_driver(),
+            &unpack_into_marker_boxes(sym),
+        )
+        .into_iter()
+        .map(|(op, _)| op)
+        .collect()
     }
 
     fn validate_close(sym: &Self::Sym, meta: &Self::Meta) -> bool {
@@ -218,22 +301,46 @@ impl JitState for UnpackIntoJitState {
 mod tests {
     use super::*;
     use majit_ir::GreenKey;
+    use majit_jitcode::jitcode::BhDescr;
     use majit_metainterp::warmstate::WarmEnterState;
+    use majit_metainterp::{JitCode, RuntimeBhDescr};
+
+    #[test]
+    fn set_redboxes_follows_the_live_value_order() {
+        // pyjitpl.py `opimpl_jit_merge_point` reads the live `%I`/`%R`
+        // boxes and `reached_loop_header` / `compile_loop` uses
+        // `live_arg_boxes = greenboxes + redboxes`. The CloseLoop JUMP is
+        // `collect_jump_args`, so `set_redboxes` must replace the portal
+        // InputArgs with the loop-carried values the body just wrote.
+        let meta = UnpackIntoJitState { pycode: PY_NULL }.build_meta(0, &PyreEnv);
+        let mut sym = UnpackIntoJitState::create_sym(&meta, 0);
+        let recorded = unpack_into_recorded_reds();
+        let redboxes: Vec<(OpRef, Type)> = recorded
+            .iter()
+            .enumerate()
+            .map(|(i, (_, ty))| (OpRef::input_arg_typed(10 + i as u32, *ty), *ty))
+            .collect();
+        JitCodeSym::set_redboxes(&mut sym, &redboxes);
+        assert_eq!(
+            UnpackIntoJitState::collect_jump_args(&sym),
+            redboxes.iter().map(|(op, _)| *op).collect::<Vec<_>>(),
+        );
+    }
 
     #[test]
     fn unpack_into_green_key_matches_descriptor_green_args_spec() {
         let p = 0x51ED as PyObjectRef;
-        let jd5 = UnpackIntoJitState::unpack_into_driver_descriptor();
+        let jd6 = UnpackIntoJitState::unpack_into_driver_descriptor();
         assert_eq!(
             unpack_into_green_key(p),
-            GreenKey::with_types(vec![p as i64], jd5.green_args_spec()),
+            GreenKey::with_types(vec![p as i64], jd6.green_args_spec()),
         );
     }
 
     #[test]
     fn unpack_into_resolve_jit_cell_reads_the_warmstate_it_is_handed() {
         let portal = WarmEnterState::new(1039);
-        let mut jd5 = WarmEnterState::new(1039);
+        let jd6 = WarmEnterState::new(1039);
         let pycode = 0x51ED as PyObjectRef;
         let typed = unpack_into_green_key(pycode);
         let hash = typed.get_uhash();
@@ -243,24 +350,28 @@ mod tests {
         {
             let pin = majit_metainterp::GreenRefPin::pin(&squatter);
             let mut live = pin.live_clone(&squatter);
-            jd5.disable_noninlinable_function_for_key(&pin, &mut live);
+            jd6.disable_noninlinable_function_for_key(&pin, &mut live);
         }
         let minted = {
             let pin = majit_metainterp::GreenRefPin::pin(&typed);
             let mut live = pin.live_clone(&typed);
-            jd5.ensure_cell_key(&pin, &mut live)
+            jd6.ensure_cell_key(&pin, &mut live)
         };
         assert_ne!(
             minted, hash,
             "the squatter keeps the raw hash; the typed cell is minted"
         );
+        let greenargs = [pycode as i64];
         assert_eq!(
-            unpack_into_resolve_jit_cell(&jd5, hash, pycode).cell_key(),
+            jd6.resolve_jit_cell(hash, &greenargs, &UNPACK_INTO_GREEN_TYPES)
+                .cell_key(),
             Some(minted),
             "jd6 comparekey walks to the typed cell"
         );
         assert_eq!(
-            unpack_into_resolve_jit_cell(&portal, hash, pycode).cell_key(),
+            portal
+                .resolve_jit_cell(hash, &greenargs, &UNPACK_INTO_GREEN_TYPES)
+                .cell_key(),
             None,
             "portal slot 0 has no unpack_into cell for these greens"
         );
@@ -277,5 +388,86 @@ mod tests {
         let first = 1i64;
         let prefix = green_uhash_step(GREEN_UHASH_SEED, GreenType::Int, first);
         GreenKey::new(vec![first, (prefix ^ hash.wrapping_mul(inverse)) as i64])
+    }
+
+    /// jd6's extracted main JitCode carries an empty per-jitcode `exec.descrs`;
+    /// its `d`/`j` argcodes resolve through the shared global build-time descr
+    /// pool (`ensure_finish_setup` -> `JitCode::descr_at`),
+    /// mirroring RPython's single shared `Assembler.descrs`. This checks that
+    /// resolution wiring — not the full trace walk, which executes each
+    /// residual (`_invoke_execute_frame`, `results.append`) for real and so
+    /// needs the live runtime with patched fn-addresses (a later activation
+    /// slice), not a bare unit test.
+    #[test]
+    fn jd6_build_time_descrs_resolve_through_global_pool() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let canonical = crate::jitcode_runtime::portal_jitcode_for_key(UNPACK_INTO_PORTAL_KEY)
+            .expect("jd6's extracted main JitCode must be registered");
+        let merge_points: Vec<_> = crate::jitcode_runtime::decoded_ops(&canonical.code)
+            .filter(|op| op.opname == "jit_merge_point")
+            .collect();
+        assert_eq!(merge_points.len(), 1);
+        let banks =
+            majit_metainterp::decode_jit_merge_point_banks(&canonical.code, merge_points[0].pc);
+        assert_eq!(banks.green_i.len(), 0);
+        assert_eq!(banks.green_r.len(), 1);
+        assert_eq!(banks.green_f.len(), 0);
+        assert_eq!(banks.red_i.len(), 0, "extracted portal carries no red Ints");
+        assert_eq!(
+            banks.red_r.len(),
+            2,
+            "extracted portal carries w_gen, w_list as red Refs"
+        );
+        assert_eq!(banks.red_f.len(), 0);
+
+        crate::jitcode_runtime::install_global_build_descr_pool();
+        let jitcode = JitCode::from_canonical((*canonical).clone());
+        assert!(jitcode.exec.descrs.is_empty());
+
+        let dump = canonical.dump();
+        for needle in [
+            "shadow_stack_get",
+            "shadow_stack_set",
+            "shadow_stack_len",
+            "push_roots",
+            "pin_roots",
+            "pin_root",
+        ] {
+            assert!(
+                !dump.contains(needle),
+                "jd6 portal jitcode dump still names {needle}:\n{dump}"
+            );
+        }
+
+        let inline = crate::jitcode_runtime::decoded_ops(&canonical.code)
+            .find(|op| op.opname.starts_with("inline_call_"))
+            .expect("jd6 body has an inline call");
+        let callee_idx = canonical.code[inline.pc + 1] as usize
+            | ((canonical.code[inline.pc + 2] as usize) << 8);
+        assert!(
+            jitcode
+                .descr_at(callee_idx)
+                .and_then(RuntimeBhDescr::as_jitcode)
+                .is_some(),
+            "inline_call callee must resolve to a JitCode through the global pool"
+        );
+
+        let n = crate::jitcode_runtime::all_descrs().len();
+        assert!(n > 0, "build-time descr pool must be non-empty");
+        let mut jitcodes = 0usize;
+        let mut calls = 0usize;
+        for i in 0..n {
+            let d = jitcode
+                .descr_at(i)
+                .expect("every global build-time descr slot must resolve");
+            if d.as_jitcode().is_some() {
+                jitcodes += 1;
+            }
+            if matches!(d.as_bh_descr(), Some(BhDescr::Call { .. })) {
+                calls += 1;
+            }
+        }
+        assert!(jitcodes > 0, "pool must resolve inline-call callees");
+        assert!(calls > 0, "pool must resolve residual-call descrs");
     }
 }

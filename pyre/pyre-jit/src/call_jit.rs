@@ -2069,25 +2069,6 @@ fn jit_blackhole_resume_from_guard(
     let ca_adopted_frame = CA_WALK_ADOPTED_FRAME.with(|c| c.replace(0));
     let ca_resume_frame = CA_WALK_RESUME_FRAME.with(|c| c.replace(0));
 
-    // Drain the exception `park_jit_pending_error` parked
-    // (`unpackiterable_driver`). The prologue stack check is not a
-    // producer of that slot: `stack_check_slowpath` publishes through
-    // `jit_publish_exception` into `pos_exception`, and
-    // `_build_stack_check_slowpath` copies `pos_exc_value` into
-    // `jf_guard_exc` before `propagate_exception_path`. Do this before
-    // resume setup so a parked driver error is not overwritten by the
-    // blackhole walk.
-    if let Err(exc) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
-        // This callback returns as the result of CALL_ASSEMBLER, whose caller
-        // immediately executes GUARD_NO_EXCEPTION.  Publish into the same two
-        // exception cells as every raising residual call; merely stashing the
-        // PyError for the outer eval loop would let the null call result reach
-        // bytecode consumers before that boundary.
-        publish_residual_call_error(exc);
-        pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
-        return None;
-    }
-
     if deadframe.is_null() {
         pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
         return None;

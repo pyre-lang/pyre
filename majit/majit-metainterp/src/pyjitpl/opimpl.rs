@@ -6402,7 +6402,6 @@ where
             funcptr_reg,
             func,
             [&args_i, &args_r, &args_f],
-            &trace_descr,
             None,
         ) {
             return TraceAction::Continue;
@@ -6814,7 +6813,6 @@ where
             funcptr_reg,
             func,
             [&args_i, &args_r, &args_f],
-            &trace_descr,
             Some(JitArgKind::Int),
         ) {
             return TraceAction::Continue;
@@ -7225,7 +7223,6 @@ where
             funcptr_reg,
             func,
             [&args_i, &args_r, &args_f],
-            &trace_descr,
             Some(JitArgKind::Ref),
         ) {
             return TraceAction::Continue;
@@ -7602,7 +7599,6 @@ where
             funcptr_reg,
             func,
             [&args_i, &args_r, &args_f],
-            &trace_descr,
             Some(JitArgKind::Float),
         ) {
             return TraceAction::Continue;

@@ -10128,6 +10128,16 @@ impl<M: Clone> MetaInterp<M> {
         Some(start_compiling())
     }
 
+    /// `reached_loop_header` `same_greenkey` against this close:
+    /// `close_green_key`, else the trace-start `green_key_values`.
+    fn close_merge_point_same_greenkey_position(&self) -> Option<crate::recorder::TracePosition> {
+        let ctx = self.tracing.as_ref()?;
+        let closed = ctx.close_green_key();
+        let live = closed.as_ref().or_else(|| ctx.green_key_values())?;
+        ctx.find_merge_point_same_greenkey(live)
+            .map(|mp| mp.position)
+    }
+
     fn compile_loop_body(&mut self, jump_args: &[Operand]) -> CompileOutcome {
         let _compiling = self.lock_compilation(|_| jump_args.to_vec());
         let _snapshot_guard = CompileSnapshotRootsGuard::new(
@@ -10203,14 +10213,7 @@ impl<M: Clone> MetaInterp<M> {
             // `reached_loop_header` `same_greenkey(original_boxes, live_arg_boxes)`
             // — the greens of the merge point just reached, not the trace-start
             // key, and not a side header_pc.
-            let merge_position = self.tracing.as_ref().and_then(|ctx| {
-                let closed = ctx.close_green_key();
-                let live = closed.as_ref().or_else(|| ctx.green_key_values());
-                live.and_then(|key| {
-                    ctx.find_merge_point_same_greenkey(key)
-                        .map(|mp| mp.position)
-                })
-            });
+            let merge_position = self.close_merge_point_same_greenkey_position();
             if merge_position.is_none() {
                 self.register_retrace_merge_point(jump_args);
                 // pyjitpl.py:3059-3060: no loop compiled, so the caller
@@ -11922,6 +11925,30 @@ impl<M: Clone> MetaInterp<M> {
             None,
             Some(original_green_key),
         )
+    }
+
+    /// pyjitpl.py `reached_loop_header`: `compile_trace` into `target`, then the
+    /// `current_merge_points` scan. `true` when the outcome is the one of
+    /// `compile_trace`.
+    pub fn compile_trace_then_loop(
+        &mut self,
+        target: Option<u64>,
+        jump_args: &[Operand],
+        original_green_key: u64,
+    ) -> (CompileOutcome, bool) {
+        if let Some(target) = target {
+            let outcome = self.compile_trace_from_interp(target, jump_args, original_green_key);
+            if !(matches!(outcome, CompileOutcome::Cancelled) && self.tracing.is_some()) {
+                return (outcome, true);
+            }
+            if self.partial_trace.is_none()
+                && self.close_merge_point_same_greenkey_position().is_none()
+            {
+                self.register_retrace_merge_point(jump_args);
+                return (CompileOutcome::Cancelled, true);
+            }
+        }
+        (self.compile_loop(jump_args), false)
     }
 
     /// compile_trace with ends_with_jump=false (FINISH).
@@ -39334,6 +39361,79 @@ mod tests {
         assert!(
             !matches!(on_portal, crate::warmstate::HotResult::RunCompiled),
             "portal slot 0 must not see an extra-driver compiled cell"
+        );
+    }
+
+    fn seed_int_add_loop(meta: &mut MetaInterp<()>, green_key: &majit_ir::GreenKey) {
+        start_hash_trace(meta, green_key, &[0]);
+        if let Some(ctx) = meta.trace_ctx() {
+            let i0 = OpRef::input_arg_int(0);
+            let const_one = ctx.const_int(1);
+            let sum = ctx.record_op(OpCode::IntAdd, &[i0, const_one]);
+            let g = ctx.record_guard(OpCode::GuardTrue, &[i0]);
+            ctx.capture_snapshot_for_last_guard(&[sum], 0, 0);
+            ctx.set_fail_args(g, &[sum]);
+        }
+    }
+
+    #[test]
+    fn compile_trace_then_loop_without_target_matches_compile_loop() {
+        let _test_gil = crate::test_gil();
+        let green_key = gk(42);
+        let mut via_loop = MetaInterp::<()>::new(1);
+        via_loop.finish_setup_descrs_for_jitdrivers();
+        seed_int_add_loop(&mut via_loop, &green_key);
+        let jump_boxes = jump_boxes_from_recorder(&mut via_loop, &[OpRef::input_arg_int(0)]);
+        let loop_outcome = via_loop.compile_loop(&jump_boxes);
+
+        let mut via_then = MetaInterp::<()>::new(1);
+        via_then.finish_setup_descrs_for_jitdrivers();
+        seed_int_add_loop(&mut via_then, &green_key);
+        let jump_boxes = jump_boxes_from_recorder(&mut via_then, &[OpRef::input_arg_int(0)]);
+        let (then_outcome, jumped_into_existing) =
+            via_then.compile_trace_then_loop(None, &jump_boxes, green_key.get_uhash());
+        assert!(!jumped_into_existing);
+        assert!(
+            matches!(
+                (&loop_outcome, &then_outcome),
+                (
+                    CompileOutcome::Compiled { .. },
+                    CompileOutcome::Compiled { .. }
+                )
+            ),
+            "no target is compile_loop, loop={loop_outcome:?} then={then_outcome:?}"
+        );
+    }
+
+    #[test]
+    fn compile_trace_then_loop_cancelled_trace_appends_merge_point() {
+        let _test_gil = crate::test_gil();
+        let mut meta = MetaInterp::<()>::new(1);
+        meta.finish_setup_descrs_for_jitdrivers();
+        let green_key = gk(42);
+        start_hash_trace(&mut meta, &green_key, &[0]);
+        // `publish_trace_start` seeds a compile-and-run-once merge point;
+        // the append branch is the visit with no same-greenkey entry.
+        meta.trace_ctx().expect("tracing").clear_merge_points();
+        let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
+        let before = meta.trace_ctx().unwrap().current_merge_points.len();
+        let target = green_key.get_uhash();
+        assert!(
+            meta.get_procedure_token(target)
+                .is_none_or(|token| !token.has_target_tokens()),
+            "compile_trace cancels when the token is gone or has no target tokens"
+        );
+        let (outcome, jumped_into_existing) =
+            meta.compile_trace_then_loop(Some(target), &jump_boxes, green_key.get_uhash());
+        assert!(jumped_into_existing);
+        assert!(
+            matches!(outcome, CompileOutcome::Cancelled),
+            "declined compile_trace, got {outcome:?}"
+        );
+        assert!(meta.tracing.is_some());
+        assert_eq!(
+            meta.trace_ctx().unwrap().current_merge_points.len(),
+            before + 1
         );
     }
 

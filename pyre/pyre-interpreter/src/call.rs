@@ -192,13 +192,20 @@ thread_local! {
     static FRAME_ENTRY_COUNT: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Read the bootstrap recursion state used before an execution context is
+/// Read the bootstrap recursion depth used before an execution context is
 /// installed.  PyPy's translated hot path owns this state on its live
 /// execution context; this Rust TLS is only the pre-context fallback and has
 /// no source-translatable object graph.
 #[majit_macros::dont_look_inside]
-pub fn detached_recursion_state_get() -> (usize, *mut PyFrame) {
-    DETACHED_RECURSION.with(|c| c.get())
+pub fn detached_recursion_depth() -> usize {
+    DETACHED_RECURSION.with(|c| c.get().0)
+}
+
+/// Read the bootstrap accounted activation used before an execution context
+/// is installed. Twin of [`detached_recursion_depth`].
+#[majit_macros::dont_look_inside]
+pub fn detached_accounted_activation() -> *mut PyFrame {
+    DETACHED_RECURSION.with(|c| c.get().1)
 }
 
 /// Write the bootstrap recursion state used before an execution context is
@@ -206,7 +213,7 @@ pub fn detached_recursion_state_get() -> (usize, *mut PyFrame) {
 /// execution-context write in [`recursion_state_set`] remains visible to the
 /// translator.
 #[majit_macros::dont_look_inside]
-fn detached_recursion_state_set(depth: usize, accounted: *mut PyFrame) {
+pub fn detached_recursion_state_set(depth: usize, accounted: *mut PyFrame) {
     DETACHED_RECURSION.with(|c| c.set((depth, accounted)));
 }
 
@@ -219,7 +226,7 @@ fn detached_recursion_state_set(depth: usize, accounted: *mut PyFrame) {
 #[inline]
 fn recursion_state_get(home: RecursionHome) -> (usize, *mut PyFrame) {
     if home.is_null() {
-        detached_recursion_state_get()
+        (detached_recursion_depth(), detached_accounted_activation())
     } else {
         unsafe { ((*home).py_recursion_depth, (*home).accounted_activation()) }
     }
@@ -229,8 +236,7 @@ fn recursion_state_get(home: RecursionHome) -> (usize, *mut PyFrame) {
 #[inline]
 fn recursion_depth_set(home: RecursionHome, depth: usize) {
     if home.is_null() {
-        let (_, accounted) = detached_recursion_state_get();
-        detached_recursion_state_set(depth, accounted);
+        detached_recursion_state_set(depth, detached_accounted_activation());
     } else {
         unsafe { (*home).py_recursion_depth = depth };
     }
@@ -327,26 +333,31 @@ pub fn enter_recursive_frame(frame: *const PyFrame) -> RecursionDepthGuard {
 
 /// Read `py_recursion_depth` for the traced `execute_frame` arm.
 ///
-/// One residual word so unique look-inside leftover is `>i`.
-/// `dont_look_inside`: `rstack.py stack_check` stays residual
-/// (`driver.py task_stackcheckinsertion_lltype` / `insert_ll_stackcheck`
-/// after `make_jitcodes`). This is that seam split into word-returning
-/// pieces. `#[inline(never)]` keeps rustc from splicing a CAST into
-/// callers.
+/// Field read of the `ExecutionContext`, seen by the tracer.
+/// `#[inline(never)]` keeps this a graph edge so rustc does not splice
+/// a CAST into callers.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn recursion_saved_depth() -> usize {
-    recursion_state_get(recursion_home()).0
+    let home = recursion_home();
+    if home.is_null() {
+        detached_recursion_depth()
+    } else {
+        unsafe { (*home).py_recursion_depth }
+    }
 }
 
 /// Read `accounted_activation` as a frame pointer.
 ///
-/// Unique look-inside leftover is `>r`; the dest is an r register the
-/// JIT and blackhole root and forward. Twin of [`recursion_saved_depth`].
+/// Field read of the `ExecutionContext`, seen by the tracer. Twin of
+/// [`recursion_saved_depth`].
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn recursion_accounted_activation() -> *mut PyFrame {
-    recursion_state_get(recursion_home()).1
+    let home = recursion_home();
+    if home.is_null() {
+        detached_accounted_activation()
+    } else {
+        unsafe { (*home).accounted_activation() }
+    }
 }
 
 /// Charge this frame if it is not already the accounted claim.
@@ -355,8 +366,9 @@ pub fn recursion_accounted_activation() -> *mut PyFrame {
 /// set(saved_depth + 1, frame) }`) without a shadow-stack pin or a
 /// restore record. `executioncontext.py ExecutionContext.enter` keeps
 /// the previous value in a frame-local.
+///
+/// Field writes of the `ExecutionContext`, seen by the tracer.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn charge_recursive_frame(frame: *const PyFrame, saved_depth: usize, accounted: *mut PyFrame) {
     let home = recursion_home();
     let key = frame as *mut PyFrame;
@@ -368,11 +380,10 @@ pub fn charge_recursive_frame(frame: *const PyFrame, saved_depth: usize, account
 /// Write both activation slots back from the locals saved at the
 /// activation boundary (`executioncontext.py ExecutionContext.leave`).
 ///
-/// Unique look-inside leftover of the traced `execute_frame` finally.
+/// Field writes of the `ExecutionContext`, seen by the tracer.
 /// `finally_cleanups_to_returnblock` / `is_exception_tail_cleanup`
 /// replay this call on the raise edge.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
 pub fn restore_recursive_frame(saved_depth: usize, accounted: *mut PyFrame) {
     recursion_state_set(recursion_home(), saved_depth, accounted);
 }
@@ -706,20 +717,30 @@ pub fn get_stats_snapshot() -> JitStatsSnapshotData {
     }
 }
 
-/// jd1 (`unpackiterable_driver`) merge-point hook. pyre-interpreter cannot
-/// import pyre-jit (its upper crate), so the JIT registers this at boot and the
-/// `unpackiterable_driver.jit_merge_point` marker calls through it. Mirrors the
-/// `SET_JIT_PARAM_HOOK` / `DISPATCH_OVERRIDE` inversion pattern.
-/// `greenkey` is the merge-point green; `w_iterator` and `items` are the two
-/// `reds='auto'` values the JIT walk backs its InputArgs with.
-///
-/// `warmspot.py rewrite_can_enter_jits` inserts `can_enter_jit` at the start
-/// of a portal that has none; this hook is that `maybe_enter_jit` body.
+/// What `unpackiterable_driver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum UnpackIterableJitExit {
+    /// `jitexc.py DoneWithThisFrameRef`: the portal returns the list.
+    DoneWithThisFrameRef(PyObjectRef),
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds.
+    ContinueRunningNormally {
+        greenkey: PyObjectRef,
+        w_iterator: PyObjectRef,
+        items: PyObjectRef,
+    },
+}
+
+/// jd1 (`baseobjspace.py` `unpackiterable_driver`) merge-point hook.
+/// `greenkey` is `iterator_greenkey`; `w_iterator` / `items` are the
+/// `reds='auto'` values live at the marker.
 type UnpackMergeFn = fn(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     items: PyObjectRef,
-) -> Option<Result<PyObjectRef, crate::PyError>>;
+) -> Option<Box<UnpackIterableJitExit>>;
 // `FnPtrCell` (`global_hook!`), not `OnceLock<fn>`: RPython keeps a function
 // pointer in a prebuilt global that a traced graph reads with one getfield.
 // `FnPtrCell` is that one word at offset 0 (`is_fnptrcell_get`); `OnceLock`'s
@@ -730,16 +751,18 @@ pub fn register_unpack_merge_hook(f: UnpackMergeFn) {
     UNPACK_MERGE_HOOK.set_first(f);
 }
 
-/// Called from `UnpackIterableJitDriver::jit_merge_point`. `None` until the
-/// JIT installs the hook, or when the warm state stays in the interpreter.
-/// `Some` is the portal result: the trace, compiled drain, or abort
-/// blackhole already finished the unpack (`tuple_hash_merge_point`).
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameRef` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `UnpackIterableJitDriver::jit_merge_point`.
 #[inline]
 pub fn unpack_merge_point(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     items: PyObjectRef,
-) -> Option<Result<PyObjectRef, crate::PyError>> {
+) -> Option<Box<UnpackIterableJitExit>> {
     UNPACK_MERGE_HOOK
         .get()
         .and_then(|f| f(greenkey, w_iterator, items))
@@ -942,19 +965,35 @@ pub fn genentry_body_result_for(w_gen: PyObjectRef) -> Option<Result<PyObjectRef
     }
 }
 
-/// jd3 (`listobject.py` `_do_extend_jitdriver`) merge-point hook.
+/// What `_do_extend_jitdriver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum ListExtendJitExit {
+    /// `jitexc.py DoneWithThisFrameInt`: the portal returns `i`.
+    DoneWithThisFrameInt(i64),
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds. `strategy_type`
+    /// is not carried: the merge point reads it from `w_list` again.
+    ContinueRunningNormally {
+        greenkey: PyObjectRef,
+        w_iterator: PyObjectRef,
+        w_list: PyObjectRef,
+        i: i64,
+    },
+}
+
+/// jd4 (`listobject.py` `_do_extend_jitdriver`) merge-point hook.
 /// `strategy_type` is the `ListStrategy` discriminant (upstream
 /// `type(w_list.strategy)`); `greenkey` is `iterator_greenkey`; `w_iterator`
-/// and `w_list` are the pinned reds; `i` is the loop-carried append count;
-/// `root_base` is the pinned iterator-slot Int red.
+/// / `w_list` / `i` are the `reds='auto'` values live at the marker.
 type ListExtendMergeFn = fn(
     strategy_type: i64,
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     w_list: PyObjectRef,
     i: i64,
-    root_base: i64,
-) -> Option<Result<i64, crate::PyError>>;
+) -> Option<Box<ListExtendJitExit>>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static LIST_EXTEND_MERGE_HOOK: ListExtendMergeFn);
 
@@ -962,8 +1001,12 @@ pub fn register_list_extend_merge_hook(f: ListExtendMergeFn) {
     LIST_EXTEND_MERGE_HOOK.set_first(f);
 }
 
-/// Called from `ListExtendJitDriver::jit_merge_point`. No-op until the JIT
-/// installs the hook.
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameInt` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `ListExtendJitDriver::jit_merge_point`.
 #[inline]
 pub fn list_extend_merge_point(
     strategy_type: i64,
@@ -971,16 +1014,18 @@ pub fn list_extend_merge_point(
     w_iterator: PyObjectRef,
     w_list: PyObjectRef,
     i: i64,
-    root_base: i64,
-) -> Option<Result<i64, crate::PyError>> {
+) -> Option<Box<ListExtendJitExit>> {
     LIST_EXTEND_MERGE_HOOK
         .get()
-        .and_then(|f| f(strategy_type, greenkey, w_iterator, w_list, i, root_base))
+        .and_then(|f| f(strategy_type, greenkey, w_iterator, w_list, i))
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `_do_extend_jitdriver`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type ListExtendPortalRunnerFn =
-    fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<i64, crate::PyError>;
+    fn(PyObjectRef, PyObjectRef, PyObjectRef, i64) -> Result<i64, crate::PyError>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static LIST_EXTEND_PORTAL_RUNNER_HOOK: ListExtendPortalRunnerFn);
 
@@ -996,27 +1041,45 @@ pub fn list_extend_portal_runner(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     w_list: PyObjectRef,
+    i: i64,
 ) -> Result<i64, crate::PyError> {
     match LIST_EXTEND_PORTAL_RUNNER_HOOK.get() {
-        Some(f) => f(greenkey, w_iterator, w_list),
-        None => crate::type_methods::list_extend_portal(greenkey, w_iterator, w_list),
+        Some(f) => f(greenkey, w_iterator, w_list, i),
+        None => crate::type_methods::list_extend_portal(greenkey, w_iterator, w_list, i),
     }
 }
 
-/// jd4 (`functional.py` `filter_jitdriver`) merge-point hook.
+/// What `filter_jitdriver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum FilterJitExit {
+    /// `jitexc.py DoneWithThisFrameRef`: the portal returns the matching object.
+    DoneWithThisFrameRef(PyObjectRef),
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds. All three
+    /// greens are carried: nothing recomputes them.
+    ContinueRunningNormally {
+        reverse: i64,
+        callable_greenkey: PyObjectRef,
+        greenkey: PyObjectRef,
+        w_iterable: PyObjectRef,
+        w_predicate: PyObjectRef,
+    },
+}
+
+/// jd5 (`functional.py` `filter_jitdriver`) merge-point hook.
 /// `reverse` is the Int green (0 for `filter`, 1 for `filterfalse`);
 /// `callable_greenkey` is `_try_fetch_pycode` or `type(predicate)`;
-/// `greenkey` is `iterator_greenkey`; `w_iterable` and `w_predicate` are
-/// the pinned reds; `root_base` is the pinned iterator-slot Int red.
-///
+/// `greenkey` is `iterator_greenkey`; `w_iterable` / `w_predicate` are the
+/// `reds='auto'` values live at the marker.
 type FilterMergeFn = fn(
     reverse: i64,
     callable_greenkey: PyObjectRef,
     greenkey: PyObjectRef,
     w_iterable: PyObjectRef,
     w_predicate: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<PyObjectRef, crate::PyError>>;
+) -> Option<Box<FilterJitExit>>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static FILTER_MERGE_HOOK: FilterMergeFn);
 
@@ -1024,7 +1087,12 @@ pub fn register_filter_merge_hook(f: FilterMergeFn) {
     FILTER_MERGE_HOOK.set_first(f);
 }
 
-/// Return a completed portal result, or continue the interpreted portal.
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameRef` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `FilterJitDriver::jit_merge_point`.
 #[inline]
 pub fn filter_merge_point(
     reverse: i64,
@@ -1032,8 +1100,7 @@ pub fn filter_merge_point(
     greenkey: PyObjectRef,
     w_iterable: PyObjectRef,
     w_predicate: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<PyObjectRef, crate::PyError>> {
+) -> Option<Box<FilterJitExit>> {
     FILTER_MERGE_HOOK.get().and_then(|f| {
         f(
             reverse,
@@ -1041,12 +1108,14 @@ pub fn filter_merge_point(
             greenkey,
             w_iterable,
             w_predicate,
-            root_base,
         )
     })
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `filter_jitdriver`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type FilterPortalRunnerFn = fn(
     i64,
     PyObjectRef,
@@ -1089,15 +1158,30 @@ pub fn filter_portal_runner(
     }
 }
 
+/// What `unpack_into`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum UnpackIntoJitExit {
+    /// `jitexc.py DoneWithThisFrameVoid`: the portal returns.
+    DoneWithThisFrameVoid,
+    /// `jitexc.py ExitFrameWithExceptionRef`: the portal raises.
+    ExitFrameWithExceptionRef(crate::PyError),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds.
+    ContinueRunningNormally {
+        pycode: PyObjectRef,
+        w_gen: PyObjectRef,
+        w_list: PyObjectRef,
+    },
+}
+
 /// jd6 (`generator.py` `unpack_into`) merge-point hook.
-/// `pycode` is the green; `w_gen` and `w_list` are the pinned reds;
-/// `root_base` is the pinned generator-slot Int red.
+/// `pycode` is the green; `w_gen` / `w_list` are the
+/// `reds='auto'` values live at the marker.
 type UnpackIntoMergeFn = fn(
     pycode: PyObjectRef,
     w_gen: PyObjectRef,
     w_list: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<(), crate::PyError>>;
+) -> Option<Box<UnpackIntoJitExit>>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
 majit_gc::global_hook!(static UNPACK_INTO_MERGE_HOOK: UnpackIntoMergeFn);
 
@@ -1105,20 +1189,27 @@ pub fn register_unpack_into_merge_hook(f: UnpackIntoMergeFn) {
     UNPACK_INTO_MERGE_HOOK.set_first(f);
 }
 
-/// Return a completed portal result, or continue the interpreted portal.
+/// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `DoneWithThisFrameVoid` is the portal return; `ExitFrameWithExceptionRef`
+/// is the portal raise; `ContinueRunningNormally` restarts the portal.
+///
+/// Called from `UnpackIntoJitDriver::jit_merge_point`.
 #[inline]
 pub fn unpack_into_merge_point(
     pycode: PyObjectRef,
     w_gen: PyObjectRef,
     w_list: PyObjectRef,
-    root_base: i64,
-) -> Option<Result<(), crate::PyError>> {
+) -> Option<Box<UnpackIntoJitExit>> {
     UNPACK_INTO_MERGE_HOOK
         .get()
-        .and_then(|f| f(pycode, w_gen, w_list, root_base))
+        .and_then(|f| f(pycode, w_gen, w_list))
 }
 
 /// `warmspot.py rewrite_jit_merge_point` for `unpack_into`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type UnpackIntoPortalRunnerFn =
     fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<(), crate::PyError>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
@@ -1142,10 +1233,10 @@ pub fn unpack_into_w_portal_runner(
     }
 }
 
-/// `warmspot.py rewrite_jit_merge_point`: the original portal graph ends in
-/// `return portal_runner(*args)`. pyre-interpreter cannot import pyre-jit, so
-/// the JIT registers the runner at boot. Without a hook the split portal
-/// body runs directly — the no-JIT path.
+/// `warmspot.py rewrite_jit_merge_point` for `unpackiterable_driver`.
+/// `JitDriverSpec.extends` aliases this function's tracing graph onto that
+/// origportal stub; the runtime body below stays the `FnPtrCell` hook so
+/// every entry ticks `increment_function_threshold`.
 type UnpackPortalRunnerFn =
     fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
 // `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
@@ -1440,11 +1531,12 @@ pub fn set_last_exec_ctx(ctx: *const crate::PyExecutionContext) {
 /// `bh_call_fn_impl` cold path, for example) pair this with
 /// `set_last_exec_ctx` to restore the prior value on return.
 ///
-/// `dont_look_inside`: the `LAST_EXEC_CTX` thread-local `.with` read has no
-/// extractable graph (front::mir const-folds the `ThreadLocal` global to
-/// None), so the call stays a residual read via the registered fnaddr
-/// (`@dont_look_inside`, `rlib/jit.py`), the `take_call_error` twin.
-#[majit_macros::dont_look_inside]
+/// `pypy/module/thread/threadlocals.py` `raw_thread_local =
+/// rthread.ThreadLocalReference(ExecutionContext, loop_invariant=True)`;
+/// `jtransform.py rewrite_op_threadlocalref_get` gives the read
+/// `EF_LOOPINVARIANT`. The TLS read has no extractable graph
+/// (front::mir const-folds the `ThreadLocal` global to None).
+#[majit_macros::loop_invariant]
 pub fn take_last_exec_ctx() -> *const crate::PyExecutionContext {
     LAST_EXEC_CTX.with(|c| c.get())
 }
@@ -1531,7 +1623,8 @@ impl Drop for ForcePlainEvalGuard {
 /// Check if force-plain-eval mode is active.
 ///
 /// `dont_look_inside`: the `FORCE_PLAIN_EVAL` thread-local `.with` read has
-/// no extractable graph, same as `take_last_exec_ctx`.
+/// no extractable graph (front::mir const-folds the `ThreadLocal` global to
+/// None).
 #[majit_macros::dont_look_inside]
 pub fn is_force_plain_eval() -> bool {
     FORCE_PLAIN_EVAL.with(|c| c.get() > 0)
@@ -4145,15 +4238,13 @@ pub fn call_function_impl_result(
     let args_base = _roots.publish(args);
     let roots_moved = _roots.normalize_moved(root_base, 1 + arg_len);
 
-    // A JIT prologue may have published an overflow before entering this
-    // residual dispatcher, so preserve that pending exception.  Do not run a
-    // fresh stack check here: RPython's insert_ll_stackcheck places checks on
-    // recursive graph entries (PyPy marks PyFrame.execute_frame), not in front
-    // of every ObjSpace call.  In particular, CheckSignalAction must still be
-    // able to invoke the non-recursive default_int_handler while the current
-    // Python frame is handling a RecursionError.  Python frame call paths carry
-    // their stack check in funccall_valuestack / the JIT callee prologue.
-    crate::stack_check::drain_jit_pending_exception()?;
+    // Do not run a fresh stack check here: RPython's insert_ll_stackcheck
+    // places checks on recursive graph entries (PyPy marks
+    // PyFrame.execute_frame), not in front of every ObjSpace call.  In
+    // particular, CheckSignalAction must still be able to invoke the
+    // non-recursive default_int_handler while the current Python frame is
+    // handling a RecursionError.  Python frame call paths carry their stack
+    // check in funccall_valuestack / the JIT callee prologue.
 
     let callable = _roots.get(root_base);
     // `baseobjspace.py call_function` carries `args_w` as one
@@ -4164,9 +4255,7 @@ pub fn call_function_impl_result(
     // this orthodox list on the common fixed-arity paths.
     //
     // Only owed when the publish above actually followed a forwarding stub.
-    // The entry stack check cannot collect on its `Ok` leg -- it reads and
-    // clears a thread-local and builds an error on the other one -- so an
-    // unmoved run means the incoming slice already holds the live words, and
+    // An unmoved run means the incoming slice already holds the live words, and
     // rebuilding it would allocate a list per call to copy them.
     // `pop_roots` is a no-op when nothing moved: the incoming slice is still
     // the root. Rebuild only after a forwarding stub.
@@ -4327,7 +4416,6 @@ pub fn call_function_impl_result(
 pub fn call_function_1(w_func: PyObjectRef, w_arg: PyObjectRef) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = _roots.pin_roots(&[w_func, w_arg]);
-    crate::stack_check::drain_jit_pending_exception()?;
     let mut w_func = _roots.get(root_base);
     let mut w_arg = _roots.get(root_base + 1);
     unsafe {

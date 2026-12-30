@@ -4924,14 +4924,9 @@ pub fn funccall_valuestack(
     // `locals_cells_stack_w`. Value-stack stores can still leave a young
     // pointer in an old array, so the write barrier runs before anything allocates.
     crate::pyframe::remember_frame_locals(frame);
-    // A compiled callee prologue can publish an overflow before control
-    // returns to this dispatcher.  The fresh stack check belongs to the
-    // Python frame entry (`PyFrame.execute_frame.insert_stack_check_here`),
-    // not to every CALL: builtin calls do not create a recursive frame.
-    if let Err(e) = crate::stack_check::drain_jit_pending_exception() {
-        crate::call::set_call_error(e);
-        return pyre_object::PY_NULL;
-    }
+    // The fresh stack check belongs to the Python frame entry
+    // (`PyFrame.execute_frame.insert_stack_check_here`), not to every CALL:
+    // builtin calls do not create a recursive frame.
 
     let code = unsafe { crate::getcode(func) };
 

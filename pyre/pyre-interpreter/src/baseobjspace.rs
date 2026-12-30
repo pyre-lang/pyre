@@ -19002,20 +19002,6 @@ fn unpackiterable_impl(
         // signature promises here, outside the traced/blackholed drain body.
         let hint_iterable = if ask_hint { w_iterable() } else { PY_NULL };
         let w_list = _unpackiterable_unknown_length(w_iterator, hint_iterable)?;
-        // `warmspot.py` re-raises `ExitFrameWithExceptionRef` out of
-        // `ll_portal_runner`.  jd1 is entered from a merge-point hook that
-        // returns unit, so a recording walk that ran the raising `next()` for
-        // real parks the error instead; surface it here, at the first host-side
-        // point after the drain.  It cannot be surfaced inside the drain loop:
-        // that body is the jitcode the jd1 walker records, and a `Result` shell
-        // of its own there is a discriminant switch over niladic constructors
-        // with no host symbol — `try_fuse_drain_match`
-        // (majit-translate front/result_exc.rs) rewrites only the one such
-        // shell it recognises, the `match next(w_iterator)` at the loop's core,
-        // and the walker faults executing any other.  The walk leaves a
-        // truncated list when it parked; raising discards it, which is what the
-        // raise means.
-        crate::stack_check::drain_jit_pending_exception()?;
         Ok(drain_collect_items(w_list))
     } else {
         // baseobjspace.py:996-998 — known-length path with shape validation.
@@ -19126,18 +19112,16 @@ pub fn try_fetch_pycode(w_func: PyObjectRef) -> PyObjectRef {
 struct UnpackIterableJitDriver;
 
 impl UnpackIterableJitDriver {
-    /// pypy/interpreter/baseobjspace.py:1012
-    /// `unpackiterable_driver.jit_merge_point(greenkey=greenkey)`. `reds='auto'`
-    /// (baseobjspace.py) auto-collects the loop's live locals `w_iterator`
-    /// and `items`; pyre's meta-tracer cannot auto-collect Rust locals, so the
-    /// merge-point passes them to the hook as the two concrete reds.
+    /// `baseobjspace.py` `_unpackiterable_unknown_length`
+    /// `unpackiterable_driver.jit_merge_point(greenkey=greenkey)`.
+    /// Marker reds are `w_iterator`, `items` (`reds='auto'`).
     #[inline]
     fn jit_merge_point(
         &self,
         greenkey: PyObjectRef,
         w_iterator: PyObjectRef,
         items: PyObjectRef,
-    ) -> Option<Result<PyObjectRef, crate::PyError>> {
+    ) -> Option<Box<crate::call::UnpackIterableJitExit>> {
         crate::call::unpack_merge_point(greenkey, w_iterator, items)
     }
 }
@@ -19158,17 +19142,15 @@ struct UnpackIntoJitDriver;
 
 impl UnpackIntoJitDriver {
     /// `generator.py` `jitdriver.jit_merge_point(pycode=pycode)`.
-    ///
-    /// Return the portal result when compiled execution completes.
+    /// Marker reds are `w_gen`, `w_list` (`reds='auto'`).
     #[inline]
     fn jit_merge_point(
         &self,
         pycode: PyObjectRef,
         w_gen: PyObjectRef,
         w_list: PyObjectRef,
-        root_base: i64,
-    ) -> Option<Result<(), crate::PyError>> {
-        crate::call::unpack_into_merge_point(pycode, w_gen, w_list, root_base)
+    ) -> Option<Box<crate::call::UnpackIntoJitExit>> {
+        crate::call::unpack_into_merge_point(pycode, w_gen, w_list)
     }
 }
 
@@ -19207,8 +19189,7 @@ struct FilterJitDriver;
 impl FilterJitDriver {
     /// `functional.py` `_filter_jitdriver`
     /// `filter_jitdriver.jit_merge_point(reverse=..., callable_greenkey=..., greenkey=...)`.
-    ///
-    /// Return the portal result when compiled execution completes.
+    /// Marker reds are `w_iterable`, `w_predicate` (`reds='auto'`).
     #[inline]
     fn jit_merge_point(
         &self,
@@ -19217,15 +19198,13 @@ impl FilterJitDriver {
         greenkey: PyObjectRef,
         w_iterable: PyObjectRef,
         w_predicate: PyObjectRef,
-        root_base: i64,
-    ) -> Option<Result<PyObjectRef, crate::PyError>> {
+    ) -> Option<Box<crate::call::FilterJitExit>> {
         crate::call::filter_merge_point(
             reverse,
             callable_greenkey,
             greenkey,
             w_iterable,
             w_predicate,
-            root_base,
         )
     }
 }
@@ -19254,7 +19233,7 @@ fn filter_jitdriver(w_iterable: PyObjectRef, w_predicate: PyObjectRef, reverse: 
     let _ = pyre_object::gc_roots::pin_root(callable_greenkey);
     let callable_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let greenkey = iterator_greenkey(pyre_object::gc_roots::shadow_stack_get(root_base));
-    filter_jitdriver_portal(
+    crate::call::filter_portal_runner(
         i64::from(reverse),
         pyre_object::gc_roots::shadow_stack_get(callable_slot),
         greenkey,
@@ -19265,8 +19244,7 @@ fn filter_jitdriver(w_iterable: PyObjectRef, w_predicate: PyObjectRef, reverse: 
 
 /// Split-portal body of `_filter_jitdriver`: the loop that starts at
 /// `jit_merge_point`. Pin order `[w_iterable, w_predicate, callable_greenkey,
-/// greenkey]`. `pred_slot` is the pinned predicate so the merge-point reds
-/// stay Int slots, matching `_do_extend_jitdriver`.
+/// greenkey]`; marker reds are `w_iterable` and `w_predicate`.
 ///
 /// `functional.py` `_filter_jitdriver` returns the first object for which
 /// `pred ^ reverse`; `space.next` StopIteration propagates.
@@ -19278,45 +19256,84 @@ pub fn filter_jitdriver_portal(
     w_predicate: PyObjectRef,
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base =
-        pyre_object::gc_roots::pin_roots(&[w_iterable, w_predicate, callable_greenkey, greenkey])
-            as i64;
-    let pred_slot = root_base + 1;
+    let base =
+        pyre_object::gc_roots::pin_roots(&[w_iterable, w_predicate, callable_greenkey, greenkey]);
+    let mut reverse = reverse;
     loop {
-        if let Some(result) = filter_driver.jit_merge_point(
+        if let Some(exit) = filter_driver.jit_merge_point(
             reverse,
-            pyre_object::gc_roots::shadow_stack_get((root_base + 2) as usize),
-            pyre_object::gc_roots::shadow_stack_get((root_base + 3) as usize),
-            pyre_object::gc_roots::shadow_stack_get(root_base as usize),
-            pyre_object::gc_roots::shadow_stack_get(pred_slot as usize),
-            root_base,
+            pyre_object::gc_roots::shadow_stack_get(base + 2),
+            pyre_object::gc_roots::shadow_stack_get(base + 3),
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
         ) {
-            return result;
+            match *exit {
+                crate::call::FilterJitExit::DoneWithThisFrameRef(w_obj) => {
+                    return Ok(w_obj);
+                }
+                crate::call::FilterJitExit::ExitFrameWithExceptionRef(err) => {
+                    return Err(err);
+                }
+                crate::call::FilterJitExit::ContinueRunningNormally {
+                    reverse: next_reverse,
+                    callable_greenkey,
+                    greenkey,
+                    w_iterable,
+                    w_predicate,
+                } => {
+                    // The portal starts at the merge point (`split_before_jit_merge_point`):
+                    // continuing the loop with the new values is `portal_ptr(*args)`
+                    // after `warmspot.py handle_jitexception` unwound this activation.
+                    // Each store can collect, so the four values are rooted together first
+                    // (`framework.py gct_direct_call` push_roots / pop_roots).
+                    {
+                        let _fresh = pyre_object::gc_roots::push_roots();
+                        let fresh = pyre_object::gc_roots::pin_roots(&[
+                            w_iterable,
+                            w_predicate,
+                            callable_greenkey,
+                            greenkey,
+                        ]);
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base,
+                            pyre_object::gc_roots::shadow_stack_get(fresh),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 1,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 1),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 2,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 2),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 3,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 3),
+                        );
+                    }
+                    reverse = next_reverse;
+                    continue;
+                }
+            }
         }
-        let w_obj = next(pyre_object::gc_roots::shadow_stack_get(root_base as usize))?;
+        let w_obj = next(pyre_object::gc_roots::shadow_stack_get(base))?;
         let _item_roots = pyre_object::gc_roots::push_roots();
-        let _ = pyre_object::gc_roots::pin_root(w_obj);
-        let w_obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        let w_predicate = pyre_object::gc_roots::shadow_stack_get(pred_slot as usize);
-        let pred = if w_predicate.is_null() {
-            is_true(pyre_object::gc_roots::shadow_stack_get(w_obj_slot))?
+        let item = pyre_object::gc_roots::pin_roots(&[w_obj]);
+        let pred = if pyre_object::gc_roots::shadow_stack_get(base + 1).is_null() {
+            is_true(pyre_object::gc_roots::shadow_stack_get(item))?
         } else {
-            let _ = pyre_object::gc_roots::pin_root(w_predicate);
-            let predicate_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             // `baseobjspace.py call_function(w_predicate, w_obj)`: RPython
             // specialises `*args_w` at `nargs == 1`. The slice dispatcher
             // is residual (`contains_loop`); this specialised graph is
             // look_inside (`funccall` / `funccall_flat_from_args`).
             let w_pred = crate::call::call_function_1(
-                pyre_object::gc_roots::shadow_stack_get(predicate_slot),
-                pyre_object::gc_roots::shadow_stack_get(w_obj_slot),
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(item),
             )?;
-            let _ = pyre_object::gc_roots::pin_root(w_pred);
-            let pred_result_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            is_true(pyre_object::gc_roots::shadow_stack_get(pred_result_slot))?
+            is_true(w_pred)?
         };
         if pred ^ (reverse != 0) {
-            return Ok(pyre_object::gc_roots::shadow_stack_get(w_obj_slot));
+            return Ok(pyre_object::gc_roots::shadow_stack_get(item));
         }
     }
 }
@@ -19469,7 +19486,7 @@ pub(crate) fn generator_unpack_into_w(
         }
         let pycode_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root((*frame_ptr).pycode as PyObjectRef);
-        unpack_into_w_portal(
+        crate::call::unpack_into_w_portal_runner(
             pyre_object::gc_roots::shadow_stack_get(pycode_slot),
             pyre_object::gc_roots::shadow_stack_get(base),
             pyre_object::gc_roots::shadow_stack_get(base + 1),
@@ -19478,9 +19495,8 @@ pub(crate) fn generator_unpack_into_w(
 }
 
 /// Split-portal body of `unpack_into_w`: the loop that starts at
-/// `jit_merge_point`. Pin order `[w_gen, w_list, pycode]`. `list_slot` is
-/// the pinned list so the merge-point reds stay Int slots, matching
-/// `_do_extend_jitdriver`.
+/// `jit_merge_point`. Pin order `[w_gen, w_list, pycode]`; marker reds
+/// are `w_gen` and `w_list`.
 ///
 /// `generator.py` `_create_unpack_into` returns None after the drain.
 pub fn unpack_into_w_portal(
@@ -19490,19 +19506,52 @@ pub fn unpack_into_w_portal(
 ) -> Result<(), crate::PyError> {
     use pyre_object::generator::*;
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = pyre_object::gc_roots::pin_roots(&[w_gen, w_list, pycode]) as i64;
-    let list_slot = root_base + 1;
+    let base = pyre_object::gc_roots::pin_roots(&[w_gen, w_list, pycode]);
     loop {
-        if let Some(result) = unpack_into_driver.jit_merge_point(
-            pyre_object::gc_roots::shadow_stack_get((root_base + 2) as usize),
-            pyre_object::gc_roots::shadow_stack_get(root_base as usize),
-            pyre_object::gc_roots::shadow_stack_get(list_slot as usize),
-            root_base,
+        if let Some(exit) = unpack_into_driver.jit_merge_point(
+            pyre_object::gc_roots::shadow_stack_get(base + 2),
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
         ) {
-            return result;
+            match *exit {
+                crate::call::UnpackIntoJitExit::DoneWithThisFrameVoid => {
+                    return Ok(());
+                }
+                crate::call::UnpackIntoJitExit::ExitFrameWithExceptionRef(err) => {
+                    return Err(err);
+                }
+                crate::call::UnpackIntoJitExit::ContinueRunningNormally {
+                    pycode,
+                    w_gen,
+                    w_list,
+                } => {
+                    // The portal starts at the merge point (`split_before_jit_merge_point`):
+                    // continuing the loop with the new values is `portal_ptr(*args)`
+                    // after `warmspot.py handle_jitexception` unwound this activation.
+                    // Each store can collect, so the three values are rooted together first
+                    // (`framework.py gct_direct_call` push_roots / pop_roots).
+                    {
+                        let _fresh = pyre_object::gc_roots::push_roots();
+                        let fresh = pyre_object::gc_roots::pin_roots(&[w_gen, w_list, pycode]);
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base,
+                            pyre_object::gc_roots::shadow_stack_get(fresh),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 1,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 1),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 2,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 2),
+                        );
+                    }
+                    continue;
+                }
+            }
         }
         unsafe {
-            let gen_obj = pyre_object::gc_roots::shadow_stack_get(root_base as usize);
+            let gen_obj = pyre_object::gc_roots::shadow_stack_get(base);
             let frame_ptr = w_generator_get_frame(gen_obj) as *mut crate::pyframe::PyFrame;
             if frame_ptr.is_null() {
                 w_generator_set_exhausted(gen_obj);
@@ -19511,7 +19560,12 @@ pub fn unpack_into_w_portal(
             w_generator_set_started(gen_obj);
             // `_send_ex` calls `_invoke_execute_frame`: the generator's
             // frame runs through its own portal activation.
-            match generator_invoke_execute_frame(gen_obj, &mut *frame_ptr, pyre_object::w_none()) {
+            let w_result = match generator_invoke_execute_frame(
+                gen_obj,
+                &mut *frame_ptr,
+                pyre_object::w_none(),
+            ) {
+                Ok(w_result) => w_result,
                 Err(e) => {
                     let (stop, e) = e.matches_stop_iteration_keep();
                     if stop {
@@ -19519,36 +19573,33 @@ pub fn unpack_into_w_portal(
                     }
                     return Err(e);
                 }
-                Ok(w_result) => {
-                    let gen_obj = pyre_object::gc_roots::shadow_stack_get(root_base as usize);
-                    let frame_ptr = w_generator_get_frame(gen_obj) as *mut crate::pyframe::PyFrame;
-                    if frame_ptr.is_null() || (*frame_ptr).frame_finished_execution() {
-                        if !frame_ptr.is_null() {
-                            generator_frame_is_finished(gen_obj, &mut *frame_ptr);
-                        }
-                        break;
-                    }
-                    let _item_roots = pyre_object::gc_roots::push_roots();
-                    let item_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let _ = pyre_object::gc_roots::pin_root(w_result);
-                    pyre_object::listobject::w_list_append(
-                        pyre_object::gc_roots::shadow_stack_get(list_slot as usize),
-                        pyre_object::gc_roots::shadow_stack_get(item_slot),
-                    );
-                    // `generator.py` `results.append(w_result)` raises its
-                    // MemoryError here, before the next `_invoke_execute_frame`.
-                    if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                        return Err(crate::runtime_ops::fetch_memory_error());
-                    }
+            };
+            let gen_obj = pyre_object::gc_roots::shadow_stack_get(base);
+            let frame_ptr = w_generator_get_frame(gen_obj) as *mut crate::pyframe::PyFrame;
+            if frame_ptr.is_null() || (*frame_ptr).frame_finished_execution() {
+                if !frame_ptr.is_null() {
+                    generator_frame_is_finished(gen_obj, &mut *frame_ptr);
                 }
+                break;
+            }
+            let _item_roots = pyre_object::gc_roots::push_roots();
+            let item_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_result);
+            pyre_object::listobject::w_list_append(
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(item_slot),
+            );
+            // `generator.py` `results.append(w_result)` raises its
+            // MemoryError here, before the next `_invoke_execute_frame`.
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
             }
         }
     }
     Ok(())
 }
 
-/// pypy/interpreter/baseobjspace.py:1000-1021
-/// `_unpackiterable_unknown_length`.
+/// `baseobjspace.py` `_unpackiterable_unknown_length`.
 ///
 /// ```python
 /// def _unpackiterable_unknown_length(self, w_iterator, w_iterable):
@@ -19568,29 +19619,6 @@ pub fn unpack_into_w_portal(
 ///         items.append(w_item)
 ///     return items
 /// ```
-/// Append `w_item` to the drained `W_List` published at shadow-stack slot
-/// `slot`, reading the list back inside the call.
-///
-/// The read has to happen here rather than in the drain's `Ok` arm.
-/// `try_fuse_drain_match` (`majit-translate front/result_exc.rs`) recognises
-/// that arm only when the `Result` payload read is the carrier's sole use and
-/// feeds the arm's single call directly; a shadow-stack read spelled in the arm
-/// ends the block around that read and forwards the carrier on a link instead.
-/// The fusion declines silently, leaving the `StopIteration` constructor and
-/// the `PyErrorKind::eq` in the drain — residuals with no host funcptr for the
-/// jd1 walk to invoke.
-///
-/// # Safety
-/// `slot` must be a live shadow-stack index holding a `W_List`.
-unsafe fn drain_append_at(slot: usize, w_item: PyObjectRef) {
-    unsafe {
-        pyre_object::listobject::drain_list_append(
-            pyre_object::gc_roots::shadow_stack_get(slot),
-            w_item,
-        )
-    }
-}
-
 fn _unpackiterable_unknown_length(
     w_iterator: PyObjectRef,
     w_iterable: PyObjectRef,
@@ -19618,15 +19646,6 @@ fn _unpackiterable_unknown_length(
     let _ = pyre_object::gc_roots::pin_root(
         pyre_object::listobject::w_list_new_object_with_sizehint(sizehint),
     );
-    // The slot index is computed once here, not at the append below.  Spelled
-    // `root_base + 1` inside the drain's `Ok` arm, the addition lands in the
-    // arm's own block ahead of the call, and the link out of that block then
-    // carries the `Result` alongside the element — the exact shape
-    // `try_fuse_drain_match` (`majit-translate front/result_exc.rs`) declines.
-    // Its decline is silent and leaves the `StopIteration` constructor and the
-    // `PyErrorKind::eq` in the drain, residuals with no host funcptr for the
-    // jd1 walk to invoke.  `test_result_exc_lowering.rs
-    // unpackiterable_drain_match_fuses_to_kind_test` is the guard.
     let items_slot = root_base + 1;
     // baseobjspace.py `greenkey = self.iterator_greenkey(w_iterator)`.
     let greenkey = iterator_greenkey(pyre_object::gc_roots::shadow_stack_get(root_base));
@@ -19641,49 +19660,83 @@ fn _unpackiterable_unknown_length(
 }
 
 /// Split-portal body of `_unpackiterable_unknown_length`: the loop that
-/// starts at `jit_merge_point`. `warmspot.py split_graph_and_record_jitdriver`
-/// copies the original graph and cuts it immediately before the marker;
-/// `rewrite_jit_merge_point` then makes the original return
-/// `portal_runner(*args)`. `handle_jitexception` calls `portal_ptr(*args)`
-/// with the merge-point greens and reds, not the `newlist_hint` prologue.
+/// starts at `jit_merge_point`. Pin order `[w_iterator, items, greenkey]`;
+/// marker reds are `w_iterator` and `items`.
+///
+/// `warmspot.py split_graph_and_record_jitdriver` copies the original graph
+/// and cuts it immediately before the marker; `rewrite_jit_merge_point` then
+/// makes the original return `portal_runner(*args)`. `handle_jitexception`
+/// calls `portal_ptr(*args)` with the merge-point greens and reds, not the
+/// `newlist_hint` prologue.
 pub fn unpackiterable_portal(
     greenkey: PyObjectRef,
     w_iterator: PyObjectRef,
     items: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    // Keep the `try_fuse_drain_match` shape: `items_slot` is computed once
-    // before the loop, `next(shadow_stack_get(root_base))` is the last op of
-    // its block, and the Ok arm is only `drain_append_at`. Reloading the
-    // objects or rematerializing the slot after the merge declines the
-    // fusion and leaves `target:closure.call` residuals. `reds='auto'` then
-    // names `root_base`, `items_slot`, and the `RootScope`; the hook seeds
-    // those extracted banks.
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = pyre_object::gc_roots::pin_roots(&[w_iterator, items, greenkey]);
-    let items_slot = root_base + 1;
+    let base = pyre_object::gc_roots::pin_roots(&[w_iterator, items, greenkey]);
     loop {
-        if let Some(result) = unpackiterable_driver.jit_merge_point(
-            pyre_object::gc_roots::shadow_stack_get(root_base + 2),
-            pyre_object::gc_roots::shadow_stack_get(root_base),
-            pyre_object::gc_roots::shadow_stack_get(items_slot),
+        if let Some(exit) = unpackiterable_driver.jit_merge_point(
+            pyre_object::gc_roots::shadow_stack_get(base + 2),
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
         ) {
-            return result;
+            match *exit {
+                crate::call::UnpackIterableJitExit::DoneWithThisFrameRef(items) => {
+                    return Ok(items);
+                }
+                crate::call::UnpackIterableJitExit::ExitFrameWithExceptionRef(err) => {
+                    return Err(err);
+                }
+                crate::call::UnpackIterableJitExit::ContinueRunningNormally {
+                    greenkey,
+                    w_iterator,
+                    items,
+                } => {
+                    // The portal starts at the merge point (`split_before_jit_merge_point`):
+                    // continuing the loop with the new values is `portal_ptr(*args)`
+                    // after `warmspot.py handle_jitexception` unwound this activation.
+                    // Each store can collect, so the three values are rooted together first
+                    // (`framework.py gct_direct_call` push_roots / pop_roots).
+                    {
+                        let _fresh = pyre_object::gc_roots::push_roots();
+                        let fresh =
+                            pyre_object::gc_roots::pin_roots(&[w_iterator, items, greenkey]);
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base,
+                            pyre_object::gc_roots::shadow_stack_get(fresh),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 1,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 1),
+                        );
+                        pyre_object::gc_roots::shadow_stack_set(
+                            base + 2,
+                            pyre_object::gc_roots::shadow_stack_get(fresh + 2),
+                        );
+                    }
+                    continue;
+                }
+            }
         }
-        match next(pyre_object::gc_roots::shadow_stack_get(root_base)) {
-            Ok(w_item) => unsafe { drain_append_at(items_slot, w_item) },
+        let w_item = match next(pyre_object::gc_roots::shadow_stack_get(base)) {
+            Ok(w_item) => w_item,
             Err(e) => {
-                // `matches_stop_iteration` collects on the class path.
-                // `matches_stop_iteration_keep` is `pop_roots`: the word it
-                // returns is the one the slot holds after that call.
                 let (stop, e) = e.matches_stop_iteration_keep();
                 if stop {
                     break;
                 }
                 return Err(e);
             }
+        };
+        unsafe {
+            pyre_object::listobject::drain_list_append(
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                w_item,
+            );
         }
     }
-    Ok(pyre_object::gc_roots::shadow_stack_get(items_slot))
+    Ok(pyre_object::gc_roots::shadow_stack_get(base + 1))
 }
 
 /// Copy the drained `W_List` back into a `Vec<PyObjectRef>` for the Rust
@@ -20941,7 +20994,10 @@ pub fn fixedview(
 /// `__length_hint__` is observable;
 /// `parity_tests/iterable_consumers_length_hint_order.py` records the
 /// order measured on v3.15.0. No `@jit.*` hint upstream reads the hint
-/// value.
+/// value. At tag `v3.15.0` `PyObject_LengthHint` is called for iteration
+/// only by `list_extend_iter_lock_held` (`Objects/listobject.c`);
+/// `PySequence_Tuple` (`Objects/abstract.c`) and `_PyDict_FromKeys`
+/// (`Objects/dictobject.c`) do not call it.
 pub fn fixedview_no_hint(
     w_obj: PyObjectRef,
     expected_length: isize,

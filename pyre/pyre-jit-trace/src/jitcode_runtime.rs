@@ -8910,8 +8910,10 @@ mod tests {
     /// marker operand, and `None` when at least one detected red is not.
     #[test]
     fn compiled_driver_red_layout_matches_portal_banks_and_runtime_seeders() {
-        use crate::extend_state::LIST_EXTEND_PORTAL_KEY;
-        use crate::filter_state::FILTER_PORTAL_KEY;
+        use crate::extend_state::{
+            LIST_EXTEND_MARKER_REDS, LIST_EXTEND_PORTAL_KEY, list_extend_live_values,
+        };
+        use crate::filter_state::{FILTER_MARKER_REDS, FILTER_PORTAL_KEY, filter_live_values};
         use crate::genentry_state::GENENTRY_PORTAL_KEY;
         use crate::sortkey_state::{
             SORTKEY_MARKER_REDS, SORTKEY_PORTAL_KEY, SortkeyJitState, sortkey_live_values,
@@ -8920,8 +8922,13 @@ mod tests {
         use crate::tuplehash_state::{
             TUPLEHASH_MARKER_REDS, TUPLEHASH_PORTAL_KEY, TupleHashJitState, tuple_hash_live_values,
         };
-        use crate::unpack_into_state::UNPACK_INTO_PORTAL_KEY;
-        use crate::unpack_state::UnpackJitState;
+        use crate::unpack_into_state::{
+            UNPACK_INTO_MARKER_REDS, UNPACK_INTO_PORTAL_KEY, unpack_into_live_values,
+        };
+        use crate::unpack_state::{
+            UNPACKITERABLE_MARKER_REDS, UNPACKITERABLE_PORTAL_KEY, UnpackJitState,
+            unpackiterable_live_values,
+        };
         use crate::update_set_state::{
             UPDATE_SET_MARKER_REDS, UPDATE_SET_PORTAL_KEY, update_set_live_values,
         };
@@ -8965,7 +8972,7 @@ mod tests {
 
             let descriptor = match key.as_str() {
                 k if k == PYPYJIT_PORTAL_KEY => PyreJitState::pypyjit_driver_descriptor(),
-                "baseobjspace::unpackiterable_portal" => {
+                k if k == UNPACKITERABLE_PORTAL_KEY => {
                     UnpackJitState::unpackiterable_driver_descriptor()
                 }
                 k if k == GENENTRY_PORTAL_KEY => PyreJitState::generatorentry_driver_descriptor(),
@@ -8992,10 +8999,6 @@ mod tests {
             );
 
             let positions = driver.red_marker_positions.as_deref();
-            if key == "baseobjspace::unpackiterable_portal" {
-                assert_eq!(positions, None, "`{key}` reds are portal locals");
-                continue;
-            }
             let positions =
                 positions.unwrap_or_else(|| panic!("`{key}` detected reds are marker operands"));
             // Marker operands and the values the runtime seeds, both in their
@@ -9019,6 +9022,26 @@ mod tests {
                     UPDATE_SET_MARKER_REDS.as_slice(),
                     vec![word(obj), word(list_w), word(w_item), Value::Int(1)],
                     update_set_live_values(obj, list_w, w_item, 1).to_vec(),
+                ),
+                k if k == UNPACKITERABLE_PORTAL_KEY => (
+                    UNPACKITERABLE_MARKER_REDS.as_slice(),
+                    vec![word(obj), word(list_w)],
+                    unpackiterable_live_values(obj, list_w).to_vec(),
+                ),
+                k if k == FILTER_PORTAL_KEY => (
+                    FILTER_MARKER_REDS.as_slice(),
+                    vec![word(obj), word(list_w)],
+                    filter_live_values(obj, list_w).to_vec(),
+                ),
+                k if k == UNPACK_INTO_PORTAL_KEY => (
+                    UNPACK_INTO_MARKER_REDS.as_slice(),
+                    vec![word(obj), word(list_w)],
+                    unpack_into_live_values(obj, list_w).to_vec(),
+                ),
+                k if k == LIST_EXTEND_PORTAL_KEY => (
+                    LIST_EXTEND_MARKER_REDS.as_slice(),
+                    vec![word(obj), word(list_w), Value::Int(3)],
+                    list_extend_live_values(obj, list_w, 3).to_vec(),
                 ),
                 _ => {
                     let identity: Vec<u32> = (0..driver.red_args_types.len() as u32).collect();

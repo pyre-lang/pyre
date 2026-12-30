@@ -5865,17 +5865,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "executioncontext::vref_referent",
         crate::executioncontext::vref_referent_jit_abi,
     );
-    cpa2!(
-        &mut entries,
-        "pyre_interpreter::executioncontext::pin_frame_across_topframeref_barrier",
-        "pyre_interpreter::pin_frame_across_topframeref_barrier",
-        crate::executioncontext::pin_frame_across_topframeref_barrier_jit_abi,
-    );
-    cp2!(
-        &mut entries,
-        "executioncontext::pin_frame_across_topframeref_barrier",
-        crate::executioncontext::pin_frame_across_topframeref_barrier_jit_abi,
-    );
     // `rgc.FinalizerQueue.register_finalizer` is `@jit.dont_look_inside`
     // too; the same publication makes its residual call real.
     pa1!(
@@ -9300,24 +9289,26 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::call::clear_call_error",
         crate::call::clear_call_error,
     );
-    // `#[dont_look_inside]` execution-context thread-local read, a twin of
-    // the call-error slot accessors above. front::mir const-folds the
-    // `ThreadLocal` global to None, so its body has no extractable graph and
-    // the call stays a residual read via the registered fnaddr.
+    // `#[loop_invariant]` execution-context thread-local read
+    // (`threadlocals.py` `ThreadLocalReference(..., loop_invariant=True)`;
+    // `jtransform.py rewrite_op_threadlocalref_get` → `EF_LOOPINVARIANT`).
+    // front::mir const-folds the `ThreadLocal` global to None, so its body
+    // has no extractable graph and the call stays a residual read via the
+    // registered fnaddr.
     p0!(
         &mut entries,
         "pyre_interpreter::call::take_last_exec_ctx",
         crate::call::take_last_exec_ctx,
     );
-    // `dont_look_inside` Python-frame half of `rstack.py stack_check`.
-    // Unique look-inside leftover of `enter_recursive_frame` is `r>i`
-    // (`RecursionDepthGuard` is one usize); `release_recursive_frame`
-    // is Drop of the native RAII guard. The traced `execute_frame` arm
-    // leftover-calls the word-returning seam (`recursion_saved_depth`
-    // `>i`, `recursion_accounted_activation` `>r`, `charge_recursive_frame`,
-    // `restore_recursive_frame`) so the displaced claim lives in an r
-    // register. Native `frame as usize` stays out of jitcode so
-    // `blackhole.py bhimpl_cast_ptr_to_int` never sees a heap GCREF.
+    // `enter_recursive_frame` / `enter_native_dispatch` /
+    // `release_recursive_frame` stay residual (`rstack.py stack_check` /
+    // RAII guard). The four field helpers of the `ExecutionContext` are
+    // seen by the tracer; their addresses stay published for a caller that
+    // declines to look inside. Native `frame as usize` stays out of
+    // `enter_recursive_frame` so `blackhole.py bhimpl_cast_ptr_to_int`
+    // never sees a heap GCREF. `detached_recursion_depth` /
+    // `detached_accounted_activation` / `detached_recursion_state_set`
+    // are the pre-context fallback and stay residual.
     pa1!(
         &mut entries,
         "call::enter_recursive_frame",
@@ -9360,6 +9351,24 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::call::restore_recursive_frame",
         crate::call::restore_recursive_frame,
     );
+    pa0!(
+        &mut entries,
+        "call::detached_recursion_depth",
+        "pyre_interpreter::call::detached_recursion_depth",
+        crate::call::detached_recursion_depth,
+    );
+    pa0!(
+        &mut entries,
+        "call::detached_accounted_activation",
+        "pyre_interpreter::call::detached_accounted_activation",
+        crate::call::detached_accounted_activation,
+    );
+    pa2!(
+        &mut entries,
+        "call::detached_recursion_state_set",
+        "pyre_interpreter::call::detached_recursion_state_set",
+        crate::call::detached_recursion_state_set,
+    );
     // `take_pending_hash_error` deliberately remains unpublished: it returns
     // an error as a value, so routing it through `BH_LAST_EXC_VALUE` would
     // convert the returned value into a raise.
@@ -9374,11 +9383,10 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::module::_weakref::interp__weakref::callable_proxy_type,
     );
 
-    // Stack-overflow / JIT-pending-exception bookkeeping accessors, all
-    // `#[dont_look_inside]` (PYRE_STACKTOOBIG static / TL_JIT_PENDING_EXCEPTION
-    // thread-local reads with no extractable graph).  The slowpath is
-    // already a C-ABI residual the backend calls directly; the wrappers
-    // become residual Calls.
+    // Stack-overflow bookkeeping accessors, all `#[dont_look_inside]`
+    // (PYRE_STACKTOOBIG static reads with no extractable graph).  The
+    // slowpath is already a C-ABI residual the backend calls directly;
+    // the wrappers become residual Calls.
     cp1!(
         &mut entries,
         "pyre_interpreter::stack_check::pyre_stack_too_big_slowpath",
@@ -9388,11 +9396,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         &mut entries,
         "pyre_interpreter::stack_check::stack_check",
         crate::stack_check::stack_check_jit_abi,
-    );
-    cp0!(
-        &mut entries,
-        "pyre_interpreter::stack_check::drain_jit_pending_exception",
-        crate::stack_check::drain_jit_pending_exception_jit_abi,
     );
     // `ncells` / `npure_cellvars` take a `CodeObject` and carry
     // `#[elidable_cannot_raise]`.  `call.rs:has_cannot_raise_assertion`
@@ -14293,12 +14296,15 @@ mod tests {
         }
     }
 
-    /// Each residual callee binds the native function under its
-    /// crate-relative and its full path.
+    /// Each published callee binds the native function under its
+    /// crate-relative and its full path. The four field helpers stay
+    /// published for a caller that declines to look inside. The three
+    /// detached helpers are the pre-context fallback and stay residual.
     #[test]
     fn frame_residuals_bind_the_native_function() {
         use crate::call::{
-            charge_recursive_frame, enter_native_dispatch, enter_recursive_frame,
+            charge_recursive_frame, detached_accounted_activation, detached_recursion_depth,
+            detached_recursion_state_set, enter_native_dispatch, enter_recursive_frame,
             recursion_accounted_activation, recursion_saved_depth, release_recursive_frame,
             restore_recursive_frame,
         };
@@ -14333,6 +14339,18 @@ mod tests {
             (
                 "call::restore_recursive_frame",
                 restore_recursive_frame as *const (),
+            ),
+            (
+                "call::detached_recursion_depth",
+                detached_recursion_depth as *const (),
+            ),
+            (
+                "call::detached_accounted_activation",
+                detached_accounted_activation as *const (),
+            ),
+            (
+                "call::detached_recursion_state_set",
+                detached_recursion_state_set as *const (),
             ),
         ] {
             let target = target as usize as i64;

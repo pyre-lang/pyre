@@ -1319,10 +1319,20 @@ fn real_main() {
                     autoreds: true,
                     virtualizables: vec![],
                     red_types: vec![],
-                    // Already the split body; `rewrite_jit_merge_point` lives
-                    // in `_unpackiterable_unknown_length` at source level.
-                    split_portal: false,
-                    extends: None,
+                    // `warmspot.py split_graph_and_record_jitdriver` copies
+                    // `_unpackiterable_unknown_length` and cuts at `jit_merge_point`.
+                    // The registered jitcode is `unpackiterable_portal_portal`.
+                    split_portal: true,
+                    // `_unpackiterable_unknown_length` calls `unpack_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "unpack_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // `generator.py` `generatorentry_driver`. Greens `pycode`,
@@ -1412,7 +1422,16 @@ fn real_main() {
                     // `_do_extend_from_iterable` and cuts at `jit_merge_point`.
                     // The registered jitcode is `list_extend_portal_portal`.
                     split_portal: true,
-                    extends: None,
+                    // `do_extend_from_iterable` calls `list_extend_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "list_extend_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // `functional.py` `filter_jitdriver`.
@@ -1446,7 +1465,16 @@ fn real_main() {
                     // `_filter_jitdriver` and cuts at `jit_merge_point`.
                     // The registered jitcode is `filter_jitdriver_portal_portal`.
                     split_portal: true,
-                    extends: None,
+                    // `filter_jitdriver` calls `filter_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "filter_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // `generator.py` `_create_unpack_into` for `unpack_into_w`.
@@ -1472,7 +1500,16 @@ fn real_main() {
                     // `unpack_into_w` and cuts at `jit_merge_point`.
                     // The registered jitcode is `unpack_into_w_portal_portal`.
                     split_portal: true,
-                    extends: None,
+                    // `generator_unpack_into_w` calls `unpack_into_w_portal_runner`.
+                    // Alias that dispatcher onto the rewritten origportal so
+                    // tracing sees `return portal_runner(*args)`
+                    // (`warmspot.py rewrite_jit_merge_point`). The runtime
+                    // function keeps the OnceLock hook that ticks
+                    // `increment_function_threshold`.
+                    extends: Some(majit_translate::CallPath::from_segments([
+                        "call",
+                        "unpack_into_w_portal_runner",
+                    ])),
                 },
                 majit_translate::JitDriverSpec {
                     // listobject.py `sortkey_jmp`. greens strategy_type+tp,

@@ -24958,7 +24958,6 @@ pub fn sortkey_portal(
             }
             crate::call::SortkeyMergeOutcome::KeepGoing => {}
         }
-        crate::stack_check::drain_jit_pending_exception()?;
         let list_w = pyre_object::gc_roots::shadow_stack_get(root_base);
         // `w_item = list_w[i]`: a miss is IndexError, not a NULL key argument.
         let w_item = match unsafe { pyre_object::listobject::w_list_getitem_inner(list_w, i) } {
@@ -25046,9 +25045,6 @@ pub(crate) fn sort_rooted_items(
             pyre_object::gc_roots::shadow_stack_get(list_w_slot),
             pyre_object::gc_roots::shadow_stack_get(key_fn_slot),
         ) {
-            return (order, Err(err));
-        }
-        if let Err(err) = crate::stack_check::drain_jit_pending_exception() {
             return (order, Err(err));
         }
         key_base = pyre_object::gc_roots::shadow_stack_len();

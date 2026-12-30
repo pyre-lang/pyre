@@ -629,9 +629,10 @@ fn unpackiterable_portal_reachable_symbolic_residual_scan_is_empty() {
     let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::state::ensure_finish_setup();
-    let canonical =
-        crate::jitcode_runtime::portal_jitcode_for_key("baseobjspace::unpackiterable_portal")
-            .expect("the build-time table registers the unpackiterable portal");
+    let canonical = crate::jitcode_runtime::portal_jitcode_for_key(
+        crate::unpack_state::UNPACKITERABLE_PORTAL_KEY,
+    )
+    .expect("the build-time table registers the unpackiterable portal");
     let portal = crate::jitcode_runtime::get_runtime_jitcode_by_index(canonical.index())
         .expect("the unpackiterable portal index resolves to a runtime jitcode");
 
@@ -745,7 +746,7 @@ fn list_extend_portal_reachable_symbolic_residual_scan_is_empty() {
         scan.targets,
         Vec::<i64>::new(),
         "named shadow_stack_get / next / drain residuals must resolve; \
-         a leftover target:closure.call hash aborts the jd3 walk",
+         a leftover target:closure.call hash aborts the jd4 walk",
     );
 }
 
@@ -37397,7 +37398,7 @@ fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
         let slot_ok = meta
             .staticdata
             .with_jitdriver_sd(jd_index, |jd| {
-                jd.green_kind_counts() == (1, 2, 0) && jd.red_kind_counts() == (3, 0, 0)
+                jd.green_kind_counts() == (1, 2, 0) && jd.red_kind_counts() == (0, 2, 0)
             })
             .unwrap_or(false);
         if !slot_ok {
@@ -37423,24 +37424,22 @@ fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
         0x00,
         0x01, // green Refs: callable_greenkey=r0, greenkey=r1
         0x00, // green Floats
-        0x03,
-        0x01,
+        0x00, // red Ints
         0x02,
-        0x03, // red Ints: root_base=i1, pred_slot=i2, saved=i3
-        0x00, // red Refs
+        0x02,
+        0x03, // red Refs: w_iterable=r2, w_predicate=r3
         0x00, // red Floats
     ];
     let mut tc = fresh_trace_ctx();
     let _ = dummy_int_add_box(&mut tc);
     assert!(tc.num_ops() > 0);
     let reverse = tc.const_int(0);
-    let root_base = tc.const_int(4);
-    let pred_slot = tc.const_int(5);
-    let saved = tc.const_int(4);
     let callable_gk = tc.const_ref(0x1_0000);
     let iter_gk = tc.const_ref(0x2_0000);
-    let regs_i = RegisterBank::new([reverse, root_base, pred_slot, saved]);
-    let regs_r = RegisterBank::new([callable_gk, iter_gk]);
+    let w_iterable = tc.const_ref(0x3_0000);
+    let w_predicate = tc.const_ref(0x4_0000);
+    let regs_i = RegisterBank::new([reverse]);
+    let regs_r = RegisterBank::new([callable_gk, iter_gk, w_iterable, w_predicate]);
     let session = std::cell::RefCell::new(WalkSession::default());
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
