@@ -2867,9 +2867,11 @@ impl DescentSummaryNode {
     }
 }
 
-/// `graphanalyze.py DependencyTracker`: graphs that all call each other get one
-/// answer, the join of all of theirs. A recursive edge contributes what is
-/// known so far, which starts at the bottom result (`Dependency.__init__`).
+/// `graphanalyze.py DependencyTracker` caches recursive graphs together.
+/// Admission also distinguishes blockers before/after effects, so each SCC
+/// solves those transfer functions to a fixed point before publishing any
+/// answer. A recursive edge contributes what is known so far, which starts at
+/// the bottom result (`Dependency.__init__`).
 /// `stack` is upstream's `current_stack`, with the facts found so far; a
 /// node's index is its position there. Facts read from the stack are marked
 /// `provisional`.
@@ -2917,16 +2919,31 @@ impl DescentSummaryComponents {
         });
         self.stack[index].1 = summary;
         if lowlink == index {
-            let members = self.stack.split_off(index);
-            let mut summary = members
-                .iter()
-                .fold(DescentBlockerSummary::default(), |joined, (_, facts)| {
-                    joined.join(*facts)
-                });
-            if self_edge || members.len() > 1 {
-                summary = summary.close_over_cycle();
+            if self_edge || self.stack.len() > index + 1 {
+                loop {
+                    let mut changed = false;
+                    for position in index..self.stack.len() {
+                        let (member, previous) = self.stack[position].clone();
+                        let next = member.scan(|callee| {
+                            callee.memo().get().copied().unwrap_or_else(|| {
+                                let position =
+                                    self.position(&callee).expect("callee of this component");
+                                provisional(self.stack[position].1)
+                            })
+                        });
+                        let joined = previous.join(next);
+                        if joined != previous {
+                            self.stack[position].1 = joined;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
             }
-            for (member, _) in members {
+            for (member, mut summary) in self.stack.split_off(index) {
+                summary.provisional = false;
                 member.memo().set(summary);
                 // Keep the runtime JitCode's existing derived-facts API in
                 // agreement, without holding an initializing OnceLock over
@@ -16899,8 +16916,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // vable) cannot be served by the fast-path register seeding.  Emitting
     // the residual leaves it re-interpreted per iteration and lets its short
     // inner loops compile + deopt-storm — strictly slower than interpreting.
-    // Decline the enclosing key to interpretation
-    // (`FBW_DECLINED_KEYS`) instead of recording the slow residual.
+    // Abort the enclosing trace instead of recording the slow residual.
     // Resolve the callee's own portal frame register up-front so both the
     // strict predicate (own-frame vable acceptance) and the multiframe gate
     // share one `ensure_jitcode_index` + `portal_red_regs_at` lookup.  A
@@ -17031,8 +17047,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // (`pyjitpl.py`) still pushes its MIFrame: parameter count is not an
     // admission test. A body neither `try_multiframe` nor `strict_seed`
     // accepts residualizes at the `!seeded_inline` decline below (`Ok(None)`),
-    // which records a residual call instead of stamping the caller key into
-    // `FBW_DECLINED_KEYS`.
+    // which records a residual call.
 
     // A self-recursive callee unrolls until its own frame count reaches
     // `max_unroll_recursion`, then routes to the direct `CALL_ASSEMBLER` arm
@@ -19239,10 +19254,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // did-not-inline answer, which every caller follows to the ordinary
     // residual call.  It must not be `Err`: that is
     // `LoopBearingCalleeInlineUnsupported`, which `trace.rs` maps to
-    // `TraceAction::Abort`, discarding the whole enclosing loop trace.  And
-    // because the arm does not call `fbw_decline`, the same static, callee-shaped
-    // precondition failed identically on every retrace, so the loop kept
-    // re-tracing and re-aborting instead of settling.
+    // `TraceAction::Abort`, discarding the whole enclosing loop trace.  The same
+    // static, callee-shaped precondition then fails identically on every
+    // retrace, so the loop keeps re-tracing and re-aborting.
     //
     // Both paths decline the callee locally here. Upstream never has this state:
     // `pyjitpl.py` `do_residual_or_indirect_call` residualizes the callee it

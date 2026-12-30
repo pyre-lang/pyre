@@ -3661,7 +3661,7 @@ pub unsafe fn w_list_temporarily_as_objects(obj: PyObjectRef) -> PyObjectRef {
 }
 
 /// `W_ListObject.getslice` → `strategy.getslice`, run with the list's guard
-/// already held, or with `gil_ready` still unpublished.
+/// already held, or with `gil_disabled` still unpublished.
 ///
 /// `EmptyListStrategy.getslice` / `SizeListStrategy.getslice` return
 /// `make_empty_list`. `BaseRangeListStrategy.getslice` materialises, then
@@ -5039,8 +5039,8 @@ macro_rules! getitems_unroll_loop {
 /// after wrapping them. The JIT will fully unroll this function."
 ///
 /// `length` is the length the caller read. A trace wraps every item, the
-/// interpreter reuses the wrapper of an equal neighbour. While `gil_disabled` is 0 no other mutator
-/// can run and the items are read without the list lock.
+/// interpreter reuses the wrapper of an equal neighbour. While `gil_disabled`
+/// is 0 no other mutator can run and the items are read without the list lock.
 ///
 /// Null is a refused allocation, left pending, or a list another thread
 /// shortened after `length` was read.
@@ -5340,7 +5340,7 @@ pub unsafe fn w_list_iter_item(obj: PyObjectRef, index: i64) -> PyObjectRef {
 /// Opaque: acquire, copy, and release finish inside this call, matching
 /// `list_iter_getitem_locked`. The BINARY_SLICE descent walks
 /// [`ll_listslice_inner`] while `gil_disabled` is still unpublished and
-/// residualizes this wrapper once threads exist.
+/// residualizes this wrapper without the GIL.
 #[majit_macros::dont_look_inside]
 pub unsafe fn ll_listslice(obj: PyObjectRef, start: usize, stop: usize) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
@@ -8144,7 +8144,7 @@ pub unsafe fn w_list_object_items_ptr_len(obj: PyObjectRef) -> Option<(*const Py
     }
 }
 
-/// [`w_list_insert`] once threads exist: the list's guard covers the whole
+/// [`w_list_insert`] without the GIL: the list's guard covers the whole
 /// operation, so that no other thread replaces or frees the storage it uses.
 ///
 /// # Safety
@@ -9395,7 +9395,8 @@ pub unsafe fn w_list_switch_to_strategy_for(obj: PyObjectRef, value: PyObjectRef
     crate::gc_roots::shadow_stack_get(root_base)
 }
 
-/// [`w_list_reverse`] once threads exist, as [`w_list_insert_locked`].
+/// `rlist.py ll_reverse`: `@jit.look_inside_iff(lambda l: jit.isvirtual(l) and jit.isconstant(l.ll_length()))`.
+/// [`w_list_reverse`] without the GIL, as [`w_list_insert_locked`].
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`.

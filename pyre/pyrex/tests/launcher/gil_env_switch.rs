@@ -535,6 +535,77 @@ print(results == [work(i) for i in range(4)])
     );
 }
 
+/// The loop is compiled before the first thread starts, so it has to stop
+/// running the append body without the list lock when the threads appear.
+#[test]
+fn pyre_gil_zero_compiled_list_append_and_pop_keep_every_item() {
+    let source = r#"
+import threading
+
+shared = [0] * 8
+
+def work(n):
+    for i in range(n):
+        shared.append(i)
+        shared.pop()
+
+work(5000)
+for _ in range(15):
+    threads = [threading.Thread(target=work, args=(40000,)) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+print(len(shared))
+"#;
+    assert_eq!(
+        stdout_of_source_timeout(
+            "gil_env_switch_list_append_pop.py",
+            source,
+            &[("PYRE_GIL", "0")],
+            120,
+        ),
+        "8"
+    );
+}
+
+/// Adding an attribute takes the lock of the class. A trace that is given up
+/// inside that helper must not leave the lock taken.
+#[test]
+fn pyre_gil_zero_tracing_an_attribute_store_releases_the_class_lock() {
+    let source = r#"
+import threading
+
+class Point:
+    def __init__(self, i):
+        self.x = i
+        self.y = i if i % 11 else str(i)
+
+done = []
+
+def work():
+    for i in range(20000):
+        Point(i)
+    done.append(1)
+
+threads = [threading.Thread(target=work) for _ in range(2)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(len(done))
+"#;
+    assert_eq!(
+        stdout_of_source_timeout(
+            "gil_env_switch_attribute_store.py",
+            source,
+            &[("PYRE_GIL", "0")],
+            60,
+        ),
+        "2"
+    );
+}
+
 /// Each thread traces and compiles a loop of its own at the same time.
 #[test]
 fn pyre_gil_zero_threads_compile_different_loops() {

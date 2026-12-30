@@ -2861,6 +2861,49 @@ pub fn is_rerunnable_bookkeeping_residual(addr: usize) -> bool {
     addrs.contains(&(addr as i64))
 }
 
+/// True when `addr` is an object-lock acquire ([`pyre_object::objlock`]).
+///
+/// It returns with the lock held, and only the code that follows it in the
+/// caller releases the lock. That includes the helpers around the acquire that
+/// hand its word or guard on: one of them is a residual call of its own when
+/// the policy does not look inside it (`instance_lock` has a loop). Matches the
+/// registered fnaddr for the same address-stability reason as
+/// [`is_list_write_barrier`].
+pub fn is_object_lock_acquire_residual(addr: usize) -> bool {
+    use std::sync::OnceLock;
+    /// Named otherwise than `*_lock_acquire`, and return with the lock held.
+    const OBJECT_LOCK_HOLDERS: &[&str] = &[
+        "class_stripe_acquire",
+        "lock_class_stripe",
+        "instance_lock",
+        "code_cache_lock",
+        "function_attr_lock",
+        "action_flag_lock",
+        "bytesio_lock",
+        "w_list_lock",
+        "w_set_lock",
+        "w_cell_lock",
+        "w_descr_dict_lock",
+        "w_exception_dict_lock",
+        "w_identity_dict_lock",
+    ];
+    static ACQUIRE_ADDRS: OnceLock<Vec<i64>> = OnceLock::new();
+    let addrs = ACQUIRE_ADDRS.get_or_init(|| {
+        jit_trace_fnaddr_rows()
+            .iter()
+            .filter(|(path, _)| {
+                path.ends_with("_lock_acquire")
+                    || path
+                        .rsplit("::")
+                        .next()
+                        .is_some_and(|name| OBJECT_LOCK_HOLDERS.contains(&name))
+            })
+            .map(|(_, fnaddr)| *fnaddr)
+            .collect()
+    });
+    addrs.contains(&(addr as i64))
+}
+
 /// True when `addr` names a root-bracket helper a rewound descent may re-run.
 ///
 /// The bracket reads the shadow stack and pushes to it; neither is a value any
@@ -12195,6 +12238,37 @@ mod tests {
             Some(occupied_published_addr(path, fallback)),
             "missing {path}"
         );
+    }
+
+    #[test]
+    fn is_object_lock_acquire_residual_matches_the_registered_acquires() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        for path in [
+            "pyre_object::listobject::w_list_lock",
+            "pyre_object::listobject::w_list_lock_acquire",
+            "pyre_object::setobject::w_set_lock",
+            "pyre_object::setobject::w_set_lock_acquire",
+            "pyre_object::nestedscope::w_cell_lock_acquire",
+            "pyre_object::function::w_descr_dict_lock_acquire",
+            "pyre_object::interp_exceptions::w_exception_dict_lock_acquire",
+            "pyre_object::interp_itertools::w_count_lock_acquire",
+            "pyre_object::typeobject::w_type_subclasses_lock_acquire",
+            "pyre_interpreter::executioncontext::action_flag_lock_acquire",
+            "pyre_interpreter::function::function_attr_lock_acquire",
+            "pyre_interpreter::module::__pypy__::interp_identitydict::w_identity_dict_lock_acquire",
+            "pyre_interpreter::module::_collections::w_deque_lock_acquire",
+            "pyre_interpreter::module::_io::interp_bytesio::bytesio_lock_acquire",
+            "pyre_interpreter::objspace::std::mapdict::class_stripe_acquire",
+        ] {
+            assert!(
+                is_object_lock_acquire_residual(bindings[path] as usize),
+                "{path} is registered but not matched"
+            );
+        }
+        assert!(!is_object_lock_acquire_residual(
+            bindings["pyre_object::listobject::w_list_lock_release"] as usize
+        ));
+        assert!(!is_object_lock_acquire_residual(0));
     }
 
     /// The exemption is keyed on the registered path, so a rename or a typo in

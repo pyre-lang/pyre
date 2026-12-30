@@ -3243,7 +3243,7 @@ fn string_index_type_error(index: PyObjectRef) -> PyError {
     PyError::type_error(format!("string indices must be integers, not '{tp}'"))
 }
 
-/// The slice arm of `W_ListObject.descr_getitem` once threads exist. The
+/// The slice arm of `W_ListObject.descr_getitem` without the GIL. The
 /// guard covers the length read, `W_SliceObject.adjust_indices` and the copy:
 /// waiting for the lock can let another thread shrink the list.
 ///
@@ -6374,9 +6374,9 @@ pub unsafe fn setitem_list_slice(
     } else {
         pyre_object::with_roots!(obj, value => setslice_sequence(value))?
     };
-    // As in `getitem_list`: once threads exist, one call locks, reads the
-    // length, stores, and releases.
-    if pyre_object::gil_ready::gil_ready_word() != 0 {
+    // As in `getitem_list`: without the GIL one call locks, reads the length,
+    // stores, and releases.
+    if pyre_object::gil_ready::gil_disabled_word() != 0 {
         return setslice_locked(obj, whole, start, stop, step, w_other);
     }
     if whole {
@@ -6403,7 +6403,7 @@ unsafe fn setslice_whole(obj: PyObjectRef, w_other: PyObjectRef) -> Result<(), P
     Ok(())
 }
 
-/// The slice arm of `W_ListObject.descr_setitem` once threads exist, as
+/// The slice arm of `W_ListObject.descr_setitem` without the GIL, as
 /// [`getslice_locked`]. The guards cover both lists: the source can be a list
 /// other threads change too. `whole` is the `l[:] = l2` case.
 ///
@@ -6438,7 +6438,7 @@ pub(crate) unsafe fn setslice_locked(
     )
 }
 
-/// The slice arm of `W_ListObject.descr_delitem` once threads exist, as
+/// The slice arm of `W_ListObject.descr_delitem` without the GIL, as
 /// [`getslice_locked`].
 ///
 /// # Safety
@@ -28656,7 +28656,7 @@ pub(crate) fn list_descr_delitem(obj: PyObjectRef, index: PyObjectRef) -> Result
                 obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
                 unpacked
             };
-            if pyre_object::gil_ready::gil_ready_word() != 0 {
+            if pyre_object::gil_ready::gil_disabled_word() != 0 {
                 deleteslice_locked(obj, raw_start, raw_stop, step);
             } else {
                 let len = w_list_len(obj) as i64;

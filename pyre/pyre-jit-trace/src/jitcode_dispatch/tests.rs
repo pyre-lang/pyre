@@ -3552,8 +3552,9 @@ fn helper_resume_recursive_components_memoise_every_member() {
     }
 }
 
-/// `graphanalyze.py` `DependencyTracker`: the graphs of a cycle share the join
-/// of their results, and the recursive call itself contributes nothing.
+/// A member of a cycle has the effects of the graphs it reaches
+/// (`graphanalyze.py` `DependencyTracker`), and the recursive call itself
+/// contributes nothing.
 #[test]
 fn a_recursive_component_has_an_effect_only_when_a_member_has_one() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -3620,13 +3621,38 @@ fn a_recursive_component_has_an_effect_only_when_a_member_has_one() {
                 assert_eq!(summary.blocker_after_effect, None);
             }
             for (_, payload) in &nodes {
-                assert_eq!(
-                    super::inline_call::descent_summary_for_payload(payload, None),
-                    summary
-                );
+                let member = super::inline_call::descent_summary_for_payload(payload, None);
+                assert_eq!(member.may_execute_effect, effect);
+                assert_eq!(member.blocker_effect_free, summary.blocker_effect_free);
+                assert_eq!(member.blocker_after_effect, summary.blocker_after_effect);
+                assert!(!member.body_not_walked && !member.provisional);
             }
         }
     }
+
+    // if i0: effect; return
+    // if i0: blocker; return
+    // recursive call; return
+    // No run executes the effect and then reaches the blocker.
+    let payload = Arc::new(body(void_return(), Vec::new(), None));
+    let index = crate::state::install_codeless_jitcode(payload.clone()) as usize;
+    let arm = |code: &mut Vec<u8>, op: Vec<u8>| {
+        let next = code.len() + goto_if_not(0, 0).len() + op.len() + void_return().len();
+        code.extend(goto_if_not(0, next));
+        code.extend(op);
+        code.extend(void_return());
+    };
+    let mut code = Vec::new();
+    arm(&mut code, residual_call_with_funcbox(1));
+    arm(&mut code, residual_call_with_funcbox(2));
+    code.extend(inline_call_with_descr(0));
+    code.extend(void_return());
+    unsafe { payload.replace_with(body(code, vec![real, symbolic], Some((index, index)))) };
+    let summary = super::inline_call::descent_summary_for_payload(&payload, None);
+    assert!(summary.may_execute_effect);
+    assert_eq!(summary.blocker_effect_free, Some(symbolic));
+    assert_eq!(summary.blocker_after_effect, None);
+    assert!(!summary.body_not_walked && !summary.provisional);
 }
 
 /// The handler of a recursive call writes to the heap and then reaches a
