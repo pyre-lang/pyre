@@ -7985,7 +7985,7 @@ impl Bookkeeper {
     /// `basedef` is wired. `assign_inheritance_ids` does not:
     /// `run_two_phase_prepass` numbers classdefs after phase A and
     /// before phase B, `CallRegistry::ensure_session` numbers the
-    /// session prefix, and `RPythonTyper::convert_helper_exception_links`
+    /// session prefix, and `RPythonTyper::convert_helper_links`
     /// numbers again after `finish_exceptiondata` and before
     /// `_convert_link`. `getclassrepr` stays demand-driven
     /// (`rclass::getclassrepr`) and must follow those ids before

@@ -175,11 +175,10 @@ fn record_abort_markers(ssarepr: &crate::flatten::SSARepr, path: &crate::parse::
     }
 }
 
-/// The `remove_obvious_noops` step of `warmspot.py prejit_optimizations` /
-/// `all.py backend_optimizations`. Runs per graph on Spine B's input because
-/// Spine A still reads the shared rtyped graph by op index; at cut-over it
-/// becomes one `backend_optimizations(graphs=…)` call with the remaining
-/// sub-passes (constfold, remove_asserts, merge_if_blocks) in upstream order.
+/// The `remove_obvious_noops` nested helper of `all.py backend_optimizations`.
+/// `prejit_backend_optimizations` already runs constfold, remove_asserts,
+/// merge_if_blocks and this cleanup on the candidate set. This function
+/// serves only a graph that is not in that set.
 fn prejit_remove_obvious_noops(
     graph: &crate::flowspace::model::FunctionGraph,
     translator: &crate::translator::translator::TranslationContext,
@@ -190,13 +189,9 @@ fn prejit_remove_obvious_noops(
     crate::translator::backendopt::removenoops::remove_duplicate_casts(graph, translator);
 }
 
-/// `config.translation.backendopt.inline_threshold` default
-/// (`translationoption.py DEFL_INLINE_THRESHOLD`).
-const DEFL_INLINE_THRESHOLD: f64 = 32.4;
-
 /// Point every `direct_call` of `graph` whose callee graph is a key of
-/// `replacement` at the graph it maps to. The funcobj keeps its name, type and
-/// attributes.
+/// `replacement` at the graph it maps to. Builds a new function pointer
+/// (`lltype.py _func.__setattr__` forbids mutating the existing object).
 fn retarget_direct_calls(
     graph: &crate::flowspace::model::FunctionGraph,
     replacement: &std::collections::HashMap<
@@ -205,41 +200,69 @@ fn retarget_direct_calls(
     >,
 ) {
     use crate::flowspace::model::{ConstValue, GraphKey, Hlvalue};
-    use crate::translator::rtyper::lltypesystem::lltype::{_ptr_obj, PtrObj};
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        _ptr_obj, PtrObj, functionptr_with_attrs,
+    };
 
     for block in graph.iterblocks() {
         for op in &mut block.borrow_mut().operations {
-            if op.opname == "direct_call"
-                && let Some(Hlvalue::Constant(c)) = op.args.first_mut()
-                && let ConstValue::LLPtr(ptr) = &mut c.value
-                && let PtrObj::Strong(_ptr_obj::Func(func)) = &mut ptr._obj0
-                && let Some(id) = func.graph
-                && let Some(target) = replacement.get(&GraphKey::from_usize(id))
-            {
-                func.set_graph(target);
+            if op.opname != "direct_call" {
+                continue;
             }
+            let Some(Hlvalue::Constant(c)) = op.args.first_mut() else {
+                continue;
+            };
+            let (TYPE, name, callable, attrs, target) = {
+                let ConstValue::LLPtr(ptr) = &c.value else {
+                    continue;
+                };
+                let PtrObj::Strong(_ptr_obj::Func(func)) = &ptr._obj0 else {
+                    continue;
+                };
+                let Some(id) = func.graph else {
+                    continue;
+                };
+                let Some(target) = replacement.get(&GraphKey::from_usize(id)) else {
+                    continue;
+                };
+                (
+                    func.TYPE.clone(),
+                    func._name.clone(),
+                    func._callable.clone(),
+                    func.attrs.clone(),
+                    target.clone(),
+                )
+            };
+            c.value = ConstValue::LLPtr(Box::new(functionptr_with_attrs(
+                TYPE,
+                &name,
+                Some(GraphKey::of(&target).as_usize()),
+                Some(target),
+                callable,
+                attrs,
+            )));
         }
     }
 }
 
-/// The inline step of `all.py backend_optimizations` as
-/// `warmspot.py WarmRunnerDesc.prejit_optimizations` runs it: one
-/// `auto_inline_graphs` over the whole set, at the default threshold.
+/// `warmspot.py WarmRunnerDesc.prejit_optimizations`:
+/// `backend_optimizations(self.translator, graphs=graphs, …)`.
 ///
 /// `copies` pairs each shared rtyped graph with the private copy that is
 /// optimized; `own` holds the graphs nothing else reads, optimized in place.
-/// Calls between members meet on the copies while inlining runs. The calls it
-/// leaves name the shared graphs again, the identity every later lookup uses.
-fn prejit_inline_graphs(
+/// Calls between members meet on the copies while the pipeline runs. The
+/// calls it leaves name the shared graphs again, the identity every later
+/// lookup uses.
+fn prejit_backend_optimizations(
     copies: &[(
         crate::flowspace::model::GraphRef,
         crate::flowspace::model::GraphRef,
     )],
     own: &[crate::flowspace::model::GraphRef],
-    translator: &crate::translator::translator::TranslationContext,
-) -> Result<usize, crate::translator::backendopt::inline::CannotInline> {
+    translator: std::rc::Rc<crate::translator::translator::TranslationContext>,
+) -> Result<(), crate::translator::tool::taskengine::TaskError> {
+    use crate::config::config::OptionValue;
     use crate::flowspace::model::GraphKey;
-    use crate::translator::backendopt::inline::{auto_inline_graphs, inlining_heuristic};
 
     let graphs: Vec<_> = copies
         .iter()
@@ -256,23 +279,31 @@ fn prejit_inline_graphs(
         .map(|(shared, copy)| (GraphKey::of(copy), shared.clone()))
         .collect();
     for graph in &graphs {
-        prejit_remove_obvious_noops(&graph.borrow(), translator);
-    }
-    for graph in &graphs {
         retarget_direct_calls(&graph.borrow(), &to_copy);
     }
-    let count = auto_inline_graphs(
+    crate::translator::backendopt::all::backend_optimizations(
         translator,
-        &graphs,
-        DEFL_INLINE_THRESHOLD,
-        inlining_heuristic,
-        None,
+        Some(graphs.clone()),
         false,
+        false,
+        vec![
+            ("merge_if_blocks".to_string(), OptionValue::Bool(true)),
+            ("constfold".to_string(), OptionValue::Bool(true)),
+            ("remove_asserts".to_string(), OptionValue::Bool(true)),
+            ("really_remove_asserts".to_string(), OptionValue::Bool(true)),
+            (
+                "replace_we_are_jitted".to_string(),
+                OptionValue::Bool(false),
+            ),
+            // `remove_mallocs` (`backendopt/malloc.rs`) is not ported and returns an error.
+            ("mallocs".to_string(), OptionValue::Bool(false)),
+        ],
+        None,
     )?;
     for graph in &graphs {
         retarget_direct_calls(&graph.borrow(), &to_shared);
     }
-    Ok(count)
+    Ok(())
 }
 
 /// Skip-arm type publish: `rtyper.py specialize` runs
@@ -826,7 +857,7 @@ impl CodeWriter {
         // `Exception`, and before struct layouts. `getuniqueclassdef`
         // wires `basedef` here. `assign_inheritance_ids` runs later, in
         // `run_two_phase_prepass`'s inheritance-id barrier (after phase A,
-        // before phase B) and in `RPythonTyper::convert_helper_exception_links`
+        // before phase B) and in `RPythonTyper::convert_helper_links`
         // after `finish_exceptiondata` and before `_convert_link`.
         // `getclassrepr` (`rclass::getclassrepr`) is demand-driven and
         // must follow those ids before `exception_class_llexitcase`.
@@ -2297,14 +2328,10 @@ impl CodeWriter {
         rtyper
             .call_all_setups()
             .expect("a repr of a specialized graph has a setup");
-        let count = prejit_inline_graphs(&copies, &helpers, &annotator.translator)
-            .unwrap_or_else(|e| panic!("CannotInline: {}", e.0));
+        prejit_backend_optimizations(&copies, &helpers, annotator.translator.clone())
+            .unwrap_or_else(|e| panic!("{}", e.message));
         if std::env::var_os("MAJIT_RTYPER_VERBOSE").is_some_and(|v| v == "1") {
-            eprintln!(
-                "[PREJIT] graphs={} helpers={} inlined={count}",
-                copies.len(),
-                helpers.len()
-            );
+            eprintln!("[PREJIT] graphs={} helpers={}", copies.len(), helpers.len());
         }
         callcontrol.grab_bound_entry_jitcodes(&paths);
         registry.two_phase().prejit_graphs = paths
@@ -5044,7 +5071,7 @@ mod skip_arm_tdc_order_tests {
 
 #[cfg(test)]
 mod opname_spine_prejit_tests {
-    use super::{prejit_inline_graphs, prejit_remove_obvious_noops};
+    use super::{prejit_backend_optimizations, prejit_remove_obvious_noops};
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::codewriter::call::CallControl;
     use crate::codewriter::codewriter::CodeWriter;
@@ -5060,7 +5087,7 @@ mod opname_spine_prejit_tests {
     use crate::parse::CallPath;
     use crate::test_support::rtyping::initialized_rtyper;
     use crate::translator::rtyper::lltypesystem::lltype::{
-        _ptr, _ptr_obj, FuncType, GCREF, LowLevelType, Ptr, PtrTarget, functionptr,
+        _ptr, _ptr_obj, FuncType, GCREF, LowLevelType, Ptr, PtrObj, PtrTarget, functionptr,
         functionptr_for_graph_with_type,
     };
     use crate::translator::rtyper::lltypesystem::rbuilder::{
@@ -5156,14 +5183,29 @@ mod opname_spine_prejit_tests {
         start.borrow_mut().operations.splice(0..0, prefix);
     }
 
-    /// `prejit_inline_graphs` over `graphs`; the optimized copy of the last.
+    /// Annotator whose translator has an rtyper with exception data.
+    /// `remove_asserts` (`removeassert.py`) reads `translator.rtyper()`,
+    /// `translator.annotator()` and `rtyper.exceptiondata()`.
+    fn prejit_ann() -> Rc<RPythonAnnotator> {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        crate::annotator::exception::standard_exception_classdefs(&ann.bookkeeper)
+            .expect("standard exceptions");
+        crate::translator::rtyper::normalizecalls::assign_inheritance_ids(&ann);
+        let translator = Rc::clone(&ann.translator);
+        translator.set_annotator(Rc::downgrade(&ann));
+        translator
+            .buildrtyper()
+            .finish_exceptiondata()
+            .expect("finish_exceptiondata");
+        ann
+    }
+
+    /// `prejit_backend_optimizations` over `graphs`; the optimized copy of the last.
     fn prejit_last(
         graphs: &[&crate::flowspace::model::GraphRef],
         ann: &RPythonAnnotator,
-    ) -> Result<
-        crate::flowspace::model::GraphRef,
-        crate::translator::backendopt::inline::CannotInline,
-    > {
+    ) -> Result<crate::flowspace::model::GraphRef, crate::translator::tool::taskengine::TaskError>
+    {
         let copies: Vec<_> = graphs
             .iter()
             .map(|&graph| {
@@ -5176,8 +5218,32 @@ mod opname_spine_prejit_tests {
                 (graph.clone(), Rc::new(std::cell::RefCell::new(copy)))
             })
             .collect();
-        prejit_inline_graphs(&copies, &[], &ann.translator)?;
+        prejit_backend_optimizations(&copies, &[], ann.translator.clone())?;
         Ok(copies.last().unwrap().1.clone())
+    }
+
+    fn clone_first_direct_call_funcptr(
+        graph: &crate::flowspace::model::GraphRef,
+    ) -> crate::translator::rtyper::lltypesystem::lltype::_ptr {
+        let g = graph.borrow();
+        for block in g.iterblocks() {
+            for op in &block.borrow().operations {
+                if op.opname == "direct_call"
+                    && let Some(Hlvalue::Constant(c)) = op.args.first()
+                    && let ConstValue::LLPtr(ptr) = &c.value
+                {
+                    return (**ptr).clone();
+                }
+            }
+        }
+        panic!("no direct_call function pointer");
+    }
+
+    fn funcptr_graph_id(ptr: &_ptr) -> Option<usize> {
+        match &ptr._obj0 {
+            PtrObj::Strong(_ptr_obj::Func(func)) => func.graph,
+            other => panic!("expected Func, got {other:?}"),
+        }
     }
 
     fn called_graphs(
@@ -5196,7 +5262,7 @@ mod opname_spine_prejit_tests {
 
     #[test]
     fn prejit_inlines_nested_members_and_leaves_shared_graphs_alone() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
+        let ann = prejit_ann();
         let leaf = marked_int_graph("marked_leaf", true);
         let wrapper = marked_int_graph("marked_wrapper", true);
         let outside = marked_int_graph("outside", false);
@@ -5217,7 +5283,7 @@ mod opname_spine_prejit_tests {
 
     #[test]
     fn prejit_inlines_below_the_threshold_and_names_shared_graphs_after() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
+        let ann = prejit_ann();
         let blocked = marked_int_graph("blocked", true);
         blocked.borrow_mut().func.as_mut().unwrap()._dont_inline_ = true;
         let builtin = marked_int_graph("builtin", true);
@@ -5237,11 +5303,37 @@ mod opname_spine_prejit_tests {
     }
 
     #[test]
+    fn prejit_retarget_does_not_mutate_cloned_functionptr() {
+        use crate::flowspace::model::GraphKey;
+
+        let ann = prejit_ann();
+        let tiny = marked_int_graph("tiny", false);
+        let caller = marked_int_graph("caller", false);
+        replace_int_body_with_calls(&caller, std::slice::from_ref(&tiny));
+        let copies: Vec<_> = [&tiny, &caller]
+            .iter()
+            .map(|&graph| {
+                let copy = crate::flowspace::model::copygraph(
+                    &graph.borrow(),
+                    false,
+                    &std::collections::HashMap::new(),
+                    false,
+                );
+                (graph.clone(), Rc::new(std::cell::RefCell::new(copy)))
+            })
+            .collect();
+        let cloned = clone_first_direct_call_funcptr(&copies[1].1);
+        let original_id = GraphKey::of(&tiny).as_usize();
+        prejit_backend_optimizations(&copies, &[], ann.translator.clone()).unwrap();
+        assert_eq!(funcptr_graph_id(&cloned), Some(original_id));
+    }
+
+    #[test]
     fn prejit_recursive_marked_graphs_remain_calls() {
         use crate::flowspace::model::AlwaysInline;
         for mutual in [false, true] {
             for mark in [AlwaysInline::Try, AlwaysInline::True] {
-                let ann = RPythonAnnotator::new(None, None, None, false);
+                let ann = prejit_ann();
                 let a = marked_int_graph("a", true);
                 let b = marked_int_graph("b", true);
                 for graph in [&a, &b] {
@@ -5254,7 +5346,13 @@ mod opname_spine_prejit_tests {
                 let result = prejit_last(&[&a, &b, &caller], &ann);
                 match mark {
                     AlwaysInline::True => {
-                        assert!(result.unwrap_err().0.contains("_always_inline_=True"));
+                        let err = result.unwrap_err();
+                        assert!(err.message.starts_with("CannotInline"), "{}", err.message);
+                        assert!(
+                            err.message.contains("_always_inline_=True"),
+                            "{}",
+                            err.message
+                        );
                     }
                     _ => assert_eq!(graph_opnames(&result.unwrap().borrow()), ["direct_call"]),
                 }
@@ -5303,7 +5401,7 @@ mod opname_spine_prejit_tests {
     #[test]
     fn prejit_keeps_a_handled_call_only_of_a_graph_that_raises() {
         for (handled, raises) in [(false, false), (true, false), (true, true)] {
-            let ann = RPythonAnnotator::new(None, None, None, false);
+            let ann = prejit_ann();
             let outside = marked_int_graph("outside", false);
             let callee = marked_int_graph("callee", false);
             replace_int_body_with_calls(&callee, std::slice::from_ref(&outside));
@@ -7412,7 +7510,7 @@ mod opname_spine_prejit_tests {
                     &subject_paths,
                 )
             };
-            let ann = RPythonAnnotator::new(None, None, None, false);
+            let ann = prejit_ann();
             let reason = defer(&callee);
             if reason.is_some() && hint.is_strict() {
                 // The wrapper is an `_always_inline_ = True` callee too.
