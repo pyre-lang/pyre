@@ -103,4 +103,44 @@ def union(items):
 
 for items in (b"ab", bytearray(b"ab")):
     assert union(items) == {1, 2, 97, 98}
+
+
+# A tuple of five items or more is not appended item by item: an empty list
+# takes the storage kind of all its items at once.  The reserved slots, and the
+# storage kind after an append of another type, have to stay the same.
+def slots(items):
+    if not hasattr(items, "__sizeof__"):  # PyPy lists have no such method
+        return None
+    return (items.__sizeof__() - [].__sizeof__()) // tuple.__itemsize__
+
+
+def fill(source, times):
+    for _ in range(times):
+        made = list(source)
+        added = []
+        added += source
+        cleared = [1, 2, 3]
+        cleared.clear()
+        cleared.extend(source)
+        behind = [None]
+        behind += source
+    return made, added, cleared, behind
+
+
+for n in (4, 5, 6, 7, 101):
+    for source in (
+        tuple(range(n)),
+        tuple(i + 0.5 for i in range(n)),
+        tuple(str(i) for i in range(n)),
+        tuple(b"%d" % i for i in range(n)),
+        tuple((i,) for i in range(n)),
+        tuple(range(n - 1)) + ("last",),
+    ):
+        made, added, cleared, behind = fill(source, 3000)
+        print(n, [slots(x) for x in (made, added, cleared, behind)])
+        for items in (made, added, cleared, behind[1:]):
+            assert tuple(items) == source, (n, items)
+            assert all(a is b for a, b in zip(items, source) if type(a) is tuple)
+            items.append(None)
+            assert tuple(items) == source + (None,), (n, items)
 print("OK")

@@ -1329,7 +1329,14 @@ unsafe fn install_storage(
     // The new array's own remembered-set edge, for the strategy just stored.
     list_write_barrier(crate::gc_roots::shadow_stack_get(root_base));
     let old = crate::gc_roots::shadow_stack_get(root_base + 2) as *mut ItemsBlock;
-    match old_strategy {
+    dealloc_storage(old_strategy, old);
+}
+
+/// Free the storage of a `strategy` list when the collector does not own it.
+/// The state a strategy keeps in the slot (`Size` and the ranges) may be
+/// shared with another list and is left alone.
+unsafe fn dealloc_storage(strategy: ListStrategy, block: *mut ItemsBlock) {
+    match strategy {
         ListStrategy::Empty
         | ListStrategy::Size
         | ListStrategy::SimpleRange
@@ -1338,10 +1345,10 @@ unsafe fn install_storage(
         | ListStrategy::IntOrFloat
         | ListStrategy::Float
         | ListStrategy::CPy => {
-            crate::object_array::dealloc_typed_items_block(old as *mut TypedItemsBlock);
+            crate::object_array::dealloc_typed_items_block(block as *mut TypedItemsBlock);
         }
         ListStrategy::Object | ListStrategy::Bytes | ListStrategy::Ascii => {
-            dealloc_list_items_block(old);
+            dealloc_list_items_block(block);
         }
     }
 }
@@ -2576,7 +2583,9 @@ pub fn w_list_new_object(items: Vec<PyObjectRef>) -> PyObjectRef {
     w_list_new_with_strategy(items, ListStrategy::Object)
 }
 
-/// Construct an empty list. Residualized so the `Vec::new()` backing-store
+/// Construct an empty list with the Object strategy, for an interpreter-level
+/// list whose items keep their identity. A list that Python code sees is
+/// [`w_list_make_empty`]. Residualized so the `Vec::new()` backing-store
 /// construction stays inside the opaque call rather than surfacing as a
 /// separate residual funcptr at the caller's trace/blackhole level.
 #[majit_macros::dont_look_inside]
@@ -9106,6 +9115,54 @@ pub unsafe fn w_list_sizehint(obj: PyObjectRef) -> Option<i64> {
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`; every element of `items` live.
 pub unsafe fn w_list_init_items(obj: PyObjectRef, items: Vec<PyObjectRef>) {
+    init_items(obj, items, None);
+}
+
+/// `EmptyListStrategy._extend_from_iterable` for a tuple:
+/// `w_list.__init__(space, w_iterable.getitems_copy())`.
+///
+/// Returns false, with the list unchanged, when its strategy is neither Empty
+/// nor Size. A refused allocation leaves its MemoryError pending.
+///
+/// [3.15-spec] `list_extend_fast` reserves through `list_preallocate_exact` or
+/// `list_resize`, which is what `list.__sizeof__` reports. `__init__` installs
+/// exactly the tuple's length.
+///
+/// # Safety
+/// `obj` must be a live `W_ListObject` and `w_tuple` a live tuple of any of
+/// the four variants.
+pub unsafe fn w_list_try_extend_empty_from_tuple(obj: PyObjectRef, w_tuple: PyObjectRef) -> bool {
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[obj, w_tuple]);
+    let extra = crate::tupleobject::w_tuple_len(crate::gc_roots::shadow_stack_get(base + 1));
+    let target = {
+        let _list_guard = w_list_lock(crate::gc_roots::shadow_stack_get(base));
+        let obj = crate::gc_roots::shadow_stack_get(base);
+        if !list_strategy_is_empty_or_size(obj) {
+            return false;
+        }
+        reserve_for_extend_target(&*(obj as *const W_ListObject), extra)
+    };
+    let items =
+        crate::tupleobject::w_tuple_items_copy_as_vec(crate::gc_roots::shadow_stack_get(base + 1));
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return true;
+    }
+    init_items(
+        crate::gc_roots::shadow_stack_get(base),
+        items,
+        Some(target.unwrap_or(extra)),
+    )
+}
+
+/// [`w_list_init_items`]; `empty_target` is the slot count the storage gets
+/// when the list is still an empty one, for a caller that extends it. Returns
+/// false, with the list unchanged, when that caller's list has items by now.
+unsafe fn init_items(
+    obj: PyObjectRef,
+    items: Vec<PyObjectRef>,
+    empty_target: Option<usize>,
+) -> bool {
     // Build the replacement storage before touching the list: the allocations
     // below can collect, and `items` is only reachable through the caller's
     // roots until the install.
@@ -9119,12 +9176,19 @@ pub unsafe fn w_list_init_items(obj: PyObjectRef, items: Vec<PyObjectRef>) {
         alloc_list_items_block_gc(&items)
     };
     if crate::gc_hook::gc_alloc_failed_pending() && list_w.is_null() {
-        return;
+        return true;
     }
     let strategy = get_strategy_from_list_object(list_w);
-    let block = init_from_list_w(strategy, list_w);
+    let mut block = init_from_list_w(strategy, list_w);
     if crate::gc_hook::gc_alloc_failed_pending() {
-        return;
+        return true;
+    }
+    if let Some(target) = empty_target.filter(|&target| target > length) {
+        block = grow_unowned_storage(strategy, block, length, target);
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            dealloc_storage(strategy, block);
+            return true;
+        }
     }
     // `w_list_clear` is the twin destructive re-installation and holds the
     // stripe lock across its `install_storage`; a concurrent reader must not
@@ -9140,6 +9204,13 @@ pub unsafe fn w_list_init_items(obj: PyObjectRef, items: Vec<PyObjectRef>) {
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let _list_guard = w_list_lock(obj);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    if empty_target.is_some() && !list_strategy_is_empty_or_size(obj) {
+        dealloc_storage(
+            strategy,
+            crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock,
+        );
+        return false;
+    }
     let cpy_storage = detach_cpy_storage(obj);
     let list = &mut *(obj as *mut W_ListObject);
     // [3.15-spec] `list___init___impl`: `ob_item != NULL` is `list_clear`
@@ -9155,6 +9226,60 @@ pub unsafe fn w_list_init_items(obj: PyObjectRef, items: Vec<PyObjectRef>) {
         strategy,
     );
     release_cpy_storage(cpy_storage);
+    true
+}
+
+/// `rlist.py _ll_list_resize_hint_really` for a storage no list holds yet:
+/// `target` slots, of which the first `length` are items. Returns the block it
+/// got when the machine cannot meet the allocation.
+unsafe fn grow_unowned_storage(
+    strategy: ListStrategy,
+    block: *mut ItemsBlock,
+    length: usize,
+    target: usize,
+) -> *mut ItemsBlock {
+    let mut old = block as PyObjectRef;
+    // The typed growths free an `old` the collector does not own; the array of
+    // references is freed below.
+    let grown = crate::with_roots!(old => match strategy {
+        ListStrategy::Integer | ListStrategy::IntOrFloat => {
+            crate::object_array::try_grow_int_items_block(
+                old as *mut TypedItemsBlock,
+                target,
+                length,
+            )
+            .map(|grown| grown as *mut ItemsBlock)
+        }
+        ListStrategy::Float => crate::object_array::try_grow_float_items_block(
+            old as *mut TypedItemsBlock,
+            target,
+            length,
+        )
+        .map(|grown| grown as *mut ItemsBlock),
+        ListStrategy::Object | ListStrategy::Bytes | ListStrategy::Ascii => {
+            crate::object_array::try_grow_list_items_block_gc(
+                old as *mut ItemsBlock,
+                target,
+                length,
+            )
+        }
+        ListStrategy::Empty
+        | ListStrategy::Size
+        | ListStrategy::SimpleRange
+        | ListStrategy::Range
+        | ListStrategy::CPy => unreachable!("strategy without a backing array"),
+    });
+    let Some(grown) = grown else {
+        return old as *mut ItemsBlock;
+    };
+    let mut grown = grown as PyObjectRef;
+    if matches!(
+        strategy,
+        ListStrategy::Object | ListStrategy::Bytes | ListStrategy::Ascii
+    ) {
+        crate::with_roots!(old, grown => dealloc_list_items_block(old as *mut ItemsBlock));
+    }
+    grown as *mut ItemsBlock
 }
 
 /// listobject.py `W_ListObject.clear`.
@@ -12152,6 +12277,29 @@ mod tests {
     }
 
     #[test]
+    fn empty_list_extended_from_a_tuple_picks_the_strategy_of_all_items() {
+        let ints = || (0..7).map(w_int_new).collect::<Vec<_>>();
+        let mut mixed = ints();
+        mixed.push(crate::w_none());
+        unsafe {
+            for (items, strategy, capacity) in [
+                (ints(), ListStrategy::Integer, 8),
+                (mixed, ListStrategy::Object, 8),
+            ] {
+                let n = items.len();
+                let w_tuple = crate::w_tuple_new(items);
+                let list = w_list_new(Vec::new());
+                assert!(w_list_try_extend_empty_from_tuple(list, w_tuple));
+                assert_eq!(w_list_strategy(list), strategy);
+                assert_eq!(w_list_len(list), n);
+                assert_eq!(w_list_physical_size(list), Some(capacity));
+                assert!(!w_list_try_extend_empty_from_tuple(list, w_tuple));
+                assert_eq!(w_list_len(list), n);
+            }
+        }
+    }
+
+    #[test]
     fn test_empty_first_append_picks_typed_strategy() {
         // listobject.py EmptyListStrategy.append picks the typed strategy
         // matching the first item.
@@ -12611,6 +12759,20 @@ mod tests {
             PENDING.store(false, Ordering::SeqCst);
             unsafe {
                 assert!(w_list_mul(list, factor).is_null());
+            }
+            assert!(crate::gc_hook::gc_alloc_failed_pending());
+        }
+        // A refused growth returns the storage it was given.
+        for items in [
+            vec![w_int_new(1), w_int_new(2)],
+            vec![w_int_new(1), crate::w_none()],
+        ] {
+            PENDING.store(false, Ordering::SeqCst);
+            unsafe {
+                let list_w = alloc_list_items_block_gc(&items);
+                let strategy = get_strategy_from_list_object(list_w);
+                let block = init_from_list_w(strategy, list_w);
+                assert_eq!(grow_unowned_storage(strategy, block, 2, 1 << 61), block);
             }
             assert!(crate::gc_hook::gc_alloc_failed_pending());
         }

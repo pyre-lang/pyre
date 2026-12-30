@@ -9844,7 +9844,7 @@ mod tests {
         let module = pyre_object::module::w_module_new("import_cache_pkg_mod");
         let dict = unsafe { pyre_object::w_module_get_w_dict(module) };
         unsafe {
-            pyre_object::w_dict_setitem_str(dict, "__path__", pyre_object::w_list_new_empty())
+            pyre_object::w_dict_setitem_str(dict, "__path__", pyre_object::w_list_make_empty())
         };
         assert_eq!(module_is_package_no_callback(module), Some(true));
         unsafe { pyre_object::w_dict_setitem_str(dict, "__path__", pyre_object::w_none()) };

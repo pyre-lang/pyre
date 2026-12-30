@@ -32,7 +32,7 @@ fn arg_required(
 /// `binascii_a2b_base64_impl`). A dict value cannot be `PY_NULL`.
 fn omitted_kwarg() -> PyObjectRef {
     static CELL: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    CELL.get_or_init(pyre_object::listobject::w_list_new_empty)
+    CELL.get_or_init(pyre_object::listobject::w_list_make_empty)
 }
 
 fn is_omitted(w: PyObjectRef) -> bool {
