@@ -182,11 +182,11 @@ pub mod frame_locals_proxy {
 
     /// Empty list the proxy collectors append into.
     ///
-    /// `w_list_new_empty` stays inside this residual: `descr_init` records
-    /// the call, and `Vec::new` does not appear in that graph.
+    /// The list is made inside this residual, so `descr_init` records one
+    /// call for it.
     #[majit_macros::dont_look_inside_cannot_raise]
     fn proxy_list_new() -> PyObjectRef {
-        pyre_object::w_list_new_empty()
+        pyre_object::w_list_make_empty()
     }
 
     /// One `w_list_append` of `item` onto `list`, returning the list.

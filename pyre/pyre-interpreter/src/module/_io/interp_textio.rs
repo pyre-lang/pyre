@@ -352,7 +352,7 @@ impl Default for W_TextIOWrapper {
 /// `None` is omitted, `w_None` is universal). A dict value cannot be `PY_NULL`.
 fn omitted_newline() -> PyObjectRef {
     static CELL: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    CELL.get_or_init(pyre_object::listobject::w_list_new_empty)
+    CELL.get_or_init(pyre_object::listobject::w_list_make_empty)
 }
 
 fn newline_omitted(w: PyObjectRef) -> bool {

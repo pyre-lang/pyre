@@ -9354,7 +9354,7 @@ mod tests {
                 (w_bool_from(true), w_bool_from(false)),
                 (w_int_new(1), w_int_new(2)),
                 (long_a, long_b),
-                (w_list_new_empty(), w_list_new_empty()),
+                (w_list_make_empty(), w_list_make_empty()),
                 (w_dict_new(), w_dict_new()),
             ];
             for (i, (a, b)) in pairs.into_iter().enumerate() {

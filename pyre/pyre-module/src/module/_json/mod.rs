@@ -298,7 +298,7 @@ fn scanner_parse_object(
         .object_pairs_hook;
     let has_pairs_hook = !unsafe { pyre_object::is_none(pairs_hook) };
     let result = if has_pairs_hook {
-        pyre_object::w_list_new_empty()
+        pyre_object::w_list_make_empty()
     } else {
         pyre_object::w_dict_new()
     };
@@ -491,7 +491,7 @@ fn scanner_parse_array(
     for value in [self_obj, memo, doc] {
         let _ = gc_roots::pin_root(value);
     }
-    let result = pyre_object::w_list_new_empty();
+    let result = pyre_object::w_list_make_empty();
     let _ = gc_roots::pin_root(result);
     (char_index, byte_index) =
         skip_json_whitespace(gc_roots::shadow_stack_get(slot + 2), char_index, byte_index);

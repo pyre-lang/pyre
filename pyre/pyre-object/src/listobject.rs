@@ -2580,7 +2580,9 @@ pub fn w_list_new_object(items: Vec<PyObjectRef>) -> PyObjectRef {
     w_list_new_with_strategy(items, ListStrategy::Object)
 }
 
-/// Construct an empty list. Residualized so the `Vec::new()` backing-store
+/// Construct an empty list with the Object strategy, for an interpreter-level
+/// list whose items keep their identity. A list that Python code sees is
+/// [`w_list_make_empty`]. Residualized so the `Vec::new()` backing-store
 /// construction stays inside the opaque call rather than surfacing as a
 /// separate residual funcptr at the caller's trace/blackhole level.
 #[majit_macros::dont_look_inside]
