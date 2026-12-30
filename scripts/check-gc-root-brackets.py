@@ -288,6 +288,48 @@ def run_one(
     return proc.stdout
 
 
+SUBJECT_HEADER = re.compile(r"^== \S+ \(\d+ fun_decls\) ==$", re.M)
+
+
+def split_subject_reports(report: str) -> list[str]:
+    """Split a multi-subject `gc-root-reachability` stdout into one report per subject."""
+    starts = [match.start() for match in SUBJECT_HEADER.finditer(report)]
+    if not starts:
+        return []
+    ends = [*starts[1:], len(report)]
+    return [report[start:end] for start, end in zip(starts, ends)]
+
+
+def run_many(
+    subjects: list[str],
+    all_llbc: list[str],
+    crates: str,
+    host_malloc_json: str | None = None,
+) -> str:
+    """Scan all `subjects` in one process, loading each LLBC artefact once."""
+    env = dict(
+        os.environ,
+        GC_JOIN_WITH=",".join(all_llbc),
+        GC_JOIN_SUBJECTS="1",
+        GC_OPTION_REFS="1",
+        GC_SLICE_ARGS="1",
+        GC_WORKSPACE_CRATES=crates,
+    )
+    if host_malloc_json is not None:
+        env["GC_HOST_MALLOC_JSON"] = host_malloc_json
+    proc = subprocess.run(
+        [str(EXAMPLE), *subjects],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        sys.exit(f"error: analysis exited {proc.returncode}\n{proc.stderr}")
+    return proc.stdout
+
+
 def run_analysis(host_malloc_json: str | None = None) -> dict:
     if not EXAMPLE.exists():
         sys.exit(
@@ -304,13 +346,18 @@ def run_analysis(host_malloc_json: str | None = None) -> dict:
         )
     crates = workspace_crates()
     if host_malloc_json is not None:
-        # One file for both subjects. Each analyzer process appends; truncating
-        # per process would drop the first subject's rows.
+        # One file for both subjects. Each subject appends; truncating per
+        # subject would drop the first subject's rows.
         pathlib.Path(host_malloc_json).unlink(missing_ok=True)
+    report = run_many(list(SUBJECTS), list(LLBC), crates, host_malloc_json)
+    sections = split_subject_reports(report)
+    if len(sections) != len(SUBJECTS):
+        sys.exit(
+            f"error: expected {len(SUBJECTS)} subject report(s), got {len(sections)}"
+        )
     got: dict | None = None
-    for subject in SUBJECTS:
-        donors = [path for path in LLBC if path != subject]
-        part = parse(run_one(subject, donors, crates, host_malloc_json))
+    for subject, section in zip(SUBJECTS, sections):
+        part = parse(section)
         inserted = part.pop("inserted_by_table", 0)
         annotated = part.get("annotated_not_inserted", 0)
         print(f"{pathlib.Path(subject).stem}: inserted_by_table: {inserted}")

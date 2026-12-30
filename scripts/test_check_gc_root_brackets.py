@@ -361,6 +361,99 @@ class GateTests(unittest.TestCase):
         self.assertEqual(seen["env"]["GC_WORKSPACE_CRATES"], "crate_a,crate_b")
         self.assertNotIn("GC_ROOTS_TABLE", seen["env"])
 
+    def test_split_subject_reports_matches_individual_parses(self) -> None:
+        combined = INTERPRETER_WITH_FRAMES + "\n" + MODULE_WITH_LIVENESS
+        sections = CHECKER.split_subject_reports(combined)
+        self.assertEqual(len(sections), 2)
+        self.assertEqual(CHECKER.parse(sections[0]), CHECKER.parse(INTERPRETER_WITH_FRAMES))
+        self.assertEqual(CHECKER.parse(sections[1]), CHECKER.parse(MODULE_WITH_LIVENESS))
+
+    def test_run_many_sets_join_subjects_and_all_llbc(self) -> None:
+        seen: dict = {}
+
+        class Proc:
+            returncode = 0
+            stdout = "multi-report"
+            stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            seen["env"] = kwargs["env"]
+            return Proc()
+
+        original = CHECKER.subprocess.run
+        CHECKER.subprocess.run = fake_run
+        try:
+            report = CHECKER.run_many(
+                ["interp.ullbc", "mod.ullbc"],
+                ["rlib.ullbc", "obj.ullbc", "interp.ullbc", "mod.ullbc", "jit.ullbc"],
+                "crate_a,crate_b",
+            )
+        finally:
+            CHECKER.subprocess.run = original
+        self.assertEqual(report, "multi-report")
+        self.assertEqual(seen["cmd"][1:], ["interp.ullbc", "mod.ullbc"])
+        self.assertEqual(seen["env"]["GC_JOIN_SUBJECTS"], "1")
+        self.assertEqual(
+            seen["env"]["GC_JOIN_WITH"],
+            "rlib.ullbc,obj.ullbc,interp.ullbc,mod.ullbc,jit.ullbc",
+        )
+        self.assertEqual(seen["env"]["GC_OPTION_REFS"], "1")
+        self.assertEqual(seen["env"]["GC_SLICE_ARGS"], "1")
+        self.assertEqual(seen["env"]["GC_WORKSPACE_CRATES"], "crate_a,crate_b")
+
+    def test_run_analysis_merges_single_multi_subject_invocation(self) -> None:
+        import tempfile
+
+        calls: list[tuple] = []
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            example = root / "gc-root-reachability"
+            example.write_text("", encoding="utf-8")
+            llbc = []
+            for name in ("a.ullbc", "b.ullbc", "c.ullbc"):
+                p = root / name
+                p.write_text("{}", encoding="utf-8")
+                llbc.append(name)
+
+            def fake_run_many(subjects, all_llbc, crates, host_malloc_json=None):
+                calls.append((subjects, all_llbc, crates, host_malloc_json))
+                return INTERPRETER_WITH_FRAMES + "\n" + MODULE_WITH_LIVENESS
+
+            orig_root = CHECKER.ROOT
+            orig_example = CHECKER.EXAMPLE
+            orig_llbc = CHECKER.LLBC
+            orig_subjects = CHECKER.SUBJECTS
+            orig_crates = CHECKER.workspace_crates
+            orig_run_many = CHECKER.run_many
+            CHECKER.ROOT = root
+            CHECKER.EXAMPLE = example
+            CHECKER.LLBC = tuple(llbc)
+            CHECKER.SUBJECTS = ("b.ullbc", "c.ullbc")
+            CHECKER.workspace_crates = lambda: "crate_a"
+            CHECKER.run_many = fake_run_many
+            buf = io.StringIO()
+            try:
+                with redirect_stdout(buf):
+                    got = CHECKER.run_analysis()
+            finally:
+                CHECKER.ROOT = orig_root
+                CHECKER.EXAMPLE = orig_example
+                CHECKER.LLBC = orig_llbc
+                CHECKER.SUBJECTS = orig_subjects
+                CHECKER.workspace_crates = orig_crates
+                CHECKER.run_many = orig_run_many
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], ["b.ullbc", "c.ullbc"])
+        self.assertEqual(calls[0][1], llbc)
+        p1 = CHECKER.parse(INTERPRETER_WITH_FRAMES)
+        p2 = CHECKER.parse(MODULE_WITH_LIVENESS)
+        p1.pop("inserted_by_table", None)
+        p2.pop("inserted_by_table", None)
+        expected = CHECKER.merge_counts(p1, p2)
+        self.assertEqual(got, expected)
+
     def test_table_row_impl_method_keeps_fn_ident_and_impl_self(self) -> None:
         row = CHECKER.table_row(
             {

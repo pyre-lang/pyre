@@ -210,6 +210,74 @@ fn mark(label: &str) {
     }
 }
 
+fn load_artefacts_parallel(
+    paths: &[String],
+    workspace_crates: &std::collections::HashSet<String>,
+) -> Vec<(String, majit_charon_reader::Llbc, framework::CallGraph)> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut order: Vec<(usize, u64)> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
+        .collect();
+    // Dispatch largest first so `pyre-interpreter.ullbc` starts immediately
+    // while smaller artefacts finish on the remaining workers.
+    order.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4)
+        .min(paths.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<(majit_charon_reader::Llbc, framework::CallGraph)>>> =
+        (0..paths.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let order = &order;
+            let slots = &slots;
+            scope.spawn(move || {
+                loop {
+                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(idx, _)) = order.get(pos) else {
+                        break;
+                    };
+                    let path = &paths[idx];
+                    let llbc = match majit_charon_reader::Llbc::load(path) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            eprintln!("{path}: {e:?}");
+                            std::process::exit(1);
+                        }
+                    };
+                    mark(&format!("loaded  {path}"));
+                    let cg = framework::build_with_workspace_crates(&llbc, workspace_crates);
+                    mark(&format!("graphed {path}"));
+                    *slots[idx].lock().expect("loader slot lock") = Some((llbc, cg));
+                }
+            });
+        }
+    });
+
+    paths
+        .iter()
+        .zip(slots)
+        .map(|(path, slot)| {
+            let (llbc, cg) = slot
+                .into_inner()
+                .expect("loader slot lock")
+                .expect("all paths loaded");
+            (path.clone(), llbc, cg)
+        })
+        .collect()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     mark("start");
@@ -277,42 +345,70 @@ fn main() {
                 .collect()
         })
         .unwrap_or_default();
-    let mut donor_llbcs: Vec<majit_charon_reader::Llbc> = Vec::with_capacity(donors.len());
-    let donor_graphs: Vec<(String, framework::CallGraph)> = donors
+    let join_subjects =
+        std::env::var_os("GC_JOIN_SUBJECTS").is_some_and(|v| !v.is_empty() && v != "0");
+    let mut all_paths: Vec<String> = Vec::new();
+    let mut seen_paths: std::collections::HashSet<&str> = Default::default();
+    if join_subjects {
+        for p in donors.iter().chain(args.iter()) {
+            if seen_paths.insert(p.as_str()) {
+                all_paths.push(p.clone());
+            }
+        }
+    } else {
+        for p in &donors {
+            if seen_paths.insert(p.as_str()) {
+                all_paths.push(p.clone());
+            }
+        }
+        if args.len() == 1 && seen_paths.insert(args[0].as_str()) {
+            all_paths.push(args[0].clone());
+        }
+    }
+    let loaded = load_artefacts_parallel(&all_paths, &workspace_crates);
+    let path_index: std::collections::HashMap<&str, usize> = loaded
         .iter()
-        .map(|path| {
-            let llbc = match majit_charon_reader::Llbc::load(path) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("{path}: {e:?}");
-                    std::process::exit(1);
-                }
-            };
-            mark(&format!("donor loaded  {path}"));
-            let g = framework::build_with_workspace_crates(&llbc, &workspace_crates);
-            mark(&format!("donor graphed {path}"));
-            donor_llbcs.push(llbc);
-            (path.clone(), g)
-        })
+        .enumerate()
+        .map(|(i, (p, _, _))| (p.as_str(), i))
         .collect();
-    let donor_pairs: Vec<(&majit_charon_reader::Llbc, &framework::CallGraph)> = donor_llbcs
-        .iter()
-        .zip(donor_graphs.iter())
-        .map(|(llbc, (_, graph))| (llbc, graph))
-        .collect();
+    let mut fallback_subject: Option<(String, majit_charon_reader::Llbc, framework::CallGraph)>;
     mark("all donors graphed");
 
     for path in &args {
-        let llbc = match majit_charon_reader::Llbc::load(path) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("{path}: {e:?}");
-                std::process::exit(1);
+        let subject_idx = path_index.get(path.as_str()).copied();
+        let (llbc, cg, donor_graphs, donor_pairs): (
+            &majit_charon_reader::Llbc,
+            &framework::CallGraph,
+            Vec<(&str, &framework::CallGraph)>,
+            Vec<(&majit_charon_reader::Llbc, &framework::CallGraph)>,
+        ) = if let Some(idx) = subject_idx {
+            let donor_iter = loaded.iter().enumerate().filter(|(j, _)| {
+                if join_subjects {
+                    *j != idx
+                } else {
+                    donors.iter().any(|d| d == &loaded[*j].0)
+                }
+            });
+            let mut dgraphs = Vec::new();
+            let mut dpairs = Vec::new();
+            for (_, (dp, dllbc, dcg)) in donor_iter {
+                dgraphs.push((dp.as_str(), dcg));
+                dpairs.push((dllbc, dcg));
             }
+            (&loaded[idx].1, &loaded[idx].2, dgraphs, dpairs)
+        } else {
+            let loaded_subj =
+                load_artefacts_parallel(std::slice::from_ref(path), &workspace_crates);
+            fallback_subject = loaded_subj.into_iter().next();
+            let (_, sllbc, scg) = fallback_subject.as_ref().expect("subject loaded");
+            let mut dgraphs = Vec::new();
+            let mut dpairs = Vec::new();
+            for (dp, dllbc, dcg) in &loaded {
+                dgraphs.push((dp.as_str(), dcg));
+                dpairs.push((dllbc, dcg));
+            }
+            (sllbc, scg, dgraphs, dpairs)
         };
-        mark(&format!("subject loaded  {path}"));
-        let cg = framework::build_with_workspace_crates(&llbc, &workspace_crates);
-        mark(&format!("subject graphed {path}"));
         let total = cg.names.len();
         println!("== {} ({} fun_decls) ==", llbc.crate_name(), total);
         // Which crates this artefact actually carries bodies for.  Charon
@@ -342,8 +438,8 @@ fn main() {
         // asked of the joined graph and the answer projected back onto this
         // artefact's ids, because the liveness scan walks *these* bodies.  With
         // no donors the join is a renumbering of `cg` and nothing changes.
-        let mut parts: Vec<&framework::CallGraph> = vec![&cg];
-        parts.extend(donor_graphs.iter().map(|(_, g)| g));
+        let mut parts: Vec<&framework::CallGraph> = vec![cg];
+        parts.extend(donor_graphs.iter().map(|(_, g)| *g));
         let joined = framework::Joined::build(&parts);
         mark("joined graph built");
         for (donor, g) in &donor_graphs {
@@ -537,7 +633,7 @@ fn main() {
         );
         println!("       top traits: {}", top.join(" "));
         if std::env::var("GC_OPAQUE_SOURCES").is_ok() {
-            let src = framework::dynamic_call_sources(&llbc);
+            let src = framework::dynamic_call_sources(llbc);
             let mut rows: Vec<(&String, &usize)> = src.iter().collect();
             rows.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
             println!("       fn-value callee sources:");
@@ -606,9 +702,9 @@ fn main() {
             "   movable-addressing callees at {movable_hops} hop(s): {} \
              ({} before the join)",
             movable_callees.len(),
-            liveness::movable_callee_ids(&cg, liveness::MOVABLE_GC_MARKERS, movable_hops).len()
+            liveness::movable_callee_ids(cg, liveness::MOVABLE_GC_MARKERS, movable_hops).len()
         );
-        let mut gc_tys = liveness::gc_ptr_type_ids(&llbc);
+        let mut gc_tys = liveness::gc_ptr_type_ids(llbc);
         if gc_tys.is_empty() {
             println!("   (no PyObjectRef type id found — liveness scan skipped)");
             continue;
@@ -617,26 +713,64 @@ fn main() {
         // an env var because the gate parses this output and its baseline was
         // recorded over bare `PyObjectRef` locals only.
         if std::env::var("GC_OPTION_REFS").is_ok() {
-            let opt = liveness::gc_option_type_ids(&llbc, &gc_tys);
+            let opt = liveness::gc_option_type_ids(llbc, &gc_tys);
             println!("   Option<PyObjectRef> type ids: {}", opt.len());
             gc_tys.extend(opt);
         }
         if std::env::var("GC_SLICE_ARGS").is_ok() {
-            let slices = liveness::gc_slice_type_ids(&llbc, &gc_tys);
+            let slices = liveness::gc_slice_type_ids(llbc, &gc_tys);
             println!("   &[PyObjectRef] type ids: {}", slices.len());
             gc_tys.extend(slices);
         }
         let push_root_ids: std::collections::HashSet<u64> = pin_ids.iter().copied().collect();
-        let (found, stats) = liveness::scan(
-            &llbc,
-            &cg,
-            &reach,
-            &push_root_ids,
-            &gc_tys,
-            &movable_callees,
-            &donor_pairs,
-        );
-        mark("scan 1/4 (resolved, gc locals)");
+        let mut conservative = reach.clone();
+        conservative.extend(opaque.iter().copied());
+        let scan_t0 = std::time::Instant::now();
+        let ((found, stats), (found_conservative, stats_conservative), (found_host_malloc, _)) =
+            std::thread::scope(|scope| {
+                let h1 = scope.spawn(|| {
+                    liveness::scan(
+                        llbc,
+                        cg,
+                        &reach,
+                        &push_root_ids,
+                        &gc_tys,
+                        &movable_callees,
+                        &donor_pairs,
+                    )
+                });
+                let h2 = scope.spawn(|| {
+                    liveness::scan(
+                        llbc,
+                        cg,
+                        &conservative,
+                        &push_root_ids,
+                        &gc_tys,
+                        &movable_callees,
+                        &donor_pairs,
+                    )
+                });
+                let h3 = scope.spawn(|| {
+                    liveness::scan(
+                        llbc,
+                        cg,
+                        &host_malloc_reach,
+                        &push_root_ids,
+                        &gc_tys,
+                        &movable_callees,
+                        &donor_pairs,
+                    )
+                });
+                (
+                    h1.join().expect("resolved gc scan"),
+                    h2.join().expect("opaque-folded gc scan"),
+                    h3.join().expect("host-malloc gc scan"),
+                )
+            });
+        mark(&format!(
+            "scans 1-2 + host-malloc (gc locals, parallel) in {:.3}s",
+            scan_t0.elapsed().as_secs_f64()
+        ));
         println!(
             "   liveness scan: {} bodies; {} with a terminator this reader could not parse; \
              {} call(s) withheld as dominated by a push_roots",
@@ -844,20 +978,8 @@ fn main() {
         }
         // The resolved graph is an *under*-approximation of what collects: a
         // call whose dispatch edge is unresolved is excluded, so a clean
-        // resolved census is not a clean census.  Re-run with the opaque set
-        // folded in and report both, rather than let the difference go unsaid.
-        let mut conservative = reach.clone();
-        conservative.extend(opaque.iter().copied());
-        let (found_conservative, stats_conservative) = liveness::scan(
-            &llbc,
-            &cg,
-            &conservative,
-            &push_root_ids,
-            &gc_tys,
-            &movable_callees,
-            &donor_pairs,
-        );
-        mark("scan 2/4 (opaque-folded, gc locals)");
+        // resolved census is not a clean census.  Reported from the parallel
+        // opaque-folded scan above, rather than let the difference go unsaid.
         if let Ok(path) = std::env::var("GC_CONSERVATIVE_JSON") {
             // Chain from the callee to the nearest function that itself holds
             // an unresolved call; null when the callee only reaches a
@@ -939,32 +1061,19 @@ fn main() {
             );
         }
         // Same resolved scan as above, with host `alloc_nursery_typed` /
-        // `alloc_oldgen_typed` treated as collecting. Those twins do not
-        // collect today; this line is the "if host malloc collected"
-        // measurement. `CollectAnalyzer.analyze_simple_operation` answers
-        // True for `malloc` flavor gc. `host_malloc_reach` was built with
-        // the other reachability closures above.
-        let host_malloc_t0 = std::time::Instant::now();
-        let (found_host_malloc, _) = liveness::scan(
-            &llbc,
-            &cg,
-            &host_malloc_reach,
-            &push_root_ids,
-            &gc_tys,
-            &movable_callees,
-            &donor_pairs,
-        );
-        mark(&format!(
-            "scan if host malloc collected (gc locals) in {:.3}s",
-            host_malloc_t0.elapsed().as_secs_f64()
-        ));
+        // `alloc_oldgen_typed` treated as collecting (computed in parallel
+        // above). Those twins do not collect today; this line is the
+        // "if host malloc collected" measurement.
+        // `CollectAnalyzer.analyze_simple_operation` answers True for `malloc`
+        // flavor gc. `host_malloc_reach` was built with the other reachability
+        // closures above.
         let inserted_flags: Vec<bool> = found_host_malloc
             .iter()
-            .map(|f| host_malloc_inserted(&llbc, f))
+            .map(|f| host_malloc_inserted(llbc, f))
             .collect();
         let annotated_flags: Vec<bool> = found_host_malloc
             .iter()
-            .map(|f| host_malloc_annotated(&llbc, f))
+            .map(|f| host_malloc_annotated(llbc, f))
             .collect();
         let inserted_n = inserted_flags.iter().filter(|flag| **flag).count();
         let annotated_not_inserted = inserted_flags
@@ -1063,7 +1172,7 @@ fn main() {
                 .zip(inserted_flags.iter())
                 .zip(annotated_flags.iter())
             {
-                let place = finding_fn_place(&llbc, f, &mut names).unwrap_or_else(|e| {
+                let place = finding_fn_place(llbc, f, &mut names).unwrap_or_else(|e| {
                     println!("       FAILED to read {}: {e}", f.file);
                     write_failed = true;
                     None
@@ -1072,7 +1181,7 @@ fn main() {
                     "subject": subject,
                     "file": f.file,
                     "func": f.func_name,
-                    "func_key": callgraph_key(&cg, f),
+                    "func_key": callgraph_key(cg, f),
                     "line": f.line,
                     "col": f.col,
                     "end_line": f.end_line,
@@ -1088,7 +1197,7 @@ fn main() {
                     "live_arg_types": f.live_arg_types,
                     "shadowed_live": f.shadowed_live,
                     "nameable": live_names_nameable(&f.live_non_arg, &f.live_arg),
-                    "impl_self": impl_self_leaf(&llbc, f.func),
+                    "impl_self": impl_self_leaf(llbc, f.func),
                     "fn_index": place.map(|(index, _)| index),
                     "fn_count": place.map(|(_, count)| count),
                     "inserted": inserted,
@@ -1209,7 +1318,7 @@ fn main() {
         // out of a `FrameAnchor` after the call.  That reload kills the stale
         // local at the call, so no bracket set is passed — a body that reloads
         // correctly simply has nothing live across the call to report.
-        let frame_tys = liveness::frame_ptr_type_ids(&llbc);
+        let frame_tys = liveness::frame_ptr_type_ids(llbc);
         if frame_tys.is_empty() {
             println!("   (no PyFrame pointer type id found — frame scan skipped)");
             continue;
@@ -1218,26 +1327,39 @@ fn main() {
         // The frame has no list/dict-addressing call to rank by: a stale frame
         // is read back through `FrameAnchor`, not dereferenced as a container.
         let no_movable: std::collections::HashSet<u64> = Default::default();
-        let (frames, frame_stats) = liveness::scan(
-            &llbc,
-            &cg,
-            &reach,
-            &no_bracket,
-            &frame_tys,
-            &no_movable,
-            &donor_pairs,
-        );
-        mark("scan 3/4 (resolved, frame locals)");
-        let (frames_conservative, _) = liveness::scan(
-            &llbc,
-            &cg,
-            &conservative,
-            &no_bracket,
-            &frame_tys,
-            &no_movable,
-            &donor_pairs,
-        );
-        mark("scan 4/4 (opaque-folded, frame locals)");
+        let frame_t0 = std::time::Instant::now();
+        let ((frames, frame_stats), (frames_conservative, _)) = std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| {
+                liveness::scan(
+                    llbc,
+                    cg,
+                    &reach,
+                    &no_bracket,
+                    &frame_tys,
+                    &no_movable,
+                    &donor_pairs,
+                )
+            });
+            let h2 = scope.spawn(|| {
+                liveness::scan(
+                    llbc,
+                    cg,
+                    &conservative,
+                    &no_bracket,
+                    &frame_tys,
+                    &no_movable,
+                    &donor_pairs,
+                )
+            });
+            (
+                h1.join().expect("resolved frame scan"),
+                h2.join().expect("opaque-folded frame scan"),
+            )
+        });
+        mark(&format!(
+            "scans 3-4 (frame locals, parallel) in {:.3}s",
+            frame_t0.elapsed().as_secs_f64()
+        ));
         let frame_fns: std::collections::BTreeSet<&str> =
             frames.iter().map(|f| f.func_name.as_str()).collect();
         println!(
