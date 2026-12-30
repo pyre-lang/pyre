@@ -885,7 +885,8 @@ unsafe fn dealloc(raw: *mut CPyObject) {
     let block = block_at(address);
     // Read first, the call below may take the type with it.
     let releases_type = super::typeobject::dealloc_releases_type(ob_type);
-    let returned = if let Some(tp_dealloc) = unsafe { super::typeobject::tp_dealloc_of(raw) } {
+    let tp_dealloc = unsafe { super::typeobject::tp_dealloc_of(raw) }.unwrap_or(std::ptr::null());
+    let returned = if !tp_dealloc.is_null() {
         let call: unsafe extern "C" fn(*mut CPyObject) = unsafe { std::mem::transmute(tp_dealloc) };
         unsafe { call(raw) };
         // A `tp_dealloc` ends in `tp_free`, which returns the block through
@@ -914,12 +915,18 @@ unsafe fn dealloc(raw: *mut CPyObject) {
         super::gc::track(raw);
         return;
     }
-    if !returned {
-        unsafe { free_block(raw) };
-    } else {
+    match block {
         // What this layer keys by the address goes with the block, and
         // [`free_block`] is only reached for one it handed out itself.
-        super::gc::forget_finalized(address);
+        None => {
+            super::gc::forget_finalized(address);
+        }
+        Some(_) if returned => {}
+        // A `tp_dealloc` that returned without `tp_free` kept the block: a
+        // type with a free list hands it to [`PyObject_Init`] again later, so
+        // it is not this layer's to release.
+        Some(block) if block.size != 0 && !tp_dealloc.is_null() => unsafe { retire_block(raw) },
+        Some(_) => unsafe { free_block(raw) },
     }
     if !releases_type {
         release_heap_type(ob_type);
@@ -1041,6 +1048,30 @@ pub(super) unsafe fn free_block(raw: *mut CPyObject) {
     }
     if block.weakref_lifeline != 0 {
         unsafe { decref(block.weakref_lifeline as *mut CPyObject) };
+    }
+}
+
+/// End one life of a block its `tp_dealloc` kept, leaving the memory alone.
+///
+/// The record gets a generation of its own, so that a [`dealloc`] still on the
+/// stack does not take the block's next life for the one it is ending.
+///
+/// # Safety
+/// `raw` must be a block this layer handed out, with no object linked to it.
+pub(super) unsafe fn retire_block(raw: *mut CPyObject) {
+    let address = raw as usize;
+    super::gc::forget(address);
+    super::gc::forget_finalized(address);
+    let generation = BLOCK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let lifeline = match BLOCK_SIZES.lock().get_mut(&address) {
+        Some(block) => {
+            block.generation = generation;
+            std::mem::take(&mut block.weakref_lifeline)
+        }
+        None => 0,
+    };
+    if lifeline != 0 {
+        unsafe { decref(lifeline as *mut CPyObject) };
     }
 }
 

@@ -7757,7 +7757,14 @@ pub unsafe extern "C" fn PyObject_Init(
     // handed out, and only one this layer handed out arrives with a header
     // that says anything -- so a type to release, and a link to stop at, are
     // read from the block only then.
-    let stamped = pyobject::is_own_block(object as usize);
+    let mut stamped = pyobject::is_own_block(object as usize);
+    if stamped && pyobject::is_deallocating(object) {
+        // A block its `tp_dealloc` kept: the reference it had in its type went
+        // with the object it was, and the word in the header is only what that
+        // object left there.
+        unsafe { pyobject::retire_block(object) };
+        stamped = false;
+    }
     let previous = if stamped {
         unsafe { (*object).ob_type }
     } else {
