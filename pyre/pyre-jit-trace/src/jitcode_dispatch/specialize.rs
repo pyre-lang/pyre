@@ -6084,18 +6084,25 @@ fn try_walker_orthodox_array_from_block<Sym: WalkSym>(
     let Some(concrete) = walker_concrete_ref_object(ctx, arr) else {
         return Ok(None);
     };
-    if take_operator_residual_decline::<Sym>(op_pc) {
+    // `perform_call` makes the constructor an `MIFrame`. Its return is the
+    // residual's result, so a guard inside it resumes in that frame and the
+    // caller continues past the call.
+    let Some(prep) =
+        prepare_orthodox_descent_with_return(ctx, op_pc, descent, HelperReturn::CallResult)
+    else {
         return Ok(None);
-    }
-    try_walker_orthodox_descent(
+    };
+    run_prepared_orthodox_descent(
         ctx,
         op_pc,
+        prep,
         &[],
         &[(arr, concrete)],
         &[],
         dst,
         dst_bank,
         descent,
+        None,
     )
 }
 
