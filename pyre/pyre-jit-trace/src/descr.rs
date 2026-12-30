@@ -6147,6 +6147,63 @@ fn make_mapdict_quasi_descr_group(
     )
 }
 
+/// `mapdict.py AbstractAttribute._immutable_fields_ = ['terminator']`.
+/// Never allocated on its own. A map node read through it carries the
+/// type id of its own struct, so the group is headerless like those of
+/// the nodes.
+static ABSTRACT_ATTRIBUTE_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
+    LazyLock::new(|| {
+        use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
+        use pyre_object::mapdict::AbstractAttribute;
+        let specs = [
+            SimpleFieldDescrSpec {
+                index: u32::MAX,
+                field_key: "class".to_string(),
+                name: "AbstractAttribute.class".to_string(),
+                offset: core::mem::offset_of!(AbstractAttribute, class),
+                field_size: core::mem::size_of::<pyre_object::mapdict::MapClass>(),
+                field_type: Type::Int,
+                is_immutable: false,
+                is_quasi_immutable: false,
+                flag: ArrayFlag::Unsigned,
+                virtualizable: false,
+                index_in_parent: 0,
+                is_class_word: Some(false),
+                load_is_acquire: false,
+                store_is_release: false,
+            },
+            SimpleFieldDescrSpec {
+                index: u32::MAX,
+                field_key: "terminator".to_string(),
+                name: "AbstractAttribute.terminator".to_string(),
+                offset: core::mem::offset_of!(AbstractAttribute, terminator),
+                field_size: WORD,
+                field_type: Type::Ref,
+                is_immutable: true,
+                is_quasi_immutable: false,
+                flag: ArrayFlag::Pointer,
+                virtualizable: false,
+                index_in_parent: 1,
+                is_class_word: Some(false),
+                load_is_acquire: false,
+                store_is_release: false,
+            },
+        ];
+        make_declared_simple_group_if(
+            |_| true,
+            u32::MAX,
+            core::mem::size_of::<AbstractAttribute>(),
+            0,
+            majit_ir::descr::path_hash("mapdict::AbstractAttribute"),
+            0,
+            false,
+            true,
+            false,
+            &specs,
+            &[],
+        )
+    });
+
 /// `mapdict.py Terminator._immutable_fields_ = ['w_cls', 'allow_unboxing?']`.
 /// Walker `QUASIIMMUT_FIELD` arg0 is the Terminator object start; offsets
 /// are `offset_of!` from that start (`GcStruct._first_struct`).
@@ -13553,6 +13610,89 @@ mod tests {
     }
 
     #[test]
+    fn mapdict_abstract_attribute_descrs_accept_every_map_node() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use pyre_object::mapdict::{
+            AbstractAttribute, PlainAttribute, Terminator, UnboxedPlainAttribute,
+        };
+        let class = field_descr_from_group_named(&*ABSTRACT_ATTRIBUTE_DESCR_GROUP, "class");
+        let terminator =
+            field_descr_from_group_named(&*ABSTRACT_ATTRIBUTE_DESCR_GROUP, "terminator");
+        let class_fd = class.as_field_descr().expect("class FieldDescr");
+        let terminator_fd = terminator.as_field_descr().expect("terminator FieldDescr");
+        let class_parent = class_fd.get_parent_descr().expect("class parent");
+        let terminator_parent = terminator_fd.get_parent_descr().expect("terminator parent");
+        assert!(std::sync::Arc::ptr_eq(class_parent, terminator_parent));
+        let sd = class_parent.as_size_descr().expect("headerless SizeDescr");
+        assert!(sd.headerless());
+        assert!(!sd.is_gc_managed());
+        assert_eq!(sd.type_id(), 0);
+        let terminator_sd = terminator_parent
+            .as_size_descr()
+            .expect("terminator SizeDescr");
+        assert!(terminator_sd.headerless());
+        assert!(!terminator_sd.is_gc_managed());
+        assert_eq!(terminator_sd.type_id(), 0);
+        assert!(terminator_fd.is_immutable());
+        assert!(!terminator.is_quasi_immutable());
+        assert!(!class_fd.is_immutable());
+        assert!(!class.is_quasi_immutable());
+        assert!(std::ptr::eq(
+            mapdict_group_for_owner("mapdict::AbstractAttribute").expect("owner"),
+            &*ABSTRACT_ATTRIBUTE_DESCR_GROUP,
+        ));
+        assert!(std::ptr::eq(
+            mapdict_group_for_struct_id(majit_ir::descr::path_hash("mapdict::AbstractAttribute"))
+                .expect("struct_id"),
+            &*ABSTRACT_ATTRIBUTE_DESCR_GROUP,
+        ));
+        assert!(mapdict_group_for_owner("AbstractAttribute").is_none());
+        let class_off = core::mem::offset_of!(AbstractAttribute, class);
+        let terminator_off = core::mem::offset_of!(AbstractAttribute, terminator);
+        assert_eq!(
+            class_fd.offset(),
+            core::mem::offset_of!(Terminator, base) + class_off
+        );
+        assert_eq!(
+            terminator_fd.offset(),
+            core::mem::offset_of!(Terminator, base) + terminator_off
+        );
+        assert_eq!(
+            class_fd.offset(),
+            core::mem::offset_of!(PlainAttribute, base) + class_off
+        );
+        assert_eq!(
+            terminator_fd.offset(),
+            core::mem::offset_of!(PlainAttribute, base) + terminator_off
+        );
+        assert_eq!(
+            class_fd.offset(),
+            core::mem::offset_of!(UnboxedPlainAttribute, base)
+                + core::mem::offset_of!(PlainAttribute, base)
+                + class_off
+        );
+        assert_eq!(
+            terminator_fd.offset(),
+            core::mem::offset_of!(UnboxedPlainAttribute, base)
+                + core::mem::offset_of!(PlainAttribute, base)
+                + terminator_off
+        );
+        let whole = crate::jitcode_runtime::packed_parent_layout_for(sd.cache_key())
+            .expect("shipped STRUCT record");
+        let listed = sd.all_fielddescrs();
+        for descr in &ABSTRACT_ATTRIBUTE_DESCR_GROUP.field_descrs {
+            let slot = descr.index_in_parent();
+            assert_eq!(
+                whole.all_fielddescrs[slot].offset,
+                descr.offset(),
+                "{}",
+                descr.field_key()
+            );
+            assert_eq!(listed[slot].offset(), descr.offset());
+        }
+    }
+
+    #[test]
     fn mapdict_mutate_descr_offset_lands_on_quasiimmut_field() {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::mapdict::{
@@ -19182,6 +19322,15 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     ("pyre_object::typeobject::W_TypeObject", || {
         LazyLock::force(&W_TYPE_OBJECT_DESCR_GROUP);
     }),
+    ("mapdict::AbstractAttribute", || {
+        LazyLock::force(&ABSTRACT_ATTRIBUTE_DESCR_GROUP);
+    }),
+    ("pyre_object::mapdict::AbstractAttribute", || {
+        LazyLock::force(&ABSTRACT_ATTRIBUTE_DESCR_GROUP);
+    }),
+    ("objspace::std::mapdict::AbstractAttribute", || {
+        LazyLock::force(&ABSTRACT_ATTRIBUTE_DESCR_GROUP);
+    }),
     ("mapdict::Terminator", || {
         LazyLock::force(&TERMINATOR_DESCR_GROUP);
     }),
@@ -21379,7 +21528,8 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     }
                 }
             }
-            // `mapdict.py` `Terminator.allow_unboxing?` /
+            // `mapdict.py` `AbstractAttribute.terminator` /
+            // `Terminator.allow_unboxing?` /
             // `PlainAttribute.ever_mutated?` /
             // `UnboxedPlainAttribute.ever_mutated?` (inherited) /
             // `CachedAttributeHolder.attr?` / `typ?`. Owner match is
@@ -22777,6 +22927,18 @@ fn is_w_type_object_struct(struct_id: u64) -> bool {
 /// Analyzer `canonical_struct_name` of crate-stripped
 /// `pyre_object::mapdict::<Struct>` is `mapdict::<Struct>`. Never the
 /// bare leaf: `ullbc::Terminator` is a different STRUCT.
+fn is_mapdict_abstract_attribute_struct(struct_id: u64) -> bool {
+    static IDS: LazyLock<[u64; 4]> = LazyLock::new(|| {
+        struct_ids([
+            "mapdict::AbstractAttribute",
+            "pyre_object::mapdict::AbstractAttribute",
+            "objspace::std::mapdict::AbstractAttribute",
+            "pyre_interpreter::objspace::std::mapdict::AbstractAttribute",
+        ])
+    });
+    IDS.contains(&struct_id)
+}
+
 fn is_mapdict_terminator_struct(struct_id: u64) -> bool {
     static IDS: LazyLock<[u64; 4]> = LazyLock::new(|| {
         struct_ids([
@@ -22887,7 +23049,9 @@ fn is_classmethod_struct(struct_id: u64) -> bool {
 }
 
 fn mapdict_group_for_owner(owner: &str) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
-    if owner == "mapdict::Terminator" || owner.ends_with("::mapdict::Terminator") {
+    if owner == "mapdict::AbstractAttribute" || owner.ends_with("::mapdict::AbstractAttribute") {
+        Some(&*ABSTRACT_ATTRIBUTE_DESCR_GROUP)
+    } else if owner == "mapdict::Terminator" || owner.ends_with("::mapdict::Terminator") {
         Some(&*TERMINATOR_DESCR_GROUP)
     } else if owner == "mapdict::UnboxedPlainAttribute"
         || owner.ends_with("::mapdict::UnboxedPlainAttribute")
@@ -22907,7 +23071,9 @@ fn mapdict_group_for_owner(owner: &str) -> Option<&'static majit_ir::descr::Simp
 fn mapdict_group_for_struct_id(
     struct_id: u64,
 ) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
-    if is_mapdict_terminator_struct(struct_id) {
+    if is_mapdict_abstract_attribute_struct(struct_id) {
+        Some(&*ABSTRACT_ATTRIBUTE_DESCR_GROUP)
+    } else if is_mapdict_terminator_struct(struct_id) {
         Some(&*TERMINATOR_DESCR_GROUP)
     } else if is_mapdict_unboxed_plain_attribute_struct(struct_id) {
         Some(&*UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP)

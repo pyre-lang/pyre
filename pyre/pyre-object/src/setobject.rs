@@ -1218,54 +1218,6 @@ where
     )
 }
 
-/// `AsciiSetStrategy.wrap` — `space.newutf8` (`w_str_from_storage`).
-///
-/// `w_str_from_storage_and_length` builds the `W_UnicodeObject` before its
-/// allocation, so a young `_utf8` forwarded by that allocation would be
-/// stored stale. `w_bytes_from_block` pins the block and reloads it after
-/// the body allocation; this does the same, then fills the fields
-/// `w_str_from_storage_and_length` fills. ASCII means the code-point length
-/// equals `len(_utf8)` (`w_str_from_storage`).
-unsafe fn wrap_shared_utf8(block: *mut crate::unicodeobject::Utf8Str) -> PyObjectRef {
-    let _roots = crate::gc_roots::push_roots();
-    let block_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(block as PyObjectRef);
-    let class_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(get_instantiate(&STR_TYPE));
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(
-        crate::W_UNICODE_GC_TYPE_ID,
-        crate::W_UNICODE_OBJECT_SIZE,
-    );
-    let block = crate::gc_roots::shadow_stack_get(block_slot) as *mut crate::unicodeobject::Utf8Str;
-    let byte_len = if block.is_null() {
-        0
-    } else {
-        unsafe { (*block).length }
-    };
-    let body = crate::W_UnicodeObject {
-        ob_header: PyObject {
-            ob_type: &STR_TYPE as *const PyType,
-            w_class: crate::gc_roots::shadow_stack_get(class_slot),
-        },
-        value: block,
-        byte_len,
-        len: byte_len,
-        index_storage: std::ptr::null_mut(),
-        hash: 0,
-    };
-    if raw.is_null() {
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            PY_NULL
-        } else {
-            crate::lltype::malloc_typed(body) as PyObjectRef
-        }
-    } else {
-        unsafe { std::ptr::write(raw as *mut crate::W_UnicodeObject, body) };
-        crate::gc_hook::try_gc_write_barrier_managed(raw);
-        raw as PyObjectRef
-    }
-}
-
 macro_rules! on_unwrapped {
     ($kind:expr, $s:ident => $body:expr) => {{
         match $kind {
@@ -2700,8 +2652,13 @@ impl AbstractUnwrappedSetStrategy for AsciiSetStrategy {
             (*(w_key as *const crate::unicodeobject::W_UnicodeObject)).value
         })
     }
+    /// `AsciiSetStrategy.wrap` — `space.newutf8` (`w_str_from_storage`).
+    ///
+    /// `w_str_from_storage` is the wrap: `malloc_typed_managed` records
+    /// `NewWithVtable` plus the field stores, so a traced unpacking keeps the
+    /// class word.
     unsafe fn wrap(&self, key: Self::Key) -> PyObjectRef {
-        wrap_shared_utf8(key.0)
+        crate::unicodeobject::w_str_from_storage(key.0) as PyObjectRef
     }
     fn may_contain_equal_elements(&self, other: SetStrategyKind) -> bool {
         // `AsciiSetStrategy.may_contain_equal_elements` — the bytes exclusions.

@@ -214,6 +214,8 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::filterfalse_next_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::findattr
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::findattr_result
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::fixedview
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::fixedview_impl
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::fixedview_no_hint
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::float_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::gateway_int_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::get

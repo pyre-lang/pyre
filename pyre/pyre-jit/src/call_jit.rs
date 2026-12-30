@@ -6582,6 +6582,16 @@ fn apply_bridge_interpret_action(
                     result_obj,
                 ))
             } else {
+                // `compile_finish_from_active_session` can collect. `result_obj`
+                // was rooted across it; a non-null `Value::Ref` still held the
+                // address read before the compile (`pyjitpl.py finishframe`
+                // reads the result box after).
+                let finish_ir = match finish_ir {
+                    Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => {
+                        Some(majit_ir::Value::Ref(majit_ir::GcRef(result_obj as usize)))
+                    }
+                    other => other,
+                };
                 BridgeResolution::Finished(novable_finish_concrete(finish_ir))
             }
         }

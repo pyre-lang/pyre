@@ -1019,6 +1019,10 @@ fn extend_from_iterable(list: PyObjectRef, other: PyObjectRef) -> Result<(), cra
                 root_base,
             ));
         }
+        // A MemoryError raised by `_resize_hint` propagates.
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
     }
     Ok(())
 }

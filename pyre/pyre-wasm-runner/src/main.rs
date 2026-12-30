@@ -177,9 +177,9 @@ impl majit_backend_wasm_host::HostState for Host {
 ///
 /// Exempt: the names this runner interprets host-side (`PYRE_WASM_*`,
 /// `PYRE_STDLIB`, `MAJIT_STATS`, `PYRE_LOOP_CENSUS`), the knobs it forwards
-/// into the guest (`PYRE_NO_JIT`, `PYRE_JIT`, `MAJIT_NO_BRIDGE`, `PYRE_NO_JD1`,
-/// `PYRE_JD1`, `PYRE_JD1_NO_ENTER`, `PYRE_JD1_THRESHOLD`, `MAJIT_BRIDGE_BAIL`,
-/// `MAJIT_MAX_BRIDGES`, `MAJIT_SKIP_BRIDGES`, `MAJIT_GC_STRESS`),
+/// into the guest (`PYRE_NO_JIT`, `PYRE_JIT`, `MAJIT_NO_BRIDGE`,
+/// `MAJIT_BRIDGE_BAIL`, `MAJIT_MAX_BRIDGES`, `MAJIT_SKIP_BRIDGES`,
+/// `MAJIT_GC_STRESS`),
 /// and `check.py`'s own `PYRE_CHECK_*` interpreter paths. A knob that later
 /// becomes host-interpreted must be added here; the prefix match needs no
 /// upkeep for new guest-side knobs.
@@ -191,10 +191,6 @@ fn warn_inert_guest_env() {
         "PYRE_NO_JIT",
         "PYRE_JIT",
         "MAJIT_NO_BRIDGE",
-        "PYRE_NO_JD1",
-        "PYRE_JD1",
-        "PYRE_JD1_NO_ENTER",
-        "PYRE_JD1_THRESHOLD",
         "MAJIT_BRIDGE_BAIL",
         "MAJIT_MAX_BRIDGES",
         "MAJIT_SKIP_BRIDGES",

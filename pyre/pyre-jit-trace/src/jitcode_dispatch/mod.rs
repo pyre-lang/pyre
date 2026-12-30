@@ -4273,7 +4273,9 @@ fn portal_mainjitcode_index(jd_index: usize) -> Option<usize> {
         0 => {
             return crate::jitcode_runtime::portal_jitcode().map(|jc| jc.index());
         }
-        1 => "baseobjspace::unpackiterable_portal",
+        crate::unpack_state::UNPACKITERABLE_JD_INDEX => {
+            crate::unpack_state::UNPACKITERABLE_PORTAL_KEY
+        }
         crate::genentry_state::GENERATORENTRY_JD_INDEX => {
             crate::genentry_state::GENENTRY_PORTAL_KEY
         }

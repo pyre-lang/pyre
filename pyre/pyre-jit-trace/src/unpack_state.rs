@@ -1,10 +1,9 @@
-//! Dormant jd1 (`unpackiterable_driver`) symbolic + `JitState` scaffolding.
+//! jd1 (`unpackiterable_driver`) symbolic + `JitState` scaffolding.
 //!
 //! `baseobjspace.py`
 //! `unpackiterable_driver = JitDriver(greens=['greenkey'], reds='auto', ...)`
-//! drives the unknown-length unpack loop `unpackiterable_portal`
-//! (`baseobjspace.py`, merge at `:1012`). This module supplies the
-//! *dormant* second-driver types for the generic LLBC meta-tracer, via
+//! drives the unknown-length unpack loop `unpackiterable_portal`. This module
+//! supplies the second-driver types for the generic LLBC meta-tracer, via
 //! [`UnpackJitState`]'s [`JitState`] implementation, without touching jd0's
 //! `state.rs`:
 //!
@@ -12,14 +11,10 @@
 //!   `save_point`, `root_base`, and `items_slot`.
 //! * [`UnpackJitState`] — `Meta = PyreMeta`, `Sym = UnpackSym`, `Env = PyreEnv`.
 //!
-//! Dormant means gated, not unbuilt: the descriptor builder, its second
-//! `register_jitdriver_sd` registration in `build_jit_driver_pair`, the
-//! merge-point invocation (`eval.rs drive_unpack_iterable_trace`) and the
-//! blackhole entry (`pyre_jit::eval::resume_in_blackhole`) all exist.  What
-//! keeps them off the hot path is `PYRE_JD1`, which is opt-in because pyre
-//! drives jd1 through the same `MetaInterp.tracing` slot as the bytecode
-//! portal — see `eval.rs jd1_experiment_enabled` for why that is not yet
-//! RPython's independent second driver.
+//! The descriptor builder, its second `register_jitdriver_sd` registration in
+//! `build_jit_driver_pair`, the merge-point invocation
+//! (`eval.rs drive_unpack_iterable_trace`) and the blackhole entry
+//! (`pyre_jit::eval::resume_in_blackhole`) all exist.
 
 use majit_ir::{GreenKey, GreenType, OpRef, Type, Value};
 use majit_metainterp::{JitCodeSym, JitDriverStaticData, JitState};
@@ -63,9 +58,8 @@ impl JitCodeSym for UnpackSym {
         // body's op layout (e.g. how the `unpackiterable_driver` receiver read
         // lowers), so discover it rather than hardcode.  The drain loop carries
         // exactly one merge point (`baseobjspace.py`, no `can_enter_jit`).
-        let canonical =
-            crate::jitcode_runtime::portal_jitcode_for_key("baseobjspace::unpackiterable_portal")
-                .expect("jd1 portal jitcode must be registered");
+        let canonical = crate::jitcode_runtime::portal_jitcode_for_key(UNPACKITERABLE_PORTAL_KEY)
+            .expect("jd1 portal jitcode must be registered");
         crate::jitcode_runtime::decoded_ops(&canonical.code)
             .find(|op| op.opname == "jit_merge_point")
             .expect("jd1 drain body must contain a jit_merge_point")
@@ -122,6 +116,9 @@ pub fn jd1_live_values_at(root_base: i64) -> Vec<Value> {
         Value::Int(root_base + 1),
     ]
 }
+
+/// Registered main-jitcode key of the `unpackiterable_portal` drain.
+pub const UNPACKITERABLE_PORTAL_KEY: &str = "baseobjspace::unpackiterable_portal";
 
 /// `jitdrivers_sd` index of `unpackiterable_driver`: registered right
 /// after the Python portal (`jitdriver_sd.index`).
@@ -210,8 +207,7 @@ impl JitState for UnpackJitState {
 
     fn extract_live(&mut self, meta: &Self::Meta) -> Vec<i64> {
         // The live reds are the tracer's InputArgs, not interpreter-frame
-        // values; the dormant driver holds no concrete frame to project them
-        // from.
+        // values; this driver holds no concrete frame to project them from.
         let _ = meta;
         Vec::new()
     }
@@ -352,9 +348,8 @@ mod tests {
     #[test]
     fn jd1_build_time_descrs_resolve_through_global_pool() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let canonical =
-            crate::jitcode_runtime::portal_jitcode_for_key("baseobjspace::unpackiterable_portal")
-                .expect("jd1's extracted main JitCode must be registered");
+        let canonical = crate::jitcode_runtime::portal_jitcode_for_key(UNPACKITERABLE_PORTAL_KEY)
+            .expect("jd1's extracted main JitCode must be registered");
         // The extracted body is the walkable unpack loop: exactly one merge
         // point, whose byte offset depends on the drain body's op layout
         // (`UnpackSym::loop_header_pc` discovers it rather than hardcoding).

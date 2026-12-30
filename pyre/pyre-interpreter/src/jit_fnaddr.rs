@@ -9925,8 +9925,9 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         pyre_object::dictmultiobject::IntKeyHash,
     >(&mut entries);
     // `rordereddict.py` `ll_dict_lookup` / `d.keyhash(key)` take the
-    // lltype value. One-word keys (i64, and GCREF wrappers interned as
-    // Ptr(STR) / OBJECTPTR) publish the `_word` trampoline.
+    // lltype value. Every key type here is one word (i64, and GCREF
+    // wrappers interned as Ptr(STR) / OBJECTPTR) and publishes the
+    // `_word` trampolines.
     register_rdict_key_word_inst::<
         i64,
         pyre_object::PyObjectRef,
@@ -9976,21 +9977,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         pyre_object::dictmultiobject::UnicodeKey,
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::UnicodeKeyHash,
-    >(&mut entries);
-    register_rdict_dont_look_inside_inst::<
-        pyre_object::identitydict::IdentityKey,
-        pyre_object::PyObjectRef,
-        std::collections::hash_map::RandomState,
-    >(&mut entries);
-    register_rdict_key_word_inst::<
-        pyre_object::identitydict::IdentityKey,
-        pyre_object::PyObjectRef,
-        std::collections::hash_map::RandomState,
-    >(&mut entries);
-    register_rdict_setitem_inst::<
-        pyre_object::identitydict::IdentityKey,
-        pyre_object::PyObjectRef,
-        std::collections::hash_map::RandomState,
     >(&mut entries);
     register_rdict_dont_look_inside_inst::<
         pyre_object::celldict::StrKey,
@@ -10075,6 +10061,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         pyre_object::setobject::IdentitySetKey,
         pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
     >(&mut entries);
+    register_rdict_key_word_inst::<
+        pyre_object::setobject::IdentitySetKey,
+        (),
+        pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
+    >(&mut entries);
     register_rdict_setitem_inst::<
         pyre_object::setobject::IdentitySetKey,
         (),
@@ -10086,8 +10077,13 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
     >(&mut entries);
     register_rdict_key_word_inst::<
-        pyre_object::setobject::IdentitySetKey,
-        (),
+        pyre_object::identitydict::IdentityKey,
+        pyre_object::PyObjectRef,
+        pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::identitydict::IdentityKey,
+        pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
     >(&mut entries);
 
@@ -10255,6 +10251,9 @@ where
     S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
 {
+    const {
+        assert!(std::mem::size_of::<K>() <= std::mem::size_of::<i64>());
+    };
     let kvsk = [
         std::any::type_name::<K>(),
         std::any::type_name::<V>(),
@@ -13571,12 +13570,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rdict_int_key_residuals_take_the_key_word() {
-        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
-        type K = i64;
-        type V = pyre_object::PyObjectRef;
-        type S = pyre_object::dictmultiobject::IntKeyHash;
+    fn assert_rdict_key_word_rows<K, V, S>(bindings: &HashMap<&'static str, i64>)
+    where
+        K: Copy
+            + Eq
+            + std::hash::Hash
+            + pyre_object::rordereddict::EntryDummy
+            + pyre_object::rordereddict::GcRefOffsets
+            + pyre_object::rordereddict::Equivalent<K>,
+        V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
+        S: pyre_object::rordereddict::RDictKeyHash<K>,
+        (K, V): pyre_object::rordereddict::GcEntriesType,
+    {
         let kvsk = [
             std::any::type_name::<K>(),
             std::any::type_name::<V>(),
@@ -13608,6 +13613,15 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn rdict_int_key_residuals_take_the_key_word() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        type K = i64;
+        type V = pyre_object::PyObjectRef;
+        type S = pyre_object::dictmultiobject::IntKeyHash;
+        assert_rdict_key_word_rows::<K, V, S>(&bindings);
 
         let mut d = pyre_object::dictmultiobject::IntDictStorage::new();
         d.insert(7, 1 as usize as pyre_object::PyObjectRef);
@@ -13634,37 +13648,7 @@ mod tests {
         type K = pyre_object::dictmultiobject::BytesKey;
         type V = pyre_object::PyObjectRef;
         type S = pyre_object::dictmultiobject::BytesKeyHash;
-        let kvsk = [
-            std::any::type_name::<K>(),
-            std::any::type_name::<V>(),
-            std::any::type_name::<S>(),
-            std::any::type_name::<K>(),
-        ];
-        for (template, expected) in [
-            (
-                "pyre_object::rordereddict::ll_dict_hash_of",
-                pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K> as *const (),
-            ),
-            (
-                "pyre_object::rordereddict::ll_dict_lookup_trampoline",
-                super::ll_dict_lookup_trampoline_word::<K, V, S> as *const (),
-            ),
-            (
-                "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
-                super::ll_dict_lookup_store_trampoline_word::<K, V, S> as *const (),
-            ),
-            (
-                "pyre_object::rordereddict::ll_dict_contains_trampoline",
-                super::ll_dict_contains_trampoline_word::<K, V, S> as *const (),
-            ),
-        ] {
-            let path = super::interned_residual_inst_path(template, &kvsk);
-            assert_eq!(
-                bindings.get(path).copied(),
-                Some(expected as usize as i64),
-                "{path}"
-            );
-        }
+        assert_rdict_key_word_rows::<K, V, S>(&bindings);
 
         let mut d = pyre_object::dictmultiobject::BytesDictStorage::new();
         let present = pyre_object::dictmultiobject::BytesKey(
@@ -13689,6 +13673,89 @@ mod tests {
             pyre_object::rordereddict::ll_dict_hash_of(&d, missing),
             missing
         ));
+    }
+
+    #[test]
+    fn rdict_identity_set_key_residuals_take_the_key_word() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        type K = pyre_object::setobject::IdentitySetKey;
+        type V = ();
+        type S = pyre_object::dictmultiobject::CachedObjectDigestBuildHasher;
+        assert_rdict_key_word_rows::<K, V, S>(&bindings);
+
+        let kvsk = [
+            std::any::type_name::<K>(),
+            std::any::type_name::<V>(),
+            std::any::type_name::<S>(),
+            std::any::type_name::<K>(),
+        ];
+        type Lookup = unsafe extern "Rust" fn(
+            *mut pyre_object::rordereddict::RDict<K, V, S>,
+            K,
+            u64,
+            i64,
+        ) -> isize;
+        let lookup_store: Lookup = unsafe {
+            std::mem::transmute(
+                bindings[&super::interned_residual_inst_path(
+                    "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
+                    &kvsk,
+                )] as usize,
+            )
+        };
+        let lookup: Lookup = unsafe {
+            std::mem::transmute(
+                bindings[&super::interned_residual_inst_path(
+                    "pyre_object::rordereddict::ll_dict_lookup_trampoline",
+                    &kvsk,
+                )] as usize,
+            )
+        };
+
+        let present =
+            pyre_object::setobject::IdentitySetKey(0x1234_0008usize as pyre_object::PyObjectRef);
+        let missing =
+            pyre_object::setobject::IdentitySetKey(0x1234_0010usize as pyre_object::PyObjectRef);
+        let mut d = pyre_object::setobject::IdentitySetStorage::new();
+        d.insert(present, ());
+        let present_hash = pyre_object::rordereddict::ll_dict_hash_of(&d, present);
+        let missing_hash = pyre_object::rordereddict::ll_dict_hash_of(&d, missing);
+        let stored = unsafe {
+            lookup_store(
+                &mut d,
+                present,
+                present_hash,
+                pyre_object::rordereddict::FLAG_STORE,
+            )
+        };
+        assert_eq!(stored, 0);
+        let found = unsafe {
+            lookup(
+                &mut d,
+                present,
+                present_hash,
+                pyre_object::rordereddict::FLAG_LOOKUP,
+            )
+        };
+        assert_eq!(found, 0);
+        let absent = unsafe {
+            lookup(
+                &mut d,
+                missing,
+                missing_hash,
+                pyre_object::rordereddict::FLAG_LOOKUP,
+            )
+        };
+        assert!(absent < 0);
+    }
+
+    #[test]
+    fn rdict_identity_key_residuals_take_the_key_word() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        type K = pyre_object::identitydict::IdentityKey;
+        type V = pyre_object::PyObjectRef;
+        type S = pyre_object::dictmultiobject::CachedObjectDigestBuildHasher;
+        assert_rdict_key_word_rows::<K, V, S>(&bindings);
     }
 
     #[test]

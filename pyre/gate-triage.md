@@ -214,34 +214,27 @@ Polarity below follows this file's rule, with one correction it needed: an
 **OFF**. Three diagnostics (`PYRE_DESCR_SPELLING_GATE`, `PYRE_GC_DIAG`,
 `PYRE_MC_DIAG`) read as ON under the unqualified rule and are OFF in fact.
 
-### §6a — Live default-ON (3): the removal targets
+### §6a — Live default-ON (2): the removal targets
 
 | gate | what is ON by default | retire when |
 |---|---|---|
-| PYRE_JD1_NO_ENTER | entering the compiled jd1 loop directly rather than leaving the drain to the interpreter caller.  ON as a gate, but it decides nothing until `PYRE_JD1=1` arms jd1 (§6a2) | with `PYRE_JD1` |
 | PYRE_WALKABORT_OFF | the non-carrier walk-abort leg (`trace.rs walk_abort_leg_enabled`) | kept deliberately: the leg commits irrevocably once the blackhole runs, so it is the one-binary A/B for the bug class it sits in |
 | PYRE_WASM_FULL_TEARDOWN | skipping the ~0.2s wasm engine teardown at exit; setting it restores the drops for leak diagnostics | when teardown stops being the dominant fixed startup tax |
 
-### §6a2 — Default-OFF experiments (4)
+### §6a2 — Default-OFF experiments (3)
 
 Kept as the switched-off arm of a one-binary comparison, not as latent
 defaults.
-
-`PYRE_JD1` is off because starting a second MetaInterp while one session
-occupies `tracing` is still refused. Compiled-loop entry for another
-driver is no longer suppressed: `maybe_compile_and_run` reads
-`cell.flags & JC_TRACING` for that green key.
 
 | gate | what turning it ON does | retire when |
 |---|---|---|
 | PYRE_GUARD_RESUME_PC | prints the coordinate every walker-emitted guard resumes at (`resume_snapshot.rs guard_resume_pc_probe_enabled`); a guard whose `py_pc` is not the opcode it was emitted under re-executes the wrong bytecode on deopt, which reads as a livelock or a corrupted local rather than as a crash | the resume coordinate is covered by an ordinary test |
 | PYRE_WASM_COMPILE_CENSUS | reports every cranelift compile of a trace module separately (`main.rs jit_compile_trace`) — the bytes handed over, the wall time it took, and whether the request was a first compile or the re-emission of an owner that took a merge.  The stats line carries only the run's totals, which cannot separate a re-emission's cost from a first compile's nor say whether the per-module cost is linear in the bytes | trace compilation stops being on the critical path, or the two questions are answered and the answers stop moving |
-| PYRE_JD1 | arms the jd1 (`unpackiterable_driver`) compiled-loop experiment — `eval.rs jd1_experiment_enabled` is `PYRE_JD1 == "1"`, so nothing else turns it on.  `PYRE_NO_JD1`, `PYRE_JD1=0` and the master JIT off-switches (`PYRE_NO_JIT`, `PYRE_JIT=0`) each force it back off | the jd1 experiment concludes |
 | PYRE_GIL | `PYRE_GIL=0` turns the GIL off at startup (`thread/mod.rs gil_env_disabled` / `apply_gil_env`, called from `pyrex real_main` before `init_jit_hooks`); `sys._is_gil_enabled()` and `sys.flags.gil` report it, and the JIT entry doors stay closed while the GIL is off. Any other value, or none, keeps the GIL.  `-X gil` and `PYTHON_GIL` are not read | the free-threaded build accepts `-X gil=0` / `PYTHON_GIL=0` itself |
 
-### §6b — VALUE knobs (15): config, not gates
+### §6b — VALUE knobs (13): config, not gates
 
-`PYRE_FBW_NO_SPECIALIZE`, `PYRE_JD1_THRESHOLD`,
+`PYRE_FBW_NO_SPECIALIZE`,
 `PYRE_PCMAP_RECIPE_RESULTCOLOR_AUDIT_PROBE`,
 `PYRE_PORTAL_METATRACE_SKIP`,
 `PYRE_CENSUS_TRACE_SIZE`, `PYRE_CENSUS_TRACE_SKIP`,
@@ -273,7 +266,7 @@ effect unless the probe in §6c is enabled. The former
 `PYRE_PORTAL_METATRACE_ENTRY` knob is retired: the probe requires a split
 portal and enters at pc 0 through `initialize_state_from_start`.
 
-### §6c — Default-OFF diagnostics, censuses and probes (67): keep, cost nothing
+### §6c — Default-OFF diagnostics, censuses and probes (64): keep, cost nothing
 
 Deleting one of these environment reads does not change behavior when the
 variable is unset. They remain listed so diagnostics are not mistaken for dead
@@ -297,7 +290,7 @@ configuration.
 `PYRE_JD1_DEBUG`, `PYRE_JD1_DUMP`, `PYRE_JD2_DEBUG`,
 `PYRE_LLBC_SKIP_FINGERPRINT_CHECK`, `PYRE_LOOP_CENSUS`,
 `PYRE_MAJIT_STATS_ANCESTOR`, `PYRE_MAJIT_STATS_ROOT_ONLY`, `PYRE_MC_DIAG`,
-`MAJIT_MIR_FRAMESTATE_STRICT`, `PYRE_NO_JD1`, `MAJIT_NO_UNROLL`,
+`MAJIT_MIR_FRAMESTATE_STRICT`, `MAJIT_NO_UNROLL`,
 `PYRE_PCMAP_AFTERRESIDUAL_AUDIT`,
 `PYRE_PCMAP_RECIPE_RESULTCOLOR_AUDIT`, `PYRE_PCMAP_RESIDUAL_CENSUS`,
 `MAJIT_PORTAL_RCA`, `PYRE_PORTAL_INTERPRET`, `PYRE_PORTAL_METATRACE`,

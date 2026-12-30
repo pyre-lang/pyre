@@ -5283,6 +5283,21 @@ where
         Self::resolve_opimpl(ctx, bytecode)(self, ctx, sym, runtime, bytecode)
     }
 
+    /// `pyjitpl.py MetaInterp.newframe` with `greenkey=None`: the depth goes
+    /// up without ENTER_PORTAL_FRAME, and `popframe` lowers it and records
+    /// LEAVE_PORTAL_FRAME.
+    fn newframe_without_greenkey(&mut self, ctx: &mut TraceCtx, jitcode: Arc<JitCode>) -> MIFrame {
+        let portal_jd = jitcode.jitdriver_sd();
+        let mut frame = self.frames.take_frame(jitcode, 0, None, Some(ctx));
+        frame.inline_frame = true;
+        if let Some(jd) = portal_jd {
+            ctx.adjust_portal_call_depth(1);
+            frame.portal_entered = true;
+            frame.portal_jd = jd;
+        }
+        frame
+    }
+
     /// Trace the canonical `inline_call_{r,ir,irf}_*` family by entering a
     /// callee frame.  RPython `rpython/jit/metainterp/pyjitpl.py _opimpl_inline_call1`
     /// enters the frame, and `:144-160` copies each grouped argument
@@ -5367,7 +5382,7 @@ where
                 return_kind,
             );
         }
-        let mut sub_frame = self.frames.take_frame(sub_jitcode, 0, None, Some(ctx));
+        let mut sub_frame = self.newframe_without_greenkey(ctx, sub_jitcode);
 
         // pyjitpl.py newframe decoder + fill_registers: write each callee
         // slot as the caller bytecode names it. Do not collect the index
@@ -5501,7 +5516,12 @@ where
         else {
             return false;
         };
-        if jitcode.jitdriver_sd().is_some() || jitcode.must_be_called_by_tracer() {
+        // The state slots belong to the portal frame, so a callee that reads
+        // them runs as the residual call.
+        if jitcode.jitdriver_sd().is_some()
+            || jitcode.reads_identity_slots()
+            || jitcode.must_be_called_by_tracer()
+        {
             if crate::majit_log_enabled() {
                 eprintln!("[jit] indirect call of {} stays residual", jitcode.name());
             }
@@ -12797,7 +12817,8 @@ mod tests {
 
     /// `pyjitpl.py MIFrame.do_residual_or_indirect_call`: a constant funcbox
     /// that names an indirect-call target enters that jitcode, and one that
-    /// does not is a residual call.
+    /// does not is a residual call. A target whose jitcode reads identity
+    /// slots stays residual.
     #[test]
     fn residual_call_of_an_indirect_target_enters_its_jitcode() {
         let _test_gil = crate::test_gil();
@@ -12807,7 +12828,10 @@ mod tests {
         extern "C" fn other(value: i64) -> i64 {
             value + 2
         }
-        struct Targets(Arc<JitCode>);
+        extern "C" fn slots(value: i64) -> i64 {
+            value + 3
+        }
+        struct Targets(Arc<JitCode>, Arc<JitCode>);
         impl crate::jitcode::RuntimeDescrTable for Targets {
             fn get(&self, _index: usize) -> Option<&'static crate::jitcode::RuntimeBhDescr> {
                 None
@@ -12816,7 +12840,13 @@ mod tests {
                 0
             }
             fn bytecode_for_address(&self, fnaddress: usize) -> Option<Arc<JitCode>> {
-                (fnaddress == target as *const () as usize).then(|| self.0.clone())
+                if fnaddress == target as *const () as usize {
+                    Some(self.0.clone())
+                } else if fnaddress == slots as *const () as usize {
+                    Some(self.1.clone())
+                } else {
+                    None
+                }
             }
         }
         static TARGETS: std::sync::LazyLock<Targets> = std::sync::LazyLock::new(|| {
@@ -12825,9 +12855,15 @@ mod tests {
             callee.int_return(1);
             let callee = callee.finish();
             callee.set_index(0);
-            Targets(Arc::new(callee))
+            let mut slots_jitcode = JitCodeBuilder::new();
+            slots_jitcode.load_state_field(0, 1);
+            slots_jitcode.int_return(1);
+            let slots_jitcode = slots_jitcode.finish();
+            slots_jitcode.set_index(1);
+            Targets(Arc::new(callee), Arc::new(slots_jitcode))
         });
         crate::jitcode::init_global_build_descr_pool(&*TARGETS);
+        assert!(TARGETS.1.reads_identity_slots());
 
         let trace = |func: *const ()| {
             let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
@@ -12869,6 +12905,10 @@ mod tests {
         let (opcodes, promoted) = trace(other as *const ());
         assert!(opcodes.contains(&OpCode::CallI), "got {opcodes:?}");
         assert_eq!(promoted, Some(majit_ir::Value::Int(22)));
+
+        let (opcodes, promoted) = trace(slots as *const ());
+        assert!(opcodes.contains(&OpCode::CallI), "got {opcodes:?}");
+        assert_eq!(promoted, Some(majit_ir::Value::Int(23)));
     }
 
     /// `blackhole.py bhimpl_inline_call_*` calls `jitcode.fnaddr`; the tracer
@@ -15231,6 +15271,50 @@ mod tests {
             }
         };
         assert_eq!(ctx.const_value(finish_args[0]), Some(7));
+    }
+
+    /// `pyjitpl.py MetaInterp.newframe` with `greenkey=None`: a callee whose
+    /// jitcode has `jitdriver_sd` raises `portal_call_depth` on the inline
+    /// push, and `popframe` lowers it on return.
+    #[test]
+    fn typed_inline_call_of_jitdriver_callee_restores_portal_call_depth() {
+        let _test_gil = crate::test_gil();
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut callee = JitCodeBuilder::new();
+        callee.load_const_i_value(0, 7);
+        callee.int_return(0);
+        let callee = callee.finish();
+        callee.set_jitdriver_sd(0);
+
+        let mut caller = JitCodeBuilder::new();
+        let sub_idx = caller.add_sub_jitcode(callee);
+        caller.inline_call_irf_i(sub_idx, &[], &[], &[], Some(0));
+        caller.int_return(0);
+        let jitcode = caller.finish();
+
+        let depth = Rc::new(Cell::new(0i32));
+        let mut ctx = TraceCtx::for_test(0);
+        ctx.portal_call_depth_fn = Some(Box::new({
+            let depth = depth.clone();
+            move || depth.get()
+        }));
+        ctx.portal_call_depth_adjust_fn = Some(Box::new({
+            let depth = depth.clone();
+            move |delta| depth.set(depth.get() + delta)
+        }));
+        let before = depth.get();
+        let mut sym = DummySym::default();
+        let action = trace_jitcode(&mut ctx, &mut sym, &jitcode, 0, |_pc| 0);
+        let finish_args = match action {
+            TraceAction::Finish { finish_args, .. } => finish_args,
+            other => {
+                panic!("expected the caller to finish with the callee's result, got {other:?}")
+            }
+        };
+        assert_eq!(ctx.const_value(finish_args[0]), Some(7));
+        assert_eq!(depth.get(), before);
     }
 
     #[test]

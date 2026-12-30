@@ -15453,9 +15453,9 @@ pub(crate) fn builtin_tuple(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
             return Ok(w_tuple_new(items.take()));
         }
     }
-    let items = collect_iterable(obj)?;
+    let items = unsafe { (*crate::baseobjspace::fixedview_no_hint(obj, -1)?).as_slice() };
     let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&items);
+    let base = pyre_object::gc_roots::pin_roots(items);
     Ok(w_tuple_new(
         (0..items.len())
             .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))

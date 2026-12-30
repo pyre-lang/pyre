@@ -8133,8 +8133,7 @@ impl<M: Clone> MetaInterp<M> {
 
     fn hook_adjust_portal_call_depth(p: *const (), delta: i32) {
         let meta = unsafe { &*(p as *const Self) };
-        meta.portal_call_depth
-            .set(meta.portal_call_depth.get() + delta);
+        meta.adjust_portal_call_depth(delta);
     }
 
     fn hook_unique_id_for_greenkey(p: *const (), jd_no: usize, greenkey: &PortalGreenKey) -> u64 {
@@ -18498,8 +18497,7 @@ impl<M: Clone> MetaInterp<M> {
             }));
             ctx.portal_call_depth_adjust_fn = Some(Box::new(move |delta: i32| {
                 let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.portal_call_depth
-                    .set(meta.portal_call_depth.get() + delta);
+                meta.adjust_portal_call_depth(delta);
             }));
             ctx.unique_id_for_greenkey_fn = Some(Box::new(move |jd_no, greenkey| {
                 let meta = unsafe { &*(self_ptr as *const Self) };
@@ -20770,12 +20768,16 @@ impl<M: Clone> MetaInterp<M> {
     /// `setup_resume_at_op` still walks from the encoded section.
     ///
     /// Resume sections are the inlined MIFrame chain
-    /// (`resume.py rebuild_from_resumedata`). A pair that is not a
-    /// matching `BC_INLINE_CALL` or `BC_RECURSIVE_CALL_*` is not a
-    /// valid edge: `interpret` needs every `return_*` slot, so a failed
-    /// `inline_resume_site_for` declines the rebuilt stack. `false` is
-    /// the same abort `trace_bridge_via_interpret` used when the
-    /// innermost frame is not an inlined call.
+    /// (`resume.py rebuild_from_resumedata`). A matching
+    /// `BC_INLINE_CALL` or `BC_RECURSIVE_CALL_*` is copied onto the
+    /// rebuilt frames before `interpret`. A caller suspended at the
+    /// far side of a void `BC_RESIDUAL_CALL_*` is the same inline
+    /// frame (`pyjitpl.py do_residual_or_indirect_call` `perform_call`):
+    /// there is no `resulttypes` entry, so `result_slot_at_pc` is
+    /// empty and `inline_resume_site_for` declines, and a void residual
+    /// whose callee has no trailing return still sets `inline_frame`.
+    /// `false` is the same abort `trace_bridge_via_interpret` used when
+    /// the innermost frame is not an inlined call.
     pub fn wire_rebuilt_inline_framestack(&mut self) -> bool {
         let framestack = self.framestack.get_mut();
         let n = framestack.frames.len();
@@ -20803,6 +20805,14 @@ impl<M: Clone> MetaInterp<M> {
                 .and_then(|site| site.result_slot())
                 .or_else(|| caller.jitcode.result_slot_at_pc(caller_pc));
             if site.is_some() || slot.is_some() {
+                callee.inline_frame = true;
+            } else if caller
+                .jitcode
+                .residual_call_ending_at(caller_pc)
+                .is_some_and(|site| site.result_slot().is_none())
+                && crate::jitcode::JitCodeRuntimeExt::trailing_return_info(callee.jitcode.as_ref())
+                    .is_none()
+            {
                 callee.inline_frame = true;
             }
             if let Some(site) = site {
@@ -21084,6 +21094,30 @@ impl<M: Clone> MetaInterp<M> {
     ) {
         if let Some(positions) = self.portal_trace_positions.borrow_mut().as_mut() {
             positions.push((jd_no, green_key, pos));
+        }
+    }
+
+    /// pyjitpl.py `MetaInterp.newframe` / `popframe` portal-depth half.
+    ///
+    /// Adds `delta` to `portal_call_depth`. A positive `delta` repeats
+    /// `newframe`'s `call_ids.append(self.current_call_id)` and
+    /// `current_call_id += 1` that many times; a negative `delta` pops
+    /// `-delta` entries from `call_ids` the way `popframe` does (a pop
+    /// of an empty list is ignored).
+    pub fn adjust_portal_call_depth(&self, delta: i32) {
+        self.portal_call_depth
+            .set(self.portal_call_depth.get() + delta);
+        if delta > 0 {
+            let mut call_ids = self.call_ids.borrow_mut();
+            for _ in 0..delta {
+                call_ids.push(self.current_call_id.get());
+                self.current_call_id.set(self.current_call_id.get() + 1);
+            }
+        } else if delta < 0 {
+            let mut call_ids = self.call_ids.borrow_mut();
+            for _ in 0..delta.unsigned_abs() {
+                let _ = call_ids.pop();
+            }
         }
     }
 
@@ -33246,6 +33280,56 @@ mod metainterp_static_data_tests {
 
         meta.popframe_on_own_history(true);
         assert!(meta.call_ids.borrow().is_empty());
+    }
+
+    #[test]
+    fn adjust_portal_call_depth_matches_portal_newframe_call_ids() {
+        let _test_gil = crate::test_gil();
+        use crate::jitcode::JitCodeBuilder;
+
+        let mut portal = JitCodeBuilder::new().finish();
+        portal.replace_jitdriver_sd(Some(0));
+        let portal = std::sync::Arc::new(portal);
+
+        let mut via_newframe = MetaInterp::<()>::new(0);
+        via_newframe.finish_setup_descrs_for_jitdrivers();
+        via_newframe
+            .perform_call_on_own_history(portal.clone(), &[], None)
+            .unwrap_err();
+        via_newframe
+            .perform_call_on_own_history(portal.clone(), &[], None)
+            .unwrap_err();
+        via_newframe
+            .perform_call_on_own_history(portal.clone(), &[], None)
+            .unwrap_err();
+
+        let mut via_adjust = MetaInterp::<()>::new(0);
+        via_adjust.finish_setup_descrs_for_jitdrivers();
+        via_adjust
+            .perform_call_on_own_history(portal.clone(), &[], None)
+            .unwrap_err();
+        let after_first = via_adjust.call_ids.borrow().clone();
+        via_adjust.adjust_portal_call_depth(1);
+        via_adjust.adjust_portal_call_depth(1);
+        assert_eq!(
+            *via_adjust.call_ids.borrow(),
+            *via_newframe.call_ids.borrow()
+        );
+        via_adjust.adjust_portal_call_depth(-2);
+        assert_eq!(*via_adjust.call_ids.borrow(), after_first);
+
+        // `run_resume_framestack` `adjust_portal_call_depth(-1 - current)`
+        // empties `call_ids` when their length is `current + 1`.
+        via_adjust.portal_call_depth.set(-1);
+        via_adjust.call_ids.borrow_mut().clear();
+        via_adjust.current_call_id.set(0);
+        via_adjust.adjust_portal_call_depth(1);
+        via_adjust.adjust_portal_call_depth(1);
+        let current = via_adjust.portal_call_depth.get();
+        assert_eq!(via_adjust.call_ids.borrow().len() as i32, current + 1);
+        via_adjust.adjust_portal_call_depth(-1 - current);
+        assert!(via_adjust.call_ids.borrow().is_empty());
+        assert_eq!(via_adjust.portal_call_depth.get(), -1);
     }
 
     #[test]

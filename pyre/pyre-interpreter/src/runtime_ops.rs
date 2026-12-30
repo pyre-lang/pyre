@@ -4,11 +4,12 @@ use std::sync::OnceLock;
 use crate::bytecode::{BinaryOperator, ComparisonOperator, ConvertValueOparg};
 use pyre_object::object_array::ItemsBlock;
 use pyre_object::{
-    PY_NULL, PyObjectRef, W_ListIterObject, W_SeqIterObject, W_TupleIterObject, is_instance,
-    is_list, is_list_iter, is_range_iter, is_seq_iter, is_str, is_str_iter, is_tuple,
-    is_tuple_iter, w_dict_new, w_dict_store_checked, w_int_get_value, w_int_new, w_list_getitem,
-    w_list_len, w_list_new, w_range_iter_has_next, w_range_iter_next, w_str_from_wtf8,
-    w_str_get_wtf8, w_str_len, w_tuple_getitem, w_tuple_len, w_tuple_new, w_tuple_new_from_slice,
+    PY_NULL, PyObjectRef, W_ListIterObject, W_SeqIterObject, W_TupleIterObject, is_exact_list,
+    is_exact_tuple, is_instance, is_list, is_list_iter, is_range_iter, is_seq_iter, is_str,
+    is_str_iter, is_tuple, is_tuple_iter, w_dict_new, w_dict_store_checked, w_int_get_value,
+    w_int_new, w_list_getitem, w_list_len, w_list_new, w_range_iter_has_next, w_range_iter_next,
+    w_str_from_wtf8, w_str_get_wtf8, w_str_len, w_tuple_getitem, w_tuple_len, w_tuple_new,
+    w_tuple_new_from_slice,
 };
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
 
@@ -2304,43 +2305,113 @@ fn unpack_ex_slots(
     after: usize,
     value: PyObjectRef,
 ) -> Result<Vec<PyObjectRef>, PyError> {
-    // `fixedview` runs the iterator's `__next__` on every turn and the
-    // starred middle `list` is allocated part-way through the split, so neither
-    // `value` nor the element words may stay in plain natives across them: a
-    // `list` / `dict` among them relocates and the native copy names the
-    // pre-move address.  Publish them and read every operand back out of the
-    // slots.
+    // `fixedview` / `next` / `list()` run Python, so neither `value` nor the
+    // element words may stay in plain natives across them: a `list` / `dict`
+    // among them relocates and the native copy names the pre-move address.
+    // Publish them and read every operand back out of the slots.
     let _roots = pyre_object::gc_roots::push_roots();
     let value_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(value);
     let value = || pyre_object::gc_roots::shadow_stack_get(value_slot);
-    let elements = match crate::baseobjspace::fixedview(value(), -1) {
-        Ok(items) => unsafe { (*items).as_slice() },
+    let exact_seq = unsafe { is_exact_tuple(value()) || is_exact_list(value()) };
+    if exact_seq {
+        let elements = match crate::baseobjspace::fixedview(value(), -1) {
+            Ok(items) => unsafe { (*items).as_slice() },
+            Err(e) => return Err(unpack_iterable_error(value(), e)),
+        };
+        let min_expected = before + after;
+        let n = elements.len();
+        if n < min_expected {
+            return Err(PyError::value_error(format!(
+                "not enough values to unpack (expected at least {}, got {})",
+                min_expected, n
+            )));
+        }
+        let elements_base = pyre_object::gc_roots::pin_roots(elements);
+        let element = |index: usize| pyre_object::gc_roots::shadow_stack_get(elements_base + index);
+        let middle_len = n - min_expected;
+        let mut middle = Vec::with_capacity(middle_len);
+        for index in before..before + middle_len {
+            middle.push(element(index));
+        }
+        let middle_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_list_new(middle));
+        // Head and tail are read back only after the middle list exists, so the
+        // returned slots all carry post-move words.
+        let mut slots = Vec::with_capacity(before + 1 + after);
+        slots.extend((0..before).map(element));
+        slots.push(pyre_object::gc_roots::shadow_stack_get(middle_slot));
+        slots.extend((before + middle_len..n).map(element));
+        return Ok(slots);
+    }
+    // [3.15-spec] `_PyEval_UnpackIterableStackRef` takes the head items, then
+    // `PySequence_List` of the iterator; `UNPACK_EX` in `pyopcode.py` uses
+    // `space.fixedview`.
+    let iterator = match crate::baseobjspace::iter(value()) {
+        Ok(it) => it,
         Err(e) => return Err(unpack_iterable_error(value(), e)),
     };
-    let min_expected = before + after;
-    let n = elements.len();
-    if n < min_expected {
+    let iter_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(iterator);
+    let head_base = pyre_object::gc_roots::shadow_stack_len();
+    for i in 0..before {
+        match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(iter_slot)) {
+            Ok(item) => {
+                let _ = pyre_object::gc_roots::pin_root(item);
+            }
+            Err(e) => {
+                let (stop, e) = e.matches_stop_iteration_keep();
+                if stop {
+                    return Err(PyError::value_error(format!(
+                        "not enough values to unpack (expected at least {}, got {})",
+                        before + after,
+                        i
+                    )));
+                }
+                return Err(e);
+            }
+        }
+    }
+    let list =
+        crate::builtins::builtin_list_ctor(&[pyre_object::gc_roots::shadow_stack_get(iter_slot)])?;
+    let list_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(list);
+    let list_len = unsafe { w_list_len(pyre_object::gc_roots::shadow_stack_get(list_slot)) };
+    if list_len < after {
         return Err(PyError::value_error(format!(
             "not enough values to unpack (expected at least {}, got {})",
-            min_expected, n
+            before + after,
+            before + list_len
         )));
     }
-    let elements_base = pyre_object::gc_roots::pin_roots(elements);
-    let element = |index: usize| pyre_object::gc_roots::shadow_stack_get(elements_base + index);
-    let middle_len = n - min_expected;
-    let mut middle = Vec::with_capacity(middle_len);
-    for index in before..before + middle_len {
-        middle.push(element(index));
+    let tail_start = list_len - after;
+    let tail_base = pyre_object::gc_roots::shadow_stack_len();
+    for i in 0..after {
+        let item = unsafe {
+            w_list_getitem(
+                pyre_object::gc_roots::shadow_stack_get(list_slot),
+                (tail_start + i) as i64,
+            )
+        }
+        .ok_or_else(fetch_memory_error)?;
+        let _ = pyre_object::gc_roots::pin_root(item);
     }
-    let middle_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_list_new(middle));
-    // Head and tail are read back only after the middle list exists, so the
-    // returned slots all carry post-move words.
+    if after > 0 {
+        unsafe {
+            pyre_object::listobject::w_list_delslice(
+                pyre_object::gc_roots::shadow_stack_get(list_slot),
+                tail_start,
+                list_len,
+            );
+        }
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(fetch_memory_error());
+        }
+    }
     let mut slots = Vec::with_capacity(before + 1 + after);
-    slots.extend((0..before).map(element));
-    slots.push(pyre_object::gc_roots::shadow_stack_get(middle_slot));
-    slots.extend((before + middle_len..n).map(element));
+    slots.extend((0..before).map(|i| pyre_object::gc_roots::shadow_stack_get(head_base + i)));
+    slots.push(pyre_object::gc_roots::shadow_stack_get(list_slot));
+    slots.extend((0..after).map(|i| pyre_object::gc_roots::shadow_stack_get(tail_base + i)));
     Ok(slots)
 }
 

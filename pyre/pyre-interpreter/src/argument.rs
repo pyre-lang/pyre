@@ -554,7 +554,10 @@ pub fn combine_starargs_wrapped(
     let args_slot = pyre_object::gc_roots::publish_roots(&[args_w as PyObjectRef]);
     let star_slot = pyre_object::gc_roots::publish_roots(&[w_stararg, w_function]);
     pyre_object::gc_roots::normalize_roots(args_slot, 3);
-    match crate::baseobjspace::fixedview(pyre_object::gc_roots::shadow_stack_get(star_slot), -1) {
+    match crate::baseobjspace::fixedview_no_hint(
+        pyre_object::gc_roots::shadow_stack_get(star_slot),
+        -1,
+    ) {
         Ok(star) => {
             let existing =
                 pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut FixedObjectArray;

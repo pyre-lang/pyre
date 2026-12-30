@@ -18865,6 +18865,14 @@ pub fn unpackiterable(
     w_iterable: PyObjectRef,
     expected_length: isize,
 ) -> Result<Vec<PyObjectRef>, crate::PyError> {
+    unpackiterable_impl(w_iterable, expected_length, true)
+}
+
+fn unpackiterable_impl(
+    w_iterable: PyObjectRef,
+    expected_length: isize,
+    ask_hint: bool,
+) -> Result<Vec<PyObjectRef>, crate::PyError> {
     // `iter()` dispatches `__iter__`, which runs Python, and `w_iterable` is
     // read again afterwards for the drain's length hint.  Publish it across
     // that call so the hint reads the live object.
@@ -18890,7 +18898,8 @@ pub fn unpackiterable(
         // The drain returns the grown `W_List` ref (`Type::Ref`, RPython's
         // `return items`); read it back into the `Vec<PyObjectRef>` the Rust
         // signature promises here, outside the traced/blackholed drain body.
-        let w_list = _unpackiterable_unknown_length(w_iterator, w_iterable())?;
+        let hint_iterable = if ask_hint { w_iterable() } else { PY_NULL };
+        let w_list = _unpackiterable_unknown_length(w_iterator, hint_iterable)?;
         // `warmspot.py` re-raises `ExitFrameWithExceptionRef` out of
         // `ll_portal_runner`.  jd1 is entered from a merge-point hook that
         // returns unit, so a recording walk that ran the raising `next()` for
@@ -19498,8 +19507,13 @@ fn _unpackiterable_unknown_length(
     // `target:closure.call` for the lambda, a hash `jit_trace_fnaddrs` cannot
     // bind. The function itself is already registered.
     // baseobjspace.py — `try: items = newlist_hint(length_hint(...))
-    // except MemoryError: items = []`.
-    let sizehint = length_hint(w_iterable, 0)?;
+    // except MemoryError: items = []`. A null `w_iterable` means "do not
+    // ask": hint 0, no `length_hint` call.
+    let sizehint = if w_iterable.is_null() {
+        0
+    } else {
+        length_hint(w_iterable, 0)?
+    };
     let _ = pyre_object::gc_roots::pin_root(
         pyre_object::listobject::w_list_new_object_with_sizehint(sizehint),
     );
@@ -20780,8 +20794,32 @@ pub fn is_iterable(obj: PyObjectRef) -> bool {
 /// it, because a tuple answers its own `wrappeditems`. The array is a GC
 /// object: a slice of it is valid only until the next call that can collect.
 pub fn fixedview(
+    w_obj: PyObjectRef,
+    expected_length: isize,
+) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
+    fixedview_impl(w_obj, expected_length, true)
+}
+
+/// [3.15-spec] `ObjSpace.fixedview` without the length hint.
+/// `PySequence_Tuple` (`tuple(it)`, `f(*it)`) iterates without asking for
+/// one; `ObjSpace._unpackiterable_unknown_length` always asks. A raising
+/// `__length_hint__` is observable;
+/// `parity_tests/iterable_consumers_length_hint_order.py` records the
+/// order measured on v3.15.0. No `@jit.*` hint upstream reads the hint
+/// value.
+pub fn fixedview_no_hint(
+    w_obj: PyObjectRef,
+    expected_length: isize,
+) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
+    fixedview_impl(w_obj, expected_length, false)
+}
+
+/// Body of [`fixedview`] and [`fixedview_no_hint`]. `ask_hint` reaches only
+/// `unpackiterable`.
+fn fixedview_impl(
     mut w_obj: PyObjectRef,
     expected_length: isize,
+    ask_hint: bool,
 ) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
     unsafe {
         if is_tuple(w_obj)
@@ -20821,7 +20859,7 @@ pub fn fixedview(
             return Ok(items as *mut pyre_object::FixedObjectArray);
         }
     }
-    let items = unpackiterable(w_obj, expected_length)?;
+    let items = unpackiterable_impl(w_obj, expected_length, ask_hint)?;
     crate::argument::copy_array(&items)
 }
 
@@ -20933,6 +20971,25 @@ pub fn listview(
     w_obj: PyObjectRef,
     expected_length: isize,
 ) -> Result<Vec<PyObjectRef>, crate::PyError> {
+    listview_impl(w_obj, expected_length, true)
+}
+
+/// [3.15-spec] `StdObjSpace.listview` without the length hint.
+/// `_PyDict_FromKeys` iterates without asking for one; `descr_fromkeys`
+/// reads `space.listview(w_keys)`, which asks. Same measurement as
+/// [`fixedview_no_hint`].
+pub fn listview_no_hint(
+    w_obj: PyObjectRef,
+    expected_length: isize,
+) -> Result<Vec<PyObjectRef>, crate::PyError> {
+    listview_impl(w_obj, expected_length, false)
+}
+
+fn listview_impl(
+    w_obj: PyObjectRef,
+    expected_length: isize,
+    ask_hint: bool,
+) -> Result<Vec<PyObjectRef>, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
@@ -20944,9 +21001,10 @@ pub fn listview(
                 Ok(t)
             }
         }
-        None => unpackiterable(
+        None => unpackiterable_impl(
             pyre_object::gc_roots::shadow_stack_get(slot),
             expected_length,
+            ask_hint,
         ),
     }
 }

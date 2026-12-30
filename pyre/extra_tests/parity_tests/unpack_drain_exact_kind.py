@@ -22,7 +22,7 @@ AssertionError.  CPython (no JIT) is trivially self-consistent, so this
 never false-reds against CPython's divergent MRO-match semantics for
 the multi-base case.
 
-Run under the jd1 walker to exercise the fusion:  PYRE_JD1=1
+A hot unpack exercises the fusion through the jd1 walker.
 """
 
 N = 40000

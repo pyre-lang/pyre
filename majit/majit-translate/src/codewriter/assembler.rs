@@ -7713,6 +7713,21 @@ fn unique_slot_at_offset(fields: &[crate::jitcode::BhFieldSpec], offset: usize) 
     at_offset.next().is_none().then_some(idx)
 }
 
+/// Slot of `fields` for `field_key`, preferring the row whose offset also
+/// matches (`heaptracker.py get_fielddescr_index_in` / `all_fielddescrs`).
+/// Duplicate names (a nested struct's header word) share a key at different
+/// offsets; key-only would take the first.
+fn parent_index_for_field(
+    fields: &[crate::jitcode::BhFieldSpec],
+    field_key: &str,
+    offset: usize,
+) -> Option<usize> {
+    fields
+        .iter()
+        .position(|spec| spec.field_key() == field_key && spec.offset == offset)
+        .or_else(|| fields.iter().position(|spec| spec.field_key() == field_key))
+}
+
 fn transparent_scalar_field<'a>(
     parent: &'a crate::jitcode::BhSizeSpec,
     field_name: &str,
@@ -8104,16 +8119,8 @@ pub(crate) fn fielddescrof(
         // (`heaptracker.py get_fielddescr_index_in` / `all_fielddescrs`).
         // Prefer the row that matches both the key and the resolved offset.
         if let Some(parent_spec) = parent.as_ref()
-            && let Some(pos) = parent_spec
-                .all_fielddescrs
-                .iter()
-                .position(|spec| spec.field_key() == field_key && spec.offset == offset)
-                .or_else(|| {
-                    parent_spec
-                        .all_fielddescrs
-                        .iter()
-                        .position(|spec| spec.field_key() == field_key)
-                })
+            && let Some(pos) =
+                parent_index_for_field(&parent_spec.all_fielddescrs, &field_key, offset)
         {
             index_in_parent = Some(pos);
         } else if !found_parent_field
@@ -8154,14 +8161,13 @@ pub(crate) fn fielddescrof(
     // the matched spec's STORED number, and nothing here guarantees that number
     // equals the spec's position in the list it was stored in.
     //
-    // Name first, and an ambiguous offset is not counted at all — a descr that
-    // names its field correctly while sharing an address with a sibling is not
-    // misplaced, and counting it would put a false reading behind a gate.
+    // Same key-and-offset preference as the stamp above, then a unique
+    // offset. An ambiguous offset with no name match is not counted at all —
+    // a descr that names its field correctly while sharing an address with a
+    // sibling is not misplaced, and counting it would put a false reading
+    // behind a gate.
     if let Some(parent_spec) = parent.as_ref()
-        && let Some(pos) = parent_spec
-            .all_fielddescrs
-            .iter()
-            .position(|spec| spec.field_key() == field_key)
+        && let Some(pos) = parent_index_for_field(&parent_spec.all_fielddescrs, &field_key, offset)
             .or_else(|| unique_slot_at_offset(&parent_spec.all_fielddescrs, offset))
     {
         majit_ir::descr::census_attached_index(pos, index_in_parent);
@@ -10892,6 +10898,44 @@ mod tests {
             parent_spec.all_fielddescrs[index_in_parent.unwrap()].offset,
             offset
         );
+        let (first_pos, first_offset) = w_class_rows[0];
+        assert_eq!(
+            parent_index_for_field(&parent_spec.all_fielddescrs, "w_class", first_offset),
+            Some(first_pos)
+        );
+        assert_eq!(
+            parent_index_for_field(&parent_spec.all_fielddescrs, "w_class", second_offset),
+            Some(second_pos)
+        );
+        assert_ne!(first_pos, second_pos);
+    }
+
+    /// Duplicate `field_key` at two offsets: the census lookup prefers the
+    /// row that matches both, then the key alone (`get_fielddescr_index_in`).
+    #[test]
+    fn census_parent_index_prefers_key_and_offset_on_duplicate_key() {
+        let mk = |offset: usize, index_in_parent: usize| {
+            bh_field_spec_from_parts(
+                index_in_parent as u32,
+                "dup_key::Owner",
+                "hdr",
+                0,
+                offset,
+                8,
+                majit_ir::value::Type::Int,
+                majit_ir::descr::ArrayFlag::Signed,
+                false,
+                false,
+                index_in_parent,
+                false,
+                false,
+            )
+        };
+        let fields = [mk(0, 0), mk(16, 1)];
+        assert_eq!(parent_index_for_field(&fields, "hdr", 0), Some(0));
+        assert_eq!(parent_index_for_field(&fields, "hdr", 16), Some(1));
+        assert_eq!(parent_index_for_field(&fields, "hdr", 8), Some(0));
+        assert_eq!(parent_index_for_field(&fields, "missing", 16), None);
     }
 
     /// A fat word is numbered by its own listed row

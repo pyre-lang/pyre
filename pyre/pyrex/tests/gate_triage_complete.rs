@@ -107,7 +107,7 @@ fn collect_sources(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
 /// does. `jit_env::{env_var, env_var_os}` is the seam the JIT knobs read
 /// through so a wasm guest -- whose `std::env` is permanently empty -- resolves
 /// them against an environment its host supplies. The literal sits beside the
-/// helper, not beside `env::var`, and the six `PYRE_JD1*` / `PYRE_JIT` /
+/// helper, not beside `env::var`, and the two `PYRE_JIT` /
 /// `PYRE_NO_JIT` gates went unread by this brake the moment they moved.
 /// Written bare, because the call sites spell it both ways: imported
 /// (`env_var("PYRE_JIT")`) and qualified (`crate::jit_env::env_var_os(..)`).
@@ -476,8 +476,8 @@ fn pyre_triage_live_history_split_holds_at_both_anchors() {
     // its own anchor: a heading filter that swallowed only §6a2 would leave
     // the §6a probe above green.
     assert!(
-        documented.contains("PYRE_JD1"),
-        "PYRE_JD1 is listed live in §6a2 but did not count as documented — \
+        documented.contains("PYRE_GIL"),
+        "PYRE_GIL is listed live in §6a2 but did not count as documented — \
          is_history_heading is excluding a live section"
     );
 }

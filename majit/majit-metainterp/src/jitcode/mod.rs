@@ -975,20 +975,30 @@ fn is_residual_call(opcode: u8) -> bool {
     )
 }
 
-/// `BhCallDescr.fn_ptr_stub` of the residual call at `pc`: the function
+fn is_conditional_call(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        insns::BC_CONDITIONAL_CALL_IR_V
+            | insns::BC_CONDITIONAL_CALL_VALUE_IR_I
+            | insns::BC_CONDITIONAL_CALL_VALUE_IR_R
+    )
+}
+
+/// `BhCallDescr.fn_ptr_stub` of the residual or conditional call at `pc`: the function
 /// `bhimpl_residual_call_*` runs in place of the funcptr, or `0`.
 fn residual_call_fn_ptr_stub(jitcode: &JitCode, pc: usize, opcode: u8) -> i64 {
-    let lists = match opcode {
+    let (start, lists) = match opcode {
         insns::BC_RESIDUAL_CALL_R_V | insns::BC_RESIDUAL_CALL_R_I | insns::BC_RESIDUAL_CALL_R_R => {
-            1
+            (2, 1)
         }
         insns::BC_RESIDUAL_CALL_IR_V
         | insns::BC_RESIDUAL_CALL_IR_I
-        | insns::BC_RESIDUAL_CALL_IR_R => 2,
-        _ => 3,
+        | insns::BC_RESIDUAL_CALL_IR_R => (2, 2),
+        _ if is_conditional_call(opcode) => (3, 2),
+        _ => (2, 3),
     };
     // `iIRFd`: funcptr, then one counted register list per bank, then descr.
-    let mut at = pc + 2;
+    let mut at = pc + start;
     for _ in 0..lists {
         let Some(&count) = jitcode.code.get(at) else {
             return 0;
@@ -1145,8 +1155,9 @@ pub fn compute_blackhole_may_reject_unresolved_call(
             if !is_root && opcode == insns::BC_ABORT {
                 return true;
             }
-            if is_residual_call(opcode) {
-                let Some(&funcptr_reg) = jitcode.code.get(pc + 1) else {
+            if is_residual_call(opcode) || is_conditional_call(opcode) {
+                let funcptr_at = if is_conditional_call(opcode) { 2 } else { 1 };
+                let Some(&funcptr_reg) = jitcode.code.get(pc + funcptr_at) else {
                     continue;
                 };
                 let funcptr_reg = funcptr_reg as usize;
@@ -1585,6 +1596,33 @@ impl JitCode {
         }
         None
     }
+
+    /// Caller frame suspended in `BC_RESIDUAL_CALL_*` at `end_pc`.
+    ///
+    /// `sub_idx` holds the funcptr register; the caller replaces it by
+    /// the callee's index. A typed result uses the dest byte; a void
+    /// call has no dest and no `resulttypes` entry.
+    pub fn residual_call_ending_at(&self, end_pc: usize) -> Option<InlineCallSite> {
+        let body = self.try_body()?;
+        let code = &body.code;
+        if end_pc > code.len() {
+            return None;
+        }
+        let starts = self.startpoints.as_ref()?;
+        for &start in starts {
+            if start >= end_pc {
+                continue;
+            }
+            let Some((site, end)) = decode_residual_call(code, start) else {
+                continue;
+            };
+            if end != end_pc {
+                continue;
+            }
+            return Some(site);
+        }
+        None
+    }
 }
 
 fn check_callee_return_slot(
@@ -1771,6 +1809,92 @@ fn decode_recursive_call(code: &[u8], start: usize) -> Option<(InlineCallSite, u
         _ => return None,
     };
     Some((site, cursor, jd_reg))
+}
+
+/// Operand layout of every opcode [`is_residual_call`] accepts: funcptr
+/// register byte, the arg lists of that opcode (count byte + that many
+/// bytes), the 2-byte descr index, then the dest byte for a non-void
+/// result. `sub_idx` holds the funcptr register; the caller replaces
+/// it by the callee's index.
+///
+/// `pyjitpl.py do_residual_or_indirect_call` -> `perform_call` enters
+/// the callee as an inline frame; `make_result_of_lastop` reads
+/// `self.bytecode[self.pc-1]`.
+fn decode_residual_call(code: &[u8], start: usize) -> Option<(InlineCallSite, usize)> {
+    let opcode = *code.get(start)?;
+    let (has_i, has_f, return_kind) = match opcode {
+        insns::BC_RESIDUAL_CALL_R_V => (false, false, None),
+        insns::BC_RESIDUAL_CALL_IR_V => (true, false, None),
+        insns::BC_RESIDUAL_CALL_IRF_V => (true, true, None),
+        insns::BC_RESIDUAL_CALL_R_I => (false, false, Some(JitArgKind::Int)),
+        insns::BC_RESIDUAL_CALL_IR_I => (true, false, Some(JitArgKind::Int)),
+        insns::BC_RESIDUAL_CALL_IRF_I => (true, true, Some(JitArgKind::Int)),
+        insns::BC_RESIDUAL_CALL_R_R => (false, false, Some(JitArgKind::Ref)),
+        insns::BC_RESIDUAL_CALL_IR_R => (true, false, Some(JitArgKind::Ref)),
+        insns::BC_RESIDUAL_CALL_IRF_R => (true, true, Some(JitArgKind::Ref)),
+        insns::BC_RESIDUAL_CALL_IRF_F => (true, true, Some(JitArgKind::Float)),
+        _ => return None,
+    };
+    let mut cursor = start + 1;
+    let funcptr_reg = *code.get(cursor)? as usize;
+    cursor += 1;
+    let mut skip_list = || {
+        let count = *code.get(cursor)? as usize;
+        cursor = cursor.checked_add(1 + count)?;
+        if cursor > code.len() {
+            return None;
+        }
+        Some(())
+    };
+    if has_i {
+        skip_list()?;
+    }
+    skip_list()?;
+    if has_f {
+        skip_list()?;
+    }
+    let _ = *code.get(cursor)?;
+    let _ = *code.get(cursor + 1)?;
+    cursor += 2;
+    let dest = if return_kind.is_some() {
+        let reg = *code.get(cursor)? as usize;
+        cursor += 1;
+        if reg == NO_RETURN_REG as usize {
+            None
+        } else {
+            Some(reg)
+        }
+    } else {
+        None
+    };
+    let site = match (return_kind, dest) {
+        (Some(JitArgKind::Int), dest) => InlineCallSite {
+            sub_idx: funcptr_reg,
+            return_i: dest,
+            return_r: None,
+            return_f: None,
+        },
+        (Some(JitArgKind::Ref), dest) => InlineCallSite {
+            sub_idx: funcptr_reg,
+            return_i: None,
+            return_r: dest,
+            return_f: None,
+        },
+        (Some(JitArgKind::Float), dest) => InlineCallSite {
+            sub_idx: funcptr_reg,
+            return_i: None,
+            return_r: None,
+            return_f: dest,
+        },
+        (None, None) => InlineCallSite {
+            sub_idx: funcptr_reg,
+            return_i: None,
+            return_r: None,
+            return_f: None,
+        },
+        _ => return None,
+    };
+    Some((site, cursor))
 }
 
 /// The operands of one `BC_INLINE_CALL`, as [`JitCode::inline_call_ending_at`]
@@ -2320,6 +2444,39 @@ mod tests {
             !abort_root.blackhole_may_reject_unresolved_call(),
             "abort in the root alone does not change the answer"
         );
+    }
+
+    /// A taken `conditional_call_*` with a symbolic funcptr is rejected: the
+    /// blackhole handlers run it through `require_callable_fnaddr`.
+    #[test]
+    fn blackhole_may_reject_unresolved_call_of_a_conditional_call() {
+        let _test_gil = crate::test_gil();
+        let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
+            "conditional_call_target",
+        ]);
+        let address = build_callee_address as *const () as i64;
+        let body = |funcptr: i64, emit: fn(&mut JitCodeBuilder, u16)| {
+            let mut builder = JitCodeBuilder::new();
+            let idx = builder.add_fn_ptr(funcptr as *const ());
+            emit(&mut builder, idx);
+            builder.void_return();
+            builder.finish()
+        };
+        let emitters: [fn(&mut JitCodeBuilder, u16); 3] = [
+            |builder, idx| builder.conditional_call_ir_v_typed_args(idx, 0, &[]),
+            |builder, idx| builder.conditional_call_value_ir_i_typed_args(idx, 0, &[], 1),
+            |builder, idx| builder.conditional_call_value_ir_r_typed_args(idx, 0, &[], 1),
+        ];
+        for emit in emitters {
+            assert!(
+                body(symbolic, emit).blackhole_may_reject_unresolved_call(),
+                "symbolic funcptr of a conditional call"
+            );
+            assert!(
+                !body(address, emit).blackhole_may_reject_unresolved_call(),
+                "callable address of a conditional call"
+            );
+        }
     }
 
     /// A callee with a callable address is called when its body has a call

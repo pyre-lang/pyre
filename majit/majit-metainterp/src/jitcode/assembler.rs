@@ -7843,6 +7843,44 @@ mod tests {
         }
     }
 
+    /// `residual_call_ending_at` recovers a void and a ref-returning
+    /// `BC_RESIDUAL_CALL_*` the builder emitted, and declines a position
+    /// one byte earlier.
+    #[test]
+    fn residual_call_ending_at_recovers_what_the_emitter_wrote() {
+        let _test_gil = crate::test_gil();
+        use crate::jitcode::JitArgKind;
+
+        let mut builder = JitCodeBuilder::new();
+        let idx = builder.add_fn_ptr(std::ptr::null());
+        builder.int_guard_value(4);
+        let start = builder.current_pos();
+        builder.residual_call_void_canonical_via_target(idx, &[]);
+        let end = builder.current_pos();
+        let caller = builder.finish();
+        let site = caller
+            .residual_call_ending_at(end)
+            .expect("the residual_call ends here, so it must decode");
+        assert_eq!(site.result_slot(), None);
+        assert_eq!(caller.residual_call_ending_at(end - 1), None);
+        assert_eq!(caller.residual_call_ending_at(start), None);
+
+        let mut builder = JitCodeBuilder::new();
+        let idx = builder.add_fn_ptr(std::ptr::null());
+        builder.int_guard_value(4);
+        builder.touch_ref_reg(9);
+        let start = builder.current_pos();
+        builder.residual_call_ref_canonical_via_target(idx, &[], 9);
+        let end = builder.current_pos();
+        let caller = builder.finish();
+        let site = caller
+            .residual_call_ending_at(end)
+            .expect("the residual_call ends here, so it must decode");
+        assert_eq!(site.result_slot(), Some((JitArgKind::Ref, 9)));
+        assert_eq!(caller.residual_call_ending_at(end - 1), None);
+        assert_eq!(caller.residual_call_ending_at(start), None);
+    }
+
     /// `recursive_call_ending_at` / `inline_resume_site_for` recover the
     /// dest byte of `BC_RECURSIVE_CALL_*` the way
     /// `pyjitpl.py make_result_of_lastop` reads

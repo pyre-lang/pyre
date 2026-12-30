@@ -1,7 +1,6 @@
 //! Pyre-only JIT debug knobs.
 //!
-//! `PYRE_NO_JIT`, `PYRE_JIT`, `MAJIT_NO_BRIDGE`, `PYRE_NO_JD1`, `PYRE_JD1`,
-//! `PYRE_JD1_NO_ENTER`, `PYRE_JD1_THRESHOLD`, `MAJIT_BRIDGE_BAIL`,
+//! `PYRE_NO_JIT`, `PYRE_JIT`, `MAJIT_NO_BRIDGE`, `MAJIT_BRIDGE_BAIL`,
 //! `MAJIT_MAX_BRIDGES`, and `MAJIT_SKIP_BRIDGES` change what the guest
 //! executes. They are not `JitDriver` parameters: those are installed with
 //! `set_user_param` onto `WarmEnterState.set_param_*`. These knobs stay
@@ -19,10 +18,6 @@ pub const JIT_ENV_NAMES: &[&str] = &[
     "PYRE_NO_JIT",
     "PYRE_JIT",
     "MAJIT_NO_BRIDGE",
-    "PYRE_NO_JD1",
-    "PYRE_JD1",
-    "PYRE_JD1_NO_ENTER",
-    "PYRE_JD1_THRESHOLD",
     "MAJIT_BRIDGE_BAIL",
     "MAJIT_MAX_BRIDGES",
     "MAJIT_SKIP_BRIDGES",
