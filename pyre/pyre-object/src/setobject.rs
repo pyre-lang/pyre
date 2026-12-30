@@ -5634,6 +5634,8 @@ impl SetStrategy for ObjectSetStrategy {
         }) {
             return result;
         }
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
         let items = capture_set_items(obj);
         let (found, _) =
             scan_set_key_reentrant(items, key, hash, crate::rordereddict::FLAG_LOOKUP)?;

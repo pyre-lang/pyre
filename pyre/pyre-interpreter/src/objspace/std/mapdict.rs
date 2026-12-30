@@ -6141,12 +6141,7 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
             // collected earlier.  Pin each value at its read and copy the run
             // back once the walk is over; the names are immortal interned
             // constants.
-            let mut nodes: Vec<MapRef> = Vec::new();
-            let mut curr = node_search(_get_mapdict_map(w_obj), DICT);
-            while let Some(node) = curr {
-                nodes.push(node);
-                curr = node_search((*node).as_plain().back, DICT);
-            }
+            let nodes = dict_nodes_in_order(w_obj);
             let node_count = nodes.len();
             let name_base = pin_dict_attr_names(&nodes);
             let values_base = pyre_object::gc_roots::shadow_stack_len();
@@ -7244,6 +7239,14 @@ mod tests {
                 crate::objspace::std::mapdict::MapDictStrategy::cached().length(w_dict),
                 2
             );
+
+            // The newest attribute comes first.
+            let reversed = MapDictStrategy::cached().getiterreversed(w_dict);
+            assert_eq!(reversed.len(), 2);
+            assert_eq!(pyre_object::w_str_get_wtf8(reversed[0].0), &*sur);
+            assert_eq!(reversed[0].1, sentinel(0x55));
+            assert_eq!(pyre_object::w_str_get_wtf8(reversed[1].0), "ascii");
+            assert_eq!(reversed[1].1, sentinel(0x44));
 
             let (w_sur_key, w_sur_value) = crate::objspace::std::mapdict::MapDictStrategy::cached()
                 .popitem(w_dict)
