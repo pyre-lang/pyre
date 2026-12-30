@@ -1010,18 +1010,9 @@ NmOWVuJxvWWZJ0eNqI56Lka0ub5FL8nMFfMY
 """
 LEAF_FLAG = ssl.VERIFY_CRL_CHECK_LEAF
 CHAIN_FLAG = ssl.VERIFY_CRL_CHECK_CHAIN
-for pem, crl, flags, code, alert in (
-    (LEAF, None, 0, None, None),
-    (LEAF, NONE_REVOKED, 0, None, None),
-    (LEAF, REVOKED, 0, None, None),
-    (LEAF, None, LEAF_FLAG, 3, "TLSV1_ALERT_UNKNOWN_CA"),
-    (LEAF, NONE_REVOKED, LEAF_FLAG, None, None),
-    (LEAF, NONE_REVOKED, CHAIN_FLAG, None, None),
-    (LEAF, REVOKED, LEAF_FLAG, 23, "SSLV3_ALERT_CERTIFICATE_REVOKED"),
-    (LEAF, REVOKED, CHAIN_FLAG, 23, "SSLV3_ALERT_CERTIFICATE_REVOKED"),
-    (UNKNOWN_CRITICAL, None, 0, 34, "SSLV3_ALERT_CERTIFICATE_UNKNOWN"),
-    (UNKNOWN_CRITICAL, REVOKED, CHAIN_FLAG, 34, "SSLV3_ALERT_CERTIFICATE_UNKNOWN"),
-):
+
+def verify_leaf(trusted, pem, crl, flags, code, alert, case):
+    """The client that accepts the chain `pem`, unless it answers with `code`."""
     with tempfile.TemporaryDirectory() as directory:
         chain, crls = (os.path.join(directory, name) for name in ("chain", "crls"))
         with open(chain, "w") as file:
@@ -1030,7 +1021,7 @@ for pem, crl, flags, code, alert in (
         server_context.load_cert_chain(chain)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.maximum_version = ssl.TLSVersion.TLSv1_2
-        context.load_verify_locations(cadata=CA)
+        context.load_verify_locations(cadata=trusted)
         context.verify_flags = flags
         if crl is not None:
             with open(crls, "w") as file:
@@ -1038,12 +1029,10 @@ for pem, crl, flags, code, alert in (
             context.load_verify_locations(crls)
     client, server, to_client, from_client, to_server, from_server = bio_pair(
         context, server_context)
-    case = crl, flags, code
     if code is None:
         assert exchange(client, server, to_client, from_client,
                         to_server, from_server) == {}, case
-        assert len(client.get_verified_chain()) == 2, case
-        continue
+        return client
     assert outcome(client.do_handshake) == (ssl.SSLWantReadError, None)
     to_server.write(from_client.read())
     assert outcome(server.do_handshake) == (ssl.SSLWantReadError, None)
@@ -1056,6 +1045,138 @@ for pem, crl, flags, code, alert in (
         raise AssertionError(case)
     to_server.write(from_client.read())
     assert outcome(server.do_handshake) == (ssl.SSLError, alert), case
+
+
+for pem, crl, flags, code, alert in (
+    (LEAF, None, 0, None, None),
+    (LEAF, NONE_REVOKED, 0, None, None),
+    (LEAF, REVOKED, 0, None, None),
+    (LEAF, None, LEAF_FLAG, 3, "TLSV1_ALERT_UNKNOWN_CA"),
+    (LEAF, NONE_REVOKED, LEAF_FLAG, None, None),
+    (LEAF, NONE_REVOKED, CHAIN_FLAG, None, None),
+    (LEAF, REVOKED, LEAF_FLAG, 23, "SSLV3_ALERT_CERTIFICATE_REVOKED"),
+    (LEAF, REVOKED, CHAIN_FLAG, 23, "SSLV3_ALERT_CERTIFICATE_REVOKED"),
+    (UNKNOWN_CRITICAL, None, 0, 34, "SSLV3_ALERT_CERTIFICATE_UNKNOWN"),
+    (UNKNOWN_CRITICAL, REVOKED, CHAIN_FLAG, 34, "SSLV3_ALERT_CERTIFICATE_UNKNOWN"),
+):
+    case = crl, flags, code
+    accepted = verify_leaf(CA, pem, crl, flags, code, alert, case)
+    assert accepted is None or len(accepted.get_verified_chain()) == 2, case
+
+# The certificate below an intermediate one, and variants of the intermediate one
+# with the same name and key: one that the CA did not sign, one that has expired,
+# and one that may not sign certificates. The CRLs are of the CA, for the first of
+# them, and an empty one of the intermediate one. The old CA has the key of the CA.
+BELOW = """\
+-----BEGIN CERTIFICATE-----
+MIIBNzCB3qADAgECAgEVMAoGCCqGSM49BAMCMBAxDjAMBgNVBAMMBWludGVyMCAX
+DTI2MTIyOTIyMzMzNVoYDzIxMjYxMjA1MjIzMzM1WjAUMRIwEAYDVQQDDAlsb2Nh
+bGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQTIWuYNuyIwi2G+HzJXR3R
+9CrS2D08tfqmceLjBd/jYsUWt4BKZEL7yG1z1A4gr2cEuJyHlVesyA3a4+1YhF5r
+oyMwITAfBgNVHSMEGDAWgBSdFQ42lF5ep3BuieJFYYFMvlGNsTAKBggqhkjOPQQD
+AgNIADBFAiEAiJJGum/6slEfEFyNRSoxaxyRTpYvG5wu+B17K/8z6y0CIG4MODAO
+3IT5YkzhSyOq8IWgCS1RBa7ZWvhcrwDrvc46
+-----END CERTIFICATE-----
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYIZRYCNb3ATqQgTc
+X/NpJqYI+HxGY+T3/Va23CZfsl2hRANCAAQTIWuYNuyIwi2G+HzJXR3R9CrS2D08
+tfqmceLjBd/jYsUWt4BKZEL7yG1z1A4gr2cEuJyHlVesyA3a4+1YhF5r
+-----END PRIVATE KEY-----
+"""
+INTER = """\
+-----BEGIN CERTIFICATE-----
+MIIBcjCCARegAwIBAgIBETAKBggqhkjOPQQDAjANMQswCQYDVQQDDAJjYTAgFw0y
+NjEyMjkyMjMyNDVaGA8yMTI2MTIwNTIyMzI0NVowEDEOMAwGA1UEAwwFaW50ZXIw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASuWLezwfg7tMhubTT3bellJGme9vIv
+ao+o9A0SuOxk3PQuaS8wkNJDP+tXjlKu2g+/dofowAtLVCxFtwym3PQdo2MwYTAP
+BgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBSdFQ42lF5ep3BuieJFYYFMvlGNsTAf
+BgNVHSMEGDAWgBRcSd4EgupnwkmPsmtpH3kFFQfb3zAOBgNVHQ8BAf8EBAMCAQYw
+CgYIKoZIzj0EAwIDSQAwRgIhAOCOGqlz5bOikKVGGkoH5OK1w2pmEb/hBkjUPV/u
+UxgbAiEAwpBgKc0sKvIYHc5tUPuTR2odh/SuMQs657zkZnDesZY=
+-----END CERTIFICATE-----
+"""
+UNSIGNED = """\
+-----BEGIN CERTIFICATE-----
+MIIBcTCCARegAwIBAgIBEjAKBggqhkjOPQQDAjANMQswCQYDVQQDDAJjYTAgFw0y
+NjEyMjkyMjMyNDVaGA8yMTI2MTIwNTIyMzI0NVowEDEOMAwGA1UEAwwFaW50ZXIw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASuWLezwfg7tMhubTT3bellJGme9vIv
+ao+o9A0SuOxk3PQuaS8wkNJDP+tXjlKu2g+/dofowAtLVCxFtwym3PQdo2MwYTAP
+BgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBSdFQ42lF5ep3BuieJFYYFMvlGNsTAf
+BgNVHSMEGDAWgBRcSd4EgupnwkmPsmtpH3kFFQfb3zAOBgNVHQ8BAf8EBAMCAQYw
+CgYIKoZIzj0EAwIDSAAwRQIgDO/tePY4Ol5Ly9On1+y5krTWKvvFuI7wziIcDTGJ
+z5ECIQC4bBK8Dmac/nMhUy86SunIZUwXbzm0Smp91yQhk/rztA==
+-----END CERTIFICATE-----
+"""
+EXPIRED = """\
+-----BEGIN CERTIFICATE-----
+MIIBbjCCARWgAwIBAgIBEzAKBggqhkjOPQQDAjANMQswCQYDVQQDDAJjYTAeFw0y
+MDAxMDEwMDAwMDBaFw0yMTAxMDEwMDAwMDBaMBAxDjAMBgNVBAMMBWludGVyMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErli3s8H4O7TIbm00923pZSRpnvbyL2qP
+qPQNErjsZNz0LmkvMJDSQz/rV45SrtoPv3aH6MALS1QsRbcMptz0HaNjMGEwDwYD
+VR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUnRUONpReXqdwboniRWGBTL5RjbEwHwYD
+VR0jBBgwFoAUXEneBILqZ8JJj7JraR95BRUH298wDgYDVR0PAQH/BAQDAgEGMAoG
+CCqGSM49BAMCA0cAMEQCIB4Ac2W3T5Th+YrRLn23SHc0qR4FtmYzLyjoWkoYcoss
+AiAUlfaZHSHw6+08FdZDI2FzLZYuftDXgo5PEC3Pka8oGQ==
+-----END CERTIFICATE-----
+"""
+NO_SIGNING = """\
+-----BEGIN CERTIFICATE-----
+MIIBcjCCARegAwIBAgIBFDAKBggqhkjOPQQDAjANMQswCQYDVQQDDAJjYTAgFw0y
+NjEyMjkyMjMyNDVaGA8yMTI2MTIwNTIyMzI0NVowEDEOMAwGA1UEAwwFaW50ZXIw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASuWLezwfg7tMhubTT3bellJGme9vIv
+ao+o9A0SuOxk3PQuaS8wkNJDP+tXjlKu2g+/dofowAtLVCxFtwym3PQdo2MwYTAP
+BgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBSdFQ42lF5ep3BuieJFYYFMvlGNsTAf
+BgNVHSMEGDAWgBRcSd4EgupnwkmPsmtpH3kFFQfb3zAOBgNVHQ8BAf8EBAMCB4Aw
+CgYIKoZIzj0EAwIDSQAwRgIhAIqSiu6VNIGye3s53vajRtcTf2HBwsqdw4Mlu+bs
+Qi6XAiEAxNCk7Z3k6uGIGZhlRq5tXTZCIhcNGA95nJxV+Ijf3S0=
+-----END CERTIFICATE-----
+"""
+OLD_CA = """\
+-----BEGIN CERTIFICATE-----
+MIIBSjCB8aADAgECAgEBMAoGCCqGSM49BAMCMA0xCzAJBgNVBAMMAmNhMB4XDTIw
+MDEwMTAwMDAwMFoXDTIxMDEwMTAwMDAwMFowDTELMAkGA1UEAwwCY2EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAATltdntRcIzHzswLlhT4Z2WE/8a+KkgBn9iQT+y
+xZzJqKzUlr2yMfX6QVIEV30LXotGSbcGwhhxEtMS/8MpiVyNo0IwQDAPBgNVHRMB
+Af8EBTADAQH/MB0GA1UdDgQWBBRcSd4EgupnwkmPsmtpH3kFFQfb3zAOBgNVHQ8B
+Af8EBAMCAQYwCgYIKoZIzj0EAwIDSAAwRQIgaFPnXFnf1jg5rNXSnHB9eOuge1XJ
+QMnYTLf0YYYmVdQCIQDOMAtbfV1HhNMCQueS00Qg72p24xtoxzu8wnOZBk2Gwg==
+-----END CERTIFICATE-----
+"""
+INTER_REVOKED = """\
+-----BEGIN X509 CRL-----
+MIGqMFEwCgYIKoZIzj0EAwIwDTELMAkGA1UEAwwCY2EXDTI2MTIyOTIyMzI0NVoY
+DzIxMjYxMjA1MjIzMjQ1WjAUMBICAREXDTI2MDEwMTAwMDAwMFowCgYIKoZIzj0E
+AwIDSQAwRgIhANpw6TAP9ICP86WAxtr2jLNQKrt2Xzm5q4Ems/YVhFxLAiEAp59c
+3P1kyZa3kqd//E6hMQaizxzwsJ1jtw5+41tZq2k=
+-----END X509 CRL-----
+-----BEGIN X509 CRL-----
+MIGXMD4wCgYIKoZIzj0EAwIwEDEOMAwGA1UEAwwFaW50ZXIXDTI2MTIyOTIyMzI0
+NVoYDzIxMjYxMjA1MjIzMjQ1WjAKBggqhkjOPQQDAgNJADBGAiEAjuKoujhZuEv/
+IPQgxcKWX0MPvxt3GgXcofwxMeGmUP0CIQCjI/aCQTgTUEnUWgDSd0rEUqeKfxGd
+6mNpJPDUB3O9Og==
+-----END X509 CRL-----
+"""
+
+# One path is chosen, and everything is checked on it. Another certificate that
+# the peer sent does not help a path that fails.
+for case, (trusted, sent, crl, flags, code, alert, path) in enumerate((
+    (CA, (INTER,), None, 0, None, None, (INTER, CA)),
+    (CA, (INTER,), INTER_REVOKED, CHAIN_FLAG, 23, "SSLV3_ALERT_CERTIFICATE_REVOKED", ()),
+    (CA, (UNSIGNED, INTER), INTER_REVOKED, CHAIN_FLAG, 7, "TLSV1_ALERT_DECRYPT_ERROR", ()),
+    (CA, (UNSIGNED, INTER), None, 0, 7, "TLSV1_ALERT_DECRYPT_ERROR", ()),
+    (CA, (INTER, UNSIGNED), None, 0, None, None, (INTER, CA)),
+    (CA, (EXPIRED,), None, 0, 10, "SSLV3_ALERT_CERTIFICATE_EXPIRED", ()),
+    (CA, (EXPIRED, INTER), None, 0, None, None, (INTER, CA)),
+    (CA, (NO_SIGNING,), None, 0, 79, "TLSV1_ALERT_UNKNOWN_CA", ()),
+    (CA, (NO_SIGNING, INTER), None, 0, 79, "TLSV1_ALERT_UNKNOWN_CA", ()),
+    (CA + EXPIRED, (INTER,), None, 0, 10, "SSLV3_ALERT_CERTIFICATE_EXPIRED", ()),
+    (CA + UNSIGNED, (INTER,), None, 0, 7, "TLSV1_ALERT_DECRYPT_ERROR", ()),
+    (OLD_CA, (INTER,), None, 0, 10, "SSLV3_ALERT_CERTIFICATE_EXPIRED", ()),
+    (OLD_CA + CA, (INTER,), None, 0, None, None, (INTER, CA)),
+)):
+    accepted = verify_leaf(trusted, BELOW + "".join(sent), crl, flags, code, alert, case)
+    assert accepted is None or accepted.get_verified_chain()[1:] == [
+        ssl.PEM_cert_to_DER_cert(certificate) for certificate in path], case
 
 # The ciphers that both sides have are known from the hello of the client on.
 client_context, server_context = client_side(), server_side()

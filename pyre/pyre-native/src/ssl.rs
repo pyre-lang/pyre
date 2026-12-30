@@ -10,7 +10,6 @@ use std::io::Cursor;
 #[cfg(not(feature = "host_env"))]
 use std::io::Write;
 use std::sync::Arc;
-#[cfg(not(feature = "host_env"))]
 use std::sync::Once;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,7 +27,6 @@ use rustpython_host_env::ssl::session::{ClientSessionKind, SESSION_CACHE_SIZE};
 #[cfg(feature = "host_env")]
 use rustpython_host_env::ssl::{cipher, keylog, msg, providers::CryptoExt};
 
-#[cfg(not(feature = "host_env"))]
 static INSTALL_PROVIDER: Once = Once::new();
 
 /// Install the process-wide rustls provider before constructing TLS state.
@@ -38,20 +36,22 @@ static INSTALL_PROVIDER: Once = Once::new();
 /// name is already admitted by CPython's `test_ssl` backend-version check.
 #[inline(never)]
 pub fn ensure_provider() {
-    #[cfg(feature = "host_env")]
-    {
-        use rustls::crypto::aws_lc_rs;
-        let ext = CryptoExt {
-            all_cipher_suites: Some(CIPHER_SUITES),
-            default_cipher_suites: Some(CIPHER_SUITES),
-            all_kx_groups: Some(aws_lc_rs::ALL_KX_GROUPS),
-            any_supported_key: Some(aws_lc_rs::sign::any_supported_type),
-            ticketer: aws_lc_rs::Ticketer::new,
-        };
-        let _ = CryptoExt::set_provider(aws_lc_rs::default_provider(), ext);
-    }
-    #[cfg(not(feature = "host_env"))]
+    // `set_provider` fails for the second caller even while the first one has
+    // not stored the `CryptoExt` yet, so the others wait for it here.
     INSTALL_PROVIDER.call_once(|| {
+        #[cfg(feature = "host_env")]
+        {
+            use rustls::crypto::aws_lc_rs;
+            let ext = CryptoExt {
+                all_cipher_suites: Some(CIPHER_SUITES),
+                default_cipher_suites: Some(CIPHER_SUITES),
+                all_kx_groups: Some(aws_lc_rs::ALL_KX_GROUPS),
+                any_supported_key: Some(aws_lc_rs::sign::any_supported_type),
+                ticketer: aws_lc_rs::Ticketer::new,
+            };
+            let _ = CryptoExt::set_provider(aws_lc_rs::default_provider(), ext);
+        }
+        #[cfg(not(feature = "host_env"))]
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
@@ -2370,13 +2370,18 @@ fn verify_code_error(verify_code: i32) -> rustls::Error {
 
 const X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT: i32 = 2;
 const X509_V_ERR_UNABLE_TO_GET_CRL: i32 = 3;
+const X509_V_ERR_CERT_SIGNATURE_FAILURE: i32 = 7;
 const X509_V_ERR_CRL_SIGNATURE_FAILURE: i32 = 8;
+const X509_V_ERR_CERT_NOT_YET_VALID: i32 = 9;
+const X509_V_ERR_CERT_HAS_EXPIRED: i32 = 10;
 const X509_V_ERR_CRL_NOT_YET_VALID: i32 = 11;
 const X509_V_ERR_CRL_HAS_EXPIRED: i32 = 12;
 const X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: i32 = 18;
 const X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN: i32 = 19;
 const X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY: i32 = 20;
 const X509_V_ERR_CERT_REVOKED: i32 = 23;
+const X509_V_ERR_PATH_LENGTH_EXCEEDED: i32 = 25;
+const X509_V_ERR_INVALID_PURPOSE: i32 = 26;
 const X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION: i32 = 34;
 const X509_V_ERR_KEYUSAGE_NO_CRL_SIGN: i32 = 35;
 const X509_V_ERR_UNHANDLED_CRITICAL_CRL_EXTENSION: i32 = 36;
@@ -2384,6 +2389,7 @@ const X509_V_ERR_DIFFERENT_CRL_SCOPE: i32 = 44;
 const X509_V_ERR_PERMITTED_VIOLATION: i32 = 47;
 const X509_V_ERR_EXCLUDED_VIOLATION: i32 = 48;
 const X509_V_ERR_UNSUPPORTED_NAME_SYNTAX: i32 = 53;
+const X509_V_ERR_INVALID_CA: i32 = 79;
 const X509_V_ERR_MISSING_AUTHORITY_KEY_IDENTIFIER: i32 = 85;
 
 /// `cn2dnsid`: whether a common name looks like a host name, for which DNS name
@@ -2486,25 +2492,23 @@ impl ChainVerifier {
         // `verify_chain`: the chain is built first. Its extensions, the name,
         // the revocation, and then the signatures and the validity period are
         // checked in this order.
-        let path = self.chain_builder.trusted_path(end_entity, intermediates)?;
-        if path.iter().any(has_unhandled_critical_extension) {
-            return Err(self
-                .chain_builder
-                .rejected(X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION));
-        }
-        if self.chain_builder.verify_flags & VerifyFlags::X509_STRICT.bits() != 0
-            && path.iter().any(|certificate| {
-                !is_self_signed(certificate)
-                    && authority_key_identifier(certificate.extensions()).is_none()
-            })
-        {
-            return Err(verify_code_error(
-                X509_V_ERR_MISSING_AUTHORITY_KEY_IDENTIFIER,
-            ));
-        }
-        let verified = match self.verify_webpki(end_entity, intermediates, ocsp_response, now) {
-            Err(error) => self.verify_trusted_end_entity(end_entity, now, error),
-            verified => verified,
+        let path = self
+            .chain_builder
+            .trusted_path(end_entity, intermediates, now)?;
+        self.chain_builder.check_extensions(&path)?;
+        // WebPKI searches a path of its own. It gets the certificates of this one
+        // alone, so that it cannot accept another.
+        let intermediates: Vec<_> = path[1..]
+            .iter()
+            .map(|certificate| certificate.as_raw())
+            .filter(|der| !self.chain_builder.is_trusted(der))
+            .map(CertificateDer::from)
+            .collect();
+        // It rejects some end entity certificates that are trusted themselves.
+        let verified = if path.len() == 1 {
+            Ok(())
+        } else {
+            self.verify_webpki(end_entity, &intermediates, ocsp_response, now)
         };
         if !matches!(
             &verified,
@@ -2544,6 +2548,7 @@ impl ChainVerifier {
             }
         }
         self.chain_builder.check_revocation(&path, now)?;
+        self.chain_builder.internal_verify(&path, now)?;
         verified?;
         // `check_name_constraints` is the last check.
         let has_dns_san = certificate
@@ -2556,6 +2561,10 @@ impl ChainVerifier {
         {
             check_common_name_constraints(&certificate, &path)?;
         }
+        *self.chain_builder.verified_path.lock() = path
+            .iter()
+            .map(|certificate| certificate.as_raw().to_vec())
+            .collect();
         Ok(())
     }
 
@@ -2595,54 +2604,6 @@ impl ChainVerifier {
                 }
             }
         }
-    }
-
-    /// WebPKI rejects some end entity certificates that are in the trust store
-    /// themselves. A self-issued one is trusted, another one only with
-    /// `VERIFY_X509_PARTIAL_CHAIN`. The time and the purpose still apply.
-    fn verify_trusted_end_entity(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        now: rustls::pki_types::UnixTime,
-        original_error: rustls::Error,
-    ) -> Result<(), rustls::Error> {
-        use rustls::CertificateError;
-        if !self.chain_builder.is_trusted(end_entity) {
-            return Err(original_error);
-        }
-        let error = |error| Err(rustls::Error::InvalidCertificate(error));
-        let Ok((_, certificate)) = x509_parser::parse_x509_certificate(end_entity.as_ref()) else {
-            return error(CertificateError::BadEncoding);
-        };
-        if certificate.subject() != certificate.issuer()
-            && self.chain_builder.verify_flags & VerifyFlags::X509_PARTIAL_CHAIN.bits() == 0
-        {
-            return Err(original_error);
-        }
-        let Ok(usage) = certificate.extended_key_usage() else {
-            return error(CertificateError::BadEncoding);
-        };
-        let wrong_purpose = usage.is_some_and(|usage| {
-            !usage.value.any
-                && !match self.chain_builder.purpose {
-                    CertificatePurpose::ServerAuth => usage.value.server_auth,
-                    CertificatePurpose::ClientAuth => usage.value.client_auth,
-                    CertificatePurpose::Unverified => true,
-                }
-        });
-        if wrong_purpose {
-            return error(CertificateError::InvalidPurpose);
-        }
-        let Ok(now) = i64::try_from(now.as_secs()) else {
-            return error(CertificateError::ApplicationVerificationFailure);
-        };
-        if now < certificate.validity().not_before.timestamp() {
-            return error(CertificateError::NotValidYet);
-        }
-        if now > certificate.validity().not_after.timestamp() {
-            return error(CertificateError::Expired);
-        }
-        Ok(())
     }
 }
 
@@ -3356,6 +3317,9 @@ struct VerifiedChainBuilder {
     /// `verification` rejected, or 0. rustls has one error for several codes
     /// and derives the alert from it.
     verify_result: AtomicI32,
+    /// `X509_STORE_CTX.chain` of the certificate that the holder of
+    /// `verification` accepted.
+    verified_path: Mutex<Vec<Vec<u8>>>,
 }
 
 /// The name without its `SEQUENCE` header, as a trust anchor keeps it.
@@ -3476,6 +3440,85 @@ fn key_usage<'a>(
             x509_parser::extensions::ParsedExtension::KeyUsage(usage) => Some(usage),
             _ => None,
         })
+}
+
+/// `check_ca`: 0 for a certificate that is not the one of a CA, 1 when the basic
+/// constraints say that it is.
+fn check_ca(certificate: &x509_parser::certificate::X509Certificate<'_>) -> i32 {
+    let usage = key_usage(certificate);
+    if usage.is_some_and(|usage| !usage.key_cert_sign()) {
+        return 0;
+    }
+    match certificate.basic_constraints() {
+        Ok(Some(constraints)) => return i32::from(constraints.value.ca),
+        Ok(None) => {}
+        Err(_) => return 0,
+    }
+    if certificate.version() == x509_parser::x509::X509Version::V1 && is_self_signed(certificate) {
+        3
+    } else if usage.is_some() {
+        4
+    } else if netscape_type(certificate)
+        .is_some_and(|kind| kind.ssl_ca() || kind.smime_ca() || kind.object_signing_ca())
+    {
+        5
+    } else {
+        0
+    }
+}
+
+fn netscape_type<'a>(
+    certificate: &'a x509_parser::certificate::X509Certificate<'_>,
+) -> Option<&'a x509_parser::extensions::NSCertType> {
+    certificate
+        .extensions()
+        .iter()
+        .find_map(|extension| match extension.parsed_extension() {
+            x509_parser::extensions::ParsedExtension::NSCertType(kind) => Some(kind),
+            _ => None,
+        })
+}
+
+/// `check_purpose_ssl_client` and `check_purpose_ssl_server`.
+fn has_purpose(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+    purpose: CertificatePurpose,
+    require_ca: bool,
+) -> bool {
+    let server = match purpose {
+        CertificatePurpose::ServerAuth => true,
+        CertificatePurpose::ClientAuth => false,
+        CertificatePurpose::Unverified => return true,
+    };
+    let Ok(extended) = certificate.extended_key_usage() else {
+        return false;
+    };
+    if extended.is_some_and(|usage| {
+        !if server {
+            usage.value.server_auth
+        } else {
+            usage.value.client_auth
+        }
+    }) {
+        return false;
+    }
+    let netscape = netscape_type(certificate);
+    if require_ca {
+        return match check_ca(certificate) {
+            0 => false,
+            5 => netscape.is_some_and(|kind| kind.ssl_ca()),
+            _ => true,
+        };
+    }
+    key_usage(certificate).is_none_or(|usage| {
+        usage.digital_signature() || usage.key_agreement() || server && usage.key_encipherment()
+    }) && netscape.is_none_or(|kind| {
+        if server {
+            kind.ssl_server()
+        } else {
+            kind.ssl_client()
+        }
+    })
 }
 
 /// `check_crl_time`.
@@ -3631,6 +3674,53 @@ impl CrlScore {
     }
 }
 
+/// `x509_check_cert_time`.
+fn certificate_time(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+    now: i64,
+) -> Result<(), i32> {
+    let validity = certificate.validity();
+    if validity.not_before.timestamp() > now {
+        return Err(X509_V_ERR_CERT_NOT_YET_VALID);
+    }
+    if validity.not_after.timestamp() < now {
+        return Err(X509_V_ERR_CERT_HAS_EXPIRED);
+    }
+    Ok(())
+}
+
+/// `get0_best_issuer_sk`: the first issuer of `certificate` that is valid now,
+/// or else the one that expires last.
+fn best_issuer<'b, 'a: 'b>(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+    candidates: impl Iterator<Item = (usize, &'b x509_parser::certificate::X509Certificate<'a>)>,
+    now: i64,
+) -> Option<usize> {
+    let mut best = None;
+    for (index, candidate) in candidates {
+        if !is_issued_by(certificate, candidate) {
+            continue;
+        }
+        if certificate_time(candidate, now).is_ok() {
+            return Some(index);
+        }
+        let end = candidate.validity().not_after.timestamp();
+        if best.is_none_or(|(_, latest)| end > latest) {
+            best = Some((index, end));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// What the issuer of a certificate or CRL signed, and the contents of the
+/// `AlgorithmIdentifier` behind it.
+fn signed_contents(der: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (contents, _) = der_contents(der)?;
+    let (_, behind) = der_contents(contents)?;
+    let (algorithm, _) = der_contents(behind)?;
+    Some((&contents[..contents.len() - behind.len()], algorithm))
+}
+
 /// `EXFLAG_SS`.
 fn is_self_signed(certificate: &x509_parser::certificate::X509Certificate<'_>) -> bool {
     is_issued_by(certificate, certificate)
@@ -3646,7 +3736,9 @@ impl VerifiedChainBuilder {
         &'a self,
         end_entity: &'a CertificateDer<'_>,
         intermediates: &'a [CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
     ) -> Result<Vec<x509_parser::certificate::X509Certificate<'a>>, rustls::Error> {
+        let now = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
         let (_, certificate) = x509_parser::parse_x509_certificate(end_entity).map_err(|_| {
             rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
         })?;
@@ -3658,7 +3750,7 @@ impl VerifiedChainBuilder {
             .collect();
         let mut tried_roots = vec![false; self.root_der.len()];
         let mut code = None;
-        if self.extend_path(&mut path, 0, &mut untried, &mut tried_roots, &mut code) {
+        if self.extend_path(&mut path, 0, &mut untried, &mut tried_roots, now, &mut code) {
             return Ok(path);
         }
         Err(self.rejected(code.unwrap_or(X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY)))
@@ -3674,13 +3766,92 @@ impl VerifiedChainBuilder {
             | X509_V_ERR_UNABLE_TO_GET_CRL
             | X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT
             | X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN
-            | X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY => CertificateError::UnknownIssuer,
-            X509_V_ERR_CRL_SIGNATURE_FAILURE => CertificateError::BadSignature,
-            X509_V_ERR_CRL_NOT_YET_VALID => CertificateError::BadEncoding,
-            X509_V_ERR_CRL_HAS_EXPIRED => CertificateError::Expired,
+            | X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+            | X509_V_ERR_PATH_LENGTH_EXCEEDED
+            | X509_V_ERR_INVALID_CA => CertificateError::UnknownIssuer,
+            X509_V_ERR_INVALID_PURPOSE => CertificateError::InvalidPurpose,
+            X509_V_ERR_CERT_SIGNATURE_FAILURE | X509_V_ERR_CRL_SIGNATURE_FAILURE => {
+                CertificateError::BadSignature
+            }
+            X509_V_ERR_CERT_NOT_YET_VALID | X509_V_ERR_CRL_NOT_YET_VALID => {
+                CertificateError::BadEncoding
+            }
+            X509_V_ERR_CERT_HAS_EXPIRED | X509_V_ERR_CRL_HAS_EXPIRED => CertificateError::Expired,
             X509_V_ERR_CERT_REVOKED => CertificateError::Revoked,
             _ => return verify_code_error(code),
         })
+    }
+
+    /// `check_extensions`.
+    fn check_extensions(
+        &self,
+        path: &[x509_parser::certificate::X509Certificate<'_>],
+    ) -> Result<(), rustls::Error> {
+        let strict = self.verify_flags & VerifyFlags::X509_STRICT.bits() != 0;
+        let mut length = 0;
+        for (index, certificate) in path.iter().enumerate() {
+            if has_unhandled_critical_extension(certificate) {
+                return Err(self.rejected(X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION));
+            }
+            let must_be_ca = index > 0;
+            let ca = check_ca(certificate);
+            let invalid = if must_be_ca {
+                ca == 0 || (index + 1 < path.len() || strict) && ca != 1
+            } else {
+                strict && ca > 1
+            };
+            if invalid {
+                return Err(self.rejected(X509_V_ERR_INVALID_CA));
+            }
+            if strict
+                && !is_self_signed(certificate)
+                && authority_key_identifier(certificate.extensions()).is_none()
+            {
+                return Err(self.rejected(X509_V_ERR_MISSING_AUTHORITY_KEY_IDENTIFIER));
+            }
+            if !has_purpose(certificate, self.purpose, must_be_ca) {
+                return Err(self.rejected(X509_V_ERR_INVALID_PURPOSE));
+            }
+            let limit = certificate
+                .basic_constraints()
+                .ok()
+                .flatten()
+                .and_then(|constraints| constraints.value.path_len_constraint);
+            if index > 1 && limit.is_some_and(|limit| length > limit) {
+                return Err(self.rejected(X509_V_ERR_PATH_LENGTH_EXCEEDED));
+            }
+            if must_be_ca && certificate.subject().as_raw() != certificate.issuer().as_raw() {
+                length += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// `internal_verify`: the signatures and the validity periods of `path`, from
+    /// the trusted certificate on.
+    fn internal_verify(
+        &self,
+        path: &[x509_parser::certificate::X509Certificate<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<(), rustls::Error> {
+        let now = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        for (index, certificate) in path.iter().enumerate().rev() {
+            if let Some(issuer) = path.get(index + 1)
+                && !signed_contents(certificate.as_raw()).is_some_and(|(contents, algorithm)| {
+                    has_valid_signature(
+                        self.supported.all,
+                        Some(algorithm),
+                        issuer.public_key(),
+                        contents,
+                        &certificate.signature_value.data,
+                    )
+                })
+            {
+                return Err(self.rejected(X509_V_ERR_CERT_SIGNATURE_FAILURE));
+            }
+            certificate_time(certificate, now).map_err(|code| self.rejected(code))?;
+        }
+        Ok(())
     }
 
     /// `check_revocation`.
@@ -3747,12 +3918,7 @@ impl VerifiedChainBuilder {
             return Err(X509_V_ERR_DIFFERENT_CRL_SCOPE);
         }
         crl_time(crl, now)?;
-        let signed = der_contents(der).and_then(|(contents, _)| {
-            let (_, behind) = der_contents(contents)?;
-            let (algorithm, _) = der_contents(behind)?;
-            Some((&contents[..contents.len() - behind.len()], algorithm))
-        });
-        if !signed.is_some_and(|(list, algorithm)| {
+        if !signed_contents(der).is_some_and(|(list, algorithm)| {
             has_valid_signature(
                 self.supported.all,
                 Some(algorithm),
@@ -3795,6 +3961,7 @@ impl VerifiedChainBuilder {
         from_store: usize,
         untried: &mut [Option<x509_parser::certificate::X509Certificate<'a>>],
         tried_roots: &mut [bool],
+        now: i64,
         code: &mut Option<i32>,
     ) -> bool {
         let last = path[path.len() - 1].clone();
@@ -3813,31 +3980,48 @@ impl VerifiedChainBuilder {
             return false;
         }
         let issuer_name = name_value(last.issuer());
-        for (index, root) in self.roots.roots.iter().enumerate() {
-            if tried_roots[index] || root.subject.as_ref() != issuer_name {
-                continue;
-            }
-            let Ok((_, issuer)) = x509_parser::parse_x509_certificate(&self.root_der[index]) else {
-                continue;
-            };
-            if !is_issued_by(&last, &issuer) {
-                continue;
-            }
+        let roots: Vec<_> = self
+            .roots
+            .roots
+            .iter()
+            .enumerate()
+            .filter(|(_, root)| root.subject.as_ref() == issuer_name)
+            .filter_map(|(index, _)| {
+                let (_, root) = x509_parser::parse_x509_certificate(&self.root_der[index]).ok()?;
+                Some((index, root))
+            })
+            .collect();
+        while let Some(index) = best_issuer(
+            &last,
+            roots
+                .iter()
+                .filter(|(index, _)| !tried_roots[*index])
+                .map(|(index, root)| (*index, root)),
+            now,
+        ) {
             tried_roots[index] = true;
-            path.push(issuer);
-            if self.extend_path(path, from_store + 1, untried, tried_roots, code) {
+            path.extend(
+                roots
+                    .iter()
+                    .find(|(place, _)| *place == index)
+                    .map(|(_, root)| root.clone()),
+            );
+            if self.extend_path(path, from_store + 1, untried, tried_roots, now, code) {
                 return true;
             }
             path.pop();
         }
         if from_store == 0 {
-            for index in 0..untried.len() {
-                let Some(issuer) = untried[index].take_if(|issuer| is_issued_by(&last, issuer))
-                else {
-                    continue;
-                };
-                path.push(issuer);
-                if self.extend_path(path, from_store, untried, tried_roots, code) {
+            while let Some(index) = best_issuer(
+                &last,
+                untried
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, issuer)| Some((index, issuer.as_ref()?))),
+                now,
+            ) {
+                path.extend(untried[index].take());
+                if self.extend_path(path, from_store, untried, tried_roots, now, code) {
                     return true;
                 }
                 path.pop();
@@ -3863,22 +4047,8 @@ impl VerifiedChainBuilder {
             verify_flags: 0,
             verification: Mutex::new(()),
             verify_result: AtomicI32::new(0),
+            verified_path: Mutex::new(Vec::new()),
         }
-    }
-
-    /// `SSL_get0_verified_chain`. A chain that nobody verified is the one that
-    /// the peer sent.
-    fn verified_chain(&self, peer_chain: &[CertificateDer<'_>]) -> Option<Vec<Vec<u8>>> {
-        if self.purpose == CertificatePurpose::Unverified {
-            return Some(peer_chain.iter().map(|der| der.to_vec()).collect());
-        }
-        let (end_entity, intermediates) = peer_chain.split_first()?;
-        let path = self.trusted_path(end_entity, intermediates).ok()?;
-        Some(
-            path.iter()
-                .map(|certificate| certificate.as_raw().to_vec())
-                .collect(),
-        )
     }
 
     fn build(
@@ -3912,8 +4082,8 @@ impl VerifiedChainBuilder {
             None,
         );
         let Ok(path) = path else {
-            // `ChainVerifier::verify_trusted_end_entity` accepts this end
-            // entity. Its verified path contains nothing else.
+            // The path of an end entity that is trusted itself contains nothing
+            // else.
             if self.is_trusted(end_entity)
                 && x509_parser::parse_x509_certificate(end_entity.as_ref())
                     .ok()
@@ -3988,6 +4158,7 @@ fn verified_chain_builder(
         verify_flags: context.verify_flags,
         verification: Mutex::new(()),
         verify_result: AtomicI32::new(0),
+        verified_path: Mutex::new(Vec::new()),
     })
 }
 
@@ -4013,6 +4184,7 @@ fn completed_certified_keys(
         verify_flags: context.verify_flags,
         verification: Mutex::new(()),
         verify_result: AtomicI32::new(0),
+        verified_path: Mutex::new(Vec::new()),
     };
     context
         .certified_keys
@@ -4587,11 +4759,8 @@ fn certificate_error_details(error: &rustls::CertificateError) -> (i32, String) 
     #[cfg(not(feature = "host_env"))]
     const X509_V_ERR_UNSPECIFIED: i32 = 1;
     #[cfg(not(feature = "host_env"))]
-    const X509_V_ERR_CERT_NOT_YET_VALID: i32 = 9;
     #[cfg(not(feature = "host_env"))]
-    const X509_V_ERR_CERT_HAS_EXPIRED: i32 = 10;
     #[cfg(not(feature = "host_env"))]
-    const X509_V_ERR_INVALID_PURPOSE: i32 = 26;
     #[cfg(not(feature = "host_env"))]
     const X509_V_ERR_HOSTNAME_MISMATCH: i32 = 62;
     let code = match error {
@@ -4830,6 +4999,7 @@ fn certificate_verify_message(code: i32) -> &'static str {
         85 => "Missing Authority Key Identifier",
         7 => "certificate signature failure",
         62 => "hostname mismatch",
+        25 => "path length constraint exceeded",
         26 => "unsuitable certificate purpose",
         5 => "unable to decode certificate",
         34 => "unhandled critical extension",
@@ -4844,6 +5014,7 @@ fn certificate_verify_message(code: i32) -> &'static str {
         48 => "excluded subtree violation",
         53 => "unsupported or invalid name syntax",
         50 => "application verification failure",
+        79 => "invalid CA certificate",
         _ => "certificate verify failed",
     }
 }
@@ -5052,12 +5223,17 @@ impl TlsConnection {
                     .as_ref()
                     .filter(|_| inner.is_handshaking());
                 let _verification = verifier.map(|verifier| verifier.verification.lock());
-                inner.process_new_packets().map_err(|error| {
-                    let code = verifier.map_or(0, |verifier| {
-                        verifier.verify_result.swap(0, Ordering::Relaxed)
-                    });
-                    (error, code)
-                })
+                let processed = inner.process_new_packets();
+                let code = verifier.map_or(0, |verifier| {
+                    verifier.verify_result.swap(0, Ordering::Relaxed)
+                });
+                if let Some(verifier) = verifier {
+                    let path = std::mem::take(&mut *verifier.verified_path.lock());
+                    if !path.is_empty() {
+                        self.verified_chain = Some(path);
+                    }
+                }
+                processed.map_err(|error| (error, code))
             };
             match processed {
                 Ok(state) => self.peer_sent_close_notify |= state.peer_has_closed(),
@@ -5136,7 +5312,10 @@ impl TlsConnection {
         ) else {
             return;
         };
-        self.verified_chain = builder.verified_chain(peer_chain);
+        // A chain that nobody verified is the one that the peer sent.
+        if builder.purpose == CertificatePurpose::Unverified {
+            self.verified_chain = Some(peer_chain.iter().map(|der| der.to_vec()).collect());
+        }
     }
 
     fn capture_tls_unique(&mut self) {
