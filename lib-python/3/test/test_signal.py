@@ -836,7 +836,10 @@ class ItimerTest(unittest.TestCase):
     def test_itimer_virtual(self):
         self.itimer = signal.ITIMER_VIRTUAL
         signal.signal(signal.SIGVTALRM, self.sig_vtalrm)
-        signal.setitimer(self.itimer, 0.001, 0.001)
+        # Use PyPy's ItimerTest.test_itimer_virtual timings. A 1 ms period
+        # can queue another SIGVTALRM while the fourth handler runs, before
+        # it disarms the timer. Disarming cannot retract a pending signal.
+        signal.setitimer(self.itimer, 0.3, 0.2)
 
         for _ in support.busy_retry(support.LONG_TIMEOUT):
             # use up some virtual time by doing real work
