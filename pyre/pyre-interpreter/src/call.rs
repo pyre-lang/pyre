@@ -2413,6 +2413,7 @@ pub fn funcrun_except_arg_err(func: PyObjectRef, mut err: crate::PyError) -> cra
 #[majit_macros::dont_look_inside]
 fn funcrun_binding_error(
     func: PyObjectRef,
+    w_firstarg: PyObjectRef,
     arguments_w: *mut pyre_object::FixedObjectArray,
     keyword_names_w: *mut pyre_object::FixedObjectArray,
     err: &crate::PyError,
@@ -2423,10 +2424,11 @@ fn funcrun_binding_error(
         func,
         arguments_w as PyObjectRef,
         keyword_names_w as PyObjectRef,
+        w_firstarg,
     ]);
     let mut err = err.clone();
     let err_slot = err.pin(&roots);
-    roots.normalize(base, 3);
+    roots.normalize(base, 4);
     err.reload(&roots, err_slot);
     let err = funcrun_except_arg_err(roots.get(base), err);
     if !is_arg_err {
@@ -2441,13 +2443,15 @@ fn funcrun_binding_error(
             .map(|&w_name| keyword_name_text(w_name))
             .collect()
     };
+    // `argument.py _match_signature` counts `w_firstarg` with the positionals.
+    let w_firstarg = roots.get(base + 3);
     let arguments_w = roots.get(base + 1) as *mut pyre_object::FixedObjectArray;
-    crate::builtins::applevel_binding_error(
-        roots.get(base),
-        unsafe { (*arguments_w).as_slice() },
-        &kw_names,
-        err,
-    )
+    let positional: Vec<PyObjectRef> = (!w_firstarg.is_null())
+        .then_some(w_firstarg)
+        .into_iter()
+        .chain(unsafe { (*arguments_w).as_slice() }.iter().copied())
+        .collect();
+    crate::builtins::applevel_binding_error(roots.get(base), &positional, &kw_names, err)
 }
 
 /// `pycode.py PyCode.funcrun` writes `parse_into_scope` into
@@ -2515,6 +2519,7 @@ fn parse_into_fresh_frame(
     ) {
         return Err(funcrun_binding_error(
             pyre_object::gc_roots::shadow_stack_get(func_slot),
+            pyre_object::gc_roots::shadow_stack_get(first_slot),
             pyre_object::gc_roots::shadow_stack_get(args_gc_slot)
                 as *mut pyre_object::FixedObjectArray,
             pyre_object::gc_roots::shadow_stack_get(args_gc_slot + 1)
