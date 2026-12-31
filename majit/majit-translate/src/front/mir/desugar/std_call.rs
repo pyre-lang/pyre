@@ -1617,7 +1617,7 @@ impl<'a> Lowering<'a> {
             .split('<')
             .next()
             .unwrap_or(owner);
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         let mut offset: Option<u64> = None;
         let mut index: Option<usize> = None;
         let mut elem_align: Option<u64> = None;
@@ -3782,7 +3782,7 @@ impl<'a> Lowering<'a> {
         let Some(td) = self.llbc.type_by_id(type_id) else {
             return Ok(None);
         };
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         if let Some(off) = td
             .layout_for_target(self.llbc, &target)?
             .and_then(|layout| layout.struct_field_offset(field_idx))
@@ -3914,7 +3914,7 @@ impl<'a> Lowering<'a> {
         if td.published_struct_copy {
             return Ok(None);
         }
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         let Some(layout) = td.layout_for_target(self.llbc, &target)? else {
             return Ok(None);
         };
@@ -5142,7 +5142,7 @@ impl<'a> Lowering<'a> {
         let Some(td) = self.llbc.type_by_id(id) else {
             return Ok(None);
         };
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         // `layout_for_target` refuses a layout whose field offsets are
         // still `Deduplicated`. `size_align_for_target` still answers
         // `size_of` (`DynLike` over `HeldUnion` is 16 bytes).
@@ -6487,7 +6487,7 @@ impl<'a> Lowering<'a> {
         {
             return Ok(true);
         }
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         let layout_size = decl
             .layout_for_target(self.llbc, &target)?
             .and_then(|layout| layout.size);

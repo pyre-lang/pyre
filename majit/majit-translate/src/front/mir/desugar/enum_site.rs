@@ -1679,7 +1679,7 @@ impl<'a> Lowering<'a> {
         else {
             return Ok(None);
         };
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         let Some(td) = self.llbc.type_by_id(def_id) else {
             return Ok(None);
         };

@@ -10049,7 +10049,7 @@ impl<'a> Lowering<'a> {
         if !matches!(&td.kind, TypeDeclKind::Enum(_)) {
             return Ok(None);
         }
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         let Some(layout) = td.layout_for_target(self.llbc, &target)? else {
             return Ok(None);
         };
@@ -12998,7 +12998,7 @@ impl<'a> Lowering<'a> {
         if !self.inline_substruct_field_is_address(&place.ty) {
             return Ok(None);
         }
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         let Some(layout) = owner.layout_for_target(self.llbc, &target)? else {
             return Ok(None);
         };
@@ -20391,7 +20391,7 @@ impl<'a> Lowering<'a> {
         let head = self.field_base_adt(base_ty)?;
         let type_id = type_decl_ref_adt_id(head)?;
         let td = self.llbc.type_by_id(type_id)?;
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         let layout = harvest_layout_for_target(td, self.llbc, &target)?;
         let offset = usize::try_from(layout.field_offset(
             usize::try_from(variant_idx).ok()?,
@@ -20488,7 +20488,7 @@ impl<'a> Lowering<'a> {
         if !matches!(td.kind, TypeDeclKind::Opaque) {
             return Ok(None);
         }
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         let Some(layout) = td.layout_for_target(self.llbc, &target)? else {
             return Ok(None);
         };
@@ -20888,7 +20888,7 @@ impl<'a> Lowering<'a> {
         let Some(td) = self.llbc.type_by_id(def_id) else {
             return Ok(false);
         };
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         Ok(type_decl_is_fieldless_enum(td, self.llbc)
             && td
                 .layout_for_target(self.llbc, &target)?
@@ -22016,7 +22016,7 @@ fn tyref_exact_layout_size_inner(ty: &TyRef, llbc: &Llbc, depth: u8) -> Option<u
     }
 
     if let Some(def_id) = adt_node_def_id(node) {
-        let target = std::env::var("TARGET").unwrap_or_default();
+        let target = crate::front::mir::consteval::layout_target();
         return harvest_layout_for_target(llbc.type_by_id(def_id)?, llbc, &target)?.size;
     }
 
@@ -22085,7 +22085,7 @@ fn recorded_adt_size_when_offsets_unresolved(node: &serde_json::Value, llbc: &Ll
     }
     let def_id = obj.get("Adt")?.as_object()?.get("id")?.as_u64()?;
     let td = llbc.type_by_id(def_id)?;
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = crate::front::mir::consteval::layout_target();
     harvest_size_align_for_target(td, llbc, &target).and_then(|(size, _)| size)
 }
 
@@ -23395,7 +23395,7 @@ pub(in crate::front::mir) fn pass_by_value_multiword_kind(
     if !matches!(td.kind, TypeDeclKind::Enum(_)) {
         return None;
     }
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = crate::front::mir::consteval::layout_target();
     let (size, _) = harvest_size_align_for_target(td, llbc, &target)?;
     let size = size?;
     if size <= 8 {

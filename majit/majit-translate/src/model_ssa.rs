@@ -49,7 +49,8 @@
 //! content, and non-deterministic `union` order would change the family
 //! representatives the reuse search picks.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashSet;
 
 use crate::flowspace::model::Variable;
 use crate::model::{BlockId, ExitSwitch, FunctionGraph, LinkArg, SpaceOperation};
@@ -62,13 +63,13 @@ use crate::tool::algo::unionfind::UnionFind;
 /// by its `(prevblock, index)` pair, which stays valid for the lifetime
 /// of the pass (`SSA_to_SSI` only appends to `inputargs` / `link.args`,
 /// never reorders blocks or exits).
-type EntryMap = HashMap<BlockId, Vec<(BlockId, usize)>>;
+type EntryMap = FxHashMap<BlockId, Vec<(BlockId, usize)>>;
 
 /// [`FunctionGraph::iterblocks_order`] of the startblock, then of every
 /// secondary entry: upstream has one graph for each of these bodies.
 pub(crate) fn iterblocks_of_all_entries(graph: &FunctionGraph) -> Vec<BlockId> {
     let mut order = graph.iterblocks_order();
-    let mut seen: HashSet<BlockId> = order.iter().copied().collect();
+    let mut seen: FxHashSet<BlockId> = order.iter().copied().collect();
     for root in crate::model::secondary_entry_roots(graph) {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
@@ -86,7 +87,7 @@ pub(crate) fn iterblocks_of_all_entries(graph: &FunctionGraph) -> Vec<BlockId> {
 /// before the next link into its siblings.
 pub(crate) fn iterlinks_of_all_entries(graph: &FunctionGraph) -> Vec<(BlockId, usize)> {
     let mut order = Vec::new();
-    let mut seen: HashSet<BlockId> = HashSet::new();
+    let mut seen: FxHashSet<BlockId> = FxHashSet::default();
     let exits = |id: BlockId| {
         (0..graph.block(id).exits.len())
             .rev()
@@ -114,7 +115,7 @@ pub(crate) fn iterlinks_of_all_entries(graph: &FunctionGraph) -> Vec<(BlockId, u
 /// (`ssa.py:141-142`).  Scans every block's exits; the startblock has no
 /// real incoming edge, so removing it matches upstream's delete.
 fn build_entrymap(graph: &FunctionGraph) -> EntryMap {
-    let mut map: EntryMap = HashMap::new();
+    let mut map: EntryMap = FxHashMap::default();
     for src in iterblocks_of_all_entries(graph) {
         let exits_len = graph.block(src).exits.len();
         for idx in 0..exits_len {
@@ -190,11 +191,19 @@ fn compute_variable_families(
                 repvars.push(families.find_rep(v.clone()));
             }
             // Insertion-ordered unique reps (RPython `dict.fromkeys`).
-            let mut unique: Vec<Variable> = Vec::new();
-            let mut seen: HashSet<Variable> = HashSet::new();
-            for v in &repvars {
-                if seen.insert(v.clone()) {
-                    unique.push(v.clone());
+            let mut unique: Vec<Variable> = Vec::with_capacity(repvars.len().min(8));
+            if repvars.len() <= 8 {
+                for v in &repvars {
+                    if !unique.contains(v) {
+                        unique.push(v.clone());
+                    }
+                }
+            } else {
+                let mut seen: FxHashSet<Variable> = FxHashSet::default();
+                for v in &repvars {
+                    if seen.insert(v.clone()) {
+                        unique.push(v.clone());
+                    }
                 }
             }
             match unique.len() {
@@ -215,26 +224,6 @@ fn compute_variable_families(
         opportunities = pending;
     }
     families
-}
-
-/// RPython `variables_created_in(block)` (`ssa.py`): inputargs
-/// plus every op result.
-#[expect(
-    clippy::mutable_key_type,
-    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
-)]
-fn variables_created_in(graph: &FunctionGraph, id: BlockId) -> HashSet<Variable> {
-    let b = graph.block(id);
-    let mut s: HashSet<Variable> = HashSet::with_capacity(b.inputargs.len() + b.operations.len());
-    for v in &b.inputargs {
-        s.insert(v.clone());
-    }
-    for op in &b.operations {
-        if let Some(r) = &op.result {
-            s.insert(r.clone());
-        }
-    }
-    s
 }
 
 /// RPython `Block.renamevariables({v: w})` (`flowspace/model.py`)
@@ -271,17 +260,31 @@ pub(crate) fn renamevariables(graph: &mut FunctionGraph, id: BlockId, v: &Variab
 
 /// Initial pending list of `SSA_to_SSI`: used-but-not-created vars
 /// per non-start block, in block-id then in-block order.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
 fn collect_pending(graph: &FunctionGraph, entrymap: &EntryMap) -> Vec<(BlockId, Variable)> {
     let mut pending: Vec<(BlockId, Variable)> = Vec::new();
     for id in iterblocks_of_all_entries(graph) {
         if !entrymap.contains_key(&id) {
             continue;
         }
-        let created = variables_created_in(graph, id);
-        let mut seen = created.clone();
+        let b = graph.block(id);
+        let mut seen: FxHashSet<Variable> = FxHashSet::with_capacity_and_hasher(
+            b.inputargs.len() + b.operations.len(),
+            Default::default(),
+        );
+        for v in &b.inputargs {
+            seen.insert(v.clone());
+        }
+        for op in &b.operations {
+            if let Some(r) = &op.result {
+                seen.insert(r.clone());
+            }
+        }
         let mut used: Vec<Variable> = Vec::new();
         {
-            let b = graph.block(id);
             for op in &b.operations {
                 for arg in crate::inline::op_variable_refs(&op.kind) {
                     if seen.insert(arg.clone()) {
@@ -403,7 +406,7 @@ pub fn ssa_to_ssi(graph: &mut FunctionGraph) {
     // retirement — `lib.rs`) to a real-rtyper-typed Charon MIR frontend.
     // Well-formed graphs (e.g. `w_list_append`) thread to completion on
     // the first attempt.
-    let mut skip: HashSet<u64> = HashSet::new();
+    let mut skip: FxHashSet<u64> = FxHashSet::default();
     for _ in 0..=pending_init.len() {
         let mut families = compute_variable_families(graph, &entrymap);
         let mut pending: Vec<(BlockId, Variable)> = pending_init
@@ -418,9 +421,13 @@ pub fn ssa_to_ssi(graph: &mut FunctionGraph) {
         let mut bailed: Option<Variable> = None;
         while let Some((id, v)) = pending.pop() {
             let v_rep = families.find_rep(v.clone());
-            let created = variables_created_in(graph, id);
-            if created.contains(&v) {
-                continue;
+            {
+                let b = graph.block(id);
+                if b.inputargs.iter().any(|w| w == &v)
+                    || b.operations.iter().any(|op| op.result.as_ref() == Some(&v))
+                {
+                    continue;
+                }
             }
             // Reuse a same-family value the block already defines.  Search a
             // deterministic order (inputargs then op results) rather than the

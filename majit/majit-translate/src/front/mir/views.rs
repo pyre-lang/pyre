@@ -10378,22 +10378,22 @@ pub(in crate::front::mir) fn tyref_is_raw_ptr_native_kind_none_vec(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> bool {
-    tyref_is_native_kind_none_vec(ty, llbc)
-        && tyref_node(ty, llbc)
-            .and_then(|n| strip_ty_wrappers(n, llbc))
-            .is_some_and(|n| n.get("RawPtr").is_some())
+    tyref_node(ty, llbc)
+        .and_then(|n| strip_ty_wrappers(n, llbc))
+        .is_some_and(|n| n.get("RawPtr").is_some())
+        && tyref_is_native_kind_none_vec(ty, llbc)
 }
 
 /// `&Vec<T>` / `&mut Vec<T>` of a kind-None native `Vec` (never bare
 /// `Vec<T>` or `*mut Vec<T>`).
 pub(in crate::front::mir) fn tyref_is_ref_native_kind_none_vec(ty: &TyRef, llbc: &Llbc) -> bool {
-    tyref_is_native_kind_none_vec(ty, llbc)
-        && tyref_node(ty, llbc)
-            .and_then(|n| strip_ty_indirections(n, llbc))
-            .is_some_and(|n| {
-                n.get("Ref").is_some()
-                    && strip_ty_wrappers(n, llbc).is_some_and(|inner| inner.get("RawPtr").is_none())
-            })
+    tyref_node(ty, llbc)
+        .and_then(|n| strip_ty_indirections(n, llbc))
+        .is_some_and(|n| {
+            n.get("Ref").is_some()
+                && strip_ty_wrappers(n, llbc).is_some_and(|inner| inner.get("RawPtr").is_none())
+        })
+        && tyref_is_native_kind_none_vec(ty, llbc)
 }
 
 fn place_is_native_vec_header(place: &Place, mark: &[bool], llbc: &Llbc) -> bool {
@@ -11906,6 +11906,9 @@ fn assign_u8_window_ref_shadows(
             continue;
         }
         for stmt in &bb.statements {
+            if majit_charon_reader::ullbc::raw_variant_name(stmt.kind.get()) != Some("Assign") {
+                continue;
+            }
             let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };

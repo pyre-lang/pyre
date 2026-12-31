@@ -176,8 +176,8 @@ fn sign_extend_abs(bits: u32, value: u128) -> u128 {
     signed.unsigned_abs()
 }
 
-fn target_triple() -> String {
-    std::env::var("TARGET").unwrap_or_default()
+fn target_triple() -> &'static str {
+    super::consteval::layout_target()
 }
 
 fn word_bytes() -> u64 {
@@ -520,7 +520,7 @@ fn adt_layout(
                 .iter()
                 .map(|field| subst_ty(llbc, &super::tyref_json(&field.ty), &args))
                 .collect();
-            let charon = td.layout_for_target(llbc, &target_triple())?;
+            let charon = td.layout_for_target(llbc, target_triple())?;
             if matches!(td.kind, TypeDeclKind::Union(_)) {
                 union_from_field_types(llbc, &field_tys, charon.as_ref(), depth)
             } else {
@@ -642,7 +642,7 @@ fn three_word_target_layout() -> LayoutInfo {
 }
 
 fn opaque_layout(td: &TypeDecl, llbc: &Llbc) -> Result<LayoutInfo, HostLayoutError> {
-    if let Some(layout) = td.layout_for_target(llbc, &target_triple())? {
+    if let Some(layout) = td.layout_for_target(llbc, target_triple())? {
         let size = layout.size.ok_or_else(|| {
             format!(
                 "opaque type {} has no resolved size",
@@ -823,7 +823,7 @@ fn enum_layout(
     args: &[Value],
     depth: u8,
 ) -> Result<LayoutInfo, HostLayoutError> {
-    let charon = td.layout_for_target(llbc, &target_triple())?;
+    let charon = td.layout_for_target(llbc, target_triple())?;
     if let Some(layout) = charon.as_ref()
         && let Some(tag) = layout.tag()
     {

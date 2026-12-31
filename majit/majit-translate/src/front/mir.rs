@@ -3370,7 +3370,7 @@ fn ensure_enum_variant_instance_layout(
         return Ok(());
     }
     let name = td.item_meta.name_path();
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = layout_target();
     let enum_layout = td.layout_for_target(llbc, &target)?;
     let fieldless = type_decl_is_fieldless_enum(td, llbc);
     let discr_ty = enum_layout
@@ -5418,7 +5418,7 @@ impl CrateLoweringState {
         // `PyObjectRef` leaf paints the identity FieldRead actually uses.
         register_alias_instantiation_layouts(
             llbc,
-            &std::env::var("TARGET").unwrap_or_default(),
+            layout_target(),
             &mut struct_fields,
             &mut struct_ids,
             &mut exact_layouts,
@@ -10154,7 +10154,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
     // take the sole entry. A cross-target request reads this artefact's
     // own sidecar. Enumeration maps AbsentOnTarget to no layout;
     // PresentUnresolvedOnTarget panics.
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = layout_target();
     let mut known_struct_names = std::collections::HashSet::new();
     let mut known_trait_names = std::collections::HashSet::new();
     let mut struct_fields = crate::front::semantic::StructFieldRegistry::default();
