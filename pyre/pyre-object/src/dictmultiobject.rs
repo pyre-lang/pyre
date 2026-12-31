@@ -11101,6 +11101,146 @@ mod tests {
         )
     }
 
+    fn view_as_kwargs_word_entry(path_suffix: &str) -> unsafe extern "C" fn(i64, i64) -> i64 {
+        let mut addr = None;
+        crate::lltype::for_each_fnptr_field_function(|path, function| {
+            if path.ends_with(path_suffix) && !path.ends_with("$native") {
+                addr = Some(function.addr);
+            }
+        });
+        let addr = addr.unwrap_or_else(|| panic!("{path_suffix}"));
+        unsafe { std::mem::transmute(addr) }
+    }
+
+    fn view_as_kwargs_tuple_items(
+        tuple: i64,
+    ) -> (*mut crate::FixedObjectArray, *mut crate::FixedObjectArray) {
+        use majit_ir::descr::FieldDescr;
+        assert_ne!(tuple, 0, "a null first item is still a two-item tuple");
+        let cache_key =
+            majit_ir::descr::positional_shape_id(crate::lltype::VIEW_AS_KWARGS_TUPLE_OWNER)
+                .expect("shaped Tuple owner")
+                .as_u64();
+        let word = std::mem::size_of::<*mut crate::FixedObjectArray>();
+        let mut cache = majit_ir::descr::gc_cache().lock();
+        let mut field = |name: &str, offset: usize| {
+            cache.get_field_descr(
+                majit_ir::descr::LLType::Struct(cache_key),
+                name,
+                Some(name),
+                offset,
+                word,
+                majit_ir::value::Type::Ref,
+                true,
+                false,
+                majit_ir::descr::ArrayFlag::Pointer,
+                u32::MAX,
+                false,
+                None,
+                false,
+                false,
+            )
+        };
+        let off0 = field("__pos_0", 0).offset();
+        let off1 = field("__pos_1", word).offset();
+        drop(cache);
+        let base = tuple as usize as *mut u8;
+        unsafe {
+            (
+                base.add(off0).cast::<*mut crate::FixedObjectArray>().read(),
+                base.add(off1).cast::<*mut crate::FixedObjectArray>().read(),
+            )
+        }
+    }
+
+    fn call_view_as_kwargs_word(path_suffix: &str, dict: PyObjectRef) -> i64 {
+        let word = view_as_kwargs_word_entry(path_suffix);
+        let strategy = unsafe { w_dict_get_strategy(dict) };
+        unsafe { word(strategy as *const _ as usize as i64, dict as usize as i64) }
+    }
+
+    /// Word-ABI `view_as_kwargs` returns one TupleRepr GCREF whose `__pos_0` /
+    /// `__pos_1` fields are the names and values arrays. Allocation runs under
+    /// a collecting hook; `pin_roots` holds both arrays (`gct_fv_gc_malloc`).
+    #[test]
+    fn view_as_kwargs_word_entry_returns_one_gc_tuple() {
+        let _hook_lock = crate::gc_hook::hook_test_guard();
+        let _hooks = install_test_hash_hook();
+        let (ka, kb, va, vb, unicode, kd, vd, kwargs, empty, ints) = unsafe {
+            let ka = crate::w_str_new("a");
+            let kb = crate::w_str_new("b");
+            let va = crate::w_int_new(1);
+            let vb = crate::w_int_new(2);
+            let unicode = w_dict_new();
+            w_dict_store(unicode, ka, va);
+            w_dict_store(unicode, kb, vb);
+            let kd = crate::w_str_new("a");
+            let vd = crate::w_int_new(1);
+            let kwargs = w_dict_new_kwargs();
+            w_dict_store(kwargs, kd, vd);
+            let empty = w_dict_new();
+            let ints = w_dict_new();
+            w_dict_store(ints, crate::w_int_new(1), crate::w_int_new(2));
+            (ka, kb, va, vb, unicode, kd, vd, kwargs, empty, ints)
+        };
+
+        struct ClearCollecting;
+        impl Drop for ClearCollecting {
+            fn drop(&mut self) {
+                crate::gc_hook::clear_gc_alloc_collecting_hook();
+            }
+        }
+        let _clear = ClearCollecting;
+        fn collecting_alloc(_type_id: u32, payload_size: usize) -> crate::gc_hook::GCREF {
+            let n = crate::gc_roots::shadow_stack_len();
+            if n >= 2 {
+                let _ = crate::gc_roots::shadow_stack_get(n - 2);
+                let _ = crate::gc_roots::shadow_stack_get(n - 1);
+            }
+            let layout = std::alloc::Layout::from_size_align(
+                payload_size.max(1),
+                std::mem::align_of::<usize>(),
+            )
+            .expect("layout");
+            unsafe { std::alloc::alloc_zeroed(layout) as crate::gc_hook::GCREF }
+        }
+        crate::gc_hook::register_gc_alloc_collecting_hook(collecting_alloc);
+
+        unsafe {
+            let tuple = call_view_as_kwargs_word("::unicode_dict_class::view_as_kwargs", unicode);
+            let (names, values) = view_as_kwargs_tuple_items(tuple);
+            assert_eq!((*names).len(), 2);
+            assert_eq!((*values).len(), 2);
+            assert_eq!((*names).as_slice(), &[ka, kb]);
+            assert_eq!((*values).as_slice(), &[va, vb]);
+            let trampoline = __majit_call_target_w_dict_view_as_kwargs_unicode_strategy_trampoline(
+                unicode as usize as i64,
+            );
+            let (t_names, t_values) = view_as_kwargs_tuple_items(trampoline);
+            assert_eq!((*t_names).as_slice(), (*names).as_slice());
+            assert_eq!((*t_values).as_slice(), (*values).as_slice());
+
+            let tuple = call_view_as_kwargs_word("::kwargs_dict_class::view_as_kwargs", kwargs);
+            let (names, values) = view_as_kwargs_tuple_items(tuple);
+            assert_eq!((*names).len(), 1);
+            assert_eq!((*values).len(), 1);
+            assert_eq!((*names).as_slice()[0], kd);
+            assert_eq!((*values).as_slice()[0], vd);
+
+            let tuple = call_view_as_kwargs_word("::empty_dict_class::view_as_kwargs", empty);
+            let (names, values) = view_as_kwargs_tuple_items(tuple);
+            assert!(!names.is_null());
+            assert!(!values.is_null());
+            assert_eq!((*names).len(), 0);
+            assert_eq!((*values).len(), 0);
+
+            let tuple = call_view_as_kwargs_word("::int_dict_class::view_as_kwargs", ints);
+            let (names, values) = view_as_kwargs_tuple_items(tuple);
+            assert!(names.is_null());
+            assert!(values.is_null());
+        }
+    }
+
     /// `typeobject.py _getdictvalue_no_unwrapping` / `dict_w.get(attr)`:
     /// empty miss, then an exact-str hit after `setitem_str`.
     #[test]

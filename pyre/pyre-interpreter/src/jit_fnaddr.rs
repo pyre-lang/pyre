@@ -12717,7 +12717,6 @@ mod tests {
                     | "listview_bytes"
                     | "listview_ascii"
                     | "listview_int"
-                    | "view_as_kwargs"
             );
             assert_eq!(bindings[path], function.addr as i64, "{path}");
             assert_eq!(
@@ -12733,6 +12732,34 @@ mod tests {
             classes += usize::from(method == "getitem" && !class.is_empty());
         });
         assert!(classes >= 10, "found {classes} dict strategy class tables");
+        let trampoline =
+            "pyre_object::dictmultiobject::w_dict_view_as_kwargs_unicode_strategy_trampoline";
+        assert!(
+            !is_abi_unsound_result_residual(bindings[trampoline] as usize),
+            "{trampoline}"
+        );
+        let native_path = concat!(
+            "pyre_object::dictmultiobject::w_dict_view_as_kwargs_unicode_strategy_trampoline",
+            "$native"
+        );
+        let native = bindings[native_path];
+        assert!(
+            !is_abi_unsound_result_residual(native as usize),
+            "{native_path}"
+        );
+        assert_eq!(
+            majit_ir::helper_fnaddr::word_entry(native),
+            bindings[trampoline]
+        );
+        let unicode_word = "pyre_object::dictmultiobject::unicode_dict_class::view_as_kwargs";
+        let unicode_native = concat!(
+            "pyre_object::dictmultiobject::unicode_dict_class::view_as_kwargs",
+            "$native"
+        );
+        assert_eq!(
+            majit_ir::helper_fnaddr::word_entry(bindings[unicode_native]),
+            bindings[unicode_word]
+        );
     }
 
     /// The set is filled by the publication sites, so the way to lose a helper

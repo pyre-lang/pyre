@@ -2668,6 +2668,10 @@ fn drain_unresolved_gccache_tids() {
     if !majit_gc::gc_sync::is_initialized() {
         return;
     }
+    // Mint before `register_unresolved_struct_tids` so this STRUCT is in
+    // GcCache even when no jitcode names it. The drain then stamps offsets
+    // 0 and 8 as GC pointers (`init_size_descr`).
+    let _ = pyre_object::lltype::view_as_kwargs_tuple_group();
     install_collector_tid_register();
     majit_gc::gc_sync::gc_op(|gc| {
         use majit_gc::GcAllocator;
@@ -9151,5 +9155,128 @@ mod tests {
             "rrr",
             "call_function_ex_arguments_w zip-splits mixed args by this ABI"
         );
+    }
+
+    /// Word-ABI `view_as_kwargs` tuple: MiniMark traces `__pos_0` / `__pos_1`
+    /// after a minor and a major when only that tuple is rooted.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn view_as_kwargs_tuple_survives_minor_and_major() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        crate::run_in_child(view_as_kwargs_tuple_survives_minor_and_major_body);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn view_as_kwargs_tuple_survives_minor_and_major_body() {
+        use majit_gc::GcAllocator;
+        use majit_gc::collector::MiniMarkGC;
+        use majit_gc::trace::TypeInfo;
+        use majit_ir::descr::{FieldDescr, SizeDescr};
+
+        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+        assert!(
+            !majit_gc::gc_sync::is_initialized(),
+            "child process must start without a collector"
+        );
+        majit_gc::gc_sync::store_singleton(Box::new(MiniMarkGC::new()));
+        majit_gc::gc_sync::gc_op(|gc| {
+            let object_size = std::mem::size_of::<pyre_object::PyObject>();
+            while gc.types.len() < pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID as usize {
+                let _ = gc.register_type(TypeInfo::object(object_size));
+            }
+            let token = pyre_object::object_array::ITEMS_BLOCK_TOKEN;
+            let tid = gc.register_type(TypeInfo::varsize(
+                token.base_size,
+                token.item_size,
+                token.len_offset,
+                true,
+                Vec::new(),
+            ));
+            assert_eq!(tid, pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID);
+        });
+        materialize_gccache_owned_descrs();
+
+        fn collecting(type_id: u32, size: usize) -> pyre_object::gc_hook::GCREF {
+            majit_gc::gc_sync::gc_op(|gc| gc.alloc_with_type(type_id, size).0 as _)
+        }
+        fn young_nonmoving(type_id: u32, size: usize) -> pyre_object::gc_hook::GCREF {
+            majit_gc::gc_sync::gc_op(|gc| {
+                gc.alloc_young_nonmoving_typed_no_collect(type_id, size).0 as _
+            })
+        }
+        pyre_object::gc_hook::register_gc_alloc_collecting_hook(collecting);
+        pyre_object::gc_hook::register_gc_alloc_young_nonmoving_no_collect_hook(young_nonmoving);
+
+        let (ka, kb, va, vb, unicode) = unsafe {
+            let ka = pyre_object::w_str_new("a");
+            let kb = pyre_object::w_str_new("b");
+            let va = pyre_object::w_int_new(1);
+            let vb = pyre_object::w_int_new(2);
+            let unicode = pyre_object::w_dict_new();
+            pyre_object::w_dict_store(unicode, ka, va);
+            pyre_object::w_dict_store(unicode, kb, vb);
+            (ka, kb, va, vb, unicode)
+        };
+        let mut word_addr = None;
+        pyre_object::lltype::for_each_fnptr_field_function(|path, function| {
+            if path.ends_with("::unicode_dict_class::view_as_kwargs") {
+                word_addr = Some(function.addr);
+            }
+        });
+        let word: unsafe extern "C" fn(i64, i64) -> i64 = unsafe {
+            std::mem::transmute(word_addr.expect("unicode_dict_class::view_as_kwargs word"))
+        };
+        let strategy = unsafe { pyre_object::w_dict_get_strategy(unicode) };
+        let tuple_word = unsafe {
+            word(
+                strategy as *const _ as usize as i64,
+                unicode as usize as i64,
+            )
+        };
+        assert_ne!(tuple_word, 0, "tuple GCREF");
+
+        let mut tuple = GcRef(tuple_word as usize);
+        majit_gc::gc_sync::gc_op(|gc| unsafe {
+            gc.roots.add(&mut tuple);
+            gc.do_collect_nursery();
+            gc.do_collect_full();
+        });
+
+        let group = pyre_object::lltype::view_as_kwargs_tuple_group();
+        let offset_of = |name: &str| {
+            group
+                .field_descrs
+                .iter()
+                .find(|field| field.field_key() == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .offset()
+        };
+        let off0 = offset_of("__pos_0");
+        let off1 = offset_of("__pos_1");
+        let cache_key = group.size_descr.cache_key();
+        let tid = group.size_descr.type_id();
+        assert!(
+            majit_ir::descr::is_collector_size_tid(cache_key, tid),
+            "tuple tid {tid} must be a collector id"
+        );
+        let (names, values) = unsafe {
+            let base = tuple.0 as *mut u8;
+            (
+                base.add(off0)
+                    .cast::<*mut pyre_object::FixedObjectArray>()
+                    .read(),
+                base.add(off1)
+                    .cast::<*mut pyre_object::FixedObjectArray>()
+                    .read(),
+            )
+        };
+        unsafe {
+            assert!(!names.is_null());
+            assert!(!values.is_null());
+            assert_eq!((*names).len(), 2);
+            assert_eq!((*values).len(), 2);
+            assert_eq!((*names).as_slice(), &[ka, kb]);
+            assert_eq!((*values).as_slice(), &[va, vb]);
+        }
     }
 }

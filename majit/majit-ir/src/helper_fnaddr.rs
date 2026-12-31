@@ -40,6 +40,9 @@ static NATIVE_ENTRIES: std::sync::OnceLock<Vec<(i64, i64)>> = std::sync::OnceLoc
 /// path. A row whose base is unpublished has no word-ABI entry.
 /// `generated` holds `(function, entry)` of the generated adapters: interpreter
 /// data stores a function whose constant no graph names.
+/// A two-GC-pointer tuple helper publishes its native pair under `$native`
+/// and the TupleRepr GCREF adapter under the graph path; this table is the
+/// only native→word map [`word_entry`] consults.
 pub fn native_entry_pairs(
     rows: &[(&'static str, i64)],
     by_path: impl Fn(&str) -> Option<i64>,
@@ -90,6 +93,15 @@ pub extern "C" fn word_entry(addr: i64) -> i64 {
 /// discriminant of `Self`; implement it only through the derive.
 pub unsafe trait FieldlessEnumArg: Copy {
     fn from_discriminant(d: i64) -> Self;
+}
+
+/// Residual pair of GC pointers packed as one TupleRepr GCREF word.
+///
+/// `rtuple.py` `TupleRepr.lowleveltype` is one GCREF. The native Rust pair is
+/// two words. The element type owns the pack so a proc-macro expansion names
+/// no runtime crate.
+pub trait GcPointerPairItem {
+    fn pair_to_word(item0: *mut Self, item1: *mut Self) -> i64;
 }
 
 /// One residual-call trampoline the macros published.
