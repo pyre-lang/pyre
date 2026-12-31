@@ -50952,6 +50952,83 @@ fn intern_enqueue_fun_spec_keeps_trait_only_generics() {
     );
 }
 
+#[test]
+fn substituted_locals_and_terms_matches_substituted_unstructured() {
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let i64_ty = interior_i64();
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": mir_json::no_generics()},
+    });
+    let call_term = serde_json::json!({
+        "span": interior_span(),
+        "kind": {
+            "Call": {
+                "call": {
+                    "func": {
+                        "Regular": {
+                            "kind": {"Fun": 0},
+                            "generics": {
+                                "regions": [],
+                                "types": [type_var],
+                                "const_generics": [],
+                                "trait_refs": []
+                            }
+                        }
+                    },
+                    "args": []
+                },
+                "dest": {"kind": {"Local": 0}, "ty": type_var},
+                "target": 1,
+                "on_unwind": 2
+            }
+        }
+    });
+    let dead_call_term = call_term.clone();
+    let fd_json = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", "poly"], true),
+        "generics": {"types": [{"index": 0, "name": "T"}], "trait_clauses": [], "const_generics": []},
+        "signature": mir_json::signature(serde_json::json!([type_var]), unit.clone()),
+        "body": mir_json::unstructured(
+            interior_span(),
+            1,
+            serde_json::json!([
+                interior_local(0, None, &type_var),
+                interior_local(1, Some("x"), &type_var),
+            ]),
+            serde_json::json!([
+                interior_bb(vec![], call_term),
+                interior_bb(vec![], interior_return()),
+                interior_bb(vec![], dead_call_term),
+            ]),
+        ),
+    });
+    let llbc = llbc_with_types("fixture", vec![], vec![fd_json]);
+    let fd = llbc.fn_by_id(0).expect("poly fn");
+    let types = vec![i64_ty];
+    let full = crate::front::clause_spec::substituted_unstructured(fd, &llbc, &[], &types, &[])
+        .expect("full subst");
+    let (terms, forward) =
+        crate::front::clause_spec::substituted_locals_and_terms(fd, &llbc, &[], &types, &[])
+            .expect("terms subst");
+    assert_eq!(terms.locals.locals.len(), full.locals.locals.len());
+    for (t_loc, f_loc) in terms.locals.locals.iter().zip(&full.locals.locals) {
+        assert_eq!(format!("{:?}", t_loc.ty), format!("{:?}", f_loc.ty));
+    }
+    let full_forward = super::forward_reachable_mask(&llbc, &full);
+    assert_eq!(forward, full_forward);
+    for (bb_idx, &reached) in forward.iter().enumerate() {
+        if !reached {
+            continue;
+        }
+        assert_eq!(
+            format!("{:?}", terms.body[bb_idx].term_ref(&llbc).ok()),
+            format!("{:?}", full.body()[bb_idx].term_ref(&llbc).ok()),
+            "mismatch at bb{bb_idx}"
+        );
+    }
+}
+
 /// Interned `Option<char>::Some` and `Option<Value>::Some` keep distinct
 /// `__pos_0` payload types. The Value intern ROW is the TypeDecl identity
 /// (`value::Value` = `strip_crate_prefix` of `majit_ir::value::Value`),

@@ -4181,7 +4181,8 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // pointing at that canonical key — the registry's `entries` map
     // gets exactly one row per distinct callable, with `aliases`
     // carrying the indirection.
-    let mut by_canonical_path: HashMap<Vec<String>, FunctionPathKey> = HashMap::new();
+    let mut by_canonical_path: rustc_hash::FxHashMap<Vec<String>, FunctionPathKey> =
+        rustc_hash::FxHashMap::default();
     let declared = function_graphs.iter_declared();
     for (path, graph) in &declared {
         let canonical_strip = canonical_dedup_key(path, &foreign_callables);
@@ -4328,12 +4329,13 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // `leaf__inst_*` keys stay off this pass (`annlowlevel.specialize` /
     // `getfunctionptr`); aliasing them onto the template unique graph
     // would `mergeinputargs` List ∪ RustVec.
+    let display_owners = fun_decl_display_owners(fun_decl_identity_aliases);
     alias_opaque_stub_keys_onto_graphstore(function_graphs, registry, unsafe_fn_stubs);
-    register_unsafe_fn_stubs(
+    register_unsafe_fn_stubs_with_owners(
         registry,
         unsafe_fn_stubs,
         Some(function_graphs),
-        fun_decl_identity_aliases,
+        &display_owners,
     );
     // `__deref_write(ptr, value)` is the MIR front end's opaque store
     // marker.  Give the annotator the same declared-external carrier as the
@@ -4349,7 +4351,11 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // `register_external` / `@jit.dont_look_inside` analog.  Same
     // non-overwriting, between-passes seeding contract as the unsafe-fn
     // stubs above.
-    register_foreign_stdlib_externals(registry, fun_decl_identity_aliases);
+    register_foreign_stdlib_externals_with_owners(
+        registry,
+        fun_decl_identity_aliases,
+        &display_owners,
+    );
     // Zero-arg Void no-effect externals (`icf_identity_token` /
     // `icf_identity_token_of`). Same
     // between-passes seeding as the stdlib table; jtransform drops the
@@ -4380,10 +4386,11 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // Host-name tables that describe a FunDecl already recorded that
     // identity on the entry (`extfunc.py register_external`
     // `_about_ = function`). Bind identity onto that occupant.
-    alias_fun_decl_identities_onto_registered_display(
+    alias_fun_decl_identities_onto_registered_display_with_owners(
         function_graphs,
         registry,
         fun_decl_identity_aliases,
+        &display_owners,
     );
     // `getdesc` is the bookkeeper's for the whole annotation
     // (`bookkeeper.py Bookkeeper.getdesc`); installing it before Pass 2 lets
@@ -4715,7 +4722,7 @@ fn record_fun_decl_identity_for_graphstore_path(
 fn occupant_records_this_fun_decl(
     entry: &FunctionEntry,
     ident_key: &FunctionPathKey,
-    identities: &HashSet<FunctionPathKey>,
+    identities: &rustc_hash::FxHashSet<FunctionPathKey>,
 ) -> bool {
     let keys = &entry.function_desc.borrow().funcobj_keys;
     if keys.is_empty() {
@@ -4817,18 +4824,46 @@ fn unique_display_entry<'a>(
 /// Uniqueness of display spellings over every local FunDecl
 /// (`collect_fun_decl_identity_aliases`). Shared by the stub pass and
 /// the later FunDecl-alias pass (`Bookkeeper.getdesc`).
+enum DisplayOwner {
+    Unique(FunctionPathKey),
+    Ambiguous,
+}
+
+fn record_display_owner(
+    owners: &mut rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner>,
+    display: FunctionPathKey,
+    ident_key: &FunctionPathKey,
+) {
+    match owners.entry(display) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(DisplayOwner::Unique(ident_key.clone()));
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            if matches!(slot.get(), DisplayOwner::Unique(prev) if prev != ident_key) {
+                slot.insert(DisplayOwner::Ambiguous);
+            }
+        }
+    }
+}
+
+fn display_is_unique_owner(
+    owners: &rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner>,
+    display: &FunctionPathKey,
+    ident: &FunctionPathKey,
+) -> bool {
+    matches!(owners.get(display), Some(DisplayOwner::Unique(owner)) if owner == ident)
+}
+
 fn fun_decl_display_owners(
     aliases: &[FunDeclIdentityAlias],
-) -> HashMap<FunctionPathKey, HashSet<FunctionPathKey>> {
-    let mut owners: HashMap<FunctionPathKey, HashSet<FunctionPathKey>> = HashMap::new();
+) -> rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner> {
+    let mut owners: rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner> =
+        rustc_hash::FxHashMap::default();
     for (identity, _harvest, displays, result_ty) in aliases {
         let ident_key = FunctionPathKey::from(identity);
-        owners
-            .entry(ident_key.clone())
-            .or_default()
-            .insert(ident_key.clone());
+        record_display_owner(&mut owners, ident_key.clone(), &ident_key);
         for display in claimed_display_keys(identity, displays, result_ty.as_ref()) {
-            owners.entry(display).or_default().insert(ident_key.clone());
+            record_display_owner(&mut owners, display, &ident_key);
         }
     }
     owners
@@ -4851,7 +4886,19 @@ fn alias_fun_decl_identities_onto_registered_display(
     aliases: &[FunDeclIdentityAlias],
 ) {
     let owners = fun_decl_display_owners(aliases);
-    let mut identities: HashSet<FunctionPathKey> = HashSet::new();
+    alias_fun_decl_identities_onto_registered_display_with_owners(
+        store, registry, aliases, &owners,
+    );
+}
+
+fn alias_fun_decl_identities_onto_registered_display_with_owners(
+    store: &crate::codewriter::call::GraphStore,
+    registry: &CallRegistry,
+    aliases: &[FunDeclIdentityAlias],
+    owners: &rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner>,
+) {
+    let mut identities: rustc_hash::FxHashSet<FunctionPathKey> =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(aliases.len(), Default::default());
     for (identity, _harvest, _displays, _result_ty) in aliases {
         identities.insert(FunctionPathKey::from(identity));
     }
@@ -4864,9 +4911,7 @@ fn alias_fun_decl_identities_onto_registered_display(
             claimed_display_keys(identity, displays, result_ty.as_ref())
                 .into_iter()
                 .filter(|display| {
-                    owners
-                        .get(display)
-                        .is_some_and(|set| set.len() == 1 && set.contains(&ident_key))
+                    display_is_unique_owner(owners, display, &ident_key)
                         && registration_decline(display.segments()).is_none()
                         && !store_graph_disagrees(store, identity, std::slice::from_ref(display))
                         && registered_occupant_is_identity(store, registry, identity, display)
@@ -6497,13 +6542,20 @@ pub(crate) fn register_unsafe_fn_stubs(
     function_graphs: Option<&crate::codewriter::call::GraphStore>,
     fun_decl_identity_aliases: &[FunDeclIdentityAlias],
 ) {
+    let display_owners = fun_decl_display_owners(fun_decl_identity_aliases);
+    register_unsafe_fn_stubs_with_owners(registry, specs, function_graphs, &display_owners);
+}
+
+fn register_unsafe_fn_stubs_with_owners(
+    registry: &CallRegistry,
+    specs: &[ResidualStubSpec],
+    function_graphs: Option<&crate::codewriter::call::GraphStore>,
+    display_owners: &rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner>,
+) {
     use crate::decline::gate::CALL_REGISTRY as REGISTRY_GATE;
     let foreign_callables = registry_foreign_callables(registry);
-    let display_owners = fun_decl_display_owners(fun_decl_identity_aliases);
     let stub_display_unique = |display: &FunctionPathKey, ident: &FunctionPathKey| {
-        display_owners
-            .get(display)
-            .is_some_and(|set| set.len() == 1 && set.contains(ident))
+        display_is_unique_owner(display_owners, display, ident)
     };
     for (
         segments,
@@ -8083,15 +8135,21 @@ pub(crate) fn register_foreign_stdlib_externals(
     fun_decl_identity_aliases: &[FunDeclIdentityAlias],
 ) {
     let owners = fun_decl_display_owners(fun_decl_identity_aliases);
+    register_foreign_stdlib_externals_with_owners(registry, fun_decl_identity_aliases, &owners);
+}
+
+fn register_foreign_stdlib_externals_with_owners(
+    registry: &CallRegistry,
+    fun_decl_identity_aliases: &[FunDeclIdentityAlias],
+    owners: &rustc_hash::FxHashMap<FunctionPathKey, DisplayOwner>,
+) {
     for (identity, _harvest, displays, result_ty) in fun_decl_identity_aliases {
         if registration_decline(&identity.segments).is_some() {
             continue;
         }
         let ident_key = FunctionPathKey::from(identity);
         for display in claimed_display_keys(identity, displays, result_ty.as_ref()) {
-            let unique = owners
-                .get(&display)
-                .is_some_and(|set| set.len() == 1 && set.contains(&ident_key));
+            let unique = display_is_unique_owner(owners, &display, &ident_key);
             // Charon `<Impl>` is shared across integer widths, so
             // i32/i64/isize all claim `core::num::<Impl>::int::saturating_*`.
             // Uniqueness fails; the knowntype stub still stands in for

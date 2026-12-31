@@ -4920,8 +4920,8 @@ impl StoreCore {
         // Every spelling of one funcobj shares its declaration
         // (`bookkeeper.py getdesc`: one desc per function object), so the
         // header is built once per `GraphKey`, not once per alias.
-        let mut declarations: HashMap<&GraphKey, Option<std::rc::Rc<FunctionGraph>>> =
-            HashMap::new();
+        let mut declarations: FxHashMap<&GraphKey, Option<std::rc::Rc<FunctionGraph>>> =
+            FxHashMap::default();
         let mut entries: Vec<_> = path_to_key
             .iter()
             .filter_map(|(path, key)| {

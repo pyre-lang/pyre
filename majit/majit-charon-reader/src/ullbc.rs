@@ -3901,6 +3901,15 @@ impl BasicBlockTerminator {
             Err(err) => Err(err.as_str()),
         }
     }
+
+    /// Replace the raw terminator kind, forgetting the projection of the
+    /// old one so the next [`term_ref`](Self::term_ref) reads the new kind.
+    pub fn set_terminator_kind(&mut self, kind: Value) {
+        self.terminator.kind =
+            serde_json::value::to_raw_value(&kind).expect("a JSON value serializes");
+        self.terminator.value_cache = OnceLock::from(Box::new(kind));
+        self.term_cache = OnceLock::new();
+    }
 }
 
 /// Locals table paired with terminator-only basic blocks (returned by

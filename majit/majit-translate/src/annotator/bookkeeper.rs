@@ -7625,8 +7625,9 @@ impl Bookkeeper {
                                             .binary_search(&spelled)
                                             .is_ok()
                                 });
+                            let candidate_enum_key = reg.enum_base_registry_key(candidate);
                             if in_variant_table
-                                || reg.enum_base_registry_key(candidate).is_some()
+                                || candidate_enum_key.is_some()
                                 || reg.is_enum_base(candidate)
                                 || reg.is_enum_base(&spelled)
                             {
@@ -7635,8 +7636,7 @@ impl Bookkeeper {
                                 // crate-stripped leaf. `Bookkeeper.getdesc`
                                 // keys identity on the class object, not a
                                 // name spelling.
-                                let parent_key = reg
-                                    .enum_base_registry_key(candidate)
+                                let parent_key = candidate_enum_key
                                     .or_else(|| reg.enum_base_registry_key(&spelled))
                                     .unwrap_or_else(|| spelled.clone());
                                 if let Some(inst_parent) = inst_parent

@@ -1778,16 +1778,6 @@ fn intern_enums_from_unstructured_with_mask(
     }
 }
 
-fn intern_enqueue_generic_calls(
-    llbc: &Llbc,
-    u: &Unstructured,
-    queue: &mut Vec<(u64, Vec<Value>, Vec<Value>, Vec<Value>)>,
-    seen: &mut std::collections::HashSet<(u64, String)>,
-) {
-    let forward_blocks = forward_reachable_mask(llbc, u);
-    intern_enqueue_generic_calls_with_mask(llbc, u, &forward_blocks, queue, seen);
-}
-
 fn intern_enqueue_generic_calls_with_mask(
     llbc: &Llbc,
     u: &Unstructured,
@@ -4380,7 +4370,7 @@ fn collect_foreign_generic_adt_nodes_compute(
         for ty in sig.inputs.iter().chain(std::iter::once(&sig.output)) {
             push_foreign_generic_adt_node(ty, llbc, &mut found, &mut visited_dedup);
         }
-        if let Some(u) = crate::front::clause_spec::substituted_unstructured(
+        if let Some((u, forward_blocks)) = crate::front::clause_spec::substituted_locals_and_terms(
             callee,
             llbc,
             &trait_refs,
@@ -4390,7 +4380,15 @@ fn collect_foreign_generic_adt_nodes_compute(
             for local in &u.locals.locals {
                 push_foreign_generic_adt_node(&local.ty, llbc, &mut found, &mut visited_dedup);
             }
-            intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
+            if !u.body.is_empty() {
+                intern_enqueue_generic_calls_terms(
+                    llbc,
+                    &u.body,
+                    &forward_blocks,
+                    &mut queue,
+                    &mut seen,
+                );
+            }
         }
     }
     found
@@ -15382,7 +15380,7 @@ fn push_forward_successors(term: &TermKind, n: usize, out: &mut Vec<usize>) {
     }
 }
 
-fn forward_reachable_mask_terms(
+pub(in crate::front) fn forward_reachable_mask_terms(
     llbc: &Llbc,
     blocks: &[majit_charon_reader::ullbc::BasicBlockTerminator],
 ) -> Vec<bool> {
