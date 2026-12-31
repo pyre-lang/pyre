@@ -96,7 +96,9 @@ for module, expect, err, message in (
         assert type(e) is err and str(e) == message, (type(e), e, err, message)
     else:
         assert err is None and got == expect, got
-exported = ["a"]
+# Skipping a private key must advance the index before reading the next
+# key, including a key appended by the preceding attribute lookup.
+exported = ["_private", "a"]
 
 
 class Live:
@@ -109,7 +111,7 @@ class Star:
         if name == "__dict__":
             return Live()
         if name == "a":
-            exported.append("b")
+            exported.extend(["_also_private", "b"])
             return 1
         if name == "b":
             return 2

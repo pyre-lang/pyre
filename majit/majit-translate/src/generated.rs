@@ -321,6 +321,7 @@ fn build() -> AllJitCodes {
                 ("interp_exceptions::EXC_STOPITERATION_TYPE", 1),
                 ("interp_exceptions::EXC_OVERFLOW_ERROR_TYPE", 2),
                 ("interp_exceptions::EXC_ZERO_DIVISION_ERROR_TYPE", 3),
+                ("interp_exceptions::EXC_ASSERTION_ERROR_TYPE", 4),
             ],
             error_carrier: INTERPRETER_ERROR_CARRIER,
             ..crate::HostStaticAddrs::default()

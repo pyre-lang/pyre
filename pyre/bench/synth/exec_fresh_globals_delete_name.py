@@ -1,4 +1,4 @@
-# pyre-check: max-pypy-ratio=17
+# pyre-check: max-pypy-ratio=12
 # A compiled module loop may be reused by exec() with a fresh globals/locals
 # dict.  Guard-failure resume must carry this frame's debugdata and w_globals,
 # not the recording frame's mappings, or DELETE_NAME targets the stale locals.
