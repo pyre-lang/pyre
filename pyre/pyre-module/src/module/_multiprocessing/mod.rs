@@ -864,10 +864,13 @@ fn semlock_instance(
     maxvalue: i64,
     kept_name: Option<String>,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let obj = w_instance_new(w_subtype);
     let _roots = pyre_object::gc_roots::push_roots();
+    let subtype_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_subtype);
     let root_base = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(obj);
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_instance_new(
+        pyre_object::gc_roots::shadow_stack_get(subtype_slot),
+    ));
     // `getdict_native` materialises the instance dict, so it can collect and
     // move `obj`; read the receiver back from its slot the way every store
     // below does, rather than handing over the pre-pin copy.

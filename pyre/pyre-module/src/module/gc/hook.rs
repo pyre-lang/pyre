@@ -988,8 +988,12 @@ fn initialize_stats(
     typename: &'static str,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(stats_type);
     let stats_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_instance_new(stats_type));
+    let _ = pyre_object::gc_roots::pin_root(w_instance_new(
+        pyre_object::gc_roots::shadow_stack_get(type_slot),
+    ));
     for (name, value) in fields {
         // The value pin lives across this one store. The instance stays on
         // `_roots`.

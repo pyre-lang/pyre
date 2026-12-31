@@ -10686,19 +10686,22 @@ fn init_str_type(ns: PyObjectRef) {
                             ));
                         }
                         for (xc, yc) in x.code_points().zip(y.code_points()) {
-                            // Nothing references the key while the value is
-                            // being built, so it takes a liveness pin; an `int`
-                            // never moves, so it is not read back.
+                            // Boxing the value can move a heap `int` key, so
+                            // both are re-read from their slots at the store.
                             let _pair = pyre_object::gc_roots::push_roots();
-                            let key = pyre_object::w_int_new(xc.to_u32() as i64);
                             let key_slot = pyre_object::gc_roots::shadow_stack_len();
-                            let _ = pyre_object::gc_roots::pin_root(key);
-                            let value = pyre_object::w_int_new(yc.to_u32() as i64);
+                            let _ = pyre_object::gc_roots::pin_root(pyre_object::w_int_new(
+                                xc.to_u32() as i64,
+                            ));
+                            let value_slot = pyre_object::gc_roots::shadow_stack_len();
+                            let _ = pyre_object::gc_roots::pin_root(pyre_object::w_int_new(
+                                yc.to_u32() as i64,
+                            ));
                             unsafe {
                                 pyre_object::w_dict_store(
                                     pyre_object::gc_roots::shadow_stack_get(d_slot),
                                     pyre_object::gc_roots::shadow_stack_get(key_slot),
-                                    value,
+                                    pyre_object::gc_roots::shadow_stack_get(value_slot),
                                 );
                             }
                         }
@@ -10710,11 +10713,15 @@ fn init_str_type(ns: PyObjectRef) {
                             }
                             .to_wtf8_buf();
                             for zc in z.code_points() {
-                                let key = pyre_object::w_int_new(zc.to_u32() as i64);
+                                let _key = pyre_object::gc_roots::push_roots();
+                                let key_slot = pyre_object::gc_roots::shadow_stack_len();
+                                let _ = pyre_object::gc_roots::pin_root(pyre_object::w_int_new(
+                                    zc.to_u32() as i64,
+                                ));
                                 unsafe {
                                     pyre_object::w_dict_store(
                                         pyre_object::gc_roots::shadow_stack_get(d_slot),
-                                        key,
+                                        pyre_object::gc_roots::shadow_stack_get(key_slot),
                                         pyre_object::w_none(),
                                     );
                                 }

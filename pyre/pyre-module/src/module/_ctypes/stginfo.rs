@@ -121,8 +121,9 @@ fn dict_of(info: PyObjectRef) -> PyObjectRef {
     pyre_interpreter::baseobjspace::getdict_native(info)
 }
 
-fn set_int(info: PyObjectRef, key: &str, v: i64) {
-    unsafe { pyre_object::w_dict_setitem_str(dict_of(info), key, pyre_object::w_int_new(v)) };
+fn set_int(mut info: PyObjectRef, key: &str, v: i64) {
+    let w_v = pyre_object::with_roots!(info => pyre_object::w_int_new(v));
+    unsafe { pyre_object::w_dict_setitem_str(dict_of(info), key, w_v) };
 }
 
 fn get_int(info: PyObjectRef, key: &str) -> i64 {
@@ -140,33 +141,28 @@ pub(super) fn stginfo_new(data: StgInfoData) -> PyObjectRef {
     let info = || pyre_object::gc_roots::shadow_stack_get(info_slot);
     let d = || dict_of(info());
     unsafe {
-        pyre_object::w_dict_setitem_str(d(), K_SIZE, pyre_object::w_int_new(data.size as i64));
-        pyre_object::w_dict_setitem_str(d(), K_ALIGN, pyre_object::w_int_new(data.align as i64));
-        pyre_object::w_dict_setitem_str(d(), K_LENGTH, pyre_object::w_int_new(data.length as i64));
-        pyre_object::w_dict_setitem_str(
-            d(),
-            K_ELEMENT_SIZE,
-            pyre_object::w_int_new(data.element_size as i64),
-        );
-        pyre_object::w_dict_setitem_str(d(), K_FLAGS, pyre_object::w_int_new(data.flags));
-        pyre_object::w_dict_setitem_str(
-            d(),
-            K_PARAMFUNC,
-            pyre_object::w_str_new_managed(data.paramfunc.name()),
-        );
+        let w_size = pyre_object::w_int_new(data.size as i64);
+        pyre_object::w_dict_setitem_str(d(), K_SIZE, w_size);
+        let w_align = pyre_object::w_int_new(data.align as i64);
+        pyre_object::w_dict_setitem_str(d(), K_ALIGN, w_align);
+        let w_length = pyre_object::w_int_new(data.length as i64);
+        pyre_object::w_dict_setitem_str(d(), K_LENGTH, w_length);
+        let w_element_size = pyre_object::w_int_new(data.element_size as i64);
+        pyre_object::w_dict_setitem_str(d(), K_ELEMENT_SIZE, w_element_size);
+        let w_flags = pyre_object::w_int_new(data.flags);
+        pyre_object::w_dict_setitem_str(d(), K_FLAGS, w_flags);
+        let w_paramfunc = pyre_object::w_str_new_managed(data.paramfunc.name());
+        pyre_object::w_dict_setitem_str(d(), K_PARAMFUNC, w_paramfunc);
         pyre_object::w_dict_setitem_str(
             d(),
             K_PROTO,
             data.proto.unwrap_or_else(pyre_object::w_none),
         );
-        pyre_object::w_dict_setitem_str(
-            d(),
-            K_FORMAT,
-            match data.format {
-                Some(s) => pyre_object::w_str_new_managed(&s),
-                None => pyre_object::w_none(),
-            },
-        );
+        let w_format = match data.format {
+            Some(s) => pyre_object::w_str_new_managed(&s),
+            None => pyre_object::w_none(),
+        };
+        pyre_object::w_dict_setitem_str(d(), K_FORMAT, w_format);
         pyre_object::w_dict_setitem_str(d(), K_POINTER_TYPE, pyre_object::w_none());
         pyre_object::w_dict_setitem_str(
             d(),

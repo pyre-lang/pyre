@@ -326,10 +326,11 @@ fn tls_error(code: i32, message: String) -> pyre_interpreter::PyError {
     let _ = pyre_object::gc_roots::pin_root(exception);
     set_library_reason(pyre_object::gc_roots::shadow_stack_get(exc_slot), &message);
     if let Some(verify_code) = verify_code {
+        let w_code = w_int_new(verify_code as i64);
         let _ = pyre_interpreter::baseobjspace::setattr_str(
             pyre_object::gc_roots::shadow_stack_get(exc_slot),
             "verify_code",
-            w_int_new(verify_code as i64),
+            w_code,
         );
         let verify_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(

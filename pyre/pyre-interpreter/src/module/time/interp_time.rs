@@ -525,11 +525,8 @@ fn setinfo(w_info: PyObjectRef, clock_info: &ClockInfo) -> Result<(), crate::PyE
     let impl_slot = info_slot + 1;
     let _ = roots.pin_root(w_str_new_managed(clock_info.implementation));
     crate::baseobjspace::setattr_str(roots.get(info_slot), "implementation", roots.get(impl_slot))?;
-    crate::baseobjspace::setattr_str(
-        roots.get(info_slot),
-        "resolution",
-        floatobject::w_float_new(clock_info.resolution),
-    )?;
+    let w_resolution = floatobject::w_float_new(clock_info.resolution);
+    crate::baseobjspace::setattr_str(roots.get(info_slot), "resolution", w_resolution)?;
     crate::baseobjspace::setattr_str(
         roots.get(info_slot),
         "monotonic",

@@ -361,9 +361,13 @@ fn simple_namespace_new(args: &[PyObjectRef]) -> crate::PyResult {
     // belong to namespace_init.  Passing only the subtype also mirrors
     // `type->tp_alloc(type, 0)` rather than object.__new__'s excess-args
     // validation.
-    let object = crate::typedef::object_descr_new(&args[..1])?;
     let _roots = pyre_object::gc_roots::push_roots();
-    let object_slot = pyre_object::gc_roots::pin_roots(&[object]);
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(subtype);
+    let object_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(crate::typedef::object_descr_new(&[
+        pyre_object::gc_roots::shadow_stack_get(type_slot),
+    ])?);
     // `W_Root.getdict`, not the public attribute lookup: `namespace_new`
     // reaches the instance mapping directly, so a subclass that overrides
     // `__getattribute__` or shadows `__dict__` neither runs during
@@ -752,8 +756,7 @@ fn simple_namespace_repr(args: &[PyObjectRef]) -> crate::PyResult {
     if !crate::display::c_repr_enter(pyre_object::gc_roots::shadow_stack_get(sp))? {
         return Ok(w_str_new_managed(&format!("{name}(...)")));
     }
-    let result =
-        simple_namespace_repr_inner(pyre_object::gc_roots::shadow_stack_get(sp), &name);
+    let result = simple_namespace_repr_inner(pyre_object::gc_roots::shadow_stack_get(sp), &name);
     let text = crate::display::c_repr_leave(pyre_object::gc_roots::shadow_stack_get(sp), result)?;
     Ok(pyre_object::w_str_from_wtf8_managed(text))
 }
@@ -3102,12 +3105,20 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
             let value = w_int_new(id);
             crate::baseobjspace::setdictvalue_native(roots.get(mon_slot), name, value);
         }
-        // DISABLE / MISSING sentinels — distinct singleton objects compared
-        // by identity (`callback() == DISABLE`, `assertIs(x, MISSING)`).
-        let disable = make_sys_namespace_instance();
-        crate::baseobjspace::setdictvalue_native(roots.get(mon_slot), "DISABLE", disable);
-        let missing = make_sys_namespace_instance();
-        crate::baseobjspace::setdictvalue_native(roots.get(mon_slot), "MISSING", missing);
+        // DISABLE / MISSING are nursery identity sentinels; the mapdict store
+        // can move them, so the store reads each pin's slot.
+        let disable_slot = roots.pin_roots(&[make_sys_namespace_instance()]);
+        crate::baseobjspace::setdictvalue_native(
+            roots.get(mon_slot),
+            "DISABLE",
+            roots.get(disable_slot),
+        );
+        let missing_slot = roots.pin_roots(&[make_sys_namespace_instance()]);
+        crate::baseobjspace::setdictvalue_native(
+            roots.get(mon_slot),
+            "MISSING",
+            roots.get(missing_slot),
+        );
         // events namespace — `1 << event_id` flags that OR together.
         {
             let events = make_sys_namespace_instance();
