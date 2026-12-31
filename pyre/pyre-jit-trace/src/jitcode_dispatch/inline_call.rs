@@ -8281,6 +8281,25 @@ fn walker_builtin_funcrun_obj_candidate(
     arity == pyre_interpreter::HOPELESS || nargs != arity as usize
 }
 
+/// `BuiltinCode2.fastcall_2`. A code without a jitcode for its fastfunc
+/// keeps the entry through the argument array.
+fn walker_builtin_fastfunc(builtin_code: pyre_object::PyObjectRef, nargs: usize) -> Option<usize> {
+    if builtin_code.is_null() {
+        return None;
+    }
+    let code = builtin_code as *const pyre_interpreter::gateway::BuiltinCode;
+    if !unsafe { (*code).wrapper.is_null() } {
+        return None;
+    }
+    let address = match nargs {
+        2 => unsafe { (*code).fastfunc_2 }.map(|f| f as *const () as usize)?,
+        _ => return None,
+    };
+    crate::state::bytecode_for_address(address)
+        .is_some()
+        .then_some(address)
+}
+
 /// Zip a helper's mixed arguments into the I/R/F banks its `arg_classes` name.
 fn split_helper_args_by_classes(
     arg_classes: &str,
@@ -13089,11 +13108,19 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     // bind through `_match_signature` then descend `funcrun_obj`. Exact-arity
     // wrap / fastcall hits keep the lookup below.
     let nargs = usize::from(receiver.is_some()) + r_args.len().saturating_sub(2);
+    let fastfunc = (!is_call_kw
+        && !type_query
+        && type_call_class.is_none()
+        && instance_call_class.is_none()
+        && !exception_type_call)
+        .then(|| walker_builtin_fastfunc(builtin_code, nargs))
+        .flatten();
     if !is_call_kw
         && !type_query
         && type_call_class.is_none()
         && instance_call_class.is_none()
         && !exception_type_call
+        && fastfunc.is_none()
         && walker_builtin_funcrun_obj_candidate(builtin_code, nargs)
     {
         return try_walker_descend_builtin_funcrun_obj(
@@ -13159,6 +13186,12 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
             );
         }
     }
+    let fnaddr = fastfunc.unwrap_or(fnaddr);
+    let entry_args = if fastfunc.is_some() {
+        BuiltinEntryArgs::Positional
+    } else {
+        BuiltinEntryArgs::ArgsArray
+    };
     let Some(jitcode) = crate::state::bytecode_for_address(fnaddr) else {
         builtin_inline_decline!("no jitcode for address", fnaddr);
         return Ok(None);
@@ -13174,8 +13207,18 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
         builtin_inline_decline!("wrapper jitcode absent from the build-time table", fnaddr);
         return Ok(None);
     }
-    if body.num_regs_r < 1 {
-        builtin_inline_decline!("wrapper body has no ref register", fnaddr);
+    let min_regs_r = match entry_args {
+        BuiltinEntryArgs::ArgsArray => 1,
+        BuiltinEntryArgs::Positional => nargs,
+    };
+    if body.num_regs_r < min_regs_r {
+        builtin_inline_decline!(
+            match entry_args {
+                BuiltinEntryArgs::ArgsArray => "wrapper body has no ref register",
+                BuiltinEntryArgs::Positional => "fastfunc body has too few ref registers",
+            },
+            fnaddr
+        );
         return Ok(None);
     }
     let builtin_sig = if type_query || builtin_code.is_null() {
@@ -13219,8 +13262,11 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
         return Ok(None);
     };
     // A numbered helper guard uses the entry argument count when checking
-    // whether each captured helper section is runnable.
-    if let Some(level) = site.nested_helper_entry.as_mut() {
+    // whether each captured helper section is runnable. Register 0 of a
+    // `BuiltinCode2.fastcall_2` body is an object, not an array.
+    if let Some(level) = site.nested_helper_entry.as_mut()
+        && matches!(entry_args, BuiltinEntryArgs::ArgsArray)
+    {
         level.entry_array_len = Some(wrapper_item_count);
     }
     // This candidate is the wrapper route. Consume the parked residual
@@ -13457,6 +13503,7 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
         &body,
         &wrapper_items,
         &wrapper_item_concretes,
+        entry_args,
         dst,
         'r',
         live_callable(),
@@ -13820,6 +13867,16 @@ fn emit_wrapper_args_array<Sym: WalkSym>(
     Ok((args_array, block_slot))
 }
 
+/// How a generated builtin body is entered.
+///
+/// `ArgsArray` is `BuiltinCode.func` (`&[PyObjectRef]`).
+/// `Positional` is `BuiltinCode2.fastcall_2` (`self.fastfunc_2(w1, w2)`).
+#[derive(Clone, Copy)]
+pub(crate) enum BuiltinEntryArgs {
+    ArgsArray,
+    Positional,
+}
+
 /// Stamp wrapper arguments, walk the generated body, restore the caller
 /// frame, and handle SubReturn / SubRaise.  Shared by CALL
 /// (`try_walker_inline_builtin_call`) and LOAD_ATTR
@@ -13833,6 +13890,7 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
     body: &SubJitCodeBody,
     wrapper_items: &[OpRef],
     wrapper_item_concretes: &[ConcreteValue],
+    entry_args: BuiltinEntryArgs,
     dst: usize,
     dest_bank: char,
     callable: pyre_object::PyObjectRef,
@@ -13860,6 +13918,12 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
     let tp_init_pin = type_call_init
         .as_ref()
         .and_then(|init| residual_call::owner_root_if_gc(init.tp_init as usize));
+    let positional_pins = match entry_args {
+        BuiltinEntryArgs::Positional => {
+            residual_call::owner_roots_for_concretes(wrapper_item_concretes)
+        }
+        BuiltinEntryArgs::ArgsArray => Vec::new(),
+    };
     for (&item, concrete) in wrapper_items.iter().zip(wrapper_item_concretes) {
         if let ConcreteValue::Ref(value) = concrete
             && !value.is_null()
@@ -13876,9 +13940,17 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
         }
     }
 
-    let _args_roots = pyre_object::gc_roots::push_roots();
-    let (args_array, args_block_slot) =
-        emit_wrapper_args_array(ctx, op.pc, wrapper_items, wrapper_item_concretes)?;
+    let _args_roots = matches!(entry_args, BuiltinEntryArgs::ArgsArray)
+        .then(|| pyre_object::gc_roots::push_roots());
+    let args_array_and_slot = match entry_args {
+        BuiltinEntryArgs::ArgsArray => Some(emit_wrapper_args_array(
+            ctx,
+            op.pc,
+            wrapper_items,
+            wrapper_item_concretes,
+        )?),
+        BuiltinEntryArgs::Positional => None,
+    };
     // Nested in an active `SubWalkDriver` (generator-next inlining a body
     // that type-calls `list(...)`), the yield would cut this gateway args
     // array and restore a heap cache that still names it. The wrapper body
@@ -13966,16 +14038,24 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
     // Bracket the session-wide exception slot around the callee so a NULL
     // return only reads as a raise when the callee installed the exception.
     let exc_before_subwalk = ctx.last_exc_value();
-    let args_array_concrete = args_block_slot.map_or(ConcreteValue::Null, |s| {
-        ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(s))
-    });
-    ctx.trace_ctx.set_opref_concrete(
-        args_array,
-        match args_array_concrete {
-            ConcreteValue::Ref(live) => majit_ir::Value::Ref(majit_ir::GcRef(live as usize)),
-            _ => majit_ir::Value::Ref(majit_ir::GcRef(0)),
-        },
-    );
+    let args_array_for_walk = match args_array_and_slot {
+        Some((args_array, args_block_slot)) => {
+            let args_array_concrete = args_block_slot.map_or(ConcreteValue::Null, |s| {
+                ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(s))
+            });
+            ctx.trace_ctx.set_opref_concrete(
+                args_array,
+                match args_array_concrete {
+                    ConcreteValue::Ref(live) => {
+                        majit_ir::Value::Ref(majit_ir::GcRef(live as usize))
+                    }
+                    _ => majit_ir::Value::Ref(majit_ir::GcRef(0)),
+                },
+            );
+            Some((args_array, args_array_concrete))
+        }
+        None => None,
+    };
     // `descr_call` still has to run `__init__` after `__new__`. Dest-write
     // of this wrapper would skip that tail (`typeobject.py descr_call`).
     if type_call_init.is_none() && helper_return == HelperReturn::CallResult {
@@ -13985,16 +14065,32 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
         // already ran so the args-array preamble stays live.
         resume_residual_caller_by_dest_write::<Sym>();
     }
-    let walk_result = run_sub_jitcode_walk(
-        ctx,
-        op.pc,
-        body,
-        &[],
-        &[],
-        &[args_array],
-        &[args_array_concrete],
-        &[],
-    );
+    let walk_result = match args_array_for_walk {
+        Some((args_array, args_array_concrete)) => run_sub_jitcode_walk(
+            ctx,
+            op.pc,
+            body,
+            &[],
+            &[],
+            &[args_array],
+            &[args_array_concrete],
+            &[],
+        ),
+        None => {
+            let mut positional_concretes = wrapper_item_concretes.to_vec();
+            refresh_pinned_concretes(&mut positional_concretes, &positional_pins);
+            run_sub_jitcode_walk(
+                ctx,
+                op.pc,
+                body,
+                &[],
+                &[],
+                wrapper_items,
+                &positional_concretes,
+                &[],
+            )
+        }
+    };
     // The helper's level ends with its walk.  A type-call `__init__` walked
     // next computes its own entry frame, which must see the caller as the
     // innermost level, not this finished helper.
@@ -23029,6 +23125,7 @@ fn try_walker_descend_function_carrier_wrapper<Sym: WalkSym>(
         &body,
         wrapper_items,
         &wrapper_item_concretes,
+        BuiltinEntryArgs::ArgsArray,
         dst,
         dest_bank,
         pinned_obj(&callable_pin, callable),
@@ -29671,6 +29768,7 @@ fn try_walker_descend_type_instancecheck<Sym: WalkSym>(
             ConcreteValue::Ref(pinned_obj(&classinfo_pin, concrete_classinfo)),
             ConcreteValue::Ref(pinned_obj(&obj_pin, concrete_obj)),
         ],
+        BuiltinEntryArgs::ArgsArray,
         dst,
         'r',
         pinned_obj(&method_pin, method),
@@ -38017,9 +38115,9 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
                 }
             }
         } else if let Some(op_tag) =
-            super::specialize::binary_op_tag_for_helper_index(ctx.raw_descrs, sub_index, &[])
+            super::specialize::space_binop_tag(ctx.raw_descrs, sub_index, &sub_body)
         {
-            // Named `add`/`mul` helpers are the same BINARY family as
+            // `space.add` and its siblings are the same BINARY family as
             // `binary_value_from_tag`.  A Python forward dunder must be
             // admitted here too, or `p + i` residualizes the whole helper.
             if let Ok(setup) = inline_fnaddr_call_setup(ctx, op.pc, descr_index, &[], &args, &[])
@@ -38194,29 +38292,6 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
 /// `registers_r[dst]` (paired with callee `ref_return/r`), `'i'`
 /// writes to `registers_i[dst]` (paired with callee `int_return/i`).
 ///
-/// Inplace add/sub/mul/and/or/xor, excluding inplace `//` and `%`: `acc //= 0`
-/// in a compiled-then-raise loop must remain a residual so the except bridge
-/// can blackhole (`exception_loop_warmup`).
-///
-/// This is the admission test for the NAMED-helper arms only — a body such as
-/// `inplace_add` whose tag has to be recovered from the helper index.  A call
-/// the walk has identified as `binary_value_from_tag` carries its tag in the
-/// I-list and is admitted whatever that tag is.
-fn inplace_int_arith_tag(tag: i64) -> bool {
-    use pyre_interpreter::bytecode::BinaryOperator as B;
-    matches!(
-        pyre_interpreter::runtime_ops::binary_op_from_tag(tag),
-        Some(
-            B::InplaceAdd
-                | B::InplaceSubtract
-                | B::InplaceMultiply
-                | B::InplaceAnd
-                | B::InplaceOr
-                | B::InplaceXor
-        )
-    )
-}
-
 pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
     code: &[u8],
     op: &DecodedOp,
@@ -38301,9 +38376,7 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
     // gate is never consulted.  Run the same orthodox descent here
     // before residualizing the whole helper via fnaddr.
     //
-    // Inplace tags (`a += i`) lower as a named `inplace_add` body, not
-    // `binary_value_from_tag`; their tag comes from the callee's name.  The
-    // first int argument is a compact BINARY tag only for the verified
+    // The first int argument is a compact BINARY tag only for the verified
     // `binary_value_from_tag` callee: `binary_value` passes a
     // `BinaryOperator` discriminant in the same slot (`InplaceFloorDivide`
     // is 15, the compact tag for `InplaceMultiply`).
@@ -38311,12 +38384,7 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         super::specialize::jitcode_is_binary_value_from_tag(ctx.raw_descrs, sub_index, &sub_body);
     let op_tag = match int_arg_concretes.first() {
         Some(ConcreteValue::Int(tag)) if is_binary_from_tag => Some(*tag),
-        _ => super::specialize::binary_op_tag_for_helper_index(
-            ctx.raw_descrs,
-            sub_index,
-            &int_arg_concretes,
-        )
-        .filter(|&tag| inplace_int_arith_tag(tag)),
+        _ => None,
     };
     if dst_bank == 'r'
         && ref_args.len() == 2
