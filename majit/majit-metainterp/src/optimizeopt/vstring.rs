@@ -805,6 +805,46 @@ impl OptString {
         OptimizationResult::PassOn
     }
 
+    /// `vstring.py` `OptString.optimize_STRHASH` / `optimize_UNICODEHASH` /
+    /// `_optimize_STRHASH`, delegating to `PtrInfo::getstrhash` (`info.py`
+    /// `ConstPtrInfo.getstrhash`).
+    fn optimize_strhash(
+        &self,
+        op: &Op,
+        op_rc: &majit_ir::OpRc,
+        mode: u8,
+        ctx: &mut OptContext,
+    ) -> OptimizationResult {
+        let arg0 = op.arg(0).get_box_replacement(false);
+        if let Some(opinfo) = ctx.getptrinfo(&arg0)
+            && let Some(hash) = opinfo.getstrhash(mode, |gcref, mode| {
+                ctx.string_content_resolver
+                    .as_deref()
+                    .and_then(|resolver| resolver(gcref, mode))
+                    .map(|chars| crate::optimizeopt::info::compute_const_str_hash(&chars))
+                    .or_else(|| match mode {
+                        mode_string => ctx
+                            .cpu
+                            .protect_speculative_string(gcref)
+                            .ok()
+                            .and_then(|()| ctx.cpu.bh_strhash(gcref)),
+                        mode_unicode => ctx
+                            .cpu
+                            .protect_speculative_unicode(gcref)
+                            .ok()
+                            .and_then(|()| ctx.cpu.bh_unicodehash(gcref)),
+                        _ => None,
+                    })
+            })
+        {
+            let lgtop = Operand::const_in(Const::Int(hash), &ctx.arena);
+            let b_old = Operand::from_bound_op(op_rc);
+            ctx.make_equal_to(&b_old, &lgtop);
+            return OptimizationResult::Remove;
+        }
+        OptimizationResult::PassOn
+    }
+
     fn get_constant_int_bound(&self, op: &Operand, ctx: &OptContext) -> Option<i64> {
         // optimizer.py getintbound resolves `op = get_box_replacement(op)`
         // before reading the bound. Route through `resolve_operand_operand` (not the raw
@@ -1592,9 +1632,9 @@ impl OptString {
             OpCode::Unicodelen => self.optimize_strlen(op, op_rc, opt, ctx),
             OpCode::Copyunicodecontent => self.optimize_copystrcontent(opt, op, mode_unicode, ctx),
 
-            // `vstring.py` `dispatch_opt` default is `emit`; forcing belongs to
-            // `OptEarlyForce` / `Optimizer._emit_operation`.
-            OpCode::Strhash | OpCode::Unicodehash => OptimizationResult::PassOn,
+            // `vstring.py` `OptString.optimize_STRHASH` / `optimize_UNICODEHASH`.
+            OpCode::Strhash => self.optimize_strhash(op, op_rc, mode_string, ctx),
+            OpCode::Unicodehash => self.optimize_strhash(op, op_rc, mode_unicode, ctx),
 
             // `vstring.py` `OptString.optimize_GUARD_NO_EXCEPTION`: if the
             // last emitted operation was a removed string oopspec call, skip
@@ -3807,5 +3847,172 @@ mod tests {
             }
             other => panic!("expected Replace for virtual-slice STRGETITEM, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_strhash_and_unicodehash_fold_constptr_via_getstrhash() {
+        let ref_abc = majit_ir::GcRef(0x5555_0000);
+        let ref_empty = majit_ir::GcRef(0x5555_0010);
+        let ref_ab = majit_ir::GcRef(0x5555_0020);
+        let resolver: crate::optimizeopt::info::StringContentResolver =
+            std::sync::Arc::new(move |r, mode| {
+                if r == ref_abc && mode == mode_string {
+                    Some(vec![b'a' as i64, b'b' as i64, b'c' as i64])
+                } else if r == ref_empty && mode == mode_string {
+                    Some(Vec::new())
+                } else if r == ref_ab && mode == mode_unicode {
+                    Some(vec![b'a' as i64, b'b' as i64])
+                } else {
+                    None
+                }
+            });
+
+        let expected_hash = |bytes: &[u8]| -> i64 {
+            let Some(&first) = bytes.first() else {
+                return -1;
+            };
+            let mut x = (first as isize) << 7;
+            for &c in bytes {
+                x = 1_000_003isize.wrapping_mul(x) ^ (c as isize);
+            }
+            x ^= bytes.len() as isize;
+            if x == 0 { 29_872_897 } else { x as i64 }
+        };
+
+        let run_case = |opcode: OpCode, target: majit_ir::GcRef| -> (Optimizer, Vec<OpRc>) {
+            let mut opt = Optimizer::new();
+            opt.string_content_resolver = Some(resolver.clone());
+            opt.add_pass(Box::new(OptString::new()));
+            let c_str = Operand::const_in(Const::from_gcref(target), &opt.arena);
+            let h = OpRc::new(Op::new(opcode, &[c_str]));
+            h.pos().set(OpRef::int_op(10));
+            let finish = OpRc::new(Op::new(OpCode::Finish, &[Operand::from_bound_op(&h)]));
+            finish.pos().set(OpRef::void_op(11));
+            let mut consts = majit_ir::ConstMap::default();
+            let out = opt
+                .optimize_with_constants_and_inputs_oprc(&[h, finish], &mut consts, 0)
+                .expect("optimize must succeed");
+            (opt, out)
+        };
+
+        let (_opt_abc, out_abc) = run_case(OpCode::Strhash, ref_abc);
+        assert!(!out_abc.iter().any(|op| op.opcode == OpCode::Strhash));
+        assert_eq!(
+            out_abc
+                .iter()
+                .find(|op| op.opcode == OpCode::Finish)
+                .unwrap()
+                .arg(0)
+                .const_int(),
+            Some(expected_hash(b"abc"))
+        );
+
+        let (_opt_empty, out_empty) = run_case(OpCode::Strhash, ref_empty);
+        assert!(!out_empty.iter().any(|op| op.opcode == OpCode::Strhash));
+        assert_eq!(
+            out_empty
+                .iter()
+                .find(|op| op.opcode == OpCode::Finish)
+                .unwrap()
+                .arg(0)
+                .const_int(),
+            Some(-1)
+        );
+
+        let (_opt_uni, out_uni) = run_case(OpCode::Unicodehash, ref_ab);
+        assert!(!out_uni.iter().any(|op| op.opcode == OpCode::Unicodehash));
+        assert_eq!(
+            out_uni
+                .iter()
+                .find(|op| op.opcode == OpCode::Finish)
+                .unwrap()
+                .arg(0)
+                .const_int(),
+            Some(expected_hash(b"ab"))
+        );
+
+        let (_opt_null, out_null) = run_case(OpCode::Strhash, majit_ir::GcRef::NULL);
+        assert!(
+            out_null.iter().any(|op| op.opcode == OpCode::Strhash),
+            "Strhash(NULL) must remain residual"
+        );
+
+        // Virtual VStringPlainInfo must not fold Strhash.
+        let pass = OptString::new();
+        pass.setup();
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(4, 0, 0, 50);
+        ctx.string_content_resolver = Some(resolver);
+        let vstr = rop(0);
+        set_vstring_plain(&mut ctx, &vstr, vec![Some(iop(1)), Some(iop(2))]);
+        let h_virt = OpRc::new(Op::new(OpCode::Strhash, &[vstr]));
+        h_virt.pos().set(OpRef::int_op(12));
+        assert!(matches!(
+            pass.propagate_forward(&h_virt, &h_virt, &mut None, &mut ctx),
+            OptimizationResult::PassOn
+        ));
+    }
+
+    #[test]
+    fn test_strhash_folds_via_cpu_bh_strhash_fallback() {
+        use crate::cpu::{Cpu, DefaultCpu, SpeculativeError};
+
+        struct FixedStrhashCpu;
+        impl Cpu for FixedStrhashCpu {
+            fn bh_classof(&self, gcref: majit_ir::GcRef) -> i64 {
+                DefaultCpu.bh_classof(gcref)
+            }
+            fn bh_getfield_gc_i(&self, base: usize, descr: &dyn majit_ir::FieldDescr) -> i64 {
+                DefaultCpu.bh_getfield_gc_i(base, descr)
+            }
+            fn bh_getfield_gc_r(
+                &self,
+                base: usize,
+                descr: &dyn majit_ir::FieldDescr,
+            ) -> majit_ir::GcRef {
+                DefaultCpu.bh_getfield_gc_r(base, descr)
+            }
+            fn bh_getfield_gc_f(&self, base: usize, descr: &dyn majit_ir::FieldDescr) -> f64 {
+                DefaultCpu.bh_getfield_gc_f(base, descr)
+            }
+            fn protect_speculative_string(
+                &self,
+                gcptr: majit_ir::GcRef,
+            ) -> Result<(), SpeculativeError> {
+                if gcptr.is_null() {
+                    Err(SpeculativeError)
+                } else {
+                    Ok(())
+                }
+            }
+            fn bh_strhash(&self, _string: majit_ir::GcRef) -> Option<i64> {
+                Some(0x1234_5678)
+            }
+        }
+
+        let mut opt = Optimizer::new();
+        opt.cpu = std::sync::Arc::new(FixedStrhashCpu);
+        opt.add_pass(Box::new(OptString::new()));
+        let c_str = Operand::const_in(Const::from_gcref(majit_ir::GcRef(0x6666_0000)), &opt.arena);
+        let h = OpRc::new(Op::new(OpCode::Strhash, &[c_str]));
+        h.pos().set(OpRef::int_op(10));
+        let finish = OpRc::new(Op::new(OpCode::Finish, &[Operand::from_bound_op(&h)]));
+        finish.pos().set(OpRef::void_op(11));
+
+        let mut consts = majit_ir::ConstMap::default();
+        let out = opt
+            .optimize_with_constants_and_inputs_oprc(&[h, finish], &mut consts, 0)
+            .expect("optimize must succeed");
+        assert!(
+            !out.iter().any(|op| op.opcode == OpCode::Strhash),
+            "Strhash must fold via Cpu::bh_strhash fallback"
+        );
+        assert_eq!(
+            out.iter()
+                .find(|op| op.opcode == OpCode::Finish)
+                .unwrap()
+                .arg(0)
+                .const_int(),
+            Some(0x1234_5678)
+        );
     }
 }

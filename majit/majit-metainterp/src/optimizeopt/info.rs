@@ -410,6 +410,21 @@ impl StrPtrInfoExt for StrPtrInfo {
     }
 }
 
+/// `objectmodel.py` `_hash_string` + `rstr.py` `LLHelpers._ll_strhash` over
+/// unpacked constant string/unicode characters. Empty yields `-1`; a zero
+/// digest is replaced with `29_872_897` (the uncomputed sentinel).
+pub(crate) fn compute_const_str_hash(chars: &[i64]) -> i64 {
+    let Some(&first) = chars.first() else {
+        return -1;
+    };
+    let mut x = (first as isize) << 7;
+    for &c in chars {
+        x = 1_000_003isize.wrapping_mul(x) ^ (c as isize);
+    }
+    x ^= chars.len() as isize;
+    if x == 0 { 29_872_897 } else { x as i64 }
+}
+
 /// Extension trait carrying the `OptContext` / `majit_gc` /
 /// `VirtualVisitor`-coupled methods that used to live on `impl PtrInfo`.
 /// The data type and pure-leaf methods live in `majit-ir::ptr_info`; only
