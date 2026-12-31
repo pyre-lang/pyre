@@ -2767,6 +2767,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
         resume::blackhole_from_resumedata_with(
             &mut builder,
             resolve_jitcode,
+            Default::default(), // Python frames carry their state in the virtualizable.
             rd_consts,
             &all_liveness,
             Some(&*callinfocollection),

@@ -5497,6 +5497,7 @@ mod tests {
         let (bh, virtualizable_ptr) = blackhole_from_resumedata(
             &mut builder,
             std::slice::from_ref(&runtime),
+            Default::default(),
             &[],
             &all_liveness,
             None,
@@ -5593,6 +5594,7 @@ mod tests {
         let (bh, virtualizable_ptr) = blackhole_from_resumedata(
             &mut builder,
             &jitcodes,
+            crate::blackhole::StateFieldLayout::new(1, 0, 0, 0),
             &[],
             &all_liveness,
             None,
@@ -5609,6 +5611,9 @@ mod tests {
         assert_eq!(virtualizable_ptr, 0);
         assert!(std::sync::Arc::ptr_eq(&bh.jitcode, &helper_jc));
         assert_eq!(bh.position, add_pc);
+        assert_eq!(bh.state_field_layout.num_scalars, 0);
+        let parent = bh.nextblackholeinterp.as_ref().unwrap();
+        assert_eq!(parent.state_field_layout.num_scalars, 1);
         assert_eq!(bh.registers_i[0], 40);
         assert_eq!(bh.registers_i[1], 2);
 
@@ -5716,6 +5721,7 @@ mod tests {
             let (bh, _) = blackhole_from_resumedata(
                 &mut builder,
                 std::slice::from_ref(&body),
+                Default::default(),
                 &[],
                 &all_liveness,
                 None,
@@ -5829,6 +5835,7 @@ mod tests {
             blackhole_from_resumedata(
                 &mut builder,
                 std::slice::from_ref(&runtime),
+                Default::default(),
                 &[],
                 &all_liveness,
                 None,
@@ -5898,6 +5905,7 @@ mod tests {
         let (bh, virtualizable_ptr) = blackhole_from_resumedata(
             &mut builder,
             std::slice::from_ref(&runtime),
+            Default::default(),
             &[],
             &all_liveness,
             None,
@@ -10078,6 +10086,7 @@ fn setposition_from_jitcodes<'a>(
 pub fn blackhole_from_resumedata<'a, P: crate::blackhole::BlackholeInterpPool>(
     builder: &mut P,
     jitcodes: &[std::sync::Arc<crate::jitcode::JitCode>],
+    layout: crate::blackhole::StateFieldLayout,
     rd_consts: &'a [majit_ir::Const],
     all_liveness: &'a [u8],
     callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
@@ -10094,6 +10103,7 @@ pub fn blackhole_from_resumedata<'a, P: crate::blackhole::BlackholeInterpPool>(
     blackhole_from_resumedata_with(
         builder,
         |jitcode_pos, pc| setposition_from_jitcodes(jitcodes, jitcode_pos, pc),
+        layout,
         rd_consts,
         all_liveness,
         callinfocollection,
@@ -10116,6 +10126,7 @@ pub fn blackhole_from_resumedata<'a, P: crate::blackhole::BlackholeInterpPool>(
 pub fn blackhole_from_resumedata_with<'a, 'jc, P, F>(
     builder: &mut P,
     resolve_jitcode: F,
+    layout: crate::blackhole::StateFieldLayout,
     rd_consts: &'a [majit_ir::Const],
     all_liveness: &'a [u8],
     callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
@@ -10205,6 +10216,7 @@ where
         &mut *resumereader,
         builder,
         &resolve_jitcode,
+        layout,
         vinfo,
         numb_root,
     )
@@ -10215,6 +10227,7 @@ fn rebuild_bh_frames<'a, 'jc, P, F>(
     reader: &mut ResumeDataDirectReader<'a>,
     builder: &mut P,
     resolve_jitcode: &F,
+    layout: crate::blackhole::StateFieldLayout,
     vinfo: Option<&dyn VirtualizableInfo>,
     numb_root: &'a majit_ir::NumberingRef,
 ) -> (Box<BlackholeInterpreter>, i64)
@@ -10226,15 +10239,12 @@ where
     let mut curbh: Option<Box<BlackholeInterpreter>> = None;
 
     while !reader.done_reading() {
-        let mut nextbh = if curbh.is_none() {
-            builder.with_builder(|builder| {
-                let mut nextbh = builder.acquire_interp();
-                nextbh.state_field_layout = builder.state_field_layout.clone();
-                nextbh
-            })
-        } else {
-            builder.acquire_interp()
-        };
+        // `resume.py blackhole_from_resumedata` acquires the outermost
+        // frame first. Only that frame runs the portal's state-field ops.
+        let mut nextbh = builder.acquire_interp();
+        if curbh.is_none() {
+            nextbh.state_field_layout = layout.clone();
+        }
         nextbh.nextblackholeinterp = curbh;
 
         let (jitcode_pos, pc) = reader.read_jitcode_pos_pc();
