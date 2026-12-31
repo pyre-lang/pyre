@@ -326,12 +326,29 @@ pub struct ArrayPtrInfo {
     /// Exact array descriptor.
     pub descr: DescrRef,
     /// Known bounds on the array length.
-    pub lenbound: IntBound,
+    ///
+    /// Matches RPython object identity (`info.py` `ArrayPtrInfo.lenbound`):
+    /// `ARRAYLEN_GC` results share the same `IntBoundRc` cell so subsequent
+    /// guards refining the length op mutate `self.lenbound` in place.
+    pub lenbound: Option<IntBoundRc>,
     /// info.py getitem _items — cached item values for constant indices.
     /// RPython stores both normal Boxes and PreambleOp sentinels.
     pub items: Vec<FieldEntry>,
     /// info.py:91-92
     pub last_guard_pos: i32,
+}
+
+impl ArrayPtrInfo {
+    /// info.py `ArrayPtrInfo.getlenbound` — lazily initialize and return the
+    /// shared `IntBoundRc` cell.
+    pub fn getlenbound_rc(&mut self, arena: &CompileArena) -> IntBoundRc {
+        if let Some(ref rc) = self.lenbound {
+            return rc.clone();
+        }
+        let rc = IntBoundRc::new_in(arena, IntBound::nonnegative());
+        self.lenbound = Some(rc.clone());
+        rc
+    }
 }
 
 /// A virtual struct (no vtable).
@@ -817,7 +834,7 @@ impl PtrInfo {
     }
 
     /// Create a non-virtual ArrayPtrInfo.
-    pub fn array(descr: DescrRef, lenbound: IntBound) -> Self {
+    pub fn array(descr: DescrRef, lenbound: Option<IntBoundRc>) -> Self {
         PtrInfo::Array(ArrayPtrInfo {
             descr,
             lenbound,
@@ -1260,38 +1277,41 @@ impl PtrInfo {
     }
 
     /// `getlenbound(mode)` polymorphic dispatch matching the PyPy class
-    /// hierarchy. ConstPtrInfo's `getstrlen1(mode)` path is handled by
-    /// `EnsuredPtrInfo` (which carries the runtime string-length resolver).
-    pub fn getlenbound(&mut self, mode: Option<u8>) -> Option<IntBound> {
+    /// hierarchy (`info.py` `ArrayPtrInfo.getlenbound`, `vstring.py`
+    /// `StrPtrInfo.getlenbound`). Returns the live shared `IntBoundRc` cell
+    /// (initializing `self.lenbound` lazily when absent).
+    /// ConstPtrInfo's `getstrlen1(mode)` path is handled by `EnsuredPtrInfo`
+    /// (which carries the runtime string-length resolver and CPU).
+    pub fn getlenbound(&mut self, mode: Option<u8>, arena: &CompileArena) -> Option<IntBoundRc> {
         match self {
             PtrInfo::Array(v) => {
                 debug_assert!(
                     mode.is_none(),
                     "ArrayPtrInfo.getlenbound: mode must be None"
                 );
-                Some(v.lenbound.clone())
+                Some(v.getlenbound_rc(arena))
             }
             PtrInfo::VirtualArray(v) => {
                 debug_assert!(
                     mode.is_none(),
                     "VirtualArrayInfo.getlenbound: mode must be None"
                 );
-                Some(IntBound::from_constant(v.items.len() as i64))
+                Some(IntBoundRc::new_in(
+                    arena,
+                    IntBound::from_constant(v.items.len() as i64),
+                ))
             }
             PtrInfo::VirtualArrayStruct(v) => {
                 debug_assert!(
                     mode.is_none(),
                     "ArrayStructInfo.getlenbound: mode must be None"
                 );
-                Some(IntBound::from_constant(v.element_fields.len() as i64))
+                Some(IntBoundRc::new_in(
+                    arena,
+                    IntBound::from_constant(v.element_fields.len() as i64),
+                ))
             }
-            PtrInfo::Str(sinfo) => Some(if let Some(ref rc) = sinfo.lenbound {
-                rc.borrow().clone()
-            } else if sinfo.length == -1 {
-                IntBound::nonnegative()
-            } else {
-                IntBound::from_constant(sinfo.length as i64)
-            }),
+            PtrInfo::Str(sinfo) => Some(sinfo.getlenbound_rc(arena)),
             _ => None,
         }
     }

@@ -625,16 +625,8 @@ impl OptString {
                     .and_then(|resolver| resolver(gcref, mode))
                     .and_then(|chars| chars.get(idx as usize).copied())
                     .or_else(|| match mode {
-                        mode_string => ctx
-                            .cpu
-                            .protect_speculative_string(gcref)
-                            .ok()
-                            .and_then(|()| ctx.cpu.bh_strgetitem(gcref, idx)),
-                        mode_unicode => ctx
-                            .cpu
-                            .protect_speculative_unicode(gcref)
-                            .ok()
-                            .and_then(|()| ctx.cpu.bh_unicodegetitem(gcref, idx)),
+                        mode_string => ctx.cpu.bh_strgetitem(gcref, idx),
+                        mode_unicode => ctx.cpu.bh_unicodegetitem(gcref, idx),
                         _ => None,
                     })
             }
@@ -4200,7 +4192,7 @@ mod tests {
 
     #[test]
     fn test_strgetitem_and_constant_string_spec_cpu_fallback() {
-        use crate::cpu::{Cpu, DefaultCpu, SpeculativeError};
+        use crate::cpu::{Cpu, DefaultCpu};
 
         struct StubStringCpu;
         impl Cpu for StubStringCpu {
@@ -4220,26 +4212,9 @@ mod tests {
             fn bh_getfield_gc_f(&self, base: usize, descr: &dyn majit_ir::FieldDescr) -> f64 {
                 DefaultCpu.bh_getfield_gc_f(base, descr)
             }
-            fn protect_speculative_string(
-                &self,
-                gcptr: majit_ir::GcRef,
-            ) -> Result<(), SpeculativeError> {
-                if gcptr.is_null() {
-                    Err(SpeculativeError)
-                } else {
-                    Ok(())
-                }
-            }
-            fn protect_speculative_unicode(
-                &self,
-                gcptr: majit_ir::GcRef,
-            ) -> Result<(), SpeculativeError> {
-                if gcptr.is_null() {
-                    Err(SpeculativeError)
-                } else {
-                    Ok(())
-                }
-            }
+            // Deliberately do NOT override str_descr/unicode_descr or
+            // protect_speculative_string/unicode: typed constant-string reads
+            // call bh_* directly.
             fn bh_strlen(&self, _string: majit_ir::GcRef) -> Option<i64> {
                 Some(3)
             }
@@ -4303,6 +4278,114 @@ mod tests {
                     .const_int(),
                 Some(expected)
             );
+        }
+    }
+
+    #[test]
+    fn test_strgetitem_and_unicodegetitem_refine_lenbound_and_preamble_preserves_length() {
+        for (opcode, mode) in [
+            (OpCode::Strgetitem, mode_string),
+            (OpCode::Unicodegetitem, mode_unicode),
+        ] {
+            let mut opt = Optimizer::new();
+            opt.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
+            opt.add_pass(Box::new(OptString::new()));
+
+            let p0_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+            let p0 = Operand::InputArg(&p0_ia);
+            let mut ctx = OptContext::with_num_inputs_and_start_pos(1, 0, 0, 10);
+            ctx.set_ptr_info(
+                &p0,
+                PtrInfo::Str(StrPtrInfo {
+                    lenbound: None,
+                    lgtop: None,
+                    mode,
+                    length: -1,
+                    _is_virtual: false,
+                    variant: VStringVariant::Ptr,
+                    last_guard_pos: -1,
+                    avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+                }),
+            );
+            let c5 = Operand::const_in(Const::Int(5), &ctx.arena);
+            let get = OpRc::new(Op::new(opcode, &[p0.clone(), c5]));
+            get.pos().set(OpRef::int_op(10));
+            let res = Operand::from_bound_op(&get);
+
+            let intbounds = crate::optimizeopt::intbounds::OptIntBounds::new();
+            intbounds.propagate_postprocess(&get, &get, &mut ctx);
+            let lower = match &*p0.ptr_info_handle().unwrap().borrow() {
+                PtrInfo::Str(sinfo) => {
+                    sinfo
+                        .lenbound
+                        .as_ref()
+                        .expect("strgetitem/unicodegetitem postprocess must initialize lenbound")
+                        .borrow()
+                        .lower
+                }
+                other => panic!("expected PtrInfo::Str, got {other:?}"),
+            };
+            assert!(
+                lower >= 6,
+                "{opcode:?}(p0, 5) must tighten lenbound.lower >= 6, got {lower}"
+            );
+            let res_bound = ctx.getintbound_handle(&res).borrow().clone();
+            if mode == mode_string {
+                assert_eq!((res_bound.lower, res_bound.upper), (0, 255));
+            } else {
+                assert_eq!(res_bound.lower, 0);
+            }
+        }
+
+        // PtrInfo::getlenbound must lazily store StrPtrInfo.lenbound, and
+        // setinfo_from_preamble must preserve sinfo.length when lenbound is None.
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(2, 0, 0, 20);
+        let pre_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+        let pre_p0 = Operand::InputArg(&pre_ia);
+        ctx.set_ptr_info(
+            &pre_p0,
+            PtrInfo::Str(StrPtrInfo {
+                lenbound: None,
+                lgtop: None,
+                mode: mode_string,
+                length: 4,
+                _is_virtual: false,
+                variant: VStringVariant::Ptr,
+                last_guard_pos: -1,
+                avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+            }),
+        );
+        let pre_handle = pre_p0.ptr_info_handle().unwrap();
+        let peeled_ia = majit_ir::InputArgRc::new(majit_ir::InputArg::new_ref(0));
+        let peeled_p0 = Operand::InputArg(&peeled_ia);
+        ctx.setinfo_from_preamble(&peeled_p0, &pre_handle, None);
+        match &*peeled_p0.ptr_info_handle().unwrap().borrow() {
+            PtrInfo::Str(sinfo) => {
+                let b = sinfo.lenbound.as_ref().unwrap().borrow().clone();
+                assert_eq!(
+                    (b.lower, b.upper),
+                    (4, 4),
+                    "setinfo_from_preamble must preserve known sinfo.length"
+                );
+            }
+            other => panic!("expected PtrInfo::Str, got {other:?}"),
+        }
+
+        // Calling PtrInfo::getlenbound directly must lazily populate lenbound.
+        let rc = pre_handle
+            .borrow_mut()
+            .getlenbound(Some(mode_string), &ctx.arena)
+            .expect("StrPtrInfo.getlenbound must return Some");
+        match &*pre_handle.borrow() {
+            PtrInfo::Str(sinfo) => {
+                let stored = sinfo
+                    .lenbound
+                    .as_ref()
+                    .expect("PtrInfo::getlenbound must lazily initialize StrPtrInfo.lenbound");
+                assert!(majit_ir::intbound::IntBoundRc::ptr_eq(stored, &rc));
+                assert_eq!((stored.borrow().lower, stored.borrow().upper), (4, 4));
+            }
+            other => panic!("expected PtrInfo::Str, got {other:?}"),
         }
     }
 }

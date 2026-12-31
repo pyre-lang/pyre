@@ -2800,8 +2800,8 @@ fn export_single_operand(
             | VirtualStateInfo::Unknown(Type::Ref)
     ) {
         ctx.peek_ptr_info(&box_)
-            .and_then(|mut ptr_info| ptr_info.getlenbound(None))
-            .map(|bound| bound.widen())
+            .and_then(|mut ptr_info| ptr_info.getlenbound(None, &ctx.arena))
+            .map(|bound| bound.borrow().widen())
     } else {
         None
     };
@@ -3645,7 +3645,13 @@ mod tests {
         let array_box = rooted_resop_operand(Type::Ref, 10);
         ctx.set_ptr_info(
             &array_box,
-            PtrInfo::array(test_descr(20), IntBound::bounded(0, 10)),
+            PtrInfo::array(
+                test_descr(20),
+                Some(majit_ir::intbound::IntBoundRc::new_in(
+                    &ctx.arena,
+                    IntBound::bounded(0, 10),
+                )),
+            ),
         );
 
         let state = export_state_operands(&[array_box.clone()], &ctx);
