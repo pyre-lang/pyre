@@ -10649,6 +10649,98 @@ fn dont_look_inside_return_token_stamps_precise_integer_width() {
     assert_eq!(token(int("I64")).as_deref(), Some("i64"));
 }
 
+/// A tuple of `*mut` pointers to a declared-GC `{usize, [ptr; 0]}`
+/// wrapper keeps that wrapper's spelling (`lltype.py` `GcArray`).
+/// A tuple of object pointers stays `Tuple<ref,ref>` (`rtuple.py`).
+#[test]
+fn tuple_residual_return_token_spells_gcarray_wrapper_pair() {
+    let object_ptr = serde_json::json!({"RawPtr": [adt_node(0), "Mut"]});
+    let wrapper_ptr = serde_json::json!({"RawPtr": [adt_node(1), "Mut"]});
+    let object = type_decl_struct(
+        0,
+        &["fixture", "pyobject", "PyObject"],
+        vec![struct_field_json("ob_type", usize_ty())],
+    );
+    let wrapper = type_decl_struct(
+        1,
+        &["fixture", "object_array", "FixedObjectArray"],
+        vec![
+            struct_field_json("len", usize_ty()),
+            struct_field_json(
+                "_items",
+                serde_json::json!({"Array": [object_ptr.clone(), 0, null]}),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![object, wrapper],
+        vec![],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(0), gctype_impl_row(1)],
+    );
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw = std::collections::HashSet::<String>::new();
+    let spec = crate::ErrorCarrierSpec::default();
+    let pair = |elem: serde_json::Value| {
+        fixture_ty(serde_json::json!({
+            "Adt": {
+                "builtin": "Tuple",
+                "generics": {"types": [elem.clone(), elem]}
+            }
+        }))
+    };
+    let root = super::registered_gc_ptr_class_root_with(
+        &fixture_ty(wrapper_ptr.clone()),
+        &llbc,
+        no_tombstoned_leaves(),
+        &gc,
+        &raw,
+    )
+    .expect("declared-GC wrapper pointer has a class root");
+    assert_eq!(root, "object_array::FixedObjectArray");
+    let mut fields = crate::front::StructFieldRegistry::default();
+    fields.fields.insert(
+        root.clone(),
+        vec![
+            ("len".to_string(), "usize".to_string()),
+            (
+                "_items".to_string(),
+                "[*mut pyobject::PyObject; 0]".to_string(),
+            ),
+        ],
+    );
+    fields.note_declared_gc_name(&root);
+    let item =
+        crate::annotator::bookkeeper::gcarray_wrapper_residual_ptr_token(&root, Some(&fields))
+            .expect("wrapper element keeps its spelling");
+    let expected = format!("Tuple<{item},{item}>");
+    assert_eq!(
+        super::tuple_residual_return_token(
+            &pair(wrapper_ptr),
+            &llbc,
+            spec,
+            &gc,
+            &raw,
+            Some(&fields),
+        )
+        .as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        super::tuple_residual_return_token(
+            &pair(object_ptr),
+            &llbc,
+            spec,
+            &gc,
+            &raw,
+            Some(&fields),
+        )
+        .as_deref(),
+        Some("Tuple<ref,ref>")
+    );
+}
+
 /// FrameBox is the PyFrame instance. The stub projectors consult
 /// `erased_tyref_lowering` before classifying, so FUNC.RESULT is `ref`
 /// and the class root is `pyframe::PyFrame` — matching FrameAnchor.

@@ -5769,8 +5769,9 @@ fn residual_return_annotation(
     }
     // A function-return tuple is `model.py SomeTuple` (`rtuple.py`).
     // Each item is the residual token `dont_look_inside_return_token`
-    // stamps for that element (`Tuple<ref,ref>`). This helper has no
-    // bookkeeper, so a `ref` item is the classdef-less `SomeInstance`.
+    // stamps for that element. A `"ref"` item is the classdef-less
+    // `SomeInstance`. A GcArray-wrapper pointer item uses this
+    // bookkeeper (`gcarray_wrapper_ptr_annotation`).
     if let Some(inner) = token
         .and_then(|t| t.strip_prefix("Tuple<"))
         .and_then(|s| s.strip_suffix(">"))
@@ -5798,6 +5799,39 @@ fn residual_return_annotation(
             crate::annotator::bookkeeper::getbookkeeper().as_deref(),
         )
         .or_else(|| crate::annotator::bookkeeper::fn_ptr_somevalue_for_spelling_in("fn", None));
+    }
+    // Tuple element stamped by `gcarray_wrapper_residual_ptr_token`.
+    // `gcarray_wrapper_ptr_annotation` is the field-row wrapper
+    // (`SomeList` or scalar `SomePtr`, `llannotation.py`
+    // `lltype_to_annotation`). `project_struct_field_type` also covers a
+    // `GcArray<ITEM>` array id (`gcarray_identity_annotation`). Only
+    // List and Ptr are that projection. Anything else, including the
+    // no-bookkeeper admission shell, is the classdef-less instance
+    // `"ref"` already returns: a `None` shell makes `install_source_graph`
+    // look inside the residual.
+    if let Some(spelling) = token.and_then(|t| {
+        let t = t.trim();
+        (t.starts_with("*mut ") || t.starts_with("*const ") || t.starts_with("GcArray<"))
+            .then_some(t)
+    }) {
+        if let Some(bk) = bookkeeper {
+            let projected = bk
+                .gcarray_wrapper_ptr_annotation(spelling)
+                .unwrap_or_else(|| bk.project_struct_field_type(spelling));
+            if matches!(
+                projected,
+                crate::annotator::model::SomeValue::List(_)
+                    | crate::annotator::model::SomeValue::Ptr(_)
+            ) {
+                return Some(projected);
+            }
+        }
+        return Some(
+            crate::codewriter::annotation_state::valuetype_to_someshell(
+                &crate::model::ValueType::Ref(None),
+            )
+            .expect("Ref(None) shells to a definite SomeInstance"),
+        );
     }
     // `return_token_to_lltype(None)` is Void for a function-pointer RESULT;
     // a missing FUNC.RESULT token here is unknown, not unit.
@@ -6226,7 +6260,10 @@ fn raw_ptr_token_annotation(
                 any_raw = true;
                 raw
             } else {
-                residual_return_shell(Some(item))?
+                // Same shell as the whole token. The bookkeeper projects a
+                // GcArray wrapper element (`llannotation.py`
+                // `lltype_to_annotation`).
+                residual_return_annotation(Some(item), Some(registry.bookkeeper()))?
             };
             items.push(resolved);
         }
@@ -29252,6 +29289,131 @@ mod tests {
             );
             union(item, &s_input).expect("tuple item must union with a PyObject Input");
         }
+    }
+
+    #[test]
+    fn gcarray_wrapper_pair_residual_is_list_tuple() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::{SomeValue, union};
+        use crate::front::StructFieldRegistry;
+
+        // Today's object-pointer pair stays the classdef-less shell.
+        let object_pair = "Tuple<ref,ref>";
+        let object_shell = residual_return_annotation(Some(object_pair), None)
+            .expect("Tuple<ref,ref> still admits");
+        let SomeValue::Tuple(object_tuple) = &object_shell else {
+            panic!("expected SomeTuple, got {object_shell:?}");
+        };
+        assert!(
+            object_tuple.items.iter().all(|item| {
+                matches!(item, SomeValue::Instance(inst) if inst.classdef.is_none())
+            })
+        );
+
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "pyre_object::object_array::FixedObjectArray".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                (
+                    "_items".to_string(),
+                    "[pyre_object::PyObjectRef; 0]".to_string(),
+                ),
+            ],
+        );
+        reg.note_declared_gc_name("pyre_object::object_array::FixedObjectArray");
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(reg));
+
+        let token = concat!(
+            "Tuple<*mut pyre_object::object_array::FixedObjectArray,",
+            "*mut pyre_object::object_array::FixedObjectArray>"
+        );
+        // Admission (`collect_fn_stubs_from_llbc_if`) has no bookkeeper.
+        // The placeholder is the classdef-less `"ref"` shell, not `None`.
+        let admitted = residual_return_shell(Some(token)).expect("wrapper-pair token must admit");
+        let SomeValue::Tuple(admitted_tuple) = &admitted else {
+            panic!("admission shell is SomeTuple, got {admitted:?}");
+        };
+        assert!(
+            admitted_tuple.items.iter().all(|item| {
+                matches!(item, SomeValue::Instance(inst) if inst.classdef.is_none())
+            })
+        );
+        let shell = residual_return_annotation(Some(token), Some(&bk))
+            .expect("wrapper pair decodes with the bookkeeper");
+        let SomeValue::Tuple(tuple) = &shell else {
+            panic!("expected SomeTuple, got {shell:?}");
+        };
+        assert_eq!(tuple.items.len(), 2);
+        let intern = bk
+            .gcarray_wrapper_ptr_annotation("*mut pyre_object::object_array::FixedObjectArray")
+            .expect("FixedObjectArray projects");
+        for item in &tuple.items {
+            let SomeValue::List(list) = item else {
+                panic!("wrapper item must be SomeList, got {item:?}");
+            };
+            let SomeValue::List(intern_list) = &intern else {
+                panic!("intern must be SomeList");
+            };
+            assert!(
+                list.listdef.same_as(&intern_list.listdef),
+                "residual item shares the intern ListDef"
+            );
+        }
+        let merged = union(&shell, &shell).expect("list tuple unions with itself");
+        assert!(matches!(merged, SomeValue::Tuple(_)), "got {merged:?}");
+        // The bug: classdef-less Tuple<ref,ref> does not union with the list tuple.
+        assert!(union(&object_shell, &shell).is_err());
+    }
+
+    #[test]
+    fn mixed_raw_and_gcarray_wrapper_tuple_decodes_the_list_item() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::SomeValue;
+        use crate::front::StructFieldRegistry;
+
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "pyre_object::object_array::FixedObjectArray".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                (
+                    "_items".to_string(),
+                    "[pyre_object::PyObjectRef; 0]".to_string(),
+                ),
+            ],
+        );
+        reg.note_declared_gc_name("pyre_object::object_array::FixedObjectArray");
+        let registry = CallRegistry::new(Rc::new(Bookkeeper::new()));
+        registry.set_struct_fields(Rc::new(reg));
+
+        let token = concat!(
+            "Tuple<raw:CCHARP,",
+            "*mut pyre_object::object_array::FixedObjectArray>"
+        );
+        let shell = raw_ptr_token_annotation(&registry, Some(token))
+            .expect("a mixed raw tuple keeps the wrapper item");
+        let SomeValue::Tuple(tuple) = shell else {
+            panic!("expected SomeTuple, got {shell:?}");
+        };
+        assert_eq!(tuple.items.len(), 2);
+        assert!(
+            matches!(tuple.items[0], SomeValue::Ptr(_)),
+            "raw:CCHARP stays SomePtr, got {:?}",
+            tuple.items[0]
+        );
+        let SomeValue::List(list) = &tuple.items[1] else {
+            panic!("wrapper item must be SomeList, got {:?}", tuple.items[1]);
+        };
+        let intern = registry
+            .bookkeeper()
+            .gcarray_wrapper_ptr_annotation("*mut pyre_object::object_array::FixedObjectArray")
+            .expect("FixedObjectArray projects");
+        let SomeValue::List(intern_list) = intern else {
+            panic!("intern must be SomeList");
+        };
+        assert!(list.listdef.same_as(&intern_list.listdef));
     }
 
     #[test]
