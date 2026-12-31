@@ -9704,6 +9704,39 @@ fn random_core_residuals_use_registered_genrand32_address() {
     );
 }
 
+/// `int.__add__(x, 1)` reaches `int_add` through `add_builtin`. Neither looks
+/// the special method of `x` up, so neither is the operator `+`.
+#[test]
+fn space_binop_tag_names_only_the_graphs_that_look_the_special_method_up() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let tag = |leaf: &str| {
+        let path = format!("pyre_interpreter::objspace::descroperation::{leaf}");
+        let jitcode = crate::jitcode_runtime::pathed_jitcode_cached(&path)
+            .unwrap_or_else(|| panic!("{path} has no jitcode"));
+        let index = jitcode.index();
+        let body =
+            super::sub_jitcode_body_by_index(index).unwrap_or_else(|| panic!("{path} has no body"));
+        super::specialize::space_binop_tag(super::RawDescrPool::Global, index, &body)
+    };
+    for (path, op) in super::specialize::SPACE_BINOPS {
+        let leaf = path.rsplit("::").next().unwrap();
+        assert_eq!(
+            tag(leaf),
+            pyre_interpreter::runtime_ops::binary_op_tag(*op),
+            "{path}",
+        );
+    }
+    for leaf in [
+        "int_add",
+        "int_sub",
+        "int_mul",
+        "add_builtin",
+        "sub_builtin",
+    ] {
+        assert_eq!(tag(leaf), None, "{leaf}");
+    }
+}
+
 #[test]
 fn user_binop_forward_dunder_covers_fraction_arithmetic_without_inplace_shortcuts() {
     let _test_gil = crate::TestGilGuard::acquire();

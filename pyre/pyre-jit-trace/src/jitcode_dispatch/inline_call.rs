@@ -38017,9 +38017,9 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
                 }
             }
         } else if let Some(op_tag) =
-            super::specialize::binary_op_tag_for_helper_index(ctx.raw_descrs, sub_index, &[])
+            super::specialize::space_binop_tag(ctx.raw_descrs, sub_index, &sub_body)
         {
-            // Named `add`/`mul` helpers are the same BINARY family as
+            // `space.add` and its siblings are the same BINARY family as
             // `binary_value_from_tag`.  A Python forward dunder must be
             // admitted here too, or `p + i` residualizes the whole helper.
             if let Ok(setup) = inline_fnaddr_call_setup(ctx, op.pc, descr_index, &[], &args, &[])
@@ -38194,29 +38194,6 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
 /// `registers_r[dst]` (paired with callee `ref_return/r`), `'i'`
 /// writes to `registers_i[dst]` (paired with callee `int_return/i`).
 ///
-/// Inplace add/sub/mul/and/or/xor, excluding inplace `//` and `%`: `acc //= 0`
-/// in a compiled-then-raise loop must remain a residual so the except bridge
-/// can blackhole (`exception_loop_warmup`).
-///
-/// This is the admission test for the NAMED-helper arms only — a body such as
-/// `inplace_add` whose tag has to be recovered from the helper index.  A call
-/// the walk has identified as `binary_value_from_tag` carries its tag in the
-/// I-list and is admitted whatever that tag is.
-fn inplace_int_arith_tag(tag: i64) -> bool {
-    use pyre_interpreter::bytecode::BinaryOperator as B;
-    matches!(
-        pyre_interpreter::runtime_ops::binary_op_from_tag(tag),
-        Some(
-            B::InplaceAdd
-                | B::InplaceSubtract
-                | B::InplaceMultiply
-                | B::InplaceAnd
-                | B::InplaceOr
-                | B::InplaceXor
-        )
-    )
-}
-
 pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
     code: &[u8],
     op: &DecodedOp,
@@ -38301,9 +38278,7 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
     // gate is never consulted.  Run the same orthodox descent here
     // before residualizing the whole helper via fnaddr.
     //
-    // Inplace tags (`a += i`) lower as a named `inplace_add` body, not
-    // `binary_value_from_tag`; their tag comes from the callee's name.  The
-    // first int argument is a compact BINARY tag only for the verified
+    // The first int argument is a compact BINARY tag only for the verified
     // `binary_value_from_tag` callee: `binary_value` passes a
     // `BinaryOperator` discriminant in the same slot (`InplaceFloorDivide`
     // is 15, the compact tag for `InplaceMultiply`).
@@ -38311,12 +38286,7 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         super::specialize::jitcode_is_binary_value_from_tag(ctx.raw_descrs, sub_index, &sub_body);
     let op_tag = match int_arg_concretes.first() {
         Some(ConcreteValue::Int(tag)) if is_binary_from_tag => Some(*tag),
-        _ => super::specialize::binary_op_tag_for_helper_index(
-            ctx.raw_descrs,
-            sub_index,
-            &int_arg_concretes,
-        )
-        .filter(|&tag| inplace_int_arith_tag(tag)),
+        _ => None,
     };
     if dst_bank == 'r'
         && ref_args.len() == 2

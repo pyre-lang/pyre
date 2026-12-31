@@ -6913,23 +6913,72 @@ pub(crate) fn helper_reached_funccall_body(
     }
 }
 
-/// Tag for a declined helper walk that is `binary_value_from_tag` or a
-/// named `add`/`sub`/`int_add` body.  Used so a bridge that cannot
-/// stamp the helper resume word still emits `int_add` instead of
-/// `CallMayForce` (`binary_value_from_tag`).
-pub(crate) fn binary_op_tag_for_helper_index(
+/// `_make_binop_impl` (`descroperation.py`): the graphs of `space.add` and its
+/// siblings, which look the special method of their operands up. The
+/// arithmetic below them (`int_add`) and the methods (`descr_add`) do not, so
+/// a call to one of those is never an operator.
+pub(crate) const SPACE_BINOPS: &[(&str, pyre_interpreter::bytecode::BinaryOperator)] = {
+    use pyre_interpreter::bytecode::BinaryOperator as B;
+    &[
+        ("pyre_interpreter::objspace::descroperation::add", B::Add),
+        (
+            "pyre_interpreter::objspace::descroperation::add_impl",
+            B::Add,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::sub",
+            B::Subtract,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::sub_impl",
+            B::Subtract,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::mul",
+            B::Multiply,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::floordiv",
+            B::FloorDivide,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::mod_",
+            B::Remainder,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::truediv",
+            B::TrueDivide,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::lshift",
+            B::Lshift,
+        ),
+        (
+            "pyre_interpreter::objspace::descroperation::rshift",
+            B::Rshift,
+        ),
+        ("pyre_interpreter::objspace::descroperation::and_", B::And),
+        ("pyre_interpreter::objspace::descroperation::or_", B::Or),
+        ("pyre_interpreter::objspace::descroperation::xor", B::Xor),
+    ]
+};
+
+/// The operator whose [`SPACE_BINOPS`] graph `sub_body` is
+/// (`jtransform.py handle_regular_call` names the callee graph itself).
+pub(crate) fn space_binop_tag(
     pool: super::RawDescrPool<'_>,
     sub_index: usize,
-    int_concretes: &[ConcreteValue],
+    sub_body: &super::SubJitCodeBody,
 ) -> Option<i64> {
-    let name = pool.inline_callee_name(sub_index)?;
-    if jitcode_name_is_binary_value_from_tag(name) {
-        return match int_concretes.first() {
-            Some(ConcreteValue::Int(tag)) => Some(*tag),
-            _ => None,
-        };
-    }
-    binary_op_tag_for_helper_name(name)
+    static CACHES: [std::sync::OnceLock<Option<(usize, usize)>>; SPACE_BINOPS.len()] =
+        [const { std::sync::OnceLock::new() }; SPACE_BINOPS.len()];
+    SPACE_BINOPS
+        .iter()
+        .zip(&CACHES)
+        .find(|((path, _), cache)| {
+            jitcode_matches_pathed_descent_cached(pool, sub_index, sub_body, cache, *path)
+        })
+        .and_then(|((_, op), _)| pyre_interpreter::runtime_ops::binary_op_tag(*op))
 }
 
 /// Exact builtin `int` `UNARY_INVERT`: walk `_int_invert`.  Bool stays
@@ -6990,41 +7039,6 @@ pub(crate) fn try_walker_orthodox_unary_pos<Sym: WalkSym>(
         return Ok(None);
     }
     Ok(None)
-}
-
-fn binary_op_tag_for_helper_name(name: &str) -> Option<i64> {
-    use pyre_interpreter::bytecode::BinaryOperator as B;
-    let leaf = name.rsplit([':', '.']).next().unwrap_or(name);
-    let leaf = leaf.strip_suffix("_impl").unwrap_or(leaf);
-    let leaf = leaf.strip_prefix("shortcut_").unwrap_or(leaf);
-    let leaf = leaf.strip_prefix("descr_").unwrap_or(leaf);
-    let leaf = leaf.strip_prefix("int_").unwrap_or(leaf);
-    let leaf = leaf.strip_prefix("long_").unwrap_or(leaf);
-    let op = match leaf {
-        "add" => B::Add,
-        "getitem" => B::Subscr,
-        "sub" => B::Subtract,
-        "mul" => B::Multiply,
-        "floordiv" => B::FloorDivide,
-        "mod" | "mod_" => B::Remainder,
-        "truediv" => B::TrueDivide,
-        "lshift" => B::Lshift,
-        "rshift" => B::Rshift,
-        "and" | "and_" => B::And,
-        "or" | "or_" => B::Or,
-        "xor" => B::Xor,
-        "inplace_add" | "iadd" => B::InplaceAdd,
-        "inplace_sub" | "isub" => B::InplaceSubtract,
-        "inplace_mul" | "imul" => B::InplaceMultiply,
-        "inplace_floordiv" | "ifloordiv" => B::InplaceFloorDivide,
-        "inplace_mod" | "imod" => B::InplaceRemainder,
-        "inplace_truediv" | "itruediv" => B::InplaceTrueDivide,
-        "inplace_and" | "iand" => B::InplaceAnd,
-        "inplace_or" | "ior" => B::InplaceOr,
-        "inplace_xor" | "ixor" => B::InplaceXor,
-        _ => return None,
-    };
-    pyre_interpreter::runtime_ops::binary_op_tag(op)
 }
 
 const COMPARE_OP_DESCENT: HelperDescent = HelperDescent {
