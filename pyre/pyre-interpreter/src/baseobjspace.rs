@@ -6685,6 +6685,67 @@ macro_rules! base_setslice {
             slicelength: i64,
             mut w_other: PyObjectRef,
         ) -> Result<(), PyError> {
+            // Keep the root brackets of AbstractUnwrappedStrategy.setslice's
+            // resizing arms out of the native frame for an equal-length copy.
+            // Both lists can move while the storage is being resized.
+            #[inline(never)]
+            unsafe fn resize(
+                mut obj: PyObjectRef,
+                mut w_other: PyObjectRef,
+                oldsize: i64,
+                start: i64,
+                len2: i64,
+                delta: i64,
+            ) -> Result<(PyObjectRef, PyObjectRef), PyError> {
+                unsafe {
+                    if delta < 0 {
+                        let delta = -delta;
+                        let newsize = oldsize + delta;
+                        // `items += [self._none_value] * delta`
+                        let $delta = delta;
+                        let mut none_items = pyre_object::with_roots!(obj, w_other => {
+                            $none as PyObjectRef
+                        });
+                        if none_items.is_null() {
+                            return Err(crate::runtime_ops::fetch_memory_error());
+                        }
+                        pyre_object::with_roots!(obj, w_other, none_items => {
+                            $extend(obj, none_items as *mut _, delta)
+                        });
+                        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                            return Err(crate::runtime_ops::fetch_memory_error());
+                        }
+                        let $list = obj as *mut pyre_object::listobject::W_ListObject;
+                        let items = $items;
+                        let lim = start + len2;
+                        let mut i = newsize - 1;
+                        while i >= lim {
+                            let $from = items;
+                            let $src = (i - delta) as usize;
+                            let $value = $get;
+                            let $to = items;
+                            let $dst = i as usize;
+                            $set;
+                            i -= 1;
+                        }
+                    } else {
+                        // start < 0 is only possible with slicelength == 0
+                        debug_assert!(start >= 0);
+                        pyre_object::with_roots!(obj, w_other => {
+                            pyre_object::listobject::w_list_delslice(
+                                obj,
+                                start as usize,
+                                (start + delta) as usize,
+                            )
+                        });
+                        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                            return Err(crate::runtime_ops::fetch_memory_error());
+                        }
+                    }
+                }
+                Ok((obj, w_other))
+            }
+
             debug_assert!(slicelength >= 0);
             unsafe {
                 if $strategy == ListStrategy::Object {
@@ -6719,49 +6780,8 @@ macro_rules! base_setslice {
                 if step == 1 {
                     // Support list resizing for non-extended slices.
                     let delta = slicelength - len2;
-                    if delta < 0 {
-                        let delta = -delta;
-                        let newsize = oldsize + delta;
-                        // `items += [self._none_value] * delta`
-                        let $delta = delta;
-                        let mut none_items = pyre_object::with_roots!(obj, w_other => {
-                            $none as PyObjectRef
-                        });
-                        if none_items.is_null() {
-                            return Err(crate::runtime_ops::fetch_memory_error());
-                        }
-                        pyre_object::with_roots!(obj, w_other, none_items => {
-                            $extend(obj, none_items as *mut _, delta)
-                        });
-                        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                            return Err(crate::runtime_ops::fetch_memory_error());
-                        }
-                        let $list = obj as *mut pyre_object::listobject::W_ListObject;
-                        let items = $items;
-                        let lim = start + len2;
-                        let mut i = newsize - 1;
-                        while i >= lim {
-                            let $from = items;
-                            let $src = (i - delta) as usize;
-                            let $value = $get;
-                            let $to = items;
-                            let $dst = i as usize;
-                            $set;
-                            i -= 1;
-                        }
-                    } else if delta > 0 {
-                        // start < 0 is only possible with slicelength == 0
-                        debug_assert!(start >= 0);
-                        pyre_object::with_roots!(obj, w_other => {
-                            pyre_object::listobject::w_list_delslice(
-                                obj,
-                                start as usize,
-                                (start + delta) as usize,
-                            )
-                        });
-                        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                            return Err(crate::runtime_ops::fetch_memory_error());
-                        }
+                    if delta != 0 {
+                        (obj, w_other) = resize(obj, w_other, oldsize, start, len2, delta)?;
                     }
                 } else if len2 != slicelength {
                     // No resize for extended slices.
