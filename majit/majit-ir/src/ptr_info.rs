@@ -7,8 +7,9 @@
 //! from `majit-metainterp` live as extension traits in
 //! `metainterp::optimizeopt::info`.
 
+use crate::compile_arena::CompileArena;
 use crate::field_entry::{FieldEntry, FieldEntryKind, PreambleOp};
-use crate::intbound::IntBound;
+use crate::intbound::{IntBound, IntBoundRc};
 use crate::operand::Operand;
 use crate::rawbuffer::{InvalidRawOperation, RawBuffer};
 use crate::{DescrRef, GcRef, Op, OpCode, OpRef, RdVirtualInfo, Type};
@@ -119,8 +120,13 @@ impl AbstractVirtualPtrInfo {
 /// vstring.py: StrPtrInfo
 #[derive(Clone, Debug)]
 pub struct StrPtrInfo {
-    /// vstring.py: self.lenbound — IntBound for string length.
-    pub lenbound: Option<IntBound>,
+    /// vstring.py: self.lenbound — shared IntBound for string length.
+    ///
+    /// Matches RPython object identity: `StrPtrInfo.getlenbound` returns the
+    /// same `IntBound` object attached to the `STRLEN`/`UNICODELEN` result
+    /// box via `lengthop.set_forwarded(self.getlenbound(mode))`, so later
+    /// refinements on the length op mutate `self.lenbound` in place.
+    pub lenbound: Option<IntBoundRc>,
     /// vstring.py self.lgtop — cached length OpRef (set by getstrlen).
     /// After force_box, this preserves the computed length so subsequent
     /// STRLEN queries reuse it instead of emitting a new STRLEN op.
@@ -153,6 +159,23 @@ impl StrPtrInfo {
     /// the inherited `_is_virtual` flag, not the variant tag.
     pub fn is_virtual(&self) -> bool {
         self._is_virtual
+    }
+
+    /// vstring.py `StrPtrInfo.getlenbound(mode)` — lazily initialize and
+    /// return the shared `IntBoundRc` so `STRLEN`/`UNICODELEN` results and
+    /// `StrPtrInfo.make_guards` observe the same mutable bound.
+    pub fn getlenbound_rc(&mut self, arena: &CompileArena) -> IntBoundRc {
+        if let Some(ref rc) = self.lenbound {
+            return rc.clone();
+        }
+        let bound = if self.length == -1 {
+            IntBound::nonnegative()
+        } else {
+            IntBound::from_constant(self.length as i64)
+        };
+        let rc = IntBoundRc::new_in(arena, bound);
+        self.lenbound = Some(rc.clone());
+        rc
     }
 }
 
@@ -1262,16 +1285,13 @@ impl PtrInfo {
                 );
                 Some(IntBound::from_constant(v.element_fields.len() as i64))
             }
-            PtrInfo::Str(sinfo) => {
-                if sinfo.lenbound.is_none() {
-                    sinfo.lenbound = Some(if sinfo.length == -1 {
-                        IntBound::nonnegative()
-                    } else {
-                        IntBound::from_constant(sinfo.length as i64)
-                    });
-                }
-                sinfo.lenbound.clone()
-            }
+            PtrInfo::Str(sinfo) => Some(if let Some(ref rc) = sinfo.lenbound {
+                rc.borrow().clone()
+            } else if sinfo.length == -1 {
+                IntBound::nonnegative()
+            } else {
+                IntBound::from_constant(sinfo.length as i64)
+            }),
             _ => None,
         }
     }

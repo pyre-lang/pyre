@@ -543,9 +543,12 @@ impl OptIntBoundsState {
         // `getlenbound` is a lazy-fill mutator on `StrPtrInfo.lenbound`
         // (`vstring.py`). Route through `with_ensured_ptr_info_arg0`
         // so the operand-held StrPtrInfo is updated in place.
-        let bound = ctx.with_ensured_ptr_info_arg0(op, |mut info| info.getlenbound(Some(0)));
+        let bound = {
+            let mut info = ctx.ensure_ptr_info_arg0(op);
+            info.getlenbound_rc(Some(0), &ctx.arena)
+        };
         if let Some(bound) = bound {
-            self.intersect_bound(res_box, &bound, ctx);
+            ctx.setintbound_rc(res_box, bound);
         }
     }
 
@@ -556,11 +559,14 @@ impl OptIntBoundsState {
         //     self.optimizer.setintbound(op, array.getlenbound(vstring.mode_unicode))
         let arg0_box = ctx.resolve_operand_operand(op.arg_ref(0));
         ctx.make_nonnull_str(&arg0_box, 1);
-        // Same wrapper rationale as `postprocess_strlen` — lazy-fill
-        // mutation on StrPtrInfo.lenbound needs operand mirror.
-        let bound = ctx.with_ensured_ptr_info_arg0(op, |mut info| info.getlenbound(Some(1)));
+        // Same wrapper rationale as `postprocess_strlen` — share the
+        // `StrPtrInfo.lenbound` cell directly with `res_box`.
+        let bound = {
+            let mut info = ctx.ensure_ptr_info_arg0(op);
+            info.getlenbound_rc(Some(1), &ctx.arena)
+        };
         if let Some(bound) = bound {
-            self.intersect_bound(res_box, &bound, ctx);
+            ctx.setintbound_rc(res_box, bound);
         }
     }
 
