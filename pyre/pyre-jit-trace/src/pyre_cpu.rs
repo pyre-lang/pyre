@@ -233,6 +233,17 @@ impl Cpu for PyreCpu {
         Some(bh_lowlevel_string_len(string.0 as i64) as i64)
     }
 
+    fn bh_strhash(&self, string: GcRef) -> Option<i64> {
+        // `info.py` `ConstPtrInfo.getstrhash` / `rstr.py` `LLHelpers.ll_strhash`:
+        // compute and memoize `STR.hash` on raw `Utf8Str`.
+        if string.is_null() {
+            return None;
+        }
+        Some(pyre_object::lowlevel_string::ll_strhash(
+            string.0 as *mut pyre_object::unicodeobject::Utf8Str,
+        ) as i64)
+    }
+
     fn bh_strgetitem(&self, string: GcRef, index: i64) -> Option<i64> {
         // `llmodel.py bh_strgetitem`: `ord(s.chars[index])` on rstr `STR`.
         if string.is_null() {
@@ -406,5 +417,17 @@ mod tests {
         let cpu = PyreCpu::new();
         assert_eq!(cpu.bh_unicodegetitem(GcRef(obj as usize), 1), Some(0xD800));
         agrees_with_walk(obj);
+    }
+
+    #[test]
+    fn bh_strhash_computes_and_caches_ll_strhash() {
+        let cpu = PyreCpu::new();
+        assert_eq!(cpu.bh_strhash(GcRef::NULL), None);
+        let p = pyre_object::unicodeobject::alloc_utf8_payload(b"hello", false);
+        assert!(!p.is_null());
+        let expected = pyre_object::lowlevel_string::ll_strhash_bytes(b"hello");
+        assert_eq!(cpu.bh_strhash(GcRef(p as usize)), Some(expected as i64));
+        assert_eq!(unsafe { (*p).hash }, expected);
+        pyre_object::lowlevel_string::bh_free_lowlevel_string(p as i64, LOWLEVEL_STR_BASE_SIZE, 1);
     }
 }

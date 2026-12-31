@@ -362,6 +362,19 @@ pub trait Cpu: Send + Sync {
         self.bh_getarrayitem_gc_i(unicode, index, descr)
     }
 
+    /// `info.py` `ConstPtrInfo.getstrhash` (`mode_string`) / `rstr.py`
+    /// `LLHelpers.ll_strhash` — return (and force if uncomputed) the `STR.hash`
+    /// digest for a constant `STR` pointer. Default `None`.
+    fn bh_strhash(&self, _string: GcRef) -> Option<i64> {
+        None
+    }
+
+    /// Mirror of [`Self::bh_strhash`] for `mode_unicode` (`rstr.UNICODE`).
+    /// Default `None`.
+    fn bh_unicodehash(&self, _unicode: GcRef) -> Option<i64> {
+        None
+    }
+
     /// `model.py+ cpu.bh_getarrayitem_gc_i` /
     /// `llmodel.py read_int_at_mem(gcref, ofs + index * size, size, sign)`.
     /// Default impl reads the int item at
