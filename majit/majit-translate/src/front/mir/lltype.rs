@@ -8812,17 +8812,36 @@ pub(in crate::front::mir) fn tuple_residual_return_token(
     let mut items = Vec::new();
     let mut idx = 0usize;
     while let Some(elem) = tyref_tuple_element(&stripped, idx, llbc) {
-        items.push(
-            dont_look_inside_return_token(
+        let mut token = dont_look_inside_return_token(
+            &elem,
+            llbc,
+            spec,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+            struct_fields,
+        )
+        .unwrap_or_else(|| "()".to_string());
+        // `Ref(Some(root))` collapses to `"ref"`. A tuple has one class
+        // root for the ADT (`declared_return_annotation` reads it only
+        // when the token is `"ref"`). Keep the GcArray spelling on the
+        // element (`lltype.py` `GcArray`, `llannotation.py`
+        // `lltype_to_annotation`).
+        if token == "ref"
+            && let Some(root) = registered_gc_ptr_class_root_with(
                 &elem,
                 llbc,
-                spec,
+                no_tombstoned_leaves(),
                 gc_struct_ids,
                 raw_alloc_flavor_structs,
+            )
+            && let Some(spelled) = crate::annotator::bookkeeper::gcarray_wrapper_residual_ptr_token(
+                &root,
                 struct_fields,
             )
-            .unwrap_or_else(|| "()".to_string()),
-        );
+        {
+            token = spelled;
+        }
+        items.push(token);
         idx += 1;
     }
     (!items.is_empty()).then(|| format!("Tuple<{}>", items.join(",")))
