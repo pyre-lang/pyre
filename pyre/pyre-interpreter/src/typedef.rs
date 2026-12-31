@@ -19473,6 +19473,53 @@ pub fn classmethod_descriptor_descr_call_args(
     crate::call::call_args(function, args)
 }
 
+/// W_PyCFunctionObject.fget_module returns Python None for an unset
+/// module. A null pointer therefore unambiguously means a different receiver.
+/// The host-extracted graph calls this same one-word helper on targets with
+/// no C API, where every receiver takes the ordinary descriptor path.
+#[majit_macros::dont_look_inside]
+fn carrier_module(obj: PyObjectRef) -> PyObjectRef {
+    #[cfg(all(
+        feature = "cpyext",
+        not(feature = "sandbox"),
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    {
+        crate::cpyext::methodobject::carrier_module(obj).unwrap_or(pyre_object::PY_NULL)
+    }
+    #[cfg(not(all(
+        feature = "cpyext",
+        not(feature = "sandbox"),
+        any(target_os = "macos", target_os = "linux")
+    )))]
+    {
+        let _ = obj;
+        pyre_object::PY_NULL
+    }
+}
+
+/// W_PyCFunctionObject.fset_module and fdel_module share the same store.
+#[majit_macros::dont_look_inside]
+fn set_carrier_module(obj: PyObjectRef, w_module: PyObjectRef) -> bool {
+    #[cfg(all(
+        feature = "cpyext",
+        not(feature = "sandbox"),
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    {
+        crate::cpyext::methodobject::set_carrier_module(obj, w_module)
+    }
+    #[cfg(not(all(
+        feature = "cpyext",
+        not(feature = "sandbox"),
+        any(target_os = "macos", target_os = "linux")
+    )))]
+    {
+        let _ = (obj, w_module);
+        false
+    }
+}
+
 /// Python 3.14 direct `PyMemberDef` accessors. The tagged Member index keeps
 /// native object fields on the descriptor itself rather than in a side table.
 pub(crate) unsafe fn direct_member_get(member: PyObjectRef, obj: PyObjectRef) -> crate::PyResult {
@@ -19492,15 +19539,9 @@ pub(crate) unsafe fn direct_member_get(member: PyObjectRef, obj: PyObjectRef) ->
             })
         }
         pyre_object::MEMBER_FUNCTION_MODULE => {
-            #[cfg(all(
-                feature = "cpyext",
-                not(feature = "sandbox"),
-                any(target_os = "macos", target_os = "linux")
-            ))]
-            {
-                if let Some(value) = crate::cpyext::methodobject::carrier_module(obj) {
-                    return Ok(value);
-                }
+            let value = carrier_module(obj);
+            if !value.is_null() {
+                return Ok(value);
             }
             if unsafe { pyre_object::function::is_method(obj) } {
                 let value = unsafe { pyre_object::function::w_method_get_module(obj) };
@@ -19838,15 +19879,8 @@ pub(crate) unsafe fn direct_member_set(
             Ok(pyre_object::w_none())
         }
         pyre_object::MEMBER_FUNCTION_MODULE => {
-            #[cfg(all(
-                feature = "cpyext",
-                not(feature = "sandbox"),
-                any(target_os = "macos", target_os = "linux")
-            ))]
-            {
-                if crate::cpyext::methodobject::set_carrier_module(obj, value) {
-                    return Ok(pyre_object::w_none());
-                }
+            if set_carrier_module(obj, value) {
+                return Ok(pyre_object::w_none());
             }
             if unsafe { pyre_object::function::is_method(obj) } {
                 unsafe { pyre_object::function::w_method_set_module(obj, value) };
@@ -20005,15 +20039,8 @@ pub(crate) unsafe fn direct_member_delete(
             Ok(pyre_object::w_none())
         }
         pyre_object::MEMBER_FUNCTION_MODULE => {
-            #[cfg(all(
-                feature = "cpyext",
-                not(feature = "sandbox"),
-                any(target_os = "macos", target_os = "linux")
-            ))]
-            {
-                if crate::cpyext::methodobject::set_carrier_module(obj, pyre_object::w_none()) {
-                    return Ok(pyre_object::w_none());
-                }
+            if set_carrier_module(obj, pyre_object::w_none()) {
+                return Ok(pyre_object::w_none());
             }
             if unsafe { pyre_object::function::is_method(obj) } {
                 unsafe { pyre_object::function::w_method_set_module(obj, pyre_object::w_none()) };

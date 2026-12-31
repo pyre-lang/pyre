@@ -4841,24 +4841,29 @@ fn function_new_self(w_func: PyObjectRef) -> PyObjectRef {
     unsafe { (*(w_func as *const crate::function::Function)).w_new_self }
 }
 
-/// [`function_new_self`] for the `__new__` of a C type.
-#[cfg(all(
-    feature = "cpyext",
-    not(feature = "sandbox"),
-    any(target_os = "macos", target_os = "linux")
-))]
+/// typeobject.py hack_which_new_to_call checks for W_PyCFunctionObject.
+/// stamp_objclass sets the owner once before publication. Keep the elidable
+/// call at the shared boundary so a host graph also names a function on
+/// targets without cpyext, where no descriptor can be a C wrapper.
+#[majit_macros::elidable]
 fn c_function_new_self(w_func: PyObjectRef) -> PyObjectRef {
-    crate::cpyext::typeobject::tp_new_wrapper_self(w_func)
-}
-
-/// A build without the C API has no other builtin `__new__`.
-#[cfg(not(all(
-    feature = "cpyext",
-    not(feature = "sandbox"),
-    any(target_os = "macos", target_os = "linux")
-)))]
-fn c_function_new_self(_w_func: PyObjectRef) -> PyObjectRef {
-    pyre_object::PY_NULL
+    #[cfg(all(
+        feature = "cpyext",
+        not(feature = "sandbox"),
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    {
+        crate::cpyext::typeobject::tp_new_wrapper_self(w_func)
+    }
+    #[cfg(not(all(
+        feature = "cpyext",
+        not(feature = "sandbox"),
+        any(target_os = "macos", target_os = "linux")
+    )))]
+    {
+        let _ = w_func;
+        pyre_object::PY_NULL
+    }
 }
 
 /// The nearest class on the `__base__` chain of `w_type` whose `tp_new` is not

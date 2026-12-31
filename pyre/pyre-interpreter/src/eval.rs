@@ -856,7 +856,7 @@ unsafe fn walk_raw_wrapped_function_roots(
 /// takes a lock and scans the environment array, so an uncached read puts that
 /// scan on the return path of every Python-level call.
 #[cfg(not(feature = "sandbox"))]
-#[majit_macros::dont_look_inside]
+#[majit_macros::elidable_cannot_raise]
 fn interp_return_log_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("PYRE_INTERP_RETURN_LOG").is_some())

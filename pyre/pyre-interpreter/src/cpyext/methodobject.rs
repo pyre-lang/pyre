@@ -1376,12 +1376,10 @@ fn descr_hash(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 
 /// `W_PyCFunctionObject.fget_module` for the member descriptor of
 /// `types.BuiltinFunctionType`, which reaches a carrier through the base type.
-#[majit_macros::dont_look_inside]
 pub(crate) fn carrier_module(obj: PyObjectRef) -> Option<PyObjectRef> {
     cfunction_view(obj).map(|view| module_or_none(view.w_module))
 }
 
-#[majit_macros::dont_look_inside]
 pub(crate) fn set_carrier_module(obj: PyObjectRef, w_module: PyObjectRef) -> bool {
     if cfunction_view(obj).is_none() {
         return false;
