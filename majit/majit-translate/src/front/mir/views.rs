@@ -3836,6 +3836,31 @@ impl<'a> Lowering<'a> {
         block: Variable,
         offset_path: &[&str],
     ) -> Variable {
+        let offset_path: Vec<String> = offset_path.iter().map(|s| s.to_string()).collect();
+        let offset_op =
+            known_array_layout_const(&offset_path).expect("items block offset is known");
+        self.header_displaced_address(mir_bb, block, offset_op)
+    }
+
+    /// The address of the first character of the STR `s`:
+    /// `cast_ptr_to_adr(s) + offsetof(STR, 'chars')` (`rstr.py`
+    /// `_get_raw_buf`), as an Unsigned pair pointer.
+    pub(in crate::front::mir) fn string_chars_address(
+        &mut self,
+        mir_bb: usize,
+        s: Variable,
+    ) -> Variable {
+        let offset = crate::front::from_raw_parts::str_chars_offset() as i64;
+        self.header_displaced_address(mir_bb, s, OpKind::ConstInt(offset))
+    }
+
+    /// `cast_ptr_to_int(block) + offset`, as an Unsigned pair pointer.
+    fn header_displaced_address(
+        &mut self,
+        mir_bb: usize,
+        block: Variable,
+        offset_op: OpKind,
+    ) -> Variable {
         let bb_id = self.emit_bb(mir_bb);
         // A word with no known producer is `cast_ptr_to_int`.
         let header = if self.orig_is_integer(&block) {
@@ -3843,9 +3868,6 @@ impl<'a> Lowering<'a> {
         } else {
             push_cast_ptr_to_int(&mut self.graph, bb_id, block)
         };
-        let offset_path: Vec<String> = offset_path.iter().map(|s| s.to_string()).collect();
-        let offset_op =
-            known_array_layout_const(&offset_path).expect("items block offset is known");
         let offset = self
             .graph
             .push_op_var(bb_id, offset_op, true)
@@ -6546,6 +6568,9 @@ impl<'a> Lowering<'a> {
                     reg,
                     &dest_ty,
                     arg_is_range_full,
+                    call.args.first().is_some_and(|op| {
+                        operand_is_string_header_chars_ptr(self.body, self.llbc, op)
+                    }),
                 )?;
                 let ptr = if tyref_is_mut_u8_slice(&dest_ty, self.llbc) {
                     self.ccharp_memcopy_operand(mir_bb, ptr)
@@ -6796,6 +6821,15 @@ impl<'a> Lowering<'a> {
                 ) if args.len() == 2 => {
                     let ptr_ty = arg_tys[0].as_ref().map(|ty| self.value_type_of(ty));
                     let ptr = match ptr_ty {
+                        // `s.chars` of a STR lowers to the STR, so the
+                        // address of its first character is
+                        // `cast_ptr_to_adr(s) + offsetof(STR, 'chars')`.
+                        _ if call.args.first().is_some_and(|op| {
+                            operand_is_string_header_chars_ptr(self.body, self.llbc, op)
+                        }) =>
+                        {
+                            self.string_chars_address(mir_bb, args[0].clone())
+                        }
                         Some(ty @ (ValueType::Int | ValueType::Unsigned)) => {
                             self.retype_word(mir_bb, args[0].clone(), &ty, &ValueType::Unsigned)
                         }
@@ -12965,6 +12999,16 @@ fn operand_bytes_block_length_header(
         .or_else(|| operand_bytes_block_field_header(llbc, body, op, "len", false))
 }
 
+/// [`operand_bytes_block_length_header`] of a local that holds the length.
+pub(in crate::front::mir) fn local_bytes_block_length_header(
+    llbc: &Llbc,
+    body: &Unstructured,
+    local: usize,
+) -> Option<usize> {
+    local_bytes_block_field_header(llbc, body, local, "length", false)
+        .or_else(|| local_bytes_block_field_header(llbc, body, local, "len", false))
+}
+
 fn operand_bytes_block_field_header(
     llbc: &Llbc,
     body: &Unstructured,
@@ -13227,7 +13271,7 @@ fn from_raw_parts_is_bytes_block_chars_view(
 /// `(header as *mut u8).add(LOWLEVEL_STRING_CHARS_OFFSET)` — the same
 /// chars view `str_chars_view_base` reads, without requiring
 /// `bh_lowlevel_string_len` for the length word.
-fn operand_ptr_add_chars_offset_header(
+pub(in crate::front::mir) fn operand_ptr_add_chars_offset_header(
     llbc: &Llbc,
     body: &Unstructured,
     op: &Operand,

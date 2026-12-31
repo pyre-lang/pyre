@@ -41840,6 +41840,202 @@ fn str_chars_view_from_raw_parts_aliases_same_base() {
     );
 }
 
+/// `from_raw_parts((s as *const u8).add(LOWLEVEL_STRING_CHARS_OFFSET), len)[i]`
+/// of a `*const Utf8Str`, where `len` is `(*s).length` or an argument.
+fn str_chars_index_fun(len_is_header_length: bool) -> Llbc {
+    let utf8_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let utf8_ptr = serde_json::json!({"RawPtr": [utf8_adt.clone(), "Const"]});
+    let u8_ptr = window_const_u8_ptr();
+    let shared = window_shared_slice();
+    let u8_ty = window_u8();
+    let n = window_usize();
+    let utf8 = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["pyre_object", "unicodeobject", "Utf8Str"], true),
+        "kind": {"Struct": [
+            {"name": "hash", "ty": {"Scalar": {"Integer": {"Signed": "Isize"}}}, "attr_info": null},
+            {"name": "length", "ty": n.clone(), "attr_info": null}
+        ]}
+    });
+    let local = |i: u64, ty: &serde_json::Value| window_place(serde_json::json!({"Local": i}), ty);
+    let length = if len_is_header_length {
+        let header = window_place(
+            serde_json::json!({"Projection": [local(1, &utf8_ptr), "Deref"]}),
+            &utf8_adt,
+        );
+        window_place(
+            serde_json::json!({"Projection": [header, {"Field": [null, 1]}]}),
+            &n,
+        )
+    } else {
+        local(2, &n)
+    };
+    let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": window_span(), "kind": {"Assign": [dest, rvalue]}});
+    let call = |fun: u64, args: serde_json::Value, dest: serde_json::Value, target: u64| {
+        mir_json::call(
+            mir_json::fun(fun, window_empty_generics()),
+            args,
+            dest,
+            target,
+            1,
+        )
+    };
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "str_chars_index"], true),
+        "signature": {
+            "is_unsafe": true,
+            "inputs": [utf8_ptr, n, n],
+            "output": u8_ty
+        },
+        "body": mir_json::unstructured(
+            window_span(),
+            3,
+            serde_json::json!([
+                window_local(0, &u8_ty),
+                window_local(1, &utf8_ptr),
+                window_local(2, &n),
+                window_local(3, &n),
+                window_local(4, &u8_ptr),
+                window_local(5, &u8_ptr),
+                window_local(6, &n),
+                window_local(7, &shared)
+            ]),
+            serde_json::json!([
+                mir_json::block(
+                    window_span(),
+                    serde_json::json!([assign(
+                        local(4, &u8_ptr),
+                        serde_json::json!({"UnaryOp": [
+                            {"Cast": {"RawPtr": [utf8_ptr, u8_ptr]}},
+                            {"Read": local(1, &utf8_ptr)}
+                        ]})
+                    )]),
+                    call(
+                        1,
+                        serde_json::json!([
+                            {"Move": local(4, &u8_ptr)},
+                            {"Read": {"kind": {"Global": {
+                                "generics": window_empty_generics(),
+                                "id": 1
+                            }}, "ty": n}}
+                        ]),
+                        local(5, &u8_ptr),
+                        2,
+                    ),
+                ),
+                unwind,
+                mir_json::block(
+                    window_span(),
+                    serde_json::json!([assign(
+                        local(6, &n),
+                        serde_json::json!({"Use": [{"Read": length}, "No"]})
+                    )]),
+                    call(
+                        2,
+                        serde_json::json!([
+                            {"Move": local(5, &u8_ptr)},
+                            {"Move": local(6, &n)}
+                        ]),
+                        local(7, &shared),
+                        3,
+                    ),
+                ),
+                mir_json::block(
+                    window_span(),
+                    serde_json::json!([]),
+                    call(
+                        3,
+                        serde_json::json!([
+                            {"Read": local(7, &shared)},
+                            {"Read": local(3, &n)}
+                        ]),
+                        local(0, &u8_ty),
+                        4,
+                    ),
+                ),
+                ret
+            ]),
+        ),
+    });
+    let generic_slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Shared"]
+    });
+    window_llbc_with_globals(
+        vec![utf8],
+        vec![
+            caller,
+            window_opaque_fun(
+                1,
+                &["core", "ptr", "const_ptr", "<Impl>", "add"],
+                vec![u8_ptr.clone(), n.clone()],
+                u8_ptr.clone(),
+            ),
+            window_opaque_fun(
+                2,
+                &["core", "slice", "raw", "from_raw_parts"],
+                vec![u8_ptr, n.clone()],
+                shared,
+            ),
+            window_opaque_fun(
+                3,
+                &["core", "slice", "index", "<Impl>", "index"],
+                vec![generic_slice, n],
+                u8_ty,
+            ),
+        ],
+        vec![
+            serde_json::Value::Null,
+            chars_offset_global(1, "LOWLEVEL_STRING_CHARS_OFFSET"),
+        ],
+    )
+}
+
+/// `s.chars[i]` spelled with the length field is `ll_stritem_nonneg`.
+#[test]
+fn str_chars_slice_of_the_length_field_reads_string_characters() {
+    let llbc = str_chars_index_fun(true);
+    let graph = crate::test_support::lower_function(&llbc, "str_chars_index")
+        .expect("lower s.chars[i] with (*s).length");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "__string_byte_getitem"),
+        "chars[i] is a string character read; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// A slice of another length is a window. Its data word is the address of
+/// `chars`, not that of the header.
+#[test]
+fn str_chars_window_of_another_length_is_displaced_from_the_header() {
+    use crate::model::OpKind;
+
+    let llbc = str_chars_index_fun(false);
+    let graph = crate::test_support::lower_function(&llbc, "str_chars_index")
+        .expect("lower s.chars[..n][i]");
+    let ops = window_graph_ops(&graph);
+    let offset = crate::front::from_raw_parts::str_chars_offset() as i64;
+    let displaced = ops.iter().any(|op| {
+        let OpKind::BinOp { op: name, rhs, .. } = &op.kind else {
+            return false;
+        };
+        name == "add"
+            && ops.iter().any(|def| {
+                def.result.as_ref() == Some(rhs)
+                    && matches!(def.kind, OpKind::ConstInt(value) if value == offset)
+            })
+    });
+    assert!(
+        displaced,
+        "the window starts at s + offsetof(STR, 'chars'); graph={}",
+        graph.dump()
+    );
+}
+
 #[test]
 fn str_chars_view_from_raw_parts_keeps_other_shapes() {
     let other_offset = str_chars_view_fun("LOWLEVEL_STR_BASE_SIZE", 1);
