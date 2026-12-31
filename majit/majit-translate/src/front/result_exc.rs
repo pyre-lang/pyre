@@ -3869,6 +3869,7 @@ fn lower_result_exc_returns_inner(
     // `transform_completely` splits the return of the shell). A uniform
     // join of those shells is split once after the constructor loop.
     rewritten += split_forwarded_carrier_edges(graph, spec)?;
+    let memory_ctor_blocks = memory_result_ctor_blocks(graph);
     let nblocks = graph.blocks.len();
     // This pass runs only for a `Result<T, E>` callee whose `E` is the
     // consumer's error carrier. The codewriter converts the raised carrier
@@ -4131,6 +4132,32 @@ fn lower_result_exc_returns_inner(
             );
             continue;
         }
+        // A Result kept in a local across later operations, or an Err that
+        // cannot become an immediate raise, stays materialised. The return
+        // splits on `__discriminant` after this loop.
+        if memory_ctor_blocks.contains(&bi) {
+            if let Err(e) = verify_forwards_to_returnblock_general(graph, bi, &ctor_var, true) {
+                return Err(format!(
+                    "{}: Result return shell in block {bi} reaches returnblock \
+                     but cannot be lowered cleanly ({e}) — declining the \
+                     callee to avoid a partial rewrite",
+                    graph.name
+                ));
+            }
+            crate::decline::record_reason(
+                RESULT_EXC_CALLEE_GATE,
+                "site-skipped-memory-result",
+                &format!(
+                    "{}: block {bi} {} shell is a memory Result \
+                     (read by an op on the forwarding path); \
+                     the return splits on its discriminant",
+                    graph.name,
+                    if is_err { "Err" } else { "Ok" },
+                ),
+                &graph.name,
+            );
+            continue;
+        }
         // A ctor is one of this graph's return values only if its value
         // flows purely to `returnblock`.  A ctor whose value is consumed
         // inside the graph — an inlined callee's return that this graph
@@ -4165,7 +4192,7 @@ fn lower_result_exc_returns_inner(
                 Err(e) => (Some(format!("Err shell: {e}")), Vec::new()),
             }
         } else {
-            match verify_forwards_to_returnblock_general(graph, bi, &ctor_var) {
+            match verify_forwards_to_returnblock_general(graph, bi, &ctor_var, true) {
                 Ok(true) => (None, Vec::new()),
                 Ok(false) => {
                     memory_result = true;
@@ -4196,7 +4223,7 @@ fn lower_result_exc_returns_inner(
                 // [`unwrap_forwarded_carrier_returns`] splits the return.
                 if memory_result
                     || matches!(
-                        verify_forwards_to_returnblock_general(graph, bi, &ctor_var),
+                        verify_forwards_to_returnblock_general(graph, bi, &ctor_var, true),
                         Ok(false)
                     )
                 {
@@ -7162,6 +7189,165 @@ pub(crate) fn op_operand_vars(kind: &OpKind) -> Vec<Variable> {
     }
 }
 
+/// Result ctor blocks whose shells must stay materialised so the
+/// post-constructor scan can split the return (`exceptiontransform.py`
+/// `transform_completely`).
+///
+/// A ctor whose shell reaches `returnblock` needs memory when an operation
+/// on the forwarding path reads an alias, when an `Err` shell is dropped
+/// on some path (an immediate raise would fire on the drop path too), or
+/// when an `Err` cannot be re-emitted at the ctor because a forwarding
+/// block carries operations. Ctors whose alias sets share an entry are
+/// one group: mixing a payload-substituted `Ok` with a sibling `Err`
+/// shell in the same inputarg is unsound, so one member needing memory
+/// keeps every member materialised.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn memory_result_ctor_blocks(graph: &FunctionGraph) -> std::collections::HashSet<usize> {
+    struct CtorAliases {
+        block: usize,
+        aliases: std::collections::HashSet<(usize, Variable)>,
+        needs_memory: bool,
+    }
+    let mut ctors = Vec::new();
+    for (bi, block) in graph.blocks.iter().enumerate() {
+        let Some(op) = block.operations.iter().find(|op| {
+            matches!(&op.kind, OpKind::Call { target, .. } if result_ctor_kind(target).is_some())
+        }) else {
+            continue;
+        };
+        let OpKind::Call { target, .. } = &op.kind else {
+            continue;
+        };
+        let Some(is_err) = result_ctor_kind(target) else {
+            continue;
+        };
+        let Some(var) = op.result.as_ref() else {
+            continue;
+        };
+        if !shell_reaches_returnblock(graph, bi, var) {
+            continue;
+        }
+        let (aliases, op_reads_alias, dropped) = shell_forward_aliases(graph, bi, var);
+        let mut needs_memory = op_reads_alias;
+        if is_err {
+            if dropped {
+                needs_memory = true;
+            }
+            if let Err(e) = finally_cleanups_to_returnblock(graph, bi, var)
+                && err_ops_block_immediate_raise(&e)
+            {
+                needs_memory = true;
+            }
+        }
+        ctors.push(CtorAliases {
+            block: bi,
+            aliases,
+            needs_memory,
+        });
+    }
+    let mut out: std::collections::HashSet<usize> = ctors
+        .iter()
+        .filter(|ctor| ctor.needs_memory)
+        .map(|ctor| ctor.block)
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for ctor in &ctors {
+            if out.contains(&ctor.block) {
+                continue;
+            }
+            let shares = ctors.iter().any(|other| {
+                out.contains(&other.block)
+                    && ctor
+                        .aliases
+                        .iter()
+                        .any(|alias| other.aliases.contains(alias))
+            });
+            if shares {
+                out.insert(ctor.block);
+                changed = true;
+            }
+        }
+    }
+    out
+}
+
+/// Operations on the `Err` forward that `set_raise_values` would skip.
+fn err_ops_block_immediate_raise(err: &str) -> bool {
+    (err.contains("forwarding block") && err.contains("carries"))
+        || (err.contains("trailing") && err.contains("operation"))
+}
+
+/// Alias set of `var` from `from_block`, following link args onto target
+/// inputargs. `op_reads_alias` is an operation on that walk reading an
+/// alias (the producer FieldWrites are the ctor). `dropped` is a visited
+/// block whose exits do not carry the alias.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn shell_forward_aliases(
+    graph: &FunctionGraph,
+    from_block: usize,
+    var: &Variable,
+) -> (std::collections::HashSet<(usize, Variable)>, bool, bool) {
+    let mut aliases: std::collections::HashSet<(usize, Variable)> =
+        std::collections::HashSet::new();
+    let mut work: Vec<(usize, Variable)> = vec![(from_block, var.clone())];
+    let mut op_reads_alias = false;
+    let mut dropped = false;
+    while let Some((cur, v)) = work.pop() {
+        if !aliases.insert((cur, v.clone())) {
+            continue;
+        }
+        let block = &graph.blocks[cur];
+        for op in &block.operations {
+            if !op_operand_vars(&op.kind).iter().any(|o| o == &v) {
+                continue;
+            }
+            if cur == from_block
+                && matches!(&op.kind, OpKind::FieldWrite { base, .. } if *base == v)
+            {
+                continue;
+            }
+            op_reads_alias = true;
+        }
+        let mut carried = false;
+        for link in &block.exits {
+            let positions: Vec<usize> = link
+                .args
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| match a {
+                    LinkArg::Value(x) if *x == v => Some(i),
+                    _ => None,
+                })
+                .collect();
+            if positions.is_empty() {
+                continue;
+            }
+            carried = true;
+            if link.target == graph.returnblock {
+                continue;
+            }
+            let target = &graph.blocks[link.target.0];
+            for pos in positions {
+                if let Some(next) = target.inputargs.get(pos) {
+                    work.push((link.target.0, next.clone()));
+                }
+            }
+        }
+        if !carried {
+            dropped = true;
+        }
+    }
+    (aliases, op_reads_alias, dropped)
+}
+
 /// Verify `var`, produced in `from_block`, reaches `returnblock` as a
 /// forwarding link arg along every path it takes.
 ///
@@ -7169,7 +7355,10 @@ pub(crate) fn op_operand_vars(kind: &OpKind) -> Vec<Variable> {
 /// alias never drives an `exitswitch`. Intermediate blocks may carry
 /// unrelated operations and conditional exits. The producer's `Ok`-payload
 /// substitution / `Err` raise stays sound (`set_raise_values` redirects
-/// the whole producer block).
+/// the whole producer block). A path that drops the alias is not an error
+/// when `allow_dropped_alias` is set, as long as some other path reaches
+/// `returnblock`: replacing an `Ok` shell by its payload still drops the
+/// payload on that path.
 ///
 /// `Ok(false)` is a memory Result: some operation on the forwarding path
 /// reads a shell alias — a borrow passed to a call, a FieldRead, a later
@@ -7194,6 +7383,7 @@ fn verify_forwards_to_returnblock_general(
     graph: &FunctionGraph,
     from_block: usize,
     var: &Variable,
+    allow_dropped_alias: bool,
 ) -> Result<bool, String> {
     let mut seen: std::collections::HashSet<(usize, Variable)> = std::collections::HashSet::new();
     let mut work: Vec<(usize, Variable)> = vec![(from_block, var.clone())];
@@ -7259,6 +7449,9 @@ fn verify_forwards_to_returnblock_general(
             }
         }
         if !carried {
+            if allow_dropped_alias {
+                continue;
+            }
             return Err(format!(
                 "{}: Result shell alias lost at block {cur} (carried by no exit)",
                 graph.name
@@ -21728,52 +21921,94 @@ mod mut_ref_root_reload_write_tests {
         );
     }
 
+    fn forwarding_mut_ref_writes(graph: &FunctionGraph) -> usize {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::FieldWrite { field, .. }
+                        if field.owner_root.as_deref() == Some("MutRef<User>")
+                            || field.owner_root.as_deref() == Some("User")
+                )
+            })
+            .count()
+    }
+
+    fn assert_memory_result_keeps_write_on_except_path(graph: &mut FunctionGraph) {
+        let writes = forwarding_mut_ref_writes(graph);
+        assert!(writes >= 1, "probe installs a forwarding-path write");
+        assert!(
+            lower_result_exc_returns_for_sum(graph, 0, pyerror_spec(), None)
+                .expect("the write stays; the return splits on the shell")
+                >= 1
+        );
+        assert_eq!(
+            forwarding_mut_ref_writes(graph),
+            writes,
+            "the forwarding-path write remains"
+        );
+        let write_block = graph
+            .blocks
+            .iter()
+            .find(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, .. }
+                            if field.owner_root.as_deref() == Some("MutRef<User>")
+                                || field.owner_root.as_deref() == Some("User")
+                    )
+                })
+            })
+            .expect("the write remains in some block");
+        let mut seen = std::collections::HashSet::new();
+        let mut work = vec![write_block.id.0];
+        let mut reaches_except = false;
+        while let Some(bi) = work.pop() {
+            if !seen.insert(bi) {
+                continue;
+            }
+            if bi == graph.exceptblock.0 {
+                reaches_except = true;
+                break;
+            }
+            work.extend(graph.blocks[bi].exits.iter().map(|link| link.target.0));
+        }
+        assert!(
+            reaches_except,
+            "the write is still on the path to exceptblock"
+        );
+    }
+
     #[test]
     fn mut_ref_root_reload_write_rejects_ordinary_call_or_field_read_value() {
         for value_from in [ReloadValue::OrdinaryCall, ReloadValue::FieldRead] {
             let mut graph = err_forward_with_mut_ref_write("MutRef<User>", "value", value_from);
-            let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-                .expect_err("non-reload value must fail closed");
-            assert!(
-                err.contains("forwarding block") && err.contains("carries"),
-                "expected forwarding-block decline, got {err}"
-            );
+            assert_memory_result_keeps_write_on_except_path(&mut graph);
         }
     }
 
     #[test]
     fn mut_ref_root_reload_write_rejects_non_mut_ref_owner() {
         let mut graph = err_forward_with_mut_ref_write("User", "value", ReloadValue::GcRootGet);
-        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-            .expect_err("non-MutRef owner must fail closed");
-        assert!(
-            err.contains("forwarding block") && err.contains("carries"),
-            "expected forwarding-block decline, got {err}"
-        );
+        assert_memory_result_keeps_write_on_except_path(&mut graph);
     }
 
     #[test]
     fn mut_ref_root_reload_write_rejects_other_field_name() {
         let mut graph =
             err_forward_with_mut_ref_write("MutRef<User>", "handle", ReloadValue::GcRootGet);
-        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-            .expect_err("non-value field must fail closed");
-        assert!(
-            err.contains("forwarding block") && err.contains("carries"),
-            "expected forwarding-block decline, got {err}"
-        );
+        assert_memory_result_keeps_write_on_except_path(&mut graph);
     }
 
     #[test]
     fn mut_ref_root_reload_write_rejects_err_non_reload_when_ok_arm_is_reload() {
         let (mut graph, _, _) =
             probe_merge_err_forward(ReloadValue::OrdinaryCall, ReloadValue::GcRootGet);
-        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-            .expect_err("Err-arm non-reload must fail closed");
-        assert!(
-            err.contains("forwarding block") && err.contains("carries"),
-            "expected forwarding-block decline, got {err}"
-        );
+        assert_memory_result_keeps_write_on_except_path(&mut graph);
     }
 
     #[test]
@@ -21810,12 +22045,7 @@ mod mut_ref_root_reload_write_tests {
             vec![shell, prod_in[0].clone(), prod_in[1].clone()],
         );
         push_mut_ref_write_and_return(&mut graph, write, &write_in, "MutRef<User>", "value");
-        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-            .expect_err("producer with two predecessors must fail closed");
-        assert!(
-            err.contains("forwarding block") && err.contains("carries"),
-            "expected forwarding-block decline, got {err}"
-        );
+        assert_memory_result_keeps_write_on_except_path(&mut graph);
     }
 
     /// Err arm reload, Ok arm non-reload (Ok arm not rewritten).
@@ -21960,26 +22190,14 @@ mod mut_ref_root_reload_write_tests {
     #[test]
     fn mut_ref_root_reload_write_rejects_value_read_from_different_cell() {
         let (mut graph, _, _) = probe_same_cell_value_read_err_forward(false, true);
-        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-            .expect_err("FieldRead of a different MutRef<User> cell must fail closed");
-        assert!(
-            err.contains("forwarding block") && err.contains("carries"),
-            "expected forwarding-block decline, got {err}"
-        );
+        assert_memory_result_keeps_write_on_except_path(&mut graph);
     }
 
     #[test]
     fn mut_ref_root_reload_write_rejects_field_read_of_other_field_or_non_mut_ref_owner() {
         for value_from in [ReloadValue::FieldRead, ReloadValue::NonMutRefValue] {
             let (mut graph, _, _) = probe_merge_err_forward(value_from, ReloadValue::OrdinaryCall);
-            let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-                .expect_err(
-                    "FieldRead of another field or of value on a non-MutRef owner must fail closed",
-                );
-            assert!(
-                err.contains("forwarding block") && err.contains("carries"),
-                "expected forwarding-block decline, got {err}"
-            );
+            assert_memory_result_keeps_write_on_except_path(&mut graph);
         }
     }
 
@@ -22024,12 +22242,7 @@ mod mut_ref_root_reload_write_tests {
             vec![shell, prod_in[0].clone(), prod_in[1].clone()],
         );
         push_mut_ref_write_and_return(&mut graph, write, &write_in, "MutRef<User>", "value");
-        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-            .expect_err("write base defined inside a chain block must fail closed");
-        assert!(
-            err.contains("forwarding block") && err.contains("carries"),
-            "expected forwarding-block decline, got {err}"
-        );
+        assert_memory_result_keeps_write_on_except_path(&mut graph);
     }
 
     /// Replay is why an intervening store between the cell read and the
@@ -22446,7 +22659,7 @@ fn verify_break_arm_is_reraise(
     recognized.push(from_residual_idx);
     recognized.extend(bridge);
     assert_block_pure_besides(graph, e_block, &recognized, "break arm", name)?;
-    match verify_forwards_to_returnblock_general(graph, e_block, &residual_result) {
+    match verify_forwards_to_returnblock_general(graph, e_block, &residual_result, false) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!(
             "{name}: break arm Result shell alias is read by an operation \
@@ -27452,6 +27665,200 @@ mod static_result_shell_tests {
         assert!(!returned.contains(&plain[0]));
     }
 
+    #[test]
+    fn a_result_dropped_on_one_path_and_returned_on_the_other_is_lowered() {
+        let mut graph = FunctionGraph::new("result_drop_one_path");
+        let entry = graph.startblock;
+        let (ok_arm, _) = graph.create_block_with_arg_vars(0);
+        let (err_arm, _) = graph.create_block_with_arg_vars(0);
+        let (join, join_in) = graph.create_block_with_arg_vars(1);
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstBool(true), true)
+            .unwrap();
+        graph.set_branch(entry, cond, ok_arm, vec![], err_arm, vec![]);
+        let ok_payload = graph
+            .push_op_var(ok_arm, OpKind::ConstInt(7), true)
+            .unwrap();
+        let ok_shell = push_ok_ctor(&mut graph, ok_arm, ok_payload);
+        graph.set_goto(ok_arm, join, vec![ok_shell.clone()]);
+        let err_payload = graph
+            .push_op_var(err_arm, OpKind::ConstRefNull, true)
+            .unwrap();
+        let err_shell = push_err_ctor(&mut graph, err_arm, err_payload);
+        graph.set_goto(err_arm, join, vec![err_shell.clone()]);
+        let alias = join_in[0].clone();
+        graph
+            .push_op_var(
+                join,
+                OpKind::Call {
+                    target: CallTarget::function_path(["host", "touch"]),
+                    args: crate::model::call_args(vec![alias.clone()]),
+                    result_ty: ValueType::Void,
+                },
+                true,
+            )
+            .expect("touch");
+        let flag = graph
+            .push_op_var(join, OpKind::ConstBool(true), true)
+            .unwrap();
+        let (drop_arm, _) = graph.create_block_with_arg_vars(1);
+        let (keep_arm, keep_in) = graph.create_block_with_arg_vars(1);
+        graph.set_branch(
+            join,
+            flag,
+            drop_arm,
+            vec![alias.clone()],
+            keep_arm,
+            vec![alias.clone()],
+        );
+        let other_err_payload = graph
+            .push_op_var(drop_arm, OpKind::ConstRefNull, true)
+            .unwrap();
+        let other_err = push_err_ctor(&mut graph, drop_arm, other_err_payload);
+        graph.set_goto(drop_arm, graph.returnblock, vec![other_err.clone()]);
+        graph.set_return(keep_arm, Some(keep_in[0].clone()));
+        lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect("drop-and-return Result lowers");
+        assert!(
+            graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some("touch")
+                )
+            }),
+            "the call after the join remains"
+        );
+        let returned = return_link_values(&graph);
+        assert!(!returned.contains(&ok_shell));
+        assert!(!returned.contains(&err_shell));
+        assert!(!returned.contains(&alias));
+        assert!(!returned.contains(&other_err));
+        assert!(
+            graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+                op.result.as_ref() == Some(&ok_shell)
+                    && matches!(
+                        &op.kind,
+                        OpKind::Call { target, .. } if result_ctor_kind(target) == Some(false)
+                    )
+            }),
+            "the grouped Ok shell stays materialised"
+        );
+        assert!(
+            graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+                op.result.as_ref() == Some(&err_shell)
+                    && matches!(
+                        &op.kind,
+                        OpKind::Call { target, .. } if result_ctor_kind(target) == Some(true)
+                    )
+            }),
+            "the grouped Err shell stays materialised"
+        );
+    }
+
+    #[test]
+    fn an_err_kept_across_an_operation_raises_after_it() {
+        let mut graph = FunctionGraph::new("err_kept_across_op");
+        let entry = graph.startblock;
+        let (ok_arm, _) = graph.create_block_with_arg_vars(0);
+        let (err_arm, _) = graph.create_block_with_arg_vars(0);
+        let (join, join_in) = graph.create_block_with_arg_vars(1);
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstBool(true), true)
+            .unwrap();
+        graph.set_branch(entry, cond, ok_arm, vec![], err_arm, vec![]);
+        let ok_payload = graph
+            .push_op_var(ok_arm, OpKind::ConstInt(7), true)
+            .unwrap();
+        let ok_shell = push_ok_ctor(&mut graph, ok_arm, ok_payload);
+        graph.set_goto(ok_arm, join, vec![ok_shell]);
+        let err_payload = graph
+            .push_op_var(err_arm, OpKind::ConstRefNull, true)
+            .unwrap();
+        let err_shell = push_err_ctor(&mut graph, err_arm, err_payload);
+        graph.set_goto(err_arm, join, vec![err_shell]);
+        graph.push_op_var(
+            join,
+            OpKind::Call {
+                target: CallTarget::function_path(["host", "w_generator_set_running"]),
+                args: Vec::new(),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        graph.set_return(join, Some(join_in[0].clone()));
+        lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect("Err kept across an operation lowers");
+        let call_block = graph
+            .blocks
+            .iter()
+            .find(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            target: CallTarget::FunctionPath { segments, .. },
+                            ..
+                        } if segments.last().map(String::as_str)
+                            == Some("w_generator_set_running")
+                    )
+                })
+            })
+            .expect("the intervening call remains");
+        let mut seen = std::collections::HashSet::new();
+        let mut work = vec![call_block.id.0];
+        let mut reaches_except = false;
+        while let Some(bi) = work.pop() {
+            if !seen.insert(bi) {
+                continue;
+            }
+            if bi == graph.exceptblock.0 {
+                reaches_except = true;
+                break;
+            }
+            work.extend(graph.blocks[bi].exits.iter().map(|link| link.target.0));
+        }
+        assert!(
+            reaches_except,
+            "the call is still on the path to exceptblock"
+        );
+    }
+
+    #[test]
+    fn an_ok_dropped_on_one_path_forwards_its_payload() {
+        let mut graph = FunctionGraph::new("ok_drop_one_path");
+        let entry = graph.startblock;
+        let payload = graph.push_op_var(entry, OpKind::ConstInt(7), true).unwrap();
+        let shell = push_ok_ctor(&mut graph, entry, payload.clone());
+        let (mid, mid_in) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(entry, mid, vec![shell.clone()]);
+        let flag = graph
+            .push_op_var(mid, OpKind::ConstBool(true), true)
+            .unwrap();
+        let (drop_arm, _) = graph.create_block_with_arg_vars(1);
+        let (keep_arm, keep_in) = graph.create_block_with_arg_vars(1);
+        graph.set_branch(mid, flag, drop_arm, mid_in.clone(), keep_arm, mid_in);
+        let other = graph
+            .push_op_var(drop_arm, OpKind::ConstInt(0), true)
+            .unwrap();
+        graph.set_return(drop_arm, Some(other));
+        graph.set_return(keep_arm, Some(keep_in[0].clone()));
+        lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect("Ok dropped on one path forwards its payload");
+        assert!(!return_link_values(&graph).contains(&shell));
+        assert!(
+            graph.blocks.iter().flat_map(|b| &b.operations).all(|op| {
+                !matches!(
+                    &op.kind,
+                    OpKind::Call { target, .. } if result_ctor_kind(target) == Some(false)
+                )
+            }),
+            "the Ok ctor is replaced by its payload"
+        );
+    }
+
     /// Build `variant` of `Result<str,Utf8Error>` in `block` with its
     /// `__discriminant` write and, when given, its `__pos_0` payload.
     fn tagged_pair_arm(
@@ -28943,7 +29350,10 @@ mod exception_tail_cleanup_tests {
     fn return_err_through_a_shared_guard_word_declines() {
         let (mut graph, ..) = returns_through_guard_field_drop(true);
         let err = lower_pyerror_returns(&mut graph).expect_err("the word has a second use");
-        assert!(err.contains("forwarding block"), "{err}");
+        assert!(
+            err.contains("no rewritable returns") || err.contains("forwarding block"),
+            "{err}"
+        );
     }
 }
 
