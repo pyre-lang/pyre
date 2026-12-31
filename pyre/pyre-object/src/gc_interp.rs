@@ -11,10 +11,12 @@
 //! Interpreter ints, floats, and complexes allocate young through
 //! [`crate::lltype::malloc_typed_managed`] (`w_int_new` / `w_float_new` /
 //! `w_complex_new`): a
-//! no-collect nursery bump that spills to old-gen when the nursery is full and
-//! arms `EB_GC`. The allocator itself does not collect; the dispatch-loop
-//! safepoint does, and only when that bit is armed — incminimark.py has no
-//! bytecode-loop poll on `threshold_reached(0)`.
+//! no-collect nursery bump that spills to old-gen when the nursery is full.
+//! The allocator itself does not collect; the dispatch loop does. The minor
+//! collection a full nursery owes runs at the next action-ticker wrap
+//! ([`poll_safepoint`]), and a spill that reaches the old-gen threshold arms
+//! `EB_GC` for the next bytecode — incminimark.py has no bytecode-loop poll on
+//! `threshold_reached(0)`.
 //!
 //! Automatic collection at that safepoint is `incminimark.py`
 //! `minor_collection_with_major_progress` with `force_enabled=False`
@@ -351,9 +353,9 @@ pub fn safepoint() {
 /// allocator's threshold answer, and an explicit request always travels with
 /// it ([`request_oldgen_collection`], [`note_eval_activation_exit`]).
 /// Otherwise `EB_GC_INTERP` is the process-stable "poll armed" switch, and
-/// only the dispatch that crosses the ticker pays a call. That call is not a
-/// collection: incminimark.py has no bytecode-loop poll on
-/// `threshold_reached(0)`.
+/// only the dispatch that crosses the ticker pays a call. That call collects
+/// only a minor collection a full nursery owes ([`poll_safepoint`]):
+/// incminimark.py has no bytecode-loop poll on `threshold_reached(0)`.
 #[inline]
 pub fn dispatch_safepoint(breaker: usize) {
     if breaker & majit_ir::eval_breaker_word::EB_GC != 0 {
@@ -366,8 +368,8 @@ pub fn dispatch_safepoint(breaker: usize) {
 /// Periodic half of `executioncontext.py action_dispatcher`: the action
 /// ticker has wrapped, or an urgent `EB_GC` fired it. Runs next to the
 /// other `PeriodicAsyncAction`s. `poll_due` is not decremented here; the
-/// bytecode countdown is `ActionFlag.decrement_ticker`. Collection happens
-/// only for `EB_GC`; the `EB_GC_INTERP` arm is the periodic slot, not a
+/// bytecode countdown is `ActionFlag.decrement_ticker`. The `EB_GC_INTERP`
+/// arm runs the minor collection a full nursery owes; it is not a
 /// `threshold_reached(0)` driver.
 #[cold]
 pub fn on_ticker_wrap() {
@@ -381,17 +383,24 @@ pub fn on_ticker_wrap() {
 
 /// The `action_dispatcher` half of [`dispatch_safepoint`]: the ticker has
 /// already crossed zero. Upstream's `action_dispatcher` has no GC periodic
-/// action — collection is `collect_and_reserve`, `external_malloc`, or the
-/// `EB_GC` bit the caller already routed to [`safepoint`]. This residual
-/// stays so the wrap still occupies the periodic slot next to the other
-/// `PeriodicAsyncAction`s (STW is `service_eval_breaker`).
+/// action, because every malloc may run `collect_and_reserve`. Interpreter
+/// boxes come from the no-collect nursery bump, so the minor collection a full
+/// nursery owes them runs here
+/// ([`crate::gc_hook::try_gc_minor_collection_owed`]). `external_malloc`'s
+/// threshold answer is the `EB_GC` bit the caller already routed to
+/// [`safepoint`].
 #[majit_macros::dont_look_inside]
 #[cold]
 pub fn poll_safepoint() {
-    if !enabled() || !collect_enabled() {
+    // A too deep activation leaves the debt standing for a later wrap.
+    if !enabled() || !collect_enabled() || !at_outermost_activation() {
         return;
     }
-    // Collection is `EB_GC` → [`safepoint`], not `threshold_reached(0)`.
+    // `gc.disable()` is not asked: `minor_collection_with_major_progress`
+    // evacuates the nursery first and tests `enabled` before the major step.
+    if crate::gc_hook::try_gc_minor_collection_owed() {
+        crate::gc_hook::try_gc_minor_with_major_progress();
+    }
 }
 
 /// Ask the next root-complete bytecode dispatch to run a non-moving old-gen
@@ -449,6 +458,14 @@ mod tests {
         });
     }
 
+    fn safepoint_test_minor_collection_owed() -> bool {
+        SAFEPOINT_TEST_GC.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(GcAllocator::minor_collection_owed)
+        })
+    }
+
     struct SafepointHookGuard;
 
     impl Drop for SafepointHookGuard {
@@ -456,6 +473,7 @@ mod tests {
             crate::gc_hook::clear_gc_collect_oldgen_hook();
             crate::gc_hook::clear_gc_minor_with_major_progress_hook();
             crate::gc_hook::clear_gc_major_threshold_reached_hook();
+            crate::gc_hook::clear_gc_minor_collection_owed_hook();
             SAFEPOINT_TEST_GC.with(|cell| *cell.borrow_mut() = None);
         }
     }
@@ -464,6 +482,9 @@ mod tests {
         SAFEPOINT_TEST_GC.with(|cell| *cell.borrow_mut() = Some(gc));
         crate::gc_hook::register_gc_collect_oldgen_hook(safepoint_test_collect_oldgen);
         crate::gc_hook::register_gc_minor_with_major_progress_hook(safepoint_test_collect_nursery);
+        crate::gc_hook::register_gc_minor_collection_owed_hook(
+            safepoint_test_minor_collection_owed,
+        );
         SafepointHookGuard
     }
 
@@ -531,6 +552,40 @@ mod tests {
                 gc.is_in_nursery(next.0),
                 "a following bump must land in the nursery"
             );
+        });
+    }
+
+    /// A no-collect birth that finds the nursery full goes to the old
+    /// generation and owes a minor collection. The ticker wrap runs it once,
+    /// and the next birth is young again. The debt is the collector's own, and
+    /// `gc.disable()` does not keep the nursery from being evacuated.
+    #[test]
+    fn ticker_wrap_runs_the_minor_a_full_nursery_owes() {
+        let _hook_lock = crate::gc_hook::hook_test_guard();
+        const PAYLOAD: usize = 16;
+        let mut gc = MiniMarkGC::with_config(GcConfig {
+            nursery_size: 4096,
+            large_object_threshold: 2048,
+            ..GcConfig::default()
+        });
+        let tid = gc.register_type(TypeInfo::simple(PAYLOAD));
+        fill_nursery_with_unrooted(&mut gc, tid, PAYLOAD);
+        let spilled = gc.try_alloc_with_type_no_collect(tid, PAYLOAD);
+        assert!(!gc.is_in_nursery(spilled.0));
+        assert!(gc.minor_collection_owed());
+        let mut other = MiniMarkGC::with_config(GcConfig::default());
+        assert!(!other.minor_collection_owed());
+        other.do_collect_nursery();
+        assert!(gc.minor_collection_owed());
+        gc.disable();
+
+        let _hooks = install_safepoint_test_hooks(gc);
+        super::poll_safepoint();
+        with_safepoint_test_gc(|gc| {
+            assert!(!gc.minor_collection_owed());
+            assert_eq!(gc.major_collections, 0);
+            let next = gc.try_alloc_with_type_no_collect(tid, PAYLOAD);
+            assert!(gc.is_in_nursery(next.0));
         });
     }
 

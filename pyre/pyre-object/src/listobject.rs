@@ -3633,6 +3633,41 @@ pub unsafe fn w_list_getitems(obj: PyObjectRef) -> *mut ItemsBlock {
     getitems_unroll_locked(obj, n)
 }
 
+/// `sorterclass(self.getitems(), self.length())` followed by
+/// `self.__init__(space, [])` (`W_ListObject.descr_sort`): the sorter takes
+/// over the items block and the list is left with the Empty strategy.
+///
+/// `ObjectListStrategy.getitems` returns the storage itself, so an Object
+/// list gives its own block away. Its length can be below the capacity.
+/// Null with a pending MemoryError on failure, and the list is unchanged.
+///
+/// # Safety
+/// `obj` is a live list. The caller roots the returned block before anything
+/// that can collect.
+pub unsafe fn w_list_detach_items(obj: PyObjectRef) -> *mut ItemsBlock {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let obj = crate::gc_roots::pin_root(obj);
+    // One acquisition over both halves: an item another thread stores between
+    // them would be in neither the block nor the list.
+    let _list_guard = w_list_lock(obj);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let block = if (*(obj as *const W_ListObject)).strategy == ListStrategy::Object {
+        let list = &mut *(obj as *mut W_ListObject);
+        list.set_length_relaxed(0);
+        std::mem::replace(&mut list.items, std::ptr::null_mut())
+    } else {
+        w_list_getitems(obj)
+    };
+    if block.is_null() && crate::gc_hook::gc_alloc_failed_pending() {
+        return block;
+    }
+    let block_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(block as PyObjectRef);
+    w_list_init_items(crate::gc_roots::shadow_stack_get(obj_slot), Vec::new());
+    crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock
+}
+
 /// `W_ListObject._temporarily_as_objects`: an Object list returns itself.
 /// Otherwise `getitems`, then `from_storage_and_strategy` via
 /// [`w_list_adopt_object_items`]. The donor keeps its strategy.

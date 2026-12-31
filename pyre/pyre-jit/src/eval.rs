@@ -15,7 +15,7 @@ use pyre_interpreter::PyExecutionContext;
 use pyre_interpreter::executioncontext::ActionFlagOps;
 use pyre_interpreter::pyframe::{FrameBox, PyFrame};
 use pyre_interpreter::{
-    PyError, PyResult, StepResult, decode_instruction_forward_dispatch,
+    PACKED_DISTANCE_SATURATED, PyError, PyResult, StepResult, decode_instruction_forward_dispatch,
     decode_instruction_forward_packed, decode_instruction_forward_pc, dispatch_pc_past_caches,
     execute_opcode_step,
 };
@@ -208,6 +208,10 @@ fn pyre_object_gc_set_enabled_trampoline(enabled: bool) {
 
 fn pyre_object_gc_isenabled_trampoline() -> bool {
     majit_gc::gc_isenabled()
+}
+
+fn pyre_object_gc_minor_collection_owed_trampoline() -> bool {
+    majit_gc::gc_minor_collection_owed()
 }
 
 fn pyre_object_gc_register_finalizer_trampoline(fq_index: usize, obj: pyre_object::PyObjectRef) {
@@ -6962,6 +6966,9 @@ fn install_pyre_object_hooks() {
     );
     pyre_object::gc_hook::register_gc_set_enabled_hook(pyre_object_gc_set_enabled_trampoline);
     pyre_object::gc_hook::register_gc_isenabled_hook(pyre_object_gc_isenabled_trampoline);
+    pyre_object::gc_hook::register_gc_minor_collection_owed_hook(
+        pyre_object_gc_minor_collection_owed_trampoline,
+    );
     pyre_object::gc_hook::register_gc_finalizer_hooks(
         pyre_object_gc_register_finalizer_trampoline,
         pyre_object_gc_ignore_finalizer_trampoline,
@@ -19921,16 +19928,21 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
             }
 
             // `pyopcode.py dispatch_bytecode` is `@jit.unroll_safe`; its
-            // EXTENDED_ARG loop is the two scalar projections. A fused
+            // EXTENDED_ARG loop runs once and returns one word. A fused
             // `(usize, u64)` return is two residual words and leftover-aborts
             // unique look-inside of this portal.
-            let mut opcode_pc = decode_instruction_forward_pc(code, pc);
             let packed_instruction = decode_instruction_forward_packed(code, pc);
-            if opcode_pc == usize::MAX || packed_instruction == u64::MAX {
-                return Err(pyre_interpreter::PyError::new(
-                    pyre_interpreter::PyErrorKind::BytecodeCorruption,
-                    "bytecode corruption",
-                ));
+            let distance = packed_instruction >> 40;
+            let mut opcode_pc = pc + distance as usize;
+            if distance == PACKED_DISTANCE_SATURATED {
+                // Corruption, or a prefix chain longer than the packed field.
+                opcode_pc = decode_instruction_forward_pc(code, pc);
+                if opcode_pc == usize::MAX {
+                    return Err(pyre_interpreter::PyError::new(
+                        pyre_interpreter::PyErrorKind::BytecodeCorruption,
+                        "bytecode corruption",
+                    ));
+                }
             }
             let opcode = (packed_instruction & 0xff) as u8;
             // SAFETY: the packed opcode came from a live `CodeUnit`, whose opcode

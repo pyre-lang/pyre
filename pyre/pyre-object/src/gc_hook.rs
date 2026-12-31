@@ -1022,6 +1022,35 @@ pub fn try_gc_isenabled() -> bool {
     }
 }
 
+/// Signature of the host-side owed-minor-collection query.
+pub type GcMinorCollectionOwedHookFn = fn() -> bool;
+
+majit_gc::global_hook!(static GC_MINOR_COLLECTION_OWED_HOOK: GcMinorCollectionOwedHookFn);
+
+/// Install the owed-minor-collection query.
+pub fn register_gc_minor_collection_owed_hook(hook: GcMinorCollectionOwedHookFn) {
+    GC_MINOR_COLLECTION_OWED_HOOK.set(Some(hook));
+}
+
+/// Remove the owed-minor-collection query.
+pub fn clear_gc_minor_collection_owed_hook() {
+    GC_MINOR_COLLECTION_OWED_HOOK.set(None);
+}
+
+/// Whether the collector owes the minor collection a full nursery asked for,
+/// via the installed hook. `false` when none is installed.
+///
+/// Reads a runtime-mutable fn-pointer cell, so the JIT residualizes the call
+/// (`@dont_look_inside`, the [`try_gc_isenabled`] twin). The `-> bool` return
+/// fits a single word and it cannot raise.
+#[majit_macros::dont_look_inside]
+pub fn try_gc_minor_collection_owed() -> bool {
+    match GC_MINOR_COLLECTION_OWED_HOOK.get() {
+        Some(f) => f(),
+        None => false,
+    }
+}
+
 /// RPython `gc_fq_register` hook.  The trigger is the translated
 /// FinalizerQueue handler and only schedules interpreter work.
 pub type GcFinalizerTriggerFn = majit_gc::FinalizerTriggerFn;

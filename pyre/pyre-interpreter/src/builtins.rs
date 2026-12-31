@@ -24455,14 +24455,11 @@ pub fn sort_list_in_place(
         }
     }
     unsafe {
-        // Hold the detached values in shadow-stack slots, not a bare Rust Vec,
-        // while key and comparison calls can collect.  The receiver is empty
-        // for the whole operation, so user code cannot alter this sorting
-        // slice through the visible list.
-        //
-        // `descr_sort` snapshots via `getitems()` and holds that snapshot in
-        // `sorter.list`.  Pin each getitem result before the next box, then
-        // TimSort only moves integer indices.
+        // `descr_sort` hands `self.getitems()` to the sorter and empties the
+        // receiver, so user code cannot alter this sorting slice through the
+        // visible list. `sorter.list` is one GC array under one root: a
+        // minor collection scans it once, and not again until an item is
+        // stored into it. TimSort only moves integer indices.
         let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
         // [3.15-spec] `list_sort_impl` restores `saved_ob_item`/`saved_allocated`
         // so `__sizeof__` after sort equals before. Read the 3.15 allocation
@@ -24472,27 +24469,15 @@ pub fn sort_list_in_place(
         // `self.__init__(space, [])`. Capture before clear; the green
         // `strategy_type` is `type(strategy)`.
         let strategy = pyre_object::listobject::w_list_strategy(list);
-        // Snapshot through getitem + pin, not a bare Vec: integer/float/range
-        // strategies box each element (`getitems_copy`), and a Rust Vec of
-        // those boxes is invisible to the collector.  `listsort.py` TimSort
-        // plus `descr_sort`'s `sorter.list` are GC objects; the shadow stack
-        // is the equivalent registered area, re-read after every `lt`.
         let saved_len = pyre_object::listobject::w_list_len(list);
-        let item_base = pyre_object::gc_roots::shadow_stack_len();
-        for i in 0..saved_len {
-            let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
-            let item = pyre_object::listobject::w_list_getitem(list, i as i64)
-                .unwrap_or(pyre_object::PY_NULL);
-            let _ = pyre_object::gc_roots::pin_root(item);
-        }
-        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        // `self.__init__(space, [])` leaves EmptyListStrategy.
+        // `W_ListObject.clear` keeps a non-Empty strategy ([3.15-spec]).
+        let items = pyre_object::listobject::w_list_detach_items(list);
+        if items.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
-        // `descr_sort`: `self.__init__(space, [])` → EmptyListStrategy.
-        // `W_ListObject.clear` keeps a non-Empty strategy ([3.15-spec]), so
-        // the detach is `__init__` via `w_list_init_items`, not `w_list_clear`.
-        pyre_object::listobject::w_list_init_items(list, Vec::new());
+        let items_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(items as PyObjectRef);
 
         let key_obj = pyre_object::gc_roots::shadow_stack_get(key_slot);
         let key_fn = if key_obj.is_null() {
@@ -24500,7 +24485,7 @@ pub fn sort_list_in_place(
         } else {
             Some(key_obj)
         };
-        let (order, sorted) = sort_rooted_items(item_base, saved_len, key_fn, reverse, strategy);
+        let (order, sorted) = sort_rooted_items(items_slot, saved_len, key_fn, reverse, strategy);
         let sort_error_slot = match sorted {
             Ok(()) => None,
             Err(mut error) => Some(error.pin(&_roots)),
@@ -24515,9 +24500,10 @@ pub fn sort_list_in_place(
         // discarding whatever the user stored into the receiver meanwhile.
         let restored = order
             .into_iter()
-            .map(|index| pyre_object::gc_roots::shadow_stack_get(item_base + index))
+            .map(|index| sorter_item(items_slot, index))
             .collect();
         pyre_object::listobject::w_list_init_items(list, restored);
+        sorter_release_items(items_slot);
         let list = pyre_object::gc_roots::shadow_stack_get(list_slot);
         let live = pyre_object::listobject::w_list_len(list);
         let saved = saved_allocated.max(0) as usize;
@@ -25003,16 +24989,42 @@ pub fn sortkey_portal(
     Ok(())
 }
 
-/// Sort rooted item slots and return the resulting permutation.  All object
-/// references that survive a Python call live in the shadow stack; the sort
-/// itself only moves integer indices.
+/// `sorter.list[index]`, where `items_slot` is the shadow-stack slot of the
+/// items block.
+#[inline]
+unsafe fn sorter_item(items_slot: usize, index: usize) -> PyObjectRef {
+    pyre_object::object_array::items_block_get_ref(
+        pyre_object::gc_roots::shadow_stack_get(items_slot)
+            as *mut pyre_object::object_array::ItemsBlock,
+        index,
+    )
+}
+
+/// Drop the sorter's reference to the items block rooted at `items_slot`. The
+/// collector reclaims a block of its own; a host block is freed here.
+unsafe fn sorter_release_items(items_slot: usize) {
+    let block = pyre_object::gc_roots::shadow_stack_get(items_slot);
+    // The query can wait behind a collection: the slot keeps the block until
+    // the answer is known.
+    if pyre_object::gc_hook::try_gc_owns_object(block as pyre_object::gc_hook::GCREF) {
+        return;
+    }
+    pyre_object::gc_roots::shadow_stack_set(items_slot, pyre_object::PY_NULL);
+    pyre_object::object_array::dealloc_list_items_block(
+        block as *mut pyre_object::object_array::ItemsBlock,
+    );
+}
+
+/// Sort the first `item_len` items of the block rooted at `items_slot` and
+/// return the resulting permutation.  The block stays in place across every
+/// Python call; the sort itself only moves integer indices.
 ///
 /// The permutation comes back even when a key call or a comparison raises,
 /// because `descr_sort` puts `sorter.list` back from a `finally` — an
 /// interrupted sort leaves the list holding its elements in whatever order the
 /// merge had reached, not the order it started in.
-pub(crate) fn sort_rooted_items(
-    item_base: usize,
+fn sort_rooted_items(
+    items_slot: usize,
     item_len: usize,
     key_fn: Option<PyObjectRef>,
     reverse: bool,
@@ -25020,13 +25032,11 @@ pub(crate) fn sort_rooted_items(
 ) -> (Vec<usize>, Result<(), crate::PyError>) {
     let mut order: Vec<usize> = (0..item_len).collect();
     let _key_roots = pyre_object::gc_roots::push_roots();
-    let key_base = pyre_object::gc_roots::shadow_stack_len();
-    let key_fn_slot = key_fn.map(|key| {
+    let keyed = key_fn.is_some();
+    let mut sorter_slot = items_slot;
+    if let Some(key) = key_fn {
+        let key_fn_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(key);
-        key_base
-    });
-    let mut key_base = key_base + usize::from(key_fn_slot.is_some());
-    if let Some(key_fn_slot) = key_fn_slot {
         // listobject.py `_compute_keys_for_sorting` before the reverse flip.
         // Raising key leaves the input order. `sorter.list` holds
         // `KeyContainer` after the portal returns.
@@ -25040,7 +25050,7 @@ pub(crate) fn sort_rooted_items(
             unsafe {
                 pyre_object::listobject::w_list_append(
                     pyre_object::gc_roots::shadow_stack_get(list_w_slot),
-                    pyre_object::gc_roots::shadow_stack_get(item_base + index),
+                    sorter_item(items_slot, index),
                 );
             }
         }
@@ -25051,17 +25061,16 @@ pub(crate) fn sort_rooted_items(
         ) {
             return (order, Err(err));
         }
-        key_base = pyre_object::gc_roots::shadow_stack_len();
-        for index in 0..item_len {
-            let w_keyitem = unsafe {
-                pyre_object::listobject::w_list_getitem(
-                    pyre_object::gc_roots::shadow_stack_get(list_w_slot),
-                    index as i64,
-                )
-            }
-            .unwrap_or(pyre_object::PY_NULL);
-            let _ = pyre_object::gc_roots::pin_root(w_keyitem);
+        let containers = unsafe {
+            pyre_object::listobject::w_list_detach_items(pyre_object::gc_roots::shadow_stack_get(
+                list_w_slot,
+            ))
+        };
+        if containers.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return (order, Err(crate::runtime_ops::fetch_memory_error()));
         }
+        sorter_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(containers as PyObjectRef);
     }
 
     // `descr_sort` reverses before and after a stable ascending sort for
@@ -25071,12 +25080,7 @@ pub(crate) fn sort_rooted_items(
     if reverse {
         order.reverse();
     }
-    let base = if key_fn_slot.is_some() {
-        key_base
-    } else {
-        item_base
-    };
-    let mut compare = sort_compare_for(base, item_len, key_fn_slot.is_some());
+    let mut compare = sort_compare_for(sorter_slot, item_len, keyed);
     let result = crate::listsort::sort_with(&mut order, &mut compare);
     // Second half of the reverse/ascending-sort/reverse pair `descr_sort` uses
     // for `reverse=True`, which runs on the raising
@@ -25089,28 +25093,35 @@ pub(crate) fn sort_rooted_items(
     }
     // listobject.py descr_sort finally: `sorter.list[i] = w_obj.w_item` when
     // `isinstance(w_obj, KeyContainer)`. Write unwrapped items into the
-    // snapshot in permutation order so the caller restores from `item_base`.
-    // The containers are read from `key_base`, so no write is read back.
-    if key_fn_slot.is_some() {
+    // snapshot in permutation order so the caller restores from
+    // `items_slot`. The containers are in a block of their own, so no write
+    // is read back.
+    if keyed {
         for (i, &idx) in order.iter().enumerate() {
-            let obj = pyre_object::gc_roots::shadow_stack_get(key_base + idx);
-            let w_item = unsafe {
-                if pyre_object::listobject::is_key_container(obj) {
+            unsafe {
+                let obj = sorter_item(sorter_slot, idx);
+                let w_item = if pyre_object::listobject::is_key_container(obj) {
                     pyre_object::listobject::key_container_w_item(obj)
                 } else {
                     obj
-                }
-            };
-            pyre_object::gc_roots::shadow_stack_set(item_base + i, w_item);
+                };
+                pyre_object::object_array::items_block_set_ref(
+                    pyre_object::gc_roots::shadow_stack_get(items_slot)
+                        as *mut pyre_object::object_array::ItemsBlock,
+                    i,
+                    w_item,
+                );
+            }
         }
         order = (0..item_len).collect();
+        unsafe { sorter_release_items(sorter_slot) };
     }
     (order, result)
 }
 
 /// The comparison primitive `listsort.py`'s TimSort drives, holding the
-/// shadow-stack base of the values being compared (the keys under `key=`,
-/// otherwise the items themselves).
+/// shadow-stack slot of the block being sorted (the `KeyContainer`s under
+/// `key=`, otherwise the items themselves).
 ///
 /// `descr_sort` (`listobject.py`) resolves the sorter class from the
 /// list's storage strategy, so an integer-strategy list sorts through
@@ -25122,7 +25133,7 @@ enum SortCompare {
     Float(usize),
     Str(usize),
     Generic(usize),
-    /// listobject.py `CustomKeySort` — slots hold `KeyContainer`.
+    /// listobject.py `CustomKeySort` — the block holds `KeyContainer`s.
     CustomKey(usize),
 }
 
@@ -25141,13 +25152,12 @@ fn custom_key_sort_lt(left: PyObjectRef, right: PyObjectRef) -> Result<bool, cra
 
 impl crate::listsort::SortLt<usize> for SortCompare {
     fn lt(&mut self, a: usize, b: usize) -> Result<bool, crate::PyError> {
-        let (Self::Int(base)
-        | Self::Float(base)
-        | Self::Str(base)
-        | Self::Generic(base)
-        | Self::CustomKey(base)) = *self;
-        let left = pyre_object::gc_roots::shadow_stack_get(base + a);
-        let right = pyre_object::gc_roots::shadow_stack_get(base + b);
+        let (Self::Int(slot)
+        | Self::Float(slot)
+        | Self::Str(slot)
+        | Self::Generic(slot)
+        | Self::CustomKey(slot)) = *self;
+        let (left, right) = unsafe { (sorter_item(slot, a), sorter_item(slot, b)) };
         // Each arm is what `compare_slot` reaches for that exact pair, taken
         // directly: `int_lt`'s `int_value`, `float_lt`'s unwrapped `<`, and the
         // WTF-8 byte order the str arm compares on.
@@ -25205,13 +25215,13 @@ impl crate::listsort::SortLt<usize> for SortCompare {
 /// `is_plain_int1` is -- the exact-class test alone would let a bigint into a
 /// comparator that reads a machine word.  A `key=` sort is `CustomKeySort`,
 /// generic upstream as well.
-fn sort_compare_for(base: usize, len: usize, keyed: bool) -> SortCompare {
+fn sort_compare_for(slot: usize, len: usize, keyed: bool) -> SortCompare {
     if keyed {
-        return SortCompare::CustomKey(base);
+        return SortCompare::CustomKey(slot);
     }
     let (mut all_int, mut all_float, mut all_str) = (true, true, true);
     for index in 0..len {
-        let item = pyre_object::gc_roots::shadow_stack_get(base + index);
+        let item = unsafe { sorter_item(slot, index) };
         unsafe {
             // `bool` is admitted alongside `int` because it cannot be
             // subclassed, so it can never carry an overriding `__lt__`, and
@@ -25230,17 +25240,17 @@ fn sort_compare_for(base: usize, len: usize, keyed: bool) -> SortCompare {
             all_str &= pyre_object::is_exact_type(item, &pyre_object::STR_TYPE);
         }
         if !(all_int || all_float || all_str) {
-            return SortCompare::Generic(base);
+            return SortCompare::Generic(slot);
         }
     }
     if all_int {
-        SortCompare::Int(base)
+        SortCompare::Int(slot)
     } else if all_float {
-        SortCompare::Float(base)
+        SortCompare::Float(slot)
     } else if all_str {
-        SortCompare::Str(base)
+        SortCompare::Str(slot)
     } else {
-        SortCompare::Generic(base)
+        SortCompare::Generic(slot)
     }
 }
 

@@ -465,9 +465,16 @@ pub fn decode_instruction_forward_pc(code: &CodeObject, pc: usize) -> usize {
     }
 }
 
+/// The distance [`decode_instruction_forward_packed`] answers when the distance
+/// does not fit its field, and for corruption.
+pub const PACKED_DISTANCE_SATURATED: u64 = u64::MAX >> 40;
+
 /// Scalar opcode/oparg half of [`decode_instruction_forward`] for JIT dispatch.
-/// `u64::MAX` is the corruption sentinel; valid results use bits 0..8 for the
-/// opcode and bits 8..40 for the accumulated oparg.
+/// Bits 0..8 are the opcode, bits 8..40 the accumulated oparg and the bits from
+/// 40 the distance from `pc` to the opcode, the prefix units in between.
+/// `u64::MAX` is the corruption sentinel. A caller that reads
+/// [`PACKED_DISTANCE_SATURATED`] asks [`decode_instruction_forward_pc`], which
+/// tells corruption from a prefix chain longer than the field.
 #[inline]
 #[majit_macros::unroll_safe]
 pub fn decode_instruction_forward_packed(code: &CodeObject, pc: usize) -> u64 {
@@ -501,7 +508,11 @@ pub fn decode_instruction_forward_packed(code: &CodeObject, pc: usize) -> u64 {
         {
             return u64::MAX;
         }
-        return u64::from(word & 0xff) | (u64::from(op_arg) << 8);
+        let mut distance = (opcode_pc - pc) as u64;
+        if distance > PACKED_DISTANCE_SATURATED {
+            distance = PACKED_DISTANCE_SATURATED;
+        }
+        return u64::from(word & 0xff) | (u64::from(op_arg) << 8) | (distance << 40);
     }
 }
 
@@ -4310,9 +4321,9 @@ pub fn skip_caches(instructions: &[CodeUnit], mut pos: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_instruction_at, decode_instruction_for_dispatch, decode_instruction_forward,
-        decode_instruction_forward_dispatch, decode_instruction_forward_packed,
-        decode_instruction_forward_pc, dispatch_pc_past_caches,
+        PACKED_DISTANCE_SATURATED, decode_instruction_at, decode_instruction_for_dispatch,
+        decode_instruction_forward, decode_instruction_forward_dispatch,
+        decode_instruction_forward_packed, decode_instruction_forward_pc, dispatch_pc_past_caches,
     };
     use crate::CodeObject;
     use crate::bytecode::{CodeUnit, CodeUnits, Instruction, OpArgByte};
@@ -4548,10 +4559,41 @@ mod tests {
         assert_eq!(decode_instruction_forward_pc(&code, 0), 2);
         assert_eq!(decode_instruction_forward_pc(&code, 2), 2);
         let expected = u64::from(u8::from(Instruction::Reserved)) | (0x01_02_03u64 << 8);
-        assert_eq!(decode_instruction_forward_packed(&code, 0), expected);
+        assert_eq!(
+            decode_instruction_forward_packed(&code, 0),
+            expected | (2 << 40)
+        );
         assert_eq!(decode_instruction_forward_packed(&code, 2), expected);
         assert_eq!(decode_instruction_forward_dispatch(&code, 0), (2, expected));
         assert_eq!(decode_instruction_forward_dispatch(&code, 2), (2, expected));
+    }
+
+    #[test]
+    fn packed_decode_saturates_the_distance_of_a_long_prefix_chain() {
+        let mut code = compile_exec("x = 1").expect("compile failed");
+        let prefixes = PACKED_DISTANCE_SATURATED as usize + 1;
+        let mut units = vec![CodeUnit::new(Instruction::ExtendedArg, OpArgByte::new(0)); prefixes];
+        units.push(CodeUnit::new(Instruction::Reserved, OpArgByte::new(0x03)));
+        code.instructions = CodeUnits::from(units);
+        let expected = u64::from(u8::from(Instruction::Reserved)) | (0x03 << 8);
+        assert_eq!(
+            decode_instruction_forward_packed(&code, 0),
+            expected | (PACKED_DISTANCE_SATURATED << 40)
+        );
+        assert_eq!(decode_instruction_forward_pc(&code, 0), prefixes);
+        // Two units further on, the distance fits its field again.
+        assert_eq!(
+            decode_instruction_forward_packed(&code, 2),
+            expected | ((prefixes as u64 - 2) << 40)
+        );
+
+        // A chain without an opcode is corruption, and both answers say so.
+        code.instructions =
+            CodeUnits::from([CodeUnit::new(Instruction::ExtendedArg, OpArgByte::new(0))]);
+        let corrupt = decode_instruction_forward_packed(&code, 0);
+        assert_eq!(corrupt, u64::MAX);
+        assert_eq!(corrupt >> 40, PACKED_DISTANCE_SATURATED);
+        assert_eq!(decode_instruction_forward_pc(&code, 0), usize::MAX);
     }
 
     #[test]

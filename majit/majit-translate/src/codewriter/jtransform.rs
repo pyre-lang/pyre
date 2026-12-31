@@ -20411,9 +20411,9 @@ impl<'a> Transformer<'a> {
     /// `alias_result` is the Call result of `rlib/jit.py record_exact_value`
     /// (`majit_rlib::jit::record_exact_value`). `Entry.specialize_call` is
     /// `hop.gendirectcall(ll_record_exact_value, v_inst, v_const_inst)` and
-    /// that helper returns `ll_const_value`; this tree has no
-    /// `ll_record_exact_value`, so this arm is that specialize_call. The
-    /// helper body is `ll_assert` (`debug_assert`, dropped:
+    /// that helper returns `ll_const_value`. A graph the front end lowers
+    /// still names the high-level call, so this arm is the specialize_call
+    /// with the helper inlined. The helper body is `ll_assert` (`debug_assert`, dropped:
     /// `rewrite_op_debug_assert` returns []), the void llop, and
     /// `return ll_const_value` (`rewrite_op_same_as` aliases the Call
     /// result to the const operand).

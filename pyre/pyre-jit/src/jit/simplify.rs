@@ -29,8 +29,9 @@
 //! operand referencing a block whose `Label` is never emitted.  The only graph
 //! shapes that produce it are a dead/trivial forwarder or a dead constant-switch
 //! arm reaching flatten.  The walker-safe subset wired in
-//! `codewriter.rs` (`eliminate_empty_blocks` + `constfold_exitswitch` +
-//! `remove_trivial_links`, in `all_passes` relative order) removes exactly
+//! `codewriter.rs` (`transform_dead_op_vars` + `eliminate_empty_blocks` +
+//! `constfold_exitswitch` + `remove_trivial_links`, in `all_passes` relative
+//! order) removes exactly
 //! those: `eliminate_empty_blocks` collapses dead forwarders — and the
 //! port-boundary guard fails loud if a reachable link still targets a `dead`
 //! block; `remove_trivial_links` merges single-entry/single-exit chains; and
@@ -38,7 +39,7 @@
 //! references it (a still-reachable arm target keeps its `Label`).
 //!
 //! The `all_passes` entries left unwired do **not** affect label structure:
-//! `transform_dead_op_vars` / `remove_identical_vars_ssa` / `ssa_to_ssi` only
+//! `remove_identical_vars_ssa` / `ssa_to_ssi` only
 //! rename or dedup variables; `coalesce_bool` / `transform_ovfcheck` /
 //! `transform_xxxitem` are op-level rewrites; and `simplify_exceptions` /
 //! `remove_dead_exceptions` / `remove_assertion_errors` are documented no-ops
@@ -47,6 +48,8 @@
 //! live failure mode — empirically unreached at check.py 41/41 both backends.
 
 use std::collections::{HashMap, HashSet};
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use majit_jitcode::tool::algo::unionfind::{UnionFind, UnionFindInfo};
 
@@ -761,13 +764,10 @@ fn can_remove_opname(op: &str) -> bool {
 /// are never used.  pyre-jit's codewriter always runs the single-graph,
 /// `translator=None` path, so the upstream `direct_call` / `simple_call`
 /// side-effect-analysis branches (`simplify.py:489-506`, gated on
-/// `translator is not None`) are not reached and are omitted.  At the
-/// post-walk / pre-regalloc point the walker's `block.operations` are empty, so
-/// the op-removal half is a no-op today; the link-arg / inputarg pruning half is
-/// active and feeds a tighter graph to regalloc's coalescing.
+/// `translator is not None`) are not reached and are omitted.
 pub fn transform_dead_op_vars(graph: &FunctionGraph) {
     let blocks = graph.iterblocks();
-    let set_of_blocks: HashSet<BlockRef> = blocks.iter().cloned().collect();
+    let set_of_blocks: FxHashSet<BlockRef> = blocks.iter().cloned().collect();
     let startblock = graph.startblock.clone();
 
     // `op.opname in CanRemove and op is not block.raising_op`.  `raising_op` is
@@ -784,8 +784,9 @@ pub fn transform_dead_op_vars(graph: &FunctionGraph) {
         idx + 1 != b.operations.len()
     };
 
-    let mut read_vars: HashSet<Variable> = HashSet::new();
-    let mut dependencies: HashMap<Variable, HashSet<Variable>> = HashMap::new();
+    let mut read_vars: FxHashSet<Variable> = FxHashSet::default();
+    // `defaultdict(set)`.
+    let mut dependencies: FxHashMap<Variable, FxHashSet<Variable>> = FxHashMap::default();
 
     // Pass 1: compute read_vars + dependencies.
     for block in &blocks {
@@ -819,8 +820,8 @@ pub fn transform_dead_op_vars(graph: &FunctionGraph) {
                     continue;
                 };
                 let in_set = set_of_blocks.contains(target);
-                let target_inputargs = target.borrow().inputargs.clone();
-                for (arg_opt, tgt) in link_b.args.iter().zip(target_inputargs.iter()) {
+                let target_b = target.borrow();
+                for (arg_opt, tgt) in link_b.args.iter().zip(target_b.inputargs.iter()) {
                     let Some(arg) = arg_opt else { continue };
                     if !in_set {
                         if let FlowValue::Variable(av) = arg {
@@ -856,8 +857,8 @@ pub fn transform_dead_op_vars(graph: &FunctionGraph) {
     // `flow_read_var_backward(set(read_vars))`.
     let mut pending: Vec<Variable> = read_vars.iter().copied().collect();
     while let Some(var) = pending.pop() {
-        if let Some(deps) = dependencies.get(&var).cloned() {
-            for prev in deps {
+        if let Some(deps) = dependencies.get(&var) {
+            for &prev in deps {
                 if read_vars.insert(prev) {
                     pending.push(prev);
                 }
