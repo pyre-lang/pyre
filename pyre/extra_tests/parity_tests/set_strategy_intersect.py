@@ -170,4 +170,16 @@ for _ in range(2000):
     total += len(a_bytes & b_bytes)
     total += len(a_bytes & a_str)
 assert total == 2000 * 4
+
+
+# 9. In-place `&=` dispatches directly through `intersect_update`, without
+# invoking a subclass `__len__` override.
+class BoomLen(set):
+    def __len__(self):
+        raise RuntimeError("__len__ called")
+
+
+boom = BoomLen({1, 2, 3})
+boom &= {2, 3, 4}
+assert 2 in boom and 3 in boom and 1 not in boom and 4 not in boom
 print("OK")

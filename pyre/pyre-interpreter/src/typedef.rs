@@ -34720,7 +34720,7 @@ fn set_op_xor(
     if set_op_requires_set(args) {
         return Ok(pyre_object::w_not_implemented());
     }
-    set_method_symmetric_difference(args)
+    set_symmetric_difference(args[0], args[1])
 }
 
 /// `setobject.py W_BaseSetObject.descr_union` — the result starts as a copy
@@ -35023,6 +35023,24 @@ pub fn set_method_difference(
     Ok(pyre_object::gc_roots::shadow_stack_get(result_slot))
 }
 
+/// `setobject.py W_BaseSetObject.symmetric_difference` — dispatches on the set strategy.
+pub fn set_symmetric_difference(
+    w_set: pyre_object::PyObjectRef,
+    w_other: pyre_object::PyObjectRef,
+) -> Result<pyre_object::PyObjectRef, crate::PyError> {
+    unsafe { pyre_object::w_set_symmetric_difference(w_set, w_other) }
+        .map_err(crate::baseobjspace::map_set_update_error)
+}
+
+/// `setobject.py W_BaseSetObject.symmetric_difference_update` — dispatches on the set strategy.
+fn set_symmetric_difference_update(
+    w_set: pyre_object::PyObjectRef,
+    w_other: pyre_object::PyObjectRef,
+) -> Result<(), crate::PyError> {
+    unsafe { pyre_object::w_set_symmetric_difference_update(w_set, w_other) }
+        .map_err(crate::baseobjspace::map_set_update_error)
+}
+
 pub(crate) fn set_method_symmetric_difference(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, crate::PyError> {
@@ -35032,48 +35050,22 @@ pub(crate) fn set_method_symmetric_difference(
         "set.symmetric_difference"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
-    // `setobject.py symmetric_difference` wraps the computed storage
-    // in a set of self's class.  Each set below is freshly minted with no
-    // referrer and outlives a further allocation, so each takes the
-    // lifetime pin the intersection path takes; the bodies relocate, so
-    // later uses reload the slot.
-    // The receiver needs the pin too, not just the minted sets: unlike
-    // `set_method_union` and `set_method_difference`, which copy it before any
-    // Python runs, this one drains the operand first and only then walks the
-    // receiver — and `COMPARE_OP` popped it off the value stack.
-    // Both go on the stack as one slice: a `pin_root` per value ends each
-    // publication in a forwarding query, itself a safepoint, so the operand
-    // would be published at its pre-query address.  The operand is also the
-    // movable one — any iterable, a list included — so the conversion reads it
-    // off its slot.
     let _roots = pyre_object::gc_roots::push_roots();
     let receiver_slot = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
-    let w_other_as_set =
-        set_operand_as_set(pyre_object::gc_roots::shadow_stack_get(receiver_slot + 1))?;
+    let w_other = pyre_object::gc_roots::shadow_stack_get(receiver_slot + 1);
+    if unsafe { pyre_object::is_set_or_frozenset(w_other) } {
+        return set_symmetric_difference(
+            pyre_object::gc_roots::shadow_stack_get(receiver_slot),
+            w_other,
+        );
+    }
+    let w_other_as_set = set_operand_as_set(w_other)?;
     let other_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_other_as_set);
-    let w_new = set_symmetric_difference_storage(
+    set_symmetric_difference(
         pyre_object::gc_roots::shadow_stack_get(receiver_slot),
         pyre_object::gc_roots::shadow_stack_get(other_slot),
-    )?;
-    let new_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_new);
-    unsafe {
-        if pyre_object::is_frozenset(pyre_object::gc_roots::shadow_stack_get(receiver_slot)) {
-            let w_frozenset = pyre_object::w_frozenset_new();
-            let frozenset_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_frozenset);
-            pyre_object::w_set_copy_storage_from(
-                pyre_object::gc_roots::shadow_stack_get(frozenset_slot),
-                pyre_object::gc_roots::shadow_stack_get(new_slot),
-            );
-            if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            return Ok(pyre_object::gc_roots::shadow_stack_get(frozenset_slot));
-        }
-    }
-    Ok(pyre_object::gc_roots::shadow_stack_get(new_slot))
+    )
 }
 
 /// Set rich comparisons accept only another set/frozenset.  The named
@@ -35299,24 +35291,17 @@ fn set_method_symmetric_difference_update(
     crate::type_methods::arity_exact(args, "symmetric_difference_update", 1)?;
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(args);
-    let w_other_as_set = set_operand_as_set(pyre_object::gc_roots::shadow_stack_get(base + 1))?;
-    let other_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_other_as_set);
-    let w_new = set_symmetric_difference_storage(
-        pyre_object::gc_roots::shadow_stack_get(base),
-        pyre_object::gc_roots::shadow_stack_get(other_slot),
-    )?;
-    let new_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_new);
-    // `setobject.py` — the computed storage replaces self's.
-    unsafe {
-        pyre_object::w_set_copy_storage_from(
+    let w_other = pyre_object::gc_roots::shadow_stack_get(base + 1);
+    if unsafe { pyre_object::is_set_or_frozenset(w_other) } {
+        set_symmetric_difference_update(pyre_object::gc_roots::shadow_stack_get(base), w_other)?;
+    } else {
+        let w_other_as_set = set_operand_as_set(w_other)?;
+        let other_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_other_as_set);
+        set_symmetric_difference_update(
             pyre_object::gc_roots::shadow_stack_get(base),
-            pyre_object::gc_roots::shadow_stack_get(new_slot),
-        )
-    };
-    if pyre_object::gc_hook::gc_alloc_failed_pending() {
-        return Err(crate::runtime_ops::fetch_memory_error());
+            pyre_object::gc_roots::shadow_stack_get(other_slot),
+        )?;
     }
     Ok(pyre_object::w_none())
 }
@@ -35332,96 +35317,6 @@ fn set_setitem_with_hash_result(rc: i64) -> Result<(), crate::PyError> {
         )),
         -3 => Err(crate::runtime_ops::fetch_memory_error()),
         _ => Err(crate::baseobjspace::take_pending_hash_error()),
-    }
-}
-
-/// One `iterkeys_with_hash` pass of
-/// `ObjectSetStrategy._symmetric_difference_unwrapped`: keys of `walk` that
-/// `contains_with_hash` misses in `probe` are placed in `d_new`.
-pub fn symmetric_difference_one_side(
-    walk_slot: usize,
-    probe_slot: usize,
-    d_new_slot: usize,
-) -> Result<(), crate::PyError> {
-    unsafe {
-        let mut index = 0usize;
-        loop {
-            let roots = pyre_object::gc_roots::push_roots();
-            let base = roots.base();
-            let _ = roots.pin_root(pyre_object::gc_roots::shadow_stack_get(walk_slot));
-            if index >= pyre_object::w_set_num_ever_used_items(roots.get(base)) {
-                break;
-            }
-            let key = pyre_object::w_set_iterkey_at(roots.get(base), index);
-            if !key.is_null() {
-                let _ = roots.pin_root(key);
-                let keyhash = pyre_object::w_set_iterkey_hash_at(roots.get(base), index);
-                let probe = pyre_object::gc_roots::shadow_stack_get(probe_slot);
-                let present =
-                    pyre_object::w_set_contains_with_hash(probe, roots.get(base + 1), keyhash);
-                if present < 0 {
-                    return Err(crate::baseobjspace::take_pending_hash_error());
-                }
-                if present == 0 {
-                    let key = pyre_object::w_set_iterkey_at(roots.get(base), index);
-                    if key.is_null() {
-                        break;
-                    }
-                    let _ = roots.pin_root(key);
-                    let keyhash = pyre_object::w_set_iterkey_hash_at(roots.get(base), index);
-                    let d_new = pyre_object::gc_roots::shadow_stack_get(d_new_slot);
-                    set_setitem_with_hash_result(pyre_object::w_set_setitem_with_hash(
-                        d_new,
-                        roots.get(base + 2),
-                        keyhash,
-                    ))?;
-                }
-            }
-            index += 1;
-        }
-        Ok(())
-    }
-}
-
-/// The elements on exactly one of the two sides, as a set.
-///
-/// `setobject.py _symmetric_difference_unwrapped` — each side is
-/// walked as `(key, keyhash)` pairs and probed against the other with
-/// `contains_with_hash`, and what survives is placed under the digest it
-/// already carries. Membership is decided by the table, so an element only
-/// counts as present when it lands in the same bucket and compares equal; a
-/// bare `eq_w` scan over the elements would instead call two objects the same
-/// element on `__eq__` alone, and place them where their hashes never meet.
-///
-/// Walked as `iterkeys_with_hash` (`setobject.py`
-/// `ObjectSetStrategy._symmetric_difference_unwrapped`): each live slot yields
-/// a key and the digest it was stored under, `contains_with_hash` probes the
-/// other side, and a miss is placed with `setitem_with_hash`. Those three are
-/// residual leaves, so this loop stays traced and only the per-key table
-/// operations cross a residual boundary. The two operands and `d_new` are only
-/// reachable from this frame's Rust locals; a probe `eq_w` that triggers a
-/// collection would sweep an unrooted body and relocate a rooted one, so each
-/// is pinned and reloaded. Each key is re-read from the table the collector
-/// rewrites rather
-/// than carried across the `eq_w` a bucket probe can run.
-fn set_symmetric_difference_storage(
-    w_set: pyre_object::PyObjectRef,
-    w_other: pyre_object::PyObjectRef,
-) -> Result<pyre_object::PyObjectRef, crate::PyError> {
-    unsafe {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let set_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_set);
-        let other_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_other);
-        let d_new_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_set_new());
-        // Two passes, the order in `_symmetric_difference_unwrapped`: the
-        // other side first, then this side. A pair array would be a
-        // classdef-less instance whose `__pos_1` getattr phase A cannot lower.
-        symmetric_difference_one_side(other_slot, set_slot, d_new_slot)?;
-        symmetric_difference_one_side(set_slot, other_slot, d_new_slot)?;
-        Ok(pyre_object::gc_roots::shadow_stack_get(d_new_slot))
     }
 }
 
@@ -35451,6 +35346,9 @@ fn set_op_inplace_sub(
     }
     set_inplace_self(args, set_method_difference_update)
 }
+/// `setobject.py W_SetObject.descr_inplace_and` — calls `intersect_update`
+/// directly instead of routing through the public `intersection_update`
+/// method so a subclass `__len__` override is not invoked.
 fn set_op_inplace_and(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, crate::PyError> {
@@ -35458,7 +35356,13 @@ fn set_op_inplace_and(
     if set_op_requires_set(args) {
         return Ok(pyre_object::w_not_implemented());
     }
-    set_inplace_self(args, set_method_intersection_update)
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
+    set_intersect_update(
+        pyre_object::gc_roots::shadow_stack_get(base),
+        pyre_object::gc_roots::shadow_stack_get(base + 1),
+    )?;
+    Ok(pyre_object::gc_roots::shadow_stack_get(base))
 }
 fn set_op_inplace_or(
     args: &[pyre_object::PyObjectRef],
