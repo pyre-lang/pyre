@@ -8407,6 +8407,8 @@ struct MatchSignatureTail {
 fn record_match_signature_raise<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: &DecodedOp,
+    dst: usize,
+    dst_bank: char,
     func_box: OpRef,
     func: pyre_object::PyObjectRef,
     exc: OpRef,
@@ -8418,6 +8420,8 @@ fn record_match_signature_raise<Sym: WalkSym>(
     match residual_call::record_operator_tail_except_residual(
         ctx,
         op,
+        dst,
+        dst_bank,
         crate::operator_continuation::OperatorTail::FuncRun,
         func_box,
         exc,
@@ -10030,6 +10034,8 @@ fn finish_match_signature_after_walk<Sym: WalkSym>(
                 return record_match_signature_raise(
                     ctx,
                     op,
+                    dst,
+                    dst_bank,
                     func_box,
                     refs.resolved_callable,
                     exc,
