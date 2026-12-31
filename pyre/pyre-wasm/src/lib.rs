@@ -62,6 +62,18 @@ mod custom_getrandom {
     }
 }
 
+#[cfg(any(test, all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+mod small_blocks;
+
+#[cfg(all(
+    target_arch = "wasm32",
+    not(target_feature = "atomics"),
+    not(feature = "heap-prof")
+))]
+#[global_allocator]
+static ALLOCATOR: small_blocks::SmallBlocks<std::alloc::System> =
+    small_blocks::SmallBlocks::new(std::alloc::System);
+
 #[cfg(any(feature = "web-base", feature = "wasm-host-base"))]
 use pyre_interpreter::*;
 
