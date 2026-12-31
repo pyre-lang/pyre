@@ -19834,20 +19834,9 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
     pyre_interpreter::executioncontext::execution_context_cache_root_stack_slot(marker_ec);
 
     'dispatch: loop {
-        // Frame may move at a collection point. Collection now happens inside
-        // `action_dispatcher` (ticker wrap / fired breaker). Reload once per
-        // merge point so `pc` is the live frame. `PyFrame.dispatch` does not
-        // resolve the root stack here; the cell already holds it.
-        let raw_slot = pyre_interpreter::cached_root_raw(marker_ec);
-        f = if raw_slot == 0 {
-            gc_roots::reload_top_root(f as *mut PyFrame as pyre_object::PyObjectRef) as *mut PyFrame
-        } else {
-            // SAFETY: `raw_slot` is the word `cache_root_stack_slot` stored for this thread.
-            reload_loop_frame!(f, unsafe {
-                majit_gc::shadow_stack::slot_from_cached(raw_slot)
-            })
-        };
-
+        // Reload the forwarded frame without carrying a shadow-stack slot
+        // through the merge point (shadowstack.py pop_roots).
+        f = gc_roots::reload_top_root(f as pyre_object::PyObjectRef) as *mut PyFrame;
         let pc = unsafe { &*f }.next_instr();
         // `pyopcode.py` `dispatch_bytecode` polls the ticker once, in the
         // non-jitted arm, via `actionflag.decrement_ticker`. That arm is the
@@ -19870,11 +19859,10 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
         let frame = unsafe { &mut *f };
         pypyjitdriver.jit_merge_point(pc, marker_profiled, marker_pycode, frame, marker_ec);
         // `gc_enter_roots_frame` resolves the root stack once per function.
-        // Bound here, after the marker, so the pointer is not live across
-        // `split_before_jit_merge_point`. Reloads earlier in this iteration
-        // spell `reload_top_root` / `reload_top_root_at` so the slot dies
-        // before the marker.
-        let root_slot = if marker_ec.is_null() {
+        // shadowstack.py gc_enter_roots_frame runs after make_jitcodes.
+        // shadow_stack_erase erases the slot handle and reloads together.
+        // Keep the native slot cache lookup out of the generated portal.
+        let root_slot = if majit_rlib::jit::we_are_jitted() || marker_ec.is_null() {
             majit_gc::shadow_stack::shadow_stack_slot()
         } else {
             // SAFETY: the word is `root_stack_slot` as `cache_root_stack_slot` stored for this thread.
@@ -19914,8 +19902,13 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
         // `pyopcode.py` `PyFrame.dispatch_bytecode`: inner `while True:`
         // that runs opcode after opcode. Returns to the outer merge loop
         // only on jumps, exceptions, and `if jit.we_are_jitted(): return`.
+        // `next_instr` starts as the green the marker declared
+        // (`self.handle_bytecode(co_code, next_instr, ec)`): the marker's
+        // `int_guard_value` makes it a constant, and the fetch and decode of
+        // the opcode fold. A read of `last_instr` here is not that constant.
+        let mut fallthrough_pc = pc;
         loop {
-            let pc = dispatch_pc_past_caches(code, unsafe { &*f }.next_instr());
+            let pc = dispatch_pc_past_caches(code, fallthrough_pc);
             let frame = unsafe { &mut *f };
 
             // Bounds net for a frame resumed past its last instruction. Upstream
@@ -19953,7 +19946,6 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
 
             // ── handle_bytecode (RPython interp_jit.py PyFrame.dispatch) ──
             // interp_jit.py — `self.last_instr` on the merge-point red.
-            frame.last_instr = pc as isize;
             frame.set_last_instr_from_next_instr(opcode_pc + 1);
             // pyopcode.py dispatch_bytecode parity: fire
             // `ec.bytecode_trace(self)` each opcode while warming up,
@@ -20001,75 +19993,68 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
             // it true, so the candidate walk records `bytecode_only_trace`.
             // `emit_dispatch_bytecode_jitted_trace_arm` emits the same arm into
             // the per-CodeObject JitCode.
-            let tracer_result: Option<Result<(), pyre_interpreter::PyError>> =
-                if majit_rlib::jit::we_are_jitted() {
-                    if !ec_ptr.is_null() && !unsafe { &*f }.get_w_f_trace().is_null() {
-                        Some(unsafe { (*ec_ptr).bytecode_only_trace(f) }.map(|_| ()))
-                    } else {
-                        None
-                    }
-                } else if !ec_ptr.is_null() {
-                    let needs_trace = unsafe { !(*ec_ptr).w_tracefunc().is_null() };
-                    // A fired breaker stores `-1` into the action ticker
-                    // (`fire_action_ticker`), so the no-tracer arm's
-                    // `decrement_ticker < 0` runs `action_dispatcher`.
-                    if needs_trace {
-                        Some(
-                            unsafe {
-                                (*ec_ptr).bytecode_trace(
-                                    f,
-                                    pyre_interpreter::executioncontext::TICK_COUNTER_STEP,
-                                )
-                            }
-                            .map(|_| ()),
-                        )
-                    } else {
-                        // executioncontext.py ExecutionContext.bytecode_trace — `actionflag.
-                        // decrement_ticker(decr_by)` runs every bytecode, and
-                        // `action_dispatcher` runs once it goes negative.
-                        // bytecode_trace bundles both when a tracer is set; the
-                        // no-tracer fast path inlines them.  The OS signal
-                        // handler forces the ticker to -1 (signalstate::
-                        // signal_pushback), so this is where Ctrl-C is delivered
-                        // during JIT warm-up.  The negative branch is rarely
-                        // taken — the fast path stays a load + not-taken compare.
-                        let ticker = unsafe {
-                            (*ec_ptr).actionflag.decrement_ticker(
-                                pyre_interpreter::executioncontext::TICK_COUNTER_STEP as isize,
-                            )
-                        };
-                        if ticker < 0 {
-                            if let Err(mut err) = unsafe { (*ec_ptr).perform_actions(f) } {
-                                // perform_actions may allocate → re-seed before reading
-                                // the frame. Deliver the action's exception (e.g. a
-                                // signal handler's KeyboardInterrupt) as if raised at
-                                // the current opcode so the frame's try/except can catch
-                                // it. `frame.last_instr` was set to `pc` above, so
-                                // `handle_exception` finds the covering handler.
-                                f = reload_loop_frame!(f, root_slot);
-                                let mut next_instr = unsafe { &*f }.next_instr();
-                                if portal_handle_operation_error!(
-                                    f, root_slot, marker_ec, err, next_instr
-                                ) {
-                                    // handle_exception may allocate; re-seed before the
-                                    // final frame write.
-                                    f = reload_loop_frame!(f, root_slot);
-                                    unsafe { &mut *f }.set_last_instr_from_next_instr(next_instr);
-                                    continue 'dispatch;
-                                }
-                                return Err(err);
-                            }
-                            // `perform_actions` collects. The success path falls
-                            // through into the opcode, so re-read the frame here.
-                            // A positive ticker did not run the dispatcher.
-                            f = reload_loop_frame!(f, root_slot);
-                        }
-                        None
-                    }
-                } else {
-                    None
+            // pyopcode.py dispatch_bytecode only carries a trace result
+            // when a hook ran. Keep the no-hook path free of a result box.
+            let jitted = majit_rlib::jit::we_are_jitted();
+            let trace = if ec_ptr.is_null() {
+                false
+            } else if jitted {
+                !unsafe { &*f }.get_w_f_trace().is_null()
+            } else {
+                unsafe { !(*ec_ptr).w_tracefunc().is_null() }
+            };
+            if !jitted && !ec_ptr.is_null() && !trace {
+                // executioncontext.py ExecutionContext.bytecode_trace — `actionflag.
+                // decrement_ticker(decr_by)` runs every bytecode, and
+                // `action_dispatcher` runs once it goes negative.
+                // bytecode_trace bundles both when a tracer is set; the
+                // no-tracer fast path inlines them.  The OS signal
+                // handler forces the ticker to -1 (signalstate::
+                // signal_pushback), so this is where Ctrl-C is delivered
+                // during JIT warm-up.  The negative branch is rarely
+                // taken — the fast path stays a load + not-taken compare.
+                let ticker = unsafe {
+                    (*ec_ptr).actionflag.decrement_ticker(
+                        pyre_interpreter::executioncontext::TICK_COUNTER_STEP as isize,
+                    )
                 };
-            if let Some(result) = tracer_result {
+                if ticker < 0 {
+                    if let Err(mut err) = unsafe { (*ec_ptr).perform_actions(f) } {
+                        // perform_actions may allocate → re-seed before reading
+                        // the frame. Deliver the action's exception (e.g. a
+                        // signal handler's KeyboardInterrupt) as if raised at
+                        // the current opcode so the frame's try/except can catch
+                        // it. `frame.last_instr` was set to `pc` above, so
+                        // `handle_exception` finds the covering handler.
+                        f = reload_loop_frame!(f, root_slot);
+                        let mut next_instr = unsafe { &*f }.next_instr();
+                        if portal_handle_operation_error!(f, root_slot, marker_ec, err, next_instr)
+                        {
+                            // handle_exception may allocate; re-seed before the
+                            // final frame write.
+                            f = reload_loop_frame!(f, root_slot);
+                            unsafe { &mut *f }.set_last_instr_from_next_instr(next_instr);
+                            continue 'dispatch;
+                        }
+                        return Err(err);
+                    }
+                    // `perform_actions` collects. The success path falls
+                    // through into the opcode, so re-read the frame here.
+                    // A positive ticker did not run the dispatcher.
+                    f = reload_loop_frame!(f, root_slot);
+                }
+            }
+            if trace {
+                let result = if jitted {
+                    unsafe { (*ec_ptr).bytecode_only_trace(f) }.map(|_| ())
+                } else {
+                    unsafe {
+                        (*ec_ptr).bytecode_trace(
+                            f,
+                            pyre_interpreter::executioncontext::TICK_COUNTER_STEP,
+                        )
+                    }
+                };
                 if let Err(mut err) = result {
                     // `handle_bytecode` catches exceptions raised by
                     // bytecode_trace at this opcode.  In particular, an
@@ -20108,14 +20093,13 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
                     instruction =
                         unsafe { std::mem::transmute::<u8, pyre_interpreter::Instruction>(opcode) };
                     op_arg = pyre_interpreter::oparg_from_u32((new_packed >> 8) as u32);
-                    unsafe { &mut *f }.last_instr = jump_target as isize;
                     unsafe { &mut *f }.set_last_instr_from_next_instr(opcode_pc + 1);
                 }
             }
             // No hook ran on the common path, so `f` is still the pointer
             // re-read at the top of this iteration (`dispatch_bytecode`
             // keeps `next_instr` in a local the same way).
-            let mut next_instr = unsafe { &*f }.next_instr();
+            let mut next_instr = opcode_pc + 1;
             let step_result =
                 execute_opcode_step(unsafe { &mut *f }, code, instruction, op_arg, next_instr);
             // `execute_opcode_step` is a collecting call (`framework.py`
@@ -20145,6 +20129,7 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
                     if majit_rlib::jit::we_are_jitted() {
                         continue 'dispatch;
                     }
+                    fallthrough_pc = unsafe { &*f }.next_instr();
                 }
                 Ok(StepResult::CloseLoop { loop_header_pc, .. }) => {
                     // execute_opcode_step (above) is a collection point and this arm

@@ -5568,8 +5568,6 @@ fn is_tp_new_wrapper(ml: *mut super::methodobject::CPyMethodDef) -> bool {
 /// The type whose `tp_new` the `__new__` entry `w_func` calls, null for any
 /// other object. Elidable: `stamp_objclass` writes it once, before the type is
 /// published.
-#[inline(never)]
-#[majit_macros::elidable]
 pub(crate) fn tp_new_wrapper_self(w_func: PyObjectRef) -> PyObjectRef {
     match super::methodobject::W_PyCFunctionObject::from_obj(w_func) {
         Some(function) if is_tp_new_wrapper(function.ml) => function.w_self,
