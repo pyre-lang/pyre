@@ -9,3 +9,8 @@ description = "Shared native Wasmtime execution host for majit wasm traces"
 [dependencies]
 wasmtime = { workspace = true }
 majit-backend-wasm = { version = "0.0.2", path = "../majit-backend-wasm", default-features = false }
+wasmparser = "0.261"
+wasm-encoder = { version = "0.261", features = ["wasmparser"] }
+
+[dev-dependencies]
+wat = "1"

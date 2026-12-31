@@ -4,6 +4,9 @@
 //! and call boundary. Wasmtime module/table operations are target-specific;
 //! interpreters own their imports, I/O and diagnostics, not this ABI.
 
+mod template;
+pub use template::TraceCompiler;
+
 use std::collections::BTreeSet;
 
 pub use majit_backend_wasm::codegen::{
@@ -68,6 +71,16 @@ pub fn instantiate<T: HostState + 'static>(
     module: &Module,
     call: fn(&mut Caller<'_, T>, u32, u32) -> Result<()>,
 ) -> Result<(Func, Option<Func>, Instance)> {
+    instantiate_with_constants(caller, module, vec![], call)
+}
+
+/// Bind the immutable operands returned by [TraceCompiler::compile].
+pub fn instantiate_with_constants<T: HostState + 'static>(
+    caller: &mut Caller<'_, T>,
+    module: &Module,
+    constants: Vec<Val>,
+    call: fn(&mut Caller<'_, T>, u32, u32) -> Result<()>,
+) -> Result<(Func, Option<Func>, Instance)> {
     let memory = memory(caller)?;
     let table = table(caller)?;
     let jit_call = Func::wrap(
@@ -90,9 +103,19 @@ pub fn instantiate<T: HostState + 'static>(
         &mut *caller,
         |mut caller: Caller<'_, T>, slot: i32| -> i64 { jit_func_sig_of_slot(&mut caller, slot) },
     );
+    let mut constants = constants.into_iter();
     let mut imports = Vec::new();
     for import in module.imports() {
         imports.push(match (import.module(), import.name()) {
+            ("trace", "constant") => {
+                let value = constants.next().context("missing trace constant")?;
+                let ty = import
+                    .ty()
+                    .global()
+                    .context("expected a trace global")?
+                    .clone();
+                Extern::Global(wasmtime::Global::new(&mut *caller, ty, value)?)
+            }
             ("env", "memory") => Extern::Memory(memory),
             ("env", "__indirect_function_table") => Extern::Table(table),
             ("env", "jit_call") => Extern::Func(jit_call),
@@ -100,6 +123,9 @@ pub fn instantiate<T: HostState + 'static>(
             ("env", "jit_func_sig") => Extern::Func(jit_func_sig),
             (m, n) => return Err(Error::msg(format!("unexpected trace import {m}.{n}"))),
         });
+    }
+    if constants.len() != 0 {
+        return Err(Error::msg("unexpected extra trace constants"));
     }
     let instance = Instance::new(&mut *caller, module, &imports)?;
     let trace = instance
