@@ -7929,7 +7929,29 @@ pub fn getdict(obj: PyObjectRef) -> PyResult {
     // exceptions/interp_exceptions.py W_BaseException.getdict
     // override — lazily allocates the instance dict on the typed slot.
     if unsafe { pyre_object::is_exception(obj) } {
-        return Ok(unsafe { pyre_object::interp_exceptions::w_exception_getdict(obj) });
+        let existing = unsafe { pyre_object::interp_exceptions::w_exception_peek_dict(obj) };
+        if !existing.is_null() {
+            return Ok(existing);
+        }
+        // `make_instance_dict` allocates. The receiver is pinned and the
+        // store goes through the forwarded address (`w_exception_install_dict`).
+        let _roots = pyre_object::gc_roots::push_roots();
+        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(obj);
+        let w_dict = crate::objspace::std::mapdict::make_instance_dict();
+        let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_dict);
+        unsafe {
+            pyre_object::interp_exceptions::w_exception_install_dict(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                pyre_object::gc_roots::shadow_stack_get(dict_slot),
+            );
+        }
+        return Ok(unsafe {
+            pyre_object::interp_exceptions::w_exception_peek_dict(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            )
+        });
     }
     // interp_iobase.py W_IOBase.getdict
     if crate::module::_io::is_iobase(obj) {
@@ -10581,7 +10603,7 @@ pub(crate) fn type_del_doc(obj: PyObjectRef) -> PyResult {
 /// `typedef.py descr_get_dict` on `W_BaseException`.  `PY_NULL` is never
 /// returned: every exception owns the slot.
 pub(crate) fn exception_descr_get_dict(obj: PyObjectRef) -> PyResult {
-    Ok(unsafe { pyre_object::interp_exceptions::w_exception_getdict(obj) })
+    getdict(obj)
 }
 
 /// `typedef.py descr_set_dict` — replaces the whole instance dict.

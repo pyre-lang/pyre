@@ -2457,6 +2457,23 @@ pub fn w_dict_new_kwargs() -> PyObjectRef {
     }) as PyObjectRef
 }
 
+/// `dictmultiobject.py W_DictObject(space, strategy, storage)` as a
+/// traced boxing cluster: caller-chosen strategy and `dstorage`, same
+/// `malloc_typed_managed` shape as [`w_dict_new_kwargs`].
+/// [`w_dict_new_with`] still goes through [`alloc_dict_object`].
+#[inline(never)]
+pub fn w_dict_new_traced(strategy: &'static DictStrategy, dstorage: GCREF) -> PyObjectRef {
+    crate::lltype::malloc_typed_managed(W_DictObject {
+        ob_header: PyObject {
+            ob_type: &DICT_TYPE as *const PyType,
+            w_class: get_instantiate(&DICT_TYPE),
+        },
+        dstorage,
+        dstrategy: strategy,
+        keys_version: 0,
+    }) as PyObjectRef
+}
+
 /// `dictmultiobject.py W_DictObject(space, strategy, storage)` —
 /// caller-chosen strategy + caller-owned dstorage.  Used by the
 /// per-strategy `copy()` overrides (`:1152 AbstractTypedStrategy.copy`)

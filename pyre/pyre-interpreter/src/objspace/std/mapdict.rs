@@ -797,17 +797,13 @@ pub unsafe fn instance_get_dict_slot(obj: PyObjectRef) -> Option<PyObjectRef> {
 }
 
 /// Write the instance `__dict__` wrapper into the "dict" SPECIAL slot
-/// (mapdict.py/859 `flag = self._get_mapdict_map().write(self, "dict",
+/// (mapdict.py `flag = self._get_mapdict_map().write(self, "dict",
 /// SPECIAL, w_dict)`). `node_write` grows the map+storage by the SPECIAL slot on
 /// first write (the same transplant path the DICT setter takes). Returns the
 /// `write` flag.
 ///
-/// `dont_look_inside` — same residual-call rationale as
-/// [`instance_node_setdictvalue`].
-///
 /// # Safety
 /// `obj` must be a live `W_ObjectObject` (caller guards with `is_instance`).
-#[majit_macros::dont_look_inside]
 pub unsafe fn instance_set_dict_slot(obj: PyObjectRef, w_dict: PyObjectRef) -> bool {
     let mut obj = obj;
     let mut w_dict = w_dict;
@@ -5797,11 +5793,12 @@ unsafe impl Send for TerminatorForDicts {}
 unsafe impl Sync for TerminatorForDicts {}
 
 /// Memo of `space.fromcache(get_terminator_for_dicts)`
-/// (`mapdict.py` `MapDictStrategy.get_empty_storage`). The translated
-/// interpreter has one object space, so that memo is a single prebuilt
-/// `DictTerminator`.
+/// (`mapdict.py` `MapDictStrategy.get_empty_storage`). `@jit.elidable`:
+/// the translated interpreter has one object space, so that memo is a
+/// single prebuilt `DictTerminator`.
 static TERMINATOR_FOR_DICTS: OnceLock<TerminatorForDicts> = OnceLock::new();
 
+#[majit_macros::elidable]
 pub fn get_terminator_for_dicts() -> MapRef {
     TERMINATOR_FOR_DICTS
         .get_or_init(|| TerminatorForDicts(Cell::new(new_dict_terminator(pyre_object::PY_NULL))))
@@ -5831,7 +5828,6 @@ pub unsafe fn walk_terminator_for_dicts(f: &mut dyn FnMut(*mut PyObjectRef)) {
 
 /// mapdict.py `make_instance_dict`. Null when the allocation fails
 /// (MemoryError pending).
-#[majit_macros::dont_look_inside]
 pub fn make_instance_dict() -> PyObjectRef {
     let w_fake_object = unsafe { new_object(get_terminator_for_dicts()) };
     if w_fake_object.is_null() {
@@ -6265,8 +6261,8 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
 ///     return w_dict
 /// ```
 ///
-/// The first access per instance goes to [`new_instance_dict`]; every later
-/// one is the `map.read` above, which folds to a storage read.
+/// `@objectmodel.dont_inline`: a graph of its own.
+#[inline(never)]
 pub fn _obj_getdict(self_ref: PyObjectRef) -> PyObjectRef {
     debug_assert!(unsafe { has_mapdict_storage(self_ref) });
     let mut self_ref = self_ref;
@@ -6276,21 +6272,13 @@ pub fn _obj_getdict(self_ref: PyObjectRef) -> PyObjectRef {
     // reported as "the receiver has no dict", which is how
     // `descr__setattr__` decides an ordinary instance store is
     // `"'%T' object attribute '%s' is read-only"` (descroperation.py).
-    match pyre_object::with_roots!(self_ref => unsafe { instance_get_dict_slot(self_ref) }) {
-        Some(w_dict) => w_dict,
-        None => new_instance_dict(self_ref),
+    if let Some(w_dict) =
+        pyre_object::with_roots!(self_ref => unsafe { instance_get_dict_slot(self_ref) })
+    {
+        return w_dict;
     }
-}
-
-/// The rest of `_obj_getdict`: build the `MapDictStrategy` view and write it
-/// into the "dict" SPECIAL slot. `strategy.erase(self)` makes the view funnel
-/// every get/set/del/iter through the instance map+storage, the single
-/// `__dict__` authority.
-///
-/// `dont_look_inside`: `alloc_dict_object` is a collecting allocator with no
-/// `new_with_vtable` lowering.
-#[majit_macros::dont_look_inside]
-pub(crate) fn new_instance_dict(self_ref: PyObjectRef) -> PyObjectRef {
+    // `strategy.erase(self)` makes the view funnel every get/set/del/iter
+    // through the instance map+storage, the single `__dict__` authority.
     let _roots = pyre_object::gc_roots::push_roots();
     let self_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(self_ref);
@@ -6298,7 +6286,7 @@ pub(crate) fn new_instance_dict(self_ref: PyObjectRef) -> PyObjectRef {
     // the instance is published first and every use below reads back the
     // relocated address.
     let dict_slot = self_slot + 1;
-    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_dict_new_with(
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_dict_new_traced(
         map_dict_strategy_ref(),
         pyre_object::gc_roots::shadow_stack_get(self_slot) as pyre_object::gc_hook::GCREF,
     ));
@@ -6311,7 +6299,7 @@ pub(crate) fn new_instance_dict(self_ref: PyObjectRef) -> PyObjectRef {
         // the back-pointer from the instance's current address.
         (*(w_dict as *mut pyre_object::W_DictObject)).dstorage =
             pyre_object::gc_roots::shadow_stack_get(self_slot) as pyre_object::gc_hook::GCREF;
-        pyre_object::gc_hook::try_gc_write_barrier(w_dict as pyre_object::gc_hook::GCREF);
+        pyre_object::gc_hook::gc_store_write_barrier(w_dict as pyre_object::gc_hook::GCREF);
         let flag = instance_set_dict_slot(
             pyre_object::gc_roots::shadow_stack_get(self_slot),
             pyre_object::gc_roots::shadow_stack_get(dict_slot),

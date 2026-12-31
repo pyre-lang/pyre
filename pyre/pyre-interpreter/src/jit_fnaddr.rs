@@ -5277,11 +5277,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::objspace::std::mapdict::_obj_getdict",
         crate::objspace::std::mapdict::_obj_getdict,
     );
-    p1!(
-        &mut entries,
-        "pyre_interpreter::objspace::std::mapdict::new_instance_dict",
-        crate::objspace::std::mapdict::new_instance_dict,
-    );
     // `compute_mro` deliberately remains unpublished: its multiword
     // `Vec<PyObjectRef>` return has no one-word residual-call ABI.
     // `compute_default_mro` deliberately remains unpublished for the same
@@ -14785,16 +14780,18 @@ mod tests {
         }
     }
 
-    /// The mapdict getter and setter are looked inside (`mapdict.py`
-    /// `MapdictDictSupport.getdictvalue` and `setdictvalue` carry no JIT
-    /// hint), so they declare no residual row; the build publishes their
-    /// addresses with the other traced graphs.
+    /// The mapdict getter, setter, and `_obj_getdict` are looked inside
+    /// (`mapdict.py` `MapdictDictSupport.getdictvalue` / `setdictvalue` and
+    /// `_obj_getdict` as `@objectmodel.dont_inline`), so they declare no
+    /// residual row; the build publishes their addresses with the other
+    /// traced graphs.
     #[test]
     fn helper_fnaddrs_leave_out_the_mapdict_accessors() {
         majit_ir::helper_fnaddr::for_each_helper_fnaddr(|row| {
             for path in [
                 "pyre_interpreter::objspace::std::mapdict::instance_node_setdictvalue",
                 "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue",
+                "pyre_interpreter::objspace::std::mapdict::_obj_getdict",
             ] {
                 assert_ne!(row.path, path);
             }
