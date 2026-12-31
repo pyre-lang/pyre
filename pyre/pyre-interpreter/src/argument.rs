@@ -604,12 +604,12 @@ pub fn call_function_ex_arguments_w(
     w_stararg: PyObjectRef,
     w_function: PyObjectRef,
 ) -> Result<*mut FixedObjectArray, crate::PyError> {
-    // The list allocation does not collect ([`copy_args_list`]).
-    let args_w = if self_or_null.is_null() {
-        pyre_object::object_array::prebuilt_empty_object_array()
-    } else {
-        list_from_slice(&[self_or_null])?
-    };
+    // `[w_self]` is one malloc and one `setarrayitem` (`rlist.py` `newlist`).
+    // The allocation does not collect ([`alloc_args_array`]).
+    let args_w = new_args_list(usize::from(!self_or_null.is_null()))?;
+    if !self_or_null.is_null() {
+        unsafe { (*args_w).set_ref(0, self_or_null) };
+    }
     combine_starargs_wrapped(args_w, w_stararg, w_function)
 }
 
