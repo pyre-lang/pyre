@@ -443,6 +443,100 @@ fn adaptive_find(
     }
 }
 
+/// `rstring.py replace_count` of `STR` operands: up to `maxcount` occurrences
+/// of `sub` in `input` become `by`; a negative `maxcount` is no limit. An empty
+/// `sub` puts `by` before each character and at the end, where a character is a
+/// code point when `isutf8` is set and a byte otherwise.
+///
+/// The pair of the string and the number of replacements is answered by the
+/// string alone: it is `input` itself exactly when nothing was replaced.
+///
+/// The result has its exact size, so there is one allocation. It can collect;
+/// the operands are rooted here across it. Length overflow and a refused
+/// allocation raise MemoryError and return null.
+#[majit_macros::elidable_or_memerror]
+pub fn replace_count(
+    input: *mut UnicodeValueStorage,
+    sub: *mut UnicodeValueStorage,
+    by: *mut UnicodeValueStorage,
+    maxcount: i64,
+    isutf8: bool,
+) -> *mut UnicodeValueStorage {
+    if maxcount == 0 {
+        return input;
+    }
+    let value = unsafe { crate::unicodeobject::utf8_payload_bytes(input) };
+    let needle = unsafe { crate::unicodeobject::utf8_payload_bytes(sub) };
+    let inputlen = value.len();
+    let sublen = needle.len();
+    let bylen = unsafe { (*by).length };
+    let mut cnt = if sublen != 0 {
+        search_normal(value, needle, 0, inputlen, SearchMode::Count) as i64
+    } else if isutf8 {
+        let text = unsafe { crate::unicodeobject::utf8_payload_wtf8(input) };
+        crate::rutf8::codepoints_in_utf8(text, 0, inputlen) as i64 + 1
+    } else {
+        inputlen as i64 + 1
+    };
+    if cnt == 0 {
+        return input;
+    }
+    if maxcount > 0 && cnt > maxcount {
+        cnt = maxcount;
+    }
+    let diff_len = bylen as i64 - sublen as i64;
+    let result_size = match diff_len.checked_mul(cnt) {
+        Some(grown) => grown.checked_add(inputlen as i64),
+        None => None,
+    };
+    let Some(result_size) = result_size else {
+        return crate::lowlevel_string::raise_ll_memory_error();
+    };
+    let roots = crate::gc_roots::push_roots();
+    let base = roots.pin_roots(&[
+        input as crate::PyObjectRef,
+        sub as crate::PyObjectRef,
+        by as crate::PyObjectRef,
+    ]);
+    let newstr = crate::lowlevel_string::mallocstr(result_size as usize);
+    if newstr.is_null() {
+        return crate::lowlevel_string::raise_ll_memory_error();
+    }
+    // Nothing below collects.
+    let input = roots.get(base) as *mut UnicodeValueStorage;
+    let sub = roots.get(base + 1) as *mut UnicodeValueStorage;
+    let by = roots.get(base + 2) as *mut UnicodeValueStorage;
+    let value = unsafe { crate::unicodeobject::utf8_payload_bytes(input) };
+    let needle = unsafe { crate::unicodeobject::utf8_payload_bytes(sub) };
+    let mut dst = 0usize;
+    let mut start = 0usize;
+    let mut i = 0i64;
+    while i < cnt {
+        let next = if sublen != 0 {
+            search_normal(value, needle, start, inputlen, SearchMode::Find) as usize
+        } else if i == 0 {
+            0
+        } else if isutf8 {
+            let text = unsafe { crate::unicodeobject::utf8_payload_wtf8(input) };
+            crate::rutf8::next_codepoint_pos(text, start)
+        } else {
+            start + 1
+        };
+        unsafe {
+            crate::lowlevel_string::copy_string_contents(input, newstr, start, dst, next - start)
+        };
+        dst += next - start;
+        unsafe { crate::lowlevel_string::copy_string_contents(by, newstr, 0, dst, bylen) };
+        dst += bylen;
+        start = next + sublen;
+        i += 1;
+    }
+    unsafe {
+        crate::lowlevel_string::copy_string_contents(input, newstr, start, dst, inputlen - start)
+    };
+    newstr
+}
+
 pub fn search_normal(
     value: &[u8],
     other: &[u8],
@@ -605,7 +699,36 @@ impl StringBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchMode, search_normal};
+    use super::{SearchMode, replace_count, search_normal};
+
+    #[test]
+    fn replace_count_fills_a_block_of_the_exact_size() {
+        let block = |text: &str| crate::unicodeobject::alloc_utf8_payload(text.as_bytes(), false);
+        for (input, sub, by, maxcount, isutf8, expected) in [
+            ("a,b,c", ",", ";", -1, true, "a;b;c"),
+            ("a,b,c", ",", "--", 1, true, "a--b,c"),
+            ("aaaa", "aa", "", -1, false, ""),
+            ("aaa", "aa", "xyz", -1, false, "xyza"),
+            ("\u{e9}b", "", "-", -1, true, "-\u{e9}-b-"),
+            ("\u{e9}b", "", "-", 2, true, "-\u{e9}-b"),
+            ("ab", "", "-", -1, false, "-a-b-"),
+            ("", "", "-", -1, true, "-"),
+        ] {
+            let result = replace_count(block(input), block(sub), block(by), maxcount, isutf8);
+            let bytes = unsafe { crate::unicodeobject::utf8_payload_bytes(result) };
+            assert_eq!(
+                bytes,
+                expected.as_bytes(),
+                "{input:?} {sub:?} {by:?} {maxcount}"
+            );
+        }
+        let input = block("abc");
+        assert_eq!(
+            replace_count(input, block("q"), block("x"), -1, true),
+            input
+        );
+        assert_eq!(replace_count(input, block("a"), block("x"), 0, true), input);
+    }
 
     fn naive(hay: &[u8], needle: &[u8], lo: usize, hi: usize, mode: SearchMode) -> isize {
         let hi = hi.min(hay.len());

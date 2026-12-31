@@ -109,7 +109,11 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
     let mut kwonly_tail = false;
     let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
     let mut positional_ty_defaults = Vec::<(Type, Option<proc_macro2::TokenStream>)>::new();
-    let user_name_str = user_name.to_string();
+    let receiver = take_receiver(user_sig)?;
+    let user_name_str = match &receiver {
+        Some(receiver) => receiver.method.value(),
+        None => user_name.to_string(),
+    };
     let reads: Vec<ArgRead> = user_sig
         .inputs
         .iter()
@@ -186,7 +190,10 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
     // `BuiltinCode.funcrun_obj` likewise runs the activation directly after
     // `args.parse_obj(...)`; do not perform a second positional-count check
     // on that already-bound scope.
-    let count_preamble = if has_varargs || has_kw_markers {
+    // The same holds for a method: `interp2app!` gives it a `Signature` whose
+    // first name is the receiver, so a count error is reported by the gateway,
+    // which knows the receiver is not counted.
+    let count_preamble = if has_varargs || has_kw_markers || receiver.is_some() {
         quote! {}
     } else {
         let total = param_positional
@@ -227,6 +234,7 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
                 !a.path().is_ident("default")
                     && !a.path().is_ident("kwonly")
                     && !a.path().is_ident("kwargs")
+                    && !a.path().is_ident("receiver")
             });
         }
     }
@@ -275,11 +283,13 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
             fast_reread.extend(reread);
         }
         let fast_params = w_params(&ws, !fill_defaults.is_empty());
+        let recv_check = receiver.as_ref().map(|receiver| receiver.check(&ws[0]));
         let unwrap_fn = quote! {
             #[allow(non_snake_case)]
             pub fn #unwrap_fn_name(
                 #(#fast_params),*
             ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+                #recv_check
                 #fill_defaults
                 #fast_roots_open
                 #(#fast_unwrap)*
@@ -310,6 +320,12 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
             emit_run_activation(&user_name, &unwrap_fn_name, n_slots),
         )
     } else {
+        if let Some(receiver) = &receiver {
+            return Err(syn::Error::new(
+                receiver.method.span(),
+                "#[receiver] needs named parameters: a `&[PyObjectRef]` slice has no receiver slot",
+            ));
+        }
         let (roots_open, roots_close) = arg_roots_bracket(rooted);
         let wrapper = quote! {
             #[allow(non_snake_case)]
@@ -380,8 +396,16 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
             sig_stmts.push(quote! { __b.marker_kwonly(); });
             kwonly_marked = true;
         }
-        text_params.push(TextSigParam::new(name_lit.clone(), pt, kwonly_marked)?);
+        // The receiver is `$self`, not one of the parameters that follow it.
+        if idx > 0 || receiver.is_none() {
+            text_params.push(TextSigParam::new(name_lit.clone(), pt, kwonly_marked)?);
+        }
         sig_stmts.push(quote! { __b.append(#name_lit); });
+        // No keyword names the receiver, so without a marker of its own the
+        // signature is `(self, /, ...)`.
+        if idx == 0 && receiver.is_some() && posonly_end.is_none() {
+            sig_stmts.push(quote! { __b.marker_posonly(); });
+        }
     }
     if posonly_end == Some(user_sig.inputs.len()) {
         sig_stmts.push(quote! { __b.marker_posonly(); });
@@ -402,12 +426,20 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
         }
     };
 
-    // Companion `<name>_pyre_text_sig()` — the module function's
-    // `__text_signature__` (`GatewayCache.build` stores what
+    // Companion `<name>_pyre_text_sig()` — the `__text_signature__` of the
+    // module function or method (`GatewayCache.build` stores what
     // `_generate_text_signature` returns), `None` where it returns `None`.
     let text_sig_fn_name = format_ident!("{}_pyre_text_sig", user_name);
     let text_sig = if text_sig_possible && !raw_slice {
-        generate_text_signature("$module", &text_params, posonly_end)
+        let (first, posonly_end) = match &receiver {
+            // `self` alone before the marker leaves no name to mark.
+            Some(_) => (
+                "$self",
+                posonly_end.map(|end| end - 1).filter(|&end| end > 0),
+            ),
+            None => ("$module", posonly_end),
+        };
+        generate_text_signature(first, &text_params, posonly_end)
     } else {
         None
     };
@@ -1405,6 +1437,78 @@ fn rewrite_alias_args(sig: &mut syn::Signature) {
     }
 }
 
+/// `#[receiver(is_instance, "type", "method")]` on the first parameter: the
+/// function is an instance method installed in the namespace of `type`.
+/// `UnwrapSpec_EmitRun.visit_self` unwraps that slot with
+/// `space.descr_self_interp_w(cls, w_obj)` before any other argument.
+struct ReceiverSpec {
+    is_instance: syn::Path,
+    type_name: syn::LitStr,
+    method: syn::LitStr,
+}
+
+impl syn::parse::Parse for ReceiverSpec {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let is_instance = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let type_name = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let method = input.parse()?;
+        Ok(Self {
+            is_instance,
+            type_name,
+            method,
+        })
+    }
+}
+
+impl ReceiverSpec {
+    /// Refuse an absent receiver, or one of another type, with the
+    /// `receiver_mismatch` wording.
+    fn check(&self, w1: &syn::Ident) -> proc_macro2::TokenStream {
+        let Self {
+            is_instance,
+            type_name,
+            method,
+        } = self;
+        quote! {
+            if #w1.is_null() {
+                return ::pyre_interpreter::gateway::receiver_mismatch(
+                    #type_name,
+                    #method,
+                    ::std::option::Option::None,
+                );
+            }
+            if !unsafe { #is_instance(#w1) } {
+                return ::pyre_interpreter::gateway::receiver_mismatch(
+                    #type_name,
+                    #method,
+                    ::std::option::Option::Some(#w1),
+                );
+            }
+        }
+    }
+}
+
+/// The `#[receiver(...)]` of a signature, which only its first parameter may
+/// carry.
+fn take_receiver(sig: &syn::Signature) -> syn::Result<Option<ReceiverSpec>> {
+    let mut receiver = None;
+    for (idx, arg) in sig.inputs.iter().enumerate() {
+        let FnArg::Typed(pt) = arg else { continue };
+        for attr in pt.attrs.iter().filter(|a| a.path().is_ident("receiver")) {
+            if idx != 0 || receiver.is_some() {
+                return Err(syn::Error::new(
+                    attr.span(),
+                    "#[receiver(...)] goes once, on the first parameter",
+                ));
+            }
+            receiver = Some(attr.parse_args()?);
+        }
+    }
+    Ok(receiver)
+}
+
 /// Extract the inner expression from `#[default(expr)]` on a fn arg.
 fn arg_default(pt: &PatType) -> syn::Result<Option<proc_macro2::TokenStream>> {
     for a in pt.attrs.iter() {
@@ -1487,6 +1591,12 @@ fn typed_alias(
             // already int-like.
             quote! { i64 },
             quote! { ::pyre_interpreter::baseobjspace::getindex_w(#slot)? },
+        ),
+        "PyIndexSsize" => (
+            // Argument Clinic `Py_ssize_t`: the index protocol, and an
+            // OverflowError for a value outside the machine range.
+            quote! { i64 },
+            quote! { ::pyre_interpreter::builtins::index_ssize_w(#slot)? },
         ),
         "PyIndexInt" => (
             // CPython 3.14 Argument Clinic `int` parameters that accept the

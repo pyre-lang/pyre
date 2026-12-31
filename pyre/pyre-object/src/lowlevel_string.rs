@@ -398,7 +398,7 @@ fn shrink_lowlevel_array(buf: i64, new_len: i64, base_size: usize, item_size: us
 /// Publish MemoryError and return a null STR, matching `mallocstr` /
 /// `ovfcheck` in `rstr.py LLHelpers.ll_strconcat` / `ll_str_mul` and
 /// `ll_str.py ll_int2dec`.
-pub(crate) fn raise_ll_memory_error() -> *mut crate::unicodeobject::Utf8Str {
+pub fn raise_ll_memory_error() -> *mut crate::unicodeobject::Utf8Str {
     crate::interp_exceptions::publish_memory_error();
     std::ptr::null_mut()
 }
@@ -508,6 +508,58 @@ pub fn ll_join_strs(items: &[crate::PyObjectRef]) -> *mut crate::unicodeobject::
         let item_len = unsafe { (*item).length };
         unsafe { copy_string_contents(item, result, 0, res_index, item_len) };
         res_index += item_len;
+    }
+    result
+}
+
+/// `rstr.py LLHelpers.ll_join`: the `items` with `s` between them.
+///
+/// `items` is a snapshot of untraced pointers, so nothing may collect between
+/// the read of the items and this call. [`mallocstr`] can collect; the
+/// separator and the items are rooted here across it. Length overflow and a
+/// refused allocation raise MemoryError and return null.
+#[majit_macros::dont_look_inside]
+pub fn ll_join(
+    s: *mut crate::unicodeobject::Utf8Str,
+    items: &[*const crate::unicodeobject::Utf8Str],
+) -> *mut crate::unicodeobject::Utf8Str {
+    let num_items = items.len();
+    if num_items == 0 {
+        return emptystrfun();
+    }
+    let s_len = unsafe { (*s).length };
+    let mut total: isize = 0;
+    for (i, &item) in items.iter().enumerate() {
+        let seplen = if i == 0 { 0 } else { s_len };
+        let Some(next) = total
+            .checked_add(seplen as isize)
+            .and_then(|total| total.checked_add(unsafe { (*item).length } as isize))
+        else {
+            return raise_ll_memory_error();
+        };
+        total = next;
+    }
+    let roots = crate::gc_roots::push_roots();
+    let s_slot = roots.publish(&[s as crate::PyObjectRef]);
+    for &item in items {
+        let _ = roots.publish(&[item as crate::PyObjectRef]);
+    }
+    roots.normalize(s_slot, 1 + num_items);
+    let result = mallocstr(total as usize);
+    if result.is_null() {
+        return raise_ll_memory_error();
+    }
+    let s = roots.get(s_slot) as *mut crate::unicodeobject::Utf8Str;
+    let mut res_index = 0;
+    for i in 0..num_items {
+        if i != 0 {
+            unsafe { copy_string_contents(s, result, 0, res_index, s_len) };
+            res_index += s_len;
+        }
+        let item = roots.get(s_slot + 1 + i) as *mut crate::unicodeobject::Utf8Str;
+        let lgt = unsafe { (*item).length };
+        unsafe { copy_string_contents(item, result, 0, res_index, lgt) };
+        res_index += lgt;
     }
     result
 }
@@ -938,6 +990,284 @@ pub extern "C" fn jit_ll_str_mul(
         }
     }
     out
+}
+
+/// `rstr.py LLHelpers.ll_find_char` (`@jit.elidable`).
+#[majit_macros::elidable_cannot_raise]
+fn ll_find_char(s: *mut crate::unicodeobject::Utf8Str, ch: u8, start: i64, end: i64) -> i64 {
+    let chars = unsafe { crate::unicodeobject::utf8_payload_bytes(s) };
+    let size = chars.len() as i64;
+    let end = if end > size { size } else { end };
+    let mut i = start;
+    while i < end {
+        if chars[i as usize] == ch {
+            return i;
+        }
+        i += 1;
+    }
+    -1
+}
+
+/// `rstr.py LLHelpers.ll_rfind_char` (`@jit.elidable`).
+#[majit_macros::elidable_cannot_raise]
+fn ll_rfind_char(s: *mut crate::unicodeobject::Utf8Str, ch: u8, start: i64, end: i64) -> i64 {
+    let chars = unsafe { crate::unicodeobject::utf8_payload_bytes(s) };
+    let size = chars.len() as i64;
+    let end = if end > size { size } else { end };
+    let mut i = end;
+    while i > start {
+        i -= 1;
+        if chars[i as usize] == ch {
+            return i;
+        }
+    }
+    -1
+}
+
+/// `rstr.py LLHelpers.ll_count_char` (`@jit.elidable`).
+#[majit_macros::elidable_cannot_raise]
+fn ll_count_char(s: *mut crate::unicodeobject::Utf8Str, ch: u8, start: i64, end: i64) -> i64 {
+    let chars = unsafe { crate::unicodeobject::utf8_payload_bytes(s) };
+    let size = chars.len() as i64;
+    let end = if end > size { size } else { end };
+    let mut count = 0;
+    let mut i = start;
+    while i < end {
+        if chars[i as usize] == ch {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// `rstr.py LLHelpers.ll_search` of two `STR`s: `rstring._search_elidable`.
+/// `start..end` is a range of `s1`.
+#[majit_macros::elidable_cannot_raise]
+fn ll_search(
+    s1: *mut crate::unicodeobject::Utf8Str,
+    s2: *mut crate::unicodeobject::Utf8Str,
+    start: i64,
+    end: i64,
+    mode: crate::rstring::SearchMode,
+) -> i64 {
+    let value = unsafe { crate::unicodeobject::utf8_payload_bytes(s1) };
+    let other = unsafe { crate::unicodeobject::utf8_payload_bytes(s2) };
+    crate::rstring::search_normal(value, other, start as usize, end as usize, mode) as i64
+}
+
+/// `s.chars[0]` of a string that is not empty.
+#[inline]
+pub fn ll_first_char(s: *mut crate::unicodeobject::Utf8Str) -> u8 {
+    let chars = unsafe {
+        std::slice::from_raw_parts(
+            (s as *const u8).add(LOWLEVEL_STRING_CHARS_OFFSET),
+            (*s).length,
+        )
+    };
+    chars[0]
+}
+
+/// `rstr.py LLHelpers.ll_find`.
+pub fn ll_find(
+    s1: *mut crate::unicodeobject::Utf8Str,
+    s2: *mut crate::unicodeobject::Utf8Str,
+    start: i64,
+    end: i64,
+) -> i64 {
+    let start = if start < 0 { 0 } else { start };
+    let n = unsafe { (*s1).length as i64 };
+    let end = if end > n { n } else { end };
+    if end - start < 0 {
+        return -1;
+    }
+    let m = unsafe { (*s2).length };
+    if m == 0 {
+        return start;
+    }
+    let res = if m == 1 {
+        ll_find_char(s1, ll_first_char(s2), start, end)
+    } else {
+        ll_search(s1, s2, start, end, crate::rstring::SearchMode::Find)
+    };
+    majit_rlib::jit::record_exact_value(res < end, true);
+    res
+}
+
+/// `rstr.py LLHelpers.ll_rfind`.
+pub fn ll_rfind(
+    s1: *mut crate::unicodeobject::Utf8Str,
+    s2: *mut crate::unicodeobject::Utf8Str,
+    start: i64,
+    end: i64,
+) -> i64 {
+    let start = if start < 0 { 0 } else { start };
+    let n = unsafe { (*s1).length as i64 };
+    let end = if end > n { n } else { end };
+    if end - start < 0 {
+        return -1;
+    }
+    let m = unsafe { (*s2).length };
+    if m == 0 {
+        return end;
+    }
+    let res = if m == 1 {
+        ll_rfind_char(s1, ll_first_char(s2), start, end)
+    } else {
+        ll_search(s1, s2, start, end, crate::rstring::SearchMode::RFind)
+    };
+    majit_rlib::jit::record_exact_value(res < end, true);
+    res
+}
+
+/// `rstr.py LLHelpers.ll_count`.
+pub fn ll_count(
+    s1: *mut crate::unicodeobject::Utf8Str,
+    s2: *mut crate::unicodeobject::Utf8Str,
+    start: i64,
+    end: i64,
+) -> i64 {
+    let start = if start < 0 { 0 } else { start };
+    let n = unsafe { (*s1).length as i64 };
+    let end = if end > n { n } else { end };
+    if end - start < 0 {
+        return 0;
+    }
+    let m = unsafe { (*s2).length };
+    if m == 1 {
+        return ll_count_char(s1, ll_first_char(s2), start, end);
+    }
+    ll_search(s1, s2, start, end, crate::rstring::SearchMode::Count)
+}
+
+/// `rstring.py startswith` of `start..end`, bounds that are not negative.
+#[majit_macros::elidable_cannot_raise]
+pub fn ll_startswith_bounds(
+    s: *mut crate::unicodeobject::Utf8Str,
+    prefix: *mut crate::unicodeobject::Utf8Str,
+    start: i64,
+    end: i64,
+) -> bool {
+    let value = unsafe { crate::unicodeobject::utf8_payload_bytes(s) };
+    let prefix = unsafe { crate::unicodeobject::utf8_payload_bytes(prefix) };
+    let size = value.len() as i64;
+    let end = if end > size { size } else { end };
+    let stop = start + prefix.len() as i64;
+    if stop > end {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if value[start as usize + i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `rstring.py endswith` of `start..end`, bounds that are not negative.
+#[majit_macros::elidable_cannot_raise]
+pub fn ll_endswith_bounds(
+    s: *mut crate::unicodeobject::Utf8Str,
+    suffix: *mut crate::unicodeobject::Utf8Str,
+    start: i64,
+    end: i64,
+) -> bool {
+    let value = unsafe { crate::unicodeobject::utf8_payload_bytes(s) };
+    let suffix = unsafe { crate::unicodeobject::utf8_payload_bytes(suffix) };
+    let size = value.len() as i64;
+    let end = if end > size { size } else { end };
+    let begin = end - suffix.len() as i64;
+    if begin < start {
+        return false;
+    }
+    let mut i = 0;
+    while i < suffix.len() {
+        if value[begin as usize + i] != suffix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `rstr.py LLHelpers.ll_upper_char`.
+#[majit_macros::elidable_cannot_raise]
+fn ll_upper_char(ch: u8) -> u8 {
+    if ch >= b'a' && ch <= b'z' {
+        ch - 32
+    } else {
+        ch
+    }
+}
+
+/// `rstr.py LLHelpers.ll_upper` (`@jit.elidable`). Null after a failed
+/// `mallocstr`, which raises MemoryError.
+#[majit_macros::elidable_or_memerror]
+pub fn ll_upper(s: *mut crate::unicodeobject::Utf8Str) -> *mut crate::unicodeobject::Utf8Str {
+    let s_len = bh_lowlevel_string_len(s as i64);
+    if s_len == 0 {
+        return emptystrfun();
+    }
+    let roots = crate::gc_roots::push_roots();
+    let s_slot = roots.base();
+    let _ = roots.pin_root(s as crate::PyObjectRef);
+    let result = mallocstr(s_len);
+    if result.is_null() {
+        return raise_ll_memory_error();
+    }
+    let s = roots.get(s_slot) as *const u8;
+    let mut i = 0;
+    while i < s_len {
+        unsafe {
+            let ch = s.add(LOWLEVEL_STRING_CHARS_OFFSET + i).read();
+            (result as *mut u8)
+                .add(LOWLEVEL_STRING_CHARS_OFFSET + i)
+                .write(ll_upper_char(ch));
+        }
+        i += 1;
+    }
+    result
+}
+
+/// `rstr.py LLHelpers.ll_lower_char`.
+#[majit_macros::elidable_cannot_raise]
+fn ll_lower_char(ch: u8) -> u8 {
+    if ch >= b'A' && ch <= b'Z' {
+        ch + 32
+    } else {
+        ch
+    }
+}
+
+/// `rstr.py LLHelpers.ll_lower` (`@jit.elidable`). Null after a failed
+/// `mallocstr`, which raises MemoryError.
+#[majit_macros::elidable_or_memerror]
+pub fn ll_lower(s: *mut crate::unicodeobject::Utf8Str) -> *mut crate::unicodeobject::Utf8Str {
+    let s_len = bh_lowlevel_string_len(s as i64);
+    if s_len == 0 {
+        return emptystrfun();
+    }
+    let roots = crate::gc_roots::push_roots();
+    let s_slot = roots.base();
+    let _ = roots.pin_root(s as crate::PyObjectRef);
+    let result = mallocstr(s_len);
+    if result.is_null() {
+        return raise_ll_memory_error();
+    }
+    let s = roots.get(s_slot) as *const u8;
+    let mut i = 0;
+    while i < s_len {
+        unsafe {
+            let ch = s.add(LOWLEVEL_STRING_CHARS_OFFSET + i).read();
+            (result as *mut u8)
+                .add(LOWLEVEL_STRING_CHARS_OFFSET + i)
+                .write(ll_lower_char(ch));
+        }
+        i += 1;
+    }
+    result
 }
 
 /// `rstr.py LLHelpers.ll_char_mul` — `@jit.elidable` on a `Char`.

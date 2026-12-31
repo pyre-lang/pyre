@@ -688,24 +688,6 @@ pub(crate) fn require_range_iterator_receiver(
     Ok(receiver)
 }
 
-/// Receiver-only arity for `str` methods that take no arguments (`isspace`,
-/// `lower`, …).  Rejects a missing receiver and any extra positional argument,
-/// matching `str.{name}() takes no arguments (N given)`.
-pub(crate) fn require_no_args(args: &[PyObjectRef], name: &str) -> Result<(), crate::PyError> {
-    if args.is_empty() {
-        return Err(crate::PyError::type_error(format!(
-            "descriptor '{name}' of 'str' object needs an argument"
-        )));
-    }
-    if args.len() > 1 {
-        return Err(crate::PyError::type_error(format!(
-            "str.{name}() takes no arguments ({} given)",
-            args.len() - 1
-        )));
-    }
-    Ok(())
-}
-
 // ── List methods ─────────────────────────────────────────────────────
 // All take self (list) as first arg.
 
@@ -1437,65 +1419,123 @@ pub fn descr_remove(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
 
 // ── String methods ───────────────────────────────────────────────────
 
-pub fn str_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_exact(args, "join", 1)?;
-    // `sequence_fast` and the type-error path allocate. Pin the separator
-    // object and the iterable (`framework.py` `push_roots`); `_utf8` is
-    // a getfield of the reloaded separator inside `_str_join_many_items`
-    // (`unicodeobject.py`), never a derived `&Wtf8` kept across that
-    // collection (`rstr.py` chars after `pop_roots`).
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
-    let items_base = pyre_object::gc_roots::shadow_stack_len();
-    let n_items = unsafe {
-        let iterable = pyre_object::gc_roots::shadow_stack_get(base + 1);
-        if is_list(iterable) {
-            let n = w_list_len(iterable);
-            let mut fetched = 0usize;
-            for i in 0..n {
-                if let Some(item) =
-                    w_list_getitem(pyre_object::gc_roots::shadow_stack_get(base + 1), i as i64)
-                {
-                    let _ = pyre_object::gc_roots::pin_root(item);
-                    fetched += 1;
-                }
-            }
-            if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            fetched
-        } else if is_tuple(iterable) {
-            let n = w_tuple_len(iterable);
-            let mut fetched = 0usize;
-            for i in 0..n {
-                if let Some(item) =
-                    w_tuple_getitem(pyre_object::gc_roots::shadow_stack_get(base + 1), i as i64)
-                {
-                    let _ = pyre_object::gc_roots::pin_root(item);
-                    fetched += 1;
-                }
-            }
-            fetched
+/// PyPy: unicodeobject.py descr_join
+///
+/// `_join_ascii` for a `listview_ascii`, `_join_from_list` for another exact
+/// list or tuple, whose items are read without running Python code; anything
+/// else is `_join_from_iterable`.
+#[crate::pyre_function]
+pub fn str_method_join(
+    #[receiver(pyre_object::is_str, "str", "join")] mut w_self: PyObjectRef,
+    mut w_iterable: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let value = pyre_object::with_roots!(w_self, w_iterable =>
+        str_join_ascii(w_self, w_iterable)
+    )?;
+    if !value.is_null() {
+        let length = if unsafe { pyre_object::w_str_is_ascii(w_self) } {
+            unsafe { (*value).length }
         } else {
-            // `PySequence_Fast(seq, "can only join an iterable")` — the
-            // separator's own error, not the iteration protocol's.
-            let items = crate::builtins::sequence_fast(iterable, "can only join an iterable")?;
-            for item in &items {
-                let _ = pyre_object::gc_roots::pin_root(*item);
-            }
-            items.len()
+            utf8_length(value)
+        };
+        return newutf8(value, length);
+    }
+    if unsafe { pyre_object::is_exact_list(w_iterable) || pyre_object::is_exact_tuple(w_iterable) }
+    {
+        return str_join_from_list(w_self, w_iterable);
+    }
+    str_join_from_iterable(w_self, w_iterable)
+}
+
+/// The string of `unicodeobject.py _join_ascii`, or null when `w_iterable` has
+/// no `listview_ascii`.
+#[majit_macros::dont_look_inside]
+fn str_join_ascii(
+    w_self: PyObjectRef,
+    w_iterable: PyObjectRef,
+) -> Result<*mut pyre_object::unicodeobject::Utf8Str, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[w_self]);
+    let Some(items) = (unsafe { pyre_object::setobject::listview_ascii_of(w_iterable) }) else {
+        return Ok(std::ptr::null_mut());
+    };
+    if let &[item] = &items[..] {
+        return Ok(item as *mut pyre_object::unicodeobject::Utf8Str);
+    }
+    let sep = unsafe { pyre_object::w_str_storage(roots.get(base)) };
+    let value = pyre_object::lowlevel_string::ll_join(sep, &items);
+    if value.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    Ok(value)
+}
+
+/// `unicodeobject.py _join_from_list`. `w_list` is an exact list or tuple.
+/// The loop over the items keeps the body out of a trace, as
+/// `policy.py look_inside_graph` does for a graph with a loop.
+#[majit_macros::dont_look_inside]
+fn str_join_from_list(
+    w_self: PyObjectRef,
+    w_list: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    // An item of a list with a strategy is boxed when it is read, so the
+    // receiver, the list and the items already read are roots.
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[w_self, w_list]);
+    let mut items = pyre_object::gc_roots::RootedItems::new();
+    let is_list = unsafe { pyre_object::is_list(w_list) };
+    let n = unsafe {
+        if is_list {
+            w_list_len(w_list)
+        } else {
+            w_tuple_len(w_list)
         }
     };
-    let item = |i: usize| pyre_object::gc_roots::shadow_stack_get(items_base + i);
-    // pypy/objspace/std/unicodeobject.py descr_join — each
-    // element must be a str; otherwise TypeError("sequence item N:
-    // expected str instance, <T> found"). Silently dropping non-str
-    // items lost the error and produced an empty join.
-    //
-    // A single-element join returns that element (unicode_result_unchanged):
-    // an exact str unchanged, a str subclass copied to a base str.
-    if n_items == 1 {
-        let item = item(0);
+    for i in 0..n {
+        let w_list = roots.get(base + 1);
+        let item = unsafe {
+            if is_list {
+                w_list_getitem(w_list, i as i64)
+            } else {
+                w_tuple_getitem(w_list, i as i64)
+            }
+        };
+        if let Some(item) = item {
+            items.push(item);
+        }
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    str_join_items(roots.get(base), &items.take())
+}
+
+/// `unicodeobject.py _join_from_iterable`.
+///
+/// [3.15-spec] The whole iterable is read before the first item is checked,
+/// so an exception of the iterator wins over the TypeError of an earlier item.
+#[majit_macros::dont_look_inside]
+fn str_join_from_iterable(
+    w_self: PyObjectRef,
+    w_iterable: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[w_self]);
+    // `PySequence_Fast(seq, "can only join an iterable")` — the separator's
+    // own error, not the iteration protocol's.
+    let items = crate::builtins::sequence_fast(w_iterable, "can only join an iterable")?;
+    str_join_items(roots.get(base), &items)
+}
+
+/// The pieces of a join. A single piece is the result itself when it is an
+/// exact `str` (`_join_return_one`); a subclass instance is copied to a base
+/// `str`.
+fn str_join_items(
+    w_self: PyObjectRef,
+    items: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    if let &[item] = items {
         if unsafe { !is_str(item) } {
             return Err(crate::PyError::type_error(format!(
                 "sequence item 0: expected str instance, {} found",
@@ -1504,8 +1544,7 @@ pub fn str_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
         }
         return Ok(str_result_unchanged(item));
     }
-    let reloaded: Vec<_> = (0..n_items).map(item).collect();
-    str_join_many_items(pyre_object::gc_roots::shadow_stack_get(base), &reloaded)
+    str_join_many_items(w_self, items)
 }
 
 /// `stringmethods.py _str_join_many_items`:
@@ -1562,28 +1601,11 @@ fn str_join_many_items(
         let item = pyre_object::gc_roots::shadow_stack_get(base + 1 + i);
         sb.append(unsafe { pyre_object::w_str_storage(item) });
     }
-    Ok(pyre_object::w_str_from_storage_and_length(sb.build(), lgt))
-}
-
-/// `str.split` / `str.rsplit` take `sep` and `maxsplit` positionally or by
-/// keyword. Resolve each argument from its positional slot (after the
-/// receiver); keywords stay on `Arguments` for the `*_args` path.
-fn resolve_split_args(
-    args: &[PyObjectRef],
-    _fn_name: &str,
-) -> Result<(PyObjectRef, PyObjectRef), crate::PyError> {
-    // Bound scope: `self`, `sep`, `maxsplit` (`PY_NULL` omitted).
-    let sep = args
-        .get(1)
-        .copied()
-        .filter(|o| !o.is_null())
-        .unwrap_or(pyre_object::PY_NULL);
-    let maxsplit = args
-        .get(2)
-        .copied()
-        .filter(|o| !o.is_null())
-        .unwrap_or(pyre_object::PY_NULL);
-    Ok((sep, maxsplit))
+    let value = sb.build();
+    if value.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    Ok(unsafe { pyre_object::unicodeobject::w_str_from_storage_and_length_collecting(value, lgt) })
 }
 
 /// Box a run of `recv`'s own code points into a str object, so a run covering
@@ -1595,7 +1617,13 @@ fn cps_to_str_cut(recv_slot: usize, cps: &[CodePoint]) -> PyObjectRef {
     for &cp in cps {
         buf.push(cp);
     }
-    unsafe { pyre_object::w_str_cut(pyre_object::gc_roots::shadow_stack_get(recv_slot), &buf) }
+    str_cut_rooted(recv_slot, &buf)
+}
+
+/// One piece of a splitter. The receiver is read from its root and the pieces
+/// already cut are roots, so the allocation may collect.
+fn str_cut_rooted(recv_slot: usize, piece: &Wtf8) -> PyObjectRef {
+    unsafe { pyre_object::w_str_cut(pyre_object::gc_roots::shadow_stack_get(recv_slot), piece) }
 }
 
 /// A lone surrogate is not whitespace.
@@ -1685,27 +1713,30 @@ fn wtf8_rsplit_whitespace(
     }
 }
 
-pub fn str_method_split(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_receiver(args, "split")?;
-    // `parse_split_maxsplit` can run `__index__`, and every result cut can
-    // allocate.  Keep the receiver below the result-set bracket and read its
-    // rewritten slot for each identity-preserving `w_str_cut`.  The text is an
-    // owned snapshot so no `&Wtf8` points into a receiver that may move.
-    // Sep and maxsplit sit on the same set: the payload copy can collect
-    // before `resolve_split_args` rereads them.
+#[crate::pyre_function]
+pub fn str_method_split(
+    #[receiver(pyre_object::is_str, "str", "split")] w_self: PyObjectRef,
+    #[default(w_none())] w_sep: PyObjectRef,
+    #[default(-1i64)] maxsplit: PyIndexSsize,
+) -> Result<PyObjectRef, crate::PyError> {
+    str_split(w_self, w_sep, maxsplit)
+}
+
+/// `rstring.py split` and the `newlist_utf8` of its pieces.
+#[majit_macros::dont_look_inside]
+fn str_split(
+    w_self: PyObjectRef,
+    w_sep: PyObjectRef,
+    maxsplit: i64,
+) -> Result<PyObjectRef, crate::PyError> {
+    // Every result cut can allocate. Keep the receiver below the result-set
+    // bracket and read its rewritten slot for each identity-preserving
+    // `w_str_cut`. The text is an owned snapshot so no `&Wtf8` points into a
+    // receiver that may move.
     let recv_roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = recv_roots.publish(args);
-    recv_roots.normalize(recv_slot, args.len());
+    let recv_slot = recv_roots.pin_roots(&[w_self]);
+    let sep = parse_split_sep(w_sep)?;
     let s = unsafe { w_str_get_wtf8(recv_roots.get(recv_slot)) }.to_wtf8_buf();
-    let reloaded: Vec<_> = (0..args.len())
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(recv_slot + i))
-        .collect();
-    let (sep_arg, maxsplit_arg) = resolve_split_args(&reloaded, "split")?;
-    let sep = parse_split_sep(sep_arg)?;
-    // `unicodeobject.py @unwrap_spec(maxsplit=int) descr_split` —
-    // `space.int_w(w_maxsplit)` routes through `__index__`, so any
-    // int-like object (subclass, numpy int, etc.) is accepted.
-    let maxsplit = parse_split_maxsplit(maxsplit_arg)?;
     // Every cut allocates over the cuts already made, and a plain `Vec` is not
     // a root area, so each is pinned as it is produced -- `alloc_list_items_block_gc`
     // requires the elements to be pinned before it is handed them.
@@ -1722,21 +1753,11 @@ pub fn str_method_split(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
             // [`pyre_object::w_str_cut`].
             if maxsplit < 0 {
                 for p in s.split(sep) {
-                    parts.push(unsafe {
-                        pyre_object::w_str_cut(
-                            pyre_object::gc_roots::shadow_stack_get(recv_slot),
-                            p,
-                        )
-                    });
+                    parts.push(str_cut_rooted(recv_slot, p));
                 }
             } else {
                 for p in s.splitn((maxsplit as usize) + 1, sep) {
-                    parts.push(unsafe {
-                        pyre_object::w_str_cut(
-                            pyre_object::gc_roots::shadow_stack_get(recv_slot),
-                            p,
-                        )
-                    });
+                    parts.push(str_cut_rooted(recv_slot, p));
                 }
             }
         }
@@ -1767,36 +1788,34 @@ fn parse_split_sep(value: PyObjectRef) -> Result<Option<Wtf8Buf>, crate::PyError
     )))
 }
 
-/// `unicodeobject.py:972 @unwrap_spec(maxsplit=int)` parity —
-/// `space.int_w(w_maxsplit)` routes through `__index__`, so any
-/// int-like object is accepted; an absent maxsplit defaults to -1
-/// (unlimited).  An explicit `None` is not int-like and has no
-/// `__index__`, so it raises `TypeError` like any other non-integer.
-fn parse_split_maxsplit(value: PyObjectRef) -> Result<i64, crate::PyError> {
-    if value.is_null() {
-        return Ok(-1);
-    }
-    crate::builtins::space_index_w(value)
-}
-
 /// `pypy/objspace/std/unicodeobject.py W_UnicodeObject
 /// .descr_rsplit`.  Mirrors `split` semantics in reverse — when
 /// `maxsplit` is positive, only the rightmost `maxsplit` separators
-/// participate.  Argument validation follows the same
-/// `@unwrap_spec(maxsplit=int)` + `convert_arg_to_w_unicode` shape
-/// as `descr_split`.
-pub fn str_method_rsplit(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_receiver(args, "rsplit")?;
+/// participate.
+#[crate::pyre_function]
+pub fn str_method_rsplit(
+    #[receiver(pyre_object::is_str, "str", "rsplit")] w_self: PyObjectRef,
+    #[default(w_none())] w_sep: PyObjectRef,
+    #[default(-1i64)] maxsplit: PyIndexSsize,
+) -> Result<PyObjectRef, crate::PyError> {
+    str_rsplit(w_self, w_sep, maxsplit)
+}
+
+/// `rstring.py rsplit` and the `newlist_utf8` of its pieces.
+#[majit_macros::dont_look_inside]
+fn str_rsplit(
+    w_self: PyObjectRef,
+    w_sep: PyObjectRef,
+    maxsplit: i64,
+) -> Result<PyObjectRef, crate::PyError> {
+    // Every result cut can allocate. Keep the receiver below the result-set
+    // bracket and read its rewritten slot for each identity-preserving
+    // `w_str_cut`. The text is an owned snapshot so no `&Wtf8` points into a
+    // receiver that may move.
     let recv_roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = recv_roots.publish(args);
-    recv_roots.normalize(recv_slot, args.len());
+    let recv_slot = recv_roots.pin_roots(&[w_self]);
+    let sep = parse_split_sep(w_sep)?;
     let s = unsafe { w_str_get_wtf8(recv_roots.get(recv_slot)) }.to_wtf8_buf();
-    let reloaded: Vec<_> = (0..args.len())
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(recv_slot + i))
-        .collect();
-    let (sep_arg, maxsplit_arg) = resolve_split_args(&reloaded, "rsplit")?;
-    let sep = parse_split_sep(sep_arg)?;
-    let maxsplit = parse_split_maxsplit(maxsplit_arg)?;
     // As in `str_method_split`: the cuts are pinned as they are produced.
     let mut parts = pyre_object::gc_roots::RootedItems::new();
     match sep.as_deref() {
@@ -1814,9 +1833,7 @@ pub fn str_method_rsplit(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
             };
             out.reverse();
             for p in out {
-                parts.push(unsafe {
-                    pyre_object::w_str_cut(pyre_object::gc_roots::shadow_stack_get(recv_slot), p)
-                });
+                parts.push(str_cut_rooted(recv_slot, p));
             }
         }
         None => wtf8_rsplit_whitespace(recv_slot, &s, maxsplit, &mut parts),
@@ -1840,15 +1857,17 @@ pub fn str_method_rsplit(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
 /// `CaseFolding.txt` status-C+F mapping to each scalar code point and
 /// passes lone surrogates through unchanged.
 /// `unicodeobject.py W_UnicodeObject._casefold_unicode` is `@jit.elidable`.
-#[majit_macros::elidable]
+#[majit_macros::elidable_or_memerror]
 unsafe fn casefold_unicode(obj: PyObjectRef) -> PyObjectRef {
     let s = unsafe { w_str_get_wtf8(obj) }.to_wtf8_buf();
-    w_str_from_wtf8_managed(case::casefold_wtf8(&s))
+    unsafe { pyre_object::w_str_from_wtf8_managed_collecting(case::casefold_wtf8(&s)) }
 }
 
-pub fn str_method_casefold(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "casefold")?;
-    Ok(unsafe { casefold_unicode(args[0]) })
+#[crate::pyre_function]
+pub fn str_method_casefold(
+    #[receiver(pyre_object::is_str, "str", "casefold")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(unsafe { casefold_unicode(w_self) })
 }
 
 /// `pypy/objspace/std/unicodeobject.py W_UnicodeObject
@@ -1867,9 +1886,22 @@ pub fn str_method_casefold(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
 /// `keys()` (the previous implementation) breaks `defaultdict`,
 /// custom `Mapping` subclasses, and any object that only implements
 /// `__getitem__`.
-pub fn descr_format_map(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_exact(args, "format_map", 1)?;
-    str_method_format_core(args[0], &[], None, Some(args[1]))
+#[crate::pyre_function]
+pub fn descr_format_map(
+    #[receiver(pyre_object::is_str, "str", "format_map")] w_self: PyObjectRef,
+    w_mapping: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    str_format_map(w_self, w_mapping)
+}
+
+/// `newformat.format_method(space, self, None, w_mapping, True)`.
+#[majit_macros::dont_look_inside]
+fn str_format_map(
+    w_self: PyObjectRef,
+    w_mapping: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    str_method_format_core(w_self, &[], None, Some(w_mapping))
 }
 
 /// `pypy/objspace/std/unicodeobject.py W_UnicodeObject._strip` —
@@ -1901,60 +1933,168 @@ fn strip_chars<'a>(s: &'a Wtf8, chars: Option<&Wtf8>, left: bool, right: bool) -
     current
 }
 
-/// `pypy/objspace/std/unicodeobject.py W_UnicodeObject
-/// ._strip` — extract the optional `chars` argument as a `&str`,
-/// raising TypeError on non-str non-None arguments rather than
-/// silently falling through to the whitespace default.
-fn extract_strip_chars(arg: PyObjectRef, fn_name: &str) -> Result<Option<Wtf8Buf>, crate::PyError> {
-    if arg.is_null() || unsafe { pyre_object::is_none(arg) } {
-        return Ok(None);
-    }
-    if unsafe { pyre_object::is_str(arg) } {
-        return Ok(Some(
-            unsafe { pyre_object::w_str_get_wtf8(arg) }.to_wtf8_buf(),
-        ));
-    }
-    Err(crate::PyError::type_error(format!(
-        "{fn_name} arg must be None or str"
-    )))
-}
-
-fn str_strip_impl(
-    args: &[PyObjectRef],
-    method: &str,
+/// `unicodeobject.py _strip` / `_strip_none`: "in the ascii case we can do even
+/// better and do the allocation in the trace".
+fn str_strip(
+    w_self: PyObjectRef,
+    w_chars: PyObjectRef,
     left: bool,
     right: bool,
 ) -> Result<PyObjectRef, crate::PyError> {
-    require_receiver(args, method)?;
-    arity_at_most(args, method, 1)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = pyre_object::gc_roots::pin_roots(args);
-    let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let chars = if args.len() > 1 {
-        extract_strip_chars(
-            pyre_object::gc_roots::shadow_stack_get(recv_slot + 1),
-            method,
-        )?
+    let chars = if unsafe { is_none(w_chars) } {
+        std::ptr::null_mut()
+    } else if unsafe { is_str(w_chars) } {
+        unsafe { pyre_object::w_str_storage(w_chars) }
     } else {
-        None
+        return strip_argument_error(left, right);
     };
-    // Copy the receiver payload before `strip_chars` allocates its
-    // code-point set. `w_str_cut` then reads the owned cut (same
-    // shape as `str.split`).
-    let s = unsafe { w_str_get_wtf8(recv()) }.to_wtf8_buf();
-    Ok(unsafe { pyre_object::w_str_cut(recv(), strip_chars(&s, chars.as_deref(), left, right)) })
+    if !unsafe { pyre_object::w_str_is_ascii(w_self) } {
+        return str_strip_unboxed(w_self, w_chars, left, right);
+    }
+    let value = unsafe { pyre_object::w_str_storage(w_self) };
+    let mut lpos = 0;
+    let mut rpos = unsafe { pyre_object::w_str_len(w_self) } as i64;
+    if left {
+        lpos = strip_bytes_unboxed_left(value, chars);
+    }
+    if right {
+        rpos = strip_bytes_unboxed_right(value, chars, lpos);
+    }
+    str_sliced(w_self, lpos, rpos, rpos - lpos)
 }
 
-pub fn str_method_strip(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    str_strip_impl(args, "strip", true, true)
+#[cold]
+#[majit_macros::dont_look_inside]
+fn strip_argument_error(left: bool, right: bool) -> Result<PyObjectRef, crate::PyError> {
+    let method = match (left, right) {
+        (true, true) => "strip",
+        (true, false) => "lstrip",
+        _ => "rstrip",
+    };
+    Err(crate::PyError::type_error(format!(
+        "{method} arg must be None or str"
+    )))
 }
 
-pub fn str_method_lstrip(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    str_strip_impl(args, "lstrip", true, false)
+/// Whether a byte of an ASCII string is stripped: a member of `chars`, or
+/// whitespace when `chars` is null.
+#[majit_macros::elidable_cannot_raise]
+fn strip_byte(byte: u8, chars: *mut pyre_object::unicodeobject::Utf8Str) -> bool {
+    if chars.is_null() {
+        return matches!(byte, 0x09..=0x0d | 0x1c..=0x20);
+    }
+    unsafe { pyre_object::unicodeobject::utf8_payload_bytes(chars) }.contains(&byte)
 }
 
-pub fn str_method_rstrip(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    str_strip_impl(args, "rstrip", false, true)
+/// `stringmethods.py _strip_bytes_unboxed_left` /
+/// `_strip_none_bytes_unboxed_left`.
+#[majit_macros::elidable_cannot_raise]
+fn strip_bytes_unboxed_left(
+    value: *mut pyre_object::unicodeobject::Utf8Str,
+    chars: *mut pyre_object::unicodeobject::Utf8Str,
+) -> i64 {
+    let value = unsafe { pyre_object::unicodeobject::utf8_payload_bytes(value) };
+    let mut lpos = 0;
+    while lpos < value.len() && strip_byte(value[lpos], chars) {
+        lpos += 1;
+    }
+    lpos as i64
+}
+
+/// `stringmethods.py _strip_bytes_unboxed_right` /
+/// `_strip_none_bytes_unboxed_right`.
+#[majit_macros::elidable_cannot_raise]
+fn strip_bytes_unboxed_right(
+    value: *mut pyre_object::unicodeobject::Utf8Str,
+    chars: *mut pyre_object::unicodeobject::Utf8Str,
+    lpos: i64,
+) -> i64 {
+    let value = unsafe { pyre_object::unicodeobject::utf8_payload_bytes(value) };
+    let mut rpos = value.len();
+    while rpos as i64 > lpos && strip_byte(value[rpos - 1], chars) {
+        rpos -= 1;
+    }
+    rpos as i64
+}
+
+/// `unicodeobject.py _strip_unboxed` / `_strip_none_unboxed`. `w_chars` is
+/// `None` or a `str`.
+#[majit_macros::dont_look_inside]
+fn str_strip_unboxed(
+    w_self: PyObjectRef,
+    w_chars: PyObjectRef,
+    left: bool,
+    right: bool,
+) -> Result<PyObjectRef, crate::PyError> {
+    let s = unsafe { w_str_get_wtf8(w_self) }.to_wtf8_buf();
+    let chars =
+        (!unsafe { is_none(w_chars) }).then(|| unsafe { w_str_get_wtf8(w_chars) }.to_wtf8_buf());
+    let roots = pyre_object::gc_roots::push_roots();
+    let recv_slot = roots.pin_roots(&[w_self]);
+    Ok(str_cut_rooted(
+        recv_slot,
+        strip_chars(&s, chars.as_deref(), left, right),
+    ))
+}
+
+/// `W_UnicodeObject(value, length)`. A null block is an allocation that
+/// failed with a MemoryError.
+#[inline]
+pub(crate) fn newutf8(
+    value: *mut pyre_object::unicodeobject::Utf8Str,
+    length: usize,
+) -> Result<PyObjectRef, crate::PyError> {
+    if value.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    Ok(pyre_object::unicodeobject::w_str_from_storage_and_length(
+        value, length,
+    ))
+}
+
+/// `unicodeobject.py _utf8_sliced`: the bytes `start..stop` of the receiver,
+/// `length` code points. A cut that spans an exact `str` is the receiver.
+fn str_sliced(
+    w_self: PyObjectRef,
+    start: i64,
+    stop: i64,
+    length: i64,
+) -> Result<PyObjectRef, crate::PyError> {
+    if length == unsafe { pyre_object::w_str_len(w_self) } as i64 {
+        return Ok(str_result_unchanged(w_self));
+    }
+    let value = unsafe { pyre_object::w_str_storage(w_self) };
+    newutf8(
+        pyre_object::lowlevel_string::ll_stringslice_startstop(value, start, stop),
+        length as usize,
+    )
+}
+
+#[crate::pyre_function]
+pub fn str_method_strip(
+    #[receiver(pyre_object::is_str, "str", "strip")] w_self: PyObjectRef,
+    #[default(w_none())] w_chars: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    str_strip(w_self, w_chars, true, true)
+}
+
+#[crate::pyre_function]
+pub fn str_method_lstrip(
+    #[receiver(pyre_object::is_str, "str", "lstrip")] w_self: PyObjectRef,
+    #[default(w_none())] w_chars: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    str_strip(w_self, w_chars, true, false)
+}
+
+#[crate::pyre_function]
+pub fn str_method_rstrip(
+    #[receiver(pyre_object::is_str, "str", "rstrip")] w_self: PyObjectRef,
+    #[default(w_none())] w_chars: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    str_strip(w_self, w_chars, false, true)
 }
 
 /// `unicodeobject.py _unwrap_and_compute_idx_params` — unwrap the optional
@@ -2274,67 +2414,72 @@ fn str_descr_endswith_residual(args: &[PyObjectRef]) -> Result<PyObjectRef, crat
     str_method_endswith(args)
 }
 
-pub fn str_method_replace(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    // Bound scope: `self`, `old`, `new` (pos-only), `count` (`PY_NULL` omitted).
-    let pos0 = args.first().copied().unwrap_or(pyre_object::PY_NULL);
-    let pos1 = args.get(1).copied().filter(|o| !o.is_null());
-    let pos2 = args.get(2).copied().filter(|o| !o.is_null());
-    let given = usize::from(pos1.is_some()) + usize::from(pos2.is_some());
-    let (Some(pos1), Some(pos2)) = (pos1, pos2) else {
-        return Err(crate::PyError::type_error(format!(
-            "replace() takes at least 2 positional arguments ({given} given)",
-        )));
-    };
-    // pypy/objspace/std/unicodeobject.py descr_replace —
-    // both `old` and `new` must be str / W_UnicodeObject; otherwise
-    // TypeError("replace() argument N must be str, not ...").
-    if !unsafe { pyre_object::is_str(pos1) } {
-        return Err(crate::PyError::type_error(format!(
-            "replace() argument 1 must be str, not {}",
-            clinic_arg_type_name(pos1)
-        )));
+/// `unicodeobject.py descr_replace`. `old` and `new` are checked before `count`
+/// is converted.
+#[crate::pyre_function]
+pub fn str_method_replace(
+    #[receiver(pyre_object::is_str, "str", "replace")] mut w_self: PyObjectRef,
+    mut w_old: PyObjectRef,
+    mut w_new: PyObjectRef,
+    __slash__: (),
+    w_count: Option<PyObjectRef>,
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { pyre_object::is_str(w_old) } {
+        return replace_argument_error(1, w_old);
     }
-    if !unsafe { pyre_object::is_str(pos2) } {
-        return Err(crate::PyError::type_error(format!(
-            "replace() argument 2 must be str, not {}",
-            clinic_arg_type_name(pos2)
-        )));
+    if !unsafe { pyre_object::is_str(w_new) } {
+        return replace_argument_error(2, w_new);
     }
-    // `__index__` on `count` can collect, so pin the three strings and the
-    // optional count together and copy their payloads off the objects first.
-    let w_count = args.get(3).copied().filter(|o| !o.is_null());
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = if let Some(c) = w_count {
-        pyre_object::gc_roots::pin_roots(&[pos0, pos1, pos2, c])
-    } else {
-        pyre_object::gc_roots::pin_roots(&[pos0, pos1, pos2])
-    };
-    let recv = || pyre_object::gc_roots::shadow_stack_get(base);
-    let s = unsafe { pyre_object::w_str_get_wtf8(recv()) }.to_wtf8_buf();
-    let old =
-        unsafe { pyre_object::w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base + 1)) }
-            .to_wtf8_buf();
-    let new =
-        unsafe { pyre_object::w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base + 2)) }
-            .to_wtf8_buf();
-    // Optional `count`: a negative count means "no limit"; 0 leaves the
-    // string untouched. Resolved through `__index__`.
-    let maxcount = match w_count {
-        Some(_) => {
-            crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(base + 3))?
-        }
+    let count = match w_count {
+        Some(w_count) => pyre_object::with_roots!(w_self, w_old, w_new =>
+            crate::builtins::index_ssize_w(w_count)
+        )?,
         None => -1,
     };
-    let (out, replacements) = wtf8_replace(&s, &old, &new, maxcount);
-    // `descr_replace` (unicodeobject.py) returns `self` when nothing
-    // was replaced — keyed on the count, so `s.replace('a', 'a')` still builds
-    // a new string.  Exact `str` only: a subclass yields a fresh base `str`,
-    // and `is_w` rejects a `user_overridden_class` operand
-    // (unicodeobject.py:106).
-    if replacements == 0 && unsafe { pyre_object::is_exact_type(recv(), &pyre_object::STR_TYPE) } {
-        return Ok(recv());
+    // [3.15-spec] `replace` returns the receiver for `old is new`;
+    // `replace_count` counts replacements and `descr_replace` builds a copy.
+    if std::ptr::eq(w_old, w_new) {
+        return Ok(str_result_unchanged(w_self));
     }
-    Ok(w_str_from_wtf8_managed(out))
+    let value = pyre_object::with_roots!(w_self, w_new =>
+        pyre_object::rstring::replace_count(
+            unsafe { pyre_object::w_str_storage(w_self) },
+            unsafe { pyre_object::w_str_storage(w_old) },
+            unsafe { pyre_object::w_str_storage(w_new) },
+            count,
+            true,
+        )
+    );
+    if std::ptr::eq(value, unsafe { pyre_object::w_str_storage(w_self) }) {
+        return Ok(str_result_unchanged(w_self));
+    }
+    if value.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    let is_ascii =
+        unsafe { pyre_object::w_str_is_ascii(w_self) && pyre_object::w_str_is_ascii(w_new) };
+    let length = if is_ascii {
+        unsafe { (*value).length }
+    } else {
+        utf8_length(value)
+    };
+    newutf8(value, length)
+}
+
+#[cold]
+#[majit_macros::dont_look_inside]
+fn replace_argument_error(index: i64, w_arg: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    Err(crate::PyError::type_error(format!(
+        "replace() argument {index} must be str, not {}",
+        clinic_arg_type_name(w_arg)
+    )))
+}
+
+/// `rutf8.codepoints_in_utf8` of a whole block.
+#[majit_macros::elidable_cannot_raise]
+fn utf8_length(value: *mut pyre_object::unicodeobject::Utf8Str) -> usize {
+    let value = unsafe { pyre_object::unicodeobject::utf8_payload_wtf8(value) };
+    pyre_object::rutf8::codepoints_in_utf8(value, 0, value.len())
 }
 
 /// WTF-8 window for the optional `start` / `end` search args: resolve them
@@ -2377,7 +2522,7 @@ fn wtf8_idx_window(
 }
 
 #[inline(always)]
-fn bound_is_none_or_exact_int(w: PyObjectRef) -> bool {
+pub(crate) fn bound_is_none_or_exact_int(w: PyObjectRef) -> bool {
     if w.is_null() {
         return true;
     }
@@ -2404,7 +2549,7 @@ fn str_search_bound(args: &[PyObjectRef], i: usize) -> PyObjectRef {
 /// machine int before `ll_find` / `ll_rfind` / `ll_count`. Omitted or
 /// `None` is the default; an exact int is `w_int_get_value`.
 #[inline(always)]
-fn str_search_bound_int(w: PyObjectRef, default: i64) -> i64 {
+pub(crate) fn str_search_bound_int(w: PyObjectRef, default: i64) -> i64 {
     if w.is_null() || unsafe { pyre_object::is_none(w) } {
         default
     } else {
@@ -2509,27 +2654,41 @@ pub fn str_method_rfind(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
 }
 
 /// `unicodeobject.py W_UnicodeObject._upper_unicode` is `@jit.elidable`.
-#[majit_macros::elidable]
+#[majit_macros::elidable_or_memerror]
 unsafe fn upper_unicode(obj: PyObjectRef) -> PyObjectRef {
     let s = unsafe { w_str_get_wtf8(obj) };
-    w_str_from_wtf8_managed(case::uppercase_wtf8(s))
+    unsafe { pyre_object::w_str_from_wtf8_managed_collecting(case::uppercase_wtf8(s)) }
 }
 
-pub fn str_method_upper(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "upper")?;
-    Ok(unsafe { upper_unicode(args[0]) })
+#[crate::pyre_function]
+pub fn str_method_upper(
+    #[receiver(pyre_object::is_str, "str", "upper")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { pyre_object::w_str_is_ascii(w_self) } {
+        let value = unsafe { pyre_object::w_str_storage(w_self) };
+        let length = unsafe { pyre_object::w_str_len(w_self) };
+        return newutf8(pyre_object::lowlevel_string::ll_upper(value), length);
+    }
+    Ok(unsafe { upper_unicode(w_self) })
 }
 
 /// `unicodeobject.py W_UnicodeObject._lower_unicode` is `@jit.elidable`.
-#[majit_macros::elidable]
+#[majit_macros::elidable_or_memerror]
 unsafe fn lower_unicode(obj: PyObjectRef) -> PyObjectRef {
     let s = unsafe { w_str_get_wtf8(obj) };
-    w_str_from_wtf8_managed(case::lowercase_wtf8(s))
+    unsafe { pyre_object::w_str_from_wtf8_managed_collecting(case::lowercase_wtf8(s)) }
 }
 
-pub fn str_method_lower(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "lower")?;
-    Ok(unsafe { lower_unicode(args[0]) })
+#[crate::pyre_function]
+pub fn str_method_lower(
+    #[receiver(pyre_object::is_str, "str", "lower")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { pyre_object::w_str_is_ascii(w_self) } {
+        let value = unsafe { pyre_object::w_str_storage(w_self) };
+        let length = unsafe { pyre_object::w_str_len(w_self) };
+        return newutf8(pyre_object::lowlevel_string::ll_lower(value), length);
+    }
+    Ok(unsafe { lower_unicode(w_self) })
 }
 
 /// PyPy: unicodeobject.py descr_format
@@ -5123,57 +5282,60 @@ pub(crate) fn encode_utf8_with_errors(
     crate::codec_engine::encode_utf8(s, w_object, err_mode)
 }
 
-/// PyPy: unicodeobject.py descr_encode → encode_object.
-/// For the common 'utf-8' / 'ascii' fast paths, returns the UTF-8 bytes
-/// of the string. Other codecs fall through to a best-effort UTF-8 encoding.
-pub fn str_method_encode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_receiver(args, "encode")?;
-    // Bound scope: `self`, `encoding`, `errors` (`PY_NULL` omitted).
-    // Clinic's `encode` converter is `_PyArg_BadArgument`: a rejected
-    // value is `None` or its type name.  PyPy's `get_encoding_and_errors`
-    // goes through `space.text_w` / `_typed_unwrap_error` and says
-    // "expected str, got %T object"; the clinic wording governs.
-    let str_arg =
-        |name: &str, obj: Option<PyObjectRef>, default: &str| -> Result<String, crate::PyError> {
-            match obj {
-                None => Ok(default.to_string()),
-                Some(o) if o.is_null() => Ok(default.to_string()),
-                Some(o) if unsafe { pyre_object::is_str(o) } => {
-                    Ok(crate::baseobjspace::str_utf8_w(o)?.to_string())
-                }
-                Some(o) => Err(crate::PyError::type_error(format!(
-                    "encode() argument '{name}' must be str, not {}",
-                    clinic_arg_type_name(o)
-                ))),
-            }
-        };
-    let _roots = pyre_object::gc_roots::push_roots();
-    let n = args.len();
-    let arg_base = pyre_object::gc_roots::pin_roots(args);
-    let reload = |i: usize| {
-        if i < n {
-            pyre_object::gc_roots::shadow_stack_get(arg_base + i)
-        } else {
-            pyre_object::PY_NULL
+/// `unicodeobject.py descr_encode` / `encode_object`: without an encoding and
+/// an error handler an ASCII string answers with a `bytes` over its own
+/// `_utf8`.
+#[crate::pyre_function]
+pub fn str_method_encode(
+    #[receiver(pyre_object::is_str, "str", "encode")] w_self: PyObjectRef,
+    w_encoding: Option<PyObjectRef>,
+    w_errors: Option<PyObjectRef>,
+) -> Result<PyObjectRef, crate::PyError> {
+    let w_encoding = w_encoding.unwrap_or(pyre_object::PY_NULL);
+    let w_errors = w_errors.unwrap_or(pyre_object::PY_NULL);
+    if w_encoding.is_null() && w_errors.is_null() && unsafe { pyre_object::w_str_is_ascii(w_self) }
+    {
+        return Ok(pyre_object::bytesobject::w_bytes_from_block(unsafe {
+            pyre_object::w_str_storage(w_self)
+        }));
+    }
+    str_encode(w_self, w_encoding, w_errors)
+}
+
+/// `get_encoding_and_errors` and `encode_object` past its ASCII arm. An
+/// omitted argument is `PY_NULL`.
+///
+/// Clinic's `encode` converter is `_PyArg_BadArgument`: a rejected value is
+/// `None` or its type name.  PyPy's `get_encoding_and_errors` goes through
+/// `space.text_w` / `_typed_unwrap_error` and says "expected str, got %T
+/// object"; the clinic wording governs.
+#[majit_macros::dont_look_inside]
+fn str_encode(
+    w_self: PyObjectRef,
+    w_encoding: PyObjectRef,
+    w_errors: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    fn str_arg(name: &str, w_arg: PyObjectRef) -> Result<Option<String>, crate::PyError> {
+        if w_arg.is_null() {
+            return Ok(None);
         }
-    };
-    let encoding_arg = {
-        let w = reload(1);
-        if w.is_null() { None } else { Some(w) }
-    };
-    let encoding = str_arg("encoding", encoding_arg, "utf-8")?;
-    let errors_arg = {
-        let w = reload(2);
-        if w.is_null() { None } else { Some(w) }
-    };
-    let errors_omitted = errors_arg.is_none();
-    let errors_buf = str_arg("errors", errors_arg, "strict")?;
-    let errors = if errors_omitted {
-        None
-    } else {
-        Some(errors_buf.as_str())
-    };
-    encode_object_with_errors(reload(0), &encoding, errors)
+        if unsafe { pyre_object::is_str(w_arg) } {
+            return Ok(Some(crate::baseobjspace::str_utf8_w(w_arg)?.to_string()));
+        }
+        Err(crate::PyError::type_error(format!(
+            "encode() argument '{name}' must be str, not {}",
+            clinic_arg_type_name(w_arg)
+        )))
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[w_self, w_encoding, w_errors]);
+    let encoding = str_arg("encoding", roots.get(base + 1))?;
+    let errors = str_arg("errors", roots.get(base + 2))?;
+    encode_object_with_errors(
+        roots.get(base),
+        encoding.as_deref().unwrap_or("utf-8"),
+        errors.as_deref(),
+    )
 }
 
 /// The payload of [`encode_object_with_errors`] for byte consumers inside the runtime.
@@ -5728,23 +5890,117 @@ pub fn call_registered_encode_error_handler(
     Ok((replacement, newpos as usize))
 }
 
-pub fn str_method_isdigit(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "isdigit")?;
+/// `unicodeobject.py _is_generic`: a single code point is asked directly, and
+/// the loop over more than one is `_is_generic_loop`.
+macro_rules! is_generic {
+    ($w_self:ident, $func:ident, $generic_loop:ident) => {
+        match unsafe { pyre_object::w_str_len($w_self) } {
+            0 => false,
+            1 => $func(unsafe {
+                pyre_object::unicodeobject::w_str_codepoint_at_pos_dont_look_inside($w_self, 0)
+            }),
+            _ => $generic_loop($w_self),
+        }
+    };
+}
+
+/// `unicodedb.isdigit`. A lone surrogate is in no class.
+#[majit_macros::elidable_cannot_raise]
+fn unicodedb_isdigit(code: i64) -> bool {
+    match char::from_u32(code as u32) {
+        Some(ch) => classify::is_digit(ch),
+        None => false,
+    }
+}
+
+/// `unicodedb.isdecimal`. A lone surrogate is in no class.
+#[majit_macros::elidable_cannot_raise]
+fn unicodedb_isdecimal(code: i64) -> bool {
+    match char::from_u32(code as u32) {
+        Some(ch) => classify::is_decimal(ch),
+        None => false,
+    }
+}
+
+/// `unicodedb.isnumeric`. A lone surrogate is in no class.
+#[majit_macros::elidable_cannot_raise]
+fn unicodedb_isnumeric(code: i64) -> bool {
+    match char::from_u32(code as u32) {
+        Some(ch) => classify::is_numeric(ch),
+        None => false,
+    }
+}
+
+/// `unicodedb.isalpha`. A lone surrogate is in no class.
+#[majit_macros::elidable_cannot_raise]
+fn unicodedb_isalpha(code: i64) -> bool {
+    match char::from_u32(code as u32) {
+        Some(ch) => classify::is_alpha(ch),
+        None => false,
+    }
+}
+
+/// `unicodedb.isspace`. A lone surrogate is in no class.
+#[majit_macros::elidable_cannot_raise]
+fn unicodedb_isspace(code: i64) -> bool {
+    match char::from_u32(code as u32) {
+        Some(ch) => classify::is_space(ch),
+        None => false,
+    }
+}
+
+/// `unicodedb.isalnum`. A lone surrogate is in no class.
+#[majit_macros::elidable_cannot_raise]
+fn unicodedb_isalnum(code: i64) -> bool {
+    match char::from_u32(code as u32) {
+        Some(ch) => classify::is_alnum(ch),
+        None => false,
+    }
+}
+
+#[crate::pyre_function]
+pub fn str_method_isdigit(
+    #[receiver(pyre_object::is_str, "str", "isdigit")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(is_generic!(
+        w_self,
+        unicodedb_isdigit,
+        str_isdigit
+    )))
+}
+
+/// The loop of `isdigit` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_isdigit(w_self: PyObjectRef) -> bool {
     // A lone surrogate satisfies no character class, so a non-UTF-8
     // backing is never all-digit (and the empty string is false too).
-    let s = unsafe { w_str_get_wtf8(args[0]) };
-    let result = match s.as_str() {
+    let s = unsafe { w_str_get_wtf8(w_self) };
+    match s.as_str() {
         Ok(v) => !v.is_empty() && v.chars().all(classify::is_digit),
         Err(_) => false,
-    };
-    Ok(w_bool_from(result))
+    }
 }
 
 // The `rustpython_unicode` character predicates and simple case maps that
-// the sre engine calls are third-party lookups over the Unicode tables;
+// the sre engine and `unicodedb` call are third-party lookups over the Unicode tables;
 // calls to them stay residual and are elidable.
 majit_macros::register_external!(
     rustpython_unicode::classify::is_decimal,
+    elidable,
+    canraise = false
+);
+majit_macros::register_external!(
+    rustpython_unicode::classify::is_digit,
+    elidable,
+    canraise = false
+);
+majit_macros::register_external!(
+    rustpython_unicode::classify::is_numeric,
+    elidable,
+    canraise = false
+);
+majit_macros::register_external!(
+    rustpython_unicode::classify::is_alpha,
     elidable,
     canraise = false
 );
@@ -5769,29 +6025,59 @@ majit_macros::register_external!(
     canraise = false
 );
 
-pub fn str_method_isdecimal(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "isdecimal")?;
-    let s = unsafe { w_str_get_wtf8(args[0]) };
-    let result = match s.as_str() {
+#[crate::pyre_function]
+pub fn str_method_isdecimal(
+    #[receiver(pyre_object::is_str, "str", "isdecimal")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(is_generic!(
+        w_self,
+        unicodedb_isdecimal,
+        str_isdecimal
+    )))
+}
+
+/// The loop of `isdecimal` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_isdecimal(w_self: PyObjectRef) -> bool {
+    let s = unsafe { w_str_get_wtf8(w_self) };
+    match s.as_str() {
         Ok(v) => !v.is_empty() && v.chars().all(classify::is_decimal),
         Err(_) => false,
-    };
-    Ok(w_bool_from(result))
+    }
 }
 
-pub fn str_method_isnumeric(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "isnumeric")?;
-    let s = unsafe { w_str_get_wtf8(args[0]) };
-    let result = match s.as_str() {
+#[crate::pyre_function]
+pub fn str_method_isnumeric(
+    #[receiver(pyre_object::is_str, "str", "isnumeric")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(is_generic!(
+        w_self,
+        unicodedb_isnumeric,
+        str_isnumeric
+    )))
+}
+
+/// The loop of `isnumeric` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_isnumeric(w_self: PyObjectRef) -> bool {
+    let s = unsafe { w_str_get_wtf8(w_self) };
+    match s.as_str() {
         Ok(v) => !v.is_empty() && v.chars().all(classify::is_numeric),
         Err(_) => false,
-    };
-    Ok(w_bool_from(result))
+    }
 }
 
-pub fn str_method_istitle(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "istitle")?;
-    let s = unsafe { w_str_get_wtf8(args[0]) };
+#[crate::pyre_function]
+pub fn str_method_istitle(
+    #[receiver(pyre_object::is_str, "str", "istitle")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(str_istitle(w_self)))
+}
+
+/// The loop of `istitle` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_istitle(w_self: PyObjectRef) -> bool {
+    let s = unsafe { w_str_get_wtf8(w_self) };
     let mut cased = false;
     let mut prev_cased = false;
     for cp in s.code_points() {
@@ -5801,13 +6087,13 @@ pub fn str_method_istitle(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
             Some(c) => {
                 if case::is_uppercase(c) || case::is_titlecase(c) {
                     if prev_cased {
-                        return Ok(w_bool_from(false));
+                        return false;
                     }
                     prev_cased = true;
                     cased = true;
                 } else if case::is_lowercase(c) {
                     if !prev_cased {
-                        return Ok(w_bool_from(false));
+                        return false;
                     }
                     prev_cased = true;
                     cased = true;
@@ -5818,30 +6104,48 @@ pub fn str_method_istitle(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
             None => prev_cased = false,
         }
     }
-    Ok(w_bool_from(cased))
+    cased
 }
 
-pub fn str_method_isalpha(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "isalpha")?;
-    let s = unsafe { w_str_get_wtf8(args[0]) };
-    let result = match s.as_str() {
+#[crate::pyre_function]
+pub fn str_method_isalpha(
+    #[receiver(pyre_object::is_str, "str", "isalpha")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(is_generic!(
+        w_self,
+        unicodedb_isalpha,
+        str_isalpha
+    )))
+}
+
+/// The loop of `isalpha` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_isalpha(w_self: PyObjectRef) -> bool {
+    let s = unsafe { w_str_get_wtf8(w_self) };
+    match s.as_str() {
         Ok(v) => !v.is_empty() && v.chars().all(classify::is_alpha),
         Err(_) => false,
-    };
-    Ok(w_bool_from(result))
+    }
 }
 
 /// PyPy: unicodeobject.py descr_isidentifier
-pub fn descr_isidentifier(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "isidentifier")?;
+#[crate::pyre_function]
+pub fn descr_isidentifier(
+    #[receiver(pyre_object::is_str, "str", "isidentifier")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(str_isidentifier(w_self)))
+}
+
+/// The loop of `isidentifier` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_isidentifier(w_self: PyObjectRef) -> bool {
     // An identifier cannot contain a lone surrogate, so a non-UTF-8
     // backing is never an identifier.
-    let s = unsafe { w_str_get_wtf8(args[0]) };
-    let result = match s.as_str() {
+    let s = unsafe { w_str_get_wtf8(w_self) };
+    match s.as_str() {
         Ok(v) => is_identifier(v),
         Err(_) => false,
-    };
-    Ok(w_bool_from(result))
+    }
 }
 
 /// Check if a string is a valid Python identifier: an `XID_Start` code point
@@ -5857,33 +6161,44 @@ fn is_identifier(s: &str) -> bool {
 /// Pads with leading zeros up to `width`; when the string starts with
 /// a sign character (`+`/`-`), the sign stays at the front and zeros
 /// fill between it and the digits (`'-42'.zfill(5) == '-0042'`).
-pub fn str_method_zfill(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_exact(args, "zfill", 1)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
-    let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let width =
-        crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + 1))?
-            .max(0) as usize;
-    let s = unsafe { w_str_get_wtf8(recv()) }.to_wtf8_buf();
-    let len = unsafe { pyre_object::w_str_len(recv()) };
-    if len >= width {
-        return Ok(str_result_unchanged(recv()));
+#[crate::pyre_function]
+pub fn str_method_zfill(
+    #[receiver(pyre_object::is_str, "str", "zfill")] w_self: PyObjectRef,
+    width: PyIndexSsize,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let num_zeros = width.wrapping_sub(unsafe { pyre_object::w_str_len(w_self) } as i64);
+    if width <= 0 || num_zeros <= 0 {
+        return Ok(str_result_unchanged(w_self));
     }
-    let need = width - len;
-    let zero = CodePoint::from_char('0');
-    let mut cps = s.code_points();
-    let mut out = crate::builtins::try_wtf8_with_capacity(padded_byte_len(s.len(), need, zero))?;
-    let first = cps.clone().next();
-    if first == Some(CodePoint::from_char('+')) || first == Some(CodePoint::from_char('-')) {
-        out.push(first.unwrap());
-        cps.next();
+    let value = unsafe { pyre_object::w_str_storage(w_self) };
+    newutf8(zfill_block(value, num_zeros), width as usize)
+}
+
+/// The `StringBuilder` of `descr_zfill`: a leading sign, `num_zeros` zeros and
+/// the rest of `value`.
+#[majit_macros::elidable_or_memerror]
+pub(crate) fn zfill_block(
+    value: *mut pyre_object::unicodeobject::Utf8Str,
+    num_zeros: i64,
+) -> *mut pyre_object::unicodeobject::Utf8Str {
+    let value = unsafe { pyre_object::unicodeobject::utf8_payload_bytes(value) };
+    let num_zeros = num_zeros as usize;
+    let mut out = Vec::new();
+    if out
+        .try_reserve_exact(num_zeros.saturating_add(value.len()))
+        .is_err()
+    {
+        return pyre_object::lowlevel_string::raise_ll_memory_error();
     }
-    push_cp_repeated(&mut out, zero, need)?;
-    for cp in cps {
-        out.push(cp);
-    }
-    Ok(w_str_from_wtf8_managed(out))
+    let sign = value
+        .first()
+        .is_some_and(|byte| matches!(byte, b'+' | b'-'));
+    let (sign, digits) = value.split_at(usize::from(sign));
+    out.extend_from_slice(sign);
+    out.resize(sign.len() + num_zeros, b'0');
+    out.extend_from_slice(digits);
+    pyre_object::unicodeobject::alloc_utf8_payload(&out, true)
 }
 
 /// Number of non-overlapping occurrences of `needle` in `haystack`,
@@ -6061,149 +6376,209 @@ pub fn str_method_count(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     Ok(w_int_new(wtf8_count(window, &sub) as i64))
 }
 
-/// PyPy: unicodeobject.py descr_index
-/// `unicodeobject.py:1006-1010 _descr_index` — missing substring raises
-/// "substring not found" (ValueError).
-pub fn str_method_index(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_at_least(args, "index", 1)?;
-    arity_at_most(args, "index", 3)?;
-    require_str_sub(args, "index")?;
-    match str_unwrap_and_search(args, true)? {
+/// `_unwrap_and_search` of `descr_index` / `descr_rindex`, and the ValueError of
+/// a substring that is not there.
+#[majit_macros::dont_look_inside]
+fn str_index(
+    w_self: PyObjectRef,
+    w_sub: PyObjectRef,
+    w_start: PyObjectRef,
+    w_end: PyObjectRef,
+    forward: bool,
+) -> Result<PyObjectRef, crate::PyError> {
+    let args = [w_self, w_sub, w_start, w_end];
+    require_str_sub(&args, if forward { "index" } else { "rindex" })?;
+    match str_unwrap_and_search(&args, forward)? {
         Some(i) => Ok(w_int_new(i)),
         None => Err(crate::PyError::value_error("substring not found")),
     }
+}
+
+/// PyPy: unicodeobject.py descr_index
+/// `unicodeobject.py:1006-1010 _descr_index` — missing substring raises
+/// "substring not found" (ValueError).
+#[crate::pyre_function]
+pub fn str_method_index(
+    #[receiver(pyre_object::is_str, "str", "index")] w_self: PyObjectRef,
+    w_sub: PyObjectRef,
+    #[default(w_none())] w_start: PyObjectRef,
+    #[default(w_none())] w_end: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { is_str(w_sub) }
+        && bound_is_none_or_exact_int(w_start)
+        && bound_is_none_or_exact_int(w_end)
+    {
+        let start = str_search_bound_int(w_start, 0);
+        let end = str_search_bound_int(w_end, i64::MAX);
+        let n = pyre_object::unicodeobject::jit_str_find_bounds(w_self, w_sub, start, end);
+        if n >= 0 {
+            return Ok(w_int_new(n));
+        }
+    }
+    str_index(w_self, w_sub, w_start, w_end, true)
 }
 
 /// `unicodeobject.py descr_rindex` — like rfind, but raises ValueError
 /// when the substring is absent.
 /// unicodeobject.py descr_rindex
-pub fn descr_rindex(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_at_least(args, "rindex", 1)?;
-    arity_at_most(args, "rindex", 3)?;
-    require_str_sub(args, "rindex")?;
-    match str_unwrap_and_search(args, false)? {
-        Some(i) => Ok(w_int_new(i)),
-        None => Err(crate::PyError::value_error("substring not found")),
+#[crate::pyre_function]
+pub fn descr_rindex(
+    #[receiver(pyre_object::is_str, "str", "rindex")] w_self: PyObjectRef,
+    w_sub: PyObjectRef,
+    #[default(w_none())] w_start: PyObjectRef,
+    #[default(w_none())] w_end: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe { is_str(w_sub) }
+        && bound_is_none_or_exact_int(w_start)
+        && bound_is_none_or_exact_int(w_end)
+    {
+        let start = str_search_bound_int(w_start, 0);
+        let end = str_search_bound_int(w_end, i64::MAX);
+        let n = pyre_object::unicodeobject::jit_str_rfind_bounds(w_self, w_sub, start, end);
+        if n >= 0 {
+            return Ok(w_int_new(n));
+        }
     }
+    str_index(w_self, w_sub, w_start, w_end, false)
 }
 
 /// `unicodeobject.py W_UnicodeObject._title_unicode` is `@jit.elidable`.
-#[majit_macros::elidable]
+#[majit_macros::elidable_or_memerror]
 unsafe fn title_unicode(obj: PyObjectRef) -> PyObjectRef {
     let s = unsafe { w_str_get_wtf8(obj) }.to_wtf8_buf();
-    w_str_from_wtf8_managed(case::title_wtf8(&s))
+    unsafe { pyre_object::w_str_from_wtf8_managed_collecting(case::title_wtf8(&s)) }
 }
 
 /// PyPy: unicodeobject.py descr_title
-pub fn descr_title(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "title")?;
-    Ok(unsafe { title_unicode(args[0]) })
+#[crate::pyre_function]
+pub fn descr_title(
+    #[receiver(pyre_object::is_str, "str", "title")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(unsafe { title_unicode(w_self) })
 }
 
 /// `unicodeobject.py W_UnicodeObject._capitalize_unicode` is `@jit.elidable`.
-#[majit_macros::elidable]
+#[majit_macros::elidable_or_memerror]
 unsafe fn capitalize_unicode(obj: PyObjectRef) -> PyObjectRef {
     let s = unsafe { w_str_get_wtf8(obj) }.to_wtf8_buf();
-    w_str_from_wtf8_managed(case::capitalize_wtf8(&s))
+    unsafe { pyre_object::w_str_from_wtf8_managed_collecting(case::capitalize_wtf8(&s)) }
 }
 
 /// PyPy: unicodeobject.py descr_capitalize
-pub fn descr_capitalize(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "capitalize")?;
-    Ok(unsafe { capitalize_unicode(args[0]) })
+#[crate::pyre_function]
+pub fn descr_capitalize(
+    #[receiver(pyre_object::is_str, "str", "capitalize")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(unsafe { capitalize_unicode(w_self) })
 }
 
 /// `unicodeobject.py W_UnicodeObject._swapcase_unicode` is `@jit.elidable`.
-#[majit_macros::elidable]
+#[majit_macros::elidable_or_memerror]
 unsafe fn swapcase_unicode(obj: PyObjectRef) -> PyObjectRef {
     let s = unsafe { w_str_get_wtf8(obj) }.to_wtf8_buf();
-    w_str_from_wtf8_managed(case::swapcase_wtf8(&s))
+    unsafe { pyre_object::w_str_from_wtf8_managed_collecting(case::swapcase_wtf8(&s)) }
 }
 
 /// PyPy: unicodeobject.py descr_swapcase
-pub fn descr_swapcase(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "swapcase")?;
-    Ok(unsafe { swapcase_unicode(args[0]) })
+#[crate::pyre_function]
+pub fn descr_swapcase(
+    #[receiver(pyre_object::is_str, "str", "swapcase")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(unsafe { swapcase_unicode(w_self) })
 }
 
-/// Resolve the fillchar arg for `center`/`ljust`/`rjust`. Defaults to `' '`
-/// for an *omitted* argument (`w_fillchar=WrappedDefault(u' ')`); a supplied
-/// `None` is an ordinary value and is refused here like any other non-str.
+/// The fill argument of `center` / `ljust` / `rjust`: one character. An omitted
+/// argument is null and stands for a space.
 ///
-/// The operand is converted by two different helpers, and each refuses in its
-/// own words. `descr_center` uses `space.utf8_w` (unicodeobject.py),
-/// which takes a str and nothing else. `descr_ljust`/`descr_rjust` use
-/// `convert_arg_to_w_unicode` (unicodeobject.py): it declines `bytes`
-/// with the message reproduced below, and hands every other non-str to
-/// `decode_object`, which turns a buffer operand into a fill char rather than
-/// refusing it.
-///
-/// `decode_object` reports a failed conversion as `"decoding to str: %S"` over
-/// the buffer error (unicodeobject.py:1727-1739). apptest_unicode.py  allow-line-citation
-/// pins that in either of two wordings; the arm below is the one pypy prints,
-/// down to `None` rendering unquoted where a type name is quoted.
-///
-/// The decode is strict, so an operand that exports bytes which are not valid
-/// UTF-8 raises from the decode rather than being refused by type.
-///
-/// A fill of the wrong length is a separate refusal, and the one upstream words
-/// per method; it applies to the decoded operand, so a multi-byte buffer is
-/// rejected by its code-point count and not by its byte count.
-fn pad_fillchar(args: &[PyObjectRef], method: &str) -> Result<CodePoint, crate::PyError> {
-    if args.len() <= 2 {
-        return Ok(CodePoint::from_char(' '));
+/// [3.15-spec] `convert_uc` refuses everything but a `str` of length one, in
+/// these words for all three methods; PyPy's `convert_arg_to_w_unicode` accepts
+/// a buffer for `ljust` and `rjust` and names the method.
+fn check_fillchar(w_fillchar: PyObjectRef) -> Result<(), crate::PyError> {
+    if w_fillchar.is_null()
+        || unsafe { is_str(w_fillchar) && pyre_object::w_str_len(w_fillchar) == 1 }
+    {
+        return Ok(());
     }
-    let mut w_fill = args[2];
-    let decoded;
-    let raw = if unsafe { pyre_object::is_str(w_fill) } {
-        unsafe { w_str_get_wtf8(w_fill) }
+    Err(fillchar_error(w_fillchar))
+}
+
+#[cold]
+#[majit_macros::dont_look_inside]
+fn fillchar_error(w_fillchar: PyObjectRef) -> crate::PyError {
+    if unsafe { is_str(w_fillchar) } {
+        return crate::PyError::type_error("The fill character must be exactly one character long");
+    }
+    crate::PyError::type_error(format!(
+        "The fill character must be a unicode character, not {}",
+        arg_type_name(w_fillchar)
+    ))
+}
+
+/// `n * fillchar`; a null `fillchar` is a space.
+fn fill_run(
+    fillchar: *mut pyre_object::unicodeobject::Utf8Str,
+    n: i64,
+) -> *mut pyre_object::unicodeobject::Utf8Str {
+    if fillchar.is_null() {
+        pyre_object::lowlevel_string::jit_ll_char_mul(i64::from(b' '), n)
     } else {
-        let type_name = arg_type_name(w_fill);
-        if method == "center" {
-            return Err(crate::PyError::type_error(format!(
-                "expected str, got {type_name} object"
-            )));
-        } else if unsafe { pyre_object::is_bytes(w_fill) } {
-            return Err(crate::PyError::type_error(format!(
-                "Can't convert '{type_name}' object to str implicitly"
-            )));
-        } else {
-            // Decoded and released inside the bracket rooting `w_fill`, which
-            // the export's own bracket must not outlive.
-            let result = pyre_object::with_roots!(w_fill =>
-            crate::baseobjspace::simple_buffer_bytes(w_fill).map(|buffer| {
-                buffer.map(|buffer| {
-                    let result = crate::typedef::decode_bytes_to_wtf8(
-                        buffer.as_bytes(),
-                        "utf-8",
-                        Some("strict"),
-                    );
-                    buffer.release();
-                    result
-                })
-            }))?;
-            let Some(result) = result else {
-                let operand = if unsafe { pyre_object::is_none(w_fill) } {
-                    "None".to_string()
-                } else {
-                    format!("'{type_name}'")
-                };
-                return Err(crate::PyError::type_error(format!(
-                    "decoding to str: a bytes-like object is required, not {operand}"
-                )));
-            };
-            decoded = result?;
-            decoded.as_ref()
-        }
-    };
-    let mut iter = raw.code_points();
-    let first = iter.next();
-    if first.is_none() || iter.next().is_some() {
-        return Err(crate::PyError::type_error(format!(
-            "{method}() argument 2 must be a single character"
-        )));
+        pyre_object::lowlevel_string::jit_ll_str_mul(fillchar, n)
     }
-    Ok(first.unwrap())
+}
+
+/// `left * fillchar + value + right * fillchar`, as `descr_center` spells it;
+/// `descr_ljust` and `descr_rjust` add one side only. Null after an allocation
+/// that failed with a MemoryError.
+pub(crate) fn pad_block(
+    value: *mut pyre_object::unicodeobject::Utf8Str,
+    fillchar: *mut pyre_object::unicodeobject::Utf8Str,
+    left: i64,
+    right: i64,
+) -> *mut pyre_object::unicodeobject::Utf8Str {
+    type Str = pyre_object::unicodeobject::Utf8Str;
+    let mut value = value as PyObjectRef;
+    let mut fillchar = fillchar as PyObjectRef;
+    if left > 0 {
+        let pad = pyre_object::with_roots!(value, fillchar =>
+            fill_run(fillchar as *mut Str, left)
+        );
+        if pad.is_null() {
+            return pad;
+        }
+        value = pyre_object::with_roots!(fillchar =>
+            pyre_object::lowlevel_string::jit_ll_strconcat(pad, value as *mut Str)
+        ) as PyObjectRef;
+        if value.is_null() {
+            return std::ptr::null_mut();
+        }
+    }
+    if right > 0 {
+        let pad = pyre_object::with_roots!(value => fill_run(fillchar as *mut Str, right));
+        if pad.is_null() {
+            return pad;
+        }
+        return pyre_object::lowlevel_string::jit_ll_strconcat(value as *mut Str, pad);
+    }
+    value as *mut Str
+}
+
+/// The receiver between `left` and `right` fill characters.
+fn str_pad(
+    w_self: PyObjectRef,
+    w_fillchar: PyObjectRef,
+    left: i64,
+    right: i64,
+) -> Result<PyObjectRef, crate::PyError> {
+    let length = unsafe { pyre_object::w_str_len(w_self) } + left as usize + right as usize;
+    let value = unsafe { pyre_object::w_str_storage(w_self) };
+    let fillchar = if w_fillchar.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { pyre_object::w_str_storage(w_fillchar) }
+    };
+    newutf8(pad_block(value, fillchar, left, right), length)
 }
 
 /// Byte length of a `body_len`-byte string once `run` copies of `fill` are
@@ -6231,95 +6606,70 @@ pub fn push_cp_repeated(out: &mut Wtf8Buf, cp: CodePoint, n: usize) -> Result<()
 
 /// `unicode_result_unchanged`: a str method whose result equals the
 /// receiver returns the receiver itself only when it is an exact `str`; a
-/// `str` subclass is copied to a fresh base `str`, since str methods never
-/// return a subclass instance.
+/// `str` subclass instance gives a base `str` over the same block, since str
+/// methods never return a subclass instance.
 pub(crate) fn str_result_unchanged(obj: PyObjectRef) -> PyObjectRef {
     if unsafe { is_exact_type(obj, &STR_TYPE) } {
-        obj
-    } else {
-        w_str_from_wtf8_managed(unsafe { w_str_get_wtf8(obj) }.to_owned())
+        return obj;
     }
+    let value = unsafe { pyre_object::w_str_storage(obj) };
+    let length = unsafe { pyre_object::w_str_len(obj) };
+    pyre_object::unicodeobject::w_str_from_storage_and_length(value, length)
 }
 
-pub fn str_method_center(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_at_least(args, "center", 1)?;
-    arity_at_most(args, "center", 2)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = pyre_object::gc_roots::pin_roots(args);
-    let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let width =
-        crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + 1))?
-            .max(0) as usize;
-    let reloaded: Vec<_> = (0..args.len())
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(recv_slot + i))
-        .collect();
-    let fillchar = pad_fillchar(&reloaded, "center")?;
-    let s = unsafe { w_str_get_wtf8(recv()) }.to_wtf8_buf();
-    let s_len = unsafe { pyre_object::w_str_len(recv()) };
-    if s_len >= width {
-        return Ok(str_result_unchanged(recv()));
+#[crate::pyre_function]
+pub fn str_method_center(
+    #[receiver(pyre_object::is_str, "str", "center")] w_self: PyObjectRef,
+    width: PyIndexSsize,
+    w_fillchar: Option<PyObjectRef>,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let w_fillchar = w_fillchar.unwrap_or(pyre_object::PY_NULL);
+    check_fillchar(w_fillchar)?;
+    let length = unsafe { pyre_object::w_str_len(w_self) } as i64;
+    if width <= length {
+        return Ok(str_result_unchanged(w_self));
     }
-    // unicodeobject.py:1098 d = (width - len) ; lpad = d//2 + (d & width & 1)
-    let d = width - s_len;
+    let d = width - length;
+    // unicodeobject.py: offset = d//2 + (d & width & 1)
     let left = d / 2 + (d & width & 1);
-    let right = d - left;
-    let mut out = crate::builtins::try_wtf8_with_capacity(padded_byte_len(s.len(), d, fillchar))?;
-    push_cp_repeated(&mut out, fillchar, left)?;
-    out.push_wtf8(&s);
-    push_cp_repeated(&mut out, fillchar, right)?;
-    Ok(w_str_from_wtf8_managed(out))
+    str_pad(w_self, w_fillchar, left, d - left)
 }
 
 /// PyPy: unicodeobject.py descr_ljust
-pub fn descr_ljust(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_at_least(args, "ljust", 1)?;
-    arity_at_most(args, "ljust", 2)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = pyre_object::gc_roots::pin_roots(args);
-    let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let width =
-        crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + 1))?
-            .max(0) as usize;
-    let reloaded: Vec<_> = (0..args.len())
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(recv_slot + i))
-        .collect();
-    let fillchar = pad_fillchar(&reloaded, "ljust")?;
-    let s = unsafe { w_str_get_wtf8(recv()) }.to_wtf8_buf();
-    let s_len = unsafe { pyre_object::w_str_len(recv()) };
-    if s_len >= width {
-        return Ok(str_result_unchanged(recv()));
+#[crate::pyre_function]
+pub fn descr_ljust(
+    #[receiver(pyre_object::is_str, "str", "ljust")] w_self: PyObjectRef,
+    width: PyIndexSsize,
+    w_fillchar: Option<PyObjectRef>,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let w_fillchar = w_fillchar.unwrap_or(pyre_object::PY_NULL);
+    check_fillchar(w_fillchar)?;
+    let length = unsafe { pyre_object::w_str_len(w_self) } as i64;
+    if width <= length {
+        return Ok(str_result_unchanged(w_self));
     }
-    let mut out =
-        crate::builtins::try_wtf8_with_capacity(padded_byte_len(s.len(), width - s_len, fillchar))?;
-    out.push_wtf8(&s);
-    push_cp_repeated(&mut out, fillchar, width - s_len)?;
-    Ok(w_str_from_wtf8_managed(out))
+    let d = width - length;
+    str_pad(w_self, w_fillchar, 0, d)
 }
 
 /// PyPy: unicodeobject.py descr_rjust
-pub fn descr_rjust(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_at_least(args, "rjust", 1)?;
-    arity_at_most(args, "rjust", 2)?;
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = pyre_object::gc_roots::pin_roots(args);
-    let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let width =
-        crate::builtins::space_index_w(pyre_object::gc_roots::shadow_stack_get(recv_slot + 1))?
-            .max(0) as usize;
-    let reloaded: Vec<_> = (0..args.len())
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(recv_slot + i))
-        .collect();
-    let fillchar = pad_fillchar(&reloaded, "rjust")?;
-    let s = unsafe { w_str_get_wtf8(recv()) }.to_wtf8_buf();
-    let s_len = unsafe { pyre_object::w_str_len(recv()) };
-    if s_len >= width {
-        return Ok(str_result_unchanged(recv()));
+#[crate::pyre_function]
+pub fn descr_rjust(
+    #[receiver(pyre_object::is_str, "str", "rjust")] w_self: PyObjectRef,
+    width: PyIndexSsize,
+    w_fillchar: Option<PyObjectRef>,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    let w_fillchar = w_fillchar.unwrap_or(pyre_object::PY_NULL);
+    check_fillchar(w_fillchar)?;
+    let length = unsafe { pyre_object::w_str_len(w_self) } as i64;
+    if width <= length {
+        return Ok(str_result_unchanged(w_self));
     }
-    let mut out =
-        crate::builtins::try_wtf8_with_capacity(padded_byte_len(s.len(), width - s_len, fillchar))?;
-    push_cp_repeated(&mut out, fillchar, width - s_len)?;
-    out.push_wtf8(&s);
-    Ok(w_str_from_wtf8_managed(out))
+    let d = width - length;
+    str_pad(w_self, w_fillchar, d, 0)
 }
 
 /// `pypy/objspace/std/unicodeobject.py descr_isprintable` —
@@ -6334,26 +6684,44 @@ pub fn descr_rjust(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
 ///
 /// Empty string returns True per CPython.  Delegates the per-character
 /// category check to `classify::is_printable`.
-pub fn descr_isprintable(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "isprintable")?;
-    let s = unsafe { w_str_get_wtf8(args[0]) };
+#[crate::pyre_function]
+pub fn descr_isprintable(
+    #[receiver(pyre_object::is_str, "str", "isprintable")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(str_isprintable(w_self)))
+}
+
+/// The loop of `isprintable` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_isprintable(w_self: PyObjectRef) -> bool {
+    let s = unsafe { w_str_get_wtf8(w_self) };
     // Empty returns True (vacuous); a lone surrogate is not printable.
-    let result = match s.as_str() {
+    match s.as_str() {
         Ok(v) => v.chars().all(classify::is_printable),
         Err(_) => false,
-    };
-    Ok(w_bool_from(result))
+    }
 }
 
 /// PyPy: unicodeobject.py descr_isspace
-pub fn descr_isspace(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "isspace")?;
-    let s = unsafe { w_str_get_wtf8(args[0]) };
-    let result = match s.as_str() {
+#[crate::pyre_function]
+pub fn descr_isspace(
+    #[receiver(pyre_object::is_str, "str", "isspace")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(is_generic!(
+        w_self,
+        unicodedb_isspace,
+        str_isspace
+    )))
+}
+
+/// The loop of `isspace` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_isspace(w_self: PyObjectRef) -> bool {
+    let s = unsafe { w_str_get_wtf8(w_self) };
+    match s.as_str() {
         Ok(v) => !v.is_empty() && v.chars().all(classify::is_space),
         Err(_) => false,
-    };
-    Ok(w_bool_from(result))
+    }
 }
 
 /// PyPy: unicodeobject.py `descr_islower` / `descr_isupper` —
@@ -6402,39 +6770,63 @@ fn wtf8_cased_all(s: &Wtf8, want_upper: bool) -> bool {
 }
 
 /// PyPy: unicodeobject.py descr_isupper
-pub fn descr_isupper(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "isupper")?;
-    let s = unsafe { w_str_get_wtf8(args[0]) };
-    Ok(w_bool_from(wtf8_cased_all(s, true)))
+#[crate::pyre_function]
+pub fn descr_isupper(
+    #[receiver(pyre_object::is_str, "str", "isupper")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(str_isupper(w_self)))
+}
+
+/// The loop of `isupper` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_isupper(w_self: PyObjectRef) -> bool {
+    let s = unsafe { w_str_get_wtf8(w_self) };
+    wtf8_cased_all(s, true)
 }
 
 /// PyPy: unicodeobject.py descr_islower
-pub fn descr_islower(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "islower")?;
-    let s = unsafe { w_str_get_wtf8(args[0]) };
-    Ok(w_bool_from(wtf8_cased_all(s, false)))
+#[crate::pyre_function]
+pub fn descr_islower(
+    #[receiver(pyre_object::is_str, "str", "islower")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(str_islower(w_self)))
+}
+
+/// The loop of `islower` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_islower(w_self: PyObjectRef) -> bool {
+    let s = unsafe { w_str_get_wtf8(w_self) };
+    wtf8_cased_all(s, false)
 }
 
 /// PyPy: unicodeobject.py descr_isalnum
-pub fn descr_isalnum(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "isalnum")?;
-    let s = unsafe { w_str_get_wtf8(args[0]) };
-    let result = match s.as_str() {
+#[crate::pyre_function]
+pub fn descr_isalnum(
+    #[receiver(pyre_object::is_str, "str", "isalnum")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(is_generic!(
+        w_self,
+        unicodedb_isalnum,
+        str_isalnum
+    )))
+}
+
+/// The loop of `isalnum` over the code points of the receiver.
+#[majit_macros::dont_look_inside_cannot_raise]
+fn str_isalnum(w_self: PyObjectRef) -> bool {
+    let s = unsafe { w_str_get_wtf8(w_self) };
+    match s.as_str() {
         Ok(v) => !v.is_empty() && v.chars().all(classify::is_alnum),
         Err(_) => false,
-    };
-    Ok(w_bool_from(result))
+    }
 }
 
 /// PyPy: unicodeobject.py descr_isascii
-pub fn descr_isascii(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_no_args(args, "isascii")?;
-    let s = unsafe { w_str_get_wtf8(args[0]) };
-    let result = match s.as_str() {
-        Ok(v) => v.is_ascii(),
-        Err(_) => false,
-    };
-    Ok(w_bool_from(result))
+#[crate::pyre_function]
+pub fn descr_isascii(
+    #[receiver(pyre_object::is_str, "str", "isascii")] w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    Ok(w_bool_from(unsafe { pyre_object::w_str_is_ascii(w_self) }))
 }
 
 /// Builds an owned str from a byte sub-slice of a WTF-8 string. The
@@ -6445,152 +6837,125 @@ fn wtf8_slice_str(bytes: &[u8]) -> PyObjectRef {
     w_str_from_wtf8_managed(part.to_wtf8_buf())
 }
 
-/// Replaces up to `maxcount` occurrences of `sub` with `by` over the
-/// WTF-8 bytes (rstring.py `replace_count` isutf8 path). A
-/// negative `maxcount` means no limit; an empty `sub` inserts `by` at
-/// every code-point boundary, including the ends.
-///
-/// Returns the `(res, replacements)` pair `replace_count` does — `descr_replace`
-/// (unicodeobject.py) keys its identity shortcut on the count, not on
-/// the resulting bytes.
-fn wtf8_replace(input: &Wtf8, sub: &Wtf8, by: &Wtf8, maxcount: i64) -> (Wtf8Buf, usize) {
-    if maxcount == 0 {
-        return (input.to_wtf8_buf(), 0);
-    }
-    let inp = input.as_bytes();
-    let sub_b = sub.as_bytes();
-    let mut out = Wtf8Buf::new();
-    let mut start = 0usize;
-    let mut maxcount = maxcount;
-    let mut replacements = 0usize;
-    if sub_b.is_empty() {
-        let mut indices = input.code_point_indices().map(|(i, _)| i);
-        // Skip the leading boundary at 0; it is handled by the first
-        // `by` insertion before each code point.
-        indices.next();
-        loop {
-            out.push_wtf8(by);
-            maxcount -= 1;
-            replacements += 1;
-            if start == inp.len() || maxcount == 0 {
-                break;
-            }
-            let next = indices.next().unwrap_or(inp.len());
-            out.push_wtf8(unsafe { Wtf8::from_bytes_unchecked(&inp[start..next]) });
-            start = next;
-        }
-    } else {
-        while maxcount != 0 {
-            match wtf8_find_bounded(inp, sub_b, start, inp.len()) {
-                Some(next) => {
-                    out.push_wtf8(unsafe { Wtf8::from_bytes_unchecked(&inp[start..next]) });
-                    out.push_wtf8(by);
-                    start = next + sub_b.len();
-                    maxcount -= 1;
-                    replacements += 1;
-                }
-                None => break,
-            }
-        }
-    }
-    out.push_wtf8(unsafe { Wtf8::from_bytes_unchecked(&inp[start..]) });
-    (out, replacements)
+/// PyPy: unicodeobject.py descr_partition
+#[crate::pyre_function]
+pub fn descr_partition(
+    #[receiver(pyre_object::is_str, "str", "partition")] w_self: PyObjectRef,
+    w_sep: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    str_partition(w_self, w_sep, true)
 }
 
-/// PyPy: unicodeobject.py descr_partition
-pub fn descr_partition(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_exact(args, "partition", 1)?;
-    if !unsafe { pyre_object::is_str(args[1]) } {
-        return Err(crate::PyError::type_error(format!(
-            "must be str, not {}",
-            arg_type_name(args[1])
-        )));
+/// `descr_partition` / `descr_rpartition`. The byte position of a match is the
+/// code point position for an ASCII receiver.
+fn str_partition(
+    mut w_self: PyObjectRef,
+    mut w_sep: PyObjectRef,
+    forward: bool,
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { is_str(w_sep) } {
+        return partition_argument_error(w_sep);
     }
-    // Cuts allocate, so pin the receiver and separator first and copy
-    // their payloads off the objects before any mint.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
-    let s = unsafe { pyre_object::w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base)) }
-        .as_bytes()
-        .to_vec();
-    let sep =
-        unsafe { pyre_object::w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base + 1)) }
-            .as_bytes()
-            .to_vec();
-    if sep.is_empty() {
+    let sublen = unsafe { pyre_object::w_str_len(w_sep) } as i64;
+    if sublen == 0 {
         return Err(crate::PyError::value_error("empty separator"));
     }
-    match wtf8_find_bounded(&s, &sep, 0, s.len()) {
-        Some(i) => {
-            let left_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(wtf8_slice_str(&s[..i]));
-            let right_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(wtf8_slice_str(&s[i + sep.len()..]));
-            Ok(w_tuple_new(vec![
-                pyre_object::gc_roots::shadow_stack_get(left_slot),
-                pyre_object::gc_roots::shadow_stack_get(base + 1),
-                pyre_object::gc_roots::shadow_stack_get(right_slot),
-            ]))
-        }
-        None => {
-            let empty_a = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_str_new(""));
-            let empty_b = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_str_new(""));
-            Ok(w_tuple_new(vec![
-                pyre_object::gc_roots::shadow_stack_get(base),
-                pyre_object::gc_roots::shadow_stack_get(empty_a),
-                pyre_object::gc_roots::shadow_stack_get(empty_b),
-            ]))
-        }
+    if !unsafe { pyre_object::w_str_is_ascii(w_self) } {
+        return str_partition_utf8(w_self, w_sep, forward);
     }
+    let pos = if forward {
+        pyre_object::unicodeobject::jit_str_find_bounds(w_self, w_sep, 0, i64::MAX)
+    } else {
+        pyre_object::unicodeobject::jit_str_rfind_bounds(w_self, w_sep, 0, i64::MAX)
+    };
+    if pos < 0 {
+        let w_empty = pyre_object::unicodeobject::w_str_empty();
+        return Ok(if forward {
+            pyre_object::w_tuple_new_from_slice(&[w_self, w_empty, w_empty])
+        } else {
+            pyre_object::w_tuple_new_from_slice(&[w_empty, w_empty, w_self])
+        });
+    }
+    let length = unsafe { pyre_object::w_str_len(w_self) } as i64;
+    let mut w_left = pyre_object::with_roots!(w_self, w_sep =>
+        newutf8(
+            pyre_object::lowlevel_string::ll_stringslice_startstop(
+                unsafe { pyre_object::w_str_storage(w_self) },
+                0,
+                pos,
+            ),
+            pos as usize,
+        )
+    )?;
+    let start = pos + sublen;
+    let w_right = pyre_object::with_roots!(w_sep, w_left =>
+        newutf8(
+            pyre_object::lowlevel_string::ll_stringslice_startstop(
+                unsafe { pyre_object::w_str_storage(w_self) },
+                start,
+                length,
+            ),
+            (length - start) as usize,
+        )
+    )?;
+    Ok(pyre_object::w_tuple_new_from_slice(&[
+        w_left, w_sep, w_right,
+    ]))
+}
+
+#[cold]
+#[majit_macros::dont_look_inside]
+fn partition_argument_error(w_sep: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    Err(crate::PyError::type_error(format!(
+        "must be str, not {}",
+        arg_type_name(w_sep)
+    )))
+}
+
+/// `str_partition` for a receiver with non-ASCII text.
+#[majit_macros::dont_look_inside]
+fn str_partition_utf8(
+    w_self: PyObjectRef,
+    w_sep: PyObjectRef,
+    forward: bool,
+) -> Result<PyObjectRef, crate::PyError> {
+    // Cuts allocate, so pin the receiver and separator first and copy the
+    // receiver's payload off the object before any mint.
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[w_self, w_sep]);
+    let s = unsafe { w_str_get_wtf8(roots.get(base)) }
+        .as_bytes()
+        .to_vec();
+    let sep = unsafe { w_str_get_wtf8(roots.get(base + 1)) }.as_bytes();
+    let sep_len = sep.len();
+    let found = if forward {
+        wtf8_find_bounded(&s, sep, 0, s.len())
+    } else {
+        wtf8_rfind_bounded(&s, sep, 0, s.len())
+    };
+    let (left, right) = match found {
+        Some(i) => (&s[..i], &s[i + sep_len..]),
+        None => (&s[..0], &s[..0]),
+    };
+    let left_slot = roots.pin_roots(&[wtf8_slice_str(left)]);
+    let w_right = wtf8_slice_str(right);
+    let (w_self, w_sep, w_left) = (roots.get(base), roots.get(base + 1), roots.get(left_slot));
+    Ok(pyre_object::w_tuple_new_from_slice(&match found {
+        Some(_) => [w_left, w_sep, w_right],
+        None if forward => [w_self, w_left, w_right],
+        None => [w_left, w_right, w_self],
+    }))
 }
 
 /// PyPy: unicodeobject.py descr_rpartition
-pub fn descr_rpartition(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_exact(args, "rpartition", 1)?;
-    if !unsafe { pyre_object::is_str(args[1]) } {
-        return Err(crate::PyError::type_error(format!(
-            "must be str, not {}",
-            arg_type_name(args[1])
-        )));
-    }
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
-    let s = unsafe { pyre_object::w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base)) }
-        .as_bytes()
-        .to_vec();
-    let sep =
-        unsafe { pyre_object::w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base + 1)) }
-            .as_bytes()
-            .to_vec();
-    if sep.is_empty() {
-        return Err(crate::PyError::value_error("empty separator"));
-    }
-    match wtf8_rfind_bounded(&s, &sep, 0, s.len()) {
-        Some(i) => {
-            let left_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(wtf8_slice_str(&s[..i]));
-            let right_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(wtf8_slice_str(&s[i + sep.len()..]));
-            Ok(w_tuple_new(vec![
-                pyre_object::gc_roots::shadow_stack_get(left_slot),
-                pyre_object::gc_roots::shadow_stack_get(base + 1),
-                pyre_object::gc_roots::shadow_stack_get(right_slot),
-            ]))
-        }
-        None => {
-            let empty_a = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_str_new(""));
-            let empty_b = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_str_new(""));
-            Ok(w_tuple_new(vec![
-                pyre_object::gc_roots::shadow_stack_get(empty_a),
-                pyre_object::gc_roots::shadow_stack_get(empty_b),
-                pyre_object::gc_roots::shadow_stack_get(base),
-            ]))
-        }
-    }
+#[crate::pyre_function]
+pub fn descr_rpartition(
+    #[receiver(pyre_object::is_str, "str", "rpartition")] w_self: PyObjectRef,
+    w_sep: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    str_partition(w_self, w_sep, false)
 }
 
 /// PyPy: unicodeobject.py descr_splitlines.
@@ -6615,27 +6980,18 @@ fn cp_is_linebreak(cp: CodePoint) -> bool {
     )
 }
 
-pub fn str_method_splitlines(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    require_receiver(args, "splitlines")?;
-    // Bound scope: `self`, `keepends` (`PY_NULL` omitted).
-    let keepends_obj = args.get(1).copied().filter(|o| !o.is_null());
+#[crate::pyre_function]
+pub fn str_method_splitlines(
+    #[receiver(pyre_object::is_str, "str", "splitlines")] w_self: PyObjectRef,
+    #[default(false)] keepends: bool,
+) -> Result<PyObjectRef, crate::PyError> {
+    str_splitlines(w_self, keepends)
+}
+
+#[majit_macros::dont_look_inside]
+fn str_splitlines(w_self: PyObjectRef, keepends: bool) -> Result<PyObjectRef, crate::PyError> {
     let recv_roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = if let Some(keepends_obj) = keepends_obj {
-        let recv_slot = recv_roots.publish(&[args[0], keepends_obj]);
-        recv_roots.normalize(recv_slot, 2);
-        recv_slot
-    } else {
-        let recv_slot = recv_roots.publish(&[args[0]]);
-        recv_roots.normalize(recv_slot, 1);
-        recv_slot
-    };
-    // keepends is positional-or-keyword. Resolve it before copying the
-    // receiver: `__bool__` can collect.
-    let keepends = if keepends_obj.is_some() {
-        crate::baseobjspace::is_true(pyre_object::gc_roots::shadow_stack_get(recv_slot + 1))?
-    } else {
-        false
-    };
+    let recv_slot = recv_roots.pin_roots(&[w_self]);
     let cps: Vec<CodePoint> = unsafe { w_str_get_wtf8(recv_roots.get(recv_slot)) }
         .code_points()
         .collect();
@@ -6667,92 +7023,82 @@ pub fn str_method_splitlines(args: &[PyObjectRef]) -> Result<PyObjectRef, crate:
 }
 
 /// PyPy: unicodeobject.py descr_removeprefix (Python 3.9+)
-pub fn descr_removeprefix(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let pos = args;
-    if pos.len() != 2 {
-        return Err(crate::PyError::type_error(format!(
-            "str.removeprefix() takes exactly one argument ({} given)",
-            args_given(pos)
-        )));
+#[crate::pyre_function]
+pub fn descr_removeprefix(
+    #[receiver(pyre_object::is_str, "str", "removeprefix")] w_self: PyObjectRef,
+    w_prefix: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { is_str(w_prefix) } {
+        return remove_argument_error("removeprefix", w_prefix);
     }
-    if !unsafe { pyre_object::is_str(pos[1]) } {
-        return Err(crate::PyError::type_error(format!(
-            "removeprefix() argument must be str, not {}",
-            clinic_arg_type_name(pos[1])
-        )));
+    if !unsafe { pyre_object::unicodeobject::startswith(w_self, w_prefix, 0, i64::MAX) } {
+        return Ok(str_result_unchanged(w_self));
     }
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[pos[0], pos[1]]);
-    let s = unsafe { w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base)) }.to_wtf8_buf();
-    let prefix =
-        unsafe { w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base + 1)) }.to_wtf8_buf();
-    match s.strip_prefix(prefix.as_ref()) {
-        Some(rest) => Ok(w_str_from_wtf8_managed(rest.to_wtf8_buf())),
-        None => Ok(str_result_unchanged(
-            pyre_object::gc_roots::shadow_stack_get(base),
-        )),
-    }
+    // [3.15-spec] An empty prefix leaves the receiver itself;
+    // `selfval[len(prefix):]` is a copy.
+    let length = unsafe { pyre_object::w_str_len(w_self) - pyre_object::w_str_len(w_prefix) };
+    let start = unsafe { (*pyre_object::w_str_storage(w_prefix)).length } as i64;
+    let stop = unsafe { (*pyre_object::w_str_storage(w_self)).length } as i64;
+    str_sliced(w_self, start, stop, length as i64)
 }
 
 /// PyPy: unicodeobject.py descr_removesuffix (Python 3.9+)
-pub fn descr_removesuffix(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let pos = args;
-    if pos.len() != 2 {
-        return Err(crate::PyError::type_error(format!(
-            "str.removesuffix() takes exactly one argument ({} given)",
-            args_given(pos)
-        )));
+#[crate::pyre_function]
+pub fn descr_removesuffix(
+    #[receiver(pyre_object::is_str, "str", "removesuffix")] w_self: PyObjectRef,
+    w_suffix: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    if !unsafe { is_str(w_suffix) } {
+        return remove_argument_error("removesuffix", w_suffix);
     }
-    if !unsafe { pyre_object::is_str(pos[1]) } {
-        return Err(crate::PyError::type_error(format!(
-            "removesuffix() argument must be str, not {}",
-            clinic_arg_type_name(pos[1])
-        )));
+    if !unsafe { pyre_object::unicodeobject::endswith(w_self, w_suffix, 0, i64::MAX) } {
+        return Ok(str_result_unchanged(w_self));
     }
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[pos[0], pos[1]]);
-    let s = unsafe { w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base)) }.to_wtf8_buf();
-    let suffix =
-        unsafe { w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base + 1)) }.to_wtf8_buf();
-    // `descr_removesuffix` (unicodeobject.py) guards the slice arm
-    // with `if suffix and ...`, so an empty suffix falls through to the arm
-    // that rewraps the receiver's own storage — `s.removesuffix("") is s` for
-    // an exact `str`.  `removeprefix` has no such guard: its slice arm goes
-    // through `ll_stringslice_startonly` (rstr.py), which has no
-    // whole-span shortcut, so an empty prefix still builds a fresh object.
-    if !suffix.is_empty()
-        && let Some(rest) = s.strip_suffix(suffix.as_ref())
-    {
-        return Ok(w_str_from_wtf8_managed(rest.to_wtf8_buf()));
-    }
-    Ok(str_result_unchanged(
-        pyre_object::gc_roots::shadow_stack_get(base),
-    ))
+    let length = unsafe { pyre_object::w_str_len(w_self) - pyre_object::w_str_len(w_suffix) };
+    let stop = unsafe {
+        (*pyre_object::w_str_storage(w_self)).length
+            - (*pyre_object::w_str_storage(w_suffix)).length
+    };
+    str_sliced(w_self, 0, stop as i64, length as i64)
+}
+
+#[cold]
+#[majit_macros::dont_look_inside]
+fn remove_argument_error(method: &str, w_arg: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    Err(crate::PyError::type_error(format!(
+        "{method}() argument must be str, not {}",
+        clinic_arg_type_name(w_arg)
+    )))
 }
 
 /// PyPy: unicodeobject.py descr_expandtabs
-pub fn descr_expandtabs(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    // Bound scope: `self`, `tabsize` (`PY_NULL` omitted; default 8).
-    // [3.14-spec] PyPy `W_UnicodeObject.descr_expandtabs` unwraps a machine
-    // `int`; CPython `unicode_expandtabs` declares an Argument Clinic `int`
-    // and therefore calls `PyLong_AsInt` before inspecting even an empty
-    // receiver.  Keep PyPy's method body below, but narrow this observable
-    // argument boundary to a C int.
-    let w_tabsize = args.get(1).copied().filter(|o| !o.is_null());
-    let _roots = pyre_object::gc_roots::push_roots();
-    let recv_slot = if let Some(t) = w_tabsize {
-        pyre_object::gc_roots::pin_roots(&[args[0], t])
-    } else {
-        pyre_object::gc_roots::pin_roots(&[args[0]])
-    };
-    let tabsize = i64::from(match w_tabsize {
-        Some(_) => crate::baseobjspace::index_c_int_w(pyre_object::gc_roots::shadow_stack_get(
-            recv_slot + 1,
-        ))?,
-        None => 8,
-    });
-    let s =
-        unsafe { w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(recv_slot)) }.to_wtf8_buf();
+///
+/// [3.14-spec] PyPy `W_UnicodeObject.descr_expandtabs` unwraps a machine
+/// `int`; CPython `unicode_expandtabs` declares an Argument Clinic `int`
+/// and therefore calls `PyLong_AsInt` before inspecting even an empty
+/// receiver.  Keep PyPy's method body below, but narrow this observable
+/// argument boundary to a C int.
+#[crate::pyre_function]
+pub fn descr_expandtabs(
+    #[receiver(pyre_object::is_str, "str", "expandtabs")] w_self: PyObjectRef,
+    #[default(8i32)] tabsize: PyIndexCInt,
+) -> Result<PyObjectRef, crate::PyError> {
+    str_expandtabs(w_self, tabsize)
+}
+
+#[majit_macros::dont_look_inside]
+fn str_expandtabs(w_self: PyObjectRef, tabsize: i32) -> Result<PyObjectRef, crate::PyError> {
+    // [3.15-spec] A string without a tab is returned unchanged.
+    if !unsafe { w_str_get_wtf8(w_self) }
+        .as_bytes()
+        .contains(&b'\t')
+    {
+        return Ok(str_result_unchanged(w_self));
+    }
+    let tabsize = i64::from(tabsize);
+    let s = unsafe { w_str_get_wtf8(w_self) }.to_wtf8_buf();
     // Tabs advance to the next multiple of `tabsize` measured from the
     // start of the current line (the column resets on `\n` / `\r`); a
     // non-positive `tabsize` drops tabs entirely. The expanded length is
@@ -6804,17 +7150,26 @@ pub fn descr_expandtabs(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
             }
         }
     }
-    Ok(w_str_from_wtf8_managed(result))
+    Ok(unsafe { pyre_object::w_str_from_wtf8_managed_collecting(result) })
 }
 
 /// str.translate(table) — table is a mapping from ordinals (int) to
 /// ordinals (int), strings (str), or None (delete).
-pub fn str_method_translate(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    arity_exact(args, "translate", 1)?;
+#[crate::pyre_function]
+pub fn str_method_translate(
+    #[receiver(pyre_object::is_str, "str", "translate")] w_self: PyObjectRef,
+    w_table: PyObjectRef,
+    __slash__: (),
+) -> Result<PyObjectRef, crate::PyError> {
+    str_translate(w_self, w_table)
+}
+
+#[majit_macros::dont_look_inside]
+fn str_translate(w_self: PyObjectRef, w_table: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     // Each lookup can collect, so pin the receiver and table and copy the
     // source payload off the object before the loop.
     let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
+    let base = pyre_object::gc_roots::pin_roots(&[w_self, w_table]);
     let s = unsafe { w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(base)) }.to_wtf8_buf();
     let table = || pyre_object::gc_roots::shadow_stack_get(base + 1);
     let key_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -6867,7 +7222,7 @@ pub fn str_method_translate(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
             }
         }
     }
-    Ok(w_str_from_wtf8_managed(result))
+    Ok(unsafe { pyre_object::w_str_from_wtf8_managed_collecting(result) })
 }
 
 // ── Dict methods ─────────────────────────────────────────────────────

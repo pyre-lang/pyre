@@ -10670,18 +10670,29 @@ fn exc_unicode_encode_error(
 
 /// Convert through `__index__` and enforce the platform's `Py_ssize_t` range.
 pub fn index_ssize_w(w_value: PyObjectRef) -> Result<i64, crate::PyError> {
-    let value = space_index_w(w_value).map_err(|err| {
-        if err.kind == crate::PyErrorKind::OverflowError
-            && err.message_text() == "int too large to convert to int"
-        {
-            crate::PyError::overflow_error("Python int too large to convert to C ssize_t")
-        } else {
-            err
-        }
-    })?;
-    isize::try_from(value)
-        .map(|value| value as i64)
-        .map_err(|_| crate::PyError::overflow_error("Python int too large to convert to C ssize_t"))
+    let value = match space_index_w(w_value) {
+        Ok(value) => value,
+        Err(err) => return Err(ssize_overflow(err)),
+    };
+    if value as isize as i64 != value {
+        return Err(crate::PyError::overflow_error(
+            "Python int too large to convert to C ssize_t",
+        ));
+    }
+    Ok(value)
+}
+
+/// The text of `PyLong_AsSsize_t` for an integer wider than a machine word;
+/// any other error is unchanged.
+#[majit_macros::dont_look_inside]
+fn ssize_overflow(err: crate::PyError) -> crate::PyError {
+    if err.kind == crate::PyErrorKind::OverflowError
+        && err.message_text() == "int too large to convert to int"
+    {
+        crate::PyError::overflow_error("Python int too large to convert to C ssize_t")
+    } else {
+        err
+    }
 }
 
 /// Pin `w_self` and `args_w`, store `args_w` through

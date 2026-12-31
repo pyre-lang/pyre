@@ -8266,7 +8266,11 @@ fn walker_guard_builtin_new_class<Sym: WalkSym>(
     walker_pin_type_version_tag(ctx, op_pc, cls_const)
 }
 
-/// Case (a): CALL positional, stamped `activation`, bind required.
+/// A positional CALL of a builtin with a stamped `activation` that has to be
+/// entered through `BuiltinCode.funcrun_obj`: the argument count is not the
+/// one of `fastcall_N`, or the slice wrapper has no jitcode. With the exact
+/// count `_parse` copies the arguments and `__run_N` calls the body that
+/// `fastfunc_N` holds, so both entries record the same operations.
 fn walker_builtin_funcrun_obj_candidate(
     builtin_code: pyre_object::PyObjectRef,
     nargs: usize,
@@ -8278,7 +8282,12 @@ fn walker_builtin_funcrun_obj_candidate(
         return false;
     }
     let arity = unsafe { pyre_interpreter::builtin_code_get_fast_natural_arity(builtin_code) };
-    arity == pyre_interpreter::HOPELESS || nargs != arity as usize
+    arity == pyre_interpreter::HOPELESS
+        || nargs != arity as usize
+        || crate::state::bytecode_for_address(unsafe {
+            pyre_interpreter::builtin_code_get(builtin_code)
+        } as usize)
+        .is_none()
 }
 
 /// `BuiltinCode2.fastcall_2`. A code without a jitcode for its fastfunc
@@ -13104,9 +13113,9 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
         builtin_inline_decline!("first argument needs the dispatcher's check", fnaddr);
         return Ok(None);
     }
-    // Stamped builtin whose CALL is not an exact `fast_natural_arity` match:
-    // bind through `_match_signature` then descend `funcrun_obj`. Exact-arity
-    // wrap / fastcall hits keep the lookup below.
+    // Stamped builtin whose CALL is not an exact `fast_natural_arity` match,
+    // or whose slice wrapper has no jitcode: bind through `_match_signature`
+    // then descend `funcrun_obj`. Exact-arity wrap hits keep the lookup below.
     let nargs = usize::from(receiver.is_some()) + r_args.len().saturating_sub(2);
     let fastfunc = (!is_call_kw
         && !type_query
