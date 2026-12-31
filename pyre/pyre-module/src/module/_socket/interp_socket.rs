@@ -507,6 +507,8 @@ const SOCKETMODULE_GUARDS: &[(&str, SocketmoduleGuard)] = &[
     ("SO_VM_SOCKETS_BUFFER_MIN_SIZE", SocketmoduleGuard::Requires("AF_VSOCK")),
     ("SO_VM_SOCKETS_BUFFER_SIZE", SocketmoduleGuard::Requires("AF_VSOCK")),
     ("VMADDR_CID_ANY", SocketmoduleGuard::Requires("AF_VSOCK")),
+    // CPython 3.15 sock module constants, BasicVSOCKTest.testVSOCKConstants.
+    ("VMADDR_CID_LOCAL", SocketmoduleGuard::Requires("AF_VSOCK")),
     ("VMADDR_CID_HOST", SocketmoduleGuard::Requires("AF_VSOCK")),
     ("VMADDR_PORT_ANY", SocketmoduleGuard::Requires("AF_VSOCK")),
     ("VM_SOCKETS_INVALID_VERSION", SocketmoduleGuard::Requires("AF_VSOCK")),
@@ -5202,6 +5204,42 @@ pub fn __majit_wrap_socket_setsockopt(
                 "setsockopt() requires 4 arguments when the third argument is None",
             ));
         }
+        // [3.15-spec] Unlike W_Socket.setsockopt_w's C int, sock_setsockopt
+        // passes a uint64_t for AF_VSOCK (BasicVSOCKTest.testSocketBufferSize).
+        #[cfg(target_os = "linux")]
+        if socket_get_attr_i64(roots.get(base), "_family") == i64::from(libc::AF_VSOCK) {
+            let obj = roots.get(base + 3);
+            if !unsafe { pyre_object::pyobject::is_int_or_long(obj) }
+                && unsafe { pyre_interpreter::baseobjspace::lookup(obj, "__index__") }.is_none()
+            {
+                return Err(pyre_interpreter::PyError::type_error(format!(
+                    "setsockopt() argument 3 for AF_VSOCK must be an int (got {})",
+                    pyre_interpreter::type_methods::arg_type_name(roots.get(base + 3))
+                )));
+            }
+            // CPython 3.15 getargs.c convertsimple 'K' accepts __index__,
+            // warns on truncation, and passes the low 64 bits to the kernel.
+            let w_value = pyre_interpreter::baseobjspace::space_index(roots.get(base + 3))?;
+            let value = if unsafe { pyre_object::is_long(w_value) } {
+                let big = unsafe { pyre_object::w_long_get_value(w_value) };
+                let value = big.ulonglongmask();
+                let overflow = if big.get_sign() < 0 {
+                    big.tolonglong().is_err()
+                } else {
+                    big.toulonglong().is_err()
+                };
+                if overflow {
+                    pyre_interpreter::warn::warn_deprecation("integer value out of range")?;
+                }
+                value
+            } else {
+                unsafe { pyre_object::w_int_get_value(w_value) as u64 }
+            };
+            let fd = socket_fd(roots.get(base))?;
+            majit_rlib::rsocket::setsockopt(fd, level, optname, &value.to_ne_bytes())
+                .map_err(rsocket_os_error)?;
+            return Ok(pyre_object::w_none());
+        }
         let optval = match pyre_interpreter::baseobjspace::c_int_w(roots.get(base + 3)) {
             Ok(optval) => optval,
             Err(mut e) => {
@@ -5355,6 +5393,26 @@ pub fn __majit_wrap_socket_getsockopt(
     } else {
         0
     };
+    // [3.15-spec] CPython sock_getsockopt reads a uint64_t on AF_VSOCK
+    // and rejects a buffer length. W_Socket.getsockopt_w otherwise uses
+    // getsockopt_int or returns bytes (BasicVSOCKTest.testSocketBufferSize).
+    #[cfg(target_os = "linux")]
+    if socket_get_attr_i64(w_self, "_family") == i64::from(libc::AF_VSOCK) {
+        if buflen != 0 {
+            return Err(pyre_interpreter::PyError::os_error(
+                "getsockopt string buffer not allowed",
+            ));
+        }
+        let buf = majit_rlib::rsocket::getsockopt(fd, level, name, 8).map_err(rsocket_os_error)?;
+        let mut bytes = [0; 8];
+        bytes[..buf.len()].copy_from_slice(&buf);
+        let value = u64::from_ne_bytes(bytes);
+        return Ok(if value <= i64::MAX as u64 {
+            pyre_object::w_int_new(value as i64)
+        } else {
+            pyre_object::w_long_new(majit_rlib::rbigint::RBigInt::from(value))
+        });
+    }
     if buflen == 0 {
         // `sock_getsockopt` answers the value `setsockopt` last wrote
         // rather than asking WinSock, which has no call that reads an
