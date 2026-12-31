@@ -4510,6 +4510,7 @@ impl<'a> Lowering<'a> {
         let result = self
             .graph
             .alloc_value_var_with_type(concretetype_for_field(ty));
+        stamp_int_type(&result, ty);
         let kind = OpKind::FieldRead {
             base: base.clone(),
             field: crate::model::FieldDescriptor::new(name.clone(), Some(owner.clone()))
@@ -4634,6 +4635,7 @@ impl<'a> Lowering<'a> {
             let read = self
                 .graph
                 .alloc_value_var_with_type(concretetype_for_field(&leaf.ty));
+            stamp_int_type(&read, &leaf.ty);
             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                 result: Some(read.clone()),
                 kind: OpKind::FieldRead {

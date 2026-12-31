@@ -1630,6 +1630,7 @@ impl<'a> Lowering<'a> {
                 let res = self
                     .graph
                     .alloc_value_var_with_type(concretetype_for_field(ty));
+                stamp_int_type(&res, ty);
                 if let Some(ptr) = entries_ptr {
                     res.set_concretetype(Some(ptr));
                 }
@@ -2414,6 +2415,7 @@ impl<'a> Lowering<'a> {
                 let read = self
                     .graph
                     .alloc_value_var_with_type(concretetype_for_field(ty));
+                stamp_int_type(&read, ty);
                 self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                     result: Some(read.clone()),
                     kind: OpKind::FieldRead {
@@ -3909,6 +3911,7 @@ impl<'a> Lowering<'a> {
                                 let var = self
                                     .graph
                                     .alloc_value_var_with_type(concretetype_for_field(&item_ty));
+                                stamp_int_type(&var, &item_ty);
                                 self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                                     result: Some(var.clone()),
                                     kind: op,
@@ -6857,6 +6860,7 @@ impl<'a> Lowering<'a> {
                             let res = self
                                 .graph
                                 .alloc_value_var_with_type(concretetype_for_field(&result_ty));
+                            stamp_int_type(&res, &result_ty);
                             return Ok((
                                 Some(OpKind::UnaryOp {
                                     op: label,
@@ -14185,6 +14189,7 @@ impl<'a> Lowering<'a> {
                 let res = self
                     .graph
                     .alloc_value_var_with_type(concretetype_for_field(&ty));
+                stamp_int_type(&res, &ty);
                 self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                     result: Some(res.clone()),
                     kind: OpKind::FieldRead {
@@ -14515,6 +14520,7 @@ impl<'a> Lowering<'a> {
         let res = self
             .graph
             .alloc_value_var_with_type(concretetype_for_field(&ty));
+        stamp_int_type(&res, &ty);
         // `W_BytesObject.data: *const BytesBlock` is `Ptr(STR)`
         // from the pointee declaration (`rstr.py` `STR`).
         stamp_rstr_str_ptr_from_pointee(&res, &place_ty, self.llbc);
@@ -15274,6 +15280,7 @@ impl<'a> Lowering<'a> {
         let res = self
             .graph
             .alloc_value_var_with_type(concretetype_for_field(&leaf.ty));
+        stamp_int_type(&res, &leaf.ty);
         let bb_id = self.emit_bb(mir_bb);
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
@@ -15320,6 +15327,7 @@ impl<'a> Lowering<'a> {
         let res = self
             .graph
             .alloc_value_var_with_type(concretetype_for_field(&ty));
+        stamp_int_type(&res, &ty);
         let bb_id = self.emit_bb(mir_bb);
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
@@ -16933,6 +16941,7 @@ impl<'a> Lowering<'a> {
                         let res = self
                             .graph
                             .alloc_value_var_with_type(concretetype_for_field(&ty));
+                        stamp_int_type(&res, &ty);
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(res.clone()),
                             kind: OpKind::FieldRead {
@@ -17236,6 +17245,7 @@ impl<'a> Lowering<'a> {
                     let res = self
                         .graph
                         .alloc_value_var_with_type(concretetype_for_field(&ty));
+                    stamp_int_type(&res, &ty);
                     let elem_ty = tyref_tuple_element(&inner.ty, idx, self.llbc);
                     self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                         result: Some(res.clone()),

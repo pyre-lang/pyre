@@ -123,9 +123,9 @@ fn defined_type(value: &ConstValue) -> Option<LowLevelType> {
     }
 }
 
-/// `v.concretetype`, or None if it is not known.  The front stamps every result
-/// of the int bank as `ConcreteType::Signed`, whatever the operation gives, so
-/// a Signed says nothing: the operation has the type then.
+/// `v.concretetype`, or None if it is not known.  A Signed cell can still be a
+/// Bool or an Unsigned that no `ValueType` named, so a Signed says nothing: the
+/// operation has the type then.
 fn lowleveltype(v: &Variable) -> Option<LowLevelType> {
     v.concretetype()
         .filter(|concretetype| *concretetype != LowLevelType::Signed)
@@ -1064,6 +1064,9 @@ fn prepare_constant_fold_link(
     // The nulls and the prebuilt constants that `block` defines.  A link passes
     // their Variables, and those are not in the scope of a link into `block`.
     let mut definitions = Vec::new();
+    // The other nulls that have no operand on the link: where the scan was
+    // before each of them.
+    let mut casts: Vec<(usize, usize, &Variable)> = Vec::new();
     for op in operations {
         let Some(result) = &op.result else {
             break;
@@ -1082,6 +1085,32 @@ fn prepare_constant_fold_link(
             position += 1;
             continue;
         }
+        // A null keeps its Variable: a `same_as` of what the link passes is
+        // that operand, and a cast has none.
+        if let Some(operand) = identity_operand(&op.kind)
+            && values
+                .get(operand)
+                .or_else(|| known.get(operand))
+                .is_some_and(Known::is_null)
+        {
+            let is_same_as = matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == "same_as");
+            let slot = block.inputargs.iter().position(|v| v == operand);
+            let passed = constants
+                .get(operand)
+                .or_else(|| slot.map(|slot| &link.args[slot]))
+                .filter(|_| is_same_as)
+                .cloned();
+            match passed {
+                Some(arg) => {
+                    constants.insert(result.clone(), arg);
+                }
+                None => casts.push((position, folded_count, result)),
+            }
+            folded_count += usize::from(!known.contains_key(result));
+            values.insert(result.clone(), Known::Value(ConstValue::None));
+            position += 1;
+            continue;
+        }
         let value = known.get(result).cloned().or_else(|| {
             let value_of = |v: &Variable| values.get(v).or_else(|| known.get(v)).cloned();
             fold_op(op, value_of)
@@ -1095,6 +1124,26 @@ fn prepare_constant_fold_link(
         constants.insert(result.clone(), constant);
         values.insert(result.clone(), value);
         position += 1;
+    }
+
+    // The link has no operand for the result of a cast: the scan ends before a
+    // cast that is read behind its end.
+    let is_read_behind = |v: &Variable, position: usize| {
+        block.operations[position..]
+            .iter()
+            .any(|op| op_variable_refs(&op.kind).contains(v))
+            || matches!(&block.exitswitch, Some(ExitSwitch::Value(sw)) if sw == v)
+            || block
+                .exits
+                .iter()
+                .any(|link| link.args.iter().any(|arg| arg.as_variable() == Some(v)))
+    };
+    while let Some(&(before, count, _)) = casts
+        .iter()
+        .find(|(idx, _, v)| *idx < position && is_read_behind(v, position))
+    {
+        position = before;
+        folded_count = count;
     }
 
     let passes_definition = |link: &Link| {
@@ -2588,9 +2637,13 @@ mod tests {
     /// the null it is compared with to a block for each outcome.  Returns the
     /// graph, the arms, the join, and its targets for a null and another
     /// pointer.
+    ///
+    /// `alias` is a `same_as` or `cast_pointer` of the pointer, tested instead;
+    /// the targets read that result when the flag is set.
     fn null_test_below(
         is_none: bool,
         second: OpKind,
+        alias: Option<(&str, bool)>,
     ) -> (FunctionGraph, [BlockId; 2], BlockId, [BlockId; 2]) {
         let mut graph = FunctionGraph::new("null_test_below");
         let entry = graph.startblock;
@@ -2605,12 +2658,24 @@ mod tests {
             graph.set_goto(arm, join, vec![pointer]);
         }
         let pointer = &join_args[0];
+        let tested = match alias {
+            Some((op, _)) => push(
+                &mut graph,
+                join,
+                OpKind::UnaryOp {
+                    op: op.into(),
+                    operand: pointer.clone(),
+                    result_ty: ValueType::Ref(None),
+                },
+            ),
+            None => pointer.clone(),
+        };
         let null = push(&mut graph, join, OpKind::ConstNone);
         let is_null = if is_none {
-            let test = binop("is_", pointer, &null, ValueType::Int);
+            let test = binop("is_", &tested, &null, ValueType::Int);
             push(&mut graph, join, test)
         } else {
-            let nonzero = push(&mut graph, join, truth(pointer));
+            let nonzero = push(&mut graph, join, truth(&tested));
             let no = push(&mut graph, join, OpKind::ConstBool(false));
             let test = binop("eq", &nonzero, &no, ValueType::Int);
             push(&mut graph, join, test)
@@ -2625,7 +2690,11 @@ mod tests {
             graph.set_goto(target, graph.returnblock, vec![]);
             target
         });
-        let passed = vec![pointer.clone(), null];
+        let passed_ptr = match alias {
+            Some((_, true)) => tested,
+            _ => pointer.clone(),
+        };
+        let passed = vec![passed_ptr, null];
         graph.set_branch(
             join,
             is_null,
@@ -2647,7 +2716,7 @@ mod tests {
     fn a_link_that_passes_a_null_goes_past_the_test_of_it() {
         for is_none in [false, true] {
             let pointer = OpKind::input("p", ValueType::Ref(None));
-            let (mut graph, arms, join, targets) = null_test_below(is_none, pointer);
+            let (mut graph, arms, join, targets) = null_test_below(is_none, pointer, None);
             assert!(constant_fold_graph(&mut graph));
             assert!(is_ssi(&graph));
             let behind = target_of(&graph, arms[0]);
@@ -2668,6 +2737,59 @@ mod tests {
         }
     }
 
+    /// `q = same_as(p)` or `cast_pointer(p)`, then a test of `q`.  The targets
+    /// read `p`.  The arm that passes a null does not reach the other target.
+    #[test]
+    fn a_null_alias_on_one_link_decides_the_test() {
+        for alias in ["same_as", "cast_pointer"] {
+            for is_none in [false, true] {
+                let pointer = OpKind::input("p", ValueType::Ref(None));
+                let (mut graph, arms, join, targets) =
+                    null_test_below(is_none, pointer, Some((alias, false)));
+                assert!(constant_fold_graph(&mut graph));
+                assert!(is_ssi(&graph));
+                let behind = target_of(&graph, arms[0]);
+                assert_ne!(behind, join);
+                assert_eq!(target_of(&graph, arms[1]), join);
+                let mut reached = vec![behind];
+                while let [link] = graph.block(*reached.last().unwrap()).exits.as_slice() {
+                    reached.push(link.target);
+                }
+                assert!(!reached.contains(&targets[1]), "{reached:?}");
+            }
+        }
+    }
+
+    /// The targets read `q`.  A `same_as` passes the null the arm defined; a
+    /// `cast_pointer` has no operand, so that arm stays at the join.
+    #[test]
+    fn a_null_alias_read_below_is_passed_as_the_operand() {
+        for is_none in [false, true] {
+            let pointer = OpKind::input("p", ValueType::Ref(None));
+            let (mut graph, arms, join, targets) =
+                null_test_below(is_none, pointer.clone(), Some(("same_as", true)));
+            assert!(constant_fold_graph(&mut graph));
+            assert!(is_ssi(&graph));
+            let behind = target_of(&graph, arms[0]);
+            assert_ne!(behind, join);
+            assert_eq!(target_of(&graph, arms[1]), join);
+            let mut reached = vec![behind];
+            while let [link] = graph.block(*reached.last().unwrap()).exits.as_slice() {
+                reached.push(link.target);
+            }
+            assert!(!reached.contains(&targets[1]), "{reached:?}");
+            let null = graph.block(arms[0]).operations[0].result.clone().unwrap();
+            let args = &graph.block(arms[0]).exits[0].args;
+            assert!(args.contains(&LinkArg::Value(null)));
+
+            let (mut graph, arms, join, _) =
+                null_test_below(is_none, pointer, Some(("cast_pointer", true)));
+            constant_fold_graph(&mut graph);
+            assert_eq!(target_of(&graph, arms[0]), join);
+            assert!(is_ssi(&graph));
+        }
+    }
+
     /// Every link passes a null: the test is folded in the block, whose inputarg
     /// stays for its type.
     #[test]
@@ -2678,7 +2800,7 @@ mod tests {
                 args: vec![],
                 result_ty: ValueType::Ref(None),
             };
-            let (mut graph, _, _, targets) = null_test_below(is_none, null);
+            let (mut graph, _, _, targets) = null_test_below(is_none, null, None);
             assert!(constant_fold_graph(&mut graph));
             assert!(is_ssi(&graph));
             let reached = iterblocks_of_all_entries(&graph);
@@ -2732,7 +2854,7 @@ mod tests {
         assert_eq!(fold_binary("is_", null.clone(), ConstValue::Int(0)), None);
         assert_eq!(fold_unary("neg", null), None);
         let pointer = OpKind::input("p", ValueType::Ref(None));
-        let (mut graph, ..) = null_test_below(true, pointer.clone());
+        let (mut graph, ..) = null_test_below(true, pointer.clone(), None);
         let entry = graph.startblock;
         let pointer = push(&mut graph, entry, pointer);
         assert_eq!(known_constants(&graph).get(&pointer), None);

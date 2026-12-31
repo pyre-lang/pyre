@@ -401,6 +401,7 @@ pub(in crate::front::mir) fn try_inline_malloc_lifetime(
                     let mut map = Vec::with_capacity(flatnames.len());
                     for (_, ty) in &flatnames {
                         let fresh = graph.alloc_value_var_with_type(concretetype_for_field(ty));
+                        stamp_int_type(&fresh, ty);
                         map.push(FieldCur::Arg(LinkArg::Value(fresh.clone())));
                         new_inputargs.push(fresh);
                     }
@@ -837,6 +838,35 @@ pub(in crate::front::mir) fn concretetype_for_field(ty: &ValueType) -> crate::mo
     }
 }
 
+/// The part of `v.concretetype` that [`concretetype_for_field`] leaves out:
+/// a Bool and an Unsigned are in the bank of a Signed.
+pub(crate) fn stamp_int_type(var: &Variable, ty: &ValueType) {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    let exact = match ty {
+        ValueType::Bool => LowLevelType::Bool,
+        ValueType::Unsigned => LowLevelType::Unsigned,
+        _ => return,
+    };
+    match var.concretetype() {
+        None | Some(LowLevelType::Signed) => var.set_concretetype(Some(exact)),
+        Some(_) => {}
+    }
+}
+
+/// [`stamp_int_type`] with the type that the result of this operation has.
+pub(crate) fn stamp_int_result(var: &Variable, kind: &OpKind) {
+    match kind {
+        OpKind::ConstBool(_) => stamp_int_type(var, &ValueType::Bool),
+        OpKind::ConstUInt(_) => stamp_int_type(var, &ValueType::Unsigned),
+        OpKind::Call { result_ty, .. }
+        | OpKind::IndirectCall { result_ty, .. }
+        | OpKind::BinOp { result_ty, .. }
+        | OpKind::UnaryOp { result_ty, .. } => stamp_int_type(var, result_ty),
+        OpKind::FieldRead { ty, .. } | OpKind::Input { ty, .. } => stamp_int_type(var, ty),
+        _ => {}
+    }
+}
+
 /// `rtyper.py` `setconcretetype` from `FUNC.RESULT` / the op's result
 /// kind. `IndirectCall` carries the same `result_ty` cell as `Call`.
 /// Call results go through [`valuetype_to_concrete_for_legacy`] so a
@@ -886,6 +916,7 @@ pub(in crate::front::mir) fn field_store_value(value: Variable, ty: &ValueType) 
     }
     if have == crate::model::ConcreteType::Unknown {
         FunctionGraph::set_concretetype_of_inline(&value, want);
+        stamp_int_type(&value, ty);
     }
     value
 }
@@ -2574,11 +2605,12 @@ pub(in crate::front::mir) fn boxing_cluster_ctor_results(
 
 #[cfg(test)]
 mod tests {
-    use super::scalar_replace_named_struct_aggregates;
+    use super::{scalar_replace_named_struct_aggregates, stamp_int_result, stamp_int_type};
     use crate::flowspace::model::Variable;
     use crate::model::{
         CallTarget, ExitSwitch, FieldDescriptor, FunctionGraph, Link, LinkArg, OpKind, ValueType,
     };
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
     fn shared_leaf_attrs(
         inner_ty: ValueType,
@@ -2835,5 +2867,72 @@ mod tests {
                 entry.operations
             );
         }
+    }
+
+    #[test]
+    fn stamp_int_type_writes_the_type_of_a_bool_and_an_unsigned() {
+        fn stamp_and_check(
+            initial: Option<LowLevelType>,
+            ty: ValueType,
+            expected: Option<LowLevelType>,
+        ) {
+            let var = Variable::new();
+            var.set_concretetype(initial.clone());
+            let bank_before = FunctionGraph::concretetype_of(&var);
+            stamp_int_type(&var, &ty);
+            assert_eq!(var.concretetype(), expected);
+            if initial.is_some() {
+                assert_eq!(FunctionGraph::concretetype_of(&var), bank_before);
+            }
+        }
+
+        for initial in [None, Some(LowLevelType::Signed)] {
+            stamp_and_check(initial.clone(), ValueType::Bool, Some(LowLevelType::Bool));
+            stamp_and_check(
+                initial.clone(),
+                ValueType::Unsigned,
+                Some(LowLevelType::Unsigned),
+            );
+            stamp_and_check(initial.clone(), ValueType::Int, initial);
+        }
+
+        let ptr = (*crate::translator::rtyper::lltypesystem::rffi::CCHARP).clone();
+        stamp_and_check(Some(ptr.clone()), ValueType::Bool, Some(ptr.clone()));
+        stamp_and_check(Some(ptr.clone()), ValueType::Unsigned, Some(ptr.clone()));
+        stamp_and_check(Some(ptr.clone()), ValueType::Int, Some(ptr));
+    }
+
+    #[test]
+    fn a_result_has_the_type_of_its_operation() {
+        fn stamp_kind(kind: OpKind) -> Option<LowLevelType> {
+            let var = Variable::new();
+            var.set_concretetype(Some(LowLevelType::Signed));
+            stamp_int_result(&var, &kind);
+            var.concretetype()
+        }
+
+        assert_eq!(
+            stamp_kind(OpKind::ConstBool(true)),
+            Some(LowLevelType::Bool)
+        );
+        assert_eq!(
+            stamp_kind(OpKind::ConstUInt(1)),
+            Some(LowLevelType::Unsigned)
+        );
+        assert_eq!(stamp_kind(OpKind::ConstInt(1)), Some(LowLevelType::Signed));
+        let field = OpKind::FieldRead {
+            base: Variable::new(),
+            field: FieldDescriptor::new("x", None),
+            ty: ValueType::Unsigned,
+            pure: false,
+        };
+        assert_eq!(stamp_kind(field), Some(LowLevelType::Unsigned));
+        let input = OpKind::Input {
+            name: "x".into(),
+            ty: ValueType::Unsigned,
+            class_root: None,
+            param: None,
+        };
+        assert_eq!(stamp_kind(input), Some(LowLevelType::Unsigned));
     }
 }

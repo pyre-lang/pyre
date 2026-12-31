@@ -13517,7 +13517,7 @@ pub(crate) use self::lltype::{
     collect_foreign_opaque_method_externals, collect_policy_opaque_fn_stubs_from_llbc,
 };
 pub use self::lltype::{collect_unsafe_fn_stubs_from_llbc, slice_array_type_id};
-pub(crate) use self::malloc::forward_identity;
+pub(crate) use self::malloc::{forward_identity, stamp_int_type};
 #[cfg(test)]
 pub(crate) use self::operation::push_cast_ptr_to_int;
 pub(crate) use self::operation::{

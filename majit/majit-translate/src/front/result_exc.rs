@@ -119,7 +119,7 @@ use majit_charon_reader::ullbc::TyRef;
 use crate::flowspace::model::{ConstValue, Constant, HostObject, Variable};
 use crate::front::mir::{
     f1_field_fat_data_value_type, f1_len_or_null, link_arg_is_zero_word, operand_is_null_word,
-    spelling_f1_fat_data_keeps_list_ref,
+    spelling_f1_fat_data_keeps_list_ref, stamp_int_type,
 };
 use crate::front::option_variant::emit_narrow;
 use crate::model::{
@@ -3753,14 +3753,13 @@ fn concretetype_for_zero_payload(ty: &ValueType) -> ConcreteType {
         ValueType::Float => ConcreteType::Float,
         ValueType::Void => ConcreteType::Void,
         ValueType::Ref(_) | ValueType::Str | ValueType::StringBuilder => ConcreteType::GcRef,
+        ValueType::State | ValueType::Unknown => ConcreteType::Unknown,
         ValueType::Int
         | ValueType::Unsigned
         | ValueType::Bool
         | ValueType::SingleFloat
         | ValueType::Int128
-        | ValueType::UInt128
-        | ValueType::State
-        | ValueType::Unknown => ConcreteType::Signed,
+        | ValueType::UInt128 => ConcreteType::Signed,
     }
 }
 
@@ -4041,6 +4040,7 @@ fn lower_result_exc_returns_inner(
                     &payload,
                     concretetype_for_zero_payload(&ty),
                 );
+                stamp_int_type(&payload, &ty);
                 (payload_write_indices.first().copied(), payload)
             }
             None if !is_err => {
@@ -22566,6 +22566,7 @@ fn remint_call_as_payload(
         ));
     } else {
         FunctionGraph::set_concretetype_of_inline(&payload, concrete_type_of_value(&payload_ty));
+        stamp_int_type(&payload, &payload_ty);
     }
     let Some(op) = graph.blocks[block]
         .operations

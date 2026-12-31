@@ -1018,6 +1018,7 @@ pub(in crate::front::mir) fn paint_str_param_gcref(var: &Variable, ty: &ValueTyp
     let want = concretetype_for_field(ty);
     if want != crate::model::ConcreteType::Unknown {
         FunctionGraph::set_concretetype_of_inline(var, want);
+        stamp_int_type(var, ty);
     }
 }
 

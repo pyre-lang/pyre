@@ -6674,6 +6674,10 @@ macro_rules! base_setslice {
         get = |$from:ident, $src:ident| $get:expr,
         set = |$to:ident, $dst:ident, $value:ident| $set:expr $(,)?
     ) => {
+        // Keep the native strategy body in its jit_base_setslice ABI adapter.
+        // The loop in AbstractUnwrappedStrategy.setslice still makes this a
+        // single residual call in the trace.
+        #[inline(always)]
         pub(crate) fn $name(
             mut obj: PyObjectRef,
             mut start: i64,
