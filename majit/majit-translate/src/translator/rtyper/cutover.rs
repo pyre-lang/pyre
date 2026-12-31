@@ -5974,6 +5974,9 @@ fn declared_return_annotation(
     if let Some(ty) = interior_return_lltype(graph) {
         return Some(crate::translator::rtyper::llannotation::lltype_to_annotation(ty));
     }
+    if let Some(s_tuple) = gcarray_item_tuple_annotation(registry, graph) {
+        return Some(s_tuple);
+    }
     if let Some(spelling) = graph.return_container_root.as_deref() {
         let projected = registry.bookkeeper().project_struct_field_type(spelling);
         if matches!(projected, crate::annotator::model::SomeValue::RustVec(_)) {
@@ -6186,6 +6189,45 @@ fn declared_return_annotation(
             std::collections::BTreeMap::new(),
         ),
     ))
+}
+
+/// `model.py` `SomeTuple` of a declared tuple result with a `GcArray` pointer
+/// item (`FunctionGraph::return_container_root` is its `(A,B)` spelling).
+///
+/// `llannotation.py` `lltype_to_annotation` of `Ptr(GcArray)` is what a null
+/// of that type and a field of that type are annotated with
+/// (`Bookkeeper::gcarray_wrapper_ptr_annotation`). Every other item keeps the
+/// annotation of its FUNC.RESULT token.
+fn gcarray_item_tuple_annotation(
+    registry: &CallRegistry,
+    graph: &LegacyGraph,
+) -> Option<crate::annotator::model::SomeValue> {
+    fn items<'a>(ty: &'a str, open: &str, close: char) -> Option<Vec<&'a str>> {
+        let inner = ty.strip_prefix(open)?.strip_suffix(close)?;
+        Some(crate::front::mir::split_top_level_type_args(inner))
+    }
+    let spellings = items(graph.return_container_root.as_deref()?, "(", ')')?;
+    let token = graph
+        .return_type
+        .as_deref()
+        .or(graph.residual_return_type.as_deref())?;
+    let tokens = items(token, "Tuple<", '>')?;
+    if spellings.len() != tokens.len() {
+        return None;
+    }
+    let bk = registry.bookkeeper();
+    let items: Option<Vec<_>> = spellings
+        .into_iter()
+        .zip(tokens)
+        .map(|(spelling, token)| {
+            bk.gcarray_wrapper_ptr_annotation(spelling)
+                .or_else(|| raw_ptr_token_annotation(registry, Some(token)))
+                .or_else(|| residual_return_annotation(Some(token), Some(bk)))
+        })
+        .collect();
+    items.map(|items| {
+        crate::annotator::model::SomeValue::Tuple(crate::annotator::model::SomeTuple::new(items))
+    })
 }
 
 /// Owner leaf of a `raw:<owner>` FUNC.RESULT token. `None` for every
@@ -29252,6 +29294,68 @@ mod tests {
             );
             union(item, &s_input).expect("tuple item must union with a PyObject Input");
         }
+    }
+
+    /// `llannotation.py` `lltype_to_annotation(FUNC.RESULT)` keeps the item
+    /// types of a tuple result, so `(null, null)` unions with it.
+    #[test]
+    fn declared_tuple_of_gcarray_pointers_keeps_the_item_lists() {
+        use crate::annotator::model::{SomeTuple, SomeValue, union};
+        use crate::front::StructFieldRegistry;
+
+        const ARRAY: &str = "*mut object_array::FixedObjectArray";
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let bk = registry.bookkeeper();
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "object_array::FixedObjectArray".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                ("_items".to_string(), "[PyObjectRef; 0]".to_string()),
+            ],
+        );
+        reg.fields.insert(
+            "pyobject::PyObject".to_string(),
+            vec![("type_ptr".to_string(), "usize".to_string())],
+        );
+        reg.note_declared_gc_name("object_array::FixedObjectArray");
+        bk.set_struct_fields(Rc::new(reg));
+
+        let mut graph = LegacyGraph::new("dictstrategy::view_as_kwargs");
+        graph.residual_return_type = Some("Tuple<ref,ref,i64>".into());
+        assert!(
+            declared_return_annotation(&registry, &graph).is_none(),
+            "without the item spellings only the token is known"
+        );
+        graph.return_container_root = Some(format!("({ARRAY},{ARRAY},i64)"));
+        let key = FunctionPathKey::from_segments(["dictstrategy", "view_as_kwargs"]);
+        let (_, s_result) = residual_registration_from_graph(&registry, &key, &graph)
+            .expect("a tuple result has an annotation");
+        let SomeValue::Tuple(tuple) = &s_result else {
+            panic!("a tuple result is SomeTuple, got {s_result:?}");
+        };
+        assert!(
+            matches!(
+                tuple.items.as_slice(),
+                [
+                    SomeValue::List(_),
+                    SomeValue::List(_),
+                    SomeValue::Integer(_)
+                ]
+            ),
+            "got {:?}",
+            tuple.items
+        );
+        let s_null = bk
+            .gcarray_wrapper_ptr_annotation(ARRAY)
+            .expect("null of the array pointer");
+        let s_nulls = SomeValue::Tuple(SomeTuple::new(vec![
+            s_null.clone(),
+            s_null,
+            crate::annotator::model::s_int(),
+        ]));
+        union(&s_nulls, &s_result).expect("(null, null) unions with the declared result");
     }
 
     #[test]
