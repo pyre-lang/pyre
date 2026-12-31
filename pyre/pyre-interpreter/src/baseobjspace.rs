@@ -7969,6 +7969,33 @@ unsafe fn getdict_answers_a_dict(obj: PyObjectRef, w_type: PyObjectRef) -> bool 
     }
 }
 
+/// Whether `W_Root.getdictvalue` is forced to None: `getdict` is None, so no
+/// instance attribute can shadow a type lookup. The answer is fixed by the
+/// class of the receiver — a layout that never grows a dictionary.
+///
+/// User instances, exceptions, `_thread._local` (`Local.getdict` runs
+/// Python), and IOBase (typed `w_dict` that starts null) are not this
+/// layout. An instance of `class L(list)` keeps its attributes in its map and
+/// is not either.
+///
+/// Pure reads only: no allocation, no Python.
+///
+/// # Safety
+/// `w_obj` must be a live object pointer.
+pub unsafe fn receiver_has_no_instance_dict(w_obj: PyObjectRef) -> bool {
+    if is_instance(w_obj)
+        || pyre_object::is_exception(w_obj)
+        || crate::module::thread::is_local(w_obj)
+        || crate::module::_io::is_iobase(w_obj)
+    {
+        return false;
+    }
+    match crate::typedef::r#type(w_obj) {
+        Some(w_type) => !getdict_answers_a_dict(w_obj, w_type.as_ptr()),
+        None => false,
+    }
+}
+
 /// `__slots__` storage fallback for a native-layout subclass instance.
 ///
 /// A `W_Member` slot normally reads/writes the receiver's mapdict slot
@@ -14488,10 +14515,11 @@ pub unsafe fn load_method_fast_path(
     }
     // callmethod.py:59 `_pure_lookup_where_with_method_cache(name, vt)`.
     let w_descr = lookup_in_type(w_type, name)?;
-    // callmethod.py:66 `space.type(w_descr).flag_method_descriptor`: only a
-    // method-descriptor type (the `function` typedef, typedef.py:807) binds
-    // `self` here; builtin functions, staticmethod / classmethod / property
-    // / member / type descriptors all carry the `False` default.
+    // callmethod.py:66 `space.type(w_descr).flag_method_descriptor`.
+    // `Function.typedef` sets `method_descriptor` True, and
+    // `FunctionWithFixedCode` uses that typedef, so `lst.append` binds
+    // `self` here. `BuiltinFunction.typedef` carries the False default;
+    // staticmethod / classmethod / property / member do too.
     let w_descr_type = crate::typedef::r#type(w_descr)?;
     if !pyre_object::typeobject::w_type_get_flag_method_descriptor(w_descr_type.as_ptr()) {
         return None;
@@ -14813,10 +14841,11 @@ unsafe fn instance_dict_does_not_shadow_wtf8(w_obj: PyObjectRef, name: &Wtf8) ->
             .is_null()
             .then_some(());
     }
-    // Every other layout keeps its instance attributes somewhere this probe
-    // does not read.  Adding one means adding its non-allocating dictionary
+    // What is left has no dictionary at all (`list`, `int`, `str`, ...), so
+    // `W_Root.getdictvalue` is None, or keeps one where this probe does not
+    // read.  Adding such a layout means adding its non-allocating dictionary
     // peek here and the matching shadowing guard on the tracer side.
-    None
+    receiver_has_no_instance_dict(w_obj).then_some(())
 }
 
 unsafe fn instance_dict_does_not_shadow(w_obj: PyObjectRef, name: &str) -> Option<()> {
@@ -14826,16 +14855,15 @@ unsafe fn instance_dict_does_not_shadow(w_obj: PyObjectRef, name: &str) -> Optio
 /// The `getattr(w_obj, name)` shape that reduces, purely, to
 /// `w_method_new(w_descr, w_obj, w_type)` — the bound method
 /// `object.__getattribute__` builds when the name resolves to a plain
-/// builtin-code function on the type and nothing shadows it.
+/// function or method descriptor on the type and nothing shadows it.
 ///
-/// This is the case [`load_method_fast_path`] deliberately does NOT take:
-/// upstream restricts the `[w_descr, w_obj]` push to `flag_method_descriptor`
-/// types (only `Function.typedef`, typedef.py:807), so `lst.append` falls
-/// through to `space.getattr` and materialises a `Method` in both engines.
-/// PyPy's tracer then sees through that `getattr` — it is ordinary RPython —
-/// and the resulting `Method` virtualizes away, leaving LOAD_METHOD with zero
-/// ops in a steady-state loop. pyre's `getattr` is an opaque residual instead,
-/// so the tracer needs this predicate to reproduce the same fold.
+/// This predicate serves the bare read `g = o.m`, which has no
+/// `load_method_self` after it to take `callmethod.py`'s `[w_descr, w_obj]`
+/// push. `FunctionWithFixedCode` has `Function.typedef`, whose
+/// `method_descriptor` is True, so a fused method call (`o.m(...)`) is
+/// [`load_method_fast_path`]'s to answer. PyPy traces through
+/// `space.getattr` for the bare read; pyre's `getattr` is an opaque residual,
+/// so the tracer needs this predicate to reproduce that fold.
 ///
 /// Returns `(w_type, version_tag, w_descr)` when the reduction holds, `None`
 /// otherwise. Every ingredient is a pure read: the caller pins `w_type` on
@@ -14888,12 +14916,7 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
     if !has_object_getattribute(w_type) {
         return None;
     }
-    // `Local.getdict` runs app-level code (os_local.py), which a fold
-    // precondition must not.
-    if crate::module::thread::is_local(w_obj) {
-        return None;
-    }
-    // `callmethod.py:60-64` admits a dict-bearing receiver and merely checks
+    // `callmethod.py` admits a dict-bearing receiver and merely checks
     // that `name` is absent from it.  A mapdict instance is admitted on those
     // terms because the caller has a guard for the precondition — pinning the
     // map makes a later `obj.<name> = ...` grow the chain and side-exit — and
@@ -14901,9 +14924,8 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
     // matching guard (`ExceptionDictIsNull` on the still-unallocated `w_dict`
     // slot).  `instance_dict_does_not_shadow_wtf8` peeks that slot; calling
     // `getdict` here would allocate it and then decline the very receiver the
-    // guard was written for (`e.__reduce__()`).  Every other layout keeps its
-    // instance attributes where no such guard reaches, so a receiver with no
-    // dictionary at all is the only remaining admission.
+    // guard was written for (`e.__reduce__()`).  Every other receiver has to
+    // pass [`receiver_has_no_instance_dict`].
     let owes_shadow_guard = is_instance(w_obj)
         || pyre_object::is_exception(w_obj)
         || crate::objspace::std::mapdict::has_mapdict_dict_support(w_obj);
@@ -14913,14 +14935,7 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
         unsafe {
             instance_dict_does_not_shadow_wtf8(pyre_object::gc_roots::shadow_stack_get(base), name)?
         };
-    } else if crate::module::_io::is_iobase(pyre_object::gc_roots::shadow_stack_get(base)) {
-        // interp_iobase.py W_IOBase.getdictvalue leaves a null w_dict
-        // untouched. No tracer guard covers the slot, so the fold declines.
-        return None;
-    } else if getdict_answers_a_dict(
-        pyre_object::gc_roots::shadow_stack_get(base),
-        pyre_object::gc_roots::shadow_stack_get(base + 1),
-    ) {
+    } else if !receiver_has_no_instance_dict(pyre_object::gc_roots::shadow_stack_get(base)) {
         return None;
     }
     let w_obj = pyre_object::gc_roots::shadow_stack_get(base);

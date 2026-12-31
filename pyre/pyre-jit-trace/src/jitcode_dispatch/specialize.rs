@@ -2130,7 +2130,9 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
 ///
 /// `load_method_fast_path` proved the property once, at record time; this is
 /// what re-proves it on every execution.  One variant per layout whose
-/// non-allocating dictionary peek that predicate covers.
+/// non-allocating dictionary peek that predicate covers, plus
+/// [`ShadowGuard::NoInstanceDict`] where the class pin already proves it.
+#[derive(Clone, Copy)]
 enum ShadowGuard {
     /// A receiver whose map holds its dictionary: pin the map, so adding
     /// `obj.<name>` grows the map chain and side-exits.
@@ -2140,6 +2142,9 @@ enum ShadowGuard {
     /// because each `ExcKind` has its own descr group; the `_getusercls`
     /// bit is read from the concrete typeptr at the emit.
     ExceptionDictIsNull(pyre_object::interp_exceptions::ExcKind),
+    /// The class pin already proves it: this type never grows an instance
+    /// dictionary (`W_Root.getdictvalue`).
+    NoInstanceDict,
 }
 
 /// Which [`ShadowGuard`] proves that no instance attribute shadows a type
@@ -2170,6 +2175,8 @@ unsafe fn walker_classify_shadow_guard(
             Some(ShadowGuard::ExceptionDictIsNull(
                 pyre_object::w_exception_get_kind(concrete_obj),
             ))
+        } else if pyre_interpreter::baseobjspace::receiver_has_no_instance_dict(concrete_obj) {
+            Some(ShadowGuard::NoInstanceDict)
         } else {
             None
         }
@@ -2244,7 +2251,9 @@ where
 /// Re-prove the shadowing precondition: growing an instance attribute named
 /// like the method must side-exit before the constant descriptor is reused.
 /// mapdict.py LOAD_ATTR caching does this by pinning the map; an exception
-/// has no map, and pins the still-unallocated `w_dict` slot instead.
+/// has no map, and pins the still-unallocated `w_dict` slot instead.  A
+/// receiver whose class never grows a dictionary needs no extra pin —
+/// GuardClass is the whole proof.
 fn walker_emit_shadow_guard<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -2260,6 +2269,7 @@ fn walker_emit_shadow_guard<Sym: WalkSym>(
         ShadowGuard::InstanceMap(map) => {
             return walker_promote_instance_map(ctx, op_pc, obj, concrete_obj, map);
         }
+        ShadowGuard::NoInstanceDict => return Ok(()),
         // Pinning `w_dict` at null is a nullity test, and `pyjitpl.py
         // _establish_nullity` proves one with GUARD_ISNULL.  As a GUARD_VALUE
         // the guard's jitcounter keys on the *failing* value
@@ -2328,7 +2338,15 @@ pub(crate) fn try_walker_specialize_load_method_attr<Sym: WalkSym>(
         let cell = unsafe { pyre_interpreter::load_method_cell_fast_path(concrete_obj, &name) };
         return walker_fold_load_method_cell(ctx, op_pc, obj, concrete_obj, cell, dst, dst_bank);
     };
-    if unsafe { resolve_inlinable_callee(w_descr) }.is_none() {
+    // A non-inlinable descriptor still writes `w_descr` as a constant.
+    // Decline only under the inline-subwalk restriction
+    // [`try_walker_specialize_load_bound_method_attr`] documents: a fold
+    // guard under the single-frame collapse resumes at the caller's CALL
+    // and would re-run the callee.
+    if unsafe { resolve_inlinable_callee(w_descr) }.is_none()
+        && ctx.fbw_mode.inline_subwalk
+        && !walker_inline_guard_resumes_in_callee(ctx)
+    {
         return Ok(None);
     }
     // `space.type` reaches an exception's class through the kind registry when
@@ -2361,7 +2379,7 @@ pub(crate) fn try_walker_specialize_load_method_attr<Sym: WalkSym>(
     let method_const = ctx.trace_ctx.const_ref(w_descr as i64);
     let shadow_map_const = match shadow {
         ShadowGuard::InstanceMap(map) => Some(ctx.trace_ctx.const_ref(map as i64)),
-        ShadowGuard::ExceptionDictIsNull(_) => None,
+        ShadowGuard::ExceptionDictIsNull(_) | ShadowGuard::NoInstanceDict => None,
     };
     let Some(_) = walker_pin_stamped_instance_class(ctx, op_pc, obj, concrete_obj, w_type)? else {
         return Ok(None);
@@ -2413,7 +2431,7 @@ fn walker_fold_load_method_cell<Sym: WalkSym>(
     let cell_const = ctx.trace_ctx.const_ref(cell as i64);
     let shadow_map_const = match shadow {
         ShadowGuard::InstanceMap(map) => Some(ctx.trace_ctx.const_ref(map as i64)),
-        ShadowGuard::ExceptionDictIsNull(_) => None,
+        ShadowGuard::ExceptionDictIsNull(_) | ShadowGuard::NoInstanceDict => None,
     };
     let Some(_) = walker_pin_stamped_instance_class(ctx, op_pc, obj, concrete_obj, w_type)? else {
         return Ok(None);
@@ -2849,12 +2867,10 @@ pub(crate) fn try_walker_specialize_load_type_attr<Sym: WalkSym>(
     Ok(Some(()))
 }
 
-/// Fold the `getattr` residual for a receiver whose name resolves to a
-/// function or method descriptor on its type — the `lst.append`
-/// shape [`try_walker_specialize_load_method_attr`] declines because upstream
-/// restricts its `[w_descr, w_obj]` push to `flag_method_descriptor` types,
-/// and the bare `g = o.m` read, which has no `load_method_self` after it to
-/// reach that push at all.
+/// Fold the `getattr` residual for the bare read `g = o.m`, which has no
+/// `load_method_self` after it to take `callmethod.py`'s `[w_descr, w_obj]`
+/// push. The fused method-call form is
+/// [`try_walker_specialize_load_method_attr`].
 ///
 /// Both engines materialise a `Method` here (`space.getattr`), but PyPy traces
 /// *through* that `getattr` — it is ordinary RPython — so the type lookup folds
@@ -3148,8 +3164,8 @@ pub(crate) fn try_walker_fold_load_method_self<Sym: WalkSym>(
     };
     // `compute_load_method_bound` answers PY_NULL for an already-bound method
     // without inspecting anything else, so pinning the attribute's class is
-    // the whole precondition.  Left as a residual this is a second per-iteration
-    // call on top of the `getattr` one (`lst.append(x)` pays both).
+    // the whole precondition.  Left as a residual this is a second
+    // per-iteration call on top of the `getattr` that built the `Method`.
     if unsafe { pyre_object::is_method(concrete_attr) } {
         let method_type_addr = &pyre_object::function::METHOD_TYPE as *const _ as i64;
         let class_pinned = attr.is_constant() || ctx.trace_ctx.heap_cache().is_class_known(attr);
