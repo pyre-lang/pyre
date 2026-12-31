@@ -1012,6 +1012,11 @@ impl RPythonTyper {
     /// `convert_const` of a primitive repr returns it unchanged. Graphs
     /// with neither a `canraise` block nor exceptblock host-object Constants
     /// still construct when `rootclass_repr` is unset.
+    ///
+    /// `flowcontext.py BlockRecorder.guessbool` puts the False exit of a
+    /// boolean switch before the True exit, and `merge_if_blocks_once` reads
+    /// `exits[0]` as the False exit. The builders write either order, so
+    /// restore that one.
     fn convert_helper_links(&self, graph: &PyGraph) -> Result<(), TyperError> {
         let (exceptblock, blocks) = {
             let inner = graph.graph.borrow();
@@ -1021,7 +1026,16 @@ impl RPythonTyper {
         let mut exceptblock_host_links: Vec<LinkRef> = Vec::new();
         for block in &blocks {
             let (canraise, exits) = {
-                let b = block.borrow();
+                let mut b = block.borrow_mut();
+                let is_true_exit = |link: &LinkRef| {
+                    matches!(
+                        &link.borrow().exitcase,
+                        Some(Hlvalue::Constant(c)) if matches!(c.value, ConstValue::Bool(true))
+                    )
+                };
+                if b.exits.len() == 2 && is_true_exit(&b.exits[0]) {
+                    b.exits.swap(0, 1);
+                }
                 (b.canraise(), b.exits.clone())
             };
             if canraise {
@@ -8482,11 +8496,8 @@ mod tests {
             // no length pin at all.
             //
             // The ORDER is contractual rather than incidental:
-            // `lowlevel_range_check_helper_graph` closes this block with a
-            // single vec literal — `closeblock(vec![Link(Bool(true) →
-            // returnblock), Link(Bool(false) → exceptblock)])` — so the
-            // producer's own container decides the equality, and it is an
-            // ordered one.
+            // `convert_helper_links` puts the False exit first, whichever
+            // order `lowlevel_range_check_helper_graph` writes.
             let upper_exits: Vec<(Option<bool>, Option<BlockKey>)> = upper
                 .exits
                 .iter()
@@ -8500,12 +8511,11 @@ mod tests {
             assert_eq!(
                 upper_exits,
                 vec![
-                    (Some(true), Some(BlockKey::of(&returnblock))),
                     (Some(false), Some(BlockKey::of(&exceptblock))),
+                    (Some(true), Some(BlockKey::of(&returnblock))),
                 ],
-                "the upper-bound check must have exactly two exits, in the \
-                 order the producer writes them: true → returnblock, \
-                 false → exceptblock"
+                "the upper-bound check must have exactly two exits, false \
+                 first: false → exceptblock, true → returnblock"
             );
         }
     }
@@ -8566,11 +8576,10 @@ mod tests {
         // below takes the FIRST `false` exit, which made a second one invisible.
         //
         // The ORDER is contractual rather than incidental:
-        // `lowlevel_overflow_check_wrapper_graph` closes this block with a
-        // single vec literal — `closeblock(vec![Link(Bool(true) → exceptblock),
-        // Link(Bool(false) → callblock)])` — so the producer's own container
-        // decides the equality. Note the true-target is the OPPOSITE of the
-        // sibling assertion above, which reads true → returnblock.
+        // `convert_helper_links` puts the False exit first, whichever order
+        // `lowlevel_overflow_check_wrapper_graph` writes. Note the true-target
+        // is the OPPOSITE of the sibling assertion above, which reads
+        // true → returnblock.
         //
         // The second element is pinned as "does not target the exceptblock"
         // rather than by name: `callblock` is OBTAINED from these exits just
@@ -8589,9 +8598,9 @@ mod tests {
             .collect();
         assert_eq!(
             start_exits,
-            vec![(Some(true), true), (Some(false), false)],
-            "the overflow check must have exactly two exits, in the order the \
-             producer writes them: true → exceptblock, false → the call path"
+            vec![(Some(false), false), (Some(true), true)],
+            "the overflow check must have exactly two exits, false first: \
+             false → the call path, true → exceptblock"
         );
         let callblock = start
             .exits
@@ -8805,6 +8814,105 @@ mod tests {
             exit.borrow().args.as_slice(),
             [Some(Hlvalue::Constant(c))] if c.value == ConstValue::Int(20)
         ));
+    }
+
+    #[test]
+    fn helper_builder_puts_the_false_exit_of_a_bool_switch_first() {
+        use crate::flowspace::model::BlockRefExt;
+        use crate::translator::backendopt::merge_if_blocks::merge_if_blocks;
+
+        // `if x == 1: 10 elif x == 2: 20 else: 30`, with each True exit first.
+        let (_ann, rtyper) = make_live_rtyper();
+        let llfn = rtyper
+            .lowlevel_helper_function_with_builder(
+                "ll_eq_chain",
+                vec![LowLevelType::Signed],
+                LowLevelType::Signed,
+                |_, args, result| {
+                    let signed = |n| constant_with_lltype(ConstValue::Int(n), LowLevelType::Signed);
+                    let bool_const = |b| {
+                        Some(constant_with_lltype(
+                            ConstValue::Bool(b),
+                            LowLevelType::Bool,
+                        ))
+                    };
+                    let xs = ["x", "x2"].map(|name| variable_with_lltype(name, args[0].clone()));
+                    let [start, second] = xs
+                        .each_ref()
+                        .map(|x| Block::shared(vec![Hlvalue::Variable(x.clone())]));
+                    let mut graph = FunctionGraph::with_return_var(
+                        "ll_eq_chain",
+                        start.clone(),
+                        Hlvalue::Variable(variable_with_lltype("result", result.clone())),
+                    );
+                    let returnblock = graph.returnblock.clone();
+                    let false_exits = [
+                        (vec![Hlvalue::Variable(xs[0].clone())], second.clone()),
+                        (vec![signed(30)], returnblock.clone()),
+                    ];
+                    for (i, (block, (args, target))) in
+                        [start, second].into_iter().zip(false_exits).enumerate()
+                    {
+                        let i = i as i64;
+                        let is_equal = variable_with_lltype("is_equal", LowLevelType::Bool);
+                        block.borrow_mut().operations.push(SpaceOperation::new(
+                            "int_eq",
+                            vec![Hlvalue::Variable(xs[i as usize].clone()), signed(i + 1)],
+                            Hlvalue::Variable(is_equal.clone()),
+                        ));
+                        block.borrow_mut().exitswitch = Some(Hlvalue::Variable(is_equal));
+                        block.closeblock(vec![
+                            Link::new(
+                                vec![signed((i + 1) * 10)],
+                                Some(returnblock.clone()),
+                                bool_const(true),
+                            )
+                            .into_ref(),
+                            Link::new(args, Some(target), bool_const(false)).into_ref(),
+                        ]);
+                    }
+                    let func = GraphFunc::new(
+                        "ll_eq_chain",
+                        Constant::new(ConstValue::Dict(Default::default())),
+                    );
+                    graph.func = Some(func.clone());
+                    Ok(helper_pygraph_from_graph(
+                        graph,
+                        vec!["x".to_string()],
+                        func,
+                    ))
+                },
+            )
+            .expect("helper with an equality chain");
+        let pygraph = llfn.graph.expect("helper graph");
+        let graph = pygraph.graph.borrow();
+        merge_if_blocks(&graph, false);
+
+        let constant = |value: Option<&Hlvalue>| match value {
+            Some(Hlvalue::Constant(c)) => c.value.clone(),
+            other => panic!("expected a Constant, not {other:?}"),
+        };
+        let start = graph.startblock.borrow();
+        let exits: Vec<_> = (start.exits.iter())
+            .map(|link| {
+                let link = link.borrow();
+                (
+                    constant(link.exitcase.as_ref()),
+                    constant(link.args[0].as_ref()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            exits,
+            [
+                (ConstValue::Int(1), ConstValue::Int(10)),
+                (ConstValue::Int(2), ConstValue::Int(20)),
+                (
+                    ConstValue::ByteStr(b"default".to_vec()),
+                    ConstValue::Int(30)
+                ),
+            ]
+        );
     }
 
     #[test]

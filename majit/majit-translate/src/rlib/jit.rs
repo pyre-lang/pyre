@@ -917,7 +917,7 @@ mod tests {
     }
 
     fn count_predicate_blocks(start: &BlockRef) -> usize {
-        let true_link = start.borrow().exits[0]
+        let true_link = start.borrow().exits[1]
             .borrow()
             .target
             .clone()
@@ -929,7 +929,7 @@ mod tests {
             match exitswitch {
                 Some(Hlvalue::Variable(_)) => {
                     n += 1;
-                    let next = block.borrow().exits[0]
+                    let next = block.borrow().exits[1]
                         .borrow()
                         .target
                         .clone()
@@ -1027,10 +1027,10 @@ mod tests {
         assert_eq!(start.exits.len(), 2);
         assert!(
             matches!(
-                &start.exits[0].borrow().exitcase,
+                &start.exits[1].borrow().exitcase,
                 Some(Hlvalue::Constant(c)) if c.value == ConstValue::Bool(true)
             ),
-            "we_are_jitted true link first"
+            "we_are_jitted false link first"
         );
         drop(start);
         assert_eq!(

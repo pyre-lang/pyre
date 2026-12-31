@@ -6739,14 +6739,14 @@ mod tests {
         );
         assert!(matches!(
             start.exits[0].borrow().exitcase,
-            Some(Hlvalue::Constant(ref c)) if c.value == ConstValue::Bool(true)
+            Some(Hlvalue::Constant(ref c)) if c.value == ConstValue::Bool(false)
         ));
         assert!(matches!(
             start.exits[1].borrow().exitcase,
-            Some(Hlvalue::Constant(ref c)) if c.value == ConstValue::Bool(false)
+            Some(Hlvalue::Constant(ref c)) if c.value == ConstValue::Bool(true)
         ));
-        let jitted = start.exits[0].borrow().target.clone().expect("jitted");
-        let not_jitted = start.exits[1].borrow().target.clone().expect("not jitted");
+        let not_jitted = start.exits[0].borrow().target.clone().expect("not jitted");
+        let jitted = start.exits[1].borrow().target.clone().expect("jitted");
         drop(start);
         assert_eq!(
             callee_name(&jitted.borrow().operations[0]),
@@ -7106,7 +7106,7 @@ mod tests {
 
         if check_empty {
             let start = body_graph.startblock.borrow();
-            let true_link = start.exits[0].borrow();
+            let true_link = start.exits[1].borrow();
             let Some(Hlvalue::Constant(empty)) = true_link.args[0].as_ref() else {
                 panic!(
                     "zero-length join returns s.empty(), got {:?}",

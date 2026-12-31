@@ -18619,10 +18619,10 @@ mod tests {
         };
         assert_eq!(c.value, ConstValue::SpecTag(WE_ARE_JITTED_TAG_ID));
         assert_eq!(startblock.exits.len(), 2);
-        let true_first = &startblock.exits[0].borrow().exitcase;
+        let true_last = &startblock.exits[1].borrow().exitcase;
         assert!(
-            matches!(true_first, Some(Hlvalue::Constant(c)) if c.value == ConstValue::Bool(true)),
-            "we_are_jitted true link first"
+            matches!(true_last, Some(Hlvalue::Constant(c)) if c.value == ConstValue::Bool(true)),
+            "we_are_jitted false link first"
         );
     }
 

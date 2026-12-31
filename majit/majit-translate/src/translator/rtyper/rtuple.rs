@@ -3841,7 +3841,7 @@ mod tests {
         // Second check_block (None item): same_as(constant_true)
         // replaces primitive_eq_opname (which doesn't support Void).
         let block0 = g.startblock.borrow();
-        let block1_link = block0.exits[0].borrow();
+        let block1_link = block0.exits[1].borrow();
         let block1 = block1_link
             .target
             .as_ref()

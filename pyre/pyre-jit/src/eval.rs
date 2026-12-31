@@ -6192,9 +6192,9 @@ fn build_gc() -> Box<MiniMarkGC> {
     pyre_jit_trace::descr::restamp_execution_context_size_descr_if_unresolved(
         execution_context_tid,
     );
-    // `mapdict.py Terminator` / `PlainAttribute` / `UnboxedPlainAttribute` /
-    // `CachedAttributeHolder`. Auto-id at the tail so established tids do not
-    // shift.
+    // `mapdict.py AbstractAttribute` / `Terminator` / `PlainAttribute` /
+    // `UnboxedPlainAttribute` / `CachedAttributeHolder`. Auto-id at the tail
+    // so established tids do not shift.
     {
         use pyre_object::mapdict::{
             AbstractAttribute, DevolvedDictTerminator, DictTerminator, NoDictTerminator,
@@ -28215,6 +28215,77 @@ mod tests {
             version
         )));
         assert!(info.custom_trace.is_some());
+    }
+
+    /// `llmodel.py protect_speculative_field`: a map node is an
+    /// `rclass.OBJECT`, so a constant fold validates the class range
+    /// (`InstancePtrInfo.make_guards` GUARD_IS_OBJECT / GUARD_SUBCLASS).
+    #[test]
+    fn protect_speculative_field_accepts_plain_attribute_subclass_range() {
+        use majit_backend::model::{Cpu, DefaultCpu};
+        use pyre_interpreter::objspace::std::mapdict::{
+            new_no_dict_terminator, new_plain_attribute, new_unboxed_plain_attribute,
+        };
+        use pyre_object::gc_roots::{pin_roots, push_roots};
+        let _test_gil = crate::TestGilGuard::acquire();
+        init_gc_subsystem();
+        majit_gc::ensure_type_registry_closed();
+        let descr = pyre_jit_trace::descr::plain_attribute_ever_mutated_descr();
+        let field = descr.as_field_descr().expect("PlainAttribute.ever_mutated");
+        let parent = field
+            .get_parent_descr()
+            .and_then(|parent| parent.as_size_descr())
+            .expect("PlainAttribute SizeDescr");
+        assert!(parent.is_object());
+        assert!(parent.is_gc_managed());
+        assert!(!parent.headerless());
+        assert_ne!(parent.type_id(), 0);
+        let cpu = DefaultCpu;
+        let _roots = push_roots();
+        let term = new_no_dict_terminator(pyre_object::w_none());
+        assert!(!term.is_null());
+        let name = pyre_object::unicodeobject::prebuilt_str_storage("x");
+        let plain = unsafe { new_plain_attribute(name, 0, term, 0) };
+        assert!(!plain.is_null());
+        let unboxed = unsafe {
+            new_unboxed_plain_attribute(
+                name,
+                0,
+                plain,
+                1,
+                std::ptr::from_ref(&pyre_object::pyobject::INT_TYPE),
+            )
+        };
+        assert!(!unboxed.is_null());
+        let w_int = pyre_object::intobject::w_int_new(1);
+        let strategy = pyre_object::dictmultiobject::EmptyDictStrategy::cached();
+        let _ = pin_roots(&[
+            term as pyre_object::PyObjectRef,
+            plain as pyre_object::PyObjectRef,
+            unboxed as pyre_object::PyObjectRef,
+            w_int,
+        ]);
+        let gcref = |p: *const ()| majit_ir::GcRef(p as usize);
+        assert!(
+            cpu.protect_speculative_field(gcref(plain as *const ()), field)
+                .is_ok()
+        );
+        assert!(
+            cpu.protect_speculative_field(gcref(unboxed as *const ()), field)
+                .is_ok()
+        );
+        assert!(
+            cpu.protect_speculative_field(gcref(term as *const ()), field)
+                .is_err()
+        );
+        assert!(
+            cpu.protect_speculative_field(gcref(std::ptr::from_ref(strategy) as *const ()), field)
+                .is_err()
+        );
+        assert!(
+            cpu.protect_speculative_field(gcref(w_int as *const ()), field)
+                .is_err()
+        );
     }
 
     /// `rclass.py ll_issubclass`: Terminator and PlainAttribute sit inside

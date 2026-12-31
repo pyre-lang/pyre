@@ -845,7 +845,7 @@ fn memoryview_format_code(fmt: &str) -> u8 {
 /// `adjust_fmt` — a native one-character format, or `Z` plus one more
 /// character (`Zf` / `Zd`), with a leading `@` stripped.  Anything else
 /// names a compound item, which a view does not take apart.
-fn memoryview_adjust_fmt(fmt: &str) -> Result<(), crate::PyError> {
+pub(crate) fn memoryview_adjust_fmt(fmt: &str) -> Result<(), crate::PyError> {
     let rest = fmt.strip_prefix('@').unwrap_or(fmt);
     let ok = rest.len() == 1 || (rest.len() == 2 && rest.as_bytes()[0] == b'Z');
     if ok {
@@ -1686,9 +1686,13 @@ fn memoryview_tobytes(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
 fn memoryview_iter(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let mv = args.first().copied().unwrap_or(w_none());
     unsafe {
-        memoryview_check_released(mv)?;
-        memoryview_adjust_fmt(pyre_object::memoryview::w_memoryview_format_str(mv))?;
-        crate::baseobjspace::iter(memoryview_value_list(mv)?)
+        if !pyre_object::memoryview::is_w_memoryview(mv) {
+            let received = crate::baseobjspace::object_functionstr_type_name(mv);
+            return Err(crate::PyError::type_error(format!(
+                "descriptor '__iter__' requires a 'memoryview' object but received a '{received}'"
+            )));
+        }
+        crate::baseobjspace::memoryview_descr_iter(mv)
     }
 }
 

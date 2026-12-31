@@ -1117,7 +1117,7 @@ mod tests {
 
         // Drill into block_finite via start[True] exit.
         let start = inner.startblock.borrow();
-        let true_link = start.exits[0].borrow();
+        let true_link = start.exits[1].borrow();
         let block_finite = true_link.target.as_ref().expect("true link target").clone();
         drop(true_link);
         drop(start);
@@ -1134,7 +1134,7 @@ mod tests {
 
         // block_finite_nonzero is the False branch — extracts IEEE
         // components and branches on `exp_raw == 0`.
-        let nonzero_link = finite.exits[1].borrow();
+        let nonzero_link = finite.exits[0].borrow();
         let block_nz = nonzero_link.target.as_ref().expect("False target").clone();
         drop(nonzero_link);
         drop(finite);
@@ -1157,7 +1157,7 @@ mod tests {
         // block_subnormal — True branch — IEEE round-trip trick to
         // recover leading-bit position; closes to block_join with the
         // normalized triple.
-        let sub_link = nz.exits[0].borrow();
+        let sub_link = nz.exits[1].borrow();
         let block_sub = sub_link.target.as_ref().expect("subnormal target").clone();
         drop(sub_link);
         let sub = block_sub.borrow();
@@ -1178,7 +1178,7 @@ mod tests {
         );
 
         // block_normal — False branch — `expo_ll = exp_raw - 1022`.
-        let norm_link = nz.exits[1].borrow();
+        let norm_link = nz.exits[0].borrow();
         let block_norm = norm_link.target.as_ref().expect("normal target").clone();
         drop(norm_link);
         drop(nz);
