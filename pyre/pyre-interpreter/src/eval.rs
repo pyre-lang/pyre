@@ -3279,19 +3279,29 @@ impl SharedOpcodeHandler for PyFrame {
         callable: Self::Value,
         args_w: *mut pyre_object::FixedObjectArray,
     ) -> Result<Self::Value, PyError> {
-        SharedOpcodeHandler::call_callable(self, callable, unsafe { (*args_w).as_slice() })
+        let anchor = FrameAnchor::new(self);
+        let result = {
+            let _roots = pyre_object::gc_roots::push_roots();
+            let base = pyre_object::gc_roots::pin_roots(&[args_w as PyObjectRef, callable]);
+            let args_w =
+                pyre_object::gc_roots::shadow_stack_get(base) as *mut pyre_object::FixedObjectArray;
+            let callable = pyre_object::gc_roots::shadow_stack_get(base + 1);
+            SharedOpcodeHandler::call_callable(unsafe { &mut *anchor.live() }, callable, unsafe {
+                (*args_w).as_slice()
+            })?
+        };
+        Ok(result)
     }
 
     fn build_list(
         &mut self,
         items: *mut pyre_object::FixedObjectArray,
     ) -> Result<Self::Value, PyError> {
-        let items = unsafe { (*items).as_slice() };
         // `listobject.py` `get_strategy_from_list_object` / `make_empty_list`:
         // an empty list allocates `W_ListObject` with `EmptyListStrategy`
         // directly (loop-free), so `[]` virtualizes instead of calling into
         // `build_list_from_refs` as a residual.
-        if items.is_empty() {
+        if unsafe { (*items).as_slice() }.is_empty() {
             let build_pc = self.last_instr as usize;
             if crate::loop_headers::build_list_is_sized_comprehension(self.code(), build_pc) {
                 return crate::runtime_ops::build_list_from_arg(self.peek());
@@ -3300,15 +3310,30 @@ impl SharedOpcodeHandler for PyFrame {
                 pyre_object::listobject::w_list_make_empty(),
             );
         }
-        Ok(build_list_from_refs(items))
+        let result = {
+            let _roots = pyre_object::gc_roots::push_roots();
+            let items_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(items as PyObjectRef);
+            let items = pyre_object::gc_roots::shadow_stack_get(items_slot)
+                as *mut pyre_object::FixedObjectArray;
+            build_list_from_refs(unsafe { (*items).as_slice() })
+        };
+        Ok(result)
     }
 
     fn build_tuple(
         &mut self,
         items: *mut pyre_object::FixedObjectArray,
     ) -> Result<Self::Value, PyError> {
-        let items = unsafe { (*items).as_slice() };
-        Ok(build_tuple_from_refs(items))
+        let result = {
+            let _roots = pyre_object::gc_roots::push_roots();
+            let items_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(items as PyObjectRef);
+            let items = pyre_object::gc_roots::shadow_stack_get(items_slot)
+                as *mut pyre_object::FixedObjectArray;
+            build_tuple_from_refs(unsafe { (*items).as_slice() })
+        };
+        Ok(result)
     }
 
     /// `pyopcode.py BUILD_MAP`: `space.newdict()`, `space.setitem` over
@@ -5300,12 +5325,8 @@ fn import_module_importhook(
 }
 
 impl PyFrame {
-    /// `argument.py` `make_arguments` copies the explicit args, then calls.
-    /// `@jit.unroll_safe` so the `nargs` walk is not a backedge of `call`.
-    /// The list stays here: returning a `Vec` is a pointer plus a length,
-    /// and `flatten.py` `insert_renamings` copies the length into the
-    /// pointer register.
-    #[majit_macros::unroll_safe]
+    /// `pyframe.py popvalues` takes the explicit args, `argument.py` `prepend`
+    /// adds a bound receiver, and the call runs with the list rooted.
     fn call_explicit_args(&mut self, nargs: usize) -> Result<(), PyError> {
         let anchor = FrameAnchor::new(self);
         let frame = unsafe { &mut *anchor.live() };
@@ -5314,15 +5335,18 @@ impl PyFrame {
         let callable = frame.pop();
         if !null_or_self.is_null() {
             // `argument.py` `prepend`: `[w_firstarg] + self.arguments_w`.
-            let full_w = crate::argument::new_args_list(1 + nargs)?;
-            let explicit = unsafe { (*args_w).as_slice() };
-            unsafe { (*full_w).set_ref(0, null_or_self) };
-            for i in 0..nargs {
-                unsafe { (*full_w).set_ref(1 + i, explicit[i]) };
-            }
-            args_w = full_w;
+            args_w =
+                crate::argument::concat_arrays(&[null_or_self], unsafe { (*args_w).as_slice() })?;
         }
-        let result = frame.call_callable(callable, unsafe { (*args_w).as_slice() })?;
+        let result = {
+            let _roots = pyre_object::gc_roots::push_roots();
+            let base = pyre_object::gc_roots::pin_roots(&[args_w as PyObjectRef, callable]);
+            let args_w =
+                pyre_object::gc_roots::shadow_stack_get(base) as *mut pyre_object::FixedObjectArray;
+            let callable = pyre_object::gc_roots::shadow_stack_get(base + 1);
+            unsafe { &mut *anchor.live() }
+                .call_callable(callable, unsafe { (*args_w).as_slice() })?
+        };
         unsafe { &mut *anchor.live() }.push_on_self(result);
         Ok(())
     }
@@ -7015,15 +7039,31 @@ impl OpcodeStepExecutor for PyFrame {
     fn call_kw(&mut self, nargs: usize) -> Result<(), PyError> {
         let anchor = FrameAnchor::new(self);
         let frame = unsafe { &mut *anchor.live() };
-        // The array malloc of `popvalues` does not collect.
         let kwarg_names = frame.pop();
         let args_w = frame.popvalues(nargs)?;
         let self_or_null = frame.pop();
         let callable = frame.pop();
-        let args = unsafe { (*args_w).as_slice() };
-        let result = crate::call::call_kw(frame, callable, self_or_null, args, kwarg_names)?;
-        // The callee may have relocated this frame via a minor collection;
-        // push onto the forwarded live frame, not the pre-call pointer.
+        let result = {
+            let _roots = pyre_object::gc_roots::push_roots();
+            let base = pyre_object::gc_roots::pin_roots(&[
+                args_w as PyObjectRef,
+                callable,
+                self_or_null,
+                kwarg_names,
+            ]);
+            let args_w =
+                pyre_object::gc_roots::shadow_stack_get(base) as *mut pyre_object::FixedObjectArray;
+            let callable = pyre_object::gc_roots::shadow_stack_get(base + 1);
+            let self_or_null = pyre_object::gc_roots::shadow_stack_get(base + 2);
+            let kwarg_names = pyre_object::gc_roots::shadow_stack_get(base + 3);
+            crate::call::call_kw(
+                unsafe { &mut *anchor.live() },
+                callable,
+                self_or_null,
+                unsafe { (*args_w).as_slice() },
+                kwarg_names,
+            )?
+        };
         unsafe { &mut *anchor.live() }.push_on_self(result);
         Ok(())
     }
@@ -7141,17 +7181,31 @@ impl OpcodeStepExecutor for PyFrame {
     /// `pyopcode.py BUILD_STRING` is `@jit.unroll_safe`.
     #[majit_macros::unroll_safe]
     fn build_string(&mut self, count: usize) -> Result<(), PyError> {
-        // `peekvalues` answers source order. newutf8 collects, so the frame is
-        // reread through its anchor.
         let anchor = FrameAnchor::new(self);
-        let parts = unsafe { &mut *anchor.live() }.peekvalues(count)?;
-        let result = crate::runtime_ops::build_string_from_refs(unsafe { (*parts).as_slice() })?;
-        {
-            let frame = unsafe { &mut *anchor.live() };
-            for _ in 0..count {
-                let _ = frame.pop();
+        let mut builder = pyre_object::rutf8::Utf8StringBuilder::new(0);
+        let mut i = count;
+        while i > 0 {
+            i -= 1;
+            let w_item = unsafe { &*anchor.live() }.peekvalue(i);
+            unsafe {
+                if !crate::baseobjspace::isinstance_str_w(w_item) {
+                    let i = count - 1 - i;
+                    return Err(crate::PyError::type_error(format!(
+                        "sequence item {i}: expected str instance, {} found",
+                        crate::baseobjspace::object_functionstr_type_name(w_item)
+                    )));
+                }
+                builder.append_utf8(
+                    pyre_object::unicodeobject::w_str_storage(w_item),
+                    pyre_object::unicodeobject::w_str_len(w_item) as i64,
+                );
             }
         }
+        unsafe { &mut *anchor.live() }.dropvalues(count);
+        let result = pyre_object::unicodeobject::w_str_from_storage_and_length(
+            builder.build(),
+            builder.getlength() as usize,
+        );
         Self::push_anchored(&anchor, result)
     }
 
