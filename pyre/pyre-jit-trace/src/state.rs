@@ -971,6 +971,7 @@ pub fn install_build_time_jitcode_at(index: usize, payload: std::sync::Arc<crate
         }
         // Idempotent same-value stamp: the portal core already carries `index`.
         payload.jitcode.set_index(index);
+        let raw_ptr = std::sync::Arc::as_ptr(&payload) as *mut crate::PyJitCode;
         let slot = Box::new(JitCode {
             index: index as i32,
             payload,
@@ -981,6 +982,7 @@ pub fn install_build_time_jitcode_at(index: usize, payload: std::sync::Arc<crate
             sd.jitcodes.push(slot);
         }
         sd.remember_jitcode_write(index);
+        publish_built_payload_ptr(index, raw_ptr);
     });
 }
 
@@ -1207,15 +1209,57 @@ pub fn frame_locals_cells_stack_array_ref(ctx: &mut TraceCtx, frame: OpRef) -> O
 ///
 /// Returns the payload only when the slot is occupied by a real body. A shared
 /// null skeleton is a vacant marker and is never stamped.
+/// Lock-free mirror of `METAINTERP_SD.jitcodes[index].payload` for build-time
+/// indices (`index < jitcode_runtime::jitcode_count()`). Once a slot holds a
+/// non-skeleton `PyJitCode`, `slot_accepts_payload` never replaces it and the
+/// table only grows, so the raw pointer stays valid for the process lifetime.
+static BUILT_PAYLOAD_PTRS: std::sync::OnceLock<
+    Box<[std::sync::atomic::AtomicPtr<crate::PyJitCode>]>,
+> = std::sync::OnceLock::new();
+
+#[inline]
+fn built_payload_ptrs() -> &'static [std::sync::atomic::AtomicPtr<crate::PyJitCode>] {
+    BUILT_PAYLOAD_PTRS.get_or_init(|| {
+        let len = crate::jitcode_runtime::jitcode_count();
+        (0..len)
+            .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    })
+}
+
+#[inline]
+fn publish_built_payload_ptr(index: usize, ptr: *mut crate::PyJitCode) {
+    if ptr.is_null() {
+        return;
+    }
+    if let Some(slot) = built_payload_ptrs().get(index) {
+        slot.store(ptr, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The payload with code at `index`, borrowed past the table's lock.
+#[inline]
 fn built_payload(index: usize) -> Option<&'static crate::PyJitCode> {
-    METAINTERP_SD.with(|sd| {
+    if let Some(table) = BUILT_PAYLOAD_PTRS.get()
+        && let Some(slot) = table.get(index)
+    {
+        let ptr = slot.load(std::sync::atomic::Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: see `BUILT_PAYLOAD_PTRS` — published only for non-skeleton
+            // process-lifetime `Arc<PyJitCode>` slots.
+            return Some(unsafe { &*ptr });
+        }
+    }
+    let found = METAINTERP_SD.with(|sd| {
         let payload = &sd.jitcodes.get(index)?.payload;
         // SAFETY: the table only grows and a slot whose payload has code keeps
         // that `Arc` (`slot_accepts_payload`), so the payload lives as long as
         // the process.
-        (!payload.is_skeleton()).then(|| unsafe { &*std::sync::Arc::as_ptr(payload) })
-    })
+        (!payload.is_skeleton()).then(|| std::sync::Arc::as_ptr(payload) as *mut crate::PyJitCode)
+    })?;
+    publish_built_payload_ptr(index, found);
+    Some(unsafe { &*found })
 }
 
 /// Borrow a materialized `PyJitCode` without cloning its `Arc`. `f` runs

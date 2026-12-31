@@ -1537,15 +1537,24 @@ impl PyJitCode {
                     exact_py_pc_for_jitcode_pc(&self.metadata.py_exact_by_jit_pc, pred_off);
                 if query_py.is_some() && query_py == pred_py {
                     let (_, base, popped) = &after[i - 1];
+                    if popped.is_empty() {
+                        return Some(std::borrow::Cow::Borrowed(base));
+                    }
+                    let Some(snap) = crate::jitcode_runtime::current_decode_snap() else {
+                        return Some(std::borrow::Cow::Borrowed(base));
+                    };
                     let include_popped = {
                         let code = self.jitcode.code.as_slice();
                         let mut pc = pred_off;
                         let mut last_live_pc = None;
                         let mut landed = false;
                         while pc <= jit_pc {
-                            match crate::jitcode_runtime::decode_op_at(code, pc) {
+                            match crate::jitcode_runtime::decode_op_at_with_snap(snap, code, pc) {
                                 Some(op) => {
                                     if op.opname == "live" {
+                                        if pc != pred_off {
+                                            break;
+                                        }
                                         last_live_pc = Some(pc);
                                     }
                                     if pc == jit_pc {

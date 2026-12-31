@@ -3311,6 +3311,7 @@ impl TraceCtx {
     /// fix has to decide what each site should answer for an unresolved box,
     /// which is a per-site question; dropping the sentinel here or there is
     /// not it.
+    #[inline]
     pub fn lookup_opref_concrete(&self, opref: OpRef) -> Option<Value> {
         if opref.is_constant() {
             return opref.inline_const_to_value();
@@ -3347,6 +3348,7 @@ impl TraceCtx {
     /// `AbstractValue.getint()` / `getref_base()` / `getfloatstorage()`:
     /// constants carry the payload inline; `*FrontendOp` / `InputArg*`
     /// read `_resint` / `_resref` / `_resfloat` off the recorded box.
+    #[inline]
     pub fn box_value(&self, opref: OpRef) -> Option<Value> {
         if let Some(v) = opref.inline_const_to_value() {
             Some(v)
@@ -5856,6 +5858,7 @@ impl TraceCtx {
         self.field_sanity_load(obj_ptr, &descr, Type::Ref)
     }
 
+    #[inline]
     pub fn concrete_of_opref(&self, opref: OpRef) -> Option<Value> {
         if opref.is_constant() {
             // history.py:220/261/307 box.type parity: the OpRef variant

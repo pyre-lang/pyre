@@ -38,9 +38,31 @@ use majit_jitcode::parse::GraphSpecialization;
 /// publishes the immutable result. Its remaining interior cells are
 /// `std::sync::OnceLock` caches. Keeping this proof on the runtime wrapper
 /// avoids falsely declaring the translation-time `JitCode` Sync.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InlineCalleeSpecialKind {
+    None,
+    Invert,
+    Pos,
+    WIntNew,
+    OperationErrorAccessDirect,
+}
+
+pub(crate) const INLINE_DISPATCH_IS_PORTAL: u8 = 1 << 0;
+pub(crate) const INLINE_DISPATCH_IS_GENERATOR_PORTAL: u8 = 1 << 1;
+pub(crate) const INLINE_DISPATCH_SPECIAL_KIND: u8 = 1 << 2;
+pub(crate) const INLINE_DISPATCH_BINARY_FROM_TAG: u8 = 1 << 3;
+pub(crate) const INLINE_DISPATCH_COMPARE_FROM_TAG: u8 = 1 << 4;
+pub(crate) const INLINE_DISPATCH_SPACE_BINOP: u8 = 1 << 5;
+pub(crate) const INLINE_DISPATCH_FUNCCALL_BODY: u8 = 1 << 6;
+
 struct FrozenJitCode {
     code: Arc<JitCode>,
     decoded: OnceLock<Box<[DecodedOp]>>,
+    arg_class_counts: Option<(usize, usize, usize)>,
+    entry_reaches_blocker: std::sync::atomic::AtomicU8,
+    is_portal: bool,
+    special_kind: InlineCalleeSpecialKind,
+    inline_dispatch_flags: u8,
 }
 
 // SAFETY: see the publication/frozen-payload invariant above.
@@ -178,16 +200,177 @@ fn load_jitcode(index: usize) -> Arc<JitCode> {
     jitcode
 }
 
+fn compute_arg_class_counts(code: &JitCode) -> Option<(usize, usize, usize)> {
+    let classes = code.calldescr().arg_classes.as_str();
+    if classes.is_empty() {
+        return None;
+    }
+    let (mut need_i, mut need_r, mut need_f) = (0, 0, 0);
+    for class in classes.bytes() {
+        match class {
+            b'i' => need_i += 1,
+            b'r' => need_r += 1,
+            b'f' => need_f += 1,
+            _ => {}
+        }
+    }
+    Some((need_i, need_r, need_f))
+}
+
+fn compute_special_kind(index: usize, code: &JitCode) -> InlineCalleeSpecialKind {
+    if is_operation_error_access_directly_jitcode(index) {
+        return InlineCalleeSpecialKind::OperationErrorAccessDirect;
+    }
+    let name = code.name.as_str();
+    if name == "invert" || name.ends_with("::invert") || name.ends_with("::invert_inner") {
+        InlineCalleeSpecialKind::Invert
+    } else if name == "pos" || name.ends_with("::pos") || name.ends_with("::pos_inner") {
+        InlineCalleeSpecialKind::Pos
+    } else if name == "w_int_new" {
+        InlineCalleeSpecialKind::WIntNew
+    } else {
+        InlineCalleeSpecialKind::None
+    }
+}
+
+fn compute_inline_dispatch_flags(
+    index: usize,
+    code: &JitCode,
+    is_portal: bool,
+    special_kind: InlineCalleeSpecialKind,
+) -> u8 {
+    use crate::jitcode_dispatch::specialize;
+    let mut flags = 0u8;
+    if is_portal {
+        flags |= INLINE_DISPATCH_IS_PORTAL;
+    }
+    if code.jitdriver_sd() == Some(crate::genentry_state::GENERATORENTRY_JD_INDEX) {
+        flags |= INLINE_DISPATCH_IS_GENERATOR_PORTAL;
+    }
+    if matches!(
+        special_kind,
+        InlineCalleeSpecialKind::Invert
+            | InlineCalleeSpecialKind::Pos
+            | InlineCalleeSpecialKind::WIntNew
+    ) || code.name == "w_float_new"
+    {
+        flags |= INLINE_DISPATCH_SPECIAL_KIND;
+    }
+    let name = code.name.as_str();
+    if name.ends_with("binary_value_from_tag")
+        || compute_pathed_jitcode_index(specialize::BINARY_OP_DESCENT.path) == Some(index)
+    {
+        flags |= INLINE_DISPATCH_BINARY_FROM_TAG;
+    }
+    if compute_pathed_jitcode_index(specialize::COMPARE_OP_DESCENT.path) == Some(index) {
+        flags |= INLINE_DISPATCH_COMPARE_FROM_TAG;
+    }
+    if specialize::SPACE_BINOPS
+        .iter()
+        .any(|&(path, _)| compute_pathed_jitcode_index(path) == Some(index))
+    {
+        flags |= INLINE_DISPATCH_SPACE_BINOP;
+    }
+    if [
+        specialize::FUNCCALL_RESULT_DESCENT.path,
+        specialize::FUNCCALL_FLAT_FROM_ARGS_DESCENT.path,
+        specialize::FUNCCALL_FLAT_1_DESCENT.path,
+        specialize::FUNCCALL_FLAT_2_DESCENT.path,
+        specialize::GET_AND_CALL_FUNCTION_DESCENT.path,
+    ]
+    .into_iter()
+    .any(|path| compute_pathed_jitcode_index(path) == Some(index))
+    {
+        flags |= INLINE_DISPATCH_FUNCCALL_BODY;
+    }
+    flags
+}
+
 fn frozen_jitcode_at(index: usize) -> Option<&'static FrozenJitCode> {
     let cell = JITCODE_CELLS.get(index)?;
-    Some(cell.get_or_init(|| FrozenJitCode {
-        code: load_jitcode(index),
-        decoded: OnceLock::new(),
+    Some(cell.get_or_init(|| {
+        let code = load_jitcode(index);
+        let arg_class_counts = compute_arg_class_counts(&code);
+        let is_portal = code.jitdriver_sd().is_some();
+        let special_kind = compute_special_kind(index, &code);
+        let inline_dispatch_flags =
+            compute_inline_dispatch_flags(index, &code, is_portal, special_kind);
+        let entry_reaches_blocker = std::sync::atomic::AtomicU8::new(0);
+        FrozenJitCode {
+            code,
+            decoded: OnceLock::new(),
+            arg_class_counts,
+            entry_reaches_blocker,
+            is_portal,
+            special_kind,
+            inline_dispatch_flags,
+        }
     }))
 }
 
+#[inline]
 pub(crate) fn get_jitcode_ref_by_index(index: usize) -> Option<&'static Arc<JitCode>> {
     Some(&frozen_jitcode_at(index)?.code)
+}
+
+#[inline]
+pub(crate) fn jitcode_arg_class_counts_by_index(index: usize) -> Option<(usize, usize, usize)> {
+    frozen_jitcode_at(index)?.arg_class_counts
+}
+
+#[inline]
+pub(crate) fn jitcode_entry_reaches_blocker_cached(index: usize) -> Option<bool> {
+    match frozen_jitcode_at(index)?
+        .entry_reaches_blocker
+        .load(Ordering::Acquire)
+    {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(crate) fn store_jitcode_entry_reaches_blocker(index: usize, reaches: bool) {
+    if let Some(frozen) = frozen_jitcode_at(index) {
+        frozen
+            .entry_reaches_blocker
+            .store(if reaches { 2 } else { 1 }, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn jitcode_is_portal(index: usize) -> bool {
+    frozen_jitcode_at(index).is_some_and(|frozen| frozen.is_portal)
+}
+
+#[inline]
+pub(crate) fn jitcode_special_kind(index: usize) -> InlineCalleeSpecialKind {
+    frozen_jitcode_at(index).map_or(InlineCalleeSpecialKind::None, |frozen| frozen.special_kind)
+}
+
+#[inline]
+pub(crate) fn jitcode_special_kind_for_body(
+    index: usize,
+    code_ptr: *const u8,
+) -> InlineCalleeSpecialKind {
+    frozen_jitcode_at(index)
+        .filter(|frozen| frozen.code.code.as_ptr() == code_ptr)
+        .map_or(InlineCalleeSpecialKind::None, |frozen| frozen.special_kind)
+}
+
+#[inline]
+pub(crate) fn jitcode_inline_dispatch_flags_for_body(
+    index: usize,
+    sub_body_index: Option<usize>,
+    code_ptr: *const u8,
+) -> Option<u8> {
+    if sub_body_index.is_some_and(|sub_idx| sub_idx != index) {
+        return None;
+    }
+    frozen_jitcode_at(index)
+        .filter(|frozen| frozen.code.code.as_ptr() == code_ptr)
+        .map(|frozen| frozen.inline_dispatch_flags)
 }
 
 /// Linear decode of the body at `index`, filled once on the frozen cell.
@@ -1670,6 +1853,63 @@ pub fn publish_runtime_insn(key: &str, byte: u8) {
     }
 }
 
+/// Compact enum of the hottest walker opcodes so `jitcode_dispatch::handle`
+/// dispatches with a single jump table instead of linear `&str` compares.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum HotWalkOp {
+    Other = 0,
+    Live,
+    GotoIfNotPtrIszero,
+    GotoIfNotPtrNonzero,
+    IntReturn,
+    RefReturn,
+    VoidReturn,
+    InlineCallRR,
+    InlineCallRI,
+    InlineCallRV,
+    InlineCallIrR,
+    InlineCallIrI,
+    InlineCallIrV,
+    GotoIfNot,
+    RefCopy,
+    IntCopy,
+    GuardClassI,
+    GuardClassR,
+    InstancePtrEq,
+    RefGuardValue,
+    IntGuardValue,
+    Goto,
+    GetfieldGcR,
+    GetfieldGcI,
+    GetfieldGcRPure,
+    GetfieldGcIPure,
+    SetfieldGcR,
+    SetfieldGcI,
+    SetfieldGcIC,
+    CatchException,
+    GetfieldVableR,
+    GetfieldVableI,
+    SetfieldVableI,
+    SetfieldVableR,
+    ResidualCallRI,
+    ResidualCallRR,
+    ResidualCallRV,
+    Switch,
+    SetarrayitemVableR,
+}
+
+pub(crate) const OP_FLAG_LIVE: u8 = 1 << 0;
+pub(crate) const OP_FLAG_BRANCH: u8 = 1 << 1;
+pub(crate) const OP_FLAG_RESIDUAL_CALL: u8 = 1 << 2;
+pub(crate) const OP_FLAG_JIT_MERGE_POINT: u8 = 1 << 3;
+/// Set only on ops verified never to call `run_sub_jitcode_walk*` or
+/// `mark_residual_preamble_for_cut` (and never to set `residual_call_pc`).
+pub(crate) const OP_FLAG_NO_SUSPEND: u8 = 1 << 4;
+/// Set only on ops verified never to modify `FBW_EFFECT_COUNTERS`, allowing
+/// `walk_inner` to skip the per-step TLS counter read on the following opcode.
+pub(crate) const OP_FLAG_NO_EFFECT: u8 = 1 << 5;
+
 /// Pre-split `opname/argcodes` for one opcode byte. `blackhole.py`
 /// `setup_insns` builds the dispatch table once; the walker indexes it.
 #[derive(Clone, Copy)]
@@ -1681,10 +1921,185 @@ struct DecodeInsn {
     /// field (`I`/`R`/`F`/`P`). `None` means `decode_op_at` must walk
     /// `argcodes`. `live/` stores `OFFSET_SIZE` here (`bhimpl_live`).
     fixed_extra: Option<u8>,
+    hot_op: HotWalkOp,
+    flags: u8,
+}
+
+fn classify_walk_op(key: &'static str, opname: &'static str) -> (HotWalkOp, u8) {
+    let hot_op = match key {
+        "live/" => HotWalkOp::Live,
+        "goto_if_not_ptr_iszero/rL" => HotWalkOp::GotoIfNotPtrIszero,
+        "goto_if_not_ptr_nonzero/rL" => HotWalkOp::GotoIfNotPtrNonzero,
+        "int_return/i" => HotWalkOp::IntReturn,
+        "ref_return/r" => HotWalkOp::RefReturn,
+        "void_return/" => HotWalkOp::VoidReturn,
+        "inline_call_r_r/dR>r" => HotWalkOp::InlineCallRR,
+        "inline_call_r_i/dR>i" => HotWalkOp::InlineCallRI,
+        "inline_call_r_v/dR" => HotWalkOp::InlineCallRV,
+        "inline_call_ir_r/dIR>r" => HotWalkOp::InlineCallIrR,
+        "inline_call_ir_i/dIR>i" => HotWalkOp::InlineCallIrI,
+        "inline_call_ir_v/dIR" => HotWalkOp::InlineCallIrV,
+        "goto_if_not/iL" => HotWalkOp::GotoIfNot,
+        "ref_copy/r>r" => HotWalkOp::RefCopy,
+        "int_copy/i>i" => HotWalkOp::IntCopy,
+        "guard_class/r>i" => HotWalkOp::GuardClassI,
+        "guard_class/r>r" => HotWalkOp::GuardClassR,
+        "instance_ptr_eq/rr>i" => HotWalkOp::InstancePtrEq,
+        "ref_guard_value/r" => HotWalkOp::RefGuardValue,
+        "int_guard_value/i" => HotWalkOp::IntGuardValue,
+        "goto/L" => HotWalkOp::Goto,
+        "getfield_gc_r/rd>r" => HotWalkOp::GetfieldGcR,
+        "getfield_gc_i/rd>i" => HotWalkOp::GetfieldGcI,
+        "getfield_gc_r_pure/rd>r" => HotWalkOp::GetfieldGcRPure,
+        "getfield_gc_i_pure/rd>i" => HotWalkOp::GetfieldGcIPure,
+        "setfield_gc_r/rrd" => HotWalkOp::SetfieldGcR,
+        "setfield_gc_i/rid" => HotWalkOp::SetfieldGcI,
+        "setfield_gc_i/rcd" => HotWalkOp::SetfieldGcIC,
+        "catch_exception/L" => HotWalkOp::CatchException,
+        "getfield_vable_r/rd>r" => HotWalkOp::GetfieldVableR,
+        "getfield_vable_i/rd>i" => HotWalkOp::GetfieldVableI,
+        "setfield_vable_i/rid" => HotWalkOp::SetfieldVableI,
+        "setfield_vable_r/rrd" => HotWalkOp::SetfieldVableR,
+        "residual_call_r_i/iRd>i" => HotWalkOp::ResidualCallRI,
+        "residual_call_r_r/iRd>r" => HotWalkOp::ResidualCallRR,
+        "residual_call_r_v/iRd" => HotWalkOp::ResidualCallRV,
+        "switch/id" => HotWalkOp::Switch,
+        "setarrayitem_vable_r/rirdd" => HotWalkOp::SetarrayitemVableR,
+        _ => HotWalkOp::Other,
+    };
+    let mut flags = 0u8;
+    if opname == "live" {
+        flags |= OP_FLAG_LIVE;
+    }
+    if opname == "goto" || opname.starts_with("goto_if") || opname == "switch" {
+        flags |= OP_FLAG_BRANCH;
+    }
+    if opname.starts_with("residual_call_") {
+        flags |= OP_FLAG_RESIDUAL_CALL;
+    }
+    if key.starts_with("jit_merge_point") {
+        flags |= OP_FLAG_JIT_MERGE_POINT;
+    }
+    // Strictly conservative pure/control/scalar subset verified not to push
+    // sub-walks, cut residual preambles, or set `residual_call_pc`.
+    let no_suspend = matches!(
+        opname,
+        "live"
+            | "goto"
+            | "goto_if_not"
+            | "goto_if_not_ptr_iszero"
+            | "goto_if_not_ptr_nonzero"
+            | "int_copy"
+            | "ref_copy"
+            | "float_copy"
+            | "int_return"
+            | "ref_return"
+            | "float_return"
+            | "void_return"
+            | "catch_exception"
+            | "last_exc_value"
+            | "last_exception"
+            | "guard_class"
+            | "int_guard_value"
+            | "ref_guard_value"
+            | "float_guard_value"
+            | "guard_nonnull"
+            | "guard_isnull"
+            | "guard_true"
+            | "guard_false"
+            | "int_add"
+            | "int_sub"
+            | "int_mul"
+            | "int_and"
+            | "int_or"
+            | "int_xor"
+            | "int_lshift"
+            | "int_rshift"
+            | "int_signext"
+            | "int_neg"
+            | "int_invert"
+            | "int_force_ge_zero"
+            | "int_eq"
+            | "int_ne"
+            | "int_lt"
+            | "int_le"
+            | "int_gt"
+            | "int_ge"
+            | "uint_rshift"
+            | "uint_mul_high"
+            | "uint_lt"
+            | "uint_le"
+            | "uint_gt"
+            | "uint_ge"
+            | "float_add"
+            | "float_sub"
+            | "float_truediv"
+            | "float_neg"
+            | "cast_int_to_float"
+            | "ptr_eq"
+            | "ptr_ne"
+            | "instance_ptr_eq"
+            | "instance_ptr_ne"
+            | "getfield_gc_i"
+            | "getfield_gc_r"
+            | "getfield_gc_f"
+            | "getfield_gc_i_pure"
+            | "getfield_gc_r_pure"
+            | "getfield_gc_f_pure"
+            | "getfield_vable_i"
+            | "getfield_vable_r"
+            | "getfield_vable_f"
+            | "setfield_vable_i"
+            | "setfield_vable_i_imm"
+            | "setfield_vable_r"
+            | "setfield_vable_f"
+            | "setarrayitem_vable_i"
+            | "setarrayitem_vable_r"
+            | "setarrayitem_vable_f"
+            | "setfield_gc_i"
+            | "setfield_gc_r"
+            | "setfield_gc_f"
+            | "switch"
+            | "loop_header"
+    );
+    if no_suspend {
+        flags |= OP_FLAG_NO_SUSPEND;
+    }
+    let no_effect = no_suspend
+        && !matches!(
+            opname,
+            "setfield_gc_i"
+                | "setfield_gc_r"
+                | "setfield_gc_f"
+                | "setfield_vable_i"
+                | "setfield_vable_i_imm"
+                | "setfield_vable_r"
+                | "setfield_vable_f"
+                | "setarrayitem_vable_i"
+                | "setarrayitem_vable_r"
+                | "setarrayitem_vable_f"
+                | "loop_header"
+                | "catch_exception"
+        );
+    if no_effect {
+        flags |= OP_FLAG_NO_EFFECT;
+    }
+    (hot_op, flags)
 }
 
 pub(crate) struct DecodeSnap {
     by_byte: [Option<DecodeInsn>; 256],
+    /// Unique opcode byte for `live/` when unambiguous, enabling `walk_inner`
+    /// to skip the `by_byte` lookup and `DecodedOp` materialization on the
+    /// 30–35% of walked ops that are `live/`.
+    live_opcode_byte: Option<u8>,
+}
+
+impl DecodeSnap {
+    #[inline]
+    pub(crate) fn live_opcode_byte(&self) -> Option<u8> {
+        self.live_opcode_byte
+    }
 }
 
 /// Snapshot of the byte → insn table. Rebuilt when `publish_runtime_insn`
@@ -1721,11 +2136,14 @@ fn decode_insn_from_key(key: &'static str) -> DecodeInsn {
     } else {
         fixed_argcodes_extra(argcodes)
     };
+    let (hot_op, flags) = classify_walk_op(key, opname);
     DecodeInsn {
         key,
         opname,
         argcodes,
         fixed_extra,
+        hot_op,
+        flags,
     }
 }
 
@@ -1747,7 +2165,26 @@ fn rebuild_decode_snap() {
             }
         }
     }
-    let snap = Box::new(DecodeSnap { by_byte });
+    let mut live_opcode_byte = None;
+    let mut live_ambiguous = false;
+    for (byte, insn) in by_byte.iter().enumerate() {
+        if let Some(insn) = insn
+            && insn.key == "live/"
+        {
+            if live_opcode_byte.is_none() {
+                live_opcode_byte = Some(byte as u8);
+            } else {
+                live_ambiguous = true;
+            }
+        }
+    }
+    if live_ambiguous {
+        live_opcode_byte = None;
+    }
+    let snap = Box::new(DecodeSnap {
+        by_byte,
+        live_opcode_byte,
+    });
     // Walkers may still be reading the previous table; leak it. Rebuilds
     // happen only when `publish_runtime_insn` grows `Assembler.insns`.
     let _old = DECODE_SNAP.swap(Box::into_raw(snap), Ordering::Release);
@@ -4036,27 +4473,48 @@ pub(crate) fn decode_op_at_with_snap(
     code: &[u8],
     pc: usize,
 ) -> Option<DecodedOp> {
+    decode_walk_op_at_with_snap(snap, code, pc).map(|(op, _, _)| op)
+}
+
+#[inline(always)]
+pub(crate) fn decode_walk_op_at_with_snap(
+    snap: &DecodeSnap,
+    code: &[u8],
+    pc: usize,
+) -> Option<(DecodedOp, HotWalkOp, u8)> {
     let opcode_byte = *code.get(pc)?;
     let insn = snap.by_byte[opcode_byte as usize].as_ref()?;
-    let key = insn.key;
-    let opname = insn.opname;
-    let argcodes = insn.argcodes;
-
-    let mut cursor = pc + 1;
     if let Some(extra) = insn.fixed_extra {
-        cursor += extra as usize;
+        let cursor = pc + 1 + extra as usize;
         if cursor > code.len() {
             return None;
         }
-        return Some(DecodedOp {
-            key,
-            opname,
-            argcodes,
-            pc,
-            next_pc: cursor,
-        });
+        return Some((
+            DecodedOp {
+                key: insn.key,
+                opname: insn.opname,
+                argcodes: insn.argcodes,
+                pc,
+                next_pc: cursor,
+            },
+            insn.hot_op,
+            insn.flags,
+        ));
     }
+    decode_walk_op_varlist(insn, code, pc)
+}
 
+#[cold]
+#[inline(never)]
+fn decode_walk_op_varlist(
+    insn: &DecodeInsn,
+    code: &[u8],
+    pc: usize,
+) -> Option<(DecodedOp, HotWalkOp, u8)> {
+    let key = insn.key;
+    let opname = insn.opname;
+    let argcodes = insn.argcodes;
+    let mut cursor = pc + 1;
     let mut bytes = argcodes.as_bytes().iter().copied();
     while let Some(c) = bytes.next() {
         match c {
@@ -4092,13 +4550,17 @@ pub(crate) fn decode_op_at_with_snap(
     if cursor > code.len() {
         return None;
     }
-    Some(DecodedOp {
-        key,
-        opname,
-        argcodes,
-        pc,
-        next_pc: cursor,
-    })
+    Some((
+        DecodedOp {
+            key,
+            opname,
+            argcodes,
+            pc,
+            next_pc: cursor,
+        },
+        insn.hot_op,
+        insn.flags,
+    ))
 }
 
 /// JitCode ops that pause a Python caller (`MIFrame.pc` immediately after

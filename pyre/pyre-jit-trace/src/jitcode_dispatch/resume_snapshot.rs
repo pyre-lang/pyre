@@ -2496,7 +2496,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
         return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
     };
     let arm_py_pc = forward_snapshot_py_pc(ctx.outer_jitcode_index, arm_pc_word)?;
-    let active = std::mem::take(&mut ctx.frame_state.borrow_mut().outer_active_boxes);
+    let active = ctx.frame_state.borrow().outer_active_boxes.to_vec();
     debug_assert_eq!(
         ctx.trace_ctx.num_recorded_ops(),
         ops_at_guard,
@@ -2514,7 +2514,6 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
         "carried",
         op_pc,
     );
-    ctx.frame_state.borrow_mut().outer_active_boxes = active;
     Ok(())
 }
 
@@ -3790,6 +3789,9 @@ pub(in crate::jitcode_dispatch) fn refresh_paused_parent_concretes<Sym: WalkSym>
     ctx: &WalkContext<'_, '_, Sym>,
     parent: &mut InlineParentFrame,
 ) {
+    if ctx.fbw_mode.transparent_helper_subwalk && parent.blackhole.is_none() {
+        return;
+    }
     refresh_paused_parent_blackhole(parent);
     // Nested Python callers leave `call_stack_overrides` empty: their operand
     // stack is reconstructed from the sym-less banks, and filling it here
@@ -4772,19 +4774,89 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
     registers_f: &RegisterBank,
     frame_state: &WalkFrameState,
 ) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
-    let resume_marker_jit_pc = crate::state::with_jitcode_payload_at(jitcode_index as i32, |pjc| {
-        if pjc.jitcode.code.is_empty() {
-            return Err(unavail("Unavail::PausedHelper/Empty"));
-        }
-        helper_parent_call_info(pjc, call_jit_pc)
-            .map(|(marker, ..)| marker)
-            .ok_or_else(|| unavail("Unavail::PausedHelper/NoMarker"))
-    })
-    .ok_or_else(|| unavail("Unavail::PausedHelper/NoPjc"))??;
-    // `MIFrame.setup_call` retains the banks. Only
-    // `get_list_of_active_boxes(in_a_call=True)` decodes liveness, when
-    // `capture_resumedata` first needs this paused caller.
-    Ok(InlineParentFrame::from(InlineParentFrameData {
+    paused_helper_caller_frame_from_banks_inner(
+        None,
+        jitcode_index,
+        call_jit_pc,
+        None,
+        registers_i,
+        registers_r,
+        registers_f,
+        frame_state,
+    )
+}
+
+pub(crate) fn paused_helper_caller_frame_from_banks_pooled_with_next_pc(
+    session: &std::cell::RefCell<WalkSession>,
+    jitcode_index: usize,
+    call_jit_pc: usize,
+    call_next_pc: Option<usize>,
+    registers_i: &RegisterBank,
+    registers_r: &RegisterBank,
+    registers_f: &RegisterBank,
+    frame_state: &WalkFrameState,
+) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
+    paused_helper_caller_frame_from_banks_inner(
+        Some(session),
+        jitcode_index,
+        call_jit_pc,
+        call_next_pc,
+        registers_i,
+        registers_r,
+        registers_f,
+        frame_state,
+    )
+}
+
+fn paused_helper_caller_frame_from_banks_inner(
+    session: Option<&std::cell::RefCell<WalkSession>>,
+    jitcode_index: usize,
+    call_jit_pc: usize,
+    call_next_pc: Option<usize>,
+    registers_i: &RegisterBank,
+    registers_r: &RegisterBank,
+    registers_f: &RegisterBank,
+    frame_state: &WalkFrameState,
+) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
+    // Fast path: `call_jit_pc` is a valid op boundary, so if its fallthrough
+    // is `live/`, that offset is the resume marker without touching
+    // `PyJitCodePayload::op_marker_facts_at`. Reuse the caller-decoded
+    // `call_next_pc` and `DecodeSnap::live_opcode_byte` when available.
+    let fast_marker = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index)
+        .filter(|jc| !jc.code.is_empty())
+        .and_then(|jc| {
+            let snap = crate::jitcode_runtime::current_decode_snap()?;
+            let code = jc.code.as_slice();
+            let next_pc = call_next_pc.or_else(|| {
+                crate::jitcode_runtime::decode_op_at_with_snap(snap, code, call_jit_pc)
+                    .map(|op| op.next_pc)
+            })?;
+            let is_live = match snap.live_opcode_byte() {
+                Some(live_byte) => {
+                    code.get(next_pc) == Some(&live_byte)
+                        && next_pc + 1 + majit_jitcode::liveness::OFFSET_SIZE <= code.len()
+                }
+                None => {
+                    let (_, _, flags) =
+                        crate::jitcode_runtime::decode_walk_op_at_with_snap(snap, code, next_pc)?;
+                    (flags & crate::jitcode_runtime::OP_FLAG_LIVE) != 0
+                }
+            };
+            is_live.then_some(next_pc)
+        });
+    let resume_marker_jit_pc = match fast_marker {
+        Some(marker) => marker,
+        None => crate::state::with_jitcode_payload_at(jitcode_index as i32, |pjc| {
+            if pjc.jitcode.code.is_empty() {
+                return Err(unavail("Unavail::PausedHelper/Empty"));
+            }
+            helper_parent_call_info(pjc, call_jit_pc)
+                .map(|(marker, ..)| marker)
+                .ok_or_else(|| unavail("Unavail::PausedHelper/NoMarker"))
+        })
+        .ok_or_else(|| unavail("Unavail::PausedHelper/NoPjc"))??,
+    };
+    let data = InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
@@ -4794,15 +4866,17 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
         resume_coord: ParentResumeCoord::CallFallthrough(call_jit_pc),
         resume_marker_jit_pc: Some(resume_marker_jit_pc),
         boxes: Vec::new(),
-        registers_r: None,
-        registers_i: None,
-        registers_f: None,
-        frame_state: None,
+        registers_r: Some(registers_r.clone()),
+        registers_i: Some(registers_i.clone()),
+        registers_f: Some(registers_f.clone()),
+        frame_state: Some(frame_state.clone()),
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
+    };
+    Ok(match session {
+        Some(session) => InlineParentFrame::from_deferred_pooled(session, data),
+        None => InlineParentFrame::from_deferred(data),
     })
-    .attach_live_caller(registers_r, registers_i, registers_f, frame_state)
-    .defer_boxes())
 }
 
 impl InlineParentFrame {
@@ -4828,13 +4902,6 @@ impl InlineParentFrame {
             (Some(pc), Ok(boxes)) => call_result_slot(self.jitcode_index, pc, boxes.len()),
             _ => CallResultSlot::Unknown,
         }
-    }
-
-    fn defer_boxes(mut self) -> Self {
-        std::rc::Rc::get_mut(&mut self.0)
-            .expect("new paused frame")
-            .deferred_boxes = true;
-        self
     }
 
     fn active_boxes(&self) -> Result<&[OpRef], DispatchError> {
@@ -4863,8 +4930,8 @@ impl InlineParentFrame {
                 }
                 let pc = self
                     .call_jitcode_pc
-                    .ok_or(DispatchError::callee_inline_unsupported(0))?;
-                let fail = || DispatchError::GuardResumeCoordinateUnavailable { pc };
+                    .ok_or_else(|| Box::new(DispatchError::callee_inline_unsupported(0)))?;
+                let fail = || Box::new(DispatchError::GuardResumeCoordinateUnavailable { pc });
                 let pjc = crate::state::pyjitcode_for_jitcode_index(self.jitcode_index as i32)
                     .ok_or_else(fail)?;
                 let result = helper_parent_call_info(&pjc, pc).and_then(|(_, result, _)| result);
@@ -4893,10 +4960,11 @@ impl InlineParentFrame {
                     pc,
                     self.resume_marker_jit_pc.ok_or_else(fail)? as i32,
                 )
+                .map_err(Box::new)
             })
             .as_ref()
             .map(|boxes| boxes.as_slice())
-            .map_err(Clone::clone)
+            .map_err(|err| (**err).clone())
     }
 }
 
@@ -5015,13 +5083,22 @@ pub(crate) fn compute_paused_helper_caller_frame<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     call_jit_pc: usize,
 ) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
+    compute_paused_helper_caller_frame_with_next_pc(ctx, call_jit_pc, None)
+}
+
+pub(crate) fn compute_paused_helper_caller_frame_with_next_pc<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    call_jit_pc: usize,
+    call_next_pc: Option<usize>,
+) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
     let Some(jitcode_index) = ctx.fbw_mode.transparent_helper_jitcode_index else {
         return Err(unavail("Unavail::PausedHelper/NoIndex"));
     };
-    paused_helper_caller_frame_from_banks(
-        ctx.trace_ctx,
+    paused_helper_caller_frame_from_banks_pooled_with_next_pc(
+        ctx.session,
         jitcode_index,
         call_jit_pc,
+        call_next_pc,
         ctx.registers_i,
         ctx.registers_r,
         ctx.registers_f,
@@ -5105,7 +5182,7 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
         let (helper_level, helper_frames) = {
             let session = ctx.session.borrow();
             let helper_level = session.last_inline().is_some_and(|frame| frame.w_code == 0);
-            let helper_frames: Vec<(bool, usize, Vec<InlineParentFrame>)> = if helper_level {
+            let helper_frames: Vec<(bool, usize, InlineParents)> = if helper_level {
                 session
                     .framestack
                     .iter()
@@ -5308,7 +5385,7 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
 
 /// A transparent helper level to push on `framestack` for a helper sub-walk.
 pub(crate) struct HelperLevel {
-    pub(crate) parents: Vec<InlineParentFrame>,
+    pub(crate) parents: InlineParents,
     pub(crate) resume: HelperResume,
     pub(crate) call_entry: HelperCallEntry,
     /// Length of the argument array the helper is entered with, when the
@@ -5327,7 +5404,7 @@ pub(crate) struct PendingPortalLevel {
     pub(crate) w_code: usize,
     pub(crate) is_being_profiled: bool,
     pub(crate) recursion_greenkey: bool,
-    pub(crate) parents: Vec<InlineParentFrame>,
+    pub(crate) parents: InlineParents,
     pub(crate) entry_trace_index: u32,
     /// Generator `PyFrame` this portal executes. Re-read through
     /// `walk_session_roots` across a collection between stash and
@@ -5344,7 +5421,7 @@ pub(crate) struct PendingPortalLevel {
 impl HelperLevel {
     fn section(caller: InlineParentFrame, call_entry: HelperCallEntry) -> Self {
         HelperLevel {
-            parents: vec![caller],
+            parents: smallvec::smallvec![caller],
             resume: HelperResume::Section,
             call_entry,
             entry_array_len: None,
@@ -5358,7 +5435,7 @@ impl HelperLevel {
 
     fn call_entry(caller: InlineParentFrame) -> Self {
         HelperLevel {
-            parents: vec![caller],
+            parents: smallvec::smallvec![caller],
             resume: HelperResume::CallEntry,
             call_entry: HelperCallEntry::Unavailable,
             entry_array_len: None,
@@ -5368,7 +5445,7 @@ impl HelperLevel {
 
     fn unresumable() -> Self {
         HelperLevel {
-            parents: Vec::new(),
+            parents: InlineParents::new(),
             resume: HelperResume::Unresumable,
             call_entry: HelperCallEntry::Unavailable,
             entry_array_len: None,
@@ -5389,10 +5466,10 @@ pub(crate) fn publish_helper_outer_call_image<Sym: WalkSym>(
     op_pc: usize,
     call_site_marker: Option<usize>,
     outer_jitcode_index: u32,
-    call_site_active: Vec<OpRef>,
+    call_site_active: OuterActiveBoxes,
     saved_entry: EntryPyPc,
     saved_oji: u32,
-    saved_active: &[OpRef],
+    saved_active: &OuterActiveBoxes,
     numbered_call_result: bool,
 ) {
     if !ctx.fbw_mode.inline_subwalk && !numbered_call_result {
@@ -5416,7 +5493,7 @@ pub(crate) fn publish_helper_outer_call_image<Sym: WalkSym>(
         && !crate::state::jitcode_is_transparent_helper(saved_oji as i32)
         && !saved_active.is_empty();
     if keep_portal_boxes {
-        ctx.frame_state.borrow_mut().outer_active_boxes = saved_active.to_vec();
+        ctx.frame_state.borrow_mut().outer_active_boxes = saved_active.clone();
         return;
     }
     ctx.outer_resume_marker_jit_pc = call_site_marker;
@@ -5446,6 +5523,15 @@ pub(crate) fn helper_subwalk_level<Sym: WalkSym>(
     call_jit_pc: usize,
     ret: HelperReturn,
 ) -> Result<Option<HelperLevel>, InlineCallerFrameDecline> {
+    helper_subwalk_level_with_next_pc(ctx, call_jit_pc, None, ret)
+}
+
+pub(crate) fn helper_subwalk_level_with_next_pc<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    call_jit_pc: usize,
+    call_next_pc: Option<usize>,
+    ret: HelperReturn,
+) -> Result<Option<HelperLevel>, InlineCallerFrameDecline> {
     if ctx.fbw_mode.transparent_helper_subwalk {
         let chain = ctx.session.borrow().helper_chain();
         return Ok(match chain {
@@ -5470,9 +5556,13 @@ pub(crate) fn helper_subwalk_level<Sym: WalkSym>(
                     )
                 } else {
                     Some(
-                        compute_paused_helper_caller_frame(ctx, call_jit_pc)
-                            .ok()
-                            .map_or_else(HelperLevel::unresumable, HelperLevel::nested_section),
+                        compute_paused_helper_caller_frame_with_next_pc(
+                            ctx,
+                            call_jit_pc,
+                            call_next_pc,
+                        )
+                        .ok()
+                        .map_or_else(HelperLevel::unresumable, HelperLevel::nested_section),
                     )
                 }
             }
@@ -5520,7 +5610,7 @@ pub(crate) fn helper_subwalk_level<Sym: WalkSym>(
     }
     compute_inline_helper_call_entry_frame(ctx, call_jit_pc, ret).map(|caller| {
         Some(HelperLevel {
-            parents: vec![caller],
+            parents: smallvec::smallvec![caller],
             resume: HelperResume::CallEntry,
             call_entry: HelperCallEntry::Unavailable,
             entry_array_len: None,
@@ -6322,6 +6412,16 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
 /// helper unjournaled effect) since its outermost helper level was
 /// entered, so CALL-entry collapse is forbidden.
 pub(crate) fn numbered_helper_chain_has_effect(session: &WalkSession) -> bool {
+    let counters = fbw_effect_counters();
+    if counters.heap_writing == 0
+        && counters.mark.stores == 0
+        && counters.mark.list_effects == 0
+        && counters.mark.cells == 0
+        && counters.mark.executed == 0
+        && counters.mark.declined == 0
+    {
+        return false;
+    }
     let helper_levels = session
         .framestack
         .iter()
@@ -6332,10 +6432,10 @@ pub(crate) fn numbered_helper_chain_has_effect(session: &WalkSession) -> bool {
     let Some(outer) = session.framestack.get(outer_index) else {
         return false;
     };
-    if fbw_heap_writing_effect_count() != outer.entry_heap_writing_effects {
+    if counters.heap_writing != outer.entry_heap_writing_effects {
         return true;
     }
-    let now = fbw_effect_journal_mark();
+    let now = counters.mark;
     // `store_attr_direct` (`self.n += 1` in `__index__`) bumps the
     // executed odometer and not the list/cell journals
     // (`capture_converted_driver_helper_guard`). The portal `outer`

@@ -2647,6 +2647,7 @@ impl TraceCtx {
     /// Combines the recorder's 3-tuple (`_pos` / `_count` / `_index`) with
     /// snapshot length so callers see the full opencoder.py 5-tuple.
     /// Byte mode already reports `len(_snapshot_data)` from `cut_point`.
+    #[inline]
     pub fn get_trace_position(&self) -> TracePosition {
         let mut pos = self.recorder.get_position();
         if !self.recorder.has_byte_buffer() {

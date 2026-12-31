@@ -2020,6 +2020,17 @@ pub(crate) fn helper_resume_reaches_blocker(
     pc: usize,
     entry_array_len: Option<usize>,
 ) -> bool {
+    if pc == 0 && entry_array_len.is_none() {
+        if let Some(cached) =
+            crate::jitcode_runtime::jitcode_entry_reaches_blocker_cached(jitcode_index)
+        {
+            return cached;
+        }
+        let reaches =
+            helper_resume_reaches_blocker_scan(jitcode_index, 0, None, HelperResumeScan::Cfg);
+        crate::jitcode_runtime::store_jitcode_entry_reaches_blocker(jitcode_index, reaches);
+        return reaches;
+    }
     helper_resume_reaches_blocker_scan(jitcode_index, pc, entry_array_len, HelperResumeScan::Cfg)
 }
 
@@ -2111,6 +2122,28 @@ fn helper_resume_reaches_blocker_scan(
     entry_array_len: Option<usize>,
     scan_mode: HelperResumeScan,
 ) -> bool {
+    let cached = crate::state::with_jitcode_payload_at(jitcode_index as i32, |pjc| {
+        if pc >= pjc.jitcode.code.len() {
+            return Some(true);
+        }
+        let Some(slot) = pjc.helper_resume_scan_at(pc) else {
+            return Some(true);
+        };
+        if let Some(cell) = slot.blocker_cell(entry_array_len, scan_mode.memo_index())
+            && let Some(blocked) = cell.peek()
+        {
+            if blocked {
+                return Some(true);
+            }
+            if let Some(abort) = slot.abort.peek() {
+                return Some(abort);
+            }
+        }
+        None
+    });
+    if let Some(Some(hit)) = cached {
+        return hit;
+    }
     let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
         return true;
     };
@@ -2459,12 +2492,20 @@ pub(crate) fn numbered_helper_callee_must_residualize(
     session: &WalkSession,
     callee_index: usize,
 ) -> bool {
-    if session.helper_chain() != HelperChain::Numbered
-        || !super::resume_snapshot::numbered_helper_chain_has_effect(session)
+    if session.framestack.is_empty() {
+        return false;
+    }
+    if crate::jitcode_runtime::jitcode_entry_reaches_blocker_cached(callee_index) == Some(false) {
+        return false;
+    }
+    if crate::jitcode_runtime::jitcode_special_kind(callee_index)
+        == crate::jitcode_runtime::InlineCalleeSpecialKind::OperationErrorAccessDirect
     {
         return false;
     }
-    if crate::jitcode_runtime::is_operation_error_access_directly_jitcode(callee_index) {
+    if session.helper_chain() != HelperChain::Numbered
+        || !super::resume_snapshot::numbered_helper_chain_has_effect(session)
+    {
         return false;
     }
     let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(callee_index) else {
@@ -7275,7 +7316,7 @@ pub(crate) fn portal_parent_from_helper_outer<Sym: WalkSym>(
             blackhole: None,
             resume_coord: ParentResumeCoord::CallFallthrough(call_jit_pc),
             resume_marker_jit_pc: Some(marker),
-            boxes,
+            boxes: boxes.to_vec(),
             registers_r: None,
             registers_i: None,
             registers_f: None,
@@ -13602,7 +13643,7 @@ pub(crate) struct BuiltinWrapperCallSite {
     pub(crate) call_site_py_pc: u32,
     pub(crate) outer_jitcode_index: u32,
     pub(crate) call_site_marker: Option<usize>,
-    pub(crate) call_site_active: Vec<OpRef>,
+    pub(crate) call_site_active: OuterActiveBoxes,
 }
 
 /// `typeobject.py descr_call`'s `__init__` half, walked after `__new__`: a
@@ -13743,7 +13784,7 @@ fn capture_builtin_wrapper_call_site<Sym: WalkSym>(
         let call_site_word = call_site_marker
             .map(|marker| marker as i32)
             .unwrap_or(majit_ir::resumedata::NO_JITCODE_PC);
-        collect_outer_active_boxes(
+        OuterActiveBoxes::from_vec(collect_outer_active_boxes(
             sym,
             ctx.trace_ctx,
             ctx.registers_i,
@@ -13753,7 +13794,7 @@ fn capture_builtin_wrapper_call_site<Sym: WalkSym>(
             call_site_word,
             op.pc as i32,
             OuterActiveBoxesEntryTwin::Plain,
-        )
+        ))
     };
     Some(BuiltinWrapperCallSite {
         helper_return,
@@ -14630,7 +14671,7 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
         let call_site_word = call_site_marker
             .map(|marker| marker as i32)
             .unwrap_or(majit_ir::resumedata::NO_JITCODE_PC);
-        collect_outer_active_boxes(
+        OuterActiveBoxes::from_vec(collect_outer_active_boxes(
             sym,
             ctx.trace_ctx,
             ctx.registers_i,
@@ -14640,7 +14681,7 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
             call_site_word,
             op.pc as i32,
             OuterActiveBoxesEntryTwin::Plain,
-        )
+        ))
     };
 
     let mut wrapper_items = Vec::with_capacity(1 + r_args.len().saturating_sub(2));
@@ -19702,7 +19743,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 );
                 let banks = [ctx.registers_i, ctx.registers_r, ctx.registers_f];
                 let saved = clear_in_a_call_result(ctx.trace_ctx, banks, result_register);
-                let boxes = collect_outer_active_boxes(
+                let boxes = OuterActiveBoxes::from_vec(collect_outer_active_boxes(
                     sym,
                     ctx.trace_ctx,
                     ctx.registers_i,
@@ -19715,7 +19756,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                     // pre-adjustment Python coordinate.
                     op.pc as i32,
                     OuterActiveBoxesEntryTwin::Plain,
-                );
+                ));
                 restore_in_a_call_result(banks, saved);
                 (
                     boxes,
@@ -20083,7 +20124,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 pyre_object::gc_roots::shadow_stack_get(inline_code_slot) as usize,
                 is_being_profiled,
                 true,
-                parents,
+                parents.into(),
                 callee_entry_trace_index,
                 concrete_callee_frame,
             );
@@ -20178,7 +20219,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 _inline_concrete: None,
             };
             let frame = Box::new(SubWalkFrame {
-                _helper_live: helper_live,
+                _helper_live: Some(helper_live),
                 _inline_frame: None,
                 _inline_concrete: None,
                 // `resolved_tail` owns the activation and the leave.
@@ -20259,7 +20300,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             pyre_object::gc_roots::shadow_stack_get(inline_code_slot) as usize,
             is_being_profiled,
             true,
-            parents,
+            parents.into(),
             callee_entry_trace_index,
         );
         super::vable_ops::bind_paused_caller_regs(
@@ -27015,7 +27056,7 @@ fn bind_nested_generator_resume_at_parent<'a, Sym: WalkSym>(
         entry_py_pc: parent.entry_py_pc,
         outer_resume_marker_jit_pc: parent.outer_resume_marker_jit_pc,
         outer_jitcode_index: parent.outer_jitcode_index,
-        pending_guard_snapshot_error: parent.pending_guard_snapshot_error.take(),
+        pending_guard_snapshot_error: parent.pending_guard_snapshot_error.take().map(|e| *e),
         live_before_jit_pc: parent.live_before_jit_pc,
         live_after_jit_pc: parent.live_after_jit_pc,
     };
@@ -27056,7 +27097,8 @@ fn bind_nested_generator_resume_at_parent<'a, Sym: WalkSym>(
     parent.entry_py_pc = walk_ctx.entry_py_pc;
     parent.outer_resume_marker_jit_pc = walk_ctx.outer_resume_marker_jit_pc;
     parent.outer_jitcode_index = walk_ctx.outer_jitcode_index;
-    parent.pending_guard_snapshot_error = walk_ctx.pending_guard_snapshot_error.take();
+    parent.pending_guard_snapshot_error =
+        walk_ctx.pending_guard_snapshot_error.take().map(Box::new);
     parent.live_before_jit_pc = walk_ctx.live_before_jit_pc;
     parent.live_after_jit_pc = walk_ctx.live_after_jit_pc;
     match bind_result {
@@ -27117,7 +27159,7 @@ fn subwalk_frame_walk_ctx<'b, 'a: 'b, Sym: WalkSym>(
         entry_py_pc: parent.entry_py_pc,
         outer_resume_marker_jit_pc: parent.outer_resume_marker_jit_pc,
         outer_jitcode_index: parent.outer_jitcode_index,
-        pending_guard_snapshot_error: parent.pending_guard_snapshot_error.take(),
+        pending_guard_snapshot_error: parent.pending_guard_snapshot_error.take().map(|e| *e),
         live_before_jit_pc: parent.live_before_jit_pc,
         live_after_jit_pc: parent.live_after_jit_pc,
     }
@@ -27129,7 +27171,7 @@ struct WalkCtxParentDelta<Sym: WalkSym> {
     entry_py_pc: EntryPyPc,
     outer_resume_marker_jit_pc: Option<usize>,
     outer_jitcode_index: u32,
-    pending_guard_snapshot_error: Option<DispatchError>,
+    pending_guard_snapshot_error: Option<Box<DispatchError>>,
     live_before_jit_pc: usize,
     live_after_jit_pc: usize,
 }
@@ -27143,7 +27185,7 @@ fn take_walk_ctx_parent_delta<Sym: WalkSym>(
         entry_py_pc: walk_ctx.entry_py_pc,
         outer_resume_marker_jit_pc: walk_ctx.outer_resume_marker_jit_pc,
         outer_jitcode_index: walk_ctx.outer_jitcode_index,
-        pending_guard_snapshot_error: walk_ctx.pending_guard_snapshot_error.take(),
+        pending_guard_snapshot_error: walk_ctx.pending_guard_snapshot_error.take().map(Box::new),
         live_before_jit_pc: walk_ctx.live_before_jit_pc,
         live_after_jit_pc: walk_ctx.live_after_jit_pc,
     }
@@ -27769,7 +27811,7 @@ fn walk_generator_resume<Sym: WalkSym>(
         pyre_object::gc_roots::shadow_stack_get(code_root) as usize,
         is_being_profiled,
         true,
-        parents,
+        parents.into(),
         callee_entry_trace_index,
         gen_frame,
     );
@@ -29734,7 +29776,7 @@ fn try_walker_descend_type_instancecheck<Sym: WalkSym>(
         }
         None => {
             site.nested_helper_entry = Some(HelperLevel {
-                parents: Vec::new(),
+                parents: InlineParents::new(),
                 resume: HelperResume::CallEntry,
                 call_entry: HelperCallEntry::CallerBoundary,
                 entry_array_len: Some(2),
@@ -30066,6 +30108,25 @@ fn seed_callee_constants<Sym: WalkSym>(
     }
 }
 
+/// Recycle helper-frame register banks and `concrete_registers_i` from `session`'s
+/// free-lists so high-frequency inline helper calls avoid `malloc`/`free`.
+fn empty_callee_register_banks_pooled(
+    session: &std::cell::RefCell<WalkSession>,
+    body: &SubJitCodeBody,
+) -> (RegisterBank, RegisterBank, RegisterBank, Vec<ConcreteValue>) {
+    let total_r = body.num_regs_r + body.constants_r.len();
+    let total_i = body.num_regs_i + body.constants_i.len();
+    let total_f = body.num_regs_f + body.constants_f.len();
+    let mut sess = session.borrow_mut();
+    let regs_r = sess.free_banks.alloc_pooled(total_r, body.num_regs_r);
+    let regs_i = sess.free_banks.alloc_pooled(total_i, body.num_regs_i);
+    let regs_f = sess.free_banks.alloc_pooled(total_f, body.num_regs_f);
+    let mut concrete_i = sess.free_concrete_i.pop().unwrap_or_default();
+    concrete_i.clear();
+    concrete_i.resize(total_i, ConcreteValue::Null);
+    (regs_r, regs_i, regs_f, concrete_i)
+}
+
 /// Apply the non-exceptional frame-exit state transition and return the
 /// callee's value for caller-side shape handling.
 ///
@@ -30148,6 +30209,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     code: &[u8],
     pc: usize,
+    next_pc: usize,
     descr_index: usize,
     sub_index: usize,
     sub_body: &SubJitCodeBody,
@@ -30173,7 +30235,9 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
     // Honor `uses_global_descr_pool` only when that global slot is the
     // callee body this opcode is about to walk.  A per-fn pool numbers
     // its own slots, so the index is already the callee.
-    let global_slot_is_callee = match ctx.raw_descrs {
+    // Short-circuit production full-body walks (`snapshot_sym` non-null)
+    // before touching `global_slot_is_callee` or cloning `runtime_jitcode_at`.
+    let global_slot_is_callee = |raw_descrs: super::RawDescrPool<'_>| match raw_descrs {
         super::RawDescrPool::PerFn(_) => true,
         super::RawDescrPool::Global => {
             crate::jitcode_runtime::get_descr_by_index(descr_index).is_some_and(|descr| {
@@ -30186,34 +30250,40 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                 .is_some_and(|jitcode| jitcode.code.as_ptr() == sub_body.code.as_ptr())
         }
     };
-    let uses_global_descr_pool = (ctx
-        .raw_descrs
-        .runtime_jitcode_at(descr_index)
-        .is_some_and(|jitcode| jitcode.uses_global_descr_pool())
-        && global_slot_is_callee)
-        || !ctx.fbw_mode.snapshot_sym.is_null();
+    let uses_global_descr_pool = !ctx.fbw_mode.snapshot_sym.is_null()
+        || (global_slot_is_callee(ctx.raw_descrs)
+            && ctx
+                .raw_descrs
+                .runtime_jitcode_at(descr_index)
+                .is_some_and(|jitcode| jitcode.uses_global_descr_pool()));
     // `inline_call_*` is `pyjitpl.py MIFrame.perform_call` of the generated
     // helper. Dest-write resume is `finishframe` / `make_result_of_lastop`;
     // an unlowered op residualizes this CALL (`do_residual_call`) instead of
     // replaying it (`ResidualDestWrite::ResidualFallback`). A parked
     // `operator_residual_pc` is that residualize: skip the body walk.
-    let operator_residual_decline = take_operator_residual_decline::<Sym>(pc);
-    let blocker_residual_decline = uses_global_descr_pool
-        && numbered_helper_callee_must_residualize(
-            &ctx.session.borrow(),
-            sub_body.jitcode_index.unwrap_or(sub_index),
-        );
-    let pre_walk_residual_decline = operator_residual_decline || blocker_residual_decline;
-    if !pre_walk_residual_decline {
-        keep_residual_recordings_across_suspend::<Sym>();
-        resume_residual_caller_by_dest_write::<Sym>();
-    }
+    let (blocker_residual_decline, crossed_inline_subwalk) = {
+        let session = ctx.session.borrow();
+        let decline = uses_global_descr_pool
+            && numbered_helper_callee_must_residualize(
+                &session,
+                sub_body.jitcode_index.unwrap_or(sub_index),
+            );
+        (decline, session.crossed_inline_subwalk)
+    };
+    // Combine `take_operator_residual_decline`, `keep_residual_recordings_across_suspend`,
+    // and `resume_residual_caller_by_dest_write` into one TLS lookup.
+    let pre_walk_residual_decline =
+        prepare_inline_call_driver_step::<Sym>(pc, blocker_residual_decline);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let effect_counters = fbw_effect_counters();
     let rewind = SubWalkRewind::new(
         pre_fold_pos,
-        fbw_executed_effect_count(),
-        fbw_unjournaled_counts(),
-        ctx.session.borrow().crossed_inline_subwalk,
+        effect_counters.mark.executed,
+        (
+            effect_counters.unjournaled_value_unavailable,
+            effect_counters.unjournaled_symbolic,
+        ),
+        crossed_inline_subwalk,
     );
     let saved_subwalk_floor = ctx.fbw_mode.subwalk_floor;
     ctx.fbw_mode.subwalk_floor = Some(pre_fold_pos);
@@ -30231,9 +30301,10 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
             float_args,
         )
     } else {
-        super::specialize::run_codewriter_helper_inline_call(
+        super::specialize::run_codewriter_helper_inline_call_with_next_pc(
             ctx,
             pc,
+            next_pc,
             sub_body,
             int_args,
             int_arg_concretes,
@@ -30279,6 +30350,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
             if !rewind.nothing_unrewindable_applied() {
                 return Err(error);
             }
+            let raw_descrs = ctx.raw_descrs;
             let _operand_boxes = extra_root_and_cut(ctx, &rewind, ref_args);
             residualize_inline_call_via_fnaddr_if_callee(
                 ctx,
@@ -30288,7 +30360,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                 int_args,
                 ref_args,
                 float_args,
-                global_slot_is_callee,
+                global_slot_is_callee(raw_descrs),
                 error,
             )
         }
@@ -30347,6 +30419,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
             if !rewind.nothing_unrewindable_applied() {
                 return Err(error);
             }
+            let raw_descrs = ctx.raw_descrs;
             let _operand_boxes = extra_root_and_cut(ctx, &rewind, ref_args);
             residualize_inline_call_via_fnaddr_if_callee(
                 ctx,
@@ -30356,7 +30429,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                 int_args,
                 ref_args,
                 float_args,
-                global_slot_is_callee,
+                global_slot_is_callee(raw_descrs),
                 error,
             )
         }
@@ -30380,6 +30453,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                 if declines_by_propagating {
                     return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
                 }
+                let raw_descrs = ctx.raw_descrs;
                 let _operand_boxes = extra_root_and_cut(ctx, &rewind, ref_args);
                 residualize_inline_call_via_fnaddr_if_callee(
                     ctx,
@@ -30389,7 +30463,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                     int_args,
                     ref_args,
                     float_args,
-                    global_slot_is_callee,
+                    global_slot_is_callee(raw_descrs),
                     DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 },
                 )
             } else {
@@ -31092,7 +31166,7 @@ struct PortalPerformLeave {
 }
 
 struct SubWalkFrame<'a, Sym: WalkSym> {
-    _helper_live: super::vable_ops::HelperLiveGuard<'a>,
+    _helper_live: Option<super::vable_ops::HelperLiveGuard<'a>>,
     /// Helper or Python-portal level published by
     /// [`SubWalkDriver::push_frame`] from `WalkSession.pending_helper_level`
     /// / `pending_portal_level`. Nested `run_sub_jitcode_walk` yields
@@ -31135,7 +31209,7 @@ struct SubWalkFrame<'a, Sym: WalkSym> {
     outer_resume_marker_jit_pc: Option<usize>,
     outer_jitcode_index: u32,
 
-    pending_guard_snapshot_error: Option<DispatchError>,
+    pending_guard_snapshot_error: Option<Box<DispatchError>>,
 
     live_before_jit_pc: usize,
     live_after_jit_pc: usize,
@@ -31266,7 +31340,7 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
         }
         let result = f(&walk_ctx);
         let pending = walk_ctx.pending_guard_snapshot_error.take();
-        self.pending_guard_snapshot_error = pending;
+        self.pending_guard_snapshot_error = pending.map(Box::new);
         result
     }
 
@@ -31319,7 +31393,7 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
             outer_resume_marker_jit_pc: self.outer_resume_marker_jit_pc,
             outer_jitcode_index: self.outer_jitcode_index,
 
-            pending_guard_snapshot_error: self.pending_guard_snapshot_error.take(),
+            pending_guard_snapshot_error: self.pending_guard_snapshot_error.take().map(|e| *e),
 
             live_before_jit_pc: self.live_before_jit_pc,
             live_after_jit_pc: self.live_after_jit_pc,
@@ -31505,7 +31579,8 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
         self.outer_resume_marker_jit_pc = walk_ctx.outer_resume_marker_jit_pc;
         self.outer_jitcode_index = walk_ctx.outer_jitcode_index;
 
-        self.pending_guard_snapshot_error = walk_ctx.pending_guard_snapshot_error.take();
+        self.pending_guard_snapshot_error =
+            walk_ctx.pending_guard_snapshot_error.take().map(Box::new);
 
         self.live_before_jit_pc = walk_ctx.live_before_jit_pc;
         self.live_after_jit_pc = walk_ctx.live_after_jit_pc;
@@ -31661,10 +31736,73 @@ struct SubWalkExchange<'a, Sym: WalkSym> {
     /// [`park_pending_helper_consume`]. Copied onto the paused parent at
     /// `SubWalkSuspended`. A parked sample implies dest-write resume.
     pending_helper_consume: Option<PendingHelperConsume>,
+    /// Recycled heap `SubWalkFrame` allocations owned by this driver so
+    /// high-frequency nested `inline_call_*` frames avoid malloc/free and
+    /// ~1 KB stack-to-heap `memmove`s.
+    free_frames: Vec<Box<SubWalkFrame<'a, Sym>>>,
+}
+
+/// Drop a popped sub-walk frame's guards first so `framestack` and
+/// `helper_live` release their `Rc`s, then return banks to `WalkSession`'s
+/// pool and cache the `Box<SubWalkFrame>` on `free_frames` when room permits.
+#[inline]
+fn recycle_subwalk_frame_into<'a, Sym: WalkSym>(
+    mut frame: Box<SubWalkFrame<'a, Sym>>,
+    free_frames: &mut Vec<Box<SubWalkFrame<'a, Sym>>>,
+) {
+    drop(frame.portal_leave.take());
+    drop(frame._open_activation.take());
+    drop(frame._inline_concrete.take());
+    drop(frame._inline_frame.take());
+    drop(frame._helper_live.take());
+    let registers_r = std::mem::take(&mut frame.registers_r);
+    let registers_i = std::mem::take(&mut frame.registers_i);
+    let registers_f = std::mem::take(&mut frame.registers_f);
+    let session = frame.session;
+    {
+        let mut sess = session.borrow_mut();
+        sess.free_banks.recycle(registers_r);
+        sess.free_banks.recycle(registers_i);
+        sess.free_banks.recycle(registers_f);
+    }
+    if free_frames.len() < 8 {
+        frame.concrete_registers_i.clear();
+        frame.pending_guard_snapshot_error = None;
+        frame.pending_subreturn = None;
+        frame.pending_foriter_consume = None;
+        frame.pending_helper_consume = None;
+        frame.replay_log.clear();
+        frame.suspend_trace_position = None;
+        frame.effects_at_call = None;
+        frame.heap_writing_at_call = None;
+        frame.send_ex_caller = None;
+        frame.pending_generator_bind = None;
+        frame.portal_jd_no = None;
+        frame.pending_raise = None;
+        frame.protocol_cont = None;
+        frame.resolved_tail = None;
+        frame.resume_residual_by_dest_write = ResidualDestWrite::No;
+        frame.declined_residual_pc = None;
+        frame.portal_descr_refs = None;
+        frame.fbw_mode.native_arguments = None;
+        frame.fbw_mode.generator_resume = None;
+        frame.frame_state.clear_if_unique();
+        free_frames.push(frame);
+        return;
+    }
+    let mut concrete_registers_i = std::mem::take(&mut frame.concrete_registers_i);
+    let frame_state = frame.frame_state.clone();
+    drop(frame);
+    let mut sess = session.borrow_mut();
+    if sess.free_concrete_i.len() < 32 {
+        concrete_registers_i.clear();
+        sess.free_concrete_i.push(concrete_registers_i);
+    }
+    frame_state.recycle_into(&mut sess.free_frame_states, 32);
 }
 
 struct SubWalkDriver<'a, Sym: WalkSym> {
-    frames: Vec<Box<SubWalkFrame<'a, Sym>>>,
+    frames: smallvec::SmallVec<[Box<SubWalkFrame<'a, Sym>>; 4]>,
     exchange: SubWalkExchange<'a, Sym>,
     metainterp: Option<MetaInterpRef<'a, crate::state::PyreMeta>>,
     /// Effect odometers and trace position at the root frame's CALL, the
@@ -31685,7 +31823,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
             entry_effect_count: fbw_executed_effect_count(),
             entry_heap_writing: fbw_heap_writing_effect_count(),
             entry_trace_position,
-            frames: Vec::with_capacity(2),
+            frames: smallvec::SmallVec::new(),
             metainterp,
             exchange: SubWalkExchange {
                 pending: None,
@@ -31709,6 +31847,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 resume_residual_by_dest_write: ResidualDestWrite::No,
                 pending_foriter_consume: None,
                 pending_helper_consume: None,
+                free_frames: Vec::new(),
             },
         };
         driver.push_frame(root);
@@ -32683,9 +32822,12 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     // allocations; a nested `inline_call` after a GETFIELD).
                     // Cutting would drop that IR. A residual CALL preamble
                     // that asked to be cut is still illegal after an effect.
-                    let after_effect = fbw_executed_effect_count()
+                    let effect_counters = fbw_effect_counters();
+                    let has_unjournaled = effect_counters.unjournaled_value_unavailable != 0
+                        || effect_counters.unjournaled_symbolic != 0;
+                    let after_effect = effect_counters.mark.executed
                         != self.exchange.step_effect_count
-                        || fbw_has_unjournaled_effect() != self.exchange.step_unjournaled;
+                        || has_unjournaled != self.exchange.step_unjournaled;
                     if after_effect {
                         assert!(
                             !self.exchange.cut_residual_preamble,
@@ -32868,17 +33010,24 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     let caller_pc = frame.caller_pc;
                     let caller_exc_before = frame.caller_exc_before;
                     let portal_jd_no = frame.portal_jd_no;
-                    // Session-owned caller (`InlineFrame.parents`). A parked
-                    // clone would miss `replace_box` (`MetaInterp.replace_box`).
-                    let caller_from_session = frame
-                        ._inline_frame
-                        .as_ref()
-                        .and_then(|guard| guard.rooted_immediate_caller());
+                    // Session-owned caller (`InlineFrame.parents`). Only clone
+                    // when a generator-resume child actually consumes it; an
+                    // unconditional clone keeps `Rc::strong_count == 2` across
+                    // `recycle_subwalk_frame` and prevents `PausedCaller` pooling.
+                    let caller_from_session = if generator_resume.is_some() {
+                        frame
+                            ._inline_frame
+                            .as_ref()
+                            .and_then(|guard| guard.rooted_immediate_caller())
+                    } else {
+                        None
+                    };
                     // `finishframe` pops first (`pyjitpl.py`), then
                     // `make_result_of_lastop`. Drop the child's
                     // `_inline_frame` / `_inline_concrete` before the
-                    // parent bind so `framestack` names the caller.
-                    drop(frame);
+                    // parent bind so `framestack` names the caller, then
+                    // recycle uniquely-owned banks and frame state.
+                    recycle_subwalk_frame_into(frame, &mut self.exchange.free_frames);
                     let mut result = result.map(|(outcome, _)| outcome);
                     if let Some(parent) = self.frames.last()
                         && matches!(
@@ -33350,6 +33499,71 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
 /// `perform_call` / `_opimpl_recursive_call` / orthodox descent. `walk`
 /// samples that before `step` and, on `Continue`, runs
 /// `blackhole_if_trace_too_long` (`MetaInterp._interpret`).
+#[inline]
+pub(crate) fn active_subwalk_driver_ptr() -> *mut () {
+    SUBWALK_DRIVER.with(|slot| slot.get())
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn test_step_hooks_inactive() -> bool {
+    TEST_HELPER_ARM.with(|slot| slot.get().is_none())
+        && TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| slot.borrow().is_none())
+}
+
+/// Fast path called by `walk()` with a pre-fetched `driver_ptr` (non-null),
+/// pre-read `counters`, and `DecodeInsn` `flags`. Only reads
+/// `trace_ctx.get_trace_position()` when the op can suspend (`OP_FLAG_NO_SUSPEND`
+/// unset).
+#[inline]
+pub(crate) fn note_subwalk_driver_step_with_ptr<Sym: WalkSym>(
+    pointer: *mut (),
+    flags: u8,
+    pc: usize,
+    trace_ctx: &TraceCtx,
+    counters: super::FbwEffectCounters,
+) -> bool {
+    // SAFETY: `SubWalkDriverGuard` installs only the driver's exchange
+    // object and clears it before the enclosing stack frame returns.
+    // `frames` is a disjoint field and remains exclusively borrowed by
+    // the driver while this callback runs. Nested walks keep the same
+    // `Sym` monomorphization.
+    let exchange = unsafe { &mut *(pointer as *mut SubWalkExchange<'_, Sym>) };
+    exchange.completed_cursor = 0;
+    exchange.step_send_ex_caller = None;
+    exchange.step_protocol_cont = None;
+    exchange.pending_foriter_consume = None;
+    exchange.pending_helper_consume = None;
+    if exchange
+        .operator_residual_pc
+        .is_some_and(|residual_pc| residual_pc != pc)
+    {
+        exchange.operator_residual_pc = None;
+    }
+    if exchange
+        .completed
+        .first()
+        .is_some_and(|entry| entry.caller_pc != pc)
+    {
+        exchange.completed.clear();
+    }
+    if (flags & crate::jitcode_runtime::OP_FLAG_NO_SUSPEND) == 0 {
+        exchange.step_trace_position = Some(trace_ctx.get_trace_position());
+        exchange.step_effect_count = counters.mark.executed;
+        exchange.step_heap_writing = counters.heap_writing;
+        exchange.step_unjournaled =
+            counters.unjournaled_value_unavailable != 0 || counters.unjournaled_symbolic != 0;
+    } else {
+        exchange.step_trace_position = None;
+    }
+    exchange.cut_residual_preamble = false;
+    exchange.residual_step = (flags & crate::jitcode_runtime::OP_FLAG_RESIDUAL_CALL) != 0;
+    exchange.resume_residual_by_dest_write = ResidualDestWrite::No;
+    !exchange.completed.is_empty()
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn note_subwalk_driver_step<Sym: WalkSym>(
     opname: &str,
     pc: usize,
@@ -33481,7 +33695,7 @@ fn enter_portal_level<'sess, Sym: WalkSym>(
     w_code: usize,
     is_being_profiled: bool,
     recursion_greenkey: bool,
-    parents: Vec<InlineParentFrame>,
+    parents: InlineParents,
     entry_trace_index: u32,
     concrete_frame: *mut pyre_interpreter::PyFrame,
 ) -> Option<PortalLevelGuards<'sess>> {
@@ -35381,6 +35595,37 @@ pub(crate) fn nested_subwalk_waiting_for<Sym: WalkSym>(pc: usize) -> bool {
     })
 }
 
+/// Single `SUBWALK_DRIVER` lookup combining `take_operator_residual_decline`,
+/// `keep_residual_recordings_across_suspend`, and
+/// `resume_residual_caller_by_dest_write` for `run_inline_call_subwalk`.
+#[inline]
+fn prepare_inline_call_driver_step<Sym: WalkSym>(
+    pc: usize,
+    blocker_residual_decline: bool,
+) -> bool {
+    SUBWALK_DRIVER.with(|slot| {
+        let pointer = slot.get();
+        if pointer.is_null() {
+            return blocker_residual_decline;
+        }
+        // SAFETY: same scoped driver pointer as `note_subwalk_driver_step`.
+        let exchange = unsafe { &mut *(pointer as *mut SubWalkExchange<'_, Sym>) };
+        let operator_residual_decline = if exchange.operator_residual_pc == Some(pc) {
+            exchange.operator_residual_pc = None;
+            true
+        } else {
+            false
+        };
+        let pre_walk_residual_decline = operator_residual_decline || blocker_residual_decline;
+        if !pre_walk_residual_decline {
+            exchange.residual_step = false;
+            exchange.cut_residual_preamble = false;
+            exchange.resume_residual_by_dest_write = ResidualDestWrite::ResidualFallback;
+        }
+        pre_walk_residual_decline
+    })
+}
+
 /// Consume a parked operator residualize (`replay_operator_residual`).
 pub(crate) fn take_operator_residual_decline<Sym: WalkSym>(pc: usize) -> bool {
     SUBWALK_DRIVER.with(|slot| {
@@ -35444,6 +35689,7 @@ where
         resume_residual_by_dest_write: ResidualDestWrite::No,
         pending_foriter_consume: None,
         pending_helper_consume: None,
+        free_frames: Vec::new(),
     };
     let _driver = SubWalkDriverGuard::install(&mut exchange);
     let result = f();
@@ -35492,6 +35738,7 @@ where
         resume_residual_by_dest_write: ResidualDestWrite::No,
         pending_foriter_consume: None,
         pending_helper_consume: None,
+        free_frames: Vec::new(),
     };
     let _driver = SubWalkDriverGuard::install(&mut exchange);
     f()
@@ -35599,6 +35846,7 @@ mod subwalk_checkpoint_tests {
             resume_residual_by_dest_write: ResidualDestWrite::No,
             pending_foriter_consume: None,
             pending_helper_consume: None,
+            free_frames: Vec::new(),
         };
         let _driver = SubWalkDriverGuard::install(&mut exchange);
         let position = majit_metainterp::recorder::TracePosition {
@@ -35671,6 +35919,7 @@ mod subwalk_checkpoint_tests {
             resume_residual_by_dest_write: ResidualDestWrite::No,
             pending_foriter_consume: None,
             pending_helper_consume: None,
+            free_frames: Vec::new(),
         };
         let _driver = SubWalkDriverGuard::install(&mut exchange);
         let position = majit_metainterp::recorder::TracePosition {
@@ -35731,6 +35980,7 @@ mod subwalk_checkpoint_tests {
             resume_residual_by_dest_write: ResidualDestWrite::No,
             pending_foriter_consume: None,
             pending_helper_consume: None,
+            free_frames: Vec::new(),
         };
         let expected = &mut exchange as *mut SubWalkExchange<'_, crate::state::PyreSym> as *mut ();
         let _driver = SubWalkDriverGuard::install(&mut exchange);
@@ -35786,6 +36036,7 @@ mod subwalk_checkpoint_tests {
             resume_residual_by_dest_write: ResidualDestWrite::No,
             pending_foriter_consume: None,
             pending_helper_consume: None,
+            free_frames: Vec::new(),
         };
         let _driver = SubWalkDriverGuard::install(&mut exchange);
         park_protocol_cont::<crate::state::PyreSym>(ParkedProtocolCont::Iter {
@@ -35893,7 +36144,7 @@ mod subwalk_checkpoint_tests {
         let frame_state = WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
             concrete_registers_r: vec![ConcreteValue::Null],
-            outer_active_boxes: Vec::new(),
+            outer_active_boxes: OuterActiveBoxes::EMPTY,
             ..Default::default()
         });
         let helper_live = super::super::vable_ops::HelperLiveGuard::enter(
@@ -35904,7 +36155,7 @@ mod subwalk_checkpoint_tests {
             &frame_state,
         );
         Box::new(SubWalkFrame {
-            _helper_live: helper_live,
+            _helper_live: Some(helper_live),
             _inline_frame: None,
             _inline_concrete: None,
             _open_activation: None,
@@ -36243,6 +36494,7 @@ mod subwalk_checkpoint_tests {
                 resume_residual_by_dest_write: ResidualDestWrite::No,
                 pending_foriter_consume: None,
                 pending_helper_consume: None,
+                free_frames: Vec::new(),
             }
         }
 
@@ -36458,7 +36710,7 @@ pub(crate) fn run_driver_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
         inline_w_code,
         false,
         true,
-        parents,
+        parents.into(),
         callee_entry_trace_index,
     );
     run_sub_jitcode_walk_from(
@@ -36553,7 +36805,7 @@ pub(crate) fn run_recursive_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
         inline_w_code,
         is_being_profiled,
         true,
-        parents,
+        parents.into(),
         callee_entry_trace_index,
     );
     let inline_concrete = if frame_ptr.is_null() {
@@ -36606,7 +36858,7 @@ pub(crate) struct PythonPortalSubwalkSite {
     outer_jitcode_index: u32,
     inline_caller_py_pc: Option<u32>,
     immediate_inline_caller_py_pc: Option<u32>,
-    outer_active_boxes: Vec<OpRef>,
+    outer_active_boxes: OuterActiveBoxes,
 }
 
 pub(crate) fn python_portal_subwalk_site<Sym: WalkSym>(
@@ -36628,7 +36880,7 @@ pub(crate) fn python_portal_subwalk_site<Sym: WalkSym>(
                 // Converted helper CALL image (`publish_helper_outer_call_image`).
                 // `get_list_of_active_boxes` already ran on that MIFrame.
                 return PythonPortalSubwalkSite {
-                    outer_active_boxes: parent.boxes.clone(),
+                    outer_active_boxes: OuterActiveBoxes::from_slice(&parent.boxes),
                     entry_py_pc: ctx.entry_py_pc,
                     outer_jitcode_index: parent.jitcode_index,
                     outer_resume_marker_jit_pc: parent.resume_marker_jit_pc,
@@ -36710,7 +36962,7 @@ pub(crate) fn python_portal_subwalk_site<Sym: WalkSym>(
         )
     };
     PythonPortalSubwalkSite {
-        outer_active_boxes: boxes,
+        outer_active_boxes: OuterActiveBoxes::from_vec(boxes),
         entry_py_pc: EntryPyPc::Jit(call_pc),
         outer_jitcode_index: call_site_jc_index,
         outer_resume_marker_jit_pc: call_site_marker,
@@ -36967,7 +37219,7 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
     int_args: &[OpRef],
     int_arg_concretes: &[ConcreteValue],
     ref_args: &[OpRef],
-    mut live_ref_args: residual_call::PinnedRefArgs,
+    mut live_ref_args: residual_call::PinnedRefArgs<'_>,
     float_args: &[OpRef],
     extra_int_seeds: &[(usize, OpRef, ConcreteValue)],
     extra_ref_seeds: &[(usize, OpRef, ConcreteValue)],
@@ -36976,22 +37228,30 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
     inline_frame: Option<InlineFrameGuard<'a>>,
     inline_concrete: Option<InlineConcreteFrameGuard>,
 ) -> Result<DispatchOutcome, DispatchError> {
-    let extra_ref_ops: Vec<OpRef> = extra_ref_seeds.iter().map(|&(_, op, _)| op).collect();
-    let mut operand_ops = Vec::with_capacity(ref_args.len() + extra_ref_ops.len());
-    operand_ops.extend_from_slice(ref_args);
-    operand_ops.extend_from_slice(&extra_ref_ops);
-    let _operand_boxes = super::vable_ops::OperandBoxGuard::enter(ctx.session, &operand_ops);
-    // Argument boxes carry the payload before the callee banks are allocated,
-    // as `MIFrame.setup_call` argboxes do; the caller's slice is a copy that
-    // a collection does not update. `const_ref` intern in
-    // `seed_callee_constants` can minor-collect before the callee
-    // bank is extra-area-published.
-    let mut live_extra_seeds: Vec<(usize, OpRef, ConcreteValue)> = extra_ref_seeds.to_vec();
-    let extra_seed_concretes: Vec<ConcreteValue> =
-        live_extra_seeds.iter().map(|(_, _, c)| *c).collect();
-    let mut live_extra_pins = residual_call::PinnedConcretes::new(&extra_seed_concretes);
+    let mut operand_ops: Vec<OpRef> = Vec::new();
+    let _operand_boxes = if extra_ref_seeds.is_empty() {
+        super::vable_ops::OperandBoxGuard::enter(ctx.session, ref_args)
+    } else {
+        operand_ops.reserve(ref_args.len() + extra_ref_seeds.len());
+        operand_ops.extend_from_slice(ref_args);
+        for &(_, op, _) in extra_ref_seeds {
+            operand_ops.push(op);
+        }
+        super::vable_ops::OperandBoxGuard::enter(ctx.session, &operand_ops)
+    };
+    let mut live_extra_seeds: Vec<(usize, OpRef, ConcreteValue)> = Vec::new();
+    let mut live_extra_pins = if extra_ref_seeds.is_empty() {
+        None
+    } else {
+        live_extra_seeds.extend_from_slice(extra_ref_seeds);
+        let extra_seed_concretes: Vec<ConcreteValue> =
+            live_extra_seeds.iter().map(|(_, _, c)| *c).collect();
+        Some(residual_call::PinnedConcretes::new(&extra_seed_concretes))
+    };
     live_ref_args.refresh();
-    refresh_pinned_seed_concretes(&mut live_extra_seeds, &mut live_extra_pins);
+    if let Some(pins) = live_extra_pins.as_mut() {
+        refresh_pinned_seed_concretes(&mut live_extra_seeds, pins);
+    }
     for (i, concrete) in live_ref_args.values().iter().enumerate() {
         match *concrete {
             ConcreteValue::Ref(value) if !value.is_null() => {
@@ -37075,23 +37335,9 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
     // supplied Ref that is `OpRef::NONE`, leaves a hole the callee then
     // reads (`pyjitpl.py` setup_call). Empty `arg_classes` is unset, not
     // nullary (`assembler.py` `check_inline_call_arg_classes`).
-    let declared = sub_body.jitcode_index.and_then(|idx| {
-        let jc = crate::jitcode_runtime::get_jitcode_ref_by_index(idx)?;
-        let classes = jc.calldescr().arg_classes.as_str();
-        if classes.is_empty() {
-            return None;
-        }
-        let (mut need_i, mut need_r, mut need_f) = (0, 0, 0);
-        for class in classes.bytes() {
-            match class {
-                b'i' => need_i += 1,
-                b'r' => need_r += 1,
-                b'f' => need_f += 1,
-                _ => {}
-            }
-        }
-        Some((need_i, need_r, need_f))
-    });
+    let declared = sub_body
+        .jitcode_index
+        .and_then(crate::jitcode_runtime::jitcode_arg_class_counts_by_index);
     if let Some((need_i, need_r, need_f)) = declared {
         if int_args.len() < need_i {
             clear_pending_inline_levels(ctx.session);
@@ -37129,8 +37375,9 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
         });
     }
 
-    let (callee_regs_r, registers_i, registers_f, callee_concrete_r, mut callee_concrete_i) =
-        empty_callee_register_banks(sub_body);
+    let total_r = sub_body.num_regs_r + sub_body.constants_r.len();
+    let total_i = sub_body.num_regs_i + sub_body.constants_i.len();
+    let total_f = sub_body.num_regs_f + sub_body.constants_f.len();
     let is_python_portal = matches!(frame_kind, SubwalkFrameKind::PythonPortal(_));
     let portal_site = match frame_kind {
         SubwalkFrameKind::PythonPortal(site) => Some(site),
@@ -37142,19 +37389,60 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
     };
     let current_exception_seed = ctx.frame_state.borrow().current_exception_seed;
     let current_exception_seed_concrete = ctx.frame_state.borrow().current_exception_seed_concrete;
-    // `pyjitpl.py` `newframe` then `copy_constants`: the `MIFrame` is a GC
-    // object before intern, so `registers_r` is rooted across every
-    // collecting `ConstPtr` intern.
-    let frame_state = WalkFrameState::new(WalkFrameStateData {
-        callee_shadow: None,
-        concrete_registers_r: callee_concrete_r,
-        current_exception_seed,
-        current_exception_seed_concrete,
-        outer_active_boxes,
-        ..Default::default()
-    });
-    let _setup_bank_guard = crate::trace::InlineRegisterBankGuard::enter(&callee_regs_r);
-    let _setup_state_guard = crate::trace::InlineFrameStateGuard::enter(&frame_state);
+    let mut recycled = if nested_on_this_driver {
+        // SAFETY: same scoped driver cast as `nested_on_this_driver`.
+        let exchange = unsafe { &mut *(driver_pointer as *mut SubWalkExchange<'a, Sym>) };
+        exchange.free_frames.pop()
+    } else {
+        None
+    };
+    let (callee_regs_r, registers_i, registers_f, mut callee_concrete_i, frame_state) =
+        if let Some(ref mut reused) = recycled {
+            let mut sess = ctx.session.borrow_mut();
+            let regs_r = sess.free_banks.alloc_pooled(total_r, sub_body.num_regs_r);
+            let regs_i = sess.free_banks.alloc_pooled(total_i, sub_body.num_regs_i);
+            let regs_f = sess.free_banks.alloc_pooled(total_f, sub_body.num_regs_f);
+            let mut concrete_i = std::mem::take(&mut reused.concrete_registers_i);
+            concrete_i.clear();
+            concrete_i.resize(total_i, ConcreteValue::Null);
+            let state = if reused.frame_state.try_reinit_unique(
+                total_r,
+                current_exception_seed,
+                current_exception_seed_concrete,
+                outer_active_boxes.clone(),
+            ) {
+                reused.frame_state.clone()
+            } else {
+                WalkFrameState::alloc_pooled(
+                    &mut sess.free_frame_states,
+                    total_r,
+                    current_exception_seed,
+                    current_exception_seed_concrete,
+                    outer_active_boxes,
+                )
+            };
+            (regs_r, regs_i, regs_f, concrete_i, state)
+        } else {
+            let (regs_r, regs_i, regs_f, concrete_i) =
+                empty_callee_register_banks_pooled(ctx.session, sub_body);
+            // `pyjitpl.py` `newframe` then `copy_constants`: the `MIFrame` is a GC
+            // object before intern, so `registers_r` is rooted across every
+            // collecting `ConstPtr` intern.
+            let state = WalkFrameState::alloc_pooled(
+                &mut ctx.session.borrow_mut().free_frame_states,
+                total_r,
+                current_exception_seed,
+                current_exception_seed_concrete,
+                outer_active_boxes,
+            );
+            (regs_r, regs_i, regs_f, concrete_i, state)
+        };
+    let needs_setup_guards =
+        !sub_body.constants_r.is_empty() || inline_w_code != 0 || !extra_ref_seeds.is_empty();
+    let _setup_bank_guard =
+        needs_setup_guards.then(|| crate::trace::InlineRegisterBankGuard::enter(&callee_regs_r));
+    let _setup_state_guard =
+        needs_setup_guards.then(|| crate::trace::InlineFrameStateGuard::enter(&frame_state));
     let helper_live = super::vable_ops::HelperLiveGuard::enter(
         ctx.session,
         &callee_regs_r,
@@ -37172,7 +37460,9 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
         &mut callee_concrete_i,
     );
     live_ref_args.refresh();
-    refresh_pinned_seed_concretes(&mut live_extra_seeds, &mut live_extra_pins);
+    if let Some(pins) = live_extra_pins.as_mut() {
+        refresh_pinned_seed_concretes(&mut live_extra_seeds, pins);
+    }
     for (i, arg) in int_args.iter().enumerate() {
         // pyjitpl.py setup_call: partition by box.type, never a Ref in registers_i.
         super::assert_int_bank_box(*arg, "setup_call");
@@ -37343,15 +37633,16 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
             // jitcode so a guard numbers this section at its own pc; a
             // nested suspend publishes the pending helper level in `push_frame`.
             let helper_index = helper_index_for_sub_body(sub_body);
+            let entry_counters = fbw_effect_counters();
             let fbw_mode = FbwWalkMode {
                 inline_subwalk: true,
                 transparent_helper_subwalk: true,
                 // This helper's CALL (`InlineFrame.entry_executed_effects` /
                 // `entry_heap_writing_effects`). Nested helpers sample again
                 // so convert vs residualize is per-CALL (`fbw_unrewindable_since`).
-                transparent_helper_effects_at_entry: Some(fbw_executed_effect_count()),
-                transparent_helper_journal_at_entry: Some(fbw_effect_journal_mark()),
-                transparent_helper_heap_writing_at_entry: Some(fbw_heap_writing_effect_count()),
+                transparent_helper_effects_at_entry: Some(entry_counters.mark.executed),
+                transparent_helper_journal_at_entry: Some(entry_counters.mark),
+                transparent_helper_heap_writing_at_entry: Some(entry_counters.heap_writing),
                 transparent_helper_trace_at_entry: Some(ctx.trace_ctx.get_trace_position()),
                 // Overwrite the parent's index: a nested helper is a different
                 // `MIFrame.jitcode`.
@@ -37419,60 +37710,111 @@ pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
     } else {
         None
     };
-    let frame = Box::new(SubWalkFrame {
-        _helper_live: helper_live,
-        id: frame_id,
-        caller_pc: pc,
-        caller_exc_before: ctx.last_exc_value(),
-        pc: start_pc,
-        body: sub_body.clone(),
-        registers_r: callee_regs_r,
-        registers_i,
-        registers_f,
-        frame_state,
-        concrete_registers_i: callee_concrete_i,
+    let frame = if let Some(mut reused) = recycled {
+        reused._helper_live = Some(helper_live);
+        reused.id = frame_id;
+        reused.caller_pc = pc;
+        reused.caller_exc_before = ctx.last_exc_value();
+        reused.pc = start_pc;
+        reused.body = sub_body.clone();
+        reused.registers_r = callee_regs_r;
+        reused.registers_i = registers_i;
+        reused.registers_f = registers_f;
+        if !reused.frame_state.ptr_eq(&frame_state) {
+            reused.frame_state = frame_state;
+        }
+        reused.concrete_registers_i = callee_concrete_i;
+        reused.inline_callee_consts = inline_callee_consts;
+        reused._inline_frame = inline_frame;
+        reused._inline_concrete = inline_concrete;
+        reused._open_activation = None;
+        reused.portal_leave = None;
+        reused.fbw_mode = fbw_mode;
+        reused.session = ctx.session;
+        reused.descr_refs = ctx.descr_refs;
+        reused.portal_descr_refs = None;
+        reused.raw_descrs = ctx.raw_descrs;
+        reused.is_authoritative_executor = ctx.is_authoritative_executor;
+        reused.metainterp = ctx.metainterp;
+        reused.sub_jitcode_lookup = ctx.sub_jitcode_lookup;
+        reused.entry_py_pc = entry_py_pc;
+        reused.outer_resume_marker_jit_pc = outer_resume_marker_jit_pc;
+        reused.outer_jitcode_index = outer_jitcode_index;
+        reused.pending_guard_snapshot_error = None;
+        reused.live_before_jit_pc = usize::MAX;
+        reused.live_after_jit_pc = usize::MAX;
+        reused.pending_subreturn = None;
+        reused.pending_foriter_consume = None;
+        reused.pending_helper_consume = None;
+        reused.replay_log.clear();
+        reused.suspend_trace_position = None;
+        reused.effects_at_call = None;
+        reused.heap_writing_at_call = None;
+        reused.send_ex_caller = None;
+        reused.pending_generator_bind = None;
+        reused.portal_jd_no = None;
+        reused.pending_raise = None;
+        reused.protocol_cont = None;
+        reused.resolved_tail = None;
+        reused.resume_residual_by_dest_write = ResidualDestWrite::No;
+        reused.declined_residual_pc = None;
+        reused
+    } else {
+        Box::new(SubWalkFrame {
+            _helper_live: Some(helper_live),
+            id: frame_id,
+            caller_pc: pc,
+            caller_exc_before: ctx.last_exc_value(),
+            pc: start_pc,
+            body: sub_body.clone(),
+            registers_r: callee_regs_r,
+            registers_i,
+            registers_f,
+            frame_state,
+            concrete_registers_i: callee_concrete_i,
 
-        // The innermost MIFrame's jitcode is the body this sub-walk executes (`pyjitpl.py` `newframe(jitcode)`).
-        inline_callee_consts,
-        // Nested `SubWalkSuspended` moves this frame onto the explicit
-        // driver; keep the Python portal guard here so it outlives the
-        // caller's stack (`walk_generator_resume` holds its own).
-        _inline_frame: inline_frame,
-        _inline_concrete: inline_concrete,
-        _open_activation: None,
-        portal_leave: None,
-        fbw_mode,
-        session: ctx.session,
-        descr_refs: ctx.descr_refs,
-        portal_descr_refs: None,
-        raw_descrs: ctx.raw_descrs,
-        is_authoritative_executor: ctx.is_authoritative_executor,
-        metainterp: ctx.metainterp,
-        sub_jitcode_lookup: ctx.sub_jitcode_lookup,
-        entry_py_pc,
-        outer_resume_marker_jit_pc,
-        outer_jitcode_index,
+            // The innermost MIFrame's jitcode is the body this sub-walk executes (`pyjitpl.py` `newframe(jitcode)`).
+            inline_callee_consts,
+            // Nested `SubWalkSuspended` moves this frame onto the explicit
+            // driver; keep the Python portal guard here so it outlives the
+            // caller's stack (`walk_generator_resume` holds its own).
+            _inline_frame: inline_frame,
+            _inline_concrete: inline_concrete,
+            _open_activation: None,
+            portal_leave: None,
+            fbw_mode,
+            session: ctx.session,
+            descr_refs: ctx.descr_refs,
+            portal_descr_refs: None,
+            raw_descrs: ctx.raw_descrs,
+            is_authoritative_executor: ctx.is_authoritative_executor,
+            metainterp: ctx.metainterp,
+            sub_jitcode_lookup: ctx.sub_jitcode_lookup,
+            entry_py_pc,
+            outer_resume_marker_jit_pc,
+            outer_jitcode_index,
 
-        pending_guard_snapshot_error: None,
+            pending_guard_snapshot_error: None,
 
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-        pending_subreturn: None,
-        pending_foriter_consume: None,
-        pending_helper_consume: None,
-        replay_log: Vec::new(),
-        suspend_trace_position: None,
-        effects_at_call: None,
-        heap_writing_at_call: None,
-        send_ex_caller: None,
-        pending_generator_bind: None,
-        portal_jd_no: None,
-        pending_raise: None,
-        protocol_cont: None,
-        resolved_tail: None,
-        resume_residual_by_dest_write: ResidualDestWrite::No,
-        declined_residual_pc: None,
-    });
+            live_before_jit_pc: usize::MAX,
+            live_after_jit_pc: usize::MAX,
+            pending_subreturn: None,
+            pending_foriter_consume: None,
+            pending_helper_consume: None,
+            replay_log: Vec::new(),
+            suspend_trace_position: None,
+            effects_at_call: None,
+            heap_writing_at_call: None,
+            send_ex_caller: None,
+            pending_generator_bind: None,
+            portal_jd_no: None,
+            pending_raise: None,
+            protocol_cont: None,
+            resolved_tail: None,
+            resume_residual_by_dest_write: ResidualDestWrite::No,
+            declined_residual_pc: None,
+        })
+    };
 
     // Bind the paused caller before a nested yield (`SubWalkSuspended`
     // returns before the post-driver bind). A nested helper's banks are
@@ -38067,87 +38409,104 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
             pc: op.pc,
             jitcode_index: sub_index,
         })?;
-    let (args, arg_width) = read_ref_var_list(code, op, 2, ctx)?;
+    let fast_no_special = crate::jitcode_runtime::jitcode_inline_dispatch_flags_for_body(
+        sub_index,
+        sub_body.jitcode_index,
+        sub_body.code.as_ptr(),
+    ) == Some(0);
+    let (args, arg_width, fast_concretes) = if fast_no_special {
+        let (args, arg_concretes, arg_width) = read_ref_var_list_with_concretes(code, op, 2, ctx)?;
+        (args, arg_width, Some(arg_concretes))
+    } else {
+        let (args, arg_width) = read_ref_var_list(code, op, 2, ctx)?;
+        (args, arg_width, None)
+    };
     let _operand_boxes = super::vable_ops::OperandBoxGuard::enter(ctx.session, &args);
     let dst = if dst_bank == 'v' {
         0
     } else {
         code[op.pc + 1 + 2 + arg_width] as usize
     };
-    if let Some(outcome) = try_dispatch_portal_inline_call(
-        ctx,
-        code,
-        op,
-        dst,
-        dst_bank,
-        descr_index,
-        sub_index,
-        &[],
-        &args,
-        &[],
-    )? {
-        return Ok(outcome);
-    }
-
-    if dst_bank == 'r'
-        && (args.len() == 1 || args.len() == 2)
-        && let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(sub_index)
-            .filter(|jc| jc.code.as_ptr() == sub_body.code.as_ptr())
-    {
-        if args.len() == 1 {
-            if jc.name == "invert"
-                || jc.name.ends_with("::invert")
-                || jc.name.ends_with("::invert_inner")
-            {
-                if let Some(outcome) = super::specialize::try_walker_orthodox_unary_invert(
-                    ctx, op.pc, &args, dst, dst_bank,
-                )? {
-                    return Ok((outcome, op.next_pc));
-                }
-            } else if jc.name == "pos"
-                || jc.name.ends_with("::pos")
-                || jc.name.ends_with("::pos_inner")
-            {
-                if let Some(outcome) = super::specialize::try_walker_orthodox_unary_pos(
-                    ctx, op.pc, &args, dst, dst_bank,
-                )? {
-                    return Ok((outcome, op.next_pc));
-                }
-            }
-        } else if let Some(op_tag) =
-            super::specialize::space_binop_tag(ctx.raw_descrs, sub_index, &sub_body)
+    let arg_concretes = if let Some(arg_concretes) = fast_concretes {
+        arg_concretes
+    } else {
+        if (crate::jitcode_runtime::jitcode_is_portal(sub_index)
+            || jitcode_is_generatorentry_portal(sub_index))
+            && let Some(outcome) = try_dispatch_portal_inline_call(
+                ctx,
+                code,
+                op,
+                dst,
+                dst_bank,
+                descr_index,
+                sub_index,
+                &[],
+                &args,
+                &[],
+            )?
         {
-            // `space.add` and its siblings are the same BINARY family as
-            // `binary_value_from_tag`.  A Python forward dunder must be
-            // admitted here too, or `p + i` residualizes the whole helper.
-            if let Ok(setup) = inline_fnaddr_call_setup(ctx, op.pc, descr_index, &[], &args, &[])
-                && let Some(_) = setup.descr.as_call_descr()
-                && let Some(inlined) =
-                    try_walker_inline_user_binop(ctx, op, code, op_tag, &args, dst, dst_bank)?
+            return Ok(outcome);
+        }
+
+        if dst_bank == 'r' && (args.len() == 1 || args.len() == 2) {
+            if args.len() == 1 {
+                match crate::jitcode_runtime::jitcode_special_kind_for_body(
+                    sub_index,
+                    sub_body.code.as_ptr(),
+                ) {
+                    crate::jitcode_runtime::InlineCalleeSpecialKind::Invert => {
+                        if let Some(outcome) = super::specialize::try_walker_orthodox_unary_invert(
+                            ctx, op.pc, &args, dst, dst_bank,
+                        )? {
+                            return Ok((outcome, op.next_pc));
+                        }
+                    }
+                    crate::jitcode_runtime::InlineCalleeSpecialKind::Pos => {
+                        if let Some(outcome) = super::specialize::try_walker_orthodox_unary_pos(
+                            ctx, op.pc, &args, dst, dst_bank,
+                        )? {
+                            return Ok((outcome, op.next_pc));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(op_tag) =
+                super::specialize::space_binop_tag(ctx.raw_descrs, sub_index, &sub_body)
             {
-                return Ok(inlined);
+                // `space.add` and its siblings are the same BINARY family as
+                // `binary_value_from_tag`.  A Python forward dunder must be
+                // admitted here too, or `p + i` residualizes the whole helper.
+                if let Ok(setup) =
+                    inline_fnaddr_call_setup(ctx, op.pc, descr_index, &[], &args, &[])
+                    && let Some(_) = setup.descr.as_call_descr()
+                    && let Some(inlined) =
+                        try_walker_inline_user_binop(ctx, op, code, op_tag, &args, dst, dst_bank)?
+                {
+                    return Ok(inlined);
+                }
             }
         }
-    }
 
-    // `pyjitpl.py` `MIFrame.perform_call` for a helper-reached Function.
-    // Invert / pos / binop run first so a Function operand is not stolen.
-    if dst_bank == 'r'
-        && let Some(inlined) = try_walker_inline_helper_reached_funccall(
-            ctx, op, code, dst, dst_bank, sub_index, &sub_body, &args,
-        )?
-    {
-        return Ok(inlined);
-    }
+        // `pyjitpl.py` `MIFrame.perform_call` for a helper-reached Function.
+        // Invert / pos / binop run first so a Function operand is not stolen.
+        if dst_bank == 'r'
+            && let Some(inlined) = try_walker_inline_helper_reached_funccall(
+                ctx, op, code, dst, dst_bank, sub_index, &sub_body, &args,
+            )?
+        {
+            return Ok(inlined);
+        }
 
-    // Bracket the session-wide exception slot around the callee so a NULL
-    // return only reads as a raise when the callee installed the exception.
-    let arg_concretes = read_ref_var_list_concrete(code, op, 2, ctx);
+        // Bracket the session-wide exception slot around the callee so a NULL
+        // return only reads as a raise when the callee installed the exception.
+        read_ref_var_list_concrete(code, op, 2, ctx)
+    };
     let exc_before_subwalk = ctx.last_exc_value();
     let callee_result = run_inline_call_subwalk(
         ctx,
         code,
         op.pc,
+        op.next_pc,
         descr_index,
         sub_index,
         &sub_body,
@@ -38312,177 +38671,36 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
             pc: op.pc,
             jitcode_index: sub_index,
         })?;
+    let fast_no_special = crate::jitcode_runtime::jitcode_inline_dispatch_flags_for_body(
+        sub_index,
+        sub_body.jitcode_index,
+        sub_body.code.as_ptr(),
+    ) == Some(0);
     // I-list at offset 2 (skip descr).
-    let (int_args, int_width) = read_int_var_list(code, op, 2, ctx)?;
-    let int_arg_concretes = read_int_var_list_concrete(code, op, 2, ctx);
+    let (int_args, int_arg_concretes, int_width) =
+        read_int_var_list_with_concretes(code, op, 2, ctx)?;
     // R-list immediately after the I-list.
-    let (ref_args, ref_width) = read_ref_var_list(code, op, 2 + int_width, ctx)?;
+    let (ref_args, ref_width, fast_ref_concretes) = if fast_no_special {
+        let (ref_args, ref_arg_concretes, ref_width) =
+            read_ref_var_list_with_concretes(code, op, 2 + int_width, ctx)?;
+        (ref_args, ref_width, Some(ref_arg_concretes))
+    } else {
+        let (ref_args, ref_width) = read_ref_var_list(code, op, 2 + int_width, ctx)?;
+        (ref_args, ref_width, None)
+    };
     let _operand_boxes = super::vable_ops::OperandBoxGuard::enter(ctx.session, &ref_args);
     let dst = if dst_bank == 'v' {
         0
     } else {
         code[op.pc + 1 + 2 + int_width + ref_width] as usize
     };
-    if let Some(outcome) = try_dispatch_portal_inline_call(
-        ctx,
-        code,
-        op,
-        dst,
-        dst_bank,
-        descr_index,
-        sub_index,
-        &int_args,
-        &ref_args,
-        &[],
-    )? {
-        return Ok(outcome);
-    }
-
-    // RPython `rclass.py`/`rbuiltin.py` allocation lowering: entering the
-    // canonical `w_int_new` helper with one signed argument records the
-    // `NEW_WITH_VTABLE + SETFIELD_GC` box directly.  The LLBC fallback body
-    // spells the same operation as a zero-argument allocation residual plus
-    // header/payload stores; its generic allocator has no host fnaddr (it is
-    // an lltype allocation opcode, not a callable), so descending that legacy
-    // spelling would abort at the symbolic funcptr.  Treat the translated
-    // helper call as the allocation intrinsic at this frame boundary, exactly
-    // where RPython's rtyper has already replaced `malloc(W_IntObject)`.
-    let is_w_int_new = crate::jitcode_runtime::get_jitcode_ref_by_index(sub_index)
-        .is_some_and(|jc| jc.name == "w_int_new" && jc.code.as_ptr() == sub_body.code.as_ptr());
-    if is_w_int_new
-        && dst_bank == 'r'
-        && int_args.len() == 1
-        && ref_args.is_empty()
-        && let Some(ConcreteValue::Int(value)) = int_arg_concretes.first().copied()
-    {
-        super::assert_int_bank_box(int_args[0], "w_int_new fast path");
-        // `walker_box_int` records `wrapint` and can minor-collect. Box the
-        // concrete afterwards and stamp it before the next call, matching
-        // `walker_read_int_mutable_cell`.
-        let boxed = walker_box_int(ctx, op.pc, int_args[0], value)?;
-        let boxed_ptr = pyre_object::w_int_new(value) as i64;
-        let boxed_concrete = box_int_concrete(value, boxed_ptr);
-        ctx.trace_ctx.set_opref_concrete(boxed, boxed_concrete);
-        let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
-        let ConcreteValue::Ref(boxed_shadow) = concrete_from_recorded_opref(ctx, boxed) else {
-            unreachable!("box_int_concrete must produce a Ref concrete")
-        };
-        write_ref_reg(ctx, op.pc, dst, boxed, ConcreteValue::Ref(boxed_shadow))?;
-        return Ok((DispatchOutcome::Continue, op.next_pc));
-    }
-
-    // Flatten lowered BINARY to `inline_call_ir_r` of
-    // `binary_value_from_tag`, so the residual_call BINARY_OP descent
-    // gate is never consulted.  Run the same orthodox descent here
-    // before residualizing the whole helper via fnaddr.
-    //
-    // The first int argument is a compact BINARY tag only for the verified
-    // `binary_value_from_tag` callee: `binary_value` passes a
-    // `BinaryOperator` discriminant in the same slot (`InplaceFloorDivide`
-    // is 15, the compact tag for `InplaceMultiply`).
-    let is_binary_from_tag =
-        super::specialize::jitcode_is_binary_value_from_tag(ctx.raw_descrs, sub_index, &sub_body);
-    let op_tag = match int_arg_concretes.first() {
-        Some(ConcreteValue::Int(tag)) if is_binary_from_tag => Some(*tag),
-        _ => None,
-    };
-    if dst_bank == 'r'
-        && ref_args.len() == 2
-        && let Some(op_tag) = op_tag
-    {
-        let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
-        // Residual BINARY_OP used to admit a Python forward dunder here.
-        // Flatten now lowers BINARY to `inline_call` of
-        // `binary_value_from_tag`, so the residual gate never sees
-        // `p + i`.  Re-run the same admission before residualizing the
-        // helper — `synth/binop_dunder_leaf_inline` and the defaulted
-        // `_pydecimal` shape (`binop_dunder_defaulted_param`).
-        // The inline_call descr is a JitCode descr, not a CallDescr;
-        // borrow the helper's own `calldescr` the fnaddr residual uses.
-        if let Ok(setup) =
-            inline_fnaddr_call_setup(ctx, op.pc, descr_index, &int_args, &ref_args, &[])
-            && let Some(_) = setup.descr.as_call_descr()
-            && let Some(inlined) =
-                try_walker_inline_user_binop(ctx, op, code, op_tag, &ref_args, dst, dst_bank)?
-        {
-            return Ok(inlined);
-        }
-    }
-
-    // Rich COMPARE lowers to `inline_call_ir_r` of `compare_value_from_tag`,
-    // so the residual COMPARE gate never sees `p < q`.  Re-run its
-    // user-dunder admission before the callee walk, as the BINARY block
-    // above does.  Only a constant tag selects the dunder: a variable tag
-    // is left to the callee walk, whose switch on it records the guard
-    // (`pyjitpl.py MIFrame.opimpl_switch`).
-    if dst_bank == 'r'
-        && ref_args.len() == 2
-        && int_args.first().is_some_and(|tag| tag.is_constant())
-        && super::specialize::jitcode_is_compare_value_from_tag(
-            ctx.raw_descrs,
-            sub_index,
-            &sub_body,
-        )
-        && let Some(ConcreteValue::Int(cmp_tag)) = int_arg_concretes.first().copied()
-    {
-        let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
-        if let Ok(setup) =
-            inline_fnaddr_call_setup(ctx, op.pc, descr_index, &int_args, &ref_args, &[])
-            && let Some(_) = setup.descr.as_call_descr()
-        {
-            let inlined = if pyre_interpreter::runtime_ops::compare_op_tag_is_contains(cmp_tag) {
-                try_walker_inline_contains_dunder(ctx, op, code, cmp_tag, &ref_args, dst, dst_bank)?
-            } else {
-                try_walker_inline_user_compareop(ctx, op, code, cmp_tag, &ref_args, dst, dst_bank)?
-            };
-            if let Some(inlined) = inlined {
-                return Ok(inlined);
-            }
-        }
-    }
-
-    // `pyjitpl.py` `MIFrame.perform_call` for a helper-reached Function.
-    // Invert / pos / binop run first so a Function operand is not stolen.
-    if dst_bank == 'r'
-        && let Some(inlined) = try_walker_inline_helper_reached_funccall(
-            ctx, op, code, dst, dst_bank, sub_index, &sub_body, &ref_args,
-        )?
-    {
-        return Ok(inlined);
-    }
-
-    // `w_complex_new` is `malloc_typed` of a header-plus-payload struct.
-    // Walking `binary_value_from_tag` records that allocation as a bare
-    // `object` (`<object object at ...>`), so a compiled `abs(x - y)`
-    // over complexes TypeErrors. Residualize the helper; the real
-    // `complex_sub` builds a `W_ComplexObject`.
-    let (callee_outcome, finishframe) = if is_binary_from_tag
-        && ref_args.len() == 2
-        && ref_args.iter().any(|&operand| {
-            walker_concrete_ref_object(ctx, operand)
-                .is_some_and(|obj| unsafe { pyre_object::is_complex(obj) })
-        }) {
-        // `do_residual_call`: the residual's result lands in the op's dest
-        // and the frame continues; the SubReturn is not this frame's return.
-        let residualized = residualize_inline_call_via_fnaddr(
-            ctx,
-            code,
-            op.pc,
-            descr_index,
-            &int_args,
-            &ref_args,
-            &[],
-        )?;
-        (residualized.outcome, residualized.finishframe)
-    } else {
-        // Bracket the session-wide exception slot around the callee so a NULL
-        // return only reads as a raise when the callee installed the exception.
-        let ref_arg_concretes = read_ref_var_list_concrete(code, op, 2 + int_width, ctx);
+    let (callee_outcome, finishframe) = if let Some(ref_arg_concretes) = fast_ref_concretes {
         let exc_before_subwalk = ctx.last_exc_value();
         let walked = run_inline_call_subwalk(
             ctx,
             code,
             op.pc,
+            op.next_pc,
             descr_index,
             sub_index,
             &sub_body,
@@ -38496,6 +38714,201 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
             promote_published_null_return_since(ctx, walked.outcome, op.pc, exc_before_subwalk)?,
             walked.finishframe,
         )
+    } else {
+        if (crate::jitcode_runtime::jitcode_is_portal(sub_index)
+            || jitcode_is_generatorentry_portal(sub_index))
+            && let Some(outcome) = try_dispatch_portal_inline_call(
+                ctx,
+                code,
+                op,
+                dst,
+                dst_bank,
+                descr_index,
+                sub_index,
+                &int_args,
+                &ref_args,
+                &[],
+            )?
+        {
+            return Ok(outcome);
+        }
+
+        // RPython `rclass.py`/`rbuiltin.py` allocation lowering: entering the
+        // canonical `w_int_new` helper with one signed argument records the
+        // `NEW_WITH_VTABLE + SETFIELD_GC` box directly.  The LLBC fallback body
+        // spells the same operation as a zero-argument allocation residual plus
+        // header/payload stores; its generic allocator has no host fnaddr (it is
+        // an lltype allocation opcode, not a callable), so descending that legacy
+        // spelling would abort at the symbolic funcptr.  Treat the translated
+        // helper call as the allocation intrinsic at this frame boundary, exactly
+        // where RPython's rtyper has already replaced `malloc(W_IntObject)`.
+        let is_w_int_new = crate::jitcode_runtime::jitcode_special_kind_for_body(
+            sub_index,
+            sub_body.code.as_ptr(),
+        ) == crate::jitcode_runtime::InlineCalleeSpecialKind::WIntNew;
+        if is_w_int_new
+            && dst_bank == 'r'
+            && int_args.len() == 1
+            && ref_args.is_empty()
+            && let Some(ConcreteValue::Int(value)) = int_arg_concretes.first().copied()
+        {
+            super::assert_int_bank_box(int_args[0], "w_int_new fast path");
+            // `walker_box_int` records `wrapint` and can minor-collect. Box the
+            // concrete afterwards and stamp it before the next call, matching
+            // `walker_read_int_mutable_cell`.
+            let boxed = walker_box_int(ctx, op.pc, int_args[0], value)?;
+            let boxed_ptr = pyre_object::w_int_new(value) as i64;
+            let boxed_concrete = box_int_concrete(value, boxed_ptr);
+            ctx.trace_ctx.set_opref_concrete(boxed, boxed_concrete);
+            let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
+            let ConcreteValue::Ref(boxed_shadow) = concrete_from_recorded_opref(ctx, boxed) else {
+                unreachable!("box_int_concrete must produce a Ref concrete")
+            };
+            write_ref_reg(ctx, op.pc, dst, boxed, ConcreteValue::Ref(boxed_shadow))?;
+            return Ok((DispatchOutcome::Continue, op.next_pc));
+        }
+
+        // Flatten lowered BINARY to `inline_call_ir_r` of
+        // `binary_value_from_tag`, so the residual_call BINARY_OP descent
+        // gate is never consulted.  Run the same orthodox descent here
+        // before residualizing the whole helper via fnaddr.
+        //
+        // The first int argument is a compact BINARY tag only for the verified
+        // `binary_value_from_tag` callee: `binary_value` passes a
+        // `BinaryOperator` discriminant in the same slot (`InplaceFloorDivide`
+        // is 15, the compact tag for `InplaceMultiply`).
+        let is_binary_from_tag = super::specialize::jitcode_is_binary_value_from_tag(
+            ctx.raw_descrs,
+            sub_index,
+            &sub_body,
+        );
+        let op_tag = match int_arg_concretes.first() {
+            Some(ConcreteValue::Int(tag)) if is_binary_from_tag => Some(*tag),
+            _ => None,
+        };
+        if dst_bank == 'r'
+            && ref_args.len() == 2
+            && let Some(op_tag) = op_tag
+        {
+            let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
+            // Residual BINARY_OP used to admit a Python forward dunder here.
+            // Flatten now lowers BINARY to `inline_call` of
+            // `binary_value_from_tag`, so the residual gate never sees
+            // `p + i`.  Re-run the same admission before residualizing the
+            // helper — `synth/binop_dunder_leaf_inline` and the defaulted
+            // `_pydecimal` shape (`binop_dunder_defaulted_param`).
+            // The inline_call descr is a JitCode descr, not a CallDescr;
+            // borrow the helper's own `calldescr` the fnaddr residual uses.
+            if let Ok(setup) =
+                inline_fnaddr_call_setup(ctx, op.pc, descr_index, &int_args, &ref_args, &[])
+                && let Some(_) = setup.descr.as_call_descr()
+                && let Some(inlined) =
+                    try_walker_inline_user_binop(ctx, op, code, op_tag, &ref_args, dst, dst_bank)?
+            {
+                return Ok(inlined);
+            }
+        }
+
+        // Rich COMPARE lowers to `inline_call_ir_r` of `compare_value_from_tag`,
+        // so the residual COMPARE gate never sees `p < q`.  Re-run its
+        // user-dunder admission before the callee walk, as the BINARY block
+        // above does.  Only a constant tag selects the dunder: a variable tag
+        // is left to the callee walk, whose switch on it records the guard
+        // (`pyjitpl.py MIFrame.opimpl_switch`).
+        if dst_bank == 'r'
+            && ref_args.len() == 2
+            && int_args.first().is_some_and(|tag| tag.is_constant())
+            && super::specialize::jitcode_is_compare_value_from_tag(
+                ctx.raw_descrs,
+                sub_index,
+                &sub_body,
+            )
+            && let Some(ConcreteValue::Int(cmp_tag)) = int_arg_concretes.first().copied()
+        {
+            let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
+            if let Ok(setup) =
+                inline_fnaddr_call_setup(ctx, op.pc, descr_index, &int_args, &ref_args, &[])
+                && let Some(_) = setup.descr.as_call_descr()
+            {
+                let inlined = if pyre_interpreter::runtime_ops::compare_op_tag_is_contains(cmp_tag)
+                {
+                    try_walker_inline_contains_dunder(
+                        ctx, op, code, cmp_tag, &ref_args, dst, dst_bank,
+                    )?
+                } else {
+                    try_walker_inline_user_compareop(
+                        ctx, op, code, cmp_tag, &ref_args, dst, dst_bank,
+                    )?
+                };
+                if let Some(inlined) = inlined {
+                    return Ok(inlined);
+                }
+            }
+        }
+
+        // `pyjitpl.py` `MIFrame.perform_call` for a helper-reached Function.
+        // Invert / pos / binop run first so a Function operand is not stolen.
+        if dst_bank == 'r'
+            && let Some(inlined) = try_walker_inline_helper_reached_funccall(
+                ctx, op, code, dst, dst_bank, sub_index, &sub_body, &ref_args,
+            )?
+        {
+            return Ok(inlined);
+        }
+
+        // `w_complex_new` is `malloc_typed` of a header-plus-payload struct.
+        // Walking `binary_value_from_tag` records that allocation as a bare
+        // `object` (`<object object at ...>`), so a compiled `abs(x - y)`
+        // over complexes TypeErrors. Residualize the helper; the real
+        // `complex_sub` builds a `W_ComplexObject`.
+        if is_binary_from_tag
+            && ref_args.len() == 2
+            && ref_args.iter().any(|&operand| {
+                walker_concrete_ref_object(ctx, operand)
+                    .is_some_and(|obj| unsafe { pyre_object::is_complex(obj) })
+            })
+        {
+            // `do_residual_call`: the residual's result lands in the op's dest
+            // and the frame continues; the SubReturn is not this frame's return.
+            let residualized = residualize_inline_call_via_fnaddr(
+                ctx,
+                code,
+                op.pc,
+                descr_index,
+                &int_args,
+                &ref_args,
+                &[],
+            )?;
+            (residualized.outcome, residualized.finishframe)
+        } else {
+            // Bracket the session-wide exception slot around the callee so a NULL
+            // return only reads as a raise when the callee installed the exception.
+            let ref_arg_concretes = read_ref_var_list_concrete(code, op, 2 + int_width, ctx);
+            let exc_before_subwalk = ctx.last_exc_value();
+            let walked = run_inline_call_subwalk(
+                ctx,
+                code,
+                op.pc,
+                op.next_pc,
+                descr_index,
+                sub_index,
+                &sub_body,
+                &int_args,
+                &int_arg_concretes,
+                &ref_args,
+                &ref_arg_concretes,
+                &[],
+            )?;
+            (
+                promote_published_null_return_since(
+                    ctx,
+                    walked.outcome,
+                    op.pc,
+                    exc_before_subwalk,
+                )?,
+                walked.finishframe,
+            )
+        }
     };
 
     match callee_outcome {
@@ -38638,9 +39051,21 @@ pub(crate) fn dispatch_inline_call_dirf_kind<Sym: WalkSym>(
             pc: op.pc,
             jitcode_index: sub_index,
         })?;
-    let (int_args, int_width) = read_int_var_list(code, op, 2, ctx)?;
-    let int_arg_concretes = read_int_var_list_concrete(code, op, 2, ctx);
-    let (ref_args, ref_width) = read_ref_var_list(code, op, 2 + int_width, ctx)?;
+    let fast_no_special = crate::jitcode_runtime::jitcode_inline_dispatch_flags_for_body(
+        sub_index,
+        sub_body.jitcode_index,
+        sub_body.code.as_ptr(),
+    ) == Some(0);
+    let (int_args, int_arg_concretes, int_width) =
+        read_int_var_list_with_concretes(code, op, 2, ctx)?;
+    let (ref_args, ref_width, fast_ref_concretes) = if fast_no_special {
+        let (ref_args, ref_arg_concretes, ref_width) =
+            read_ref_var_list_with_concretes(code, op, 2 + int_width, ctx)?;
+        (ref_args, ref_width, Some(ref_arg_concretes))
+    } else {
+        let (ref_args, ref_width) = read_ref_var_list(code, op, 2 + int_width, ctx)?;
+        (ref_args, ref_width, None)
+    };
     let _operand_boxes = super::vable_ops::OperandBoxGuard::enter(ctx.session, &ref_args);
     let (float_args, float_width) = read_float_var_list(code, op, 2 + int_width + ref_width, ctx)?;
     let dst = if dst_bank == 'v' {
@@ -38648,61 +39073,68 @@ pub(crate) fn dispatch_inline_call_dirf_kind<Sym: WalkSym>(
     } else {
         code[op.pc + 1 + 2 + int_width + ref_width + float_width] as usize
     };
-    if let Some(outcome) = try_dispatch_portal_inline_call(
-        ctx,
-        code,
-        op,
-        dst,
-        dst_bank,
-        descr_index,
-        sub_index,
-        &int_args,
-        &ref_args,
-        &float_args,
-    )? {
-        return Ok(outcome);
-    }
+    let ref_arg_concretes = if let Some(ref_arg_concretes) = fast_ref_concretes {
+        ref_arg_concretes
+    } else {
+        if let Some(outcome) = try_dispatch_portal_inline_call(
+            ctx,
+            code,
+            op,
+            dst,
+            dst_bank,
+            descr_index,
+            sub_index,
+            &int_args,
+            &ref_args,
+            &float_args,
+        )? {
+            return Ok(outcome);
+        }
 
-    // The `w_int_new` boundary of `dispatch_inline_call_dir_kind`, for the
-    // float box.  `w_float_new`'s translated body builds the whole
-    // `W_FloatObject` and writes it into the collector block in one copy;
-    // that is neither the `malloc_typed` shape `fuse_boxing_alloc` rewrites
-    // into a `NewWithVtable` nor a field-wise store sequence, so the header
-    // constructor and the copy both stay symbolic funcptr calls the sub-walk
-    // cannot record.  Take the helper call as the allocation intrinsic here,
-    // where the rtyper has already replaced `malloc(W_FloatObject)`.
-    let is_w_float_new = crate::jitcode_runtime::get_jitcode_ref_by_index(sub_index)
-        .is_some_and(|jc| jc.name == "w_float_new" && jc.code.as_ptr() == sub_body.code.as_ptr());
-    if is_w_float_new
-        && dst_bank == 'r'
-        && int_args.is_empty()
-        && ref_args.is_empty()
-        && float_args.len() == 1
-        && let ConcreteValue::Float(value) = concrete_from_recorded_opref(ctx, float_args[0])
-    {
-        let boxed = walker_box_float(ctx, float_args[0]);
-        ctx.trace_ctx.set_opref_concrete(
-            boxed,
-            majit_ir::Value::Ref(majit_ir::GcRef(
-                pyre_object::floatobject::w_float_new(value) as usize,
-            )),
-        );
-        let dst = code[op.pc + 1 + 2 + int_width + ref_width + float_width] as usize;
-        let ConcreteValue::Ref(boxed_shadow) = concrete_from_recorded_opref(ctx, boxed) else {
-            unreachable!("the stamped concrete of a float box is a Ref")
-        };
-        write_ref_reg(ctx, op.pc, dst, boxed, ConcreteValue::Ref(boxed_shadow))?;
-        return Ok((DispatchOutcome::Continue, op.next_pc));
-    }
+        // The `w_int_new` boundary of `dispatch_inline_call_dir_kind`, for the
+        // float box.  `w_float_new`'s translated body builds the whole
+        // `W_FloatObject` and writes it into the collector block in one copy;
+        // that is neither the `malloc_typed` shape `fuse_boxing_alloc` rewrites
+        // into a `NewWithVtable` nor a field-wise store sequence, so the header
+        // constructor and the copy both stay symbolic funcptr calls the sub-walk
+        // cannot record.  Take the helper call as the allocation intrinsic here,
+        // where the rtyper has already replaced `malloc(W_FloatObject)`.
+        let is_w_float_new = crate::jitcode_runtime::get_jitcode_ref_by_index(sub_index)
+            .is_some_and(|jc| {
+                jc.name == "w_float_new" && jc.code.as_ptr() == sub_body.code.as_ptr()
+            });
+        if is_w_float_new
+            && dst_bank == 'r'
+            && int_args.is_empty()
+            && ref_args.is_empty()
+            && float_args.len() == 1
+            && let ConcreteValue::Float(value) = concrete_from_recorded_opref(ctx, float_args[0])
+        {
+            let boxed = walker_box_float(ctx, float_args[0]);
+            ctx.trace_ctx.set_opref_concrete(
+                boxed,
+                majit_ir::Value::Ref(majit_ir::GcRef(
+                    pyre_object::floatobject::w_float_new(value) as usize,
+                )),
+            );
+            let dst = code[op.pc + 1 + 2 + int_width + ref_width + float_width] as usize;
+            let ConcreteValue::Ref(boxed_shadow) = concrete_from_recorded_opref(ctx, boxed) else {
+                unreachable!("the stamped concrete of a float box is a Ref")
+            };
+            write_ref_reg(ctx, op.pc, dst, boxed, ConcreteValue::Ref(boxed_shadow))?;
+            return Ok((DispatchOutcome::Continue, op.next_pc));
+        }
 
-    // Bracket the session-wide exception slot around the callee so a NULL
-    // return only reads as a raise when the callee installed the exception.
-    let ref_arg_concretes = read_ref_var_list_concrete(code, op, 2 + int_width, ctx);
+        // Bracket the session-wide exception slot around the callee so a NULL
+        // return only reads as a raise when the callee installed the exception.
+        read_ref_var_list_concrete(code, op, 2 + int_width, ctx)
+    };
     let exc_before_subwalk = ctx.last_exc_value();
     let callee_result = run_inline_call_subwalk(
         ctx,
         code,
         op.pc,
+        op.next_pc,
         descr_index,
         sub_index,
         &sub_body,
