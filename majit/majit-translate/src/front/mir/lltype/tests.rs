@@ -7915,6 +7915,46 @@ fn foreign_instantiation_unique_typevar_holder_is_registered() {
     );
 }
 
+#[test]
+fn unique_foreign_generic_struct_instantiation_suffix_skips_non_foreign_without_initializing() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = foreign_holder_llbc(&[u64_ty], None);
+    let tomb = super::no_tombstoned_leaves();
+    for path in [
+        "core::option::Option",
+        "std::vec::Vec",
+        "alloc::boxed::Box",
+        "other_crate::Holder",
+    ] {
+        assert_eq!(
+            super::unique_foreign_generic_struct_instantiation_suffix(path, &llbc, tomb),
+            None
+        );
+    }
+    assert!(
+        super::llbc_derived(&llbc)
+            .unique_foreign_struct_instantiation
+            .get()
+            .is_none(),
+        "early guard must not populate unique_foreign_struct_instantiation"
+    );
+    assert_eq!(
+        super::unique_foreign_generic_struct_instantiation_suffix(
+            "engine::holder::Holder",
+            &llbc,
+            tomb,
+        )
+        .as_deref(),
+        Some("<u64>")
+    );
+    assert!(
+        super::llbc_derived(&llbc)
+            .unique_foreign_struct_instantiation
+            .get()
+            .is_some()
+    );
+}
+
 /// When `derive_program_metadata` already interned a unique foreign generic
 /// instantiation onto `template_sid` (with unresolved `??TypeVar` template
 /// rows and no published `exact_layouts`), `register_foreign_generic_struct_instantiation_rows`

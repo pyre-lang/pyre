@@ -6751,6 +6751,23 @@ pub(crate) fn harvest_scope_owning_identities_with(
 /// the native function and returns the handle.
 pub fn harvest_rooted_value_producers(llbc: &Llbc) -> Vec<String> {
     let dont_look_inside = dont_look_inside_set_of(llbc);
+    harvest_rooted_value_producers_with_dont_look_inside(llbc, &dont_look_inside)
+}
+
+/// Same as [`harvest_rooted_value_producers`], reusing already-harvested
+/// hints for `llbc` so callers do not scan the artefact twice.
+pub fn harvest_rooted_value_producers_with_hints(
+    llbc: &Llbc,
+    hints: &std::collections::HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let dont_look_inside = super::dont_look_inside_from_hints(hints);
+    harvest_rooted_value_producers_with_dont_look_inside(llbc, &dont_look_inside)
+}
+
+fn harvest_rooted_value_producers_with_dont_look_inside(
+    llbc: &Llbc,
+    dont_look_inside: &std::collections::HashSet<String>,
+) -> Vec<String> {
     identities_published_once(
         llbc.iter_local_fns()
             .filter(|fd| owner_root_callee_of_decl(fd, llbc) == OwnerRootCallee::Producer)

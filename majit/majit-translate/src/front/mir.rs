@@ -13076,7 +13076,7 @@ pub(crate) fn dont_look_inside_set_of(llbc: &Llbc) -> std::collections::HashSet<
     ))
 }
 
-fn dont_look_inside_from_hints(
+pub(in crate::front::mir) fn dont_look_inside_from_hints(
     hints: &std::collections::HashMap<String, Vec<String>>,
 ) -> std::collections::HashSet<String> {
     hints
@@ -13474,9 +13474,9 @@ pub use self::gcroot::{
     PublishedStructBody, PublishedStructField, RootStackState, apply_published_structs,
     erased_root_bracket_guards, fn_returns_owned_scope, function_touches_root_stack,
     harvest_published_structs, harvest_root_stack_touching_paths, harvest_rooted_value_producers,
-    harvest_scope_owning_identities, mark_foreign_rooted_value_producers,
-    mark_foreign_scope_owners, pin_roots_published_locals, scope_owner_identity,
-    shadow_stack_erase_status,
+    harvest_rooted_value_producers_with_hints, harvest_scope_owning_identities,
+    mark_foreign_rooted_value_producers, mark_foreign_scope_owners, pin_roots_published_locals,
+    scope_owner_identity, shadow_stack_erase_status,
 };
 pub(crate) use self::lltype::fieldless_enum_path;
 pub(crate) use self::lltype::fundecl_stub_signature;

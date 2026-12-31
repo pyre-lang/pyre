@@ -397,7 +397,6 @@ fn build_semantic_program_via_active_frontend(
                         scope_owning_identities.insert(index, identity);
                     }
                 }
-                rooted_value_producers.extend(front::mir::harvest_rooted_value_producers(&llbc));
                 published_structs.extend(front::mir::harvest_published_structs(&llbc));
                 published_impls.extend(front::mir::harvest_published_trait_impls(&llbc));
                 root_stack_crates.push(llbc.crate_name().to_string());
@@ -434,6 +433,9 @@ fn build_semantic_program_via_active_frontend(
                 foldable_impl_by_ord.push(impl_folds);
                 let own_hints =
                     front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
+                rooted_value_producers.extend(
+                    front::mir::harvest_rooted_value_producers_with_hints(&llbc, &own_hints),
+                );
                 elidable_result_tuples.extend(front::llbc_hints::harvest_elidable_result_tuples(
                     &llbc, &own_hints,
                 ));

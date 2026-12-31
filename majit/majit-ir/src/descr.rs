@@ -932,8 +932,8 @@ impl StructId {
 /// the string-keyed "last-writer-wins" collision made structurally
 /// unrepresentable.
 static STRUCT_ID_BY_NAME: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<String, Option<StructId>>>,
-> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+    parking_lot::Mutex<rustc_hash::FxHashMap<String, Option<StructId>>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(rustc_hash::FxHashMap::default()));
 
 /// Replace the process-global name → [`StructId`] table and return the
 /// previous map.
@@ -941,7 +941,8 @@ pub fn replace_struct_ids_by_name(
     table: std::collections::HashMap<String, Option<StructId>>,
 ) -> std::collections::HashMap<String, Option<StructId>> {
     let mut guard = STRUCT_ID_BY_NAME.lock();
-    std::mem::replace(&mut *guard, table)
+    let prev = std::mem::replace(&mut *guard, table.into_iter().collect());
+    prev.into_iter().collect()
 }
 
 /// Populate / replace the global name → [`StructId`] resolution table.
@@ -1132,15 +1133,25 @@ pub fn generic_args_span(name: &str) -> Option<&str> {
 /// bare name, which still resolves through the runtime dual-publish's
 /// simple-name slot.
 static STRUCT_ORIGIN_REGISTRY: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<String, String>>,
-> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+    parking_lot::Mutex<rustc_hash::FxHashMap<String, String>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(rustc_hash::FxHashMap::default()));
+
+static STRUCT_ORIGIN_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic generation incremented whenever [`STRUCT_ORIGIN_REGISTRY`] is replaced.
+pub fn struct_origin_generation() -> u64 {
+    STRUCT_ORIGIN_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Replace the process-global origin table and return the previous map.
 pub fn replace_struct_origins(
     origins: std::collections::HashMap<String, String>,
 ) -> std::collections::HashMap<String, String> {
     let mut guard = STRUCT_ORIGIN_REGISTRY.lock();
-    std::mem::replace(&mut *guard, origins)
+    let prev = std::mem::replace(&mut *guard, origins.into_iter().collect());
+    STRUCT_ORIGIN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    prev.into_iter().collect()
 }
 
 /// Populate / replace the global `STRUCT_ORIGIN_REGISTRY` with a fresh

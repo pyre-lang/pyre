@@ -1881,35 +1881,44 @@ impl StructFieldRegistry {
         // Two path-suffix-related keys share their last `::` segment, so
         // the bucket is the full candidate set. More than one match is
         // still `None`.
-        let leaf = owner.rsplit("::").next().unwrap_or(owner);
         self.ensure_field_path_index();
         let matched = {
             let index = self.field_path_index.borrow();
             let index = index.as_ref().expect("path index built");
-            let mut found: Option<std::sync::Arc<str>> = None;
-            let mut ambiguous = false;
-            if let Some(bucket) = index.by_last.get(leaf) {
-                for key in bucket {
-                    if !(is_path_suffix(owner, key) || is_path_suffix(key, owner)) {
-                        continue;
-                    }
-                    if owner.contains("::") && !key.contains("::") {
-                        let canonical = majit_ir::descr::canonical_struct_name_cow(key);
-                        if !canonical.contains("::")
-                            || !(is_path_suffix(owner, canonical.as_ref())
-                                || is_path_suffix(canonical.as_ref(), owner))
-                        {
+            if let Some(cached) = index.unique_suffix_cache.borrow().get(owner) {
+                cached.clone()
+            } else {
+                let leaf = owner.rsplit("::").next().unwrap_or(owner);
+                let mut found: Option<std::sync::Arc<str>> = None;
+                let mut ambiguous = false;
+                if let Some(bucket) = index.by_last.get(leaf) {
+                    for key in bucket {
+                        if !(is_path_suffix(owner, key) || is_path_suffix(key, owner)) {
                             continue;
                         }
+                        if owner.contains("::") && !key.contains("::") {
+                            let canonical = majit_ir::descr::canonical_struct_name_cow(key);
+                            if !canonical.contains("::")
+                                || !(is_path_suffix(owner, canonical.as_ref())
+                                    || is_path_suffix(canonical.as_ref(), owner))
+                            {
+                                continue;
+                            }
+                        }
+                        if found.is_some() {
+                            ambiguous = true;
+                            break;
+                        }
+                        found = Some(std::sync::Arc::clone(key));
                     }
-                    if found.is_some() {
-                        ambiguous = true;
-                        break;
-                    }
-                    found = Some(std::sync::Arc::clone(key));
                 }
+                let result = if ambiguous { None } else { found };
+                index
+                    .unique_suffix_cache
+                    .borrow_mut()
+                    .insert(owner.to_string(), result.clone());
+                result
             }
-            if ambiguous { None } else { found }
         }?;
         self.fields
             .get_key_value(&*matched)
@@ -1935,15 +1944,18 @@ impl StructFieldRegistry {
     fn ensure_field_path_index(&self) {
         let len = self.fields.len();
         let key_fp = self.fields.key_fp();
+        let origin_gen = majit_ir::descr::struct_origin_generation();
         if self
             .field_path_index
             .borrow()
             .as_ref()
-            .is_some_and(|index| index.len == len && index.key_fp == key_fp)
+            .is_some_and(|index| {
+                index.len == len && index.key_fp == key_fp && index.origin_gen == origin_gen
+            })
         {
             return;
         }
-        let built = FieldPathIndex::build(&self.fields, key_fp);
+        let built = FieldPathIndex::build(&self.fields, key_fp, origin_gen);
         *self.field_path_index.borrow_mut() = Some(built);
     }
 }
@@ -2009,14 +2021,19 @@ pub(crate) struct FieldPathIndex {
     len: usize,
     /// [`FieldRows::key_fp`] at the time the buckets were built.
     key_fp: u64,
+    /// [`majit_ir::descr::struct_origin_generation`] when the index was built.
+    origin_gen: u64,
     /// Last `::` segment → keys ending with that segment.
     by_last: rustc_hash::FxHashMap<String, Vec<std::sync::Arc<str>>>,
     /// Last segment of the parent path → keys with that parent leaf.
     by_parent_last: rustc_hash::FxHashMap<String, Vec<std::sync::Arc<str>>>,
+    /// Memoized [`StructFieldRegistry::unique_suffix_owner_entry`] results.
+    unique_suffix_cache:
+        std::cell::RefCell<rustc_hash::FxHashMap<String, Option<std::sync::Arc<str>>>>,
 }
 
 impl FieldPathIndex {
-    fn build(fields: &HashMap<String, Vec<FieldRow>>, key_fp: u64) -> Self {
+    fn build(fields: &HashMap<String, Vec<FieldRow>>, key_fp: u64, origin_gen: u64) -> Self {
         let mut by_last: rustc_hash::FxHashMap<String, Vec<std::sync::Arc<str>>> =
             rustc_hash::FxHashMap::default();
         let mut by_parent_last: rustc_hash::FxHashMap<String, Vec<std::sync::Arc<str>>> =
@@ -2039,8 +2056,10 @@ impl FieldPathIndex {
         Self {
             len: fields.len(),
             key_fp,
+            origin_gen,
             by_last,
             by_parent_last,
+            unique_suffix_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
         }
     }
 }
@@ -2750,6 +2769,56 @@ mod tests {
             vec![("x".to_string(), "u8".to_string())],
         );
         assert_eq!(reg.field_type("Foo", "x"), Some("u8"));
+    }
+
+    #[test]
+    fn unique_suffix_owner_cache_memoizes_and_invalidates_on_origin_change() {
+        let _origins = crate::test_support::register_struct_origins_serialized(HashMap::from([(
+            "OriginCacheProbe".to_string(),
+            "alpha".to_string(),
+        )]));
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "OriginCacheProbe".to_string(),
+            vec![("v".to_string(), "i64".to_string())],
+        );
+        assert_eq!(
+            reg.unique_suffix_owner_key("crate_a::alpha::OriginCacheProbe"),
+            Some("OriginCacheProbe")
+        );
+        assert_eq!(
+            reg.unique_suffix_owner_key("crate_b::beta::OriginCacheProbe"),
+            None
+        );
+        {
+            let index = reg.field_path_index.borrow();
+            let cache = index
+                .as_ref()
+                .expect("path index built")
+                .unique_suffix_cache
+                .borrow();
+            assert_eq!(cache.len(), 2);
+            assert_eq!(
+                cache
+                    .get("crate_a::alpha::OriginCacheProbe")
+                    .and_then(|v| v.as_deref()),
+                Some("OriginCacheProbe")
+            );
+            assert_eq!(cache.get("crate_b::beta::OriginCacheProbe"), Some(&None));
+        }
+        // Replacing struct origins bumps the generation and invalidates the cache.
+        let _updated = majit_ir::descr::replace_struct_origins(HashMap::from([(
+            "OriginCacheProbe".to_string(),
+            "beta".to_string(),
+        )]));
+        assert_eq!(
+            reg.unique_suffix_owner_key("crate_a::alpha::OriginCacheProbe"),
+            None
+        );
+        assert_eq!(
+            reg.unique_suffix_owner_key("crate_b::beta::OriginCacheProbe"),
+            Some("OriginCacheProbe")
+        );
     }
 
     /// Dual-publish keys are the full path, the crate-stripped path, and

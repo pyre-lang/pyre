@@ -16131,6 +16131,12 @@ pub(in crate::front::mir) fn unique_foreign_generic_struct_instantiation_suffix(
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
+    let crate_root = name_path.split("::").next().unwrap_or(name_path);
+    if matches!(crate_root, "core" | "std" | "alloc")
+        || !llbc_harvested_foreign_body_crate_root(llbc, crate_root)
+    {
+        return None;
+    }
     llbc_derived(llbc)
         .unique_foreign_struct_instantiation
         .get_or_init(|| unique_foreign_generic_struct_instantiation_table(llbc, tombstoned))

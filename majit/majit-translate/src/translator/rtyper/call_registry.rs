@@ -634,8 +634,8 @@ impl TwoPhaseTypeCache {
 /// callable identity is available.
 pub struct CallRegistry {
     bookkeeper: Rc<Bookkeeper>,
-    entries: RefCell<HashMap<FunctionPathKey, Rc<FunctionEntry>>>,
-    aliases: RefCell<HashMap<FunctionPathKey, FunctionPathKey>>,
+    entries: RefCell<rustc_hash::FxHashMap<FunctionPathKey, Rc<FunctionEntry>>>,
+    aliases: RefCell<rustc_hash::FxHashMap<FunctionPathKey, FunctionPathKey>>,
     /// Whole-program two-phase type cache. Empty and
     /// `prepass_done = false` unless the two-phase prepass populated it.
     two_phase: RefCell<TwoPhaseTypeCache>,
@@ -825,8 +825,8 @@ impl CallRegistry {
     pub fn new(bookkeeper: Rc<Bookkeeper>) -> Self {
         CallRegistry {
             bookkeeper,
-            entries: RefCell::new(HashMap::new()),
-            aliases: RefCell::new(HashMap::new()),
+            entries: RefCell::new(rustc_hash::FxHashMap::default()),
+            aliases: RefCell::new(rustc_hash::FxHashMap::default()),
             two_phase: RefCell::new(TwoPhaseTypeCache::default()),
             session: RefCell::new(None),
             getdesc: RefCell::new(None),
