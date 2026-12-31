@@ -1138,9 +1138,10 @@ pub fn init_subclass_ranges() {
 /// (`typedef.py use_special_method_shortcut`): the class table that extends
 /// [`pyre_object::pyobject::SpecialMethodShortcuts`] with the methods.
 #[repr(C)]
-#[majit_macros::jit_immutable_fields("super_", "shortcut_next")]
+#[majit_macros::jit_immutable_fields("super_", "shortcut_iter", "shortcut_next")]
 pub struct RootShortcuts {
     pub super_: pyre_object::pyobject::SpecialMethodShortcuts,
+    pub shortcut_iter: unsafe fn(PyObjectRef) -> crate::PyResult,
     pub shortcut_next: unsafe fn(PyObjectRef) -> crate::PyResult,
 }
 
@@ -1163,30 +1164,72 @@ pub(crate) unsafe fn shortcuts_of(w_obj: PyObjectRef) -> *const RootShortcuts {
     }
 }
 
-/// One module per builtin class with a `__next__`: the method
+/// Slot function for a row that does not supply an `iter` body: `W_Root`'s
+/// `shortcut_fallback` for `__iter__`. `$name` is the generated
+/// `shortcut_iter` ident from the same expansion, so the function item is
+/// the one this module defines.
+macro_rules! shortcut_iter_slot {
+    ($name:ident) => {
+        crate::baseobjspace::shortcut_fallback_iter
+    };
+    ($name:ident, $w_obj:ident, $body:expr) => {
+        $name
+    };
+}
+
+/// Slot function for a row that does not supply a `next` body: `W_Root`'s
+/// `shortcut_fallback` for `__next__`. `$name` is the generated
+/// `shortcut_next` ident from the same expansion.
+macro_rules! shortcut_next_slot {
+    ($name:ident) => {
+        crate::baseobjspace::shortcut_fallback_next
+    };
+    ($name:ident, $w_obj:ident, $body:expr) => {
+        $name
+    };
+}
+
+/// One module per builtin class with a `__iter__` and/or `__next__`: the method
 /// `gateway.py interp2app._make_descroperation_shortcut` generates and the
-/// class table that holds it.
+/// class table that holds it. A missing body is `W_Root.shortcut_fallback`.
 macro_rules! special_method_shortcuts {
-    ($($module:ident: $ty:path => |$w_obj:ident| $next:expr;)*) => {
+    ($($module:ident: $ty:path => {
+        $(iter: |$iw:ident| $ibody:expr,)?
+        $(next: |$nw:ident| $nbody:expr,)?
+    };)*) => {
         pub mod shortcuts {
             $(pub mod $module {
                 use pyre_object::PyObjectRef;
 
-                #[inline(never)]
-                unsafe fn shortcut_next($w_obj: PyObjectRef) -> crate::PyResult {
-                    majit_ir::icf_identity!(concat!(module_path!(), "::shortcut_next"));
-                    #[allow(unused_unsafe)]
-                    unsafe { $next }
-                }
+                $(
+                    #[inline(never)]
+                    unsafe fn shortcut_iter($iw: PyObjectRef) -> crate::PyResult {
+                        majit_ir::icf_identity!(concat!(module_path!(), "::shortcut_iter"));
+                        #[allow(unused_unsafe)]
+                        unsafe { $ibody }
+                    }
+                    pub(in crate::typedef) const SHORTCUT_ITER_PATH: &str =
+                        concat!(module_path!(), "::shortcut_iter");
+                )?
+
+                $(
+                    #[inline(never)]
+                    unsafe fn shortcut_next($nw: PyObjectRef) -> crate::PyResult {
+                        majit_ir::icf_identity!(concat!(module_path!(), "::shortcut_next"));
+                        #[allow(unused_unsafe)]
+                        unsafe { $nbody }
+                    }
+                    pub(in crate::typedef) const SHORTCUT_NEXT_PATH: &str =
+                        concat!(module_path!(), "::shortcut_next");
+                )?
 
                 pub static VTABLE: crate::typedef::RootShortcuts = crate::typedef::RootShortcuts {
                     super_: pyre_object::pyobject::SpecialMethodShortcuts {
                         rpy_cls: &$ty,
                     },
-                    shortcut_next,
+                    shortcut_iter: shortcut_iter_slot!(shortcut_iter $(, $iw, $ibody)?),
+                    shortcut_next: shortcut_next_slot!(shortcut_next $(, $nw, $nbody)?),
                 };
-                pub(in crate::typedef) const SHORTCUT_NEXT_PATH: &str =
-                    concat!(module_path!(), "::shortcut_next");
             })*
         }
 
@@ -1195,75 +1238,334 @@ macro_rules! special_method_shortcuts {
             $(pyre_object::pyobject::install_shortcuts(&shortcuts::$module::VTABLE.super_);)*
         }
 
-        /// Every method of every class table, with the path of its source
-        /// function (`FunctionReprBase.call` `getfunctionptr`).
+        /// Every distinct method of every class table, with the path of its
+        /// source function (`FunctionReprBase.call` `getfunctionptr`). The two
+        /// fallbacks are included once, even when a row holds them as its slot.
         pub fn for_each_shortcut_function(
             mut visit: impl FnMut(&'static str, pyre_object::lltype::FnPtrFieldFunction),
         ) {
-            $(visit(
-                shortcuts::$module::SHORTCUT_NEXT_PATH,
+            $(
+                $(
+                    let _ = stringify!($ibody);
+                    visit(
+                        shortcuts::$module::SHORTCUT_ITER_PATH,
+                        pyre_object::lltype::FnPtrFieldFunction::of1(
+                            shortcuts::$module::VTABLE.shortcut_iter,
+                        ),
+                    );
+                )?
+                $(
+                    let _ = stringify!($nbody);
+                    visit(
+                        shortcuts::$module::SHORTCUT_NEXT_PATH,
+                        pyre_object::lltype::FnPtrFieldFunction::of1(
+                            shortcuts::$module::VTABLE.shortcut_next,
+                        ),
+                    );
+                )?
+            )*
+            visit(
+                "pyre_interpreter::baseobjspace::shortcut_fallback_iter",
                 pyre_object::lltype::FnPtrFieldFunction::of1(
-                    shortcuts::$module::VTABLE.shortcut_next,
+                    crate::baseobjspace::shortcut_fallback_iter,
                 ),
-            );)*
+            );
+            visit(
+                "pyre_interpreter::baseobjspace::shortcut_fallback_next",
+                pyre_object::lltype::FnPtrFieldFunction::of1(
+                    crate::baseobjspace::shortcut_fallback_next,
+                ),
+            );
+        }
+
+        #[cfg(test)]
+        pub(crate) fn for_each_shortcut_vtable(
+            mut visit: impl FnMut(&'static str, &'static crate::typedef::RootShortcuts),
+        ) {
+            $(visit(stringify!($module), &shortcuts::$module::VTABLE);)*
         }
     };
 }
 
 special_method_shortcuts! {
-    list_iter: pyre_object::LIST_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(crate::baseobjspace::list_iter_descr_next(w_obj));
-    list_reverse_iter: pyre_object::LIST_REVERSE_ITER_TYPE => |w_obj| crate::baseobjspace::reverse_seq_iter_descr_next(w_obj);
-    tuple_iter: pyre_object::TUPLE_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(crate::baseobjspace::tuple_iter_descr_next(w_obj));
-    str_iter: pyre_object::iterobject::STR_ITER_TYPE => |w_obj| crate::baseobjspace::fast_unicode_iter_descr_next(w_obj);
-    str_ascii_iter: pyre_object::iterobject::STR_ASCII_ITER_TYPE => |w_obj| crate::baseobjspace::fast_unicode_iter_descr_next(w_obj);
-    bytes_iter: crate::objspace::std::iterobject::BYTES_ITER_TYPE => |w_obj| crate::baseobjspace::string_iter_descr_next(w_obj);
-    bytearray_iter: crate::objspace::std::iterobject::BYTEARRAY_ITER_TYPE => |w_obj| crate::baseobjspace::string_iter_descr_next(w_obj);
-    seq_iter: pyre_object::iterobject::SEQ_ITER_TYPE => |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj);
-    memory_iter: pyre_object::iterobject::MEMORY_ITER_TYPE => |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj);
-    array_iter: pyre_object::iterobject::ARRAY_ITER_TYPE => |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj);
-    set_iterator: pyre_object::setobject::SET_ITERATOR_TYPE => |w_obj| crate::baseobjspace::set_iter_descr_next(w_obj);
-    range_iter: pyre_object::functional::RANGE_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_general_next(w_obj));
-    range_iter_step_one: pyre_object::functional::RANGE_ITER_STEP_ONE_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_step_one_next(w_obj));
-    range_iter_one_arg: pyre_object::functional::RANGE_ITER_ONE_ARG_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_one_arg_next(w_obj));
-    long_range_iter: pyre_object::functional::LONG_RANGE_ITER_TYPE => |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::w_long_range_iter_next(w_obj).unwrap_or(pyre_object::PY_NULL));
-    generator: pyre_object::generator::GENERATOR_TYPE => |w_obj| crate::baseobjspace::generator_next(w_obj);
-    count: pyre_object::interp_itertools::COUNT_TYPE => |w_obj| crate::baseobjspace::count_next_w(w_obj);
-    repeat: pyre_object::interp_itertools::REPEAT_TYPE => |w_obj| crate::baseobjspace::repeat_next_w(w_obj);
-    takewhile: pyre_object::interp_itertools::TAKEWHILE_TYPE => |w_obj| crate::baseobjspace::takewhile_next_w(w_obj);
-    dropwhile: pyre_object::interp_itertools::DROPWHILE_TYPE => |w_obj| crate::baseobjspace::dropwhile_next_w(w_obj);
-    filterfalse: pyre_object::interp_itertools::FILTERFALSE_TYPE => |w_obj| crate::baseobjspace::filterfalse_next_w(w_obj);
-    islice: pyre_object::interp_itertools::ISLICE_TYPE => |w_obj| crate::baseobjspace::islice_next_w(w_obj);
-    batched: pyre_object::interp_itertools::BATCHED_TYPE => |w_obj| crate::baseobjspace::batched_next_w(w_obj);
-    product: pyre_object::interp_itertools::PRODUCT_TYPE => |w_obj| crate::baseobjspace::product_next_w(w_obj);
-    groupby: pyre_object::interp_itertools::GROUPBY_TYPE => |w_obj| crate::baseobjspace::groupby_next_w(w_obj);
-    groupby_iterator: pyre_object::interp_itertools::GROUPBY_ITERATOR_TYPE => |w_obj| crate::baseobjspace::groupby_iterator_next_w(w_obj);
-    tee_iterable: pyre_object::interp_itertools::TEE_ITERABLE_TYPE => |w_obj| crate::baseobjspace::tee_iterable_next_w(w_obj);
-    compress: pyre_object::interp_itertools::COMPRESS_TYPE => |w_obj| crate::baseobjspace::compress_next_w(w_obj);
-    starmap: pyre_object::interp_itertools::STARMAP_TYPE => |w_obj| crate::baseobjspace::starmap_next_w(w_obj);
-    accumulate: pyre_object::interp_itertools::ACCUMULATE_TYPE => |w_obj| crate::baseobjspace::accumulate_next_w(w_obj);
-    zip_longest: pyre_object::interp_itertools::ZIP_LONGEST_TYPE => |w_obj| crate::baseobjspace::zip_longest_next_w(w_obj);
-    pairwise: pyre_object::interp_itertools::PAIRWISE_TYPE => |w_obj| crate::baseobjspace::pairwise_next_w(w_obj);
-    cycle: pyre_object::interp_itertools::CYCLE_TYPE => |w_obj| crate::baseobjspace::cycle_next_w(w_obj);
-    chain: pyre_object::interp_itertools::CHAIN_TYPE => |w_obj| crate::baseobjspace::chain_next_w(w_obj);
-    combinations: pyre_object::interp_itertools::COMBINATIONS_TYPE => |w_obj| crate::baseobjspace::combinations_descr_next(w_obj);
-    combinations_with_replacement: pyre_object::interp_itertools::COMBINATIONS_WITH_REPLACEMENT_TYPE => |w_obj| crate::baseobjspace::combinations_with_replacement_descr_next(w_obj);
-    permutations: pyre_object::interp_itertools::PERMUTATIONS_TYPE => |w_obj| crate::baseobjspace::permutations_descr_next(w_obj);
-    filter: pyre_object::functional::FILTER_TYPE => |w_obj| crate::baseobjspace::filter_next_w(w_obj);
-    map: pyre_object::functional::MAP_TYPE => |w_obj| crate::baseobjspace::map_next_w(w_obj);
-    zip: pyre_object::functional::ZIP_TYPE => |w_obj| crate::baseobjspace::zip_next_w(w_obj);
-    dict_keyiterator: pyre_object::dictmultiobject::DICT_KEYITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
-    dict_valueiterator: pyre_object::dictmultiobject::DICT_VALUEITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
-    dict_itemiterator: pyre_object::dictmultiobject::DICT_ITEMITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
-    dict_reversekeyiterator: pyre_object::dictmultiobject::DICT_REVERSEKEYITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
-    dict_reversevalueiterator: pyre_object::dictmultiobject::DICT_REVERSEVALUEITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
-    dict_reverseitemiterator: pyre_object::dictmultiobject::DICT_REVERSEITEMITERATOR_TYPE => |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj);
-    callable_iterator: pyre_object::operation::CALLABLE_ITERATOR_TYPE => |w_obj| crate::baseobjspace::callable_iter_descr_next(w_obj);
-    enumerate: pyre_object::functional::ENUMERATE_TYPE => |w_obj| crate::baseobjspace::enumerate_descr_next(w_obj);
-    reversed: pyre_object::functional::REVERSED_TYPE => |w_obj| crate::baseobjspace::reversed_descr_next(w_obj);
-    sre_scanner: pyre_object::interp_sre::SRE_SCANNER_TYPE => |w_obj| crate::module::_sre::interp_sre::sre_scanner_next(w_obj);
-    unpack_iter: crate::module::r#struct::unpack_iter::UNPACKITER_TYPE => |w_obj| crate::baseobjspace::unpack_iter_descr_next(w_obj);
-    deque_iter: crate::module::_collections::deque_iter::DEQUEITER_TYPE => |w_obj| crate::module::_collections::deque_iter_descr_next(w_obj);
-    deque_rev_iter: crate::module::_collections::deque_rev_iter::DEQUEREVITER_TYPE => |w_obj| crate::module::_collections::deque_rev_iter_descr_next(w_obj);
+    list_iter: pyre_object::LIST_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::item_or_stop_iteration(crate::baseobjspace::list_iter_descr_next(w_obj)),
+    };
+    list_reverse_iter: pyre_object::LIST_REVERSE_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::reverse_seq_iter_descr_next(w_obj),
+    };
+    tuple_iter: pyre_object::TUPLE_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::item_or_stop_iteration(crate::baseobjspace::tuple_iter_descr_next(w_obj)),
+    };
+    str_iter: pyre_object::iterobject::STR_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::fast_unicode_iter_descr_next(w_obj),
+    };
+    str_ascii_iter: pyre_object::iterobject::STR_ASCII_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::fast_unicode_iter_descr_next(w_obj),
+    };
+    bytes_iter: crate::objspace::std::iterobject::BYTES_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::string_iter_descr_next(w_obj),
+    };
+    bytearray_iter: crate::objspace::std::iterobject::BYTEARRAY_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::string_iter_descr_next(w_obj),
+    };
+    seq_iter: pyre_object::iterobject::SEQ_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj),
+    };
+    memory_iter: pyre_object::iterobject::MEMORY_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj),
+    };
+    array_iter: pyre_object::iterobject::ARRAY_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::seq_iter_descr_next(w_obj),
+    };
+    set_iterator: pyre_object::setobject::SET_ITERATOR_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::set_iter_descr_next(w_obj),
+    };
+    range_iter: pyre_object::functional::RANGE_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_general_next(w_obj)),
+    };
+    range_iter_step_one: pyre_object::functional::RANGE_ITER_STEP_ONE_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_step_one_next(w_obj)),
+    };
+    range_iter_one_arg: pyre_object::functional::RANGE_ITER_ONE_ARG_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::functional::w_range_iter_one_arg_next(w_obj)),
+    };
+    long_range_iter: pyre_object::functional::LONG_RANGE_ITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::item_or_stop_iteration(pyre_object::w_long_range_iter_next(w_obj).unwrap_or(pyre_object::PY_NULL)),
+    };
+    generator: pyre_object::generator::GENERATOR_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::generator_next(w_obj),
+    };
+    count: pyre_object::interp_itertools::COUNT_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::count_next_w(w_obj),
+    };
+    repeat: pyre_object::interp_itertools::REPEAT_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::repeat_next_w(w_obj),
+    };
+    takewhile: pyre_object::interp_itertools::TAKEWHILE_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::takewhile_next_w(w_obj),
+    };
+    dropwhile: pyre_object::interp_itertools::DROPWHILE_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::dropwhile_next_w(w_obj),
+    };
+    filterfalse: pyre_object::interp_itertools::FILTERFALSE_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::filterfalse_next_w(w_obj),
+    };
+    islice: pyre_object::interp_itertools::ISLICE_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::islice_next_w(w_obj),
+    };
+    batched: pyre_object::interp_itertools::BATCHED_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::batched_next_w(w_obj),
+    };
+    product: pyre_object::interp_itertools::PRODUCT_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::product_next_w(w_obj),
+    };
+    groupby: pyre_object::interp_itertools::GROUPBY_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::groupby_next_w(w_obj),
+    };
+    groupby_iterator: pyre_object::interp_itertools::GROUPBY_ITERATOR_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::groupby_iterator_next_w(w_obj),
+    };
+    tee_iterable: pyre_object::interp_itertools::TEE_ITERABLE_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::tee_iterable_next_w(w_obj),
+    };
+    compress: pyre_object::interp_itertools::COMPRESS_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::compress_next_w(w_obj),
+    };
+    starmap: pyre_object::interp_itertools::STARMAP_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::starmap_next_w(w_obj),
+    };
+    accumulate: pyre_object::interp_itertools::ACCUMULATE_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::accumulate_next_w(w_obj),
+    };
+    zip_longest: pyre_object::interp_itertools::ZIP_LONGEST_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::zip_longest_next_w(w_obj),
+    };
+    pairwise: pyre_object::interp_itertools::PAIRWISE_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::pairwise_next_w(w_obj),
+    };
+    cycle: pyre_object::interp_itertools::CYCLE_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::cycle_next_w(w_obj),
+    };
+    chain: pyre_object::interp_itertools::CHAIN_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::chain_next_w(w_obj),
+    };
+    combinations: pyre_object::interp_itertools::COMBINATIONS_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::combinations_descr_next(w_obj),
+    };
+    combinations_with_replacement: pyre_object::interp_itertools::COMBINATIONS_WITH_REPLACEMENT_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::combinations_with_replacement_descr_next(w_obj),
+    };
+    permutations: pyre_object::interp_itertools::PERMUTATIONS_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::permutations_descr_next(w_obj),
+    };
+    filter: pyre_object::functional::FILTER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::filter_next_w(w_obj),
+    };
+    map: pyre_object::functional::MAP_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::map_next_w(w_obj),
+    };
+    zip: pyre_object::functional::ZIP_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::zip_next_w(w_obj),
+    };
+    dict_keyiterator: pyre_object::dictmultiobject::DICT_KEYITERATOR_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj),
+    };
+    dict_valueiterator: pyre_object::dictmultiobject::DICT_VALUEITERATOR_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj),
+    };
+    dict_itemiterator: pyre_object::dictmultiobject::DICT_ITEMITERATOR_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj),
+    };
+    dict_reversekeyiterator: pyre_object::dictmultiobject::DICT_REVERSEKEYITERATOR_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj),
+    };
+    dict_reversevalueiterator: pyre_object::dictmultiobject::DICT_REVERSEVALUEITERATOR_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj),
+    };
+    dict_reverseitemiterator: pyre_object::dictmultiobject::DICT_REVERSEITEMITERATOR_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::dict_iter_descr_next(w_obj),
+    };
+    callable_iterator: pyre_object::operation::CALLABLE_ITERATOR_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::callable_iter_descr_next(w_obj),
+    };
+    enumerate: pyre_object::functional::ENUMERATE_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::enumerate_descr_next(w_obj),
+    };
+    reversed: pyre_object::functional::REVERSED_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::reversed_descr_next(w_obj),
+    };
+    sre_scanner: pyre_object::interp_sre::SRE_SCANNER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::module::_sre::interp_sre::sre_scanner_next(w_obj),
+    };
+    unpack_iter: crate::module::r#struct::unpack_iter::UNPACKITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::baseobjspace::unpack_iter_descr_next(w_obj),
+    };
+    deque_iter: crate::module::_collections::deque_iter::DEQUEITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::module::_collections::deque_iter_descr_next(w_obj),
+    };
+    deque_rev_iter: crate::module::_collections::deque_rev_iter::DEQUEREVITER_TYPE => {
+        iter: |w_obj| Ok(w_obj),
+        next: |w_obj| crate::module::_collections::deque_rev_iter_descr_next(w_obj),
+    };
+    list: pyre_object::LIST_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::list_descr_iter(w_obj)),
+    };
+    tuple: pyre_object::TUPLE_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::tuple_descr_iter(w_obj)),
+    };
+    specialised_tuple_ii: pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_II_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::tuple_descr_iter(w_obj)),
+    };
+    specialised_tuple_ff: pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_FF_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::tuple_descr_iter(w_obj)),
+    };
+    specialised_tuple_oo: pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_OO_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::tuple_descr_iter(w_obj)),
+    };
+    unicode: pyre_object::STR_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::unicode_descr_iter(w_obj)),
+    };
+    bytes: pyre_object::bytesobject::BYTES_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::bytes_descr_iter(w_obj)),
+    };
+    bytearray: pyre_object::bytearrayobject::BYTEARRAY_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::bytearray_descr_iter(w_obj)),
+    };
+    dict: pyre_object::DICT_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::dict_descr_iter(w_obj)),
+    };
+    module_dict: pyre_object::dictmultiobject::MODULE_DICT_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::dict_descr_iter(w_obj)),
+    };
+    frozendict: pyre_object::FROZENDICT_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::dict_descr_iter(w_obj)),
+    };
+    dict_keys: pyre_object::dictmultiobject::DICT_KEYS_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::dict_view_descr_iter(w_obj)),
+    };
+    dict_values: pyre_object::dictmultiobject::DICT_VALUES_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::dict_view_descr_iter(w_obj)),
+    };
+    dict_items: pyre_object::dictmultiobject::DICT_ITEMS_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::dict_view_descr_iter(w_obj)),
+    };
+    set: pyre_object::setobject::SET_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::set_descr_iter(w_obj)),
+    };
+    frozenset: pyre_object::setobject::FROZENSET_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::set_descr_iter(w_obj)),
+    };
+    memoryview: pyre_object::memoryview::MEMORYVIEW_TYPE => {
+        iter: |w_obj| crate::baseobjspace::memoryview_descr_iter(w_obj),
+    };
+    generic_alias: pyre_object::GENERIC_ALIAS_TYPE => {
+        iter: |w_obj| Ok(crate::baseobjspace::generic_alias_descr_iter(w_obj)),
+    };
+    range: pyre_object::functional::RANGE_TYPE => {
+        iter: |w_obj| Ok(pyre_object::w_range_iter(w_obj)),
+    };
+    deque: crate::module::_collections::DEQUE_TYPE => {
+        iter: |w_obj| Ok(crate::module::_collections::deque_descr_iter(w_obj)),
+    };
+    array: pyre_object::interp_array::ARRAY_TYPE => {
+        iter: |w_obj| Ok(pyre_object::w_array_iter_new(w_obj, pyre_object::interp_array::w_array_len(w_obj))),
+    };
+    mappingproxy: pyre_object::MAPPING_PROXY_TYPE => {
+        iter: |w_obj| crate::baseobjspace::iter(pyre_object::w_dict_proxy_get_mapping(w_obj)),
+    };
 }
 
 /// Initialize the type registry with all builtin types.
@@ -41431,6 +41733,134 @@ mod tests {
         fn drop(&mut self) {
             pyre_object::typedef::test_truncate_declaration_roots(self.len);
         }
+    }
+
+    fn assert_shortcut_iter_is_not_fallback(obj: PyObjectRef, label: &str) {
+        unsafe {
+            let shortcuts = shortcuts_of(obj);
+            assert!(!shortcuts.is_null(), "{label}: shortcuts_of is null");
+            assert_ne!(
+                (*shortcuts).shortcut_iter as *const () as usize,
+                crate::baseobjspace::shortcut_fallback_iter as *const () as usize,
+                "{label}: shortcut_iter is the fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcut_iter_is_not_fallback_for_every_row() {
+        init_typeobjects();
+        for_each_shortcut_vtable(|name, vtable| {
+            let dummy = PyObject {
+                ob_type: vtable.super_.rpy_cls,
+                w_class: std::ptr::null_mut(),
+            };
+            assert_shortcut_iter_is_not_fallback(std::ptr::from_ref(&dummy).cast_mut(), name);
+        });
+    }
+
+    #[test]
+    fn shortcut_iter_covers_tuple_layouts_module_dict_sets_and_str() {
+        init_typeobjects();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let pin = |label: &str, obj: PyObjectRef| {
+            let obj = pyre_object::gc_roots::pin_root(obj);
+            assert_shortcut_iter_is_not_fallback(obj, label);
+        };
+        pin("tuple", pyre_object::w_tuple_new(vec![]));
+        pin(
+            "specialised_tuple_ii",
+            pyre_object::w_specialised_tuple_ii_new(1, 2),
+        );
+        pin(
+            "specialised_tuple_ff",
+            pyre_object::w_specialised_tuple_ff_new(1.0, 2.0),
+        );
+        pin(
+            "specialised_tuple_oo",
+            pyre_object::w_specialised_tuple_oo_new(pyre_object::w_none(), pyre_object::w_none()),
+        );
+        pin("module_dict", pyre_object::w_module_dict_new());
+        pin("set", pyre_object::w_set_new());
+        pin("frozenset", pyre_object::w_frozenset_new());
+        pin("frozendict", pyre_object::w_frozendict_new());
+        pin("ascii_str", pyre_object::w_str_new("ascii"));
+        pin("non_ascii_str", pyre_object::w_str_new("café"));
+    }
+
+    fn override_iter_returns_list_of_99(_args: &[PyObjectRef]) -> crate::PyResult {
+        Ok(unsafe {
+            crate::baseobjspace::list_descr_iter(pyre_object::w_list_new(vec![
+                pyre_object::w_int_new(99),
+            ]))
+        })
+    }
+
+    fn subclass_with_iter_override(base: &'static PyType, name: &str) -> PyObjectRef {
+        let w_base = gettypeobject(base);
+        let name_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new(name));
+        let bases_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_tuple_new(vec![w_base]));
+        let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_dict_new());
+        let func_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(make_builtin_function_with_arity(
+            "__iter__",
+            override_iter_returns_list_of_99,
+            1,
+        ));
+        unsafe {
+            pyre_object::w_dict_setitem_str(
+                pyre_object::gc_roots::shadow_stack_get(ns_slot),
+                "__iter__",
+                pyre_object::gc_roots::shadow_stack_get(func_slot),
+            );
+        }
+        crate::call::call_function_impl_result(
+            gettypeobject(&TYPE_TYPE),
+            &[
+                pyre_object::gc_roots::shadow_stack_get(name_slot),
+                pyre_object::gc_roots::shadow_stack_get(bases_slot),
+                pyre_object::gc_roots::shadow_stack_get(ns_slot),
+            ],
+        )
+        .unwrap_or_else(|err| panic!("class {name}: {}", err.message_text()))
+    }
+
+    fn iter_override_yields_99(obj: PyObjectRef, label: &str) {
+        let it = crate::baseobjspace::iter(obj)
+            .unwrap_or_else(|err| panic!("{label}: iter: {}", err.message_text()));
+        let it = pyre_object::gc_roots::pin_root(it);
+        let item = crate::baseobjspace::next(it)
+            .unwrap_or_else(|err| panic!("{label}: next: {}", err.message_text()));
+        assert_eq!(
+            unsafe { pyre_object::w_int_get_value(item) },
+            99,
+            "{label}: overriding __iter__ was not called"
+        );
+    }
+
+    #[test]
+    fn shortcut_iter_calls_user_subclass_override_on_str_and_list() {
+        init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let roots = pyre_object::gc_roots::push_roots();
+        let str_cls = subclass_with_iter_override(&STR_TYPE, "StrIterOverride");
+        let str_cls_slot = roots.pin_roots(&[str_cls]);
+        let str_obj = pyre_object::w_str_subclass_from_wtf8(
+            rustpython_wtf8::Wtf8Buf::from("abc"),
+            roots.get(str_cls_slot),
+        );
+        let str_obj_slot = roots.pin_roots(&[str_obj]);
+        iter_override_yields_99(roots.get(str_obj_slot), "str subclass");
+
+        let list_cls = subclass_with_iter_override(&LIST_TYPE, "ListIterOverride");
+        let list_cls_slot = roots.pin_roots(&[list_cls]);
+        let list_obj = crate::call::call_function_impl_result(roots.get(list_cls_slot), &[])
+            .unwrap_or_else(|err| panic!("ListIterOverride(): {}", err.message_text()));
+        let list_obj_slot = roots.pin_roots(&[list_obj]);
+        iter_override_yields_99(roots.get(list_obj_slot), "list subclass");
     }
 
     #[test]

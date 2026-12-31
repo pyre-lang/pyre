@@ -174,23 +174,15 @@ pub(crate) fn deque_descr_iter(obj: PyObjectRef) -> PyObjectRef {
     deque_iter::make(obj, 0)
 }
 
-/// `typedef.py _install_shortcuts` `shortcut___next__` for the exact deque
-/// iterators: whether `obj` is a deque (reverse) iterator, and its
-/// `descr_next`.
-pub(crate) fn is_deque_iter(obj: PyObjectRef) -> bool {
-    deque_iter::W_DequeIter::from_obj(obj).is_some()
-}
-
+/// `typedef.py _install_shortcuts` `shortcut___next__` of a deque iterator.
 pub(crate) fn deque_iter_descr_next(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     deque_iter::W_DequeIter::from_obj(obj)
         .expect("deque iterator")
         .__next__()
 }
 
-pub(crate) fn is_deque_rev_iter(obj: PyObjectRef) -> bool {
-    deque_rev_iter::W_DequeRevIter::from_obj(obj).is_some()
-}
-
+/// `typedef.py _install_shortcuts` `shortcut___next__` of a deque reverse
+/// iterator.
 pub(crate) fn deque_rev_iter_descr_next(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     deque_rev_iter::W_DequeRevIter::from_obj(obj)
         .expect("deque reverse iterator")

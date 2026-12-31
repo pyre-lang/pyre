@@ -21307,40 +21307,6 @@ pub(crate) unsafe fn builtin_iter_replacement(
     }
 }
 
-/// Run the `__iter__` a heap subtype installed over `base`.  `Ok(None)` means
-/// the receiver still uses the builtin one and the caller takes its fast path.
-///
-/// # Safety
-/// `obj` must point to a valid object whose header is readable.
-unsafe fn builtin_iter_override(
-    obj: PyObjectRef,
-    base: &'static pyre_object::PyType,
-) -> Result<Option<PyObjectRef>, PyError> {
-    // typeobject.py `lookup` = `lookup_where_with_method_cache`.  The
-    // receiver must survive that step to be the one handed to the override.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let obj = pyre_object::gc_roots::pin_root(obj);
-    let Some(method) = (unsafe { builtin_iter_replacement(obj, base) }) else {
-        return Ok(None);
-    };
-    let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    // descroperation.py:339-341 — an explicit `__iter__ = None` override marks
-    // the subclass non-iterable even though the lookup succeeds.
-    if unsafe { is_none(method) } {
-        return Err(not_iterable_type_error(obj));
-    }
-    // descroperation.py DescrOperation.iter: `space.get_and_call_function(w_descr, w_obj)`.
-    // Non-function descriptors are bound through `get` first.
-    let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    let w_type = crate::typedef::r#type(obj).map_or(std::ptr::null_mut(), |p| p.as_ptr());
-    let w_iter = get_and_call_function(method, obj, w_type, &[])?;
-    match iter_check_is_iterator(pyre_object::gc_roots::shadow_stack_get(obj_slot), w_iter) {
-        Ok(w_iter) => Ok(Some(w_iter)),
-        Err(err) => Err(err),
-    }
-}
-
 /// `listobject.py W_ListObject.descr_iter`.
 ///
 /// # Safety
@@ -21467,447 +21433,71 @@ pub(crate) unsafe fn generic_alias_descr_iter(w_self: PyObjectRef) -> PyObjectRe
 }
 
 /// `iter(obj)` — PyPy: space.iter(w_obj)
-/// Calls __iter__ on the object if available.
-pub fn iter(obj: PyObjectRef) -> PyResult {
+pub fn iter(mut w_obj: PyObjectRef) -> PyResult {
+    // `descroperation.py iter` under `use_special_method_shortcut('__iter__', ...)`:
+    // `call_shortcut` is `getattr(self, 'shortcut___iter__')(space)`, a slot of
+    // the class table. A user subclass without its own class table shares the
+    // builtin's, so `user_overridden_class` selects the `shortcut_fallback`
+    // that `_get_unique_interplevel_subclass` installs.
+    unsafe {
+        if user_overridden_class(w_obj) {
+            return shortcut_fallback_iter(w_obj);
+        }
+        let shortcuts = crate::typedef::shortcuts_of(w_obj);
+        if shortcuts.is_null() {
+            return shortcut_fallback_iter(w_obj);
+        }
+        pyre_object::with_roots!(w_obj => ((*shortcuts).shortcut_iter)(w_obj))
+    }
+}
+
+/// `descroperation.py iter`: lookup `__iter__` on the type; missing falls
+/// through to `__getitem__` sequence iteration when `flag_map_or_seq != 'M'`;
+/// a None `__iter__` is TypeError; else `get_and_call_function` then
+/// `iter_check_is_iterator`. `@dont_inline` (`typedef.py shortcut_fallback`).
+#[majit_macros::dont_inline]
+pub(crate) unsafe fn shortcut_fallback_iter(mut obj: PyObjectRef) -> PyResult {
     if obj.is_null() {
         return Err(PyError::type_error("'NoneType' object is not iterable"));
     }
-    // `pypy/objspace/std/dictproxyobject.py descr_iter` →
-    // `space.iter(self.w_mapping)`.
-    let obj = unsafe {
-        if pyre_object::is_dict_proxy(obj) {
-            pyre_object::w_dict_proxy_get_mapping(obj)
-        } else {
-            obj
-        }
-    };
-    // Every builtin arm below asks `builtin_iter_override` whether a heap
-    // subtype replaced `__iter__` before it builds its cursor, and that lookup
-    // allocates — the override arm runs Python outright. The receiver reaches
-    // this frame as a plain argument, so nothing here roots it: a caller that
-    // popped it off its value stack first leaves the collection with no
-    // reference at all, and the cursor is then built over reclaimed memory.
-    // Publish it once for the whole call and read it back where a movable
-    // kind is consumed after that lookup.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let obj = pyre_object::gc_roots::pin_root(obj);
-    // `pypy/objspace/std/dictmultiobject.py`
-    // `W_BaseDictMultiIterObject` line-by-line port — pyre's
-    // `W_BaseDictMultiIterObject`
-    // captures the source dict + the version counter seen at iter()
-    // time, then on each `next()` step compares against `w_dict.version`
-    // and raises `RuntimeError("dictionary changed size during
-    // iteration")` if the dict was mutated mid-iteration.
+    // `DescrOperation.iter`: `w_obj` is a livevar across `space.lookup`
+    // (`__iter__` / `__getitem__`) and `get_and_call_function`.
+    // `lookup_in_type_where` can collect (`compute_mro`, intern, method-cache
+    // fill). The caller's pin of the iterable does not reload this by-value
+    // copy; `push_roots` / `pop_roots` keep the word on the shadow stack.
     unsafe {
-        if pyre_object::dictmultiobject::is_dict_view(obj) {
-            return Ok(dict_view_descr_iter(obj));
-        }
-        // `dict_keyiterator` / `dict_valueiterator` / `dict_itemiterator`
-        // — `__iter__` returns self per `dictmultiobject.py:1716-1717
-        // `W_BaseDictMultiIterObject.descr_iter`.
-        if pyre_object::dictmultiobject::is_dict_view_iterator(obj) {
-            return Ok(obj);
-        }
-    }
-    unsafe {
-        // Builtin iterables.  An exact list/tuple uses the direct storage
-        // iterator; a subclass may override `__iter__`, in which case the
-        // override is dispatched.  The inherited base `list/tuple.__iter__`
-        // (which itself calls back into `iter()`) is collapsed to the
-        // storage iterator to avoid an infinite recursion.
-        if is_list(obj) {
-            if let Some(w_iter) = builtin_iter_override(obj, &pyre_object::LIST_TYPE)? {
-                return Ok(w_iter);
-            }
-            return Ok(list_descr_iter(pyre_object::gc_roots::shadow_stack_get(
-                obj_slot,
-            )));
-        }
-        if is_tuple(obj) {
-            if let Some(w_iter) = builtin_iter_override(obj, &pyre_object::TUPLE_TYPE)? {
-                return Ok(w_iter);
-            }
-            return Ok(tuple_descr_iter(pyre_object::gc_roots::shadow_stack_get(
-                obj_slot,
-            )));
-        }
-        if pyre_object::is_generic_alias(obj) {
-            return Ok(generic_alias_descr_iter(obj));
-        }
-        if is_str(obj) {
-            if let Some(w_iter) = builtin_iter_override(obj, &pyre_object::STR_TYPE)? {
-                return Ok(w_iter);
-            }
-            let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            return Ok(unicode_descr_iter(obj));
-        }
-        if pyre_object::bytesobject::is_bytes_like(obj) {
-            let base = if pyre_object::bytearrayobject::is_bytearray(obj) {
-                &pyre_object::bytearrayobject::BYTEARRAY_TYPE
-            } else {
-                &pyre_object::bytesobject::BYTES_TYPE
-            };
-            if let Some(w_iter) = builtin_iter_override(obj, base)? {
-                return Ok(w_iter);
-            }
-            let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            if pyre_object::bytearrayobject::is_bytearray(obj) {
-                return Ok(bytearray_descr_iter(obj));
-            }
-            return Ok(bytes_descr_iter(obj));
-        }
-        // dict → iterate over keys (`pypy/objspace/std/dictmultiobject.py
-        // W_DictMultiObject.descr_iter` → `W_DictMultiIterKeysObject`).
-        // For W_ModuleDictObject this dispatches through
-        // `ModuleDictStrategy.getiterkeys` (`celldict.py`);
-        // pyre's W_BaseDictMultiIterObject captures `startlen` at iter()
-        // time and raises `RuntimeError("dictionary changed size
-        // during iteration")` mid-iteration — matches PyPy's
-        // `_check_modified` (`dictmultiobject.py+`) without the
-        // snapshot list materialisation.
-        if is_any_dict(obj) {
-            // `space.iter(w_mapping)` must honor a dict subclass's own
-            // `__iter__` before taking the concrete W_DictMultiObject fast
-            // path. This is load-bearing for `mappingproxy(OrderedDict)` in
-            // `inspect.Signature`: treating the subclass as an exact raw dict
-            // bypasses its iterator and casts the wrong layout.
-            let base = if pyre_object::is_frozendict(obj) {
-                &pyre_object::FROZENDICT_TYPE
-            } else {
-                &pyre_object::DICT_TYPE
-            };
-            if let Some(w_iter) = builtin_iter_override(obj, base)? {
-                return Ok(w_iter);
-            }
-            // The cursor stores this dict and outlives the frame, so the read
-            // has to name the copy the lookup above may have left behind.
-            return Ok(dict_descr_iter(pyre_object::gc_roots::shadow_stack_get(
-                obj_slot,
-            )));
-        }
-        // set / frozenset → a live W_SetIterObject over the source storage.
-        // setobject.py descr_iter / :1567 W_SetIterObject.
-        if pyre_object::is_set_or_frozenset(obj) {
-            let base = if pyre_object::setobject::is_frozenset(obj) {
-                &pyre_object::setobject::FROZENSET_TYPE
-            } else {
-                &pyre_object::setobject::SET_TYPE
-            };
-            if let Some(w_iter) = builtin_iter_override(obj, base)? {
-                return Ok(w_iter);
-            }
-            return Ok(set_descr_iter(pyre_object::gc_roots::shadow_stack_get(
-                obj_slot,
-            )));
-        }
-        if pyre_object::is_set_iterator(obj) {
-            return Ok(obj);
-        }
-        // `interp_deque.py W_Deque.iter`; a heap subtype may replace
-        // `__iter__`.
-        if crate::module::_collections::is_deque(obj) {
-            if let Some(w_iter) =
-                builtin_iter_override(obj, &crate::module::_collections::DEQUE_TYPE)?
-            {
-                return Ok(w_iter);
-            }
-            return Ok(crate::module::_collections::deque_descr_iter(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            ));
-        }
-        // `W_DequeIter.iter` / `W_DequeRevIter.iter` — `return self`.
-        if crate::module::_collections::is_deque_iter(obj)
-            || crate::module::_collections::is_deque_rev_iter(obj)
-        {
-            return Ok(obj);
-        }
-        // `range` sequence → a `rangeiterator` (machine-int, JIT) when the
-        // bounds fit a word, else a `longrange_iterator`.
-        // `W_Range` is nursery (`malloc_typed_managed`); reload the receiver
-        // the list/tuple arms do (`framework.py` `pop_roots`).
-        if pyre_object::is_w_range(obj) {
-            return Ok(pyre_object::w_range_iter(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            ));
-        }
-        // `functional.py W_AbstractRangeIterator.descr_iter` — `return self`.
-        if is_range_iter(obj) || pyre_object::is_long_range_iter(obj) {
-            return Ok(pyre_object::functional::w_range_iterator_iter(obj));
-        }
-        // `generator.py GeneratorIterator.descr__iter` — `return self`.
-        if pyre_object::generator::is_generator(obj) {
-            return Ok(pyre_object::generator::w_generator_iter(obj));
-        }
-        // `iterobject.py W_AbstractSeqIterObject.descr_iter` — `return self`.
-        if is_seq_iter(obj) || pyre_object::is_list_iter(obj) || pyre_object::is_tuple_iter(obj) {
-            return Ok(pyre_object::w_seqiter_iter(obj));
-        }
-        // `iterobject.py W_ReverseSeqIterObject.descr_iter` — `return self`.
-        if pyre_object::is_list_reverse_iter(obj) {
-            return Ok(pyre_object::w_reverseseqiter_iter(obj));
-        }
-        // W_ISlice.iter_w returns self, but a heap subtype can replace
-        // `__iter__`; dispatch that override before taking the native fast
-        // path, as space.iter does for every W_Root TypeDef.
-        if pyre_object::interp_itertools::is_islice(obj) {
-            if let Some(w_iter) =
-                builtin_iter_override(obj, &pyre_object::interp_itertools::ISLICE_TYPE)?
-            {
-                return Ok(w_iter);
-            }
-            return Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        }
-        // CPython 3.14 batched is likewise self-iterating while permitting a
-        // heap subtype to replace `__iter__`.
-        if pyre_object::interp_itertools::is_batched(obj) {
-            if let Some(w_iter) =
-                builtin_iter_override(obj, &pyre_object::interp_itertools::BATCHED_TYPE)?
-            {
-                return Ok(w_iter);
-            }
-            return Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        }
-        // PyPy W_Product.iter_w returns self, with normal heap-subtype
-        // override dispatch.
-        if pyre_object::interp_itertools::is_product(obj) {
-            if let Some(w_iter) =
-                builtin_iter_override(obj, &pyre_object::interp_itertools::PRODUCT_TYPE)?
-            {
-                return Ok(w_iter);
-            }
-            return Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        }
-        if pyre_object::interp_itertools::is_combinations(obj) {
-            if let Some(w_iter) =
-                builtin_iter_override(obj, &pyre_object::interp_itertools::COMBINATIONS_TYPE)?
-            {
-                return Ok(w_iter);
-            }
-            return Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        }
-        if pyre_object::interp_itertools::is_combinations_with_replacement(obj) {
-            let exact =
-                get_instantiate(&pyre_object::interp_itertools::COMBINATIONS_WITH_REPLACEMENT_TYPE);
-            let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            let w_class = instance_getclass(obj);
-            if !std::ptr::eq(w_class, exact)
-                && let Some((src, method)) = lookup_where_with_method_cache(w_class, "__iter__")
-                && !std::ptr::eq(src, exact)
-            {
-                let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-                if is_none(method) {
-                    return Err(not_iterable_type_error(obj));
-                }
-                let w_iter = crate::call::call_function_impl_result(method, &[obj])?;
-                return iter_check_is_iterator(
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    w_iter,
-                );
-            }
-            return Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        }
-        if pyre_object::interp_itertools::is_permutations(obj) {
-            if let Some(w_iter) =
-                builtin_iter_override(obj, &pyre_object::interp_itertools::PERMUTATIONS_TYPE)?
-            {
-                return Ok(w_iter);
-            }
-            return Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        }
-        if pyre_object::interp_itertools::is_groupby(obj) {
-            if let Some(w_iter) =
-                builtin_iter_override(obj, &pyre_object::interp_itertools::GROUPBY_TYPE)?
-            {
-                return Ok(w_iter);
-            }
-            return Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        }
-        // itertools native iterators — iter_w returns self.
-        // PyPy: W_Count.iter_w / W_Repeat.iter_w / W_TakeWhile.iter_w /
-        // W_DropWhile.iter_w / W_Filter.iter_w / W_Pairwise.iter_w
-        if pyre_object::interp_itertools::is_count(obj)
-            || pyre_object::interp_itertools::is_repeat(obj)
-            || pyre_object::interp_itertools::is_takewhile(obj)
-            || pyre_object::interp_itertools::is_dropwhile(obj)
-            || pyre_object::interp_itertools::is_filterfalse(obj)
-            || pyre_object::interp_itertools::is_compress(obj)
-            || pyre_object::interp_itertools::is_starmap(obj)
-            || pyre_object::interp_itertools::is_pairwise(obj)
-            || pyre_object::interp_itertools::is_cycle(obj)
-            || pyre_object::interp_itertools::is_chain(obj)
-            || pyre_object::interp_itertools::is_groupby_iterator(obj)
-            || pyre_object::interp_itertools::is_tee_iterable(obj)
-        {
-            return Ok(obj);
-        }
-        // `pypy/module/__builtin__/functional.py descr___iter__
-        // W_Enumerate.descr___iter__` — `return self`.
-        if pyre_object::functional::is_enumerate(obj) {
-            return Ok(obj);
-        }
-        // `pypy/module/__builtin__/functional.py descr___iter__
-        // W_ReversedIterator.descr___iter__` — `return self`.
-        if pyre_object::functional::is_reversed(obj) {
-            return Ok(obj);
-        }
-        // `pypy/module/__builtin__/functional.py W_Filter.iter_w` —
-        // `return self`.
-        if pyre_object::functional::is_filter(obj) {
-            return Ok(pyre_object::functional::w_filter_iter(obj));
-        }
-        // `functional.py W_Map.iter_w` — `return self`.
-        if pyre_object::functional::is_map(obj) {
-            return Ok(pyre_object::functional::w_map_iter(obj));
-        }
-        // `functional.py W_Zip.iter_w` — `return self`.
-        if pyre_object::functional::is_zip(obj) {
-            return Ok(pyre_object::functional::w_zip_iter(obj));
-        }
-        // `pypy/module/_sre/interp_sre.py W_SRE_Scanner.iter_w` —
-        // `return self` (the finditer/scanner iterator).
-        if pyre_object::interp_sre::is_sre_scanner(obj) {
-            return Ok(obj);
-        }
-        // `interp_struct.py W_UnpackIter.descr_iter` — `return self`.
-        if crate::module::r#struct::is_unpack_iter(obj) {
-            return Ok(obj);
-        }
-        // `iter(callable, sentinel)` product — its own iterator.
-        if pyre_object::operation::is_callable_iterator(obj) {
-            return Ok(obj);
-        }
-        // `array.array` — `interp_array.py W_ArrayBase.descr_iter` returns
-        // `space.newseqiter(self)` (a fresh index cursor, not self).
-        // A heap subtype may replace `__iter__`; dispatch that first
-        // (`descroperation.py iter` / `builtin_iter_override`).
-        if pyre_object::interp_array::is_array(obj) {
-            if let Some(w_iter) =
-                builtin_iter_override(obj, &pyre_object::interp_array::ARRAY_TYPE)?
-            {
-                return Ok(w_iter);
-            }
-            let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            let len = pyre_object::interp_array::w_array_len(obj);
-            return Ok(pyre_object::w_array_iter_new(obj, len));
-        }
-        if pyre_object::memoryview::is_w_memoryview(obj) {
-            return memoryview_descr_iter(obj);
-        }
-        // pypy/objspace/descroperation.py `def iter(space, w_obj)`
-        // — `space.lookup(w_obj, '__iter__')` is type-MRO-only; PyPy never
-        // consults the instance dict for special-method lookup (CPython
-        // issue 5985 / typeobject `__iter__` slot resolution).  Earlier
-        // pyre revisions also walked `getdict(obj)` and a per-object side
-        // table, which surfaced per-instance `__iter__` writes (e.g.
-        // `obj.__iter__ = method`); those paths are non-orthodox in
-        // both CPython and PyPy and have been removed.
-        if is_instance(obj) {
-            let w_type = instance_getclass(obj);
+        let _iter_roots = pyre_object::gc_roots::push_roots();
+        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(obj);
+        obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+        let w_type = crate::typedef::r#type(obj).map_or(pyre_object::PY_NULL, |p| p.as_ptr());
+        if !w_type.is_null() {
             if let Some(method) = lookup_in_type_where(w_type, "__iter__") {
-                // descroperation.py:339-341 — explicit `__iter__ = None`
-                // marks the type as non-iterable even though the lookup
-                // succeeds.
+                obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
                 if is_none(method) {
                     return Err(not_iterable_type_error(obj));
                 }
+                let w_type =
+                    crate::typedef::r#type(obj).map_or(pyre_object::PY_NULL, |p| p.as_ptr());
                 let w_iter = get_and_call_function(method, obj, w_type, &[])?;
                 return iter_check_is_iterator(
                     pyre_object::gc_roots::shadow_stack_get(obj_slot),
                     w_iter,
                 );
             }
-            // descroperation.py:333-334 — `__getitem__` fallback only when
-            // `space.type(w_obj).flag_map_or_seq != 'M'`.  Mapping types
-            // without `__iter__` are reported as non-iterable.  Read off
-            // the user `W_TypeObject` (typeobject.py) so heap-type
-            // dict/list/tuple subclasses inherit the marker — see
-            // `is_iterable` (this file) for the same pattern.
-            let w_user_type =
-                crate::typedef::r#type(obj).map_or(std::ptr::null_mut(), |p| p.as_ptr());
-            let is_mapping =
-                pyre_object::typeobject::w_type_get_flag_map_or_seq(w_user_type) == b'M';
-            // descroperation.py:333-334 — `space.lookup(w_obj, '__getitem__')`
-            // is a type-MRO lookup; special-method resolution never consults
-            // the instance dict, so an `obj.__getitem__ = f` instance attribute
-            // does not enable sequence iteration.
-            if !is_mapping && lookup_in_type_where(w_type, "__getitem__").is_some() {
-                // descroperation.py — `space.newseqiter(w_obj)` wraps the
-                // live object in an index cursor (iterobject.py
-                // W_SeqIterObject) that fetches each item lazily through
-                // `space.getitem` in `next` and ends on IndexError.  The
-                // sequence is not materialised and `__len__` does not bound
-                // the walk: the cursor advances until `__getitem__` raises
-                // IndexError, so an unbounded `__getitem__` iterates forever
-                // exactly as the builtin sequence iterator does.
+            obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+            let w_type = crate::typedef::r#type(obj).map_or(pyre_object::PY_NULL, |p| p.as_ptr());
+            if !w_type.is_null()
+                && pyre_object::typeobject::w_type_get_flag_map_or_seq(w_type) != b'M'
+                && lookup_in_type_where(w_type, "__getitem__").is_some()
+            {
+                obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
                 return Ok(pyre_object::w_seq_iter_new(obj, 0));
             }
         }
-        // Type object: check metaclass __iter__ (NOT the type's own MRO)
-        // PyPy/CPython: iter(X) calls type(X).__iter__(X), not X.__iter__
-        // For type objects, type(X) is the metaclass.
-        if is_type(obj) {
-            // `W_Root.getclass` / `ObjSpace.type` — metaclass is type(C)
-            // (`BaseUserClassMapdict.getclass`).
-            let w_metaclass = {
-                let w_class = crate::objspace::std::mapdict::instance_getclass(obj);
-                let w_type_type = crate::typedef::w_type();
-                if !w_class.is_null() && !std::ptr::eq(w_class, w_type_type) {
-                    Some(w_class)
-                } else {
-                    None
-                }
-            };
-            if let Some(w_metaclass) = w_metaclass
-                && let Some(method) = lookup_in_type_where(w_metaclass, "__iter__")
-            {
-                let w_iter = crate::call::call_function_impl_result(method, &[obj])?;
-                return iter_check_is_iterator(
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    w_iter,
-                );
-            }
-            // Fallback: check type type's MRO
-            if let Some(w_type_type) = crate::typedef::gettypefor(&pyre_object::pyobject::TYPE_TYPE)
-                && let Some(method) = lookup_in_type_where(w_type_type.as_ptr(), "__iter__")
-            {
-                let w_iter = crate::call::call_function_impl_result(method, &[obj])?;
-                return iter_check_is_iterator(
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    w_iter,
-                );
-            }
-        }
-        // descroperation.py `def iter` — a typed-payload builtin
-        // (e.g. `deque`) whose typedef registers `__iter__` is not an
-        // `INSTANCE_TYPE` layout, so the `is_instance` fast path above skips
-        // it.  Mirror the generic MRO dunder dispatch `getitem_slot` uses:
-        // resolve the user type, dispatch `__iter__`, else fall back to
-        // `__getitem__` sequence iteration for a non-mapping type.  Gated on
-        // `!is_instance` so the instance path above is untouched.
-        if !is_instance(obj)
-            && let Some(w_type) = crate::typedef::r#type(obj)
-        {
-            if let Some(method) = lookup_in_type_where(w_type.as_ptr(), "__iter__") {
-                if is_none(method) {
-                    return Err(not_iterable_type_error(obj));
-                }
-                let w_iter = crate::call::call_function_impl_result(method, &[obj])?;
-                return iter_check_is_iterator(
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    w_iter,
-                );
-            }
-            let is_mapping =
-                pyre_object::typeobject::w_type_get_flag_map_or_seq(w_type.as_ptr()) == b'M';
-            if !is_mapping && lookup_in_type_where(w_type.as_ptr(), "__getitem__").is_some() {
-                return Ok(pyre_object::w_seq_iter_new(obj, 0));
-            }
-        }
+        obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     }
-    Err(not_iterable_type_error(unsafe {
-        pyre_object::gc_roots::shadow_stack_get(obj_slot)
-    }))
+    Err(not_iterable_type_error(obj))
 }
 
 /// PyPy `W_GroupBy._skip_to_next_iteration_group` /
@@ -25393,7 +24983,7 @@ pub fn next(mut w_obj: PyObjectRef) -> PyResult {
 /// TypeError "'%T' object is not an iterator"; else `get_and_call_function`.
 /// `@dont_inline` (`typedef.py shortcut_fallback`).
 #[majit_macros::dont_inline]
-fn shortcut_fallback_next(mut obj: PyObjectRef) -> PyResult {
+pub(crate) unsafe fn shortcut_fallback_next(mut obj: PyObjectRef) -> PyResult {
     // `DescrOperation.next`: `w_obj` is a livevar across `space.lookup`
     // (`__next__`) and `get_and_call_function`. `lookup_in_type_where`
     // can collect (`compute_mro`, intern, method-cache fill). The

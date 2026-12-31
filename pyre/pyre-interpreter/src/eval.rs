@@ -8717,8 +8717,8 @@ ok = got == ["a", "\u00e9", "\udc80"]
         }
     }
 
-    // `descroperation.py iter` / `builtin_iter_override`: a heap subtype
-    // that replaces `__iter__` is dispatched by GET_ITER.
+    // `descroperation.py iter` under `use_special_method_shortcut('__iter__')`:
+    // a heap subtype that replaces `__iter__` is dispatched by GET_ITER.
     #[test]
     fn test_get_iter_honours_subclass_iter_override() {
         let source = r#"
