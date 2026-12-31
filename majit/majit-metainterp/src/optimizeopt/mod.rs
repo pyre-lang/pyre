@@ -3194,8 +3194,8 @@ impl OptContext {
         let result = Operand::from_bound_op(&lengthop);
         // `vstring.py` `StrPtrInfo.getstrlen`: attach `lenbound` and cache
         // `lgtop` before `optstring.emit_extra(lengthop)`.
-        if let Some(bound) = self.get_str_lenbound(&resolved_box) {
-            self.setintbound(&result, &bound);
+        if let Some(bound_rc) = self.get_str_lenbound_rc(&resolved_box) {
+            self.setintbound_rc(&result, bound_rc);
         }
         self.set_str_lgtop(&resolved_box, result.clone());
         self.emit_for_force_rc_with(optimizer, lengthop);
@@ -3224,27 +3224,37 @@ impl OptContext {
                 if let Some(lgtop) = sinfo.lgtop.clone() {
                     return Some(lgtop);
                 }
-                // `vstring.py`: constant or structurally-known length.
-                if let Some(len) = info.get_known_str_length(self, mode) {
-                    let len_box = Operand::const_in(majit_ir::Const::Int(len), &self.arena);
-                    self.set_str_lgtop(&resolved_box, len_box.clone());
-                    return Some(len_box);
+                match &sinfo.variant {
+                    // `vstring.py` `VStringPlainInfo.getstrlen`
+                    crate::optimizeopt::info::VStringVariant::Plain(p) => {
+                        let len_box = Operand::const_in(
+                            majit_ir::Const::Int(p._chars.len() as i64),
+                            &self.arena,
+                        );
+                        self.set_str_lgtop(&resolved_box, len_box.clone());
+                        Some(len_box)
+                    }
+                    // `vstring.py` `VStringSliceInfo.getstrlen`
+                    crate::optimizeopt::info::VStringVariant::Slice(s) => Some(s.lgtop.clone()),
+                    // `vstring.py` `VStringConcatInfo.getstrlen`: recursive
+                    // child lookup (populates child `lgtop` caches) + `_int_add`.
+                    crate::optimizeopt::info::VStringVariant::Concat(c) => {
+                        let vleft = c.vleft.clone();
+                        let vright = c.vright.clone();
+                        let left_len = self.getstrlen_for_with(optimizer, &vleft, &vleft, mode)?;
+                        let right_len =
+                            self.getstrlen_for_with(optimizer, &vright, &vright, mode)?;
+                        let result = crate::optimizeopt::vstring::_int_add_with(
+                            optimizer, &left_len, &right_len, self,
+                        );
+                        self.set_str_lgtop(&resolved_box, result.clone());
+                        Some(result)
+                    }
+                    // `vstring.py` `StrPtrInfo.getstrlen`: emit `STRLEN`/`UNICODELEN`.
+                    crate::optimizeopt::info::VStringVariant::Ptr => {
+                        Some(self.emit_strlen_for_box_with(optimizer, &resolved_box, op, mode))
+                    }
                 }
-                // `vstring.py` `VStringConcatInfo.getstrlen`: recursive
-                // child lookup + `_int_add`.
-                if let crate::optimizeopt::info::VStringVariant::Concat(c) = &sinfo.variant {
-                    let vleft = c.vleft.clone();
-                    let vright = c.vright.clone();
-                    let left_len = self.getstrlen_for_with(optimizer, &vleft, &vleft, mode)?;
-                    let right_len = self.getstrlen_for_with(optimizer, &vright, &vright, mode)?;
-                    let result = crate::optimizeopt::vstring::_int_add_with(
-                        optimizer, &left_len, &right_len, self,
-                    );
-                    self.set_str_lgtop(&resolved_box, result.clone());
-                    return Some(result);
-                }
-                // `vstring.py` `StrPtrInfo.getstrlen`: emit `STRLEN`/`UNICODELEN`.
-                Some(self.emit_strlen_for_box_with(optimizer, &resolved_box, op, mode))
             }
             // `info.py` `ConstPtrInfo.getstrlen`: `None` for null / non-string constants.
             PtrInfo::Constant(_) => info
@@ -3287,7 +3297,7 @@ impl OptContext {
     /// ```
     /// Const inputs short-circuit (RPython getlenbound is called on a
     /// StrPtrInfo instance, never on a Const).
-    fn get_str_lenbound(&self, op: &Operand) -> Option<crate::optimizeopt::intutils::IntBound> {
+    fn get_str_lenbound_rc(&self, op: &Operand) -> Option<majit_ir::intbound::IntBoundRc> {
         // optimizer.py-style chain walk; mirror PyPy `getptrinfo(op)` shape
         // by reading the chain terminal via Operand::get_box_replacement.
         let resolved = op.get_box_replacement(false);
@@ -3296,15 +3306,7 @@ impl OptContext {
         }
         self.with_ptr_info_mut(&resolved, |info| {
             if let PtrInfo::Str(si) = info {
-                // vstring.py:65-70
-                if si.lenbound.is_none() {
-                    si.lenbound = Some(if si.length == -1 {
-                        crate::optimizeopt::intutils::IntBound::nonnegative()
-                    } else {
-                        crate::optimizeopt::intutils::IntBound::from_constant(si.length as i64)
-                    });
-                }
-                si.lenbound.clone()
+                Some(si.getlenbound_rc(&self.arena))
             } else {
                 None
             }
@@ -4558,24 +4560,30 @@ impl OptContext {
             );
         }
 
-        // unroll.py:85-89: StrPtrInfo — clone lenbound
+        // unroll.py: `StrPtrInfo` — deep-clone `lenbound` into a fresh cell
+        // so peeled-loop refinements never mutate the preamble's `lenbound`.
         if let PtrInfo::Str(sinfo) = preamble_info {
-            let mut new_info = crate::optimizeopt::info::StrPtrInfo {
-                lenbound: sinfo.lenbound.clone(),
+            let cloned_bound = sinfo
+                .lenbound
+                .as_ref()
+                .map(|rc| rc.borrow().clone())
+                .unwrap_or_else(crate::optimizeopt::intutils::IntBound::nonnegative);
+            let new_info = crate::optimizeopt::info::StrPtrInfo {
+                lenbound: Some(majit_ir::intbound::IntBoundRc::new_in(
+                    &self.arena,
+                    cloned_bound,
+                )),
                 lgtop: None,
                 mode: sinfo.mode,
                 length: -1,
                 _is_virtual: false,
-                // unroll.py:86: StrPtrInfo(preamble_info.mode) — always
+                // unroll.py: StrPtrInfo(preamble_info.mode) — always
                 // rebuild a plain non-virtual StrPtrInfo; never carry
                 // the previous iteration's virtual variant across.
                 variant: crate::optimizeopt::info::VStringVariant::Ptr,
                 last_guard_pos: -1,
                 avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
             };
-            if new_info.lenbound.is_none() {
-                new_info.lenbound = Some(crate::optimizeopt::intutils::IntBound::nonnegative());
-            }
             self.set_ptr_info(&op_box, PtrInfo::Str(new_info));
         }
 
@@ -5620,6 +5628,32 @@ impl OptContext {
             terminal
                 .operand
                 .set_forwarded_info(OpInfo::int_bound_in(bound.clone(), &self.arena));
+        }
+    }
+
+    /// optimizer.py: `setintbound(op, bound)` preserving the shared
+    /// [`majit_ir::intbound::IntBoundRc`] cell identity (matching RPython
+    /// `lengthop.set_forwarded(self.getlenbound(mode))`).
+    pub fn setintbound_rc(&self, op: &Operand, bound: majit_ir::intbound::IntBoundRc) {
+        use crate::optimizeopt::info::OpInfo;
+        assert!(
+            matches!(op.type_(), majit_ir::Type::Int | majit_ir::Type::Void),
+            "setintbound: expected 'i'-typed operand, got {:?}",
+            op.type_()
+        );
+        let terminal = op.resolve_with_forwarded(false);
+        if terminal.operand.is_constant() {
+            return;
+        }
+        if let Some(cur_rc) = terminal.operand.int_bound_handle() {
+            if !majit_ir::intbound::IntBoundRc::ptr_eq(&cur_rc, &bound) {
+                let other = bound.borrow();
+                let _ = cur_rc.borrow_mut().intersect(&other);
+            }
+            return;
+        }
+        if terminal.is_fwd_none() {
+            terminal.operand.set_forwarded_info(OpInfo::IntBound(bound));
         }
     }
 

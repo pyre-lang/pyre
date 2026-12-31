@@ -251,6 +251,34 @@ impl EnsuredPtrInfo {
         }
     }
 
+    /// Shared-handle variant of [`Self::getlenbound`] for `StrPtrInfo`
+    /// (`vstring.py` `StrPtrInfo.getstrlen` / `intbounds.py`
+    /// `postprocess_STRLEN` / `postprocess_UNICODELEN`).
+    ///
+    /// Returns the live `StrPtrInfo.lenbound` cell when the target is a
+    /// `StrPtrInfo`, so refinements to the `STRLEN`/`UNICODELEN` result box
+    /// mutate `StrPtrInfo.lenbound` in place. Other variants wrap the cloned
+    /// `IntBound` in a fresh arena cell.
+    pub fn getlenbound_rc(
+        &mut self,
+        mode: Option<u8>,
+        arena: &majit_ir::compile_arena::CompileArena,
+    ) -> Option<majit_ir::intbound::IntBoundRc> {
+        match self {
+            EnsuredPtrInfo::Forwarded(o) => o
+                .with_ptr_info_mut(|p| match p {
+                    PtrInfo::Str(sinfo) => Some(sinfo.getlenbound_rc(arena)),
+                    _ => p
+                        .getlenbound(mode)
+                        .map(|b| majit_ir::intbound::IntBoundRc::new_in(arena, b)),
+                })
+                .flatten(),
+            EnsuredPtrInfo::Constant { .. } => self
+                .getlenbound(mode)
+                .map(|b| majit_ir::intbound::IntBoundRc::new_in(arena, b)),
+        }
+    }
+
     /// Mutable access to the underlying `PtrInfo`. Returns `None` for the
     /// `Constant` variant — PyPy's `ConstPtrInfo.setfield/setitem` route
     /// through `optheap.const_infos`, not through the constant box's own
@@ -919,24 +947,27 @@ impl PtrInfoExt for PtrInfo {
                 );
                 ctx.arena.adopt_op(&rc);
                 short.push(rc);
-                if let Some(ref bound) = sinfo.lenbound
-                    && bound.lower >= 1
-                {
-                    let lenop_code = if sinfo.mode == 0 {
-                        OpCode::Strlen
-                    } else {
-                        OpCode::Unicodelen
-                    };
-                    // StrPtrInfo.make_guards `lenop = ResOperation(STRLEN,
-                    // [op])` is the box of `bound.make_guards(lenop, ...)`,
-                    // which chains INT_GE/INT_LE/INT_AND →
-                    // GUARD_TRUE/GUARD_VALUE pairs against it.
-                    let lenop =
-                        OpRc::new_in(&ctx.arena, Op::new(lenop_code, std::slice::from_ref(&op_b)));
-                    ctx.arena.adopt_op(&lenop);
-                    lenop.pos().set(ctx.alloc_op_position_typed(Type::Int));
-                    short.push(lenop.clone());
-                    bound.make_guards(&Operand::from_bound_op(&lenop), short, ctx);
+                if let Some(ref bound_rc) = sinfo.lenbound {
+                    let bound = bound_rc.borrow().clone();
+                    if bound.lower >= 1 {
+                        let lenop_code = if sinfo.mode == 0 {
+                            OpCode::Strlen
+                        } else {
+                            OpCode::Unicodelen
+                        };
+                        // StrPtrInfo.make_guards `lenop = ResOperation(STRLEN,
+                        // [op])` is the box of `bound.make_guards(lenop, ...)`,
+                        // which chains INT_GE/INT_LE/INT_AND →
+                        // GUARD_TRUE/GUARD_VALUE pairs against it.
+                        let lenop = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(lenop_code, std::slice::from_ref(&op_b)),
+                        );
+                        ctx.arena.adopt_op(&lenop);
+                        lenop.pos().set(ctx.alloc_op_position_typed(Type::Int));
+                        short.push(lenop.clone());
+                        bound.make_guards(&Operand::from_bound_op(&lenop), short, ctx);
+                    }
                 }
             }
             // Virtuals/Virtualizable: no guards needed in short preamble
@@ -988,7 +1019,28 @@ impl PtrInfoExt for PtrInfo {
             PtrInfo::Constant(gcref) if !gcref.is_null() => ctx
                 .string_content_resolver
                 .as_deref()
-                .and_then(|resolver| resolver(*gcref, mode)),
+                .and_then(|resolver| resolver(*gcref, mode))
+                .or_else(|| match mode {
+                    crate::optimizeopt::vstring::mode_string => {
+                        ctx.cpu.protect_speculative_string(*gcref).ok()?;
+                        let len = usize::try_from(ctx.cpu.bh_strlen(*gcref)?).ok()?;
+                        let mut chars = Vec::with_capacity(len);
+                        for i in 0..len {
+                            chars.push(ctx.cpu.bh_strgetitem(*gcref, i as i64)?);
+                        }
+                        Some(chars)
+                    }
+                    crate::optimizeopt::vstring::mode_unicode => {
+                        ctx.cpu.protect_speculative_unicode(*gcref).ok()?;
+                        let len = usize::try_from(ctx.cpu.bh_unicodelen(*gcref)?).ok()?;
+                        let mut chars = Vec::with_capacity(len);
+                        for i in 0..len {
+                            chars.push(ctx.cpu.bh_unicodegetitem(*gcref, i as i64)?);
+                        }
+                        Some(chars)
+                    }
+                    _ => None,
+                }),
             PtrInfo::Constant(_) => None,
             _ => None,
         }
