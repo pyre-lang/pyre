@@ -377,10 +377,14 @@ impl OptRewrite {
             // rewrite.py:550-553: non-instance array pointer comparison.
             // If both are ArrayPtrInfo with known-different length bounds,
             // they cannot be the same object.
-            let lb0 = info0.clone().and_then(|mut i| i.getlenbound(None));
-            let lb1 = info1.clone().and_then(|mut i| i.getlenbound(None));
+            let lb0 = info0
+                .clone()
+                .and_then(|mut i| i.getlenbound(None, &ctx.arena));
+            let lb1 = info1
+                .clone()
+                .and_then(|mut i| i.getlenbound(None, &ctx.arena));
             if let (Some(lb0), Some(lb1)) = (lb0, lb1)
-                && lb0.known_ne(&lb1)
+                && lb0.borrow().known_ne(&lb1.borrow())
             {
                 let b = Operand::from_bound_op(op_rc);
                 ctx.make_constant_box(&b, Value::Int(expect_isnot as i64));

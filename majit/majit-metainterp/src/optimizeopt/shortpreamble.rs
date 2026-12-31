@@ -1792,22 +1792,23 @@ impl ProducedShortOp {
             }
         } else {
             let pop_for_array = pop.clone();
-            ctx.with_ensured_ptr_info_arg0(&source_getarrayitem_op, |mut array_info| {
-                if let Some(mut info) = array_info.as_mut()
-                    && let crate::optimizeopt::info::PtrInfo::Array(array_info) = &mut *info
-                {
-                    let _ = array_info.lenbound.make_gt_const(index);
-                    let idx = index as usize;
-                    if idx >= array_info.items.len() {
-                        array_info.items.resize(
-                            idx + 1,
-                            crate::optimizeopt::info::FieldEntry::Value(Operand::None),
-                        );
-                    }
-                    array_info.items[idx] =
-                        crate::optimizeopt::info::FieldEntry::preamble(pop_for_array);
+            let mut array_info = ctx.ensure_ptr_info_arg0(&source_getarrayitem_op);
+            if let Some(bound) = array_info.getlenbound(None, &ctx.arena) {
+                let _ = bound.borrow_mut().make_gt_const(index);
+            }
+            if let Some(mut info) = array_info.as_mut()
+                && let crate::optimizeopt::info::PtrInfo::Array(array_info) = &mut *info
+            {
+                let idx = index as usize;
+                if idx >= array_info.items.len() {
+                    array_info.items.resize(
+                        idx + 1,
+                        crate::optimizeopt::info::FieldEntry::Value(Operand::None),
+                    );
                 }
-            });
+                array_info.items[idx] =
+                    crate::optimizeopt::info::FieldEntry::preamble(pop_for_array);
+            }
         }
         // shortpreamble.py:80-85 preserves the same source/replay distinction
         // for GETARRAYITEM. PreambleOp bookkeeping joins the two at use time.
