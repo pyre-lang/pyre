@@ -176,6 +176,26 @@ pub struct PositionKey {
     pub(crate) block_ref: Option<std::rc::Weak<std::cell::RefCell<crate::flowspace::model::Block>>>,
 }
 
+impl PositionKey {
+    /// The graph of this position and the operations of its block up to and
+    /// including it. Stands for the source lines of `tool/error.py`
+    /// `gather_error`: a graph lowered from LLBC has no source.
+    pub(crate) fn source_lines(&self) -> Option<String> {
+        let (graph, block) = (self.graph()?, self.block()?);
+        let ops = block
+            .try_borrow()
+            .ok()?
+            .operations
+            .iter()
+            .take(self.op_index + 1)
+            .map(|op| format!("    {op}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let name = graph.try_borrow().ok()?.name.clone();
+        Some(format!("{name}:\n{ops}"))
+    }
+}
+
 impl PartialEq for PositionKey {
     fn eq(&self, other: &Self) -> bool {
         self.graph_id == other.graph_id
