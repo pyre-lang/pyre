@@ -9155,6 +9155,31 @@ mod tests {
             "rrr",
             "call_function_ex_arguments_w zip-splits mixed args by this ABI"
         );
+        let starstar = pathed_jitcode_cached("argument::combine_starstarargs_wrapped")
+            .expect("seeded argument::combine_starstarargs_wrapped");
+        assert_eq!(
+            starstar.calldescr().arg_classes.as_str(),
+            "rrrr",
+            "combine_starstarargs_wrapped zip-splits mixed args by this ABI"
+        );
+        let dispatcher = pathed_jitcode_cached("dictstrategy::DictStrategy::view_as_kwargs")
+            .expect("seeded dictstrategy::DictStrategy::view_as_kwargs");
+        assert!(
+            !dispatcher.calldescr().arg_classes.is_empty(),
+            "DictStrategy::view_as_kwargs redispatch must have an ABI"
+        );
+        let unicode =
+            pathed_jitcode_cached("dictmultiobject::w_dict_view_as_kwargs_unicode_strategy")
+                .or_else(|| {
+                    pathed_jitcode_cached(
+                        "dictmultiobject::w_dict_view_as_kwargs_unicode_strategy_look_inside_iff",
+                    )
+                })
+                .expect("seeded UnicodeDictStrategy.view_as_kwargs look_inside_iff body");
+        assert!(
+            !unicode.calldescr().arg_classes.is_empty(),
+            "unicode view_as_kwargs look_inside_iff must have an ABI"
+        );
     }
 
     /// Word-ABI `view_as_kwargs` tuple: MiniMark traces `__pos_0` / `__pos_1`
@@ -9278,5 +9303,158 @@ mod tests {
             assert_eq!((*names).as_slice(), &[ka, kb]);
             assert_eq!((*values).as_slice(), &[va, vb]);
         }
+    }
+
+    /// Adapter group and the `new` SizeDescr in a dict-strategy
+    /// `view_as_kwargs` jitcode share cache_key, size, and field offsets.
+    ///
+    /// ICT of `unicode_dict_class::VTABLE.method_view_as_kwargs` hits the
+    /// class wrapper / dispatcher (`news=[]`). The pair `newtuple` lives in
+    /// the orig body (`_orig_w_dict_view_as_kwargs_unicode_strategy`) and
+    /// the `look_inside_iff` trampoline (`w_dict_view_as_kwargs_unicode_strategy`).
+    #[test]
+    fn view_as_kwargs_jitcode_tuple_matches_adapter_group() {
+        use majit_ir::descr::{FieldDescr, SizeDescr};
+
+        let _test_gil = crate::TestGilGuard::acquire();
+        let group = pyre_object::lltype::view_as_kwargs_tuple_group();
+        let expected_key = group.size_descr.cache_key();
+        let expected_size = group.size_descr.size();
+        let expected_offs: Vec<(String, usize)> = group
+            .field_descrs
+            .iter()
+            .map(|field| (field.field_key().to_string(), field.offset()))
+            .collect();
+        let news_of = |code: &[u8]| -> Vec<(u64, usize, Vec<(String, usize)>)> {
+            let mut seen = Vec::new();
+            for op in decoded_ops(code) {
+                if !op.key.starts_with("new/d>r") {
+                    continue;
+                }
+                let Some(d_index) = decoded_op_descr_index(code, &op) else {
+                    continue;
+                };
+                let Some(descr) = descr_ref_at(d_index as usize) else {
+                    continue;
+                };
+                let Some(sd) = descr.as_size_descr() else {
+                    continue;
+                };
+                let fields: Vec<(String, usize)> = sd
+                    .all_fielddescrs()
+                    .iter()
+                    .map(|field| (field.field_key().to_string(), field.offset()))
+                    .collect();
+                seen.push((sd.cache_key(), sd.size(), fields));
+            }
+            seen
+        };
+        let slot =
+            pyre_object::dictmultiobject::unicode_dict_class::VTABLE.method_view_as_kwargs as usize;
+        let mut word_addr = None;
+        pyre_object::lltype::for_each_fnptr_field_function(|path, function| {
+            if path.ends_with("::unicode_dict_class::view_as_kwargs") {
+                word_addr = Some(function.addr);
+            }
+        });
+        let mut candidates: Vec<(&str, Option<usize>)> = vec![
+            (
+                "dictmultiobject::_orig_w_dict_view_as_kwargs_unicode_strategy",
+                compute_pathed_jitcode_index(
+                    "dictmultiobject::_orig_w_dict_view_as_kwargs_unicode_strategy",
+                ),
+            ),
+            (
+                "dictmultiobject::w_dict_view_as_kwargs_unicode_strategy",
+                compute_pathed_jitcode_index(
+                    "dictmultiobject::w_dict_view_as_kwargs_unicode_strategy",
+                ),
+            ),
+            (
+                "dictmultiobject::UnicodeDictStrategy::view_as_kwargs",
+                compute_pathed_jitcode_index(
+                    "dictmultiobject::UnicodeDictStrategy::view_as_kwargs",
+                ),
+            ),
+            (
+                "dictmultiobject::unicode_dict_class::view_as_kwargs",
+                compute_pathed_jitcode_index("dictmultiobject::unicode_dict_class::view_as_kwargs"),
+            ),
+            (
+                "dictstrategy::DictStrategy::view_as_kwargs",
+                compute_pathed_jitcode_index("dictstrategy::DictStrategy::view_as_kwargs"),
+            ),
+            (
+                "baseobjspace::view_as_kwargs",
+                compute_pathed_jitcode_index("baseobjspace::view_as_kwargs"),
+            ),
+            (
+                "argument::combine_starstarargs_wrapped",
+                compute_pathed_jitcode_index("argument::combine_starstarargs_wrapped"),
+            ),
+            ("ict-native", indirectcalltarget_index_for_address(slot)),
+            (
+                "ict-word",
+                word_addr.and_then(indirectcalltarget_index_for_address),
+            ),
+        ];
+        let mut seen_indices = std::collections::HashSet::new();
+        let mut dumps = Vec::new();
+        let mut matched = false;
+        for (label, index) in candidates.drain(..) {
+            let Some(index) = index else {
+                dumps.push(format!("{label}: missing"));
+                continue;
+            };
+            if !seen_indices.insert(index) {
+                dumps.push(format!("{label}#{index}: duplicate"));
+                continue;
+            }
+            let Some(jc) = get_jitcode_by_index(index) else {
+                dumps.push(format!("{label}#{index}: no jitcode"));
+                continue;
+            };
+            let news = news_of(&jc.code);
+            dumps.push(format!(
+                "{}#{} name={} news={:?}",
+                label, index, jc.name, news
+            ));
+            for (key, size, fields) in &news {
+                let is_pair = *size == expected_size
+                    && expected_offs
+                        .iter()
+                        .all(|(name, offset)| fields.iter().any(|(n, o)| n == name && o == offset));
+                if *key == expected_key {
+                    assert_eq!(*size, expected_size, "view_as_kwargs new size");
+                    for (name, offset) in &expected_offs {
+                        assert!(
+                            fields
+                                .iter()
+                                .any(|(got_name, got_off)| got_name == name && got_off == offset),
+                            "view_as_kwargs new missing {name}@{offset}, got {fields:?}"
+                        );
+                    }
+                    matched = true;
+                    break;
+                }
+                if is_pair {
+                    panic!(
+                        "view_as_kwargs jitcode {} ({label}) pair new SizeDescr cache_key {key:#x} \
+                         size {size} fields {fields:?}; adapter cache_key {expected_key:#x} \
+                         size {expected_size}",
+                        jc.name
+                    );
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+        assert!(
+            matched,
+            "view_as_kwargs jitcode has no new SizeDescr with adapter cache_key {expected_key:#x} \
+             size {expected_size}; candidates:\n{}",
+            dumps.join("\n")
+        );
     }
 }
