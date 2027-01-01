@@ -2108,7 +2108,7 @@ pub extern "C" fn bh_execute_store_subscr(executor_ptr: i64) -> i64 {
 /// arm), so the extra publish does not leak into tracing.
 #[allow(improper_ctypes_definitions)]
 pub extern "C" fn bh_store_subscr_fn(obj: PyObjectRef, key: PyObjectRef, value: PyObjectRef) {
-    if let Err(err) = crate::runtime_ops::store_subscr_value(obj, key, value) {
+    if let Err(err) = crate::baseobjspace::setitem(obj, key, value) {
         crate::runtime_ops::jit_publish_residual_error(err);
     }
 }

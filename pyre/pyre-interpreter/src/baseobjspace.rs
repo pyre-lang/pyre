@@ -6340,9 +6340,9 @@ pub(crate) unsafe fn setitem_list(
 /// `W_ListObject.descr_setitem` after `getindex_w`: `self.setitem(idx, w_any)`
 /// and its `except IndexError` arm.
 ///
-/// Returns nothing, like the method. STORE_SUBSCR descends this body, so a
-/// guard that fails in `w_list_setitem_inner` returns to this frame, which
-/// raises. The lock-free arm is `getitem_list`'s `gil_ready` split.
+/// Returns nothing, like the method. A guard that fails in
+/// `w_list_setitem_inner` returns to this frame, which raises. The
+/// lock-free arm is `getitem_list`'s `gil_ready` split.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`.

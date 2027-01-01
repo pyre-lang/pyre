@@ -74,20 +74,6 @@ pub fn store_attr_value(
     Ok(())
 }
 
-/// `pyopcode.py STORE_SUBSCR` after its pops: `self.space.setitem(w_obj,
-/// w_subscr, w_newvalue)`, result dropped.
-///
-/// Shared by the JIT residual (`bh_store_subscr_fn`) and the STORE_SUBSCR
-/// descent, whose guards resume in this frame.
-pub fn store_subscr_value(
-    w_obj: PyObjectRef,
-    w_subscr: PyObjectRef,
-    w_newvalue: PyObjectRef,
-) -> Result<(), PyError> {
-    crate::baseobjspace::setitem(w_obj, w_subscr, w_newvalue)?;
-    Ok(())
-}
-
 /// The attribute half of `pyopcode.py MAKE_FUNCTION`: store one operand of
 /// the definition on the function `opcode_make_function` built, and return
 /// that function for the stack.

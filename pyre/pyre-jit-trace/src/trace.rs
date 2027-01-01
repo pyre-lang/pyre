@@ -9384,7 +9384,7 @@ mod tests {
         unsafe {
             assert!(fbw_gc_store_word(obj, 0, 8, Value::Int(99), false));
         }
-        fbw_gc_store_journal_push(obj, 0, 8, Value::Int(10), pre_pos._count + 1);
+        fbw_gc_store_journal_push(obj, 0, 8, Value::Int(10), false, pre_pos._count + 1);
         ctx.set_cut_observer(fbw_gc_store_journal_cut);
 
         let mut sym = PyreSym::new_uninit(OpRef::NONE);
