@@ -2017,6 +2017,13 @@ fn intern_name_for_payload_enum_key(
     None
 }
 
+fn is_string_builder_spelling(spelling: &str) -> bool {
+    matches!(
+        spelling,
+        "StringBuilder" | "rstring::StringBuilder" | "pyre_object::rstring::StringBuilder"
+    )
+}
+
 fn field_spelling_lltype(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
@@ -2028,6 +2035,11 @@ fn field_spelling_lltype(
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
 
     let spelling = spelling.trim();
+    // rbuilder.py StringBuilderRepr.lowleveltype is STRINGBUILDERPTR,
+    // including when the builder is stored in an instance attribute.
+    if is_string_builder_spelling(spelling) {
+        return crate::translator::rtyper::lltypesystem::rbuilder::STRINGBUILDERPTR.clone();
+    }
     // One thin pointer word to an rstr `STR` layout pointee is the
     // one-word STRPTR carrier (`rstr.py` `StringRepr.lowleveltype`) for
     // any owner flavor. Physical offsets stay the registered
@@ -8707,7 +8719,7 @@ impl Bookkeeper {
         let resolved = majit_ir::descr::canonical_struct_name(stripped);
         // `rstring.py` `StringBuilder` (`pyre_object::rstring`): the
         // `rutf8.py` `Utf8StringBuilder._s` attribute is `SomeStringBuilder`.
-        if stripped == "StringBuilder" || stripped.ends_with("rstring::StringBuilder") {
+        if is_string_builder_spelling(stripped) {
             return SomeValue::StringBuilder(super::model::SomeStringBuilder::new());
         }
         // `lltype.GCREF` (`llannotation.py` `lltype_to_annotation`).
@@ -28195,6 +28207,21 @@ pub(crate) mod tests {
             !matches!(field_t, LowLevelType::Ptr(_)),
             "Option<*mut SomeStruct> is not one-word Ptr, got {field_t:?}"
         );
+    }
+
+    #[test]
+    fn string_builder_field_declares_builder_pointer() {
+        use crate::translator::rtyper::lltypesystem::{lltype::GcKind, rbuilder::STRINGBUILDERPTR};
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        for spelling in [
+            "StringBuilder",
+            "rstring::StringBuilder",
+            "pyre_object::rstring::StringBuilder",
+        ] {
+            let field =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert_eq!(field, *STRINGBUILDERPTR);
+        }
     }
 
     #[test]
