@@ -1,6 +1,6 @@
 # CPython-suite gap: no test makes a star call of a method, or of a function that has defaults or `*args`, often enough to compile it and then changes the tuple.
 # parity-tests reason: the tuple's length and layout decide the binding, so a compiled call has to notice when either changes.
-"""`f(*args)` for a method, for missing defaults and for a `*args` callee."""
+"""`f(*args)` for a method, for missing defaults and for a `*args` callee; `f(**d)` whose callee changes."""
 
 N = 3000
 LATE = N - 200
@@ -119,5 +119,40 @@ def run():
     return seen
 """)["run"]
 assert defaults() == [1, 2, 3]
+
+# `**d` calls whose callee changes after the loop is compiled: the call starts
+# again from the CALL, so its result is the new callee's result or error.
+kwargs_callee_change = make("""
+def add(a, b): return a + b
+def sub(a, b): return a - b
+def posonly(a, /, b): return a * b
+def other(a, c): return a * c
+def loop(n, f, d):
+    r = None
+    for i in range(n):
+        try:
+            r = f(**d)
+        except TypeError:
+            r = "TypeError"
+    return r
+def run():
+    d = {"a": 7, "b": 2}
+    return [loop(N, f, d) for f in (add, posonly, sub, other, add)]
+""")["run"]
+assert kwargs_callee_change() == [9, "TypeError", 5, "TypeError", 9]
+
+
+# A keyword that is not a string is a TypeError for an ordinary class, also
+# before `_ast` is imported.
+class Plain:
+    pass
+
+
+try:
+    Plain(**{1: 2})
+except TypeError:
+    pass
+else:
+    raise AssertionError("Plain(**{1: 2})")
 
 print("OK")

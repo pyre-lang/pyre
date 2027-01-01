@@ -540,13 +540,14 @@ pub(crate) fn compute_blackhole_resume_facts(
     pc: usize,
     in_flight_callee_may_raise: bool,
 ) -> BlackholeResumeFacts {
-    // `abort` is an op the codewriter could not lower: the blackhole stops
-    // on it (`handler_abort_marker`). `compute_blackhole_may_reject_unresolved_call`
+    // Both `handler_abort_marker` and `bhimpl_abort_permanent` stop the
+    // blackhole. Only the root can resume at its stamped Python opcode.
+    // `compute_blackhole_may_reject_unresolved_call`
     // does not count one in the body it is asked about, because the root level
     // resumes at its own coordinate. These facts are for the levels below it.
     let is_abort = |start: usize| {
         crate::jitcode_runtime::decode_op_at(jitcode.code.as_slice(), start)
-            .is_some_and(|op| op.opname == "abort")
+            .is_some_and(|op| matches!(op.opname, "abort" | "abort_permanent"))
     };
     match crate::jitcode_runtime::blackhole_resume_reachable_starts(
         jitcode.code.as_slice(),
@@ -1537,15 +1538,24 @@ impl PyJitCode {
                     exact_py_pc_for_jitcode_pc(&self.metadata.py_exact_by_jit_pc, pred_off);
                 if query_py.is_some() && query_py == pred_py {
                     let (_, base, popped) = &after[i - 1];
+                    if popped.is_empty() {
+                        return Some(std::borrow::Cow::Borrowed(base));
+                    }
+                    let Some(snap) = crate::jitcode_runtime::current_decode_snap() else {
+                        return Some(std::borrow::Cow::Borrowed(base));
+                    };
                     let include_popped = {
                         let code = self.jitcode.code.as_slice();
                         let mut pc = pred_off;
                         let mut last_live_pc = None;
                         let mut landed = false;
                         while pc <= jit_pc {
-                            match crate::jitcode_runtime::decode_op_at(code, pc) {
+                            match crate::jitcode_runtime::decode_op_at_with_snap(snap, code, pc) {
                                 Some(op) => {
                                     if op.opname == "live" {
+                                        if pc != pred_off {
+                                            break;
+                                        }
                                         last_live_pc = Some(pc);
                                     }
                                     if pc == jit_pc {

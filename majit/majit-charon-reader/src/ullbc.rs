@@ -3523,6 +3523,154 @@ pub(crate) fn span_data_from_body(raw: &RawValue) -> Option<SpanData> {
     serde_json::from_str::<Body>(raw.get()).ok().map(|b| b.data)
 }
 
+/// Fast byte-level parser for the canonical span shape emitted by Charon:
+/// `{"data":{"file_id":<u32>,"beg":{"line":<u32>,"col":<u32>},"end":{"line":<u32>,"col":<u32>}}...}]`
+/// optionally followed by `,"generated_from_span":null` or
+/// `,"generated_from_span":{"Deduplicated":<u64>}`.
+///
+/// Returns `None` on any unexpected token, key order, or overflow so the
+/// caller falls back to `serde_json`.
+pub(crate) fn parse_span_data_fast(bytes: &[u8]) -> Option<SpanData> {
+    #[inline]
+    fn skip_ws(bytes: &[u8], pos: &mut usize) {
+        while *pos < bytes.len() {
+            match bytes[*pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => *pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    #[inline]
+    fn expect_byte(bytes: &[u8], pos: &mut usize, expected: u8) -> Option<()> {
+        skip_ws(bytes, pos);
+        if bytes.get(*pos).copied() == Some(expected) {
+            *pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn expect_bytes(bytes: &[u8], pos: &mut usize, expected: &[u8]) -> Option<()> {
+        skip_ws(bytes, pos);
+        if bytes[*pos..].starts_with(expected) {
+            *pos += expected.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn parse_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+        skip_ws(bytes, pos);
+        let start = *pos;
+        let first = *bytes.get(*pos)?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut val: u32 = (first - b'0') as u32;
+        *pos += 1;
+        if first == b'0' {
+            if bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            return Some(0);
+        }
+        while let Some(&b) = bytes.get(*pos) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+            *pos += 1;
+        }
+        if *pos == start { None } else { Some(val) }
+    }
+
+    #[inline]
+    fn parse_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+        skip_ws(bytes, pos);
+        let first = *bytes.get(*pos)?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut val: u64 = (first - b'0') as u64;
+        *pos += 1;
+        if first == b'0' {
+            if bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            return Some(0);
+        }
+        while let Some(&b) = bytes.get(*pos) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            val = val.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+            *pos += 1;
+        }
+        Some(val)
+    }
+
+    #[inline]
+    fn parse_loc(bytes: &[u8], pos: &mut usize) -> Option<Loc> {
+        expect_byte(bytes, pos, b'{')?;
+        expect_bytes(bytes, pos, b"\"line\"")?;
+        expect_byte(bytes, pos, b':')?;
+        let line = parse_u32(bytes, pos)?;
+        expect_byte(bytes, pos, b',')?;
+        expect_bytes(bytes, pos, b"\"col\"")?;
+        expect_byte(bytes, pos, b':')?;
+        let col = parse_u32(bytes, pos)?;
+        expect_byte(bytes, pos, b'}')?;
+        Some(Loc { line, col })
+    }
+
+    let mut pos = 0usize;
+    expect_byte(bytes, &mut pos, b'{')?;
+    expect_bytes(bytes, &mut pos, b"\"data\"")?;
+    expect_byte(bytes, &mut pos, b':')?;
+    expect_byte(bytes, &mut pos, b'{')?;
+    expect_bytes(bytes, &mut pos, b"\"file_id\"")?;
+    expect_byte(bytes, &mut pos, b':')?;
+    let file_id = parse_u32(bytes, &mut pos)?;
+    expect_byte(bytes, &mut pos, b',')?;
+    expect_bytes(bytes, &mut pos, b"\"beg\"")?;
+    expect_byte(bytes, &mut pos, b':')?;
+    let beg = parse_loc(bytes, &mut pos)?;
+    expect_byte(bytes, &mut pos, b',')?;
+    expect_bytes(bytes, &mut pos, b"\"end\"")?;
+    expect_byte(bytes, &mut pos, b':')?;
+    let end = parse_loc(bytes, &mut pos)?;
+    expect_byte(bytes, &mut pos, b'}')?;
+
+    skip_ws(bytes, &mut pos);
+    match bytes.get(pos).copied()? {
+        b'}' => pos += 1,
+        b',' => {
+            pos += 1;
+            expect_bytes(bytes, &mut pos, b"\"generated_from_span\"")?;
+            expect_byte(bytes, &mut pos, b':')?;
+            skip_ws(bytes, &mut pos);
+            if bytes[pos..].starts_with(b"null") {
+                pos += 4;
+            } else {
+                expect_byte(bytes, &mut pos, b'{')?;
+                expect_bytes(bytes, &mut pos, b"\"Deduplicated\"")?;
+                expect_byte(bytes, &mut pos, b':')?;
+                let _ = parse_u64(bytes, &mut pos)?;
+                expect_byte(bytes, &mut pos, b'}')?;
+            }
+            expect_byte(bytes, &mut pos, b'}')?;
+        }
+        _ => return None,
+    }
+    expect_byte(bytes, &mut pos, b']')?;
+    Some(SpanData { file_id, beg, end })
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SpanData {
     pub file_id: u32,

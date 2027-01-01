@@ -426,9 +426,14 @@ fn run_startup_file(runtime: &ReplRuntime) {
         },
         Err(pyre_interpreter::syntax_warnings::SourceCompileError::Compile(error)) => {
             let mut err = pyre_interpreter::compile_err_to_syntax_error(error, &source, Mode::Exec);
-            err.replace_syntax_error_filename(pyre_interpreter::gateway::fsdecode_filename_bytes(
+            // The filename's allocation can move the object `err` names.
+            let roots = pyre_object::gc_roots::push_roots();
+            let err_slot = err.pin(&roots);
+            let w_filename = pyre_interpreter::gateway::fsdecode_filename_bytes(
                 filename_bytes.as_deref().unwrap_or(source_path.as_bytes()),
-            ));
+            );
+            err.reload(&roots, err_slot);
+            err.replace_syntax_error_filename(w_filename);
             Err(err)
         }
         Err(pyre_interpreter::syntax_warnings::SourceCompileError::Warning(error)) => Err(error),

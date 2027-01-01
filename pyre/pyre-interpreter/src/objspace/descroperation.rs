@@ -5069,7 +5069,7 @@ fn sub_impl_symbol(mut a: PyObjectRef, mut b: PyObjectRef, symbol: &str) -> PyRe
             && pyre_object::is_set_or_frozenset(a)
             && pyre_object::is_set_or_frozenset(b)
         {
-            return crate::typedef::set_method_difference(&[a, b]);
+            return crate::typedef::set_difference(a, b);
         }
         if !numeric_override
             && let Some(result) = pyre_object::with_roots!(a, b => try_dispatch_binary_special(a, b, BinopDunder::Sub))?

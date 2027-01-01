@@ -122,7 +122,9 @@ fn dict_of(info: PyObjectRef) -> PyObjectRef {
 }
 
 fn set_int(info: PyObjectRef, key: &str, v: i64) {
-    unsafe { pyre_object::w_dict_setitem_str(dict_of(info), key, pyre_object::w_int_new(v)) };
+    let mut dict = dict_of(info);
+    let w_v = pyre_object::with_roots!(dict => pyre_object::w_int_new(v));
+    unsafe { pyre_object::w_dict_setitem_str(dict, key, w_v) };
 }
 
 fn get_int(info: PyObjectRef, key: &str) -> i64 {
@@ -134,39 +136,34 @@ fn get_int(info: PyObjectRef, key: &str) -> i64 {
 
 /// Build a fresh `StgInfo` carrier from `data`.
 pub(super) fn stginfo_new(data: StgInfoData) -> PyObjectRef {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let info_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_instance_new(stginfo_type()));
-    let info = || pyre_object::gc_roots::shadow_stack_get(info_slot);
-    let d = || dict_of(info());
+    // mapdict.py _obj_getdict allocates on first access. Materialize the
+    // dict before boxing the first field, and reload it after each box.
+    // The prototype is live across both allocations and the preceding stores.
+    let roots = pyre_object::gc_roots::push_roots();
+    let proto_slot = roots.pin_roots(&[data.proto.unwrap_or_else(pyre_object::w_none)]);
+    let info_slot = roots.pin_roots(&[pyre_object::w_instance_new(stginfo_type())]);
+    let info = || roots.get(info_slot);
+    let dict_slot = roots.pin_roots(&[dict_of(info())]);
+    let d = || roots.get(dict_slot);
     unsafe {
-        pyre_object::w_dict_setitem_str(d(), K_SIZE, pyre_object::w_int_new(data.size as i64));
-        pyre_object::w_dict_setitem_str(d(), K_ALIGN, pyre_object::w_int_new(data.align as i64));
-        pyre_object::w_dict_setitem_str(d(), K_LENGTH, pyre_object::w_int_new(data.length as i64));
-        pyre_object::w_dict_setitem_str(
-            d(),
-            K_ELEMENT_SIZE,
-            pyre_object::w_int_new(data.element_size as i64),
-        );
-        pyre_object::w_dict_setitem_str(d(), K_FLAGS, pyre_object::w_int_new(data.flags));
-        pyre_object::w_dict_setitem_str(
-            d(),
-            K_PARAMFUNC,
-            pyre_object::w_str_new_managed(data.paramfunc.name()),
-        );
-        pyre_object::w_dict_setitem_str(
-            d(),
-            K_PROTO,
-            data.proto.unwrap_or_else(pyre_object::w_none),
-        );
-        pyre_object::w_dict_setitem_str(
-            d(),
-            K_FORMAT,
-            match data.format {
-                Some(s) => pyre_object::w_str_new_managed(&s),
-                None => pyre_object::w_none(),
-            },
-        );
+        let w_size = pyre_object::w_int_new(data.size as i64);
+        pyre_object::w_dict_setitem_str(d(), K_SIZE, w_size);
+        let w_align = pyre_object::w_int_new(data.align as i64);
+        pyre_object::w_dict_setitem_str(d(), K_ALIGN, w_align);
+        let w_length = pyre_object::w_int_new(data.length as i64);
+        pyre_object::w_dict_setitem_str(d(), K_LENGTH, w_length);
+        let w_element_size = pyre_object::w_int_new(data.element_size as i64);
+        pyre_object::w_dict_setitem_str(d(), K_ELEMENT_SIZE, w_element_size);
+        let w_flags = pyre_object::w_int_new(data.flags);
+        pyre_object::w_dict_setitem_str(d(), K_FLAGS, w_flags);
+        let w_paramfunc = pyre_object::w_str_new_managed(data.paramfunc.name());
+        pyre_object::w_dict_setitem_str(d(), K_PARAMFUNC, w_paramfunc);
+        pyre_object::w_dict_setitem_str(d(), K_PROTO, roots.get(proto_slot));
+        let w_format = match data.format {
+            Some(s) => pyre_object::w_str_new_managed(&s),
+            None => pyre_object::w_none(),
+        };
+        pyre_object::w_dict_setitem_str(d(), K_FORMAT, w_format);
         pyre_object::w_dict_setitem_str(d(), K_POINTER_TYPE, pyre_object::w_none());
         pyre_object::w_dict_setitem_str(
             d(),

@@ -1676,41 +1676,6 @@ fn make_user_call_frame(
     Ok(frame)
 }
 
-/// `pycode.py PyCode.funcrun` up to `frame.run`: `space.createframe`, then
-/// `args.parse_into_scope` into the new frame.
-///
-/// For the blackhole's recursive portal call, which runs the frame through
-/// the portal runner itself. Every other call uses [`funcrun`].
-pub fn prepare_user_call(
-    execution_context: *const crate::PyExecutionContext,
-    callable: PyObjectRef,
-    args: &[PyObjectRef],
-) -> Result<crate::pyframe::FrameBox, crate::PyError> {
-    let args = crate::argument::Arguments::positional_only(args)?;
-    let roots = pyre_object::gc_roots::push_roots();
-    let w_code = unsafe { crate::getcode(callable) };
-    let base = roots.publish(&[callable, w_code, args.arguments_w as PyObjectRef]);
-    roots.normalize(base, 3);
-    let mut frame =
-        make_user_call_frame(roots.get(base + 1), roots.get(base), &[], execution_context)?;
-    let func = roots.get(base);
-    let signature = unsafe { &*crate::w_code_signature(roots.get(base + 1)) };
-    let args = crate::argument::Arguments {
-        arguments_w: roots.get(base + 2) as *mut pyre_object::FixedObjectArray,
-        ..args
-    };
-    parse_into_fresh_frame(
-        &args,
-        func,
-        PY_NULL,
-        &mut frame,
-        signature,
-        unsafe { crate::function_get_defaults(func) },
-        w_kw_defs(func),
-    )?;
-    Ok(frame)
-}
-
 /// `function.py Function.call_args` — `self.getcode().funcrun(self, args)`.
 pub fn function_call_args(func: PyObjectRef, args: &crate::argument::Arguments) -> PyResult {
     let jit_few_keywords = args.jit_few_keywords;
@@ -2413,6 +2378,7 @@ pub fn funcrun_except_arg_err(func: PyObjectRef, mut err: crate::PyError) -> cra
 #[majit_macros::dont_look_inside]
 fn funcrun_binding_error(
     func: PyObjectRef,
+    w_firstarg: PyObjectRef,
     arguments_w: *mut pyre_object::FixedObjectArray,
     keyword_names_w: *mut pyre_object::FixedObjectArray,
     err: &crate::PyError,
@@ -2423,10 +2389,11 @@ fn funcrun_binding_error(
         func,
         arguments_w as PyObjectRef,
         keyword_names_w as PyObjectRef,
+        w_firstarg,
     ]);
     let mut err = err.clone();
     let err_slot = err.pin(&roots);
-    roots.normalize(base, 3);
+    roots.normalize(base, 4);
     err.reload(&roots, err_slot);
     let err = funcrun_except_arg_err(roots.get(base), err);
     if !is_arg_err {
@@ -2441,13 +2408,15 @@ fn funcrun_binding_error(
             .map(|&w_name| keyword_name_text(w_name))
             .collect()
     };
+    // `argument.py _match_signature` counts `w_firstarg` with the positionals.
+    let w_firstarg = roots.get(base + 3);
     let arguments_w = roots.get(base + 1) as *mut pyre_object::FixedObjectArray;
-    crate::builtins::applevel_binding_error(
-        roots.get(base),
-        unsafe { (*arguments_w).as_slice() },
-        &kw_names,
-        err,
-    )
+    let positional: Vec<PyObjectRef> = (!w_firstarg.is_null())
+        .then_some(w_firstarg)
+        .into_iter()
+        .chain(unsafe { (*arguments_w).as_slice() }.iter().copied())
+        .collect();
+    crate::builtins::applevel_binding_error(roots.get(base), &positional, &kw_names, err)
 }
 
 /// `pycode.py PyCode.funcrun` writes `parse_into_scope` into
@@ -2515,6 +2484,7 @@ fn parse_into_fresh_frame(
     ) {
         return Err(funcrun_binding_error(
             pyre_object::gc_roots::shadow_stack_get(func_slot),
+            pyre_object::gc_roots::shadow_stack_get(first_slot),
             pyre_object::gc_roots::shadow_stack_get(args_gc_slot)
                 as *mut pyre_object::FixedObjectArray,
             pyre_object::gc_roots::shadow_stack_get(args_gc_slot + 1)
@@ -5808,7 +5778,7 @@ result = f()
 /// `descr_call` / `get_and_call_args` binds a non-Function `__init__` through
 /// `space.get` and then calls it with the original constructor `__args__`.
 #[cfg(test)]
-mod prepare_user_call_tests {
+mod funccall_signature_tests {
     use pyre_object::{PyObjectRef, w_int_get_value, w_int_new};
 
     /// Run `source` and return its global `f`.
@@ -5820,19 +5790,14 @@ mod prepare_user_call_tests {
         unsafe { pyre_object::w_dict_getitem_str(frame.get_w_globals(), "f") }.expect("f")
     }
 
-    fn prepare(
-        w_f: PyObjectRef,
-        args: &[PyObjectRef],
-    ) -> Result<crate::pyframe::FrameBox, crate::PyError> {
-        super::prepare_user_call(super::getexecutioncontext(), w_f, args)
-    }
-
     /// A mismatch between the arguments and the signature is the call's
-    /// TypeError, not a frame with unbound locals.
+    /// TypeError, not a body run with unbound locals.
     #[test]
-    fn argument_mismatch_raises_and_creates_no_frame() {
+    fn argument_mismatch_raises_and_a_default_is_bound() {
         let roots = pyre_object::gc_roots::push_roots();
-        let f = roots.pin_roots(&[define_f("def f(a, b, c=30): pass")]);
+        let f = roots.pin_roots(&[define_f(
+            "def f(a, b, c=30): return a * 10000 + b * 100 + c",
+        )]);
         let one = || w_int_new(1);
 
         for (args, message) in [
@@ -5845,34 +5810,29 @@ mod prepare_user_call_tests {
                 "f() takes from 2 to 3 positional arguments but 4 were given",
             ),
         ] {
-            let error = prepare(roots.get(f), args)
+            let error = crate::function::funccall_result(roots.get(f), args)
                 .err()
                 .expect("the mismatch must raise");
             assert_eq!(error.kind, crate::PyErrorKind::TypeError);
             assert_eq!(error.message_text(), message);
         }
 
-        let callee = prepare(roots.get(f), &[one(), w_int_new(2)]).expect("frame");
-        let locals: Vec<i64> = (0..3)
-            .map(|i| unsafe { w_int_get_value(crate::locals_w!(callee)[i]) })
-            .collect();
-        assert_eq!(locals, [1, 2, 30]);
+        let result = crate::function::funccall_result(roots.get(f), &[one(), w_int_new(2)])
+            .expect("the call");
+        assert_eq!(unsafe { w_int_get_value(result) }, 10230);
     }
 
     /// The free variables of the callee are the cells of its closure.
     #[test]
-    fn the_callee_frame_takes_the_closure_of_the_function() {
+    fn the_callee_reads_the_closure_of_the_function() {
         let roots = pyre_object::gc_roots::push_roots();
         let f = roots.pin_roots(&[define_f(
             "def outer(n):\n    def f(a): return a + n\n    return f\nf = outer(40)",
         )]);
 
-        let callee = prepare(roots.get(f), &[w_int_new(2)]).expect("frame");
-        let freevar = crate::locals_w!(callee)[1];
-        let closure = unsafe { crate::function_get_closure(roots.get(f)) };
-        let cell = unsafe { crate::function::function_list_getitem(closure, 0) };
-        assert!(!cell.is_null());
-        assert_eq!(freevar, cell);
+        let result =
+            crate::function::funccall_result(roots.get(f), &[w_int_new(2)]).expect("the call");
+        assert_eq!(unsafe { w_int_get_value(result) }, 42);
     }
 }
 

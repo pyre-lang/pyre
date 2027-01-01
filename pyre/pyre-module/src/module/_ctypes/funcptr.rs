@@ -1113,23 +1113,25 @@ fn wrap_pointer_result(
     rt: PyObjectRef,
     p: usize,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let mut obj = pyre_object::w_instance_new(rt);
-    let d = pyre_object::with_roots!(obj => pyre_interpreter::baseobjspace::getdict_native(obj));
+    // The type and instance are nursery-born; `push_roots`, `getdict_native`
+    // and `w_bytearray_new` can move them, so later uses read the pin slots.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let rt_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(rt);
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(pyre_object::w_instance_new(
+        pyre_object::gc_roots::shadow_stack_get(rt_slot),
+    ));
+    let d = pyre_interpreter::baseobjspace::getdict_native(
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+    );
     if d.is_null() {
         return Err(pyre_interpreter::PyError::type_error(
             "pointer instance has no dict",
         ));
     }
-    // The instance dict moves, and the bytearray allocated below is a
-    // collection point, so the dict word is read back out of a root slot at the
-    // store.  The null check stays ahead of the bracket, leaving the error path
-    // rootless.  The instance is rooted here too because nothing else
-    // references it until it is returned.
-    let _roots = pyre_object::gc_roots::push_roots();
     let dict_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(d);
-    let obj_slot = dict_slot + 1;
-    let _ = pyre_object::gc_roots::pin_root(obj);
     let psize = cfield::pointer_size();
     let ba = pyre_object::w_bytearray_new(psize);
     let bytes = cfield::simple_storage_value_to_bytes_endian(

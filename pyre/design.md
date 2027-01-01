@@ -627,14 +627,11 @@ stabilizes, not as an afterthought.
 use: **C-extension compatibility** and **no-GIL parallelism actually
 delivered** (thread scheduling, concurrent GC hardening, process-global shared
 JIT under `PYRE_GIL=0`, and the free-threading ecosystem story that CPython
-3.13+ opened). On C extensions, PyPy-style `cpyext` is already substantially
-implemented behind non-default `feature = "cpyext"` (33.5k LOC,
-`include/pyre3.15t/`, `pyre/docs/cpyext.md`) as a **provisional / compatibility
-path**. **HPy (PyNI) is a parallel support target**: it is supported
-alongside `cpyext`, not as its replacement, and neither waits on the other.
-The rctypes failure and the cpyext cost curve stay as priors; the decision
-document (gh#376, still open) owns the remaining questions — the cffi-class
-path and how each surface holds under no-GIL and a moving GC. no-GIL is
+3.13+ opened). The [extension strategy](c-extension-strategy.md)
+keeps PyPy-style [cpyext](docs/cpyext.md) as a provisional compatibility
+path enabled by default in native pyrex. HPy (PyNI) is a parallel support
+target. Prefer CFFI for new bindings to C libraries. Each route has its
+own moving-GC and concurrency criteria. no-GIL is
 pyre's principal differentiator against both CPython and PyPy; it must land
 as an aspect-layer property (§3.3), never as interpreter-source complexity.
 

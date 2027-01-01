@@ -4436,7 +4436,7 @@ fn build_gc() -> Box<MiniMarkGC> {
         <pyre_interpreter::module::_io::W_BytesIO
             as pyre_object::lltype::PyreClassPyTypeOf>::DESCRIPTOR,
     );
-    // `_io.StringIO` holds its UnicodeIO codepoint array and newline objects
+    // `_io.StringIO` holds its UnicodeIO buffer and newline objects
     // in managed fields. Appended after BytesIO so established ids stay put.
     register_pyre_class(
         &mut gc,
@@ -5769,6 +5769,15 @@ fn build_gc() -> Box<MiniMarkGC> {
         &pyre_object::rutf8::UTF8_INDEX_STORAGE_GC_TYPE_ID_CELL,
         pyre_object::gc_storage::storage_box_destructor::<pyre_object::rutf8::Utf8IndexStorage>,
         pyre_object::unicodeobject::set_utf8_index_gc_type_id,
+    );
+    // `_io.StringIO` `UnicodeIO` storage box. A leaf `Vec<i32>` of code points
+    // (no inner refs); the W_StringIO `buf` gc-pointer edge greys it and the
+    // box tid's drop glue reclaims it on sweep.
+    register_leaf_storage_box::<pyre_interpreter::module::_io::UnicodeIO>(
+        &mut gc,
+        &pyre_interpreter::module::_io::UNICODE_IO_GC_TYPE_ID_CELL,
+        pyre_object::gc_storage::storage_box_destructor::<pyre_interpreter::module::_io::UnicodeIO>,
+        pyre_interpreter::module::_io::set_unicode_io_gc_type_id,
     );
     // `virtualizable.py _DUMMY`: a registered GC leaf whose address is
     // the TOKEN_TRACING_RESCALL sentinel. Append it so established ids do not

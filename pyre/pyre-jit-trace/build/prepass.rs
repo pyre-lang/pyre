@@ -993,6 +993,45 @@ fn real_main() {
                     "argument",
                     "call_function_ex_arguments_w",
                 ]),
+                // CALL_FUNCTION_EX walker then descends
+                // `combine_starstarargs_wrapped` (`argument.py`
+                // `_combine_starstarargs_wrapped`;
+                // `COMBINE_STARSTARARGS_DESCENT`) when a mapping is
+                // present. Same residual and portal as the `*` helper;
+                // not last in this list because `enum_pending_graphs`
+                // pops LIFO and the last seed is assembled first.
+                majit_translate::CallPath::from_segments([
+                    "argument",
+                    "combine_starstarargs_wrapped",
+                ]),
+                // `baseobjspace::view_as_kwargs` calls
+                // `DictStrategy.view_as_kwargs` (`dictmultiobject.py`
+                // `W_DictMultiObject.view_as_kwargs`). That graph is
+                // `MethodsPBCRepr.redispatch_call` (getfield `typeptr`,
+                // getfield `method_view_as_kwargs`, indirect_call). The
+                // portal never names it, and BFS from combine residualizes
+                // the call (`graphs_from` None) unless this seed puts it
+                // in `candidate_graphs`. Family harvest then pulls the
+                // unicode / kwargs / empty overrides, including
+                // `UnicodeDictStrategy.view_as_kwargs`
+                // (`look_inside_iff(_unrolling_heuristic)`). Not last:
+                // `enum_pending_graphs` pops LIFO.
+                majit_translate::CallPath::from_segments([
+                    "dictstrategy",
+                    "DictStrategy",
+                    "view_as_kwargs",
+                ]),
+                // `UnicodeDictStrategy.view_as_kwargs`:
+                // `@jit.look_inside_iff(lambda self, w_dict:
+                // w_dict._unrolling_heuristic())`. The orig body is
+                // `unroll_safe`; a virtual dict unrolls, a residual dict
+                // takes the trampoline. Seeded so the wrapper is a
+                // candidate even when the class-method family member is
+                // a residual of the trampoline. Not last: LIFO assemble.
+                majit_translate::CallPath::from_segments([
+                    "dictmultiobject",
+                    "w_dict_view_as_kwargs_unicode_strategy",
+                ]),
                 // Seeded so `BuiltinCode.funcrun_obj` (`gateway.py`) and
                 // the `BuiltinActivation.run` family get jitcodes: the
                 // portal never names this graph (`call.py`
@@ -1214,6 +1253,16 @@ fn real_main() {
                     "pyre_interpreter",
                     "pyframe",
                     "descr_get_f_back",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "pyframe",
+                    "descr_get_f_lasti",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "pyframe",
+                    "descr_get_f_lineno",
                 ]),
             ],
             // `support.py` `builtin_func_for_spec` / `inline_calls_to`

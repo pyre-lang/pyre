@@ -11,6 +11,12 @@
 # dunder returned, a first dunder that answers `NotImplemented` hands the
 # operator to the second, and a finished `a[0]` must not run again. The limits
 # below put the abort at every point of each call.
+#
+# A bridge that starts at an exception guard records the exception together
+# with a snapshot, and the snapshot allocates. A small nursery makes that
+# allocation collect, and the poison makes a stale exception address fail.
+# parity-env: PYPY_GC_NURSERY=32K
+# parity-env: MAJIT_GC_NURSERY_POISON=1
 try:
     from pypyjit import set_param
 except ImportError:

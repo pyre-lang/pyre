@@ -826,6 +826,7 @@ fn select_fn_ptr_stub<'a>(
     layouts: &'a [Arc<BhSizeSpec>],
 ) -> Result<SelectedAdapter<'a>, &'static str> {
     let plan = plan_fn_ptr_stub(target)?;
+    attach_rtyped_layouts(&plan.result, layouts)?;
     let ty = fn_ptr_rust_type(signature)
         .ok_or("unspelled-type")?
         .replace("pyre_interpreter::", "crate::");

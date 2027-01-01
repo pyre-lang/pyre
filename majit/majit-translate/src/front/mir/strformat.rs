@@ -3668,4 +3668,4 @@ pub(in crate::front::mir) fn can_thread_var_to_block(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

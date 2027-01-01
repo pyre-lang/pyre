@@ -351,7 +351,7 @@ mod frame_replacement_tests {
                     frame_box: old,
                     ..Default::default()
                 }),
-                outer_active_boxes: vec![old],
+                outer_active_boxes: OuterActiveBoxes::from_vec(vec![old]),
                 ..Default::default()
             })
         };
@@ -372,7 +372,7 @@ mod frame_replacement_tests {
             recursion_greenkey: true,
             call_id: 1,
             debug_merge_point_py_pc: None,
-            parents: vec![InlineParentFrame::from(InlineParentFrameData {
+            parents: smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
                 jitcode_index: 0,
                 call_jitcode_pc: Some(0),
                 helper_entry_call_pc: None,
@@ -484,7 +484,7 @@ mod frame_replacement_tests {
         let session = std::cell::RefCell::new(WalkSession::default());
         let parent_regs = RegisterBank::new([old]);
         let parent_state = WalkFrameState::new(WalkFrameStateData {
-            outer_active_boxes: vec![old],
+            outer_active_boxes: OuterActiveBoxes::from_vec(vec![old]),
             ..Default::default()
         });
         session.borrow_mut().framestack.push(InlineFrame {
@@ -494,7 +494,7 @@ mod frame_replacement_tests {
             recursion_greenkey: true,
             call_id: 1,
             debug_merge_point_py_pc: None,
-            parents: vec![InlineParentFrame::from(InlineParentFrameData {
+            parents: smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
                 jitcode_index: 0,
                 call_jitcode_pc: Some(0),
                 helper_entry_call_pc: None,
@@ -537,7 +537,7 @@ mod frame_replacement_tests {
         let session = std::cell::RefCell::new(WalkSession::default());
         let regs = RegisterBank::new([old]);
         let state = WalkFrameState::new(WalkFrameStateData {
-            outer_active_boxes: vec![old],
+            outer_active_boxes: OuterActiveBoxes::from_vec(vec![old]),
             ..Default::default()
         });
         bind_paused_caller_regs(
@@ -587,7 +587,7 @@ mod frame_replacement_tests {
         let session = std::cell::RefCell::new(WalkSession::default());
         let regs = RegisterBank::new([old]);
         let state = WalkFrameState::new(WalkFrameStateData {
-            outer_active_boxes: vec![old],
+            outer_active_boxes: OuterActiveBoxes::from_vec(vec![old]),
             ..Default::default()
         });
         push_helper_live(
@@ -2372,7 +2372,7 @@ mod callee_ref_owner_tests {
             frame_state: WalkFrameState::new(WalkFrameStateData {
                 callee_shadow: shadow,
                 concrete_registers_r: concrete_r,
-                outer_active_boxes: Vec::new(),
+                outer_active_boxes: OuterActiveBoxes::EMPTY,
                 ..Default::default()
             }),
             inline_callee_consts: None,
