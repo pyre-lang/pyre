@@ -7875,18 +7875,24 @@ fn walker_builtin_funcrun_obj_candidate(
         .is_none()
 }
 
-/// `BuiltinCode2.fastcall_2`. A code without a jitcode for its fastfunc
-/// keeps the entry through the argument array.
+/// `function.py Function.funccall` selects `BuiltinCodeN.fastcall_N` only
+/// for an exact positional match. As in gateway.rs, a wrapper owns its
+/// dispatch. Keep the array entry when there is no translated fastfunc.
 fn walker_builtin_fastfunc(builtin_code: pyre_object::PyObjectRef, nargs: usize) -> Option<usize> {
-    if builtin_code.is_null() {
-        return None;
-    }
-    let code = builtin_code as *const pyre_interpreter::gateway::BuiltinCode;
-    if !unsafe { (*code).wrapper.is_null() } {
+    let code = unsafe {
+        builtin_code
+            .cast::<pyre_interpreter::gateway::BuiltinCode>()
+            .as_ref()?
+    };
+    if nargs != usize::from(code.fast_natural_arity) || !code.wrapper.is_null() {
         return None;
     }
     let address = match nargs {
-        2 => unsafe { (*code).fastfunc_2 }.map(|f| f as *const () as usize)?,
+        0 => code.fastfunc_0? as *const () as usize,
+        1 => code.fastfunc_1? as *const () as usize,
+        2 => code.fastfunc_2? as *const () as usize,
+        3 => code.fastfunc_3? as *const () as usize,
+        4 => code.fastfunc_4? as *const () as usize,
         _ => return None,
     };
     crate::state::bytecode_for_address(address)
@@ -12848,18 +12854,15 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     // or whose slice wrapper has no jitcode: bind through `_match_signature`
     // then descend `funcrun_obj`. Exact-arity wrap hits keep the lookup below.
     let nargs = usize::from(receiver.is_some()) + r_args.len().saturating_sub(2);
-    let fastfunc = (!is_call_kw
+    let positional_builtin = !is_call_kw
         && !type_query
         && type_call_class.is_none()
         && instance_call_class.is_none()
-        && !exception_type_call)
+        && !exception_type_call;
+    let fastfunc = positional_builtin
         .then(|| walker_builtin_fastfunc(builtin_code, nargs))
         .flatten();
-    if !is_call_kw
-        && !type_query
-        && type_call_class.is_none()
-        && instance_call_class.is_none()
-        && !exception_type_call
+    if positional_builtin
         && fastfunc.is_none()
         && walker_builtin_funcrun_obj_candidate(builtin_code, nargs)
     {
@@ -13610,7 +13613,7 @@ fn emit_wrapper_args_array<Sym: WalkSym>(
 /// How a generated builtin body is entered.
 ///
 /// `ArgsArray` is `BuiltinCode.func` (`&[PyObjectRef]`).
-/// `Positional` is `BuiltinCode2.fastcall_2` (`self.fastfunc_2(w1, w2)`).
+/// `Positional` passes the N arguments of `BuiltinCodeN.fastcall_N` directly.
 #[derive(Clone, Copy)]
 pub(crate) enum BuiltinEntryArgs {
     ArgsArray,

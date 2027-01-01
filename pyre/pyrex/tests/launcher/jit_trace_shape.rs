@@ -562,3 +562,64 @@ print(cold)
          so the TypeError comparison is not only the interpreter path",
     );
 }
+
+/// A bound zero-argument call passes the receiver as the sole argument of
+/// `BuiltinCode1.fastcall_1`. Compare with hash() outside the compiled loop
+/// so this also works when the hash value differs between runtimes.
+#[test]
+fn builtin_fastfunc_1_hash_is_traced_through_its_body() {
+    for receiver in ["(1, 2)", "frozenset((1, 2))"] {
+        let src = format!(
+            r#"
+def f(x, n):
+    s = 0
+    i = 0
+    while i < n:
+        s ^= x.__hash__()
+        i += 1
+    return s == hash(x)
+
+print(f({receiver}, 4001))
+"#
+        );
+        let (stdout, stderr) = run_source(&src);
+        assert_eq!(stdout.trim(), "True", "{receiver}");
+        let shape = classify(&stderr);
+        assert!(
+            matches!(shape, Shape::Peeled | Shape::SimpleLoop),
+            "{receiver}.__hash__ compiled as {shape:?}",
+        );
+        let offending = optimized_loop_call_may_force(&stderr);
+        assert!(
+            offending.is_empty(),
+            "{receiver}.__hash__ left residual calls\n{}",
+            offending.join("\n"),
+        );
+    }
+}
+
+/// A macro-generated fastfunc must return the normalized bytes across the
+/// JIT boundary. Losing the payload made encodings.search_function look up
+/// the empty name when unpickling a latin1 payload.
+#[test]
+fn builtin_fastfunc_1_preserves_normalized_encoding() {
+    let (stdout, stderr) = run_source(
+        r#"
+from _codecs import _normalize_encoding
+def f(name, expected):
+    for i in range(4000):
+        result = _normalize_encoding(name)
+        if result != expected:
+            return i, result
+    return result
+
+print(f('latin1', 'latin1'))
+print(f('  UTF ...8!', 'UTF_...8'))
+"#,
+    );
+    assert_eq!(stdout.trim(), "latin1\nUTF_...8");
+    assert!(matches!(
+        classify(&stderr),
+        Shape::Peeled | Shape::SimpleLoop
+    ));
+}
