@@ -1175,9 +1175,19 @@ fn unify_payload_projections(
 
 /// Blocks reachable from `start` by following exits, including `start`.
 fn reachable_from(graph: &FunctionGraph, start: usize) -> Vec<bool> {
+    reachable_from_avoiding(graph, start, None)
+}
+
+/// Blocks reachable from `start` by following exits, including `start`,
+/// without entering `blocked`.
+fn reachable_from_avoiding(
+    graph: &FunctionGraph,
+    start: usize,
+    blocked: Option<usize>,
+) -> Vec<bool> {
     let n = graph.blocks.len();
     let mut seen = vec![false; n];
-    if start >= n {
+    if start >= n || blocked == Some(start) {
         return seen;
     }
     let mut stack = vec![start];
@@ -1185,7 +1195,7 @@ fn reachable_from(graph: &FunctionGraph, start: usize) -> Vec<bool> {
     while let Some(b) = stack.pop() {
         for link in &graph.blocks[b].exits {
             let t = link.target.0;
-            if t < n && !seen[t] {
+            if t < n && !seen[t] && blocked != Some(t) {
                 seen[t] = true;
                 stack.push(t);
             }
@@ -1195,39 +1205,87 @@ fn reachable_from(graph: &FunctionGraph, start: usize) -> Vec<bool> {
 }
 
 /// Blocks dominated by `root` when `root` is treated as a local CFG root:
-/// `root` itself, and every block whose every predecessor is already in
-/// the set.  A loop header that the Some arm re-enters is excluded,
-/// because the entry edge (and the StopIteration path) also reach it.
+/// `root` itself, and every block reachable from `root` that the
+/// startblock cannot reach without passing through `root`.
+///
+/// A loop header the Some arm owns (a self-edge, an inner-loop header)
+/// is included: every path into that loop goes through `root`, so the
+/// iteration value is still the `next` result (`operation.py` `Next`;
+/// `ll_listnext`).  A block the StopIteration path or the pre-loop
+/// entry can reach without `root` is excluded.
 fn cone_dominated_by(graph: &FunctionGraph, root: usize) -> Vec<bool> {
     let n = graph.blocks.len();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (src, block) in graph.blocks.iter().enumerate() {
-        for link in &block.exits {
-            let dst = link.target.0;
-            if dst < n && !preds[dst].contains(&src) {
-                preds[dst].push(src);
-            }
-        }
-    }
     let mut in_cone = vec![false; n];
     if root >= n {
         return in_cone;
     }
-    in_cone[root] = true;
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in 0..n {
-            if in_cone[b] || preds[b].is_empty() {
-                continue;
-            }
-            if preds[b].iter().all(|&p| in_cone[p]) {
-                in_cone[b] = true;
-                changed = true;
-            }
+    let from_root = reachable_from(graph, root);
+    let from_start = reachable_from_avoiding(graph, graph.startblock.0, Some(root));
+    for b in 0..n {
+        if b == root || (from_root[b] && !from_start[b]) {
+            in_cone[b] = true;
         }
     }
     in_cone
+}
+
+/// `true` iff `var` is `opt` (the native `next` result) under any chain of
+/// link arguments, `same_as`, or `__cast_instance_intrinsic` identity.
+/// `ll_listnext` / `rtype_next` define that value on the normal path; a
+/// renamed image in a later block is still the element.
+fn traces_to_next_result(
+    graph: &FunctionGraph,
+    edges: &BackEdges,
+    var: &Variable,
+    opt: &Variable,
+) -> bool {
+    let mut visited: Vec<Variable> = Vec::new();
+    let mut stack: Vec<Variable> = vec![var.clone()];
+    while let Some(v) = stack.pop() {
+        if visited.contains(&v) {
+            continue;
+        }
+        visited.push(v.clone());
+        if v == *opt {
+            return true;
+        }
+        let Some(vi) = edges.var_index(&v) else {
+            continue;
+        };
+        let (prod_start, prod_end) = edges.producer_range[vi];
+        for k in prod_start..prod_end {
+            let (bi, oi) = edges.producer_at[k as usize];
+            let op = &graph.blocks[bi as usize].operations[oi as usize];
+            match &op.kind {
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                } if name == "same_as" => {
+                    stack.push(operand.clone());
+                }
+                OpKind::Call { args, .. } if is_recast_narrow(&op.kind) => {
+                    if let Some(src) = args.first().and_then(LinkArg::as_variable) {
+                        stack.push(src.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (slot_start, slot_end) = edges.slot_range[vi];
+        for k in slot_start..slot_end {
+            let (bi, pos) = edges.slot_at[k as usize];
+            let bi = bi as usize;
+            let pos = pos as usize;
+            let (in_start, in_end) = edges.incoming_range[bi];
+            for ik in in_start..in_end {
+                let (pred, ei) = edges.incoming_at[ik as usize];
+                let link = &graph.blocks[pred as usize].exits[ei as usize];
+                if let Some(LinkArg::Value(src)) = link.args.get(pos) {
+                    stack.push(src.clone());
+                }
+            }
+        }
+    }
+    false
 }
 
 fn block_observes_var(block: &crate::model::Block, var: &Variable) -> bool {
@@ -1267,11 +1325,19 @@ fn block_observes_var(block: &crate::model::Block, var: &Variable) -> bool {
 /// A block reachable from both the normal link and the StopIteration
 /// link is the `Some(_) | None` merge: it must not read the payload
 /// (the None arm carries no value).  A read there declines, fail-safe.
+///
+/// Any inputarg in the cone that is this site's `next` result under a
+/// chain of link arguments is a payload slot too: the Some-link may
+/// forward a copy that is not the first A→C occurrence
+/// `follow_single_exit` binds, and the body may still downcast it.
 fn plan_normal_link_payload_slots(
     graph: &FunctionGraph,
+    edges: &BackEdges,
     some_target: BlockId,
     none_target: BlockId,
-    pos: usize,
+    seed_pos: Option<usize>,
+    opt: &Variable,
+    pointer_is_payload: bool,
     name: &str,
 ) -> Result<Vec<(usize, usize)>, String> {
     let some = some_target.0;
@@ -1284,10 +1350,33 @@ fn plan_normal_link_payload_slots(
     let cone = cone_dominated_by(graph, some);
     let some_reach = reachable_from(graph, some);
     let none_reach = reachable_from(graph, none);
-    if graph.blocks[some].inputargs.get(pos).is_none() {
-        return Err(format!("{name}: Some arm lacks payload slot {pos}"));
+    let mut slots: Vec<(usize, usize)> = Vec::new();
+    if let Some(pos) = seed_pos {
+        if graph.blocks[some].inputargs.get(pos).is_none() {
+            return Err(format!("{name}: Some arm lacks payload slot {pos}"));
+        }
+        slots.push((some, pos));
     }
-    let mut slots: Vec<(usize, usize)> = vec![(some, pos)];
+    for b in 0..graph.blocks.len() {
+        if !cone.get(b).copied().unwrap_or(false) {
+            continue;
+        }
+        if b < none_reach.len() && none_reach[b] && b < some_reach.len() && some_reach[b] {
+            for recv in &graph.blocks[b].inputargs {
+                if traces_to_next_result(graph, edges, recv, opt)
+                    && block_observes_var(&graph.blocks[b], recv)
+                {
+                    return Err(format!("{name}: shared Some(_)|None arm reads the payload"));
+                }
+            }
+            continue;
+        }
+        for (j, v) in graph.blocks[b].inputargs.iter().enumerate() {
+            if traces_to_next_result(graph, edges, v, opt) && !slots.contains(&(b, j)) {
+                slots.push((b, j));
+            }
+        }
+    }
     let mut i = 0;
     while i < slots.len() {
         let (b, s) = slots[i];
@@ -1297,8 +1386,20 @@ fn plan_normal_link_payload_slots(
             .get(s)
             .cloned()
             .ok_or_else(|| format!("{name}: block {b} lacks payload slot {s}"))?;
-        collect_option_payload_projections(&graph.blocks[b].operations, &v)
-            .map_err(|reason| format!("{name}: Some-arm-dominated block {b} {reason}"))?;
+        match collect_option_payload_projections(&graph.blocks[b].operations, &v) {
+            Ok(_) => {}
+            Err(_) if pointer_is_payload => {
+                // `is_(opt, None)` / `ptr_iszero`: the forwarded word is
+                // already the element (`rnone.py` `rtype_is_None`).  Skip
+                // collapse; do not decline the rewrite.
+                slots.remove(i - 1);
+                i -= 1;
+                continue;
+            }
+            Err(reason) => {
+                return Err(format!("{name}: Some-arm-dominated block {b} {reason}"));
+            }
+        }
         for link in &graph.blocks[b].exits {
             let t = link.target.0;
             for (j, arg) in link.args.iter().enumerate() {
@@ -1330,12 +1431,16 @@ fn plan_normal_link_payload_slots(
     }
     // Compute candidates as the one-incoming expansion above, then drop
     // any successor that has an incoming link whose arg at `j` is not a
-    // member slot's variable, until the set is closed.
-    let seed = (some, pos);
+    // member slot's variable, until the set is closed.  Every Some-target
+    // slot is the discriminant switch's definition of the payload, not a
+    // join, so it stays even when it has no incoming member yet.
+    let seeds: Vec<(usize, usize)> = slots.iter().copied().filter(|&(b, _)| b == some).collect();
     loop {
         let mut keep: Vec<(usize, usize)> = Vec::new();
         for &(t, j) in &slots {
-            if (t, j) == seed || incoming_links_all_pass_member_payload(graph, t, j, &slots) {
+            if seeds.contains(&(t, j))
+                || incoming_links_all_pass_member_payload(graph, t, j, &slots)
+            {
                 keep.push((t, j));
                 continue;
             }
@@ -1345,8 +1450,13 @@ fn plan_normal_link_payload_slots(
                 .cloned()
                 .ok_or_else(|| format!("{name}: block {t} lacks payload slot {j}"))?;
             let projections =
-                collect_option_payload_projections(&graph.blocks[t].operations, &v)
-                    .map_err(|reason| format!("{name}: Some-arm-dominated block {t} {reason}"))?;
+                match collect_option_payload_projections(&graph.blocks[t].operations, &v) {
+                    Ok(projections) => projections,
+                    Err(_) if pointer_is_payload => Vec::new(),
+                    Err(reason) => {
+                        return Err(format!("{name}: Some-arm-dominated block {t} {reason}"));
+                    }
+                };
             if !projections.is_empty() {
                 return Err(format!(
                     "{name}: Some-arm join slot {j} of block {t} is not the iterator \
@@ -1726,12 +1836,15 @@ fn rewire_one_next_site(
             LinkArg::Value(v) => {
                 if *v == opt_c {
                     normal_args.push(LinkArg::Value(opt.clone()));
-                    // Aggregate Some arms still read `__pos_0`; a nullable
-                    // pointer is already its payload, so there is no field
-                    // read to collapse in the niche form.
-                    if aggregate_payload {
-                        payload_positions.push(i);
-                    }
+                    // The Some-arm word is the element after rewrite
+                    // (`ll_listnext` / `rtype_next`).  An aggregate match
+                    // still reads `.__pos_0`; a null-test match
+                    // (`rnone.py` `rtype_is_None`) usually is the pointer
+                    // already, but the Some arm may still downcast
+                    // `cast(opt, Option::Some).__pos_0` — collapse that
+                    // too.  A true nullable pointer has no such extract
+                    // and `plan_normal_link_payload_slots` skips it.
+                    payload_positions.push(i);
                 } else if branch_value_vars.contains(v) {
                     normal_args.push(if aggregate_payload {
                         int_const(1)
@@ -1844,11 +1957,16 @@ fn rewire_one_next_site(
     // `cast(opt, Option::Some).__pos_0` pair — the first Some block and
     // any later payload-compare / `Some(x) if` guard — onto that element.
     // Validate the whole cone here, before the first edit.
-    let payload_slots = if let Some(&pos) = payload_positions.first() {
-        plan_normal_link_payload_slots(graph, some_target, none_target, pos, &name)?
-    } else {
-        Vec::new()
-    };
+    let payload_slots = plan_normal_link_payload_slots(
+        graph,
+        edges,
+        some_target,
+        none_target,
+        payload_positions.first().copied(),
+        opt,
+        !aggregate_payload,
+        &name,
+    )?;
 
     // None arm (StopIteration exit): the loop-break continuation.  RPython's
     // `ll_listnext` raises `StopIteration` with NO value on the exhaustion
@@ -3513,6 +3631,172 @@ mod tests {
             pos0_read_count(&g),
             0,
             "join __pos_0 must collapse to the element"
+        );
+    }
+
+    /// Some arm forwards the iterator Option into a successor that only
+    /// the normal link reaches.  That successor is a loop header with a
+    /// self-edge, so a predecessor-closed cone would skip it, and it
+    /// still reads `cast(opt, Option::Some).__pos_0`.  After rewrite the
+    /// native `next` result is the element (`operation.py` `Next`,
+    /// `ll_listnext`); the downcast collapses.
+    #[test]
+    fn some_arm_loop_body_collapses_next_result_pos0() {
+        use crate::model::FieldDescriptor;
+
+        let (mut g, opt, some_t, some_opt, _none_t) =
+            open_some_arm_next_graph("test_iter_next_some_arm_loop_body");
+        let (body, body_args) = g.create_block_with_arg_vars(1);
+        let body_opt = body_args[0].clone();
+        let narrowed = g
+            .push_op_var(
+                body,
+                crate::model::cast_instance_call("Option<char>::Some", body_opt.clone()),
+                true,
+            )
+            .unwrap();
+        g.push_op_var(
+            body,
+            OpKind::FieldRead {
+                base: narrowed,
+                field: FieldDescriptor::new("__pos_0", None),
+                ty: ValueType::Int,
+                pure: true,
+            },
+            true,
+        );
+        g.set_goto(body, body, vec![body_opt]);
+        g.set_goto(some_t, body, vec![some_opt]);
+
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
+        assert_eq!(rewritten, 1, "Some-arm loop body payload extract must fold");
+        assert_eq!(
+            residual_iterator_next_count(&g),
+            0,
+            "residual Chars::next must be gone"
+        );
+        assert_eq!(native_iter_next_count(&g), 1);
+        assert_eq!(
+            option_some_cast_roots(&g),
+            Vec::<String>::new(),
+            "Some-arm loop body Option::Some downcast must collapse to the element"
+        );
+        assert_eq!(
+            pos0_read_count(&g),
+            0,
+            "Some-arm loop body __pos_0 must collapse to the element"
+        );
+    }
+
+    /// Null-test Option switch (`is_(opt, None)` / `ptr_iszero`) whose
+    /// Some arm still reads `cast(opt, Option::Some).__pos_0`.  The
+    /// forwarded word is the `next` result (`operation.py` `Next`);
+    /// the tagged extract collapses.  A true nullable pointer has no
+    /// such extract and is already the element.
+    #[test]
+    fn niche_some_arm_pos0_still_collapses() {
+        use crate::model::FieldDescriptor;
+
+        let mut g = FunctionGraph::new("test_iter_next_niche_some_arm_pos0");
+        let n = g.startblock;
+        let container = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::function_path(["some", "container", "make"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let it = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::function_path(["core", "slice", "iter"]),
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+
+        let (a, a_args) = g.create_block_with_arg_vars(1);
+        let it_a = a_args[0].clone();
+        let opt = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: slice_iter_next_target(),
+                    args: crate::model::call_args(vec![it_a]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+
+        let (c, c_args) = g.create_block_with_arg_vars(1);
+        let opt_c = c_args[0].clone();
+        let none_sent = g.push_const_none(c);
+        let is_none = g
+            .push_op_var(
+                c,
+                OpKind::BinOp {
+                    op: "is_".to_string(),
+                    lhs: opt_c.clone(),
+                    rhs: none_sent,
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+
+        let (some_t, some_args) = g.create_block_with_arg_vars(1);
+        let some_opt = some_args[0].clone();
+        let narrowed = g
+            .push_op_var(
+                some_t,
+                crate::model::cast_instance_call("Option<char>::Some", some_opt),
+                true,
+            )
+            .unwrap();
+        g.push_op_var(
+            some_t,
+            OpKind::FieldRead {
+                base: narrowed,
+                field: FieldDescriptor::new("__pos_0", None),
+                ty: ValueType::Int,
+                pure: true,
+            },
+            true,
+        );
+        g.set_return(some_t, None);
+        let (none_t, _none_args) = g.create_block_with_arg_vars(0);
+        g.set_return(none_t, None);
+
+        g.set_goto(n, a, vec![it]);
+        g.set_goto(a, c, vec![opt.clone()]);
+        // true = None (`ptr_iszero`); false = Some.
+        g.set_branch(c, is_none, none_t, Vec::new(), some_t, vec![opt_c]);
+
+        let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)], None);
+        assert_eq!(rewritten, 1, "niche Some-arm payload extract must fold");
+        assert_eq!(
+            residual_iterator_next_count(&g),
+            0,
+            "residual Iter::next must be gone"
+        );
+        assert_eq!(native_iter_next_count(&g), 1);
+        assert_eq!(
+            option_some_cast_roots(&g),
+            Vec::<String>::new(),
+            "niche Some-arm Option::Some downcast must collapse to the element"
+        );
+        assert_eq!(
+            pos0_read_count(&g),
+            0,
+            "niche Some-arm __pos_0 must collapse to the element"
         );
     }
 }
