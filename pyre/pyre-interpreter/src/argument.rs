@@ -3356,6 +3356,7 @@ pub(crate) fn format_too_many_method(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_hooks::with_refused_type;
 
     fn scope_item(scope: *mut FixedObjectArray, index: usize) -> PyObjectRef {
         unsafe { (*scope).as_slice()[index] }
@@ -4665,75 +4666,6 @@ mod tests {
                 "jit_trace_fnaddrs binding for {suffix} must be nonzero"
             );
         }
-    }
-
-    /// Run `body` while nursery mallocs of `refused_type_id` fail. `setup`
-    /// runs before the hook is installed. Other type ids get a headered
-    /// host block so `fetch_memory_error` can still build the `PyError`
-    /// wrapper.
-    fn with_refused_type<S, R>(
-        refused_type_id: u32,
-        setup: impl FnOnce() -> S,
-        body: impl FnOnce(S) -> R,
-    ) -> R {
-        use std::cell::Cell;
-        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
-        crate::typedef::init_typeobjects();
-        let _ctx = crate::PyExecutionContext::default();
-        thread_local! {
-            static PENDING: Cell<bool> = const { Cell::new(false) };
-            static REFUSED: Cell<u32> = const { Cell::new(0) };
-        }
-        fn raise() {
-            PENDING.with(|p| p.set(true));
-        }
-        fn occurred() -> bool {
-            PENDING.with(Cell::get)
-        }
-        fn refuse(type_id: u32, payload_size: usize) -> pyre_object::gc_hook::GCREF {
-            if type_id == REFUSED.with(Cell::get) {
-                return std::ptr::null_mut();
-            }
-            let header = majit_gc::header::GcHeader::SIZE;
-            let total = header.saturating_add(payload_size.max(1));
-            let layout =
-                std::alloc::Layout::from_size_align(total, majit_gc::header::GcHeader::ALIGN)
-                    .expect("refuse-hook host layout");
-            unsafe {
-                let raw = std::alloc::alloc_zeroed(layout);
-                if raw.is_null() {
-                    std::alloc::handle_alloc_error(layout);
-                }
-                *(raw as *mut majit_gc::header::GcHeader) =
-                    majit_gc::header::GcHeader::new(type_id);
-                raw.add(header) as pyre_object::gc_hook::GCREF
-            }
-        }
-        struct ClearRaise;
-        impl Drop for ClearRaise {
-            fn drop(&mut self) {
-                majit_gc::set_active_raise_memory_error(None);
-                majit_gc::set_active_exception_occurred(None);
-            }
-        }
-        let prepared = setup();
-        REFUSED.with(|c| c.set(refused_type_id));
-        PENDING.with(|p| p.set(false));
-        majit_gc::set_active_raise_memory_error(Some(raise));
-        majit_gc::set_active_exception_occurred(Some(occurred));
-        let _clear_raise = ClearRaise;
-        pyre_object::gc_hook::register_gc_alloc_stable_hook(refuse);
-        pyre_object::gc_hook::register_gc_alloc_hook(refuse);
-        pyre_object::gc_hook::register_gc_alloc_collecting_hook(refuse);
-        let result = body(prepared);
-        pyre_object::gc_hook::clear_gc_alloc_collecting_hook();
-        pyre_object::gc_hook::clear_gc_alloc_stable_hook();
-        pyre_object::gc_hook::clear_gc_alloc_hook();
-        PENDING.with(|p| p.set(false));
-        REFUSED.with(|c| c.set(0));
-        majit_gc::set_active_raise_memory_error(None);
-        majit_gc::set_active_exception_occurred(None);
-        result
     }
 
     /// `_parse` with empty positionals while mallocs of `refused_type_id`

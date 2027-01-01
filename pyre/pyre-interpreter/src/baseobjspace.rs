@@ -19749,9 +19749,15 @@ fn _unpackiterable_unknown_length(
     } else {
         length_hint(w_iterable, 0)?
     };
-    let _ = pyre_object::gc_roots::pin_root(
-        pyre_object::listobject::w_list_new_object_with_sizehint(sizehint),
-    );
+    let items = pyre_object::listobject::w_list_new_object_with_sizehint(sizehint);
+    // ObjSpace._unpackiterable_unknown_length retries an oversized hint
+    // with an empty list. The helper already handles unrepresentable hints.
+    // A refused GC allocation leaves MemoryError pending before the first
+    // next(), as measured with PySequence_List on v3.15.0 free-threaded.
+    if items.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    let _ = pyre_object::gc_roots::pin_root(items);
     let items_slot = root_base + 1;
     // baseobjspace.py `greenkey = self.iterator_greenkey(w_iterator)`.
     let greenkey = iterator_greenkey(pyre_object::gc_roots::shadow_stack_get(root_base));
@@ -19840,6 +19846,9 @@ pub fn unpackiterable_portal(
                 pyre_object::gc_roots::shadow_stack_get(base + 1),
                 w_item,
             );
+        }
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
         }
     }
     Ok(pyre_object::gc_roots::shadow_stack_get(base + 1))
@@ -29441,6 +29450,31 @@ mod tests {
             let plain = make_user_instance();
             let plain_type = instance_getclass(plain);
             assert!(getattribute_if_not_from_object(plain_type).is_none());
+        }
+    }
+
+    #[test]
+    fn unpackiterable_stops_at_the_refused_allocation() {
+        use pyre_object::listobject::W_LIST_GC_TYPE_ID;
+        use pyre_object::object_array::PY_OBJECT_ARRAY_GC_TYPE_ID;
+
+        // Refuse the list header, its hinted array, then the first append
+        // to an unhinted list. Only the append may consume an item.
+        for (refused, ask_hint, expected_next) in [
+            (W_LIST_GC_TYPE_ID, true, 1),
+            (PY_OBJECT_ARRAY_GC_TYPE_ID, true, 1),
+            (PY_OBJECT_ARRAY_GC_TYPE_ID, false, 2),
+        ] {
+            let (result, it) = crate::test_hooks::with_refused_type(
+                refused,
+                || {
+                    let seq = w_tuple_new(vec![w_int_new(1), w_int_new(2)]);
+                    (iter(seq).unwrap(), if ask_hint { seq } else { PY_NULL })
+                },
+                |(it, hint)| (_unpackiterable_unknown_length(it, hint), it),
+            );
+            assert_eq!(result.unwrap_err().kind, crate::PyErrorKind::MemoryError);
+            assert_eq!(unsafe { w_int_get_value(next(it).unwrap()) }, expected_next);
         }
     }
 
