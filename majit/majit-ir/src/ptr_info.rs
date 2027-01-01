@@ -1432,6 +1432,11 @@ impl PtrInfo {
     pub fn set_preamble_item(&mut self, index: usize, pop: PreambleOp) {
         assert!(!self.is_virtual(), "set_preamble_item on virtual");
         if let PtrInfo::Array(v) = self {
+            // info.py `ArrayPtrInfo._setitem_index`:
+            // `if not reasonable_array_index(index): return`.
+            if !reasonable_array_index(index as i64) {
+                return;
+            }
             if index >= v.items.len() {
                 v.items.resize(index + 1, FieldEntry::Value(Operand::None));
             }

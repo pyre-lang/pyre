@@ -1254,6 +1254,16 @@ fn real_main() {
                     "pyframe",
                     "descr_get_f_back",
                 ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "pyframe",
+                    "descr_get_f_lasti",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "pyframe",
+                    "descr_get_f_lineno",
+                ]),
             ],
             // `support.py` `builtin_func_for_spec` / `inline_calls_to`
             // look the helper up under the single-segment impl name.

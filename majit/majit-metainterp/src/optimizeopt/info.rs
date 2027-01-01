@@ -960,16 +960,8 @@ impl PtrInfoExt for PtrInfo {
                 .as_deref()
                 .and_then(|resolver| resolver(*gcref, mode))
                 .or_else(|| match mode {
-                    crate::optimizeopt::vstring::mode_string => ctx
-                        .cpu
-                        .protect_speculative_string(*gcref)
-                        .ok()
-                        .and_then(|()| ctx.cpu.bh_strlen(*gcref)),
-                    crate::optimizeopt::vstring::mode_unicode => ctx
-                        .cpu
-                        .protect_speculative_unicode(*gcref)
-                        .ok()
-                        .and_then(|()| ctx.cpu.bh_unicodelen(*gcref)),
+                    crate::optimizeopt::vstring::mode_string => ctx.cpu.bh_strlen(*gcref),
+                    crate::optimizeopt::vstring::mode_unicode => ctx.cpu.bh_unicodelen(*gcref),
                     _ => None,
                 }),
             _ => None,
@@ -3295,6 +3287,28 @@ mod tests {
             info.getitem(1).and_then(|e| e.as_opref()),
             Some(OpRef::NONE)
         );
+    }
+
+    #[test]
+    fn test_ptr_info_set_preamble_item_skips_unreasonable_index() {
+        let arena = CompileArena::new();
+        let descr: DescrRef = Arc::new(TestDescr);
+        let mut info = PtrInfo::array(descr, None);
+        let replay = Op::new(
+            OpCode::GetarrayitemGcI,
+            &[
+                crate::history::test_support::rooted_resop_operand(Type::Ref, 10),
+                crate::history::test_support::rooted_resop_operand(Type::Int, 11),
+            ],
+        );
+        let pop = PreambleOp {
+            op: majit_ir::operand::Operand::bound_from_opref_in(OpRef::int_op(88), &arena),
+            invented_name: false,
+            preamble_op: OpRc::new(replay),
+            same_as_source: None,
+        };
+        info.set_preamble_item(150_001, pop);
+        assert!(info.getitem(150_001).is_none());
     }
 
     #[test]

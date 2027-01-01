@@ -87,3 +87,42 @@ fn concrete_statement_recursive_call_needs_no_jit_metadata() {
     concrete::recursive_statement(&mut state, &Program);
     assert_eq!(state.node, 1);
 }
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct Word(i64);
+
+#[repr(C)]
+struct Words {
+    capacity: usize,
+    items: [Word; 2],
+}
+
+#[repr(C)]
+struct Owner {
+    buf: *mut Words,
+}
+
+#[majit_macros::jit_inline(
+    trace_cfg = (any()),
+    ref_params = { owner: ref(Owner) },
+    array_fields = { Owner::buf => i64 in Words },
+)]
+fn swap_words(owner: usize, index: i64) {
+    let old: Word = owner.buf[index];
+    owner.buf[index] = owner.buf[0];
+    owner.buf[0] = old;
+}
+
+#[test]
+fn headered_array_keeps_the_concrete_word_type_and_stride() {
+    let mut words = Words {
+        capacity: 2,
+        items: [Word(i64::MIN), Word(-7)],
+    };
+    let mut owner = Owner { buf: &mut words };
+    swap_words(&mut owner as *mut Owner as usize, 1);
+    assert_eq!(words.capacity, 2);
+    assert_eq!(words.items[0].0, -7);
+    assert_eq!(words.items[1].0, i64::MIN);
+}
