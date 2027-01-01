@@ -6426,11 +6426,11 @@ mod tests {
         use super::super::model::SomeInstance;
         use crate::front::StructFieldRegistry;
 
-        // The field, whether the declaration gives every argument a type.
+        // Class pointers use the declared OBJECTPTR even without a class annotation.
         for (declared, typed) in [
             ("unsafe fn(i64, bool) -> bool", true),
             ("Option<fn(i64, bool) -> bool>", true),
-            ("fn(i64, m::Unknown) -> bool", false),
+            ("fn(i64, m::Unknown) -> m::Unknown", true),
             ("usize", false),
         ] {
             let translator = super::super::super::translator::translator::TranslationContext::new();
@@ -6487,19 +6487,20 @@ mod tests {
                 let args = graph.getargs();
                 let s = |v: &Hlvalue| ann.annotation(v).expect("annotated");
                 assert!(matches!(s(&args[0]), SomeValue::Integer(_)), "{declared}");
-                assert!(matches!(s(&args[1]), SomeValue::Bool(_)), "{declared}");
-                assert!(
-                    matches!(s(&graph.getreturnvar()), SomeValue::Bool(_)),
-                    "{declared}"
-                );
+                for value in [s(&args[1]), s(&graph.getreturnvar())] {
+                    if declared.contains("Unknown") {
+                        assert!(matches!(value, SomeValue::Ptr(_)), "{declared}: {value:?}");
+                    } else {
+                        assert!(matches!(value, SomeValue::Bool(_)), "{declared}: {value:?}");
+                    }
+                }
             }
         }
     }
 
-    /// `Bookkeeper.emulate_pbc_call` calls every function of the value, so a
-    /// store of a value with two functions makes one emulated call.
+    /// `LLHelperEntry.compute_result_annotation` keys each call by desc.pyobj.
     #[test]
-    fn fn_ptr_field_store_calls_a_family_once() {
+    fn fn_ptr_field_store_keys_each_callable() {
         use super::super::description::DescEntry;
         use super::super::model::SomePBC;
 
@@ -6517,7 +6518,7 @@ mod tests {
         ));
         bk.annotate_fn_ptr_field_store("fn(i64, bool) -> bool", &value)
             .expect("annotate the family store");
-        assert_eq!(bk.emulated_pbc_calls.borrow().len(), 1);
+        assert_eq!(bk.emulated_pbc_calls.borrow().len(), 2);
         assert_eq!(fd1.borrow().getgraphs().len(), 1);
         assert_eq!(fd2.borrow().getgraphs().len(), 1);
     }

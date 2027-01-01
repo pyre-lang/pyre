@@ -847,11 +847,6 @@ pub(crate) enum EmulatedPbcCallKey {
     LLHelper {
         callable_id: usize,
     },
-    /// The functions one store puts into a `fn` pointer field, by identity,
-    /// in ascending order.
-    FnPtrFieldStore {
-        callable_ids: Vec<usize>,
-    },
 }
 
 /// RPython `Bookkeeper.pbc_call`'s `emulated` parameter
@@ -9937,62 +9932,36 @@ impl Bookkeeper {
     /// The store is `llhelper(F, f)`: `LLHelperEntry.compute_result_annotation`
     /// (`annlowlevel.py`) calls `f` with the arguments `F` declares, so `f`
     /// gets a graph of that signature even when no annotated graph calls it.
-    /// The declared Rust types are more precise than `F.TO.ARGS`, which keeps
-    /// `OBJECTPTR` for every class pointer. A declared type without an
-    /// annotation leaves `f` to its callers.
     pub(crate) fn annotate_fn_ptr_field_store(
         self: &Rc<Self>,
         spelling: &str,
         s_callable: &SomeValue,
     ) -> Result<(), AnnotatorError> {
-        let SomeValue::PBC(pbc) = s_callable else {
-            return Ok(());
-        };
-        let Some((args, after)) = split_fn_type_spelling(peel_option_fn_spelling(spelling)) else {
-            return Ok(());
-        };
-        let args_s: Vec<SomeValue> = args
-            .into_iter()
-            .map(|arg| self.project_struct_field_type(arg))
-            .collect();
-        if args_s.iter().any(|s| matches!(s, SomeValue::Impossible)) {
+        use super::model::SomeObject;
+        use crate::flowspace::model::Constant;
+        use crate::translator::rtyper::annlowlevel::LLHelperEntry;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+        if !matches!(s_callable, SomeValue::PBC(_)) {
             return Ok(());
         }
-        let s_declared = after.strip_prefix("->").map(|result| {
-            let result = result.trim();
-            let payload = result_ok_of_exception_carrier(
-                result,
-                &|e| self.exception_carrier_type_spelling(e),
-                &|_| false,
-            );
-            self.project_struct_field_type(payload.unwrap_or(result))
+        let unsupported =
+            || AnnotatorError::new(format!("invalid function pointer field: {spelling}"));
+        split_fn_type_spelling(peel_option_fn_spelling(spelling)).ok_or_else(unsupported)?;
+        let Some(SomeValue::Ptr(ptr)) = fn_ptr_somevalue_for_spelling_in(spelling, Some(self))
+        else {
+            return Err(unsupported());
+        };
+        let ty = LowLevelType::Ptr(Box::new(ptr.ll_ptrtype));
+        let s_f = SomeValue::Object(SomeObject {
+            const_box: Some(Constant::new(ConstValue::LowLevelType(Box::new(ty)))),
+            ..SomeObject::default()
         });
-        let mut callable_ids: Vec<usize> = Vec::new();
-        for desc in pbc.descriptions.values() {
-            let Some(pyobj) = desc.as_function().and_then(|_| desc.pyobj()) else {
-                return Err(AnnotatorError::new(format!(
-                    "{desc:?} is stored in a field declared as {spelling}"
-                )));
-            };
-            callable_ids.push(pyobj.identity_id());
-        }
-        callable_ids.sort_unstable();
-        let s_result = self.emulate_pbc_call(
-            EmulatedPbcCallKey::FnPtrFieldStore { callable_ids },
-            s_callable,
-            &args_s,
-            &[],
-            None,
-        )?;
-        if let Some(s_declared) = &s_declared
-            && !matches!(s_declared, SomeValue::Impossible)
-            && !s_declared.contains(&s_result)
-        {
-            return Err(AnnotatorError::new(format!(
-                "a function returns {s_result:?}, but the field is declared as {spelling}"
-            )));
-        }
-        Ok(())
+        let _guard = self.at_position(None);
+        LLHelperEntry
+            .compute_result_annotation(&s_f, s_callable)
+            .map(|_| ())
+            .map_err(|err| AnnotatorError::new(format!("{spelling}: {err:?}")))
     }
 
     fn insert_immutable_cache(&self, key: ImmutableCacheKey, value: SomeValue) {
