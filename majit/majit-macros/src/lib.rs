@@ -38,6 +38,19 @@ mod sandbox_replace;
 mod valuefmt;
 mod virtualizable;
 
+/// jtransform.py rewrite_op_getarrayitem uses the lowered ARRAY.OF.
+/// Preserve the interpreter's concrete item type (e.g. a transparent
+/// integer wrapper) while checking the stride used by the JIT descriptor.
+fn header_items(element: &Path) -> proc_macro2::TokenStream {
+    quote! {{
+        fn __items<T, const N: usize>(p: *mut [T; N]) -> *mut T {
+            const { assert!(core::mem::size_of::<T>() == core::mem::size_of::<#element>()) }
+            p.cast()
+        }
+        __items(core::ptr::addr_of_mut!((*__majit_arr_block).items))
+    }}
+}
+
 /// `llexternal` (`rffi.py`): funcptr, `ccall_<name>`, and the forwarding wrapper.
 /// `macro = true` or `macro = "NAME"` is `rffi.py generate_macro_wrapper`.
 #[proc_macro]
@@ -534,6 +547,7 @@ fn rewrite_jit_inline_ref_param_fields(
                 // the block, and element 0 is `header.items` — the same
                 // concrete shape `jit_interp` emits for `ElementType in Header`.
                 *expr = if let Some(header) = header {
+                    let items = crate::header_items(&element);
                     syn::parse_quote! {
                         {
                             let __majit_arr_val = #rhs;
@@ -546,9 +560,7 @@ fn rewrite_jit_inline_ref_param_fields(
                                 >(
                                     (*(__majit_arr_obj as *const #struct_path)).#member,
                                 );
-                                let __majit_arr_items = (__majit_arr_block as *mut u8).add(
-                                    core::mem::offset_of!(#header, items),
-                                ) as *mut #element;
+                                let __majit_arr_items = #items;
                                 *__majit_arr_items.add(__majit_arr_idx as usize) = __majit_arr_val;
                             }
                         }
@@ -590,6 +602,7 @@ fn rewrite_jit_inline_ref_param_fields(
                 let mut idx = (*index_expr.index).clone();
                 self.visit_expr_mut(&mut idx);
                 *expr = if let Some(header) = header {
+                    let items = crate::header_items(&element);
                     syn::parse_quote! {
                         {
                             let __majit_arr_obj = #base;
@@ -601,9 +614,7 @@ fn rewrite_jit_inline_ref_param_fields(
                                 >(
                                     (*(__majit_arr_obj as *const #struct_path)).#member,
                                 );
-                                let __majit_arr_items = (__majit_arr_block as *mut u8).add(
-                                    core::mem::offset_of!(#header, items),
-                                ) as *mut #element;
+                                let __majit_arr_items = #items;
                                 *__majit_arr_items.add(__majit_arr_idx as usize)
                             }
                         }
