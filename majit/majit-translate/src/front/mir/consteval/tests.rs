@@ -6987,26 +6987,10 @@ fn oncelock_usize_get_option_ref_dest_without_chosen_offsets_leaves_the_call() {
 /// Production `app_hooks_ptr` `OnceLock<usize>::get` has no chosen
 /// Charon `value` offset (generic OnceLock). Layout missing leaves
 /// the Call so the miss names `OnceLock::get`.
-#[test]
-fn app_hooks_ptr_once_lock_get_leaves_the_call_without_chosen_layout() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-module.ullbc"
-    );
-    let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
-        return;
-    };
-    let refs = crate::HostStaticAddrs {
-        refs: &[("module::gc::hook::HOOKS_OBJECT", 0x1111)],
-        ..Default::default()
-    };
-    let graph = crate::test_support::lower_function_with_static_addrs(
-        llbc,
-        "pyre_module::module::gc::hook::app_hooks_ptr",
-        refs,
-    )
-    .expect("app_hooks_ptr lowers");
-    let addrs = const_ref_addrs(&graph);
+pub(crate) fn check_app_hooks_ptr_once_lock_get_leaves_the_call_without_chosen_layout(
+    graph: &crate::model::FunctionGraph,
+) {
+    let addrs = const_ref_addrs(graph);
     assert!(
         addrs.contains(&0x1111),
         "cell ConstRefAddr stays at refs row: {graph:?}"

@@ -57,7 +57,7 @@ jit-audits = ["pyre-jit/jit-audits", "majit-metainterp/jit-audits"]
 # enough small host allocations for the platform allocator to be measurable.
 # Keep the feature separate so allocator-sensitive diagnostics can still use
 # `--no-default-features --features dynasm,cpyext`.
-mimalloc = ["dep:mimalloc"]
+mimalloc = ["dep:libmimalloc-sys"]
 # Deterministic GC stress: forces a full collection at the start of every
 # allocation (opt in at runtime via MAJIT_GC_STRESS). Test/diagnostic only —
 # uncomment to build a GC-repro binary (see
@@ -93,7 +93,7 @@ rustpython-wtf8 = { workspace = true }
 dirs = { workspace = true }
 rustyline = { workspace = true }
 libc = { workspace = true }
-mimalloc = { version = "0.1", optional = true }
+libmimalloc-sys = { version = "0.1", optional = true }
 
 # The sandbox controller (`pyre interact`) and the seccomp backstop are
 # unix-only; on other targets `pyre-sandbox` is neither referenced nor linked.

@@ -8707,4 +8707,4 @@ pub(in crate::front::mir) fn deref_of_local(place: &Place) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

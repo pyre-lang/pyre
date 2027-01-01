@@ -5636,7 +5636,9 @@ pub(in crate::front::mir) fn adt_path_is_phantom_data(llbc: &Llbc, def_id: u64) 
         .is_some_and(|td| td.item_meta.name_path().ends_with("::PhantomData"))
 }
 
-/// `Vec` / `String` / `Rc` and the object header. A pointer cycle through
+/// `rbuilder.py`'s STRINGBUILDER is a GcStruct. Its handle is a GC
+/// pointer even though the untranslated wrapper stores an integer word.
+/// A pointer cycle through
 /// `PyObject` is not raw storage: the header holds a class pointer.
 pub(in crate::front::mir) fn adt_path_is_gc_container(llbc: &Llbc, def_id: u64) -> bool {
     let Some(path) = llbc
@@ -5647,7 +5649,8 @@ pub(in crate::front::mir) fn adt_path_is_gc_container(llbc: &Llbc, def_id: u64) 
     };
     matches!(
         path,
-        "alloc::vec::Vec"
+        STRING_BUILDER_PATH
+            | "alloc::vec::Vec"
             | "alloc::string::String"
             | "std::vec::Vec"
             | "std::string::String"
@@ -9644,7 +9647,32 @@ pub(in crate::front::mir) fn dont_look_inside_return_container_root(
     if tyref_returns_address_pair(ty, llbc) {
         return None;
     }
-    slice_or_vec_container_root_spelling(&spelling).map(str::to_string)
+    slice_or_vec_container_root_spelling(&spelling)
+        .map(str::to_string)
+        .or_else(|| tuple_with_gcarray_ptr_item_spelling(ty, llbc, struct_fields))
+}
+
+/// `(A,B)` spelling of a tuple result with an item that is a pointer to a
+/// declared `GcArray` wrapper (`*mut FixedObjectArray`), or `None`.
+///
+/// The FUNC.RESULT token of that item is only `ref`. `llannotation.py`
+/// `lltype_to_annotation` of the item type is the list a field of the same
+/// spelling projects to, so the item spelling has to reach the stub.
+fn tuple_with_gcarray_ptr_item_spelling(
+    ty: &TyRef,
+    llbc: &Llbc,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> Option<String> {
+    let root = tyref_shaped_tuple_root(ty, llbc)?;
+    let items = root.strip_prefix("Tuple<")?.strip_suffix('>')?;
+    split_top_level_type_args(items)
+        .into_iter()
+        .filter_map(crate::front::typestr::peel_pointer_prefix)
+        .any(|pointee| {
+            crate::annotator::bookkeeper::gcarray_wrapper_items_field(pointee, struct_fields)
+                .is_some()
+        })
+        .then(|| format!("({items})"))
 }
 
 /// Spellings whose residual stub must be `SomeList`, not a classdef-less

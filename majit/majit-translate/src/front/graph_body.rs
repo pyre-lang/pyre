@@ -4048,6 +4048,21 @@ mod tests {
             let function = program_function(program, "dictstrategy::<Impl>", method);
             assert_class_slot_indirect_call(function.graph(), method);
         }
+        // The token of a `*mut FixedObjectArray` item is only `ref`; the
+        // spelling keeps the array type of both items.
+        let kwargs = program_function(program, "dictstrategy::<Impl>", "view_as_kwargs");
+        let spelling = kwargs.graph().return_container_root.as_deref();
+        let items = spelling
+            .and_then(|s| s.strip_prefix('(')?.strip_suffix(')'))
+            .map(crate::front::mir::split_top_level_type_args)
+            .unwrap_or_default();
+        assert!(
+            items.len() == 2
+                && items
+                    .iter()
+                    .all(|item| crate::front::mir::type_spelling_is_fixed_object_array(item)),
+            "{spelling:?}"
+        );
         for name in names {
             let graph = program_function(program, "dictmultiobject", name).graph();
             let (block, call) = graph

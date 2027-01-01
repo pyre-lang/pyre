@@ -797,13 +797,11 @@ fn memoryview_derivations_are_concrete_graphs() {
 /// The field-bearing primary driver const must lower exactly like the
 /// zero-field unpack driver: one opaque constant receiver for each marker,
 /// never a residual call to the const item's symbolic path.
-#[test]
-fn pypyjitdriver_named_const_is_a_marker_receiver_constant() {
+pub(crate) fn check_pypyjitdriver_named_const_is_a_marker_receiver_constant(
+    graph: &crate::model::FunctionGraph,
+) {
     use crate::model::{CallTarget, OpKind};
 
-    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::JIT_ULLBC);
-    let graph =
-        crate::test_support::lower_function(llbc, "eval_loop_jit").expect("lower eval_loop_jit");
     let driver_path = ["pyre_jit", "eval", "pypyjitdriver"];
 
     assert!(

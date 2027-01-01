@@ -108,3 +108,39 @@ fn a_vtable_slot_returning_an_enum_is_called_through_its_stub() {
         );
     }
 }
+
+/// `DictStrategy::view_as_kwargs` is `MethodsPBCRepr.redispatch_call` of a
+/// pair of GC arrays. The call stub of that FUNC returns one TupleRepr
+/// GCREF (`rtuple.py`, `residual_gc_ptr_pair_to_word`).
+#[test]
+fn a_vtable_slot_returning_a_gc_tuple_is_called_through_its_stub() {
+    let graph = lower_named(
+        object_llbc(),
+        "pyre_object::dictstrategy::<Impl>::view_as_kwargs",
+    )
+    .expect("DictStrategy::view_as_kwargs lowers");
+    let stubbed: Vec<_> = indirect_calls(&graph)
+        .into_iter()
+        .filter(|(form, _)| *form == FnPtrResidual::Stub)
+        .collect();
+    assert!(!stubbed.is_empty());
+    for (_, output) in stubbed {
+        assert!(
+            matches!(
+                &output,
+                TyShape::Tuple { elems }
+                    if elems.len() == 2
+                        && elems.iter().all(|elem| matches!(
+                            elem,
+                            TyShape::RawPtr { sized: true, pointee, .. }
+                                if matches!(
+                                    pointee.as_ref(),
+                                    TyShape::Adt { path, .. }
+                                        if path.ends_with("FixedObjectArray")
+                                )
+                        ))
+            ),
+            "{output:?}"
+        );
+    }
+}

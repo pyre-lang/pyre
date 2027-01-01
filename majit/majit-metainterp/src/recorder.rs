@@ -2574,6 +2574,7 @@ impl Trace {
     /// `len(_snapshot_array_data)` (`opencoder.py cut_point`). The
     /// `Vec<Op>` recorder has no snapshot bytes; `TraceCtx::get_trace_position`
     /// fills `snapshot_data_len` from `Vec<Snapshot>` in that mode.
+    #[inline]
     pub fn get_position(&self) -> TracePosition {
         if let Some(trb) = self.trb.as_ref() {
             return TracePosition {
@@ -3311,6 +3312,7 @@ impl Trace {
     /// object for `box_id` (`history.py *FrontendOp.getint()`).
     /// Inputargs use `get_position()`; value ops use the box id. `None`
     /// when never stamped, a dead failarg hole, or out of range.
+    #[inline]
     pub(crate) fn concrete_at(&self, box_id: u32) -> Option<Value> {
         if let Some(ia) = self.inputarg_at(box_id) {
             ia.get_value()

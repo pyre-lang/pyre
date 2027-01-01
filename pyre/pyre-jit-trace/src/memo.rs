@@ -70,6 +70,12 @@ impl<T: MemoByte> ByteMemo<T> {
     }
 
     #[inline]
+    pub(crate) fn peek(&self) -> Option<T> {
+        let byte = self.0.load(Ordering::Relaxed);
+        (byte != 0).then(|| T::decode(byte))
+    }
+
+    #[inline]
     pub(crate) fn get_or_init(&self, compute: impl FnOnce() -> T) -> T {
         // The byte is the whole answer, so no other memory has to be ordered.
         let byte = self.0.load(Ordering::Relaxed);

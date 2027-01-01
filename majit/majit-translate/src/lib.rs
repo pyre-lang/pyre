@@ -12513,7 +12513,7 @@ mod free_function_alias_paths_tests {
 
 /// Harvested decorator hints on helpers missing from `program.functions`.
 #[cfg(test)]
-mod harvested_funcobj_hints_tests {
+pub(crate) mod harvested_funcobj_hints_tests {
     use super::*;
     use crate::call::{AnalysisCache, CallControl};
     use crate::model::{CallTarget, FunctionGraph, OpKind, SpaceOperation, ValueType};
@@ -12724,8 +12724,10 @@ mod harvested_funcobj_hints_tests {
     /// Production `pyre-module.ullbc`: the `#[elidable_promote]` wrapper's
     /// residual orig call must get `EF_ELIDABLE_CAN_RAISE` (`call.py`
     /// `getattr(func, "_elidable_function_", False)` on the renamed orig).
-    #[test]
-    fn product_get_attr_elidable_orig_residual_is_elidable_can_raise() {
+    pub(crate) fn check_product_get_attr_elidable_orig_residual_is_elidable_can_raise(
+        graph: &FunctionGraph,
+        orig_graph: &FunctionGraph,
+    ) {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/llbc/pyre-module.ullbc"
@@ -12743,12 +12745,6 @@ mod harvested_funcobj_hints_tests {
         );
 
         crate::local_crates::with_local_crate_root("pyre_module", || {
-            let graph = crate::test_support::lower_function(
-                llbc,
-                "pyre_module::module::_cffi_backend::lib_obj::get_attr_elidable",
-            )
-            .expect("lower get_attr_elidable wrapper");
-
             let orig_ops: Vec<_> = graph
                 .blocks
                 .iter()
@@ -12822,53 +12818,40 @@ mod harvested_funcobj_hints_tests {
             // CallControl has none, so readwrite is bottom. Register the
             // lowered orig and re-run getcalldescr — that is the product
             // difference (`call.py` still analyzes `funcobj.graph`).
-            let orig_names = [
-                "pyre_module::module::_cffi_backend::lib_obj::_orig_get_attr_elidable_unlikely_name",
-                "module::_cffi_backend::lib_obj::_orig_get_attr_elidable_unlikely_name",
-            ];
-            let orig_lowered = orig_names.iter().find_map(|name| {
-                crate::test_support::lower_function(llbc, name)
-                    .ok()
-                    .map(|g| (*name, g))
-            });
-            match orig_lowered {
-                None => panic!("orig FunDecl did not lower; wrapper calls: {wrapper_calls:?}"),
-                Some((orig_name, orig_graph)) => {
-                    let orig_calls: Vec<String> = orig_graph
-                        .blocks
-                        .iter()
-                        .flat_map(|b| b.operations.iter())
-                        .map(|op| format!("{:?}", op.kind))
-                        .collect();
-                    eprintln!(
-                        "orig lowered as {orig_name}; {} ops: {orig_calls:?}",
-                        orig_calls.len()
-                    );
-                    let orig_path =
-                        CallPath::from_segments(orig_name.split("::").filter(|s| !s.is_empty()));
-                    cc.register_function_graph(orig_path, orig_graph);
-                    apply_harvested_funcobj_hints(&mut cc, &harvested);
-                    for (op, rendered) in &orig_ops {
-                        let mut cache = AnalysisCache::default();
-                        let descriptor = cc.getcalldescr(
-                            op,
-                            vec![Type::Ref, Type::Ref],
-                            Type::Ref,
-                            OopSpecIndex::None,
-                            None,
-                            &mut cache,
-                            None,
-                            None,
-                        );
-                        assert_eq!(
-                            descriptor.extra_info.extraeffect,
-                            ExtraEffect::ElidableCanRaise,
-                            "getcalldescr with orig graph registered ({rendered}); \
-                             orig_name={orig_name}; orig ops={orig_calls:?}; \
-                             wrapper calls={wrapper_calls:?}"
-                        );
-                    }
-                }
+            let orig_name = "pyre_module::module::_cffi_backend::lib_obj::_orig_get_attr_elidable_unlikely_name";
+            let orig_calls: Vec<String> = orig_graph
+                .blocks
+                .iter()
+                .flat_map(|b| b.operations.iter())
+                .map(|op| format!("{:?}", op.kind))
+                .collect();
+            eprintln!(
+                "orig lowered as {orig_name}; {} ops: {orig_calls:?}",
+                orig_calls.len()
+            );
+            let orig_path =
+                CallPath::from_segments(orig_name.split("::").filter(|s| !s.is_empty()));
+            cc.register_function_graph(orig_path, orig_graph.clone());
+            apply_harvested_funcobj_hints(&mut cc, &harvested);
+            for (op, rendered) in &orig_ops {
+                let mut cache = AnalysisCache::default();
+                let descriptor = cc.getcalldescr(
+                    op,
+                    vec![Type::Ref, Type::Ref],
+                    Type::Ref,
+                    OopSpecIndex::None,
+                    None,
+                    &mut cache,
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    descriptor.extra_info.extraeffect,
+                    ExtraEffect::ElidableCanRaise,
+                    "getcalldescr with orig graph registered ({rendered}); \
+                     orig_name={orig_name}; orig ops={orig_calls:?}; \
+                     wrapper calls={wrapper_calls:?}"
+                );
             }
         });
     }

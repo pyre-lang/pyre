@@ -32,18 +32,34 @@ static PUBLISHED_PATHS_BY_FNADDR: std::sync::LazyLock<Box<[(i64, &'static str)]>
     });
 
 /// The published fnaddrs with a registered path that matches the predicate.
-/// Membership tests the paths of the queried address, so no class walks the
-/// whole registry.
-struct FnaddrClass(fn(&str) -> bool);
+/// Materialized once into a sorted, deduplicated slice so membership is a
+/// binary search with no per-query path matching.
+struct FnaddrClass {
+    pred: fn(&str) -> bool,
+    addrs: std::sync::OnceLock<Box<[i64]>>,
+}
 
 impl FnaddrClass {
+    const fn new(pred: fn(&str) -> bool) -> Self {
+        Self {
+            pred,
+            addrs: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[inline]
     fn contains(&self, fnaddr: &i64) -> bool {
-        let rows = &*PUBLISHED_PATHS_BY_FNADDR;
-        let first = rows.partition_point(|row| row.0 < *fnaddr);
-        rows[first..]
-            .iter()
-            .take_while(|row| row.0 == *fnaddr)
-            .any(|row| (self.0)(row.1))
+        let addrs = self.addrs.get_or_init(|| {
+            let mut v: Vec<i64> = PUBLISHED_PATHS_BY_FNADDR
+                .iter()
+                .filter(|(_, path)| (self.pred)(path))
+                .map(|&(addr, _)| addr)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v.into_boxed_slice()
+        });
+        addrs.binary_search(fnaddr).is_ok()
     }
 }
 
@@ -75,8 +91,9 @@ static TAKE_LAST_EXEC_CTX_FNADDR: std::sync::LazyLock<i64> = std::sync::LazyLock
 
 /// `_pure_issubtype` / `w_type_issubtype` (`typeobject.py`). Pure MRO
 /// membership; a rewind repeats the same test.
-static W_TYPE_ISSUBTYPE_FNADDRS: FnaddrClass =
-    FnaddrClass(|name| name.ends_with("::w_type_issubtype") || name.contains("pure_issubtype"));
+static W_TYPE_ISSUBTYPE_FNADDRS: FnaddrClass = FnaddrClass::new(|name| {
+    name.ends_with("::w_type_issubtype") || name.contains("pure_issubtype")
+});
 
 pub(crate) fn is_pure_mro_issubtype_residual(fnaddr: i64) -> bool {
     W_TYPE_ISSUBTYPE_FNADDRS.contains(&fnaddr)
@@ -84,20 +101,20 @@ pub(crate) fn is_pure_mro_issubtype_residual(fnaddr: i64) -> bool {
 
 /// Residuals whose registered path names a `bigint` helper: their Ref slots
 /// carry `*mut BigInt` payloads, not `PyObject`s.
-static BIGINT_FNADDRS: FnaddrClass = FnaddrClass(|name| name.contains("bigint"));
+static BIGINT_FNADDRS: FnaddrClass = FnaddrClass::new(|name| name.contains("bigint"));
 
 /// The eval-loop `BINARY_OP` helper, which can arrive with
 /// `RuntimeHelperKind::None` and so is identified by address.
 static BINARY_VALUE_FROM_TAG_FNADDRS: FnaddrClass =
-    FnaddrClass(|name| name.ends_with("binary_value_from_tag"));
+    FnaddrClass::new(|name| name.ends_with("binary_value_from_tag"));
 
 /// The eval-loop `COMPARE_OP` helper, identified the same way.
 static COMPARE_VALUE_FROM_TAG_FNADDRS: FnaddrClass =
-    FnaddrClass(|name| name.ends_with("compare_value_from_tag"));
+    FnaddrClass::new(|name| name.ends_with("compare_value_from_tag"));
 
 /// `space.newutf8` / `w_str_from_storage_and_length`, identified by path.
 static NEWUTF8_FNADDRS: FnaddrClass =
-    FnaddrClass(|name| name.ends_with("w_str_from_storage_and_length"));
+    FnaddrClass::new(|name| name.ends_with("w_str_from_storage_and_length"));
 
 /// Residuals that only materialise a `PyError` into a `W_BaseException` (or
 /// the reverse).
@@ -114,7 +131,7 @@ static NEWUTF8_FNADDRS: FnaddrClass =
 /// same raise path. Classifying the residual as
 /// `ExtraEffect::RandomEffects` (the default for an un-lowered graph)
 /// would refuse the descent the residual exists to keep.
-static EXC_MATERIALIZE_FNADDRS: FnaddrClass = FnaddrClass(is_rewindable_exc_materialize_path);
+static EXC_MATERIALIZE_FNADDRS: FnaddrClass = FnaddrClass::new(is_rewindable_exc_materialize_path);
 
 /// Whether a published residual path names a `PyError` materialisation.
 pub(crate) fn is_rewindable_exc_materialize_path(path: &str) -> bool {
@@ -132,18 +149,18 @@ pub(crate) fn is_rewindable_exc_materialize_residual(fnaddr: i64) -> bool {
 /// Void `list_write_barrier` only. [`is_list_write_barrier`] also matches
 /// `prepare_list_ref_store` / `current_gc_ref`, which return the list or
 /// value and must not be recorded as void `CondCallGcWb`.
-static VOID_LIST_WRITE_BARRIER_FNADDRS: FnaddrClass = FnaddrClass(|name| {
+static VOID_LIST_WRITE_BARRIER_FNADDRS: FnaddrClass = FnaddrClass::new(|name| {
     name.ends_with("::listobject::list_write_barrier") || name == "pyre_object::list_write_barrier"
 });
 
 /// Object-strategy in-place store: write-barrier plus the relocated value.
-static PREPARE_LIST_REF_STORE_FNADDRS: FnaddrClass = FnaddrClass(|name| {
+static PREPARE_LIST_REF_STORE_FNADDRS: FnaddrClass = FnaddrClass::new(|name| {
     name.ends_with("::listobject::prepare_list_ref_store")
         || name == "pyre_object::prepare_list_ref_store"
 });
 
 /// Post-safepoint reload residual. Identity after `CondCallGcWb`.
-static CURRENT_GC_REF_FNADDRS: FnaddrClass = FnaddrClass(|name| {
+static CURRENT_GC_REF_FNADDRS: FnaddrClass = FnaddrClass::new(|name| {
     name.ends_with("::listobject::current_gc_ref") || name == "pyre_object::current_gc_ref"
 });
 
@@ -607,32 +624,34 @@ pub(crate) fn refresh_pinned_concretes(
 
 /// [`owner_roots_for_concretes`] for a list the fold also rewrites: an entry
 /// replaced since it was pinned keeps its replacement.
+/// Sparse owner-root list for GC-managed concretes only: avoids allocating
+/// when every argument is non-GC/immortal.
 pub(crate) struct PinnedConcretes {
-    pins: Vec<
-        Option<(
-            pyre_object::PyObjectRef,
-            majit_gc::shadow_stack::OwnerRootGuard,
-        )>,
-    >,
+    pins: Vec<(
+        usize,
+        pyre_object::PyObjectRef,
+        majit_gc::shadow_stack::OwnerRootGuard,
+    )>,
 }
 
 impl PinnedConcretes {
     pub(crate) fn new(values: &[ConcreteValue]) -> Self {
-        let pins = values
-            .iter()
-            .map(|value| match *value {
-                ConcreteValue::Ref(obj) => owner_root_if_gc(obj as usize).map(|pin| (obj, pin)),
-                _ => None,
-            })
-            .collect();
+        let mut pins = Vec::new();
+        for (idx, value) in values.iter().enumerate() {
+            if let ConcreteValue::Ref(obj) = *value
+                && let Some(pin) = owner_root_if_gc(obj as usize)
+            {
+                pins.push((idx, obj, pin));
+            }
+        }
         Self { pins }
     }
 
     /// Rewrite each entry still holding its pinned object to the address the
     /// root tracks now.
     pub(crate) fn refresh(&mut self, values: &mut [ConcreteValue]) {
-        for (value, pin) in values.iter_mut().zip(self.pins.iter_mut()) {
-            let Some((seen, root)) = pin else {
+        for (idx, seen, root) in &mut self.pins {
+            let Some(value) = values.get_mut(*idx) else {
                 continue;
             };
             if !matches!(*value, ConcreteValue::Ref(obj) if obj == *seen) {
@@ -651,26 +670,44 @@ impl PinnedConcretes {
 /// The argboxes are one list from `perform_call` to `setup_call`
 /// (`pyjitpl.py`); each layer between the two passes this value on instead of
 /// rooting a copy of its own.
-pub(crate) struct PinnedRefArgs {
-    values: Vec<ConcreteValue>,
-    pins: PinnedConcretes,
+pub(crate) enum PinnedRefArgs<'a> {
+    /// Zero-alloc borrow for nested helper calls whose setup performs zero GC
+    /// allocations before `HelperLiveGuard::enter` and
+    /// `frame_state.concrete_registers_r` own the refs.
+    Unpinned(&'a [ConcreteValue]),
+    Pinned {
+        values: Vec<ConcreteValue>,
+        pins: PinnedConcretes,
+    },
 }
 
-impl PinnedRefArgs {
-    pub(crate) fn new(values: &[ConcreteValue]) -> Self {
-        Self {
+impl<'a> PinnedRefArgs<'a> {
+    pub(crate) fn new(values: &[ConcreteValue]) -> PinnedRefArgs<'static> {
+        PinnedRefArgs::Pinned {
             values: values.to_vec(),
             pins: PinnedConcretes::new(values),
         }
     }
 
-    /// Re-read every entry after a point that can collect.
-    pub(crate) fn refresh(&mut self) {
-        self.pins.refresh(&mut self.values);
+    #[inline]
+    pub(crate) fn unpinned(values: &'a [ConcreteValue]) -> Self {
+        Self::Unpinned(values)
     }
 
+    /// Re-read every entry after a point that can collect.
+    #[inline]
+    pub(crate) fn refresh(&mut self) {
+        if let Self::Pinned { values, pins } = self {
+            pins.refresh(values);
+        }
+    }
+
+    #[inline]
     pub(crate) fn values(&self) -> &[ConcreteValue] {
-        &self.values
+        match self {
+            Self::Unpinned(values) => values,
+            Self::Pinned { values, .. } => values,
+        }
     }
 }
 
@@ -5589,9 +5626,23 @@ fn residual_arg_views_traced_proxy(obj: pyre_object::PyObjectRef, frame_ptr: usi
 /// through the unsound hatches. Runtime helpers (`CallKw`, `BinaryOp`, the
 /// portal shim, `bh_*`) stay executable; their addresses are bound by the
 /// helper registry, not the unsound lists.
+static ABI_UNSOUND_FNADDRS: std::sync::LazyLock<Box<[i64]>> = std::sync::LazyLock::new(|| {
+    let mut v: Vec<i64> = pyre_interpreter::jit_trace_fnaddr_rows()
+        .iter()
+        .map(|&(_, addr)| addr)
+        .filter(|&addr| {
+            pyre_interpreter::is_abi_unsound_argument_residual(addr as usize)
+                || pyre_interpreter::is_abi_unsound_result_residual(addr as usize)
+        })
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v.into_boxed_slice()
+});
+
+#[inline]
 fn residual_fnaddr_is_not_executable(addr: usize) -> bool {
-    pyre_interpreter::is_abi_unsound_argument_residual(addr)
-        || pyre_interpreter::is_abi_unsound_result_residual(addr)
+    ABI_UNSOUND_FNADDRS.binary_search(&(addr as i64)).is_ok()
 }
 
 /// Word-ABI funcbox of a `residual_call_*` or a conditional call.
@@ -6182,7 +6233,7 @@ fn residual_callable_has_closure_or_cells<Sym: WalkSym>(
 /// `default_importlib_import_word` are the same kind of lookup: a miss is
 /// null, and neither calls `_handle_fromlist`.
 static TRANSPARENT_HELPER_RECORDABLE_FNADDRS: FnaddrClass =
-    FnaddrClass(transparent_helper_recordable_leaf);
+    FnaddrClass::new(transparent_helper_recordable_leaf);
 
 /// Whether `addr` is one of [`TRANSPARENT_HELPER_RECORDABLE_FNADDRS`].
 fn records_inside_transparent_helper(addr: i64) -> bool {
@@ -6343,7 +6394,7 @@ pub(crate) fn is_fresh_object_only_residual_path(path: &str) -> bool {
 }
 
 static FRESH_OBJECT_ONLY_RESIDUAL_FNADDRS: FnaddrClass =
-    FnaddrClass(is_fresh_object_only_residual_path);
+    FnaddrClass::new(is_fresh_object_only_residual_path);
 
 /// Raw allocators whose matching `raw_free` undoes the whole call. The
 /// `add_memory_pressure` variants also notify the GC, which a free does not
@@ -6357,9 +6408,9 @@ pub(crate) fn is_raw_malloc_undone_by_free_path(path: &str) -> bool {
         && !leaf.contains("add_memory_pressure")
 }
 
-static RAW_MALLOC_FNADDRS: FnaddrClass = FnaddrClass(is_raw_malloc_undone_by_free_path);
+static RAW_MALLOC_FNADDRS: FnaddrClass = FnaddrClass::new(is_raw_malloc_undone_by_free_path);
 
-static RAW_FREE_FNADDRS: FnaddrClass = FnaddrClass(|path| {
+static RAW_FREE_FNADDRS: FnaddrClass = FnaddrClass::new(|path| {
     matches!(
         residual_fnaddr_leaf(path),
         "raw_free" | "ll_raw_free" | "ll_slice_buffer_free"
@@ -6395,7 +6446,7 @@ pub(crate) fn is_raw_memset_path(path: &str) -> bool {
     residual_fnaddr_leaf(path) == "write_bytes__inst_u8"
 }
 
-static RAW_MEMSET_FNADDRS: FnaddrClass = FnaddrClass(is_raw_memset_path);
+static RAW_MEMSET_FNADDRS: FnaddrClass = FnaddrClass::new(is_raw_memset_path);
 
 /// Whether this residual fills a block that was allocated in this trace at or
 /// after `entry_index`.
@@ -9076,7 +9127,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                         result_i64 as usize,
                         ctx.entry_py_pc(),
                         fbw_store_journal_len(),
-                        FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len()),
+                        fbw_journaled_effect_lens().1,
                         fbw_has_unjournaled_effect(),
                     );
                 }
@@ -10480,16 +10531,20 @@ pub(crate) fn record_operator_tail_residual<Sym: WalkSym>(
 /// The FuncRun level's handler
 /// ([`crate::operator_continuation::OperatorTail::except_call`]) on
 /// `(w_func, exc)`, for an exception that leaves the binder. The helper always
-/// raises, so the call is void and the CALL's destination stays as it is.
+/// raises; the level's body calls it with `residual_call_r_r`, so the call has
+/// a result box, null after the raise, and `dst` takes it
+/// (`do_residual_call`'s `make_result_of_lastop`).
 pub(crate) fn record_operator_tail_except_residual<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: &DecodedOp,
+    dst: usize,
+    dst_bank: char,
     tail: crate::operator_continuation::OperatorTail,
     w_func: OpRef,
     exc: OpRef,
 ) -> Result<OperatorTailResidual, DispatchError> {
     let call = tail.except_call().expect("the level catches exceptions");
-    record_operator_tail_residual_inner(ctx, op, 0, 'v', call, &[w_func, exc], None)
+    record_operator_tail_residual_inner(ctx, op, dst, dst_bank, call, &[w_func, exc], None)
 }
 
 /// Returning sibling of [`record_operator_tail_except_residual`]: the
@@ -10554,12 +10609,9 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
         .collect();
     let funcptr = ctx.trace_ctx.const_int(helper);
     let arg_types: Vec<Type> = vec![Type::Ref; args.len()];
-    let result_type = if dst_bank == 'v' {
-        Type::Void
-    } else {
-        Type::Ref
-    };
-    let descr = majit_metainterp::make_call_descr_with_effect(&arg_types, result_type, ei.clone());
+    // Every helper of `operator_continuation` returns a reference word.
+    debug_assert_eq!(dst_bank, 'r', "an operator tail call has a Ref result");
+    let descr = majit_metainterp::make_call_descr_with_effect(&arg_types, Type::Ref, ei.clone());
     let call_descr = descr
         .as_call_descr()
         .expect("make_call_descr_with_effect returns a CallDescr");
@@ -10579,7 +10631,7 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
         call_descr,
         op.pc,
         op.next_pc,
-        (dst_bank != 'v').then_some((dst_bank, dst)),
+        Some((dst_bank, dst)),
     )
     .is_some()
     {

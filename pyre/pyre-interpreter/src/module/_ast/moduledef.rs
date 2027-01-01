@@ -456,7 +456,10 @@ fn call_type_with_raw_kwargs(
     if !unsafe { pyre_object::is_type(w_type) } {
         return None;
     }
-    if !unsafe { pyre_object::w_type_issubtype(w_type, ast_type()) } {
+    // No type inherits `AST` before `_ast` is initialized.
+    if AST_TYPE.get().is_none()
+        || !unsafe { pyre_object::w_type_issubtype(w_type, ast_type()) }
+    {
         return None;
     }
     if unsafe { crate::objspace::std::mapdict::instance_getclass(w_type) }
