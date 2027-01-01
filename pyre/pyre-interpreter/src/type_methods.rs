@@ -3677,8 +3677,9 @@ fn format_complex_component(
 /// Return the normalized engine spec with its width replaced.  Fractional
 /// grouping is applied after rustpython-common has rounded the number; reducing
 /// the engine width by the number of inserted separators keeps Python's width
-/// measured against the final grouped result.
-fn float_engine_spec_with_width(p: &ParsedSpec, width: Option<usize>) -> Wtf8Buf {
+/// measured against the final grouped result. As in `ParsedSpec`, zero
+/// means no padding.
+fn float_engine_spec_with_width(p: &ParsedSpec, width: usize) -> Wtf8Buf {
     let mut cps = Vec::new();
     for cp in p.engine_spec.code_points() {
         cps.push(cp);
@@ -3687,9 +3688,7 @@ fn float_engine_spec_with_width(p: &ParsedSpec, width: Option<usize>) -> Wtf8Buf
     for cp in &cps[..p.width_start] {
         out.push(*cp);
     }
-    if let Some(width) = width
-        && width != 0
-    {
+    if width != 0 {
         out.push_str(&width.to_string());
     }
     for cp in &cps[p.width_end..] {
@@ -5104,7 +5103,7 @@ fn validate_float_spec(spec: &Wtf8, p: &ParsedSpec) -> Result<(), crate::PyError
 /// Probe whether `v` renders to a zero magnitude under `p` — every digit of
 /// the unpadded rendering is `0` — so PEP 682's `z` option coerces its sign.
 fn float_rounds_to_zero(v: f64, p: &ParsedSpec) -> bool {
-    let probe_spec = float_engine_spec_with_width(p, Some(0));
+    let probe_spec = float_engine_spec_with_width(p, 0);
     let Some(rendered) = rustpython_common::format::FormatSpec::parse(&probe_spec)
         .ok()
         .and_then(|f| f.format_float(v).ok())
@@ -5145,7 +5144,7 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
         // exponent are the remainder `_parse_number` splits off, and neither is
         // ever separated.
         let (loc_dec, loc_thousands, loc_grouping) = get_locale('n', '\0')?;
-        let unpadded_spec = float_engine_spec_with_width(&p, None);
+        let unpadded_spec = float_engine_spec_with_width(&p, 0);
         let rendered = rustpython_common::format::FormatSpec::parse(&unpadded_spec)
             .map_err(|e| format_spec_err(e, spec, "float", false))?
             .format_float(v)
@@ -5191,7 +5190,7 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
     if p.fill.to_char().is_none() {
         // A fill with no `char` cannot come back out of the `String`-typed
         // engine, so render the value unpadded and pad it by code point.
-        let unpadded_spec = float_engine_spec_with_width(&p, None);
+        let unpadded_spec = float_engine_spec_with_width(&p, 0);
         let body = rustpython_common::format::FormatSpec::parse(&unpadded_spec)
             .map_err(|e| format_spec_err(e, spec, "float", false))?
             .format_float(v)
@@ -5207,7 +5206,7 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
     }
     if p.fractional_grouping != '\0' {
         let separator = p.fractional_grouping;
-        let unpadded_spec = float_engine_spec_with_width(&p, None);
+        let unpadded_spec = float_engine_spec_with_width(&p, 0);
         let unpadded = rustpython_common::format::FormatSpec::parse(&unpadded_spec)
             .map_err(|e| format_spec_err(e, spec, "float", false))?
             .format_float(v)
@@ -5215,7 +5214,7 @@ fn format_finite_float(v: f64, spec: &Wtf8) -> Result<Wtf8Buf, crate::PyError> {
         let digits = fractional_digit_count(&unpadded);
         let separators = digits.saturating_sub(1) / 3;
         let adjusted_width = p.width.saturating_sub(separators);
-        let adjusted_spec = float_engine_spec_with_width(&p, Some(adjusted_width));
+        let adjusted_spec = float_engine_spec_with_width(&p, adjusted_width);
         let rendered = rustpython_common::format::FormatSpec::parse(&adjusted_spec)
             .map_err(|e| format_spec_err(e, spec, "float", false))?
             .format_float(v)
