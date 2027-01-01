@@ -434,13 +434,15 @@ pub struct RawSlicePtrInfo {
 /// this struct owns the RawBufferPtrInfo metadata.
 #[derive(Clone, Debug)]
 pub struct RawBufferPtrInfo {
-    /// info.py:390 self.func — raw malloc function pointer.
+    /// info.py RawBufferPtrInfo.__init__ self.func — raw malloc function pointer.
     pub func: i64,
-    /// info.py:391 self.size — size of the virtual raw buffer.
-    pub size: usize,
-    /// info.py:387/392 self.buffer — rawbuffer.py RawBuffer.
-    pub buffer: RawBuffer,
-    /// info.py:91-92
+    /// info.py RawBufferPtrInfo.__init__ self.size — signed size; `-1` marks non-virtual.
+    pub size: i64,
+    /// info.py RawBufferPtrInfo.__init__ self.buffer — initialized to `Some`
+    /// when constructed with `size != -1` (`None` when constructed with
+    /// `size == -1`), and retained when `_force_elements` flips `size` to `-1`.
+    pub buffer: Option<RawBuffer>,
+    /// info.py AbstractVirtualPtrInfo._last_guard_pos
     pub last_guard_pos: i32,
     /// info.py _force_elements: calldescr for CALL_I(func, size) raw malloc.
     /// Saved from the original CALL_I op during virtualization.
@@ -451,16 +453,26 @@ pub struct RawBufferPtrInfo {
 
 impl RawBufferPtrInfo {
     /// virtualize.py make_virtual_raw_memory creates RawBufferPtrInfo(cpu, func, size),
-    /// whose constructor initializes `self.buffer = RawBuffer(cpu, None)`.
-    pub fn new(func: i64, size: usize, calldescr: Option<DescrRef>) -> Self {
+    /// whose constructor initializes `self.buffer = RawBuffer(cpu, None)` when `size != -1`.
+    pub fn new(func: i64, size: i64, calldescr: Option<DescrRef>) -> Self {
         Self {
             func,
             size,
-            buffer: RawBuffer::new(),
+            buffer: if size != -1 {
+                Some(RawBuffer::new())
+            } else {
+                None
+            },
             last_guard_pos: -1,
             calldescr,
             avpi: AbstractVirtualPtrInfo::new(),
         }
+    }
+
+    /// info.py RawBufferPtrInfo.is_virtual
+    #[inline]
+    pub fn is_virtual(&self) -> bool {
+        self.size != -1
     }
 
     /// info.py RawBufferPtrInfo.getitem_raw delegates to RawBuffer.
@@ -470,7 +482,13 @@ impl RawBufferPtrInfo {
         length: usize,
         descr: &DescrRef,
     ) -> Result<Operand, InvalidRawOperation> {
-        self.buffer.read_value(offset, length, descr)
+        if !self.is_virtual() {
+            return Err(InvalidRawOperation::NotVirtual);
+        }
+        self.buffer
+            .as_ref()
+            .expect("virtual RawBufferPtrInfo must have buffer")
+            .read_value(offset, length, descr)
     }
 
     /// info.py RawBufferPtrInfo.setitem_raw delegates to RawBuffer.
@@ -481,7 +499,13 @@ impl RawBufferPtrInfo {
         descr: DescrRef,
         value: Operand,
     ) -> Result<(), InvalidRawOperation> {
-        self.buffer.write_value(offset, length, descr, value)
+        if !self.is_virtual() {
+            return Err(InvalidRawOperation::NotVirtual);
+        }
+        self.buffer
+            .as_mut()
+            .expect("virtual RawBufferPtrInfo must have buffer")
+            .write_value(offset, length, descr, value)
     }
 }
 
@@ -684,7 +708,11 @@ impl PtrInfo {
                     }
                 }
             }
-            PtrInfo::VirtualRawBuffer(info) => info.buffer.walk_const_ptr_refs(visitor),
+            PtrInfo::VirtualRawBuffer(info) => {
+                if let Some(buf) = &mut info.buffer {
+                    buf.walk_const_ptr_refs(visitor);
+                }
+            }
             PtrInfo::VirtualRawSlice(info) => info.parent.walk_const_ptr_refs(visitor),
             PtrInfo::Virtualizable(info) => {
                 for (_, b) in &info.fields {
@@ -900,8 +928,8 @@ impl PtrInfo {
             PtrInfo::Virtual(_)
             | PtrInfo::VirtualArray(_)
             | PtrInfo::VirtualStruct(_)
-            | PtrInfo::VirtualArrayStruct(_)
-            | PtrInfo::VirtualRawBuffer(_) => true,
+            | PtrInfo::VirtualArrayStruct(_) => true,
+            PtrInfo::VirtualRawBuffer(buf) => buf.is_virtual(),
             PtrInfo::VirtualRawSlice(slice) => !slice.parent.is_none(),
             PtrInfo::Str(sinfo) => sinfo.is_virtual(),
             _ => false,
@@ -969,7 +997,7 @@ impl PtrInfo {
             PtrInfo::VirtualArray(v) => v.items.len(),
             PtrInfo::VirtualStruct(v) => v.fields.len(),
             PtrInfo::VirtualArrayStruct(v) => v.element_fields.iter().map(|f| f.len()).sum(),
-            PtrInfo::VirtualRawBuffer(v) => v.buffer.len(),
+            PtrInfo::VirtualRawBuffer(v) => v.buffer.as_ref().map_or(0, |b| b.len()),
             PtrInfo::Str(s) => str_child_count(s),
             _ => 0,
         }
@@ -1012,7 +1040,10 @@ impl PtrInfo {
                 .iter()
                 .flat_map(|fields| fields.iter().map(|(_, operand)| operand.clone()))
                 .collect(),
-            PtrInfo::VirtualRawBuffer(v) => v.buffer.values().iter().cloned().collect(),
+            PtrInfo::VirtualRawBuffer(v) => v
+                .buffer
+                .as_ref()
+                .map_or_else(Vec::new, |b| b.values().iter().cloned().collect()),
             PtrInfo::VirtualRawSlice(v) => vec![v.parent.clone()],
             PtrInfo::Virtualizable(v) => {
                 let mut refs: Vec<Operand> = v
@@ -1078,8 +1109,10 @@ impl PtrInfo {
                 }
             }
             PtrInfo::VirtualRawBuffer(info) => {
-                for operand in info.buffer.values() {
-                    f(operand);
+                if let Some(buf) = &info.buffer {
+                    for operand in buf.values() {
+                        f(operand);
+                    }
                 }
             }
             PtrInfo::VirtualRawSlice(info) => f(&info.parent),

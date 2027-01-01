@@ -219,8 +219,8 @@ pub enum VirtualInfo {
     VRawBuffer {
         /// resume.py __init__: self.func — raw malloc function pointer.
         func: i64,
-        /// Size of the buffer in bytes.
-        size: usize,
+        /// Signed size of the buffer in bytes (matching RawBufferPtrInfo.size).
+        size: i64,
         /// resume.py:695: self.offsets — byte offsets for each stored
         /// value. Signed to match rawbuffer.py __init__.
         offsets: Vec<i64>,
