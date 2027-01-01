@@ -175,21 +175,23 @@ fn normalize(encoding: &str) -> String {
 /// `_Py_normalize_encoding` with `to_lower=0`: collapse runs of non-ASCII-
 /// alphanumeric bytes (other than `.`) to `_`, and leave case alone.
 /// `_codecs__normalize_encoding_impl` walks the UTF-8 of `encoding`.
-fn normalize_encoding_keep_case(encoding: &str) -> String {
-    let mut chars = String::new();
+/// Return the wrapped text from the loop, as in `_codecs__normalize_encoding_impl`.
+/// The gateway can pass that GC reference directly across the call.
+fn normalize_encoding_keep_case(encoding: &str) -> PyObjectRef {
+    let mut chars = Wtf8Buf::new();
     let mut punct = false;
     for &b in encoding.as_bytes() {
         if b.is_ascii_alphanumeric() || b == b'.' {
             if punct && !chars.is_empty() {
-                chars.push('_');
+                chars.push_char('_');
             }
-            chars.push(b as char);
+            chars.push_char(b as char);
             punct = false;
         } else {
             punct = true;
         }
     }
-    chars
+    w_str_from_wtf8_managed(chars)
 }
 
 fn is_callable(obj: PyObjectRef) -> bool {
@@ -2454,7 +2456,7 @@ crate::py_module! {
                 )));
             }
             let encoding = crate::baseobjspace::str_utf8_w(encoding)?;
-            Ok(w_str_new_managed(&normalize_encoding_keep_case(encoding)))
+            Ok(normalize_encoding_keep_case(encoding))
         }
     },
     functions: {
