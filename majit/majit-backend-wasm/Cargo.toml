@@ -15,6 +15,7 @@ web = ["dep:wasm-bindgen"]
 # supplied by a native embedder (e.g. a wasmi/wasmtime host). No
 # JavaScript runtime required.
 host-import = []
+test-support = []
 
 [dependencies]
 parking_lot = { workspace = true }
@@ -32,6 +33,8 @@ wasm-encoder = { workspace = true }
 wasm-bindgen = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Integration tests link the library without cfg(test).
+majit-backend-wasm = { path = ".", default-features = false, features = ["test-support"] }
 majit-gc = { workspace = true, features = ["gc_box"] }
 majit-ir = { workspace = true, features = ["test-support"] }
 wasmparser = { workspace = true }

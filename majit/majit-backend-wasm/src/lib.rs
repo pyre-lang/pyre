@@ -3325,25 +3325,23 @@ pub fn ca_deopt_helper_slot() -> u32 {
     CA_DEOPT_HELPER_SLOT.load(Ordering::Relaxed) as u32
 }
 
-#[cfg(any(test, not(target_arch = "wasm32")))]
+// Host tests model one guest function table slot per call. Keep the override
+// local to the test thread so concurrent compilations cannot observe it.
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static TEST_RESIDUAL_TARGET_SIGS: std::cell::RefCell<IndexMap<i64, i64>> =
-        std::cell::RefCell::new(IndexMap::new());
+    static TEST_RESIDUAL_TARGET_SIG: std::cell::Cell<Option<(i64, i64)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Install a `jit_func_sig` encoding for host-side tests. Production reads
-/// the function table directly and does not keep a map.
-#[cfg(any(test, not(target_arch = "wasm32")))]
-pub fn set_test_residual_target_sig(addr: i64, encoded: i64) {
-    TEST_RESIDUAL_TARGET_SIGS.with(|map| {
-        map.borrow_mut().insert(addr, encoded);
-    });
-}
-
-/// Drop every injected encoding.
-#[cfg(any(test, not(target_arch = "wasm32")))]
-pub fn clear_test_residual_target_sigs() {
-    TEST_RESIDUAL_TARGET_SIGS.with(|map| map.borrow_mut().clear());
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_table_sig(addr: i64, encoded: Option<i64>, body: impl FnOnce()) {
+    struct Restore(Option<(i64, i64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_RESIDUAL_TARGET_SIG.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_RESIDUAL_TARGET_SIG.replace(encoded.map(|sig| (addr, sig))));
+    body();
 }
 
 /// Declared wasm type of table slot `addr`, or `None` when the slot is not a
@@ -3356,13 +3354,12 @@ pub fn residual_target_sig(addr: i64) -> Option<WasmSig> {
 }
 
 fn query_residual_target_sig(addr: i64) -> i64 {
-    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some((_, encoded)) = TEST_RESIDUAL_TARGET_SIG
+        .get()
+        .filter(|(slot, _)| *slot == addr)
     {
-        if let Some(encoded) =
-            TEST_RESIDUAL_TARGET_SIGS.with(|map| map.borrow().get(&addr).copied())
-        {
-            return encoded;
-        }
+        return encoded;
     }
     #[cfg(all(target_arch = "wasm32", feature = "host-import"))]
     {
@@ -9156,24 +9153,26 @@ mod tests {
     #[test]
     fn reflected_i32_result_follows_descr_signedness() {
         let signed = encode_func_sig(&[FuncSigVal::I64], Some(FuncSigVal::I32));
-        set_test_residual_target_sig(11, signed);
-        let bits = 0xffff_ffffu32 as i64;
-        assert_eq!(widen_reflected_result(11, bits, 'i', true, 4), -1);
-        assert_eq!(widen_reflected_result(11, bits, 'i', false, 4), bits);
-        assert_eq!(widen_reflected_result(11, bits, 'i', true, 8), bits);
-        assert_eq!(widen_reflected_result(11, bits, 'r', true, 4), bits);
-        assert_eq!(widen_reflected_result(11, 0x80, 'i', true, 1), -128);
+        with_table_sig(11, Some(signed), || {
+            let bits = 0xffff_ffffu32 as i64;
+            assert_eq!(widen_reflected_result(11, bits, 'i', true, 4), -1);
+            assert_eq!(widen_reflected_result(11, bits, 'i', false, 4), bits);
+            assert_eq!(widen_reflected_result(11, bits, 'i', true, 8), bits);
+            assert_eq!(widen_reflected_result(11, bits, 'r', true, 4), bits);
+            assert_eq!(widen_reflected_result(11, 0x80, 'i', true, 1), -128);
+        });
         let float_bits = f32::from_bits(0x3f80_0000).to_bits() as i64;
         let f32_sig = encode_func_sig(&[], Some(FuncSigVal::F32));
-        set_test_residual_target_sig(12, f32_sig);
-        assert_eq!(
-            widen_reflected_result(12, float_bits, 'f', false, 8),
-            f64::to_bits(1.0) as i64
-        );
-        assert_eq!(
-            widen_reflected_result(12, float_bits, 'S', false, 4),
-            float_bits
-        );
+        with_table_sig(12, Some(f32_sig), || {
+            assert_eq!(
+                widen_reflected_result(12, float_bits, 'f', false, 8),
+                f64::to_bits(1.0) as i64
+            );
+            assert_eq!(
+                widen_reflected_result(12, float_bits, 'S', false, 4),
+                float_bits
+            );
+        });
     }
 
     /// Rewritten NewArray slow path (CallR malloc helper) must not import

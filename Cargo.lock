@@ -1973,6 +1973,7 @@ version = "0.0.2"
 dependencies = [
  "indexmap",
  "majit-backend",
+ "majit-backend-wasm",
  "majit-gc",
  "majit-ir",
  "majit-jitcode",
