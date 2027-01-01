@@ -54,6 +54,9 @@ def searches(s):
                 acc = fold(acc, s.startswith(sub, a, b))
                 acc = fold(acc, s.endswith(sub, a, b))
                 for meth in (s.index, s.rindex):
+                    # Keep the alternating bound methods. The gateway now traces
+                    # the method identity, bound conversions and search hit/miss
+                    # inside this call. Removing this loop hides those bridges.
                     # Only the raised type, not its text: the "substring not
                     # found" message is worded differently across runtimes.
                     try:
