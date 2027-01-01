@@ -78,7 +78,7 @@ mod recursion_depth_policy_tests {
             recursion_greenkey,
             call_id: 0,
             debug_merge_point_py_pc: None,
-            parents: Vec::new(),
+            parents: InlineParents::new(),
             entry_executed_effects: 0,
             entry_heap_writing_effects: 0,
             entry_journal_mark: fbw_effect_journal_mark(),
@@ -397,15 +397,10 @@ pub fn fbw_store_journal_reset() {
     FBW_NAMESPACE_STORE_ROLLED_BACK.with(|c| c.set(false));
     FBW_SYS_EXC_JOURNAL.with(|j| j.borrow_mut().clear());
     FBW_TRACEBACK_STORE_JOURNAL.with(|j| j.borrow_mut().clear());
-    FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.set(0));
-    FBW_UNJOURNALED_SYMBOLIC.with(|c| c.set(0));
     FBW_EXECUTED_RESIDUAL_VOID.with(|c| c.set(0));
     FBW_EXECUTED_RESIDUAL_MAYFORCE.with(|c| c.set(0));
     FBW_EXECUTED_RESIDUAL_PLAIN.with(|c| c.set(0));
-    // gh#467: reset the executed-effect odometer and any stale
-    // forward-flush carrier a prior aborted walk latched.
-    FBW_EXECUTED_EFFECT_COUNT.with(|c| c.set(0));
-    FBW_HEAP_WRITING_EFFECT_COUNT.with(|c| c.set(0));
+    FBW_EFFECT_COUNTERS.with(|c| c.set(FbwEffectCounters::ZERO));
     FBW_STRUCTURAL_ABORT_OPCODE_EFFECTS.with(|c| c.set(None));
     FBW_ABORT_CALL_RESUME.with(|c| *c.borrow_mut() = None);
     // #57 Option C: drop any in-flight FOR_ITER items a prior aborted walk
@@ -495,6 +490,7 @@ pub(crate) fn parked_walk_tls_stack_cell_ptr() -> *const std::cell::RefCell<Vec<
 /// would otherwise clear the outer attempt (`warmstate.py bound_reached`
 /// builds a fresh MetaInterp).
 pub fn park_walk_tls() {
+    let counters = super::FBW_EFFECT_COUNTERS.with(|c| c.replace(FbwEffectCounters::ZERO));
     let parked = ParkedWalkTls {
         store_journal: super::FBW_STORE_JOURNAL.with(|j| std::mem::take(&mut *j.borrow_mut())),
         list_effect_journal: super::FBW_LIST_EFFECT_JOURNAL
@@ -513,14 +509,13 @@ pub fn park_walk_tls() {
         bridge_iter_journal: super::FBW_BRIDGE_ITER_JOURNAL
             .with(|j| std::mem::take(&mut *j.borrow_mut())),
         executed_nonpure_residual: FBW_EXECUTED_NONPURE_RESIDUAL.with(|c| c.replace(false)),
-        unjournaled_value_unavailable: super::FBW_UNJOURNALED_VALUE_UNAVAILABLE
-            .with(|c| c.replace(0)),
-        unjournaled_symbolic: super::FBW_UNJOURNALED_SYMBOLIC.with(|c| c.replace(0)),
+        unjournaled_value_unavailable: counters.unjournaled_value_unavailable,
+        unjournaled_symbolic: counters.unjournaled_symbolic,
         executed_residual_void: super::FBW_EXECUTED_RESIDUAL_VOID.with(|c| c.replace(0)),
         executed_residual_mayforce: super::FBW_EXECUTED_RESIDUAL_MAYFORCE.with(|c| c.replace(0)),
         executed_residual_plain: super::FBW_EXECUTED_RESIDUAL_PLAIN.with(|c| c.replace(0)),
-        executed_effect_count: super::FBW_EXECUTED_EFFECT_COUNT.with(|c| c.replace(0)),
-        heap_writing_effect_count: super::FBW_HEAP_WRITING_EFFECT_COUNT.with(|c| c.replace(0)),
+        executed_effect_count: counters.mark.executed,
+        heap_writing_effect_count: counters.heap_writing,
         structural_abort_opcode_effects: super::FBW_STRUCTURAL_ABORT_OPCODE_EFFECTS
             .with(|c| c.take()),
         abort_call_resume: super::FBW_ABORT_CALL_RESUME.with(|c| c.borrow_mut().take()),
@@ -550,6 +545,19 @@ pub fn restore_walk_tls() {
     let Some(parked) = PARKED_WALK_TLS_STACK.with(|s| s.borrow_mut().pop()) else {
         return;
     };
+    let restored_counters = FbwEffectCounters {
+        mark: FbwEffectJournalMark {
+            stores: parked.store_journal.len(),
+            list_effects: parked.list_effect_journal.len(),
+            cells: parked.cell_store_journal.len(),
+            sys_exc: parked.sys_exc_journal.len(),
+            executed: parked.executed_effect_count,
+            declined: parked.unjournaled_value_unavailable + parked.unjournaled_symbolic,
+        },
+        heap_writing: parked.heap_writing_effect_count,
+        unjournaled_value_unavailable: parked.unjournaled_value_unavailable,
+        unjournaled_symbolic: parked.unjournaled_symbolic,
+    };
     super::FBW_STORE_JOURNAL.with(|j| *j.borrow_mut() = parked.store_journal);
     super::FBW_LIST_EFFECT_JOURNAL.with(|j| *j.borrow_mut() = parked.list_effect_journal);
     super::FBW_CELL_STORE_JOURNAL.with(|j| *j.borrow_mut() = parked.cell_store_journal);
@@ -560,13 +568,10 @@ pub fn restore_walk_tls() {
     super::FBW_FORITER_INFLIGHT.with(|j| *j.borrow_mut() = parked.foriter_inflight);
     super::FBW_BRIDGE_ITER_JOURNAL.with(|j| *j.borrow_mut() = parked.bridge_iter_journal);
     FBW_EXECUTED_NONPURE_RESIDUAL.with(|c| c.set(parked.executed_nonpure_residual));
-    super::FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.set(parked.unjournaled_value_unavailable));
-    super::FBW_UNJOURNALED_SYMBOLIC.with(|c| c.set(parked.unjournaled_symbolic));
     super::FBW_EXECUTED_RESIDUAL_VOID.with(|c| c.set(parked.executed_residual_void));
     super::FBW_EXECUTED_RESIDUAL_MAYFORCE.with(|c| c.set(parked.executed_residual_mayforce));
     super::FBW_EXECUTED_RESIDUAL_PLAIN.with(|c| c.set(parked.executed_residual_plain));
-    super::FBW_EXECUTED_EFFECT_COUNT.with(|c| c.set(parked.executed_effect_count));
-    super::FBW_HEAP_WRITING_EFFECT_COUNT.with(|c| c.set(parked.heap_writing_effect_count));
+    super::FBW_EFFECT_COUNTERS.with(|c| c.set(restored_counters));
     super::FBW_STRUCTURAL_ABORT_OPCODE_EFFECTS
         .with(|c| c.set(parked.structural_abort_opcode_effects));
     super::FBW_ABORT_CALL_RESUME.with(|c| *c.borrow_mut() = parked.abort_call_resume);
@@ -885,25 +890,25 @@ mod parked_walk_tls_root_tests {
         impl Drop for RestoreOnDrop {
             fn drop(&mut self) {
                 restore_walk_tls();
-                super::super::FBW_HEAP_WRITING_EFFECT_COUNT.with(|c| c.set(0));
+                fbw_update_effect_counters(|ec| ec.heap_writing = 0);
             }
         }
         let _restore = RestoreOnDrop;
-        super::super::FBW_HEAP_WRITING_EFFECT_COUNT.with(|c| c.set(7));
+        fbw_update_effect_counters(|ec| ec.heap_writing = 7);
         park_walk_tls();
         assert_eq!(
             fbw_heap_writing_effect_count(),
             0,
             "nested walk starts with a fresh heap-writing count"
         );
-        super::super::FBW_HEAP_WRITING_EFFECT_COUNT.with(|c| c.set(3));
+        fbw_update_effect_counters(|ec| ec.heap_writing = 3);
         restore_walk_tls();
         assert_eq!(
             fbw_heap_writing_effect_count(),
             7,
             "outer heap-writing count must survive the nested walk"
         );
-        super::super::FBW_HEAP_WRITING_EFFECT_COUNT.with(|c| c.set(0));
+        fbw_update_effect_counters(|ec| ec.heap_writing = 0);
     }
 
     #[test]
@@ -1433,13 +1438,21 @@ pub(crate) fn fbw_store_journal_root(
     key: pyre_object::PyObjectRef,
     displaced: pyre_object::PyObjectRef,
 ) {
-    FBW_STORE_JOURNAL.with(|j| j.borrow_mut().push([list, key, displaced]));
+    let len = FBW_STORE_JOURNAL.with(|j| {
+        let mut entries = j.borrow_mut();
+        entries.push([list, key, displaced]);
+        entries.len()
+    });
+    fbw_update_effect_counters(|ec| ec.mark.stores = len);
 }
 
 pub(crate) fn fbw_store_journal_pop() {
-    FBW_STORE_JOURNAL.with(|j| {
-        let _ = j.borrow_mut().pop();
+    let len = FBW_STORE_JOURNAL.with(|j| {
+        let mut entries = j.borrow_mut();
+        let _ = entries.pop();
+        entries.len()
     });
+    fbw_update_effect_counters(|ec| ec.mark.stores = len);
 }
 
 /// Record the live length a walked eager list append grew past, for the
@@ -1449,12 +1462,15 @@ pub(crate) fn fbw_store_journal_pop() {
 // Consumed by the #171 orthodox list-append descent
 // (`try_walker_orthodox_list_append_opcode`).
 pub(crate) fn fbw_list_journal_push_append(list: pyre_object::PyObjectRef, length_before: usize) {
-    FBW_LIST_EFFECT_JOURNAL.with(|j| {
-        j.borrow_mut().push(FbwListEffect::Append {
+    let len = FBW_LIST_EFFECT_JOURNAL.with(|j| {
+        let mut entries = j.borrow_mut();
+        entries.push(FbwListEffect::Append {
             list,
             length_before,
-        })
+        });
+        entries.len()
     });
+    fbw_update_effect_counters(|ec| ec.mark.list_effects = len);
     // gh#467: a journaled effect still mutated the heap this iteration; the
     // forward-flush gate counts it so a callee sub-walk that appends/setitems
     // cannot be committed-then-re-executed (a double).
@@ -1463,7 +1479,7 @@ pub(crate) fn fbw_list_journal_push_append(list: pyre_object::PyObjectRef, lengt
 
 #[cfg(test)]
 pub(crate) fn fbw_list_journal_len() -> usize {
-    FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len())
+    fbw_effect_counters().mark.list_effects
 }
 
 /// The receiver a residual `jit_list_append` / in-place extend journals.
@@ -1568,12 +1584,15 @@ pub(crate) fn fbw_cell_store_journal_push(cell: pyre_object::PyObjectRef, intval
             cell as usize
         );
     }
-    FBW_CELL_STORE_JOURNAL.with(|j| {
-        j.borrow_mut().push(FbwCellStore::Int {
+    let len = FBW_CELL_STORE_JOURNAL.with(|j| {
+        let mut entries = j.borrow_mut();
+        entries.push(FbwCellStore::Int {
             cell,
             before: intvalue_before,
-        })
+        });
+        entries.len()
     });
+    fbw_update_effect_counters(|ec| ec.mark.cells = len);
     // gh#467: see `fbw_list_journal_push_append`.
     fbw_bump_executed_effect("cell_store_journal");
 }
@@ -1589,12 +1608,15 @@ pub(crate) fn fbw_obj_cell_store_journal_push(
             cell as usize, w_value_before as usize
         );
     }
-    FBW_CELL_STORE_JOURNAL.with(|j| {
-        j.borrow_mut().push(FbwCellStore::Obj {
+    let len = FBW_CELL_STORE_JOURNAL.with(|j| {
+        let mut entries = j.borrow_mut();
+        entries.push(FbwCellStore::Obj {
             cell,
             before: w_value_before,
-        })
+        });
+        entries.len()
     });
+    fbw_update_effect_counters(|ec| ec.mark.cells = len);
     fbw_bump_executed_effect("cell_store_journal");
 }
 
@@ -1615,16 +1637,19 @@ pub(crate) fn fbw_gc_store_journal_push(
             obj as usize
         );
     }
-    FBW_CELL_STORE_JOURNAL.with(|j| {
-        j.borrow_mut().push(FbwCellStore::Gc {
+    let len = FBW_CELL_STORE_JOURNAL.with(|j| {
+        let mut entries = j.borrow_mut();
+        entries.push(FbwCellStore::Gc {
             obj,
             offset,
             size,
             before,
             managed,
             op_count,
-        })
+        });
+        entries.len()
     });
+    fbw_update_effect_counters(|ec| ec.mark.cells = len);
     fbw_bump_executed_effect("gc_store_journal");
 }
 
@@ -1639,7 +1664,7 @@ pub(crate) fn fbw_gc_store_journal_push(
 /// comes back with them: what is undone here was not applied.
 pub(crate) fn fbw_gc_store_journal_cut(pos: &majit_metainterp::recorder::TracePosition) {
     let mut undone = 0usize;
-    FBW_CELL_STORE_JOURNAL.with(|j| {
+    let len = FBW_CELL_STORE_JOURNAL.with(|j| {
         let mut entries = j.borrow_mut();
         let mut i = entries.len();
         while i > 0 {
@@ -1649,8 +1674,18 @@ pub(crate) fn fbw_gc_store_journal_cut(pos: &majit_metainterp::recorder::TracePo
                 undone += 1;
             }
         }
+        entries.len()
     });
-    fbw_unbump_executed_effects(undone);
+    fbw_update_effect_counters(|ec| {
+        ec.mark.cells = len;
+        ec.mark.executed = ec.mark.executed.saturating_sub(undone);
+    });
+    if undone != 0 && fbw_debug_abort_enabled() {
+        eprintln!(
+            "[fbw-effect-unbump] n={undone} count={}",
+            fbw_executed_effect_count()
+        );
+    }
 }
 
 fn fbw_gc_store_journal_cut_matches(
@@ -1707,7 +1742,7 @@ pub(crate) fn fbw_gc_store_journal_keep_since(
     obj: pyre_object::PyObjectRef,
 ) {
     let mut kept = 0usize;
-    FBW_CELL_STORE_JOURNAL.with(|j| {
+    let len = FBW_CELL_STORE_JOURNAL.with(|j| {
         let mut entries = j.borrow_mut();
         let mut i = entries.len();
         while i > mark.cells {
@@ -1717,8 +1752,18 @@ pub(crate) fn fbw_gc_store_journal_keep_since(
                 kept += 1;
             }
         }
+        entries.len()
     });
-    fbw_unbump_executed_effects(kept);
+    fbw_update_effect_counters(|ec| {
+        ec.mark.cells = len;
+        ec.mark.executed = ec.mark.executed.saturating_sub(kept);
+    });
+    if kept != 0 && fbw_debug_abort_enabled() {
+        eprintln!(
+            "[fbw-effect-unbump] n={kept} count={}",
+            fbw_executed_effect_count()
+        );
+    }
 }
 
 /// Write `value` into the `size`-byte word at `obj + offset`, the store
@@ -1870,7 +1915,12 @@ fn fbw_namespace_store_journal_rollback() {
 /// end state.  Pushed by [`try_walker_lower_exc_info_residual`] before it
 /// applies the concrete store.
 pub(crate) fn fbw_sys_exc_journal_push(displaced: pyre_object::PyObjectRef) {
-    FBW_SYS_EXC_JOURNAL.with(|j| j.borrow_mut().push(displaced));
+    let len = FBW_SYS_EXC_JOURNAL.with(|j| {
+        let mut entries = j.borrow_mut();
+        entries.push(displaced);
+        entries.len()
+    });
+    fbw_update_effect_counters(|ec| ec.mark.sys_exc = len);
 }
 
 /// Read an exception's concrete traceback head before a bridge-entry recording
@@ -1932,6 +1982,12 @@ pub fn fbw_store_journal_commit() {
     // trace or the adopted end state carries the same exception state), so
     // drop the undo log without re-applying it.
     FBW_SYS_EXC_JOURNAL.with(|j| j.borrow_mut().clear());
+    fbw_update_effect_counters(|ec| {
+        ec.mark.stores = 0;
+        ec.mark.list_effects = 0;
+        ec.mark.cells = 0;
+        ec.mark.sys_exc = 0;
+    });
     // The compiled trace owns the recorded attach and the authoritative walk
     // already applied this iteration's concrete node, so keep it in place.
     FBW_TRACEBACK_STORE_JOURNAL.with(|j| j.borrow_mut().clear());
@@ -2677,10 +2733,11 @@ pub(crate) fn fbw_foriter_inflight_top_body_pc() -> Option<usize> {
 /// member: it is recorded-but-unexecuted work that only this legacy replay
 /// will apply, so it requires delivery rather than making delivery unsafe.
 pub fn fbw_foriter_any_body_effect_signal() -> bool {
+    let mark = fbw_effect_counters().mark;
     fbw_foriter_body_effect_since_consume()
-        || fbw_store_journal_len() != 0
-        || FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len()) != 0
-        || FBW_CELL_STORE_JOURNAL.with(|j| j.borrow().len()) != 0
+        || mark.stores != 0
+        || mark.list_effects != 0
+        || mark.cells != 0
 }
 
 /// Take the in-flight FOR_ITER continuation for delivery on a trace abort
@@ -2896,9 +2953,7 @@ pub fn fbw_foriter_inflight_take(
     } else {
         None
     };
-    let store_len = fbw_store_journal_len();
-    let append_len = FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len());
-    let cell_store_len = FBW_CELL_STORE_JOURNAL.with(|j| j.borrow().len());
+    let (store_len, append_len, cell_store_len) = fbw_journaled_effect_lens();
     let unjournaled = fbw_has_unjournaled_effect();
     // A rolled-back namespace binding the delivery cannot re-apply: the
     // reposition runs the FOR_ITER body, not the region ahead of it, so a
@@ -3533,13 +3588,54 @@ mod foriter_delivery_tests {
     }
 }
 
+/// Combined FBW effect odometers and cached journal lengths stored in a single
+/// TLS `Cell` (`FBW_EFFECT_COUNTERS`) so `walk()` and inline-call entries pay
+/// one TLS lookup and zero `RefCell` borrows.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FbwEffectCounters {
+    pub(crate) mark: FbwEffectJournalMark,
+    pub(crate) heap_writing: usize,
+    pub(crate) unjournaled_value_unavailable: usize,
+    pub(crate) unjournaled_symbolic: usize,
+}
+
+impl FbwEffectCounters {
+    pub(crate) const ZERO: Self = Self {
+        mark: FbwEffectJournalMark {
+            stores: 0,
+            list_effects: 0,
+            cells: 0,
+            sys_exc: 0,
+            executed: 0,
+            declined: 0,
+        },
+        heap_writing: 0,
+        unjournaled_value_unavailable: 0,
+        unjournaled_symbolic: 0,
+    };
+}
+
+#[inline]
+pub(crate) fn fbw_effect_counters() -> FbwEffectCounters {
+    FBW_EFFECT_COUNTERS.with(|c| c.get())
+}
+
+#[inline]
+fn fbw_update_effect_counters(f: impl FnOnce(&mut FbwEffectCounters)) {
+    FBW_EFFECT_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        f(&mut counters);
+        c.set(counters);
+    });
+}
+
 /// Lengths of the journals [`fbw_binop_rewind_refuse_commit`] leaves in
 /// place, sampled before a descent that may later decline to a residual.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct FbwEffectJournalMark {
     pub(crate) stores: usize,
-    list_effects: usize,
-    cells: usize,
+    pub(crate) list_effects: usize,
+    pub(crate) cells: usize,
     sys_exc: usize,
     pub(crate) executed: usize,
     pub(crate) declined: usize,
@@ -3548,6 +3644,7 @@ pub(crate) struct FbwEffectJournalMark {
 impl FbwEffectJournalMark {
     /// How many odometer-bumping journal entries were pushed between `mark`
     /// and this sample.
+    #[inline]
     pub(crate) fn journaled_since(self, mark: FbwEffectJournalMark) -> usize {
         self.stores.saturating_sub(mark.stores)
             + self.list_effects.saturating_sub(mark.list_effects)
@@ -3555,28 +3652,35 @@ impl FbwEffectJournalMark {
     }
 }
 
+#[inline]
 pub(crate) fn fbw_effect_journal_mark() -> FbwEffectJournalMark {
-    FbwEffectJournalMark {
-        stores: fbw_store_journal_len(),
-        list_effects: FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len()),
-        cells: FBW_CELL_STORE_JOURNAL.with(|j| j.borrow().len()),
-        sys_exc: FBW_SYS_EXC_JOURNAL.with(|j| j.borrow().len()),
-        executed: fbw_executed_effect_count(),
-        declined: fbw_declined_residual_count(),
-    }
+    let mark = fbw_effect_counters().mark;
+    debug_assert_eq!(mark.stores, FBW_STORE_JOURNAL.with(|j| j.borrow().len()));
+    debug_assert_eq!(
+        mark.list_effects,
+        FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len())
+    );
+    debug_assert_eq!(
+        mark.cells,
+        FBW_CELL_STORE_JOURNAL.with(|j| j.borrow().len())
+    );
+    debug_assert_eq!(mark.sys_exc, FBW_SYS_EXC_JOURNAL.with(|j| j.borrow().len()));
+    mark
 }
 
 pub(crate) fn fbw_unbump_executed_effects(n: usize) {
     if n == 0 {
         return;
     }
-    FBW_EXECUTED_EFFECT_COUNT.with(|c| {
-        let count = c.get().saturating_sub(n);
-        c.set(count);
-        if fbw_debug_abort_enabled() {
-            eprintln!("[fbw-effect-unbump] n={n} count={count}");
-        }
+    let count = FBW_EFFECT_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        counters.mark.executed = counters.mark.executed.saturating_sub(n);
+        c.set(counters);
+        counters.mark.executed
     });
+    if fbw_debug_abort_enabled() {
+        eprintln!("[fbw-effect-unbump] n={n} count={count}");
+    }
 }
 
 /// Put the executed-effect odometer back to `mark`, after a refused rewind
@@ -3769,6 +3873,18 @@ pub(crate) fn fbw_effect_journal_rollback_since(mark: FbwEffectJournalMark) {
     });
     // Each popped store, list effect, and cell push bumped the odometer
     // once. The residual that re-executes the dunder bumps for itself.
+    let (stores, list_effects, cells, sys_exc) = (
+        FBW_STORE_JOURNAL.with(|j| j.borrow().len()),
+        FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len()),
+        FBW_CELL_STORE_JOURNAL.with(|j| j.borrow().len()),
+        FBW_SYS_EXC_JOURNAL.with(|j| j.borrow().len()),
+    );
+    fbw_update_effect_counters(|ec| {
+        ec.mark.stores = stores;
+        ec.mark.list_effects = list_effects;
+        ec.mark.cells = cells;
+        ec.mark.sys_exc = sys_exc;
+    });
     fbw_unbump_executed_effects(bumped);
 }
 
@@ -3821,6 +3937,12 @@ pub fn fbw_store_journal_rollback() {
             pyre_interpreter::eval::set_current_exception(displaced);
         }
     });
+    fbw_update_effect_counters(|ec| {
+        ec.mark.stores = 0;
+        ec.mark.list_effects = 0;
+        ec.mark.cells = 0;
+        ec.mark.sys_exc = 0;
+    });
     // Splice every journaled bridge-entry node back out of its exception's
     // chain.  The node is not necessarily still the head: concrete execution
     // after the attach can prepend further nodes to the same exception (a
@@ -3862,8 +3984,9 @@ pub fn fbw_store_journal_rollback() {
 }
 
 /// Current journal length (commit-point diagnostics).
+#[inline]
 pub(crate) fn fbw_store_journal_len() -> usize {
-    FBW_STORE_JOURNAL.with(|j| j.borrow().len())
+    fbw_effect_counters().mark.stores
 }
 
 /// The three journals whose pushes bump [`fbw_bump_executed_effect`], as
@@ -3871,12 +3994,10 @@ pub(crate) fn fbw_store_journal_len() -> usize {
 /// commit/rollback, their sum is the number of executed effects
 /// [`fbw_store_journal_rollback`] is about to undo.  The traceback journal is
 /// absent because its push bumps nothing.
+#[inline]
 pub(crate) fn fbw_journaled_effect_lens() -> (usize, usize, usize) {
-    (
-        fbw_store_journal_len(),
-        FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len()),
-        FBW_CELL_STORE_JOURNAL.with(|j| j.borrow().len()),
-    )
+    let mark = fbw_effect_counters().mark;
+    (mark.stores, mark.list_effects, mark.cells)
 }
 
 /// How many odometer-bumping journal entries were pushed after `mark`.
@@ -3922,10 +4043,16 @@ pub(crate) fn fbw_mark_unjournaled_effect(cause: ResidualDecline) {
     }
     match cause {
         ResidualDecline::ValueUnavailable => {
-            FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.set(c.get() + 1));
+            fbw_update_effect_counters(|ec| {
+                ec.unjournaled_value_unavailable += 1;
+                ec.mark.declined += 1;
+            });
         }
         ResidualDecline::Symbolic => {
-            FBW_UNJOURNALED_SYMBOLIC.with(|c| c.set(c.get() + 1));
+            fbw_update_effect_counters(|ec| {
+                ec.unjournaled_symbolic += 1;
+                ec.mark.declined += 1;
+            });
         }
         // Nothing to mark: an elidable call applies no effect, so there is no
         // pending write for a replay to be the only carrier of.  Setting the
@@ -3937,15 +4064,16 @@ pub(crate) fn fbw_mark_unjournaled_effect(cause: ResidualDecline) {
     }
 }
 
-/// gh#467 executed-effect odometer read (see [`FBW_EXECUTED_EFFECT_COUNT`]).
+/// Executed-effect odometer read (see [`FBW_EFFECT_COUNTERS`]).
+#[inline]
 pub(crate) fn fbw_executed_effect_count() -> usize {
-    FBW_EXECUTED_EFFECT_COUNT.with(|c| c.get())
+    fbw_effect_counters().mark.executed
 }
 
-/// Heap-writing / frame-entering residual odometer (see
-/// [`FBW_HEAP_WRITING_EFFECT_COUNT`]).
+/// Heap-writing / frame-entering residual odometer (see [`FBW_EFFECT_COUNTERS`]).
+#[inline]
 pub(crate) fn fbw_heap_writing_effect_count() -> usize {
-    FBW_HEAP_WRITING_EFFECT_COUNT.with(|c| c.get())
+    fbw_effect_counters().heap_writing
 }
 
 /// Tally a snapshot-safe keep-recording `Continue` that is already
@@ -3973,25 +4101,28 @@ pub(crate) fn fbw_structural_abort_opcode_is_effect_free(pc: usize) -> bool {
 /// the count, so a refusal reports `effects>0` without saying which of the six
 /// bumps moved it; the tag is what turns that into an attributable reading.
 pub(crate) fn fbw_bump_executed_effect(site: &'static str) {
-    FBW_EXECUTED_EFFECT_COUNT.with(|c| {
-        let count = c.get() + 1;
-        c.set(count);
-        if fbw_debug_abort_enabled() {
-            eprintln!("[fbw-effect-bump] site={site} count={count}");
-        }
+    let count = FBW_EFFECT_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        counters.mark.executed += 1;
+        c.set(counters);
+        counters.mark.executed
     });
+    if fbw_debug_abort_enabled() {
+        eprintln!("[fbw-effect-bump] site={site} count={count}");
+    }
 }
 
-/// Bump the heap-writing residual odometer (see
-/// [`FBW_HEAP_WRITING_EFFECT_COUNT`]).
+/// Bump the heap-writing residual odometer (see [`FBW_EFFECT_COUNTERS`]).
 pub(crate) fn fbw_bump_heap_writing_effect(site: &'static str) {
-    FBW_HEAP_WRITING_EFFECT_COUNT.with(|c| {
-        let count = c.get() + 1;
-        c.set(count);
-        if fbw_debug_abort_enabled() {
-            eprintln!("[fbw-heap-effect-bump] site={site} count={count}");
-        }
+    let count = FBW_EFFECT_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        counters.heap_writing += 1;
+        c.set(counters);
+        counters.heap_writing
     });
+    if fbw_debug_abort_enabled() {
+        eprintln!("[fbw-heap-effect-bump] site={site} count={count}");
+    }
 }
 
 pub(crate) fn fbw_set_midbody_abort_resume(payload: MidBodyPayload) {
@@ -4189,23 +4320,28 @@ pub(crate) fn fbw_unjournaled_kinds() -> (bool, bool) {
     (value_unavailable != 0, symbolic != 0)
 }
 
+#[inline]
 pub(crate) fn fbw_unjournaled_counts() -> (usize, usize) {
+    let counters = fbw_effect_counters();
     (
-        FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.get()),
-        FBW_UNJOURNALED_SYMBOLIC.with(|c| c.get()),
+        counters.unjournaled_value_unavailable,
+        counters.unjournaled_symbolic,
     )
 }
 
+#[inline]
 pub(crate) fn fbw_declined_residual_count() -> usize {
-    let (value_unavailable, symbolic) = fbw_unjournaled_counts();
-    value_unavailable + symbolic
+    fbw_effect_counters().mark.declined
 }
 
 /// Put the unjournaled counts back to a snapshot taken before a descent
 /// whose recorded-but-unexecuted residuals the cut has just dropped.
 pub(crate) fn fbw_restore_unjournaled_counts(counts: (usize, usize)) {
-    FBW_UNJOURNALED_VALUE_UNAVAILABLE.with(|c| c.set(counts.0));
-    FBW_UNJOURNALED_SYMBOLIC.with(|c| c.set(counts.1));
+    fbw_update_effect_counters(|ec| {
+        ec.unjournaled_value_unavailable = counts.0;
+        ec.unjournaled_symbolic = counts.1;
+        ec.mark.declined = counts.0 + counts.1;
+    });
 }
 
 pub(crate) fn fbw_count_executed_residual(is_void: bool, is_may_force: bool) {

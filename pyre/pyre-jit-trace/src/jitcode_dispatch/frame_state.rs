@@ -7,8 +7,119 @@
 
 use super::{CalleeLocalsShadow, ConcreteValue};
 use majit_ir::{GcRef, OpRef, Value};
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
+
+/// Shared immutable-length list of outer active boxes (`Option<Rc<[Cell<OpRef>]>>`),
+/// mirroring [`super::RegisterBank`]. Cloning across nested helper sub-walks is
+/// one `Rc::clone` with zero heap allocation or `memmove`; GC forwarding and
+/// `replace_box` update each `Cell<OpRef>` in place.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct OuterActiveBoxes(Option<Rc<[Cell<OpRef>]>>);
+
+impl OuterActiveBoxes {
+    pub const EMPTY: Self = Self(None);
+
+    #[inline]
+    pub fn from_vec(values: Vec<OpRef>) -> Self {
+        if values.is_empty() {
+            Self::EMPTY
+        } else {
+            let slots: Vec<Cell<OpRef>> = values.into_iter().map(Cell::new).collect();
+            Self(Some(Rc::from(slots)))
+        }
+    }
+
+    #[inline]
+    pub fn from_slice(values: &[OpRef]) -> Self {
+        if values.is_empty() {
+            Self::EMPTY
+        } else {
+            let slots: Vec<Cell<OpRef>> = values.iter().copied().map(Cell::new).collect();
+            Self(Some(Rc::from(slots)))
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |slots| slots.len())
+    }
+
+    #[inline]
+    pub fn to_vec(&self) -> Vec<OpRef> {
+        match self.0.as_ref() {
+            None => Vec::new(),
+            Some(slots) => slots.iter().map(Cell::get).collect(),
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = OpRef> + '_ {
+        self.0.as_deref().unwrap_or(&[]).iter().map(Cell::get)
+    }
+
+    #[inline]
+    pub fn replace_box(&self, oldbox: OpRef, newbox: OpRef) {
+        if let Some(slots) = self.0.as_ref() {
+            for slot in slots.iter() {
+                if slot.get() == oldbox {
+                    slot.set(newbox);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn walk_gc_roots(
+        &self,
+        owner: majit_metainterp::FrontendResrefOwner,
+        visitor: &mut dyn FnMut(&mut GcRef),
+    ) {
+        let Some(slots) = self.0.as_ref() else {
+            return;
+        };
+        for slot in slots.iter() {
+            let mut op = slot.get();
+            super::walk_frontend_box(&mut op, owner, visitor);
+            slot.set(op);
+        }
+    }
+}
+
+impl From<Vec<OpRef>> for OuterActiveBoxes {
+    #[inline]
+    fn from(values: Vec<OpRef>) -> Self {
+        Self::from_vec(values)
+    }
+}
+
+impl std::fmt::Debug for OuterActiveBoxes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl PartialEq<[OpRef]> for OuterActiveBoxes {
+    fn eq(&self, other: &[OpRef]) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter().copied()).all(|(a, b)| a == b)
+    }
+}
+
+impl<const N: usize> PartialEq<[OpRef; N]> for OuterActiveBoxes {
+    fn eq(&self, other: &[OpRef; N]) -> bool {
+        self == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<OpRef>> for OuterActiveBoxes {
+    fn eq(&self, other: &Vec<OpRef>) -> bool {
+        self == other.as_slice()
+    }
+}
 
 pub struct WalkFrameStateData {
     /// Present only for an inlined-callee sub-walk. Top-level and other walks
@@ -23,11 +134,8 @@ pub struct WalkFrameStateData {
     /// [`super::walker_capture_snapshot_for_last_guard`] passes as the
     /// snapshot frame's active boxes on the arm path.
     ///
-    /// Sub-walks clone the parent's Vec — outer active-box count is
-    /// small (a Python frame's live locals + stack tail) and walker
-    /// nesting depth is shallow (2–3 levels), so the per-sub-walk
-    /// clone cost is negligible.
-    pub outer_active_boxes: Vec<OpRef>,
+    /// Shared via `Rc` across nested helper sub-walks so cloning is free.
+    pub outer_active_boxes: OuterActiveBoxes,
     /// Walk-level operand-stack snapshot, indexed by absolute extra
     /// (`s` in `0..vstack_depth`). The Python operand stack is all-Ref.
     pub vstack_boxes: Vec<OpRef>,
@@ -155,7 +263,7 @@ impl Default for WalkFrameStateData {
     fn default() -> Self {
         Self {
             callee_shadow: None,
-            outer_active_boxes: Vec::new(),
+            outer_active_boxes: OuterActiveBoxes::EMPTY,
             vstack_boxes: Vec::new(),
             vstack_last_ref: OpRef::NONE,
             vstack_reorder_saved: None,
@@ -182,9 +290,156 @@ impl Default for WalkFrameStateData {
 #[derive(Clone, Default)]
 pub struct WalkFrameState(Rc<RefCell<WalkFrameStateData>>);
 
+/// Exhaustively reset every field of `WalkFrameStateData` to its default
+/// value while preserving the capacity of `vstack_boxes` and
+/// `concrete_registers_r`. Destructuring all fields ensures the compiler
+/// catches any newly added field that would otherwise leak across reuse.
+#[inline]
+fn reset_frame_state_data(
+    data: &mut WalkFrameStateData,
+    total_r: usize,
+    current_exception_seed: Option<OpRef>,
+    current_exception_seed_concrete: pyre_object::PyObjectRef,
+    outer_active_boxes: OuterActiveBoxes,
+) {
+    let WalkFrameStateData {
+        callee_shadow,
+        outer_active_boxes: active_boxes,
+        vstack_boxes,
+        vstack_last_ref,
+        vstack_reorder_saved,
+        vstack_depth,
+        vstack_cur_pypc,
+        vstack_valid,
+        vstack_reorder_ceiling,
+        vstack_handler_landing_py,
+        current_exception_seed: exc_seed,
+        current_exception_seed_concrete: exc_seed_concrete,
+        concrete_registers_r,
+        inline_w_globals,
+        inline_w_code,
+        unroll_iterations,
+        residual_call_next_pc,
+        residual_dest_written,
+        residual_call_pc,
+        unpopulated_residual_call_pc,
+        current_op_pc,
+    } = data;
+    *callee_shadow = None;
+    *active_boxes = outer_active_boxes;
+    vstack_boxes.clear();
+    *vstack_last_ref = OpRef::NONE;
+    *vstack_reorder_saved = None;
+    *vstack_depth = 0;
+    *vstack_cur_pypc = 0;
+    *vstack_valid = false;
+    *vstack_reorder_ceiling = u32::MAX;
+    *vstack_handler_landing_py = None;
+    *exc_seed = current_exception_seed;
+    *exc_seed_concrete = current_exception_seed_concrete;
+    concrete_registers_r.clear();
+    if total_r > 0 {
+        concrete_registers_r.resize(total_r, ConcreteValue::Null);
+    }
+    *inline_w_globals = 0;
+    *inline_w_code = 0;
+    *unroll_iterations = 1;
+    *residual_call_next_pc = None;
+    *residual_dest_written = false;
+    *residual_call_pc = None;
+    *unpopulated_residual_call_pc = None;
+    *current_op_pc = None;
+}
+
 impl WalkFrameState {
     pub fn new(data: WalkFrameStateData) -> Self {
         Self(Rc::new(RefCell::new(data)))
+    }
+
+    /// Reuse a pooled `WalkFrameState` when uniquely owned, preserving the
+    /// `concrete_registers_r` allocation.
+    #[inline]
+    pub(crate) fn alloc_pooled(
+        pool: &mut Vec<WalkFrameState>,
+        total_r: usize,
+        current_exception_seed: Option<OpRef>,
+        current_exception_seed_concrete: pyre_object::PyObjectRef,
+        outer_active_boxes: OuterActiveBoxes,
+    ) -> Self {
+        if let Some(state) = pool.pop()
+            && Rc::strong_count(&state.0) == 1
+        {
+            reset_frame_state_data(
+                &mut state.0.borrow_mut(),
+                total_r,
+                current_exception_seed,
+                current_exception_seed_concrete,
+                outer_active_boxes,
+            );
+            return state;
+        }
+        Self::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: vec![ConcreteValue::Null; total_r],
+            current_exception_seed,
+            current_exception_seed_concrete,
+            outer_active_boxes,
+            ..Default::default()
+        })
+    }
+
+    /// Return this state to `pool` if uniquely owned.
+    #[inline]
+    pub(crate) fn recycle_into(self, pool: &mut Vec<WalkFrameState>, cap: usize) {
+        if pool.len() >= cap || Rc::strong_count(&self.0) != 1 {
+            return;
+        }
+        reset_frame_state_data(
+            &mut self.0.borrow_mut(),
+            0,
+            None,
+            pyre_object::PY_NULL,
+            OuterActiveBoxes::EMPTY,
+        );
+        pool.push(self);
+    }
+
+    /// Reinitialize this state in place when uniquely owned (for recycled `SubWalkFrame`s).
+    #[inline]
+    pub(crate) fn try_reinit_unique(
+        &self,
+        total_r: usize,
+        current_exception_seed: Option<OpRef>,
+        current_exception_seed_concrete: pyre_object::PyObjectRef,
+        outer_active_boxes: OuterActiveBoxes,
+    ) -> bool {
+        if Rc::strong_count(&self.0) != 1 {
+            return false;
+        }
+        reset_frame_state_data(
+            &mut self.0.borrow_mut(),
+            total_r,
+            current_exception_seed,
+            current_exception_seed_concrete,
+            outer_active_boxes,
+        );
+        true
+    }
+
+    /// Drop retained references on this state when uniquely owned so a cached
+    /// `SubWalkFrame` does not pin old frame/GC state while sitting in `free_frames`.
+    #[inline]
+    pub(crate) fn clear_if_unique(&self) {
+        if Rc::strong_count(&self.0) != 1 {
+            return;
+        }
+        reset_frame_state_data(
+            &mut self.0.borrow_mut(),
+            0,
+            None,
+            pyre_object::PY_NULL,
+            OuterActiveBoxes::EMPTY,
+        );
     }
 
     /// A short field access only: release before executing/allocating guest
@@ -247,9 +502,7 @@ impl WalkFrameState {
                 *slot = newbox;
             }
         };
-        for slot in &mut data.outer_active_boxes {
-            replace(slot);
-        }
+        data.outer_active_boxes.replace_box(oldbox, newbox);
         for slot in &mut data.vstack_boxes {
             replace(slot);
         }
@@ -335,9 +588,7 @@ fn walk_frame_state_cell(
     let walk_frame_box = |op: &mut OpRef, visitor: &mut dyn FnMut(&mut GcRef)| {
         super::walk_frontend_box(op, owner, visitor);
     };
-    for value in &mut data.outer_active_boxes {
-        walk_frame_box(value, visitor);
-    }
+    data.outer_active_boxes.walk_gc_roots(owner, visitor);
     for value in &mut data.vstack_boxes {
         walk_frame_box(value, visitor);
     }
@@ -419,7 +670,7 @@ mod tests {
         shadow.set_concrete(word, 0, Value::Ref(GcRef(word)));
         WalkFrameState::new(WalkFrameStateData {
             callee_shadow: Some(shadow),
-            outer_active_boxes: vec![op],
+            outer_active_boxes: OuterActiveBoxes::from_vec(vec![op]),
             current_exception_seed: Some(op),
             // Only the symbolic seed may use a sentinel: concrete exceptions
             // have their real children traversed by the callback.
@@ -438,7 +689,7 @@ mod tests {
         let state = state.borrow();
         let op_ok = |op: OpRef| op.as_const_ptr() == Some(GcRef(value));
         assert_eq!(state.outer_active_boxes.len(), 1);
-        assert!(state.outer_active_boxes.iter().copied().all(op_ok));
+        assert!(state.outer_active_boxes.iter().all(op_ok));
         assert!(op_ok(state.current_exception_seed.unwrap()));
         assert!(
             matches!(state.concrete_registers_r[0], ConcreteValue::Ref(p) if p as usize == mirror)

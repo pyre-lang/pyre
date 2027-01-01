@@ -5488,7 +5488,7 @@ pub(crate) fn walker_capture_newbool_completed_bool<Sym: WalkSym>(
                     );
                 }
             }
-            ctx.frame_state.borrow_mut().outer_active_boxes = active;
+            ctx.frame_state.borrow_mut().outer_active_boxes = OuterActiveBoxes::from_vec(active);
         }
     } else {
         ctx.outer_resume_marker_jit_pc = Some(retarget.marker);
@@ -5829,7 +5829,7 @@ const FINDITEM_STR_NAMED_DESCENT: HelperDescent = HelperDescent {
 
 /// The `BINARY_OP` helper itself: the operator tag is a trace-time constant,
 /// so its `match` folds and only the selected operator's body is traced.
-const BINARY_OP_DESCENT: HelperDescent = HelperDescent {
+pub(crate) const BINARY_OP_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::opcode_ops::binary_value_from_tag",
     decline_tag: "BINARY-OP-SUBWALK",
 };
@@ -6760,30 +6760,30 @@ pub(crate) fn jitcode_is_compare_value_from_tag(
 
 /// `function.py Function.funccall` — the result-returning body a helper
 /// `inline_call` of `funccall` records.
-const FUNCCALL_RESULT_DESCENT: HelperDescent = HelperDescent {
+pub(crate) const FUNCCALL_RESULT_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::function::funccall_result",
     decline_tag: "HELPER-REACHED-FUNCCALL-RESULT",
 };
 
 /// `function.py Function.funccall` FLATPYCALL arm (`funccall_flat_from_args`).
-const FUNCCALL_FLAT_FROM_ARGS_DESCENT: HelperDescent = HelperDescent {
+pub(crate) const FUNCCALL_FLAT_FROM_ARGS_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::function::funccall_flat_from_args",
     decline_tag: "HELPER-REACHED-FUNCCALL-FLAT",
 };
 
 /// `function.py Function.funccall` FLATPYCALL arm of the graphs whose
 /// `*args_w` is one or two words.
-const FUNCCALL_FLAT_1_DESCENT: HelperDescent = HelperDescent {
+pub(crate) const FUNCCALL_FLAT_1_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::function::funccall_flat_1",
     decline_tag: "HELPER-REACHED-FUNCCALL-FLAT-1",
 };
-const FUNCCALL_FLAT_2_DESCENT: HelperDescent = HelperDescent {
+pub(crate) const FUNCCALL_FLAT_2_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::function::funccall_flat_2",
     decline_tag: "HELPER-REACHED-FUNCCALL-FLAT-2",
 };
 
 /// `descroperation.py get_and_call_function`.
-const GET_AND_CALL_FUNCTION_DESCENT: HelperDescent = HelperDescent {
+pub(crate) const GET_AND_CALL_FUNCTION_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::baseobjspace::get_and_call_function",
     decline_tag: "HELPER-REACHED-GET-AND-CALL",
 };
@@ -7041,7 +7041,7 @@ pub(crate) fn try_walker_orthodox_unary_pos<Sym: WalkSym>(
     Ok(None)
 }
 
-const COMPARE_OP_DESCENT: HelperDescent = HelperDescent {
+pub(crate) const COMPARE_OP_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::opcode_ops::compare_value_from_tag",
     decline_tag: "COMPARE-OP-SUBWALK",
 };
@@ -13921,6 +13921,15 @@ pub(crate) fn orthodox_helper_nested_entry<Sym: WalkSym>(
     op_pc: usize,
     ret: HelperReturn,
 ) -> Result<HelperEntry, InlineCallerFrameDecline> {
+    orthodox_helper_nested_entry_with_next_pc(ctx, op_pc, None, ret)
+}
+
+pub(crate) fn orthodox_helper_nested_entry_with_next_pc<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    call_next_pc: Option<usize>,
+    ret: HelperReturn,
+) -> Result<HelperEntry, InlineCallerFrameDecline> {
     let nested = ctx.fbw_mode.inline_subwalk;
     let ret = if ctx.fbw_mode.transparent_helper_subwalk
         && ctx.fbw_mode.helper_return == HelperReturn::CalleePrologue
@@ -13929,7 +13938,8 @@ pub(crate) fn orthodox_helper_nested_entry<Sym: WalkSym>(
     } else {
         ret
     };
-    let level = helper_subwalk_level(ctx, op_pc, ret)?;
+    let level =
+        super::resume_snapshot::helper_subwalk_level_with_next_pc(ctx, op_pc, call_next_pc, ret)?;
     debug_assert!(
         nested || ret != HelperReturn::CallResult || level.is_some(),
         "root CallResult descent must push a numbered HelperLevel"
@@ -14132,6 +14142,14 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     ref_arg_concretes: &[ConcreteValue],
     float_args: &[OpRef],
 ) -> Result<(DispatchOutcome, majit_metainterp::recorder::TracePosition), DispatchError> {
+    let live_ref_args = if nested_entry.nested
+        && ctx.fbw_mode.transparent_helper_subwalk
+        && sub_body.constants_r.is_empty()
+    {
+        residual_call::PinnedRefArgs::unpinned(ref_arg_concretes)
+    } else {
+        residual_call::PinnedRefArgs::new(ref_arg_concretes)
+    };
     run_orthodox_helper_subwalk_pinned(
         ctx,
         op_pc,
@@ -14142,7 +14160,7 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
         int_args,
         int_arg_concretes,
         ref_args,
-        residual_call::PinnedRefArgs::new(ref_arg_concretes),
+        live_ref_args,
         float_args,
     )
 }
@@ -14160,7 +14178,7 @@ fn run_orthodox_helper_subwalk_pinned<Sym: WalkSym>(
     int_args: &[OpRef],
     int_arg_concretes: &[ConcreteValue],
     ref_args: &[OpRef],
-    mut live_ref_args: residual_call::PinnedRefArgs,
+    mut live_ref_args: residual_call::PinnedRefArgs<'_>,
     float_args: &[OpRef],
 ) -> Result<(DispatchOutcome, majit_metainterp::recorder::TracePosition), DispatchError> {
     let nested_helper = nested_entry.nested;
@@ -14198,24 +14216,17 @@ fn run_orthodox_helper_subwalk_pinned<Sym: WalkSym>(
     let saved_active = if nested_helper {
         // Nested helper keeps the parent's `outer_active_boxes` untouched in both
         // branches of `publish_helper_outer_call_image`, so avoid cloning it
-        // twice and restoring an identical Vec.
+        // twice and restoring an identical Vec. `outer_jitcode_index` and
+        // `call_site_marker` already equal `saved_oji` and `saved_marker`.
         if !(ctx.fbw_mode.inline_subwalk && matches!(saved_entry, EntryPyPc::Jit(_))) {
             ctx.entry_py_pc = EntryPyPc::Jit(op_pc);
-        }
-        let keep_portal_boxes = ctx.fbw_mode.inline_subwalk
-            && matches!(saved_entry, EntryPyPc::Jit(_))
-            && !crate::state::jitcode_is_transparent_helper(saved_oji as i32)
-            && !ctx.frame_state.borrow().outer_active_boxes.is_empty();
-        if !keep_portal_boxes {
-            ctx.outer_resume_marker_jit_pc = call_site_marker;
-            ctx.outer_jitcode_index = outer_jitcode_index;
         }
         None
     } else {
         let call_site_word = call_site_marker
             .map(|marker| marker as i32)
             .unwrap_or(majit_ir::resumedata::NO_JITCODE_PC);
-        let active = collect_outer_active_boxes(
+        let active = OuterActiveBoxes::from_vec(collect_outer_active_boxes(
             sym,
             ctx.trace_ctx,
             ctx.registers_i,
@@ -14225,7 +14236,7 @@ fn run_orthodox_helper_subwalk_pinned<Sym: WalkSym>(
             call_site_word,
             call_site_word,
             OuterActiveBoxesEntryTwin::Plain,
-        );
+        ));
         let saved = std::mem::take(&mut ctx.frame_state.borrow_mut().outer_active_boxes);
         super::resume_snapshot::publish_helper_outer_call_image(
             ctx,
@@ -14373,6 +14384,33 @@ pub(crate) fn run_codewriter_helper_inline_call<Sym: WalkSym>(
     run_codewriter_helper_inline_call_body(
         ctx,
         op_pc,
+        None,
+        sub_body,
+        None,
+        int_args,
+        int_arg_concretes,
+        ref_args,
+        ref_arg_concretes,
+        float_args,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_codewriter_helper_inline_call_with_next_pc<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    call_next_pc: usize,
+    sub_body: &SubJitCodeBody,
+    int_args: &[OpRef],
+    int_arg_concretes: &[ConcreteValue],
+    ref_args: &[OpRef],
+    ref_arg_concretes: &[ConcreteValue],
+    float_args: &[OpRef],
+) -> Result<DispatchOutcome, DispatchError> {
+    run_codewriter_helper_inline_call_body(
+        ctx,
+        op_pc,
+        Some(call_next_pc),
         sub_body,
         None,
         int_args,
@@ -14406,6 +14444,7 @@ pub(crate) fn run_codewriter_helper_inline_call_under_parent<Sym: WalkSym>(
     run_codewriter_helper_inline_call_body(
         ctx,
         op_pc,
+        None,
         sub_body,
         Some(extra_parent),
         int_args,
@@ -14420,6 +14459,7 @@ pub(crate) fn run_codewriter_helper_inline_call_under_parent<Sym: WalkSym>(
 fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
+    call_next_pc: Option<usize>,
     sub_body: &SubJitCodeBody,
     extra_parent: Option<InlineParentFrame>,
     int_args: &[OpRef],
@@ -14433,10 +14473,22 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
         return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
     }
     let sym = unsafe { &*sym_ptr };
-    let live_ref_args = residual_call::PinnedRefArgs::new(ref_arg_concretes);
+    let live_ref_args = if ctx.fbw_mode.inline_subwalk
+        && ctx.fbw_mode.transparent_helper_subwalk
+        && sub_body.constants_r.is_empty()
+    {
+        residual_call::PinnedRefArgs::unpinned(ref_arg_concretes)
+    } else {
+        residual_call::PinnedRefArgs::new(ref_arg_concretes)
+    };
     // Codewriter `inline_call_*` dest is the helper return.
-    let mut nested_entry = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
-        .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc })?;
+    let mut nested_entry = orthodox_helper_nested_entry_with_next_pc(
+        ctx,
+        op_pc,
+        call_next_pc,
+        HelperReturn::CallResult,
+    )
+    .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc })?;
     if let Some(parent) = extra_parent {
         let Some(level) = nested_entry.level.take() else {
             return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });

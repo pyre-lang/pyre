@@ -182,10 +182,11 @@ fn session_roots_cover_nested_attempts_and_vec_frame_retirement() {
     let c = BASE + 0x3000;
     let t = BASE + 0x4000;
     let frames = vec![
-        InlineFrameGuard::enter(&outer, 0, false, false, vec![parent(a)], 0),
-        InlineFrameGuard::enter(&outer, 0, false, false, vec![parent(b)], 0),
+        InlineFrameGuard::enter(&outer, 0, false, false, smallvec::smallvec![parent(a)], 0),
+        InlineFrameGuard::enter(&outer, 0, false, false, smallvec::smallvec![parent(b)], 0),
     ];
-    let inner_frame = InlineFrameGuard::enter(&inner, 0, false, false, vec![parent(c)], 0);
+    let inner_frame =
+        InlineFrameGuard::enter(&inner, 0, false, false, smallvec::smallvec![parent(c)], 0);
     let forward = || {
         let mut seen = Vec::new();
         let mut visit = |root: &mut majit_ir::GcRef| {
@@ -291,7 +292,8 @@ fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
     let pre_call = parent(word);
     let stale = pre_call.clone();
     let interned = stale.boxes[0];
-    let frame = InlineFrameGuard::enter(&session, 0, false, false, vec![pre_call], 0);
+    let frame =
+        InlineFrameGuard::enter(&session, 0, false, false, smallvec::smallvec![pre_call], 0);
     let _wave = majit_ir::const_ptr_table::Wave::enter();
     majit_gc::shadow_stack::walk_my_extra_areas(|root| {
         if (word..word + 0x1000).contains(&root.0) {
@@ -1003,7 +1005,7 @@ fn send_ex_finished_helper_level_is_foriter_then_after_teardown() {
     };
     let after_teardown = after.resume_pc;
     let base = HelperLevel {
-        parents: vec![caller.clone()],
+        parents: smallvec::smallvec![caller.clone()],
         resume: HelperResume::Section,
         call_entry: HelperCallEntry::CallerBoundary,
         entry_array_len: None,
@@ -7102,7 +7104,7 @@ fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
         recursion_greenkey: true,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents: Vec::new(),
+        parents: InlineParents::new(),
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -7155,7 +7157,7 @@ fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
     });
-    session.borrow_mut().framestack.last_mut().unwrap().parents = vec![parent];
+    session.borrow_mut().framestack.last_mut().unwrap().parents = smallvec::smallvec![parent];
     assert_eq!(
         super::resume_snapshot::walker_capture_snapshot_for_last_guard(&mut wc, 0),
         Ok(()),
@@ -7323,7 +7325,7 @@ fn portal_may_force_records_the_callee_execution_context() {
         0,
         false,
         false,
-        vec![InlineParentFrame::from(InlineParentFrameData {
+        smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -7639,7 +7641,7 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
         0,
         false,
         false,
-        vec![InlineParentFrame::from(InlineParentFrameData {
+        smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -7797,7 +7799,7 @@ fn loop_callee_portal_call_assembler_guard_no_exception_snapshot_is_assembler_re
         0,
         false,
         false,
-        vec![InlineParentFrame::from(InlineParentFrameData {
+        smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -8400,7 +8402,7 @@ fn enter_inline_converted_call_trace_caller<'a>(
         w_code as usize,
         false,
         false,
-        vec![InlineParentFrame::from(InlineParentFrameData {
+        smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -8607,7 +8609,7 @@ fn call_entry_helper_does_not_latch_abort_blackhole() {
             InlineFrameGuard::enter_helper(
                 &session,
                 HelperLevel {
-                    parents: Vec::new(),
+                    parents: InlineParents::new(),
                     resume,
                     call_entry: HelperCallEntry::Unavailable,
                     entry_array_len: None,
@@ -12263,7 +12265,7 @@ fn portal_helper_call_result_does_not_number_a_call_entry_section() {
                 recursion_greenkey: false,
                 call_id: 0,
                 debug_merge_point_py_pc: None,
-                parents: vec![InlineParentFrame::from(InlineParentFrameData {
+                parents: smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
                     jitcode_index,
                     call_jitcode_pc: None,
                     helper_entry_call_pc: None,
@@ -24769,7 +24771,7 @@ fn release_gil_forcing_stores_precede_call() {
     let parent_state = WalkFrameState::new(WalkFrameStateData {
         callee_shadow: Some(shadow),
         concrete_registers_r: Vec::new(),
-        outer_active_boxes: Vec::new(),
+        outer_active_boxes: super::OuterActiveBoxes::EMPTY,
         ..Default::default()
     });
     let parent = InlineParentFrame::from(InlineParentFrameData {
@@ -24790,7 +24792,8 @@ fn release_gil_forcing_stores_precede_call() {
         result_slot: CallResultSlot::Unknown,
     });
     let session = std::cell::RefCell::new(WalkSession::default());
-    let _inline = InlineFrameGuard::enter(&session, 1, false, false, vec![parent], 0);
+    let _inline =
+        InlineFrameGuard::enter(&session, 1, false, false, smallvec::smallvec![parent], 0);
     let mut effect = majit_ir::EffectInfo::default();
     effect.extraeffect = majit_ir::ExtraEffect::CanRaise;
     effect.call_release_gil_target = (forces_folded_vref_for_release_gil as *const () as u64, 0);
@@ -26078,7 +26081,7 @@ fn residual_call_refused_up_front_may_force_inside_numbered_helper_records() {
         recursion_greenkey: false,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents: vec![InlineParentFrame::from(InlineParentFrameData {
+        parents: smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: 1,
             call_jitcode_pc: Some(0),
             helper_entry_call_pc: None,
@@ -26272,8 +26275,8 @@ fn residual_call_through_a_rust_pointer_records_its_call_stub() {
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
+            concrete_registers_r: Vec::new(),
+            outer_active_boxes: super::OuterActiveBoxes::EMPTY,
             ..Default::default()
         }),
         inline_callee_consts: None,
@@ -29901,7 +29904,7 @@ fn helper_no_driver_builtin_wrapper_checks_after_dest_write() {
         call_site_py_pc: 0,
         outer_jitcode_index: test_outer_resume_jitcode_index(),
         call_site_marker: Some(0),
-        call_site_active: Vec::new(),
+        call_site_active: OuterActiveBoxes::EMPTY,
     };
     let result = super::inline_call::walk_translated_builtin_wrapper(
         &mut wc,
@@ -30057,7 +30060,7 @@ fn gateway_args_block(name: &str, item_concrete: ConcreteValue) -> Option<usize>
         call_site_py_pc: 0,
         outer_jitcode_index: test_outer_resume_jitcode_index(),
         call_site_marker: Some(0),
-        call_site_active: Vec::new(),
+        call_site_active: OuterActiveBoxes::EMPTY,
     };
     let result = super::inline_call::walk_translated_builtin_wrapper(
         &mut wc,
@@ -31758,7 +31761,7 @@ fn numbered_helper_level(parents: Vec<InlineParentFrame>) -> InlineFrame {
         recursion_greenkey: false,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents,
+        parents: parents.into(),
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -31778,7 +31781,7 @@ fn python_level(parents: Vec<InlineParentFrame>) -> InlineFrame {
         recursion_greenkey: false,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents,
+        parents: parents.into(),
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -32240,7 +32243,7 @@ fn python_inline_entry_paths_publish_parent_sections() {
         1,
         false,
         false,
-        vec![numbered_helper_parent(caller, 0)],
+        smallvec::smallvec![numbered_helper_parent(caller, 0)],
         0,
     );
     assert_eq!(
@@ -32255,7 +32258,7 @@ fn python_inline_entry_paths_publish_parent_sections() {
         2,
         false,
         false,
-        vec![numbered_helper_parent(caller, 0), send_ex],
+        smallvec::smallvec![numbered_helper_parent(caller, 0), send_ex],
         0,
     );
     assert_eq!(
@@ -32270,7 +32273,7 @@ fn python_inline_entry_paths_publish_parent_sections() {
         3,
         false,
         false,
-        vec![
+        smallvec::smallvec![
             numbered_helper_parent(caller, 0),
             numbered_helper_parent(nested, 0),
         ],
@@ -32860,7 +32863,7 @@ fn helper_activation_identity_is_the_shared_frame_state_not_jitcode_index() {
             0,
             false,
             false,
-            vec![paused_helper_parent_for_activation(1848, 18, outer.clone())],
+            smallvec::smallvec![paused_helper_parent_for_activation(1848, 18, outer.clone())],
             0,
         ),
         InlineFrameGuard::enter(
@@ -32868,7 +32871,7 @@ fn helper_activation_identity_is_the_shared_frame_state_not_jitcode_index() {
             0,
             false,
             false,
-            vec![paused_helper_parent_for_activation(1848, 18, inner.clone())],
+            smallvec::smallvec![paused_helper_parent_for_activation(1848, 18, inner.clone())],
             0,
         ),
     ];
@@ -32963,7 +32966,7 @@ fn splice_skips_helper_activations_already_on_the_latched_framestack() {
             0,
             false,
             false,
-            vec![paused_helper_parent_for_activation(
+            smallvec::smallvec![paused_helper_parent_for_activation(
                 1848,
                 18,
                 try_inplace.clone(),
@@ -32975,7 +32978,7 @@ fn splice_skips_helper_activations_already_on_the_latched_framestack() {
             0,
             false,
             false,
-            vec![paused_helper_parent_for_activation(
+            smallvec::smallvec![paused_helper_parent_for_activation(
                 1779,
                 50,
                 lookup.clone(),
@@ -33026,7 +33029,7 @@ fn splice_inserts_a_missing_helper_activation_below_the_innermost() {
         0,
         false,
         false,
-        vec![paused_helper_parent_for_activation(
+        smallvec::smallvec![paused_helper_parent_for_activation(
             1848,
             18,
             try_inplace.clone(),
@@ -36543,7 +36546,7 @@ fn jit_merge_point_inlined_first_visit_continues_before_loop_header() {
         recursion_greenkey: true,
         call_id: 1,
         debug_merge_point_py_pc: None,
-        parents: Vec::new(),
+        parents: InlineParents::new(),
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -36653,7 +36656,7 @@ fn jit_merge_point_nested_except_handler_continues_after_resume_at_position_cons
         recursion_greenkey: true,
         call_id: 1,
         debug_merge_point_py_pc: None,
-        parents: Vec::new(),
+        parents: InlineParents::new(),
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -39451,7 +39454,7 @@ fn residual_call_guard_snapshot_keeps_setfield_vable_vsd_and_last_instr() {
         recursion_greenkey: true,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents: vec![parent],
+        parents: smallvec::smallvec![parent],
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -40208,7 +40211,7 @@ fn builtin_wrapper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
         call_site_py_pc: CALL_PY_PC,
         outer_jitcode_index: jitcode_index,
         call_site_marker: Some(LIVE_PC),
-        call_site_active: Vec::new(),
+        call_site_active: OuterActiveBoxes::EMPTY,
     };
     let pre_fold_pos = wc.trace_ctx.get_trace_position();
     let _ = super::inline_call::walk_translated_builtin_wrapper(
@@ -41712,7 +41715,7 @@ fn replace_box_rewrites_parked_send_ex_caller_on_session() {
         w_code: 0,
         is_being_profiled: false,
         recursion_greenkey: false,
-        parents: vec![InlineParentFrame::from(InlineParentFrameData {
+        parents: smallvec::smallvec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: 0,
             call_jitcode_pc: Some(0),
             helper_entry_call_pc: None,

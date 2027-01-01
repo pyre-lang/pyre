@@ -125,6 +125,80 @@ impl RegisterBank {
         }
     }
 
+    /// Reset a uniquely-owned bank of `total_len` slots to `OpRef::NONE` for reuse.
+    #[inline]
+    pub(crate) fn try_reset_unique(&mut self, num_regs: usize) -> bool {
+        let Some(rc) = self.0.as_mut() else {
+            return false;
+        };
+        if Rc::strong_count(rc) != 1 {
+            return false;
+        }
+        for slot in rc.iter() {
+            slot.set(OpRef::NONE);
+        }
+        self.1 = num_regs;
+        true
+    }
+
+    /// Return a uniquely-owned bank to `pool` after clearing its slots.
+    #[inline]
+    pub(crate) fn recycle_into(mut self, pool: &mut Vec<RegisterBank>, cap: usize) {
+        if self.0.is_none() || pool.len() >= cap {
+            return;
+        }
+        if self.try_reset_unique(0) {
+            pool.push(self);
+        }
+    }
+}
+
+/// Size-bucketed per-session pool of [`RegisterBank`]s so `empty_callee_register_banks_pooled`
+/// hits in O(1) instead of linearly scanning a mixed-size `Vec`.
+#[derive(Default)]
+pub(crate) struct RegisterBankPool {
+    small: [Vec<RegisterBank>; 16],
+    large: Vec<RegisterBank>,
+}
+
+impl RegisterBankPool {
+    #[inline]
+    pub(crate) fn alloc_pooled(&mut self, total_len: usize, num_regs: usize) -> RegisterBank {
+        assert!(num_regs <= total_len);
+        if total_len == 0 {
+            return RegisterBank::default();
+        }
+        if total_len <= self.small.len()
+            && let Some(mut bank) = self.small[total_len - 1].pop()
+        {
+            bank.1 = num_regs;
+            return bank;
+        }
+        if total_len > self.small.len()
+            && let Some(pos) = self.large.iter().rposition(|bank| bank.len() == total_len)
+        {
+            let mut bank = self.large.swap_remove(pos);
+            bank.1 = num_regs;
+            return bank;
+        }
+        RegisterBank::alloc(total_len, num_regs)
+    }
+
+    #[inline]
+    pub(crate) fn recycle(&mut self, bank: RegisterBank) {
+        let len = bank.len();
+        if len == 0 {
+            return;
+        }
+        if len <= self.small.len() {
+            bank.recycle_into(&mut self.small[len - 1], 8);
+        } else {
+            bank.recycle_into(&mut self.large, 16);
+        }
+    }
+}
+
+impl RegisterBank {
     fn from_slots(slots: Vec<Cell<OpRef>>, num_regs: usize) -> Self {
         assert!(num_regs <= slots.len());
         // MIFrame.setup leaves registers_f=None when there are no registers

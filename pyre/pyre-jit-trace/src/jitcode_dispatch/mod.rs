@@ -230,7 +230,7 @@ use majit_metainterp::{
 // jitcode_dispatch submodules (extracted from this file). Their `pub`
 // items are re-exported so `crate::jitcode_dispatch::` paths stay stable.
 // __SUBMODULES__
-mod specialize;
+pub(crate) mod specialize;
 pub(crate) use specialize::*;
 mod inline_call;
 pub use inline_call::*;
@@ -251,7 +251,7 @@ mod vable_ops;
 mod frame_state;
 mod register_bank;
 mod register_list;
-pub use frame_state::{CurrentOpPc, WalkFrameState, WalkFrameStateData};
+pub use frame_state::{CurrentOpPc, OuterActiveBoxes, WalkFrameState, WalkFrameStateData};
 #[cfg(test)]
 pub(crate) use register_bank::FrontendBoxArea;
 pub use register_bank::RegisterBank;
@@ -590,6 +590,8 @@ impl CalleeLocalsShadow {
     }
 }
 
+pub type InlineParents = smallvec::SmallVec<[InlineParentFrame; 2]>;
+
 /// One inlined-callee level of the walk's framestack.
 pub struct InlineFrame {
     /// `true` for the portal `MIFrame` at `framestack[0]`.
@@ -636,7 +638,7 @@ pub struct InlineFrame {
     /// and `convert_and_run_from_pyjitpl` chains in order.  Holding the chain
     /// per level is what keeps such a level at its own depth however deep the
     /// callee chain below it goes.
-    pub parents: Vec<InlineParentFrame>,
+    pub parents: InlineParents,
     /// [`FBW_EXECUTED_EFFECT_COUNT`] when this level was entered, i.e. at the
     /// CALL its `parent` pauses on.  An abort-point flush that resumes the
     /// caller AT that CALL re-executes the call, discarding everything this
@@ -808,7 +810,7 @@ impl InlineFrame {
             recursion_greenkey: false,
             call_id: 0,
             debug_merge_point_py_pc: None,
-            parents: Vec::new(),
+            parents: InlineParents::new(),
             entry_executed_effects: 0,
             entry_heap_writing_effects: 0,
             entry_journal_mark: fbw_effect_journal_mark(),
@@ -1119,6 +1121,12 @@ pub struct WalkSession {
     pub(crate) snapshot_stack_sync: Vec<(usize, OpRef)>,
     pub(crate) snapshot_saved_shadow: Vec<(usize, Option<OpRef>)>,
     pub(crate) snapshot_live_ref: Vec<u32>,
+    /// Per-session free-lists to recycle helper-frame allocations across
+    /// high-frequency `inline_call_*` walks (zero TLS, zero global state).
+    pub(crate) free_frame_states: Vec<WalkFrameState>,
+    pub(crate) free_concrete_i: Vec<Vec<ConcreteValue>>,
+    pub(crate) free_banks: register_bank::RegisterBankPool,
+    pub(crate) free_paused_callers: Vec<InlineParentFrame>,
 }
 
 /// Copy the root-stack words from `base` to the top.
@@ -1171,6 +1179,10 @@ impl Default for WalkSession {
             snapshot_stack_sync: Vec::new(),
             snapshot_saved_shadow: Vec::new(),
             snapshot_live_ref: Vec::new(),
+            free_frame_states: Vec::new(),
+            free_concrete_i: Vec::new(),
+            free_banks: register_bank::RegisterBankPool::default(),
+            free_paused_callers: Vec::new(),
         }
     }
 }
@@ -5567,11 +5579,25 @@ pub fn step<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let decoded = decode_op_at(code, pc);
-    step_with_decoded(decoded, code, pc, ctx)
+    step_with_decoded(
+        decoded,
+        crate::jitcode_runtime::HotWalkOp::Other,
+        0,
+        fbw_executed_effect_count(),
+        true,
+        code,
+        pc,
+        ctx,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_with_decoded<Sym: WalkSym>(
     decoded: Option<DecodedOp>,
+    hot_op: crate::jitcode_runtime::HotWalkOp,
+    flags: u8,
+    effects_at_step: usize,
+    clear_residual: bool,
     code: &[u8],
     pc: usize,
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -5582,7 +5608,9 @@ fn step_with_decoded<Sym: WalkSym>(
     // current pc.
     ctx.live_after_jit_pc = usize::MAX;
     let op: DecodedOp = decoded.ok_or(DispatchError::UndecodableOpcode { pc })?;
-    residual_call::clear_residual_pc_advanced(ctx);
+    if clear_residual {
+        residual_call::clear_residual_pc_advanced(ctx);
+    }
     #[cfg(test)]
     if let Some(error) = inline_call::maybe_test_helper_step_abort(
         ctx.fbw_mode.transparent_helper_jitcode_index,
@@ -5599,6 +5627,20 @@ fn step_with_decoded<Sym: WalkSym>(
     if ctx.is_top_level {
         ctx.session.borrow_mut().recording_opcode_position = op.pc;
     }
+    let (is_live, is_jit_merge_point, is_branch) =
+        if hot_op != crate::jitcode_runtime::HotWalkOp::Other || flags != 0 {
+            (
+                (flags & crate::jitcode_runtime::OP_FLAG_LIVE) != 0,
+                (flags & crate::jitcode_runtime::OP_FLAG_JIT_MERGE_POINT) != 0,
+                (flags & crate::jitcode_runtime::OP_FLAG_BRANCH) != 0,
+            )
+        } else {
+            (
+                op.opname == "live",
+                op.key.starts_with("jit_merge_point"),
+                op.opname == "goto" || op.opname.starts_with("goto_if") || op.opname == "switch",
+            )
+        };
     // Per-CodeObject portal JitCodes whose drained body does not carry
     // `interp_jit.py PyFrame.dispatch`'s `jit_merge_point` still need
     // `MIFrame.debug_merge_point` at the Python-opcode emission boundary.
@@ -5610,7 +5652,7 @@ fn step_with_decoded<Sym: WalkSym>(
     // `-live-` is codewriter resume metadata, not an interpreter opcode.
     // Consume it first so the marker on the following real op captures this
     // opcode's own live anchor rather than the preceding one's.
-    if op.opname != "live" && !op.key.starts_with("jit_merge_point") {
+    if !is_live && !is_jit_merge_point {
         if let Some(outcome) = record_python_debug_merge_point(ctx, code, op.pc)? {
             return Ok((outcome, op.next_pc));
         }
@@ -5620,11 +5662,10 @@ fn step_with_decoded<Sym: WalkSym>(
     // NEXT guard (`pyjitpl.py`, normal guard resume reads at
     // `self.pc - SIZE_LIVE_OP`).  `op.pc` is the genuine jitcode offset of
     // the `-live-` byte.  Side-data only — read under a debug audit gate.
-    if op.opname == "live" {
+    if is_live {
         ctx.live_before_jit_pc = op.pc;
     }
-    let effects_before = fbw_executed_effect_count();
-    let result = handle(&op, code, ctx);
+    let result = handle_hot(hot_op, &op, code, ctx);
     if matches!(
         result,
         Err(DispatchError::LoopBearingCalleeInlineUnsupported { .. })
@@ -5632,12 +5673,12 @@ fn step_with_decoded<Sym: WalkSym>(
         FBW_STRUCTURAL_ABORT_OPCODE_EFFECTS.with(|c| {
             c.set(Some((
                 op.pc,
-                fbw_executed_effect_count().saturating_sub(effects_before),
+                fbw_executed_effect_count().saturating_sub(effects_at_step),
             )))
         });
     }
     if let Ok((DispatchOutcome::Continue, _)) = &result {
-        if op.opname == "goto" || op.opname.starts_with("goto_if") || op.opname == "switch" {
+        if is_branch {
             // A `-live-` before a branch is that branch's `resumepc`
             // (`pyjitpl.py opimpl_goto_if_not` / `_establish_nullity`). Past the
             // branch it no longer names the registers: a successor block with a
@@ -5957,47 +5998,118 @@ pub fn walk<Sym: WalkSym>(
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let mut pc = start_pc;
     let decode_snap = crate::jitcode_runtime::current_decode_snap();
+    let live_opcode_byte =
+        decode_snap.and_then(crate::jitcode_runtime::DecodeSnap::live_opcode_byte);
+    const LIVE_OP_LEN: usize = 1 + majit_jitcode::liveness::OFFSET_SIZE;
+    // `SubWalkDriverGuard` is RAII over any `Ok` step inside `walk()`, so
+    // the active driver pointer is loop-invariant here.
+    let driver_ptr = inline_call::active_subwalk_driver_ptr();
+    // A sub-walk error recovered inside an earlier opcode must not make a
+    // later abort of this frame decline. Cleared once at entry and again
+    // only after a step that may suspend succeeds.
+    ctx.session.borrow_mut().crossed_inline_subwalk = false;
+    let mut has_residual_call_pc = ctx.frame_state.borrow().residual_call_pc.is_some();
+    #[cfg(test)]
+    let fast_live_enabled = inline_call::test_step_hooks_inactive();
+    #[cfg(not(test))]
+    let fast_live_enabled = true;
+    let mut cached_counters = fbw_effect_counters();
+    let mut counters_dirty = false;
     loop {
-        // A sub-walk error recovered inside an earlier opcode must not make a
-        // later abort of this frame decline. The flag is raised again only
-        // when this step's own sub-walk propagates.
-        ctx.session.borrow_mut().crossed_inline_subwalk = false;
         let opcode_position = pc;
+        // `live/` records no IR and cannot raise or suspend (30–35% of walked
+        // ops). Match its unique opcode byte directly so we skip the `by_byte`
+        // lookup and `DecodedOp` materialization entirely.
+        if fast_live_enabled
+            && let Some(live_byte) = live_opcode_byte
+            && code.get(pc) == Some(&live_byte)
+            && pc + LIVE_OP_LEN <= code.len()
+            && (ctx.fbw_mode.transparent_helper_subwalk
+                || pc != start_pc
+                || !trace_too_long_to_continue(ctx))
+        {
+            ctx.live_before_jit_pc = pc;
+            ctx.live_after_jit_pc = usize::MAX;
+            if has_residual_call_pc {
+                residual_call::clear_residual_pc_advanced(ctx);
+                has_residual_call_pc = false;
+            }
+            pc += LIVE_OP_LEN;
+            continue;
+        }
+        let decoded_walk = decode_snap
+            .and_then(|snap| crate::jitcode_runtime::decode_walk_op_at_with_snap(snap, code, pc));
+        let (decoded, hot_op, flags) = match decoded_walk {
+            Some((op, hot_op, flags)) => (Some(op), hot_op, flags),
+            None => (None, crate::jitcode_runtime::HotWalkOp::Other, 0),
+        };
         // `MIFrame._get_opimpl_method` (`pyjitpl.py`) decodes the args, then
         // sets `self.pc = position` (the op END) before the opimpl. This stamp
         // is the op START; `helper_abort_resume_pc` decides the resume pc that
         // reproduces `MIFrame.pc`. `_copy_data_from_miframe` (`blackhole.py`)
         // copies that pc; a propagated `DispatchError` may still carry another
         // jitcode's coordinate.
-        let effects_at_step = fbw_executed_effect_count();
-        ctx.frame_state.borrow_mut().current_op_pc = Some(CurrentOpPc {
-            pc: opcode_position,
-            effects_at_step,
-        });
-        // `note_subwalk_driver_step` is the per-step driver mark
+        if counters_dirty {
+            cached_counters = fbw_effect_counters();
+        }
+        let counters = cached_counters;
+        let effects_at_step = counters.mark.executed;
+        let had_residual_call_pc = {
+            let mut state = ctx.frame_state.borrow_mut();
+            state.current_op_pc = Some(CurrentOpPc {
+                pc: opcode_position,
+                effects_at_step,
+            });
+            let had = state.residual_call_pc.is_some();
+            if had {
+                state.unpopulated_residual_call_pc = state.residual_call_pc.take();
+            }
+            state.residual_call_next_pc = None;
+            state.residual_dest_written = false;
+            had
+        };
+        has_residual_call_pc = false;
+        // `note_subwalk_driver_step_with_ptr` is the per-step driver mark
         // (`MetaInterp.perform_call` heap-cache checkpoint). A no-op
-        // without a driver. It reads neither `live_after_jit_pc` nor
-        // `clear_residual_pc_advanced`. Parked-completed after the pc
-        // filter is residual replay of a child that `finishframe`d.
-        let decoded = decode_snap
-            .and_then(|snap| crate::jitcode_runtime::decode_op_at_with_snap(snap, code, pc));
-        let helper_child_returned = decoded.as_ref().is_some_and(|op| {
-            let parked_completed = inline_call::note_subwalk_driver_step::<Sym>(
-                op.opname,
+        // without a driver. Parked-completed after the pc filter is residual
+        // replay of a child that `finishframe`d.
+        let helper_child_returned = if !driver_ptr.is_null() && decoded.is_some() {
+            let parked_completed = inline_call::note_subwalk_driver_step_with_ptr::<Sym>(
+                driver_ptr,
+                flags,
                 pc,
-                ctx.trace_ctx.get_trace_position(),
+                ctx.trace_ctx,
+                counters,
             );
             ctx.fbw_mode.transparent_helper_subwalk && parked_completed
-        });
-        let (outcome, next_pc) = match step_with_decoded(decoded, code, pc, ctx) {
+        } else {
+            false
+        };
+        let may_suspend = (flags & crate::jitcode_runtime::OP_FLAG_NO_SUSPEND) == 0;
+        let (outcome, next_pc) = match step_with_decoded(
+            decoded,
+            hot_op,
+            flags,
+            effects_at_step,
+            false,
+            code,
+            pc,
+            ctx,
+        ) {
             Ok(stepped) => {
                 // `MetaInterp._interpret` checks the trace limit after
                 // `run_one_step` returns normally. A helper error recovered
                 // by this step no longer carries a callee coordinate: the
                 // completed opcode's own frame owns the post-step handoff.
-                ctx.session.borrow_mut().crossed_inline_subwalk = false;
-                if let (DispatchOutcome::Continue, next_pc) = &stepped {
+                counters_dirty = (flags & crate::jitcode_runtime::OP_FLAG_NO_EFFECT) == 0;
+                if may_suspend && ctx.session.borrow().crossed_inline_subwalk {
+                    ctx.session.borrow_mut().crossed_inline_subwalk = false;
+                }
+                if let (DispatchOutcome::Continue, next_pc) = &stepped
+                    && (may_suspend || had_residual_call_pc)
+                {
                     residual_call::note_residual_call_finished(ctx, code, *next_pc);
+                    has_residual_call_pc = may_suspend;
                 }
                 stepped
             }
@@ -7005,12 +7117,13 @@ fn concrete_int_for_switch<Sym: WalkSym>(
 ///
 /// RPython parity: `assembler.py:write_varlist` emits exactly this
 /// shape — `chr(len(args))` followed by one byte per arg register.
+#[inline]
 fn read_ref_var_list<Sym: WalkSym>(
     code: &[u8],
     op: &DecodedOp,
     operand_offset: usize,
     ctx: &WalkContext<'_, '_, Sym>,
-) -> Result<(smallvec::SmallVec<[OpRef; 8]>, usize), DispatchError> {
+) -> Result<(smallvec::SmallVec<[OpRef; 4]>, usize), DispatchError> {
     let len_pc = op.pc + 1 + operand_offset;
     let len = code[len_pc] as usize;
     let mut out = smallvec::SmallVec::with_capacity(len);
@@ -7028,6 +7141,48 @@ fn read_ref_var_list<Sym: WalkSym>(
         out.push(opref);
     }
     Ok((out, 1 + len))
+}
+
+/// Single-pass decode of a Ref-bank varlist and its concrete shadows with one
+/// `ctx.frame_state.borrow()`.
+#[inline]
+fn read_ref_var_list_with_concretes<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    operand_offset: usize,
+    ctx: &WalkContext<'_, '_, Sym>,
+) -> Result<
+    (
+        smallvec::SmallVec<[OpRef; 4]>,
+        smallvec::SmallVec<[ConcreteValue; 4]>,
+        usize,
+    ),
+    DispatchError,
+> {
+    let len_pc = op.pc + 1 + operand_offset;
+    let len = code[len_pc] as usize;
+    let mut out = smallvec::SmallVec::with_capacity(len);
+    let mut out_concretes = smallvec::SmallVec::with_capacity(len);
+    if len == 0 {
+        return Ok((out, out_concretes, 1));
+    }
+    let state = ctx.frame_state.borrow();
+    let concretes = state.concrete_registers_r.as_slice();
+    for i in 0..len {
+        let reg = code[len_pc + 1 + i] as usize;
+        let opref = ctx
+            .registers_r
+            .get(reg)
+            .ok_or(DispatchError::RegisterOutOfRange {
+                pc: op.pc,
+                reg,
+                len: ctx.registers_r.len(),
+                bank: "r",
+            })?;
+        out.push(opref);
+        out_concretes.push(concretes.get(reg).copied().unwrap_or(ConcreteValue::Null));
+    }
+    Ok((out, out_concretes, 1 + len))
 }
 
 /// Length-prefixed register-index list (`I`/`R`/`F` argcode) without
@@ -7636,12 +7791,13 @@ fn ref_var_list_operand_offset(code: &[u8], op: &DecodedOp) -> Option<usize> {
 /// same byte indices but resolves through `ctx.concrete_registers_r`.
 /// Used by `inline_call_*` to propagate per-arg concrete shadow into
 /// the callee's fresh shadow Vec.
+#[inline]
 fn read_ref_var_list_concrete<Sym: WalkSym>(
     code: &[u8],
     op: &DecodedOp,
     operand_offset: usize,
     ctx: &WalkContext<'_, '_, Sym>,
-) -> smallvec::SmallVec<[ConcreteValue; 8]> {
+) -> smallvec::SmallVec<[ConcreteValue; 4]> {
     let len_pc = op.pc + 1 + operand_offset;
     let len = code[len_pc] as usize;
     let mut out = smallvec::SmallVec::with_capacity(len);
@@ -7657,44 +7813,18 @@ fn read_ref_var_list_concrete<Sym: WalkSym>(
     out
 }
 
-/// Read concrete shadow values for an Int-bank variadic operand list.
-/// Int twin of [`read_ref_var_list_concrete`] — same byte indices,
-/// resolved through `ctx.concrete_registers_i`.  Used by `inline_call_*`
-/// to propagate each int arg's concrete shadow into the callee's fresh
-/// shadow Vec (`setup_call` int-bank parity), so a callee body can fold
-/// a `goto_if_not/iL` / `switch/id` over a concrete primitive-int arg.
-fn read_int_var_list_concrete<Sym: WalkSym>(
-    code: &[u8],
-    op: &DecodedOp,
-    operand_offset: usize,
-    ctx: &WalkContext<'_, '_, Sym>,
-) -> smallvec::SmallVec<[ConcreteValue; 8]> {
-    let len_pc = op.pc + 1 + operand_offset;
-    let len = code[len_pc] as usize;
-    let mut out = smallvec::SmallVec::with_capacity(len);
-    for i in 0..len {
-        let reg = code[len_pc + 1 + i] as usize;
-        out.push(
-            ctx.concrete_registers_i
-                .get(reg)
-                .copied()
-                .unwrap_or(ConcreteValue::Null),
-        );
-    }
-    out
-}
-
 /// Read an Int-bank variadic operand list (`I` argcode). Same shape as
 /// [`read_ref_var_list`] but indexes into `registers_i`. RPython
 /// `assembler.py:write_varlist` emits a single shape regardless of
 /// kind; the kind letter (`I` / `R` / `F`) only steers which register
 /// file the bytes index into.
+#[inline]
 fn read_int_var_list<Sym: WalkSym>(
     code: &[u8],
     op: &DecodedOp,
     operand_offset: usize,
     ctx: &WalkContext<'_, '_, Sym>,
-) -> Result<(smallvec::SmallVec<[OpRef; 8]>, usize), DispatchError> {
+) -> Result<(smallvec::SmallVec<[OpRef; 4]>, usize), DispatchError> {
     let len_pc = op.pc + 1 + operand_offset;
     let len = code[len_pc] as usize;
     let mut out = smallvec::SmallVec::with_capacity(len);
@@ -7712,6 +7842,47 @@ fn read_int_var_list<Sym: WalkSym>(
         out.push(opref);
     }
     Ok((out, 1 + len))
+}
+
+/// Single-pass decode of an Int-bank varlist and its concrete shadows.
+#[inline]
+fn read_int_var_list_with_concretes<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    operand_offset: usize,
+    ctx: &WalkContext<'_, '_, Sym>,
+) -> Result<
+    (
+        smallvec::SmallVec<[OpRef; 4]>,
+        smallvec::SmallVec<[ConcreteValue; 4]>,
+        usize,
+    ),
+    DispatchError,
+> {
+    let len_pc = op.pc + 1 + operand_offset;
+    let len = code[len_pc] as usize;
+    let mut out = smallvec::SmallVec::with_capacity(len);
+    let mut out_concretes = smallvec::SmallVec::with_capacity(len);
+    for i in 0..len {
+        let reg = code[len_pc + 1 + i] as usize;
+        let opref = ctx
+            .registers_i
+            .get(reg)
+            .ok_or(DispatchError::RegisterOutOfRange {
+                pc: op.pc,
+                reg,
+                len: ctx.registers_i.len(),
+                bank: "i",
+            })?;
+        out.push(opref);
+        out_concretes.push(
+            ctx.concrete_registers_i
+                .get(reg)
+                .copied()
+                .unwrap_or(ConcreteValue::Null),
+        );
+    }
+    Ok((out, out_concretes, 1 + len))
 }
 
 /// Read a Float-bank variadic operand list (`F` argcode). Mirror of
@@ -8916,7 +9087,7 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // dest walk loses to the local shadow (`InputArgRef` `self`).
     // Dest colors are consulted only when hide is set
     // (`snapshot_ref_slot_from_color_table`).
-    let pop_dest_colors = if hide_dest_locals {
+    let pop_dest_colors = if length_r != 0 && hide_dest_locals {
         match payload {
             Some(payload) => crate::state::pop_dest_ref_colors_from(
                 payload,
@@ -8930,14 +9101,6 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     } else {
         Vec::new()
     };
-    let mut hide_dest = [false; 256];
-    if hide_dest_locals {
-        for &c in &pop_dest_colors {
-            if let Some(slot) = hide_dest.get_mut(c as usize) {
-                *slot = true;
-            }
-        }
-    }
 
     // Int / Float bank diagnostic panic: pyre's banks are sized to the
     // jitcode's `num_regs_X`, which the codewriter co-publishes with the
@@ -8975,27 +9138,6 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
               {int_hint})"
         )
     };
-    let mut carried_color_slots = [u16::MAX; 256];
-    crate::state::fill_pcdep_ref_color_slots(
-        nlocals,
-        carried_stack_only,
-        &carried_pcdep_entries,
-        &mut carried_color_slots,
-    );
-    // Carried resume uses one color→slot row for both lookups
-    // (`get_list_of_active_boxes` at that `-live-`).
-    let mut entry_color_slots = [u16::MAX; 256];
-    let entry_slots: &[u16; 256] = if use_carried_map {
-        &carried_color_slots
-    } else {
-        crate::state::fill_pcdep_ref_color_slots(
-            nlocals,
-            valid_stack_only,
-            pcdep_opt.unwrap_or(&[]),
-            &mut entry_color_slots,
-        );
-        &entry_color_slots
-    };
     use majit_jitcode::liveness::LivenessIterator;
     if length_i != 0 {
         // SAFETY: `all_liveness` bank at `live_cursor` is a complete
@@ -9017,6 +9159,50 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // (`_opimpl_setarrayitem_vable` / `synchronize_virtualizable_at`) plus
     // those live registers.
     if length_r != 0 {
+        static EMPTY_HIDE_DEST: [bool; 256] = [false; 256];
+        static EMPTY_COLOR_SLOTS: [u16; 256] = [u16::MAX; 256];
+        let mut hide_dest_buf;
+        let hide_dest: &[bool; 256] = if hide_dest_locals && !pop_dest_colors.is_empty() {
+            hide_dest_buf = [false; 256];
+            for &c in &pop_dest_colors {
+                if let Some(slot) = hide_dest_buf.get_mut(c as usize) {
+                    *slot = true;
+                }
+            }
+            &hide_dest_buf
+        } else {
+            &EMPTY_HIDE_DEST
+        };
+        let mut carried_buf;
+        let carried_color_slots: &[u16; 256] = if !carried_pcdep_entries.is_empty() {
+            carried_buf = [u16::MAX; 256];
+            crate::state::fill_pcdep_ref_color_slots(
+                nlocals,
+                carried_stack_only,
+                &carried_pcdep_entries,
+                &mut carried_buf,
+            );
+            &carried_buf
+        } else {
+            &EMPTY_COLOR_SLOTS
+        };
+        // Carried resume uses one color→slot row for both lookups
+        // (`get_list_of_active_boxes` at that `-live-`).
+        let mut entry_buf;
+        let entry_slots: &[u16; 256] = if use_carried_map {
+            carried_color_slots
+        } else if let Some(pcdep) = pcdep_opt {
+            entry_buf = [u16::MAX; 256];
+            crate::state::fill_pcdep_ref_color_slots(
+                nlocals,
+                valid_stack_only,
+                pcdep,
+                &mut entry_buf,
+            );
+            &entry_buf
+        } else {
+            &EMPTY_COLOR_SLOTS
+        };
         // SAFETY: complete `all_liveness` bank (`LivenessIterator.__init__`).
         let mut it = unsafe { LivenessIterator::new(live_cursor, length_r, &all_liveness) };
         while let Some(idx) = it.next() {
@@ -9025,8 +9211,8 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
             // Where it equals the sourced slot, `regs_r[color]` is
             // `registers_r[index]` (`pyjitpl.py get_list_of_active_boxes`).
             let carried_owned_slot = crate::state::snapshot_ref_slot_from_color_table(
-                &carried_color_slots,
-                &hide_dest,
+                carried_color_slots,
+                hide_dest,
                 hide_dest_locals,
                 color,
             );
@@ -9037,7 +9223,7 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
             };
             let semantic_idx = crate::state::snapshot_ref_slot_from_color_table(
                 entry_slots,
-                &hide_dest,
+                hide_dest,
                 hide_dest_locals,
                 color,
             );
@@ -9460,7 +9646,7 @@ struct PausedCaller {
     data: InlineParentFrameData,
     memo: majit_metainterp::recorder::ParentSnapshotMemo,
     deferred_boxes: bool,
-    captured_boxes: std::cell::OnceCell<Result<Vec<OpRef>, DispatchError>>,
+    captured_boxes: std::cell::OnceCell<Result<Vec<OpRef>, Box<DispatchError>>>,
     coordinate: std::cell::OnceCell<Option<u32>>,
 }
 
@@ -9473,6 +9659,39 @@ impl From<InlineParentFrameData> for InlineParentFrame {
             captured_boxes: std::cell::OnceCell::new(),
             coordinate: std::cell::OnceCell::new(),
         }))
+    }
+}
+
+impl InlineParentFrame {
+    /// Construct a deferred-boxes paused caller in a single `Rc::new` without
+    /// triggering `DerefMut` / `Rc::make_mut` invalidations.
+    #[inline]
+    fn from_deferred(data: InlineParentFrameData) -> Self {
+        Self(std::rc::Rc::new(PausedCaller {
+            data,
+            memo: Default::default(),
+            deferred_boxes: true,
+            captured_boxes: std::cell::OnceCell::new(),
+            coordinate: std::cell::OnceCell::new(),
+        }))
+    }
+
+    #[inline]
+    fn from_deferred_pooled(
+        session: &std::cell::RefCell<WalkSession>,
+        data: InlineParentFrameData,
+    ) -> Self {
+        if let Some(mut parent) = session.borrow_mut().free_paused_callers.pop()
+            && let Some(paused) = std::rc::Rc::get_mut(&mut parent.0)
+        {
+            paused.data = data;
+            paused.memo.invalidate();
+            paused.deferred_boxes = true;
+            paused.captured_boxes.take();
+            paused.coordinate.take();
+            return parent;
+        }
+        Self::from_deferred(data)
     }
 }
 
@@ -10173,7 +10392,7 @@ impl<'a> InlineFrameGuard<'a> {
         w_code: usize,
         is_being_profiled: bool,
         recursion_greenkey: bool,
-        parents: Vec<InlineParentFrame>,
+        parents: InlineParents,
         entry_trace_index: u32,
     ) -> Self {
         Self::enter_with_resume(
@@ -10209,7 +10428,7 @@ impl<'a> InlineFrameGuard<'a> {
         w_code: usize,
         is_being_profiled: bool,
         recursion_greenkey: bool,
-        parents: Vec<InlineParentFrame>,
+        parents: InlineParents,
         helper_resume: HelperResume,
         helper_call_entry: HelperCallEntry,
         helper_entry_array_len: Option<usize>,
@@ -10227,6 +10446,7 @@ impl<'a> InlineFrameGuard<'a> {
             w_code == 0 || !parents.is_empty(),
             "every admitted Python MIFrame has a paused caller section"
         );
+        let entry_counters = fbw_effect_counters();
         walk.framestack.push(InlineFrame {
             is_portal: false,
             w_code,
@@ -10235,9 +10455,9 @@ impl<'a> InlineFrameGuard<'a> {
             call_id,
             debug_merge_point_py_pc: None,
             parents,
-            entry_executed_effects: fbw_executed_effect_count(),
-            entry_heap_writing_effects: fbw_heap_writing_effect_count(),
-            entry_journal_mark: fbw_effect_journal_mark(),
+            entry_executed_effects: entry_counters.mark.executed,
+            entry_heap_writing_effects: entry_counters.heap_writing,
+            entry_journal_mark: entry_counters.mark,
             helper_resume,
             helper_call_entry,
             helper_entry_array_len,
@@ -10270,7 +10490,27 @@ impl<'a> InlineFrameGuard<'a> {
 impl Drop for InlineFrameGuard<'_> {
     fn drop(&mut self) {
         let mut session = self.0.borrow_mut();
-        session.framestack.pop();
+        if let Some(frame) = session.framestack.pop() {
+            for mut parent in frame.parents {
+                if session.free_paused_callers.len() >= 32 {
+                    break;
+                }
+                if let Some(paused) = std::rc::Rc::get_mut(&mut parent.0) {
+                    paused.data.registers_r = None;
+                    paused.data.registers_i = None;
+                    paused.data.registers_f = None;
+                    paused.data.frame_state = None;
+                    paused.data.blackhole = None;
+                    paused.data.call_stack_overrides.clear();
+                    paused.data.boxes.clear();
+                    paused.memo.invalidate();
+                    paused.captured_boxes.take();
+                    paused.coordinate.take();
+                    paused.deferred_boxes = false;
+                    session.free_paused_callers.push(parent);
+                }
+            }
+        }
     }
 }
 
@@ -10573,43 +10813,17 @@ thread_local! {
     static FBW_BRIDGE_ITER_JOURNAL: std::cell::RefCell<Vec<BridgeIterJournalEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
 
-    /// Count of residuals declined with `ResidualDecline::ValueUnavailable`.
-    static FBW_UNJOURNALED_VALUE_UNAVAILABLE: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
-    /// Count of residuals declined with `ResidualDecline::Symbolic`.
-    static FBW_UNJOURNALED_SYMBOLIC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Combined effect odometers and cached journal lengths (formerly four
+    /// separate `Cell<usize>` TLS slots plus five `RefCell::borrow()` length
+    /// reads per inline call / step). Kept synchronized by `fbw_state.rs`
+    /// mutation helpers; verified against the underlying journal `Vec` lengths
+    /// under `debug_assert_eq!` in `fbw_effect_journal_mark`.
+    static FBW_EFFECT_COUNTERS: std::cell::Cell<FbwEffectCounters> =
+        const { std::cell::Cell::new(FbwEffectCounters::ZERO) };
 
     static FBW_EXECUTED_RESIDUAL_VOID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FBW_EXECUTED_RESIDUAL_MAYFORCE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FBW_EXECUTED_RESIDUAL_PLAIN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-
-    /// gh#467 executed-effect odometer: bumped only when the walk concretely
-    /// applies an effect — a store/append/cell journal push, a Void / mutator-
-    /// tagged residual executed by [`try_execute_residual_call_via_executor_inner`],
-    /// or a residual whose concrete run entered a user Python frame (a value-
-    /// returning dunder that may mutate).  A declined residual recorded only
-    /// symbolically increments an unjournaled count ([`FBW_UNJOURNALED_VALUE_UNAVAILABLE`]
-    /// / [`FBW_UNJOURNALED_SYMBOLIC`]) but does NOT move this
-    /// counter: no effect executed.  The inline abort-forward-flush gate
-    /// (`try_walker_inline_user_call` / gh#467) snapshots both signals at the
-    /// CALL.  A nonzero count delta means the callee attempt cannot be
-    /// discarded and re-executed without risking a double.
-    static FBW_EXECUTED_EFFECT_COUNT: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
-
-    /// Heap-writing / frame-entering residual odometer. Bumped when a
-    /// completed residual writes live heap, enters a user frame, is a
-    /// may-force call inside a looked-inside helper, or runs an
-    /// unjournaled `ForIterNext`, unless EffectInfo, a fresh-object
-    /// callee (`make_pyerror`, `*alloc_and_set_nonnull_r_trampoline`), or
-    /// a Void residual whose every writable Ref argument is unescaped
-    /// (`heapcache.py HeapCache.is_unescaped`) proves it writes no object
-    /// that existed before the call. Allocation-only residuals still move
-    /// [`FBW_EXECUTED_EFFECT_COUNT`] and must not move this one: the
-    /// CALL-entry fallback re-runs those without a double apply
-    /// (`cffi_lib_attr_cell`).
-    static FBW_HEAP_WRITING_EFFECT_COUNT: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
 
     /// Effect-count delta of the exact JitCode opcode that most recently
     /// returned `LoopBearingCalleeInlineUnsupported`.  The structural
@@ -16037,6 +16251,267 @@ fn walk_jit_force_quasi_immutable<Sym: WalkSym>(
 /// Per-opname dispatch table. Returning `(outcome, next_pc)` lets
 /// branching handlers (`goto/L`) override the linear `op.next_pc`
 /// advance; non-branching handlers return `op.next_pc` unchanged.
+/// Jump-table fast path for the hottest walker opcodes (`HotWalkOp`).
+/// Falls back to `handle()` (linear `regular_record_table!` + `match op.key`)
+/// only for `HotWalkOp::Other`.
+#[inline]
+fn handle_hot<Sym: WalkSym>(
+    hot_op: crate::jitcode_runtime::HotWalkOp,
+    op: &DecodedOp,
+    code: &[u8],
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    use crate::jitcode_runtime::HotWalkOp;
+    match hot_op {
+        HotWalkOp::Other => handle(op, code, ctx),
+        HotWalkOp::Live => Ok((DispatchOutcome::Continue, op.next_pc)),
+        HotWalkOp::Goto => Ok((DispatchOutcome::Continue, read_label(code, op, 0))),
+        HotWalkOp::GotoIfNot => handle_goto_if_not(code, op, ctx),
+        HotWalkOp::GotoIfNotPtrIszero => handle_goto_if_not_ptr_nullity(code, op, ctx, false),
+        HotWalkOp::GotoIfNotPtrNonzero => handle_goto_if_not_ptr_nullity(code, op, ctx, true),
+        HotWalkOp::CatchException => handle_catch_exception(op, ctx),
+        HotWalkOp::IntCopy => handle_int_copy(code, op, ctx),
+        HotWalkOp::RefCopy => handle_ref_copy(code, op, ctx),
+        HotWalkOp::IntReturn => handle_int_return(code, op, ctx),
+        HotWalkOp::RefReturn => handle_ref_return(code, op, ctx),
+        HotWalkOp::VoidReturn => handle_void_return(op, ctx),
+        HotWalkOp::InlineCallRR => dispatch_inline_call_dr_kind(code, op, ctx, 'r'),
+        HotWalkOp::InlineCallRI => dispatch_inline_call_dr_kind(code, op, ctx, 'i'),
+        HotWalkOp::InlineCallRV => dispatch_inline_call_dr_kind(code, op, ctx, 'v'),
+        HotWalkOp::InlineCallIrR => dispatch_inline_call_dir_kind(code, op, ctx, 'r'),
+        HotWalkOp::InlineCallIrI => dispatch_inline_call_dir_kind(code, op, ctx, 'i'),
+        HotWalkOp::InlineCallIrV => dispatch_inline_call_dir_kind(code, op, ctx, 'v'),
+        HotWalkOp::GuardClassI => guard_class_record(code, op, ctx, 'i'),
+        HotWalkOp::GuardClassR => guard_class_record(code, op, ctx, 'r'),
+        HotWalkOp::InstancePtrEq => binop_ref_to_int_record(code, op, ctx, OpCode::InstancePtrEq),
+        HotWalkOp::RefGuardValue => guard_value_record(code, op, ctx, GuardValueBank::Ref),
+        HotWalkOp::IntGuardValue => guard_value_record(code, op, ctx, GuardValueBank::Int),
+        HotWalkOp::GetfieldGcR | HotWalkOp::GetfieldGcRPure => {
+            getfield_gc_via_heapcache(code, op, ctx, OpCode::GetfieldGcR, 'r')
+        }
+        HotWalkOp::GetfieldGcI | HotWalkOp::GetfieldGcIPure => {
+            getfield_gc_via_heapcache(code, op, ctx, OpCode::GetfieldGcI, 'i')
+        }
+        HotWalkOp::SetfieldGcR => setfield_gc_via_heapcache(code, op, ctx, 'r'),
+        HotWalkOp::SetfieldGcI => setfield_gc_via_heapcache(code, op, ctx, 'i'),
+        HotWalkOp::SetfieldGcIC => setfield_gc_via_heapcache(code, op, ctx, 'c'),
+        HotWalkOp::GetfieldVableR => getfield_vable_via_metainterp(code, op, ctx, 'r'),
+        HotWalkOp::GetfieldVableI => getfield_vable_via_metainterp(code, op, ctx, 'i'),
+        HotWalkOp::SetfieldVableI => setfield_vable_via_metainterp(code, op, ctx, 'i'),
+        HotWalkOp::SetfieldVableR => setfield_vable_via_metainterp(code, op, ctx, 'r'),
+        HotWalkOp::ResidualCallRI => dispatch_residual_call_iRd_kind(code, op, ctx, 'i'),
+        HotWalkOp::ResidualCallRR => dispatch_residual_call_iRd_kind(code, op, ctx, 'r'),
+        HotWalkOp::ResidualCallRV => dispatch_residual_call_iRd_kind(code, op, ctx, 'v'),
+        HotWalkOp::Switch => dispatch_switch_id(code, op, ctx),
+        HotWalkOp::SetarrayitemVableR => setarrayitem_vable_via_metainterp(code, op, ctx, 'r'),
+    }
+}
+
+#[inline]
+fn handle_goto_if_not<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    let valuebox = read_int_reg(code, op, 0, ctx)?;
+    let target = read_label(code, op, 1);
+    let switchcase = match ctx.trace_ctx.concrete_of_opref(valuebox) {
+        Some(Value::Int(v)) => v,
+        _ => {
+            return Err(DispatchError::GotoIfNotValueNotConcrete {
+                pc: op.pc,
+                value: valuebox,
+            });
+        }
+    };
+    if fbw_debug_abort_enabled() {
+        eprintln!(
+            "[goto_if_not/iL] pc={} valuebox={valuebox:?} const={} \
+             switchcase={switchcase} target={target} next={}",
+            op.pc,
+            valuebox.is_constant(),
+            op.next_pc,
+        );
+    }
+    goto_if_not_branch_on(op, ctx, valuebox, switchcase, target)
+}
+
+#[inline]
+fn handle_goto_if_not_ptr_nullity<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    jump_when_null: bool,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    let boxref = read_ref_reg(code, op, 0, ctx)?;
+    let nonnull = establish_nullity(code, op, ctx, boxref)?;
+    let jump = if jump_when_null { !nonnull } else { nonnull };
+    let target = read_label(code, op, 1);
+    Ok((
+        DispatchOutcome::Continue,
+        if jump { target } else { op.next_pc },
+    ))
+}
+
+#[inline]
+fn handle_catch_exception<Sym: WalkSym>(
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    if ctx.last_exc_value().is_some() {
+        return Err(DispatchError::CatchExceptionWithActiveException { pc: op.pc });
+    }
+    Ok((DispatchOutcome::Continue, op.next_pc))
+}
+
+#[inline]
+fn handle_int_copy<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    let src_val = read_int_reg(code, op, 0, ctx)?;
+    let src_concrete = if src_val.is_none() {
+        ConcreteValue::Null
+    } else {
+        read_int_reg_concrete(code, op, 0, ctx)
+    };
+    let dst = code[op.pc + 2] as usize;
+    write_int_reg(ctx, op.pc, dst, src_val, src_concrete)?;
+    Ok((DispatchOutcome::Continue, op.next_pc))
+}
+
+#[inline]
+fn handle_ref_copy<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    let src_val = read_ref_reg_raw(code, op, 0, ctx)?;
+    let src_concrete = if src_val.is_none() {
+        ConcreteValue::Null
+    } else {
+        read_ref_reg_concrete(code, op, 0, ctx)
+    };
+    let dst = code[op.pc + 2] as usize;
+    write_ref_reg(ctx, op.pc, dst, src_val, src_concrete)?;
+    Ok((DispatchOutcome::Continue, op.next_pc))
+}
+
+#[inline]
+fn handle_ref_return<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    let result = read_ref_reg(code, op, 0, ctx)?;
+    publish_inline_return_last_instr(ctx, op.pc);
+    let result_concrete =
+        subreturn_result_concrete(ctx, result, read_ref_reg_concrete(code, op, 0, ctx));
+    if !result.is_constant() {
+        if let ConcreteValue::Ref(ptr) = result_concrete {
+            if !ptr.is_null() {
+                ctx.trace_ctx.set_opref_concrete(
+                    result,
+                    majit_ir::Value::Ref(majit_ir::GcRef(ptr as usize)),
+                );
+            }
+        }
+    }
+    if ctx.is_top_level {
+        if let ConcreteValue::Ref(ptr) = result_concrete {
+            if !ptr.is_null() {
+                fbw_finish_concrete_set(ConcreteValue::Ref(ptr));
+            }
+        }
+        let (finish_arg, finish_arg_type) = fbw_terminate_with_finish(ctx, result, op.pc)?;
+        Ok((
+            DispatchOutcome::Terminate {
+                finish_arg,
+                finish_arg_type,
+                portal_finish_too_long: false,
+            },
+            op.next_pc,
+        ))
+    } else {
+        Ok((
+            DispatchOutcome::SubReturn {
+                result: Some(result),
+                result_concrete,
+            },
+            op.next_pc,
+        ))
+    }
+}
+
+#[inline]
+fn handle_int_return<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    let result = read_int_reg(code, op, 0, ctx)?;
+    let result_concrete =
+        subreturn_result_concrete(ctx, result, read_int_reg_concrete(code, op, 0, ctx));
+    publish_inline_return_last_instr(ctx, op.pc);
+    if !result.is_constant() {
+        if let ConcreteValue::Int(v) = result_concrete {
+            ctx.trace_ctx
+                .set_opref_concrete(result, majit_ir::Value::Int(v));
+        }
+    }
+    if ctx.is_top_level {
+        if let ConcreteValue::Int(v) = result_concrete {
+            fbw_finish_concrete_set(ConcreteValue::Int(v));
+        }
+        let (finish_arg, finish_arg_type) = fbw_terminate_with_finish(ctx, result, op.pc)?;
+        Ok((
+            DispatchOutcome::Terminate {
+                finish_arg,
+                finish_arg_type,
+                portal_finish_too_long: false,
+            },
+            op.next_pc,
+        ))
+    } else {
+        Ok((
+            DispatchOutcome::SubReturn {
+                result: Some(result),
+                result_concrete,
+            },
+            op.next_pc,
+        ))
+    }
+}
+
+#[inline]
+fn handle_void_return<Sym: WalkSym>(
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    publish_inline_return_last_instr(ctx, op.pc);
+    if ctx.is_top_level {
+        fbw_finish_concrete_set(ConcreteValue::Null);
+        let (finish_arg, finish_arg_type) = fbw_terminate_void_with_finish(ctx, op.pc)?;
+        Ok((
+            DispatchOutcome::Terminate {
+                finish_arg,
+                finish_arg_type,
+                portal_finish_too_long: false,
+            },
+            op.next_pc,
+        ))
+    } else {
+        Ok((
+            DispatchOutcome::SubReturn {
+                result: None,
+                result_concrete: ConcreteValue::Null,
+            },
+            op.next_pc,
+        ))
+    }
+}
+
 fn handle<Sym: WalkSym>(
     op: &DecodedOp,
     code: &[u8],
@@ -16111,53 +16586,7 @@ fn handle<Sym: WalkSym>(
             let target = read_label(code, op, 0);
             Ok((DispatchOutcome::Continue, target))
         }
-        "goto_if_not/iL" => {
-            // RPython `pyjitpl.py opimpl_goto_if_not`:
-            //
-            //   @arguments("box", "label", "orgpc")
-            //   def opimpl_goto_if_not(self, box, target, orgpc, replace=True):
-            //       switchcase = box.getint()
-            //       if switchcase:
-            //           assert switchcase == 1
-            //           opnum = rop.GUARD_TRUE
-            //           promoted_box = CONST_1
-            //       else:
-            //           opnum = rop.GUARD_FALSE
-            //           promoted_box = CONST_0
-            //       self.metainterp.generate_guard(opnum, box, resumepc=orgpc)
-            //       if not switchcase:
-            //           self.pc = target
-            //       if isinstance(box, Const):
-            //           return
-            //       if replace:
-            //           self.metainterp.replace_box(box, promoted_box)
-            //
-            // Operand layout `iL`: 1B Int register + 2B LE label.
-            // Concrete branch value comes from `TraceCtx::concrete_of_opref`
-            // (same path `switch/id` uses); non-concrete OpRefs surface
-            // `GotoIfNotValueNotConcrete` rather than guess a direction.
-            let valuebox = read_int_reg(code, op, 0, ctx)?;
-            let target = read_label(code, op, 1);
-            let switchcase = match ctx.trace_ctx.concrete_of_opref(valuebox) {
-                Some(Value::Int(v)) => v,
-                _ => {
-                    return Err(DispatchError::GotoIfNotValueNotConcrete {
-                        pc: op.pc,
-                        value: valuebox,
-                    });
-                }
-            };
-            if fbw_debug_abort_enabled() {
-                eprintln!(
-                    "[goto_if_not/iL] pc={} valuebox={valuebox:?} const={} \
-                     switchcase={switchcase} target={target} next={}",
-                    op.pc,
-                    valuebox.is_constant(),
-                    op.next_pc,
-                );
-            }
-            goto_if_not_branch_on(op, ctx, valuebox, switchcase, target)
-        }
+        "goto_if_not/iL" => handle_goto_if_not(code, op, ctx),
         // `pyjitpl.py`'s exec-generated `opimpl_goto_if_not_<cmp>` loop:
         // `condbox = self.execute(rop.<CMP>, b1, b2); self.opimpl_goto_if_not(
         // condbox, target, orgpc, replace=False)`. The fused arm records the
@@ -16175,18 +16604,7 @@ fn handle<Sym: WalkSym>(
         //
         // Operand layout `rL`: 1B ref reg + 2B label.
         "goto_if_not_ptr_nonzero/rL" | "goto_if_not_ptr_iszero/rL" => {
-            let boxref = read_ref_reg(code, op, 0, ctx)?;
-            let nonnull = establish_nullity(code, op, ctx, boxref)?;
-            let jump = if op.key == "goto_if_not_ptr_nonzero/rL" {
-                !nonnull
-            } else {
-                nonnull
-            };
-            let target = read_label(code, op, 1);
-            Ok((
-                DispatchOutcome::Continue,
-                if jump { target } else { op.next_pc },
-            ))
+            handle_goto_if_not_ptr_nullity(code, op, ctx, op.key == "goto_if_not_ptr_nonzero/rL")
         }
         // Same shape with one operand.  `pyjitpl.py`
         // `opimpl_goto_if_not_int_is_true` and `opimpl_goto_if_not_int_is_zero`
@@ -16227,38 +16645,7 @@ fn handle<Sym: WalkSym>(
         "int_add_jump_if_ovf/Lii>i" => int_ovf_jump(code, op, ctx, OpCode::IntAddOvf),
         "int_sub_jump_if_ovf/Lii>i" => int_ovf_jump(code, op, ctx, OpCode::IntSubOvf),
         "int_mul_jump_if_ovf/Lii>i" => int_ovf_jump(code, op, ctx, OpCode::IntMulOvf),
-        "catch_exception/L" => {
-            // RPython `blackhole.py bhimpl_catch_exception(target)` —
-            // "no-op when run normally" — and `pyjitpl.py
-            // opimpl_catch_exception`:
-            //
-            //   def opimpl_catch_exception(self, target):
-            //       """This is a no-op when run normally.  We can check that
-            //       last_exc_value is a null ptr; it should have been set to None
-            //       by the previous instruction.  If the previous instruction
-            //       raised instead, finishframe_exception() should have been
-            //       called and we would not be there."""
-            //       assert not self.metainterp.last_exc_value
-            //
-            // The three-byte target is metadata: when a `raise` fires on the
-            // previous instruction, `handle_exception_in_frame`
-            // (`blackhole.py`) reads it to redirect the unwinder
-            // (consumed by `try_catch_exception_at` from the inline_call
-            // SubRaise arm). Linear walk advances past the operand
-            // without using the target.
-            //
-            // The RPython assert turns into a typed error here:
-            // reaching `catch_exception/L` with `ctx.last_exc_value =
-            // Some(_)` means either (a) the codewriter emitted a
-            // catch_exception/L outside an exception-table position,
-            // or (b) a previous catch handler didn't clear
-            // last_exc_value after handling the raise. Either is a
-            // codewriter-pass invariant violation.
-            if ctx.last_exc_value().is_some() {
-                return Err(DispatchError::CatchExceptionWithActiveException { pc: op.pc });
-            }
-            Ok((DispatchOutcome::Continue, op.next_pc))
-        }
+        "catch_exception/L" => handle_catch_exception(op, ctx),
         "switch/id" => dispatch_switch_id(code, op, ctx),
         "residual_call_r_r/iRd>r" => dispatch_residual_call_iRd_kind(code, op, ctx, 'r'),
         // `_r_i/iRd>i` mirrors `_r_r/iRd>r` with the dst kind flipped to
@@ -17772,37 +18159,7 @@ fn handle<Sym: WalkSym>(
             write_ref_reg(ctx, op.pc, dst, resbox, concrete)?;
             Ok((DispatchOutcome::Continue, op.next_pc))
         }
-        "int_copy/i>i" => {
-            // RPython `pyjitpl.py _opimpl_any_copy(self, box) → box`
-            // + `@arguments("box")` + `>i` result coding: read src
-            // register, write the same OpRef into the dst slot. Pypy
-            // records *no* IR op for a copy — pure SSA-level rename.
-            // Operand layout `i>i`: 1B src + 1B dst.
-            //
-            // `copy_constants` fills every register with `MissingValue()`
-            // (None when translated). Copying a never-written register is
-            // legal: dest holds that missing value. `read_int_reg` is the
-            // Int-bank raw reader (no `RegisterReadUnbound` gate). An
-            // unbound source also clears dest's concrete shadow so a stale
-            // Int does not survive. A later USE of dest is the error.
-            //
-            // Int-bank concrete shadow: propagate the source slot's Int-bank concrete
-            // shadow alongside the symbolic OpRef, mirroring the
-            // `ref_copy/r>r` concrete-shadow chain.  Without this, a
-            // `goto_if_not/iL` reading the dst slot wouldn't see the
-            // concrete and would surface `GotoIfNotValueNotConcrete`
-            // even when the source had a known concrete (e.g. a
-            // constant Int seeded by `copy_constants`).
-            let src_val = read_int_reg(code, op, 0, ctx)?;
-            let src_concrete = if src_val.is_none() {
-                ConcreteValue::Null
-            } else {
-                read_int_reg_concrete(code, op, 0, ctx)
-            };
-            let dst = code[op.pc + 2] as usize;
-            write_int_reg(ctx, op.pc, dst, src_val, src_concrete)?;
-            Ok((DispatchOutcome::Continue, op.next_pc))
-        }
+        "int_copy/i>i" => handle_int_copy(code, op, ctx),
         "int_copy/c>i" => {
             // `int_copy/c>i` — USE_C_FORM short source (`assembler.py`):
             // the small ConstInt is one inline signed byte (`signedord`,
@@ -17952,169 +18309,9 @@ fn handle<Sym: WalkSym>(
             ctx.registers_f.set(dst, val);
             Ok((DispatchOutcome::Continue, op.next_pc))
         }
-        "ref_copy/r>r" => {
-            // Ref-bank sibling of `int_copy/i>i`. Same RPython
-            // `_opimpl_any_copy` body — the `>r` suffix only changes
-            // which register bank the writeback lands in. Const-source
-            // variants (codewriter `emit_ref_copy!` with `ConstRef`)
-            // resolve via the constants window of `registers_r`: the
-            // assembler's `load_const_r` patches the src operand to a
-            // constants-pool register index in `[num_regs_r,
-            // num_regs_and_consts_r)`, which `setposition` (RPython
-            // `pyjitpl.py`) pre-populates with the const OpRef.
-            // No IR op recorded.
-            //
-            // `pyjitpl.py` `_opimpl_any_copy` is
-            // `@arguments("box") def _opimpl_any_copy(self, box): return box`.
-            // `copy_constants` fills every register with `MissingValue()`
-            // (None when translated). Copying a never-written register is
-            // legal: dest holds the missing value. Read src without the
-            // unbound check (`read_ref_reg_raw`); an unbound source leaves
-            // dest unbound (`OpRef::NONE`) and clears dest's concrete
-            // shadow so a stale Ref does not survive. A later USE of dest
-            // still raises `RegisterReadUnbound`.
-            let src_val = read_ref_reg_raw(code, op, 0, ctx)?;
-            // Propagate the source slot's concrete
-            // shadow alongside the symbolic OpRef.  This is the
-            // critical chain: catch_exception → seeds last_exc_value
-            // / concrete → `last_exc_value/>r` writes both into
-            // `registers_r[X]` and `concrete_registers_r[X]` →
-            // `ref_copy/r>r` copies X to Y → a follow-on `raise/r`
-            // reads Y and finds the correct concrete to emit
-            // GUARD_CLASS against.  Without this propagation the
-            // copy chain wipes the concrete and silently disables
-            // the guard.
-            let src_concrete = if src_val.is_none() {
-                ConcreteValue::Null
-            } else {
-                read_ref_reg_concrete(code, op, 0, ctx)
-            };
-            let dst = code[op.pc + 2] as usize;
-            // A copy is a link renaming (`flatten.py insert_renamings`,
-            // `same_as`).
-            write_ref_reg(ctx, op.pc, dst, src_val, src_concrete)?;
-            Ok((DispatchOutcome::Continue, op.next_pc))
-        }
-        "ref_return/r" => {
-            // RPython `pyjitpl.py:opimpl_ref_return(self, value)` calls
-            // `metainterp.finishframe(value)`. Two branches by frame depth:
-            //
-            //   * Outermost frame → `compile_done_with_this_frame` (pyjitpl.py)
-            //     records `rop.FINISH(value)` with
-            //     `done_with_this_frame_descr_ref`. Trace ends.
-            //   * Nested frame → `metainterp.popframe()` returns control to
-            //     the caller's metainterp loop with `value` in hand; the
-            //     caller's `_opimpl_inline_call*` lands `value` in its
-            //     `>r` slot via `make_result_of_lastop`.
-            //
-            // Walker selects between the two via `ctx.is_top_level`.
-            let result = read_ref_reg(code, op, 0, ctx)?;
-            publish_inline_return_last_instr(ctx, op.pc);
-            // Read after `publish_inline_return_last_instr`, which can collect.
-            let result_concrete =
-                subreturn_result_concrete(ctx, result, read_ref_reg_concrete(code, op, 0, ctx));
-            // PyPy `box.value = result` parity at the frame boundary:
-            // the callee's slot-keyed concrete shadow (`concrete_registers_r`)
-            // carries the live PyObject pointer. `SubReturn` carries that
-            // shadow directly to `MIFrame.make_result_of_lastop`; retain the
-            // OpRef-keyed stamp for non-frame consumers too. Skips constants —
-            // `TraceCtx::constants.get_value` is authoritative for those.
-            if !result.is_constant() {
-                if let ConcreteValue::Ref(ptr) = result_concrete {
-                    if !ptr.is_null() {
-                        ctx.trace_ctx.set_opref_concrete(
-                            result,
-                            majit_ir::Value::Ref(majit_ir::GcRef(ptr as usize)),
-                        );
-                    }
-                }
-            }
-            if ctx.is_top_level {
-                // Slice b: route the loop-free portal exit through
-                // `TraceAction::Finish` so the compile pipeline records
-                // the FINISH from `finish_args`.  Re-box to Type::Ref,
-                // then stash the payload; do NOT
-                // call `ctx.trace_ctx.finish()` here (would double-record).
-                //
-                // No-replay portal exit: also stash the CONCRETE return
-                // so `eval.rs` returns the walk's result directly instead
-                // of re-running the compiled trace against the already
-                // side-effected heap (the walk consumed it).  A null /
-                // unknown concrete leaves the cell `None` → degrade.
-                if let ConcreteValue::Ref(ptr) = result_concrete {
-                    if !ptr.is_null() {
-                        fbw_finish_concrete_set(ConcreteValue::Ref(ptr));
-                    }
-                }
-                let (finish_arg, finish_arg_type) = fbw_terminate_with_finish(ctx, result, op.pc)?;
-                Ok((
-                    DispatchOutcome::Terminate {
-                        finish_arg,
-                        finish_arg_type,
-                        portal_finish_too_long: false,
-                    },
-                    op.next_pc,
-                ))
-            } else {
-                Ok((
-                    DispatchOutcome::SubReturn {
-                        result: Some(result),
-                        result_concrete,
-                    },
-                    op.next_pc,
-                ))
-            }
-        }
-        "int_return/i" => {
-            // RPython `pyjitpl.py opimpl_int_return = _opimpl_any_return`
-            // (pyjitpl.py `_opimpl_any_return: self.metainterp.finishframe(box)`).
-            // Top-level: `compile_done_with_this_frame` (pyjitpl.py)
-            // records `FINISH([value], descr=done_with_this_frame_descr_int)`.
-            // Sub-walk: `SubReturn { Some(value) }` — caller's
-            // `inline_call_*_i` would land the int OpRef in its `>i` slot.
-            // Operand layout `i`: 1B int register at op.pc+1.
-            let result = read_int_reg(code, op, 0, ctx)?;
-            let result_concrete =
-                subreturn_result_concrete(ctx, result, read_int_reg_concrete(code, op, 0, ctx));
-            publish_inline_return_last_instr(ctx, op.pc);
-            // PyPy `box.value = result` parity at the frame boundary —
-            // see `ref_return/r` comment above for rationale.
-            if !result.is_constant() {
-                if let ConcreteValue::Int(v) = result_concrete {
-                    ctx.trace_ctx
-                        .set_opref_concrete(result, majit_ir::Value::Int(v));
-                }
-            }
-            if ctx.is_top_level {
-                // Slice b: portal-exit FINISH carries Type::Ref even for
-                // an int return (the eval_loop_jit result_type is REF),
-                // so `fbw_ensure_boxed_for_ca` re-boxes via wrapint.
-                //
-                // No-replay portal exit: stash the concrete int so
-                // `eval.rs` returns the walk's result directly (re-boxed
-                // via `ConcreteValue::to_pyobj`).
-                if let ConcreteValue::Int(v) = result_concrete {
-                    fbw_finish_concrete_set(ConcreteValue::Int(v));
-                }
-                let (finish_arg, finish_arg_type) = fbw_terminate_with_finish(ctx, result, op.pc)?;
-                Ok((
-                    DispatchOutcome::Terminate {
-                        finish_arg,
-                        finish_arg_type,
-                        portal_finish_too_long: false,
-                    },
-                    op.next_pc,
-                ))
-            } else {
-                Ok((
-                    DispatchOutcome::SubReturn {
-                        result: Some(result),
-                        result_concrete,
-                    },
-                    op.next_pc,
-                ))
-            }
-        }
+        "ref_copy/r>r" => handle_ref_copy(code, op, ctx),
+        "ref_return/r" => handle_ref_return(code, op, ctx),
+        "int_return/i" => handle_int_return(code, op, ctx),
         "int_return/c" => {
             // USE_C_FORM short source (`assembler.py`): the return value
             // is one inline signed byte (`signedord`, `blackhole.py`),
@@ -18185,55 +18382,7 @@ fn handle<Sym: WalkSym>(
                 ))
             }
         }
-        "void_return/" => {
-            // RPython `pyjitpl.py opimpl_void_return`:
-            //
-            //   @arguments()
-            //   def opimpl_void_return(self):
-            //       self.metainterp.finishframe(None)
-            //
-            // Top-level: `compile_done_with_this_frame` (pyjitpl.py)
-            // takes the `result_type == VOID` branch — `exits = []`,
-            // `token = sd.done_with_this_frame_descr_void`. The FINISH
-            // carries no value.
-            // Sub-walk: `SubReturn { None }` — RPython's
-            // `_opimpl_inline_call_*_v` variants don't write a dst
-            // register on the caller side (the codewriter emits no `>X`
-            // marker for void calls).
-            // No operand bytes (the `/` argcodes is empty).
-            publish_inline_return_last_instr(ctx, op.pc);
-            if ctx.is_top_level {
-                // Slice b: route the void portal exit through
-                // `TraceAction::Finish` (empty args) so the compile
-                // pipeline records the FINISH(void) from `finish_args`,
-                // mirroring the three value-returning arms.  Stash a
-                // void-marked payload; do NOT
-                // call `ctx.trace_ctx.finish()` here (would double-record).
-                //
-                // No-replay portal exit: stash `Null` (= void → None at
-                // the consume site) so a side-effecting void function
-                // returns directly instead of re-running its already
-                // applied effects.
-                fbw_finish_concrete_set(ConcreteValue::Null);
-                let (finish_arg, finish_arg_type) = fbw_terminate_void_with_finish(ctx, op.pc)?;
-                Ok((
-                    DispatchOutcome::Terminate {
-                        finish_arg,
-                        finish_arg_type,
-                        portal_finish_too_long: false,
-                    },
-                    op.next_pc,
-                ))
-            } else {
-                Ok((
-                    DispatchOutcome::SubReturn {
-                        result: None,
-                        result_concrete: ConcreteValue::Null,
-                    },
-                    op.next_pc,
-                ))
-            }
-        }
+        "void_return/" => handle_void_return(op, ctx),
         "raise/r" => {
             // RPython `pyjitpl.py opimpl_raise(exc_value_box, orgpc)`:
             //   if not self.metainterp.heapcache.is_class_known(exc_value_box):
@@ -19398,7 +19547,7 @@ pub fn dispatch_decoded_op_for_test(
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
             concrete_registers_r,
-            outer_active_boxes: Vec::new(),
+            outer_active_boxes: OuterActiveBoxes::EMPTY,
             ..Default::default()
         }),
         inline_callee_consts: None,
