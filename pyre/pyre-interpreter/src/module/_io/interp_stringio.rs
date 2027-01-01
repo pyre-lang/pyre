@@ -3,15 +3,205 @@
 use pyre_object::*;
 use rustpython_wtf8::{CodePoint, Wtf8Buf};
 
+/// `interp_stringio.py` `_find_end`.
+fn find_end(start: i64, size: i64, total: i64) -> i64 {
+    let available = total - start;
+    let end = if size >= 0 && size <= available {
+        start + size
+    } else {
+        total
+    };
+    debug_assert!(start >= 0 && end >= 0);
+    end
+}
+
+/// `interp_stringio.py` `UnicodeIO`. `data` is a list of `r_int32` code points.
+pub struct UnicodeIO {
+    data: Vec<i32>,
+}
+
+/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for [`UnicodeIO`].
+pub static UNICODE_IO_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
+    pyre_object::lltype::TypeIdCell::auto();
+
+/// Runtime-assigned GC type id for [`UnicodeIO`]. Like the bytes-data
+/// box, this is published by `pyre-jit::eval` after the fixed-constant type
+/// registrations and is never embedded in a JIT allocation descriptor.
+static UNICODE_IO_GC_TYPE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Record the GC type id registered for [`UnicodeIO`].
+pub fn set_unicode_io_gc_type_id(id: u32) {
+    UNICODE_IO_GC_TYPE_ID.store(id, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Read the runtime-assigned GC type id for [`UnicodeIO`].
+#[majit_macros::dont_look_inside]
+pub fn unicode_io_gc_type_id() -> u32 {
+    UNICODE_IO_GC_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl UnicodeIO {
+    fn getdata(&self, i: i64) -> i64 {
+        i64::from(self.data[i as usize])
+    }
+
+    fn setdata(&mut self, i: i64, val: i64) {
+        self.data[i as usize] = val as i32;
+    }
+
+    fn getdata_slice(&self, start: i64, end: i64) -> PyObjectRef {
+        let mut result = Wtf8Buf::new();
+        for index in start..end {
+            if let Some(cp) = CodePoint::from_u32(self.getdata(index) as u32) {
+                result.push(cp);
+            }
+        }
+        pyre_object::w_str_from_wtf8_managed(result)
+    }
+
+    fn resize(&mut self, newlength: i64) -> Result<(), crate::PyError> {
+        let newlength = usize::try_from(newlength)
+            .map_err(|_| crate::PyError::overflow_error("new position too large"))?;
+        if self.data.len() > newlength {
+            self.data.truncate(newlength);
+        }
+        if self.data.len() < newlength {
+            self.data
+                .try_reserve(newlength - self.data.len())
+                .map_err(|_| crate::PyError::memory_error(""))?;
+            self.data.resize(newlength, 0);
+        }
+        Ok(())
+    }
+
+    fn read(&self, start: i64, size: i64) -> PyObjectRef {
+        let end = find_end(start, size, self.data.len() as i64);
+        self.getdata_slice(start, end)
+    }
+
+    fn convert_limit(&self, limit: i64, start: i64) -> i64 {
+        if limit < 0 || limit > self.data.len() as i64 - start {
+            let mut limit = self.data.len() as i64 - start;
+            if limit < 0 {
+                limit = 0;
+            }
+            limit
+        } else {
+            limit
+        }
+    }
+
+    fn readline_universal(&self, start: i64, limit: i64) -> PyObjectRef {
+        // Universal newline search. Find any of \r, \r\n, \n
+        let limit = self.convert_limit(limit, start);
+        let end = start + limit;
+        let mut pos = start;
+        let mut result = Wtf8Buf::new();
+        while pos < end {
+            let ch = self.getdata(pos);
+            if let Some(cp) = CodePoint::from_u32(ch as u32) {
+                result.push(cp);
+            }
+            pos += 1;
+            if ch == i64::from(b'\n') {
+                break;
+            }
+            if ch == i64::from(b'\r') {
+                if pos >= end {
+                    break;
+                }
+                if self.getdata(pos) == i64::from(b'\n') {
+                    if let Some(cp) = CodePoint::from_u32(self.getdata(pos) as u32) {
+                        result.push(cp);
+                    }
+                    pos += 1;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+        pyre_object::w_str_from_wtf8_managed(result)
+    }
+
+    fn readline(&self, marker: PyObjectRef, start: i64, limit: i64) -> PyObjectRef {
+        let limit = self.convert_limit(limit, start);
+        let end = start + limit;
+        let marker = unsafe { pyre_object::w_str_get_wtf8(marker) };
+        let marker = marker.as_bytes();
+        let mut found = false;
+        let mut pos = start;
+        while pos < end - marker.len() as i64 + 1 {
+            let ch = self.getdata(pos);
+            if ch == i64::from(marker[0]) {
+                let mut matched = true;
+                for j in 1..marker.len() {
+                    if self.getdata(pos + j as i64) != i64::from(marker[j]) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    pos += marker.len() as i64;
+                    found = true;
+                    break;
+                }
+            }
+            pos += 1;
+        }
+        if !found {
+            pos = end;
+        }
+        self.getdata_slice(start, pos)
+    }
+
+    fn write(
+        &mut self,
+        string: PyObjectRef,
+        length: i64,
+        start: i64,
+    ) -> Result<i64, crate::PyError> {
+        let start_usize = usize::try_from(start)
+            .map_err(|_| crate::PyError::overflow_error("new position too large"))?;
+        let length_usize = usize::try_from(length)
+            .map_err(|_| crate::PyError::overflow_error("new position too large"))?;
+        let newlen = start_usize
+            .checked_add(length_usize)
+            .ok_or_else(|| crate::PyError::overflow_error("new position too large"))?;
+        if newlen > i64::MAX as usize {
+            return Err(crate::PyError::overflow_error("new position too large"));
+        }
+        if newlen > self.data.len() {
+            self.resize(newlen as i64)?;
+        }
+        let mut start = start;
+        unsafe {
+            for ch in pyre_object::w_str_get_wtf8(string).code_points() {
+                self.setdata(start, i64::from(CodePoint::to_u32(ch)));
+                start += 1;
+            }
+        }
+        Ok(length)
+    }
+
+    fn truncate(&mut self, size: i64) -> Result<(), crate::PyError> {
+        if size < self.data.len() as i64 {
+            self.resize(size)?;
+        }
+        Ok(())
+    }
+
+    fn getvalue(&self) -> PyObjectRef {
+        self.getdata_slice(0, self.data.len() as i64)
+    }
+}
+
 // CPython 3.14 Modules/_io/_iomodule.c:ADD_TYPE creates the immutable
 // StringIO heap spec.
 #[crate::pyre_class("_io.StringIO", cpython_heaptype, user_layout, weakrefable)]
 pub struct W_StringIO {
-    // interp_stringio.py stores UnicodeIO.data as a list of r_int32.
-    // `array('w')` is the existing GC object whose raw payload is a mutable
-    // sequence of 32-bit code points: it preserves O(1) indexing/overwrite,
-    // and keeps the dropping Vec out of this GC-allocated class header.
-    buffer: PyObjectRef,
+    // interp_stringio.py `W_StringIO.buf`: UnicodeIO in a GC leaf storage box.
+    buf: *mut UnicodeIO,
     pos: i64,
     closed: bool,
     readnl: PyObjectRef,
@@ -27,7 +217,7 @@ impl Default for W_StringIO {
     fn default() -> Self {
         Self {
             ob: PyObject::default(),
-            buffer: PY_NULL,
+            buf: std::ptr::null_mut(),
             pos: 0,
             closed: false,
             readnl: PY_NULL,
@@ -70,48 +260,8 @@ impl W_StringIO {
         }
     }
 
-    fn data(&self) -> &'static [u8] {
-        unsafe { pyre_object::interp_array::w_array_bytes(self.buffer) }
-    }
-
-    fn data_mut(&mut self) -> &'static mut Vec<u8> {
-        unsafe { pyre_object::interp_array::w_array_vec_mut(self.buffer) }
-    }
-
     fn len(&self) -> usize {
-        self.data().len() / 4
-    }
-
-    fn codepoint(&self, index: usize) -> u32 {
-        let offset = index * 4;
-        let data = self.data();
-        u32::from_ne_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ])
-    }
-
-    fn codepoints(w_obj: PyObjectRef) -> Vec<u32> {
-        let mut out = Vec::new();
-        unsafe {
-            for cp in pyre_object::w_str_get_wtf8(w_obj).code_points() {
-                out.push(CodePoint::to_u32(cp));
-            }
-        }
-        out
-    }
-
-    fn string_from_range(&self, start: usize, end: usize) -> PyObjectRef {
-        // interp_stringio.py `UnicodeIO.getdata_slice`.
-        let mut result = Wtf8Buf::new();
-        for index in start..end {
-            if let Some(cp) = CodePoint::from_u32(self.codepoint(index)) {
-                result.push(cp);
-            }
-        }
-        pyre_object::w_str_from_wtf8_managed(result)
+        unsafe { (*self.buf).data.len() }
     }
 
     fn reset_buffer_from(slot: usize, w_value: PyObjectRef) -> Result<(), crate::PyError> {
@@ -121,17 +271,18 @@ impl W_StringIO {
                 crate::type_methods::arg_type_name(w_value)
             )));
         }
-        let codepoints = Self::codepoints(w_value);
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(codepoints.len().saturating_mul(4))
-            .map_err(|_| crate::PyError::memory_error(""))?;
-        for cp in codepoints {
-            bytes.extend_from_slice(&cp.to_ne_bytes());
-        }
-        let buffer = pyre_object::interp_array::w_array_from_bytes(b'w', 4, bytes);
+        let length = unsafe { pyre_object::w_str_len(w_value) } as i64;
+        let mut unicode_io = UnicodeIO { data: Vec::new() };
+        unicode_io.write(w_value, length, 0)?;
+        let buf = pyre_object::gc_storage::gc_alloc_young_storage_box(
+            unicode_io,
+            unicode_io_gc_type_id(),
+        );
+        let _ = pyre_object::gc_roots::pin_root(buf as PyObjectRef);
         let this = Self::from_slot(slot);
-        this.buffer = buffer;
+        this.buf =
+            pyre_object::gc_roots::shadow_stack_get(pyre_object::gc_roots::shadow_stack_len() - 1)
+                as *mut UnicodeIO;
         this.publish_refs();
         Ok(())
     }
@@ -225,37 +376,6 @@ impl W_StringIO {
         }
         Ok(decoded)
     }
-
-    fn write_codepoints(&mut self, codepoints: &[u32]) -> Result<(), crate::PyError> {
-        // interp_stringio.py `UnicodeIO.write`.
-        let start = usize::try_from(self.pos)
-            .map_err(|_| crate::PyError::overflow_error("new position too large"))?;
-        let end = start
-            .checked_add(codepoints.len())
-            .ok_or_else(|| crate::PyError::overflow_error("new position too large"))?;
-        if end > i64::MAX as usize {
-            return Err(crate::PyError::overflow_error("new position too large"));
-        }
-        let data = self.data_mut();
-        let byte_end = end
-            .checked_mul(4)
-            .ok_or_else(|| crate::PyError::overflow_error("new position too large"))?;
-        if byte_end > data.len() {
-            // `UnicodeIO.resize` extends a list, so a run of writes pays the
-            // list's amortized growth.  Reserving the exact delta instead
-            // reallocates and copies the whole buffer on every write, which
-            // makes feeding a stream in chunks quadratic in its length.
-            data.try_reserve(byte_end - data.len())
-                .map_err(|_| crate::PyError::memory_error(""))?;
-            data.resize(byte_end, 0);
-        }
-        for (index, cp) in codepoints.iter().enumerate() {
-            let offset = (start + index) * 4;
-            data[offset..offset + 4].copy_from_slice(&cp.to_ne_bytes());
-        }
-        self.pos = end as i64;
-        Ok(())
-    }
 }
 
 #[crate::pyre_methods(base = super::text_iobase_type(), weakrefable, doc = "In-memory text stream")]
@@ -271,12 +391,15 @@ impl W_StringIO {
             type_object(),
             pyre_object::gc_roots::shadow_stack_get(cls_slot),
         )?;
-        let buffer = pyre_object::interp_array::w_array_new(b'w', 4);
-        let _ = pyre_object::gc_roots::pin_root(buffer);
-        let slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let buf = pyre_object::gc_storage::gc_alloc_young_storage_box(
+            UnicodeIO { data: Vec::new() },
+            unicode_io_gc_type_id(),
+        );
+        let _ = pyre_object::gc_roots::pin_root(buf as PyObjectRef);
+        let buf_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let obj = W_StringIO::allocate_instance(
             W_StringIO {
-                buffer: pyre_object::gc_roots::shadow_stack_get(slot),
+                buf: pyre_object::gc_roots::shadow_stack_get(buf_slot) as *mut UnicodeIO,
                 ..W_StringIO::default()
             },
             pyre_object::gc_roots::shadow_stack_get(cls_slot),
@@ -335,13 +458,17 @@ impl W_StringIO {
         let original_size = unsafe {
             pyre_object::w_str_len(pyre_object::gc_roots::shadow_stack_get(input_slot)) as i64
         };
-        let codepoints = Self::codepoints(decoded);
         let this = Self::from_slot(slot);
         this.check_closed()?;
-        if codepoints.is_empty() {
+        let length = unsafe { pyre_object::w_str_len(decoded) } as i64;
+        if length == 0 {
             return Ok(original_size);
         }
-        this.write_codepoints(&codepoints)?;
+        let pos = this.pos;
+        let buf = this.buf;
+        let written = unsafe { (*buf).write(decoded, length, pos)? };
+        let this = Self::from_slot(slot);
+        this.pos += written;
         Ok(original_size)
     }
 
@@ -360,16 +487,11 @@ impl W_StringIO {
         if this.pos >= this.len() as i64 {
             return Ok(w_str_new(""));
         }
-        let start = this.pos as usize;
-        let available = this.len() - start;
-        let count = if size >= 0 {
-            available.min(size as usize)
-        } else {
-            available
-        };
-        let end = start + count;
-        let result = this.string_from_range(start, end);
-        Self::from_slot(slot).pos = end as i64;
+        let pos = this.pos;
+        let buf = this.buf;
+        let result = unsafe { (*buf).read(pos, size) };
+        let this = Self::from_slot(slot);
+        this.pos += unsafe { pyre_object::w_str_len(result) } as i64;
         Ok(result)
     }
 
@@ -388,45 +510,16 @@ impl W_StringIO {
         if this.pos >= this.len() as i64 {
             return Ok(w_str_new(""));
         }
-        let start = this.pos as usize;
-        let available = this.len() - start;
-        let count = if limit >= 0 {
-            available.min(limit as usize)
+        let pos = this.pos;
+        let buf = this.buf;
+        let result = if this.readuniversal {
+            unsafe { (*buf).readline_universal(pos, limit) }
         } else {
-            available
+            let marker = this.readnl;
+            unsafe { (*buf).readline(marker, pos, limit) }
         };
-        let bound = start + count;
-        let mut end = bound;
-        if this.readuniversal {
-            let mut cursor = start;
-            while cursor < bound {
-                let cp = this.codepoint(cursor);
-                cursor += 1;
-                if cp == b'\n' as u32 {
-                    end = cursor;
-                    break;
-                }
-                if cp == b'\r' as u32 {
-                    if cursor < bound && this.codepoint(cursor) == b'\n' as u32 {
-                        cursor += 1;
-                    }
-                    end = cursor;
-                    break;
-                }
-            }
-        } else {
-            let marker = Self::codepoints(this.readnl);
-            for cursor in start..bound {
-                if cursor + marker.len() <= bound
-                    && (0..marker.len()).all(|i| this.codepoint(cursor + i) == marker[i])
-                {
-                    end = cursor + marker.len();
-                    break;
-                }
-            }
-        }
-        let result = this.string_from_range(start, end);
-        Self::from_slot(slot).pos = end as i64;
+        let this = Self::from_slot(slot);
+        this.pos += unsafe { pyre_object::w_str_len(result) } as i64;
         Ok(result)
     }
 
@@ -501,16 +594,15 @@ impl W_StringIO {
                 "Negative size value {size}"
             )));
         }
-        if size < this.len() as i64 {
-            this.data_mut().truncate(size as usize * 4);
-        }
+        let buf = this.buf;
+        unsafe { (*buf).truncate(size)? };
         Ok(size)
     }
 
     fn getvalue(&self) -> Result<PyObjectRef, crate::PyError> {
         // interp_stringio.py getvalue_w.
         self.check_closed()?;
-        Ok(self.string_from_range(0, self.len()))
+        Ok(unsafe { (*self.buf).getvalue() })
     }
 
     fn readable(&self) -> Result<bool, crate::PyError> {
@@ -532,9 +624,8 @@ impl W_StringIO {
         // interp_stringio.py close_w.
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let buffer = pyre_object::interp_array::w_array_new(b'w', 4);
         let this = Self::from_slot(slot);
-        this.buffer = buffer;
+        this.buf = std::ptr::null_mut();
         this.closed = true;
         this.publish_refs();
     }
