@@ -15,6 +15,11 @@ class Limit:
         return (1 << 63) + 17
 
 
+class AnyCID:
+    def __index__(self):
+        return socket.VMADDR_CID_ANY
+
+
 try:
     sock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
 except OSError:
@@ -22,6 +27,12 @@ except OSError:
     pass
 else:
     with sock:
+        # ThreadedVSOCKSocketStreamTest skips WSL. Binding the wildcard
+        # exercises both address conversions without a loopback transport.
+        sock.bind((AnyCID(), socket.VMADDR_PORT_ANY))
+        cid, port = sock.getsockname()
+        assert cid == socket.VMADDR_CID_ANY
+        assert 0 <= port < socket.VMADDR_PORT_ANY
         level = socket.AF_VSOCK
         option = socket.SO_VM_SOCKETS_BUFFER_MAX_SIZE
         sock.setsockopt(level, option, Limit())

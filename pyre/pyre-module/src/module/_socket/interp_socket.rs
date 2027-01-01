@@ -4478,6 +4478,24 @@ fn resolve_ip_host(
     })
 }
 
+/// CPython 3.15 convertsimple 'I' accepts signed and unsigned 32-bit
+/// values and warns before truncating larger integers.
+#[cfg(target_os = "linux")]
+fn vsock_uint(obj: pyre_object::PyObjectRef) -> Result<u32, pyre_interpreter::PyError> {
+    let index = pyre_interpreter::baseobjspace::space_index(obj)?;
+    let (bits, value) = if unsafe { pyre_object::is_long(index) } {
+        let big = unsafe { pyre_object::w_long_get_value(index) };
+        (big.ulonglongmask() as u32, big.tolonglong().ok())
+    } else {
+        let value = unsafe { pyre_object::w_int_get_value(index) };
+        (value as u32, Some(value))
+    };
+    if !value.is_some_and(|n| (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&n)) {
+        pyre_interpreter::warn::warn_deprecation("integer value out of range")?;
+    }
+    Ok(bits)
+}
+
 #[cfg(any(unix, windows))]
 fn pack_inet_addr(
     caller: &str,
@@ -4491,6 +4509,32 @@ fn pack_inet_addr(
     #[cfg(not(windows))]
     let _ = proto;
     let mut storage: rffi::sockaddr_storage = unsafe { std::mem::zeroed() };
+    // [3.15-spec] CPython getsockaddrarg adds a pair of native unsigned
+    // integers to interp_socket.py addr_from_object's family dispatch.
+    #[cfg(target_os = "linux")]
+    if family == libc::AF_VSOCK {
+        if !unsafe { pyre_object::is_tuple(addr) } {
+            return Err(pyre_interpreter::PyError::type_error(format!(
+                "getsockaddrarg: AF_VSOCK address must be tuple, not {}",
+                pyre_interpreter::type_methods::arg_type_name(addr)
+            )));
+        }
+        let len = unsafe { pyre_object::w_tuple_len(addr) };
+        if len != 2 {
+            return Err(pyre_interpreter::PyError::type_error(format!(
+                "getsockaddrarg() takes exactly 2 arguments ({len} given)"
+            )));
+        }
+        // __index__ on the CID can collect before we read the port.
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = roots.pin_roots(&[addr]);
+        let field = |i| unsafe { pyre_object::w_tuple_getitem(roots.get(slot), i).unwrap() };
+        let vm = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_vm) };
+        vm.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        vm.svm_cid = vsock_uint(field(0))?;
+        vm.svm_port = vsock_uint(field(1))?;
+        return Ok((storage, core::mem::size_of::<libc::sockaddr_vm>() as rffi::SockLen));
+    }
     // AF_UNIX is special: rsocket.py:RSocket.bind/connect accept a bare
     // bytes/str path (or a 1-tuple wrapping the path).  Pull the path
     // out before touching tuple[1], which only the AF_INET/AF_INET6
@@ -4885,6 +4929,15 @@ fn unpack_inet_addr(
     _addrlen: rffi::SockLen,
 ) -> pyre_object::PyObjectRef {
     let family = storage.ss_family as libc::c_int;
+    // CPython makesockaddr returns (cid, port) in host byte order.
+    #[cfg(target_os = "linux")]
+    if family == libc::AF_VSOCK {
+        let vm = unsafe { &*(storage as *const _ as *const libc::sockaddr_vm) };
+        let mut fields = pyre_object::gc_roots::RootedItems::new();
+        fields.push(pyre_object::w_int_new(i64::from(vm.svm_cid)));
+        fields.push(pyre_object::w_int_new(i64::from(vm.svm_port)));
+        return pyre_object::w_tuple_new(fields.take());
+    }
     if family == rffi::AF_INET {
         let sin = unsafe { &*(storage as *const _ as *const rffi::sockaddr_in) };
         let packed = rffi::sockaddr_in_get_addr(sin).to_ne_bytes();
