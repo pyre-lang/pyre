@@ -39,8 +39,8 @@ pub use interp_bytesio::{
 };
 pub mod interp_stringio;
 pub use interp_stringio::{
-    STRINGIO_USER_TYPE, W_STRINGIO_USER_GC_TYPE_ID_CELL, W_STRINGIO_USER_PYRE_CLASS_DESCRIPTOR,
-    W_StringIO, W_StringIOUser,
+    STRINGIO_USER_TYPE, UNICODE_IO_GC_TYPE_ID_CELL, UnicodeIO, W_STRINGIO_USER_GC_TYPE_ID_CELL,
+    W_STRINGIO_USER_PYRE_CLASS_DESCRIPTOR, W_StringIO, W_StringIOUser, set_unicode_io_gc_type_id,
 };
 pub mod interp_textio;
 pub use interp_textio::{
