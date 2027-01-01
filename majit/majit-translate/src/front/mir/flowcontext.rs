@@ -928,6 +928,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     pub(in crate::front::mir) gc_root_effects: Option<&'a gc_root_registration::EffectMemo>,
     /// [`string_return_class_of`] results of this crate lowering, indexed by `def_id`.
     pub(in crate::front::mir) string_return_classes: Option<&'a StringReturnClasses>,
+    /// Memoized `call_names_defining_crate_body` results indexed by `FunDecl::def_id`
+    /// (`0` = unknown, `1` = false, `2` = true).
+    pub(in crate::front::mir) defining_crate_body_cache: Option<&'a std::cell::RefCell<Vec<u8>>>,
     /// [`gc_root_registration::locals_only_dropped`] for this body.
     pub(in crate::front::mir) gc_root_only_dropped: Option<Vec<bool>>,
     /// Unsize `VTable(TraitImpl { id }, _)` recorded against the data-word
@@ -3254,6 +3257,7 @@ impl<'a> Lowering<'a> {
             erased_gc_root_locals,
             gc_root_effects: None,
             string_return_classes: None,
+            defining_crate_body_cache: None,
             gc_root_only_dropped: None,
             input_bindings,
             fn_id: 0,

@@ -2622,6 +2622,12 @@ pub struct RootStackState {
     >,
     /// Tracks whether an active `look_through` call tree consulted `in_flight` to break a cycle.
     pub(in crate::front::mir) look_through_cycle_hit: std::cell::Cell<bool>,
+    /// Memoized `shadow_stack_erase::helper_slot_read` results keyed by `FunDecl::def_id`.
+    pub(in crate::front::mir) helper_slot_reads:
+        std::cell::RefCell<rustc_hash::FxHashMap<u64, Option<(usize, usize)>>>,
+    /// Memoized `shadow_stack_erase::tyref_is_gc_word` results indexed by dedup type id
+    /// (`0` = unknown, `1` = false, `2` = true).
+    pub(in crate::front::mir) ty_is_gc_word_cache: std::cell::RefCell<Vec<u8>>,
 }
 
 /// The impl bodies behind each trait method of one artefact.
@@ -2668,6 +2674,8 @@ impl RootStackState {
             arg_slot_helpers: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             look_through_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             look_through_cycle_hit: std::cell::Cell::new(false),
+            helper_slot_reads: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
+            ty_is_gc_word_cache: std::cell::RefCell::new(Vec::new()),
         }
     }
 }

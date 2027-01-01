@@ -1116,7 +1116,9 @@ impl<'a> Lowering<'a> {
         reg: &RegularCall,
         index_ty: Option<&TyRef>,
     ) -> bool {
-        let is_index = self.is_slice_index_path(reg);
+        if !self.is_slice_index_path(reg) {
+            return false;
+        }
         let callsite_index_is_scalar = index_ty.is_some_and(|ty| {
             vec_index_type_is_scalar(
                 ty,
@@ -1140,7 +1142,7 @@ impl<'a> Lowering<'a> {
                     self.struct_fields,
                 )
             });
-        is_index && callsite_index_is_scalar
+        callsite_index_is_scalar
     }
 
     /// `<[T]>::get::<I>(slice, index)` / `get_mut` with a scalar `I`.  For a
@@ -11769,11 +11771,35 @@ impl<'a> Lowering<'a> {
         res
     }
 
+    fn reg_matches_leaf(&self, reg: &RegularCall, want: &str) -> bool {
+        match &reg.kind {
+            CallKind::Fun(FunId::Regular { id }) => self
+                .llbc
+                .fn_by_id(*id)
+                .is_some_and(|fd| fd.item_meta.name_path_str().rsplit("::").next() == Some(want)),
+            CallKind::Trait(v) => v.as_array().is_some_and(|a| {
+                if let Some(name) = a.get(1).and_then(serde_json::Value::as_str) {
+                    name == want
+                } else if let Some(id) = a.get(2).and_then(serde_json::Value::as_u64) {
+                    self.llbc.fn_by_id(id).is_some_and(|fd| {
+                        fd.item_meta.name_path_str().rsplit("::").next() == Some(want)
+                    })
+                } else {
+                    true
+                }
+            }),
+            _ => false,
+        }
+    }
+
     pub(in crate::front::mir) fn is_slice_iter_copied(
         &self,
         mir_bb: usize,
         reg: &RegularCall,
     ) -> bool {
+        if !self.reg_matches_leaf(reg, "copied") {
+            return false;
+        }
         let Ok((emitted, _)) = self.call_target_segments(
             mir_bb,
             reg,
@@ -11790,6 +11816,9 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         reg: &RegularCall,
     ) -> bool {
+        if !self.reg_matches_leaf(reg, "position") {
+            return false;
+        }
         let Ok((emitted, _)) = self.call_target_segments(
             mir_bb,
             reg,
