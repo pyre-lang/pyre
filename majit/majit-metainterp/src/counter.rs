@@ -493,6 +493,18 @@ impl JitCounterInner {
     pub fn decay_all_counters(&self) {
         let mult = self.decay_by_mult() as f32;
         if mult.is_finite() && mult >= 0.0 {
+            // counter.py pypy__decay_jit_counters rounds each product to
+            // f32. A positive subnormal with bits n is n units of the
+            // smallest f32. If decay removes strictly less than half a
+            // unit, the product rounds back to n. Avoid repeatedly
+            // multiplying these fixed points on every bound_reached
+            // (subnormal arithmetic can trap to microcode on x86).
+            // Leave ties to the hardware, including the odd n case.
+            let unchanged_below = if mult < 1.0 {
+                (0.5 / (1.0 - f64::from(mult))).ceil() as u32
+            } else {
+                1
+            };
             for (word_idx, atomic_word) in self.active_buckets.iter().enumerate() {
                 let mut word = atomic_word.load(Ordering::Relaxed);
                 while word != 0 {
@@ -500,7 +512,10 @@ impl JitCounterInner {
                     word &= word - 1;
                     let idx = (word_idx << 6) | bit;
                     for time in &self.timetable[idx].times {
-                        time.set(time.get() * mult);
+                        let value = time.get();
+                        if value.to_bits() >= unchanged_below {
+                            time.set(value * mult);
+                        }
                     }
                 }
             }
@@ -1019,6 +1034,27 @@ mod tests {
         assert!(!counter.tick(h, increment));
         assert!(!counter.tick(h, increment));
         assert!(counter.tick(h, increment));
+    }
+
+    #[test]
+    fn decay_preserves_single_precision_at_the_subnormal_boundary() {
+        let _test_gil = crate::test_gil();
+        let counter = JitCounter::new(DEFAULT_SIZE);
+        let hash = 1u64 << counter.shift;
+        for decay in [0, 1, 40, 125, 250, 500, 1000] {
+            counter.set_decay(decay);
+            let mult = counter.decay_by_mult() as f32;
+            for bits in [0, 1, 2, 3, 4, 5, 12, 13, 499, 500, 501, 0x7fffff, 0x800000] {
+                let value = f32::from_bits(bits);
+                counter.change_current_fraction(hash, f64::from(value));
+                counter.decay_all_counters();
+                assert_eq!(
+                    counter_time(&counter, hash).to_bits(),
+                    (value * mult).to_bits(),
+                    "decay={decay}, bits={bits}"
+                );
+            }
+        }
     }
 
     #[test]
