@@ -2240,13 +2240,14 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
     fn is_virtual_raw(&self, box_: &Operand) -> bool {
         debug_assert!(box_.same_box(&box_.get_box_replacement(false)));
         box_.with_ptr_info(|info| {
-            matches!(
-                info,
-                Some(
-                    crate::optimizeopt::info::PtrInfo::VirtualRawBuffer(_)
-                        | crate::optimizeopt::info::PtrInfo::VirtualRawSlice(_)
-                )
-            )
+            info.is_some_and(|p| {
+                p.is_virtual()
+                    && matches!(
+                        p,
+                        crate::optimizeopt::info::PtrInfo::VirtualRawBuffer(_)
+                            | crate::optimizeopt::info::PtrInfo::VirtualRawSlice(_)
+                    )
+            })
         })
     }
 
@@ -2321,16 +2322,21 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
                             .collect(),
                     })
                 }
-                PtrInfo::VirtualRawBuffer(vi) => Some(majit_ir::VirtualFieldsInfo {
-                    descr: None,
-                    known_class: None,
-                    field_boxes: vi
+                PtrInfo::VirtualRawBuffer(vi) if vi.is_virtual() => {
+                    let buf = vi
                         .buffer
-                        .values()
-                        .iter()
-                        .map(|vref| vref.get_box_replacement(false))
-                        .collect(),
-                }),
+                        .as_ref()
+                        .expect("virtual RawBufferPtrInfo must have buffer");
+                    Some(majit_ir::VirtualFieldsInfo {
+                        descr: None,
+                        known_class: None,
+                        field_boxes: buf
+                            .values()
+                            .iter()
+                            .map(|vref| vref.get_box_replacement(false))
+                            .collect(),
+                    })
+                }
                 // `info.py` `RawSlicePtrInfo._visitor_walk_recursive`
                 PtrInfo::VirtualRawSlice(vi) if !vi.parent.is_none() => {
                     Some(majit_ir::VirtualFieldsInfo {
@@ -2559,7 +2565,7 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
     fn visit_vrawbuffer(
         &mut self,
         func: i64,
-        size: usize,
+        size: i64,
         offsets: &[i64],
         descrs: &[majit_ir::DescrRef],
     ) -> Self::VInfo {

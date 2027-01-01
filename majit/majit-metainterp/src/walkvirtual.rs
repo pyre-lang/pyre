@@ -48,7 +48,7 @@ pub trait VirtualVisitor {
     fn visit_vrawbuffer(
         &mut self,
         func: i64,
-        size: usize,
+        size: i64,
         offsets: &[i64],
         descrs: &[DescrRef],
     ) -> Self::VInfo;

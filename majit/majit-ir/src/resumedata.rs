@@ -230,7 +230,7 @@ pub enum ResumeVirtualLayoutSummary {
     RawBuffer {
         /// resume.py __init__: self.func
         func: i64,
-        size: usize,
+        size: i64,
         /// resume.py: self.offsets — signed (rawbuffer.py __init__).
         offsets: Vec<i64>,
         /// resume.py:697: self.descrs — live ArrayDescr objects.

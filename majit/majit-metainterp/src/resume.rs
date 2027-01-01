@@ -2278,7 +2278,7 @@ pub enum MaterializedVirtual {
     /// Raw buffer.
     RawBuffer {
         func: i64,
-        size: usize,
+        size: i64,
         /// rawbuffer.py __init__ stores offsets as RPython unbounded ints.
         offsets: Vec<i64>,
         descrs: Vec<majit_ir::DescrRef>,
@@ -7770,13 +7770,13 @@ impl<'a> ResumeDataDirectReader<'a> {
     /// resume.py allocate_raw_buffer(func, size): `calldescr, _ =
     /// cic.callinfo_for_oopspec(OS_RAW_MALLOC_VARSIZE_CHAR)`, then
     /// `cpu.bh_call_i(func, [size], None, None, calldescr)`.
-    pub fn allocate_raw_buffer(&self, func: i64, size: usize) -> i64 {
+    pub fn allocate_raw_buffer(&self, func: i64, size: i64) -> i64 {
         let (calldescr, _) = self
             .callinfocollection()
             .callinfo_for_oopspec(majit_ir::OopSpecIndex::RawMallocVarsizeChar);
         let calldescr =
             calldescr.expect("callinfocollection has no OS_RAW_MALLOC_VARSIZE_CHAR row");
-        self.allocator.bh_call_i(func, &[size as i64], calldescr)
+        self.allocator.bh_call_i(func, &[size], calldescr)
     }
 
     /// resume.py `self.callinfocollection`.

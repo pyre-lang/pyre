@@ -2915,26 +2915,31 @@ fn export_single_value_inner(
                     element_fields,
                 };
             }
-            PtrInfo::VirtualRawBuffer(_) | PtrInfo::VirtualRawSlice(_) => {
-                // walkvirtual.py: VirtualVisitor.visit_vrawbuffer /
-                // visit_vrawslice raise NotImplementedError. RPython's
-                // VirtualStateConstructor inherits the abstract base and
-                // does not override either method, so a virtual raw buffer
-                // or raw slice reaching state export means an earlier pass
-                // (force_at_end_of_preamble) failed to materialize it.
-                //
-                // info.py RawBufferPtrInfo.is_virtual returns True;
-                // info.py RawSlicePtrInfo.is_virtual returns True when
-                // the parent is virtual. Both should be forced before this
-                // boundary. Match upstream by panicking — the alternative
-                // (silently exporting an invented virtual-state shape) is
-                // the pyre-side divergence flagged by audit.
+            PtrInfo::VirtualRawBuffer(b) if b.is_virtual() => {
+                // walkvirtual.py: VirtualVisitor.visit_vrawbuffer raises
+                // NotImplementedError. RPython's VirtualStateConstructor
+                // inherits the abstract base and does not override it, so a
+                // virtual raw buffer reaching state export means an earlier
+                // pass (force_at_end_of_preamble) failed to materialize it.
                 panic!(
-                    "export_state: virtual raw buffer/slice reached state export — \
-                     visit_vrawbuffer/visit_vrawslice has no VirtualStateConstructor \
-                     override (walkvirtual.py:20-24); the buffer must be forced \
+                    "export_state: virtual raw buffer reached state export — \
+                     visit_vrawbuffer has no VirtualStateConstructor override \
+                     (walkvirtual.py VirtualVisitor); the buffer must be forced \
                      before the loop boundary"
                 );
+            }
+            PtrInfo::VirtualRawSlice(s) if !s.parent.is_none() => {
+                // walkvirtual.py: VirtualVisitor.visit_vrawslice raises
+                // NotImplementedError.
+                panic!(
+                    "export_state: virtual raw slice reached state export — \
+                     visit_vrawslice has no VirtualStateConstructor override \
+                     (walkvirtual.py VirtualVisitor); the slice must be forced \
+                     before the loop boundary"
+                );
+            }
+            PtrInfo::VirtualRawBuffer(_) | PtrInfo::VirtualRawSlice(_) => {
+                return VirtualStateInfo::NonNull;
             }
             PtrInfo::NonNull { .. } => {
                 return VirtualStateInfo::NonNull;

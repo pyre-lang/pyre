@@ -788,9 +788,10 @@ pub enum RdVirtualInfo {
     },
     /// resume.py: VRawBufferInfo(func, size, offsets, descrs)
     VRawBufferInfo {
-        /// resume.py:695: self.func — raw malloc function pointer.
+        /// resume.py VRawBufferInfo.__init__: self.func — raw malloc function pointer.
         func: i64,
-        size: usize,
+        /// resume.py VRawBufferInfo.__init__: signed size (matching RawBufferPtrInfo.size).
+        size: i64,
         /// resume.py:696: self.offsets — byte offsets of stored values.
         /// Signed because rawbuffer.py __init__ stores offsets as RPython
         /// unbounded ints; with `index < 0`, `basesize + itemsize*index`

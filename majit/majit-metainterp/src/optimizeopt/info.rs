@@ -1050,14 +1050,17 @@ impl PtrInfoExt for PtrInfo {
                 info.all_fielddescrs(),
             )),
             // info.py RawBufferPtrInfo.visitor_dispatch_virtual_type
-            PtrInfo::VirtualRawBuffer(info) => Some(visitor.visit_vrawbuffer(
-                info.func,
-                info.size,
-                info.buffer.offsets(),
-                info.buffer.descrs(),
-            )),
+            PtrInfo::VirtualRawBuffer(info) if info.is_virtual() => {
+                let buf = info
+                    .buffer
+                    .as_ref()
+                    .expect("virtual RawBufferPtrInfo must have buffer");
+                Some(visitor.visit_vrawbuffer(info.func, info.size, buf.offsets(), buf.descrs()))
+            }
             // info.py RawSlicePtrInfo.visitor_dispatch_virtual_type
-            PtrInfo::VirtualRawSlice(info) => Some(visitor.visit_vrawslice(info.offset)),
+            PtrInfo::VirtualRawSlice(info) if !info.parent.is_none() => {
+                Some(visitor.visit_vrawslice(info.offset))
+            }
             // vstring.py visitor_dispatch_virtual_type / 263-264 / 333-334 per-variant dispatch
             PtrInfo::Str(info) if info.is_virtual() => {
                 let is_unicode = info.mode != 0;
@@ -1704,32 +1707,31 @@ fn force_box_emit(
             Operand::from_bound_op(&alloc_rc)
         }
         PtrInfo::VirtualRawBuffer(vinfo) => {
-            // info.py: RawBufferPtrInfo._force_elements()
+            // info.py RawBufferPtrInfo._force_elements()
             // info.py: self.size = -1 (mark as no longer virtual)
-            let entries = vinfo.buffer.drain_entries();
+            let entries = vinfo
+                .buffer
+                .as_mut()
+                .map(|b| b.drain_entries())
+                .unwrap_or_default();
 
             // info.py `force_box`: emit the raw-malloc CALL_I itself.
             let alloc_rc = emit_forced(ctx, &mut optimizer, op);
 
-            // info.py:152/421 set_forwarded(self). RPython keeps the SAME
-            // RawBufferPtrInfo on the forced op and flips it non-virtual via
-            // `self.size = -1` (is_virtual = `size != -1`), so a later
-            // `getrawptrinfo` still recovers the raw-buffer identity. pyre
-            // installs `nonnull()` instead — a PRE-EXISTING-ADAPTATION: the
-            // RawSlice force keeps identity by reinstalling
-            // `RawSlicePtrInfo` with `parent` set to the none sentinel (the
-            // `VirtualRawSlice` arm of `force_box_impl`), but a non-virtual
-            // RawBuffer would need a size=-1 sentinel on `RawBufferPtrInfo` AND
-            // an `is_virtual()` gate at
-            // every `matches!(PtrInfo::VirtualRawBuffer(_))` site in
-            // virtualize.rs (`optimize_raw_load` / `optimize_raw_store` /
-            // `optimize_getarrayitem_raw` / `optimize_setarrayitem_raw`),
-            // which currently assume virtual
-            // and would re-virtualize a forced buffer. Raw buffers are absent
-            // from the check.py corpus, so that cascade is ungateable here.
-            // nonnull() preserves nonnull-ness; a later RAW_LOAD/RAW_STORE just
-            // residualizes (getrawptrinfo→None), which is the correct result.
-            ctx.set_ptr_info(&Operand::from_bound_op(&alloc_rc), PtrInfo::nonnull());
+            // info.py RawBufferPtrInfo._force_elements: keep the same
+            // RawBufferPtrInfo attached and flip it non-virtual via `size = -1`
+            // (and `buffer = None`), matching `is_virtual = (size != -1)`.
+            ctx.set_ptr_info(
+                &Operand::from_bound_op(&alloc_rc),
+                PtrInfo::VirtualRawBuffer(RawBufferPtrInfo {
+                    func: vinfo.func,
+                    size: -1,
+                    buffer: None,
+                    last_guard_pos: vinfo.last_guard_pos,
+                    calldescr: vinfo.calldescr.clone(),
+                    avpi: crate::optimizeopt::info::AbstractVirtualPtrInfo::new(),
+                }),
+            );
 
             // info.py:425: CHECK_MEMORY_ERROR
             let arg_alloc = Operand::from_bound_op(&alloc_rc);
