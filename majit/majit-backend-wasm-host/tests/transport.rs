@@ -208,3 +208,37 @@ fn repeated_traces_keep_their_own_constants_and_table_slots() {
         assert!(values.is_empty());
     });
 }
+
+#[test]
+fn interleaved_traces_reuse_only_the_matching_template() {
+    with_caller(|caller| {
+        let mut compiler = TraceCompiler::default();
+        let mut templates = [None, None];
+        let mut slots = vec![];
+        for value in [11, 22, 33] {
+            for (index, body) in ["", "i32.const 1 i32.add"].iter().enumerate() {
+                let bytes = wat::parse_str(format!(
+                    r#"(module
+                        (import "env" "memory" (memory 1))
+                        (func (export "trace") (param i32) (result i32)
+                            i32.const {value} {body}))"#
+                ))
+                .unwrap();
+                let (module, constants) = compiler.compile(caller.engine(), &bytes).unwrap();
+                assert_eq!(constants.len(), usize::from(value != 11));
+                if let Some(template) = &templates[index] {
+                    assert!(Module::same(template, &module));
+                } else if value == 22 {
+                    templates[index] = Some(module.clone());
+                }
+                let (func, wide, _) =
+                    instantiate_with_constants(caller, &module, constants, |_, _, _| Ok(()))
+                        .unwrap();
+                slots.push((publish(caller, func, wide).unwrap(), value + index as u32));
+            }
+        }
+        for (slot, expected) in slots {
+            assert_eq!(execute(caller, slot, 0).unwrap(), expected);
+        }
+    });
+}

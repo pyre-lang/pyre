@@ -1,6 +1,7 @@
 //! A repeated trace can have identical instructions but different cell,
 //! descriptor and GC table addresses. Share one Wasmtime Module, never
-//! the instance or the published function. Keep one candidate per store.
+//! the instance or the published function. Keep a bounded window per store.
+use std::collections::VecDeque;
 use std::ops::Range;
 use wasm_encoder::{
     GlobalType, ImportSection, Instruction, ValType,
@@ -11,6 +12,13 @@ use wasmtime::{Engine, Module, Val};
 
 #[derive(Default)]
 pub struct TraceCompiler {
+    // A loop and its bridges can recur a few dozen publications apart.
+    // Keep at most one candidate per byte length. Length only selects a
+    // candidate, never establishes that two traces have the same layout.
+    recent: VecDeque<Candidate>,
+}
+
+struct Candidate {
     previous: Vec<u8>,
     template: Option<(Vec<Parameter>, Module)>,
 }
@@ -21,47 +29,73 @@ struct Parameter {
 }
 
 impl TraceCompiler {
-    /// Only attempt a template on a second trace of the same size. The
-    /// first keeps its optimized constants. The second picks the varying
-    /// operands and subsequent matches need only byte comparisons and LEB
-    /// decoding. A different layout starts a fresh run.
+    const WINDOW: usize = 32;
+
     pub fn compile(
         &mut self,
         engine: &Engine,
         bytes: &[u8],
     ) -> wasmtime::Result<(Module, Vec<Val>)> {
-        if self.previous.len() == bytes.len() {
-            if let Some((params, module)) = &self.template {
-                if Engine::same(module.engine(), engine)
-                    && let Some(values) = arguments(&self.previous, bytes, params)
-                {
-                    return Ok((module.clone(), values));
-                }
-            } else if let Some(params) = parameters(&self.previous, bytes)
-                && let Some(values) = arguments(&self.previous, bytes, &params)
-                && wasmparser::validate(bytes).is_ok()
+        let index = self
+            .recent
+            .iter()
+            .rposition(|c| c.previous.len() == bytes.len());
+        if let Some(i) = index
+            && let Some(result) = self.recent[i].try_template(engine, bytes)
+        {
+            if i + 1 != self.recent.len() {
+                let candidate = self.recent.remove(i).unwrap();
+                self.recent.push_back(candidate);
+            }
+            return Ok(result);
+        }
+
+        // Publish a candidate only after Wasmtime accepts the module.
+        let module = Module::new(engine, bytes)?;
+        if let Some(i) = index {
+            self.recent.remove(i);
+        } else if self.recent.len() == Self::WINDOW {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(Candidate {
+            previous: bytes.to_vec(),
+            template: None,
+        });
+        Ok((module, vec![]))
+    }
+}
+
+impl Candidate {
+    /// The first trace keeps its optimized constants. The second picks the
+    /// varying operands. Subsequent matches need only byte comparisons and
+    /// LEB decoding.
+    fn try_template(&mut self, engine: &Engine, bytes: &[u8]) -> Option<(Module, Vec<Val>)> {
+        if let Some((params, module)) = &self.template {
+            if Engine::same(module.engine(), engine)
+                && let Some(values) = arguments(&self.previous, bytes, params)
             {
-                let mut encoded = wasm_encoder::Module::new();
-                let mut lift = Lift {
-                    params: &params,
-                    next: 0,
-                };
-                if lift
-                    .parse_core_module(&mut encoded, Parser::new(0), bytes)
-                    .is_ok()
-                    && lift.next == params.len()
-                    && let Ok(module) = Module::new(engine, encoded.finish())
-                {
-                    self.template = Some((params, module.clone()));
-                    return Ok((module, values));
-                }
+                return Some((module.clone(), values));
+            }
+        } else if let Some(params) = parameters(&self.previous, bytes)
+            && let Some(values) = arguments(&self.previous, bytes, &params)
+            && wasmparser::validate(bytes).is_ok()
+        {
+            let mut encoded = wasm_encoder::Module::new();
+            let mut lift = Lift {
+                params: &params,
+                next: 0,
+            };
+            if lift
+                .parse_core_module(&mut encoded, Parser::new(0), bytes)
+                .is_ok()
+                && lift.next == params.len()
+                && let Ok(module) = Module::new(engine, encoded.finish())
+            {
+                self.template = Some((params, module.clone()));
+                return Some((module, values));
             }
         }
-        let module = Module::new(engine, bytes)?;
-        self.previous.clear();
-        self.previous.extend_from_slice(bytes);
-        self.template = None;
-        Ok((module, vec![]))
+        None
     }
 }
 
